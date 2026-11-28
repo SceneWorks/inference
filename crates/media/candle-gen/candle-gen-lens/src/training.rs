@@ -3,7 +3,7 @@
 //! [`gen_core::Trainer`](candle_gen::gen_core::train::Trainer) with `backend = "candle"`. Together with
 //! the inference cutover it retires `/opt/lens-venv` + `INCLUDE_LENS` — the last Python holdout for Lens
 //! (epic 3482 / 5164). It reuses the shared [`candle_gen::train`] harness the SDXL/Z-Image/Wan stories
-//! established, building on [`crate::dit_train`]'s vendored trainable DiT and [`crate::vae`]'s encode
+//! established, building on [`crate::transformer::LensTransformer`] and [`crate::vae`]'s encode
 //! shim.
 //!
 //! Since sc-7787 the cache → loop → save scaffolding lives in the shared single-model flow-match
@@ -66,13 +66,13 @@ use candle_gen_perceptual::{AuxGeometry, AuxLossContext, DecoderSpec};
 use gen_core_train::subject_mask::{CropBox, PreparedSubjectMask};
 use rand::{rngs::StdRng, SeedableRng};
 
-use crate::dit_train::{LensTransformerTrain, LENS_ATTN_TARGETS};
 use crate::schedule::{cfg_rescale, lens_mu, lens_sigmas};
 use crate::text::{LensTokenizer, TXT_OFFSET};
 use crate::text_encoder::{Config as EncoderConfig, GptOssTextEncoder, DEFAULT_SELECTED_LAYERS};
-use crate::transformer::LensDitConfig;
+use crate::transformer::{LensDitConfig, LensTransformer, LENS_ATTN_TARGETS};
 use crate::vae::{decode as vae_decode, encode as vae_encode, pack_unpacked_latent, Flux2Vae};
 use crate::{DEFAULT_DATE, MODEL_ID_BASE, VAE_SCALE_FACTOR};
+use candle_gen::op_mode::{with_op_mode, OpMode};
 
 /// Per-cadence preview-prompt cap (the shared `SAMPLE_PROMPT_CAP` the sc-8650 contract documents) — at
 /// most this many of `cfg.sample_prompts` are pre-encoded + rendered each sample cadence.
@@ -104,11 +104,11 @@ const ENC_DTYPE: DType = DType::BF16;
 /// lever: candle's matmul backward materializes a gradient for the *frozen* base weight too, so a dense
 /// 48-block backward holds ~48 layers of base-weight grads at once. The checkpointed path runs the
 /// adapter-free pre-main forward detached, then segments the per-block stack so only one block's
-/// transient weight-grads are live at a time (see [`LensTransformerTrain::main_block_segments`]). Both
+/// transient weight-grads are live at a time (see [`LensTransformer::main_block_segments`]). Both
 /// paths yield the same adapter grads (the `dense_and_checkpoint_grads_match` test pins this).
 #[allow(clippy::too_many_arguments)]
 fn compute_loss_grads(
-    dit: &LensTransformerTrain,
+    dit: &LensTransformer,
     lora_vars: &[Var],
     x0: &Tensor,
     text_feats: &[Tensor],
@@ -122,50 +122,53 @@ fn compute_loss_grads(
     use_checkpoint: bool,
     aux: Option<&AuxStep<'_>>,
 ) -> Result<(StepLosses, GradStore)> {
-    let (x_t_f32, target) = flow_match::build_batch(x0, noise, t)?;
-    let x_t = x_t_f32.to_dtype(compute_dtype)?;
-    let feats: Vec<Tensor> = text_feats
-        .iter()
-        .map(|f| f.to_dtype(compute_dtype))
-        .collect::<candle_gen::candle_core::Result<_>>()?;
-    let timestep = t as f32; // fed to the DiT directly (no 1−σ, no ·1000)
+    with_op_mode(OpMode::Composable, || {
+        let (x_t_f32, target) = flow_match::build_batch(x0, noise, t)?;
+        let x_t = x_t_f32.to_dtype(compute_dtype)?;
+        let feats: Vec<Tensor> = text_feats
+            .iter()
+            .map(|f| f.to_dtype(compute_dtype))
+            .collect::<candle_gen::candle_core::Result<_>>()?;
+        let timestep = t as f32; // fed to the DiT directly (no 1−σ, no ·1000)
 
-    if use_checkpoint {
-        // Pre-main (img/txt embeds, frozen) has no adapters → its `(hidden, encoder)` boundary is a
-        // detached constant; the input cotangent is discarded.
-        let (hidden, encoder, ctx) = dit.forward_pre_main(&x_t, &feats, None, timestep, 1, h, w)?;
-        let hidden_d = hidden.detach();
-        let encoder_d = encoder.detach();
-        // The final segment's loss breakdown is read back through `parts` (declared before the
-        // segments, which borrow it).
-        let parts = std::cell::Cell::new(None);
-        let mut segs = dit.main_block_segments(&ctx);
-        // Final segment: head → raw velocity (NO negation) → flow-match regression (+ the planned
-        // perceptual term) → [loss].
-        let target_owned = target.clone();
-        let ctx_ref = &ctx;
-        let (x_t_ref, parts_ref) = (&x_t_f32, &parts);
-        segs.push(Box::new(move |st: &[Tensor]| {
-            let v = dit.velocity_out(&st[0], ctx_ref)?;
-            let (loss, losses) =
-                step_loss(&v, &target_owned, x_t_ref, t, h, w, mask_weight, mae, aux)
-                    .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
-            parts_ref.set(Some(losses));
-            Ok(vec![loss])
-        }));
-        let (_, grads) = checkpointed_backward(&segs, &[hidden_d, encoder_d], lora_vars)?;
-        drop(segs);
-        let losses = parts.take().ok_or_else(|| {
-            CandleError::Msg(format!("{LABEL}: the checkpointed loss segment never ran"))
-        })?;
-        Ok((losses, grads))
-    } else {
-        // Dense backward (tiny models / tests only — see the `use_checkpoint` note re: OOM at scale).
-        let v = dit.forward(&x_t, &feats, None, timestep, 1, h, w)?;
-        let (loss, losses) = step_loss(&v, &target, &x_t_f32, t, h, w, mask_weight, mae, aux)?;
-        let grads = loss.backward()?;
-        Ok((losses, grads))
-    }
+        if use_checkpoint {
+            // Pre-main (img/txt embeds, frozen) has no adapters → its `(hidden, encoder)` boundary is a
+            // detached constant; the input cotangent is discarded.
+            let (hidden, encoder, ctx) =
+                dit.forward_pre_main(&x_t, &feats, None, timestep, 1, h, w)?;
+            let hidden_d = hidden.detach();
+            let encoder_d = encoder.detach();
+            // The final segment's loss breakdown is read back through `parts` (declared before the
+            // segments, which borrow it).
+            let parts = std::cell::Cell::new(None);
+            let mut segs = dit.main_block_segments(&ctx)?;
+            // Final segment: head → raw velocity (NO negation) → flow-match regression (+ the planned
+            // perceptual term) → [loss].
+            let target_owned = target.clone();
+            let ctx_ref = &ctx;
+            let (x_t_ref, parts_ref) = (&x_t_f32, &parts);
+            segs.push(Box::new(move |st: &[Tensor]| {
+                let v = dit.velocity_out(&st[0], ctx_ref)?;
+                let (loss, losses) =
+                    step_loss(&v, &target_owned, x_t_ref, t, h, w, mask_weight, mae, aux)
+                        .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+                parts_ref.set(Some(losses));
+                Ok(vec![loss])
+            }));
+            let (_, grads) = checkpointed_backward(&segs, &[hidden_d, encoder_d], lora_vars)?;
+            drop(segs);
+            let losses = parts.take().ok_or_else(|| {
+                CandleError::Msg(format!("{LABEL}: the checkpointed loss segment never ran"))
+            })?;
+            Ok((losses, grads))
+        } else {
+            // Dense backward (tiny models / tests only — see the `use_checkpoint` note re: OOM at scale).
+            let v = dit.forward(&x_t, &feats, None, timestep, 1, h, w)?;
+            let (loss, losses) = step_loss(&v, &target, &x_t_f32, t, h, w, mask_weight, mae, aux)?;
+            let grads = loss.backward()?;
+            Ok((losses, grads))
+        }
+    })
 }
 
 /// The step's loss on the raw velocity `v` (`[1, S, 128]`): the flow-match regression toward
@@ -275,7 +278,7 @@ fn encode_caption(
 /// The joint **CFG** conditioning for one preview prompt (sc-8650), assembled in `LensTrainer::cache`
 /// while the gpt-oss encoder is still resident: each feature layer is `[2, S, 2880]` (`[pos; neg]`) and
 /// the shared mask is `[2, S]` (`1` = valid). This is the *exact* shape the inference `Pipeline::denoise`
-/// feeds the DiT — the trainable [`LensTransformerTrain::forward`] takes the same
+/// feeds the DiT — the unified [`LensTransformer::forward`] takes the same
 /// `(&[Tensor] feats, Some(&mask))` pair, so the preview path is byte-for-byte the inference CFG batch.
 struct LensPromptCond {
     /// Per-layer joint features `[2, S, 2880]` (`[pos; neg]`), `num_text_layers` of them.
@@ -556,7 +559,7 @@ impl Trainer for LensTrainer {
 }
 
 impl FlowMatchTrainer for LensTrainer {
-    type Dit = LensTransformerTrain;
+    type Dit = LensTransformer;
     /// `(x0 packed latent [1, S, 128], the 4 cached gpt-oss feature layers, its latent grid
     /// (lat_h, lat_w), subject-mask loss weight)`, tensors f32. The grid is per entry: with
     /// resolution buckets (sc-2127) each cached latent carries the grid of the bucket edge it was
@@ -572,7 +575,7 @@ impl FlowMatchTrainer for LensTrainer {
     fn adapter_host_mut(
         dit: &mut Self::Dit,
     ) -> candle_gen::train::flow_match::TrainAdapterHostRef<'_> {
-        candle_gen::train::flow_match::TrainAdapterHostRef::Lora(dit)
+        candle_gen::train::flow_match::TrainAdapterHostRef::Adapt(dit)
     }
 
     fn device(&self) -> &Device {
@@ -758,9 +761,9 @@ impl FlowMatchTrainer for LensTrainer {
         Ok(())
     }
 
-    fn build_dit(&self, req: &TrainingRequest, device: &Device) -> Result<LensTransformerTrain> {
+    fn build_dit(&self, req: &TrainingRequest, device: &Device) -> Result<LensTransformer> {
         let compute_dtype = flow_match::parse_compute_dtype(&req.config.train_dtype);
-        Ok(LensTransformerTrain::new(
+        Ok(LensTransformer::new(
             &LensDitConfig::lens(),
             flow_match::component_vb(&self.root, "transformer", device, compute_dtype, LABEL)?,
         )?)
@@ -768,7 +771,7 @@ impl FlowMatchTrainer for LensTrainer {
 
     fn micro_step(
         &self,
-        dit: &LensTransformerTrain,
+        dit: &LensTransformer,
         vars: &[Var],
         cached: &Self::Cached,
         _aux: &(),
@@ -816,7 +819,7 @@ impl FlowMatchTrainer for LensTrainer {
     /// Render preview prompt `index` from the **in-progress** trainable DiT (sc-8650) — the training-side
     /// mirror of the inference `Pipeline::render`/`Pipeline::denoise`. Lens is a **standard-guidance
     /// (CFG) family**, so the denoise closure runs the joint `[2, …]` batch (`cat([x, x], 0)`, the
-    /// cond/uncond branches share `x_t`), one [`LensTransformerTrain::forward`] over the pre-encoded
+    /// cond/uncond branches share `x_t`), one [`LensTransformer::forward`] over the pre-encoded
     /// `[2, S, 2880]` features + `[2, S]` mask, and norm-rescaled [`cfg_rescale`] at
     /// `cfg.sample_guidance_scale`. Lens consumes the **raw** velocity at the *shifted sigma* timestep
     /// ([`TimestepConvention::Sigma`] — the σ is fed to the DiT directly), so the closure passes the bare
@@ -826,7 +829,7 @@ impl FlowMatchTrainer for LensTrainer {
     /// any error here is logged + skipped by the driver, never aborting the run.
     fn render_sample(
         &self,
-        dit: &LensTransformerTrain,
+        dit: &LensTransformer,
         state: &LensSampleState,
         index: usize,
         cfg: &TrainingConfig,
@@ -900,13 +903,13 @@ mod tests {
     use super::*;
     use crate::testfix::{randn_seeded, randomize_vars};
     use candle_gen::candle_nn::{VarBuilder, VarMap};
-    use candle_gen::train::lora::build_lora_targets;
+    use candle_gen::train::lora::build_adapt_lora_targets;
     use candle_gen::train::optim::{clip_grad_norm, TrainOptimizer};
 
     /// The pre-epic-2123 call shape (no perceptual step) for the legacy tests.
     #[allow(clippy::too_many_arguments)]
     fn compute_loss_grads(
-        dit: &LensTransformerTrain,
+        dit: &LensTransformer,
         lora_vars: &[Var],
         x0: &Tensor,
         text_feats: &[Tensor],
@@ -938,7 +941,7 @@ mod tests {
     }
 
     /// A tiny Lens-shaped DiT config (2 layers, 2 heads × 8, 1 text layer) — exercises the real
-    /// flow-match forward+backward on CPU. Mirrors `dit_train`'s tiny cfg (Σ axes = head_dim).
+    /// flow-match forward+backward on CPU. Mirrors `transformer::parity_tests`'s tiny cfg (Σ axes = head_dim).
     fn tiny_cfg() -> LensDitConfig {
         LensDitConfig {
             patch_size: 2,
@@ -980,7 +983,7 @@ mod tests {
 
     /// The keystone training gate: a real flow-match forward+backward over the tiny DiT with nonzero
     /// LoRA factors yields a finite loss and a gradient on **every** adapter `Var` (save the last block's
-    /// `to_add_out`, whose text-stream output the image-velocity head discards — see `dit_train`).
+    /// `to_add_out`, whose text-stream output the image-velocity head discards — see `transformer::parity_tests`).
     #[test]
     #[ignore = "model inference; explicit model workflow only"]
     fn backward_reaches_lora_factors() {
@@ -989,10 +992,10 @@ mod tests {
         let cfg = tiny_cfg();
         let vm = VarMap::new();
         let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
-        let mut dit = LensTransformerTrain::new(&cfg, vb).unwrap();
+        let mut dit = LensTransformer::new(&cfg, vb).unwrap();
         randomize_base(&vm, &mut rng, &dev);
         let suffixes: Vec<String> = LENS_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
-        let set = build_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
+        let set = build_adapt_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
         // Move B off its zero-init so both A and B grads are nonzero.
         for v in &set.vars {
             v.set(&randn_seeded(&mut rng, 0.02, v.as_tensor().dims(), &dev))
@@ -1042,10 +1045,10 @@ mod tests {
         let cfg = tiny_cfg();
         let vm = VarMap::new();
         let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
-        let mut dit = LensTransformerTrain::new(&cfg, vb).unwrap();
+        let mut dit = LensTransformer::new(&cfg, vb).unwrap();
         randomize_base(&vm, &mut rng, &dev);
         let suffixes: Vec<String> = LENS_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
-        let set = build_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
+        let set = build_adapt_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
         for v in &set.vars {
             v.set(&randn_seeded(&mut rng, 0.02, v.as_tensor().dims(), &dev))
                 .unwrap();
@@ -1124,10 +1127,10 @@ mod tests {
         let cfg = tiny_cfg();
         let vm = VarMap::new();
         let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
-        let mut dit = LensTransformerTrain::new(&cfg, vb).unwrap();
+        let mut dit = LensTransformer::new(&cfg, vb).unwrap();
         randomize_base(&vm, &mut rng, &dev);
         let suffixes: Vec<String> = LENS_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
-        let set = build_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
+        let set = build_adapt_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
         for v in &set.vars {
             v.set(&randn_seeded(&mut rng, 0.02, v.as_tensor().dims(), &dev))
                 .unwrap();
@@ -1306,17 +1309,17 @@ mod tests {
         let cfg = tiny_cfg();
         let vm = VarMap::new();
         let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
-        let mut dit = LensTransformerTrain::new(&cfg, vb).unwrap();
+        let mut dit = LensTransformer::new(&cfg, vb).unwrap();
         randomize_base(&vm, &mut rng, &dev);
         let suffixes: Vec<String> = LENS_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
-        let set = build_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
+        let set = build_adapt_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
         for v in &set.vars {
             v.set(&randn_seeded(&mut rng, 0.02, v.as_tensor().dims(), &dev))
                 .unwrap();
         }
         let (x0, feats, noise, h, w) = tiny_inputs(&cfg, &mut rng, &dev);
         let mut opt = TrainOptimizer::from_config("adamw", set.vars.clone(), 1e-2, 0.0).unwrap();
-        let loss_at = |dit: &LensTransformerTrain| {
+        let loss_at = |dit: &LensTransformer| {
             compute_loss_grads(
                 dit,
                 &set.vars,
@@ -1375,10 +1378,10 @@ mod tests {
         let cfg = tiny_cfg();
         let vm = VarMap::new();
         let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
-        let mut dit = LensTransformerTrain::new(&cfg, vb).unwrap();
+        let mut dit = LensTransformer::new(&cfg, vb).unwrap();
         randomize_base(&vm, &mut rng, &dev);
         let suffixes: Vec<String> = LENS_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
-        let set = build_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
+        let set = build_adapt_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
         let trainer = LensTrainer {
             descriptor: trainer_descriptor(),
             root: "/nonexistent".into(),
@@ -1473,7 +1476,7 @@ mod tests {
         }
 
         struct Fixture {
-            dit: LensTransformerTrain,
+            dit: LensTransformer,
             vars: Vec<Var>,
             x0: Tensor,
             feats: Vec<Tensor>,
@@ -1488,10 +1491,10 @@ mod tests {
             let cfg = tiny_cfg();
             let vm = VarMap::new();
             let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
-            let mut dit = LensTransformerTrain::new(&cfg, vb).unwrap();
+            let mut dit = LensTransformer::new(&cfg, vb).unwrap();
             randomize_base(&vm, &mut rng, &dev);
             let suffixes: Vec<String> = LENS_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
-            let set = build_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
+            let set = build_adapt_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
             for v in &set.vars {
                 v.set(&randn_seeded(&mut rng, 0.02, v.as_tensor().dims(), &dev))
                     .unwrap();
@@ -1639,10 +1642,11 @@ mod tests {
             let t = s2.noise_level() as f64;
             let (l, _) = run(&f, t, false, Some(&s2));
             let (x_t, _) = flow_match::build_batch(&f.x0, &f.noise, t).unwrap();
-            let v = f
-                .dit
-                .forward(&x_t, &f.feats, None, t as f32, 1, f.h, f.w)
-                .unwrap();
+            let v = with_op_mode(OpMode::Composable, || {
+                f.dit
+                    .forward(&x_t, &f.feats, None, t as f32, 1, f.h, f.w)
+                    .unwrap()
+            });
             let x0 = (&x_t - (v * t as f32 as f64).unwrap()).unwrap();
             let x0 = unpack_to_decoder_latent(&x0, f.h, f.w).unwrap();
             let want = s2
@@ -1666,13 +1670,16 @@ mod tests {
             let (l, g) = run(&f, 0.5, false, None);
             assert_eq!((l.diffusion, l.aux), (Some(l.total), None));
             let (x_t, target) = flow_match::build_batch(&f.x0, &f.noise, 0.5).unwrap();
-            let v = f
-                .dit
-                .forward(&x_t, &f.feats, None, 0.5, 1, f.h, f.w)
-                .unwrap();
-            let loss = weighted_velocity_loss(&v, &target, None, false).unwrap();
-            let legacy = loss.to_scalar::<f32>().unwrap();
-            let lg = loss.backward().unwrap();
+            let (legacy, lg) = with_op_mode(OpMode::Composable, || {
+                let v = f
+                    .dit
+                    .forward(&x_t, &f.feats, None, 0.5, 1, f.h, f.w)
+                    .unwrap();
+                let loss = weighted_velocity_loss(&v, &target, None, false).unwrap();
+                let legacy = loss.to_scalar::<f32>().unwrap();
+                let lg = loss.backward().unwrap();
+                (legacy, lg)
+            });
             assert_eq!(l.total.to_bits(), legacy.to_bits());
             for v in &f.vars {
                 assert_eq!(grad_bits(&g, v), grad_bits(&lg, v));

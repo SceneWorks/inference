@@ -31,7 +31,6 @@ const _: fn() = || {
 };
 
 pub mod adapters;
-pub mod dit_train;
 pub mod preview;
 pub mod quant;
 pub mod reasoner;
