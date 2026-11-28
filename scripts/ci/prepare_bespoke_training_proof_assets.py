@@ -18,8 +18,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.ci.proof_asset_snapshots import Input, manifest_bindings, manifest_keys, materialize  # noqa: E402
 
 ANIMA = Input("anima-base-train-proof", "split_files")
-MAGE = Input("mage-flow-base-bf16-train-proof", "bf16")
-MAGE_SHARED = "mage-flow-components-bf16-train-proof"
 MOSS = Input("moss-image-base-transformer-proof")
 MOSS_SHARED = Input("moss-image-sft-shared-proof")
 FLUX3 = Input("flux3-image-klein-base-proof")
@@ -30,7 +28,6 @@ KREA = Input("krea-2-turbo-control-train-proof")
 # Exact /integration/ spelling is the existing proof identity protocol.
 BESPOKE_TRAINING_PROOFS = {
     "candle-gen-anima/integration/trainer_cuda_smoke::anima_bounded_acceleration_acceptance": {"ANIMA_TRAIN_SNAPSHOT": ANIMA},
-    "candle-gen-mage/integration/trainer_cuda_smoke::mage_bounded_acceleration_acceptance": {"MAGE_BASE_TRAIN_SNAPSHOT": MAGE, "MAGE_TRAIN_TEXT_ENCODER": Input(MAGE_SHARED, "bf16/text_encoder"), "MAGE_TRAIN_VAE": Input(MAGE_SHARED, "bf16/vae")},
     "candle-gen-moss-image/integration/real_weights::moss_bounded_acceleration_acceptance": {"MOSS_BASE_SNAPSHOT": MOSS, "MOSS_SHARED_SNAPSHOT": MOSS_SHARED},
     "candle-gen-flux3/integration/real_weights::flux3_bounded_acceleration_acceptance": {"FLUX3_BASE_PACKAGE_DIR": FLUX3},
     "candle-gen-iris/integration/train_real_weights::iris_generation_bounded_acceleration_acceptance": {"IRIS_WEIGHTS_DIR": IRIS, "IRIS_TEXT_ENCODER_DIR": IRIS_TE},
@@ -47,9 +44,6 @@ MANIFEST_KEYS = manifest_keys(BESPOKE_TRAINING_PROOFS)
 
 REQUIRED_FILES = {
     "ANIMA_TRAIN_SNAPSHOT": ("diffusion_models/anima-base-v1.0.safetensors", "text_encoders/qwen_3_06b_base.safetensors", "vae/qwen_image_vae.safetensors"),
-    "MAGE_BASE_TRAIN_SNAPSHOT": ("transformer/config.json", "transformer/diffusion_pytorch_model.safetensors"),
-    "MAGE_TRAIN_TEXT_ENCODER": ("config.json", "tokenizer.json"),
-    "MAGE_TRAIN_VAE": ("config.json", "diffusion_pytorch_model.safetensors"),
     "MOSS_BASE_SNAPSHOT": ("transformer/config.json", "transformer/diffusion_pytorch_model.safetensors.index.json"),
     "MOSS_SHARED_SNAPSHOT": ("text_encoder/config.json", "tokenizer/tokenizer.json", "vae/config.json"),
     "FLUX3_BASE_PACKAGE_DIR": ("config.json", "model.safetensors", "ae.safetensors"),

@@ -39,7 +39,8 @@ fn env_dir(name: &str) -> PathBuf {
 
 /// Crops of the repository photo: three squares, one 16:9 and one 9:16.
 fn dataset(out: &Path) -> Vec<TrainingItem> {
-    let photo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../_vendor/mage_flow/assets/dog.jpg");
+    let photo =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../tests/fixtures/iris/dog.jpg");
     let rgb = mlx_gen::gen_core::__model_input_reader!(
         image::open(photo),
         "crates/media/mlx-gen/mlx-gen-iris/tests/curricula_real_weights.rs::dataset/image::open",

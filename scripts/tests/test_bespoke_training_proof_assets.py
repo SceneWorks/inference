@@ -24,8 +24,8 @@ class BespokeTrainingAssets(unittest.TestCase):
         package, target, fqn = identity.split("/", 2)
         return {"package":package,"target":target,"target_kind":"test","fqn":fqn,
                 "selected_configuration":{"name":"fixed_cuda"}}
-    def test_only_eight_exact_fixed_cuda_bindings(self):
-        self.assertEqual(len(assets.BESPOKE_TRAINING_PROOFS), 8)
+    def test_only_seven_exact_fixed_cuda_bindings(self):
+        self.assertEqual(len(assets.BESPOKE_TRAINING_PROOFS), 7)
         for identity, expected in assets.BESPOKE_TRAINING_PROOFS.items():
             row = self.row(identity)
             self.assertEqual(assets.exact_bindings([row], "candle-cuda"), expected)

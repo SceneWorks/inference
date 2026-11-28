@@ -34,14 +34,14 @@ use mlx_rs::Array;
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::media::Image;
 use mlx_gen::nn::TokenEmbedding;
+use mlx_gen::qwen3_vl::{preprocess::preprocess_image, VisionConfig, VisionTower};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
-use mlx_gen_boogu::{vision::preprocess::preprocess_image, VisionConfig, VisionTower};
 
 /// The Krea 2 Qwen3-VL-**4B** vision-tower config (epic 10871 P2.1, sc-10879), read from the real
 /// `text_encoder/config.json` `vision_config` (sc-10875): a narrower/shallower trunk than boogu's 8B
 /// (`hidden 1024` vs 1152, `depth 24` vs 27) projecting to the 4B LM width (`out_hidden 2560`), with
-/// deepstack taps at `[5,11,17]` (vs boogu's `[8,16,24]`). Feeds the (shared) `mlx_gen_boogu::VisionTower`
+/// deepstack taps at `[5,11,17]` (vs boogu's `[8,16,24]`). Feeds the (shared) `mlx_gen::qwen3_vl::VisionTower`
 /// so the parity-critical tower is not duplicated. `out_hidden_size` MUST equal the LM `hidden_size`
 /// (2560) so the merged image embeds splice straight into the token stream.
 pub fn krea_vision_config() -> VisionConfig {
