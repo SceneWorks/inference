@@ -990,7 +990,9 @@ mod cuda {
     use std::sync::Arc;
 
     use candle_core::cuda_backend::cudarc::driver::{sys, CudaStream};
-    use candle_core::{CudaDevice, DType, Tensor};
+    use candle_core::{CudaDevice, DType, Device, Tensor};
+    use candle_layers::exec_policy::CandleExecPolicy;
+    use candle_layers::gen_core::exec_policy::ExecPolicy;
 
     use super::*;
     use crate::error::Error;
@@ -1010,6 +1012,7 @@ mod cuda {
     pub(super) struct Recorded {
         graph: sys::CUgraph,
         stream: Arc<CudaStream>,
+        device: CudaDevice,
     }
 
     impl Drop for Recorded {
@@ -1138,6 +1141,7 @@ mod cuda {
                 graph: std::mem::replace(&mut self.graph, std::ptr::null_mut()),
                 exec,
                 stream: self.stream.clone(),
+                device: self.device.clone(),
             };
             // SAFETY: `graph.exec` was just instantiated successfully and `graph` owns it; the
             // stream is the live stream the graph was captured on. A failed upload drops `graph`,
@@ -1159,6 +1163,7 @@ mod cuda {
         graph: sys::CUgraph,
         exec: sys::CUgraphExec,
         stream: Arc<CudaStream>,
+        device: CudaDevice,
     }
 
     #[cfg(test)]
@@ -1198,11 +1203,22 @@ mod cuda {
                 // `Recorded` with `mem::replace`), with the context bound; destroyed once.
                 unsafe { sys::cuGraphDestroy(self.graph) };
             }
-            // Graph memory stays reserved in the device-wide pool after its graph is gone until
-            // it is trimmed; give it back (only memory no live, scheduled graph uses is freed).
-            // SAFETY: the device handle comes from the stream's live context, bound above; the
-            // trim releases only pool memory no live graph uses.
-            unsafe { sys::cuDeviceGraphMemTrim(self.stream.context().cu_device()) };
+            // Destroying a graph does not wait for its queued launches. A trim before those
+            // launches finish leaves their memory reserved until another trim. Finish this
+            // runner's work before trimming so the next request observes reclaimed memory,
+            // keeping the loaded model resident.
+            if let Err(error) =
+                ExecPolicy::synchronize(&CandleExecPolicy::new(Device::Cuda(self.device.clone())))
+            {
+                tracing::warn!(%error, "Could not synchronize CUDA graph cleanup");
+                return;
+            }
+            // SAFETY: the device handle comes from the stream's live context, bound above; its
+            // queued launches have completed and the trim releases only unused graph memory.
+            let status = unsafe { sys::cuDeviceGraphMemTrim(self.stream.context().cu_device()) };
+            if status != sys::CUresult::CUDA_SUCCESS {
+                tracing::warn!(?status, "Could not trim unused CUDA graph memory");
+            }
         }
     }
 
@@ -1401,6 +1417,7 @@ mod cuda {
         let recorded = Recorded {
             graph,
             stream: stream.clone(),
+            device: dev.clone(),
         };
         let value = match outcome {
             Ok(v) => v,
@@ -3371,6 +3388,59 @@ mod cuda_tests {
         );
         // And the stream runs work again.
         x.affine(3.0, 0.0).unwrap().to_vec1::<f32>().unwrap();
+    }
+
+    /// Repeated independent requests must release graph allocations even when the final launch
+    /// is still queued at drop. The former destroy -> trim -> synchronize order retained this
+    /// reservation, leaving the next request's admission with artificially low free VRAM.
+    #[test]
+    fn dropping_in_flight_graphs_releases_their_memory_between_requests() {
+        let Some((_guard, device, dev)) = device() else {
+            return;
+        };
+        device.synchronize().unwrap();
+        // SAFETY: a live device with its owning stream synchronized; only idle memory is trimmed.
+        unsafe { sys::cuDeviceGraphMemTrim(dev.cuda_stream().context().cu_device()) };
+        let baseline = reserved(&dev);
+        for _ in 0..8 {
+            let (recorded, ()) = capture(&dev, || {
+                // Captured allocation/free nodes plus enough work for launch to outlive the
+                // host's destroy calls. No model weights and no cross-request state.
+                let stream = dev.cuda_stream();
+                let mut ptr = 0;
+                let bytes = 256 * 1024 * 1024;
+                // SAFETY: capture is active on the live stream, `ptr` receives the graph-owned
+                // allocation, all writes stay inside it and precede its stream-ordered free.
+                unsafe {
+                    assert_eq!(
+                        sys::cuMemAllocAsync(&mut ptr, bytes, stream.cu_stream()),
+                        sys::CUresult::CUDA_SUCCESS
+                    );
+                    for _ in 0..16 {
+                        assert_eq!(
+                            sys::cuMemsetD8Async(ptr, 0, bytes, stream.cu_stream()),
+                            sys::CUresult::CUDA_SUCCESS
+                        );
+                    }
+                    assert_eq!(
+                        sys::cuMemFreeAsync(ptr, stream.cu_stream()),
+                        sys::CUresult::CUDA_SUCCESS
+                    );
+                }
+                Ok(())
+            })
+            .unwrap_or_else(|reason| panic!("capture failed: {}", reason.0));
+            let graph = recorded
+                .instantiate()
+                .unwrap_or_else(|reason| panic!("instantiate failed: {}", reason.0));
+            graph.launch().unwrap();
+            drop(graph);
+            assert_eq!(
+                reserved(&dev),
+                baseline,
+                "the completed request retained graph memory"
+            );
+        }
     }
 
     /// Graph memory (E6): the runner reports the reservation its capture added to a trimmed
