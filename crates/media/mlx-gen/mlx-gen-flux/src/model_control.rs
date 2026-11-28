@@ -348,7 +348,7 @@ impl Flux1DevControl {
                 let Some((prompt_embeds, pooled_prompt_embeds)) = encoded else {
                     return Ok(());
                 };
-                mlx_rs::transforms::eval([prompt_embeds, pooled_prompt_embeds])?;
+                mlx_gen::exec_policy::materialize_all([prompt_embeds, pooled_prompt_embeds])?;
                 Ok(())
             },
             |heavy, (prompt_embeds, pooled_prompt_embeds), on_progress| {
@@ -356,7 +356,7 @@ impl Flux1DevControl {
                 // after the encoders were dropped and the VAE loaded under `Sequential`.
                 let control_latent =
                     Self::encode_control_latent(&heavy.vae, control_image, req.width, req.height)?;
-                mlx_rs::transforms::eval([&control_latent])?;
+                mlx_gen::exec_policy::materialize(&control_latent)?;
                 run.end_conditioning()?;
 
                 // Compiled elementwise glue (sc-2963), shared with the base flux1 path. Scoped +
@@ -422,7 +422,7 @@ impl Flux1DevControl {
                                         req.width,
                                         req.height,
                                     )?;
-                                    mlx_rs::transforms::eval(residuals.iter())?;
+                                    mlx_gen::exec_policy::materialize_all(residuals.iter())?;
                                     let pos = heavy.transformer.base().forward_control_pag(
                                         x_in,
                                         &prompt_embeds,
@@ -435,7 +435,7 @@ impl Flux1DevControl {
                                         Some((&residuals, control_scale)),
                                         None,
                                     )?;
-                                    mlx_rs::transforms::eval([&pos])?;
+                                    mlx_gen::exec_policy::materialize(&pos)?;
                                     let layers = pag
                                         .as_ref()
                                         .map_or(&[][..], |p| p.step_layers(step_idx, total_steps));

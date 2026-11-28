@@ -15,10 +15,10 @@ use std::path::Path;
 use gen_core_iris::restoration_train::{
     lpips_lin_keys, vgg_slices, VggOp, LPIPS_NORM_EPS, LPIPS_SCALE, LPIPS_SHIFT, VGG16_WIDTHS,
 };
+use mlx_gen::exec_policy::{materialize, materialize_all};
 use mlx_gen::nn::conv2d;
 use mlx_gen::{Error, Result};
 use mlx_rs::ops::{maximum, sqrt};
-use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Dtype};
 
 enum Op {
@@ -84,7 +84,7 @@ impl Lpips {
                         // A dense OHWI copy of the OIHW checkpoint weight.
                         let w = mlx_gen::array::contiguous(&w)?;
                         let b = take(vgg, &format!("features.{idx}.bias"), &[cout as i32])?;
-                        eval([&w, &b])?;
+                        materialize_all([&w, &b])?;
                         Op::ConvRelu(w, b)
                     }
                 });
@@ -98,7 +98,7 @@ impl Lpips {
                 .find(|key| lin.contains_key(key))
                 .ok_or_else(|| Error::Msg(format!("LPIPS: lin{k} weight missing")))?;
             let w = take(lin, &key, &[1, c as i32, 1, 1])?.reshape(&[c as i32])?;
-            eval([&w])?;
+            materialize(&w)?;
             lins.push(w);
         }
         Ok(Self { slices, lins })

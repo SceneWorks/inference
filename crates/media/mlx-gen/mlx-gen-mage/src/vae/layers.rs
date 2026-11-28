@@ -13,11 +13,11 @@
 //! because PyTorch holds NCHW; in NHWC it collapses to a plain last-axis layer-norm, which is what
 //! [`layer_norm_2d`] is.
 
-use mlx_rs::fast::layer_norm;
 use mlx_rs::ops::multiply;
 use mlx_rs::Array;
 
 use mlx_gen::nn::conv2d_general;
+use mlx_gen::norm::{layer_norm, layer_norm_no_affine};
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
 
@@ -156,10 +156,10 @@ impl LayerNormAffine {
 
 /// Channels-last `LayerNorm2d` (`mage_vae.py:40-50`) — a last-axis layer-norm over NHWC `x`.
 pub fn layer_norm_2d(x_nhwc: &Array, affine: Option<&LayerNormAffine>) -> Result<Array> {
-    Ok(match affine {
-        Some(a) => layer_norm(x_nhwc, &a.weight, &a.bias, NORM_EPS)?,
-        None => layer_norm(x_nhwc, None, None, NORM_EPS)?,
-    })
+    match affine {
+        Some(a) => layer_norm(x_nhwc, Some(&a.weight), Some(&a.bias), NORM_EPS),
+        None => layer_norm_no_affine(x_nhwc, NORM_EPS),
+    }
 }
 
 /// The reference's `RMSNorm` (`mage_vae.py:57-68`) over the last axis.

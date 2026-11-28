@@ -564,7 +564,7 @@ impl BoundedStitch {
         let strip = slice_axis(tile, axis, len - extent, len)?;
         // Force it: an unforced slice keeps the parent tile's whole graph alive under MLX's lazy
         // evaluator, which would leave the bound structural rather than real.
-        mlx_rs::transforms::eval([&strip])?;
+        mlx_gen::exec_policy::materialize(&strip)?;
         Ok(strip)
     }
 

@@ -359,7 +359,7 @@ pub(super) fn condition_mask_values(
         mlx_gen::Error::Msg("ltx_2_5 trainer: mask condition has no tensorKey".into())
     })?;
     let values = to_dtype(weights.require(key)?, Dtype::Float32)?;
-    eval([&values])?;
+    materialize(&values)?;
     if values.size() != target_tokens {
         return Err(format!(
             "ltx_2_5 trainer: mask tensor `{key}` has {} values, expected {target_tokens}",
@@ -647,7 +647,7 @@ pub(super) fn load_prepared_example(
             arrays.push(positions);
         }
     }
-    eval(arrays)?;
+    materialize_all(arrays)?;
     Ok(example)
 }
 

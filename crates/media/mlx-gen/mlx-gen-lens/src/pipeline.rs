@@ -1369,7 +1369,7 @@ pub(crate) fn render_sample(
             cfg_rescale(&cond, &cond, guidance_scale)?
         };
         latents = schedule.step(&latents, &noise_pred, i)?;
-        latents.eval()?;
+        mlx_gen::exec_policy::materialize(&latents)?;
     }
     let decoded = vae::decode(vae, &latents, latent_h, latent_w, None)?; // training preview: native VAE
     decoded_to_image(&decoded)

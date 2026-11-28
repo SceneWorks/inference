@@ -940,7 +940,7 @@ where
             .as_dtype(Dtype::Bfloat16)?;
         img = img.subtract(term)?.as_dtype(Dtype::Bfloat16)?;
         // Force the step so a 30-step inversion does not accumulate one lazy graph.
-        mlx_rs::transforms::eval([&img])?;
+        mlx_gen::exec_policy::materialize(&img)?;
     }
 
     // `unpack(img.float(), height, width)` (`pipeline.py:629` → `utils.py:36-43`).

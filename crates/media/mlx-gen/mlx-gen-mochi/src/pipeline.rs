@@ -88,7 +88,7 @@ pub(crate) fn denoise_schedule(
             let velocity = cfg_combine(&noise_pred, guidance)?; // [1, C, F, H, W]
             latents = advance(step, &velocity, &latents)?;
             // Force per-step materialization so the next cancel check is meaningful and progress is real.
-            mlx_rs::transforms::eval([&latents])?;
+            mlx_gen::exec_policy::materialize(&latents)?;
             Ok(())
         },
         on_progress,

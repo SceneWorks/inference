@@ -238,8 +238,8 @@ fn unflatten_audio(layout: MlxAudioLayout, avel: Array) -> Result<Array> {
 
 fn eval_av_state(state: &MlxAvState) -> Result<()> {
     match &state.audio {
-        Some(audio) => Ok(mlx_rs::transforms::eval([&state.video, audio])?),
-        None => Ok(mlx_rs::transforms::eval([&state.video])?),
+        Some(audio) => mlx_gen::exec_policy::materialize_all([&state.video, audio]),
+        None => mlx_gen::exec_policy::materialize(&state.video),
     }
 }
 
@@ -415,7 +415,7 @@ where
             lat = euler_step(&lat, &denoised, sigma, sigma_next).map_err(core_err)?;
 
             lat = hooks.post_step(&info, lat)?;
-            mlx_rs::transforms::eval([&lat]).map_err(|e| GenError::Msg(e.to_string()))?;
+            mlx_gen::exec_policy::materialize(&lat).map_err(|e| GenError::Msg(e.to_string()))?;
             hooks.materialize(&info, &lat)?;
             state.record_outer_step(step);
             hooks.emit_progress(&info);

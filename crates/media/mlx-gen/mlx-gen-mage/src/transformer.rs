@@ -531,7 +531,7 @@ dir.join(TRANSFORMER_CONFIG_FILE),
             None => {
                 for block in &self.blocks {
                     stream = block.forward_budgeted(&stream, &temb, ctx, plan)?;
-                    mlx_rs::transforms::eval([&stream.img, &stream.txt])?;
+                    mlx_gen::exec_policy::materialize_all([&stream.img, &stream.txt])?;
                 }
             }
             Some(window) => {
@@ -558,7 +558,9 @@ dir.join(TRANSFORMER_CONFIG_FILE),
                         }
                         Ok(state)
                     },
-                    |state: &DualStream| Ok(mlx_rs::transforms::eval([&state.img, &state.txt])?),
+                    |state: &DualStream| {
+                        mlx_gen::exec_policy::materialize_all([&state.img, &state.txt])
+                    },
                 )?;
             }
         }

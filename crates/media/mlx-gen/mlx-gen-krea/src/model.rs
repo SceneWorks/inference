@@ -1588,8 +1588,8 @@ impl Krea {
                 let encode = || {
                     let ctx = self.encode_phase(text, &request)?;
                     match &ctx.neg {
-                        Some(neg) => mlx_rs::transforms::eval([&ctx.pos, neg])?,
-                        None => mlx_rs::transforms::eval([&ctx.pos])?,
+                        Some(neg) => mlx_gen::exec_policy::materialize_all([&ctx.pos, neg])?,
+                        None => mlx_gen::exec_policy::materialize(&ctx.pos)?,
                     }
                     Ok(ctx)
                 };
@@ -1612,8 +1612,8 @@ impl Krea {
                 }
                 let Some(ctx) = ctx else { return Ok(()) };
                 match &ctx.neg {
-                    Some(neg) => mlx_rs::transforms::eval([&ctx.pos, neg])?,
-                    None => mlx_rs::transforms::eval([&ctx.pos])?,
+                    Some(neg) => mlx_gen::exec_policy::materialize_all([&ctx.pos, neg])?,
+                    None => mlx_gen::exec_policy::materialize(&ctx.pos)?,
                 }
                 Ok(())
             },
@@ -1746,8 +1746,8 @@ impl Krea {
             mlx_gen::gen_core::MemoryPhase::Conditioning,
         ) {
             match &ctx.neg {
-                Some(neg) => mlx_rs::transforms::eval([&ctx.pos, neg])?,
-                None => mlx_rs::transforms::eval([&ctx.pos])?,
+                Some(neg) => mlx_gen::exec_policy::materialize_all([&ctx.pos, neg])?,
+                None => mlx_gen::exec_policy::materialize(&ctx.pos)?,
             }
             crate::memory_strategy::calibration_fault(
                 req,

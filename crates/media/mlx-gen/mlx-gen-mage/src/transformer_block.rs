@@ -22,12 +22,12 @@
 //! CPU-dumped and why `MAGE_DEVICE=cpu` is mandatory when regenerating them. Here that broadcast is
 //! a gather over the precomputed per-token segment ids in [`crate::rope_embedder::PackContext`].
 
-use mlx_rs::fast::layer_norm;
 use mlx_rs::ops::split;
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear, LinearFacts};
 use mlx_gen::attention::AttentionPlan;
+use mlx_gen::norm::layer_norm_no_affine;
 use mlx_gen::weights::Weights;
 use mlx_gen::{nn, Error, Result};
 
@@ -157,8 +157,8 @@ impl MageTransformerBlock {
 
         // norm1 + modulation, both streams, then ONE joint attention.
         let modulated = DualStream {
-            img: modulate(&layer_norm(&stream.img, None, None, self.eps)?, &img1)?,
-            txt: modulate(&layer_norm(&stream.txt, None, None, self.eps)?, &txt1)?,
+            img: modulate(&layer_norm_no_affine(&stream.img, self.eps)?, &img1)?,
+            txt: modulate(&layer_norm_no_affine(&stream.txt, self.eps)?, &txt1)?,
         };
         let attn = self.attn.forward_budgeted(&modulated, ctx, plan)?;
         let img = nn::gated(&stream.img, &img1.gate, &attn.img)?;
@@ -167,11 +167,11 @@ impl MageTransformerBlock {
         // norm2 + modulation + per-stream FFN, gated residual.
         let img_ffn = self
             .img_mlp
-            .forward(&modulate(&layer_norm(&img, None, None, self.eps)?, &img2)?)?;
+            .forward(&modulate(&layer_norm_no_affine(&img, self.eps)?, &img2)?)?;
         let img = nn::gated(&img, &img2.gate, &img_ffn)?;
         let txt_ffn = self
             .txt_mlp
-            .forward(&modulate(&layer_norm(&txt, None, None, self.eps)?, &txt2)?)?;
+            .forward(&modulate(&layer_norm_no_affine(&txt, self.eps)?, &txt2)?)?;
         let txt = nn::gated(&txt, &txt2.gate, &txt_ffn)?;
 
         // The reference's fp16 overflow clip (`:659-663`) is dead on this path: the checkpoint is

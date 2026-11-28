@@ -11,7 +11,7 @@ use mlx_gen::{
     runtime::{AdapterKind, AdapterSpec},
     Error, Result,
 };
-use mlx_rs::{ops::multiply, transforms::eval, Array, Dtype};
+use mlx_rs::{ops::multiply, Array, Dtype};
 use std::collections::BTreeMap;
 
 // Same raw-factor admission as Candle, independent of PEFT's alpha folding on reload.
@@ -196,7 +196,7 @@ impl Lokr {
     }
     pub(crate) fn materialize_and_validate(&self) -> Result<()> {
         for array in self.arrays() {
-            eval([array])?;
+            mlx_gen::exec_policy::materialize(array)?;
             finite(array, "LoKr factor")?;
         }
         let (a, c) = self.first.shape();

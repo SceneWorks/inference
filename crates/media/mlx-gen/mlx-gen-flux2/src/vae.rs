@@ -317,7 +317,7 @@ impl ResnetBlock2D {
             None => x.clone(),
         };
         let out = add(&h, &res)?;
-        out.eval()?;
+        mlx_gen::exec_policy::materialize(&out)?;
         Ok(out)
     }
 }

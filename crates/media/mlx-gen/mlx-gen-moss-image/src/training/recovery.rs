@@ -52,7 +52,7 @@ pub(super) fn load_complete(
     state.validate(req, plan, identity)?;
     let (tensors, metadata) =
         mlx_gen::weights::load_safetensors_on_cpu(path.join("tensors.safetensors"))?;
-    mlx_rs::transforms::eval_pending_loads(tensors.values())?;
+    mlx_gen::exec_policy::materialize_pending_loads(tensors.values())?;
     if metadata.get("optimizer").map(String::as_str) != Some(opt.kind_tag()) {
         return Err(Error::Unsupported("MOSS optimizer kind differs".into()));
     }

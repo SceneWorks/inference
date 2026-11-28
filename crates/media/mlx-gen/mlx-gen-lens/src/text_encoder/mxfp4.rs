@@ -57,7 +57,7 @@ pub fn dequantize_mxfp4(blocks: &Array, scales: &Array, dtype: Dtype) -> Result<
     // bf16 cast retains its full f32 source across all 24 encoder layers (~71 GiB of staging
     // for the production configuration), even after the source weight map is drained.
     drop(dense);
-    result.eval()?;
+    mlx_gen::exec_policy::materialize(&result)?;
     Ok(result)
 }
 

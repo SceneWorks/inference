@@ -148,7 +148,7 @@ impl NerfEmbedder {
             .swap_remove(1);
         let zero_rgb_weight = weight.split_axis(&[3, dynamic_channels], 1)?.swap_remove(1);
         let dct_bias = linear(dct, &dct_weight, bias)?;
-        mlx_rs::transforms::eval([&zero_rgb_weight, &dct_bias])?;
+        mlx_gen::exec_policy::materialize_all([&zero_rgb_weight, &dct_bias])?;
         self.zero_rgb_projection = Some(mlx_gen::adapters::AdaptableLinear::dense(
             zero_rgb_weight,
             Some(dct_bias),

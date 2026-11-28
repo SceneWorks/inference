@@ -87,7 +87,7 @@
 
 use std::path::Path;
 
-use mlx_rs::transforms::eval;
+use mlx_gen::exec_policy::{materialize, materialize_all};
 use mlx_rs::{Array, Dtype};
 
 use gen_core_ltx::gemma_assets::GemmaAssets;
@@ -170,13 +170,13 @@ pub fn materialize_in_batches(weights: &LlmWeights) -> Result<()> {
         bytes = bytes.saturating_add(array.nbytes());
         batch.push(array);
         if bytes >= EVAL_BATCH_BYTES {
-            eval(batch.iter())?;
+            materialize_all(batch.iter())?;
             batch.clear();
             bytes = 0;
         }
     }
     if !batch.is_empty() {
-        eval(batch.iter())?;
+        materialize_all(batch.iter())?;
     }
     Ok(())
 }
@@ -406,7 +406,7 @@ fn causal_padding_mask(mask01: &Array, dtype: Dtype) -> Result<Array> {
     }
     let l = sh[1];
     let host = mask01.as_dtype(Dtype::Int32)?;
-    eval([&host])?;
+    materialize(&host)?;
     let m = host.as_slice::<i32>();
     let mut data = vec![0f32; (l * l) as usize];
     for i in 0..l as usize {
@@ -446,7 +446,7 @@ fn masked_hidden_states_in_order(
         .hidden_states_with_mask(input_ids, &mut cache, 0, AttnMask::Additive(&mask))
         .map_err(from_llm)?;
     for state in &states {
-        eval([state])?;
+        materialize(state)?;
     }
     Ok(states)
 }
@@ -506,6 +506,7 @@ fn assert_gemma_version_for(checkpoint: &LtxCheckpointMetadata, te_path: &Path) 
 mod padding_mask_tests {
     use super::*;
     use mlx_rs::ops::indexing::TryIndexOp;
+    use mlx_rs::transforms::eval;
     use std::collections::HashMap;
 
     const HIDDEN: i32 = 32;
@@ -731,6 +732,7 @@ mod padding_mask_tests {
 #[cfg(test)]
 mod version_assertion_tests {
     use super::*;
+    use mlx_rs::transforms::eval;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 

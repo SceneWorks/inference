@@ -340,7 +340,7 @@ impl AnimaPipeline {
             let k = call.get();
             if want.contains(&k) {
                 let snap = x.as_dtype(Dtype::Float32)?;
-                mlx_rs::transforms::eval([&snap])?;
+                mlx_gen::exec_policy::materialize(&snap)?;
                 captures.borrow_mut().push((k, snap));
             }
             call.set(k + 1);

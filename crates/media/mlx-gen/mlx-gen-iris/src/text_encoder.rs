@@ -22,12 +22,12 @@ use std::path::Path;
 use gen_core::safetensors_shards::{resolve_indexed_safetensors_shards, snapshot_shard_roots};
 use gen_core_iris::{assemble_window, TextEncoderConfig, TextWindow, PROMPT_PREFIX, PROMPT_SUFFIX};
 use gen_core_tokenizer::{ChatTemplate, TextTokenizer, TokenizerConfig};
+use mlx_gen::exec_policy::{materialize, materialize_all};
 use mlx_gen::gen_core;
 use mlx_gen::{Error, Quant, Result};
 use mlx_llm::primitives::projection::{Projection, QuantGrid, QuantSpec};
 use mlx_llm::{CausalLm, ModelConfig};
 use mlx_rs::ops::{concatenate_axis, stack_axis, zeros};
-use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Dtype};
 
 /// Labels of the text encoder's iOS execution quanta.
@@ -851,7 +851,7 @@ impl IrisTextEncoder {
         view.materialize_accessed().map_err(from_llm)?;
         let mut resident_arrays = vec![norm.clone()];
         embed.push_arrays(&mut resident_arrays);
-        eval(resident_arrays.iter())?;
+        materialize_all(resident_arrays.iter())?;
         #[cfg(feature = "model-inference-proof")]
         let input_files = files.clone();
         let tower = StreamedTower {
@@ -1190,7 +1190,7 @@ impl IrisTextEncoder {
                 quanta::LAYER
             };
             mlx_gen::ios_quantum::before(label, self.layer_scratch(n, k))?;
-            eval([state])?;
+            materialize(state)?;
             mlx_gen::ios_quantum::finish(label, &[state])?;
         }
         mlx_gen::ios_quantum::finish(quanta::TOWER, &[])?;
@@ -1223,7 +1223,7 @@ impl IrisTextEncoder {
             .rope
             .cos_sin(n, 0, Dtype::Bfloat16)
             .map_err(from_llm)?;
-        eval([&h, &cos, &sin])?;
+        materialize_all([&h, &cos, &sin])?;
         mlx_gen::ios_quantum::finish(quanta::EMBEDDING, &[&h, &cos, &sin])?;
         let mut states: Vec<Option<Array>> = vec![None; deepest + 1];
         if keep(0) {
@@ -1284,14 +1284,14 @@ impl IrisTextEncoder {
                             out
                         })
                     })?;
-                    eval([&h])?;
+                    materialize(&h)?;
                     if keep(i + 1) {
                         states[i + 1] = Some(h.clone());
                     }
                 }
                 Ok(h)
             },
-            |h| Ok(eval([h])?),
+            materialize,
         )?;
         drop(h);
         Ok(states)
@@ -1324,7 +1324,7 @@ impl IrisTextEncoder {
             mlx_gen::ios_quantum::run(quanta::CONDITIONING, self.conditioning_guard(), || {
                 self.conditioning_body(&states, start, real)
             })?;
-        eval([&states])?;
+        materialize(&states)?;
         Ok(TextConditioning {
             states,
             mask: window.mask.clone(),

@@ -397,9 +397,7 @@ impl<M: JointVelocity> FamilyDriver<MlxH3AvState> for MlxH3JointDriver<'_, M> {
             .map_err(core_err)?;
 
             cur = hooks.post_step(&info, cur)?;
-            mlx_rs::transforms::eval([&cur.video, &cur.audio])
-                .map_err(Error::from)
-                .map_err(core_err)?;
+            mlx_gen::exec_policy::materialize_all([&cur.video, &cur.audio]).map_err(core_err)?;
             hooks.materialize(&info, &cur)?;
             state.record_outer_step(step);
             hooks.emit_progress(&info);
@@ -428,9 +426,7 @@ impl<M: JointVelocity> FamilyDriver<MlxH3AvState> for MlxH3JointDriver<'_, M> {
                     self.layout.num_condition_audio_rows(),
                 )
                 .map_err(core_err)?;
-                mlx_rs::transforms::eval([&v_clean, &a_clean])
-                    .map_err(Error::from)
-                    .map_err(core_err)?;
+                mlx_gen::exec_policy::materialize_all([&v_clean, &a_clean]).map_err(core_err)?;
                 state.record_evaluation(DriverEvaluationKind::BoundaryEstimate);
                 return Ok(BoundaryState::CleanEstimate {
                     latent: MlxH3AvState {
@@ -539,7 +535,7 @@ pub(crate) fn step_packed_image_rows<M: MlxH3ImageForward>(
     let v_cond_gen = slice_axis(&v_cond.as_dtype(Dtype::Float32)?, 1, refs, all)?;
     let v_gen = if step_pag_scale > 0.0 {
         let layers = pag.map_or(&[][..], |p| p.step_layers(step, num_steps));
-        mlx_rs::transforms::eval([&v_cond_gen])?;
+        mlx_gen::exec_policy::materialize(&v_cond_gen)?;
         drop(v_cond);
         let v_perturbed = model.forward_perturbed(step, image_rows, layers)?;
         if let Some(st) = run_state.as_deref_mut() {
@@ -692,9 +688,7 @@ impl<M: MlxH3ImageForward> FamilyDriver<Array> for MlxH3ImageDriver<'_, M> {
             drop(model);
 
             x = hooks.post_step(&info, x)?;
-            mlx_rs::transforms::eval([&x])
-                .map_err(Error::from)
-                .map_err(core_err)?;
+            mlx_gen::exec_policy::materialize(&x).map_err(core_err)?;
             hooks.materialize(&info, &x)?;
             state.record_outer_step(step);
             hooks.emit_progress(&info);
@@ -737,9 +731,7 @@ impl<M: MlxH3ImageForward> FamilyDriver<Array> for MlxH3ImageDriver<'_, M> {
                 } else {
                     x0_gen
                 };
-                mlx_rs::transforms::eval([&x0])
-                    .map_err(Error::from)
-                    .map_err(core_err)?;
+                mlx_gen::exec_policy::materialize(&x0).map_err(core_err)?;
                 state.record_evaluation(DriverEvaluationKind::BoundaryEstimate);
                 return Ok(BoundaryState::CleanEstimate {
                     latent: x0,

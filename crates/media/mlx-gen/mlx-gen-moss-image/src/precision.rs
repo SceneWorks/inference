@@ -2,7 +2,6 @@
 use mlx_gen::attention::{slice_axis, AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::{CancelFlag, Result};
 use mlx_rs::ops::concatenate_axis;
-use mlx_rs::transforms::eval;
 use mlx_rs::Array;
 
 /// Compute x W^T with independent column vectors, so the pinned Metal dispatcher retains N=1
@@ -34,7 +33,7 @@ pub(crate) fn attention_fp32(
         } else {
             AttentionOp::attend_gemv_fp32_bhsd(&query, k, v, scale)?
         };
-        eval([&out])?;
+        mlx_gen::exec_policy::materialize(&out)?;
         super::transformer::check(cancel)?;
         outputs.push(out);
     }

@@ -937,8 +937,12 @@ pub fn generate_dfr_av_latents(
                 parts.latent_std,
             )
             .map_err(mlx_gen::gen_core::Error::from)?;
-            mlx_rs::transforms::eval([&upscaled_video, &upscaled_slots, &stage1_audio_latent])
-                .map_err(|e| mlx_gen::gen_core::Error::Msg(e.to_string()))?;
+            mlx_gen::exec_policy::materialize_all([
+                &upscaled_video,
+                &upscaled_slots,
+                &stage1_audio_latent,
+            ])
+            .map_err(|e| mlx_gen::gen_core::Error::Msg(e.to_string()))?;
 
             let st2 = match crate::pipeline::stage_keyframe_state(
                 &upscaled_video,
@@ -1029,7 +1033,7 @@ pub fn generate_dfr_av_latents(
         s2[4],
     )?;
     let carry_keyframes = crate::conditioning::take_generated_keyframes(&state2, s2[3], s2[4])?;
-    mlx_rs::transforms::eval([&video, &carry_keyframes])?;
+    mlx_gen::exec_policy::materialize_all([&video, &carry_keyframes])?;
 
     // --- Temporal rounds --------------------------------------------------------------------------
     let mut num_frames = req.canvas_frames;

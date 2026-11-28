@@ -389,7 +389,7 @@ impl Qwen3VlTextEncoder {
                 }
                 Ok(state)
             },
-            |state: &Array| Ok(mlx_rs::transforms::eval([state])?),
+            |state: &Array| mlx_gen::exec_policy::materialize(state),
         )
     }
 

@@ -604,7 +604,7 @@ impl ChatGlmModel {
                 // LOAD-BEARING: force both carried states before the window drops. An unevaluated
                 // node keeps this window's block weights alive through the lazy graph, and the drop
                 // would free nothing while still producing the correct conditioning.
-                mlx_rs::transforms::eval([previous, current])?;
+                mlx_gen::exec_policy::materialize_all([previous, current])?;
                 Ok(())
             },
         )?;

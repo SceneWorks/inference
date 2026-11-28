@@ -1804,7 +1804,7 @@ impl MageFlow {
                 if req.cancel.is_cancelled() {
                     return Err(CoreError::Canceled);
                 }
-                mlx_rs::transforms::eval([&trace.image_u8]).map_err(Error::from)?;
+                mlx_gen::exec_policy::materialize(&trace.image_u8)?;
                 images.push(Image {
                     width: req.width,
                     height: req.height,
@@ -1888,7 +1888,7 @@ impl MageFlow {
         }
         let mut images = Vec::with_capacity(traces.len());
         for trace in traces {
-            mlx_rs::transforms::eval([&trace.image_u8]).map_err(Error::from)?;
+            mlx_gen::exec_policy::materialize(&trace.image_u8)?;
             let pixels = trace
                 .image_u8
                 .try_as_slice::<u8>()

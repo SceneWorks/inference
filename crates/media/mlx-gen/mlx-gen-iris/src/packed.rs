@@ -32,10 +32,10 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use mlx_gen::exec_policy::{materialize, materialize_all, materialize_pending_loads};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Quant, Result};
 use mlx_rs::ops::pad;
-use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Dtype};
 
 use crate::nn::{BackboneQuant, ProjectionLayout, QUANT_GROUP_SIZE};
@@ -469,9 +469,9 @@ pub fn prequantize_export(src: &Path, dst: &Path, bits: i32, prefix: &str) -> Re
         let Some(array) = source.remove(&key) else {
             continue;
         };
-        mlx_rs::transforms::eval_pending_loads([&array])?;
+        materialize_pending_loads([&array])?;
         let Some(name) = key.strip_prefix(prefix) else {
-            eval([&array])?;
+            materialize(&array)?;
             out.insert(key, array);
             continue;
         };
@@ -487,7 +487,7 @@ pub fn prequantize_export(src: &Path, dst: &Path, bits: i32, prefix: &str) -> Re
         if packs {
             let base = key.strip_suffix(".weight").expect("checked");
             let (codes, scales, biases, in_features) = pack_dense(&array, bits)?;
-            eval([&codes, &scales, &biases])?;
+            materialize_all([&codes, &scales, &biases])?;
             out.insert(format!("{base}.weight"), codes);
             out.insert(format!("{base}.scales"), scales);
             out.insert(format!("{base}.biases"), biases);
@@ -499,10 +499,10 @@ pub fn prequantize_export(src: &Path, dst: &Path, bits: i32, prefix: &str) -> Re
             }
         } else if cast_at_load(name, array.ndim()) {
             let cast = array.as_dtype(Dtype::Bfloat16)?;
-            eval([&cast])?;
+            materialize(&cast)?;
             out.insert(key, cast);
         } else {
-            eval([&array])?;
+            materialize(&array)?;
             out.insert(key, array);
         }
     }
@@ -567,7 +567,7 @@ TensorInput,
         let mut tensors = tensors;
         for name in names {
             let array = tensors.remove(&name).expect("listed");
-            mlx_rs::transforms::eval_pending_loads([&array])?;
+            materialize_pending_loads([&array])?;
             let dense = array.as_dtype(Dtype::Bfloat16)?;
             if text_tower_packs(&name, dense.ndim(), &embedding) {
                 let base = name.strip_suffix(".weight").expect("checked");
@@ -577,12 +577,12 @@ TensorInput,
                     spec.bits,
                 )
                 .map_err(|e| Error::Msg(format!("iris convert: {e}")))?;
-                eval([&codes, &scales, &biases])?;
+                materialize_all([&codes, &scales, &biases])?;
                 out.insert(format!("{base}.weight"), codes);
                 out.insert(format!("{base}.scales"), scales);
                 out.insert(format!("{base}.biases"), biases);
             } else {
-                eval([&dense])?;
+                materialize(&dense)?;
                 out.insert(name, dense);
             }
         }

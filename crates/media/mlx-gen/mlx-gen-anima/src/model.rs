@@ -672,7 +672,7 @@ pub(crate) fn materialize_conditioning_inputs(
         .flat_map(|input| [&input.source, &input.t5_ids])
         .collect();
     mlx_gen::ios_quantum::before(CONDITIONING_INPUTS_QUANTUM, scratch)?;
-    mlx_rs::transforms::eval(arrays.iter().copied())?;
+    mlx_gen::exec_policy::materialize_all(arrays.iter().copied())?;
     mlx_gen::ios_quantum::finish(CONDITIONING_INPUTS_QUANTUM, &arrays)
 }
 
@@ -688,7 +688,7 @@ pub(crate) fn materialize_latents(latents: &[mlx_rs::Array]) -> Result<()> {
         ))
     });
     mlx_gen::ios_quantum::before(LATENTS_QUANTUM, scratch)?;
-    mlx_rs::transforms::eval(latents.iter())?;
+    mlx_gen::exec_policy::materialize_all(latents.iter())?;
     let arrays: Vec<&mlx_rs::Array> = latents.iter().collect();
     mlx_gen::ios_quantum::finish(LATENTS_QUANTUM, &arrays)
 }

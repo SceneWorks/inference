@@ -83,7 +83,7 @@ fn build() -> (
             .unwrap();
         to_dtype(&te.encode(&ids, &mask).unwrap(), Dtype::Float32).unwrap()
     };
-    eval([&ctx]).unwrap();
+    materialize(&ctx).unwrap();
     trainer.text_encoder = None;
     trainer.tokenizer = None;
     clear_cache();
@@ -115,10 +115,10 @@ fn one_step(
     let prep = preprocess_conditioning_image(&img, edge, edge)?;
     let latent = trainer.vae.encode(&prep)?;
     let clean = flatten_latent(&latent)?;
-    eval([&clean])?;
+    materialize(&clean)?;
     let positions = create_position_grid(1, 1, le, le);
     let noise = random::normal::<f32>(clean.shape(), None, None, Some(&random::key(1)?))?;
-    eval([&noise])?;
+    materialize(&noise)?;
 
     let ck = if checkpoint {
         Some(block_targets)
@@ -147,7 +147,7 @@ fn one_step(
     )?;
     // `compute_loss_grads` only forces the loss (forward). The real trainer forces the backward at
     // the step-1 optimizer `eval`; do the same here so the peak reflects the true working set.
-    eval(grads.values())?;
+    materialize_all(grads.values())?;
     let secs = t0.elapsed().as_secs_f64();
     let peak = get_peak_memory();
     let shape = clean.shape().to_vec();
@@ -191,7 +191,7 @@ fn grads_of(
     let positions = create_position_grid(1, 1, le, le);
     let noise =
         random::normal::<f32>(clean.shape(), None, None, Some(&random::key(1).unwrap())).unwrap();
-    eval([&clean, &noise]).unwrap();
+    materialize_all([&clean, &noise]).unwrap();
     let ck = if checkpoint {
         Some(block_targets)
     } else {
@@ -214,7 +214,7 @@ fn grads_of(
         dtype,
     )
     .unwrap();
-    eval(g.values()).unwrap();
+    materialize_all(g.values()).unwrap();
     g
 }
 

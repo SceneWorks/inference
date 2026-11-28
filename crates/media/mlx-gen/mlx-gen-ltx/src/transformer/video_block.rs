@@ -148,15 +148,12 @@ impl VideoBlock {
 /// stream into a percent-level velocity divergence that the distilled stage-1 sampler then amplifies.
 /// (RoPE, by contrast, follows the reference's own numpy-f64 path — see [`crate::rope`].)
 pub(super) fn timestep_embedding(timesteps: &Array) -> Result<Array> {
-    let half = TIME_PROJ_DIM / 2; // 128
-    let neg_ln = -(10000f64).ln() as f32;
-    let exponent = divide(
-        &multiply(&Array::arange::<_, f32>(None, half, None)?, scalar(neg_ln))?,
-        scalar(half as f32),
-    )?;
-    let freq = exponent.exp()?.reshape(&[1, half])?; // (1, half)
-    let emb = multiply(&timesteps.reshape(&[-1, 1])?, &freq)?; // (N, half)
-    Ok(concatenate_axis(&[&emb.cos()?, &emb.sin()?], 1)?) // (N, dim), cos first
+    let flat = timesteps.reshape(&[-1])?;
+    mlx_gen::timestep::timestep_sincos_with_spec(
+        &flat,
+        TIME_PROJ_DIM as usize,
+        &mlx_gen::timestep::SinusoidSpec::flux_device(),
+    )
 }
 
 /// adaLN-single (`AdaLayerNormSingle`): `timestep → sinusoidal(256) → MLP(silu) → embedded`, then
