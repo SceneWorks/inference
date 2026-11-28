@@ -4279,6 +4279,13 @@ def main() -> int:
         projection_violations = check_all(ROOT)
         if projection_violations:
             fail("registered provider checkpoint/projection adoption drift:\n  " + "\n  ".join(projection_violations))
+        from check_attention_op import check as check_attention_op_violations
+        attention_violations = check_attention_op_violations(ROOT)
+        if attention_violations:
+            fail(
+                "AttentionOp structural guard violation (BACK-2 / DEC-6):\n  "
+                + "\n  ".join(attention_violations)
+            )
         check_memory_profile_ratchet(ROOT)
         check_cross_backend_geometry(metadata, ROOT)
     except (AssertionError, json.JSONDecodeError) as error:
@@ -4295,6 +4302,7 @@ def main() -> int:
         "no unguarded test temp roots, "
         "no raw candle-gen mmap sites outside the loader seam, "
         "registered providers use shared checkpoint/projection paths, "
+        "all attention routes through AttentionOp, "
         "no new bespoke provider memory-strategy skeletons, "
         "no cross-backend geometry drift)"
     )
