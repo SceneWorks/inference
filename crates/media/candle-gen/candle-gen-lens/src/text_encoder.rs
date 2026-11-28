@@ -36,7 +36,6 @@
 //! Blackwell sm_120 at our pin (sc-7702). The quant is lossy (Q4 "coherent", Q8 near-lossless); both
 //! are parity-gated against the bf16 floor.
 
-use candle_gen::attention::repeat_kv;
 use candle_gen::candle_core::quantized::{GgmlDType, QMatMul};
 use candle_gen::candle_core::{DType, Device, IndexOp, Result, Tensor, D};
 use candle_gen::candle_nn::{
@@ -282,27 +281,24 @@ impl Attention {
             .transpose(1, 2)?;
 
         let (q, k) = rotary.apply(&q, &k)?;
-        let k = repeat_kv(&k, self.num_heads / self.num_kv_heads)?;
-        let v = repeat_kv(&v, self.num_heads / self.num_kv_heads)?;
 
-        let scale = 1.0 / (self.head_dim as f64).sqrt();
-        let scores = (q.contiguous()?.matmul(&k.transpose(2, 3)?.contiguous()?)? * scale)?;
-        let scores = scores.broadcast_add(mask)?;
         // Attention sinks: append one learnable logit per head as an extra key column, softmax over
         // [scores | sink], then drop the sink column from the value-weighted sum (it only absorbs
         // probability mass). Because the sink column is always finite, no softmax row is fully masked,
         // so the (finite, dtype-min) mask values below never produce a NaN.
-        let n_keys = scores.dim(D::Minus1)?;
-        let sinks = self
-            .sinks
-            .reshape((1, self.num_heads, 1, 1))?
-            .broadcast_as((b, self.num_heads, seq_len, 1))?
-            .to_dtype(scores.dtype())?
-            .contiguous()?;
-        let logits = Tensor::cat(&[&scores, &sinks], D::Minus1)?;
-        let probs = softmax_last_dim(&logits)?;
-        let probs = probs.narrow(D::Minus1, 0, n_keys)?; // drop the sink column
-        let out = probs.contiguous()?.matmul(&v.contiguous()?)?;
+        let scale = 1.0 / (self.head_dim as f64).sqrt();
+        let out = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_sinks(
+            &q,
+            &k,
+            &v,
+            &self.sinks,
+            scale,
+            Some(mask),
+        )
+        .map_err(|e| match e {
+            CandleError::Candle(err) => err,
+            other => candle_gen::candle_core::Error::Msg(other.to_string()),
+        })?;
         let out = out.transpose(1, 2)?.reshape((b, seq_len, ()))?;
         __model_proof_output!(self.o_proj.forward(&out))
     }
@@ -345,30 +341,19 @@ impl Attention {
                 cache.truncate_last(w)?;
             }
         }
-        let n_rep = self.num_heads / self.num_kv_heads;
-        let k_all = repeat_kv(cache.k.as_ref().unwrap(), n_rep)?;
-        let v_all = repeat_kv(cache.v.as_ref().unwrap(), n_rep)?;
-
         let scale = 1.0 / (self.head_dim as f64).sqrt();
-        let scores = (q
-            .contiguous()?
-            .matmul(&k_all.transpose(2, 3)?.contiguous()?)?
-            * scale)?;
-        let scores = match mask {
-            Some(m) => scores.broadcast_add(m)?,
-            None => scores,
-        };
-        let n_keys = scores.dim(D::Minus1)?;
-        let sinks = self
-            .sinks
-            .reshape((1, self.num_heads, 1, 1))?
-            .broadcast_as((b, self.num_heads, t, 1))?
-            .to_dtype(scores.dtype())?
-            .contiguous()?;
-        let logits = Tensor::cat(&[&scores, &sinks], D::Minus1)?;
-        let probs = softmax_last_dim(&logits)?;
-        let probs = probs.narrow(D::Minus1, 0, n_keys)?;
-        let out = probs.contiguous()?.matmul(&v_all.contiguous()?)?;
+        let out = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_sinks(
+            &q,
+            cache.k.as_ref().unwrap(),
+            cache.v.as_ref().unwrap(),
+            &self.sinks,
+            scale,
+            mask,
+        )
+        .map_err(|e| match e {
+            CandleError::Candle(err) => err,
+            other => candle_gen::candle_core::Error::Msg(other.to_string()),
+        })?;
         let out = out.transpose(1, 2)?.reshape((b, t, ()))?;
 
         if prefill {

@@ -95,10 +95,15 @@ impl ClipBlock {
         let q = split(0)?.to_dtype(DType::F32)?;
         let k = split(CLIP_WIDTH)?.to_dtype(DType::F32)?;
         let v = split(CLIP_WIDTH * 2)?.to_dtype(DType::F32)?;
-        let attn = softmax_last_dim(
-            &((q.matmul(&k.transpose(2, 3)?.contiguous()?)?) * (head as f64).powf(-0.5))?,
+        let attn = candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            &q,
+            &k,
+            &v,
+            (head as f64).powf(-0.5),
+            None,
+            softmax_last_dim,
+            candle_layers::attention::ATTN_SCORES_BUDGET,
         )?
-        .matmul(&v)?
         .to_dtype(dtype)?
         .transpose(1, 2)?
         .contiguous()?
@@ -372,33 +377,19 @@ fn multi_query_attention_split(
         )));
     }
 
-    // GPTBigCode's multi-query attention shares one K/V head across all query heads. Fold the
-    // query-head axis into the row axis for both matrix products so the shared K/V tensors are
-    // consumed once without materializing sixteen copies. Restore `[batch, tokens, hidden]` only
-    // after the per-head value product.
-    let query = q
-        .transpose(1, 2)?
-        .contiguous()?
-        .reshape((b, heads * s, head))?;
-    let keys = keys.transpose(1, 2)?;
-    // A cache view may be strided (a static buffer's bounded view); CUDA GEMM only accepts a
-    // dense minor matrix, so materialize it just as we do for the transposed keys.
-    let values = values.contiguous()?;
-    let scores = (query.matmul(&keys.contiguous()?)? * (head as f64).powf(-0.5))?
-        .reshape((b, heads, s, total))?;
-    let mut allow = vec![0u8; s * total];
-    for row in 0..s {
-        for col in 0..=past + row {
-            allow[row * total + col] = 1;
-        }
-    }
-    let allow =
-        Tensor::from_vec(allow, (1, 1, s, total), scores.device())?.broadcast_as(scores.dims())?;
-    let neg = Tensor::new(f32::NEG_INFINITY, scores.device())?.broadcast_as(scores.dims())?;
-    Ok(softmax_last_dim(&allow.where_cond(&scores, &neg)?)?
-        .reshape((b, heads * s, total))?
-        .matmul(&values)?
-        .reshape((b, heads, s, head))?
+    // GPTBigCode's multi-query attention shares one K/V head across all query heads. Route through
+    // the shared zero-copy folded GQA causal kernel so the shared K/V tensors are consumed once
+    // without materializing sixteen copies. Restore `[batch, tokens, hidden]` after attention.
+    let q_bhsd = q.transpose(1, 2)?;
+    let k_bhsd = keys.unsqueeze(1)?;
+    let v_bhsd = values.unsqueeze(1)?;
+    let out = crate::primitives::attention::sdpa_gqa_causal(
+        &q_bhsd,
+        &k_bhsd,
+        &v_bhsd,
+        (head as f64).powf(-0.5) as f32,
+    )?;
+    Ok(out
         .transpose(1, 2)?
         .contiguous()?
         .reshape((b, s, heads * head))?)

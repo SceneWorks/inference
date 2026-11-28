@@ -90,8 +90,15 @@ impl PerceiverAttentionCA {
         let v = to_heads(&parts[1], n_kv)?;
 
         let scale = (hd as f64).powf(-0.5);
-        let scores = (q.matmul(&k.transpose(D::Minus1, D::Minus2)?.contiguous()?)? * scale)?;
-        let attn = softmax_last_dim(&scores)?.matmul(&v)?;
+        let attn = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            &q,
+            &k,
+            &v,
+            scale,
+            None,
+            softmax_last_dim,
+            candle_gen::ATTN_SCORES_BUDGET,
+        )?;
         let out = attn
             .transpose(1, 2)?
             .contiguous()?

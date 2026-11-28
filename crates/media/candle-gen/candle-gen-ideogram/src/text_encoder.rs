@@ -90,10 +90,15 @@ impl Attention {
         let v = repeat_kv(&v, nh / nkv)?;
 
         let scale = (hd as f64).powf(-0.5);
-        let scores = (q.contiguous()?.matmul(&k.transpose(2, 3)?.contiguous()?)? * scale)?;
-        let scores = scores.broadcast_add(mask)?; // [B, nh, S, S] + [B, 1, S, S]
-        let probs = softmax_last_dim(&scores)?;
-        let o = probs.matmul(&v)?; // [B, nh, S, D]
+        let o = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            &q,
+            &k,
+            &v,
+            scale,
+            Some(mask),
+            softmax_last_dim,
+            candle_gen::ATTN_SCORES_BUDGET,
+        )?; // [B, nh, S, D]
         let o = o.transpose(1, 2)?.reshape((b, s, nh * hd))?;
         self.o_proj.forward_upcast(&o)
     }

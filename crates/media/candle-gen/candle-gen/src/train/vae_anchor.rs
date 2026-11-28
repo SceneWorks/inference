@@ -303,16 +303,22 @@ impl Attention {
                 .contiguous()?)
         };
         let (q, k, v) = (seq(&self.q)?, seq(&self.k)?, seq(&self.v)?);
-        let scores = (q.matmul(&k.transpose(1, 2)?.contiguous()?)? * (c as f64).powf(-0.5))?;
-        // Composed softmax over the last axis (the max shift is a detached constant).
-        let shifted = scores.broadcast_sub(&scores.max_keepdim(D::Minus1)?.detach())?;
-        let e = shifted.exp()?;
-        let p = e.broadcast_div(&e.sum_keepdim(D::Minus1)?)?;
-        let o = p
-            .matmul(&v)?
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape((b, c, h, w))?;
+        let o = candle_layers::attention::AttentionOp::attend_flat_budgeted_materialized(
+            &q,
+            &k,
+            &v,
+            (c as f64).powf(-0.5),
+            |scores| {
+                // Composed softmax over the last axis (the max shift is a detached constant).
+                let shifted = scores.broadcast_sub(&scores.max_keepdim(D::Minus1)?.detach())?;
+                let e = shifted.exp()?;
+                e.broadcast_div(&e.sum_keepdim(D::Minus1)?)
+            },
+            crate::attention::ATTN_SCORES_BUDGET,
+        )?
+        .transpose(1, 2)?
+        .contiguous()?
+        .reshape((b, c, h, w))?;
         Ok((x + conv(&o, &self.o.0, &self.o.1, 1, 0)?)?)
     }
 }

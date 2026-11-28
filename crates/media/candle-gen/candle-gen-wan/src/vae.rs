@@ -269,13 +269,22 @@ impl MidAttn {
         let k = qkv.narrow(3, c, c)?.contiguous()?;
         let v = qkv.narrow(3, 2 * c, c)?.contiguous()?;
         let scale = (self.channels as f64).powf(-0.5);
-        let scores = (q.matmul(&k.transpose(2, 3)?.contiguous()?)? * scale)?;
         // Softmax reduction in f32 for bf16 stability (a no-op at f32 — bit-identical z48 path). The
         // exp/sum over the H·W keys is the attention "variance" the story flags (sc-12818); the bf16
         // QK/AV matmuls already accumulate in f32 on the tensor cores, so only the softmax needs the
         // explicit upcast.
-        let attn = softmax_last_dim(&scores.to_dtype(DType::F32)?)?.to_dtype(scores.dtype())?;
-        let o = attn.matmul(&v)?; // [BT,1,HW,C]
+        let o = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            &q,
+            &k,
+            &v,
+            scale,
+            None,
+            |scores| {
+                let dtype = scores.dtype();
+                softmax_last_dim(&scores.to_dtype(DType::F32)?)?.to_dtype(dtype)
+            },
+            candle_gen::ATTN_SCORES_BUDGET,
+        )?; // [BT,1,HW,C]
         let o = o
             .squeeze(1)?
             .permute((0, 2, 1))?
