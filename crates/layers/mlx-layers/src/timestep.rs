@@ -38,6 +38,19 @@ pub fn timestep_sincos_with_spec(
     dim: usize,
     spec: &SinusoidSpec,
 ) -> Result<Array> {
+    if spec.compute_dtype == SinusoidComputeDtype::F64 {
+        return Err(crate::Error::Unsupported(
+            "timestep_sincos_with_spec does not support SinusoidComputeDtype::F64 on device; \
+             use sinusoidal_timestep_embedding_with_spec for f64 host evaluation"
+                .into(),
+        ));
+    }
+    if timesteps.ndim() != 1 {
+        return Err(crate::Error::Msg(format!(
+            "timestep_sincos_with_spec expects a 1-D [N] tensor, got shape {:?}",
+            timesteps.shape()
+        )));
+    }
     let half = spec.validate(dim)? as i32;
     let f = match spec.freq_eval {
         SinusoidFreqEval::DeviceF32 => {
@@ -180,5 +193,30 @@ impl TimestepEmbedder {
     pub fn materialize_weights(&self) -> Result<()> {
         self.linear1.materialize_weights()?;
         self.linear2.materialize_weights()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestep_sincos_with_spec_rejects_f64_and_non_1d_while_host_f64_succeeds() {
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let f64_spec =
+                SinusoidSpec::diffusers_cos_first().with_compute_dtype(SinusoidComputeDtype::F64);
+            let t1 = Array::from_slice(&[1.0f32], &[1]);
+            let err = timestep_sincos_with_spec(&t1, 8, &f64_spec).unwrap_err();
+            assert!(matches!(err, crate::Error::Unsupported(_)));
+
+            let host = sinusoidal_timestep_embedding_with_spec(&[1.0f32], 8, &f64_spec).unwrap();
+            assert_eq!(host.shape(), &[1, 8]);
+
+            let scalar = Array::from_f32(1.0);
+            let rank_err =
+                timestep_sincos_with_spec(&scalar, 8, &SinusoidSpec::diffusers_cos_first())
+                    .unwrap_err();
+            assert!(matches!(rank_err, crate::Error::Msg(_)));
+        });
     }
 }

@@ -392,9 +392,19 @@ fn rotate(
             RotationAxes::TokenMajor => RopeLayout::Bshd,
             RotationAxes::HeadMajor => RopeLayout::Bhsd,
         };
+        let promoted_to_f32 = x.dtype() == DType::F32
+            || tables.cos.dtype() == DType::F32
+            || tables.sin.dtype() == DType::F32;
         let math = match dtype {
             RopeDtype::Stream => RopeMath::Native,
-            RopeDtype::RestoreInput | RopeDtype::Promoted => RopeMath::F32,
+            RopeDtype::RestoreInput => RopeMath::F32,
+            RopeDtype::Promoted => {
+                if promoted_to_f32 {
+                    RopeMath::F32
+                } else {
+                    RopeMath::Native
+                }
+            }
         };
         let mut spec = KernelRopeSpec::new(pairing, layout).with_math(math);
         if rot < head_dim {
@@ -408,10 +418,7 @@ fn rotate(
             Some(sh) => tables.sin.contiguous()?.reshape(sh.as_slice())?,
             None => tables.sin.clone(),
         };
-        let input = if dtype == RopeDtype::Promoted
-            && x.dtype() != DType::F32
-            && tables.cos.dtype() == DType::F32
-        {
+        let input = if dtype == RopeDtype::Promoted && promoted_to_f32 && x.dtype() != DType::F32 {
             x.to_dtype(DType::F32)?
         } else {
             x.clone()
@@ -441,7 +448,10 @@ fn rotate(
         RopeDtype::Stream => in_dtype,
         RopeDtype::RestoreInput => DType::F32,
         RopeDtype::Promoted => {
-            if tables.cos.dtype() == DType::F32 || in_dtype == DType::F32 {
+            if tables.cos.dtype() == DType::F32
+                || tables.sin.dtype() == DType::F32
+                || in_dtype == DType::F32
+            {
                 DType::F32
             } else {
                 in_dtype
@@ -909,4 +919,39 @@ fn split_parts(
         ))
     };
     Ok((make(ranges[0])?, make(ranges[1])?, make(ranges[2])?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qkv_apply_rope_promoted_matches_native_vs_f32_across_kernel_and_fallback() {
+        let dev = candle_core::Device::Cpu;
+        let x_bf16 = Tensor::ones((1, 2, 2, 4), DType::BF16, &dev).unwrap();
+        let cos_bf16 = Tensor::ones((2, 2), DType::BF16, &dev).unwrap();
+        let sin_bf16 = Tensor::zeros((2, 2), DType::BF16, &dev).unwrap();
+        let out_native = apply_rope(
+            &x_bf16,
+            RopeTables::new(&cos_bf16, &sin_bf16),
+            RopeStyle::AdjacentPair,
+            RotationAxes::TokenMajor,
+            None,
+            RopeDtype::Promoted,
+        )
+        .unwrap();
+        assert_eq!(out_native.dtype(), DType::BF16);
+
+        let sin_f32 = Tensor::zeros((2, 2), DType::F32, &dev).unwrap();
+        let out_sin_f32 = apply_rope(
+            &x_bf16,
+            RopeTables::new(&cos_bf16, &sin_f32),
+            RopeStyle::AdjacentPair,
+            RotationAxes::TokenMajor,
+            None,
+            RopeDtype::Promoted,
+        )
+        .unwrap();
+        assert_eq!(out_sin_f32.dtype(), DType::F32);
+    }
 }

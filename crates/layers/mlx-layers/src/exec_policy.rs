@@ -232,9 +232,18 @@ impl ExecPolicy for MlxExecPolicy {
     fn stream_scope<T>(&self, scope: StreamScope, body: impl FnOnce() -> Result<T>) -> Result<T> {
         match scope {
             StreamScope::Cpu => {
-                let res = body();
-                let _ = synchronize_cpu();
-                res
+                let res = mlx_rs::with_new_default_stream(Stream::cpu(), body);
+                if matches!(
+                    res,
+                    Err(Error::ProviderPoisoned(_) | Error::ProcessPoisoned(_))
+                ) {
+                    return res;
+                }
+                match (res, synchronize_cpu()) {
+                    (Ok(val), Ok(())) => Ok(val),
+                    (Ok(_), Err(sync_err)) => Err(sync_err),
+                    (Err(primary), _) => Err(primary),
+                }
             }
             StreamScope::Default
             | StreamScope::Compute
@@ -736,4 +745,32 @@ pub fn max_rel_diff(a: &Array, b: &Array) -> f32 {
         .item::<f32>();
     let den = max(abs(&b).unwrap(), None).unwrap().item::<f32>();
     num / den.max(1e-12)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_scope_cpu_switches_default_stream_and_preserves_body_error() {
+        let policy = MlxExecPolicy::new();
+        let cpu_idx = Stream::cpu().get_index().unwrap();
+        let before = mlx_rs::task_local_default_stream();
+        let observed_idx = policy
+            .stream_scope(StreamScope::Cpu, || {
+                let active = mlx_rs::task_local_default_stream()
+                    .expect("StreamScope::Cpu must install a task-local CPU stream");
+                Ok(active.get_index()?)
+            })
+            .unwrap();
+        assert_eq!(observed_idx, cpu_idx);
+        assert_eq!(
+            mlx_rs::task_local_default_stream().map(|s| s.get_index().unwrap()),
+            before.map(|s| s.get_index().unwrap())
+        );
+
+        let err: Result<()> =
+            policy.stream_scope(StreamScope::Cpu, || Err(Error::Msg("primary".into())));
+        assert!(matches!(err, Err(Error::Msg(ref m)) if m == "primary"));
+    }
 }

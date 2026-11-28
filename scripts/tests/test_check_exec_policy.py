@@ -96,8 +96,53 @@ class ExecPolicyGuardTests(unittest.TestCase):
                 "use mlx_rs::transforms::{eval|async_eval|eval_pending_loads}",
             ),
             (
+                "crates/media/mlx-gen/mlx-gen-demo/src/pipeline.rs",
+                "fn f(x: &Array) -> Result<()> { Array::eval(x)?; Ok(()) }\n",
+                "Array::eval(",
+            ),
+            (
+                "crates/llm/mlx-llm/src/models/demo.rs",
+                "fn f(x: &Array) -> Result<()> { mlx_rs::Array::eval(x)?; Ok(()) }\n",
+                "Array::eval(",
+            ),
+            (
                 "crates/media/mlx-gen/mlx-gen-demo/src/imports.rs",
                 "use mlx_rs::{Array, transforms::eval};\nfn f() {}\n",
+                "use mlx_rs::transforms::{eval|async_eval|eval_pending_loads}",
+            ),
+            (
+                "crates/media/mlx-gen/mlx-gen-demo/src/imports.rs",
+                "use mlx_rs::transforms as t;\nfn f() {}\n",
+                "use mlx_rs::transforms::{eval|async_eval|eval_pending_loads}",
+            ),
+            (
+                "crates/llm/mlx-llm/src/imports.rs",
+                "use mlx_rs::{Array, transforms as t};\nfn f() {}\n",
+                "use mlx_rs::transforms::{eval|async_eval|eval_pending_loads}",
+            ),
+            (
+                "crates/media/mlx-gen/mlx-gen-demo/src/imports.rs",
+                "use mlx_rs::transforms::{self as t, checkpoint};\nfn f() {}\n",
+                "use mlx_rs::transforms::{eval|async_eval|eval_pending_loads}",
+            ),
+            (
+                "crates/llm/mlx-llm/src/imports.rs",
+                "use mlx_rs::{Array, transforms::{self as t}};\nfn f() {}\n",
+                "use mlx_rs::transforms::{eval|async_eval|eval_pending_loads}",
+            ),
+            (
+                "crates/media/mlx-gen/mlx-gen-demo/src/imports.rs",
+                "use mlx_rs::transforms::{*};\nfn f() {}\n",
+                "use mlx_rs::transforms::{eval|async_eval|eval_pending_loads}",
+            ),
+            (
+                "crates/media/mlx-gen/mlx-gen-demo/src/imports.rs",
+                "use mlx_rs::transforms::{checkpoint, *};\nfn f() {}\n",
+                "use mlx_rs::transforms::{eval|async_eval|eval_pending_loads}",
+            ),
+            (
+                "crates/llm/mlx-llm/src/imports.rs",
+                "use mlx_rs::{Array, transforms::{*}};\nfn f() {}\n",
                 "use mlx_rs::transforms::{eval|async_eval|eval_pending_loads}",
             ),
         ]
@@ -129,6 +174,26 @@ class ExecPolicyGuardTests(unittest.TestCase):
                 "crates/media/candle-gen/candle-gen-demo/src/pipeline.rs",
                 "fn f(dev: &Device) -> Result<()> { candle_core::Device::synchronize(dev)?; Ok(()) }\n",
                 "Device::synchronize(",
+            ),
+            (
+                "crates/media/candle-gen/candle-gen-demo/src/pipeline.rs",
+                "type Dev = candle_core::Device;\nfn f(dev: &Dev) -> Result<()> { Dev::synchronize(dev)?; Ok(()) }\n",
+                "Dev::synchronize(",
+            ),
+            (
+                "crates/llm/candle-llm/src/provider/demo.rs",
+                "fn f(dev: &Device) -> Result<()> { crate::Dev::synchronize(dev)?; Ok(()) }\n",
+                "Dev::synchronize(",
+            ),
+            (
+                "crates/media/candle-gen/candle-gen-demo/src/pipeline.rs",
+                "fn f(dev: &Device) -> Result<()> { <Device>::synchronize(dev)?; Ok(()) }\n",
+                "::synchronize(",
+            ),
+            (
+                "crates/llm/candle-llm/src/provider/demo.rs",
+                "fn f(dev: &Device) -> Result<()> { <Device as SyncExt>::synchronize(dev)?; Ok(()) }\n",
+                "::synchronize(",
             ),
         ]
         for rel, src, expected in cases:
@@ -175,6 +240,7 @@ class ExecPolicyGuardTests(unittest.TestCase):
         fn sync_both(dev: &Device) -> Result<()> {
             CandleExecPolicy::new(dev.clone()).synchronize()?;
             ExecPolicy::synchronize(&CandleExecPolicy::with_scope_sync(dev.clone()))?;
+            CandleExecPolicy::synchronize(&CandleExecPolicy::new(dev.clone()))?;
             Ok(())
         }
 

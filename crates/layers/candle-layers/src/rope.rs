@@ -355,9 +355,18 @@ pub fn apply_rope_1d(
         RotationAxes::TokenMajor => RopeLayout::Bshd,
         RotationAxes::HeadMajor => RopeLayout::Bhsd,
     };
+    let promoted_to_f32 =
+        x.dtype() == DType::F32 || cos.dtype() == DType::F32 || sin.dtype() == DType::F32;
     let math = match dtype {
         RopeDtype::Stream => RopeMath::Native,
-        RopeDtype::RestoreInput | RopeDtype::Promoted => RopeMath::F32,
+        RopeDtype::RestoreInput => RopeMath::F32,
+        RopeDtype::Promoted => {
+            if promoted_to_f32 {
+                RopeMath::F32
+            } else {
+                RopeMath::Native
+            }
+        }
     };
     let mut spec = RopeSpec::new(pairing, layout).with_math(math);
     if let Some(rd) = rot_dims {
@@ -366,7 +375,7 @@ pub fn apply_rope_1d(
         }
         spec = spec.with_rotary_dim(rd);
     }
-    if dtype == RopeDtype::Promoted && x.dtype() != DType::F32 && cos.dtype() == DType::F32 {
+    if dtype == RopeDtype::Promoted && promoted_to_f32 && x.dtype() != DType::F32 {
         let xf = x.to_dtype(DType::F32)?;
         apply_rope(&xf, cos, sin, &spec)
     } else {
@@ -948,5 +957,42 @@ pub fn apply_rope_llm(x: &Tensor, cos: &Tensor, sin: &Tensor, interleaved: bool)
         Tensor::cat(&[&rotated, &x_pass], 3)
     } else {
         Ok(rotated)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_rope_1d_promoted_uses_native_when_all_bf16_and_f32_when_any_f32() {
+        let dev = Device::Cpu;
+        let x_bf16 = Tensor::ones((1, 2, 1, 4), DType::BF16, &dev).unwrap();
+        let cos_bf16 = Tensor::ones((2, 2), DType::BF16, &dev).unwrap();
+        let sin_bf16 = Tensor::zeros((2, 2), DType::BF16, &dev).unwrap();
+        let out_native = apply_rope_1d(
+            &x_bf16,
+            &cos_bf16,
+            &sin_bf16,
+            RopeStyle::AdjacentPair,
+            RotationAxes::TokenMajor,
+            None,
+            RopeDtype::Promoted,
+        )
+        .unwrap();
+        assert_eq!(out_native.dtype(), DType::BF16);
+
+        let sin_f32 = Tensor::zeros((2, 2), DType::F32, &dev).unwrap();
+        let out_sin_f32 = apply_rope_1d(
+            &x_bf16,
+            &cos_bf16,
+            &sin_f32,
+            RopeStyle::AdjacentPair,
+            RotationAxes::TokenMajor,
+            None,
+            RopeDtype::Promoted,
+        )
+        .unwrap();
+        assert_eq!(out_sin_f32.dtype(), DType::F32);
     }
 }

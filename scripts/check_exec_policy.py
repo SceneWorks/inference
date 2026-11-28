@@ -19,13 +19,17 @@ Two classes of regressions are rejected:
    `crates/media/mlx-gen/mlx-gen-*` and `crates/llm/mlx-llm`:
    - `transforms::eval(` / `transforms::async_eval(` / `transforms::eval_pending_loads(`
    - `eval_pending_loads(`
+   - `Array::eval(` / `mlx_rs::Array::eval(`
    - `mlx_synchronize(` (or `use mlx_sys::mlx_synchronize`)
-   - `use mlx_rs::transforms::{eval, async_eval, eval_pending_loads, *}` imports
+   - `use mlx_rs::transforms::{eval, async_eval, eval_pending_loads, *, self as ...}` and
+     `use mlx_rs::transforms as ...` imports
    - zero-arg tensor `.eval()` (argument-bearing non-tensor `.eval(arg)` calls such as
      `schedule.eval(step)` are allowed)
 2. `candle-direct-sync`: direct Candle synchronization calls under
    `crates/media/candle-gen/candle-gen-*` and `crates/llm/candle-llm`:
-   - `Device::synchronize(`
+   - any `::synchronize(` whose path does not end with `ExecPolicy` / `CandleExecPolicy` /
+     `MlxExecPolicy` (blocking `Device::synchronize(`, aliased `Dev::synchronize(`,
+     `<Device>::synchronize(`, etc.)
    - `.synchronize()` on any receiver other than an explicit `CandleExecPolicy::...(...)` /
      `MlxExecPolicy::...(...)` constructor call (and `ExecPolicy::synchronize(...)` UFCS calls)
 """
@@ -79,6 +83,10 @@ MLX_DIRECT_BANS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"(?<![A-Za-z0-9_.])(?:(?:mlx_rs::)?transforms::)?eval_pending_loads\s*\("),
     ),
     (
+        "Array::eval(",
+        re.compile(r"(?<![A-Za-z0-9_])(?:mlx_rs::)?Array::eval\s*\("),
+    ),
+    (
         "mlx_synchronize(",
         re.compile(
             r"(?<![A-Za-z0-9_])(?:mlx_sys::)?mlx_synchronize\s*\("
@@ -88,10 +96,14 @@ MLX_DIRECT_BANS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "use mlx_rs::transforms::{eval|async_eval|eval_pending_loads}",
         re.compile(
-            r"\buse\s+(?:mlx_rs::)?transforms::"
-            r"(?:(?:eval|async_eval|eval_pending_loads)\b|\*|\{[^;]*\b(?:eval|async_eval|eval_pending_loads)\b)"
+            r"\buse\s+(?:mlx_rs::)?transforms\s+as\b"
+            r"|\buse\s+mlx_rs::\{[^;]*\btransforms\s+as\b"
+            r"|\buse\s+(?:mlx_rs::)?transforms::"
+            r"(?:(?:eval|async_eval|eval_pending_loads)\b|\*"
+            r"|\{[^;]*(?:\b(?:eval|async_eval|eval_pending_loads)\b|\bself\s+as\b|(?<=[{,\s])\*))"
             r"|\buse\s+mlx_rs::\{[^;]*\btransforms::"
-            r"(?:(?:eval|async_eval|eval_pending_loads)\b|\*|\{[^;]*\b(?:eval|async_eval|eval_pending_loads)\b)"
+            r"(?:(?:eval|async_eval|eval_pending_loads)\b|\*"
+            r"|\{[^;]*(?:\b(?:eval|async_eval|eval_pending_loads)\b|\bself\s+as\b|(?<=[{,\s])\*))"
         ),
     ),
     (
@@ -101,7 +113,10 @@ MLX_DIRECT_BANS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 # Direct Candle synchronization bans.
-CANDLE_DEVICE_SYNC_RE = re.compile(r"(?<![A-Za-z0-9_])(?:candle_core::)?Device::synchronize\s*\(")
+CANDLE_DEVICE_SYNC_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)\s*)?::\s*synchronize\s*\("
+)
+ALLOWED_SYNC_PATH_NAMES = frozenset({"ExecPolicy", "CandleExecPolicy", "MlxExecPolicy"})
 CANDLE_METHOD_SYNC_RE = re.compile(r"\.\s*synchronize\s*\(\s*\)")
 EXEC_POLICY_CTOR_PREFIX = re.compile(
     r"(?:^|[^A-Za-z0-9_])(?:[A-Za-z0-9_]+::)*(?:CandleExecPolicy|MlxExecPolicy)::[A-Za-z_][A-Za-z0-9_]*\s*$"
@@ -302,7 +317,7 @@ def check(root: Path = ROOT) -> list[str]:
     # 1. MLX family crates + mlx-llm.
     for crate_dir in _iter_target_crates(root, MLX_SCAN_GLOBS):
         for path, mask in _collect_crate_rust_files(
-            crate_dir, root, fast_tokens=("eval", "mlx_synchronize", "transforms::*")
+            crate_dir, root, fast_tokens=("eval", "mlx_synchronize", "transforms")
         ):
             rel = path.relative_to(root).as_posix()
             if rel in CANONICAL_OWNERS:
@@ -325,9 +340,13 @@ def check(root: Path = ROOT) -> list[str]:
             if rel in CANONICAL_OWNERS:
                 continue
             for m in CANDLE_DEVICE_SYNC_RE.finditer(mask):
+                path_name = m.group(1)
+                if path_name in ALLOWED_SYNC_PATH_NAMES:
+                    continue
+                token = f"{path_name}::synchronize(" if path_name else "::synchronize("
                 line = _line_number(mask, m.start())
                 violations.append(
-                    f"{rel}:{line}: [candle-direct-sync] forbidden `Device::synchronize(` "
+                    f"{rel}:{line}: [candle-direct-sync] forbidden `{token}` "
                     f"outside `{CANDLE_OWNER}` - route Candle synchronization through "
                     "`CandleExecPolicy` / `ExecPolicy::synchronize`"
                 )

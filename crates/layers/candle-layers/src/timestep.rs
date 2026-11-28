@@ -69,6 +69,18 @@ pub fn timestep_sincos_with_spec(
     dim: usize,
     spec: &SinusoidSpec,
 ) -> Result<Tensor> {
+    if spec.compute_dtype == SinusoidComputeDtype::F64 {
+        candle_core::bail!(
+            "timestep_sincos_with_spec does not support SinusoidComputeDtype::F64 on device; \
+             use sinusoidal_timestep_embedding_with_spec for f64 host evaluation"
+        );
+    }
+    if timesteps.rank() != 1 {
+        candle_core::bail!(
+            "timestep_sincos_with_spec expects a 1-D [N] tensor, got shape {:?}",
+            timesteps.dims()
+        );
+    }
     let half = spec
         .validate(dim)
         .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
@@ -166,5 +178,27 @@ impl TimestepEmbedder {
         };
         let h = silu(&self.linear1.forward(&aligned)?)?;
         self.linear2.forward(&h)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestep_sincos_with_spec_rejects_f64_and_non_1d_while_host_f64_succeeds() {
+        let dev = Device::Cpu;
+        let f64_spec =
+            SinusoidSpec::diffusers_cos_first().with_compute_dtype(SinusoidComputeDtype::F64);
+        let t1 = Tensor::new(&[1.0f32], &dev).unwrap();
+        assert!(timestep_sincos_with_spec(&t1, 8, &f64_spec).is_err());
+
+        let host = sinusoidal_timestep_embedding_with_spec(&[1.0f32], 8, &f64_spec, &dev).unwrap();
+        assert_eq!(host.dims(), &[1, 8]);
+
+        let scalar = Tensor::new(1.0f32, &dev).unwrap();
+        assert!(
+            timestep_sincos_with_spec(&scalar, 8, &SinusoidSpec::diffusers_cos_first()).is_err()
+        );
     }
 }
