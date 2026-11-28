@@ -99,6 +99,7 @@ pub fn load_joycaption(spec: &LoadSpec) -> Result<JoyCaptioner> {
                 prefix_cache_bytes: None,
                 draft_source: None,
                 draft_quantize: None,
+                adapter: None,
             },
             &ModelRequirements::default().with_vision(),
         )

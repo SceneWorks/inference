@@ -440,6 +440,7 @@ pub fn descriptor() -> core_llm::TextLlmDescriptor {
             supported_constraints: vec![],
             tree_verify: None,
             prefix_checkpoints: None,
+            supports_lora_adapter: false,
         },
     }
 }

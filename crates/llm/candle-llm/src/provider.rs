@@ -1225,6 +1225,7 @@ fn draft_load_spec(spec: &LoadSpec, source: &str) -> LoadSpec {
         draft_source: None,
         draft_quantize: spec.draft_quantize,
         mtp_head_source: None,
+        adapter: None,
     }
 }
 
@@ -1403,6 +1404,7 @@ impl LoadRecord {
             fallbacks: self.fallbacks.clone(),
             prefix_cache_bytes: self.prefix_cache_bytes,
             draft: None,
+            adapter: None,
         }
     }
 }

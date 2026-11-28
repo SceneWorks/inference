@@ -4517,3 +4517,16 @@ expected_files = [
     "vae/config.json",
     "vae/diffusion_pytorch_model.safetensors",
 ]
+
+[[models]]
+# SW-F382 (SW-7290): immutable independent Apache-2.0 PEFT LoRA compatibility fixture for dense
+# Qwen/Qwen3.8-27B (`bonsai-qwen38-parent`). Frozen for E2 (MLX) and E3 (Candle CUDA) parity.
+key = "pi-qwen38-27b-adapter"
+repository = "harness-hub/Qwen3.8-27B-pi-adapted"
+revision = "e2cfb6e6300c344aa9d5dca5201fd0a90ec114d7"
+license = "Apache-2.0"
+size_class = "small"
+profiles = ["qwen38-lora"]
+environment = ["PI_QWEN38_27B_ADAPTER_SNAPSHOT"]
+unwired_reason = "SW-7290 freezes the immutable Pi LoRA compatibility fixture for E2 MLX and E3 Candle CUDA lanes; CI workflow wiring lands with E2/E3/E4"
+expected_files = ["adapter_config.json", "adapter_model.safetensors"]

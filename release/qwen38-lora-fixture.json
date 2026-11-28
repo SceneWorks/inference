@@ -1,0 +1,182 @@
+{
+  "schema_version": 1,
+  "kind": "qwen38-lora-compatibility-fixture",
+  "feature": "SW-F382",
+  "story": "SW-7290",
+  "frozen_on": "2026-11-28",
+  "base_model": {
+    "manifest_key": "bonsai-qwen38-parent",
+    "repository": "Qwen/Qwen3.8-27B",
+    "revision": "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0",
+    "license": "Apache-2.0",
+    "gated": false,
+    "reference_config_path": "docs/reference/qwen38/config.json",
+    "config_sha256": "9a719fad1e0b19b2379bf7cb293fe5984ce52608b80d737fd49bfb91f8887209",
+    "quantized_load_supported": false,
+    "geometry": {
+      "architectures": [
+        "Qwen3_5ForConditionalGeneration"
+      ],
+      "model_type": "qwen3_5",
+      "text_model_type": "qwen3_5_text",
+      "dtype": "bfloat16",
+      "num_hidden_layers": 64,
+      "linear_attention_layers": 48,
+      "full_attention_layers": 16,
+      "full_attention_interval": 4,
+      "hidden_size": 5120,
+      "intermediate_size": 17408,
+      "num_attention_heads": 24,
+      "num_key_value_heads": 4,
+      "head_dim": 256,
+      "attn_output_gate": true,
+      "linear_num_key_heads": 16,
+      "linear_num_value_heads": 48,
+      "linear_key_head_dim": 128,
+      "linear_value_head_dim": 128,
+      "linear_conv_kernel_dim": 4,
+      "vocab_size": 248320,
+      "partial_rotary_factor": 0.25,
+      "rope_theta": 10000000.0,
+      "rms_norm_eps": 1e-06,
+      "tie_word_embeddings": false
+    }
+  },
+  "adapter": {
+    "manifest_key": "pi-qwen38-27b-adapter",
+    "repository": "harness-hub/Qwen3.8-27B-pi-adapted",
+    "revision": "e2cfb6e6300c344aa9d5dca5201fd0a90ec114d7",
+    "license": "Apache-2.0",
+    "gated": false,
+    "adapter_digest": "sha256:949cb0b283e1810ff0b3f50a9f1e50d1b96ce414ea1eb94df9f973cc330d5dea",
+    "files": {
+      "adapter_config.json": {
+        "size": 1171,
+        "sha256": "bf046ce17e9cfb0651b1f64f0d1cf9d312c140aaaf03c2e8a3a35e846cd307db",
+        "git_oid": "cb1814360d6ee9549e6b4f0d1cf9d312c5ad5c8856a237"
+      },
+      "adapter_model.safetensors": {
+        "size": 637610624,
+        "sha256": "869b2a089882c0dac4683993f11081bd70edc30b32c64a988c688d6ac26b792a",
+        "git_oid": "988cccaafb9eac38ff8df3e1b241e27d4dbf6216"
+      }
+    },
+    "peft_config": {
+      "peft_type": "LORA",
+      "task_type": "CAUSAL_LM",
+      "base_model_name_or_path": "Qwen/Qwen3.8-27B",
+      "r": 32,
+      "lora_alpha": 64.0,
+      "default_scale": 2.0,
+      "use_rslora": false,
+      "use_dora": false,
+      "use_qalora": false,
+      "fan_in_fan_out": false,
+      "bias": "none",
+      "lora_bias": false,
+      "modules_to_save": null,
+      "target_modules": [
+        "k_proj",
+        "o_proj",
+        "gate_proj",
+        "v_proj",
+        "up_proj",
+        "down_proj",
+        "q_proj"
+      ]
+    },
+    "layout": {
+      "dtype": "F32",
+      "tensor_count": 512,
+      "mapped_projection_count": 256,
+      "layer_prefix": "base_model.model.model.language_model.layers.",
+      "adapter_segment": "",
+      "mlp": {
+        "layer_count": 64,
+        "projections": {
+          "mlp.gate_proj": {
+            "lora_A": [32, 5120],
+            "lora_B": [17408, 32]
+          },
+          "mlp.up_proj": {
+            "lora_A": [32, 5120],
+            "lora_B": [17408, 32]
+          },
+          "mlp.down_proj": {
+            "lora_A": [32, 17408],
+            "lora_B": [5120, 32]
+          }
+        },
+        "tensor_count": 384
+      },
+      "self_attn": {
+        "layer_indices": [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63],
+        "projections": {
+          "self_attn.q_proj": {
+            "lora_A": [32, 5120],
+            "lora_B": [12288, 32]
+          },
+          "self_attn.k_proj": {
+            "lora_A": [32, 5120],
+            "lora_B": [1024, 32]
+          },
+          "self_attn.v_proj": {
+            "lora_A": [32, 5120],
+            "lora_B": [1024, 32]
+          },
+          "self_attn.o_proj": {
+            "lora_A": [32, 6144],
+            "lora_B": [5120, 32]
+          }
+        },
+        "tensor_count": 128
+      }
+    }
+  },
+  "rights_separation": {
+    "official_base_license": "Apache-2.0",
+    "compatibility_fixture_license": "Apache-2.0",
+    "devworks_pilot_status": "external_pending_dw476",
+    "embedded_weights_allowed": false,
+    "distribution_note": "Public Apache-2.0 Pi compatibility fixture and official Qwen/Qwen3.8-27B base remain legally and physically distinct from external DevWorks pilot training outputs."
+  },
+  "reference": {
+    "micro_reference_path": "release/qwen38-lora-micro-reference.json",
+    "micro_generator_script": "scripts/ci/generate_qwen38_lora_micro_reference.py",
+    "decoding": {
+      "temperature": 0.0,
+      "greedy": true,
+      "seed": 0,
+      "max_new_tokens": 32,
+      "prompt_suite": [
+        {
+          "id": "pi_tool_smoke",
+          "purpose": "Base vs adapted behavioral separation and deterministic greedy continuation on dense Qwen3.8 + Pi LoRA",
+          "prompt": "You have a read tool. Inspect Cargo.toml in the current workspace and state what tool call you would emit next."
+        },
+        {
+          "id": "math_deterministic",
+          "purpose": "Cross-backend MLX/Candle adapted vs base logits and argmax parity check",
+          "prompt": "Compute 17 * 23 and show only the final integer."
+        }
+      ]
+    },
+    "tolerances": {
+      "micro_f32": {
+        "max_abs_diff": 0.0001,
+        "min_cosine_similarity": 0.99999,
+        "top1_argmax_match_required": true
+      },
+      "micro_bf16": {
+        "max_abs_diff": 0.02,
+        "min_cosine_similarity": 0.999,
+        "top1_argmax_match_required": true
+      },
+      "real_27b_bf16": {
+        "greedy_token_match_min_fraction": 0.95,
+        "step0_logits_min_cosine_similarity": 0.999,
+        "base_vs_adapter_divergence_required": true
+      }
+    }
+  }
+}

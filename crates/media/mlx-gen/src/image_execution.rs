@@ -519,6 +519,7 @@ impl Observations {
                 output_policy: ExecutionFact::resolved(json!({"format": "rgb8", "channels": 3, "units": "ordered_images"})),
                 provider_choices: self.choices,
                 output_units: images.len(),
+                adapter_digest: None,
             }),
         })
     }

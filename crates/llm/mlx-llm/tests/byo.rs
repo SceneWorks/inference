@@ -83,6 +83,7 @@ fn llama_quantize_on_load_q8() {
         prefix_cache_bytes: None,
         draft_source: None,
         draft_quantize: None,
+        adapter: None,
     })
     .unwrap();
     assert!(q8.is_quantized());
@@ -107,6 +108,7 @@ fn llama_quantize_on_load_q4() {
         prefix_cache_bytes: None,
         draft_quantize: None,
         draft_source: None,
+        adapter: None,
     })
     .unwrap();
     assert!(q4.is_quantized());

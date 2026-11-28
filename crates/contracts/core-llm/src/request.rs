@@ -959,6 +959,12 @@ mod tests {
         let spec = spec.with_draft("draft-dir");
         assert_eq!(spec.draft_source.as_deref(), Some("draft-dir"));
         assert_eq!(spec.source, "model.gguf", "naming a draft keeps the target");
+        assert!(spec.adapter.is_none());
+        let adapted = spec.with_adapter("/tmp/pi-adapter");
+        assert_eq!(
+            adapted.adapter.as_ref().map(|a| a.source.as_str()),
+            Some("/tmp/pi-adapter")
+        );
     }
 
     #[test]
@@ -1082,6 +1088,10 @@ pub struct LoadSpec {
     /// which a prequantized target snapshot leaves unset. Any other value refuses the draft by
     /// name; a draft model (not a block draft) ignores it.
     pub draft_quantize: Option<Quantize>,
+    /// Optional validated external PEFT LoRA adapter load specification (SW-F382). `None` loads
+    /// the base checkpoint unadapted; `Some(...)` requires an unquantized dense base and fails
+    /// closed on config, geometry, or completeness errors prior to native allocation.
+    pub adapter: Option<crate::adapter::LlmAdapterSpec>,
 }
 
 /// Load-time quantization request.
@@ -1111,6 +1121,7 @@ impl LoadSpec {
             prefix_cache_bytes: None,
             draft_source: None,
             draft_quantize: None,
+            adapter: None,
         }
     }
 
@@ -1137,6 +1148,18 @@ impl LoadSpec {
     /// Load a named block draft at `precision` ([`draft_quantize`](Self::draft_quantize)).
     pub fn with_draft_quantize(mut self, precision: Quantize) -> Self {
         self.draft_quantize = Some(precision);
+        self
+    }
+
+    /// Attach an external PEFT LoRA adapter directory or `.safetensors` path to this model load.
+    pub fn with_adapter(mut self, source: impl Into<String>) -> Self {
+        self.adapter = Some(crate::adapter::LlmAdapterSpec::from_source(source));
+        self
+    }
+
+    /// Attach an explicit [`LlmAdapterSpec`](crate::adapter::LlmAdapterSpec) to this model load.
+    pub fn with_adapter_spec(mut self, spec: crate::adapter::LlmAdapterSpec) -> Self {
+        self.adapter = Some(spec);
         self
     }
 }

@@ -72,9 +72,14 @@ pub struct InsertOutcome {
 struct Entry {
     id: PrefixId,
     tokens: Vec<i32>,
+    adapter_key: Option<String>,
 }
 
 /// An LRU index over stored token sequences with longest-common-prefix lookup (story 7168).
+///
+/// Entries are partitioned by optional `adapter_key` (for example `None` for an unadapted base
+/// model vs `Some(adapter_digest)` for a loaded LoRA adapter) so identical token sequences never
+/// cross-match across adapter identities.
 ///
 /// The backend drives it per request: [`PrefixIndex::longest_match`] before prefill to find reusable
 /// KV, then [`PrefixIndex::insert`] after generation to store the request's full token sequence
@@ -86,6 +91,8 @@ pub struct PrefixIndex {
     capacity: usize,
     /// Monotonic id source; ids are never reused, so a stale [`PrefixId`] never aliases a new entry.
     next_id: u64,
+    /// Active adapter scope for single-adapter calls (`None` for base model).
+    active_adapter: Option<String>,
     /// Stored sequences, least-recently-used at the front, most-recently-used at the back.
     entries: VecDeque<Entry>,
 }
@@ -97,8 +104,27 @@ impl PrefixIndex {
         Self {
             capacity,
             next_id: 0,
+            active_adapter: None,
             entries: VecDeque::new(),
         }
+    }
+
+    /// Builder setting the default adapter isolation key (`None` for base, `Some(adapter_digest)`
+    /// for an adapted load) used by [`Self::longest_match`] and [`Self::insert`].
+    pub fn with_active_adapter(mut self, adapter_key: Option<String>) -> Self {
+        self.active_adapter = normalize_adapter_key_owned(adapter_key);
+        self
+    }
+
+    /// Update the active adapter isolation key without discarding previously cached entries for
+    /// other adapters.
+    pub fn set_active_adapter(&mut self, adapter_key: Option<String>) {
+        self.active_adapter = normalize_adapter_key_owned(adapter_key);
+    }
+
+    /// Current active adapter isolation key (`None` for base).
+    pub fn active_adapter(&self) -> Option<&str> {
+        self.active_adapter.as_deref()
     }
 
     /// Max number of sequences the index retains.
@@ -121,19 +147,29 @@ impl PrefixIndex {
         self.entries.iter().any(|e| e.id == id)
     }
 
-    /// The stored entry sharing the longest leading run of tokens with `tokens`, and that shared
-    /// length — or `None` if no stored sequence shares even the first token. A hit refreshes the
-    /// matched entry's recency (it becomes most-recently-used).
-    ///
-    /// Ties (two entries sharing the same length) resolve to the most-recently-used; the choice is
-    /// immaterial to correctness because entries sharing a prefix have bit-identical KV over it.
+    /// The stored entry sharing the longest leading run of tokens with `tokens` under the active
+    /// adapter key, and that shared length — or `None` if no matching entry shares even the first token.
     pub fn longest_match(&mut self, tokens: &[i32]) -> Option<PrefixMatch> {
+        let key = self.active_adapter.clone();
+        self.longest_match_for_adapter(key.as_deref(), tokens)
+    }
+
+    /// Adapter-isolated [`Self::longest_match`]: only entries stored under the exact `adapter_key`
+    /// (`None` vs `Some(digest)`) are eligible to match.
+    pub fn longest_match_for_adapter(
+        &mut self,
+        adapter_key: Option<&str>,
+        tokens: &[i32],
+    ) -> Option<PrefixMatch> {
         if tokens.is_empty() {
             return None;
         }
         // Scan back-to-front so an MRU entry wins a tie naturally.
         let mut best: Option<(usize, usize)> = None; // (deque index, matched_len)
         for (i, e) in self.entries.iter().enumerate().rev() {
+            if e.adapter_key.as_deref() != adapter_key {
+                continue;
+            }
             let n = common_prefix_len(&e.tokens, tokens);
             if n > 0 && best.is_none_or(|(_, b)| n > b) {
                 best = Some((i, n));
@@ -144,13 +180,25 @@ impl PrefixIndex {
         Some(PrefixMatch { id, matched_len })
     }
 
-    /// Store `tokens` for future reuse, returning its handle and any evicted entries.
-    ///
-    /// An exact re-insert of an already-stored sequence refreshes that entry (same [`PrefixId`], no
-    /// eviction) rather than duplicating it — so a backend can re-store a deterministic
-    /// prompt+generation without leaking a slot.
+    /// Store `tokens` under the active adapter key for future reuse, returning its handle and any
+    /// evicted entries.
     pub fn insert(&mut self, tokens: Vec<i32>) -> InsertOutcome {
-        if let Some(idx) = self.entries.iter().position(|e| e.tokens == tokens) {
+        let key = self.active_adapter.clone();
+        self.insert_for_adapter(key.as_deref(), tokens)
+    }
+
+    /// Adapter-isolated [`Self::insert`]: partitions exact re-insert matching and lookup by
+    /// `adapter_key` (`None` vs `Some(digest)`).
+    pub fn insert_for_adapter(
+        &mut self,
+        adapter_key: Option<&str>,
+        tokens: Vec<i32>,
+    ) -> InsertOutcome {
+        if let Some(idx) = self
+            .entries
+            .iter()
+            .position(|e| e.adapter_key.as_deref() == adapter_key && e.tokens == tokens)
+        {
             let id = self.touch(idx);
             return InsertOutcome {
                 id,
@@ -159,7 +207,11 @@ impl PrefixIndex {
         }
         let id = PrefixId(self.next_id);
         self.next_id += 1;
-        self.entries.push_back(Entry { id, tokens });
+        self.entries.push_back(Entry {
+            id,
+            tokens,
+            adapter_key: adapter_key.map(ToString::to_string),
+        });
         let mut evicted = Vec::new();
         while self.entries.len() > self.capacity {
             if let Some(old) = self.entries.pop_front() {
@@ -177,6 +229,13 @@ impl PrefixIndex {
         self.entries.push_back(entry);
         id
     }
+}
+
+fn normalize_adapter_key_owned(adapter_key: Option<String>) -> Option<String> {
+    adapter_key.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
 }
 
 /// Length of the shared leading run of two token slices.
@@ -888,10 +947,23 @@ pub struct PrefixStats {
     pub rejected: usize,
 }
 
+fn normalize_adapter_key_ref(adapter_key: Option<&str>) -> Option<&str> {
+    adapter_key.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    })
+}
+
+/// Canonical prefix-cache isolation key for an optional [`AdapterIdentity`](crate::adapter::AdapterIdentity).
+pub fn prefix_adapter_key(adapter: Option<&crate::adapter::AdapterIdentity>) -> Option<String> {
+    adapter.map(|a| a.adapter_digest.clone())
+}
+
 /// One store entry.
 #[derive(Debug)]
 struct StoredPrefix<S> {
     tokens: Vec<i32>,
+    adapter_key: Option<String>,
     reuse: PrefixReuse,
     bytes: u64,
     state: S,
@@ -968,6 +1040,8 @@ pub struct PrefixInsertOutcome {
 pub struct PrefixPlannedContext<'a> {
     /// Prompt token ids of the request being admitted.
     pub prompt: Option<&'a [i32]>,
+    /// Optional adapter isolation key (`None` uses the store's active adapter key).
+    pub adapter_key: Option<&'a str>,
     /// Index in the store returned by [`PrefixStore::peek_match`], kept across optional snapshot
     /// admission so an entry about to be restored is evicted only as a last resort for bare
     /// `required` memory.
@@ -1008,6 +1082,7 @@ pub struct PrefixStore<S> {
     resident_bytes: u64,
     protected_bytes: u64,
     tick: u64,
+    active_adapter: Option<String>,
     /// Held entries; hits and inserts move/push to back so back-to-front scan naturally breaks
     /// ties toward most-recently-used.
     entries: VecDeque<StoredPrefix<S>>,
@@ -1022,9 +1097,27 @@ impl<S> PrefixStore<S> {
             resident_bytes: 0,
             protected_bytes: 0,
             tick: 0,
+            active_adapter: None,
             entries: VecDeque::new(),
             stats: PrefixStats::default(),
         }
+    }
+
+    /// Builder setting the default adapter isolation key (`None` for base model, `Some(digest)`
+    /// for a loaded adapter). Entries stored under distinct adapter keys never match each other.
+    pub fn with_active_adapter(mut self, adapter_key: Option<String>) -> Self {
+        self.active_adapter = normalize_adapter_key_owned(adapter_key);
+        self
+    }
+
+    /// Update the active adapter isolation key without discarding entries held for other adapters.
+    pub fn set_active_adapter(&mut self, adapter_key: Option<String>) {
+        self.active_adapter = normalize_adapter_key_owned(adapter_key);
+    }
+
+    /// Active adapter isolation key (`None` for base model).
+    pub fn active_adapter(&self) -> Option<&str> {
+        self.active_adapter.as_deref()
     }
 
     /// The byte budget.
@@ -1088,9 +1181,20 @@ impl<S> PrefixStore<S> {
         self.entries.iter().map(|e| e.tokens.as_slice()).collect()
     }
 
-    /// Whether an entry with exact token key `tokens` is currently held in the store.
+    /// Whether an entry with exact token key `tokens` is currently held in the store under the
+    /// active adapter key.
     pub fn contains_exact(&self, tokens: &[i32]) -> bool {
-        !tokens.is_empty() && self.entries.iter().any(|e| e.tokens == tokens)
+        self.contains_exact_for_adapter(self.active_adapter.as_deref(), tokens)
+    }
+
+    /// Adapter-isolated [`Self::contains_exact`].
+    pub fn contains_exact_for_adapter(&self, adapter_key: Option<&str>, tokens: &[i32]) -> bool {
+        let adapter_key = normalize_adapter_key_ref(adapter_key);
+        !tokens.is_empty()
+            && self
+                .entries
+                .iter()
+                .any(|e| e.adapter_key.as_deref() == adapter_key && e.tokens == tokens)
     }
 
     /// Compute how many leading prompt tokens an entry could reuse without mutating state.
@@ -1125,15 +1229,20 @@ impl<S> PrefixStore<S> {
 
     /// Shared best-match selector: prefers longest `reused` length, then `protected`, then
     /// highest semantic `kind.priority()`, then most-recently-used (back of deque).
-    fn best_match_with_diag(
+    fn best_match_with_diag_for_adapter(
         &self,
+        adapter_key: Option<&str>,
         prompt: &[i32],
         held: &impl Fn(&S) -> Option<usize>,
     ) -> (Option<(usize, usize)>, usize) {
+        let adapter_key = normalize_adapter_key_ref(adapter_key);
         let limit = prompt.len().saturating_sub(1);
         let mut best: Option<(usize, (usize, bool, u8))> = None;
         let mut skipped_longest = 0usize;
         for (i, e) in self.entries.iter().enumerate().rev() {
+            if e.adapter_key.as_deref() != adapter_key {
+                continue;
+            }
             let (len, compatible) = Self::entry_match(e, prompt, limit, held);
             if !compatible {
                 skipped_longest = skipped_longest.max(len);
@@ -1150,33 +1259,67 @@ impl<S> PrefixStore<S> {
     }
 
     /// Read-only inspection returning the index and reused token count of the entry
-    /// [`lookup_with_proposer_diagnostic`](Self::lookup_with_proposer_diagnostic) would select,
-    /// without mutating stats or recency.
+    /// [`lookup_with_proposer_diagnostic`](Self::lookup_with_proposer_diagnostic) would select
+    /// under the active adapter key, without mutating stats or recency.
     pub fn peek_match(
         &self,
         prompt: &[i32],
         held: impl Fn(&S) -> Option<usize>,
     ) -> Option<(usize, usize)> {
-        self.best_match_with_diag(prompt, &held).0
+        self.peek_match_for_adapter(self.active_adapter.as_deref(), prompt, held)
+    }
+
+    /// Adapter-isolated [`Self::peek_match`].
+    pub fn peek_match_for_adapter(
+        &self,
+        adapter_key: Option<&str>,
+        prompt: &[i32],
+        held: impl Fn(&S) -> Option<usize>,
+    ) -> Option<(usize, usize)> {
+        self.best_match_with_diag_for_adapter(adapter_key, prompt, &held)
+            .0
     }
 
     /// Read-only inspection returning how many leading tokens of `prompt` a cached entry would
-    /// currently reuse without updating stats or recency (useful for upfront boundary planning
-    /// and snapshot admission before lookup).
+    /// currently reuse under the active adapter key without updating stats or recency (useful for
+    /// upfront boundary planning and snapshot admission before lookup).
     pub fn peek_reused(&self, prompt: &[i32], held: impl Fn(&S) -> Option<usize>) -> usize {
-        self.peek_match(prompt, held).map_or(0, |(_, len)| len)
+        self.peek_reused_for_adapter(self.active_adapter.as_deref(), prompt, held)
     }
 
-    /// Same as [`lookup`](Self::lookup), also reporting whether a longer stored entry matched more
-    /// tokens than the chosen hit (or matched on a miss) except that `held` rejected it
-    /// (for example incompatible proposer state).
+    /// Adapter-isolated [`Self::peek_reused`].
+    pub fn peek_reused_for_adapter(
+        &self,
+        adapter_key: Option<&str>,
+        prompt: &[i32],
+        held: impl Fn(&S) -> Option<usize>,
+    ) -> usize {
+        self.peek_match_for_adapter(adapter_key, prompt, held)
+            .map_or(0, |(_, len)| len)
+    }
+
+    /// Same as [`lookup`](Self::lookup), also reporting whether a longer stored entry under the
+    /// active adapter key matched more tokens than the chosen hit (or matched on a miss) except
+    /// that `held` rejected it (for example incompatible proposer state).
     pub fn lookup_with_proposer_diagnostic(
         &mut self,
         prompt: &[i32],
         held: impl Fn(&S) -> Option<usize>,
     ) -> PrefixLookup<'_, S> {
+        let active = self.active_adapter.clone();
+        self.lookup_with_proposer_diagnostic_for_adapter(active.as_deref(), prompt, held)
+    }
+
+    /// Adapter-isolated [`Self::lookup_with_proposer_diagnostic`].
+    pub fn lookup_with_proposer_diagnostic_for_adapter(
+        &mut self,
+        adapter_key: Option<&str>,
+        prompt: &[i32],
+        held: impl Fn(&S) -> Option<usize>,
+    ) -> PrefixLookup<'_, S> {
         self.stats.lookups += 1;
-        let (best, skipped_longest) = self.best_match_with_diag(prompt, &held);
+        let (best, skipped_longest) =
+            self.best_match_with_diag_for_adapter(adapter_key, prompt, &held);
         let best_reused = best.map_or(0, |(_, r)| r);
         let proposer_skipped_longer = skipped_longest > best_reused;
         let Some((idx, reused)) = best else {
@@ -1208,20 +1351,32 @@ impl<S> PrefixStore<S> {
         }
     }
 
-    /// The entry reusing the most leading tokens of `prompt`, or `None` (a miss). `held` says,
-    /// per entry, how many positions its state really holds — `None` when this request cannot use
-    /// it at all — and the reuse never exceeds it (defence in depth against a key that over-states
-    /// its state, sc-12455). An [`AnyPrefix`](PrefixReuse::AnyPrefix) entry reuses its shared
-    /// leading run, a [`WholeEntry`](PrefixReuse::WholeEntry) one only its whole sequence (and
-    /// only when its state holds exactly that); either way the reuse stops short of the whole
-    /// prompt so a forward always has a query. Ties go to the most-recently-used entry, and a hit
-    /// updates recency/value metadata. Updates [`PrefixStats`] with the reuse actually granted.
+    /// The entry reusing the most leading tokens of `prompt` under the active adapter key, or
+    /// `None` (a miss). `held` says, per entry, how many positions its state really holds —
+    /// `None` when this request cannot use it at all — and the reuse never exceeds it (defence in
+    /// depth against a key that over-states its state, sc-12455). An
+    /// [`AnyPrefix`](PrefixReuse::AnyPrefix) entry reuses its shared leading run, a
+    /// [`WholeEntry`](PrefixReuse::WholeEntry) one only its whole sequence (and only when its state
+    /// holds exactly that); either way the reuse stops short of the whole prompt so a forward always
+    /// has a query. Ties go to the most-recently-used entry, and a hit updates recency/value
+    /// metadata. Updates [`PrefixStats`] with the reuse actually granted.
     pub fn lookup(
         &mut self,
         prompt: &[i32],
         held: impl Fn(&S) -> Option<usize>,
     ) -> Option<PrefixHit<'_, S>> {
         self.lookup_with_proposer_diagnostic(prompt, held).hit
+    }
+
+    /// Adapter-isolated [`Self::lookup`].
+    pub fn lookup_for_adapter(
+        &mut self,
+        adapter_key: Option<&str>,
+        prompt: &[i32],
+        held: impl Fn(&S) -> Option<usize>,
+    ) -> Option<PrefixHit<'_, S>> {
+        self.lookup_with_proposer_diagnostic_for_adapter(adapter_key, prompt, held)
+            .hit
     }
 
     /// Compare two victim candidates; returns `Less` when `a` should be evicted BEFORE `b`.
@@ -1332,9 +1487,34 @@ impl<S> PrefixStore<S> {
         gone.bytes
     }
 
-    /// Hold `state` for the prefix `tokens` with explicit semantic `kind` and `protected` flag.
+    /// Hold `state` for the prefix `tokens` under the active adapter key with explicit semantic
+    /// `kind` and `protected` flag.
     pub fn insert_with_meta(
         &mut self,
+        tokens: Vec<i32>,
+        reuse: PrefixReuse,
+        bytes: u64,
+        state: S,
+        kind: PrefixKind,
+        protected: bool,
+    ) -> PrefixInsertOutcome {
+        let active = self.active_adapter.clone();
+        self.insert_with_meta_for_adapter(
+            active.as_deref(),
+            tokens,
+            reuse,
+            bytes,
+            state,
+            kind,
+            protected,
+        )
+    }
+
+    /// Adapter-isolated [`Self::insert_with_meta`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_with_meta_for_adapter(
+        &mut self,
+        adapter_key: Option<&str>,
         tokens: Vec<i32>,
         reuse: PrefixReuse,
         bytes: u64,
@@ -1342,14 +1522,20 @@ impl<S> PrefixStore<S> {
         mut kind: PrefixKind,
         mut protected: bool,
     ) -> PrefixInsertOutcome {
+        let adapter_key = normalize_adapter_key_ref(adapter_key);
         if tokens.is_empty() || bytes > self.budget_bytes {
             self.stats.rejected += 1;
             return PrefixInsertOutcome::default();
         }
         self.tick = self.tick.saturating_add(1);
 
-        // Preserve existing protection and highest semantic kind if an insert matches exact tokens.
-        if let Some(existing) = self.entries.iter().find(|e| e.tokens == tokens) {
+        // Preserve existing protection and highest semantic kind if an insert matches exact tokens
+        // under the same adapter key.
+        if let Some(existing) = self
+            .entries
+            .iter()
+            .find(|e| e.adapter_key.as_deref() == adapter_key && e.tokens == tokens)
+        {
             if existing.protected {
                 protected = true;
                 if existing.kind.priority() > kind.priority() {
@@ -1366,7 +1552,9 @@ impl<S> PrefixStore<S> {
                 .entries
                 .iter()
                 .filter(|e| {
-                    e.tokens != tokens && e.protected && e.kind.priority() > kind.priority()
+                    !(e.adapter_key.as_deref() == adapter_key && e.tokens == tokens)
+                        && e.protected
+                        && e.kind.priority() > kind.priority()
                 })
                 .map(|e| e.bytes)
                 .sum();
@@ -1380,7 +1568,9 @@ impl<S> PrefixStore<S> {
             let remaining_protected: u64 = self
                 .entries
                 .iter()
-                .filter(|e| e.tokens != tokens && e.protected)
+                .filter(|e| {
+                    !(e.adapter_key.as_deref() == adapter_key && e.tokens == tokens) && e.protected
+                })
                 .map(|e| e.bytes)
                 .sum();
             if remaining_protected.saturating_add(bytes) > self.budget_bytes {
@@ -1397,11 +1587,13 @@ impl<S> PrefixStore<S> {
         let mut i = 0;
         while i < self.entries.len() {
             let e = &self.entries[i];
-            let superseded = e.tokens == tokens
-                || (!e.protected
-                    && reuse == PrefixReuse::AnyPrefix
-                    && e.reuse == PrefixReuse::AnyPrefix
-                    && tokens.starts_with(&e.tokens));
+            let same_adapter = e.adapter_key.as_deref() == adapter_key;
+            let superseded = same_adapter
+                && (e.tokens == tokens
+                    || (!e.protected
+                        && reuse == PrefixReuse::AnyPrefix
+                        && e.reuse == PrefixReuse::AnyPrefix
+                        && tokens.starts_with(&e.tokens)));
             if superseded {
                 self.remove_entry(i);
                 evicted += 1;
@@ -1441,6 +1633,7 @@ impl<S> PrefixStore<S> {
         }
         self.entries.push_back(StoredPrefix {
             tokens,
+            adapter_key: adapter_key.map(ToString::to_string),
             reuse,
             bytes,
             state,
@@ -1472,10 +1665,40 @@ impl<S> PrefixStore<S> {
         self.insert_with_meta(tokens, reuse, bytes, state, kind, protected)
     }
 
-    /// Promote an existing exact entry `tokens` to protected `kind` (if protected cap allows).
-    /// Returns `true` if the entry exists and is now protected.
+    /// Adapter-isolated [`Self::insert_checkpoint`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_checkpoint_for_adapter(
+        &mut self,
+        adapter_key: Option<&str>,
+        tokens: Vec<i32>,
+        reuse: PrefixReuse,
+        bytes: u64,
+        state: S,
+        kind: PrefixKind,
+        protected: bool,
+    ) -> PrefixInsertOutcome {
+        self.insert_with_meta_for_adapter(adapter_key, tokens, reuse, bytes, state, kind, protected)
+    }
+
+    /// Promote an existing exact entry `tokens` under the active adapter to protected `kind`.
     pub fn promote_protected(&mut self, tokens: &[i32], kind: PrefixKind) -> bool {
-        let Some(pos) = self.entries.iter().position(|e| e.tokens == tokens) else {
+        let active = self.active_adapter.clone();
+        self.promote_protected_for_adapter(active.as_deref(), tokens, kind)
+    }
+
+    /// Adapter-isolated [`Self::promote_protected`].
+    pub fn promote_protected_for_adapter(
+        &mut self,
+        adapter_key: Option<&str>,
+        tokens: &[i32],
+        kind: PrefixKind,
+    ) -> bool {
+        let adapter_key = normalize_adapter_key_ref(adapter_key);
+        let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.adapter_key.as_deref() == adapter_key && e.tokens == tokens)
+        else {
             return false;
         };
         let existing_kind = self.entries[pos].kind;
@@ -1513,7 +1736,11 @@ impl<S> PrefixStore<S> {
                 .expect("higher_protected + bytes <= cap guarantees an eligible victim");
             self.remove_entry(idx);
         }
-        let Some(new_pos) = self.entries.iter().position(|e| e.tokens == target_tokens) else {
+        let Some(new_pos) = self
+            .entries
+            .iter()
+            .position(|e| e.adapter_key.as_deref() == adapter_key && e.tokens == target_tokens)
+        else {
             return false;
         };
         self.entries[new_pos].kind = target_kind;
@@ -1529,17 +1756,31 @@ impl<S> PrefixStore<S> {
         kind: PrefixKind,
         evicted_entries: &mut u32,
     ) -> bool {
+        let active = self.active_adapter.clone();
+        self.promote_protected_counting_evictions_for_adapter(
+            active.as_deref(),
+            tokens,
+            kind,
+            evicted_entries,
+        )
+    }
+
+    /// Adapter-isolated [`Self::promote_protected_counting_evictions`].
+    pub fn promote_protected_counting_evictions_for_adapter(
+        &mut self,
+        adapter_key: Option<&str>,
+        tokens: &[i32],
+        kind: PrefixKind,
+        evicted_entries: &mut u32,
+    ) -> bool {
         let before = self.stats.evicted;
-        let promoted = self.promote_protected(tokens, kind);
+        let promoted = self.promote_protected_for_adapter(adapter_key, tokens, kind);
         let evicted = u32::try_from(self.stats.evicted - before).unwrap_or(u32::MAX);
         *evicted_entries = evicted_entries.saturating_add(evicted);
         promoted
     }
 
-    /// Hold `state` for the prefix `tokens` (its `bytes` as the backend measured them). An entry
-    /// larger than the whole budget is refused without evicting anything. An entry with the same
-    /// tokens is replaced, and an [`AnyPrefix`](PrefixReuse::AnyPrefix) entry supersedes every
-    /// unprotected `AnyPrefix` entry whose tokens it extends.
+    /// Hold `state` for the prefix `tokens` under the active adapter key.
     pub fn insert(
         &mut self,
         tokens: Vec<i32>,
@@ -1549,6 +1790,30 @@ impl<S> PrefixStore<S> {
     ) -> PrefixInsert {
         let out =
             self.insert_with_meta(tokens, reuse, bytes, state, PrefixKind::Conversation, false);
+        PrefixInsert {
+            stored: out.stored,
+            evicted: out.evicted,
+        }
+    }
+
+    /// Adapter-isolated [`Self::insert`].
+    pub fn insert_for_adapter(
+        &mut self,
+        adapter_key: Option<&str>,
+        tokens: Vec<i32>,
+        reuse: PrefixReuse,
+        bytes: u64,
+        state: S,
+    ) -> PrefixInsert {
+        let out = self.insert_with_meta_for_adapter(
+            adapter_key,
+            tokens,
+            reuse,
+            bytes,
+            state,
+            PrefixKind::Conversation,
+            false,
+        );
         PrefixInsert {
             stored: out.stored,
             evicted: out.evicted,
@@ -1835,11 +2100,15 @@ impl<S> PrefixStore<S> {
             return Err(false);
         }
 
+        let effective_adapter =
+            normalize_adapter_key_ref(ctx.adapter_key.or(self.active_adapter.as_deref()));
         let keep_pin = ctx.keep_match.filter(|&i| i < self.entries.len());
         let promo_pin = match (ctx.promote_reused, ctx.prompt) {
             (Some(pb), Some(prompt)) if pb.position > 0 && pb.position <= prompt.len() => {
                 let slice = &prompt[..pb.position];
-                self.entries.iter().position(|e| e.tokens == slice)
+                self.entries.iter().position(|e| {
+                    e.adapter_key.as_deref() == effective_adapter && e.tokens == slice
+                })
             }
             _ => None,
         };
@@ -1888,6 +2157,7 @@ impl<S> PrefixStore<S> {
                     !excluded[*i]
                         && Some(*i) != promo_pin
                         && !e.protected
+                        && e.adapter_key.as_deref() == effective_adapter
                         && e.reuse == PrefixReuse::AnyPrefix
                         && prompt.starts_with(&e.tokens)
                 })
@@ -2944,6 +3214,7 @@ mod tests {
         ];
         let ctx = PrefixPlannedContext {
             prompt: Some(&turn2_prompt),
+            adapter_key: None,
             keep_match: Some(match_idx),
             promote_reused: plan.promote_reused,
             conversation_reuse: Some(PrefixReuse::AnyPrefix),
@@ -3026,6 +3297,7 @@ mod tests {
             2_000,
             PrefixPlannedContext {
                 prompt: Some(&prompt),
+                adapter_key: None,
                 keep_match: Some(idx),
                 promote_reused: None,
                 conversation_reuse: Some(PrefixReuse::AnyPrefix),
@@ -3046,6 +3318,7 @@ mod tests {
             500,
             PrefixPlannedContext {
                 prompt: Some(&prompt),
+                adapter_key: None,
                 keep_match: Some(idx),
                 promote_reused: None,
                 conversation_reuse: Some(PrefixReuse::AnyPrefix),
@@ -3061,6 +3334,7 @@ mod tests {
             500,
             PrefixPlannedContext {
                 prompt: Some(&prompt),
+                adapter_key: None,
                 keep_match: Some(idx),
                 promote_reused: None,
                 conversation_reuse: Some(PrefixReuse::AnyPrefix),
@@ -3204,5 +3478,105 @@ mod tests {
         let hit2 = store.lookup(&[1, 2, 3, 4, 5], |_| Some(4)).unwrap();
         assert_eq!(hit2.kind, PrefixKind::Document);
         assert!(hit2.protected);
+    }
+
+    #[test]
+    fn prefix_index_and_store_isolate_entries_by_adapter_key() {
+        let mut idx = PrefixIndex::new(8);
+        let base_id = idx.insert(vec![1, 2, 3, 4]).id;
+        assert_eq!(idx.longest_match(&[1, 2, 3, 9]).unwrap().id, base_id);
+
+        // Switching active adapter isolates lookup & insert with identical token keys.
+        idx.set_active_adapter(Some("sha256:aaa".into()));
+        assert_eq!(idx.longest_match(&[1, 2, 3, 9]), None);
+        let a_id = idx.insert(vec![1, 2, 3, 4]).id;
+        assert_ne!(a_id, base_id);
+        assert_eq!(idx.longest_match(&[1, 2, 3, 9]).unwrap().id, a_id);
+
+        // Explicit adapter lookup never crosses between Base, Adapter A, and Adapter B.
+        let b_id = idx
+            .insert_for_adapter(Some("sha256:bbb"), vec![1, 2, 3, 4])
+            .id;
+        assert_ne!(b_id, a_id);
+        assert_ne!(b_id, base_id);
+        assert_eq!(
+            idx.longest_match_for_adapter(None, &[1, 2, 3, 9])
+                .unwrap()
+                .id,
+            base_id
+        );
+        assert_eq!(
+            idx.longest_match_for_adapter(Some("sha256:aaa"), &[1, 2, 3, 9])
+                .unwrap()
+                .id,
+            a_id
+        );
+        assert_eq!(
+            idx.longest_match_for_adapter(Some("sha256:bbb"), &[1, 2, 3, 9])
+                .unwrap()
+                .id,
+            b_id
+        );
+
+        // PrefixStore isolates AnyPrefix and WholeEntry, never supersedes across adapters,
+        // and lets reloaded/switched stores keep isolation under a shared budget.
+        let mut store = PrefixStore::new(500);
+        store.insert(vec![10, 20], PrefixReuse::AnyPrefix, 100, "base");
+        assert!(store.contains_exact(&[10, 20]));
+
+        store.set_active_adapter(Some("sha256:adapter-a".into()));
+        assert!(!store.contains_exact(&[10, 20]));
+        assert!(store.lookup(&[10, 20, 30], |_| Some(2)).is_none());
+
+        // Inserting longer AnyPrefix under adapter-a must NOT supersede base's [10, 20].
+        let out_a = store.insert(vec![10, 20, 30], PrefixReuse::AnyPrefix, 150, "adapter-a");
+        assert_eq!(out_a.evicted, 0);
+        assert!(store.contains_exact_for_adapter(None, &[10, 20]));
+        assert!(store.contains_exact(&[10, 20, 30]));
+        assert_eq!(
+            store.lookup(&[10, 20, 30, 40], |_| Some(3)).unwrap().state,
+            &"adapter-a"
+        );
+        assert!(store
+            .lookup_for_adapter(Some("sha256:adapter-b"), &[10, 20, 30, 40], |_| Some(3))
+            .is_none());
+
+        // WholeEntry (Qwen3.8 hybrid recurrent snapshots) stay strictly partitioned too.
+        store.insert_for_adapter(
+            Some("sha256:adapter-b"),
+            vec![10, 20, 30],
+            PrefixReuse::WholeEntry,
+            100,
+            "hybrid-b",
+        );
+        assert_eq!(
+            *store
+                .lookup_for_adapter(Some("sha256:adapter-b"), &[10, 20, 30, 99], |_| Some(3))
+                .unwrap()
+                .state,
+            "hybrid-b"
+        );
+        assert_eq!(
+            *store
+                .lookup_for_adapter(None, &[10, 20, 99], |_| Some(2))
+                .unwrap()
+                .state,
+            "base"
+        );
+
+        // Reloading / budget pressure evicts across the shared budget without leaking cross-hits.
+        let mut tiny = PrefixStore::new(100);
+        tiny.insert_for_adapter(None, vec![1, 2], PrefixReuse::WholeEntry, 60, "base");
+        tiny.insert_for_adapter(
+            Some("sha256:adapter-a"),
+            vec![1, 2],
+            PrefixReuse::WholeEntry,
+            60,
+            "a",
+        );
+        assert!(!tiny.contains_exact_for_adapter(None, &[1, 2]));
+        assert!(tiny.contains_exact_for_adapter(Some("sha256:adapter-a"), &[1, 2]));
+        tiny.set_active_adapter(None);
+        assert!(tiny.lookup(&[1, 2, 3], |_| Some(2)).is_none());
     }
 }

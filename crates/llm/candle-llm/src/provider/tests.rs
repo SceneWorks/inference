@@ -1487,6 +1487,7 @@ fn nvfp4_spec(source: &str) -> core_llm::LoadSpec {
         prefix_cache_bytes: None,
         draft_source: None,
         draft_quantize: None,
+        adapter: None,
     }
 }
 

@@ -71,6 +71,7 @@ impl Flux3PromptUpsampler {
             vision: true,
             video: false,
             audio: false,
+            lora_adapter: false,
             constraints: Vec::new(),
         };
         let llm = mlx_llm::load_for_model_with(&spec, &requirements).map_err(|e| {

@@ -57,6 +57,7 @@ mod model_input_macros;
 #[path = "../../gen-core/src/model_input_proof.rs"]
 pub mod model_input_proof;
 
+pub mod adapter;
 pub mod block_draft;
 pub mod cancel;
 pub mod capabilities;
@@ -97,6 +98,16 @@ pub mod tokenizer;
 pub mod tool;
 pub mod vision_preprocess;
 
+pub use adapter::{
+    canonical_adapter_digest, inspect_safetensors_header, lora_scale, normalize_model_id,
+    reject_quantized_adapter_load, resolve_adapter_paths, resolve_base_config_path,
+    validate_qwen_adapter_load, validate_qwen_peft_adapter, AdapterIdentity, LlmAdapterSpec,
+    PeftLoraConfig, QwenAdapterGeometry, QwenLayerKind, QwenLoraProjection, ResolvedLoraProjection,
+    SafetensorsDType, SafetensorsHeader, SafetensorsTensorMeta, ValidatedLlmAdapter,
+    MAX_SAFETENSORS_HEADER_BYTES, QWEN38_PI_ADAPTER_CONFIG_SHA256, QWEN38_PI_ADAPTER_REPOSITORY,
+    QWEN38_PI_ADAPTER_REVISION, QWEN38_PI_ADAPTER_WEIGHTS_SHA256, QWEN38_PI_BASE_CONFIG_SHA256,
+    QWEN38_PI_BASE_MODEL_ID, QWEN38_PI_BASE_REVISION,
+};
 pub use block_draft::{
     block_draft_capabilities, block_draft_refusal_reason, BlockDraftConfig, BlockDraftFormat,
     BlockDraftHead, BlockDraftLoadGroup, BlockDraftPrecision, BlockDraftRefusal, BlockDraftTarget,

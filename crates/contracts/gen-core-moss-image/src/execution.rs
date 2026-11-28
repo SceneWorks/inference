@@ -164,6 +164,7 @@ pub fn completed_identity(
             output_policy: ExecutionFact::resolved(json!({"kind":data.output_kind, "images":"rgb8", "latents":"NCHW-f32"})),
             provider_choices: choices,
             output_units: data.samples.len(),
+            adapter_digest: None,
         }),
     };
     identity.validate(descriptor.id, descriptor.backend, data.samples.len())?;

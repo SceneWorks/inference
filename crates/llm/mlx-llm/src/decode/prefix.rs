@@ -2063,6 +2063,7 @@ mod tests {
             1 << 20,
             PrefixPlannedContext {
                 prompt: Some(&ext),
+                adapter_key: None,
                 keep_match: Some(match_idx),
                 promote_reused: None,
                 conversation_reuse: Some(PrefixReuse::AnyPrefix),
@@ -2093,6 +2094,7 @@ mod tests {
             250,
             PrefixPlannedContext {
                 prompt: Some(&ext),
+                adapter_key: None,
                 keep_match: Some(0),
                 promote_reused: None,
                 conversation_reuse: Some(PrefixReuse::AnyPrefix),
@@ -2114,6 +2116,7 @@ mod tests {
             250,
             PrefixPlannedContext {
                 prompt: Some(&ext),
+                adapter_key: None,
                 keep_match: Some(0),
                 promote_reused: None,
                 conversation_reuse: Some(PrefixReuse::AnyPrefix),

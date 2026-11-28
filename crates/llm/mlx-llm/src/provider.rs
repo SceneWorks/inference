@@ -1189,6 +1189,7 @@ fn draft_load_spec(spec: &LoadSpec, source: &str) -> LoadSpec {
         // A block draft's own precision (SW-F360 E8) travels with its spec.
         draft_quantize: spec.draft_quantize,
         mtp_head_source: None,
+        adapter: None,
     }
 }
 
@@ -4557,6 +4558,7 @@ impl LlamaProvider {
                 available,
                 PrefixPlannedContext {
                     prompt: Some(&prompt_ids),
+                    adapter_key: None,
                     keep_match: prefix_match_idx,
                     promote_reused: boundary_plan.promote_reused,
                     conversation_reuse: Some(reuse_mode),
@@ -4585,6 +4587,7 @@ impl LlamaProvider {
                         adm.admission.available,
                         PrefixPlannedContext {
                             prompt: Some(&prompt_ids),
+                            adapter_key: None,
                             keep_match: after_hit.map(|(idx, _)| idx),
                             promote_reused: boundary_plan.promote_reused,
                             conversation_reuse: Some(reuse_mode),
@@ -6431,6 +6434,7 @@ pub fn provider_descriptor() -> TextLlmDescriptor {
                 supports_document_span: true,
                 supports_hybrid_boundaries: true,
             }),
+            supports_lora_adapter: false,
         },
     }
 }

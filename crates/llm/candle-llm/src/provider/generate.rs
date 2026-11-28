@@ -575,6 +575,7 @@ impl LlamaProvider {
                 available,
                 PrefixPlannedContext {
                     prompt: Some(&prompt_ids),
+                    adapter_key: None,
                     keep_match: match_idx,
                     promote_reused: plan.promote_reused,
                     conversation_reuse: Some(reuse_mode),
@@ -603,6 +604,7 @@ impl LlamaProvider {
                         adm.admission.available,
                         PrefixPlannedContext {
                             prompt: Some(&prompt_ids),
+                            adapter_key: None,
                             keep_match: after_hit.map(|(idx, _)| idx),
                             promote_reused: plan.promote_reused,
                             conversation_reuse: Some(reuse_mode),

@@ -104,6 +104,7 @@ impl Args {
             prefix_cache_bytes: self.prefix_cache_bytes,
             draft_source: self.draft_model.clone(),
             draft_quantize: None,
+            adapter: None,
         }
     }
 }
