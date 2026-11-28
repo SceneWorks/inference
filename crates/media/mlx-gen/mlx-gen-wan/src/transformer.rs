@@ -26,13 +26,13 @@
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear, Adapter, DiffPatchPart};
 use mlx_gen::array::scalar;
-use mlx_gen::attention::{AttentionBudget, AttentionPlan};
+use mlx_gen::attention::{AttentionBudget, AttentionOp, AttentionPlan, AttnMask, AttnPolicy};
 use mlx_gen::nn::silu;
 use mlx_gen::train::lora::LoraParams;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 use mlx_rs::error::{Exception, Result as MlxResult};
-use mlx_rs::fast::{layer_norm, rms_norm, scaled_dot_product_attention};
+use mlx_rs::fast::{layer_norm, rms_norm};
 use mlx_rs::ops::{add, broadcast_to, concatenate_axis, cos, multiply, sin, split};
 use mlx_rs::transforms::checkpoint;
 use mlx_rs::{Array, Dtype};
@@ -534,21 +534,19 @@ impl SelfAttention {
         };
 
         let out = match packed_attention {
-            Some((backend, layer)) => match backend.attend(layer, &q, &k, &v, mask, self.scale)? {
-                Some(out) => out,
-                None => match mask {
-                    Some(m) => {
-                        scaled_dot_product_attention(&q, &k_read, &v_read, self.scale, m, None)?
-                    }
-                    None => {
-                        scaled_dot_product_attention(&q, &k_read, &v_read, self.scale, None, None)?
-                    }
-                },
-            },
-            None => match mask {
-                Some(m) => scaled_dot_product_attention(&q, &k_read, &v_read, self.scale, m, None)?,
-                None => scaled_dot_product_attention(&q, &k_read, &v_read, self.scale, None, None)?,
-            },
+            Some((backend, layer)) => backend.attend(layer, &q, &k, &v, mask, self.scale)?,
+            None => None,
+        };
+        let out = match out {
+            Some(out) => out,
+            None => AttentionOp::attend_bhsd(
+                &q,
+                &k_read,
+                &v_read,
+                self.scale,
+                mask.map_or(AttnMask::None, AttnMask::Additive),
+                AttnPolicy::dense(),
+            )?,
         };
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, s, n * d])?;
         Ok((self.o.forward(&out)?, k, v))
@@ -578,30 +576,19 @@ fn sdpa_maybe_checkpoint(
     budget: AttentionBudget,
 ) -> Result<Array> {
     if !ckpt {
-        if budget.is_unbounded() {
-            return Ok(scaled_dot_product_attention(q, k, v, scale, None, None)?);
-        }
         // Ladder rung 3 (sc-15528). On MLX the saving is NOT a bounded score tensor — `fast::sdpa` is
         // a fused Metal kernel that already streams them — it is the per-chunk `eval` cutting the lazy
         // graph. See `mlx_gen::attention`'s module docs, and do not carry the Candle figure across.
-        return mlx_gen::attention::sdpa_budgeted_bhsd(
+        return AttentionOp::attend_bhsd(
             q,
             k,
             v,
             scale,
-            None,
-            AttentionPlan::budgeted(budget),
+            AttnMask::None,
+            AttnPolicy::dense().with_plan(AttentionPlan::budgeted(budget)),
         );
     }
-    let mut seg = checkpoint(move |inp: &[Array]| -> MlxResult<Vec<Array>> {
-        Ok(vec![scaled_dot_product_attention(
-            &inp[0], &inp[1], &inp[2], scale, None, None,
-        )?])
-    });
-    seg(&[q.clone(), k.clone(), v.clone()])?
-        .into_iter()
-        .next()
-        .ok_or_else(|| Error::Msg("wan: checkpoint SDPA produced no output".into()))
+    AttentionOp::attend_checkpointed(q, k, v, scale, AttnMask::None, true)
 }
 
 /// SC-20686 operation name of one Wan cross-attention read over its cached text K/V (Metal lane).

@@ -7,12 +7,13 @@
 //! (text) cross-attention conditions the pixel features. Layout NHWC. Post-process scores each query
 //! `σ(logits)·σ(presence)`, keeps `> threshold`, and binarizes `σ(mask) > 0.5`.
 
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::nn::relu;
 use mlx_rs::ops::{add, matmul, sigmoid};
 use mlx_rs::Array;
 
 use mlx_gen::adapters::AdaptableLinear;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::{conv2d, group_norm, upsample_nearest};
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
@@ -68,7 +69,14 @@ impl PromptAttn {
         let q = heads(self.q.forward(query)?, nq)?;
         let k = heads(self.k.forward(kv)?, nk)?;
         let v = heads(self.v.forward(kv)?, nk)?;
-        let o = scaled_dot_product_attention(&q, &k, &v, self.scale, mask, None)?;
+        let o = AttentionOp::attend_bhsd(
+            &q,
+            &k,
+            &v,
+            self.scale,
+            AttnMask::Additive(mask),
+            AttnPolicy::dense(),
+        )?;
         let o = o
             .transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[b, nq, nh * hd])?;

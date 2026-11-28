@@ -16,11 +16,12 @@
 //! NOTE (sc-3056 spike): lives in `mlx-gen-sdxl` for now; promote to a shared module when
 //! FLUX/Qwen IP-Adapter reuse it (epic 3041 "build generic where cheap").
 
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::ops::{add, broadcast_to, concatenate_axis};
 use mlx_rs::Array;
 
 use mlx_gen::adapters::AdaptableLinear;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::{conv2d, gelu_exact, gelu_quick};
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
@@ -199,7 +200,8 @@ impl VisionEncoderLayer {
         let q = to_heads(self.q.forward(x)?)?;
         let k = to_heads(self.k.forward(x)?)?;
         let v = to_heads(self.v.forward(x)?)?;
-        let o = scaled_dot_product_attention(&q, &k, &v, self.scale, None, None)?;
+        let o =
+            AttentionOp::attend_bhsd(&q, &k, &v, self.scale, AttnMask::None, AttnPolicy::dense())?;
         let o =
             o.transpose_axes(&[0, 2, 1, 3])?
                 .reshape(&[b, n, self.num_heads * self.head_dim])?;

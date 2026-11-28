@@ -21,11 +21,11 @@
 //! interleaved generation) is resolved in sc-3190, where the correct behaviour is defined.
 
 use mlx_rs::fast::rms_norm;
-use mlx_rs::ops::{add, concatenate_axis, matmul, multiply, softmax_axis, split};
+use mlx_rs::ops::{add, concatenate_axis, matmul, multiply, split};
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::AdaptableLinear;
-use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionPlan};
+use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionOp, AttentionPlan, AttnMask};
 use mlx_gen::nn::{repeat_kv, silu};
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Error, Quant, Result};
@@ -887,13 +887,14 @@ impl Qwen3Backbone {
         // helper uses fused SDPA even when its budget does not split, which is mathematically
         // equivalent but not byte-identical to SenseNova's reference eager softmax path.
         let out = if attention.budget.is_unbounded() {
-            let scores = multiply(
-                &matmul(&q, &k_all.transpose_axes(&[0, 1, 3, 2])?)?,
-                Array::from_f32(scale),
-            )?;
-            let scores = add(&scores, mask)?;
-            let weights = softmax_axis(&scores, -1, true)?;
-            matmul(&weights, &v_all)?
+            AttentionOp::attend_eager_precise_f32_bhsd(
+                &q,
+                &k_all,
+                &v_all,
+                scale,
+                AttnMask::Additive(mask),
+                None,
+            )?
         } else {
             sdpa_budgeted_bhsd(&q, &k_all, &v_all, scale, Some(mask), attention)?
         };
@@ -965,14 +966,14 @@ impl Qwen3Backbone {
 
         // Eager attention (matmul → f32 softmax → matmul), matching the reference's eager path.
         let scale = (hd as f32).powf(-0.5);
-        let scores = multiply(
-            &matmul(&q, &k.transpose_axes(&[0, 1, 3, 2])?)?,
-            Array::from_f32(scale),
-        )?;
-        let scores = add(&scores, mask)?;
-        // `precise=true` → softmax accumulated in f32 (matches the reference's f32 softmax).
-        let weights = softmax_axis(&scores, -1, true)?;
-        let out = matmul(&weights, &v)?; // [B,H,S,D]
+        let out = AttentionOp::attend_eager_precise_f32_bhsd(
+            &q,
+            &k,
+            &v,
+            scale,
+            AttnMask::Additive(mask),
+            None,
+        )?; // [B,H,S,D]
         let out = out
             .transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[b, s, self.num_heads * hd])?;

@@ -6,10 +6,11 @@
 //! unrotated). Attention itself: scale q by `head_dim**-0.5`, softmax — the reference's explicit
 //! path (xformers absent ⇒ `xattn=False`), reproduced by MLX SDPA (softmax in f32).
 
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::ops::concatenate_axis;
 use mlx_rs::Array;
 
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
 
@@ -85,7 +86,8 @@ impl Attention {
         let k = self.rope_patch_tokens(&to_heads(&k)?, n, rope)?;
         let v = to_heads(&v)?;
 
-        let attn = scaled_dot_product_attention(&q, &k, &v, self.scale, None, None)?;
+        let attn =
+            AttentionOp::attend_bhsd(&q, &k, &v, self.scale, AttnMask::None, AttnPolicy::dense())?;
         let out = attn
             .transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[b, n, h * hd])?;
