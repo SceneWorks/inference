@@ -19,22 +19,133 @@
 pub mod block;
 pub mod rope;
 
-use candle_gen::candle_core::{DType, Device, Result, Tensor};
-use candle_gen::gen_core::attention_budget::AttentionPlan;
-use candle_gen::quant::Nvfp4Context;
-use candle_gen::BlockPlan;
-
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use candle_gen::candle_core::{DType, Device, Result, Tensor};
+use candle_gen::gen_core::attention_budget::AttentionPlan;
+use candle_gen::quant::{AdaptLinear, Nvfp4Context};
+use candle_gen::train::gradient_checkpoint::Segment;
+use candle_gen::train::lora::AdaptLoraHost;
+use candle_gen::BlockPlan;
 
 use crate::adapters::{PhaseAdapterBindings, PhaseAdapterSelection, PhaseAdapterTopology};
 use crate::config::Krea2Config;
-use crate::loader::{linear_detect, linear_detect_planned, Weights};
+use crate::loader::{linear, linear_detect, linear_detect_planned, Weights};
 use crate::nvfp4_dit::{DitPlan, Nvfp4Report};
 use crate::quant::QLinear;
 use block::{RmsScale, SingleStreamBlock, TextFusionTransformer};
 use candle_gen::fused_attention::PvPrecision;
 use rope::RopeTables;
+
+/// Default LoRA target suffixes — the single-stream blocks' attention projections (`to_out.0` is the
+/// first element of diffusers' `to_out` `ModuleList`, so the suffix literally carries the `.0`). With
+/// 28 blocks this is the **112-target** default surface the MLX trainer uses (sc-7577); `to_gate` and
+/// the SwiGLU FFN are intentionally not in the default set.
+pub const KREA_ATTN_TARGETS: [&str; 4] = ["to_q", "to_k", "to_v", "to_out.0"];
+
+/// The attention-scores element budget the Krea control **activation-chunking rung** (sc-11745) uses
+/// once the fit-gate engages it ([`Krea2ControlPaths::chunk_attention`](crate::control_provider)). At
+/// `128 Mi` elements each per-block joint `[ctx; img]` scores (and probs) block is ≤ ~256 MiB in bf16 —
+/// ~8× under the i32 guard ([`candle_gen::ATTN_SCORES_BUDGET`], `1e9`) — so a 1024² render (per-block
+/// scores ~8.9e8 elems: 48 heads × ~4.3k joint tokens²) splits into ~7 query-row chunks, trading a
+/// small speed cost for the bounded activation peak. **Only** applied when the fit-gate flips the knob;
+/// on a card with headroom the forward runs unchunked at the i32-guard budget (full speed). Set via
+/// [`Krea2Transformer::set_attention_budget`] / [`crate::control::ControlBranch::set_attention_budget`]
+/// and consumed by `sdpa_diff_budgeted` / [`GatedAttention`](block::GatedAttention).
+pub const KREA_ATTN_CHUNK_BUDGET: usize = 128 * 1024 * 1024;
+
+/// Composable `+1` RMSNorm — the differentiable twin of [`crate::loader::rms_scale`]. `weight` is
+/// the pre-folded `scale + 1` f32 tensor; the reduction runs in f32 (the reference upcasts) and the
+/// result is cast back to `x`'s dtype. Shared with [`crate::control`]'s `Var`-backed branch blocks.
+pub(crate) fn rms_scale_diff(x: &Tensor, weight_f32: &Tensor, eps: f64) -> Result<Tensor> {
+    candle_gen::train::profile::span("norm_forward", x.device(), || {
+        candle_gen::train::norm::rms_norm_diff(x, weight_f32, eps)
+    })
+}
+
+/// The sequence-major GQA kv broadcast (`[b,s,hkv,hd] → [b,s,hkv·groups,hd]`) matching the inference
+/// block's (reference `enable_gqa`); shared with [`crate::control`] (sc-27283).
+pub(crate) use candle_gen::attention::repeat_kv_bshd as repeat_kv;
+
+/// Bidirectional, unmasked scaled-dot-product attention with differentiable standard softmax,
+/// honoring query-row chunking `budget`. Shared with [`crate::control`]'s `Var`-backed branch blocks.
+pub(crate) fn sdpa_diff_budgeted(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f64,
+    budget: usize,
+) -> Result<Tensor> {
+    candle_gen::train::profile::span("attention_forward", q.device(), || {
+        candle_gen::fused_attention::training_sdpa_standard_bhsd(
+            q,
+            k,
+            v,
+            scale,
+            None,
+            AttentionPlan::budgeted(candle_gen::attention::attention_budget_from_usize(budget)),
+        )
+        .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))
+    })
+}
+
+/// The constants the single-stream stack + final layer need, computed once in
+/// [`Krea2Transformer::forward_pre_main`] and threaded (cloned) into the per-block segments / the
+/// loss segment. None of these carry a trainable factor, so they are the detached boundary of the
+/// checkpointed backward.
+pub struct MainCtx {
+    pub(crate) tvec: Tensor, // [b, 1, 6·hidden] shared modulation
+    pub(crate) rcos: Tensor, // joint RoPE cos table
+    pub(crate) rsin: Tensor, // joint RoPE sin table
+    t: Tensor,               // [b, 1, hidden] for the final SimpleModulation
+    pub(crate) cap_len: usize,
+    pub(crate) img_len: usize,
+    ht: usize,
+    wt: usize,
+    latent_ch: usize,
+    patch: usize,
+}
+
+/// Request-owned base/control conditioning. The text-fusion projection, joint RoPE, and encoded
+/// control-image tokens do not vary with Euler time or seed, so the control provider prepares them
+/// once before entering its denoise loop.
+#[derive(Clone)]
+pub(crate) struct PreparedControlConditioning {
+    lifecycle: Arc<()>,
+    context: Tensor,
+    pub(crate) ctrl_tokens: Tensor,
+    cap_len: usize,
+    img_len: usize,
+    ht: usize,
+    wt: usize,
+    latent_ch: usize,
+    dtype: DType,
+    device: candle_gen::candle_core::DeviceLocation,
+    rcos: Tensor,
+    rsin: Tensor,
+}
+
+/// Frozen caption output owned by one installed model lifecycle. No evolving joint
+/// state or image/time-dependent activation is retained here.
+#[derive(Clone)]
+pub(crate) struct PreparedCaption {
+    context: Tensor,
+    lifecycle: Arc<()>,
+}
+
+impl PreparedCaption {
+    pub(crate) fn resident_bytes(&self) -> usize {
+        self.context.elem_count() * self.context.dtype().size_in_bytes()
+    }
+    pub(crate) fn to_storage_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            context: self.context.to_device(device)?,
+            lifecycle: self.lifecycle.clone(),
+        })
+    }
+}
 
 fn request_attention_plan<'a>(
     scores_budget: usize,
@@ -48,6 +159,11 @@ fn request_attention_plan<'a>(
 
 /// The Krea 2 single-stream DiT.
 pub struct Krea2Transformer {
+    #[cfg(test)]
+    caption_projection_calls: AtomicUsize,
+    lifecycle: Arc<()>,
+    conditioning_preparable: bool,
+    attn_budget: usize,
     cfg: Krea2Config,
     device: Device,
     dtype: DType,
@@ -247,13 +363,82 @@ pub(crate) const ROPE_CACHE_CAP: usize = 4;
 pub(crate) type RopeCache<K, V> = candle_gen::rope::GeometryCache<K, V>;
 
 impl Krea2Transformer {
-    /// Build from a loaded `transformer/` weight set.
+    /// Build from a loaded `transformer/` weight set (inference / packed / ConvRot / NVFP4 / W4A8).
     pub fn load(w: &Weights, cfg: &Krea2Config) -> Result<Self> {
         if w.is_native_nvfp4() {
             Self::load_planned(w, cfg, &DitPlan::nvfp4(crate::nvfp4_dit::Nvfp4Quant::Mixed))
         } else {
             Self::load_planned(w, cfg, &DitPlan::baseline())
         }
+    }
+
+    /// Build for the inference / control-inference lane — preserves packed Q4/Q8, INT8-ConvRot,
+    /// NVFP4, and W4A8 representations. Alias of [`Self::load`].
+    pub fn load_inference(w: &Weights, cfg: &Krea2Config) -> Result<Self> {
+        Self::load(w, cfg)
+    }
+
+    /// Build for **training** (LoRA/LoKr or control-branch training): every adaptable attention
+    /// projection and global front-end/head leaf loads as a dense [`AdaptLinear`] (dequantizing an
+    /// MLX-packed tier if present and refusing packed-native inference rows).
+    pub fn load_dense(w: &Weights, cfg: &Krea2Config) -> Result<Self> {
+        let (heads, kv, hd, eps) = (
+            cfg.num_attention_heads,
+            cfg.num_kv_heads,
+            cfg.attention_head_dim,
+            cfg.norm_eps,
+        );
+        let (theads, tkv) = (cfg.text_num_attention_heads, cfg.text_num_kv_heads);
+        let hidden = cfg.hidden_size;
+        let final_sstable = w
+            .get("final_layer.scale_shift_table")?
+            .reshape((1, 2, hidden))?;
+        let blocks = (0..cfg.num_layers)
+            .map(|i| {
+                SingleStreamBlock::load_dense(
+                    w,
+                    &format!("transformer_blocks.{i}"),
+                    heads,
+                    kv,
+                    hd,
+                    hidden,
+                    eps,
+                )
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            #[cfg(test)]
+            caption_projection_calls: AtomicUsize::new(0),
+            lifecycle: Arc::new(()),
+            conditioning_preparable: true,
+            attn_budget: candle_gen::ATTN_SCORES_BUDGET,
+            cfg: cfg.clone(),
+            device: w.device().clone(),
+            dtype: w.dtype(),
+            img_in: QLinear::dense(linear(w, "img_in", true)?),
+            time_embed_l1: QLinear::dense(linear(w, "time_embed.linear_1", true)?),
+            time_embed_l2: QLinear::dense(linear(w, "time_embed.linear_2", true)?),
+            time_mod_proj: QLinear::dense(linear(w, "time_mod_proj", true)?),
+            txt_in_norm: RmsScale::load(w, "txt_in.norm.weight", eps)?,
+            txt_in_l1: QLinear::dense(linear(w, "txt_in.linear_1", true)?),
+            txt_in_l2: QLinear::dense(linear(w, "txt_in.linear_2", true)?),
+            text_fusion: TextFusionTransformer::load(
+                w,
+                cfg.num_layerwise_text_blocks,
+                cfg.num_refiner_text_blocks,
+                theads,
+                tkv,
+                hd,
+                eps,
+            )?,
+            blocks: TransformerBlocks::Resident(blocks),
+            final_norm: RmsScale::load(w, "final_layer.norm.weight", eps)?,
+            final_linear: QLinear::dense(linear(w, "final_layer.linear", true)?),
+            final_sstable,
+            phase_adapters: PhaseAdapterBindings::default(),
+            rope_cache: RopeCache::new(ROPE_CACHE_CAP),
+            int8_attention: None,
+        })
     }
 
     /// [`Self::load`] under an NVFP4 [`DitPlan`] (sc-12110, epic 11037) — the seam that serves the
@@ -353,6 +538,11 @@ impl Krea2Transformer {
             .reshape((1, 2, hidden))?;
 
         Ok(Self {
+            #[cfg(test)]
+            caption_projection_calls: AtomicUsize::new(0),
+            lifecycle: Arc::new(()),
+            conditioning_preparable: true,
+            attn_budget: candle_gen::ATTN_SCORES_BUDGET,
             cfg: cfg.clone(),
             device: w.device().clone(),
             dtype: w.dtype(),
@@ -537,6 +727,7 @@ impl Krea2Transformer {
     /// toggle that a concurrency-safe multi-phase driver runs only on a job-local DiT — never the shared
     /// resident. The candle twin of mlx-gen-krea's `Krea2Transformer::clear_adapters`.
     pub fn clear_adapters(&mut self) -> candle_gen::Result<()> {
+        self.lifecycle = Arc::new(());
         self.phase_adapters = PhaseAdapterBindings::default();
         self.visit_adaptable_mut(&mut |_, projection| {
             projection.clear_adapters();
@@ -589,7 +780,341 @@ impl Krea2Transformer {
         self.final_norm.move_to_device(device)?;
         self.final_sstable = self.final_sstable.to_device(device)?;
         self.device = device.clone();
+        self.rope_cache = RopeCache::new(ROPE_CACHE_CAP);
+        self.lifecycle = Arc::new(());
         Ok(())
+    }
+
+    /// Match the generation transformer's CPU-staged Q4/Q8 fold for imported control checkpoints:
+    /// quantize the trunk and text-fusion projections directly onto the compute device, keeping
+    /// global leaves dense. This load-time operation precedes user-adapter installation and any
+    /// prepared conditioning.
+    pub(crate) fn quantize_imported_onto(
+        &mut self,
+        quant: candle_gen::gen_core::Quant,
+        device: &Device,
+    ) -> candle_gen::Result<()> {
+        if !matches!(
+            quant,
+            candle_gen::gen_core::Quant::Q4 | candle_gen::gen_core::Quant::Q8
+        ) {
+            return Err(candle_gen::CandleError::Msg(format!(
+                "Krea imported control cannot quantize a dense transformer as {quant:?}"
+            )));
+        }
+        if !self.conditioning_preparable {
+            return Err(candle_gen::CandleError::Msg(
+                "Krea imported control must quantize before installing adapters".into(),
+            ));
+        }
+        self.quantize_onto(quant, device)
+    }
+
+    /// Once per installed/resumed run. Source projections become views into the pack,
+    /// so the packed allocation replaces their dense bases rather than retaining copies.
+    pub(crate) fn prepare_training_projections(&mut self) -> Result<()> {
+        let TransformerBlocks::Resident(blocks) = &mut self.blocks else {
+            candle_gen::candle_core::bail!(
+                "Krea streamed blocks cannot prepare frozen training projection packs"
+            );
+        };
+        let mut count = 0usize;
+        let mut bytes = 0usize;
+        for block in blocks {
+            if let Some(pack_bytes) = block.prepare_training_projections()? {
+                count += 1;
+                bytes += pack_bytes;
+            }
+        }
+        eprintln!("krea training: {count} frozen Q/K/V/gate packs, {bytes} resident base bytes shared by source views");
+        Ok(())
+    }
+
+    fn project_caption(&self, context: &Tensor) -> Result<Tensor> {
+        #[cfg(test)]
+        self.caption_projection_calls
+            .fetch_add(1, Ordering::Relaxed);
+        let context = self.text_fusion.forward(&context.to_dtype(self.dtype)?)?;
+        let context = self.txt_in_norm.forward(&context)?;
+        self.txt_in_l2
+            .forward(&self.txt_in_l1.forward(&context)?.gelu()?)
+    }
+
+    /// Admission is conservative after an additive walk: it may have installed a
+    /// trainable text target or changed a frozen text weight. A tracked source must
+    /// also stay live. Raw training only installs adapters in the main block stack.
+    pub(crate) fn prepare_caption(&self, context: &Tensor) -> Result<Option<PreparedCaption>> {
+        if !self.conditioning_preparable || context.track_op() {
+            return Ok(None);
+        }
+        Ok(Some(PreparedCaption {
+            context: self.project_caption(context)?,
+            lifecycle: self.lifecycle.clone(),
+        }))
+    }
+
+    pub(crate) fn forward_pre_main_caption(
+        &self,
+        latent: &Tensor,
+        timestep: &Tensor,
+        prepared: &PreparedCaption,
+    ) -> Result<(Tensor, MainCtx)> {
+        if !Arc::ptr_eq(&self.lifecycle, &prepared.lifecycle)
+            || self.dtype != prepared.context.dtype()
+            || self.device.location() != prepared.context.device().location()
+            || latent.device().location() != self.device.location()
+        {
+            candle_gen::candle_core::bail!(
+                "krea training: stale prepared caption lifecycle, dtype, or device"
+            )
+        }
+        self.forward_pre_main_projected(latent, timestep, &prepared.context)
+    }
+
+    /// Prepare the seed/step-invariant text/control state for a strict-pose request.
+    pub(crate) fn prepare_control_conditioning(
+        &self,
+        context: &Tensor,
+        ctrl_latent: &Tensor,
+    ) -> candle_gen::Result<PreparedControlConditioning> {
+        let caption = PreparedCaption {
+            context: self.project_caption(context)?,
+            lifecycle: self.lifecycle.clone(),
+        };
+        self.prepare_control_from_caption(&caption, ctrl_latent)
+    }
+
+    pub(crate) fn prepare_control_from_caption(
+        &self,
+        caption: &PreparedCaption,
+        ctrl_latent: &Tensor,
+    ) -> candle_gen::Result<PreparedControlConditioning> {
+        if !Arc::ptr_eq(&self.lifecycle, &caption.lifecycle)
+            || caption.context.dtype() != self.dtype
+        {
+            return Err(candle_gen::CandleError::Msg(
+                "krea control: stale caption lifecycle".into(),
+            ));
+        }
+        let (batch, channels, h, w) = ctrl_latent.dims4()?;
+        let p = self.cfg.patch_size;
+        if channels != self.cfg.in_channels / (p * p)
+            || h == 0
+            || w == 0
+            || h % p != 0
+            || w % p != 0
+            || batch != caption.context.dim(0)?
+            || caption.context.dim(2)? != self.cfg.hidden_size
+            || ctrl_latent.device().location() != self.device.location()
+        {
+            return Err(candle_gen::CandleError::Msg(
+                "krea control: prepared conditioning has an invalid control latent geometry".into(),
+            ));
+        }
+        let (ht, wt) = (h / p, w / p);
+        let cap_len = caption.context.dim(1)?;
+        let context = caption.context.to_device(&self.device)?;
+        let ctrl_tokens = self.embed_latent(ctrl_latent)?;
+        let (rcos, rsin) = self.rope_tables(cap_len, ht, wt, 0)?;
+        Ok(PreparedControlConditioning {
+            lifecycle: self.lifecycle.clone(),
+            context,
+            ctrl_tokens,
+            cap_len,
+            img_len: ht * wt,
+            ht,
+            wt,
+            latent_ch: channels,
+            dtype: self.dtype,
+            device: self.device.location(),
+            rcos,
+            rsin,
+        })
+    }
+
+    pub(crate) fn forward_pre_main_prepared(
+        &self,
+        latent: &Tensor,
+        timestep: &Tensor,
+        prepared: &PreparedControlConditioning,
+    ) -> candle_gen::Result<(Tensor, MainCtx)> {
+        let (_, channels, h, w) = latent.dims4()?;
+        let p = self.cfg.patch_size;
+        let latent_ch = self.cfg.in_channels / (p * p);
+        if !Arc::ptr_eq(&self.lifecycle, &prepared.lifecycle)
+            || prepared.latent_ch != latent_ch
+            || channels != prepared.latent_ch
+            || (h / p, w / p) != (prepared.ht, prepared.wt)
+            || h % p != 0
+            || w % p != 0
+            || self.dtype != prepared.dtype
+            || self.device.location() != prepared.device
+            || latent.device().location() != prepared.device
+            || prepared.context.device().location() != prepared.device
+            || prepared.ctrl_tokens.device().location() != prepared.device
+            || prepared.rcos.device().location() != prepared.device
+            || prepared.rsin.device().location() != prepared.device
+            || prepared.context.dtype() != self.dtype
+            || prepared.ctrl_tokens.dtype() != self.dtype
+        {
+            return Err(candle_gen::CandleError::Msg(
+                "krea control: prepared conditioning request identity, geometry, dtype, or device does not match latent".into(),
+            ));
+        }
+        let img = self.embed_image(latent)?;
+        let (t, tvec) = self.prepared_time_front_end(timestep)?;
+        let combined = Tensor::cat(&[&prepared.context, &img], 1)?;
+        Ok((
+            combined,
+            MainCtx {
+                tvec,
+                rcos: prepared.rcos.clone(),
+                rsin: prepared.rsin.clone(),
+                t,
+                cap_len: prepared.cap_len,
+                img_len: prepared.img_len,
+                ht: prepared.ht,
+                wt: prepared.wt,
+                latent_ch: prepared.latent_ch,
+                patch: p,
+            },
+        ))
+    }
+
+    /// Run the frozen front-end: patch-embed the latent, build the shared modulation, aggregate +
+    /// project the text conditioning, and fuse to the joint `[ctx; img]` sequence. Returns that joint
+    /// sequence (the differentiable boundary entering block 0) plus the `MainCtx` the stack/final
+    /// need. `latent`: `[b, 16, H, W]`; `timestep`: `[b]` (the raw flow σ); `context`:
+    /// `[b, n_tok, num_text_layers, text_hidden]` (the stacked Qwen3-VL select layers).
+    pub fn forward_pre_main(
+        &self,
+        latent: &Tensor,
+        timestep: &Tensor,
+        context: &Tensor,
+    ) -> Result<(Tensor, MainCtx)> {
+        self.forward_pre_main_projected(latent, timestep, &self.project_caption(context)?)
+    }
+
+    fn forward_pre_main_projected(
+        &self,
+        latent: &Tensor,
+        timestep: &Tensor,
+        context: &Tensor,
+    ) -> Result<(Tensor, MainCtx)> {
+        let cfg = &self.cfg;
+        let p = cfg.patch_size;
+        let (batch, channels, h, w) = latent.dims4()?;
+        if h == 0
+            || w == 0
+            || h % p != 0
+            || w % p != 0
+            || channels != cfg.in_channels / (p * p)
+            || context.dim(0)? != batch
+            || context.dim(2)? != cfg.hidden_size
+        {
+            candle_gen::candle_core::bail!(
+                "krea training: conditioning batch or latent bucket geometry mismatch"
+            )
+        }
+        let (ht, wt) = (h / p, w / p);
+        let img_len = ht * wt;
+        let latent_ch = cfg.in_channels / (p * p);
+        let cap_len = context.dim(1)?;
+
+        let img = self.embed_image(latent)?;
+        let (t, tvec) = self.prepared_time_front_end(timestep)?;
+
+        let combined = Tensor::cat(&[context, &img], 1)?;
+        let (rcos, rsin) = self.rope_tables(cap_len, ht, wt, 0)?;
+        Ok((
+            combined,
+            MainCtx {
+                tvec,
+                rcos,
+                rsin,
+                t,
+                cap_len,
+                img_len,
+                ht,
+                wt,
+                latent_ch,
+                patch: p,
+            },
+        ))
+    }
+
+    /// One [`Segment`] per single-stream block (for the checkpointed backward): each recomputes its
+    /// block forward over the incoming joint sequence, threading the (constant) shared modulation +
+    /// RoPE tables borrowed from `ctx`. Refuses streamed trunks with a typed error.
+    pub fn main_layer_segments<'a>(
+        &'a self,
+        ctx: &'a MainCtx,
+    ) -> candle_gen::Result<Vec<Segment<'a>>> {
+        let blocks = self.blocks()?;
+        Ok(blocks
+            .iter()
+            .map(|blk| -> Segment<'a> {
+                Box::new(move |st: &[Tensor]| {
+                    Ok(vec![blk.forward(&st[0], &ctx.tvec, &ctx.rcos, &ctx.rsin)?])
+                })
+            })
+            .collect())
+    }
+
+    /// The continuous-AdaLN output head: `LastLayer` (SimpleModulation on `t`) over the joint
+    /// sequence, then slice the image tokens and unpatchify back to a velocity `[b, 16, H, W]`.
+    pub fn velocity_out(&self, combined: &Tensor, ctx: &MainCtx) -> Result<Tensor> {
+        let out = self.final_layer(combined, &ctx.t)?;
+        let img_out = out.narrow(1, ctx.cap_len, ctx.img_len)?;
+        unpatchify(&img_out, ctx.ht, ctx.wt, ctx.patch, ctx.latent_ch)
+    }
+
+    pub(crate) fn forward_main(
+        &self,
+        mut combined: Tensor,
+        ctx: &MainCtx,
+    ) -> candle_gen::Result<Tensor> {
+        for blk in self.blocks()? {
+            combined = blk.forward(&combined, &ctx.tvec, &ctx.rcos, &ctx.rsin)?;
+        }
+        Ok(self.velocity_out(&combined, ctx)?)
+    }
+
+    /// The resident single-stream stack, exposed for control-branch injection and checkpointed
+    /// training. Refuses streamed trunks with a typed error.
+    pub(crate) fn blocks(&self) -> candle_gen::Result<&[SingleStreamBlock]> {
+        match &self.blocks {
+            TransformerBlocks::Resident(blocks) => Ok(blocks),
+            TransformerBlocks::Streamed(_) => Err(candle_gen::CandleError::Msg(
+                "Krea streamed blocks are not directly indexable; load a resident transformer"
+                    .into(),
+            )),
+        }
+    }
+
+    /// Patch-embed an extra (control) latent through `img_in` (`[b, 16, H, W]` → `[b, img_len,
+    /// hidden]`), matching [`forward_pre_main`](Self::forward_pre_main) identically.
+    pub(crate) fn embed_latent(&self, latent: &Tensor) -> Result<Tensor> {
+        self.embed_image(latent)
+    }
+
+    /// Set the per-block joint-attention scores budget on the resident single-stream stack — the
+    /// Krea control **activation-chunking rung** (sc-11745). The load default (`ATTN_SCORES_BUDGET`)
+    /// leaves the forward unchunked at ≤1024²; the fit-gate lowers it to [`KREA_ATTN_CHUNK_BUDGET`]
+    /// on constrained cards. Idempotent; call before the sampler loop.
+    pub fn set_attention_budget(&mut self, budget: usize) {
+        self.attn_budget = budget;
+        if let TransformerBlocks::Resident(blocks) = &mut self.blocks {
+            for blk in blocks {
+                blk.set_attention_budget(budget);
+            }
+        }
+    }
+
+    /// Configured joint-attention scores element budget used by [`forward`](Self::forward) and
+    /// [`forward_edit`](Self::forward_edit).
+    pub fn attention_budget(&self) -> usize {
+        self.attn_budget
     }
 
     fn rope_tables(
@@ -778,7 +1303,7 @@ impl Krea2Transformer {
             latent,
             timestep,
             context,
-            candle_gen::ATTN_SCORES_BUDGET,
+            self.attn_budget,
             DEFAULT_TRANSFORMER_WINDOW,
             &candle_gen::gen_core::CancelFlag::default(),
         )
@@ -903,7 +1428,9 @@ impl Krea2Transformer {
         let cfg = &self.cfg;
         let p = cfg.patch_size;
         let attention_plan = request_attention_plan(attention_scores_budget, cancel);
-        let _int8 = self.int8_scope();
+        let _int8 = (!candle_gen::op_mode::is_composable_mode())
+            .then(|| self.int8_scope())
+            .flatten();
         let perturb = |index: usize| {
             perturbed_layers
                 .binary_search(&(index as u32))
@@ -1029,7 +1556,7 @@ impl Krea2Transformer {
             timestep,
             context,
             refs,
-            candle_gen::ATTN_SCORES_BUDGET,
+            self.attn_budget,
             &candle_gen::gen_core::CancelFlag::default(),
         )
         .map_err(|error| match error {
@@ -1107,7 +1634,9 @@ impl Krea2Transformer {
         let cfg = &self.cfg;
         let p = cfg.patch_size;
         let attention_plan = request_attention_plan(attention_scores_budget, cancel);
-        let _int8 = self.int8_scope();
+        let _int8 = (!candle_gen::op_mode::is_composable_mode())
+            .then(|| self.int8_scope())
+            .flatten();
         let target_offset = prepared.cap_len + prepared.refs.len() * prepared.img_len;
 
         // Target image tokens change per denoise step; text/reference tokens were prepared once.
@@ -1174,6 +1703,27 @@ impl Krea2Transformer {
     }
 }
 
+impl AdaptLoraHost for Krea2Transformer {
+    /// Visit ONLY the resident single-stream attention targets (`transformer_blocks.{i}.attn.{to_q,
+    /// to_k,to_v,to_out.0}`) in exact install order — matching the historical training surface
+    /// ([`KREA_ATTN_TARGETS`], disjoint from [`crate::adapters::AdditiveDit`]). Refuses streamed
+    /// trunks and non-`Adapt` projections with a typed error.
+    fn visit_adapt_lora_mut(
+        &mut self,
+        f: &mut dyn FnMut(&str, &mut AdaptLinear) -> candle_gen::Result<()>,
+    ) -> candle_gen::Result<()> {
+        let TransformerBlocks::Resident(blocks) = &mut self.blocks else {
+            return Err(candle_gen::CandleError::Msg(
+                "Krea streamed blocks cannot host trainable LoRA/LoKr adapters".into(),
+            ));
+        };
+        for (i, blk) in blocks.iter_mut().enumerate() {
+            blk.visit_trainable_attn_mut(&format!("transformer_blocks.{i}"), f)?;
+        }
+        Ok(())
+    }
+}
+
 impl crate::adapters::AdditiveDit for Krea2Transformer {
     /// The txt2img adapter surface: per-block attention + SwiGLU FFN (via the inner
     /// [`Self::visit_adaptable_mut`]) PLUS the front-end + final leaves (sc-11720 wide surface). The
@@ -1183,6 +1733,8 @@ impl crate::adapters::AdditiveDit for Krea2Transformer {
         &mut self,
         f: &mut dyn FnMut(&str, &mut dyn crate::adapters::AdditiveProj) -> candle_gen::Result<()>,
     ) -> candle_gen::Result<()> {
+        self.lifecycle = Arc::new(());
+        self.conditioning_preparable = false;
         self.visit_adaptable_mut(&mut |path, a| f(path, a))?;
         for (path, proj) in [
             ("img_in", &mut self.img_in),
@@ -1218,8 +1770,6 @@ impl crate::adapters::AdditiveDit for Krea2Transformer {
 /// Reference `temb`: `freqs = exp(−ln(1e4)·arange(half)/half)`, `args = (timestep·1e3)·freqs`,
 /// `concat([cos, sin], −1)` (cos-first). `timestep`: `[b]` → `[b, 1, dim]` (a per-sample vector that
 /// broadcasts over the sequence). Built in f32 (the reference upcasts).
-///
-/// `pub(crate)` so the trainable DiT ([`crate::train_dit`]) shares the exact embedding (parity).
 pub(crate) fn temb(timestep: &Tensor, dim: usize, _device: &Device) -> Result<Tensor> {
     candle_gen::timestep::timestep_sincos_with_spec(
         timestep,
@@ -1231,16 +1781,12 @@ pub(crate) fn temb(timestep: &Tensor, dim: usize, _device: &Device) -> Result<Te
 
 /// Reference `rearrange("b c (h ph) (w pw) -> b (h w) (c ph pw)")`: `[b, C, H, W] →
 /// [b, (H/p)(W/p), C·p·p]` with **channel-major** patch flattening (NOT boogu's `(ph pw c)`).
-///
-/// `pub(crate)` so the trainable DiT ([`crate::train_dit`]) patchifies identically.
 pub(crate) fn patchify(latent: &Tensor, p: usize) -> Result<Tensor> {
     candle_gen::patchify::patchify_2d(latent, p, candle_gen::patchify::PatchOrder::ChannelFirst)
 }
 
 /// Inverse of [`patchify`] (`"b (h w) (c ph pw) -> b c (h ph) (w pw)"`): `[b, (h)(w), C·p·p] →
 /// [b, C, h·p, w·p]`.
-///
-/// `pub(crate)` so the trainable DiT ([`crate::train_dit`]) unpatchifies identically.
 pub(crate) fn unpatchify(
     tokens: &Tensor,
     ht: usize,
@@ -1953,5 +2499,731 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::edit_forward_honors_the_cancel_flag_per_block");
+    }
+
+    #[test]
+    fn imported_control_quantizes_trunk_and_text_fusion_but_keeps_global_leaves_dense() {
+        use candle_gen::gen_core::Quant;
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, path, mut cfg) = crate::testfix::tiny_native_transformer_fixture(&tmp);
+        // Keep GGUF block boundaries valid in this deliberately tiny transformer.
+        cfg.intermediate_size = 32;
+        cfg.text_intermediate_size = 32;
+        let mut tensors = candle_gen::candle_core::safetensors::load(&path, &Device::Cpu).unwrap();
+        for prefix in [
+            "transformer_blocks.0",
+            "text_fusion.layerwise_blocks.0",
+            "text_fusion.refiner_blocks.0",
+        ] {
+            for leaf in ["gate", "up", "down"] {
+                let native = crate::loader::convrot_diffusers_to_native(&format!(
+                    "{prefix}.ff.{leaf}.weight"
+                ))
+                .unwrap();
+                tensors.insert(
+                    format!("model.diffusion_model.{native}"),
+                    Tensor::zeros((32, 32), DType::F32, &Device::Cpu).unwrap(),
+                );
+            }
+        }
+        candle_gen::candle_core::safetensors::save(&tensors, &path).unwrap();
+        for quant in [Quant::Q4, Quant::Q8] {
+            let (dit, native_nvfp4) = crate::control_provider::load_control_native_dit(
+                &candle_gen::gen_core::PinnedWeightsFile::pin(&path).unwrap(),
+                &cfg,
+                &[],
+                Some(quant),
+                &Device::Cpu,
+                &candle_gen::gen_core::CheckpointFactsSink::new(),
+            )
+            .unwrap();
+            assert!(!native_nvfp4);
+            let block = &dit.blocks().unwrap()[0];
+            for (name, projection) in block
+                .projections("transformer_blocks.0")
+                .into_iter()
+                .chain(dit.text_fusion.projections())
+            {
+                assert!(projection.is_packed(), "{quant:?} {name} stays packed");
+            }
+            for projection in [
+                &dit.img_in,
+                &dit.time_embed_l1,
+                &dit.time_embed_l2,
+                &dit.time_mod_proj,
+                &dit.txt_in_l1,
+                &dit.txt_in_l2,
+                &dit.final_linear,
+            ] {
+                assert!(
+                    projection.is_dense(),
+                    "global leaves follow generation's dense floor"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn imported_control_refuses_requantizing_native_nvfp4() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, cfg) = crate::testfix::tiny_native_nvfp4_fixture(&tmp);
+        for quant in [
+            candle_gen::gen_core::Quant::Q4,
+            candle_gen::gen_core::Quant::Q8,
+        ] {
+            let error = crate::control_provider::load_control_native_dit(
+                &candle_gen::gen_core::PinnedWeightsFile::pin(&path).unwrap(),
+                &cfg,
+                &[],
+                Some(quant),
+                &Device::Cpu,
+                &candle_gen::gen_core::CheckpointFactsSink::new(),
+            )
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(error.contains("cannot be requantized"), "{error}");
+        }
+    }
+
+    #[test]
+    fn native_nvfp4_control_constructor_consumes_packed_rows_across_the_transformer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (path, cfg) = crate::testfix::tiny_native_nvfp4_fixture(&tmp);
+        let weights = crate::loader::Weights::from_native_file_forcing_packed_nvfp4(
+            &path,
+            &Device::Cpu,
+            DType::F32,
+            crate::native_mapping::DeclaredLogicalShapes::FromConfig(&cfg),
+        )
+        .unwrap();
+        let dit = Krea2Transformer::load_inference(&weights, &cfg).unwrap();
+        let report = dit.nvfp4_report();
+        assert_eq!(
+            report.n_quantized, 3,
+            "attention, FFN, and text-fusion rows use the planned loader"
+        );
+        assert_eq!(
+            report.dequant_bf16, 3,
+            "CPU construction retains the honest hardware fallback"
+        );
+        assert_eq!(report.fp4_lit, 0);
+        let error = Krea2Transformer::load_dense(&weights, &cfg)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("packed-native"),
+            "training must not silently consume native inference rows: {error}"
+        );
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn frozen_caption_lifecycle_and_live_input_guard() {
+        use crate::adapters::AdditiveDit;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut dit, cfg, _) = crate::testfix::tiny_dit(&tmp);
+        let (latent, cap, _) = crate::testfix::tiny_batch(&cfg);
+        let context = cap.unsqueeze(0).unwrap();
+        let t = Tensor::from_vec(vec![0.5_f32], 1, &Device::Cpu).unwrap();
+        let prepared = dit.prepare_caption(&context).unwrap().unwrap();
+        assert_eq!(dit.caption_projection_calls.load(Ordering::Relaxed), 1);
+        for _ in 0..2 {
+            let (got, _) = dit
+                .forward_pre_main_caption(&latent, &t, &prepared)
+                .unwrap();
+            let (reference, _) = dit.forward_pre_main(&latent, &t, &context).unwrap();
+            let delta = (&got - &reference)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max_all()
+                .unwrap()
+                .to_vec0::<f32>()
+                .unwrap();
+            assert_eq!(delta, 0.0);
+        }
+        assert_eq!(
+            dit.caption_projection_calls.load(Ordering::Relaxed),
+            3,
+            "prepared calls never reproject"
+        );
+        let changed = (&context + 0.1).unwrap();
+        let changed = dit.prepare_caption(&changed).unwrap().unwrap();
+        assert!(
+            (&changed.context - &prepared.context)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max_all()
+                .unwrap()
+                .to_vec0::<f32>()
+                .unwrap()
+                > 0.0
+        );
+
+        // Geometry lives in the existing bucket-keyed RopeCache, independently of text.
+        let channels = cfg.in_channels / (cfg.patch_size * cfg.patch_size);
+        let other_bucket = Tensor::zeros((1, channels, 6, 4), DType::F32, &Device::Cpu).unwrap();
+        let (_, geometry) = dit
+            .forward_pre_main_caption(&other_bucket, &t, &prepared)
+            .unwrap();
+        assert_eq!(
+            (geometry.ht, geometry.wt),
+            (6 / cfg.patch_size, 4 / cfg.patch_size)
+        );
+        let live = candle_gen::candle_core::Var::from_tensor(&context).unwrap();
+        assert!(
+            dit.prepare_caption(live.as_tensor()).unwrap().is_none(),
+            "tracked text cannot be detached"
+        );
+        let derived = (live.as_tensor() * 2.0).unwrap();
+        assert!(dit.prepare_caption(&derived).unwrap().is_none());
+
+        let tmp2 = tempfile::tempdir().unwrap();
+        let (other, _, _) = crate::testfix::tiny_dit(&tmp2);
+        assert!(other
+            .forward_pre_main_caption(&latent, &t, &prepared)
+            .is_err());
+        let mut wrong_dtype = prepared.clone();
+        wrong_dtype.context = wrong_dtype.context.to_dtype(DType::BF16).unwrap();
+        assert!(dit
+            .forward_pre_main_caption(&latent, &t, &wrong_dtype)
+            .is_err());
+
+        // An additive install/fold visit can change text weights or target ownership.
+        // Reject all previous state and keep future text execution live conservatively.
+        let mut factors = None;
+        dit.visit_additive(&mut |path, projection| {
+            if path == "txt_in.linear_2" {
+                let (out, input) = projection.out_in();
+                let a = candle_gen::candle_core::Var::from_tensor(&Tensor::randn(
+                    0_f32,
+                    0.1_f32,
+                    (input, 2),
+                    &Device::Cpu,
+                )?)?;
+                let b = candle_gen::candle_core::Var::from_tensor(&Tensor::randn(
+                    0_f32,
+                    0.1_f32,
+                    (2, out),
+                    &Device::Cpu,
+                )?)?;
+                projection.add_lora(a.as_tensor().clone(), b.as_tensor().clone(), 1.0)?;
+                factors = Some((a, b));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(dit
+            .forward_pre_main_caption(&latent, &t, &prepared)
+            .is_err());
+        assert!(dit.prepare_caption(&context).unwrap().is_none());
+        let (a, b) = factors.expect("actual text target installed");
+        let before = dit.project_caption(&context).unwrap();
+        let grads = before.sum_all().unwrap().backward().unwrap();
+        for factor in [&a, &b] {
+            assert!(
+                grads
+                    .get(factor.as_tensor())
+                    .unwrap()
+                    .abs()
+                    .unwrap()
+                    .max_all()
+                    .unwrap()
+                    .to_vec0::<f32>()
+                    .unwrap()
+                    > 0.0
+            );
+        }
+        // Optimizer mutation bypasses model visitation; admission remains disabled.
+        b.set(&(b.as_tensor() + 0.1).unwrap()).unwrap();
+        assert!(dit.prepare_caption(&context).unwrap().is_none());
+        let after = dit.project_caption(&context).unwrap();
+        assert!(
+            (&before - &after)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max_all()
+                .unwrap()
+                .to_vec0::<f32>()
+                .unwrap()
+                > 0.0
+        );
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::frozen_caption_lifecycle_and_live_input_guard");
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn prepared_control_accepts_a_normalizable_sampler_dtype_and_binds_model_dtype() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dit, cfg, _) = crate::testfix::tiny_dit(&tmp);
+        let latent_ch = cfg.in_channels / (cfg.patch_size * cfg.patch_size);
+        let latent = crate::testfix::rnd(&[1, latent_ch, 4, 4])
+            .to_dtype(DType::BF16)
+            .unwrap();
+        let control = crate::testfix::rnd(&[1, latent_ch, 4, 4])
+            .to_dtype(DType::BF16)
+            .unwrap();
+        let context = crate::testfix::rnd(&[1, 3, cfg.num_text_layers, cfg.text_hidden_dim]);
+        let timestep = Tensor::from_vec(vec![0.5_f32], 1, &Device::Cpu).unwrap();
+
+        let (expected, _) = dit
+            .forward_pre_main(&latent, &timestep, &context)
+            .expect("the base control seam normalizes the sampler dtype");
+        let prepared = dit
+            .prepare_control_conditioning(&context, &control)
+            .unwrap();
+        let (got, _) = dit
+            .forward_pre_main_prepared(&latent, &timestep, &prepared)
+            .expect("prepared control accepts the same normalizable sampler dtype");
+        let max = (&got - &expected)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .to_vec0::<f32>()
+            .unwrap();
+        assert_eq!(max, 0.0, "mixed-dtype prepared control parity");
+
+        let mut wrong_model = dit
+            .prepare_control_conditioning(&context, &control)
+            .unwrap();
+        wrong_model.dtype = DType::BF16;
+        let error = match dit.forward_pre_main_prepared(&latent, &timestep, &wrong_model) {
+            Ok(_) => panic!("prepared control dtype must stay bound to the model"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, candle_gen::CandleError::Msg(ref message) if message.contains("prepared conditioning request identity")),
+            "expected control model-identity rejection, got {error:?}"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::prepared_control_accepts_a_normalizable_sampler_dtype_and_binds_model_dtype");
+    }
+
+    /// sc-18477: the dense/training and inference constructors expose the identical canonical
+    /// adapter surface, including native Krea's `tproj.1` target after it normalizes to
+    /// `time_mod_proj`.
+    #[test]
+    fn control_adapter_surface_matches_base_and_installs_native_time_mod_projection() {
+        use crate::adapters::{install_additive, AdditiveDit};
+        use candle_gen::gen_core::{AdapterKind, AdapterSpec};
+
+        let dev = Device::Cpu;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut control, cfg, weights_path) = crate::testfix::tiny_dit(&tmp);
+        let weights = Weights::from_file(&weights_path, &dev, DType::F32).unwrap();
+        let mut base = Krea2Transformer::load(&weights, &cfg).unwrap();
+
+        let surface = |dit: &mut dyn AdditiveDit| {
+            let mut paths = Vec::new();
+            dit.visit_additive(&mut |path, _| {
+                paths.push(path.to_string());
+                Ok(())
+            })
+            .unwrap();
+            paths.sort();
+            paths
+        };
+        let base_surface = surface(&mut base);
+        let control_surface = surface(&mut control);
+        assert_eq!(
+            control_surface, base_surface,
+            "strict-control and base DiTs must expose identical adapter targets"
+        );
+        assert_eq!(
+            control_surface
+                .iter()
+                .filter(|path| path.as_str() == "time_mod_proj")
+                .count(),
+            1,
+            "canonical time_mod_proj must be visited exactly once"
+        );
+
+        let adapter_path = tmp.path().join("native-time-mod-and-img-in.safetensors");
+        let adapter = std::collections::HashMap::from([
+            (
+                "first.lora_A.weight".to_string(),
+                Tensor::ones((1, cfg.in_channels), DType::F32, &dev).unwrap(),
+            ),
+            (
+                "first.lora_B.weight".to_string(),
+                Tensor::ones((cfg.hidden_size, 1), DType::F32, &dev).unwrap(),
+            ),
+            (
+                "tproj.1.lora_A.weight".to_string(),
+                Tensor::ones((1, cfg.hidden_size), DType::F32, &dev).unwrap(),
+            ),
+            (
+                "tproj.1.lora_B.weight".to_string(),
+                Tensor::ones((cfg.time_mod_dim(), 1), DType::F32, &dev).unwrap(),
+            ),
+        ]);
+        candle_gen::candle_core::safetensors::save(&adapter, &adapter_path).unwrap();
+        let specs = [AdapterSpec::new(adapter_path, 1.0, AdapterKind::Lora)];
+
+        let base_report = install_additive(&mut base, &specs, 0).unwrap();
+        let control_report = install_additive(&mut control, &specs, 0).unwrap();
+        for (lane, report) in [("base", base_report), ("strict-control", control_report)] {
+            assert_eq!(report.applied, 2, "{lane} must install both native targets");
+            assert!(
+                report.skipped_targets.is_empty(),
+                "{lane} silently dropped targets: {:?}",
+                report.skipped_targets
+            );
+            assert_eq!(report.skipped_keys, 0, "{lane} rejected adapter keys");
+        }
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn convrot_time_mod_projection_is_exposed_to_additive_adapter_walk() {
+        use crate::adapters::AdditiveProj;
+
+        let dev = Device::new_cuda(0).unwrap();
+        let canonical = Tensor::ones((16, 64), DType::F32, &dev).unwrap();
+        let rotation = candle_gen::quant::regular_hadamard(64, &dev).unwrap();
+        let rotated = candle_gen::quant::convrot_rotate(&canonical, &rotation).unwrap();
+        let parts = candle_gen::quant::quantize_weight_int8_per_channel(&rotated).unwrap();
+        let mut projection = QLinear::convrot_int8(parts.q, parts.scale, 64, None, &dev).unwrap();
+        let x = Tensor::ones((1, 64), DType::F32, &dev).unwrap();
+        let bare = projection.forward(&x).unwrap();
+        let mut visited = 0usize;
+        if let Some(host) = projection.as_additive_mut() {
+            host.add_lora(
+                Tensor::ones((64, 1), DType::F32, &dev).unwrap(),
+                Tensor::ones((1, 16), DType::F32, &dev).unwrap(),
+                0.5,
+            )
+            .unwrap();
+            visited += 1;
+        }
+        let adapted = projection.forward(&x).unwrap();
+        let shift = (adapted - bare)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert_eq!(
+            visited, 1,
+            "strict-control ConvRot host must be visited once"
+        );
+        assert!(shift > 1e-4, "visited ConvRot host must apply its residual");
+        assert!(
+            projection.is_convrot_int8(),
+            "adapter must preserve the int8 base"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::convrot_time_mod_projection_is_exposed_to_additive_adapter_walk");
+    }
+
+    #[test]
+    fn control_rope_cache_builds_once_and_matches_fresh_tables() -> Result<()> {
+        use std::cell::Cell;
+
+        let dev = Device::Cpu;
+        let key = (3usize, 2usize, 2usize);
+        let axes = [4usize, 6usize, 6usize];
+        let cache: RopeCache<(usize, usize, usize), (Tensor, Tensor)> =
+            RopeCache::new(ROPE_CACHE_CAP);
+        let builds = Cell::new(0usize);
+        let build = || {
+            builds.set(builds.get() + 1);
+            Ok::<_, candle_gen::candle_core::Error>(
+                RopeTables::build_t2i(key.0, key.1, key.2, axes, 1000.0, &dev)?.joint(),
+            )
+        };
+
+        let first = cache.get_or_build(key, build)?;
+        let second = cache.get_or_build(key, build)?;
+        let fresh = RopeTables::build_t2i(key.0, key.1, key.2, axes, 1000.0, &dev)?.joint();
+
+        assert_eq!(builds.get(), 1, "fixed denoise geometry must build once");
+        assert_eq!(
+            first.0.flatten_all()?.to_vec1::<f32>()?,
+            fresh.0.flatten_all()?.to_vec1::<f32>()?
+        );
+        assert_eq!(
+            first.1.flatten_all()?.to_vec1::<f32>()?,
+            fresh.1.flatten_all()?.to_vec1::<f32>()?
+        );
+        assert_eq!(
+            second.0.flatten_all()?.to_vec1::<f32>()?,
+            first.0.flatten_all()?.to_vec1::<f32>()?
+        );
+        Ok(())
+    }
+
+    /// Permanent M4 proof test for the unified `Krea2Transformer` training graph:
+    /// (a) verifies exact trainable parameter names/shapes/order, streamed refusal on `AdaptLoraHost`,
+    ///     and unchanged frozen base weights after 2 AdamW steps,
+    /// (b) verifies dense vs gradient-checkpointed 2-step gradient and parameter update parity,
+    /// (c) verifies checkpoint save/resume after step 1 matches uninterrupted step-2 execution.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn m4_unified_graph_two_step_update_and_resume_parity() {
+        use candle_gen::gen_core::train::TrainingConfig;
+        use candle_gen::op_mode::{with_op_mode, OpMode};
+        use candle_gen::train::checkpoint::{load_resume, save_resume};
+        use candle_gen::train::flow_match::{build_batch, weighted_velocity_loss};
+        use candle_gen::train::gradient_checkpoint::checkpointed_backward;
+        use candle_gen::train::lora::build_adapt_lora_targets;
+        use candle_gen::train::optim::{clip_grad_norm, TrainOptimizer};
+        use rand::{rngs::StdRng, SeedableRng};
+
+        let dev = Device::Cpu;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut rng = StdRng::seed_from_u64(698_901);
+        let (mut dense_dit, cfg, weights_path) = crate::testfix::tiny_dit_layers(&tmp, 2);
+        let weights = Weights::from_file(&weights_path, &dev, DType::F32).unwrap();
+        let mut ckpt_dit = Krea2Transformer::load_dense(&weights, &cfg).unwrap();
+
+        // Streamed trunks must be refused with a typed error by `AdaptLoraHost`.
+        let mut streamed = Krea2Transformer::load_block_streamed(Arc::new(weights), &cfg).unwrap();
+        let suffixes: Vec<String> = KREA_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
+        assert!(
+            build_adapt_lora_targets(&mut streamed, &suffixes, 4, 8.0, 17, &dev).is_err(),
+            "streamed trunk must refuse trainable LoRA install"
+        );
+        assert!(streamed.blocks().is_err());
+
+        let snapshot_bases = |dit: &Krea2Transformer| -> Vec<(String, Vec<f32>)> {
+            let mut out = Vec::new();
+            for (name, proj) in dit.planned_projections() {
+                if let QLinear::Adapt(a) = proj {
+                    if let Some(lin) = a.dense_base() {
+                        out.push((
+                            name,
+                            lin.weight()
+                                .flatten_all()
+                                .unwrap()
+                                .to_vec1::<f32>()
+                                .unwrap(),
+                        ));
+                    }
+                }
+            }
+            out
+        };
+        let base_before = snapshot_bases(&dense_dit);
+        assert!(!base_before.is_empty());
+
+        let dense_set =
+            build_adapt_lora_targets(&mut dense_dit, &suffixes, 4, 8.0, 17, &dev).unwrap();
+        let ckpt_set =
+            build_adapt_lora_targets(&mut ckpt_dit, &suffixes, 4, 8.0, 17, &dev).unwrap();
+
+        let expected_names: Vec<String> = (0..cfg.num_layers)
+            .flat_map(|i| {
+                KREA_ATTN_TARGETS.iter().flat_map(move |leaf| {
+                    [
+                        format!("transformer_blocks.{i}.attn.{leaf}.lora_A.weight"),
+                        format!("transformer_blocks.{i}.attn.{leaf}.lora_B.weight"),
+                    ]
+                })
+            })
+            .collect();
+        let got_names: Vec<String> = dense_set.named_vars().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(got_names, expected_names, "trainable PEFT names and order");
+
+        let max_abs = |a: &Tensor, b: &Tensor| -> f32 {
+            (a - b)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max_all()
+                .unwrap()
+                .to_vec0::<f32>()
+                .unwrap()
+        };
+
+        let (x0, cap, noise1) = crate::testfix::tiny_batch_seeded(&cfg, &mut rng);
+        let (_, _, noise2) = crate::testfix::tiny_batch_seeded(&cfg, &mut rng);
+        let ctx = cap.unsqueeze(0).unwrap();
+
+        dense_dit.prepare_training_projections().unwrap();
+        ckpt_dit.prepare_training_projections().unwrap();
+
+        let run_step = |dit: &Krea2Transformer,
+                        vars: &[candle_gen::candle_core::Var],
+                        noise: &Tensor,
+                        sigma: f32,
+                        use_ckpt: bool|
+         -> (f32, candle_gen::candle_core::backprop::GradStore) {
+            with_op_mode(OpMode::Composable, || {
+                let (xt, target) = build_batch(&x0, noise, sigma as f64).unwrap();
+                let t = Tensor::from_vec(vec![sigma], (1,), &dev).unwrap();
+                let (c, mctx) = dit.forward_pre_main(&xt, &t, &ctx).unwrap();
+                if use_ckpt {
+                    let mut segs = dit.main_layer_segments(&mctx).unwrap();
+                    let target_owned = target.clone();
+                    let mctx_ref = &mctx;
+                    segs.push(Box::new(move |st: &[Tensor]| {
+                        let v = dit.velocity_out(&st[0], mctx_ref)?;
+                        let loss = weighted_velocity_loss(&v, &target_owned, None, false)
+                            .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+                        Ok(vec![loss])
+                    }));
+                    let cd = c.detach();
+                    checkpointed_backward(&segs, std::slice::from_ref(&cd), vars).unwrap()
+                } else {
+                    let v = dit.forward_main(c, &mctx).unwrap();
+                    let loss = weighted_velocity_loss(&v, &target, None, false).unwrap();
+                    let lv = loss.to_scalar::<f32>().unwrap();
+                    let g = loss.backward().unwrap();
+                    (lv, g)
+                }
+            })
+        };
+
+        let mut opt_dense =
+            TrainOptimizer::from_config("adamw", dense_set.vars.clone(), 1e-2, 0.01).unwrap();
+        let mut opt_ckpt =
+            TrainOptimizer::from_config("adamw", ckpt_set.vars.clone(), 1e-2, 0.01).unwrap();
+
+        let train_cfg = TrainingConfig {
+            rank: 4,
+            alpha: 8.0,
+            learning_rate: 1e-2,
+            weight_decay: 0.01,
+            optimizer: "adamw".into(),
+            ..TrainingConfig::default()
+        };
+        let resume_dir = tmp.path().join("resume");
+        let fp = "m4-krea-unified-fp";
+        let mut resume_path = None;
+
+        let initial_params: Vec<Tensor> = dense_set
+            .vars
+            .iter()
+            .map(|v| v.as_tensor().copy().unwrap())
+            .collect();
+
+        for (step_idx, (sigma, noise)) in [(0.4_f32, &noise1), (0.7_f32, &noise2)]
+            .into_iter()
+            .enumerate()
+        {
+            let (l_dense, mut g_dense) = run_step(&dense_dit, &dense_set.vars, noise, sigma, false);
+            let (l_ckpt, mut g_ckpt) = run_step(&ckpt_dit, &ckpt_set.vars, noise, sigma, true);
+            assert!(
+                (l_dense - l_ckpt).abs() < 1e-5,
+                "step {step_idx} dense vs ckpt loss: {l_dense} vs {l_ckpt}"
+            );
+            for (dv, cv) in dense_set.vars.iter().zip(ckpt_set.vars.iter()) {
+                let diff = max_abs(
+                    g_dense.get(dv.as_tensor()).unwrap(),
+                    g_ckpt.get(cv.as_tensor()).unwrap(),
+                );
+                assert!(
+                    diff < 1e-5,
+                    "step {step_idx} dense vs ckpt grad diff {diff}"
+                );
+            }
+            clip_grad_norm(&mut g_dense, &dense_set.vars, 1.0).unwrap();
+            clip_grad_norm(&mut g_ckpt, &ckpt_set.vars, 1.0).unwrap();
+            opt_dense.step(&g_dense).unwrap();
+            opt_ckpt.step(&g_ckpt).unwrap();
+
+            for (dv, cv) in dense_set.vars.iter().zip(ckpt_set.vars.iter()) {
+                let diff = max_abs(dv.as_tensor(), cv.as_tensor());
+                assert!(
+                    diff < 1e-5,
+                    "step {step_idx} dense vs ckpt param diff {diff}"
+                );
+            }
+
+            if step_idx == 0 {
+                resume_path = Some(
+                    save_resume(
+                        &resume_dir,
+                        "step1",
+                        1,
+                        1,
+                        &opt_dense,
+                        &dense_set,
+                        &train_cfg,
+                        fp,
+                    )
+                    .unwrap(),
+                );
+            }
+        }
+
+        // Verify trainable parameters actually updated.
+        let max_update_delta = dense_set
+            .vars
+            .iter()
+            .zip(initial_params.iter())
+            .map(|(cur, init)| max_abs(cur.as_tensor(), init))
+            .fold(0f32, f32::max);
+        assert!(
+            max_update_delta > 1e-4,
+            "trainable params must move after 2 AdamW steps: {max_update_delta}"
+        );
+
+        // Verify frozen base weights are untouched.
+        let base_after = snapshot_bases(&dense_dit);
+        assert_eq!(base_before.len(), base_after.len());
+        for ((n0, w0), (n1, w1)) in base_before.iter().zip(base_after.iter()) {
+            assert_eq!(n0, n1);
+            assert_eq!(w0, w1, "frozen base weight `{n0}` must remain unchanged");
+        }
+
+        // Checkpoint save/resume after step 1 -> step 2 matches uninterrupted 2-step execution.
+        let fresh_weights = Weights::from_file(&weights_path, &dev, DType::F32).unwrap();
+        let mut resumed_dit = Krea2Transformer::load_dense(&fresh_weights, &cfg).unwrap();
+        let resumed_set =
+            build_adapt_lora_targets(&mut resumed_dit, &suffixes, 4, 8.0, 99, &dev).unwrap();
+        let mut resumed_opt =
+            TrainOptimizer::from_config("adamw", resumed_set.vars.clone(), 1e-2, 0.01).unwrap();
+        let meta = load_resume(
+            resume_path.as_ref().unwrap(),
+            &mut resumed_opt,
+            &resumed_set,
+            &train_cfg,
+            fp,
+        )
+        .unwrap();
+        assert_eq!(meta.step, 1);
+        resumed_dit.prepare_training_projections().unwrap();
+        let (_l_res, mut g_res) = run_step(&resumed_dit, &resumed_set.vars, &noise2, 0.7, false);
+        clip_grad_norm(&mut g_res, &resumed_set.vars, 1.0).unwrap();
+        resumed_opt.step(&g_res).unwrap();
+
+        for (dv, rv) in dense_set.vars.iter().zip(resumed_set.vars.iter()) {
+            let diff = max_abs(dv.as_tensor(), rv.as_tensor());
+            assert!(diff < 1e-6, "resume vs uninterrupted param diff {diff}");
+        }
+
+        let (xt0, _) = build_batch(&x0, &noise1, 0.4).unwrap();
+        let t0 = Tensor::from_vec(vec![0.4_f32], (1,), &dev).unwrap();
+        let v_uninterrupted = with_op_mode(OpMode::Composable, || {
+            let (c, mctx) = dense_dit.forward_pre_main(&xt0, &t0, &ctx).unwrap();
+            dense_dit.forward_main(c, &mctx).unwrap()
+        });
+        let v_resumed = with_op_mode(OpMode::Composable, || {
+            let (c, mctx) = resumed_dit.forward_pre_main(&xt0, &t0, &ctx).unwrap();
+            resumed_dit.forward_main(c, &mctx).unwrap()
+        });
+        let fwd_diff = max_abs(&v_uninterrupted, &v_resumed);
+        assert!(
+            fwd_diff < 1e-6,
+            "resume vs uninterrupted fwd diff {fwd_diff}"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::m4_unified_graph_two_step_update_and_resume_parity");
     }
 }

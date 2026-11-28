@@ -839,6 +839,55 @@ pub trait AdaptLoraHost {
     ) -> Result<()>;
 }
 
+/// Unified mutable reference to either a [`LoraHost`] (`LoraLinear`-backed) or an
+/// [`AdaptLoraHost`] (`AdaptLinear`-backed shared inference graph). Used by the shared flow-match
+/// trainer driver so trainers migrate directly onto their inference transformers without
+/// duplicating models into `LoraLinear`-only copies (`SW-6989`).
+pub enum TrainAdapterHostRef<'a> {
+    Lora(&'a mut dyn LoraHost),
+    Adapt(&'a mut dyn AdaptLoraHost),
+}
+
+impl TrainAdapterHostRef<'_> {
+    /// Freeze all trainable adapters on the host for a graph-free preview render.
+    pub fn freeze_adapters(&mut self) -> Result<()> {
+        match self {
+            TrainAdapterHostRef::Lora(host) => host.visit_lora_mut(&mut |ll| {
+                ll.freeze_adapter();
+                Ok(())
+            }),
+            TrainAdapterHostRef::Adapt(host) => freeze_adapt_adapters(*host),
+        }
+    }
+
+    /// Restore live `Var`-backed trainable adapters on the host after a preview render.
+    pub fn thaw_adapters(&mut self) -> Result<()> {
+        match self {
+            TrainAdapterHostRef::Lora(host) => host.visit_lora_mut(&mut |ll| {
+                ll.thaw_adapter();
+                Ok(())
+            }),
+            TrainAdapterHostRef::Adapt(host) => thaw_adapt_adapters(*host),
+        }
+    }
+}
+
+/// Freeze every trainable LoRA/LoKr adapter on an [`AdaptLoraHost`] for graph-free preview renders.
+pub fn freeze_adapt_adapters(host: &mut dyn AdaptLoraHost) -> Result<()> {
+    host.visit_adapt_lora_mut(&mut |_path, lin| {
+        lin.set_trainable_frozen(true);
+        Ok(())
+    })
+}
+
+/// Restore every trainable LoRA/LoKr adapter on an [`AdaptLoraHost`] after a preview render.
+pub fn thaw_adapt_adapters(host: &mut dyn AdaptLoraHost) -> Result<()> {
+    host.visit_adapt_lora_mut(&mut |_path, lin| {
+        lin.set_trainable_frozen(false);
+        Ok(())
+    })
+}
+
 /// One installed target: its PEFT path plus the trainer-owned factor `Var`s keyed by their save-key
 /// suffix (e.g. `("lora_A.weight", a)` / `("lokr_w1", w1)`). The same `Var`s are flattened into
 /// [`LoraSet::vars`] for the optimizer; here they carry the suffix the checkpoint writer needs.

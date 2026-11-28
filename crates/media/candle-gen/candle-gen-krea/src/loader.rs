@@ -770,16 +770,6 @@ impl Weights {
         self
     }
 
-    /// Whether this native checkpoint carries prepacked ComfyUI Kitchen NVFP4 projection triplets.
-    pub(crate) fn is_native_projection(&self, base: &str) -> bool {
-        let key = format!("{base}.weight");
-        !self.overlay_has(&key)
-            && self
-                .logical
-                .as_ref()
-                .is_some_and(|reader| reader.has_native_projection(&key))
-    }
-
     pub fn is_native_nvfp4(&self) -> bool {
         self.native_nvfp4
     }
@@ -1202,7 +1192,7 @@ impl Weights {
     /// `{base}.scales` sibling is present (and the weight is NOT adapter-merged into the overlay), the
     /// stored `{base}.weight` is u32 codes — casting them would reinterpret the bit-packed nibbles — so
     /// the dense grid is reconstructed from the packed triple ([`dequant_packed_base`], f32) and moved to
-    /// the component device/dtype. This lets the composable [`KreaTrainDit`](crate::KreaTrainDit) (the
+    /// the component device/dtype. This lets the unified [`Krea2Transformer`](crate::Krea2Transformer) (the
     /// control / train forward, which loads every projection via dense [`linear`], not the packed-detecting
     /// [`linear_detect`]) consume a packed base by dequantizing on load — the mergeable-base seam
     /// [`get_cpu_merge_base`](Self::get_cpu_merge_base) already uses, minus the CPU pin (spike:
@@ -2487,7 +2477,7 @@ mod tests {
     }
 
     /// **`linear()` dequantizes a packed tier instead of casting the u32 codes (sc-11727).** The
-    /// composable [`crate::KreaTrainDit`] (the control / train forward) loads every base projection
+    /// unified [`crate::Krea2Transformer`] (dense training path) loads every base projection
     /// through the dense [`linear`], NOT the packed-detecting [`linear_detect`]. On a packed q4/q8 tier
     /// `{base}.weight` is bit-packed u32 codes, so a plain cast would be garbage; `get_dense_or_dequant`
     /// reconstructs the affine grid from the packed triple. This is what lets the Krea pose-control lane
@@ -2792,14 +2782,17 @@ mod tests {
             "convrot online-rotation vs canonical cosine {cos:.5}"
         );
 
-        // SC-16453: the composable control DiT must select this same native ConvRot projection rather
-        // than handing the I8 tensor to its dense/adapter loader. This is the exact boundary the first
-        // real strict-pose probe exposed (`unsupported safetensor dtype I8`). Forward parity proves the
-        // wrapper retains the online rotation rather than merely carrying a ConvRot-looking enum tag.
-        let control =
-            crate::train_dit::lora_proj_packed(&w, "transformer_blocks.0.attn.to_q", false)?;
+        // SC-16453: the control-inference DiT (`Krea2Transformer::load_inference`) must select this
+        // same native ConvRot projection rather than handing the I8 tensor to a dense loader.
+        // Forward parity proves the wrapper retains the online rotation.
+        let control = linear_detect_planned(
+            &w,
+            "transformer_blocks.0.attn.to_q",
+            false,
+            &DitPlan::baseline(),
+        )?;
         assert!(
-            control.is_convrot(),
+            control.is_convrot_int8(),
             "the control-inference projection loader must preserve ConvRot identity"
         );
         let control_got = control.forward(&x)?.to_dtype(DType::F32)?;

@@ -4293,6 +4293,15 @@ def main() -> int:
                 "ExecPolicy structural guard violation (BACK-3 / DEC-6):\n  "
                 + "\n  ".join(exec_policy_violations)
             )
+        from check_no_duplicate_trainer_graphs import (
+            check as check_duplicate_trainer_graph_violations,
+        )
+        duplicate_trainer_violations = check_duplicate_trainer_graph_violations(ROOT)
+        if duplicate_trainer_violations:
+            fail(
+                "duplicate trainer graph structural guard violation (WGT-4 / DEC-6):\n  "
+                + "\n  ".join(duplicate_trainer_violations)
+            )
         check_memory_profile_ratchet(ROOT)
         check_cross_backend_geometry(metadata, ROOT)
     except (AssertionError, json.JSONDecodeError) as error:
@@ -4311,6 +4320,7 @@ def main() -> int:
         "registered providers use shared checkpoint/projection paths, "
         "all attention routes through AttentionOp, "
         "all eval/sync routes through ExecPolicy, "
+        "no duplicate trainer graph files, "
         "no new bespoke provider memory-strategy skeletons, "
         "no cross-backend geometry drift)"
     )
