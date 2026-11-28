@@ -15,13 +15,14 @@ use mlx_gen::driver::{
     run_mlx_driver_slices, DriverEvaluationKind, DriverRefusalReasons, DriverRunState,
     DriverStepInfo, DriverSupport, FamilyDriver, SliceInput, SliceSpec, StepHooks,
 };
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::gen_core::{self, BoundaryState};
 use mlx_gen::image::{decoded_to_image, resize_bicubic_u8};
 use mlx_gen::vae_tiling::accumulate_along_axis;
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Error, Image, Progress, Result};
 use mlx_rs::ops::{concatenate_axis, divide, multiply, subtract};
-use mlx_rs::transforms::eval;
 use mlx_rs::{random, Array, Dtype};
 
 use crate::config::DitConfig;
@@ -1416,7 +1417,7 @@ impl TileFoldAccumulator {
         .into_iter()
         .flatten()
         .collect();
-        eval(live)?;
+        MlxExecPolicy::new().materialize_all(live)?;
         Ok(())
     }
 
@@ -1491,7 +1492,8 @@ mod tests {
                 Some(a) => mlx_rs::ops::add(&a, &wpad)?,
                 None => wpad,
             });
-            eval([acc.as_ref().unwrap(), wsum.as_ref().unwrap()])?;
+            MlxExecPolicy::new()
+                .materialize_all([acc.as_ref().unwrap(), wsum.as_ref().unwrap()])?;
         }
         Ok(divide(acc.expect("≥1 tile"), wsum.expect("≥1 tile"))?)
     }
@@ -1802,7 +1804,7 @@ mod tests {
 
         let eval_all = |w: &Weights| {
             let arrays: Vec<&Array> = w.keys().map(|k| w.get(k).unwrap()).collect();
-            eval(arrays).unwrap();
+            MlxExecPolicy::new().materialize_all(arrays).unwrap();
         };
 
         clear_cache();

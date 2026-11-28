@@ -272,7 +272,10 @@ impl Wan {
             let (mask, mask_tokens) =
                 build_ti2v_mask(&pins, cfg.vae_z_dim, t_lat, h_lat, w_lat, cfg.patch_size);
             let latents = ti2v_blend_init(&z, &mask, &init_noise)?;
-            mlx_rs::transforms::eval([&latents, &z])?;
+            {
+                use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+                mlx_gen::exec_policy::MlxExecPolicy::new().materialize_all([&latents, &z])?;
+            }
             (latents, Some((z, mask, mask_tokens)))
         };
         // sc-12796: the TI2V/keyframe path above loads the z48 VAE **encoder** to encode the reference

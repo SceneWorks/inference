@@ -2034,9 +2034,12 @@ pub(super) fn dense_kernel_fp32_parity_errors() -> Result<Vec<f64>, String> {
         crate::primitives::attention::AttnMask::None,
     )
     .map_err(|error| format!("dense kernel parity dispatch: {error}"))?;
-    output
-        .eval()
-        .map_err(|error| format!("dense kernel parity evaluation: {error}"))?;
+    {
+        use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+        mlx_layers::exec_policy::MlxExecPolicy::new()
+            .materialize(&output)
+            .map_err(|error| format!("dense kernel parity evaluation: {error}"))?;
+    }
     // Stride-safe host read: a multi-row fused SDPA output is a transposed view (sc-20676).
     let actual = crate::primitives::nn::to_f32_host(&output)
         .map_err(|error| format!("dense kernel parity readback: {error}"))?;

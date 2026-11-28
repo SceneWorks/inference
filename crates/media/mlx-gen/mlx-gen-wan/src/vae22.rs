@@ -40,7 +40,7 @@ use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Error, LatentDecoder, Result};
 
 use crate::vae_common::{
-    contiguous, eval, last_t_axis, scalar, slice_axis, tile_decode_accumulate,
+    contiguous, last_t_axis, materialize, scalar, slice_axis, tile_decode_accumulate,
     validate_decoder_tiling, DeadStageBuffers, FeatCache,
 };
 
@@ -802,7 +802,7 @@ impl UpsampleBlock {
                     .transpose_axes(&[0, 1, 4, 2, 3, 5])?
                     .reshape(&[b, t * 2, h, w, c])?;
             }
-            eval(&x)?;
+            materialize(&x)?;
         }
         // Per-frame nearest-2× spatial upsample + 3×3 conv (C→C).
         let t = x.shape()[1];
@@ -1105,7 +1105,7 @@ impl Decoder3d {
         x = self.middle.0.forward(&x, DeadStageBuffers::Keep)?;
         x = self.middle.1.forward(&x)?;
         x = self.middle.2.forward(&x, DeadStageBuffers::Keep)?;
-        eval(&x)?;
+        materialize(&x)?;
         Ok(x)
     }
 
@@ -1489,6 +1489,7 @@ impl Wan22Vae {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vae_common::materialize as eval;
 
     #[test]
     fn rms_norm_last_matches_closed_form() {

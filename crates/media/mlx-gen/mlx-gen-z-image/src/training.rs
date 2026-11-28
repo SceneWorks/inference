@@ -40,6 +40,8 @@ use mlx_gen::train::tae::TinyDecoderConfig;
 // Re-export the `LoraTarget` that `build_lora_targets` returns so the crate's public surface is
 // unchanged (the host-generic factor machinery moved to `mlx_gen::train::lora` in sc-3045).
 use gen_core_train::canvas::canvas_crop;
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 pub use mlx_gen::train::lora::LoraTarget;
 use mlx_gen::train::loss::{prepared_subject_mask_weight, reduce_loss};
 use mlx_gen::train::subject_mask::PreparedSubjectMask;
@@ -59,7 +61,7 @@ use mlx_gen::{
 use mlx_rs::error::{Exception, Result as MlxResult};
 use mlx_rs::memory::get_memory_limit;
 use mlx_rs::ops::subtract;
-use mlx_rs::transforms::{eval, keyed_value_and_grad};
+use mlx_rs::transforms::keyed_value_and_grad;
 use mlx_rs::{Array, Dtype};
 
 use crate::model::{MODEL_ID, SCHEDULE_SHIFT};
@@ -498,7 +500,7 @@ impl ZImageTurboTrainer {
                 // Trainers never select a memory rung: the resident encoder is the training path.
                 None,
             )?;
-            eval([&cap])?;
+            MlxExecPolicy::new().materialize(&cap)?;
             // clean latent [16,1,h,w] per bucket edge
             cache_item_buckets(
                 edges,
@@ -551,7 +553,7 @@ impl ZImageTurboTrainer {
             } else {
                 cap.as_dtype(compute_dtype)?
             };
-            eval([&cap])?;
+            MlxExecPolicy::new().materialize(&cap)?;
             Ok(cap)
         })
     }
@@ -830,7 +832,7 @@ fn cache_item_buckets(
         let x0 = encode(edge)?;
         let mask_weight =
             prepared_subject_mask_weight("z_image_turbo trainer", mask, canvas_crop, x0.shape())?;
-        eval([&x0])?;
+        MlxExecPolicy::new().materialize(&x0)?;
         cache.push((x0, cap.clone(), mask_weight));
     }
     Ok(())
@@ -1171,6 +1173,7 @@ mod first_step_repro {
         clear_cache, get_active_memory, get_peak_memory, reset_peak_memory, set_memory_limit,
     };
     use mlx_rs::random;
+    use mlx_rs::transforms::eval;
     use std::path::PathBuf;
 
     /// The Z-Image-Turbo dense source root (a `SceneWorks/z-image-turbo-mlx` bf16 tier dir — the
@@ -1236,7 +1239,7 @@ mod first_step_repro {
     ) -> Result<(f32, f64, [i32; 4])> {
         let img = swatch(edge);
         let x0 = encode_init_latents(&trainer.vae, &img, edge, edge)?;
-        eval([&x0])?;
+        MlxExecPolicy::new().materialize(&x0)?;
         let shape = {
             let s = x0.shape();
             [s[0], s[1], s[2], s[3]]
@@ -1999,6 +2002,7 @@ mod weight_noise_update_tests {
     use mlx_rs::ops::multiply;
     use mlx_rs::optimizers::clip_grad_norm;
     use mlx_rs::random;
+    use mlx_rs::transforms::eval;
 
     struct OneLin(AdaptableLinear);
     impl AdaptableHost for OneLin {
@@ -2276,6 +2280,7 @@ mod depth_anchoring_tests {
     use mlx_gen::train::vocab::sample_timestep;
     use mlx_gen::weights::Weights;
     use mlx_rs::random;
+    use mlx_rs::transforms::eval;
 
     const FIXTURE: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -3160,6 +3165,7 @@ mod training_adapter_tests {
     use mlx_gen::weights::Weights;
     use mlx_rs::ops::array_eq;
     use mlx_rs::random;
+    use mlx_rs::transforms::eval;
     use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::path::Path;
 

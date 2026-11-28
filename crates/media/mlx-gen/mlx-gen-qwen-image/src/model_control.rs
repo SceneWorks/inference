@@ -25,6 +25,8 @@
 //! base transformer), so it stays on the heavy side of the split; the pose VAE-encode uses the VAE
 //! (not the text encoder) and so runs after the drop, byte-identically.
 
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::tokenizer::TextTokenizer;
 use mlx_gen::{
     gen_core, require_base_dir, require_control, AcceptedControlKinds, ConditioningKind,
@@ -560,9 +562,10 @@ impl QwenImageControl {
                     };
                     let encoded = (pos, neg);
                     crate::pipeline::finish_conditioning(req, MODEL_ID, || {
+                        let policy = MlxExecPolicy::new();
                         match &encoded.1 {
-                            Some(neg) => mlx_rs::transforms::eval([&encoded.0, neg])?,
-                            None => mlx_rs::transforms::eval([&encoded.0])?,
+                            Some(neg) => policy.materialize_all([&encoded.0, neg])?,
+                            None => policy.materialize(&encoded.0)?,
                         }
                         Ok(())
                     })?;

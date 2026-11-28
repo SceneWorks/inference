@@ -18,6 +18,8 @@ use mlx_rs::transforms::checkpoint;
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::{AdaptableConv2d, AdaptableHost, AdaptableLinear, Adapter};
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::nn::{conv2d, group_norm};
 use mlx_gen::train::lora::LoraParams;
 
@@ -403,7 +405,7 @@ impl UNet2DConditionModel {
         for block in &self.up_blocks {
             block.materialize_weights()?;
         }
-        mlx_rs::transforms::eval([&self.conv_norm_out_w, &self.conv_norm_out_b])?;
+        MlxExecPolicy::new().materialize_all([&self.conv_norm_out_w, &self.conv_norm_out_b])?;
         self.conv_out.materialize_weights()?;
         if let Some(projection) = &self.encoder_hid_proj {
             projection.materialize_weights()?;

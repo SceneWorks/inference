@@ -11,6 +11,8 @@ use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::array::scalar;
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::nn::{conv2d, group_norm, silu, upsample_nearest};
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Error, LatentDecoder, Result};
@@ -248,7 +250,7 @@ impl VaeAttention {
         // op's inputs alive until its command buffer completes). Values are unchanged; off device
         // the graph is exactly the historical one.
         if mlx_gen::ios_quantum::enabled() {
-            mlx_rs::transforms::eval([&q, &k, &v])?;
+            MlxExecPolicy::new().materialize_all([&q, &k, &v])?;
         }
         let scale = (c as f32).powf(-0.5);
         let o = mlx_gen::attention::sdpa_budgeted_bhsd(&q, &k, &v, scale, None, plan)?;
@@ -878,7 +880,8 @@ impl Decoder {
     /// multiple full-resolution normalization/conv intermediates simultaneously live (sc-26268:
     /// 1024² f32 reference peaked at 17.55 GiB despite a cleared allocator cache).
     fn tail_evaluated(&self, x: &Array) -> Result<Array> {
-        x.eval()?;
+        let policy = MlxExecPolicy::new();
+        policy.materialize(x)?;
         let mut x = x.clone();
         for up in &self.up_blocks {
             for resnet in &up.resnets {
@@ -891,11 +894,11 @@ impl Decoder {
                 // before the convolution scratch is allocated (sc-26270 keeps that ordering).
                 x = upsample_quantum(&probe, cw, move || {
                     let enlarged = upsample_nearest(&previous, 2)?;
-                    enlarged.eval()?;
+                    policy.materialize(&enlarged)?;
                     // Drop the previous-resolution activation before allocating convolution scratch.
                     drop(previous);
                     let out = conv2d(&enlarged, cw, Some(cb), 1, 1)?;
-                    out.eval()?;
+                    policy.materialize(&out)?;
                     Ok(out)
                 })?;
             }
@@ -903,13 +906,13 @@ impl Decoder {
         let scratch = self.conv_out_scratch(&x);
         mlx_gen::ios_quantum::run(crate::quantum::VAE_DECODE_OUT, scratch, move || {
             let norm = group_norm(&x, &self.norm_out_w, &self.norm_out_b, GN_GROUPS, GN_EPS)?;
-            norm.eval()?;
+            policy.materialize(&norm)?;
             drop(x);
             let activated = silu(&norm)?;
-            activated.eval()?;
+            policy.materialize(&activated)?;
             drop(norm);
             let out = conv2d(&activated, &self.conv_out_w, Some(&self.conv_out_b), 1, 1)?;
-            out.eval()?;
+            policy.materialize(&out)?;
             Ok(out)
         })
     }
@@ -1274,7 +1277,7 @@ impl Autoencoder {
         let z = multiply(&latents, self.scale(1.0 / self.scaling_factor)?)?;
         let z = self.post_quant_proj.forward(&z)?;
         let head = self.decoder.head(&z, pending_input)?;
-        head.eval()?;
+        MlxExecPolicy::new().materialize(&head)?;
         self.to_output(self.decoder.tail_evaluated(&head)?)
     }
 

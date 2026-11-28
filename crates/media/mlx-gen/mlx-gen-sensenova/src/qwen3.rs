@@ -26,6 +26,8 @@ use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionOp, AttentionPlan, AttnMask};
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::nn::{repeat_kv, silu};
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Error, Quant, Result};
@@ -715,7 +717,7 @@ impl Qwen3Backbone {
                         Ok(hidden)
                     },
                     |hidden: &Array| {
-                        mlx_rs::transforms::eval([hidden])?;
+                        MlxExecPolicy::new().materialize(hidden)?;
                         // MLX weights are lazy: the source must remain the verified file until all
                         // tensors in this window have actually materialized, immediately before the
                         // shared runner releases the window and clears its allocator cache.

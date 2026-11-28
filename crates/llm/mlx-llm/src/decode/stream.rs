@@ -19,7 +19,8 @@
 use std::time::Instant;
 
 use core_llm::GenerationTimings;
-use mlx_rs::transforms::eval;
+use mlx_layers::exec_policy::MlxExecPolicy;
+use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 use mlx_rs::Array;
 
 use super::BufferRelease;
@@ -152,7 +153,7 @@ impl GenerationTimer {
         &mut self,
         arrays: impl IntoIterator<Item = &'a Array>,
     ) -> Result<()> {
-        self.finish_prefill_after(|| Ok(eval(arrays)?))
+        self.finish_prefill_after(|| Ok(MlxExecPolicy::new().materialize_all(arrays)?))
     }
 
     fn finish_prefill_after(&mut self, synchronize: impl FnOnce() -> Result<()>) -> Result<()> {

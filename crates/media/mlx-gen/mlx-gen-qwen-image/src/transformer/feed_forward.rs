@@ -7,6 +7,8 @@ use mlx_rs::transforms::compile::{compile, compile_retained};
 use mlx_rs::Array;
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::nn::{gelu_tanh, gelu_tanh_ffn_impl};
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
@@ -35,7 +37,7 @@ fn retained_gelu_ffn(x: &Array) -> std::result::Result<Array, Exception> {
 #[doc(hidden)]
 pub fn exercise_retained_compile_inventory(input: &Array) -> Result<()> {
     let output = retained_gelu_ffn(input)?;
-    output.eval()?;
+    MlxExecPolicy::new().materialize(&output)?;
     drop(output);
     Ok(())
 }

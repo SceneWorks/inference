@@ -449,7 +449,9 @@ impl ZImageTurboControl {
             },
             |encoded| {
                 if let Some((cap, negative)) = encoded {
-                    mlx_rs::transforms::eval(std::iter::once(cap).chain(negative.as_ref()))?;
+                    use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+                    mlx_gen::exec_policy::MlxExecPolicy::new()
+                        .materialize_all(std::iter::once(cap).chain(negative.as_ref()))?;
                 }
                 Ok(())
             },
@@ -521,7 +523,10 @@ impl ZImageTurboControl {
                 Ok((latents, actual_steps))
             },
             // Materialize the latents so the control DiT is no longer held via the lazy graph, then shed.
-            |(latents, _steps)| Ok(mlx_rs::transforms::eval(latents.iter())?),
+            |(latents, _steps)| {
+                use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+                mlx_gen::exec_policy::MlxExecPolicy::new().materialize_all(latents.iter())
+            },
             // ── Phase C (decode): light (VAE) view + latents → images (no PiD on control). Tiled under
             // `Sequential`.
             |view, (latents, actual_steps), on_progress| {

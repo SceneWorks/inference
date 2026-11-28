@@ -59,10 +59,11 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::quant::{load_dir_map, quantize_map, save_map};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
-use mlx_rs::transforms::eval;
 use mlx_rs::Array;
 
 use crate::config::Sd3Arch;
@@ -512,7 +513,7 @@ pub fn quantize_sd3_dir(
     let quantized = quantize_sd3_transformer(map, bits, group_size)?;
     // Materialize before saving (mirrors the fork's explicit `mx.eval`).
     let arrays: Vec<&Array> = quantized.values().collect();
-    eval(arrays)?;
+    MlxExecPolicy::new().materialize_all(arrays)?;
     save_map(&dst.join("diffusion_pytorch_model.safetensors"), &quantized)?;
     mlx_gen::quant::write_quantized_config(src, dst, bits, group_size)?;
     Ok(())

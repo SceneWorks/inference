@@ -32,6 +32,8 @@ use mlx_gen::driver::{
     DriverRunState, DriverStepInfo, DriverSupport, FamilyDriver, SliceInput, SliceSpec,
     SliceTransition, StepHooks,
 };
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::gen_core::render::conditional::{
     run_conditional, ConditionalCeilings, ConditionalExecutor, ConditionalInput, ConditionalPlan,
     ConditionalReceipt, PrefillModelShape, RolloutStop, SourceImageGeometry, TextRollout,
@@ -1214,8 +1216,9 @@ impl T2iModel {
         let mut hooks = StepHooks::new(&mut progress_cb);
         let mut on_materialize = |_info: &DriverStepInfo, img: &Array| {
             // Per-step eval so the cancel check interrupts mid-render (sc-5522 / sc-5399).
-            img.eval()
-                .map_err(|e| mlx_gen::gen_core::Error::from(Error::from(e)))
+            MlxExecPolicy::new()
+                .materialize(img)
+                .map_err(mlx_gen::gen_core::Error::from)
         };
         hooks.on_materialize = Some(&mut on_materialize);
         let out_state = run_mlx_driver_slices(
@@ -2392,9 +2395,9 @@ impl T2iModel {
         let mut hooks = StepHooks::new(&mut progress_cb);
         let mut on_materialize = |_info: &DriverStepInfo, img_arr: &Array| {
             // Per-step eval so the cancel check interrupts mid-render (sc-5522 / sc-5399).
-            img_arr
-                .eval()
-                .map_err(|e| mlx_gen::gen_core::Error::from(Error::from(e)))
+            MlxExecPolicy::new()
+                .materialize(img_arr)
+                .map_err(mlx_gen::gen_core::Error::from)
         };
         hooks.on_materialize = Some(&mut on_materialize);
         let image = self.run_it2i_driver_slice(
@@ -3353,9 +3356,9 @@ impl SenseNovaInterleaveOps for ProductionInterleaveOps<'_> {
         let mut noop_progress = |_: Progress| {};
         let mut hooks = StepHooks::new(&mut noop_progress);
         let mut on_materialize = |_info: &DriverStepInfo, img_arr: &Array| {
-            img_arr
-                .eval()
-                .map_err(|e| mlx_gen::gen_core::Error::from(Error::from(e)))
+            MlxExecPolicy::new()
+                .materialize(img_arr)
+                .map_err(mlx_gen::gen_core::Error::from)
         };
         hooks.on_materialize = Some(&mut on_materialize);
         state.image = self.model.run_it2i_driver_slice(

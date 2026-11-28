@@ -47,6 +47,8 @@
 
 use std::path::Path;
 
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::gen_core::MemoryPhase;
 use mlx_gen::tiling::TilingConfig;
 use mlx_gen::weights::Weights;
@@ -352,7 +354,7 @@ pub fn decode_tiling(out_h: usize, out_w: usize, out_frames: i32) -> Result<Opti
 /// decode: an ordinary render (both controls unset) keeps its laziness byte-for-byte untouched.
 fn denoise_exit_fault(latents: &Array, memory: &mlx_gen::gen_core::GenerationMemory) -> Result<()> {
     if crate::memory_strategy::calibration_fault_armed(memory, MemoryPhase::Denoise) {
-        mlx_rs::transforms::eval([latents])?;
+        MlxExecPolicy::new().materialize(latents)?;
     }
     crate::memory_strategy::calibration_fault(memory, MemoryPhase::Denoise)
 }
@@ -785,7 +787,7 @@ fn encode_prompt(
 #[doc(hidden)]
 pub fn materialize_and_release_phase(phase: impl FnOnce() -> Result<Array>) -> Result<Array> {
     let output = phase()?;
-    mlx_rs::transforms::eval([&output])?;
+    MlxExecPolicy::new().materialize(&output)?;
     mlx_gen::memory_probe::clear_cache();
     Ok(output)
 }
@@ -1555,7 +1557,7 @@ mod tests {
             .find("calibration_fault_armed(")
             .expect("armed-only guard");
         let eval = body
-            .find("eval([latents])")
+            .find("materialize(latents)")
             .expect("latent materialization");
         let fault = body
             .rfind("calibration_fault(memory, MemoryPhase::Denoise)")

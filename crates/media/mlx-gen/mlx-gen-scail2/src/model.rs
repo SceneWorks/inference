@@ -23,7 +23,12 @@
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
 use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::nn::{gelu_exact, gelu_tanh, silu};
+use mlx_gen::timestep::{
+    sinusoidal_timestep_embedding_with_spec, SinusoidComputeDtype, SinusoidSpec,
+};
 use mlx_gen::weights::{to_f32, Weights};
 use mlx_gen::{Error, Result};
 use mlx_gen_wan::chunk::{map_seq_chunks, slice_axis0, DitMemoryConfig};
@@ -589,7 +594,7 @@ impl Scail2Dit {
             block.push_quant_arrays(&mut arrays);
         }
         if !arrays.is_empty() {
-            mlx_rs::transforms::eval(arrays)?;
+            MlxExecPolicy::new().materialize_all(arrays)?;
         }
         Ok(())
     }
@@ -603,14 +608,9 @@ impl Scail2Dit {
     /// (block modulation). Built in f64 then cast to f32, matching upstream `sinusoidal_embedding_1d`.
     fn time_embed(&self, t: f32) -> Result<(Array, Array)> {
         let freq_dim = self.cfg.wan.freq_dim;
-        let half = freq_dim / 2;
-        let mut emb = vec![0f32; freq_dim];
-        for j in 0..half {
-            let ang = (t as f64) * 10000f64.powf(-(j as f64) / half as f64);
-            emb[j] = ang.cos() as f32;
-            emb[half + j] = ang.sin() as f32;
-        }
-        let sin_emb = Array::from_slice(&emb, &[1, freq_dim as i32]);
+        let spec =
+            SinusoidSpec::diffusers_cos_first().with_compute_dtype(SinusoidComputeDtype::F64);
+        let sin_emb = sinusoidal_timestep_embedding_with_spec(&[t], freq_dim, &spec)?;
         let e = self
             .time_embedding_2
             .forward(&silu(&self.time_embedding_0.forward(&sin_emb)?)?)?;
@@ -810,7 +810,7 @@ impl Scail2Dit {
         for (index, block) in self.blocks.iter().enumerate() {
             x = block.forward(&x, &e0, &text_ctx, &img_ctx, &cos, &sin, cdt, &self.mem)?;
             if self.mem.evaluates_after_block(index) {
-                mlx_rs::transforms::eval([&x])?;
+                MlxExecPolicy::new().materialize(&x)?;
             }
         }
         let xh = self.apply_head(&x, &e)?; // [1, L_total, out_dim·∏patch]

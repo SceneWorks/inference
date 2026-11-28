@@ -23,10 +23,11 @@ use sensenova::RoutedBlock;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
+use mlx_layers::exec_policy::MlxExecPolicy;
+use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 use mlx_rs::ops::{
     add, concatenate_axis, mean_axis, multiply, rsqrt, sigmoid, split_sections, sum_axis,
 };
-use mlx_rs::transforms::async_eval;
 use mlx_rs::{Array, Dtype};
 
 use crate::error::{Error, Result};
@@ -1217,7 +1218,7 @@ impl Qwen35Cache {
             .collect::<Result<Vec<_>>>()?;
         // The captured conv tails are slices of this forward's conv input: evaluate them with the
         // KV copies (`prefix` starts those) so the entry holds no pending work for a later request.
-        async_eval(layers.iter().filter_map(|l| match l {
+        MlxExecPolicy::new().async_eval(layers.iter().filter_map(|l| match l {
             Qwen35LayerCache::Delta(c) => c.live_state().map(|(conv, _)| conv),
             Qwen35LayerCache::Attn(_) => None,
         }))?;
@@ -1326,7 +1327,7 @@ impl Qwen35Cache {
                 Qwen35LayerCache::Attn(a) => a.truncate(len)?,
             }
         }
-        async_eval(&restored)?;
+        MlxExecPolicy::new().async_eval(&restored)?;
         Ok(())
     }
 
@@ -1370,7 +1371,7 @@ impl Qwen35Cache {
             }
         }
         // Evaluate the kept states so the per-row states they were read from free now.
-        async_eval(&kept)?;
+        MlxExecPolicy::new().async_eval(&kept)?;
         Ok(())
     }
 

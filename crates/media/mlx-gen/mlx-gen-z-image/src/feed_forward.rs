@@ -9,6 +9,8 @@ use mlx_rs::{
 };
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
 
@@ -38,7 +40,7 @@ fn retained_swiglu(args: (&Array, &Array)) -> std::result::Result<Array, mlx_rs:
 #[doc(hidden)]
 pub fn exercise_retained_compile_inventory(input: &Array) -> Result<()> {
     let output = retained_swiglu((input, input))?;
-    output.eval()?;
+    MlxExecPolicy::new().materialize(&output)?;
     drop(output);
     Ok(())
 }

@@ -2,11 +2,10 @@
 //! `TimestepEmbedding` MLP, shared by the UNet (timestep + `added_time_ids`) and each
 //! `TransformerSpatioTemporalModel` (per-frame `time_pos_embed`).
 
-use mlx_rs::ops::{concatenate_axis, cos, divide, exp, multiply, sin};
 use mlx_rs::Array;
 
-use mlx_gen::array::scalar;
 use mlx_gen::nn::{linear, silu};
+use mlx_gen::timestep::{timestep_sincos_with_spec, SinusoidSpec};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 
@@ -16,23 +15,12 @@ use mlx_gen::{Error, Result};
 /// is taken in f64 (matching `math.log`) and the steps mirror diffusers (`(−ln·arange)/half`) so the
 /// f32 rounding matches.
 pub fn sinusoidal_timestep(x: &Array, dim: i32) -> Result<Array> {
-    if dim % 2 != 0 {
+    if dim <= 0 || dim % 2 != 0 {
         return Err(Error::Msg(format!(
             "svd sinusoidal_timestep: embedding dim must be even, got {dim}"
         )));
     }
-    let half = dim / 2;
-    let arange: Vec<f32> = (0..half).map(|i| i as f32).collect();
-    let arange = Array::from_slice(&arange, &[half]);
-    let neg_ln = -(10000f64.ln());
-    let exponent = divide(
-        &multiply(&arange, scalar(neg_ln as f32))?,
-        scalar(half as f32),
-    )?;
-    let freqs = exp(&exponent)?; // [half]
-    let axis = x.shape().len() as i32;
-    let emb = multiply(&x.expand_dims(axis)?, &freqs)?; // [N, half]
-    Ok(concatenate_axis(&[&cos(&emb)?, &sin(&emb)?], -1)?)
+    timestep_sincos_with_spec(x, dim as usize, &SinusoidSpec::flux_device())
 }
 
 /// The 2-layer time-embedding MLP (`linear_1 → SiLU → linear_2`). `out_dim` differs from the input

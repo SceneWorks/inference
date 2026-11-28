@@ -25,12 +25,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 
 use crate::config::{WanModelConfig, WanQuant};
 use mlx_rs::ops::quantize;
-use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Dtype};
 
 /// Channels-last transpose of a PyTorch conv weight: Conv3d `[O,I,D,H,W]→[O,D,H,W,I]`, Conv2d
@@ -129,7 +130,7 @@ pub fn convert_vae22(
     let sanitized = sanitize_wan22_vae(&raw, include_encoder)?;
 
     let arrays: Vec<&Array> = sanitized.values().collect();
-    eval(arrays)?;
+    MlxExecPolicy::new().materialize_all(arrays)?;
     if let Some(parent) = out_file.as_ref().parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -172,7 +173,7 @@ fn cast_map(map: &mut HashMap<String, Array>, dtype: Dtype) -> Result<()> {
 /// Materialize + write a key→Array map to `path`.
 fn save_map(path: PathBuf, map: &HashMap<String, Array>) -> Result<()> {
     let arrays: Vec<&Array> = map.values().collect();
-    eval(arrays)?;
+    MlxExecPolicy::new().materialize_all(arrays)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }

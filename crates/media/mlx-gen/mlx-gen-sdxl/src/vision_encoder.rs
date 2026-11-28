@@ -22,6 +22,8 @@ use mlx_rs::Array;
 
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::nn::{conv2d, gelu_exact, gelu_quick};
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
@@ -176,7 +178,7 @@ impl VisionEncoderLayer {
         // layer quantum to its wider half (`quantum::clip_layer_bytes`); values are unchanged and
         // off device the graph is the historical one.
         if mlx_gen::ios_quantum::enabled() {
-            x.eval()?;
+            MlxExecPolicy::new().materialize(&x)?;
         }
 
         let y = layer_norm(&x, Some(&self.ln2_w), Some(&self.ln2_b), LN_EPS)?;

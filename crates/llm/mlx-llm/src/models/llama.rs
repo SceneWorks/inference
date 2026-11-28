@@ -302,8 +302,12 @@ impl CausalLm {
             let array = w
                 .require(&key)?
                 .as_dtype_device(dtype, mlx_rs::StreamOrDevice::cpu())?;
-            mlx_rs::transforms::eval_pending_loads([&array])?;
-            mlx_rs::transforms::eval([&array])?;
+            {
+                use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+                let policy = mlx_layers::exec_policy::MlxExecPolicy::new();
+                policy.materialize_pending_loads([&array])?;
+                policy.materialize(&array)?;
+            }
             typed.insert(key, array);
         }
         let typed = Weights::from_map(typed);
@@ -1316,7 +1320,10 @@ impl CausalLm {
                         // layer's K/V ancestors (residency.rs), then the previous layer's graph
                         // can be released before the next one is constructed. Decode and short
                         // prefills keep the existing lazy execution path.
-                        h.eval()?;
+                        {
+                            use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+                            mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&h)?;
+                        }
                     }
                     if let Some(sink) = collect.as_deref_mut() {
                         sink.push(h.clone());
