@@ -94,16 +94,7 @@ fn gated(x: &Tensor, gate: &Tensor, y: &Tensor) -> Result<Tensor> {
 /// `args = t * exp(-ln(10000) * i / half)`. SD3 scales the timestep by 1000 before embedding (handled
 /// by the caller).
 fn timestep_embedding(t: &Tensor, dim: usize) -> Result<Tensor> {
-    let device = t.device();
-    let half = dim / 2;
-    let ln10000 = 10000f64.ln();
-    let freqs: Vec<f32> = (0..half)
-        .map(|i| (-ln10000 * i as f64 / half as f64).exp() as f32)
-        .collect();
-    let freqs = Tensor::from_vec(freqs, (1, half), device)?; // [1, half]
-    let t = t.to_dtype(DType::F32)?.reshape(((), 1))?; // [B, 1]
-    let args = t.broadcast_mul(&freqs)?; // [B, half]
-    Tensor::cat(&[&args.cos()?, &args.sin()?], D::Minus1) // [B, dim] (cos first)
+    candle_gen::timestep::timestep_sincos(t, dim, 10_000.0, 0.0)
 }
 
 /// `timestep_embedding -> linear_1 -> silu -> linear_2`. Used by the timestep branch and the pooled
@@ -347,8 +338,7 @@ impl AdaLayerNormZero {
 /// Reshape `[B,S,inner]` → `[B,H,S,head_dim]`, applying per-head RMSNorm (over head_dim) when given
 /// (q/k), none for v.
 fn to_heads(x: &Tensor, heads: usize, head_dim: usize, norm: Option<&RmsNorm>) -> Result<Tensor> {
-    let (b, s, _) = x.dims3()?;
-    let x = x.reshape((b, s, heads, head_dim))?;
+    let x = candle_gen::qkv::split_heads(x, heads, head_dim)?;
     let x = match norm {
         Some(n) if x.track_op() || n.weight().track_op() => {
             candle_gen::train::profile::cohort_reuse("sd3:differentiable-QK-RMS");
@@ -357,7 +347,7 @@ fn to_heads(x: &Tensor, heads: usize, head_dim: usize, norm: Option<&RmsNorm>) -
         Some(n) => n.forward(&x)?,
         None => x,
     };
-    x.transpose(1, 2)?.contiguous() // [B,H,S,head_dim]
+    candle_gen::qkv::transpose_heads(&x)?.contiguous() // [B,H,S,head_dim]
 }
 
 /// SDPA over `[B,H,S,D]` q/k/v → `[B, S, H·D]`, scale `head_dim^-0.5`. No RoPE (SD3.5 uses learned
@@ -368,7 +358,6 @@ fn to_heads(x: &Tensor, heads: usize, head_dim: usize, norm: Option<&RmsNorm>) -
 /// The shared budgeted helper chunks over the query rows (byte-identical for the common sizes); the
 /// softmax closure preserves the exact composable `softmax(_, D::Minus1)`.
 fn attention(q: &Tensor, k: &Tensor, v: &Tensor, head_dim: usize) -> Result<Tensor> {
-    let (b, h, s, d) = q.dims4()?;
     let scale = (head_dim as f64).powf(-0.5);
     let o = candle_gen::fused_attention::training_sdpa_budgeted_bhsd(
         q,
@@ -379,7 +368,7 @@ fn attention(q: &Tensor, k: &Tensor, v: &Tensor, head_dim: usize) -> Result<Tens
         |sc| candle_nn::ops::softmax(sc, D::Minus1),
         candle_gen::ATTN_SCORES_BUDGET,
     )?; // [B,H,S,D]
-    o.transpose(1, 2)?.reshape((b, s, h * d))
+    candle_gen::qkv::merge_heads(&o)
 }
 
 fn project_qkv(
@@ -1192,13 +1181,14 @@ impl Sd3Transformer {
     fn unpatchify(&self, x: &Tensor, h: usize, w: usize) -> Result<Tensor> {
         let p = self.cfg.patch_size;
         let c = self.cfg.in_channels;
-        let b = x.dim(0)?;
-        // [B, h, w, p, p, c]
-        let x = x.reshape((b, h, w, p, p, c))?;
-        // -> [B, c, h, p, w, p]
-        let x = x.permute((0, 5, 1, 3, 2, 4))?;
-        // -> [B, c, h*p, w*p]
-        x.reshape((b, c, h * p, w * p))
+        candle_gen::patchify::unpatchify_2d(
+            x,
+            h,
+            w,
+            p,
+            c,
+            candle_gen::patchify::PatchOrder::ChannelLast,
+        )
     }
 
     /// Predict the flow-match velocity. `latent` `[B, C, H, W]`, `context` `[B, ctx_seq, joint]`,

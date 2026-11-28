@@ -190,7 +190,7 @@ fn attention(
     mask: Option<&JointMask>,
     plan: AttentionPlan<'_>,
 ) -> candle_gen::Result<Tensor> {
-    let (b, _h, s, _d) = q.dims4()?;
+    let _ = q.dims4()?;
     let scale = (head_dim as f64).powf(-0.5);
     let o = match mask {
         // A key-padding mask with its host-known valid prefixes: the fused kernel over each row's
@@ -218,14 +218,13 @@ fn attention(
             plan,
         )?,
     }; // [B,H,S,head_dim]
-    let (_b, h, _s, d) = o.dims4()?;
-    Ok(o.transpose(1, 2)?.reshape((b, s, h * d))?)
+    Ok(candle_gen::qkv::merge_heads(&o)?)
 }
 
 /// Sinusoidal timestep embedding `[1, dim]` from the raw sigma (diffusers `Timesteps(dim,
 /// flip_sin_to_cos=True, downscale_freq_shift=0, scale=1000)`): arg `= σ·1000·freq`, `[cos | sin]`.
 fn timestep_embedding(t: f32, dim: usize, device: &Device) -> Result<Tensor> {
-    candle_gen::rope::sinusoidal_timestep_embedding(t, dim, 1000.0, device)
+    candle_gen::timestep::sinusoidal_timestep_embedding(t, dim, 1000.0, device)
 }
 
 /// `temb = linear_2(silu(linear_1(proj(t))))`, `[1] → [1, inner]`. Frozen + composable, so the
@@ -279,9 +278,8 @@ impl GateMlp {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let gate = self.w1.forward(x)?.silu()?;
-        let up = self.w3.forward(x)?;
-        self.w2.forward(&gate.mul(&up)?)
+        let gated = candle_gen::mlp::swiglu(&self.w1.forward(x)?, &self.w3.forward(x)?)?;
+        self.w2.forward(&gated)
     }
 
     fn quantize(&mut self, quant: Quant) -> Result<()> {
@@ -415,19 +413,22 @@ impl JointAttention {
         let tk = __model_proof_output!(self.norm_added_k.forward(&tk))?;
 
         // To heads-first `[B, heads, seq, head_dim]`, then interleaved RoPE on q/k.
-        let bhsd = |x: &Tensor| -> Result<Tensor> { x.transpose(1, 2)?.contiguous() };
-        let iq = apply_rope(&bhsd(&iq)?, img_cos, img_sin)?;
-        let ik = apply_rope(&bhsd(&ik)?, img_cos, img_sin)?;
-        let iv = bhsd(&iv)?;
-        let tq = apply_rope(&bhsd(&tq)?, txt_cos, txt_sin)?;
-        let tk = apply_rope(&bhsd(&tk)?, txt_cos, txt_sin)?;
-        let tv = bhsd(&tv)?;
+        let bhsd =
+            |x: &Tensor| -> Result<Tensor> { candle_gen::qkv::transpose_heads(x)?.contiguous() };
+        let img_heads = candle_gen::qkv::QkvHeads {
+            q: apply_rope(&bhsd(&iq)?, img_cos, img_sin)?,
+            k: apply_rope(&bhsd(&ik)?, img_cos, img_sin)?,
+            v: bhsd(&iv)?,
+        };
+        let txt_heads = candle_gen::qkv::QkvHeads {
+            q: apply_rope(&bhsd(&tq)?, txt_cos, txt_sin)?,
+            k: apply_rope(&bhsd(&tk)?, txt_cos, txt_sin)?,
+            v: bhsd(&tv)?,
+        };
 
         // Joint `[img, txt]` (image first) over the sequence axis.
-        let q = Tensor::cat(&[&iq, &tq], 2)?;
-        let k = Tensor::cat(&[&ik, &tk], 2)?;
-        let v = Tensor::cat(&[&iv, &tv], 2)?;
-        let o = attention(&q, &k, &v, hd, mask, attention_plan)?; // [B, joint, H·head_dim]
+        let joint = candle_gen::qkv::StreamOrder::ImageFirst.join(&img_heads, &txt_heads)?;
+        let o = attention(&joint.q, &joint.k, &joint.v, hd, mask, attention_plan)?; // [B, joint, H·head_dim]
 
         // Split back at the image/text boundary (image first).
         let img_o = o.narrow(1, 0, img_seq)?.contiguous()?;

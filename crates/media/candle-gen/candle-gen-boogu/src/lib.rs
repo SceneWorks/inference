@@ -348,9 +348,10 @@ impl BooguGenerator {
                     )?
                 }
             };
-            self.device
-                .synchronize()
-                .map_err(gen_core::Error::backend)?;
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            )
+            .map_err(gen_core::Error::from)?;
             drop(text);
             if req.cancel.is_cancelled() {
                 return Err(gen_core::Error::Canceled);
@@ -384,9 +385,10 @@ impl BooguGenerator {
                     run,
                 )?,
             };
-            self.device
-                .synchronize()
-                .map_err(gen_core::Error::backend)?;
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            )
+            .map_err(gen_core::Error::from)?;
             drop(denoise);
             if req.cancel.is_cancelled() {
                 return Err(gen_core::Error::Canceled);
@@ -396,7 +398,10 @@ impl BooguGenerator {
             pipeline::stage_decode(&decode, req, self.descriptor.id, latents, on_progress, run)
                 .map_err(gen_core::Error::backend)
         })();
-        let cleanup = self.device.synchronize().map_err(gen_core::Error::backend);
+        let cleanup = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        )
+        .map_err(gen_core::Error::from);
         match (result, cleanup) {
             (Err(error), _) => Err(error),
             (Ok(_), Err(error)) => Err(error),

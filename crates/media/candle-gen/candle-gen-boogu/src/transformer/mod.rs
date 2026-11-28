@@ -24,7 +24,7 @@
 pub mod block;
 pub mod rope;
 
-use candle_gen::candle_core::{DType, Device, Result, Tensor, D};
+use candle_gen::candle_core::{DType, Device, Result, Tensor};
 
 use crate::config::BooguConfig;
 use crate::loader::{linear_detect, rmsnorm, Weights};
@@ -323,34 +323,29 @@ impl BooguTransformer {
 /// diffusers `get_timestep_embedding(x, dim, flip_sin_to_cos=True, downscale_freq_shift=0,
 /// max_period=10000)`: `freq_i = 10000^(−i/half)`, `emb = x·freq`, `concat([cos, sin], -1)` (cos
 /// first). `x`: `[N]` → `[N, dim]`. Built in f32.
-fn sinusoidal_timestep(x: &Tensor, dim: usize, device: &Device) -> Result<Tensor> {
-    let half = dim / 2;
-    let neg_ln = -(10000f64.ln()) as f32;
-    let freqs: Vec<f32> = (0..half)
-        .map(|i| (neg_ln * i as f32 / half as f32).exp())
-        .collect();
-    let freqs = Tensor::from_vec(freqs, (1, half), device)?; // [1, half]
-    let n = x.dim(0)?;
-    let emb = x.reshape((n, 1))?.broadcast_mul(&freqs)?; // [N, half]
-    Tensor::cat(&[emb.cos()?, emb.sin()?], D::Minus1) // [N, dim]
+fn sinusoidal_timestep(x: &Tensor, dim: usize, _device: &Device) -> Result<Tensor> {
+    candle_gen::timestep::timestep_sincos_with_spec(
+        x,
+        dim,
+        &candle_gen::timestep::SinusoidSpec::diffusers_cos_first(),
+    )
 }
 
 /// `c (h p1) (w p2) -> (h w) (p1 p2 c)` with batch: `[1, C, H, W] → [1, (H/p)(W/p), p·p·C]`.
 fn patchify(latent: &Tensor, p: usize) -> Result<Tensor> {
-    let (b, c, h, w) = latent.dims4()?;
-    let (ht, wt) = (h / p, w / p);
-    let x = latent.reshape((b, c, ht, p, wt, p))?; // B, C, h, p1, w, p2
-    let x = x.permute((0, 2, 4, 3, 5, 1))?; // B, h, w, p1, p2, C
-    x.contiguous()?.reshape((b, ht * wt, p * p * c))
+    candle_gen::patchify::patchify_2d(latent, p, candle_gen::patchify::PatchOrder::ChannelLast)
 }
 
 /// `(h w) (p1 p2 c) -> c (h p1) (w p2)` with batch: `[1, (h)(w), p·p·C] → [1, C, h·p, w·p]`.
 fn unpatchify(tokens: &Tensor, ht: usize, wt: usize, p: usize, c: usize) -> Result<Tensor> {
-    let b = tokens.dim(0)?;
-    // `tokens` is a `narrow`ed slice of the output sequence; contiguate before reshape.
-    let x = tokens.contiguous()?.reshape((b, ht, wt, p, p, c))?; // B, h, w, p1, p2, C
-    let x = x.permute((0, 5, 1, 3, 2, 4))?; // B, C, h, p1, w, p2
-    x.contiguous()?.reshape((b, c, ht * p, wt * p))
+    candle_gen::patchify::unpatchify_2d(
+        tokens,
+        ht,
+        wt,
+        p,
+        c,
+        candle_gen::patchify::PatchOrder::ChannelLast,
+    )
 }
 
 #[cfg(test)]

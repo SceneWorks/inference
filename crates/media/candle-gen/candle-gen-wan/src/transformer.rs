@@ -667,17 +667,10 @@ pub(crate) fn timestep_sinusoid(t: f64, freq_dim: usize, b: usize, dev: &Device)
 
 /// Vectorized timestep embedding for TI2V mask blending. `timesteps` is `[B,L]`; the result is
 /// `[B,L,freq_dim]`, so pinned tokens can carry timestep zero independently of generated tokens.
-fn timestep_sinusoid_tokens(timesteps: &Tensor, freq_dim: usize, dev: &Device) -> Result<Tensor> {
-    let half = freq_dim / 2;
-    let freqs = (0..half)
-        .map(|i| (-(10000f64.ln()) * i as f64 / half as f64).exp() as f32)
-        .collect::<Vec<_>>();
-    let freqs = Tensor::from_vec(freqs, (1, 1, half), dev)?;
-    let angles = timesteps
-        .to_dtype(DType::F32)?
-        .unsqueeze(2)?
-        .broadcast_mul(&freqs)?;
-    Tensor::cat(&[&angles.cos()?, &angles.sin()?], 2)
+fn timestep_sinusoid_tokens(timesteps: &Tensor, freq_dim: usize, _dev: &Device) -> Result<Tensor> {
+    let (b, l) = timesteps.dims2()?;
+    let flat = timesteps.reshape((b * l,))?;
+    candle_gen::timestep::timestep_sincos(&flat, freq_dim, 10_000.0, 0.0)?.reshape((b, l, freq_dim))
 }
 
 pub struct WanTransformer {
@@ -946,7 +939,13 @@ impl WanTransformer {
             // illegal-memory access at the A14B 720p geometry. No-op (untouched, fully async) on the
             // resident path. Ordering-only; the denoised value is unchanged.
             if self.bounded_offload {
-                self.device.synchronize()?;
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )
+                .map_err(|err| match err {
+                    candle_gen::CandleError::Candle(ce) => ce,
+                    other => candle_gen::candle_core::Error::Msg(other.to_string()),
+                })?;
             }
         }
 
@@ -1015,7 +1014,13 @@ impl WanTransformer {
         for (block, kv) in self.blocks.iter().zip(&cross_kv.blocks) {
             hidden = block.forward_prepared(&hidden, &temb6, kv, cos, sin)?;
             if self.bounded_offload {
-                self.device.synchronize()?;
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )
+                .map_err(|err| match err {
+                    candle_gen::CandleError::Candle(ce) => ce,
+                    other => candle_gen::candle_core::Error::Msg(other.to_string()),
+                })?;
             }
         }
 
@@ -1035,14 +1040,14 @@ impl WanTransformer {
     /// spatial latent `[B, out_channels, F, Hl, Wl]` (f32) — the tail of [`forward`](Self::forward),
     /// exposed so the Bernini renderer can unpatchify the **target-sliced** packed output (sc-11004).
     pub fn unpatchify_tokens(&self, out: &Tensor, grid: (usize, usize, usize)) -> Result<Tensor> {
-        let (ppf, pph, ppw) = grid;
-        let (b, _l, _op) = out.dims3()?;
-        let (pt, ph, pw) = self.cfg.patch;
-        let oc = self.cfg.out_channels;
-        out.reshape(&[b, ppf, pph, ppw, pt, ph, pw, oc][..])?
-            .permute(&[0usize, 7, 1, 4, 2, 5, 3, 6][..])?
-            .reshape((b, oc, ppf * pt, pph * ph, ppw * pw))?
-            .to_dtype(DType::F32)
+        candle_gen::patchify::unpatchify_3d(
+            out,
+            grid,
+            self.cfg.out_channels,
+            self.cfg.patch,
+            candle_gen::patchify::PatchOrder::ChannelLast,
+        )?
+        .to_dtype(DType::F32)
     }
 
     pub fn device(&self) -> &Device {

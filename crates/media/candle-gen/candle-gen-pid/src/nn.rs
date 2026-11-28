@@ -8,8 +8,7 @@
 //! and image-decode memory is trivial vs a video VAE. So `rms` here is a plain f32 normalize; it still
 //! upcasts defensively so a caller that hands a half tensor stays correct.
 
-use candle_gen::candle_core::{DType, Tensor};
-use candle_gen::candle_nn::ops::rms_norm as candle_rms_norm;
+use candle_gen::candle_core::Tensor;
 use candle_gen::candle_nn::Linear;
 use candle_gen::{Result, Weights};
 
@@ -25,8 +24,5 @@ pub fn linear(w: &Weights, prefix: &str) -> Result<Linear> {
 /// `rms_norm` applies `weight` directly (no `+1`), matching PiD's `RMSNorm`; Gemma's `(1+weight)` is
 /// pre-folded at load by the caller.
 pub fn rms(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor> {
-    let dt = x.dtype();
-    let xf = x.to_dtype(DType::F32)?.contiguous()?;
-    let wf = weight.to_dtype(DType::F32)?;
-    Ok(candle_rms_norm(&xf, &wf, eps)?.to_dtype(dt)?)
+    Ok(candle_gen::norm::rms_norm_f32(x, weight, f64::from(eps))?)
 }

@@ -304,7 +304,12 @@ impl AnimaMemoryScope {
         Self::with_cleanup(
             contract,
             context,
-            Box::new(move || device.synchronize().map_err(gen_core::Error::backend)),
+            Box::new(move || {
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+                )
+                .map_err(gen_core::Error::from)
+            }),
         )
     }
 
@@ -687,7 +692,11 @@ impl Generator for Anima {
                     }
                 }
             },
-            |_| Ok(self.device.synchronize()?),
+            |_| {
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )
+            },
             |heavy, (cond, uncond), progress| {
                 run.end_conditioning()
                     .map_err(candle_gen::CandleError::from)?;

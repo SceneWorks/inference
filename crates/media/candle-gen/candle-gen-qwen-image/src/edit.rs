@@ -922,7 +922,7 @@ impl QwenEdit {
                     self.generate_inner(req, references, on_progress)
                 })
             },
-            || self.device.synchronize(),
+            || sync_device(&self.device),
         )
         .map_err(candle_gen::gen_core::Error::from)?;
         Ok(candle_gen::gen_core::GenerationReport {
@@ -949,7 +949,7 @@ impl QwenEdit {
                         .map(|(image, _)| image)
                 })
             },
-            || self.device.synchronize(),
+            || sync_device(&self.device),
         )
     }
 
@@ -1020,7 +1020,7 @@ impl QwenEdit {
                     self.generate_inner(req, references, on_progress)
                 })
             },
-            || self.device.synchronize(),
+            || sync_device(&self.device),
         )
         .map_err(candle_gen::gen_core::Error::from)?;
         Ok(candle_gen::gen_core::GenerationReport {
@@ -1068,7 +1068,7 @@ impl QwenEdit {
                         .map(|(image, _)| image)
                 })
             },
-            || self.device.synchronize(),
+            || sync_device(&self.device),
         )
     }
 
@@ -1106,7 +1106,11 @@ impl QwenEdit {
             false,
             on_progress,
             |text| self.encode_conditioning(&text.vl_encoder, &text.vae_encoder, req, references),
-            |_| Ok(self.device.synchronize()?),
+            |_| {
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )
+            },
             |heavy, (pos, neg, static_latents, cond_grids), on_progress| {
                 let result = self.denoise_and_decode(
                     &heavy.transformer,
@@ -1460,6 +1464,16 @@ fn validate_memory_request(
 
 /// Serialize one Qwen edit request and always fence its device before releasing the lifecycle lock.
 /// The request error wins when execution and synchronization both fail.
+fn sync_device(device: &Device) -> candle_gen::candle_core::Result<()> {
+    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+    )
+    .map_err(|err| match err {
+        CandleError::Candle(ce) => ce,
+        other => candle_gen::candle_core::Error::Msg(other.to_string()),
+    })
+}
+
 fn run_edit_request<T>(
     lifecycle: &Mutex<()>,
     run: impl FnOnce() -> Result<T>,

@@ -829,9 +829,10 @@ impl Generator for SanaGenerator {
         let images = if req.memory.is_some_and(|memory| memory.stage_residency) {
             let resident = candle_gen::lock_recover(&self.pipeline).take();
             drop(resident);
-            self.device
-                .synchronize()
-                .map_err(gen_core::Error::backend)?;
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            )
+            .map_err(gen_core::Error::from)?;
             let reference = resolve_reference(req, MODEL_ID)?;
             let (init_image, strength) = reference
                 .map(|(image, strength)| (Some(image), Some(strength)))
@@ -1160,9 +1161,10 @@ impl Generator for SanaSprintGenerator {
         let images = if req.memory.is_some_and(|memory| memory.stage_residency) {
             let resident = candle_gen::lock_recover(&self.pipeline).take();
             drop(resident);
-            self.device
-                .synchronize()
-                .map_err(gen_core::Error::backend)?;
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            )
+            .map_err(gen_core::Error::from)?;
             let reference = resolve_reference(req, SPRINT_MODEL_ID)?;
             let (init_image, strength) = reference
                 .map(|(image, strength)| (Some(image), Some(strength)))

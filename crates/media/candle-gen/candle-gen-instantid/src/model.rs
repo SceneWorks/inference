@@ -590,8 +590,9 @@ impl InstantId {
     }
 
     fn synchronize_phase(&self) -> Result<()> {
-        self.device.synchronize()?;
-        Ok(())
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        )
     }
 
     fn release_conditioning_components(&mut self) -> Result<()> {

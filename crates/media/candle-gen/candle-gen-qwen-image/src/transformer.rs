@@ -133,13 +133,13 @@ fn modulate_sel(x: &Tensor, m: &Tensor, index: Option<&Tensor>) -> Result<(Tenso
 
 /// `x + gate·y`.
 fn gated(x: &Tensor, gate: &Tensor, y: &Tensor) -> Result<Tensor> {
-    x + y.broadcast_mul(gate)?
+    candle_gen::adaln::gated(x, gate, y)
 }
 
 /// Sinusoidal timestep embedding `[1, dim]` from the raw sigma — the ×1000 scale is applied inside
 /// the argument (diffusers `timestep · 1000`); `[cos | sin]`, base 10000.
 fn timestep_embedding(t: f32, dim: usize, device: &Device) -> Result<Tensor> {
-    candle_gen::rope::sinusoidal_timestep_embedding(t, dim, 1000.0, device)
+    candle_gen::timestep::sinusoidal_timestep_embedding(t, dim, 1000.0, device)
 }
 
 /// SDPA over `[B,H,S,D]` q/k/v → `[B, S, H·D]`. scale = `head_dim^-0.5`. Delegates to the shared
@@ -158,22 +158,19 @@ fn attention(
     head_dim: usize,
     plan: AttentionPlan<'_>,
 ) -> candle_gen::Result<Tensor> {
-    let (b, _h, s, _d) = q.dims4()?;
     let scale = (head_dim as f64).powf(-0.5);
     let o = candle_gen::sdpa_planned_bhsd(q, k, v, scale, None, softmax_last_dim, plan)?; // [B,H,S,D]
-    let (_b, h, _s, d) = o.dims4()?;
-    Ok(o.transpose(1, 2)?.reshape((b, s, h * d))?)
+    Ok(candle_gen::qkv::merge_heads(&o)?)
 }
 
 /// Reshape `[B,S,inner]` → `[B,H,S,head_dim]`, applying per-head RMSNorm (over head_dim) for q/k.
 fn to_heads(x: &Tensor, heads: usize, head_dim: usize, norm: Option<&RmsNorm>) -> Result<Tensor> {
-    let (b, s, _) = x.dims3()?;
-    let x = x.reshape((b, s, heads, head_dim))?;
+    let x = candle_gen::qkv::split_heads(x, heads, head_dim)?;
     let x = match norm {
         Some(n) => n.forward(&x)?,
         None => x,
     };
-    x.transpose(1, 2)?.contiguous()
+    candle_gen::qkv::transpose_heads(&x)?.contiguous()
 }
 
 struct TimeEmbed {
@@ -389,13 +386,21 @@ impl JointAttention {
         )?;
 
         // Joint over the sequence, text first.
-        let q = Tensor::cat(&[&tq, &iq], 2)?;
-        let k = Tensor::cat(&[&tk, &ik], 2)?;
-        let v = Tensor::cat(&[&tv, &iv], 2)?;
+        let img_heads = candle_gen::qkv::QkvHeads {
+            q: iq,
+            k: ik,
+            v: iv,
+        };
+        let txt_heads = candle_gen::qkv::QkvHeads {
+            q: tq,
+            k: tk,
+            v: tv,
+        };
+        let joint = candle_gen::qkv::StreamOrder::TextFirst.join(&img_heads, &txt_heads)?;
         // Chunk the joint attention over query rows when the [B,H,Sq,Sk] scores tensor would exceed the
         // candle CUDA i32-index limit (long edit/joint sequences >~1024²); numerically identical to a
         // single pass, and a no-op single pass for the txt2img / control sizes (sc-6217).
-        let o = attention(&q, &k, &v, hd, plan)?; // [B, seq, h·hd]
+        let o = attention(&joint.q, &joint.k, &joint.v, hd, plan)?; // [B, seq, h·hd]
         let seq = o.dim(1)?;
         let txt_o = o.narrow(1, 0, txt_seq)?.contiguous()?;
         let img_o = o.narrow(1, txt_seq, seq - txt_seq)?.contiguous()?;

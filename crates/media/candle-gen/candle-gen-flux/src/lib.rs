@@ -408,12 +408,20 @@ impl Generator for FluxGenerator {
                     // any failure they raise) stay inside it.
                     run.encode(|| {
                         let encoded = self.pipe.encode_residency(text, &req.prompt)?;
-                        self.pipe.device().synchronize()?;
+                        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                            &candle_gen::exec_policy::CandleExecPolicy::new(
+                                self.pipe.device().clone(),
+                            ),
+                        )?;
                         Ok::<_, candle_gen::CandleError>(encoded)
                     })
                 }
             },
-            |_| Ok(self.pipe.device().synchronize()?),
+            |_| {
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.pipe.device().clone()),
+                )
+            },
             |heavy, encoded, on_progress| {
                 let result =
                     self.pipe

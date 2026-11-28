@@ -832,7 +832,9 @@ impl Pipeline {
             )?;
             // sc-12195: the encode kernels are async — drain before `te` frees at the brace below, or
             // the next heavy load reuses the freed allocator pool under in-flight kernels.
-            self.device.synchronize()?;
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            )?;
             (pos, neg)
         };
         check_cancel(cancel)?;
@@ -851,7 +853,9 @@ impl Pipeline {
                     ))
                 })?;
                 let y = self.build_i2v_y(&vae, image, knobs.frames, req.width, req.height)?;
-                self.device.synchronize()?; // drain the encode before the VAE frees at the brace.
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )?; // drain the encode before the VAE frees at the brace.
                 Some(y)
             }
             Variant::T2v => None,
@@ -950,7 +954,11 @@ impl Pipeline {
                 )
             },
             // sc-12195 boundary sync: drain kernels before the dropped expert's pool is reused.
-            || Ok(self.device.synchronize()?),
+            || {
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )
+            },
         )?;
         check_cancel(cancel)?;
 
@@ -1330,9 +1338,10 @@ impl Generator for Wan14bGenerator {
                 Ok(if staged {
                     let mut components = candle_gen::lock_recover(&self.components);
                     if components.is_some() {
-                        self.device
-                            .synchronize()
-                            .map_err(gen_core::Error::backend)?;
+                        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                        )
+                        .map_err(gen_core::Error::from)?;
                         drop(components.take());
                     }
                     drop(components);

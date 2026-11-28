@@ -92,12 +92,14 @@ enum DecoderComponents {
 }
 
 trait PhaseSynchronizer {
-    fn synchronize(&self) -> Result<()>;
+    fn sync_phase(&self) -> Result<()>;
 }
 
 impl PhaseSynchronizer for Device {
-    fn synchronize(&self) -> Result<()> {
-        Ok(Device::synchronize(self)?)
+    fn sync_phase(&self) -> Result<()> {
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.clone()),
+        )
     }
 }
 
@@ -124,7 +126,7 @@ impl<T, S: PhaseSynchronizer> SynchronizedPhase<T, S> {
         let Some(component) = self.component.take() else {
             return Ok(());
         };
-        match self.synchronizer.synchronize() {
+        match self.synchronizer.sync_phase() {
             Ok(()) => {
                 drop(component);
                 Ok(())
@@ -169,7 +171,9 @@ struct StagedCleanup {
 
 impl Drop for StagedCleanup {
     fn drop(&mut self) {
-        let _ = self.device.synchronize();
+        let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        );
     }
 }
 
@@ -316,7 +320,9 @@ impl Pipeline {
                 base_seed,
                 self.variant.id(),
             )?;
-            self.device.synchronize()?;
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            )?;
             run.end_conditioning().map_err(CandleError::from)?;
             (pos_embeds, neg, pid_decoder)
         } else {
@@ -333,7 +339,9 @@ impl Pipeline {
                         Ok((pos_embeds, neg))
                     },
                 )?;
-                self.device.synchronize()?;
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )?;
                 Ok::<_, candle_gen::CandleError>(encoded)
             })?;
             (pos_embeds, neg, None)
@@ -793,7 +801,7 @@ mod tests {
     }
 
     impl PhaseSynchronizer for RecordingSynchronizer {
-        fn synchronize(&self) -> Result<()> {
+        fn sync_phase(&self) -> Result<()> {
             candle_gen::lock_recover(&self.events).push("synchronize");
             if self.fail {
                 Err(CandleError::Msg("expected synchronize failure".into()))

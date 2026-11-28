@@ -439,6 +439,7 @@ impl Qwen25VlText {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use candle_gen::candle_core::D;
 
     /// HF half-split rotary `rotate_half`: `cat(-x[d/2:], x[:d/2])` on the last axis (the former
     /// private helper of `apply_mrope`, kept as the test oracle).

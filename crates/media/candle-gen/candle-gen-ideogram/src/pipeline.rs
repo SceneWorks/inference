@@ -131,7 +131,12 @@ impl<T> SynchronizedPhase<T> {
             .component
             .take()
             .expect("phase component remains available before release");
-        crate::synchronized_release(component, || self.device.synchronize()).map_err(|error| {
+        crate::synchronized_release(component, || {
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            )
+        })
+        .map_err(|error| {
             CandleError::Msg(format!(
                 "ideogram: synchronize {} before release: {error}",
                 self.label
@@ -156,7 +161,11 @@ impl<T> Drop for SynchronizedPhase<T> {
             return;
         }
         if let Some(component) = self.component.take() {
-            let _ = crate::synchronized_release(component, || self.device.synchronize());
+            let _ = crate::synchronized_release(component, || {
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )
+            });
         }
     }
 }

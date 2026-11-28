@@ -797,7 +797,7 @@ impl Flux2Edit {
                     self.generate_inner(req, references, on_progress)
                 })
             },
-            || self.pipe.device.synchronize(),
+            || crate::sync_device(&self.pipe.device),
         )
     }
 
@@ -860,7 +860,7 @@ impl Flux2Edit {
                     self.generate_inner(req, references, on_progress)
                 })
             },
-            || self.pipe.device.synchronize(),
+            || crate::sync_device(&self.pipe.device),
         )
     }
 

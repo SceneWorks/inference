@@ -1759,13 +1759,7 @@ pub(crate) fn rms_scale_weight(w: &Weights, key: &str) -> Result<Tensor> {
 /// in f32 and casting back to `x`'s dtype — the byte-equivalent of the reference
 /// `F.rms_norm(x.float(), weight).to(dtype)`.
 pub(crate) fn rms_scale(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
-    let dt = x.dtype();
-    let y = candle_gen::candle_nn::ops::rms_norm(
-        &x.to_dtype(DType::F32)?.contiguous()?,
-        weight,
-        eps as f32,
-    )?;
-    y.to_dtype(dt)
+    candle_gen::norm::rms_norm_f32(x, weight, eps)
 }
 
 #[cfg(test)]
