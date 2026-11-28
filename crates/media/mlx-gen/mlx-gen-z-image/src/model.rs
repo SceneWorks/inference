@@ -8,15 +8,17 @@
 //! parity-proven against the frozen Python fork on real bf16 weights (sc-2352).
 
 use mlx_gen::gen_core;
+use mlx_gen::gen_core::weight_plan::{NoopLifecycleHooks, WeightPlanReceipt};
 use mlx_gen::tokenizer::TextTokenizer;
 use mlx_gen::{
-    curated_sampler_names, curated_scheduler_names, ActivationMemoryAnchor, Capabilities,
-    ConditioningKind, Error, GenerationOutput, GenerationRequest, Generator, LatentDecoder,
-    LoadSpec, Modality, ModelDescriptor, Precision, Progress, Quant, Residency, Result,
-    StagedHeavy, WeightsSource,
+    curated_sampler_names, curated_scheduler_names, ActivationMemoryAnchor, CancelFlag,
+    Capabilities, ConditioningKind, Error, GenerationOutput, GenerationRequest, Generator,
+    LatentDecoder, LoadSpec, Modality, ModelDescriptor, Precision, PreparedFilePins, Progress,
+    Quant, Residency, Result, StagedHeavy, WeightsSource,
 };
 use mlx_gen_pid::{flow_capture_for_request, resolve_pid_decoder_at_sigma, PidDecoder, PidEngine};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use crate::loader;
 use crate::pipeline::{self, encode_init_latents, init_time_step};
@@ -219,6 +221,19 @@ pub struct ZImageTurbo {
     /// The [`Residency`] seam owns eviction-before-reload, eval/drop/clear discipline, cancellation,
     /// and error-safe cache flushing.
     residency: Residency<TextEncoder, ZImageHeavyOwned>,
+    /// Retained deterministic [`WeightPlanReceipt`]s emitted by every component load through the
+    /// 10-stage weight lifecycle (`SW-6992`, `WGT-1`, `WGT-2`).
+    weight_plan_receipts: Arc<Mutex<Vec<WeightPlanReceipt>>>,
+}
+
+impl ZImageTurbo {
+    /// Return all typed [`WeightPlanReceipt`]s emitted while loading components for this generator.
+    pub fn weight_plan_receipts(&self) -> Vec<WeightPlanReceipt> {
+        self.weight_plan_receipts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 /// The heavy render-phase components (the DiT transformer, the VAE, and the optional PiD decoder) —
@@ -232,6 +247,8 @@ pub(crate) struct ZImageHeavyOwned {
     /// `LoadSpec` carried `pid`; selected per-generation by `req.use_pid`. Z-Image shares Flux1's VAE
     /// latent space, so it reuses the `flux` PiD student via the `zimage-turbo` registry alias.
     pub(crate) pid: Option<PidEngine>,
+    /// Typed [`WeightPlanReceipt`]s emitted while loading this heavy component bundle.
+    pub(crate) weight_plan_receipts: Vec<WeightPlanReceipt>,
 }
 
 /// The light (decode-only) z-image bundle that survives the DiT drop during staged decode
@@ -287,7 +304,8 @@ impl StagedHeavy for ZImageHeavyOwned {
 /// full memory saving and fork-matching output (sc-2532). An fp32 precision override is not wired
 /// (the validated dense path is bf16) and is rejected rather than silently ignored.
 pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
-    let (tokenizer, residency) = load_residency(spec, MODEL_ID, PRECISION_ERROR, FILE_ERROR)?;
+    let (tokenizer, residency, weight_plan_receipts) =
+        load_residency_with_receipts(spec, MODEL_ID, PRECISION_ERROR, FILE_ERROR)?;
     let loaded_tier = crate::memory_strategy::loaded_tier(spec, MODEL_ID)?;
     Ok(Box::new(ZImageTurbo {
         descriptor: descriptor(),
@@ -297,6 +315,7 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
         loaded_tier,
         loaded_spec: Some(spec.clone()),
         adapters: spec.adapters.clone(),
+        weight_plan_receipts,
     }))
 }
 
@@ -327,52 +346,211 @@ impl ComfyUiSource {
         }
     }
 
-    fn load_text(&self) -> Result<mlx_gen::weights::Weights> {
-        let weights = match self {
+    fn load_text_with_lifecycle(&self) -> Result<(TextEncoder, WeightPlanReceipt)> {
+        let cancel = CancelFlag::new();
+        let mut hooks = NoopLifecycleHooks;
+        match self {
             Self::Components { text_encoder, .. } => text_encoder.read_unchanged(|source| {
                 let WeightsSource::File(path) = source else {
                     return Err(Error::Unsupported(
                         "Z-Image ComfyUI text encoder must remain one File source".into(),
                     ));
                 };
-                let weights = mlx_gen::weights::Weights::from_file_with_fp8(path)?;
-                weights.materialize()?;
-                Ok(weights)
+                let plan = crate::weight_plan::text_encoder_plan();
+                mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+                    &plan,
+                    "text_encoder",
+                    source,
+                    None,
+                    None,
+                    &cancel,
+                    &mut hooks,
+                    |_compiled| {
+                        let weights = mlx_gen::weights::Weights::from_file_with_fp8(path)?;
+                        weights.materialize()?;
+                        Ok(weights)
+                    },
+                    |_compiled, w| crate::comfyui::normalize_fp8(w, "z-image text encoder"),
+                    |_compiled, w| Ok(w),
+                    |_compiled, w| Ok(w),
+                    |_compiled, w| loader::load_text_encoder_from_weights(w),
+                    |_compiled, te| Ok(te),
+                    |te, receipt| Ok((te, receipt)),
+                )
             }),
             Self::Checkpoint { checkpoint, .. } => checkpoint.read_unchanged(|path| {
-                let weights = crate::comfyui::split_combined_text(path)?;
-                weights.materialize()?;
-                Ok(weights)
+                let source = WeightsSource::File(checkpoint.loader_path().to_path_buf());
+                let plan = crate::weight_plan::text_encoder_plan_fused();
+                mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+                    &plan,
+                    "text_encoder",
+                    &source,
+                    None,
+                    None,
+                    &cancel,
+                    &mut hooks,
+                    |_compiled| {
+                        let weights = crate::comfyui::split_combined_text(path)?;
+                        weights.materialize()?;
+                        Ok(weights)
+                    },
+                    |_compiled, w| crate::comfyui::normalize_fp8(w, "z-image text encoder"),
+                    |_compiled, w| Ok(w),
+                    |_compiled, w| Ok(w),
+                    |_compiled, w| loader::load_text_encoder_from_weights(w),
+                    |_compiled, te| Ok(te),
+                    |te, receipt| Ok((te, receipt)),
+                )
             }),
-        }?;
-        Ok(weights)
+        }
     }
 
-    fn load_heavy(&self) -> Result<(mlx_gen::weights::Weights, mlx_gen::weights::Weights)> {
-        let weights = match self {
+    fn load_heavy_with_lifecycle(&self) -> Result<ZImageHeavyOwned> {
+        let cancel = CancelFlag::new();
+        let dit_cfg = crate::transformer::ZImageTransformerConfig::turbo();
+        match self {
             Self::Components {
                 transformer, vae, ..
             } => {
-                let transformer = transformer.read_unchanged(|path| {
-                    let weights = mlx_gen::weights::Weights::from_file_with_fp8(path)?;
-                    weights.materialize()?;
-                    Ok::<_, Error>(weights)
+                let (loaded_dit, dit_receipt) = transformer.read_unchanged(|path| {
+                    let source = WeightsSource::File(transformer.loader_path().to_path_buf());
+                    let plan = crate::weight_plan::transformer_plan_for_config(&dit_cfg);
+                    let mut hooks = NoopLifecycleHooks;
+                    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+                        &plan,
+                        "transformer",
+                        &source,
+                        None,
+                        None,
+                        &cancel,
+                        &mut hooks,
+                        |_compiled| {
+                            let weights = mlx_gen::weights::Weights::from_file_with_fp8(path)?;
+                            weights.materialize()?;
+                            Ok(weights)
+                        },
+                        |_compiled, w| {
+                            crate::comfyui::remap_dit(crate::comfyui::normalize_fp8(
+                                w,
+                                "z-image transformer",
+                            )?)
+                        },
+                        |_compiled, w| Ok(w),
+                        |_compiled, w| Ok(w),
+                        |_compiled, w| loader::load_transformer_from_weights(w),
+                        |_compiled, dit| Ok(dit),
+                        |dit, receipt| Ok((dit, receipt)),
+                    )
                 })?;
-                let vae = vae.read_unchanged(|path| {
-                    let weights = mlx_gen::weights::Weights::from_file_with_fp8(path)?;
-                    weights.materialize()?;
-                    Ok::<_, Error>(weights)
+                let (loaded_vae, vae_receipt) = vae.read_unchanged(|path| {
+                    let source = WeightsSource::File(vae.loader_path().to_path_buf());
+                    let plan = crate::weight_plan::vae_plan();
+                    let mut hooks = NoopLifecycleHooks;
+                    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+                        &plan,
+                        "vae",
+                        &source,
+                        None,
+                        None,
+                        &cancel,
+                        &mut hooks,
+                        |_compiled| {
+                            let weights = mlx_gen::weights::Weights::from_file_with_fp8(path)?;
+                            weights.materialize()?;
+                            Ok(weights)
+                        },
+                        |_compiled, w| {
+                            crate::comfyui::remap_vae(crate::comfyui::normalize_fp8(
+                                w,
+                                "z-image VAE",
+                            )?)
+                        },
+                        |_compiled, w| Ok(w),
+                        |_compiled, w| Ok(w),
+                        |_compiled, w| loader::load_vae_from_weights(w),
+                        |_compiled, vae| Ok(vae),
+                        |vae, receipt| Ok((vae, receipt)),
+                    )
                 })?;
-                Ok::<_, Error>((transformer, vae))
+                Ok(ZImageHeavyOwned {
+                    transformer: loaded_dit,
+                    vae: loaded_vae,
+                    pid: None,
+                    weight_plan_receipts: vec![dit_receipt, vae_receipt],
+                })
             }
             Self::Checkpoint { checkpoint, .. } => checkpoint.read_unchanged(|path| {
-                let (transformer, vae) = crate::comfyui::split_combined_heavy(path)?;
-                transformer.materialize()?;
-                vae.materialize()?;
-                Ok((transformer, vae))
+                let source = WeightsSource::File(checkpoint.loader_path().to_path_buf());
+                let dit_plan = crate::weight_plan::transformer_plan_for_config_fused(&dit_cfg);
+                let vae_plan = crate::weight_plan::vae_plan_fused();
+                let mut dit_hooks = NoopLifecycleHooks;
+                let mut vae_hooks = NoopLifecycleHooks;
+                // Fail closed on BOTH fused component headers before touching payload bytes.
+                let _ = mlx_gen::weight_plan::compile_mlx_component_source(
+                    &vae_plan,
+                    "vae",
+                    &source,
+                    None,
+                    None,
+                    &cancel,
+                    &mut vae_hooks,
+                )?;
+                let ((loaded_dit, vae_weights), dit_receipt) =
+                    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+                        &dit_plan,
+                        "transformer",
+                        &source,
+                        None,
+                        None,
+                        &cancel,
+                        &mut dit_hooks,
+                        |_compiled| {
+                            let (transformer_w, vae_w) =
+                                crate::comfyui::split_combined_heavy(path)?;
+                            transformer_w.materialize()?;
+                            vae_w.materialize()?;
+                            Ok((transformer_w, vae_w))
+                        },
+                        |_compiled, (tw, vw)| {
+                            let tw = crate::comfyui::remap_dit(crate::comfyui::normalize_fp8(
+                                tw,
+                                "z-image transformer",
+                            )?)?;
+                            Ok((tw, vw))
+                        },
+                        |_compiled, pair| Ok(pair),
+                        |_compiled, pair| Ok(pair),
+                        |_compiled, (tw, vw)| Ok((loader::load_transformer_from_weights(tw)?, vw)),
+                        |_compiled, pair| Ok(pair),
+                        |pair, receipt| Ok((pair, receipt)),
+                    )?;
+                let mut vae_exec_hooks = NoopLifecycleHooks;
+                let (loaded_vae, vae_receipt) = mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+                    &vae_plan,
+                    "vae",
+                    &source,
+                    None,
+                    None,
+                    &cancel,
+                    &mut vae_exec_hooks,
+                    |_compiled| Ok(vae_weights),
+                    |_compiled, vw| {
+                        crate::comfyui::remap_vae(crate::comfyui::normalize_fp8(vw, "z-image VAE")?)
+                    },
+                    |_compiled, vw| Ok(vw),
+                    |_compiled, vw| Ok(vw),
+                    |_compiled, vw| loader::load_vae_from_weights(vw),
+                    |_compiled, vae| Ok(vae),
+                    |vae, receipt| Ok((vae, receipt)),
+                )?;
+                Ok(ZImageHeavyOwned {
+                    transformer: loaded_dit,
+                    vae: loaded_vae,
+                    pid: None,
+                    weight_plan_receipts: vec![dit_receipt, vae_receipt],
+                })
             }),
-        }?;
-        Ok(weights)
+        }
     }
 }
 
@@ -380,6 +558,9 @@ fn build_comfyui_generator(source: ComfyUiSource) -> Result<Box<dyn Generator>> 
     let tokenizer = source.load_tokenizer()?;
     let text_source = source.clone();
     let heavy_source = source;
+    let receipts: Arc<Mutex<Vec<WeightPlanReceipt>>> = Arc::new(Mutex::new(Vec::new()));
+    let text_receipts = receipts.clone();
+    let heavy_receipts = receipts.clone();
     Ok(Box::new(ZImageTurbo {
         descriptor: descriptor(),
         tokenizer,
@@ -405,10 +586,12 @@ fn build_comfyui_generator(source: ComfyUiSource) -> Result<Box<dyn Generator>> 
                         "Z-Image ComfyUI in-memory weights cannot stream transformer blocks".into(),
                     ));
                 }
-                loader::load_text_encoder_from_weights(crate::comfyui::normalize_fp8(
-                    text_source.load_text()?,
-                    "z-image text encoder",
-                )?)
+                let (te, receipt) = text_source.load_text_with_lifecycle()?;
+                text_receipts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(receipt);
+                Ok(te)
             },
             move |_use_pid, streamable| {
                 if streamable {
@@ -416,21 +599,15 @@ fn build_comfyui_generator(source: ComfyUiSource) -> Result<Box<dyn Generator>> 
                         "Z-Image ComfyUI in-memory weights cannot stream transformer blocks".into(),
                     ));
                 }
-                let (transformer_weights, vae_weights) = heavy_source.load_heavy()?;
-                let transformer =
-                    loader::load_transformer_from_weights(crate::comfyui::remap_dit(
-                        crate::comfyui::normalize_fp8(transformer_weights, "z-image transformer")?,
-                    )?)?;
-                let vae = loader::load_vae_from_weights(crate::comfyui::remap_vae(
-                    crate::comfyui::normalize_fp8(vae_weights, "z-image VAE")?,
-                )?)?;
-                Ok(ZImageHeavyOwned {
-                    transformer,
-                    vae,
-                    pid: None,
-                })
+                let heavy = heavy_source.load_heavy_with_lifecycle()?;
+                heavy_receipts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(heavy.weight_plan_receipts.iter().cloned());
+                Ok(heavy)
             },
         ),
+        weight_plan_receipts: receipts,
     }))
 }
 
@@ -485,12 +662,32 @@ pub fn load_from_comfyui_checkpoint(
 /// identical policy routing rather than re-deriving it (sc-11124, F-172 — before which the base
 /// always loaded `Resident`, silently OOMing a fit-gated Sequential request). The tier guard and the
 /// F-181 warn name the actual variant via `model_id`.
+#[cfg(test)]
 pub(crate) fn load_residency(
     spec: &LoadSpec,
     model_id: &'static str,
     precision_msg: &'static str,
     file_msg: &'static str,
 ) -> Result<(TextTokenizer, Residency<TextEncoder, ZImageHeavyOwned>)> {
+    let (tokenizer, residency, _receipts) =
+        load_residency_with_receipts(spec, model_id, precision_msg, file_msg)?;
+    Ok((tokenizer, residency))
+}
+
+/// Shared append-only log of [`WeightPlanReceipt`]s retained by loaded MLX Z-Image models.
+pub(crate) type WeightPlanReceiptLog = Arc<Mutex<Vec<WeightPlanReceipt>>>;
+
+/// Same as [`load_residency`], also returning the shared retained [`WeightPlanReceipt`] buffer.
+pub(crate) fn load_residency_with_receipts(
+    spec: &LoadSpec,
+    model_id: &'static str,
+    precision_msg: &'static str,
+    file_msg: &'static str,
+) -> Result<(
+    TextTokenizer,
+    Residency<TextEncoder, ZImageHeavyOwned>,
+    WeightPlanReceiptLog,
+)> {
     // Precision + snapshot-dir guard up front for BOTH policies (fail fast), then the always-warm
     // tokenizer; the heavy component dispatch is the shared [`build_residency`] seam below.
     let root = resolve_precision_and_root(spec, precision_msg, file_msg)?;
@@ -506,19 +703,21 @@ pub(crate) fn load_residency(
         None
     };
     let text_encoder_source = crate::active_encoder_contract().source_for_load(spec, root)?;
-    let effective_quant_bits = crate::memory_strategy::loaded_tier(spec, model_id)?
-        .quant
-        .map(Quant::bits);
+    let effective_quant = crate::memory_strategy::loaded_tier(spec, model_id)?.quant;
+    let effective_quant_bits = effective_quant.map(Quant::bits);
     let text_encoder_quant_bits =
         text_encoder_source.load_time_quant_bits(effective_quant_bits, model_id)?;
     let tokenizer = loader::load_validated_tokenizer(&text_encoder_source)?;
+    let receipts: Arc<Mutex<Vec<WeightPlanReceipt>>> = Arc::new(Mutex::new(Vec::new()));
     let mut residency = build_residency_with_source(
         spec,
         model_id,
         precision_msg,
         file_msg,
         text_encoder_source,
+        effective_quant,
         text_encoder_quant_bits,
+        receipts.clone(),
     )?;
     if let Some(bits) = requantize_bits {
         let warned = std::sync::atomic::AtomicBool::new(false);
@@ -528,28 +727,58 @@ pub(crate) fn load_residency(
             }
         });
     }
-    Ok((tokenizer, residency))
+    Ok((tokenizer, residency, receipts))
+}
+
+fn dir_pins<'a>(pins: &'a PreparedFilePins, dir: &Path) -> Option<&'a PreparedFilePins> {
+    if !pins.is_prepared() {
+        return None;
+    }
+    let abs_dir = std::path::absolute(dir).ok()?;
+    pins.keys().any(|k| k.starts_with(&abs_dir)).then_some(pins)
 }
 
 /// Request-scoped residency builder shared by every Z-Image variant. Both loader closures receive the
 /// request's `streamable` component form; phase-level staging is a separate argument to
 /// [`Residency::run_staged_request_scoped`].
+#[allow(clippy::too_many_arguments)]
 fn build_residency_with_source(
     spec: &LoadSpec,
     model_id: &'static str,
     precision_msg: &'static str,
     file_msg: &'static str,
     text_encoder_source: gen_core::ValidatedEncoderSource,
+    selected_tier: Option<Quant>,
     text_encoder_quant_bits: Option<i32>,
+    receipts: Arc<Mutex<Vec<WeightPlanReceipt>>>,
 ) -> Result<Residency<TextEncoder, ZImageHeavyOwned>> {
+    let spec_text = spec.clone();
     let spec_heavy = spec.clone();
+    let text_receipts = receipts.clone();
+    let heavy_receipts = receipts;
     Ok(Residency::request_scoped(
         move |streamable| {
-            load_text_encoder_only(&text_encoder_source, text_encoder_quant_bits, streamable)
+            let (te, receipt) = load_text_encoder_only(
+                &text_encoder_source,
+                selected_tier,
+                text_encoder_quant_bits,
+                spec_text.prepared_file_pins(),
+                streamable,
+            )?;
+            text_receipts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(receipt);
+            Ok(te)
         },
         move |use_pid, streamable| {
             let root = resolve_precision_and_root(&spec_heavy, precision_msg, file_msg)?;
-            load_heavy(&spec_heavy, root, use_pid, streamable, model_id)
+            let heavy = load_heavy(&spec_heavy, root, use_pid, streamable, model_id)?;
+            heavy_receipts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(heavy.weight_plan_receipts.iter().cloned());
+            Ok(heavy)
         },
     ))
 }
@@ -586,18 +815,36 @@ pub(crate) fn resolve_precision_and_root<'a>(
 /// independent [`mlx_gen::LoadShape::DeferredMaterialization`] request, not from phase-level residency.
 fn load_text_encoder_only(
     source: &gen_core::ValidatedEncoderSource,
+    selected_tier: Option<Quant>,
     load_time_quant_bits: Option<i32>,
+    prepared_pins: &PreparedFilePins,
     streamable: bool,
-) -> Result<TextEncoder> {
-    let mut text_encoder = if streamable {
-        loader::load_validated_text_encoder_streamable(source)?
+) -> Result<(TextEncoder, WeightPlanReceipt)> {
+    let cancel = CancelFlag::new();
+    let mut hooks = NoopLifecycleHooks;
+    let pins = prepared_pins.is_prepared().then_some(prepared_pins);
+    let (mut text_encoder, receipt) = if streamable {
+        loader::load_validated_text_encoder_streamable_with_plan(
+            source,
+            &crate::text_encoder::ZTextEncoderConfig::z_image(),
+            selected_tier,
+            pins,
+            &cancel,
+            &mut hooks,
+        )?
     } else {
-        loader::load_validated_text_encoder(source)?
+        loader::load_validated_text_encoder_with_plan(
+            source,
+            selected_tier,
+            pins,
+            &cancel,
+            &mut hooks,
+        )?
     };
     if let Some(bits) = load_time_quant_bits {
         text_encoder.quantize(bits)?;
     }
-    Ok(text_encoder)
+    Ok((text_encoder, receipt))
 }
 
 /// Load the heavy render-phase components — DiT transformer (+ Q4/Q8 + LoRA/LoKr residuals), VAE
@@ -623,23 +870,28 @@ fn load_heavy(
     if let Some(q) = spec.quantize {
         mlx_gen::quant::needs_load_time_quant(root, "transformer", q.bits(), model_id)?;
     }
-    let mut transformer = loader::load_transformer_with_stream(root, streamable, streamable)?;
-    let mut vae = loader::load_vae(root)?;
-    if let Some(q) = spec.quantize {
-        let bits = q.bits();
-        transformer.quantize(bits)?;
-        vae.quantize(bits)?;
-    }
-    // LoRA/LoKr (sc-2602): applied after quantization, as forward-time residuals over the
-    // (possibly quantized) base — fork-faithful (the fork applies adapters in its initializer over
-    // the quantized model). No-op when `spec.adapters` is empty.
-    if !spec.adapters.is_empty() {
-        crate::adapters::apply_z_image_adapters(&mut transformer, &spec.adapters)?;
-    }
-    // SC-15754: capture what the resident blocks ended up carrying — AFTER quantization and adapters,
-    // so a streamed block replays the final state rather than re-deriving it. A no-op when rung 4 is
-    // unarmed or no adapter was installed.
-    transformer.capture_block_adapters();
+    let cancel = CancelFlag::new();
+    let pins = spec.prepared_file_pins();
+    let mut dit_hooks = NoopLifecycleHooks;
+    let (transformer, dit_receipt) = loader::load_transformer_with_plan(
+        root,
+        crate::transformer::ZImageTransformerConfig::turbo(),
+        streamable,
+        streamable,
+        spec.quantize,
+        dir_pins(pins, &root.join("transformer")),
+        &cancel,
+        &mut dit_hooks,
+        &spec.adapters,
+    )?;
+    let mut vae_hooks = NoopLifecycleHooks;
+    let (vae, vae_receipt) = loader::load_vae_with_plan(
+        root,
+        spec.quantize,
+        dir_pins(pins, &root.join("vae")),
+        &cancel,
+        &mut vae_hooks,
+    )?;
     // Optional PiD decoder overlay (epic 7840, sc-7846): Z-Image is the Flux1 latent space, so it
     // reuses the `flux` PiD student (the `zimage-turbo` registry alias). Loaded only when the spec
     // carries `pid` AND this generate uses it (`load_pid`, F-177) — the Resident path passes `true`
@@ -657,6 +909,7 @@ fn load_heavy(
         transformer,
         vae,
         pid,
+        weight_plan_receipts: vec![dit_receipt, vae_receipt],
     })
 }
 
@@ -1414,7 +1667,7 @@ mod tests {
 
         std::fs::write(&checkpoint, b"replacement checkpoint with different bytes").unwrap();
         let error = source
-            .load_text()
+            .load_text_with_lifecycle()
             .err()
             .expect("request-scoped ComfyUI load must retain its original checkpoint pin");
         match error {
@@ -1447,7 +1700,7 @@ mod tests {
 
         std::fs::write(&encoder_file, b"replacement encoder payload").unwrap();
         let error = source
-            .load_text()
+            .load_text_with_lifecycle()
             .err()
             .expect("request-scoped ComfyUI load must retain the validated encoder receipt");
         let error = error.to_string();

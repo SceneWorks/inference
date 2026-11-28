@@ -1,17 +1,16 @@
-//! L1 Candle declarative [`WeightPlan`] driver and tensor layout transforms (`SW-6992`, `WGT-1`,
-//! `WGT-2`, `M1`).
+//! L1 Candle declarative [`WeightPlan`] thin typed wrappers and tensor layout transforms
+//! (`SW-6992`, `WGT-1`, `WGT-2`, `M1`).
+//!
+//! Delegates the 10-stage weight lifecycle directly to the single backend-parameterized driver in
+//! [`gen_core::weight_plan`].
 
 use std::path::Path;
 
 use candle_core::Tensor;
-use gen_core::checkpoint_codec::CheckpointCodecRegistry;
-use gen_core::load_activity::LoadActivityContext;
 use gen_core::runtime::{CancelFlag, PreparedFilePins, Quant, WeightsSource};
 use gen_core::weight_plan::{
-    compile_weight_plan, CompiledWeightPlan, ComponentHeaderInventory, HeaderInventory,
-    LayoutTransform, WeightLifecycleDriver, WeightLifecycleError, WeightLifecycleHooks,
-    WeightLifecycleStage, WeightPlan, WeightPlanBackend, WeightPlanCompileTarget,
-    WeightPlanReceipt,
+    compile_component_source, execute_weight_lifecycle, CompiledWeightPlan, LayoutTransform,
+    WeightLifecycleHooks, WeightPlan, WeightPlanBackend, WeightPlanReceipt,
 };
 
 use crate::{CandleError, Result};
@@ -50,14 +49,6 @@ pub fn apply_candle_layout_transform(
     }
 }
 
-fn map_lifecycle_error(err: WeightLifecycleError<CandleError>) -> CandleError {
-    match err {
-        WeightLifecycleError::Canceled { .. } => CandleError::Canceled,
-        WeightLifecycleError::StageFailed { source, .. } => source,
-        WeightLifecycleError::OutOfOrder { .. } => CandleError::Msg(err.to_string()),
-    }
-}
-
 /// Compile a declarative [`WeightPlan`] for one Candle component purely from file headers
 /// (Stages 1–3: `Stage -> PinSeal -> Plan`) before any tensor payload is moved to GPU.
 pub fn compile_candle_component_source(
@@ -69,70 +60,17 @@ pub fn compile_candle_component_source(
     cancel: &CancelFlag,
     hooks: &mut dyn WeightLifecycleHooks,
 ) -> Result<CompiledWeightPlan> {
-    let activity = LoadActivityContext::capture();
-    let activity_path = match source {
-        WeightsSource::Dir(p) | WeightsSource::File(p) => p.as_path(),
-    };
-    let mut driver =
-        WeightLifecycleDriver::new(component_id, activity_path, cancel, activity, hooks);
-
-    let staged = driver
-        .run_stage(
-            WeightLifecycleStage::Stage,
-            Some("stage_lexical_source"),
-            || match source {
-                WeightsSource::Dir(p) if !p.is_dir() => Err(CandleError::Msg(format!(
-                    "component '{component_id}': expected directory at {}",
-                    p.display()
-                ))),
-                WeightsSource::File(p) if !p.is_file() => Err(CandleError::Msg(format!(
-                    "component '{component_id}': expected file at {}",
-                    p.display()
-                ))),
-                _ => Ok(source.clone()),
-            },
-        )
-        .map_err(map_lifecycle_error)?;
-
-    let comp_inv = driver
-        .run_stage(
-            WeightLifecycleStage::PinSeal,
-            Some("pin_and_inspect_headers"),
-            || {
-                match &staged {
-                    WeightsSource::Dir(dir) => ComponentHeaderInventory::inspect_safetensors_dir(
-                        component_id,
-                        dir,
-                        prepared_pins,
-                        false,
-                    ),
-                    WeightsSource::File(file) => ComponentHeaderInventory::inspect_single_file(
-                        component_id,
-                        file,
-                        prepared_pins,
-                        false,
-                    ),
-                }
-                .map_err(|err| CandleError::from(gen_core::Error::from(err)))
-            },
-        )
-        .map_err(map_lifecycle_error)?;
-
-    let inventory = HeaderInventory::new().with_component(comp_inv);
-    let registry = CheckpointCodecRegistry::weight_plan_default();
-    let target =
-        WeightPlanCompileTarget::new(WeightPlanBackend::Candle, selected_tier).with_cancel(cancel);
-
-    driver
-        .run_stage(
-            WeightLifecycleStage::Plan,
-            Some("compile_weight_plan"),
-            || {
-                compile_weight_plan(plan, &inventory, &registry, target)
-                    .map_err(|err| CandleError::from(gen_core::Error::from(err)))
-            },
-        )
-        .map_err(map_lifecycle_error)
+    compile_component_source(
+        WeightPlanBackend::Candle,
+        plan,
+        component_id,
+        source,
+        selected_tier,
+        prepared_pins,
+        cancel,
+        hooks,
+    )
+    .map_err(CandleError::from)
 }
 
 /// Complete 10-stage Candle weight lifecycle driver (`Stage -> PinSeal -> Plan -> Decode -> Layout
@@ -154,103 +92,23 @@ pub fn execute_candle_weight_lifecycle<T, D, L, Q, R, B, A>(
     adapters: impl FnOnce(&CompiledWeightPlan, B) -> Result<A>,
     finalize: impl FnOnce(A, WeightPlanReceipt) -> Result<T>,
 ) -> Result<T> {
-    let activity = LoadActivityContext::capture();
-    let activity_path = match source {
-        WeightsSource::Dir(p) | WeightsSource::File(p) => p.as_path(),
-    };
-    let mut driver =
-        WeightLifecycleDriver::new(component_id, activity_path, cancel, activity, hooks);
-
-    let staged = driver
-        .run_stage(
-            WeightLifecycleStage::Stage,
-            Some("stage_lexical_source"),
-            || match source {
-                WeightsSource::Dir(p) if !p.is_dir() => Err(CandleError::Msg(format!(
-                    "component '{component_id}': expected directory at {}",
-                    p.display()
-                ))),
-                WeightsSource::File(p) if !p.is_file() => Err(CandleError::Msg(format!(
-                    "component '{component_id}': expected file at {}",
-                    p.display()
-                ))),
-                _ => Ok(source.clone()),
-            },
-        )
-        .map_err(map_lifecycle_error)?;
-
-    let comp_inv = driver
-        .run_stage(
-            WeightLifecycleStage::PinSeal,
-            Some("pin_and_inspect_headers"),
-            || {
-                match &staged {
-                    WeightsSource::Dir(dir) => ComponentHeaderInventory::inspect_safetensors_dir(
-                        component_id,
-                        dir,
-                        prepared_pins,
-                        false,
-                    ),
-                    WeightsSource::File(file) => ComponentHeaderInventory::inspect_single_file(
-                        component_id,
-                        file,
-                        prepared_pins,
-                        false,
-                    ),
-                }
-                .map_err(|err| CandleError::from(gen_core::Error::from(err)))
-            },
-        )
-        .map_err(map_lifecycle_error)?;
-
-    let compiled = driver
-        .run_stage(
-            WeightLifecycleStage::Plan,
-            Some("compile_weight_plan"),
-            || {
-                let inventory = HeaderInventory::new().with_component(comp_inv);
-                let registry = CheckpointCodecRegistry::weight_plan_default();
-                let target = WeightPlanCompileTarget::new(WeightPlanBackend::Candle, selected_tier)
-                    .with_cancel(cancel);
-                compile_weight_plan(plan, &inventory, &registry, target)
-                    .map_err(|err| CandleError::from(gen_core::Error::from(err)))
-            },
-        )
-        .map_err(map_lifecycle_error)?;
-
-    let decoded = driver
-        .run_stage(WeightLifecycleStage::Decode, None, || decode(&compiled))
-        .map_err(map_lifecycle_error)?;
-    let laid_out = driver
-        .run_stage(WeightLifecycleStage::Layout, None, || {
-            layout(&compiled, decoded)
-        })
-        .map_err(map_lifecycle_error)?;
-    let quantized = driver
-        .run_stage(WeightLifecycleStage::Quantize, None, || {
-            quantize(&compiled, laid_out)
-        })
-        .map_err(map_lifecycle_error)?;
-    let placed = driver
-        .run_stage(WeightLifecycleStage::Residency, None, || {
-            residency(&compiled, quantized)
-        })
-        .map_err(map_lifecycle_error)?;
-    let bound = driver
-        .run_stage(WeightLifecycleStage::Bind, None, || bind(&compiled, placed))
-        .map_err(map_lifecycle_error)?;
-    let adapted = driver
-        .run_stage(WeightLifecycleStage::Adapters, None, || {
-            adapters(&compiled, bound)
-        })
-        .map_err(map_lifecycle_error)?;
-    driver
-        .run_stage(
-            WeightLifecycleStage::Receipt,
-            Some(&compiled.receipt.plan_digest_sha256),
-            || finalize(adapted, compiled.receipt.clone()),
-        )
-        .map_err(map_lifecycle_error)
+    execute_weight_lifecycle(
+        WeightPlanBackend::Candle,
+        plan,
+        component_id,
+        source,
+        selected_tier,
+        prepared_pins,
+        cancel,
+        hooks,
+        decode,
+        layout,
+        quantize,
+        residency,
+        bind,
+        adapters,
+        finalize,
+    )
 }
 
 /// Convenience wrapper for compiling a single Candle component directory header-only.
@@ -279,6 +137,7 @@ mod tests {
     use gen_core::weight_plan::{
         BlockLayout, ComponentPlan, ComponentTier, DtypePolicy, KeyExpectation, KeyRules,
         QuantPredicate, RecordingLifecycleHooks, SourceDialect, WeightExpectation,
+        WeightLifecycleStage,
     };
 
     fn write_fixture(path: &Path, tensors: &[(&str, safetensors::Dtype, Vec<usize>, Vec<u8>)]) {
@@ -362,6 +221,61 @@ mod tests {
         assert_eq!(
             receipt.components[0].codecs[0].codec_id,
             "stored-ggml-q4-1-v1"
+        );
+
+        // Missing required key MUST refuse at Stage 3 (Plan) before Decode ever runs.
+        let bad_dir = tempfile::tempdir().unwrap();
+        write_fixture(
+            &bad_dir.path().join("model.safetensors"),
+            &[(
+                "layers.0.other.weight",
+                safetensors::Dtype::U8,
+                vec![64, 2, 20],
+                vec![0u8; 64 * 2 * 20],
+            )],
+        );
+        std::fs::write(
+            bad_dir.path().join("config.json"),
+            r#"{"quantization":{"bits":4,"storage":"ggml"}}"#,
+        )
+        .unwrap();
+        let mut decode_called = false;
+        let mut hooks_bad = RecordingLifecycleHooks::new();
+        let err = execute_candle_weight_lifecycle(
+            &plan,
+            "transformer",
+            &WeightsSource::Dir(bad_dir.path().to_path_buf()),
+            Some(Quant::Q4),
+            None,
+            &cancel,
+            &mut hooks_bad,
+            |_| {
+                decode_called = true;
+                Ok(())
+            },
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+            |_, receipt| Ok(receipt),
+        )
+        .unwrap_err();
+        assert!(
+            !decode_called,
+            "Decode must never run after Plan stage refusal"
+        );
+        assert!(
+            err.to_string().contains("layers.0.proj.weight"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            hooks_bad.entered_stages(),
+            vec![
+                WeightLifecycleStage::Stage,
+                WeightLifecycleStage::PinSeal,
+                WeightLifecycleStage::Plan,
+            ]
         );
     }
 }

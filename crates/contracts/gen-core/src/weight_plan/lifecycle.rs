@@ -5,8 +5,15 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::checkpoint_codec::CheckpointCodecRegistry;
 use crate::load_activity::{LoadActivityContext, LoadActivityPhase};
-use crate::runtime::CancelFlag;
+use crate::runtime::{CancelFlag, PreparedFilePins, Quant, WeightsSource};
+
+use super::compile::{
+    compile_weight_plan, CompiledWeightPlan, ComponentHeaderInventory, HeaderInventory,
+    WeightPlanCompileTarget, WeightPlanReceipt,
+};
+use super::plan::{WeightPlan, WeightPlanBackend};
 
 /// Canonical 10-stage weight lifecycle (`WGT-2`).
 ///
@@ -319,4 +326,199 @@ impl<'a> WeightLifecycleDriver<'a> {
     pub fn is_complete(&self) -> bool {
         self.completed.len() == WeightLifecycleStage::ALL.len()
     }
+}
+
+fn map_lifecycle_err<E>(err: WeightLifecycleError<E>) -> E
+where
+    E: std::fmt::Display + From<crate::Error>,
+{
+    match err {
+        WeightLifecycleError::Canceled { .. } => E::from(crate::Error::Canceled),
+        WeightLifecycleError::StageFailed { source, .. } => source,
+        WeightLifecycleError::OutOfOrder { .. } => E::from(crate::Error::Msg(err.to_string())),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_plan_stages<E>(
+    driver: &mut WeightLifecycleDriver<'_>,
+    backend: WeightPlanBackend,
+    plan: &WeightPlan,
+    component_id: &str,
+    source: &WeightsSource,
+    selected_tier: Option<Quant>,
+    prepared_pins: Option<&PreparedFilePins>,
+    cancel: &CancelFlag,
+) -> std::result::Result<CompiledWeightPlan, E>
+where
+    E: std::fmt::Display + From<crate::Error>,
+{
+    let staged = driver
+        .run_stage(
+            WeightLifecycleStage::Stage,
+            Some("stage_lexical_source"),
+            || match source {
+                WeightsSource::Dir(p) if !p.is_dir() => Err(E::from(crate::Error::Msg(format!(
+                    "component '{component_id}': expected directory at {}",
+                    p.display()
+                )))),
+                WeightsSource::File(p) if !p.is_file() => Err(E::from(crate::Error::Msg(format!(
+                    "component '{component_id}': expected file at {}",
+                    p.display()
+                )))),
+                _ => Ok(source.clone()),
+            },
+        )
+        .map_err(map_lifecycle_err)?;
+
+    let comp_inv = driver
+        .run_stage(
+            WeightLifecycleStage::PinSeal,
+            Some("pin_and_inspect_headers"),
+            || {
+                match &staged {
+                    WeightsSource::Dir(dir) => ComponentHeaderInventory::inspect_safetensors_dir(
+                        component_id,
+                        dir,
+                        prepared_pins,
+                        false,
+                    ),
+                    WeightsSource::File(file) => ComponentHeaderInventory::inspect_single_file(
+                        component_id,
+                        file,
+                        prepared_pins,
+                        false,
+                    ),
+                }
+                .map_err(|err| E::from(crate::Error::from(err)))
+            },
+        )
+        .map_err(map_lifecycle_err)?;
+
+    let inventory = HeaderInventory::new().with_component(comp_inv);
+    let registry = CheckpointCodecRegistry::weight_plan_default();
+    let target = WeightPlanCompileTarget::new(backend, selected_tier).with_cancel(cancel);
+
+    driver
+        .run_stage(
+            WeightLifecycleStage::Plan,
+            Some("compile_weight_plan"),
+            || {
+                compile_weight_plan(plan, &inventory, &registry, target)
+                    .map_err(|err| E::from(crate::Error::from(err)))
+            },
+        )
+        .map_err(map_lifecycle_err)
+}
+
+/// Compile a declarative [`WeightPlan`] for one component source purely from file headers
+/// (Stages 1–3: `Stage -> PinSeal -> Plan`) before any tensor payload is mmap'd or moved to GPU.
+///
+/// Parameterized by [`WeightPlanBackend`] so Candle and MLX share one canonical lifecycle driver.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_component_source(
+    backend: WeightPlanBackend,
+    plan: &WeightPlan,
+    component_id: &str,
+    source: &WeightsSource,
+    selected_tier: Option<Quant>,
+    prepared_pins: Option<&PreparedFilePins>,
+    cancel: &CancelFlag,
+    hooks: &mut dyn WeightLifecycleHooks,
+) -> crate::Result<CompiledWeightPlan> {
+    let activity = LoadActivityContext::capture();
+    let activity_path = match source {
+        WeightsSource::Dir(p) | WeightsSource::File(p) => p.as_path(),
+    };
+    let mut driver =
+        WeightLifecycleDriver::new(component_id, activity_path, cancel, activity, hooks);
+    run_plan_stages(
+        &mut driver,
+        backend,
+        plan,
+        component_id,
+        source,
+        selected_tier,
+        prepared_pins,
+        cancel,
+    )
+}
+
+/// Complete backend-parameterized 10-stage weight lifecycle driver (`Stage -> PinSeal -> Plan ->
+/// Decode -> Layout -> Quantize -> Residency -> Bind -> Adapters -> Receipt`), returning the bound
+/// component together with its typed [`WeightPlanReceipt`].
+///
+/// Fails closed during Stages 1–3 before `decode` ever runs.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_weight_lifecycle<E, T, D, L, Q, R, B, A>(
+    backend: WeightPlanBackend,
+    plan: &WeightPlan,
+    component_id: &str,
+    source: &WeightsSource,
+    selected_tier: Option<Quant>,
+    prepared_pins: Option<&PreparedFilePins>,
+    cancel: &CancelFlag,
+    hooks: &mut dyn WeightLifecycleHooks,
+    decode: impl FnOnce(&CompiledWeightPlan) -> std::result::Result<D, E>,
+    layout: impl FnOnce(&CompiledWeightPlan, D) -> std::result::Result<L, E>,
+    quantize: impl FnOnce(&CompiledWeightPlan, L) -> std::result::Result<Q, E>,
+    residency: impl FnOnce(&CompiledWeightPlan, Q) -> std::result::Result<R, E>,
+    bind: impl FnOnce(&CompiledWeightPlan, R) -> std::result::Result<B, E>,
+    adapters: impl FnOnce(&CompiledWeightPlan, B) -> std::result::Result<A, E>,
+    finalize: impl FnOnce(A, WeightPlanReceipt) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E>
+where
+    E: std::fmt::Display + From<crate::Error>,
+{
+    let activity = LoadActivityContext::capture();
+    let activity_path = match source {
+        WeightsSource::Dir(p) | WeightsSource::File(p) => p.as_path(),
+    };
+    let mut driver =
+        WeightLifecycleDriver::new(component_id, activity_path, cancel, activity, hooks);
+
+    let compiled = run_plan_stages(
+        &mut driver,
+        backend,
+        plan,
+        component_id,
+        source,
+        selected_tier,
+        prepared_pins,
+        cancel,
+    )?;
+
+    let decoded = driver
+        .run_stage(WeightLifecycleStage::Decode, None, || decode(&compiled))
+        .map_err(map_lifecycle_err)?;
+    let laid_out = driver
+        .run_stage(WeightLifecycleStage::Layout, None, || {
+            layout(&compiled, decoded)
+        })
+        .map_err(map_lifecycle_err)?;
+    let quantized = driver
+        .run_stage(WeightLifecycleStage::Quantize, None, || {
+            quantize(&compiled, laid_out)
+        })
+        .map_err(map_lifecycle_err)?;
+    let placed = driver
+        .run_stage(WeightLifecycleStage::Residency, None, || {
+            residency(&compiled, quantized)
+        })
+        .map_err(map_lifecycle_err)?;
+    let bound = driver
+        .run_stage(WeightLifecycleStage::Bind, None, || bind(&compiled, placed))
+        .map_err(map_lifecycle_err)?;
+    let adapted = driver
+        .run_stage(WeightLifecycleStage::Adapters, None, || {
+            adapters(&compiled, bound)
+        })
+        .map_err(map_lifecycle_err)?;
+    driver
+        .run_stage(
+            WeightLifecycleStage::Receipt,
+            Some(&compiled.receipt.plan_digest_sha256),
+            || finalize(adapted, compiled.receipt.clone()),
+        )
+        .map_err(map_lifecycle_err)
 }

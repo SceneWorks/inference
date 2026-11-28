@@ -6,13 +6,11 @@
 //! unsupported codecs, or tier-integrity violations, and emitting a deterministic typed
 //! [`WeightPlanReceipt`].
 
-use std::path::Path;
-
 use mlx_gen::gen_core::weight_plan::{
     AlignmentFallback, BlockLayout, CompiledWeightPlan, ComponentPlan, ComponentTier,
     DialectKeyRules, DtypeIsland, DtypePolicy, KeyExpectation, KeyMatcher, KeyRule, KeyRules,
-    LayoutRule, LayoutTransform, NoopLifecycleHooks, PlannedDtype, QuantPredicate, RowSplitOutput,
-    SourceDialect, WeightExpectation, WeightLifecycleHooks, WeightPlan, WeightPlanBackend,
+    LayoutRule, LayoutTransform, PlannedDtype, QuantPredicate, RowSplitOutput, SourceDialect,
+    WeightExpectation, WeightLifecycleHooks, WeightPlan, WeightPlanBackend,
 };
 use mlx_gen::gen_core::{CancelFlag, PreparedFilePins, Quant, WeightsSource};
 use mlx_gen::Result;
@@ -53,7 +51,7 @@ pub fn z_image_transformer_component_plan(n_layers: usize, embed_key: &str) -> C
             overwrite: true,
         },
     ];
-    let comfy_rules = vec![
+    let mut comfy_rules = vec![
         KeyRule::DropExact {
             exact: "scaled_fp8".into(),
         },
@@ -73,6 +71,10 @@ pub fn z_image_transformer_component_plan(n_layers: usize, embed_key: &str) -> C
         },
         KeyRule::ReplaceSegment {
             from: ".attention.out.0.".into(),
+            to: ".attention.to_out.0.".into(),
+        },
+        KeyRule::ReplaceSegment {
+            from: ".attention.out.".into(),
             to: ".attention.to_out.0.".into(),
         },
         KeyRule::ReplaceSegment {
@@ -107,6 +109,9 @@ pub fn z_image_transformer_component_plan(n_layers: usize, embed_key: &str) -> C
             ],
         },
     ];
+    // Append MLX internal alias rules (`mlp.0 -> linear1`, `mlp.2 -> linear2`,
+    // `adaLN_modulation.1 -> .0`) so ComfyUI `SingleFile` keys satisfy MLX expectations!
+    comfy_rules.extend(diffusers_rules.iter().cloned());
 
     ComponentPlan {
         component_id: "transformer".into(),
@@ -194,8 +199,123 @@ pub fn z_image_transformer_component_plan(n_layers: usize, embed_key: &str) -> C
     }
 }
 
+/// Declarative ComfyUI/LDM → Diffusers VAE key remap rules (`SW-6992`, `WGT-1`).
+fn comfy_vae_rules() -> Vec<KeyRule> {
+    vec![
+        KeyRule::DropExact {
+            exact: "scaled_fp8".into(),
+        },
+        KeyRule::StripPrefix {
+            prefix: "first_stage_model.".into(),
+        },
+        KeyRule::StripPrefix {
+            prefix: "vae.".into(),
+        },
+        KeyRule::ReplacePrefix {
+            from: "encoder.norm_out.".into(),
+            to: "encoder.conv_norm_out.".into(),
+        },
+        KeyRule::ReplacePrefix {
+            from: "decoder.norm_out.".into(),
+            to: "decoder.conv_norm_out.".into(),
+        },
+        KeyRule::ReplacePrefix {
+            from: "encoder.mid.block_1.".into(),
+            to: "encoder.mid_block.resnets.0.".into(),
+        },
+        KeyRule::ReplacePrefix {
+            from: "encoder.mid.block_2.".into(),
+            to: "encoder.mid_block.resnets.1.".into(),
+        },
+        KeyRule::ReplacePrefix {
+            from: "decoder.mid.block_1.".into(),
+            to: "decoder.mid_block.resnets.0.".into(),
+        },
+        KeyRule::ReplacePrefix {
+            from: "decoder.mid.block_2.".into(),
+            to: "decoder.mid_block.resnets.1.".into(),
+        },
+        KeyRule::ReplacePrefix {
+            from: "encoder.mid.attn_1.norm.".into(),
+            to: "encoder.mid_block.attentions.0.group_norm.".into(),
+        },
+        KeyRule::ReplacePrefix {
+            from: "encoder.mid.attn_1.q.".into(),
+            to: "encoder.mid_block.attentions.0.to_q.".into(),
+        },
+        KeyRule::ReplacePrefix {
+            from: "encoder.mid.attn_1.k.".into(),
+            to: "encoder.mid_block.attentions.0.to_k.".into(),
+        },
+        KeyRule::ReplacePrefix {
+            from: "encoder.mid.attn_1.v.".into(),
+            to: "encoder.mid_block.attentions.0.to_v.".into(),
+        },
+        KeyRule::ReplacePrefix {
+            from: "encoder.mid.attn_1.proj_out.".into(),
+            to: "encoder.mid_block.attentions.0.to_out.0.".into(),
+        },
+        KeyRule::ReplacePrefix {
+            from: "decoder.mid.attn_1.norm.".into(),
+            to: "decoder.mid_block.attentions.0.group_norm.".into(),
+        },
+        KeyRule::ReplacePrefix {
+            from: "decoder.mid.attn_1.q.".into(),
+            to: "decoder.mid_block.attentions.0.to_q.".into(),
+        },
+        KeyRule::ReplacePrefix {
+            from: "decoder.mid.attn_1.k.".into(),
+            to: "decoder.mid_block.attentions.0.to_k.".into(),
+        },
+        KeyRule::ReplacePrefix {
+            from: "decoder.mid.attn_1.v.".into(),
+            to: "decoder.mid_block.attentions.0.to_v.".into(),
+        },
+        KeyRule::ReplacePrefix {
+            from: "decoder.mid.attn_1.proj_out.".into(),
+            to: "decoder.mid_block.attentions.0.to_out.0.".into(),
+        },
+        KeyRule::ReplacePrefix {
+            from: "encoder.down.".into(),
+            to: "encoder.down_blocks.".into(),
+        },
+        KeyRule::ReplacePrefix {
+            from: "decoder.up.0.".into(),
+            to: "decoder.up_blocks.3.".into(),
+        },
+        KeyRule::ReplacePrefix {
+            from: "decoder.up.1.".into(),
+            to: "decoder.up_blocks.2.".into(),
+        },
+        KeyRule::ReplacePrefix {
+            from: "decoder.up.2.".into(),
+            to: "decoder.up_blocks.1.".into(),
+        },
+        KeyRule::ReplacePrefix {
+            from: "decoder.up.3.".into(),
+            to: "decoder.up_blocks.0.".into(),
+        },
+        KeyRule::ReplaceSegment {
+            from: ".block.".into(),
+            to: ".resnets.".into(),
+        },
+        KeyRule::ReplaceSegment {
+            from: ".nin_shortcut.".into(),
+            to: ".conv_shortcut.".into(),
+        },
+        KeyRule::ReplaceSegment {
+            from: ".downsample.conv.".into(),
+            to: ".downsamplers.0.conv.".into(),
+        },
+        KeyRule::ReplaceSegment {
+            from: ".upsample.conv.".into(),
+            to: ".upsamplers.0.conv.".into(),
+        },
+    ]
+}
+
 /// Declarative VAE [`ComponentPlan`] for Z-Image with backend-conditional Conv2d layout
-/// (`OihwToOhwi` on MLX vs `Identity` on Candle).
+/// (`OihwToOhwi` on MLX vs `Identity` on Candle) and ComfyUI 1×1 conv attention matrix reshape.
 pub fn z_image_vae_component_plan() -> ComponentPlan {
     ComponentPlan {
         component_id: "vae".into(),
@@ -206,15 +326,38 @@ pub fn z_image_vae_component_plan() -> ComponentPlan {
             SourceDialect::SplitTier,
             SourceDialect::SingleFile,
         ],
-        key_rules: KeyRules::identity("z-image-vae-mlx-v1"),
-        layout_rules: vec![LayoutRule {
-            rule_id: "vae-conv2d-mlx-ohwi".into(),
-            backend: Some(WeightPlanBackend::Mlx),
-            dialect: None,
-            key_matcher: KeyMatcher::suffix(".weight"),
-            rank: Some(4),
-            transform: LayoutTransform::OihwToOhwi,
-        }],
+        key_rules: KeyRules {
+            mapping_id: "z-image-vae-mlx-v1".into(),
+            dialect_rules: vec![DialectKeyRules {
+                dialect: Some(SourceDialect::SingleFile),
+                rules: comfy_vae_rules(),
+                fused_component_prefixes: Vec::new(),
+                ignore_other_fused_components: false,
+            }],
+        },
+        layout_rules: vec![
+            LayoutRule {
+                rule_id: "vae-comfy-attn-1x1-matrix".into(),
+                backend: None,
+                dialect: Some(SourceDialect::SingleFile),
+                key_matcher: KeyMatcher::All {
+                    matchers: vec![
+                        KeyMatcher::contains(".attentions."),
+                        KeyMatcher::suffix(".weight"),
+                    ],
+                },
+                rank: Some(4),
+                transform: LayoutTransform::ReshapeMatrixFromConv1x1,
+            },
+            LayoutRule {
+                rule_id: "vae-conv2d-mlx-ohwi".into(),
+                backend: Some(WeightPlanBackend::Mlx),
+                dialect: None,
+                key_matcher: KeyMatcher::suffix(".weight"),
+                rank: Some(4),
+                transform: LayoutTransform::OihwToOhwi,
+            },
+        ],
         dtype_policy: DtypePolicy {
             default_dtype: PlannedDtype::PreserveSource,
             islands: vec![DtypeIsland {
@@ -324,9 +467,67 @@ pub fn transformer_plan_for_config(cfg: &ZImageTransformerConfig) -> WeightPlan 
     )
 }
 
+/// Single-component [`WeightPlan`] for the transformer slice of a fused ComfyUI single-file
+/// Z-Image checkpoint.
+pub fn transformer_plan_for_config_fused(cfg: &ZImageTransformerConfig) -> WeightPlan {
+    let mut comp = z_image_transformer_component_plan(cfg.n_layers, &cfg.embed_key());
+    if let Some(sf) = comp
+        .key_rules
+        .dialect_rules
+        .iter_mut()
+        .find(|r| r.dialect == Some(SourceDialect::SingleFile))
+    {
+        sf.fused_component_prefixes = vec!["model.diffusion_model.".into(), "transformer.".into()];
+        sf.ignore_other_fused_components = true;
+    }
+    WeightPlan::new("z_image_transformer_mlx_fused", vec![comp])
+}
+
 /// Single-component [`WeightPlan`] for the Z-Image VAE.
 pub fn vae_plan() -> WeightPlan {
     WeightPlan::new("z_image_vae_mlx", vec![z_image_vae_component_plan()])
+}
+
+/// Single-component [`WeightPlan`] for the VAE slice of a fused ComfyUI single-file checkpoint.
+pub fn vae_plan_fused() -> WeightPlan {
+    let mut comp = z_image_vae_component_plan();
+    if let Some(sf) = comp
+        .key_rules
+        .dialect_rules
+        .iter_mut()
+        .find(|r| r.dialect == Some(SourceDialect::SingleFile))
+    {
+        sf.fused_component_prefixes = vec!["first_stage_model.".into(), "vae.".into()];
+        sf.ignore_other_fused_components = true;
+    }
+    WeightPlan::new("z_image_vae_mlx_fused", vec![comp])
+}
+
+/// Single-component [`WeightPlan`] for the Z-Image Qwen3 text encoder.
+pub fn text_encoder_plan() -> WeightPlan {
+    WeightPlan::new(
+        "z_image_text_encoder_mlx",
+        vec![z_image_text_encoder_component_plan()],
+    )
+}
+
+/// Single-component [`WeightPlan`] for the text-encoder slice of a fused ComfyUI checkpoint.
+pub fn text_encoder_plan_fused() -> WeightPlan {
+    let mut comp = z_image_text_encoder_component_plan();
+    comp.key_rules.dialect_rules.push(DialectKeyRules {
+        dialect: Some(SourceDialect::SingleFile),
+        rules: vec![KeyRule::DropExact {
+            exact: "scaled_fp8".into(),
+        }],
+        fused_component_prefixes: vec![
+            "conditioner.embedders.0.transformer.".into(),
+            "text_encoders.qwen3_4b.transformer.".into(),
+            "text_encoders.qwen_3_4b.transformer.".into(),
+            "text_encoder.".into(),
+        ],
+        ignore_other_fused_components: true,
+    });
+    WeightPlan::new("z_image_text_encoder_mlx_fused", vec![comp])
 }
 
 /// Compile and validate the Z-Image transformer from headers ONLY before MLX reads payloads.
@@ -370,38 +571,10 @@ pub fn compile_vae_weight_plan(
     )
 }
 
-/// Convenience entry used inside `loader.rs` before opening `Weights::from_dir`.
-pub(crate) fn preflight_transformer_dir(
-    dir: &Path,
-    cfg: &ZImageTransformerConfig,
-) -> Result<CompiledWeightPlan> {
-    let cancel = CancelFlag::new();
-    let mut hooks = NoopLifecycleHooks;
-    compile_transformer_weight_plan(
-        &WeightsSource::Dir(dir.to_path_buf()),
-        cfg,
-        None,
-        None,
-        &cancel,
-        &mut hooks,
-    )
-}
-
-/// Convenience entry used inside `loader.rs` before opening VAE `Weights::from_dir`.
-pub(crate) fn preflight_vae_dir(dir: &Path) -> Result<CompiledWeightPlan> {
-    let cancel = CancelFlag::new();
-    let mut hooks = NoopLifecycleHooks;
-    compile_vae_weight_plan(
-        &WeightsSource::Dir(dir.to_path_buf()),
-        None,
-        None,
-        &cancel,
-        &mut hooks,
-    )
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use mlx_gen::gen_core::weight_plan::{RecordingLifecycleHooks, WeightLifecycleStage};
 
@@ -587,6 +760,472 @@ mod tests {
         assert!(
             err.to_string().contains("dialect mismatch"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn mlx_z_image_comfyui_single_file_transformer_and_vae_compile_cleanly() {
+        use mlx_gen::gen_core::checkpoint_codec::CheckpointCodecRegistry;
+        use mlx_gen::gen_core::weight_plan::{
+            compile_weight_plan, ComponentHeaderInventory, HeaderInventory, WeightPlanCompileTarget,
+        };
+        use mlx_gen::gen_core::weightsmeta::{Dtype, SafetensorsTensorHeader};
+
+        fn hdr(name: &str, dtype: Dtype, shape: Vec<usize>) -> SafetensorsTensorHeader {
+            let elems: u64 = shape.iter().fold(1_u64, |a, &d| a * (d as u64));
+            SafetensorsTensorHeader {
+                name: name.to_owned(),
+                dtype,
+                shape,
+                data_bytes: elems * (dtype.size() as u64),
+            }
+        }
+
+        let codecs = CheckpointCodecRegistry::weight_plan_default();
+        let mut cfg = ZImageTransformerConfig::turbo();
+        cfg.n_layers = 1;
+
+        // 1. Realistic ComfyUI single-file Z-Image transformer: MLX `SingleFile` rules MUST apply
+        //    both ComfyUI remaps AND MLX aliases (`mlp.0 -> linear1`, `mlp.2 -> linear2`,
+        //    `final_layer.adaLN_modulation.1 -> all_final_layer.2-1.adaLN_modulation.0`).
+        let dit_inv =
+            HeaderInventory::new().with_component(ComponentHeaderInventory::from_headers(
+                "transformer",
+                SourceDialect::SingleFile,
+                vec![
+                    hdr("scaled_fp8", Dtype::BF16, vec![1]),
+                    hdr(
+                        "model.diffusion_model.x_embedder.weight",
+                        Dtype::BF16,
+                        vec![3840, 64],
+                    ),
+                    hdr(
+                        "model.diffusion_model.cap_embedder.0.weight",
+                        Dtype::BF16,
+                        vec![2560],
+                    ),
+                    hdr(
+                        "model.diffusion_model.cap_embedder.1.weight",
+                        Dtype::BF16,
+                        vec![3840, 2560],
+                    ),
+                    hdr(
+                        "model.diffusion_model.t_embedder.mlp.0.weight",
+                        Dtype::BF16,
+                        vec![1024, 256],
+                    ),
+                    hdr(
+                        "model.diffusion_model.t_embedder.mlp.2.weight",
+                        Dtype::BF16,
+                        vec![256, 1024],
+                    ),
+                    hdr(
+                        "model.diffusion_model.final_layer.adaLN_modulation.1.weight",
+                        Dtype::BF16,
+                        vec![3840, 256],
+                    ),
+                    hdr(
+                        "model.diffusion_model.layers.0.attention.qkv.weight",
+                        Dtype::BF16,
+                        vec![3 * 3840, 3840],
+                    ),
+                    hdr(
+                        "model.diffusion_model.layers.0.attention.out.weight",
+                        Dtype::BF16,
+                        vec![3840, 3840],
+                    ),
+                    hdr(
+                        "model.diffusion_model.layers.0.attention.q_norm.weight",
+                        Dtype::BF16,
+                        vec![128],
+                    ),
+                    hdr(
+                        "model.diffusion_model.layers.0.attention.k_norm.weight",
+                        Dtype::BF16,
+                        vec![128],
+                    ),
+                ],
+            ));
+        let dit_compiled = compile_weight_plan(
+            &transformer_plan_for_config(&cfg),
+            &dit_inv,
+            &codecs,
+            WeightPlanCompileTarget::new(WeightPlanBackend::Mlx, None),
+        )
+        .unwrap();
+        let dit_keys: Vec<&str> = dit_compiled
+            .component("transformer")
+            .unwrap()
+            .tensors
+            .iter()
+            .map(|t| t.logical_key.as_str())
+            .collect();
+        for expected in [
+            "all_x_embedder.2-1.weight",
+            "t_embedder.linear1.weight",
+            "t_embedder.linear2.weight",
+            "all_final_layer.2-1.adaLN_modulation.0.weight",
+            "layers.0.attention.to_q.weight",
+            "layers.0.attention.to_k.weight",
+            "layers.0.attention.to_v.weight",
+            "layers.0.attention.to_out.0.weight",
+            "layers.0.attention.norm_q.weight",
+            "layers.0.attention.norm_k.weight",
+        ] {
+            assert!(
+                dit_keys.contains(&expected),
+                "missing MLX mapped key '{expected}' in {dit_keys:?}"
+            );
+        }
+
+        // 2. Realistic ComfyUI/LDM single-file VAE on MLX: 1x1 mid-attention convs reshape to
+        //    [O, I] matrices while spatial convs transpose OIHW -> OHWI.
+        let dir = tempfile::tempdir().unwrap();
+        let vae_file = dir.path().join("ae.safetensors");
+        write_safetensors(
+            &vae_file,
+            &[
+                (
+                    "first_stage_model.decoder.conv_in.weight",
+                    "BF16",
+                    vec![16, 16, 3, 3],
+                    16 * 16 * 9 * 2,
+                ),
+                (
+                    "first_stage_model.decoder.conv_out.weight",
+                    "BF16",
+                    vec![3, 16, 3, 3],
+                    3 * 16 * 9 * 2,
+                ),
+                (
+                    "first_stage_model.decoder.mid.attn_1.q.weight",
+                    "BF16",
+                    vec![16, 16, 1, 1],
+                    16 * 16 * 2,
+                ),
+                (
+                    "first_stage_model.decoder.up.3.upsample.conv.weight",
+                    "BF16",
+                    vec![16, 16, 3, 3],
+                    16 * 16 * 9 * 2,
+                ),
+            ],
+        );
+        let cancel = CancelFlag::new();
+        let mut hooks = RecordingLifecycleHooks::new();
+        let vae_compiled = compile_vae_weight_plan(
+            &WeightsSource::File(vae_file),
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+        )
+        .unwrap();
+        let vae_tensors = &vae_compiled.component("vae").unwrap().tensors;
+        let attn_q = vae_tensors
+            .iter()
+            .find(|t| t.logical_key == "decoder.mid_block.attentions.0.to_q.weight")
+            .unwrap();
+        assert_eq!(
+            attn_q.layout_transform,
+            LayoutTransform::ReshapeMatrixFromConv1x1
+        );
+        assert_eq!(attn_q.logical_shape, vec![16, 16]);
+        let conv_in = vae_tensors
+            .iter()
+            .find(|t| t.logical_key == "decoder.conv_in.weight")
+            .unwrap();
+        assert_eq!(conv_in.layout_transform, LayoutTransform::OihwToOhwi);
+        assert_eq!(conv_in.logical_shape, vec![16, 3, 3, 16]);
+        assert!(vae_tensors
+            .iter()
+            .any(|t| t.logical_key == "decoder.up_blocks.0.upsamplers.0.conv.weight"));
+    }
+
+    #[test]
+    fn mlx_z_image_real_loader_executes_ten_stages_enforces_tier_pins_cancel_and_retains_receipt() {
+        use mlx_gen::gen_core::LoadSpec;
+
+        mlx_rs::Device::set_default(&mlx_rs::Device::cpu());
+
+        // Build a tiny valid 1-layer MLX Z-Image transformer snapshot on disk (zero forward compute).
+        let dim = 64usize;
+        let ff = 128usize;
+        let patch = 2 * 2 * 16; // patch_size=2, in_channels=16 -> 64
+        let cfg = ZImageTransformerConfig {
+            patch_size: 2,
+            f_patch_size: 1,
+            in_channels: 16,
+            dim: dim as i32,
+            n_layers: 1,
+            n_refiner_layers: 0,
+            n_heads: 4,
+            norm_eps: 1e-5,
+            cap_feat_dim: dim as i32,
+            rope_theta: 256.0,
+            t_scale: 1000.0,
+            axes_dims: vec![8, 4, 4],
+            axes_lens: vec![128, 64, 64],
+            frequency_embedding_size: 64,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let tr_dir = root.path().join("transformer");
+        std::fs::create_dir_all(&tr_dir).unwrap();
+        let mut specs: Vec<(&str, &str, Vec<usize>, usize)> = vec![
+            (
+                "all_x_embedder.2-1.weight",
+                "F32",
+                vec![dim, patch],
+                dim * patch * 4,
+            ),
+            ("all_x_embedder.2-1.bias", "F32", vec![dim], dim * 4),
+            (
+                "t_embedder.mlp.0.weight",
+                "F32",
+                vec![1024, 64],
+                1024 * 64 * 4,
+            ),
+            ("t_embedder.mlp.0.bias", "F32", vec![1024], 1024 * 4),
+            (
+                "t_embedder.mlp.2.weight",
+                "F32",
+                vec![dim, 1024],
+                dim * 1024 * 4,
+            ),
+            ("t_embedder.mlp.2.bias", "F32", vec![dim], dim * 4),
+            ("cap_embedder.0.weight", "F32", vec![dim], dim * 4),
+            (
+                "cap_embedder.1.weight",
+                "F32",
+                vec![dim, dim],
+                dim * dim * 4,
+            ),
+            ("cap_embedder.1.bias", "F32", vec![dim], dim * 4),
+            ("x_pad_token", "F32", vec![1, dim], dim * 4),
+            ("cap_pad_token", "F32", vec![1, dim], dim * 4),
+            (
+                "all_final_layer.2-1.linear.weight",
+                "F32",
+                vec![patch, dim],
+                patch * dim * 4,
+            ),
+            (
+                "all_final_layer.2-1.linear.bias",
+                "F32",
+                vec![patch],
+                patch * 4,
+            ),
+            (
+                "all_final_layer.2-1.adaLN_modulation.1.weight",
+                "F32",
+                vec![dim, dim],
+                dim * dim * 4,
+            ),
+            (
+                "all_final_layer.2-1.adaLN_modulation.1.bias",
+                "F32",
+                vec![dim],
+                dim * 4,
+            ),
+            (
+                "layers.0.attention.to_q.weight",
+                "F32",
+                vec![dim, dim],
+                dim * dim * 4,
+            ),
+            (
+                "layers.0.attention.to_k.weight",
+                "F32",
+                vec![dim, dim],
+                dim * dim * 4,
+            ),
+            (
+                "layers.0.attention.to_v.weight",
+                "F32",
+                vec![dim, dim],
+                dim * dim * 4,
+            ),
+            (
+                "layers.0.attention.to_out.0.weight",
+                "F32",
+                vec![dim, dim],
+                dim * dim * 4,
+            ),
+            (
+                "layers.0.attention.norm_q.weight",
+                "F32",
+                vec![dim / 4],
+                (dim / 4) * 4,
+            ),
+            (
+                "layers.0.attention.norm_k.weight",
+                "F32",
+                vec![dim / 4],
+                (dim / 4) * 4,
+            ),
+            ("layers.0.attention_norm1.weight", "F32", vec![dim], dim * 4),
+            ("layers.0.attention_norm2.weight", "F32", vec![dim], dim * 4),
+            ("layers.0.ffn_norm1.weight", "F32", vec![dim], dim * 4),
+            ("layers.0.ffn_norm2.weight", "F32", vec![dim], dim * 4),
+            (
+                "layers.0.feed_forward.w1.weight",
+                "F32",
+                vec![ff, dim],
+                ff * dim * 4,
+            ),
+            (
+                "layers.0.feed_forward.w2.weight",
+                "F32",
+                vec![dim, ff],
+                dim * ff * 4,
+            ),
+            (
+                "layers.0.feed_forward.w3.weight",
+                "F32",
+                vec![ff, dim],
+                ff * dim * 4,
+            ),
+            (
+                "layers.0.adaLN_modulation.0.weight",
+                "F32",
+                vec![4 * dim, dim],
+                4 * dim * dim * 4,
+            ),
+            (
+                "layers.0.adaLN_modulation.0.bias",
+                "F32",
+                vec![4 * dim],
+                4 * dim * 4,
+            ),
+        ];
+        let model_file = tr_dir.join("model.safetensors");
+        write_safetensors(&model_file, &specs);
+        specs.clear();
+
+        // 1. Full 10-stage execution on the real MLX loader retains typed WeightPlanReceipt.
+        let cancel = CancelFlag::new();
+        let mut hooks = RecordingLifecycleHooks::new();
+        let (_transformer, receipt) = crate::loader::load_transformer_with_plan(
+            root.path(),
+            cfg.clone(),
+            false,
+            false,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            &[],
+        )
+        .expect("tiny valid MLX DiT executes all 10 lifecycle stages");
+        assert_eq!(hooks.entered_stages(), WeightLifecycleStage::ALL.to_vec());
+        assert_eq!(receipt.backend, WeightPlanBackend::Mlx);
+        assert_eq!(receipt.components[0].component_id, "transformer");
+        assert_eq!(receipt.plan_digest_sha256.len(), 64);
+
+        // 2. Cooperative CancelFlag refuses at Stage 1 before reading headers.
+        let canceled = CancelFlag::new();
+        canceled.cancel();
+        let mut cancel_hooks = RecordingLifecycleHooks::new();
+        let err = crate::loader::load_transformer_with_plan(
+            root.path(),
+            cfg.clone(),
+            false,
+            false,
+            None,
+            None,
+            &canceled,
+            &mut cancel_hooks,
+            &[],
+        )
+        .err()
+        .expect("pre-cancelled load must fail with Canceled");
+        assert!(matches!(err, mlx_gen::Error::Canceled), "got: {err:?}");
+
+        // 3. PreparedFilePins missing the shard fails closed at Stage 2 (PinSeal).
+        let other = root.path().join("other.safetensors");
+        write_safetensors(&other, &[("x", "F32", vec![1], 4)]);
+        let mut pin_spec = LoadSpec::new(WeightsSource::File(other));
+        pin_spec.prepare_file_sources().unwrap();
+        let mut pin_hooks = RecordingLifecycleHooks::new();
+        let err = crate::loader::load_transformer_with_plan(
+            root.path(),
+            cfg.clone(),
+            false,
+            false,
+            None,
+            Some(pin_spec.prepared_file_pins()),
+            &cancel,
+            &mut pin_hooks,
+            &[],
+        )
+        .err()
+        .expect("missing prepared pin must fail closed at PinSeal");
+        assert!(
+            err.to_string().contains("artifact seal drift"),
+            "unexpected pin error: {err}"
+        );
+
+        // 4. Caller's real selected_tier is enforced (Q4 over Q8 artifact -> TierIntegrityViolation).
+        std::fs::write(
+            tr_dir.join("config.json"),
+            r#"{"quantization":{"bits":8,"group_size":64}}"#,
+        )
+        .unwrap();
+        let mut tier_hooks = RecordingLifecycleHooks::new();
+        let err = crate::loader::load_transformer_with_plan(
+            root.path(),
+            cfg,
+            false,
+            false,
+            Some(Quant::Q4),
+            None,
+            &cancel,
+            &mut tier_hooks,
+            &[],
+        )
+        .err()
+        .expect("Q4 selected_tier over Q8 artifact must refuse at Plan stage");
+        assert!(
+            err.to_string().contains("tier-integrity violation"),
+            "unexpected tier error: {err}"
+        );
+        assert_eq!(
+            tier_hooks.entered_stages(),
+            vec![
+                WeightLifecycleStage::Stage,
+                WeightLifecycleStage::PinSeal,
+                WeightLifecycleStage::Plan,
+            ]
+        );
+
+        // 5. Real MLX VAE loader refuses missing required keys BEFORE Weights::from_dir.
+        let vae_dir = root.path().join("vae");
+        std::fs::create_dir_all(&vae_dir).unwrap();
+        write_safetensors(
+            &vae_dir.join("model.safetensors"),
+            &[(
+                "decoder.conv_in.weight",
+                "BF16",
+                vec![4, 4, 3, 3],
+                4 * 4 * 9 * 2,
+            )],
+        );
+        let mut vae_hooks = RecordingLifecycleHooks::new();
+        let err =
+            crate::loader::load_vae_with_plan(root.path(), None, None, &cancel, &mut vae_hooks)
+                .err()
+                .expect("missing VAE required key must fail closed at Plan stage");
+        assert!(
+            err.to_string().contains("decoder.conv_out.weight"),
+            "unexpected VAE error: {err}"
+        );
+        assert_eq!(
+            vae_hooks.entered_stages(),
+            vec![
+                WeightLifecycleStage::Stage,
+                WeightLifecycleStage::PinSeal,
+                WeightLifecycleStage::Plan,
+            ]
         );
     }
 }

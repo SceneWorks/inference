@@ -14,9 +14,10 @@
 
 use std::path::Path;
 
+use mlx_gen::gen_core::weight_plan::{NoopLifecycleHooks, WeightLifecycleHooks, WeightPlanReceipt};
 use mlx_gen::tokenizer::{ChatTemplate, TextTokenizer, TokenizerConfig};
 use mlx_gen::weights::Weights;
-use mlx_gen::{Result, WeightsSource};
+use mlx_gen::{AdapterSpec, CancelFlag, PreparedFilePins, Quant, Result, WeightsSource};
 
 use crate::control_transformer::ZImageControlTransformer;
 use crate::text_encoder::{TextEncoder, ZTextEncoderConfig};
@@ -93,28 +94,101 @@ pub fn load_text_encoder(root: &Path) -> Result<TextEncoder> {
     load_validated_text_encoder(&selected)
 }
 
+#[cfg(test)]
 pub(crate) fn load_text_encoder_from_source(source: &WeightsSource) -> Result<TextEncoder> {
-    load_text_encoder_from_source_with(source, &ZTextEncoderConfig::z_image())
+    let cancel = CancelFlag::new();
+    let mut hooks = NoopLifecycleHooks;
+    let (encoder, _receipt) = load_text_encoder_from_source_with_plan(
+        source,
+        &ZTextEncoderConfig::z_image(),
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+    )?;
+    Ok(encoder)
 }
 
-fn load_text_encoder_from_source_with(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_text_encoder_from_source_with_plan(
     source: &WeightsSource,
     cfg: &ZTextEncoderConfig,
-) -> Result<TextEncoder> {
+    selected_tier: Option<Quant>,
+    prepared_pins: Option<&PreparedFilePins>,
+    cancel: &CancelFlag,
+    hooks: &mut dyn WeightLifecycleHooks,
+) -> Result<(TextEncoder, WeightPlanReceipt)> {
     // iOS: the header-only pre-load floor, checked before any tensor is read.
     crate::quantum::before_load(crate::quantum::TE_LOAD, source, |name| {
         te_load_keeps(false, name)
     })?;
-    let w = weights_from_source(source)?;
-    let encoder = TextEncoder::from_weights(&w, "model", cfg)?;
-    w.materialize_accessed()?;
-    Ok(encoder)
+    let plan = crate::weight_plan::text_encoder_plan();
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "text_encoder",
+        source,
+        selected_tier,
+        prepared_pins,
+        cancel,
+        hooks,
+        |_compiled| weights_from_source(source),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let encoder = TextEncoder::from_weights(&w, "model", cfg)?;
+            w.materialize_accessed()?;
+            Ok(encoder)
+        },
+        |_compiled, encoder| Ok(encoder),
+        |encoder, receipt| Ok((encoder, receipt)),
+    )
 }
 
 pub(crate) fn load_validated_text_encoder(
     source: &mlx_gen::gen_core::ValidatedEncoderSource,
 ) -> Result<TextEncoder> {
-    source.read_unchanged(load_text_encoder_from_source)
+    let cancel = CancelFlag::new();
+    let mut hooks = NoopLifecycleHooks;
+    let (encoder, _receipt) =
+        load_validated_text_encoder_with_plan(source, None, None, &cancel, &mut hooks)?;
+    Ok(encoder)
+}
+
+fn pins_for_source<'a>(
+    pins: Option<&'a PreparedFilePins>,
+    source: &WeightsSource,
+) -> Option<&'a PreparedFilePins> {
+    let pins = pins?;
+    if !pins.is_prepared() {
+        return None;
+    }
+    match source {
+        WeightsSource::File(_) => Some(pins),
+        WeightsSource::Dir(dir) => {
+            let abs_dir = std::path::absolute(dir).ok()?;
+            pins.keys().any(|k| k.starts_with(&abs_dir)).then_some(pins)
+        }
+    }
+}
+
+pub(crate) fn load_validated_text_encoder_with_plan(
+    source: &mlx_gen::gen_core::ValidatedEncoderSource,
+    selected_tier: Option<Quant>,
+    prepared_pins: Option<&PreparedFilePins>,
+    cancel: &CancelFlag,
+    hooks: &mut dyn WeightLifecycleHooks,
+) -> Result<(TextEncoder, WeightPlanReceipt)> {
+    source.read_unchanged(|weights| {
+        load_text_encoder_from_source_with_plan(
+            weights,
+            &ZTextEncoderConfig::z_image(),
+            selected_tier,
+            pins_for_source(prepared_pins, weights),
+            cancel,
+            hooks,
+        )
+    })
 }
 
 /// The same validated eager loader at an explicit encoder geometry, for weights-free fixtures.
@@ -123,7 +197,12 @@ pub(crate) fn load_validated_text_encoder_with(
     source: &mlx_gen::gen_core::ValidatedEncoderSource,
     cfg: &ZTextEncoderConfig,
 ) -> Result<TextEncoder> {
-    source.read_unchanged(|weights| load_text_encoder_from_source_with(weights, cfg))
+    let cancel = CancelFlag::new();
+    let mut hooks = NoopLifecycleHooks;
+    let (encoder, _receipt) = source.read_unchanged(|weights| {
+        load_text_encoder_from_source_with_plan(weights, cfg, None, None, &cancel, &mut hooks)
+    })?;
+    Ok(encoder)
 }
 
 /// The **streamable** encoder for rung 4's text-encoder scope (SC-15794): it records the re-openable
@@ -152,17 +231,55 @@ pub(crate) fn load_validated_text_encoder_streamable_with(
     source: &mlx_gen::gen_core::ValidatedEncoderSource,
     cfg: &ZTextEncoderConfig,
 ) -> Result<TextEncoder> {
+    let cancel = CancelFlag::new();
+    let mut hooks = NoopLifecycleHooks;
+    let (encoder, _receipt) = load_validated_text_encoder_streamable_with_plan(
+        source, cfg, None, None, &cancel, &mut hooks,
+    )?;
+    Ok(encoder)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_validated_text_encoder_streamable_with_plan(
+    source: &mlx_gen::gen_core::ValidatedEncoderSource,
+    cfg: &ZTextEncoderConfig,
+    selected_tier: Option<Quant>,
+    prepared_pins: Option<&PreparedFilePins>,
+    cancel: &CancelFlag,
+    hooks: &mut dyn WeightLifecycleHooks,
+) -> Result<(TextEncoder, WeightPlanReceipt)> {
     source.read_unchanged(|weights| {
         // iOS: only the token embedding is read here; every layer is read inside its own priced
         // quantum when its window materializes it.
         crate::quantum::before_load(crate::quantum::TE_LOAD, weights, |name| {
             te_load_keeps(true, name)
         })?;
-        let w = weights_from_source(weights)?;
-        let encoder =
-            TextEncoder::from_validated_streamable_source(&w, source.clone(), "model", cfg)?;
-        w.materialize_accessed()?;
-        Ok(encoder)
+        let plan = crate::weight_plan::text_encoder_plan();
+        mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+            &plan,
+            "text_encoder",
+            weights,
+            selected_tier,
+            pins_for_source(prepared_pins, weights),
+            cancel,
+            hooks,
+            |_compiled| weights_from_source(weights),
+            |_compiled, w| Ok(w),
+            |_compiled, w| Ok(w),
+            |_compiled, w| Ok(w),
+            |_compiled, w| {
+                let encoder = TextEncoder::from_validated_streamable_source(
+                    &w,
+                    source.clone(),
+                    "model",
+                    cfg,
+                )?;
+                w.materialize_accessed()?;
+                Ok(encoder)
+            },
+            |_compiled, encoder| Ok(encoder),
+            |encoder, receipt| Ok((encoder, receipt)),
+        )
     })
 }
 
@@ -214,30 +331,83 @@ pub(crate) fn load_transformer_with_stream_cfg(
     streamable: bool,
     streamed: bool,
 ) -> Result<ZImageTransformer> {
+    let cancel = CancelFlag::new();
+    let mut hooks = NoopLifecycleHooks;
+    let (transformer, _receipt) = load_transformer_with_plan(
+        root,
+        cfg,
+        streamable,
+        streamed,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        &[],
+    )?;
+    Ok(transformer)
+}
+
+/// Load the Z-Image DiT transformer through the canonical 10-stage MLX weight lifecycle
+/// (`Stage -> PinSeal -> Plan -> Decode -> Layout -> Quantize -> Residency -> Bind -> Adapters ->
+/// Receipt`), using the caller's real `selected_tier`, `prepared_pins`, `cancel`, and `hooks`,
+/// and returning both the bound transformer and its typed [`WeightPlanReceipt`] (`SW-6992`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_transformer_with_plan(
+    root: &Path,
+    cfg: ZImageTransformerConfig,
+    streamable: bool,
+    streamed: bool,
+    selected_tier: Option<Quant>,
+    prepared_pins: Option<&PreparedFilePins>,
+    cancel: &CancelFlag,
+    hooks: &mut dyn WeightLifecycleHooks,
+    adapters: &[AdapterSpec],
+) -> Result<(ZImageTransformer, WeightPlanReceipt)> {
     let dir = root.join("transformer");
+    let source = WeightsSource::Dir(dir.clone());
     // iOS: the header-only floor of what this load reads (a streamed stack's block bodies are read
     // inside each block's own priced quantum instead).
-    crate::quantum::before_load(
-        crate::quantum::DIT_LOAD,
-        &WeightsSource::Dir(dir.clone()),
-        |name| dit_load_keeps(streamed, name),
-    )?;
-    // SW-6992: compile declarative WeightPlan from headers ONLY before MLX maps or moves GPU
-    // payloads — fails closed on missing required keys, missing blocks, or dialect/codec mismatch.
-    let _plan_receipt = crate::weight_plan::preflight_transformer_dir(&dir, &cfg)?;
-    let mut w = Weights::from_dir(&dir)?;
-    remap_transformer_keys(&mut w);
-    let transformer = ZImageTransformer::from_weights(&w, "", cfg)?;
-    materialize_built(&w, streamed.then_some("layers."))?;
-    // SC-15754: a snapshot directory is re-openable, so rung 4 (bounded transformer residency) can
-    // rebuild `layers` per window from exactly these files. `remap_transformer_keys` only aliases the
-    // timestep-embedder and final-layer keys — never a `layers.*` key — so a streamed block reads the
-    // same names off disk that the resident load did, with no remap to replay.
-    Ok(if streamable {
-        transformer.with_block_stream(WeightsSource::Dir(dir), "")
-    } else {
-        transformer
-    })
+    crate::quantum::before_load(crate::quantum::DIT_LOAD, &source, |name| {
+        dit_load_keeps(streamed, name)
+    })?;
+    let plan = crate::weight_plan::transformer_plan_for_config(&cfg);
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "transformer",
+        &source,
+        selected_tier,
+        prepared_pins,
+        cancel,
+        hooks,
+        |_compiled| Weights::from_dir(&dir),
+        |_compiled, mut w| {
+            remap_transformer_keys(&mut w);
+            Ok(w)
+        },
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let mut transformer = ZImageTransformer::from_weights(&w, "", cfg)?;
+            materialize_built(&w, streamed.then_some("layers."))?;
+            // SC-15754: a snapshot directory is re-openable, so rung 4 (bounded transformer
+            // residency) can rebuild `layers` per window from exactly these files.
+            if streamable {
+                transformer = transformer.with_block_stream(WeightsSource::Dir(dir.clone()), "");
+            }
+            if let Some(q) = selected_tier {
+                transformer.quantize(q.bits())?;
+            }
+            Ok(transformer)
+        },
+        |_compiled, mut transformer| {
+            if !adapters.is_empty() {
+                crate::adapters::apply_z_image_adapters(&mut transformer, adapters)?;
+            }
+            transformer.capture_block_adapters();
+            Ok(transformer)
+        },
+        |transformer, receipt| Ok((transformer, receipt)),
+    )
 }
 
 pub(crate) fn load_transformer_from_weights(mut w: Weights) -> Result<ZImageTransformer> {
@@ -336,19 +506,54 @@ pub(crate) fn before_control_load(control: &WeightsSource, streamed: bool) -> Re
 /// Load the full VAE (decoder + encoder), remapping both diffusers trees to the internal naming
 /// and transposing conv weights to NHWC. The encoder powers img2img (`Conditioning::Reference`).
 pub fn load_vae(root: &Path) -> Result<Vae> {
-    let vae_dir = root.join("vae");
-    crate::quantum::before_load(
-        crate::quantum::VAE_LOAD,
-        &WeightsSource::Dir(vae_dir.clone()),
-        |_| true,
-    )?;
-    // SW-6992: compile declarative VAE WeightPlan from headers ONLY before MLX reads payloads.
-    let _plan_receipt = crate::weight_plan::preflight_vae_dir(&vae_dir)?;
-    let mut w = Weights::from_dir(vae_dir)?;
-    let vae = build_vae(&mut w)?;
-    // Materialize at load (sc-24245; see `materialize_built`).
-    w.materialize_accessed()?;
+    let cancel = CancelFlag::new();
+    let mut hooks = NoopLifecycleHooks;
+    let (vae, _receipt) = load_vae_with_plan(root, None, None, &cancel, &mut hooks)?;
     Ok(vae)
+}
+
+/// Load the Z-Image VAE through the canonical 10-stage MLX weight lifecycle (`SW-6992`), using the
+/// caller's real `selected_tier`, `prepared_pins`, `cancel`, and `hooks`, and returning both the
+/// bound [`Vae`] and its typed [`WeightPlanReceipt`].
+pub(crate) fn load_vae_with_plan(
+    root: &Path,
+    selected_tier: Option<Quant>,
+    prepared_pins: Option<&PreparedFilePins>,
+    cancel: &CancelFlag,
+    hooks: &mut dyn WeightLifecycleHooks,
+) -> Result<(Vae, WeightPlanReceipt)> {
+    let vae_dir = root.join("vae");
+    let source = WeightsSource::Dir(vae_dir.clone());
+    crate::quantum::before_load(crate::quantum::VAE_LOAD, &source, |_| true)?;
+    let plan = crate::weight_plan::vae_plan();
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "vae",
+        &source,
+        selected_tier,
+        prepared_pins,
+        cancel,
+        hooks,
+        |_compiled| Weights::from_dir(&vae_dir),
+        |_compiled, mut w| {
+            remap_vae_decoder(&mut w)?;
+            remap_vae_encoder(&mut w)?;
+            Ok(w)
+        },
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let mut vae = build_remapped_vae(&w)?;
+            // Materialize at load (sc-24245; see `materialize_built`).
+            w.materialize_accessed()?;
+            if let Some(q) = selected_tier {
+                vae.quantize(q.bits())?;
+            }
+            Ok(vae)
+        },
+        |_compiled, vae| Ok(vae),
+        |vae, receipt| Ok((vae, receipt)),
+    )
 }
 
 /// The ComfyUI path: its source arrays are materialized by the caller (`model::ComfyUiSource`).

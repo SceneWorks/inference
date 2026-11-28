@@ -278,101 +278,83 @@ fn snapshot_mlx_affine_split_tier_and_backend_conditional_conv_layout() {
         mlx.receipt.plan_digest_sha256,
         mlx_again.receipt.plan_digest_sha256
     );
-    let expected_snapshot = serde_json::json!({
-        "schema_version": 1,
-        "plan_id": "demo_split_tier",
-        "backend": "mlx",
-        "selected_tier": "q4",
-        "total_source_bytes": 24832,
-        "total_planned_resident_bytes": 20224,
-        "components": [
-            {
-                "component_id": "transformer",
-                "dialect": "split_tier",
-                "mapping_id": "demo-dit-v1",
-                "effective_tier": "q4",
-                "tier_floor_exception": null,
-                "tensor_count": 3,
-                "companion_count": 2,
-                "source_bytes": 15616,
-                "planned_resident_bytes": 11008,
-                "layout_transforms_applied": 0,
-                "quantized_tensor_count": 1,
-                "alignment_fallback_count": 0,
-                "codecs": [
-                    {
-                        "codec_id": "dense-bf16-v1",
-                        "tensor_count": 2,
-                        "source_bytes": 8448,
-                        "planned_resident_bytes": 2816
-                    },
-                    {
-                        "codec_id": "mlx-affine-v1",
-                        "tensor_count": 1,
-                        "source_bytes": 8192,
-                        "planned_resident_bytes": 8192
-                    }
-                ],
-                "dtype_counts": {
-                    "bf16": 2,
-                    "f32": 1
-                },
-                "artifact_seals": []
-            },
-            {
-                "component_id": "vae",
-                "dialect": "diffusers",
-                "mapping_id": "vae-map-v1",
-                "effective_tier": "dense",
-                "tier_floor_exception": "vae-dense-floor",
-                "tensor_count": 1,
-                "companion_count": 0,
-                "source_bytes": 9216,
-                "planned_resident_bytes": 9216,
-                "layout_transforms_applied": 1,
-                "quantized_tensor_count": 0,
-                "alignment_fallback_count": 0,
-                "codecs": [
-                    {
-                        "codec_id": "dense-bf16-v1",
-                        "tensor_count": 1,
-                        "source_bytes": 9216,
-                        "planned_resident_bytes": 9216
-                    }
-                ],
-                "dtype_counts": {
-                    "bf16": 1
-                },
-                "artifact_seals": []
-            }
-        ],
-        "plan_digest_sha256": mlx.receipt.plan_digest_sha256
-    });
-    // Wait: transformer source_bytes = 8192 (t_embedder) + 256 (norm) + 8192 (to_q) + 1024 (scales) + 1024 (biases) = 18688.
-    // Let's assert exact parsed JSON structure for all key fields + exact digest stability!
-    let actual: serde_json::Value =
-        serde_json::from_str(&mlx.receipt.canonical_json().unwrap()).unwrap();
+    const EXPECTED_PLAN_DIGEST_SHA256: &str =
+        "a846a82d1116019186b4c95e370b3eccb38e9d494bb62d728ed3e1f3a70f804f";
+    const EXPECTED_CANONICAL_JSON: &str = r#"{
+  "schema_version": 1,
+  "plan_id": "demo_split_tier",
+  "backend": "mlx",
+  "selected_tier": "q4",
+  "total_source_bytes": 27904,
+  "total_planned_resident_bytes": 28160,
+  "components": [
+    {
+      "component_id": "transformer",
+      "dialect": "split_tier",
+      "mapping_id": "demo-dit-v1",
+      "effective_tier": "q4",
+      "tier_floor_exception": null,
+      "tensor_count": 3,
+      "companion_count": 2,
+      "source_bytes": 18688,
+      "planned_resident_bytes": 18944,
+      "layout_transforms_applied": 0,
+      "quantized_tensor_count": 1,
+      "alignment_fallback_count": 0,
+      "codecs": [
+        {
+          "codec_id": "dense-bf16-v1",
+          "tensor_count": 2,
+          "source_bytes": 8448,
+          "planned_resident_bytes": 8704
+        },
+        {
+          "codec_id": "mlx-affine-v1",
+          "tensor_count": 1,
+          "source_bytes": 10240,
+          "planned_resident_bytes": 10240
+        }
+      ],
+      "dtype_counts": {
+        "bf16": 2,
+        "f32": 1
+      },
+      "artifact_seals": []
+    },
+    {
+      "component_id": "vae",
+      "dialect": "diffusers",
+      "mapping_id": "vae-map-v1",
+      "effective_tier": "dense",
+      "tier_floor_exception": "vae-dense-floor",
+      "tensor_count": 1,
+      "companion_count": 0,
+      "source_bytes": 9216,
+      "planned_resident_bytes": 9216,
+      "layout_transforms_applied": 1,
+      "quantized_tensor_count": 0,
+      "alignment_fallback_count": 0,
+      "codecs": [
+        {
+          "codec_id": "dense-bf16-v1",
+          "tensor_count": 1,
+          "source_bytes": 9216,
+          "planned_resident_bytes": 9216
+        }
+      ],
+      "dtype_counts": {
+        "bf16": 1
+      },
+      "artifact_seals": []
+    }
+  ],
+  "plan_digest_sha256": "a846a82d1116019186b4c95e370b3eccb38e9d494bb62d728ed3e1f3a70f804f"
+}"#;
+    assert_eq!(mlx.receipt.plan_digest_sha256, EXPECTED_PLAN_DIGEST_SHA256);
     assert_eq!(
-        actual["schema_version"],
-        expected_snapshot["schema_version"]
+        mlx.receipt.canonical_json().unwrap(),
+        EXPECTED_CANONICAL_JSON
     );
-    assert_eq!(actual["plan_id"], "demo_split_tier");
-    assert_eq!(actual["backend"], "mlx");
-    assert_eq!(actual["selected_tier"], "q4");
-    assert_eq!(actual["components"][0]["component_id"], "transformer");
-    assert_eq!(actual["components"][0]["dialect"], "split_tier");
-    assert_eq!(actual["components"][0]["companion_count"], 2);
-    assert_eq!(
-        actual["components"][0]["source_bytes"],
-        8192 + 256 + 8192 + 1024 + 1024
-    );
-    assert_eq!(actual["components"][1]["component_id"], "vae");
-    assert_eq!(
-        actual["components"][1]["tier_floor_exception"],
-        "vae-dense-floor"
-    );
-    assert_eq!(actual["components"][1]["layout_transforms_applied"], 1);
-    assert_eq!(actual["plan_digest_sha256"].as_str().unwrap().len(), 64);
 }
 
 #[test]
@@ -888,5 +870,582 @@ fn ten_stage_lifecycle_hook_ordering_activity_and_cancel_checkpoints() {
     assert_eq!(
         hooks3.entered_stages(),
         vec![WeightLifecycleStage::Stage, WeightLifecycleStage::PinSeal]
+    );
+}
+
+#[test]
+fn tier_integrity_refuses_dense_source_when_quant_predicate_disabled() {
+    let codecs = CheckpointCodecRegistry::weight_plan_default();
+    let inv = HeaderInventory::new().with_component(ComponentHeaderInventory::from_headers(
+        "vae",
+        SourceDialect::Diffusers,
+        vec![hdr(
+            "decoder.conv_in.weight",
+            Dtype::BF16,
+            vec![16, 16, 3, 3],
+        )],
+    ));
+
+    // Dense source + quant_predicate.enabled == false + no TierFloor under Q4 MUST refuse closed
+    // instead of silently bypassing TierIntegrityPolicy or falsely reporting effective_tier="q4".
+    let strict_plan = WeightPlan::new(
+        "dense_no_floor",
+        vec![minimal_component("vae", vec![SourceDialect::Diffusers])],
+    );
+    let err = compile_weight_plan(
+        &strict_plan,
+        &inv,
+        &codecs,
+        WeightPlanCompileTarget::new(WeightPlanBackend::Candle, Some(Quant::Q4)),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            WeightPlanError::TierIntegrityViolation {
+                effective_tier: PlannedQuantTier::Dense,
+                selected_tier: PlannedQuantTier::Q4,
+                ..
+            }
+        ),
+        "expected TierIntegrityViolation(Dense vs Q4), got: {err:?}"
+    );
+
+    // When TierIntegrityPolicy::enforce_strict is false, receipt must still truthfully report Dense.
+    let mut relaxed_plan = strict_plan.clone();
+    relaxed_plan.tier_integrity.enforce_strict = false;
+    let relaxed = compile_weight_plan(
+        &relaxed_plan,
+        &inv,
+        &codecs,
+        WeightPlanCompileTarget::new(WeightPlanBackend::Candle, Some(Quant::Q4)),
+    )
+    .unwrap();
+    assert_eq!(
+        relaxed.receipt.components[0].effective_tier,
+        PlannedQuantTier::Dense
+    );
+
+    // Declaring an explicit TierFloor admits Dense under Q4 and records the exception id.
+    let mut floored_comp = minimal_component("vae", vec![SourceDialect::Diffusers]);
+    floored_comp.tier = ComponentTier::with_floor(
+        PlannedQuantTier::Dense,
+        "vae-dense-floor",
+        "VAE spatial convolutions stay dense",
+    );
+    let floored_plan = WeightPlan::new("dense_with_floor", vec![floored_comp]);
+    let floored = compile_weight_plan(
+        &floored_plan,
+        &inv,
+        &codecs,
+        WeightPlanCompileTarget::new(WeightPlanBackend::Candle, Some(Quant::Q4)),
+    )
+    .unwrap();
+    assert_eq!(
+        floored.receipt.components[0].effective_tier,
+        PlannedQuantTier::Dense
+    );
+    assert_eq!(
+        floored.receipt.components[0]
+            .tier_floor_exception
+            .as_deref(),
+        Some("vae-dense-floor")
+    );
+}
+
+#[test]
+fn gguf_tier_inference_is_permutation_invariant_and_excludes_dense_from_quantized_count() {
+    let codecs = CheckpointCodecRegistry::weight_plan_default();
+    let plan = WeightPlan::new(
+        "gguf_mixed_perm",
+        vec![minimal_component("dit", vec![SourceDialect::Gguf])],
+    );
+
+    // Mixed-quant GGUF: dominant Q4K (36_864 B) + Q6K (53_760 B) vs small Q8_0 (4_096 B), plus
+    // two unquantized dense norms (F16 + F32).
+    let base_headers = vec![
+        GgufTensorHeader {
+            name: "layers.0.attn.q.weight".into(),
+            quant_type: GgufQuantType::Q4K,
+            shape: vec![256, 256],
+            data_bytes: 36_864,
+        },
+        GgufTensorHeader {
+            name: "layers.0.attn.k.weight".into(),
+            quant_type: GgufQuantType::Q6K,
+            shape: vec![256, 256],
+            data_bytes: 53_760,
+        },
+        GgufTensorHeader {
+            name: "layers.0.attn.out.weight".into(),
+            quant_type: GgufQuantType::Q8_0,
+            shape: vec![64, 64],
+            data_bytes: 4_096,
+        },
+        GgufTensorHeader {
+            name: "layers.0.norm1.weight".into(),
+            quant_type: GgufQuantType::F16,
+            shape: vec![256],
+            data_bytes: 512,
+        },
+        GgufTensorHeader {
+            name: "layers.0.norm2.weight".into(),
+            quant_type: GgufQuantType::F32,
+            shape: vec![256],
+            data_bytes: 1_024,
+        },
+    ];
+
+    let mut reversed_headers = base_headers.clone();
+    reversed_headers.reverse();
+    let mut rotated_headers = base_headers.clone();
+    rotated_headers.rotate_left(2);
+
+    let mut receipts = Vec::new();
+    for headers in [base_headers, reversed_headers, rotated_headers] {
+        let inv = HeaderInventory::new()
+            .with_component(ComponentHeaderInventory::from_gguf_headers("dit", headers));
+        let compiled = compile_weight_plan(
+            &plan,
+            &inv,
+            &codecs,
+            WeightPlanCompileTarget::new(WeightPlanBackend::Candle, Some(Quant::Q4)),
+        )
+        .unwrap();
+        // Only the 3 actually quantized tensors (Q4K, Q6K, Q8_0) count as quantized; F16/F32 do NOT!
+        assert_eq!(compiled.receipt.components[0].tensor_count, 5);
+        assert_eq!(compiled.receipt.components[0].quantized_tensor_count, 3);
+        assert_eq!(
+            compiled.receipt.components[0].effective_tier,
+            PlannedQuantTier::Q4
+        );
+        receipts.push(compiled.receipt);
+    }
+
+    // All permutations must yield bit-identical receipts and plan digests.
+    assert_eq!(receipts[0], receipts[1]);
+    assert_eq!(receipts[0], receipts[2]);
+    assert_eq!(
+        receipts[0].plan_digest_sha256,
+        receipts[1].plan_digest_sha256
+    );
+    assert_eq!(
+        receipts[0].plan_digest_sha256,
+        receipts[2].plan_digest_sha256
+    );
+}
+
+#[test]
+fn fused_single_file_scopes_companions_and_reconciles_codec_source_bytes() {
+    let codecs = CheckpointCodecRegistry::weight_plan_default();
+    let mut dit_comp = minimal_component("dit", vec![SourceDialect::SingleFile]);
+    dit_comp.key_rules = KeyRules {
+        mapping_id: "fused-dit-v1".into(),
+        dialect_rules: vec![DialectKeyRules {
+            dialect: Some(SourceDialect::SingleFile),
+            rules: vec![KeyRule::DropExact {
+                exact: "scaled_fp8".into(),
+            }],
+            fused_component_prefixes: vec!["model.diffusion_model.".into()],
+            ignore_other_fused_components: true,
+        }],
+    };
+    let plan = WeightPlan::new("fused_companion_scope", vec![dit_comp]);
+
+    let dit_desc = br#"{"format":"float8_e4m3fn"}"#.to_vec();
+    let te_desc = br#"{"format":"float8_e4m3fn"}"#.to_vec();
+    let mut descriptors = std::collections::BTreeMap::new();
+    descriptors.insert(
+        "model.diffusion_model.layers.0.proj.comfy_quant".into(),
+        dit_desc.clone(),
+    );
+    descriptors.insert(
+        "text_encoder.model.layers.0.q_proj.comfy_quant".into(),
+        te_desc.clone(),
+    );
+
+    let inv = HeaderInventory::new().with_component(
+        ComponentHeaderInventory::from_headers(
+            "dit",
+            SourceDialect::SingleFile,
+            vec![
+                hdr("scaled_fp8", Dtype::BF16, vec![1]),
+                // Active component (DiT): FP8 weight + weight_scale + comfy_quant descriptor
+                hdr(
+                    "model.diffusion_model.layers.0.proj.weight",
+                    Dtype::F8_E4M3,
+                    vec![64, 64],
+                ),
+                hdr(
+                    "model.diffusion_model.layers.0.proj.weight_scale",
+                    Dtype::F32,
+                    vec![1],
+                ),
+                hdr(
+                    "model.diffusion_model.layers.0.proj.comfy_quant",
+                    Dtype::U8,
+                    vec![dit_desc.len()],
+                ),
+                // Sibling fused component (text_encoder): FP8 weight + weight_scale + comfy_quant
+                // MUST NOT leak into `dit` companions or byte totals!
+                hdr(
+                    "text_encoder.model.layers.0.q_proj.weight",
+                    Dtype::F8_E4M3,
+                    vec![64, 64],
+                ),
+                hdr(
+                    "text_encoder.model.layers.0.q_proj.weight_scale",
+                    Dtype::F32,
+                    vec![1],
+                ),
+                hdr(
+                    "text_encoder.model.layers.0.q_proj.comfy_quant",
+                    Dtype::U8,
+                    vec![te_desc.len()],
+                ),
+                // Sibling fused component (VAE) with MLX affine companions: MUST NOT leak either!
+                hdr("first_stage_model.mid.q.weight", Dtype::U32, vec![64, 8]),
+                hdr("first_stage_model.mid.q.scales", Dtype::BF16, vec![64, 1]),
+                hdr("first_stage_model.mid.q.biases", Dtype::BF16, vec![64, 1]),
+            ],
+        )
+        .with_comfy_descriptors(descriptors),
+    );
+
+    let compiled = compile_weight_plan(
+        &plan,
+        &inv,
+        &codecs,
+        WeightPlanCompileTarget::new(WeightPlanBackend::Candle, None),
+    )
+    .unwrap();
+    let comp = compiled.component("dit").unwrap();
+    let receipt = &compiled.receipt.components[0];
+
+    // Zero companion leakage from `text_encoder.*` or `first_stage_model.*`.
+    assert_eq!(
+        comp.companions,
+        vec![
+            "model.diffusion_model.layers.0.proj.comfy_quant".to_owned(),
+            "model.diffusion_model.layers.0.proj.weight_scale".to_owned(),
+        ]
+    );
+    assert_eq!(receipt.companion_count, 2);
+
+    // Exact source & resident byte accounting:
+    // source_bytes = weight (4096) + weight_scale (4) + comfy_quant (26)
+    // planned_resident_bytes = weight (4096) + retained weight_scale (4) (descriptor JSON is 0 resident)
+    let expected_source = 64 * 64 + 4 + dit_desc.len() as u64;
+    let expected_resident = 64 * 64 + 4;
+    assert_eq!(receipt.source_bytes, expected_source);
+    assert_eq!(receipt.planned_resident_bytes, expected_resident);
+
+    // sum(codecs[].source_bytes) == component.source_bytes and same for planned_resident_bytes.
+    let codec_source_sum: u64 = receipt.codecs.iter().map(|c| c.source_bytes).sum();
+    let codec_resident_sum: u64 = receipt
+        .codecs
+        .iter()
+        .map(|c| c.planned_resident_bytes)
+        .sum();
+    assert_eq!(codec_source_sum, receipt.source_bytes);
+    assert_eq!(codec_resident_sum, receipt.planned_resident_bytes);
+}
+
+#[test]
+fn comfy_quantization_metadata_validates_int8_per_row_conflicts_relative_prefixes_and_unpadded_shapes(
+) {
+    let codecs = CheckpointCodecRegistry::weight_plan_default();
+    let mut comp = minimal_component("dit", vec![SourceDialect::SingleFile]);
+    comp.key_rules = KeyRules {
+        mapping_id: "comfy-meta-v1".into(),
+        dialect_rules: vec![DialectKeyRules {
+            dialect: Some(SourceDialect::SingleFile),
+            rules: vec![KeyRule::StripPrefix {
+                prefix: "model.diffusion_model.".into(),
+            }],
+            fused_component_prefixes: Vec::new(),
+            ignore_other_fused_components: false,
+        }],
+    };
+    let plan = WeightPlan::new("comfy_meta_validation", vec![comp]);
+
+    // 1. Standalone `_quantization_metadata` int8 without `per_row: true` MUST fail (`Int8NotPerRow`).
+    let int8_meta =
+        r#"{"format_version":"1.0","layers":{"layers.0.proj":{"format":"int8_tensorwise"}}}"#;
+    let inv_int8 = HeaderInventory::new().with_component(
+        ComponentHeaderInventory::from_headers(
+            "dit",
+            SourceDialect::SingleFile,
+            vec![
+                hdr(
+                    "model.diffusion_model.layers.0.proj.weight",
+                    Dtype::I8,
+                    vec![64, 64],
+                ),
+                hdr(
+                    "model.diffusion_model.layers.0.proj.weight_scale",
+                    Dtype::F32,
+                    vec![64],
+                ),
+            ],
+        )
+        .with_quantization_metadata(int8_meta),
+    );
+    let err = compile_weight_plan(
+        &plan,
+        &inv_int8,
+        &codecs,
+        WeightPlanCompileTarget::new(WeightPlanBackend::Candle, None),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, WeightPlanError::MalformedPackedSurface { ref detail, .. } if detail.contains("per_row")),
+        "expected Int8NotPerRow refusal, got: {err:?}"
+    );
+
+    // 2. Conflicting `.comfy_quant` blob vs `_quantization_metadata` MUST fail closed.
+    let blob = br#"{"format":"float8_e4m3fn"}"#.to_vec();
+    let conflict_meta =
+        r#"{"format_version":"1.0","layers":{"layers.0.proj":{"format":"float8_e5m2"}}}"#;
+    let mut desc_map = std::collections::BTreeMap::new();
+    desc_map.insert(
+        "model.diffusion_model.layers.0.proj.comfy_quant".into(),
+        blob.clone(),
+    );
+    let inv_conflict = HeaderInventory::new().with_component(
+        ComponentHeaderInventory::from_headers(
+            "dit",
+            SourceDialect::SingleFile,
+            vec![
+                hdr(
+                    "model.diffusion_model.layers.0.proj.weight",
+                    Dtype::F8_E4M3,
+                    vec![64, 64],
+                ),
+                hdr(
+                    "model.diffusion_model.layers.0.proj.weight_scale",
+                    Dtype::F32,
+                    vec![1],
+                ),
+                hdr(
+                    "model.diffusion_model.layers.0.proj.comfy_quant",
+                    Dtype::U8,
+                    vec![blob.len()],
+                ),
+            ],
+        )
+        .with_comfy_descriptors(desc_map)
+        .with_quantization_metadata(conflict_meta),
+    );
+    let err = compile_weight_plan(
+        &plan,
+        &inv_conflict,
+        &codecs,
+        WeightPlanCompileTarget::new(WeightPlanBackend::Candle, None),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, WeightPlanError::MalformedPackedSurface { ref detail, .. } if detail.contains("conflict") || detail.contains("disagree") || detail.contains("float8_e5m2")),
+        "expected descriptor conflict refusal, got: {err:?}"
+    );
+
+    // 3. Relative prefix resolution (`layers.0.*` -> `model.diffusion_model.layers.0.*`) AND
+    //    logical unpadded shapes for both NVFP4 (`U8 [64, 32]` + `orig_shape: [50, 64]` -> `[50, 64]`)
+    //    and MXFP8 (`F8_E4M3 [64, 64]` + `orig_shape: [50, 64]` -> `[50, 64]`).
+    let nvfp4_scale_shape = crate::comfy_quant::nvfp4_scale_shape([64, 64]).to_vec();
+    let mxfp8_scale_shape = crate::comfy_quant::mxfp8_scale_shape([64, 64]).to_vec();
+    let mixed_meta = r#"{
+        "format_version": "1.0",
+        "layers": {
+            "layers.0.nv": { "format": "nvfp4", "orig_shape": [50, 64] },
+            "layers.0.mx": { "format": "mxfp8", "orig_shape": [50, 64] }
+        }
+    }"#;
+    let inv_valid = HeaderInventory::new().with_component(
+        ComponentHeaderInventory::from_headers(
+            "dit",
+            SourceDialect::SingleFile,
+            vec![
+                hdr(
+                    "model.diffusion_model.layers.0.nv.weight",
+                    Dtype::U8,
+                    vec![64, 32],
+                ),
+                hdr(
+                    "model.diffusion_model.layers.0.nv.weight_scale",
+                    Dtype::F8_E4M3,
+                    nvfp4_scale_shape,
+                ),
+                hdr(
+                    "model.diffusion_model.layers.0.nv.weight_scale_2",
+                    Dtype::F32,
+                    vec![1],
+                ),
+                hdr(
+                    "model.diffusion_model.layers.0.mx.weight",
+                    Dtype::F8_E4M3,
+                    vec![64, 64],
+                ),
+                hdr(
+                    "model.diffusion_model.layers.0.mx.weight_scale",
+                    Dtype::U8,
+                    mxfp8_scale_shape,
+                ),
+            ],
+        )
+        .with_quantization_metadata(mixed_meta),
+    );
+    let compiled = compile_weight_plan(
+        &plan,
+        &inv_valid,
+        &codecs,
+        WeightPlanCompileTarget::new(WeightPlanBackend::Candle, None),
+    )
+    .unwrap();
+    let dit = compiled.component("dit").unwrap();
+    let nv = dit
+        .tensors
+        .iter()
+        .find(|t| t.logical_key == "layers.0.nv.weight")
+        .unwrap();
+    let mx = dit
+        .tensors
+        .iter()
+        .find(|t| t.logical_key == "layers.0.mx.weight")
+        .unwrap();
+    assert_eq!(nv.codec_id, "nvfp4-v1");
+    assert_eq!(nv.logical_shape, vec![50, 64]);
+    assert_eq!(mx.codec_id, "mxfp8-v1");
+    assert_eq!(mx.logical_shape, vec![50, 64]);
+}
+
+#[test]
+fn mlx_affine_3bit_and_6bit_refuse_unaligned_packed_width() {
+    let codecs = CheckpointCodecRegistry::weight_plan_default();
+    let plan = WeightPlan::new(
+        "mlx_affine_alignment",
+        vec![minimal_component("dit", vec![SourceDialect::SplitTier])],
+    );
+
+    // bits=3, shape=[32, 5]: 5 * 32 = 160 is NOT divisible by 3 -> must refuse!
+    let inv_3bit_bad = HeaderInventory::new().with_component(
+        ComponentHeaderInventory::from_headers(
+            "dit",
+            SourceDialect::SplitTier,
+            vec![
+                hdr("proj.weight", Dtype::U32, vec![32, 5]),
+                hdr("proj.scales", Dtype::BF16, vec![32, 1]),
+                hdr("proj.biases", Dtype::BF16, vec![32, 1]),
+            ],
+        )
+        .with_config(json!({ "quantization": { "bits": 3, "group_size": 32 } })),
+    );
+    let err = compile_weight_plan(
+        &plan,
+        &inv_3bit_bad,
+        &codecs,
+        WeightPlanCompileTarget::new(WeightPlanBackend::Mlx, None),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, WeightPlanError::MalformedPackedSurface { ref detail, .. } if detail.contains("not divisible by bits=3")),
+        "expected MalformedPackedSurface for unaligned 3-bit width, got: {err:?}"
+    );
+
+    // bits=6, shape=[32, 5]: 5 * 32 = 160 is NOT divisible by 6 -> must refuse!
+    let inv_6bit_bad = HeaderInventory::new().with_component(
+        ComponentHeaderInventory::from_headers(
+            "dit",
+            SourceDialect::SplitTier,
+            vec![
+                hdr("proj.weight", Dtype::U32, vec![32, 5]),
+                hdr("proj.scales", Dtype::BF16, vec![32, 1]),
+                hdr("proj.biases", Dtype::BF16, vec![32, 1]),
+            ],
+        )
+        .with_config(json!({ "quantization": { "bits": 6, "group_size": 32 } })),
+    );
+    let err = compile_weight_plan(
+        &plan,
+        &inv_6bit_bad,
+        &codecs,
+        WeightPlanCompileTarget::new(WeightPlanBackend::Mlx, None),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, WeightPlanError::MalformedPackedSurface { ref detail, .. } if detail.contains("not divisible by bits=6")),
+        "expected MalformedPackedSurface for unaligned 6-bit width, got: {err:?}"
+    );
+
+    // bits=3, shape=[32, 6]: 6 * 32 = 192 / 3 = 64 logical cols (group_size=32 -> 2 scale cols) succeeds!
+    let inv_3bit_ok = HeaderInventory::new().with_component(
+        ComponentHeaderInventory::from_headers(
+            "dit",
+            SourceDialect::SplitTier,
+            vec![
+                hdr("proj.weight", Dtype::U32, vec![32, 6]),
+                hdr("proj.scales", Dtype::BF16, vec![32, 2]),
+                hdr("proj.biases", Dtype::BF16, vec![32, 2]),
+            ],
+        )
+        .with_config(json!({ "quantization": { "bits": 3, "group_size": 32 } })),
+    );
+    let ok = compile_weight_plan(
+        &plan,
+        &inv_3bit_ok,
+        &codecs,
+        WeightPlanCompileTarget::new(WeightPlanBackend::Mlx, None),
+    )
+    .unwrap();
+    assert_eq!(
+        ok.component("dit").unwrap().tensors[0].logical_shape,
+        vec![32, 64]
+    );
+}
+
+#[test]
+fn prepared_file_pins_fail_closed_when_inspected_path_is_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let pinned_file = dir.path().join("pinned.safetensors");
+    let unpinned_file = dir.path().join("unpinned.safetensors");
+    let zeros = vec![0u8; 8 * 8 * 2];
+    write_safetensors_fixture(
+        &pinned_file,
+        &[(
+            "a.weight",
+            safetensors::Dtype::BF16,
+            vec![8, 8],
+            zeros.clone(),
+        )],
+    );
+    write_safetensors_fixture(
+        &unpinned_file,
+        &[("b.weight", safetensors::Dtype::BF16, vec![8, 8], zeros)],
+    );
+
+    let mut spec = LoadSpec::new(WeightsSource::File(pinned_file.clone()));
+    spec.prepare_file_sources().unwrap();
+    assert!(spec.prepared_file_pins().is_prepared());
+
+    // Inspecting the pinned file succeeds.
+    ComponentHeaderInventory::inspect_single_file(
+        "dit",
+        &pinned_file,
+        Some(spec.prepared_file_pins()),
+        false,
+    )
+    .unwrap();
+
+    // Inspecting a different file absent from the prepared pin map MUST fail closed.
+    let err = ComponentHeaderInventory::inspect_single_file(
+        "dit",
+        &unpinned_file,
+        Some(spec.prepared_file_pins()),
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, WeightPlanError::ArtifactSealDrift { .. }),
+        "expected ArtifactSealDrift when path is absent from prepared pins, got: {err:?}"
     );
 }

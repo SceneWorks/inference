@@ -159,140 +159,31 @@ pub fn compile_logical_weight_plan_with_metadata(
         .map(|header| (header.name.as_str(), header))
         .collect();
 
-    // ---- file-level descriptor table, resolved onto this file's layer bases ------------------
-    //
-    // Parsed but deliberately NOT completed here (sc-20651). These entries are *corroborating*
-    // wherever a per-tensor `.comfy_quant` blob describes the same layer, and only a layer this
-    // table declares alone has to satisfy the standalone rules. Completing them up front is exactly
-    // what refused the real KreaMania int8 artifacts, whose file-level entries are a strict subset
-    // of their blobs — see [`PartialComfyQuantDescriptor`].
-    let mut metadata_descriptors: BTreeMap<String, (String, PartialComfyQuantDescriptor)> =
-        BTreeMap::new(); // physical layer base -> (name as declared in the table, entry)
-    if let Some(payload) = quantization_metadata {
-        let table = crate::comfy_quant::parse_quantization_metadata(payload)
-            .map_err(|error| LogicalWeightPlanError::QuantizationMetadata { error })?;
-        let prefix = if mapping.inline_fp8_scales() {
-            resolve_projection_metadata_prefix(&by_name, &table)?
-        } else {
-            resolve_metadata_prefix(&by_name, &table)?
-        };
-        for (layer, descriptor) in table {
-            metadata_descriptors.insert(format!("{prefix}{layer}"), (layer, descriptor));
-        }
-    }
-
-    // ---- classify companions and validate descriptors, per layer ----------------------------
-    let mut descriptors: BTreeMap<String, ComfyQuantDescriptor> = BTreeMap::new(); // by layer base
-    for header in by_name.values() {
-        if !mapping.inline_fp8_scales()
-            && (header.name == LEGACY_MARKER_KEY
+    // ---- file-level descriptor table & per-tensor `.comfy_quant` blobs -----------------------
+    if !mapping.inline_fp8_scales() {
+        for header in by_name.values() {
+            if header.name == LEGACY_MARKER_KEY
                 || LEGACY_SCALE_SUFFIXES
                     .iter()
-                    .any(|suffix| header.name.ends_with(suffix)))
-        {
-            return Err(LogicalWeightPlanError::LegacyScaledFp8 {
-                physical_key: header.name.clone(),
-            });
-        }
-        let Some(base) = header.name.strip_suffix(DESCRIPTOR_SUFFIX) else {
-            continue;
-        };
-        if header.dtype != Dtype::U8 || header.shape.len() != 1 {
-            return Err(LogicalWeightPlanError::DescriptorTensor {
-                physical_key: header.name.clone(),
-            });
-        }
-        let weight_key = format!("{base}.weight");
-        let parameter_key = format!("{base}_weight");
-        let bare = mapping.inline_fp8_scales()
-            && by_name
-                .get(base)
-                .is_some_and(|h| matches!(h.dtype, Dtype::F8_E4M3 | Dtype::F8_E5M2));
-        let parameter = mapping.inline_fp8_scales() && by_name.contains_key(parameter_key.as_str());
-        let candidates = [
-            by_name
-                .contains_key(weight_key.as_str())
-                .then_some(weight_key),
-            parameter.then_some(parameter_key),
-            bare.then(|| base.to_owned()),
-        ];
-        let mut candidates = candidates.into_iter().flatten();
-        let weight_key = match (candidates.next(), candidates.next()) {
-            (Some(key), None) => key,
-            (Some(_), Some(_)) => {
-                return Err(LogicalWeightPlanError::UnexpectedCompanion {
+                    .any(|suffix| header.name.ends_with(suffix))
+            {
+                return Err(LogicalWeightPlanError::LegacyScaledFp8 {
                     physical_key: header.name.clone(),
-                    reason: "the descriptor has multiple physical weight owners",
-                })
-            }
-            (None, _) => {
-                return Err(LogicalWeightPlanError::OrphanDescriptor {
-                    physical_key: header.name.clone(),
-                })
-            }
-        };
-        let payload = descriptor_payloads
-            .get(header.name.as_str())
-            .ok_or_else(|| LogicalWeightPlanError::DescriptorPayloadUnavailable {
-                physical_key: header.name.clone(),
-            })?;
-        let descriptor = crate::comfy_quant::parse_descriptor_with_geometry(
-            payload,
-            mapping.legacy_convrot_geometry(),
-        )
-        .map_err(|defect| LogicalWeightPlanError::Descriptor {
-            layer: base.to_owned(),
-            physical_key: header.name.clone(),
-            defect,
-        })?;
-        // The blob is authoritative. A file-level entry for the same layer only has to be
-        // CONSISTENT with it: fields the entry omits are not a disagreement (the real-artifact
-        // precedent), a value that contradicts the blob still is.
-        if let Some((_, metadata)) = metadata_descriptors.remove(base) {
-            let disagreement = metadata.disagreement_with(&descriptor);
-            if !disagreement.is_empty() {
-                return Err(LogicalWeightPlanError::DescriptorConflict {
-                    physical_key: weight_key,
-                    tensor: descriptor,
-                    metadata: Box::new(metadata),
-                    disagreement,
                 });
             }
         }
-        descriptors.insert(base.to_owned(), descriptor);
     }
+    let mut descriptors = resolve_comfy_quant_descriptors(
+        &by_name,
+        descriptor_payloads,
+        quantization_metadata,
+        mapping.inline_fp8_scales(),
+        mapping.legacy_convrot_geometry(),
+    )?;
 
-    // Whatever is left in the table describes a layer with no `.comfy_quant` blob, so it is the only
-    // declaration that layer has and must stand on its own — the pre-sc-20651 behaviour, refusals
-    // included (the metadata-only NVFP4 form, sc-20641).
-    for (base, (declared_layer, metadata)) in metadata_descriptors {
-        let descriptor = metadata.into_complete().map_err(|defect| {
-            LogicalWeightPlanError::QuantizationMetadata {
-                error: QuantizationMetadataError::Layer {
-                    layer: declared_layer,
-                    defect,
-                },
-            }
-        })?;
-        descriptors.insert(base, descriptor);
-    }
-
-    let scalar_key =
-        |base: &str, modern: &str, legacy: &str| -> Result<String, LogicalWeightPlanError> {
-            let modern_key = format!("{base}{modern}");
-            let legacy_key = format!("{base}{legacy}");
-            if mapping.inline_fp8_scales() && by_name.contains_key(legacy_key.as_str()) {
-                if by_name.contains_key(modern_key.as_str()) {
-                    return Err(LogicalWeightPlanError::UnexpectedCompanion {
-                        physical_key: legacy_key,
-                        reason: "both legacy and modern spellings describe the same scale",
-                    });
-                }
-                Ok(legacy_key)
-            } else {
-                Ok(modern_key)
-            }
-        };
+    let scalar_key = |base: &str, modern: &str, legacy: &str| {
+        resolve_scalar_companion_key(&by_name, mapping.inline_fp8_scales(), base, modern, legacy)
+    };
     if mapping.inline_fp8_scales() {
         let mut inferred_owners = BTreeMap::new();
         for header in by_name.values() {
@@ -515,22 +406,7 @@ pub fn compile_logical_weight_plan_with_metadata(
         // Descriptor ↔ stored-dtype agreement first: "declared e4m3 but stored bf16" is the exact
         // defect, not a missing codec row.
         if let Some(descriptor) = descriptor {
-            let expected_dtype = match descriptor.format {
-                ComfyQuantFormat::Int8TensorwisePerRow | ComfyQuantFormat::ConvRotInt8 => Dtype::I8,
-                ComfyQuantFormat::Float8E4M3Fn
-                | ComfyQuantFormat::Fp8Rowwise
-                | ComfyQuantFormat::Mxfp8 => Dtype::F8_E4M3,
-                ComfyQuantFormat::Float8E5M2 => Dtype::F8_E5M2,
-                // NVFP4 packs two E2M1 codes per byte; the file has no 4-bit dtype to declare.
-                ComfyQuantFormat::Nvfp4 => Dtype::U8,
-            };
-            if header.dtype != expected_dtype {
-                return Err(LogicalWeightPlanError::DescriptorDtypeMismatch {
-                    physical_key: header.name.clone(),
-                    format: descriptor.format,
-                    dtype: format!("{:?}", header.dtype),
-                });
-            }
+            check_descriptor_dtype_agreement(header, descriptor)?;
         }
         let format = StoredTensorFormat {
             encoding,
@@ -582,267 +458,17 @@ pub fn compile_logical_weight_plan_with_metadata(
             None => (TensorCodecSpec::Dense, header.shape.clone()),
             Some(descriptor) => {
                 let base = base.expect("descriptor implies a `.weight` suffix");
-                if header.shape.len() != 2
-                    && !(mapping.inline_fp8_scales()
-                        && matches!(
-                            descriptor.format,
-                            ComfyQuantFormat::Float8E4M3Fn | ComfyQuantFormat::Float8E5M2
-                        ))
-                {
-                    return Err(LogicalWeightPlanError::QuantizedWeightRank {
-                        physical_key: header.name.clone(),
-                        format: descriptor.format,
-                        shape: header.shape.clone(),
-                    });
-                }
-                let scale_key = scalar_key(base, WEIGHT_SCALE_SUFFIX, ".scale_weight")?;
-                let scale = *by_name.get(scale_key.as_str()).ok_or_else(|| {
-                    LogicalWeightPlanError::MissingCompanion {
-                        physical_key: header.name.clone(),
-                        companion: scale_key.clone(),
-                    }
-                })?;
-                let input_scale_key = scalar_key(base, INPUT_SCALE_SUFFIX, ".scale_input")?;
-                let input_scale = by_name.get(input_scale_key.as_str()).copied();
-                let scalar_dtype = |h: &SafetensorsTensorHeader| {
-                    h.dtype == Dtype::F32
-                        || (mapping.inline_fp8_scales()
-                            && (h.name.ends_with(".scale_weight")
-                                || h.name.ends_with(".scale_input"))
-                            && matches!(
-                                descriptor.format,
-                                ComfyQuantFormat::Float8E4M3Fn | ComfyQuantFormat::Float8E5M2
-                            )
-                            && matches!(h.dtype, Dtype::F16 | Dtype::BF16))
-                };
-                if let Some(input_scale) = input_scale {
-                    if !scalar_dtype(input_scale) || !scalar_scale_shape_ok(&input_scale.shape) {
-                        return Err(LogicalWeightPlanError::CompanionMalformed {
-                            physical_key: input_scale.name.clone(),
-                            defect: format!(
-                                "input_scale must be a scalar F32, got {:?} {:?}",
-                                input_scale.dtype, input_scale.shape
-                            ),
-                        });
-                    }
-                }
-                match descriptor.format {
-                    ComfyQuantFormat::Fp8Rowwise => {
-                        if header.shape.len() != 2
-                            || scale.shape != [header.shape[0]]
-                            || scale.dtype != Dtype::F32
-                            || input_scale.is_some()
-                            || descriptor.full_precision_matrix_mult
-                        {
-                            return Err(LogicalWeightPlanError::CompanionMalformed{physical_key:scale_key,defect:"FP8R requires one F32 scale per output row and dynamic input calibration".to_owned()});
-                        }
-                        (
-                            TensorCodecSpec::RowwiseFp8 { scale: scale_key },
-                            header.shape.clone(),
-                        )
-                    }
-                    ComfyQuantFormat::Float8E4M3Fn | ComfyQuantFormat::Float8E5M2 => {
-                        if !scalar_dtype(scale) || !scalar_scale_shape_ok(&scale.shape) {
-                            return Err(LogicalWeightPlanError::CompanionMalformed {
-                                physical_key: scale.name.clone(),
-                                defect: format!(
-                                    "per-tensor fp8 weight_scale must be a scalar F32, got {:?} {:?}",
-                                    scale.dtype, scale.shape
-                                ),
-                            });
-                        }
-                        (
-                            TensorCodecSpec::ScalarFp8 {
-                                scale: ScalarScaleSource::Companion {
-                                    physical_key: scale.name.clone(),
-                                },
-                                input_scale: input_scale.map(|header| header.name.clone()),
-                                full_precision_matrix_mult: descriptor.full_precision_matrix_mult,
-                            },
-                            header.shape.clone(),
-                        )
-                    }
-                    ComfyQuantFormat::Mxfp8 => {
-                        if !matches!(scale.dtype, Dtype::U8 | Dtype::F8_E8M0) {
-                            return Err(LogicalWeightPlanError::CompanionMalformed {
-                                physical_key: scale.name.clone(),
-                                defect: format!(
-                                    "mxfp8 weight_scale must be U8 or F8_E8M0 (E8M0 exponents), got {:?}",
-                                    scale.dtype
-                                ),
-                            });
-                        }
-                        let declared = declared_source_shape.clone();
-                        let logical = validate_mxfp8_geometry(
-                            &header.shape,
-                            &scale.shape,
-                            declared.as_deref(),
-                        )
-                        .map_err(|error| {
-                            LogicalWeightPlanError::Mxfp8Geometry {
-                                physical_key: header.name.clone(),
-                                error,
-                            }
-                        })?;
-                        (
-                            TensorCodecSpec::Mxfp8 {
-                                scale: scale.name.clone(),
-                                stored_shape: [header.shape[0], header.shape[1]],
-                                logical_shape_declared: declared.is_some(),
-                                full_precision_matrix_mult: descriptor.full_precision_matrix_mult,
-                            },
-                            logical.to_vec(),
-                        )
-                    }
-                    ComfyQuantFormat::Nvfp4 => {
-                        if !matches!(scale.dtype, Dtype::F8_E4M3 | Dtype::U8) {
-                            return Err(LogicalWeightPlanError::CompanionMalformed {
-                                physical_key: scale.name.clone(),
-                                defect: format!(
-                                    "nvfp4 weight_scale must be F8_E4M3 or U8 (E4M3 block scales), got {:?}",
-                                    scale.dtype
-                                ),
-                            });
-                        }
-                        let global_key = format!("{base}{NVFP4_SCALE_2_SUFFIX}");
-                        let global = *by_name.get(global_key.as_str()).ok_or_else(|| {
-                            LogicalWeightPlanError::MissingCompanion {
-                                physical_key: header.name.clone(),
-                                companion: global_key.clone(),
-                            }
-                        })?;
-                        if global.dtype != Dtype::F32 || !scalar_scale_shape_ok(&global.shape) {
-                            return Err(LogicalWeightPlanError::CompanionMalformed {
-                                physical_key: global.name.clone(),
-                                defect: format!(
-                                    "nvfp4 weight_scale_2 must be a scalar F32, got {:?} {:?}",
-                                    global.dtype, global.shape
-                                ),
-                            });
-                        }
-                        let declared = declared_source_shape.clone();
-                        let (stored, logical) = validate_nvfp4_geometry(
-                            &header.shape,
-                            &scale.shape,
-                            declared.as_deref(),
-                        )
-                        .map_err(|error| {
-                            LogicalWeightPlanError::Nvfp4Geometry {
-                                physical_key: header.name.clone(),
-                                error,
-                            }
-                        })?;
-                        (
-                            TensorCodecSpec::Nvfp4 {
-                                block_scale: scale.name.clone(),
-                                global_scale: global.name.clone(),
-                                input_scale: input_scale.map(|header| header.name.clone()),
-                                stored_shape: stored,
-                                logical_shape: logical,
-                                logical_shape_declared: declared.is_some(),
-                                full_precision_matrix_mult: descriptor.full_precision_matrix_mult,
-                            },
-                            logical.to_vec(),
-                        )
-                    }
-                    ComfyQuantFormat::ConvRotInt8 => {
-                        if scale.dtype != Dtype::F32 {
-                            return Err(LogicalWeightPlanError::CompanionMalformed {
-                                physical_key: scale.name.clone(),
-                                defect: "ConvRot weight_scale must be F32".into(),
-                            });
-                        }
-                        if let Some(declared) = &declared_source_shape {
-                            if declared != &header.shape {
-                                return Err(LogicalWeightPlanError::DescriptorOrigShape {
-                                    physical_key: header.name.clone(),
-                                    declared: declared.clone(),
-                                    logical: header.shape.clone(),
-                                });
-                            }
-                        }
-                        for suffix in [
-                            ".scales",
-                            ".biases",
-                            ".weight_s_rel",
-                            ".weight_s_channel",
-                            ".weight_codebook",
-                        ] {
-                            let key = format!("{base}{suffix}");
-                            if by_name.contains_key(key.as_str()) {
-                                return Err(LogicalWeightPlanError::UnexpectedCompanion {
-                                    physical_key: key,
-                                    reason: "contradictory ConvRot and affine/grouped operands",
-                                });
-                            }
-                        }
-                        let geometry = crate::convrot_int8::ConvRotInt8::from_source_geometry(
-                            descriptor
-                                .rotation_group
-                                .expect("complete ConvRot descriptor"),
-                            &header.shape,
-                            &scale.shape,
-                            mapping.legacy_convrot_geometry(),
-                        )
-                        .map_err(|defect| {
-                            LogicalWeightPlanError::CompanionMalformed {
-                                physical_key: header.name.clone(),
-                                defect,
-                            }
-                        })?;
-                        (
-                            TensorCodecSpec::ConvRotInt8 {
-                                scale: scale.name.clone(),
-                                geometry,
-                            },
-                            header.shape.clone(),
-                        )
-                    }
-                    ComfyQuantFormat::Int8TensorwisePerRow => {
-                        let rows = header.shape[0];
-                        let scalar_single_row = rows == 1 && scale.shape.is_empty();
-                        let per_row_ok = scale.shape == [rows] || scale.shape == [rows, 1];
-                        if scale.dtype != Dtype::F32 || !(per_row_ok || scalar_single_row) {
-                            return Err(LogicalWeightPlanError::CompanionMalformed {
-                                physical_key: scale.name.clone(),
-                                defect: format!(
-                                    "int8 per-row weight_scale must be F32 [{rows}] or [{rows},1]{}, got {:?} {:?}",
-                                    if rows == 1 { " or scalar" } else { "" },
-                                    scale.dtype,
-                                    scale.shape
-                                ),
-                            });
-                        }
-                        (
-                            TensorCodecSpec::Int8PerRow {
-                                scale: scale.name.clone(),
-                                full_precision_matrix_mult: descriptor.full_precision_matrix_mult,
-                            },
-                            header.shape.clone(),
-                        )
-                    }
-                }
+                validate_described_comfy_tensor(
+                    header,
+                    base,
+                    descriptor,
+                    &by_name,
+                    declared_source_shape.as_deref(),
+                    mapping.inline_fp8_scales(),
+                    mapping.legacy_convrot_geometry(),
+                )?
             }
         };
-
-        // The block-scaled provenance `orig_shape`, checked rather than merely type-checked
-        // (sc-21485 review). `logical_shape` was derived independently — from the stored grid's
-        // geometry plus, where the adapter declared one, its logical shape — so an `orig_shape`
-        // that agrees is free corroboration of the packed geometry and one that differs means the
-        // exporter's declaration and the checkpoint disagree about the layer. Only block-scaled
-        // descriptors can carry the key at all (`partial_descriptor_from_json` refuses it elsewhere
-        // as an unknown field), so this covers exactly NVFP4 and MXFP8.
-        if let Some(declared_orig) =
-            descriptor.and_then(|descriptor| descriptor.orig_shape.as_deref())
-        {
-            if declared_orig != logical_shape.as_slice() {
-                return Err(LogicalWeightPlanError::DescriptorOrigShape {
-                    physical_key: header.name.clone(),
-                    declared: declared_orig.to_vec(),
-                    logical: logical_shape.clone(),
-                });
-            }
-        }
 
         // Residency: the backend's packed-vs-dense decision, priced per tensor. A layer flagged
         // Scalar FP8 can retain its codes while preserving the compute dtype of activations.
@@ -1187,4 +813,432 @@ fn resolve_metadata_name_prefix<T, U>(
             ),
         }),
     }
+}
+
+/// Resolve and reconcile file-level `__metadata__._quantization_metadata` (including unique
+/// relative state-dict prefix resolution and standalone `into_complete()` checks) together with
+/// per-tensor `.comfy_quant` descriptor blobs (authoritative, failing closed on conflict) into
+/// validated [`ComfyQuantDescriptor`]s keyed by physical layer base (`{base}` of `{base}.weight`).
+///
+/// Shared by both [`compile_logical_weight_plan_with_metadata`] and
+/// [`crate::weight_plan::compile_weight_plan`] so the two planners never diverge on descriptor
+/// validation, `Int8NotPerRow`, conflict detection, or relative prefix lookup.
+pub(crate) fn resolve_comfy_quant_descriptors(
+    by_name: &BTreeMap<&str, &SafetensorsTensorHeader>,
+    descriptor_payloads: &BTreeMap<String, Vec<u8>>,
+    quantization_metadata: Option<&str>,
+    inline_fp8_scales: bool,
+    legacy_convrot_geometry: bool,
+) -> Result<BTreeMap<String, ComfyQuantDescriptor>, LogicalWeightPlanError> {
+    let mut metadata_descriptors: BTreeMap<String, (String, PartialComfyQuantDescriptor)> =
+        BTreeMap::new();
+    if let Some(payload) = quantization_metadata {
+        let table = crate::comfy_quant::parse_quantization_metadata(payload)
+            .map_err(|error| LogicalWeightPlanError::QuantizationMetadata { error })?;
+        let prefix = if inline_fp8_scales {
+            resolve_projection_metadata_prefix(by_name, &table)?
+        } else {
+            resolve_metadata_prefix(by_name, &table)?
+        };
+        for (layer, descriptor) in table {
+            metadata_descriptors.insert(format!("{prefix}{layer}"), (layer, descriptor));
+        }
+    }
+
+    let mut descriptors: BTreeMap<String, ComfyQuantDescriptor> = BTreeMap::new();
+    for header in by_name.values() {
+        let Some(base) = header.name.strip_suffix(DESCRIPTOR_SUFFIX) else {
+            continue;
+        };
+        if header.dtype != Dtype::U8 || header.shape.len() != 1 {
+            return Err(LogicalWeightPlanError::DescriptorTensor {
+                physical_key: header.name.clone(),
+            });
+        }
+        let weight_key = format!("{base}.weight");
+        let parameter_key = format!("{base}_weight");
+        let bare = inline_fp8_scales
+            && by_name
+                .get(base)
+                .is_some_and(|h| matches!(h.dtype, Dtype::F8_E4M3 | Dtype::F8_E5M2));
+        let parameter = inline_fp8_scales && by_name.contains_key(parameter_key.as_str());
+        let candidates = [
+            by_name
+                .contains_key(weight_key.as_str())
+                .then_some(weight_key),
+            parameter.then_some(parameter_key),
+            bare.then(|| base.to_owned()),
+        ];
+        let mut candidates = candidates.into_iter().flatten();
+        let weight_key = match (candidates.next(), candidates.next()) {
+            (Some(key), None) => key,
+            (Some(_), Some(_)) => {
+                return Err(LogicalWeightPlanError::UnexpectedCompanion {
+                    physical_key: header.name.clone(),
+                    reason: "the descriptor has multiple physical weight owners",
+                })
+            }
+            (None, _) => {
+                return Err(LogicalWeightPlanError::OrphanDescriptor {
+                    physical_key: header.name.clone(),
+                })
+            }
+        };
+        let payload = descriptor_payloads
+            .get(header.name.as_str())
+            .ok_or_else(|| LogicalWeightPlanError::DescriptorPayloadUnavailable {
+                physical_key: header.name.clone(),
+            })?;
+        let descriptor =
+            crate::comfy_quant::parse_descriptor_with_geometry(payload, legacy_convrot_geometry)
+                .map_err(|defect| LogicalWeightPlanError::Descriptor {
+                    layer: base.to_owned(),
+                    physical_key: header.name.clone(),
+                    defect,
+                })?;
+        if let Some((_, metadata)) = metadata_descriptors.remove(base) {
+            let disagreement = metadata.disagreement_with(&descriptor);
+            if !disagreement.is_empty() {
+                return Err(LogicalWeightPlanError::DescriptorConflict {
+                    physical_key: weight_key,
+                    tensor: descriptor,
+                    metadata: Box::new(metadata),
+                    disagreement,
+                });
+            }
+        }
+        descriptors.insert(base.to_owned(), descriptor);
+    }
+
+    for (base, (declared_layer, metadata)) in metadata_descriptors {
+        let descriptor = metadata.into_complete().map_err(|defect| {
+            LogicalWeightPlanError::QuantizationMetadata {
+                error: QuantizationMetadataError::Layer {
+                    layer: declared_layer,
+                    defect,
+                },
+            }
+        })?;
+        descriptors.insert(base, descriptor);
+    }
+
+    Ok(descriptors)
+}
+
+fn resolve_scalar_companion_key(
+    by_name: &BTreeMap<&str, &SafetensorsTensorHeader>,
+    inline_fp8_scales: bool,
+    base: &str,
+    modern: &str,
+    legacy: &str,
+) -> Result<String, LogicalWeightPlanError> {
+    let modern_key = format!("{base}{modern}");
+    let legacy_key = format!("{base}{legacy}");
+    if inline_fp8_scales && by_name.contains_key(legacy_key.as_str()) {
+        if by_name.contains_key(modern_key.as_str()) {
+            return Err(LogicalWeightPlanError::UnexpectedCompanion {
+                physical_key: legacy_key,
+                reason: "both legacy and modern spellings describe the same scale",
+            });
+        }
+        Ok(legacy_key)
+    } else {
+        Ok(modern_key)
+    }
+}
+
+/// Verify that a physical tensor's stored safetensors dtype matches its resolved
+/// [`ComfyQuantDescriptor`].
+pub(crate) fn check_descriptor_dtype_agreement(
+    header: &SafetensorsTensorHeader,
+    descriptor: &ComfyQuantDescriptor,
+) -> Result<(), LogicalWeightPlanError> {
+    let expected_dtype = match descriptor.format {
+        ComfyQuantFormat::Int8TensorwisePerRow | ComfyQuantFormat::ConvRotInt8 => Dtype::I8,
+        ComfyQuantFormat::Float8E4M3Fn | ComfyQuantFormat::Fp8Rowwise | ComfyQuantFormat::Mxfp8 => {
+            Dtype::F8_E4M3
+        }
+        ComfyQuantFormat::Float8E5M2 => Dtype::F8_E5M2,
+        // NVFP4 packs two E2M1 codes per byte; the file has no 4-bit dtype to declare.
+        ComfyQuantFormat::Nvfp4 => Dtype::U8,
+    };
+    if header.dtype != expected_dtype {
+        return Err(LogicalWeightPlanError::DescriptorDtypeMismatch {
+            physical_key: header.name.clone(),
+            format: descriptor.format,
+            dtype: format!("{:?}", header.dtype),
+        });
+    }
+    Ok(())
+}
+
+/// Validate a described ComfyUI tensor's rank, scale companions, block geometry (including unpadded
+/// logical shapes for `nvfp4`/`mxfp8`), and `orig_shape` corroboration.
+///
+/// Shared by both [`compile_logical_weight_plan_with_metadata`] and
+/// [`crate::weight_plan::compile_weight_plan`].
+pub(crate) fn validate_described_comfy_tensor(
+    header: &SafetensorsTensorHeader,
+    base: &str,
+    descriptor: &ComfyQuantDescriptor,
+    by_name: &BTreeMap<&str, &SafetensorsTensorHeader>,
+    declared_source_shape: Option<&[usize]>,
+    inline_fp8_scales: bool,
+    legacy_convrot_geometry: bool,
+) -> Result<(TensorCodecSpec, Vec<usize>), LogicalWeightPlanError> {
+    check_descriptor_dtype_agreement(header, descriptor)?;
+    if header.shape.len() != 2
+        && !(inline_fp8_scales
+            && matches!(
+                descriptor.format,
+                ComfyQuantFormat::Float8E4M3Fn | ComfyQuantFormat::Float8E5M2
+            ))
+    {
+        return Err(LogicalWeightPlanError::QuantizedWeightRank {
+            physical_key: header.name.clone(),
+            format: descriptor.format,
+            shape: header.shape.clone(),
+        });
+    }
+    let scale_key = resolve_scalar_companion_key(
+        by_name,
+        inline_fp8_scales,
+        base,
+        WEIGHT_SCALE_SUFFIX,
+        ".scale_weight",
+    )?;
+    let scale = *by_name.get(scale_key.as_str()).ok_or_else(|| {
+        LogicalWeightPlanError::MissingCompanion {
+            physical_key: header.name.clone(),
+            companion: scale_key.clone(),
+        }
+    })?;
+    let input_scale_key = resolve_scalar_companion_key(
+        by_name,
+        inline_fp8_scales,
+        base,
+        INPUT_SCALE_SUFFIX,
+        ".scale_input",
+    )?;
+    let input_scale = by_name.get(input_scale_key.as_str()).copied();
+    let scalar_dtype = |h: &SafetensorsTensorHeader| {
+        h.dtype == Dtype::F32
+            || (inline_fp8_scales
+                && (h.name.ends_with(".scale_weight") || h.name.ends_with(".scale_input"))
+                && matches!(
+                    descriptor.format,
+                    ComfyQuantFormat::Float8E4M3Fn | ComfyQuantFormat::Float8E5M2
+                )
+                && matches!(h.dtype, Dtype::F16 | Dtype::BF16))
+    };
+    if let Some(input_scale) = input_scale {
+        if !scalar_dtype(input_scale) || !scalar_scale_shape_ok(&input_scale.shape) {
+            return Err(LogicalWeightPlanError::CompanionMalformed {
+                physical_key: input_scale.name.clone(),
+                defect: format!(
+                    "input_scale must be a scalar F32, got {:?} {:?}",
+                    input_scale.dtype, input_scale.shape
+                ),
+            });
+        }
+    }
+    let (codec_spec, logical_shape) = match descriptor.format {
+        ComfyQuantFormat::Fp8Rowwise => {
+            if header.shape.len() != 2
+                || scale.shape != [header.shape[0]]
+                || scale.dtype != Dtype::F32
+                || input_scale.is_some()
+                || descriptor.full_precision_matrix_mult
+            {
+                return Err(LogicalWeightPlanError::CompanionMalformed {
+                    physical_key: scale_key,
+                    defect:
+                        "FP8R requires one F32 scale per output row and dynamic input calibration"
+                            .to_owned(),
+                });
+            }
+            (
+                TensorCodecSpec::RowwiseFp8 { scale: scale_key },
+                header.shape.clone(),
+            )
+        }
+        ComfyQuantFormat::Float8E4M3Fn | ComfyQuantFormat::Float8E5M2 => {
+            if !scalar_dtype(scale) || !scalar_scale_shape_ok(&scale.shape) {
+                return Err(LogicalWeightPlanError::CompanionMalformed {
+                    physical_key: scale.name.clone(),
+                    defect: format!(
+                        "per-tensor fp8 weight_scale must be a scalar F32, got {:?} {:?}",
+                        scale.dtype, scale.shape
+                    ),
+                });
+            }
+            (
+                TensorCodecSpec::ScalarFp8 {
+                    scale: ScalarScaleSource::Companion {
+                        physical_key: scale.name.clone(),
+                    },
+                    input_scale: input_scale.map(|header| header.name.clone()),
+                    full_precision_matrix_mult: descriptor.full_precision_matrix_mult,
+                },
+                header.shape.clone(),
+            )
+        }
+        ComfyQuantFormat::Mxfp8 => {
+            if !matches!(scale.dtype, Dtype::U8 | Dtype::F8_E8M0) {
+                return Err(LogicalWeightPlanError::CompanionMalformed {
+                    physical_key: scale.name.clone(),
+                    defect: format!(
+                        "mxfp8 weight_scale must be U8 or F8_E8M0 (E8M0 exponents), got {:?}",
+                        scale.dtype
+                    ),
+                });
+            }
+            let logical =
+                validate_mxfp8_geometry(&header.shape, &scale.shape, declared_source_shape)
+                    .map_err(|error| LogicalWeightPlanError::Mxfp8Geometry {
+                        physical_key: header.name.clone(),
+                        error,
+                    })?;
+            (
+                TensorCodecSpec::Mxfp8 {
+                    scale: scale.name.clone(),
+                    stored_shape: [header.shape[0], header.shape[1]],
+                    logical_shape_declared: declared_source_shape.is_some(),
+                    full_precision_matrix_mult: descriptor.full_precision_matrix_mult,
+                },
+                logical.to_vec(),
+            )
+        }
+        ComfyQuantFormat::Nvfp4 => {
+            if !matches!(scale.dtype, Dtype::F8_E4M3 | Dtype::U8) {
+                return Err(LogicalWeightPlanError::CompanionMalformed {
+                    physical_key: scale.name.clone(),
+                    defect: format!(
+                        "nvfp4 weight_scale must be F8_E4M3 or U8 (E4M3 block scales), got {:?}",
+                        scale.dtype
+                    ),
+                });
+            }
+            let global_key = format!("{base}{NVFP4_SCALE_2_SUFFIX}");
+            let global = *by_name.get(global_key.as_str()).ok_or_else(|| {
+                LogicalWeightPlanError::MissingCompanion {
+                    physical_key: header.name.clone(),
+                    companion: global_key.clone(),
+                }
+            })?;
+            if global.dtype != Dtype::F32 || !scalar_scale_shape_ok(&global.shape) {
+                return Err(LogicalWeightPlanError::CompanionMalformed {
+                    physical_key: global.name.clone(),
+                    defect: format!(
+                        "nvfp4 weight_scale_2 must be a scalar F32, got {:?} {:?}",
+                        global.dtype, global.shape
+                    ),
+                });
+            }
+            let (stored, logical) =
+                validate_nvfp4_geometry(&header.shape, &scale.shape, declared_source_shape)
+                    .map_err(|error| LogicalWeightPlanError::Nvfp4Geometry {
+                        physical_key: header.name.clone(),
+                        error,
+                    })?;
+            (
+                TensorCodecSpec::Nvfp4 {
+                    block_scale: scale.name.clone(),
+                    global_scale: global.name.clone(),
+                    input_scale: input_scale.map(|header| header.name.clone()),
+                    stored_shape: stored,
+                    logical_shape: logical,
+                    logical_shape_declared: declared_source_shape.is_some(),
+                    full_precision_matrix_mult: descriptor.full_precision_matrix_mult,
+                },
+                logical.to_vec(),
+            )
+        }
+        ComfyQuantFormat::ConvRotInt8 => {
+            if scale.dtype != Dtype::F32 {
+                return Err(LogicalWeightPlanError::CompanionMalformed {
+                    physical_key: scale.name.clone(),
+                    defect: "ConvRot weight_scale must be F32".into(),
+                });
+            }
+            if let Some(declared) = declared_source_shape {
+                if declared != header.shape.as_slice() {
+                    return Err(LogicalWeightPlanError::DescriptorOrigShape {
+                        physical_key: header.name.clone(),
+                        declared: declared.to_vec(),
+                        logical: header.shape.clone(),
+                    });
+                }
+            }
+            for suffix in [
+                ".scales",
+                ".biases",
+                ".weight_s_rel",
+                ".weight_s_channel",
+                ".weight_codebook",
+            ] {
+                let key = format!("{base}{suffix}");
+                if by_name.contains_key(key.as_str()) {
+                    return Err(LogicalWeightPlanError::UnexpectedCompanion {
+                        physical_key: key,
+                        reason: "contradictory ConvRot and affine/grouped operands",
+                    });
+                }
+            }
+            let geometry = crate::convrot_int8::ConvRotInt8::from_source_geometry(
+                descriptor
+                    .rotation_group
+                    .expect("complete ConvRot descriptor"),
+                &header.shape,
+                &scale.shape,
+                legacy_convrot_geometry,
+            )
+            .map_err(|defect| LogicalWeightPlanError::CompanionMalformed {
+                physical_key: header.name.clone(),
+                defect,
+            })?;
+            (
+                TensorCodecSpec::ConvRotInt8 {
+                    scale: scale.name.clone(),
+                    geometry,
+                },
+                header.shape.clone(),
+            )
+        }
+        ComfyQuantFormat::Int8TensorwisePerRow => {
+            let rows = header.shape[0];
+            let scalar_single_row = rows == 1 && scale.shape.is_empty();
+            let per_row_ok = scale.shape == [rows] || scale.shape == [rows, 1];
+            if scale.dtype != Dtype::F32 || !(per_row_ok || scalar_single_row) {
+                return Err(LogicalWeightPlanError::CompanionMalformed {
+                    physical_key: scale.name.clone(),
+                    defect: format!(
+                        "int8 per-row weight_scale must be F32 [{rows}] or [{rows},1]{}, got {:?} {:?}",
+                        if rows == 1 { " or scalar" } else { "" },
+                        scale.dtype,
+                        scale.shape
+                    ),
+                });
+            }
+            (
+                TensorCodecSpec::Int8PerRow {
+                    scale: scale.name.clone(),
+                    full_precision_matrix_mult: descriptor.full_precision_matrix_mult,
+                },
+                header.shape.clone(),
+            )
+        }
+    };
+
+    if let Some(declared_orig) = descriptor.orig_shape.as_deref() {
+        if declared_orig != logical_shape.as_slice() {
+            return Err(LogicalWeightPlanError::DescriptorOrigShape {
+                physical_key: header.name.clone(),
+                declared: declared_orig.to_vec(),
+                logical: logical_shape.clone(),
+            });
+        }
+    }
+
+    Ok((codec_spec, logical_shape))
 }

@@ -1,18 +1,15 @@
-//! L1 MLX declarative [`WeightPlan`] driver (`SW-6992`, `WGT-1`, `WGT-2`, `M1`).
+//! L1 MLX declarative [`WeightPlan`] thin typed wrappers and array layout transforms
+//! (`SW-6992`, `WGT-1`, `WGT-2`, `M1`).
 //!
-//! Compiles a [`WeightPlan`] purely from checkpoint headers before any Metal/MLX array exists,
-//! preserves lexical symlink extensions (`M1`), validates [`PreparedFilePins`] / [`ArtifactSeal`],
-//! emits typed [`WeightPlanReceipt`]s, and drives the canonical 10-stage [`WeightLifecycleDriver`].
+//! Delegates the 10-stage weight lifecycle directly to the single backend-parameterized driver in
+//! [`gen_core::weight_plan`].
 
 use std::path::Path;
 
-use gen_core::checkpoint_codec::CheckpointCodecRegistry;
-use gen_core::load_activity::LoadActivityContext;
 use gen_core::runtime::{CancelFlag, PreparedFilePins, Quant, WeightsSource};
 use gen_core::weight_plan::{
-    compile_weight_plan, CompiledWeightPlan, ComponentHeaderInventory, HeaderInventory,
-    LayoutTransform, WeightLifecycleDriver, WeightLifecycleError, WeightLifecycleHooks,
-    WeightLifecycleStage, WeightPlan, WeightPlanBackend, WeightPlanCompileTarget, WeightPlanError,
+    compile_component_source, execute_weight_lifecycle, CompiledWeightPlan, LayoutTransform,
+    WeightLifecycleError, WeightLifecycleHooks, WeightPlan, WeightPlanBackend, WeightPlanError,
     WeightPlanReceipt,
 };
 
@@ -21,13 +18,7 @@ use crate::{Error, Result};
 /// Map a [`WeightPlanError`] into [`crate::Error`], preserving cooperative cancellation and
 /// typed refusals.
 pub fn map_plan_error(err: WeightPlanError) -> Error {
-    match err {
-        WeightPlanError::Canceled => Error::Canceled,
-        WeightPlanError::DialectMismatch { .. }
-        | WeightPlanError::UnsupportedCodec { .. }
-        | WeightPlanError::TierIntegrityViolation { .. } => Error::Unsupported(err.to_string()),
-        other => Error::Msg(other.to_string()),
-    }
+    Error::from(gen_core::Error::from(err))
 }
 
 /// Map a [`WeightLifecycleError<Error>`] into [`crate::Error`].
@@ -41,9 +32,9 @@ pub fn map_lifecycle_error(err: WeightLifecycleError<Error>) -> Error {
 
 /// Header-only MLX compilation for one component source (directory or single file).
 ///
-/// Runs Stages 1–3 (`Stage -> PinSeal -> Plan`) via [`WeightLifecycleDriver`] without allocating
-/// any MLX array or moving any GPU payload, failing closed on missing keys, dialect mismatch,
-/// unsupported codecs, pin drift, or tier-integrity violations.
+/// Runs Stages 1–3 (`Stage -> PinSeal -> Plan`) via [`gen_core::weight_plan::compile_component_source`]
+/// without allocating any MLX array or moving any GPU payload, failing closed on missing keys,
+/// dialect mismatch, unsupported codecs, pin drift, or tier-integrity violations.
 pub fn compile_mlx_component_source(
     plan: &WeightPlan,
     component_id: &str,
@@ -53,67 +44,17 @@ pub fn compile_mlx_component_source(
     cancel: &CancelFlag,
     hooks: &mut dyn WeightLifecycleHooks,
 ) -> Result<CompiledWeightPlan> {
-    let activity = LoadActivityContext::capture();
-    let activity_path = match source {
-        WeightsSource::Dir(p) | WeightsSource::File(p) => p.as_path(),
-    };
-    let mut driver =
-        WeightLifecycleDriver::new(component_id, activity_path, cancel, activity, hooks);
-
-    let staged_source = driver
-        .run_stage(
-            WeightLifecycleStage::Stage,
-            Some("stage_lexical_source"),
-            || match source {
-                WeightsSource::Dir(p) if !p.is_dir() => Err(Error::Msg(format!(
-                    "component '{component_id}': expected directory at {}",
-                    p.display()
-                ))),
-                WeightsSource::File(p) if !p.is_file() => Err(Error::Msg(format!(
-                    "component '{component_id}': expected file at {}",
-                    p.display()
-                ))),
-                _ => Ok(source.clone()),
-            },
-        )
-        .map_err(map_lifecycle_error)?;
-
-    let component_inventory = driver
-        .run_stage(
-            WeightLifecycleStage::PinSeal,
-            Some("pin_and_inspect_headers"),
-            || {
-                match &staged_source {
-                    WeightsSource::Dir(dir) => ComponentHeaderInventory::inspect_safetensors_dir(
-                        component_id,
-                        dir,
-                        prepared_pins,
-                        false,
-                    ),
-                    WeightsSource::File(file) => ComponentHeaderInventory::inspect_single_file(
-                        component_id,
-                        file,
-                        prepared_pins,
-                        false,
-                    ),
-                }
-                .map_err(map_plan_error)
-            },
-        )
-        .map_err(map_lifecycle_error)?;
-
-    let inventory = HeaderInventory::new().with_component(component_inventory);
-    let registry = CheckpointCodecRegistry::weight_plan_default();
-    let target =
-        WeightPlanCompileTarget::new(WeightPlanBackend::Mlx, selected_tier).with_cancel(cancel);
-
-    driver
-        .run_stage(
-            WeightLifecycleStage::Plan,
-            Some("compile_weight_plan"),
-            || compile_weight_plan(plan, &inventory, &registry, target).map_err(map_plan_error),
-        )
-        .map_err(map_lifecycle_error)
+    compile_component_source(
+        WeightPlanBackend::Mlx,
+        plan,
+        component_id,
+        source,
+        selected_tier,
+        prepared_pins,
+        cancel,
+        hooks,
+    )
+    .map_err(Error::from)
 }
 
 /// Complete 10-stage MLX weight lifecycle driver (`Stage -> PinSeal -> Plan -> Decode -> Layout ->
@@ -136,102 +77,23 @@ pub fn execute_mlx_weight_lifecycle<T, D, L, Q, R, B, A>(
     adapters: impl FnOnce(&CompiledWeightPlan, B) -> Result<A>,
     finalize: impl FnOnce(A, WeightPlanReceipt) -> Result<T>,
 ) -> Result<T> {
-    let activity = LoadActivityContext::capture();
-    let activity_path = match source {
-        WeightsSource::Dir(p) | WeightsSource::File(p) => p.as_path(),
-    };
-    let mut driver =
-        WeightLifecycleDriver::new(component_id, activity_path, cancel, activity, hooks);
-
-    let staged = driver
-        .run_stage(
-            WeightLifecycleStage::Stage,
-            Some("stage_lexical_source"),
-            || match source {
-                WeightsSource::Dir(p) if !p.is_dir() => Err(Error::Msg(format!(
-                    "component '{component_id}': expected directory at {}",
-                    p.display()
-                ))),
-                WeightsSource::File(p) if !p.is_file() => Err(Error::Msg(format!(
-                    "component '{component_id}': expected file at {}",
-                    p.display()
-                ))),
-                _ => Ok(source.clone()),
-            },
-        )
-        .map_err(map_lifecycle_error)?;
-
-    let comp_inv = driver
-        .run_stage(
-            WeightLifecycleStage::PinSeal,
-            Some("pin_and_inspect_headers"),
-            || {
-                match &staged {
-                    WeightsSource::Dir(dir) => ComponentHeaderInventory::inspect_safetensors_dir(
-                        component_id,
-                        dir,
-                        prepared_pins,
-                        false,
-                    ),
-                    WeightsSource::File(file) => ComponentHeaderInventory::inspect_single_file(
-                        component_id,
-                        file,
-                        prepared_pins,
-                        false,
-                    ),
-                }
-                .map_err(map_plan_error)
-            },
-        )
-        .map_err(map_lifecycle_error)?;
-
-    let compiled = driver
-        .run_stage(
-            WeightLifecycleStage::Plan,
-            Some("compile_weight_plan"),
-            || {
-                let inventory = HeaderInventory::new().with_component(comp_inv);
-                let registry = CheckpointCodecRegistry::weight_plan_default();
-                let target = WeightPlanCompileTarget::new(WeightPlanBackend::Mlx, selected_tier)
-                    .with_cancel(cancel);
-                compile_weight_plan(plan, &inventory, &registry, target).map_err(map_plan_error)
-            },
-        )
-        .map_err(map_lifecycle_error)?;
-
-    let decoded = driver
-        .run_stage(WeightLifecycleStage::Decode, None, || decode(&compiled))
-        .map_err(map_lifecycle_error)?;
-    let laid_out = driver
-        .run_stage(WeightLifecycleStage::Layout, None, || {
-            layout(&compiled, decoded)
-        })
-        .map_err(map_lifecycle_error)?;
-    let quantized = driver
-        .run_stage(WeightLifecycleStage::Quantize, None, || {
-            quantize(&compiled, laid_out)
-        })
-        .map_err(map_lifecycle_error)?;
-    let placed = driver
-        .run_stage(WeightLifecycleStage::Residency, None, || {
-            residency(&compiled, quantized)
-        })
-        .map_err(map_lifecycle_error)?;
-    let bound = driver
-        .run_stage(WeightLifecycleStage::Bind, None, || bind(&compiled, placed))
-        .map_err(map_lifecycle_error)?;
-    let adapted = driver
-        .run_stage(WeightLifecycleStage::Adapters, None, || {
-            adapters(&compiled, bound)
-        })
-        .map_err(map_lifecycle_error)?;
-    driver
-        .run_stage(
-            WeightLifecycleStage::Receipt,
-            Some(&compiled.receipt.plan_digest_sha256),
-            || finalize(adapted, compiled.receipt.clone()),
-        )
-        .map_err(map_lifecycle_error)
+    execute_weight_lifecycle(
+        WeightPlanBackend::Mlx,
+        plan,
+        component_id,
+        source,
+        selected_tier,
+        prepared_pins,
+        cancel,
+        hooks,
+        decode,
+        layout,
+        quantize,
+        residency,
+        bind,
+        adapters,
+        finalize,
+    )
 }
 
 /// Apply a planned [`LayoutTransform`] to an MLX [`mlx_rs::Array`] during Stage 5 (`Layout`).
@@ -298,7 +160,7 @@ mod tests {
     use gen_core::weight_plan::{
         BlockLayout, ComponentPlan, ComponentTier, DtypePolicy, KeyExpectation, KeyMatcher,
         KeyRules, LayoutRule, QuantPredicate, RecordingLifecycleHooks, SourceDialect,
-        WeightExpectation,
+        WeightExpectation, WeightLifecycleStage,
     };
 
     fn write_fixture(path: &Path, tensors: &[(&str, &str, Vec<usize>, usize)]) {
