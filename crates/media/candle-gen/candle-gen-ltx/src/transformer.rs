@@ -195,15 +195,23 @@ impl Attention {
         Ok(())
     }
 
-    fn visit_lora_mut(&mut self, f: &mut dyn FnMut(&mut LoraLinear) -> Result<()>) -> Result<()> {
+    fn visit_lora_mut(
+        &mut self,
+        include_gate: bool,
+        f: &mut dyn FnMut(&mut LoraLinear) -> Result<()>,
+    ) -> Result<()> {
         for linear in [
             &mut self.to_q,
             &mut self.to_k,
             &mut self.to_v,
             &mut self.to_out,
-            &mut self.gate,
         ] {
             if let Some(linear) = linear.lora_mut() {
+                f(linear)?;
+            }
+        }
+        if include_gate {
+            if let Some(linear) = self.gate.lora_mut() {
                 f(linear)?;
             }
         }
@@ -1360,6 +1368,11 @@ pub(crate) mod tests {
                 Ok(())
             })
             .unwrap();
+        assert_eq!(
+            paths.len(),
+            8 * cfg.video.num_layers,
+            "video-only AvDiT must expose only video attn1/attn2 Q/K/V/O targets: {paths:?}"
+        );
         assert!(
             paths.iter().all(|path| !path.contains("audio")),
             "video-only AvDiT must not expose audio or cross-modal LoRA targets: {paths:?}"
@@ -2318,15 +2331,16 @@ impl AvBlock {
     }
 
     fn visit_lora_mut(&mut self, f: &mut dyn FnMut(&mut LoraLinear) -> Result<()>) -> Result<()> {
-        self.attn1.visit_lora_mut(f)?;
-        self.attn2.visit_lora_mut(f)?;
-        self.ff.visit_lora_mut(f)?;
+        let full_av = self.audio.is_some();
+        self.attn1.visit_lora_mut(full_av, f)?;
+        self.attn2.visit_lora_mut(full_av, f)?;
         if let Some(audio) = &mut self.audio {
-            audio.a_attn1.visit_lora_mut(f)?;
-            audio.a_attn2.visit_lora_mut(f)?;
+            self.ff.visit_lora_mut(f)?;
+            audio.a_attn1.visit_lora_mut(true, f)?;
+            audio.a_attn2.visit_lora_mut(true, f)?;
             audio.a_ff.visit_lora_mut(f)?;
-            audio.a2v.visit_lora_mut(f)?;
-            audio.v2a.visit_lora_mut(f)?;
+            audio.a2v.visit_lora_mut(true, f)?;
+            audio.v2a.visit_lora_mut(true, f)?;
         }
         Ok(())
     }

@@ -24,16 +24,20 @@ class DuplicateTrainerGraphGuardTests(unittest.TestCase):
             root = Path(tmp)
             a = root / "crates/media/candle-gen/candle-gen-fake/src/dit_train.rs"
             b = root / "crates/media/candle-gen/candle-gen-other/src/train_dit.rs"
+            c = root / "crates/media/candle-gen/candle-gen-dir1/src/dit_train/mod.rs"
+            d = root / "crates/media/candle-gen/candle-gen-dir2/src/train_dit/mod.rs"
             ok = root / "crates/media/candle-gen/candle-gen-fake/src/transformer.rs"
             vendored = root / "crates/media/candle-gen/vendor/fake/src/dit_train.rs"
-            for p in (a, b, ok, vendored):
+            for p in (a, b, c, d, ok, vendored):
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text("// stub\n", encoding="utf-8")
 
             violations = guard.check(root)
-            self.assertEqual(len(violations), 2)
+            self.assertEqual(len(violations), 4)
             self.assertTrue(any("candle-gen-fake/src/dit_train.rs" in v for v in violations))
             self.assertTrue(any("candle-gen-other/src/train_dit.rs" in v for v in violations))
+            self.assertTrue(any("candle-gen-dir1/src/dit_train/mod.rs" in v for v in violations))
+            self.assertTrue(any("candle-gen-dir2/src/train_dit/mod.rs" in v for v in violations))
             self.assertFalse(any("vendor/" in v for v in violations))
 
 

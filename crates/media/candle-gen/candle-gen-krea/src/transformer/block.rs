@@ -527,6 +527,12 @@ impl GatedAttention {
             || k.track_op()
             || v.track_op()
         {
+            if perturb_after_prefix.is_some() {
+                return Err(candle_gen::CandleError::Msg(
+                    "Krea GatedAttention PAG perturbation is unsupported under OpMode::Composable / autograd"
+                        .into(),
+                ));
+            }
             let mut typed_err = None;
             let out = candle_gen::train::profile::span("attention_forward", q.device(), || {
                 match candle_gen::fused_attention::training_sdpa_standard_bhsd(

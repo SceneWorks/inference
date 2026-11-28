@@ -163,6 +163,7 @@ pub struct Krea2Transformer {
     caption_projection_calls: AtomicUsize,
     lifecycle: Arc<()>,
     conditioning_preparable: bool,
+    attn_budget: usize,
     cfg: Krea2Config,
     device: Device,
     dtype: DType,
@@ -410,6 +411,7 @@ impl Krea2Transformer {
             caption_projection_calls: AtomicUsize::new(0),
             lifecycle: Arc::new(()),
             conditioning_preparable: true,
+            attn_budget: candle_gen::ATTN_SCORES_BUDGET,
             cfg: cfg.clone(),
             device: w.device().clone(),
             dtype: w.dtype(),
@@ -540,6 +542,7 @@ impl Krea2Transformer {
             caption_projection_calls: AtomicUsize::new(0),
             lifecycle: Arc::new(()),
             conditioning_preparable: true,
+            attn_budget: candle_gen::ATTN_SCORES_BUDGET,
             cfg: cfg.clone(),
             device: w.device().clone(),
             dtype: w.dtype(),
@@ -1100,11 +1103,18 @@ impl Krea2Transformer {
     /// leaves the forward unchunked at ≤1024²; the fit-gate lowers it to [`KREA_ATTN_CHUNK_BUDGET`]
     /// on constrained cards. Idempotent; call before the sampler loop.
     pub fn set_attention_budget(&mut self, budget: usize) {
+        self.attn_budget = budget;
         if let TransformerBlocks::Resident(blocks) = &mut self.blocks {
             for blk in blocks {
                 blk.set_attention_budget(budget);
             }
         }
+    }
+
+    /// Configured joint-attention scores element budget used by [`forward`](Self::forward) and
+    /// [`forward_edit`](Self::forward_edit).
+    pub fn attention_budget(&self) -> usize {
+        self.attn_budget
     }
 
     fn rope_tables(
@@ -1293,7 +1303,7 @@ impl Krea2Transformer {
             latent,
             timestep,
             context,
-            candle_gen::ATTN_SCORES_BUDGET,
+            self.attn_budget,
             DEFAULT_TRANSFORMER_WINDOW,
             &candle_gen::gen_core::CancelFlag::default(),
         )
@@ -1546,7 +1556,7 @@ impl Krea2Transformer {
             timestep,
             context,
             refs,
-            candle_gen::ATTN_SCORES_BUDGET,
+            self.attn_budget,
             &candle_gen::gen_core::CancelFlag::default(),
         )
         .map_err(|error| match error {
