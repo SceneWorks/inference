@@ -1,10 +1,11 @@
 //! Text-encoder self-attention: GQA (q heads > kv heads) with per-head `q_norm`/`k_norm`,
 //! HF half-split RoPE, and masked SDPA. Port of the fork's `Attention` (no biases).
 
-use mlx_rs::fast::{rms_norm, scaled_dot_product_attention};
+use mlx_rs::fast::rms_norm;
 use mlx_rs::Array;
 
 use mlx_gen::adapters::AdaptableLinear;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::repeat_kv;
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
@@ -116,7 +117,14 @@ impl TextAttention {
         let v = v.transpose_axes(&[0, 2, 1, 3])?;
 
         // trailing `None` is the MLX ≥0.30 `sinks` arg (no attention sinks).
-        let o = scaled_dot_product_attention(&q, &k, &v, self.scale, mask, None)?;
+        let o = AttentionOp::attend_bhsd(
+            &q,
+            &k,
+            &v,
+            self.scale,
+            AttnMask::Additive(mask),
+            AttnPolicy::dense(),
+        )?;
         let o =
             o.transpose_axes(&[0, 2, 1, 3])?
                 .reshape(&[b, s, self.num_heads * self.head_dim])?;

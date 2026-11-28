@@ -36,9 +36,9 @@
 use std::path::{Path, PathBuf};
 
 use image::RgbImage;
+use mlx_gen::exec_policy::materialize_all;
 use mlx_rs::memory::clear_cache;
 use mlx_rs::ops::concatenate_axis;
-use mlx_rs::transforms::eval;
 use mlx_rs::{random, Array, Dtype};
 
 use mlx_gen::block_residency::BlockPlan;
@@ -995,7 +995,7 @@ impl Bernini {
                     .encode(tokenizer, neg)?
                     .expand_dims(0)?
                     .as_dtype(Dtype::Bfloat16)?;
-                eval([&pos, &neg])?;
+                materialize_all([&pos, &neg])?;
                 Ok((pos, neg))
             },
         )?;
@@ -1342,7 +1342,7 @@ fn run_mar_planning(
         on_step,
         &planner.mask_token,
     )?;
-    eval([
+    materialize_all([
         &streams.wtxt_wvit,
         &streams.wtxt_wovit,
         &streams.wotxt_wvit,

@@ -28,13 +28,15 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use mlx_rs::error::{Exception, Result as MlxResult};
-use mlx_rs::fast::{layer_norm, rms_norm as fast_rms_norm, scaled_dot_product_attention};
-use mlx_rs::ops::{add, concatenate_axis, dequantize, divide, multiply, sigmoid, subtract};
+use mlx_rs::fast::layer_norm;
+#[cfg(test)]
+use mlx_rs::fast::rms_norm as fast_rms_norm;
+use mlx_rs::ops::{add, dequantize, multiply, sigmoid, subtract};
 use mlx_rs::transforms::checkpoint;
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::array::scalar;
-use mlx_gen::attention::{AttentionBudget, AttentionPlan};
+use mlx_gen::attention::{AttentionBudget, AttentionOp, AttentionPlan, AttnMask, AttnPolicy};
 use mlx_gen::block_residency::BlockPlan;
 use mlx_gen::gen_core::phase::ScaleContext;
 

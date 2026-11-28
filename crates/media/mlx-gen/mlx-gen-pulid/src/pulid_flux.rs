@@ -22,6 +22,8 @@ use std::sync::Arc;
 use mlx_rs::ops::{concatenate_axis, divide, maximum, sqrt, square, sum_axes};
 use mlx_rs::{Array, Dtype};
 
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::media::Image;
 use mlx_gen::weights::Weights;
 use mlx_gen::{
@@ -308,7 +310,7 @@ impl PulidFlux {
         let eva_in = transform::eva_transform(&ffi, self.eva_image_size())?;
         let eva_out = self.eva.forward(&eva_in)?;
         // Force the 24-block EVA tower so the check observes real progress before the IDFormer.
-        mlx_rs::transforms::eval(&eva_out.hidden)?;
+        MlxExecPolicy::new().materialize_all(&eva_out.hidden)?;
         if cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
@@ -693,7 +695,7 @@ impl PulidFlux {
                     )?;
                     observe_embedding(&pos);
                     let neg = self.compute_uncond_id_embedding()?;
-                    mlx_rs::transforms::eval([&pos, &neg])?;
+                    MlxExecPolicy::new().materialize_all([&pos, &neg])?;
                     Ok((
                         mk_ca(pos, positive_activity.clone())?,
                         mk_ca(neg, negative_activity.clone())?,
@@ -715,7 +717,7 @@ impl PulidFlux {
                         &req.cancel,
                     )?;
                     observe_embedding(&id_embedding);
-                    mlx_rs::transforms::eval([&id_embedding])?;
+                    MlxExecPolicy::new().materialize(&id_embedding)?;
                     mk_ca(id_embedding, positive_activity.clone())
                 },
                 on_progress,

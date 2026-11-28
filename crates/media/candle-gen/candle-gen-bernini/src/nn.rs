@@ -3,7 +3,9 @@
 //! fused-kernel dispatch) so they match the MLX numerics on CPU and CUDA alike (mirrors
 //! `candle-gen-anima/src/nn.rs`).
 
-use candle_gen::candle_core::{DType, Tensor, D};
+use candle_gen::candle_core::Tensor;
+#[cfg(test)]
+use candle_gen::candle_core::{DType, D};
 use candle_gen::candle_nn::{Linear, VarBuilder};
 use candle_gen::Result;
 
@@ -17,11 +19,7 @@ pub fn lin_bias(vb: &VarBuilder, name: &str) -> Result<Linear> {
 /// mixed-precision norm kernels, then the normalized values cast back to the input dtype before the
 /// affine multiply.
 pub fn rms_norm(x: &Tensor, w: &Tensor, eps: f64) -> Result<Tensor> {
-    let dtype = x.dtype();
-    let x = x.to_dtype(DType::F32)?;
-    let mean = x.sqr()?.mean_keepdim(D::Minus1)?; // [.., 1]
-    let denom = (mean + eps)?.sqrt()?;
-    Ok(x.broadcast_div(&denom)?.to_dtype(dtype)?.broadcast_mul(w)?)
+    Ok(candle_gen::norm::rms_norm_unscaled(x, eps)?.broadcast_mul(w)?)
 }
 
 /// Torch `nn.LayerNorm` over the last dim: `(x − mean)/sqrt(var + eps)`, with **biased** variance

@@ -6,10 +6,9 @@
 //! [`rms_norm`] is hand-rolled and upcasts to f32 internally (matching `candle-transformers`'
 //! `RmsNorm` and `mlx_rs::fast::rms_norm`) so bf16 decoders stay numerically stable.
 
-use candle_core::{DType, Device, Tensor};
+use candle_core::{Device, Tensor};
 use candle_nn::{Linear, Module};
 
-use super::fused;
 use crate::error::{Error, Result};
 
 /// `x @ weightᵀ (+ bias)`. `weight` is `[out, in]` (HF layout); `x` is `[..., in]`.
@@ -18,130 +17,65 @@ pub fn linear(x: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result<Tens
     Ok(__model_proof_output!(lin.forward(x))?)
 }
 
-/// RMSNorm: `x / sqrt(mean(x²) + eps) * weight`, computed in f32 and cast back to `x`'s dtype.
-/// `weight` is `[d]` and broadcasts over the leading dims; the norm is over the last axis.
-///
-/// On a `cuda` build with the fused path enabled (see [`super::fused`]) this is one
-/// nvrtc-compiled launch that is bit-identical to [`rms_norm_reference`]; otherwise, or when the
-/// kernel refuses the input (dtype, shape) or cannot be compiled on this device, the op chain
-/// runs and the reason is recorded in the thread's fused tally.
+/// RMSNorm: `x / sqrt(mean(x²) + eps) * weight` (delegated to [`candle_layers::norm::rms_norm`]).
 pub fn rms_norm(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
-    #[cfg(feature = "cuda")]
-    if fused::try_fused() {
-        if let Some(out) =
-            fused::outcome(candle_quant_kernels::fused_decode::rms_norm(x, weight, eps))
-        {
-            return out;
-        }
-    }
-    #[cfg(not(feature = "cuda"))]
-    fused::note_not_attempted();
-    rms_norm_reference(x, weight, eps)
+    Ok(candle_layers::norm::rms_norm(x, weight, eps)?)
 }
 
-/// `h = x + residual` followed by `rms_norm(h, weight, eps)`, returning `(h, normed)` — the
-/// decoder-layer pattern where `h` is the residual stream carried forward. One fused launch on the
-/// fused path; otherwise the two ops, exactly as a caller would write them.
+/// `h = x + residual` followed by `rms_norm(h, weight, eps)` (delegated to
+/// [`candle_layers::norm::rms_norm_residual`]).
 pub fn rms_norm_residual(
     x: &Tensor,
     residual: &Tensor,
     weight: &Tensor,
     eps: f64,
 ) -> Result<(Tensor, Tensor)> {
-    #[cfg(feature = "cuda")]
-    if fused::try_fused() {
-        if let Some(out) = fused::outcome(candle_quant_kernels::fused_decode::rms_norm_residual(
-            x, residual, weight, eps,
-        )) {
-            return out;
-        }
-    }
-    #[cfg(not(feature = "cuda"))]
-    fused::note_not_attempted();
-    let h = x.broadcast_add(residual)?;
-    let normed = rms_norm_reference(&h, weight, eps)?;
-    Ok((h, normed))
+    Ok(candle_layers::norm::rms_norm_residual(
+        x, residual, weight, eps,
+    )?)
 }
 
-/// SwiGLU gate: `silu(gate) * up` (the Llama / Qwen MLP form, `down(silu(gate(x)) * up(x))`).
-/// One fused launch on the fused path; otherwise [`silu`] then the product.
+/// SwiGLU gate: `silu(gate) * up` (delegated to [`candle_layers::mlp::swiglu`]).
 pub fn swiglu(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
-    #[cfg(feature = "cuda")]
-    if fused::try_fused() {
-        if let Some(out) = fused::outcome(candle_quant_kernels::fused_decode::swiglu(gate, up)) {
-            return out;
-        }
-    }
-    #[cfg(not(feature = "cuda"))]
-    fused::note_not_attempted();
-    Ok(silu(gate)?.broadcast_mul(up)?)
+    Ok(candle_layers::mlp::swiglu(gate, up)?)
 }
 
-/// The RMSNorm op chain — the reference every fused variant is checked against and the path CPU
-/// takes: `x / sqrt(mean(x²) + eps) * weight` in f32, cast back to `x`'s dtype.
+/// The RMSNorm op chain (delegated to [`candle_layers::norm::rms_norm_reference`]).
 pub fn rms_norm_reference(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
-    let orig = x.dtype();
-    let xf = x.to_dtype(DType::F32)?;
-    let last = xf.rank() - 1;
-    let mean = xf.sqr()?.mean_keepdim(last)?;
-    let denom = (mean + eps)?.sqrt()?;
-    let normed = xf.broadcast_div(&denom)?;
-    let wf = weight.to_dtype(DType::F32)?;
-    Ok(normed.broadcast_mul(&wf)?.to_dtype(orig)?)
+    Ok(candle_layers::norm::rms_norm_reference(x, weight, eps)?)
 }
 
-/// **Scale-free** RMSNorm: `x / sqrt(mean(x^2) + eps)`, with no learned weight — Gemma 4's value
-/// norm (`Gemma4UnifiedRMSNorm(..., with_scale=False)`), which normalizes the value heads without a
-/// parameter of its own. Computed in f32 and cast back, exactly like [`rms_norm`].
+/// **Scale-free** RMSNorm (delegated to [`candle_layers::norm::rms_norm_unscaled`]).
 pub fn rms_norm_unscaled(x: &Tensor, eps: f64) -> Result<Tensor> {
-    let orig = x.dtype();
-    let xf = x.to_dtype(DType::F32)?;
-    let last = xf.rank() - 1;
-    let mean = xf.sqr()?.mean_keepdim(last)?;
-    let denom = (mean + eps)?.sqrt()?;
-    Ok(xf.broadcast_div(&denom)?.to_dtype(orig)?)
+    Ok(candle_layers::norm::rms_norm_unscaled(x, eps)?)
 }
 
-/// SiLU / swish activation.
+/// SiLU / swish activation (delegated to [`candle_layers::mlp::silu`]).
 pub fn silu(x: &Tensor) -> Result<Tensor> {
-    Ok(candle_nn::ops::silu(x)?)
+    Ok(candle_layers::mlp::silu(x)?)
 }
 
-/// GeLU, tanh approximation (`gelu_pytorch_tanh` — the Gemma GeGLU and SigLIP MLP activation).
+/// GeLU, tanh approximation (delegated to [`candle_layers::mlp::gelu_tanh`]).
 pub fn gelu(x: &Tensor) -> Result<Tensor> {
-    Ok(x.gelu()?)
+    Ok(candle_layers::mlp::gelu_tanh(x)?)
 }
 
-/// GeLU, exact erf form (HF `nn.GELU()` default — the LLaVA multi-modal projector's activation).
+/// GeLU, exact erf form (delegated to [`candle_layers::mlp::gelu_exact`]).
 pub fn gelu_erf(x: &Tensor) -> Result<Tensor> {
-    Ok(x.gelu_erf()?)
+    Ok(candle_layers::mlp::gelu_exact(x)?)
 }
 
-/// LayerNorm over the last axis: `(x - mean) / sqrt(var + eps) * weight + bias`. Computed in f32 and
-/// cast back to `x`'s dtype (matching `candle_nn::LayerNorm`); `weight`/`bias` are `[d]` and
-/// broadcast over the leading dims. The SigLIP tower's norms (unlike Llama's RMSNorm) are full
-/// mean/variance LayerNorms with a learned bias.
+/// LayerNorm over the last axis (delegated to [`candle_layers::norm::layer_norm`]).
 pub fn layer_norm(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> Result<Tensor> {
-    let orig = x.dtype();
-    let xf = x.to_dtype(DType::F32)?;
-    let last = xf.rank() - 1;
-    let mean = xf.mean_keepdim(last)?;
-    let centered = xf.broadcast_sub(&mean)?;
-    let var = centered.sqr()?.mean_keepdim(last)?;
-    let denom = (var + eps)?.sqrt()?;
-    let normed = centered.broadcast_div(&denom)?;
-    let wf = weight.to_dtype(DType::F32)?;
-    let bf = bias.to_dtype(DType::F32)?;
-    Ok(normed
-        .broadcast_mul(&wf)?
-        .broadcast_add(&bf)?
-        .to_dtype(orig)?)
+    Ok(candle_layers::norm::layer_norm(
+        x,
+        Some(weight),
+        Some(bias),
+        eps,
+    )?)
 }
 
-/// 2-D convolution of an NCHW input by an `[out_c, in_c, kH, kW]` (PyTorch-layout) `weight`, with an
-/// optional per-output-channel `bias` (`[out_c]`). `stride`/`padding` are symmetric; dilation 1,
-/// groups 1. Returns NCHW `[b, out_c, h_out, w_out]`. The SigLIP patch embedding is a stride-`patch`
-/// `patch × patch` conv (a non-overlapping patchifier).
+/// 2-D convolution of an NCHW input (delegated to [`candle_layers::patchify::conv2d`]).
 pub fn conv2d(
     x: &Tensor,
     weight: &Tensor,
@@ -149,21 +83,19 @@ pub fn conv2d(
     stride: usize,
     padding: usize,
 ) -> Result<Tensor> {
-    let out = x.conv2d(weight, padding, stride, 1, 1)?;
-    match bias {
-        None => Ok(out),
-        Some(b) => {
-            let oc = b.dims1()?;
-            Ok(out.broadcast_add(&b.reshape((1, oc, 1, 1))?)?)
-        }
-    }
+    Ok(candle_layers::patchify::conv2d(
+        x,
+        weight,
+        bias,
+        stride,
+        padding,
+        candle_layers::patchify::ConvLayout::Nchw,
+    )?)
 }
 
-/// Logit soft-cap `cap · tanh(x / cap)` (Gemma-2 caps attention scores and final logits). A no-op as
-/// `cap → ∞`; it squashes extremes toward `±cap` while staying ~linear near 0.
+/// Logit soft-cap `cap · tanh(x / cap)` (delegated to [`candle_layers::mlp::soft_cap`]).
 pub fn soft_cap(x: &Tensor, cap: f32) -> Result<Tensor> {
-    let c = cap as f64;
-    Ok(x.affine(1.0 / c, 0.0)?.tanh()?.affine(c, 0.0)?)
+    Ok(candle_layers::mlp::soft_cap(x, cap)?)
 }
 
 /// Embedding gather: rows of `weight` (`[vocab, hidden]`) selected by `ids` (`[batch, seq]`, u32),
@@ -205,6 +137,7 @@ pub fn input_ids_batch(rows: &[&[i32]], device: &Device) -> Result<Tensor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use candle_core::DType;
 
     #[test]
     #[ignore = "model inference; explicit model workflow only"]

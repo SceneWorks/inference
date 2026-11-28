@@ -51,6 +51,8 @@ use mlx_gen::driver::{
     run_mlx_driver_slices, DriverEvaluationKind, DriverRefusalReasons, DriverRunState,
     DriverStepInfo, DriverSupport, FamilyDriver, SliceInput, SliceSpec, StepHooks,
 };
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::gen_core::{BoundaryState, EstimateSource, GenerationMemory};
 use mlx_gen::image::decoded_to_image;
 use mlx_gen::img2img::{add_noise_by_interpolation, init_time_step, preprocess_init_image};
@@ -679,7 +681,7 @@ fn decode_tiled(
                 mlx_gen::ios_quantum::finish(crate::quantum::labels::TILE_FOLD, accumulators)
             } else {
                 for accumulator in accumulators {
-                    accumulator.eval()?;
+                    MlxExecPolicy::new().materialize(accumulator)?;
                 }
                 Ok(())
             }
@@ -1329,7 +1331,7 @@ pub(crate) fn materialize_latents(label: &str, latents: &[&Array], scratch: u64)
     if mlx_gen::ios_quantum::enabled() {
         mlx_gen::ios_quantum::finish(label, latents)
     } else {
-        Ok(mlx_rs::transforms::eval(latents.iter().copied())?)
+        MlxExecPolicy::new().materialize_all(latents.iter().copied())
     }
 }
 
@@ -2821,7 +2823,7 @@ mod quantum_tests {
             },
             |accumulators| {
                 for accumulator in accumulators {
-                    accumulator.eval()?;
+                    MlxExecPolicy::new().materialize(accumulator)?;
                 }
                 let (th, tw) = tile.get();
                 folds.borrow_mut().push((

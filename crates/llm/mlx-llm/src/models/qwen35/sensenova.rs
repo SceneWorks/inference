@@ -126,7 +126,10 @@ impl RoutedBlock {
         let residual = route.merge(&residual, &update)?;
         // Each router's 20 row/column reductions otherwise stay in the lazy
         // graph through both passes. Bound the graph and scratch to one block.
-        residual.eval()?;
+        {
+            use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+            mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&residual)?;
+        }
         if self.physical + 1 == SenseNovaLoop::END {
             Ok(mean_axis(&residual, -2, false)?)
         } else {

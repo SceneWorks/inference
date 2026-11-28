@@ -1209,6 +1209,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "candle-core",
+ "candle-flash-attn",
  "candle-nn",
  "candle-quant-kernels",
  "core-llm",
@@ -1219,6 +1220,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",
+ "tracing",
 ]
 
 [[package]]

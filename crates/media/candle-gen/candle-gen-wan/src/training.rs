@@ -2,7 +2,7 @@
 //! `WanMoeTrainer`, implementing the backend-neutral [`gen_core::Trainer`](candle_gen::gen_core::train::Trainer)
 //! with `backend = "candle"`. It retires the worker's Python torch `WanMoeLoraTrainer` (the dual-expert
 //! path of epic 5164) and reuses the shared [`candle_gen::train`] harness the SDXL/Z-Image stories
-//! established, building on [`crate::dit_train`]'s vendored trainable DiT.
+//! established, training directly on [`crate::transformer::WanTransformer`] in composable mode.
 //!
 //! Registered for dense TI2V-5B and both A14B MoE variants. T2V-A14B retains its established
 //! LoRA/LoKr contract; TI2V-5B and I2V-A14B are deliberately LoRA-only.
@@ -55,6 +55,7 @@ use candle_gen::gen_core::train::{
 use candle_gen::gen_core::{
     self, BucketSchedule, Image, LoadSpec, Modality, NetworkType, Progress, WeightsSource,
 };
+use candle_gen::op_mode::{with_op_mode, OpMode};
 use candle_gen::train::checkpoint::file_stem;
 use candle_gen::train::dataset::{bucket_edges, canvas_image_tensor, decode_rgb, image_canvas};
 use candle_gen::train::flow_match::{
@@ -62,7 +63,7 @@ use candle_gen::train::flow_match::{
 };
 use candle_gen::train::flow_match::{combine_terms, StepLosses};
 use candle_gen::train::gradient_checkpoint::checkpointed_backward;
-use candle_gen::train::lora::{LoraHost, LoraSet};
+use candle_gen::train::lora::{freeze_adapt_adapters, thaw_adapt_adapters, AdaptLoraHost, LoraSet};
 use candle_gen::train::optim::{accumulate_grads, TrainOptimizer};
 use candle_gen::train::perceptual::{
     AuxAlternation, AuxLossSchedule, Parameterization, PerceptualPath, StepPlan,
@@ -79,11 +80,11 @@ use crate::config::{
     MODEL_ID_I2V_14B, MODEL_ID_T2V_14B, NUM_TRAIN_TIMESTEPS, T2V_14B_BOUNDARY, T2V_14B_FLOW_SHIFT,
     VAE16_STRIDE_SPATIAL, VAE_STRIDE_SPATIAL,
 };
-use crate::dit_train::{WanTransformerTrain, WAN_ATTN_TARGETS};
 use crate::pipeline::{create_noise, frames_to_images};
 use crate::rope::WanRope;
 use crate::scheduler::flow_sigmas;
 use crate::text_encoder::Umt5Encoder;
+use crate::transformer::{WanTransformer, WAN_ATTN_TARGETS};
 use crate::vae::WanVae;
 use crate::vae16::WanVae16;
 
@@ -234,12 +235,12 @@ fn expert_schedule_inputs(steps: u32, expert_count: u32, warmup_steps: u32) -> (
 /// base-weight grads at once (tens of GB), OOMing even a 96 GB card with both experts resident. The
 /// checkpointed path runs the (adapter-free) pre-main forward detached, then segments the per-block
 /// stack so only one block's transient weight-grads are live at a time (see
-/// [`WanTransformerTrain::main_block_segments`]). Both paths yield the same adapter grads (the
+/// [`WanTransformer::main_block_segments`]). Both paths yield the same adapter grads (the
 /// `dense_and_checkpoint_grads_match` test pins this on a tiny DiT).
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn compute_loss_grads(
-    dit: &WanTransformerTrain,
+    dit: &WanTransformer,
     lora_vars: &[Var],
     x0: &Tensor,
     umt5: &Tensor,
@@ -322,7 +323,7 @@ fn step_loss(
 /// legacy graph.
 #[allow(clippy::too_many_arguments)]
 fn compute_step_loss_grads(
-    dit: &WanTransformerTrain,
+    dit: &WanTransformer,
     lora_vars: &[Var],
     x0: &Tensor,
     umt5: &Tensor,
@@ -337,67 +338,70 @@ fn compute_step_loss_grads(
     y_channels: usize,
     aux: Option<&AuxStep<'_>>,
 ) -> Result<(StepLosses, GradStore)> {
-    let (x_t, target) = flow_match::build_batch(x0, noise, t)?;
-    let x_t_latent = x_t.to_dtype(DType::F32)?;
-    let mut x_t = x_t.to_dtype(compute_dtype)?;
-    if y_channels > 0 {
-        // The still image is the clean training target, not a separate I2V source. Match the MLX
-        // trainer by zero-padding the inference-only source-conditioning channels: Wan LoRA targets
-        // attention projections downstream of patch embedding, so their trained surface is independent
-        // of these padded channels. A separately supplied `control_image_path` is rejected in
-        // `validate` and can therefore never be silently discarded here.
-        let (batch, _, frames, height, width) = x_t.dims5()?;
-        let zeros = Tensor::zeros(
-            (batch, y_channels, frames, height, width),
-            compute_dtype,
-            x_t.device(),
-        )?;
-        x_t = Tensor::cat(&[&x_t, &zeros], 1)?;
-    }
-    // Text context + timestep are adapter-free constants the blocks consume.
-    let ctx = dit.embed_text(umt5)?;
-    let timestep = t * NUM_TRAIN_TIMESTEPS as f64;
+    with_op_mode(OpMode::Composable, || {
+        let (x_t, target) = flow_match::build_batch(x0, noise, t)?;
+        let x_t_latent = x_t.to_dtype(DType::F32)?;
+        let mut x_t = x_t.to_dtype(compute_dtype)?;
+        if y_channels > 0 {
+            // The still image is the clean training target, not a separate I2V source. Match the MLX
+            // trainer by zero-padding the inference-only source-conditioning channels: Wan LoRA targets
+            // attention projections downstream of patch embedding, so their trained surface is independent
+            // of these padded channels. A separately supplied `control_image_path` is rejected in
+            // `validate` and can therefore never be silently discarded here.
+            let (batch, _, frames, height, width) = x_t.dims5()?;
+            let zeros = Tensor::zeros(
+                (batch, y_channels, frames, height, width),
+                compute_dtype,
+                x_t.device(),
+            )?;
+            x_t = Tensor::cat(&[&x_t, &zeros], 1)?;
+        }
+        // Text context + timestep are adapter-free constants the blocks consume.
+        let ctx = dit.embed_text(umt5)?;
+        let timestep = t * NUM_TRAIN_TIMESTEPS as f64;
 
-    if use_checkpoint {
-        // The breakdown of the final segment's last evaluation, kept for reporting.
-        let breakdown = std::cell::Cell::new(None);
-        // Pre-main (patch + time embed) has no adapters → run it detached; no upstream grads to stitch.
-        let (hidden, mctx) = dit.forward_pre_main(&x_t, timestep)?;
-        let hidden_d = hidden.detach();
-        let mut segs = dit.main_block_segments(&mctx, &ctx, cos, sin);
-        // Final segment: head → raw velocity (NO negation) → flow-match regression (+ the step's aux
-        // term) → [loss].
-        let target_owned = target.clone();
-        let mctx_ref = &mctx;
-        let x_t_ref = &x_t_latent;
-        let breakdown_ref = &breakdown;
-        segs.push(Box::new(move |st: &[Tensor]| {
-            let v = dit.velocity_out(&st[0], mctx_ref)?;
-            let (loss, losses) = step_loss(&v, &target_owned, x_t_ref, t, mask_weight, mae, aux)
-                .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
-            breakdown_ref.set(Some(losses));
-            Ok(vec![loss])
-        }));
-        let (loss_val, grads) =
-            checkpointed_backward(&segs, std::slice::from_ref(&hidden_d), lora_vars)?;
-        drop(segs);
-        let losses = breakdown.get().ok_or_else(|| {
-            CandleError::Msg(format!("{LABEL}: the final checkpoint segment never ran"))
-        })?;
-        Ok((
-            StepLosses {
-                total: loss_val,
-                ..losses
-            },
-            grads,
-        ))
-    } else {
-        // Dense backward (tiny models / tests only — see the `use_checkpoint` note re: OOM at scale).
-        let v = dit.forward(&x_t, &ctx, timestep, cos, sin)?;
-        let (loss, losses) = step_loss(&v, &target, &x_t_latent, t, mask_weight, mae, aux)?;
-        let grads = loss.backward()?;
-        Ok((losses, grads))
-    }
+        if use_checkpoint {
+            // The breakdown of the final segment's last evaluation, kept for reporting.
+            let breakdown = std::cell::Cell::new(None);
+            // Pre-main (patch + time embed) has no adapters → run it detached; no upstream grads to stitch.
+            let (hidden, mctx) = dit.forward_pre_main(&x_t, timestep)?;
+            let hidden_d = hidden.detach();
+            let mut segs = dit.main_block_segments(&mctx, &ctx, cos, sin);
+            // Final segment: head → raw velocity (NO negation) → flow-match regression (+ the step's aux
+            // term) → [loss].
+            let target_owned = target.clone();
+            let mctx_ref = &mctx;
+            let x_t_ref = &x_t_latent;
+            let breakdown_ref = &breakdown;
+            segs.push(Box::new(move |st: &[Tensor]| {
+                let v = dit.velocity_out(&st[0], mctx_ref)?;
+                let (loss, losses) =
+                    step_loss(&v, &target_owned, x_t_ref, t, mask_weight, mae, aux)
+                        .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+                breakdown_ref.set(Some(losses));
+                Ok(vec![loss])
+            }));
+            let (loss_val, grads) =
+                checkpointed_backward(&segs, std::slice::from_ref(&hidden_d), lora_vars)?;
+            drop(segs);
+            let losses = breakdown.get().ok_or_else(|| {
+                CandleError::Msg(format!("{LABEL}: the final checkpoint segment never ran"))
+            })?;
+            Ok((
+                StepLosses {
+                    total: loss_val,
+                    ..losses
+                },
+                grads,
+            ))
+        } else {
+            // Dense backward (tiny models / tests only — see the `use_checkpoint` note re: OOM at scale).
+            let v = dit.forward(&x_t, &ctx, timestep, cos, sin)?;
+            let (loss, losses) = step_loss(&v, &target, &x_t_latent, t, mask_weight, mae, aux)?;
+            let grads = loss.backward()?;
+            Ok((losses, grads))
+        }
+    })
 }
 
 /// Build every cache entry's perceptual reference once (item-major entries, each clean `[B, C, T,
@@ -548,10 +552,10 @@ fn with_expert_suffix(file_name: &str, suffix: &str) -> String {
     }
 }
 
-/// One MoE expert's full trainable state: the (vendored) DiT with adapters installed, its optimizer +
+/// One MoE expert's full trainable state: the unified DiT with adapters installed, its optimizer +
 /// LR schedule, its timestep band, and its own gradient-accumulation buffer + step counters.
 struct ExpertState {
-    dit: WanTransformerTrain,
+    dit: WanTransformer,
     set: LoraSet,
     opt: TrainOptimizer,
     band: (f64, f64),
@@ -568,35 +572,25 @@ struct ExpertState {
     suffix: &'static str,
 }
 
-/// Visit every preview adapter and preserve the first visitor failure. Preview rendering must not
+/// Freeze every preview adapter and preserve the first visitor failure. Preview rendering must not
 /// continue after a model traversal fails: that would leave a partially frozen/thawed expert set
 /// and hide a structural model error behind a best-effort preview warning (F-035 / sc-21704).
-fn visit_preview_lora_hosts<'a, H: LoraHost + 'a>(
+fn freeze_preview_lora_hosts<'a, H: AdaptLoraHost + 'a>(
     hosts: impl IntoIterator<Item = &'a mut H>,
-    visitor: &mut dyn FnMut(&mut candle_gen::train::lora::LoraLinear) -> Result<()>,
 ) -> Result<()> {
     for host in hosts {
-        host.visit_lora_mut(visitor)?;
+        freeze_adapt_adapters(host)?;
     }
     Ok(())
 }
 
-fn freeze_preview_lora_hosts<'a, H: LoraHost + 'a>(
+fn thaw_preview_lora_hosts<'a, H: AdaptLoraHost + 'a>(
     hosts: impl IntoIterator<Item = &'a mut H>,
 ) -> Result<()> {
-    visit_preview_lora_hosts(hosts, &mut |ll| {
-        ll.freeze_adapter();
-        Ok(())
-    })
-}
-
-fn thaw_preview_lora_hosts<'a, H: LoraHost + 'a>(
-    hosts: impl IntoIterator<Item = &'a mut H>,
-) -> Result<()> {
-    visit_preview_lora_hosts(hosts, &mut |ll| {
-        ll.thaw_adapter();
-        Ok(())
-    })
+    for host in hosts {
+        thaw_adapt_adapters(host)?;
+    }
+    Ok(())
 }
 
 /// Cap on the number of preview prompts rendered per [`TrainingConfig::sample_every`] cadence
@@ -613,7 +607,7 @@ const SAMPLE_PROMPT_CAP: usize = 4;
 ///    [`TrainingProgress::Sample`], 1:1 with `umt5`.
 ///  * `umt5` — the per-prompt pre-encoded UMT5 caption embeds `[1, 512, 4096]` (f32, the exact context
 ///    surface [`encode_caption`] produces), projected per-expert inside the render via
-///    [`WanTransformerTrain::embed_text`].
+///    [`WanTransformer::embed_text`].
 ///  * `vae` — a resident **decode-only** [`WanVae16`] (the cache pass loads the VAE *with* the encoder
 ///    for latent caching, then drops it; the preview path needs only the decoder).
 ///  * `size` — the preview canvas `(width, height)` the seeded single-frame preview noise is shaped
@@ -1306,7 +1300,7 @@ impl WanMoeTrainer {
         }
         let mut experts: Vec<ExpertState> = Vec::with_capacity(plans.len());
         for (idx, (sub, suffix, band, _micro)) in plans.into_iter().enumerate() {
-            let mut dit = WanTransformerTrain::new(
+            let mut dit = WanTransformer::new(
                 &dit_cfg,
                 flow_match::component_vb(&self.root, sub, device, compute_dtype, LABEL)?,
             )?;
@@ -1314,7 +1308,7 @@ impl WanMoeTrainer {
             let seed = cfg
                 .seed
                 .wrapping_add((idx as u64).wrapping_mul(0x9E37_79B9));
-            let set = flow_match::install_adapters(&mut dit, cfg, &suffixes, seed, device)?;
+            let set = flow_match::install_adapt_adapters(&mut dit, cfg, &suffixes, seed, device)?;
             dit.prepare_training()?;
             let opt = TrainOptimizer::from_config(
                 &cfg.optimizer,
@@ -1569,7 +1563,7 @@ mod tests {
     use super::*;
     use candle_gen::candle_nn::{VarBuilder, VarMap};
     use candle_gen::gen_core::Quant;
-    use candle_gen::train::lora::build_lora_targets;
+    use candle_gen::train::lora::build_adapt_lora_targets;
     use candle_gen::train::optim::clip_grad_norm;
 
     #[test]
@@ -1969,31 +1963,27 @@ mod tests {
         (x0, umt5, noise, cos, sin)
     }
 
-    /// ISOLATION: does `build_lora_targets` + `set.vars[i].set(..)` propagate to the installed
-    /// LoraLinear's forward, with NO Wan dit involved? (Pins the harness mechanism in this crate.)
+    /// ISOLATION: does `build_adapt_lora_targets` + `set.vars[i].set(..)` propagate to the installed
+    /// AdaptLinear's forward, with NO Wan dit involved? (Pins the harness mechanism in this crate.)
     #[test]
     #[ignore = "model inference; explicit model workflow only"]
     fn harness_factor_set_propagates_to_forward() {
-        use candle_gen::candle_nn::{Linear, Module};
-        use candle_gen::train::lora::{LoraHost, LoraLinear};
-        struct H(LoraLinear);
-        impl LoraHost for H {
-            fn visit_lora_mut(
+        use candle_gen::candle_nn::Linear;
+        use candle_gen::quant::AdaptLinear;
+        use candle_gen::train::lora::AdaptLoraHost;
+        struct H(AdaptLinear);
+        impl AdaptLoraHost for H {
+            fn visit_adapt_lora_mut(
                 &mut self,
-                f: &mut dyn FnMut(&mut LoraLinear) -> candle_gen::Result<()>,
+                f: &mut dyn FnMut(&str, &mut AdaptLinear) -> candle_gen::Result<()>,
             ) -> candle_gen::Result<()> {
-                f(&mut self.0)
+                f("to_q", &mut self.0)
             }
         }
         let dev = Device::Cpu;
         let w = Tensor::zeros((4, 4), DType::F32, &dev).unwrap();
-        let mut h = H(LoraLinear::from_linear(
-            Linear::new(w, None),
-            4,
-            4,
-            "to_q".into(),
-        ));
-        let set = build_lora_targets(&mut h, &["to_q".to_string()], 2, 4.0, 7, &dev).unwrap();
+        let mut h = H(AdaptLinear::from_dense(Linear::new(w, None), 4, 4));
+        let set = build_adapt_lora_targets(&mut h, &["to_q".to_string()], 2, 4.0, 7, &dev).unwrap();
         let x = Tensor::randn(0f32, 1f32, (1, 4), &dev).unwrap();
         let y0 =
             h.0.forward(&x)
@@ -2015,7 +2005,7 @@ mod tests {
                 .unwrap();
         assert_ne!(
             y0, y1,
-            "setting set.vars must change the installed LoraLinear forward"
+            "setting set.vars must change the installed AdaptLinear forward"
         );
 
         #[cfg(feature = "model-inference-proof")]
@@ -2025,11 +2015,12 @@ mod tests {
     #[test]
     fn preview_lora_visitor_failure_propagates() {
         struct FailingHost;
-        impl LoraHost for FailingHost {
-            fn visit_lora_mut(
+        impl AdaptLoraHost for FailingHost {
+            fn visit_adapt_lora_mut(
                 &mut self,
                 _f: &mut dyn FnMut(
-                    &mut candle_gen::train::lora::LoraLinear,
+                    &str,
+                    &mut candle_gen::quant::AdaptLinear,
                 ) -> candle_gen::Result<()>,
             ) -> candle_gen::Result<()> {
                 Err(CandleError::Msg("injected Wan visitor failure".into()))
@@ -2127,10 +2118,10 @@ mod tests {
         let cfg = tiny_cfg();
         let vm = VarMap::new();
         let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
-        let mut dit = WanTransformerTrain::new(&cfg, vb).unwrap();
+        let mut dit = WanTransformer::new(&cfg, vb).unwrap();
         randomize_base(&vm, &dev);
         let suffixes: Vec<String> = WAN_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
-        let set = build_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
+        let set = build_adapt_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
         // Move B off its zero-init so both A and B grads are nonzero (a no-op-init adapter zeros A's grad).
         for v in &set.vars {
             v.set(&Tensor::randn(0f32, 0.02f32, v.as_tensor().dims(), &dev).unwrap())
@@ -2186,10 +2177,10 @@ mod tests {
         let cfg = tiny_i2v_cfg();
         let vm = VarMap::new();
         let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
-        let mut dit = WanTransformerTrain::new(&cfg, vb).unwrap();
+        let mut dit = WanTransformer::new(&cfg, vb).unwrap();
         randomize_base(&vm, &dev);
         let suffixes: Vec<String> = WAN_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
-        let set = build_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
+        let set = build_adapt_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
         for v in &set.vars {
             v.set(&Tensor::randn(0f32, 0.02f32, v.as_tensor().dims(), &dev).unwrap())
                 .unwrap();
@@ -2232,7 +2223,7 @@ mod tests {
         let cfg = tiny_cfg();
         let vm = VarMap::new();
         let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
-        let _fixture = WanTransformerTrain::new(&cfg, vb).unwrap();
+        let _fixture = WanTransformer::new(&cfg, vb).unwrap();
         randomize_base(&vm, &dev);
         let weights = vm
             .data()
@@ -2242,10 +2233,9 @@ mod tests {
             .map(|(name, value)| (name.clone(), value.as_tensor().detach()))
             .collect();
         let mut dit =
-            WanTransformerTrain::new(&cfg, VarBuilder::from_tensors(weights, DType::F32, &dev))
-                .unwrap();
+            WanTransformer::new(&cfg, VarBuilder::from_tensors(weights, DType::F32, &dev)).unwrap();
         let suffixes: Vec<String> = WAN_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
-        let set = build_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
+        let set = build_adapt_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
         for v in &set.vars {
             v.set(&Tensor::randn(0f32, 0.02f32, v.as_tensor().dims(), &dev).unwrap())
                 .unwrap();
@@ -2372,10 +2362,10 @@ mod tests {
         let cfg = tiny_cfg();
         let vm = VarMap::new();
         let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
-        let mut dit = WanTransformerTrain::new(&cfg, vb).unwrap();
+        let mut dit = WanTransformer::new(&cfg, vb).unwrap();
         randomize_base(&vm, &dev);
         let suffixes: Vec<String> = WAN_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
-        let set = build_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
+        let set = build_adapt_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
         for v in &set.vars {
             v.set(&Tensor::randn(0f32, 0.02f32, v.as_tensor().dims(), &dev).unwrap())
                 .unwrap();
@@ -2451,10 +2441,10 @@ mod tests {
         let cfg = tiny_cfg();
         let vm = VarMap::new();
         let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
-        let mut dit = WanTransformerTrain::new(&cfg, vb).unwrap();
+        let mut dit = WanTransformer::new(&cfg, vb).unwrap();
         randomize_base(&vm, &dev);
         let suffixes: Vec<String> = WAN_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
-        let set = build_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
+        let set = build_adapt_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
         for v in &set.vars {
             v.set(&Tensor::randn(0f32, 0.02f32, v.as_tensor().dims(), &dev).unwrap())
                 .unwrap();
@@ -2654,7 +2644,7 @@ mod tests {
 mod depth_anchoring_tests {
     use super::*;
     use candle_gen::candle_nn::{VarBuilder, VarMap};
-    use candle_gen::train::lora::build_lora_targets;
+    use candle_gen::train::lora::build_adapt_lora_targets;
     use candle_gen::train::perceptual::AuxLoss;
     use candle_gen::train::taehv::{splitmix_uniform, synthetic_taehv_weights, TaehvDecoder};
 
@@ -2707,7 +2697,7 @@ mod depth_anchoring_tests {
     }
 
     struct Fixture {
-        dit: WanTransformerTrain,
+        dit: WanTransformer,
         set: LoraSet,
         x0: Tensor,
         umt5: Tensor,
@@ -2722,7 +2712,7 @@ mod depth_anchoring_tests {
         let cfg = tiny_cfg();
         let vm = VarMap::new();
         let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
-        let mut dit = WanTransformerTrain::new(&cfg, vb).unwrap();
+        let mut dit = WanTransformer::new(&cfg, vb).unwrap();
         for (i, (_, v)) in vm.data().lock().unwrap().iter().enumerate() {
             let n = v.as_tensor().dims().get(1).copied().unwrap_or(1).max(1);
             v.set(
@@ -2738,7 +2728,7 @@ mod depth_anchoring_tests {
             .unwrap();
         }
         let suffixes: Vec<String> = WAN_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
-        let set = build_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
+        let set = build_adapt_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
         let x0 = splitmix_uniform(&[1, 16, 1, 4, 4], 1, 1.0, 0.0, &dev).unwrap();
         let umt5 = splitmix_uniform(&[1, 3, cfg.text_dim], 2, 1.0, 0.0, &dev).unwrap();
         let noise = splitmix_uniform(&[1, 16, 1, 4, 4], 3, 1.0, 0.0, &dev).unwrap();
@@ -2875,15 +2865,18 @@ mod depth_anchoring_tests {
                 .unwrap();
         }
         let (off, g_off) = step(&f, 0.5, false, None);
-        let (x_t, target) = flow_match::build_batch(&f.x0, &f.noise, 0.5).unwrap();
-        let ctx = f.dit.embed_text(&f.umt5).unwrap();
-        let v = f
-            .dit
-            .forward(&x_t, &ctx, 0.5 * NUM_TRAIN_TIMESTEPS as f64, &f.cos, &f.sin)
-            .unwrap();
-        let loss = weighted_velocity_loss(&v, &target, None, false).unwrap();
-        let legacy = loss.to_scalar::<f32>().unwrap();
-        let g_legacy = loss.backward().unwrap();
+        let (legacy, g_legacy) = with_op_mode(OpMode::Composable, || {
+            let (x_t, target) = flow_match::build_batch(&f.x0, &f.noise, 0.5).unwrap();
+            let ctx = f.dit.embed_text(&f.umt5).unwrap();
+            let v = f
+                .dit
+                .forward(&x_t, &ctx, 0.5 * NUM_TRAIN_TIMESTEPS as f64, &f.cos, &f.sin)
+                .unwrap();
+            let loss = weighted_velocity_loss(&v, &target, None, false).unwrap();
+            let legacy = loss.to_scalar::<f32>().unwrap();
+            let g_legacy = loss.backward().unwrap();
+            (legacy, g_legacy)
+        });
         assert_eq!(off.total.to_bits(), legacy.to_bits());
         assert_eq!(
             grad_bits(&g_off, &f.set.vars),

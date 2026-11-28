@@ -35,7 +35,7 @@ use std::rc::Rc;
 
 use mlx_rs::error::{Exception, Result as MlxResult};
 use mlx_rs::ops::{add, concatenate_axis, multiply, subtract};
-use mlx_rs::transforms::{eval, fallible_vjp, keyed_value_and_grad};
+use mlx_rs::transforms::{fallible_vjp, keyed_value_and_grad};
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
@@ -224,7 +224,7 @@ fn refiner_vjp(
     )?;
     install_refiner(dit, params, spec)?;
     let grads: FactorGrads = keys.iter().cloned().zip(grads).collect();
-    eval(grads.iter().map(|(_, g)| g))?;
+    mlx_gen::exec_policy::materialize_all(grads.iter().map(|(_, g)| g))?;
     Ok(grads)
 }
 
@@ -311,7 +311,7 @@ pub(crate) fn loss_and_grads(
         .transpose()?;
     // Every array the step's graph shares across blocks is forced before the graph is built, so
     // no block re-derives a lazy shared input inside it.
-    eval(
+    mlx_gen::exec_policy::materialize_all(
         [
             &parts.text_rows,
             &parts.tables.cos,
@@ -461,7 +461,7 @@ fn streamed_forward(
     let step = inputs.step.index;
     let mut saved = Vec::with_capacity(layers + 1);
     let h0 = stack_input(dit, parts, inputs.packed)?;
-    eval([&h0])?;
+    mlx_gen::exec_policy::materialize(&h0)?;
     saved.push(h0);
     for layer in 0..layers {
         let mut block = materialize(dit, layer)?;
@@ -476,7 +476,7 @@ fn streamed_forward(
             step,
             bounded,
         )?;
-        eval([&h])?;
+        mlx_gen::exec_policy::materialize(&h)?;
         drop(block);
         saved.push(h);
     }
@@ -602,7 +602,7 @@ pub(crate) fn streamed_jvp(
     let bounded = attention(spec, inputs.layout.seq_len() as u64);
     let mut h = stack_input(dit, &parts, inputs.packed)?;
     let mut tangent = mlx_rs::ops::zeros_like(&h)?;
-    eval([&h, &tangent])?;
+    mlx_gen::exec_policy::materialize_all([&h, &tangent])?;
     for layer in 0..dit.num_layers() {
         let trainables = &spec.blocks[layer];
         let mut primals = vec![h.clone()];
@@ -654,7 +654,7 @@ pub(crate) fn streamed_jvp(
                 "minimax_h3_image trainer: block {layer} jvp returned no tangent"
             ))
         })?;
-        eval([&h, &tangent])?;
+        mlx_gen::exec_policy::materialize_all([&h, &tangent])?;
         drop(block);
     }
     let (_, jvps) = fallible_jvp(
@@ -732,7 +732,7 @@ fn streamed_backward(
     let mut cotangent = grads.into_iter().next().ok_or_else(|| {
         Error::Msg("minimax_h3_image trainer: the tail returned no cotangent".into())
     })?;
-    eval([&cotangent])?;
+    mlx_gen::exec_policy::materialize(&cotangent)?;
     if let Some(trace) = trace.as_deref_mut() {
         trace.push((layers, cotangent.clone()));
     }
@@ -752,7 +752,7 @@ fn streamed_backward(
         if layer > 0 {
             forced.push(&cotangent);
         }
-        eval(forced)?;
+        mlx_gen::exec_policy::materialize_all(forced)?;
         drop(block);
         out.extend(block_grads);
         if let Some(trace) = trace.as_deref_mut() {

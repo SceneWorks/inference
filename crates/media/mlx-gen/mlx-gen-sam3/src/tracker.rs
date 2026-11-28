@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f32::consts::PI;
 
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::nn::relu;
 use mlx_rs::ops::{
     add, broadcast_to, concatenate_axis, conv_transpose2d, multiply, sigmoid, stack_axis,
@@ -27,6 +27,7 @@ use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::array::slice_range;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::{conv2d, conv2d_general, gelu_exact, linear};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
@@ -172,7 +173,7 @@ impl Attention {
         let k = sep(&self.k.forward(k)?)?;
         let v = sep(&self.v.forward(v)?)?;
         let scale = 1.0 / (q.shape()[3] as f32).sqrt();
-        let out = scaled_dot_product_attention(&q, &k, &v, scale, None, None)?;
+        let out = AttentionOp::attend_bhsd(&q, &k, &v, scale, AttnMask::None, AttnPolicy::dense())?;
         let sh = out.shape();
         let (b, h, n, c) = (sh[0], sh[1], sh[2], sh[3]);
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, n, h * c])?;
@@ -1094,7 +1095,7 @@ impl RoPEAttention {
         let v = to_heads(&self.v.forward(value)?)?;
         let (q, k) = apply_rope_2d(&q, &k, cos, sin, num_k_exclude, self.rope_k_repeat)?;
         let scale = 1.0 / (MEM_ATTN_HEAD_DIM as f32).sqrt();
-        let out = scaled_dot_product_attention(&q, &k, &v, scale, None, None)?;
+        let out = AttentionOp::attend_bhsd(&q, &k, &v, scale, AttnMask::None, AttnPolicy::dense())?;
         let sh = out.shape();
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[
             sh[0],

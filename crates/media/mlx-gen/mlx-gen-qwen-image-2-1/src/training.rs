@@ -72,6 +72,8 @@ use crate::config::ConfigFile;
 
 use gen_core_train::canvas::{canvas_crop, training_canvas, TrainingCanvas};
 use mlx_gen::adapters::AdaptableHost;
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::gen_core::weightsmeta::safetensors_path_tensor_headers;
 use mlx_gen::gen_core::{self, BucketSchedule};
 use mlx_gen::img2img::preprocess_init_image;
@@ -102,7 +104,7 @@ use mlx_gen::{
 };
 use mlx_rs::error::{Exception, Result as MlxResult};
 use mlx_rs::ops::{concatenate_axis, subtract};
-use mlx_rs::transforms::{eval, keyed_value_and_grad};
+use mlx_rs::transforms::keyed_value_and_grad;
 use mlx_rs::{Array, Dtype};
 
 use crate::config::{
@@ -1334,7 +1336,7 @@ fn item_branches(
         let branch = match branches.first() {
             None => {
                 let branch = joint_branch(&conditioning, &references, width, height)?;
-                eval([&branch.text])?;
+                MlxExecPolicy::new().materialize(&branch.text)?;
                 branch
             }
             Some(first) => JointBranch {
@@ -1401,7 +1403,7 @@ fn encode_branch(
 ) -> Result<JointBranch> {
     let conditioning = encoder.encode_conditioning(tokenizer, prompt, drop, references)?;
     let branch = joint_branch(&conditioning, references, width, height)?;
-    eval([&branch.text])?;
+    MlxExecPolicy::new().materialize(&branch.text)?;
     Ok(branch)
 }
 
@@ -2441,7 +2443,7 @@ impl QwenImage21Trainer {
             let targets =
                 encode_item_targets(&vae, item, &plan.edges, cfg.subject_mask_loss.as_ref())?;
             let references = encode_item_references(&vae, plan.vision.as_ref(), item)?;
-            eval(
+            MlxExecPolicy::new().materialize_all(
                 targets
                     .iter()
                     .flat_map(|(x0, w)| std::iter::once(x0).chain(w.iter()))
@@ -2679,6 +2681,7 @@ mod tests {
     use mlx_rs::ops::multiply;
     use mlx_rs::optimizers::clip_grad_norm;
     use mlx_rs::random;
+    use mlx_rs::transforms::eval;
 
     use crate::transformer::Segment;
 
@@ -5373,6 +5376,7 @@ mod adapter_noise_loop_tests {
     use mlx_gen::testing::max_abs_diff_slices;
     use mlx_gen::train::lora::apply_weight_noise;
     use mlx_gen::WeightsSource;
+    use mlx_rs::transforms::eval;
 
     fn tiny_snapshot() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny-snapshot")
@@ -5507,6 +5511,7 @@ mod depth_anchoring_tests {
     use mlx_gen_depth::DepthAnythingV2;
     use mlx_rs::ops::multiply;
     use mlx_rs::random;
+    use mlx_rs::transforms::eval;
 
     fn tiny_snapshot() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny-snapshot")

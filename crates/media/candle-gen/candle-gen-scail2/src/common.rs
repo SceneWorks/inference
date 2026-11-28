@@ -113,15 +113,7 @@ pub(crate) fn patchify(
     x: &Tensor,
     patch: (usize, usize, usize),
 ) -> Result<(Tensor, (usize, usize, usize))> {
-    let (c, t, h, w) = x.dims4()?;
-    let (pt, ph, pw) = patch;
-    let (tg, hg, wg) = (t / pt, h / ph, w / pw);
-    let tok = x
-        .reshape(&[c, tg, pt, hg, ph, wg, pw][..])?
-        .permute([1, 3, 5, 0, 2, 4, 6])? // [tg, hg, wg, c, pt, ph, pw]
-        .contiguous()?
-        .reshape((tg * hg * wg, c * pt * ph * pw))?;
-    Ok((tok, (tg, hg, wg)))
+    candle_gen::patchify::patchify_3d(x, patch, candle_gen::patchify::PatchOrder::ChannelFirst)
 }
 
 /// Inverse of [`patchify`]: tokens `[L, out·pt·ph·pw]` for grid `(tg, hg, wg)` → `[out, tg·pt, hg·ph,
@@ -132,16 +124,11 @@ pub(crate) fn unpatchify(
     out: usize,
     patch: (usize, usize, usize),
 ) -> Result<Tensor> {
-    let (tg, hg, wg) = grid;
-    let (pt, ph, pw) = patch;
-    // The head projects each token to `pt·ph·pw·out` features in `(pt, ph, pw, out)` order — the
-    // channel (`out`) is INNERMOST — matching upstream `u.view(*grid, *patch_size, c)` +
-    // `einsum('fhwpqrc->cfphqwr')` and the validated `mlx-gen-wan::unpatchify`. The previous
-    // `(out, pt, ph, pw)` split (channel OUTERMOST) round-trips correctly only for `out == 1`
-    // (so the C=1 unit test missed it) but for `out == 16` scrambles channels ↔ patch-pixels,
-    // decoding to pure structured noise (sc-7078).
-    tok.reshape(&[tg, hg, wg, pt, ph, pw, out][..])?
-        .permute([6, 0, 3, 1, 4, 2, 5])? // [out, tg, pt, hg, ph, wg, pw]
-        .contiguous()?
-        .reshape((out, tg * pt, hg * ph, wg * pw))
+    candle_gen::patchify::unpatchify_3d(
+        tok,
+        grid,
+        out,
+        patch,
+        candle_gen::patchify::PatchOrder::ChannelLast,
+    )
 }

@@ -8,10 +8,11 @@ use mlx_gen::driver::{
     run_mlx_driver_slices, DriverEvaluationKind, DriverRefusalReasons, DriverRunState,
     DriverStepInfo, DriverSupport, FamilyDriver, SliceInput, SliceSpec, StepHooks,
 };
+use mlx_gen::exec_policy::MlxExecPolicy;
 use mlx_gen::gen_core;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::{CancelFlag, Error, Progress, Result};
 use mlx_rs::ops::{add, concatenate_axis, multiply, split};
-use mlx_rs::transforms::eval;
 use mlx_rs::Array;
 
 use crate::dit::SupraDit;
@@ -270,7 +271,9 @@ pub fn denoise(
     let total_steps = steps as usize;
     let mut state = DriverRunState::new();
     let mut on_materialize = |_info: &DriverStepInfo, latent: &Array| -> gen_core::Result<()> {
-        eval([latent]).map_err(|err| gen_core::Error::from(Error::from(err)))?;
+        MlxExecPolicy::new()
+            .materialize(latent)
+            .map_err(gen_core::Error::from)?;
         Ok(())
     };
     let mut hooks = StepHooks::new(progress);
@@ -299,6 +302,7 @@ mod tests {
     use super::*;
     use mlx_gen::driver::conformance::{verify_driver_conformance, ConformanceCase};
     use mlx_rs::ops::subtract;
+    use mlx_rs::transforms::eval;
 
     struct MockSupra2Forward {
         with_uncond: bool,

@@ -13,11 +13,12 @@
 use std::f32::consts::PI;
 use std::sync::OnceLock;
 
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::nn::relu;
 use mlx_rs::ops::{self, broadcast_to, concatenate_axis, matmul, multiply, sigmoid, stack_axis};
 use mlx_rs::Array;
 
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::{conv2d, gelu_exact, linear};
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
@@ -340,7 +341,7 @@ impl Attention {
         let k = sep(&linear(k, &self.k_w, &self.k_b)?)?;
         let v = sep(&linear(v, &self.v_w, &self.v_b)?)?;
         let scale = 1.0 / (q.shape()[3] as f32).sqrt();
-        let out = scaled_dot_product_attention(&q, &k, &v, scale, None, None)?;
+        let out = AttentionOp::attend_bhsd(&q, &k, &v, scale, AttnMask::None, AttnPolicy::dense())?;
         let sh = out.shape();
         let (b, h, n, c) = (sh[0], sh[1], sh[2], sh[3]);
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, n, h * c])?;

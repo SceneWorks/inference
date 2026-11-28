@@ -32,6 +32,8 @@
 
 use std::path::Path;
 
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::weights::Weights;
 use mlx_gen::{
     curated_sampler_names, curated_scheduler_names, default_seed, Conditioning, ConditioningKind,
@@ -1031,7 +1033,7 @@ impl Sana {
                 arrays.push(u);
                 arrays.push(um);
             }
-            mlx_rs::transforms::eval(arrays)?;
+            MlxExecPolicy::new().materialize_all(arrays)?;
             Ok(())
         };
         // Phase B produces and materializes every latent while the DiT is alive. `encoded_reference`

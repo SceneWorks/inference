@@ -12,11 +12,12 @@
 
 pub(crate) mod pricing;
 
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::ops::{add, broadcast_to, concatenate_axis, split};
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::AdaptableLinear;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::image::resize_bicubic_u8;
 use mlx_gen::media::Image;
 use mlx_gen::nn::gelu_exact;
@@ -275,7 +276,8 @@ impl PerceiverAttention {
         let q = to_heads(&q)?;
         let k = to_heads(k)?;
         let v = to_heads(v)?;
-        let o = scaled_dot_product_attention(&q, &k, &v, self.scale, None, None)?;
+        let o =
+            AttentionOp::attend_bhsd(&q, &k, &v, self.scale, AttnMask::None, AttnPolicy::dense())?;
         let o = o
             .transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[b, nq, self.heads * self.dim_head])?;

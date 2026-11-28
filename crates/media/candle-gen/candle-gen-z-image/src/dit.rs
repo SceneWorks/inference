@@ -14,6 +14,7 @@ use candle_gen::block_window::BlockPlan;
 use candle_gen::gen_core::attention_budget::AttentionBudget;
 use candle_gen::gen_core::attention_budget::AttentionPlan;
 use candle_gen::modulate::{adaln_chain_scale_only, adaln_scale_only, AdaLn, AdaLnChain};
+use candle_gen::op_mode::{with_op_mode, OpMode};
 use candle_gen::quant::{AdaptLinear, PackedWeightSidecars};
 use candle_gen::train::gradient_checkpoint::Segment;
 use candle_gen::train::lora::{lora_linear, lora_linear_no_bias, LoraHost, LoraLinear};
@@ -91,17 +92,20 @@ fn default_attention_plan() -> AttentionPlan<'static> {
     plan_from_budget(candle_gen::ATTN_SCORES_BUDGET)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Execution {
-    Differentiable,
-    Inference,
+/// Z-Image's per-mode helpers unified onto the shared Layer Kit II [`OpMode`] (`SW-6988`):
+/// `OpMode::Composable` selects the differentiable training path and `OpMode::Fused` selects the
+/// inference path.
+trait OpModeExt {
+    fn rms(self, norm: &RmsNorm, input: &Tensor) -> Result<Tensor>;
+    fn rms_scale(self, norm: &RmsNorm, input: &Tensor, scale: &Tensor) -> Result<Tensor>;
+    fn attention_plan(self, requested: AttentionPlan<'_>) -> AttentionPlan<'_>;
 }
 
-impl Execution {
+impl OpModeExt for OpMode {
     fn rms(self, norm: &RmsNorm, input: &Tensor) -> Result<Tensor> {
         match self {
-            Self::Differentiable => rms_diff(norm, input),
-            Self::Inference => __model_proof_output!(norm.forward(input)),
+            OpMode::Composable => rms_diff(norm, input),
+            OpMode::Fused => __model_proof_output!(norm.forward(input)),
         }
     }
 
@@ -112,7 +116,7 @@ impl Execution {
     /// the chain.
     fn rms_scale(self, norm: &RmsNorm, input: &Tensor, scale: &Tensor) -> Result<Tensor> {
         match self {
-            Self::Inference if input.is_contiguous() => {
+            OpMode::Fused if input.is_contiguous() => {
                 let spec = AdaLn::rms(norm.eps()).with_weight(norm.weight());
                 __model_proof_output!(adaln_scale_only(input, &spec, scale))
             }
@@ -122,8 +126,8 @@ impl Execution {
 
     fn attention_plan(self, requested: AttentionPlan<'_>) -> AttentionPlan<'_> {
         match self {
-            Self::Differentiable => default_attention_plan(),
-            Self::Inference => requested,
+            OpMode::Composable => default_attention_plan(),
+            OpMode::Fused => requested,
         }
     }
 }
@@ -146,7 +150,7 @@ pub(crate) fn combined_fp8_attention_projection(
         vb,
         name,
         false,
-        Execution::Inference,
+        OpMode::Fused,
         None,
     )?;
     let Projection::Inference(linear) = projection else {
@@ -162,11 +166,11 @@ impl Projection {
         vb: &VarBuilder,
         key: &str,
         bias: bool,
-        execution: Execution,
+        execution: OpMode,
         sidecars: Option<(&PackedWeightSidecars, &str)>,
     ) -> Result<Self> {
         match execution {
-            Execution::Differentiable => {
+            OpMode::Composable => {
                 let weights = vb.pp(key);
                 let linear = if bias {
                     lora_linear(in_dim, out_dim, weights)?
@@ -175,7 +179,7 @@ impl Projection {
                 };
                 Ok(Self::Trainable(linear))
             }
-            Execution::Inference => {
+            OpMode::Fused => {
                 let linear = match sidecars {
                     Some((sidecars, prefix)) => {
                         streamed_linear_detect(in_dim, out_dim, vb, key, bias, sidecars, prefix)?
@@ -229,11 +233,11 @@ fn frozen_projection(
     out_dim: usize,
     vb: &VarBuilder,
     key: &str,
-    execution: Execution,
+    execution: OpMode,
 ) -> Result<AdaptLinear> {
     match execution {
-        Execution::Differentiable => AdaptLinear::linear(in_dim, out_dim, vb.pp(key)),
-        Execution::Inference => AdaptLinear::linear_detect(in_dim, out_dim, vb, key, true),
+        OpMode::Composable => AdaptLinear::linear(in_dim, out_dim, vb.pp(key)),
+        OpMode::Fused => AdaptLinear::linear_detect(in_dim, out_dim, vb, key, true),
     }
 }
 
@@ -248,7 +252,7 @@ struct TimestepEmbedder {
 }
 
 impl TimestepEmbedder {
-    fn new(out_size: usize, mid_size: usize, vb: VarBuilder, execution: Execution) -> Result<Self> {
+    fn new(out_size: usize, mid_size: usize, vb: VarBuilder, execution: OpMode) -> Result<Self> {
         let dtype = vb.dtype();
         let mlp = vb.pp("mlp");
         let linear1 = frozen_projection(FREQUENCY_EMBEDDING_SIZE, mid_size, &mlp, "0", execution)?;
@@ -314,7 +318,7 @@ impl QkNorm {
         })
     }
 
-    fn forward(&self, q: &Tensor, k: &Tensor, execution: Execution) -> Result<(Tensor, Tensor)> {
+    fn forward(&self, q: &Tensor, k: &Tensor, execution: OpMode) -> Result<(Tensor, Tensor)> {
         Ok((
             execution.rms(&self.norm_q, q)?,
             execution.rms(&self.norm_k, k)?,
@@ -333,17 +337,17 @@ struct ZImageAttention {
     n_heads: usize,
     head_dim: usize,
     use_accelerated_attn: bool,
-    execution: Execution,
+    execution: OpMode,
 }
 
 impl ZImageAttention {
     fn new(
         cfg: &Config,
         vb: VarBuilder,
-        execution: Execution,
+        execution: OpMode,
         sidecars: Option<(&PackedWeightSidecars, &str)>,
     ) -> Result<Self> {
-        if execution == Execution::Differentiable {
+        if execution == OpMode::Composable {
             debug_assert_eq!(cfg.n_kv_heads, cfg.n_heads);
         }
         let dim = cfg.dim;
@@ -477,7 +481,7 @@ impl ZImageAttention {
         scale: f64,
         attention_plan: AttentionPlan<'_>,
     ) -> candle_gen::Result<Tensor> {
-        if self.execution == Execution::Differentiable {
+        if self.execution == OpMode::Composable {
             let mask = Self::additive_mask(mask, q.dtype())?;
             // Pinned to the materialized path (SW-6130; the fused kernel has no backward).
             return candle_gen::fused_attention::with_materialized_attention(|| {
@@ -509,7 +513,15 @@ impl ZImageAttention {
         scale: f64,
     ) -> Result<Tensor> {
         let sdpa_mask = self.prepare_sdpa_mask(mask, q, k.dim(2)?)?;
-        candle_gen::candle_nn::ops::sdpa(q, k, v, sdpa_mask.as_ref(), false, scale as f32, 1.0)
+        candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_metal_sdpa(
+            q,
+            k,
+            v,
+            sdpa_mask.as_ref(),
+            false,
+            scale as f32,
+            1.0,
+        )
     }
 
     fn attention_basic(
@@ -572,7 +584,7 @@ impl FeedForward {
         dim: usize,
         hidden_dim: usize,
         vb: VarBuilder,
-        execution: Execution,
+        execution: OpMode,
         sidecars: Option<(&PackedWeightSidecars, &str)>,
     ) -> Result<Self> {
         Ok(Self {
@@ -623,7 +635,7 @@ impl FinalLayer {
         hidden_size: usize,
         out_channels: usize,
         vb: VarBuilder,
-        execution: Execution,
+        execution: OpMode,
     ) -> Result<Self> {
         let linear = frozen_projection(hidden_size, out_channels, &vb, "linear", execution)?;
         let adaln_dim = hidden_size.min(ADALN_EMBED_DIM);
@@ -657,7 +669,7 @@ impl FinalLayer {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ZImageTransformerBlock {
-    execution: Execution,
+    execution: OpMode,
     attention: ZImageAttention,
     feed_forward: FeedForward,
     attention_norm1: RmsNorm,
@@ -669,11 +681,11 @@ pub(crate) struct ZImageTransformerBlock {
 
 impl ZImageTransformerBlock {
     pub(crate) fn new(cfg: &Config, modulation: bool, vb: VarBuilder) -> Result<Self> {
-        Self::build(cfg, modulation, vb, Execution::Differentiable, None)
+        Self::build(cfg, modulation, vb, OpMode::Composable, None)
     }
 
     fn new_inference(cfg: &Config, modulation: bool, vb: VarBuilder) -> Result<Self> {
-        Self::build(cfg, modulation, vb, Execution::Inference, None)
+        Self::build(cfg, modulation, vb, OpMode::Fused, None)
     }
 
     fn new_streamed(
@@ -688,7 +700,7 @@ impl ZImageTransformerBlock {
             cfg,
             modulation,
             vb,
-            Execution::Inference,
+            OpMode::Fused,
             Some((sidecars, &block_prefix)),
         )
     }
@@ -697,7 +709,7 @@ impl ZImageTransformerBlock {
         cfg: &Config,
         modulation: bool,
         vb: VarBuilder,
-        execution: Execution,
+        execution: OpMode,
         sidecars: Option<(&PackedWeightSidecars, &str)>,
     ) -> Result<Self> {
         let dim = cfg.dim;
@@ -964,7 +976,7 @@ struct ConditioningGeometry {
 /// One Z-Image graph with resident or bounded-window main layers.
 pub struct ZImageTransformer2DModel {
     t_embedder: TimestepEmbedder,
-    execution: Execution,
+    execution: OpMode,
     device: Device,
     preparation_owner: Arc<()>,
     cap_embedder_norm: RmsNorm,
@@ -1053,11 +1065,11 @@ enum TransformerLayers {
 
 impl ZImageTransformer2DModel {
     pub fn new(cfg: &Config, vb: VarBuilder<'_>) -> Result<Self> {
-        Self::build(cfg, vb, Execution::Differentiable, None)
+        Self::build(cfg, vb, OpMode::Composable, None)
     }
 
     pub(crate) fn new_inference(cfg: &Config, vb: VarBuilder<'_>) -> Result<Self> {
-        Self::build(cfg, vb, Execution::Inference, None)
+        Self::build(cfg, vb, OpMode::Fused, None)
     }
 
     /// Keep all main-stack blocks on the host until their admitted window runs.
@@ -1083,13 +1095,13 @@ impl ZImageTransformer2DModel {
             sidecars,
             adapters: None,
         };
-        Self::build(cfg, vb, Execution::Inference, Some(layers))
+        Self::build(cfg, vb, OpMode::Fused, Some(layers))
     }
 
     fn build(
         cfg: &Config,
         vb: VarBuilder<'_>,
-        execution: Execution,
+        execution: OpMode,
         streamed: Option<TransformerLayers>,
     ) -> Result<Self> {
         let device = vb.device();
@@ -1549,20 +1561,22 @@ impl ZImageTransformer2DModel {
         cap_feats: &Tensor,
         cap_mask: &Tensor,
     ) -> Result<Tensor> {
-        if self.execution == Execution::Differentiable {
-            let (unified, ctx) = self.forward_pre_main(x, t, cap_feats, cap_mask)?;
-            let unified = into_candle_core(self.run_layers(
-                unified,
-                Some(&ctx.unified_attn_mask),
-                &ctx.unified_cos,
-                &ctx.unified_sin,
-                &ctx.adaln_input,
-                default_attention_plan(),
-                self.plain_forward_transformer_window(),
-                |_| None,
-                |_, hidden| Ok(hidden),
-            ))?;
-            return self.velocity_out(&unified, &ctx);
+        if self.execution == OpMode::Composable {
+            return with_op_mode(OpMode::Composable, || {
+                let (unified, ctx) = self.forward_pre_main(x, t, cap_feats, cap_mask)?;
+                let unified = into_candle_core(self.run_layers(
+                    unified,
+                    Some(&ctx.unified_attn_mask),
+                    &ctx.unified_cos,
+                    &ctx.unified_sin,
+                    &ctx.adaln_input,
+                    default_attention_plan(),
+                    self.plain_forward_transformer_window(),
+                    |_| None,
+                    |_, hidden| Ok(hidden),
+                ))?;
+                self.velocity_out(&unified, &ctx)
+            });
         }
         self.forward_with_attention_budget(
             x,
@@ -1880,7 +1894,9 @@ impl ZImageTransformer2DModel {
                         weights.pp("layers").pp(i),
                     )?;
                     let visited = block.visit_adaptable_mut(&format!("layers.{i}"), f);
-                    let synchronized = weights.device().synchronize();
+                    let synchronized = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                        &candle_gen::exec_policy::CandleExecPolicy::new(weights.device().clone()),
+                    );
                     drop(block);
                     visited?;
                     synchronized?;
@@ -3191,8 +3207,8 @@ mod adaln_route_tests {
         for dtype in [DType::F32, DType::BF16, DType::F16] {
             let (x, m, norm) = operands(dtype, &Device::Cpu);
             let chunks = m.chunk(4, D::Minus1).unwrap();
-            let got = __model_proof_output!(Execution::Inference.rms_scale(&norm, &x, &chunks[0]))
-                .unwrap();
+            let got =
+                __model_proof_output!(OpMode::Fused.rms_scale(&norm, &x, &chunks[0])).unwrap();
             let want = norm
                 .forward(&x)
                 .unwrap()
@@ -3227,8 +3243,7 @@ mod adaln_route_tests {
         let (x, m, norm) = operands(DType::BF16, &dev);
         let chunks = m.chunk(4, D::Minus1).unwrap();
         let run = || {
-            let a = __model_proof_output!(Execution::Inference.rms_scale(&norm, &x, &chunks[0]))
-                .unwrap();
+            let a = __model_proof_output!(OpMode::Fused.rms_scale(&norm, &x, &chunks[0])).unwrap();
             let b = final_norm_scale(&x, &chunks[1]).unwrap();
             Tensor::cat(&[a, b], 0).unwrap()
         };

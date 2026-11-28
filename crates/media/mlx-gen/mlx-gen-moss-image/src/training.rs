@@ -31,11 +31,7 @@ use mlx_gen::{
 use mlx_gen_flux2::vae::{Flux2Vae, Flux2VaeDecoderConfig};
 use mlx_rs::error::{Exception, Result as MlxResult};
 use mlx_rs::ops::{add, multiply, subtract};
-use mlx_rs::{
-    random,
-    transforms::{eval, keyed_value_and_grad},
-    Array, Dtype,
-};
+use mlx_rs::{random, transforms::keyed_value_and_grad, Array, Dtype};
 use std::path::Path;
 
 #[cfg(test)]
@@ -700,7 +696,7 @@ pub(crate) fn loss_grads(
     transformer.training_checkpoint = false;
     crate::pipeline::check(cancel)?;
     let (values, grads) = result?;
-    eval(values.iter().chain(grads.values()))?;
+    mlx_gen::exec_policy::materialize_all(values.iter().chain(grads.values()))?;
     for (key, gradient) in &grads {
         if !gradient.is_finite()?.all(None)?.item::<bool>() {
             return Err(Error::Msg(format!("MOSS nonfinite adapter gradient {key}")));
@@ -778,7 +774,7 @@ fn encode_entry(
             .subtract(Array::from_f32(1.))?;
         vae.bn_normalize_nchw(&pack_mean(&vae.encode_mean(&normalized)?)?)?
     };
-    eval([&latent])?;
+    mlx_gen::exec_policy::materialize(&latent)?;
     crate::pipeline::check(&req.cancel)?;
     if !latent.is_finite()?.all(None)?.item::<bool>() {
         return Err(Error::Unsupported("MOSS nonfinite encoded latent".into()));

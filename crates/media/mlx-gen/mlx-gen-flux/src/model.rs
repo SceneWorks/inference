@@ -151,7 +151,7 @@ impl FluxTextOwned {
     /// earlier copies nothing and leaves the values unchanged.
     pub(crate) fn encode_materialized(&self, prompt: &str) -> Result<(Array, Array)> {
         let (prompt_embeds, pooled_prompt_embeds) = self.encode(prompt)?;
-        mlx_rs::transforms::eval([&prompt_embeds, &pooled_prompt_embeds])?;
+        mlx_gen::exec_policy::materialize_all([&prompt_embeds, &pooled_prompt_embeds])?;
         Ok((prompt_embeds, pooled_prompt_embeds))
     }
 }
@@ -573,7 +573,7 @@ impl Generator for Flux1 {
                         || {
                             let embeds = encoder.encode(image)?;
                             let black_embeds = encoder.encode_black()?;
-                            mlx_rs::transforms::eval([&embeds, &black_embeds])?;
+                            mlx_gen::exec_policy::materialize_all([&embeds, &black_embeds])?;
                             let pos = FluxIpInjector::new(adapter, &embeds, scale)?;
                             let neg = FluxIpInjector::new(adapter, &black_embeds, scale)?;
                             pos.materialize_tokens()?;
@@ -588,7 +588,7 @@ impl Generator for Flux1 {
                     &run,
                     || {
                         let embeds = encoder.encode(image)?;
-                        mlx_rs::transforms::eval([&embeds])?;
+                        mlx_gen::exec_policy::materialize(&embeds)?;
                         let injector = FluxIpInjector::new(adapter, &embeds, scale)?;
                         injector.materialize_tokens()?;
                         Ok(injector)
@@ -850,7 +850,7 @@ impl Flux1 {
                 let Some((prompt_embeds, pooled_prompt_embeds)) = encoded else {
                     return Ok(());
                 };
-                mlx_rs::transforms::eval([prompt_embeds, pooled_prompt_embeds])?;
+                mlx_gen::exec_policy::materialize_all([prompt_embeds, pooled_prompt_embeds])?;
                 Ok(())
             },
             |heavy, (prompt_embeds, pooled_prompt_embeds), on_progress| {
@@ -863,7 +863,7 @@ impl Flux1 {
                             mlx_gen::img2img::preprocess_init_image(source_image, init_w, init_h)?;
                         let encoded = heavy.vae.encode(&image_nchw)?;
                         let packed = crate::pipeline::pack_latents(&encoded, init_w, init_h)?;
-                        mlx_rs::transforms::eval([&packed])?;
+                        mlx_gen::exec_policy::materialize(&packed)?;
                         Some(packed)
                     }
                     None => None,
@@ -920,7 +920,7 @@ impl Flux1 {
                             .as_ref()
                             .map_or(0.0, |p| p.step_scale(step_idx, total_steps));
                         if step_pag > 0.0 {
-                            mlx_rs::transforms::eval([&pos])?;
+                            mlx_gen::exec_policy::materialize(&pos)?;
                             let layers = pag
                                 .as_ref()
                                 .map_or(&[][..], |p| p.step_layers(step_idx, total_steps));
@@ -1116,7 +1116,9 @@ impl Flux1 {
                 let Some((pos_embeds, pos_pooled, neg_embeds, neg_pooled)) = encoded else {
                     return Ok(());
                 };
-                mlx_rs::transforms::eval([pos_embeds, pos_pooled, neg_embeds, neg_pooled])?;
+                mlx_gen::exec_policy::materialize_all([
+                    pos_embeds, pos_pooled, neg_embeds, neg_pooled,
+                ])?;
                 Ok(())
             },
             |heavy, (pos_embeds, pos_pooled, neg_embeds, neg_pooled), on_progress| {
@@ -1170,7 +1172,7 @@ impl Flux1 {
                         )?;
                         let step_pag = pag.as_ref().map_or(0.0, |p| p.step_scale(t, total_steps));
                         let base = if t >= timestep_to_start_cfg {
-                            mlx_rs::transforms::eval([&pos])?;
+                            mlx_gen::exec_policy::materialize(&pos)?;
                             let neg = transformer.forward_injected_memory_windowed_pag(
                                 x_in,
                                 &neg_embeds,
@@ -1190,7 +1192,7 @@ impl Flux1 {
                             pos.clone()
                         };
                         if step_pag > 0.0 {
-                            mlx_rs::transforms::eval([&base, &pos])?;
+                            mlx_gen::exec_policy::materialize_all([&base, &pos])?;
                             let layers = pag
                                 .as_ref()
                                 .map_or(&[][..], |p| p.step_layers(t, total_steps));
@@ -1328,7 +1330,7 @@ impl Flux1 {
                     memory.calibration_fault_harness_authorized
                         && memory.calibration_error_phase == Some(gen_core::MemoryPhase::Decode)
                 }) {
-                    decoded.eval()?;
+                    mlx_gen::exec_policy::materialize(&decoded)?;
                 }
                 crate::memory_strategy::calibration_fault(
                     req,
@@ -1360,7 +1362,7 @@ pub fn transition_mlx_flux_boundary_state(
     let (x0_low, source) = boundary_state.into_clean_estimate()?;
     let target_dtype = x0_low.dtype();
     let x0_f32 = mlx_gen::array::contiguous(&x0_low.as_dtype(Dtype::Float32)?)?;
-    mlx_rs::transforms::eval([&x0_f32])?;
+    mlx_gen::exec_policy::materialize(&x0_f32)?;
     let packed_slice = x0_f32.as_slice::<f32>();
     let repacked = gen_core::transition_packed_clean_estimate_f32(
         gen_core::BoundaryState::CleanEstimate {
@@ -2484,7 +2486,9 @@ mod tests {
         let helper = &model[model.find("fn encode_materialized(").unwrap()..];
         let helper = &helper[..helper.find("\n    }").unwrap()];
         assert!(
-            helper.contains("mlx_rs::transforms::eval([&prompt_embeds, &pooled_prompt_embeds])"),
+            helper.contains(
+                "mlx_gen::exec_policy::materialize_all([&prompt_embeds, &pooled_prompt_embeds])"
+            ),
             "encode_materialized must evaluate both embeddings before returning: {helper}"
         );
 

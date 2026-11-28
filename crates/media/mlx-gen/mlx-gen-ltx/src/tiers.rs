@@ -82,8 +82,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+use mlx_gen::exec_policy::materialize_all;
 use mlx_rs::ops::quantize;
-use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Device, Dtype};
 
 use gen_core_ltx::ltx_checkpoint::{LtxBundle, LtxComponent, LtxResolvedComponent};
@@ -639,13 +639,13 @@ fn eval_in_batches<'a>(arrays: impl IntoIterator<Item = &'a Array>) -> Result<()
         bytes = bytes.saturating_add(array.nbytes());
         batch.push(array);
         if bytes >= EVAL_BATCH_BYTES {
-            eval(batch.iter().copied())?;
+            materialize_all(batch.iter().copied())?;
             batch.clear();
             bytes = 0;
         }
     }
     if !batch.is_empty() {
-        eval(batch.iter().copied())?;
+        materialize_all(batch.iter().copied())?;
     }
     Ok(())
 }

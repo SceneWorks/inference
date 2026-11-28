@@ -12,7 +12,6 @@ use rand::rngs::StdRng;
 
 use crate::config::Krea2Config;
 use crate::loader::Weights;
-use crate::train_dit::KreaTrainDit;
 use crate::transformer::Krea2Transformer;
 
 /// The smallest valid Krea DiT config: 1 single-stream block, 1 layerwise + 1 refiner text block,
@@ -411,13 +410,13 @@ pub(crate) fn tiny_native_w4a8_fixture(tmp: &tempfile::TempDir) -> (PathBuf, Pat
     (root, path, cfg)
 }
 
-/// Serialize a built tensor map to a `.safetensors` inside `tmp` and load it as a [`KreaTrainDit`].
-/// Returns `(dit, path)`; `tmp` owns the file and removes it on drop.
+/// Serialize a built tensor map to a `.safetensors` inside `tmp` and load it as a dense trainable
+/// [`Krea2Transformer`]. Returns `(dit, path)`; `tmp` owns the file and removes it on drop.
 fn serialize_and_load(
     tmp: &tempfile::TempDir,
     t: &HashMap<String, Tensor>,
     c: &Krea2Config,
-) -> (KreaTrainDit, PathBuf) {
+) -> (Krea2Transformer, PathBuf) {
     static N: AtomicUsize = AtomicUsize::new(0);
     let path = tmp.path().join(format!(
         "krea_tiny_{}.safetensors",
@@ -425,21 +424,21 @@ fn serialize_and_load(
     ));
     candle_gen::candle_core::safetensors::save(t, &path).unwrap();
     let w = Weights::from_file(&path, &Device::Cpu, DType::F32).unwrap();
-    let dit = KreaTrainDit::load(&w, c).unwrap();
+    let dit = Krea2Transformer::load_dense(&w, c).unwrap();
     (dit, path)
 }
 
-/// Serialize a tiny Krea transformer to a temp `.safetensors` and load it as a [`KreaTrainDit`].
-/// Returns `(dit, cfg, path)`; `tmp` owns the file. Unseeded weights.
-pub(crate) fn tiny_dit(tmp: &tempfile::TempDir) -> (KreaTrainDit, Krea2Config, PathBuf) {
+/// Serialize a tiny Krea transformer to a temp `.safetensors` and load it as a dense trainable
+/// [`Krea2Transformer`]. Returns `(dit, cfg, path)`; `tmp` owns the file. Unseeded weights.
+pub(crate) fn tiny_dit(tmp: &tempfile::TempDir) -> (Krea2Transformer, Krea2Config, PathBuf) {
     tiny_dit_layers(tmp, 1)
 }
 
 /// Serialize a tiny Krea transformer to a temp `.safetensors` and load it as the txt2img inference
-/// [`Krea2Transformer`] (vs [`tiny_dit`]'s trainable [`KreaTrainDit`]). Returns `(dit, cfg)`;
-/// `tmp` owns the serialized file. Unseeded weights, **dense F32 tier** so every projection —
-/// including the front-end globals like `time_mod_proj` — is an adapter-capable `AdaptLinear` (its
-/// `QLinear::as_adapt_mut` returns `Some`), which is what the additive-surface coverage test asserts.
+/// [`Krea2Transformer`]. Returns `(dit, cfg)`; `tmp` owns the serialized file. Unseeded weights,
+/// **dense F32 tier** so every projection — including the front-end globals like `time_mod_proj` —
+/// is an adapter-capable `AdaptLinear` (its `QLinear::as_adapt_mut` returns `Some`), which is what
+/// the additive-surface coverage test asserts.
 pub(crate) fn tiny_transformer(tmp: &tempfile::TempDir) -> (Krea2Transformer, Krea2Config) {
     static N: AtomicUsize = AtomicUsize::new(0);
     let (t, c) = build_tiny_map(&mut |s| rnd(s), 1);
@@ -497,7 +496,7 @@ pub(crate) fn tiny_transformer_streamed_pair(
 pub(crate) fn tiny_dit_layers(
     tmp: &tempfile::TempDir,
     num_layers: usize,
-) -> (KreaTrainDit, Krea2Config, PathBuf) {
+) -> (Krea2Transformer, Krea2Config, PathBuf) {
     let (t, c) = build_tiny_map(&mut |s| rnd(s), num_layers);
     let (dit, path) = serialize_and_load(tmp, &t, &c);
     (dit, c, path)
@@ -509,7 +508,7 @@ pub(crate) fn tiny_dit_layers(
 pub(crate) fn tiny_dit_seeded(
     tmp: &tempfile::TempDir,
     rng: &mut StdRng,
-) -> (KreaTrainDit, Krea2Config, PathBuf) {
+) -> (Krea2Transformer, Krea2Config, PathBuf) {
     let (t, c) = build_tiny_map(&mut |s| randn_seeded(rng, 0.0, 0.05, s), 1);
     let (dit, path) = serialize_and_load(tmp, &t, &c);
     (dit, c, path)

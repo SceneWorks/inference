@@ -90,10 +90,7 @@ impl TextLlm for LlamaProvider {
     fn synchronize_before_release(&self) -> CoreResult<()> {
         // This is the decoder/VLM's OWN device, including an explicitly selected
         // non-blocking CUDA stream; an image generator's stream is not a fence for it.
-        self.model
-            .device()
-            .synchronize()
-            .map_err(|error| to_core(error.into()))
+        sync_device(self.model.device()).map_err(|error| to_core(error.into()))
     }
 
     fn validate(&self, req: &TextLlmRequest) -> CoreResult<()> {
@@ -714,10 +711,7 @@ impl LlamaProvider {
             ..CheckpointTelemetry::default()
         };
 
-        self.model
-            .device()
-            .synchronize()
-            .map_err(|e| to_core(e.into()))?;
+        sync_device(self.model.device()).map_err(|e| to_core(e.into()))?;
         let generation_started = std::time::Instant::now();
         let request_span = RequestSpan::begin();
         // The reference loop's forwards are measured, not inferred (sc-24129).
@@ -1065,10 +1059,7 @@ impl LlamaProvider {
                                 .warm_multimodal(&m.embeds, &hidden, positions)
                                 .map_err(to_core)?;
                         }
-                        target
-                            .device()
-                            .synchronize()
-                            .map_err(|e| to_core(e.into()))?;
+                        sync_device(target.device()).map_err(|e| to_core(e.into()))?;
                         let prefill = generation_started.elapsed();
                         let decode_started = std::time::Instant::now();
                         let proposer: &mut dyn Proposer = match (
@@ -1110,10 +1101,7 @@ impl LlamaProvider {
                             adaptive_cfg.clone(),
                         )
                         .map_err(|e| self.request_error(e, prompt_len, req.max_new_tokens))?;
-                        target
-                            .device()
-                            .synchronize()
-                            .map_err(|e| to_core(e.into()))?;
+                        sync_device(target.device()).map_err(|e| to_core(e.into()))?;
                         phase_prefill = prefill;
                         phase_decode_started = decode_started;
                         run
@@ -1123,10 +1111,7 @@ impl LlamaProvider {
                         // restores (sc-24437) — its snapshot at the conversation boundary taken
                         // on the way — then the engine warms the proposer (an MTP head resumes
                         // from the head state stored at the restored boundary) and decodes.
-                        target
-                            .device()
-                            .synchronize()
-                            .map_err(|e| to_core(e.into()))?;
+                        sync_device(target.device()).map_err(|e| to_core(e.into()))?;
                         let prefill_started = generation_started;
                         let capacity = prompt_ids.len().saturating_add(config.max_new_tokens);
                         let mut cache = target
@@ -1180,7 +1165,7 @@ impl LlamaProvider {
                         let mut prefill = None;
                         let mut decode_started = None;
                         let mut boundary = || -> crate::error::Result<()> {
-                            target.device().synchronize()?;
+                            sync_device(target.device())?;
                             prefill = Some(prefill_started.elapsed());
                             decode_started = Some(std::time::Instant::now());
                             Ok(())
@@ -1221,10 +1206,7 @@ impl LlamaProvider {
                             adaptive_cfg.clone(),
                         )
                         .map_err(|e| self.request_error(e, prompt_len, req.max_new_tokens))?;
-                        target
-                            .device()
-                            .synchronize()
-                            .map_err(|e| to_core(e.into()))?;
+                        sync_device(target.device()).map_err(|e| to_core(e.into()))?;
                         phase_prefill = prefill.unwrap_or_else(|| generation_started.elapsed());
                         phase_decode_started =
                             decode_started.unwrap_or_else(std::time::Instant::now);
@@ -1360,10 +1342,7 @@ impl LlamaProvider {
                             )
                             .map_err(to_core)?;
                         cache.set_rope_delta(*delta);
-                        model
-                            .device()
-                            .synchronize()
-                            .map_err(|e| to_core(e.into()))?;
+                        sync_device(model.device()).map_err(|e| to_core(e.into()))?;
                         let prefill = generation_started.elapsed();
                         let decode_started = std::time::Instant::now();
                         let run = generate_speculative_adaptive(
@@ -1389,10 +1368,7 @@ impl LlamaProvider {
                             adaptive_cfg.clone(),
                         )
                         .map_err(|e| self.request_error(e, prompt_len, req.max_new_tokens))?;
-                        model
-                            .device()
-                            .synchronize()
-                            .map_err(|e| to_core(e.into()))?;
+                        sync_device(model.device()).map_err(|e| to_core(e.into()))?;
                         phase_prefill = prefill;
                         phase_decode_started = decode_started;
                         run
@@ -1439,10 +1415,7 @@ impl LlamaProvider {
                         let logits = model
                             .step_prefill_from_embeds(&m.embeds, &mut cache)
                             .map_err(to_core)?;
-                        model
-                            .device()
-                            .synchronize()
-                            .map_err(|e| to_core(e.into()))?;
+                        sync_device(model.device()).map_err(|e| to_core(e.into()))?;
                         let prefill = generation_started.elapsed();
                         let decode_started = std::time::Instant::now();
                         let run = generate_speculative_adaptive(
@@ -1468,10 +1441,7 @@ impl LlamaProvider {
                             adaptive_cfg.clone(),
                         )
                         .map_err(|e| self.request_error(e, prompt_len, req.max_new_tokens))?;
-                        model
-                            .device()
-                            .synchronize()
-                            .map_err(|e| to_core(e.into()))?;
+                        sync_device(model.device()).map_err(|e| to_core(e.into()))?;
                         phase_prefill = prefill;
                         phase_decode_started = decode_started;
                         run
@@ -1479,10 +1449,7 @@ impl LlamaProvider {
                     (None, None) => {
                         // Text: prefill on top of the longest prefix the cross-turn cache
                         // restores (sc-24437), decode, then keep a copy of the request's KV.
-                        model
-                            .device()
-                            .synchronize()
-                            .map_err(|e| to_core(e.into()))?;
+                        sync_device(model.device()).map_err(|e| to_core(e.into()))?;
                         let capacity = prompt_ids.len().saturating_add(config.max_new_tokens);
                         let mut cache = model
                             .new_cache_for(
@@ -1526,7 +1493,7 @@ impl LlamaProvider {
                         let mut prefill = None;
                         let mut decode_started = None;
                         let mut boundary = || -> crate::error::Result<()> {
-                            model.device().synchronize()?;
+                            sync_device(model.device())?;
                             prefill = Some(generation_started.elapsed());
                             decode_started = Some(std::time::Instant::now());
                             Ok(())
@@ -1554,10 +1521,7 @@ impl LlamaProvider {
                             adaptive_cfg.clone(),
                         )
                         .map_err(|e| self.request_error(e, prompt_len, req.max_new_tokens))?;
-                        model
-                            .device()
-                            .synchronize()
-                            .map_err(|e| to_core(e.into()))?;
+                        sync_device(model.device()).map_err(|e| to_core(e.into()))?;
                         phase_prefill = prefill.unwrap_or_else(|| generation_started.elapsed());
                         phase_decode_started =
                             decode_started.unwrap_or_else(std::time::Instant::now);
@@ -1617,10 +1581,7 @@ impl LlamaProvider {
                                 &m.deepstack,
                             )
                             .map_err(to_core)?;
-                        model
-                            .device()
-                            .synchronize()
-                            .map_err(|e| to_core(e.into()))?;
+                        sync_device(model.device()).map_err(|e| to_core(e.into()))?;
                         let prefill = generation_started.elapsed();
                         let decode_started = std::time::Instant::now();
                         let shifted = Shifted {
@@ -1642,10 +1603,7 @@ impl LlamaProvider {
                         )
                         .map_err(to_core)?;
                         extra_forwards = shifted.forwards();
-                        model
-                            .device()
-                            .synchronize()
-                            .map_err(|e| to_core(e.into()))?;
+                        sync_device(model.device()).map_err(|e| to_core(e.into()))?;
                         phase_prefill = prefill;
                         phase_decode_started = decode_started;
                         result
@@ -1669,10 +1627,7 @@ impl LlamaProvider {
                                 .decode_logits_from_embeds(&m.embeds, &mut *cache, 0)
                                 .map_err(to_core)?;
                             counted.note_external_forward();
-                            self.model
-                                .device()
-                                .synchronize()
-                                .map_err(|e| to_core(e.into()))?;
+                            sync_device(self.model.device()).map_err(|e| to_core(e.into()))?;
                             let prefill = generation_started.elapsed();
                             let decode_started = std::time::Instant::now();
                             let result = generate_from_prefill_with_stop(
@@ -1687,28 +1642,19 @@ impl LlamaProvider {
                                 should_stop_opt,
                             )
                             .map_err(to_core)?;
-                            self.model
-                                .device()
-                                .synchronize()
-                                .map_err(|e| to_core(e.into()))?;
+                            sync_device(self.model.device()).map_err(|e| to_core(e.into()))?;
                             phase_prefill = prefill;
                             phase_decode_started = decode_started;
                             result
                         }
                         None => match &self.model {
                             Decoder::Qwen35(_) => {
-                                self.model
-                                    .device()
-                                    .synchronize()
-                                    .map_err(|e| to_core(e.into()))?;
+                                sync_device(self.model.device()).map_err(|e| to_core(e.into()))?;
                                 let mut cache = self.model.make_cache();
                                 let ids =
                                     input_ids(&prompt_ids, self.model.device()).map_err(to_core)?;
                                 let first = counted.step(&ids, &mut *cache, 0).map_err(to_core)?;
-                                self.model
-                                    .device()
-                                    .synchronize()
-                                    .map_err(|e| to_core(e.into()))?;
+                                sync_device(self.model.device()).map_err(|e| to_core(e.into()))?;
                                 let prefill = generation_started.elapsed();
                                 let decode_started = std::time::Instant::now();
                                 let result = generate_from_prefill_with_stop(
@@ -1723,10 +1669,7 @@ impl LlamaProvider {
                                     should_stop_opt,
                                 )
                                 .map_err(to_core)?;
-                                self.model
-                                    .device()
-                                    .synchronize()
-                                    .map_err(|e| to_core(e.into()))?;
+                                sync_device(self.model.device()).map_err(|e| to_core(e.into()))?;
                                 phase_prefill = prefill;
                                 phase_decode_started = decode_started;
                                 result
@@ -1736,10 +1679,7 @@ impl LlamaProvider {
                                 let ids =
                                     input_ids(&prompt_ids, self.model.device()).map_err(to_core)?;
                                 let first = counted.step(&ids, &mut *cache, 0).map_err(to_core)?;
-                                self.model
-                                    .device()
-                                    .synchronize()
-                                    .map_err(|e| to_core(e.into()))?;
+                                sync_device(self.model.device()).map_err(|e| to_core(e.into()))?;
                                 let prefill = generation_started.elapsed();
                                 let decode_started = std::time::Instant::now();
                                 let result = generate_from_prefill_with_stop(
@@ -1754,10 +1694,7 @@ impl LlamaProvider {
                                     should_stop_opt,
                                 )
                                 .map_err(to_core)?;
-                                self.model
-                                    .device()
-                                    .synchronize()
-                                    .map_err(|e| to_core(e.into()))?;
+                                sync_device(self.model.device()).map_err(|e| to_core(e.into()))?;
                                 phase_prefill = prefill;
                                 phase_decode_started = decode_started;
                                 result

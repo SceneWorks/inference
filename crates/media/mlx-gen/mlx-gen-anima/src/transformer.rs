@@ -11,17 +11,20 @@
 //! (`extra_pos_embed_type=null`), cross-attn projection, ControlNet hooks, img-context.
 
 #[cfg(feature = "training")]
-use mlx_rs::error::Exception;
-use mlx_rs::error::Result as MlxResult;
-use mlx_rs::fast::{layer_norm, rms_norm, scaled_dot_product_attention};
+use mlx_rs::error::{Exception, Result as MlxResult};
 use mlx_rs::ops::{add, concatenate_axis, multiply, split, zeros_dtype};
+#[cfg(feature = "training")]
 use mlx_rs::transforms::checkpoint;
 use mlx_rs::{Array, Dtype};
 
 #[cfg(feature = "training")]
 use mlx_gen::adapters::Adapter;
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear, LinearFacts};
-use mlx_gen::nn::{gelu_exact, modulate, silu, timestep_sincos};
+use mlx_gen::attention::{AttentionOp, AttnMask};
+use mlx_gen::mlp::{ActivationKind, FeedForward as SharedFeedForward};
+use mlx_gen::nn::{modulate, silu, timestep_sincos};
+use mlx_gen::norm::{layer_norm_no_affine, rms_norm};
+use mlx_gen::patchify::{patchify_3d, PatchOrder};
 use mlx_gen::qkv::{
     self, AttnPrepSpec, FusedQkvProjection, QkNormSpec, QkvPart, QkvSource, RopeSpec, RopeStyle,
     RopeTables,
@@ -147,7 +150,7 @@ impl AdaLayerNormZero {
         let shift = parts[0].expand_dims(1)?;
         let scale = parts[1].expand_dims(1)?;
         let gate = parts[2].expand_dims(1)?;
-        let normed = layer_norm(hidden, None, None, NORM_EPS)?;
+        let normed = layer_norm_no_affine(hidden, NORM_EPS)?;
         Ok((modulate(&normed, &scale, &shift, true)?, gate))
     }
 }
@@ -178,7 +181,7 @@ impl AdaLayerNorm {
         let parts = split(&e, 2, 1)?; // shift, scale
         let shift = parts[0].expand_dims(1)?;
         let scale = parts[1].expand_dims(1)?;
-        let normed = layer_norm(hidden, None, None, NORM_EPS)?;
+        let normed = layer_norm_no_affine(hidden, NORM_EPS)?;
         modulate(&normed, &scale, &shift, true)
     }
 }
@@ -405,15 +408,7 @@ impl Attention {
             // projections — and their LoRA — flow back through them); only the f32 scale is captured.
             // The backward recomputes THIS layer's decomposed attention alone, so the seq² probability
             // matrix is a per-layer transient, never retained across the 28 blocks.
-            let scale = self.scale;
-            let mut seg = checkpoint(move |inp: &[Array]| -> MlxResult<Vec<Array>> {
-                Ok(vec![scaled_dot_product_attention(
-                    &inp[0], &inp[1], &inp[2], scale, None, None,
-                )?])
-            });
-            seg(&[q, k, v])?.into_iter().next().ok_or_else(|| {
-                mlx_gen::Error::Msg("anima: checkpoint SDPA produced no output".into())
-            })?
+            AttentionOp::attend_checkpointed(&q, &k, &v, self.scale, AttnMask::None, true)?
         } else {
             mlx_gen::attention::sdpa_budgeted_bhsd(&q, &k, &v, self.scale, None, plan)?
         };
@@ -423,22 +418,19 @@ impl Attention {
 
 /// `FeedForward(mult=4, activation="gelu")` — `net.2(gelu_exact(net.0.proj(x)))`, no bias.
 #[derive(Clone)]
-struct FeedForward {
-    proj_in: AdaptableLinear,  // mlp.layer1 -> ff.net.0.proj
-    proj_out: AdaptableLinear, // mlp.layer2 -> ff.net.2
-}
+struct FeedForward(SharedFeedForward);
 
 impl FeedForward {
     fn from_weights(w: &Weights, prefix: &str) -> Result<Self> {
-        Ok(Self {
-            proj_in: lin(w, &join(prefix, "layer1"))?,
-            proj_out: lin(w, &join(prefix, "layer2"))?,
-        })
+        Ok(Self(SharedFeedForward::new(
+            lin(w, &join(prefix, "layer1"))?,
+            lin(w, &join(prefix, "layer2"))?,
+            ActivationKind::GeluExact,
+        )))
     }
 
     fn forward(&self, x: &Array) -> Result<Array> {
-        self.proj_out
-            .forward(&gelu_exact(&self.proj_in.forward(x)?)?)
+        self.0.forward(x)
     }
 }
 
@@ -556,7 +548,7 @@ impl Block {
             dim: self.attn1.to_out.base_shape()[0].max(0) as u64,
             heads: heads.max(0) as u64,
             context_tokens: context_tokens.max(0) as u64,
-            ff_hidden: self.ff.proj_in.base_shape()[0].max(0) as u64,
+            ff_hidden: self.ff.0.linear1().base_shape()[0].max(0) as u64,
             query_rows: query_rows.max(0) as u64,
             element_bytes,
             weight_bytes: read_bytes.saturating_add(self.promoted_weight_bytes(element_bytes)),
@@ -615,8 +607,8 @@ impl Block {
                     + dense_weight_elements(&LinearFacts::of(&attn.to_out))
             })
             .sum();
-        let mlp = dense_weight_elements(&LinearFacts::of(&self.ff.proj_in))
-            + dense_weight_elements(&LinearFacts::of(&self.ff.proj_out));
+        let mlp = dense_weight_elements(&LinearFacts::of(self.ff.0.linear1()))
+            + dense_weight_elements(&LinearFacts::of(self.ff.0.linear2()));
         attention.max(mlp).saturating_mul(element_bytes)
     }
 
@@ -800,17 +792,7 @@ impl CosmosDiT {
 
     /// Patchify a `[B, C, 1, Hl, Wl]` latent (`C=17` after mask concat) to `[B, seq, C·ph·pw]`.
     fn patchify(&self, x: &Array) -> Result<Array> {
-        let (pt, ph, pw) = self.cfg.patch_size;
-        let sh = x.shape();
-        let (b, c, t, hl, wl) = (sh[0], sh[1], sh[2], sh[3], sh[4]);
-        let (pt, ph, pw) = (pt as i32, ph as i32, pw as i32);
-        // reshape (B, C, T/pt, pt, Hl/ph, ph, Wl/pw, pw)
-        let x = x.reshape(&[b, c, t / pt, pt, hl / ph, ph, wl / pw, pw])?;
-        // permute (0,2,4,6,1,3,5,7) -> (B, T/pt, Hl/ph, Wl/pw, C, pt, ph, pw)
-        let x = x.transpose_axes(&[0, 2, 4, 6, 1, 3, 5, 7])?;
-        // flatten patch dims -> (B, seq, C*pt*ph*pw)
-        let seq = (t / pt) * (hl / ph) * (wl / pw);
-        Ok(x.reshape(&[b, seq, c * pt * ph * pw])?)
+        Ok(patchify_3d(x, self.cfg.patch_size, PatchOrder::ChannelFirst)?.0)
     }
 
     /// Inverse of [`patchify`] on the `proj_out` output `[B, seq, ph·pw·pt·out_ch]` → `[B, out_ch, 1, Hl, Wl]`.
@@ -986,7 +968,7 @@ impl CosmosDiT {
                 }
                 Ok(hidden)
             },
-            |hidden| Ok(mlx_rs::transforms::eval([hidden])?),
+            mlx_gen::exec_policy::materialize,
         )
     }
 
@@ -1426,8 +1408,8 @@ impl AdaptableHost for Attention {
 impl AdaptableHost for FeedForward {
     fn adaptable_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableLinear> {
         match path {
-            ["layer1"] => Some(&mut self.proj_in),
-            ["layer2"] => Some(&mut self.proj_out),
+            ["layer1"] => Some(self.0.linear1_mut()),
+            ["layer2"] => Some(self.0.linear2_mut()),
             _ => None,
         }
     }
@@ -1626,10 +1608,11 @@ mod structural {
                     norm2: adaln0(),
                     attn2: attn(false),
                     norm3: adaln0(),
-                    ff: FeedForward {
-                        proj_in: ph_lin(),
-                        proj_out: ph_lin(),
-                    },
+                    ff: FeedForward(SharedFeedForward::new(
+                        ph_lin(),
+                        ph_lin(),
+                        ActivationKind::GeluExact,
+                    )),
                 })
                 .collect();
             Self {
@@ -1748,10 +1731,11 @@ pub(crate) mod synthetic {
                     // cross-attn: kv from encoder (text_dim)
                     attn2: r.attn(heads, head_dim, h, text, false),
                     norm3: r.adaln0(h, adaln),
-                    ff: FeedForward {
-                        proj_in: r.lin(ff, h),
-                        proj_out: r.lin(h, ff),
-                    },
+                    ff: FeedForward(SharedFeedForward::new(
+                        r.lin(ff, h),
+                        r.lin(h, ff),
+                        ActivationKind::GeluExact,
+                    )),
                 })
                 .collect();
             Self {

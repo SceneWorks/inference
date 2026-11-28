@@ -12,12 +12,14 @@
 //! perceiver attention factors the scale as `(q·s)@(k·s)`, s=dim_head^-0.25 (≡ scale dim_head^-0.5)
 //! with softmax in f32 — reproduced by MLX SDPA(scale=dim_head^-0.5).
 
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::ops::{broadcast_to, concatenate_axis, matmul, maximum, multiply};
 use mlx_rs::Array;
 
 use mlx_gen::array::scalar;
-use mlx_gen::nn::gelu_exact;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
+use mlx_gen::mlp::{ActivationKind, FeedForward as SharedFeedForward};
+use mlx_gen::norm::LayerNorm;
 use mlx_gen::weights::{join, Weights};
 use mlx_gen::{Error, Result};
 
@@ -156,7 +158,8 @@ impl PerceiverAttention {
         let v = to_heads(&kv_parts[1], n_kv)?;
 
         let scale = (hd as f32).powf(-0.5);
-        let attn = scaled_dot_product_attention(&q, &k, &v, scale, None, None)?;
+        let attn =
+            AttentionOp::attend_bhsd(&q, &k, &v, scale, AttnMask::None, AttnPolicy::dense())?;
         let out = attn
             .transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[b, n_lat, h * hd])?;
@@ -166,27 +169,29 @@ impl PerceiverAttention {
 
 /// FeedForward: `LN → Linear(no bias) → GELU(exact) → Linear(no bias)` (Sequential 0,1,3).
 struct FeedForward {
-    ln_w: Array,
-    ln_b: Array,
-    l1: mlx_gen::adapters::AdaptableLinear,
-    l3: mlx_gen::adapters::AdaptableLinear,
+    ln: LayerNorm,
+    mlp: SharedFeedForward,
 }
 
 impl FeedForward {
     fn from_weights(w: &Weights, p: &str) -> Result<Self> {
         Ok(Self {
-            ln_w: w.require(&join(p, "0.weight"))?.clone(),
-            ln_b: w.require(&join(p, "0.bias"))?.clone(),
-            l1: mlx_gen::quant::lin(w, &join(p, "1"), false, mlx_gen::quant::DEFAULT_GROUP_SIZE)?,
-            l3: mlx_gen::quant::lin(w, &join(p, "3"), false, mlx_gen::quant::DEFAULT_GROUP_SIZE)?,
+            ln: LayerNorm::new(
+                Some(w.require(&join(p, "0.weight"))?.clone()),
+                Some(w.require(&join(p, "0.bias"))?.clone()),
+                EPS,
+            ),
+            mlp: SharedFeedForward::new(
+                mlx_gen::quant::lin(w, &join(p, "1"), false, mlx_gen::quant::DEFAULT_GROUP_SIZE)?,
+                mlx_gen::quant::lin(w, &join(p, "3"), false, mlx_gen::quant::DEFAULT_GROUP_SIZE)?,
+                ActivationKind::GeluExact,
+            ),
         })
     }
 
     fn forward(&self, x: &Array) -> Result<Array> {
-        let h = layer_norm(x, Some(&self.ln_w), Some(&self.ln_b), EPS)?;
-        let h = self.l1.forward(&h)?;
-        let h = gelu_exact(&h)?;
-        self.l3.forward(&h)
+        let h = self.ln.forward(x)?;
+        self.mlp.forward(&h)
     }
 }
 

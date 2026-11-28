@@ -15,7 +15,6 @@
 //! decode, per the repo's full-trajectory chaos note).
 
 use mlx_rs::ops::{add, clip, multiply, subtract};
-use mlx_rs::transforms::eval;
 use mlx_rs::{random, Array};
 
 use mlx_gen::array::scalar;
@@ -23,6 +22,8 @@ use mlx_gen::driver::{
     run_mlx_driver_slices, DriverEvaluationKind, DriverRefusalReasons, DriverRunState,
     DriverStepInfo, DriverSupport, FamilyDriver, SliceInput, SliceSpec, StepHooks,
 };
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::gen_core::{self, BoundaryState, RenderRun};
 use mlx_gen::{CancelFlag, Error, Result};
 
@@ -235,7 +236,7 @@ impl<F: PidVelocityForward> FamilyDriver<Array> for PidSamplerDriver<F> {
             hooks.materialize(&info, &x)?;
             // Materialize this step so a cancel between steps is actually observed (MLX is lazy),
             // and to bound transient peak memory (F-013): the 4-step graph no longer schedules at once.
-            eval([&x]).map_err(Error::from).map_err(core_err)?;
+            MlxExecPolicy::new().materialize(&x).map_err(core_err)?;
             state.record_outer_step(i);
             hooks.emit_progress(&info);
             if self.is_canceled(input.cancel) {

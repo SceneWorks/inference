@@ -133,7 +133,10 @@ pub(crate) fn normalize_fp8(mut source: Weights, what: &str) -> Result<Weights> 
             &scale.as_dtype(Dtype::Float32)?,
         )?
         .as_dtype(Dtype::Bfloat16)?;
-        dense.eval()?;
+        {
+            use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+            mlx_gen::exec_policy::MlxExecPolicy::new().materialize(&dense)?;
+        }
         source.insert(weight_key, dense);
         source.remove(&key);
     }

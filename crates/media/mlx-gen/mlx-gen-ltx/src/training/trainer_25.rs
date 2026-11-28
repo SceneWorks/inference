@@ -72,7 +72,7 @@ impl LtxTrainer {
                     index as u64,
                     depth_frames,
                 )?;
-                eval([&video_context, &audio_context])?;
+                mlx_gen::exec_policy::materialize_all([&video_context, &audio_context])?;
                 cached.push(example);
             }
             if cfg.sample_every > 0 && !cfg.sample_prompts.is_empty() && !req.cancel.is_cancelled()
@@ -89,7 +89,7 @@ impl LtxTrainer {
                         })?,
                         Dtype::Float32,
                     )?;
-                    eval([&video, &audio])?;
+                    mlx_gen::exec_policy::materialize_all([&video, &audio])?;
                     sample_contexts.push((prompt.clone(), video, audio));
                 }
                 let (ids, mask) = tokenizer.encode("", MAX_PROMPT_TOKENS)?;
@@ -103,7 +103,7 @@ impl LtxTrainer {
                     })?,
                     Dtype::Float32,
                 )?;
-                eval([&video, &audio])?;
+                mlx_gen::exec_policy::materialize_all([&video, &audio])?;
                 negative_contexts = Some((video, audio));
             }
         }

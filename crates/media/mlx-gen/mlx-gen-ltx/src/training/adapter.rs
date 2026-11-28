@@ -37,7 +37,7 @@ pub(super) fn build_targets_from_paths(
             &small,
         )?;
         let b = Array::zeros::<f32>(&[out_f, rank])?;
-        eval([&a, &b])?;
+        materialize_all([&a, &b])?;
         params.insert(a_key.clone(), a);
         params.insert(b_key.clone(), b);
         targets.push(LtxLoraTarget {

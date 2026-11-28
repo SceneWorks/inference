@@ -18,9 +18,7 @@
 //! empty) and never placed in the single stream, so the stream's output never reaches the image
 //! velocity — skipping it is the same forward with less work.
 
-use gen_core_flux3::{
-    rope_cos_sin, timestep_freqs, DitConfig, MODES, TIMESTEP_EMBED_DIM, TIMESTEP_MAX_PERIOD,
-};
+use gen_core_flux3::{rope_cos_sin, DitConfig, MODES, TIMESTEP_EMBED_DIM, TIMESTEP_MAX_PERIOD};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 use mlx_rs::{Array, Dtype};
@@ -539,11 +537,11 @@ impl Flux3Dit {
         let scaled = t
             .multiply(Array::from_f32(1000.0).as_dtype(self.compute)?)?
             .as_dtype(Dtype::Float32)?
-            .reshape(&[1, 1])?;
-        let freqs = timestep_freqs(TIMESTEP_EMBED_DIM, TIMESTEP_MAX_PERIOD);
-        let freqs = Array::from_slice(&freqs, &[1, freqs.len() as i32]);
-        let args = scaled.multiply(&freqs)?;
-        Ok(cat(&[&args.cos()?, &args.sin()?], -1)?.as_dtype(self.compute)?)
+            .reshape(&[1])?;
+        let spec = mlx_gen::timestep::SinusoidSpec::diffusers_cos_first()
+            .with_max_period(TIMESTEP_MAX_PERIOD);
+        let emb = mlx_gen::timestep::timestep_sincos_with_spec(&scaled, TIMESTEP_EMBED_DIM, &spec)?;
+        Ok(emb.as_dtype(self.compute)?)
     }
 
     /// `vec[mode]` of one sample: `time_in(emb(t))` plus, for a flow map, `ref_time_in(emb(t_ref))`;

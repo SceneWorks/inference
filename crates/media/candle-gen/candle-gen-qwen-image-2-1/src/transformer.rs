@@ -103,6 +103,8 @@ pub const GLOBAL_ADAPTER_TARGETS: [&str; 8] = [
 
 /// How the attention core's normalisation, rotation and softmax are realised.
 ///
+/// Unified onto the shared Layer Kit II [`candle_gen::op_mode::OpMode`] (`SW-6988`):
+///
 /// * [`Ops::Fused`] — the fused kernels (`rms_norm`, the shared interleaved RoPE,
 ///   `softmax_last_dim`): the render path, byte-for-byte what it has always been on CPU (the RoPE is
 ///   within one product rounding of the former `rope_i` on CUDA, SW-6129).
@@ -110,11 +112,7 @@ pub const GLOBAL_ADAPTER_TARGETS: [&str; 8] = [
 ///   f32-upcast `softmax`): the **training** path (sc-24160). The fused kernels are `CustomOp`s with
 ///   no backward, so a loss built through them cannot reach the adapter factors. The softmax is
 ///   taken in f32 whatever the compute dtype, so a bf16 CUDA run does not exponentiate in bf16.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ops {
-    Fused,
-    Composable,
-}
+pub use candle_gen::op_mode::OpMode as Ops;
 
 /// Composable softmax over the last axis, computed in f32 and cast back.
 fn softmax_f32(x: &Tensor) -> candle_core::Result<Tensor> {
@@ -260,14 +258,7 @@ fn zero_center_rms_norm(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor>
 /// Affine-free LayerNorm over the last axis, computed in f32 (`mlx_rs::fast::layer_norm(x, None,
 /// None, eps)`).
 fn layer_norm(x: &Tensor, eps: f64) -> Result<Tensor> {
-    let dtype = x.dtype();
-    let x32 = x.to_dtype(DType::F32)?;
-    let mean = x32.mean_keepdim(D::Minus1)?;
-    let centred = x32.broadcast_sub(&mean)?;
-    let var = centred.sqr()?.mean_keepdim(D::Minus1)?;
-    Ok(centred
-        .broadcast_div(&(var + eps)?.sqrt()?)?
-        .to_dtype(dtype)?)
+    Ok(candle_gen::norm::layer_norm_no_affine(x, eps)?)
 }
 
 /// `x · (1 + scale)` — upstream's `1 + scale` in the modulation's own dtype.
@@ -353,29 +344,23 @@ fn timestep_sincos(
     max_period: f64,
     device: &Device,
 ) -> Result<Tensor> {
-    let half = dim / 2;
-    let neg_log = -(max_period.ln()) as f32;
-    let denom = half as f32;
-    let n = timesteps.len();
-    let mut out = vec![0f32; n * dim];
-    for (row, &t) in timesteps.iter().enumerate() {
-        for i in 0..half {
-            let a = t * (i as f32 * neg_log / denom).exp();
-            out[row * dim + i] = a.cos();
-            out[row * dim + half + i] = a.sin();
-        }
-    }
-    Ok(Tensor::from_vec(out, (n, dim), device)?)
+    let spec =
+        candle_gen::timestep::SinusoidSpec::diffusers_cos_first().with_max_period(max_period);
+    Ok(
+        candle_gen::timestep::sinusoidal_timestep_embedding_with_spec(
+            timesteps, dim, &spec, device,
+        )?,
+    )
 }
 
 /// SiLU / swish: `x · sigmoid(x)`.
 fn silu(x: &Tensor) -> Result<Tensor> {
-    Ok(candle_gen::candle_nn::ops::silu(x)?)
+    Ok(candle_gen::mlp::silu(x)?)
 }
 
 /// GELU with the tanh approximation — candle's `Tensor::gelu` (`gelu_erf` is the exact one).
 fn gelu_tanh(x: &Tensor) -> Result<Tensor> {
-    Ok(x.gelu()?)
+    Ok(candle_gen::mlp::gelu_tanh(x)?)
 }
 
 /// Block-causal SDPA over `q, k, v: [B, H, S, D]`, returning `[B, H, S, D]`. One call per prefix

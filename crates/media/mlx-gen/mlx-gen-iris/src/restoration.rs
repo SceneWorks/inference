@@ -20,12 +20,12 @@ use gen_core_iris::{
     },
 };
 use gen_core_iris::{IrisConfig, FAMILY};
+use mlx_gen::exec_policy::materialize;
 use mlx_gen::gen_core::CompletedTransform;
 use mlx_gen::{
     gen_core, Error, Image, LoadSpec, Progress, Result, Transform, TransformCapabilities,
     TransformDescriptor, TransformRegistration, TransformRequest,
 };
-use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Dtype};
 
 use crate::dit::{IrisDiT, TextBatch};
@@ -194,7 +194,7 @@ impl IrisRestorer {
         // immediately before the independent native upload; the early check was no reservation.
         crate::stream::before_export_targets(0, prompt.embeddings.len())?;
         let states = Array::from_slice(&prompt.embeddings, &shape);
-        eval([&states])?;
+        materialize(&states)?;
         let memory_strategy = crate::memory_strategy::export_contract(
             gen_core_iris::IrisTask::Restoration,
             spec.precision,
@@ -267,7 +267,7 @@ impl IrisRestorer {
     pub fn velocity(&self, tile: &[f32], height: usize, width: usize) -> Result<Vec<f32>> {
         mlx_gen::ios_quantum::before(quanta::TILE, tile_scratch(tile.len() as u64))?;
         let v = self.velocity_body(tile, height, width)?;
-        eval([&v])?;
+        materialize(&v)?;
         mlx_gen::ios_quantum::finish(quanta::TILE, &[&v])?;
         let n = v.shape().iter().product::<i32>();
         Ok(v.reshape(&[n])?.as_slice::<f32>().to_vec())

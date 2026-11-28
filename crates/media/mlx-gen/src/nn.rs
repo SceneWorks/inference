@@ -1,953 +1,59 @@
 //! Model-agnostic neural-net primitives — the shared `nn` layer of `mlx-gen` core.
 //!
-//! These are the genuinely family-independent leaf ops: dense linear, SiLU, NHWC `conv2d`,
-//! pytorch-compatible `group_norm`, and nearest `upsample`. Model-specific block assemblies
-//! (attention / RoPE / SwiGLU layouts) intentionally stay in their family crates — see
-//! `docs/MODEL_ARCHITECTURE.md` §3.2 ("each family crate owns its blocks"). A primitive
-//! graduates here only once it is provably model-agnostic; we do not lift a block to a shared
-//! abstraction off a single model.
+//! Shared Layer Kit II primitives (`exec_policy`, `norm`, `adaln`, `mlp`, `rope`, `timestep`,
+//! `patchify`) are owned by [`mlx_layers`] (`SW-6987` / `BACK-4`) and re-exported here so every
+//! existing `mlx_gen::nn::*` consumer keeps identical APIs and numerics.
 
-use std::{
-    cell::{Cell, RefCell},
-    collections::HashSet,
-};
+use mlx_rs::ops::{add, addmm, broadcast_to, pad};
+use mlx_rs::Array;
 
-use mlx_rs::error::Exception;
-use mlx_rs::fast::{gelu_tanh_exact, group_norm_affine, layer_norm, silu_exact};
-use mlx_rs::ops::{
-    add, addmm, broadcast_to, conv2d as conv2d_op, conv3d as conv3d_op, conv_general_bias, divide,
-    erf, multiply, pad, power, sigmoid, subtract, tanh,
-};
-use mlx_rs::transforms::compile::{
-    compile, compile_retained, RetainedBinary as MlxRetainedBinary,
-    RetainedSlice as MlxRetainedSlice, RetainedTernary as MlxRetainedTernary,
-    RetainedUnary as MlxRetainedUnary,
-};
-use mlx_rs::{Array, Dtype};
-
-use crate::array::scalar;
 use crate::{Error, Result};
-
-const EXACT_EPILOGUE_FALLBACK_REASON: &str = "unsupported_dtype_shape_or_dispatch";
-
-/// Whether the P3 exact epilogues run for this call. **On by default in production** (sc-18318): this
-/// resolves the [`crate::capability::PipelineCapability::ExactEpilogues`] switch, not a
-/// benchmark-only request. The composed expression is reached only when a benchmark variant omits the
-/// toggle, an explicit [`crate::capability::CapabilityOptOut`] is installed, or the native operation
-/// rejects the concrete dtype/shape/dispatch (which reports a per-operation Fallback receipt).
-fn exact_epilogues_enabled() -> bool {
-    crate::capability::enabled(crate::capability::PipelineCapability::ExactEpilogues)
-}
-
-fn record_exact_epilogue_applied(operation: &'static str) {
-    crate::diagnostics::record_exact_epilogue(
-        operation,
-        crate::diagnostics::ToggleDisposition::Applied,
-        None,
-    );
-}
-
-fn record_exact_epilogue_fallback(operation: &'static str) {
-    crate::diagnostics::record_exact_epilogue(
-        operation,
-        crate::diagnostics::ToggleDisposition::Fallback,
-        Some(EXACT_EPILOGUE_FALLBACK_REASON),
-    );
-}
 
 /// A token-embedding table (`[vocab, hidden]`), dense or group-quantized (Q4/Q8) — re-exported from
 /// [`mlx_layers::quant::TokenEmbedding`] (`SW-6955`).
 pub use mlx_layers::quant::TokenEmbedding;
 
-struct RetainedSignatures {
-    cache_generation: u64,
-    values: HashSet<Vec<(Dtype, usize)>>,
-}
-
-impl RetainedSignatures {
-    fn new() -> Self {
-        Self {
-            cache_generation: mlx_rs::transforms::compile::cache_generation(),
-            values: HashSet::new(),
-        }
-    }
-
-    fn disposition(
-        &mut self,
-        signature: Vec<(Dtype, usize)>,
-    ) -> crate::diagnostics::CompileDisposition {
-        let cache_generation = mlx_rs::transforms::compile::cache_generation();
-        if self.cache_generation != cache_generation {
-            self.values.clear();
-            self.cache_generation = cache_generation;
-        }
-        if self.values.insert(signature) {
-            crate::diagnostics::CompileDisposition::RetainedMiss
-        } else {
-            crate::diagnostics::CompileDisposition::RetainedHit
-        }
-    }
-}
-
-fn record_retained(site: &'static str, disposition: crate::diagnostics::CompileDisposition) {
-    crate::diagnostics::record_compile(site, disposition);
-    crate::diagnostics::record_toggle(
-        crate::diagnostics::RETAINED_COMPILATION,
-        crate::diagnostics::ToggleDisposition::Applied,
-    );
-}
-
-/// A retained unary `mx.compile` handle, shape-polymorphic within each dtype/rank signature.
-#[doc(hidden)]
-pub struct RetainedUnary {
-    compiled: Box<dyn MlxRetainedUnary>,
-    signatures: RetainedSignatures,
-}
-
-impl RetainedUnary {
-    #[doc(hidden)]
-    pub fn new(compiled: Box<dyn MlxRetainedUnary>) -> Self {
-        Self {
-            compiled,
-            signatures: RetainedSignatures::new(),
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn call(&mut self, site: &'static str, x: &Array) -> std::result::Result<Array, Exception> {
-        let signature = vec![(x.dtype(), x.ndim())];
-        let out = self.compiled.call_mut(x)?;
-        record_retained(site, self.signatures.disposition(signature));
-        Ok(out)
-    }
-}
-
-/// A retained two-input `mx.compile` handle, shape-polymorphic within each dtype/rank signature.
-#[doc(hidden)]
-pub struct RetainedBinary {
-    compiled: Box<dyn MlxRetainedBinary>,
-    signatures: RetainedSignatures,
-}
-
-impl RetainedBinary {
-    #[doc(hidden)]
-    pub fn new(compiled: Box<dyn MlxRetainedBinary>) -> Self {
-        Self {
-            compiled,
-            signatures: RetainedSignatures::new(),
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn call(
-        &mut self,
-        site: &'static str,
-        args: (&Array, &Array),
-    ) -> std::result::Result<Array, Exception> {
-        let signature = vec![
-            (args.0.dtype(), args.0.ndim()),
-            (args.1.dtype(), args.1.ndim()),
-        ];
-        let out = self.compiled.call_mut(args)?;
-        record_retained(site, self.signatures.disposition(signature));
-        Ok(out)
-    }
-}
-
-/// A retained three-input `mx.compile` handle, shape-polymorphic within each dtype/rank signature.
-#[doc(hidden)]
-pub struct RetainedTernary {
-    compiled: Box<dyn MlxRetainedTernary>,
-    signatures: RetainedSignatures,
-}
-
-impl RetainedTernary {
-    #[doc(hidden)]
-    pub fn new(compiled: Box<dyn MlxRetainedTernary>) -> Self {
-        Self {
-            compiled,
-            signatures: RetainedSignatures::new(),
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn call(
-        &mut self,
-        site: &'static str,
-        args: (&Array, &Array, &Array),
-    ) -> std::result::Result<Array, Exception> {
-        let signature = vec![
-            (args.0.dtype(), args.0.ndim()),
-            (args.1.dtype(), args.1.ndim()),
-            (args.2.dtype(), args.2.ndim()),
-        ];
-        let out = self.compiled.call_mut(args)?;
-        record_retained(site, self.signatures.disposition(signature));
-        Ok(out)
-    }
-}
-
-/// A retained variadic `mx.compile` handle, shape-polymorphic within each dtype/rank signature.
-#[doc(hidden)]
-pub struct RetainedSlice {
-    compiled: Box<dyn MlxRetainedSlice>,
-    signatures: RetainedSignatures,
-}
-
-impl RetainedSlice {
-    #[doc(hidden)]
-    pub fn new(compiled: Box<dyn MlxRetainedSlice>) -> Self {
-        Self {
-            compiled,
-            signatures: RetainedSignatures::new(),
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn call(
-        &mut self,
-        site: &'static str,
-        args: &[Array],
-    ) -> std::result::Result<Vec<Array>, Exception> {
-        let signature = args.iter().map(|arg| (arg.dtype(), arg.ndim())).collect();
-        let out = self.compiled.call_mut(args)?;
-        record_retained(site, self.signatures.disposition(signature));
-        Ok(out)
-    }
-}
-
-/// Whether retained compilation runs for this call — the predicate every retained call site in this
-/// workspace guards on.
-///
-/// **On by default in production** (sc-18316). This resolves the
-/// [`crate::capability::PipelineCapability::RetainedCompilation`] switch: it is `true` unless a
-/// benchmark variant omits the toggle or an explicit [`crate::capability::CapabilityOptOut`] is
-/// installed. The name predates the promotion — it once meant "a diagnostic scope named this toggle",
-/// which is precisely why every production render used to take the discarded-handle arm — and is kept
-/// only so the family crates' call sites stay untouched.
-#[doc(hidden)]
-pub fn retained_compilation_requested() -> bool {
-    crate::capability::enabled(crate::capability::PipelineCapability::RetainedCompilation)
-}
-
-/// Prime MLX's compiler-cache TLS and its native lifetime token before accessing Rust TLS that owns
-/// retained handles. This makes main-thread and worker-thread teardown ordering safe.
-#[doc(hidden)]
-pub fn prepare_retained_compilation_thread() {
-    mlx_rs::transforms::compile::prepare_retained_compilation_thread();
-}
-
-const TRACE_GATED: usize = 0;
-const TRACE_ROPE_ROTATE: usize = 1;
-const TRACE_MODULATE_MATCHING_ONE: usize = 2;
-const TRACE_MODULATE_F32_ONE: usize = 3;
-const TRACE_GELU_EXACT: usize = 4;
-const TRACE_GELU_QUICK: usize = 5;
-
-const SITE_GATED: &str = "mlx_gen::nn::gated";
-const SITE_ROPE_ROTATE: &str = "mlx_gen::nn::rope_rotate";
-const SITE_MODULATE: &str = "mlx_gen::nn::modulate";
-const SITE_GELU_EXACT: &str = "mlx_gen::nn::gelu_exact";
-const SITE_GELU_QUICK: &str = "mlx_gen::nn::gelu_quick";
-
-#[cfg(test)]
-static COMPILE_TRACE_COUNTS: [std::sync::atomic::AtomicUsize; 6] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 6];
-
-#[inline(always)]
-fn note_compile_trace(index: usize) {
-    #[cfg(test)]
-    COMPILE_TRACE_COUNTS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-    #[cfg(not(test))]
-    let _ = index;
-}
-
-fn gated_impl((x, gate, y): (&Array, &Array, &Array)) -> std::result::Result<Array, Exception> {
-    add(x, &multiply(gate, y)?)
-}
-
-fn compiled_gated(args: (&Array, &Array, &Array)) -> std::result::Result<Array, Exception> {
-    note_compile_trace(TRACE_GATED);
-    gated_impl(args)
-}
-
-/// Provider compiled-glue body: gated residual `x + y·gate` (argument order `(x, y, gate)`). The
-/// fn the LTX and Wan DiTs hand to `mx.compile` / `compile_retained` and run eagerly when the glue
-/// toggle is off — one shared definition so the fused and eager forms cannot drift (sc-27339).
-/// Distinct from this module's private `(x, gate, y)` [`gated`] body, whose operand order differs.
-pub fn gated_residual_impl(
-    (x, y, gate): (&Array, &Array, &Array),
-) -> std::result::Result<Array, Exception> {
-    add(x, &multiply(y, gate)?)
-}
-
-/// Provider compiled-glue body: the tanh-GELU FFN activation, op-for-op the eager tail of
-/// [`gelu_tanh`] (dtype-preserving, f64-host `√(2/π)`, integer-exponent `x³`). The fn the LTX, Wan,
-/// FLUX.1 and Qwen-Image DiTs hand to `mx.compile` / `compile_retained` for their fused FFN
-/// activation, previously a private byte-identical copy in each (sc-27339).
-pub fn gelu_tanh_ffn_impl(x: &Array) -> std::result::Result<Array, Exception> {
-    let dt = x.dtype();
-    let s = |v: f32| -> std::result::Result<Array, Exception> { scalar(v).as_dtype(dt) };
-    let c = (2.0_f64 / std::f64::consts::PI).sqrt() as f32;
-    let x3 = power(x, Array::from_int(3))?;
-    let inner = multiply(&add(x, &multiply(&x3, &s(0.044_715)?)?)?, &s(c)?)?;
-    let gate = add(&tanh(&inner)?, &s(1.0)?)?;
-    multiply(&multiply(x, &s(0.5)?)?, &gate)
-}
-
-/// A provider's three-input compiled-glue body (its adaLN `modulate`), the shape
-/// [`DitCompileGlue`] retains alongside the shared [`gated_residual_impl`] / [`gelu_tanh_ffn_impl`].
-pub type TernaryGlueFn = fn((&Array, &Array, &Array)) -> std::result::Result<Array, Exception>;
-
-/// Retained compiled handles a [`DitGlue`] owns — one per site, per thread.
-#[doc(hidden)]
-pub const DIT_GLUE_RETAINED_HANDLES: usize = 3;
-
-/// The retained handles of one family's adaLN-DiT glue trio: its own `modulate`, plus the shared
-/// gated residual and tanh-GELU FFN bodies.
-#[doc(hidden)]
-pub struct DitCompileGlue {
-    modulate: RetainedTernary,
-    gated: RetainedTernary,
-    gelu_ffn: RetainedUnary,
-}
-
-impl DitCompileGlue {
-    fn new(modulate_impl: TernaryGlueFn) -> Self {
-        Self {
-            modulate: RetainedTernary::new(compile_retained(modulate_impl, true)),
-            gated: RetainedTernary::new(compile_retained(gated_residual_impl, true)),
-            gelu_ffn: RetainedUnary::new(compile_retained(gelu_tanh_ffn_impl, true)),
-        }
-    }
-}
-
-/// The adaLN-DiT compiled-glue trio — `modulate`, gated residual, tanh-GELU FFN activation — with
-/// the retained / one-shot / eager dispatch the LTX and Wan transformers each carried a private copy
-/// of (sc-27339). Each family declares one `static` with its own diagnostic site names, its own
-/// `modulate` body (the one part that genuinely differs: Wan's `m·(1+e_scale)+e_shift` adds an f32
-/// `1`, LTX casts it to `scale`'s dtype) and its own thread-local slot, so the retained handles stay
-/// per family and per thread exactly as before. The compiled bodies, toggles and diagnostics are
-/// unchanged, so every dispatch arm is bit-identical to the per-crate copies.
-pub struct DitGlue {
-    modulate_site: &'static str,
-    gated_site: &'static str,
-    gelu_ffn_site: &'static str,
-    modulate_impl: TernaryGlueFn,
-    slot: &'static std::thread::LocalKey<RefCell<Option<DitCompileGlue>>>,
-}
-
-impl DitGlue {
-    /// `slot` is the family's own `thread_local!` (initially `None`), which owns its retained
-    /// handles.
-    pub const fn new(
-        sites: [&'static str; DIT_GLUE_RETAINED_HANDLES],
-        modulate_impl: TernaryGlueFn,
-        slot: &'static std::thread::LocalKey<RefCell<Option<DitCompileGlue>>>,
-    ) -> Self {
-        let [modulate_site, gated_site, gelu_ffn_site] = sites;
-        Self {
-            modulate_site,
-            gated_site,
-            gelu_ffn_site,
-            modulate_impl,
-            slot,
-        }
-    }
-
-    fn with_retained<T>(
-        &self,
-        f: impl FnOnce(&mut DitCompileGlue) -> std::result::Result<T, Exception>,
-    ) -> std::result::Result<T, Exception> {
-        prepare_retained_compilation_thread();
-        self.slot.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            f(slot.get_or_insert_with(|| DitCompileGlue::new(self.modulate_impl)))
-        })
-    }
-
-    fn ternary(
-        &self,
-        site: &'static str,
-        body: TernaryGlueFn,
-        retained: impl FnOnce(&mut DitCompileGlue) -> &mut RetainedTernary,
-        args: (&Array, &Array, &Array),
-    ) -> Result<Array> {
-        if compile_glue() {
-            if retained_compilation_requested() {
-                Ok(self.with_retained(|compiled| retained(compiled).call(site, args))?)
-            } else {
-                crate::diagnostics::record_compile(
-                    site,
-                    crate::diagnostics::CompileDisposition::OneShot,
-                );
-                Ok(compile(body, true)(args)?)
-            }
-        } else {
-            crate::diagnostics::record_fallback(site, "compiled_glue_disabled");
-            Ok(body(args)?)
-        }
-    }
-
-    /// The family's adaLN `modulate(x, scale, shift)`: one fused kernel when [`compile_glue`] is on.
-    pub fn modulate(&self, x: &Array, scale: &Array, shift: &Array) -> Result<Array> {
-        self.ternary(
-            self.modulate_site,
-            self.modulate_impl,
-            |c| &mut c.modulate,
-            (x, scale, shift),
-        )
-    }
-
-    /// Gated residual `x + y·gate` ([`gated_residual_impl`]): one fused kernel when
-    /// [`compile_glue`] is on.
-    pub fn gated(&self, x: &Array, y: &Array, gate: &Array) -> Result<Array> {
-        self.ternary(
-            self.gated_site,
-            gated_residual_impl,
-            |c| &mut c.gated,
-            (x, y, gate),
-        )
-    }
-
-    /// The tanh-GELU FFN activation ([`gelu_tanh_ffn_impl`]): its ~8 elementwise ops fused into one
-    /// kernel when [`compile_glue`] is on; off ⇒ the eager [`gelu_tanh`], byte-for-byte the same.
-    pub fn gelu_ffn(&self, x: &Array) -> Result<Array> {
-        if !compile_glue() {
-            crate::diagnostics::record_fallback(self.gelu_ffn_site, "compiled_glue_disabled");
-            return gelu_tanh(x);
-        }
-        if retained_compilation_requested() {
-            Ok(self.with_retained(|compiled| compiled.gelu_ffn.call(self.gelu_ffn_site, x))?)
-        } else {
-            crate::diagnostics::record_compile(
-                self.gelu_ffn_site,
-                crate::diagnostics::CompileDisposition::OneShot,
-            );
-            Ok(compile(gelu_tanh_ffn_impl, true)(x)?)
-        }
-    }
-
-    /// Exercise each of this family's retained handles once for the release memory audit.
-    #[doc(hidden)]
-    pub fn exercise_retained_compile_inventory(&self, input: &Array) -> Result<()> {
-        let output = self.with_retained(|compiled| {
-            compiled
-                .modulate
-                .call(self.modulate_site, (input, input, input))
-        })?;
-        output.eval()?;
-        drop(output);
-
-        let output = self.with_retained(|compiled| {
-            compiled.gated.call(self.gated_site, (input, input, input))
-        })?;
-        output.eval()?;
-        drop(output);
-
-        let output =
-            self.with_retained(|compiled| compiled.gelu_ffn.call(self.gelu_ffn_site, input))?;
-        output.eval()?;
-        drop(output);
-        Ok(())
-    }
-}
-
-fn rope_rotate_impl(inp: &[Array]) -> std::result::Result<Vec<Array>, Exception> {
-    let (real, imag, cos, sin) = (&inp[0], &inp[1], &inp[2], &inp[3]);
-    let out_real = subtract(&multiply(real, cos)?, &multiply(imag, sin)?)?;
-    let out_imag = add(&multiply(imag, cos)?, &multiply(real, sin)?)?;
-    Ok(vec![out_real, out_imag])
-}
-
-fn compiled_rope_rotate(inp: &[Array]) -> std::result::Result<Vec<Array>, Exception> {
-    note_compile_trace(TRACE_ROPE_ROTATE);
-    rope_rotate_impl(inp)
-}
-
-/// Provider compiled-glue body: the adaLN affine `norm·(1 + scale) + shift` with the literal `1`
-/// cast to `scale`'s dtype (torch's weak Python `1`, so `1 + scale` rounds in the modulation dtype).
-/// The body [`modulate`]`(.., true)` and [`modulate_eager`]`(.., true)` run, and the one a family
-/// [`DitGlue`] hands to `mx.compile` (LTX) — one definition so the fused and eager forms of every
-/// family cannot drift (SW-6140).
-pub fn modulate_matching_one_impl(
-    (norm, scale, shift): (&Array, &Array, &Array),
-) -> std::result::Result<Array, Exception> {
-    let one = scalar(1.0).as_dtype(scale.dtype())?;
-    add(&multiply(norm, &add(scale, &one)?)?, shift)
-}
-
-fn compiled_modulate_matching_one(
-    args: (&Array, &Array, &Array),
-) -> std::result::Result<Array, Exception> {
-    note_compile_trace(TRACE_MODULATE_MATCHING_ONE);
-    modulate_matching_one_impl(args)
-}
-
-/// Provider compiled-glue body: the adaLN affine `norm·(1 + scale) + shift` with a **strong f32**
-/// literal `1`, so a bf16 `scale` promotes `1 + scale` (and the modulated stream) to f32. The body
-/// [`modulate`]`(.., false)` and [`modulate_eager`]`(.., false)` run, and the one the Wan
-/// [`DitGlue`] and the Qwen-Image block glue hand to `mx.compile` (SW-6140).
-pub fn modulate_f32_one_impl(
-    (norm, scale, shift): (&Array, &Array, &Array),
-) -> std::result::Result<Array, Exception> {
-    add(&multiply(norm, &add(scale, scalar(1.0))?)?, shift)
-}
-
-fn compiled_modulate_f32_one(
-    args: (&Array, &Array, &Array),
-) -> std::result::Result<Array, Exception> {
-    note_compile_trace(TRACE_MODULATE_F32_ONE);
-    modulate_f32_one_impl(args)
-}
-
-fn gelu_exact_impl(x: &Array) -> std::result::Result<Array, Exception> {
-    let dt = x.dtype();
-    let inv_sqrt2 = scalar(std::f64::consts::SQRT_2 as f32).as_dtype(dt)?;
-    let one = scalar(1.0).as_dtype(dt)?;
-    let two = scalar(2.0).as_dtype(dt)?;
-    let inner = erf(&divide(x, &inv_sqrt2)?)?;
-    let gate = add(&one, &inner)?;
-    divide(&multiply(x, &gate)?, &two)
-}
-
-fn compiled_gelu_exact(x: &Array) -> std::result::Result<Array, Exception> {
-    note_compile_trace(TRACE_GELU_EXACT);
-    gelu_exact_impl(x)
-}
-
-fn gelu_quick_impl(x: &Array) -> std::result::Result<Array, Exception> {
-    let c = scalar(1.702).as_dtype(x.dtype())?;
-    multiply(x, &sigmoid(&multiply(x, &c)?)?)
-}
-
-fn compiled_gelu_quick(x: &Array) -> std::result::Result<Array, Exception> {
-    note_compile_trace(TRACE_GELU_QUICK);
-    gelu_quick_impl(x)
-}
-
-/// The six retained `mx.compile` transforms owned by the shared `nn` layer. The graph functions
-/// capture no arrays, so this state retains compiler metadata/kernels but cannot pin request inputs
-/// or outputs.
-struct RetainedCompileGlue {
-    gated: RetainedTernary,
-    rope_rotate: RetainedSlice,
-    modulate_matching_one: RetainedTernary,
-    modulate_f32_one: RetainedTernary,
-    gelu_exact: RetainedUnary,
-    gelu_quick: RetainedUnary,
-}
-
-impl RetainedCompileGlue {
-    fn new() -> Self {
-        Self {
-            gated: RetainedTernary::new(compile_retained(compiled_gated, true)),
-            rope_rotate: RetainedSlice::new(compile_retained(compiled_rope_rotate, true)),
-            // Keep the two dtype policies as distinct graph functions so diagnostics and parity
-            // failures identify the exact literal-`1` policy even though retained handles now own
-            // independent backend identities.
-            modulate_matching_one: RetainedTernary::new(compile_retained(
-                compiled_modulate_matching_one,
-                true,
-            )),
-            modulate_f32_one: RetainedTernary::new(compile_retained(
-                compiled_modulate_f32_one,
-                true,
-            )),
-            gelu_exact: RetainedUnary::new(compile_retained(compiled_gelu_exact, true)),
-            gelu_quick: RetainedUnary::new(compile_retained(compiled_gelu_quick, true)),
-        }
-    }
-}
-
-thread_local! {
-    /// Request/thread-local enablement prevents one concurrent render from changing another's
-    /// numeric path. The production guards wrap synchronous denoise loops, so their request scope
-    /// does not migrate between threads.
-    static COMPILE_GLUE: Cell<bool> = const { Cell::new(false) };
-
-    /// Retained until the owning worker thread exits. This is the narrowest lifecycle available to
-    /// shared leaf helpers without moving model-specific state into core or serializing all renders
-    /// behind one process-global mutex.
-    static RETAINED_COMPILE_GLUE: RefCell<Option<RetainedCompileGlue>> =
-        const { RefCell::new(None) };
-}
-
-fn with_retained_compile_glue<T>(
-    f: impl FnOnce(&mut RetainedCompileGlue) -> std::result::Result<T, Exception>,
-) -> std::result::Result<T, Exception> {
-    prepare_retained_compilation_thread();
-    RETAINED_COMPILE_GLUE.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        f(slot.get_or_insert_with(RetainedCompileGlue::new))
-    })
-}
-
-/// Release this thread's retained handles for the shared `nn` layer.
-///
-/// **Not a per-request hook.** Reuse across requests is the entire point of retained compilation
-/// (sc-18316), so a request scope must not call this on `finish` — doing so restores the per-call
-/// re-trace the story removed. It exists for a worker thread that is shutting down or deliberately
-/// trimming, and for the parity suites that need a cold handle. Each family crate owns its own
-/// handles; this releases only the shared inventory.
-///
-/// Safe to call between glue calls but not from inside one: the handles are borrowed for the duration
-/// of a single synchronous call, which is why no reachable path can re-enter here mid-call.
-pub fn release_retained_compile_glue() {
-    RETAINED_COMPILE_GLUE.with(|slot| *slot.borrow_mut() = None);
-}
-
-/// Whether this thread currently owns retained handles for the shared `nn` layer.
-///
-/// Used by the reachability proofs: a production render that took the retained arm leaves this
-/// `true`, while one that took the one-shot arm cannot.
-pub fn retained_compile_glue_installed() -> bool {
-    RETAINED_COMPILE_GLUE.with(|slot| slot.borrow().is_some())
-}
-
-/// Exercise every retained handle owned by the shared `nn` layer once for the release memory audit.
-#[doc(hidden)]
-pub fn exercise_retained_compile_inventory(input: &Array) -> Result<()> {
-    let output = with_retained_compile_glue(|compiled| {
-        compiled.gated.call(SITE_GATED, (input, input, input))
-    })?;
-    output.eval()?;
-    drop(output);
-
-    let args = [input.clone(), input.clone(), input.clone(), input.clone()];
-    let outputs =
-        with_retained_compile_glue(|compiled| compiled.rope_rotate.call(SITE_ROPE_ROTATE, &args))?;
-    mlx_rs::transforms::eval(outputs.iter())?;
-    drop(outputs);
-    drop(args);
-
-    for one_matches_scale in [true, false] {
-        let output = with_retained_compile_glue(|compiled| {
-            let handle = if one_matches_scale {
-                &mut compiled.modulate_matching_one
-            } else {
-                &mut compiled.modulate_f32_one
-            };
-            handle.call(SITE_MODULATE, (input, input, input))
-        })?;
-        output.eval()?;
-        drop(output);
-    }
-
-    let output =
-        with_retained_compile_glue(|compiled| compiled.gelu_exact.call(SITE_GELU_EXACT, input))?;
-    output.eval()?;
-    drop(output);
-
-    let output =
-        with_retained_compile_glue(|compiled| compiled.gelu_quick.call(SITE_GELU_QUICK, input))?;
-    output.eval()?;
-    drop(output);
-    Ok(())
-}
-
-/// Enable/disable the compiled elementwise glue (sc-2963).
-///
-/// **Request/thread scope (sc-18316):** this changes the numeric path only for work on the current
-/// thread. The production render loops that use this API are synchronous, so a guard cannot migrate
-/// between worker threads and concurrent renders no longer race through one process-global atomic.
-/// In production prefer the RAII [`CompileGlueGuard`] over a bare
-/// `set_compile_glue(true)`: the guard restores the prior value on drop (even on an early `?`), so the
-/// toggle is scoped to the render instead of leaking into later work on the same thread. The raw
-/// setter is for the `compile_parity` / `perf` A/B gates.
-pub fn set_compile_glue(on: bool) {
-    COMPILE_GLUE.set(on);
-}
-
-/// Whether the compiled elementwise glue is currently enabled.
-pub fn compile_glue() -> bool {
-    COMPILE_GLUE.get()
-}
-
-/// RAII guard that enables the compiled elementwise glue for its lifetime and **restores the current
-/// thread's prior `COMPILE_GLUE` value on drop** — even on an early `?` return. This is the one shared
-/// guard the per-family transformers were each hand-rolling (F-007); bind one at the top of a denoise
-/// loop (`let _g = CompileGlueGuard::enable();`) so the setting is scoped to that render and code that
-/// runs afterward — notably the reference-parity gates, which must run eager — sees the prior value.
-#[must_use = "dropping the guard restores the prior compile-glue setting; bind it for the render's lifetime"]
-pub struct CompileGlueGuard {
-    prev: bool,
-}
-
-impl CompileGlueGuard {
-    /// Turn compiled glue on, remembering the prior value to restore on drop.
-    pub fn enable() -> Self {
-        Self {
-            prev: COMPILE_GLUE.replace(true),
-        }
-    }
-}
-
-impl Drop for CompileGlueGuard {
-    fn drop(&mut self) {
-        COMPILE_GLUE.set(self.prev);
-    }
-}
-
-/// Shared f32 tolerance for the compiled-vs-eager elementwise-glue fast paths — the fused tanh-GELU
-/// FFN (over [`gelu_tanh`]), [`silu`], and the family-crate SwiGLU/GELU-FFN wrappers that defer to
-/// them.
-///
-/// These fused kernels are **bit-identical** to their eager core op at fp16/bf16, but under MLX
-/// 0.32.0 the *f32* fusion rounds 1–2 ULP differently from the eager op (epic 12742 pin bump —
-/// sc-12744 measured it, sc-12747 re-baselined it; the prior 0.31.2 pin was 0-ULP). Expressed in f32
-/// ULPs (`f32::EPSILON` = 2⁻²³ ≈ 1.19e-7) and applied **relative** to the reference peak magnitude
-/// (see [`max_rel_diff`]): the observed drift is ≤1 ULP relative (abs `max|Δ|` 2.4e-7…4.8e-7 on the
-/// fixed-seed compiled-glue parity tests), so 4 ULP accepts the harmless rounding with margin while
-/// staying ~1000× under every golden tolerance. A real regression (wrong fusion / scale / transpose)
-/// is O(1e-1) — orders of magnitude above this floor, so it is still caught. fp16/bf16 stay asserted
-/// **exact** (`0.0`) by their guards; only the f32 path uses this tolerance.
-pub const COMPILED_GLUE_F32_ULP_TOL: f32 = 4.0 * f32::EPSILON;
-
-/// Peak **relative** divergence `max|a−b| / max(max|b|, 1e-12)` between two arrays (cast to f32),
-/// as f32 — `0.0` iff bit-identical. Companion to [`COMPILED_GLUE_F32_ULP_TOL`]: the compiled-glue
-/// parity guards compare this against that tolerance at f32 and against `0.0` (exact) at fp16/bf16.
-pub fn max_rel_diff(a: &Array, b: &Array) -> f32 {
-    use mlx_rs::ops::{abs, max};
-    let a = a.as_dtype(Dtype::Float32).unwrap();
-    let b = b.as_dtype(Dtype::Float32).unwrap();
-    let num = max(abs(subtract(&a, &b).unwrap()).unwrap(), None)
-        .unwrap()
-        .item::<f32>();
-    let den = max(abs(&b).unwrap(), None).unwrap().item::<f32>();
-    num / den.max(1e-12)
-}
-
-/// Gated residual `x + gate·y` (`gate` pre-broadcast). One fused kernel when [`compile_glue`] is on;
-/// bit-identical to the eager `add(x, gate·y)`. Shared by the FLUX.1/FLUX.2 MMDiTs (F-101).
-pub fn gated(x: &Array, gate: &Array, y: &Array) -> Result<Array> {
-    if compile_glue() {
-        if retained_compilation_requested() {
-            Ok(with_retained_compile_glue(|compiled| {
-                compiled.gated.call(SITE_GATED, (x, gate, y))
-            })?)
-        } else {
-            crate::diagnostics::record_compile(
-                SITE_GATED,
-                crate::diagnostics::CompileDisposition::OneShot,
-            );
-            Ok(compile(compiled_gated, true)((x, gate, y))?)
-        }
-    } else {
-        crate::diagnostics::record_fallback(SITE_GATED, "compiled_glue_disabled");
-        Ok(gated_impl((x, gate, y))?)
-    }
-}
-
-/// The complex RoPE rotation `(real + imag·i)·(cos + sin·i)` → `(out_real, out_imag)`, in f32. One
-/// fused kernel when [`compile_glue`] is on (vs 6 eager ops). Shared by FLUX.1/FLUX.2 (F-101).
-pub fn rope_rotate(real: &Array, imag: &Array, cos: &Array, sin: &Array) -> Result<(Array, Array)> {
-    let args = [real.clone(), imag.clone(), cos.clone(), sin.clone()];
-    let mut out = if compile_glue() {
-        if retained_compilation_requested() {
-            with_retained_compile_glue(|compiled| {
-                compiled.rope_rotate.call(SITE_ROPE_ROTATE, &args)
-            })?
-        } else {
-            crate::diagnostics::record_compile(
-                SITE_ROPE_ROTATE,
-                crate::diagnostics::CompileDisposition::OneShot,
-            );
-            compile(compiled_rope_rotate, true)(&args)?
-        }
-    } else {
-        crate::diagnostics::record_fallback(SITE_ROPE_ROTATE, "compiled_glue_disabled");
-        rope_rotate_impl(&args)?
-    };
-    let out1 = out.pop().unwrap();
-    let out0 = out.pop().unwrap();
-    Ok((out0, out1))
-}
-
-/// Per-axis RoPE sinusoid table from position ids `[N, n_axes]` (diffusers `FluxPosEmbed` /
-/// `EmbedND`): for each axis `i` with `dim = axes_dim[i]`, `omega = theta^-(2k/dim)`,
-/// `out = ids[:,i]·omega`, then `(cos, sin)`; concatenated across axes on the last dim →
-/// `([N, Σ dim/2], [N, Σ dim/2])`. Shared by FLUX.1 + Chroma (F-015) — both previously open-coded the
-/// **identical** MLX op sequence, so this is bit-exact for both (the host `libm` trig the comment in
-/// each caller warned against is avoided; all trig stays on-device).
-pub fn rope_sincos_from_ids(ids: &Array, axes_dim: &[i32], theta: f32) -> Result<(Array, Array)> {
-    let ids = ids.as_dtype(Dtype::Float32)?;
-    let n = ids.shape()[0];
-    let mut coss = Vec::with_capacity(axes_dim.len());
-    let mut sins = Vec::with_capacity(axes_dim.len());
-    for (a, &dim) in axes_dim.iter().enumerate() {
-        let half = dim / 2;
-        let pos = ids
-            .take_axis(Array::from_int(a as i32), 1)?
-            .reshape(&[n, 1])?; // [N,1]
-        let scale: Vec<f32> = (0..half).map(|k| (2 * k) as f32 / dim as f32).collect();
-        let omega = divide(
-            scalar(1.0),
-            &power(scalar(theta), Array::from_slice(&scale, &[1, half]))?,
-        )?; // [1, half]
-        let out = multiply(&pos, &omega)?; // [N, half]
-        coss.push(out.cos()?);
-        sins.push(out.sin()?);
-    }
-    let cref: Vec<&Array> = coss.iter().collect();
-    let sref: Vec<&Array> = sins.iter().collect();
-    Ok((
-        mlx_rs::ops::concatenate_axis(&cref, 1)?,
-        mlx_rs::ops::concatenate_axis(&sref, 1)?,
-    ))
-}
-
-/// diffusers `get_timestep_embedding(timesteps, dim, flip_sin_to_cos=True, downscale_freq_shift,
-/// max_period)` in f32, returning `[N, dim]` ordered `[cos, sin]` (flip). The exponent is built with
-/// **MLX ops** — `exp((arange·−ln(max_period)) / (half − downscale_freq_shift))` — deliberately *not*
-/// a host `libm` loop: FLUX.1's `_time_proj` parity hinges on this on-device computation (the host
-/// path differs by ~1e-7, which flips a bf16 conditioning ULP that the 57-block joint stack amplifies,
-/// F-016). Shared by FLUX.1 (`downscale_freq_shift = 0`) + Chroma; bit-exact for FLUX.1's prior
-/// open-coded form and within Chroma's parity tolerance for its prior host-f64 form.
-pub fn timestep_sincos(
-    timesteps: &Array,
-    dim: usize,
-    max_period: f64,
-    downscale_freq_shift: f64,
-) -> Result<Array> {
-    let half = (dim / 2) as i32;
-    let neg_log = -(max_period.ln()) as f32;
-    let denom = (half as f64 - downscale_freq_shift) as f32;
-    let arange: Vec<f32> = (0..half).map(|i| i as f32).collect();
-    let exponent = divide(
-        multiply(Array::from_slice(&arange, &[1, half]), scalar(neg_log))?,
-        scalar(denom),
-    )?;
-    let f = exponent.exp()?;
-    let t = timesteps
-        .reshape(&[timesteps.shape()[0], 1])?
-        .as_dtype(Dtype::Float32)?;
-    let emb = multiply(&t, &f)?;
-    Ok(mlx_rs::ops::concatenate_axis(
-        &[&emb.cos()?, &emb.sin()?],
-        1,
-    )?) // flip_sin_to_cos ⇒ [cos, sin]
-}
-
-/// adaLN affine `(1 + scale)·norm + shift` (`scale`/`shift` pre-broadcast). One fused kernel when
-/// [`compile_glue`] is on; bit-identical to the eager affine. Shared by FLUX.1/FLUX.2 (F-101) with
-/// **`one_matches_scale`** carrying each family's deliberate dtype policy for the literal `1`: `true`
-/// casts it to `scale`'s dtype so `1+scale` rounds in bf16 (FLUX.1 — the fork's weak python `1`,
-/// sc-2787); `false` keeps a strong f32 `1` (FLUX.2), promoting the sum to f32.
-pub fn modulate(
-    norm: &Array,
-    scale: &Array,
-    shift: &Array,
-    one_matches_scale: bool,
-) -> Result<Array> {
-    if compile_glue() {
-        if retained_compilation_requested() {
-            if one_matches_scale {
-                Ok(with_retained_compile_glue(|compiled| {
-                    compiled
-                        .modulate_matching_one
-                        .call(SITE_MODULATE, (norm, scale, shift))
-                })?)
-            } else {
-                Ok(with_retained_compile_glue(|compiled| {
-                    compiled
-                        .modulate_f32_one
-                        .call(SITE_MODULATE, (norm, scale, shift))
-                })?)
-            }
-        } else {
-            crate::diagnostics::record_compile(
-                SITE_MODULATE,
-                crate::diagnostics::CompileDisposition::OneShot,
-            );
-            if one_matches_scale {
-                Ok(compile(compiled_modulate_matching_one, true)((
-                    norm, scale, shift,
-                ))?)
-            } else {
-                Ok(compile(compiled_modulate_f32_one, true)((
-                    norm, scale, shift,
-                ))?)
-            }
-        }
-    } else {
-        crate::diagnostics::record_fallback(SITE_MODULATE, "compiled_glue_disabled");
-        if one_matches_scale {
-            Ok(modulate_matching_one_impl((norm, scale, shift))?)
-        } else {
-            Ok(modulate_f32_one_impl((norm, scale, shift))?)
-        }
-    }
-}
-
-/// The **eager** adaLN affine `norm·(1 + scale) + shift`: exactly [`modulate`]'s glue-off arm, but
-/// never routed through `mx.compile` and recording no diagnostics, whatever this thread's
-/// [`compile_glue`] setting. `one_matches_scale` is the same literal-`1` dtype policy as
-/// [`modulate`].
-///
-/// This is the shared form of the private eager `modulate` copies the family crates carried
-/// (SW-6140): a family that never compiled its modulation keeps byte-identical numerics, including
-/// inside another stage's [`CompileGlueGuard`] scope, where routing it through [`modulate`] would
-/// newly fuse an f32 affine (and an `mx.compile` f32 fusion may round differently from the eager
-/// chain — see [`COMPILED_GLUE_F32_ULP_TOL`]). Whether a family later opts its modulation into the
-/// compiled glue is its own measured decision, not a side effect of deduplication.
-pub fn modulate_eager(
-    norm: &Array,
-    scale: &Array,
-    shift: &Array,
-    one_matches_scale: bool,
-) -> Result<Array> {
-    if one_matches_scale {
-        Ok(modulate_matching_one_impl((norm, scale, shift))?)
-    } else {
-        Ok(modulate_f32_one_impl((norm, scale, shift))?)
-    }
-}
-
-/// The eager adaLN-**single** affine `x·scale + shift`, for the families whose modulation table
-/// already carries the full scale (no `1 +`): SeedVR2's `x·(emb_scale + p_scale) + (emb_shift +
-/// p_shift)`. Same eager two-op sequence its private copy ran (SW-6140).
-pub fn scale_shift(x: &Array, scale: &Array, shift: &Array) -> Result<Array> {
-    Ok(add(&multiply(x, scale)?, shift)?)
-}
-
-/// The **eager** complex RoPE rotation `(real + imag·i)·(cos + sin·i)`: exactly [`rope_rotate`]'s
-/// glue-off arm — `real·cos − imag·sin`, `imag·cos + real·sin` — but never compiled and recording
-/// no diagnostics. The shared form of the private eager rotations the family crates carried
-/// (SW-6140); see [`modulate_eager`] for why an eager site does not silently join the glue.
-pub fn rope_rotate_eager(
-    real: &Array,
-    imag: &Array,
-    cos: &Array,
-    sin: &Array,
-) -> Result<(Array, Array)> {
-    let args = [real.clone(), imag.clone(), cos.clone(), sin.clone()];
-    let mut out = rope_rotate_impl(&args)?;
-    let out1 = out.pop().unwrap();
-    let out0 = out.pop().unwrap();
-    Ok((out0, out1))
-}
+// Compiled-glue and retained-handle infrastructure owned by `mlx_layers::exec_policy`.
+pub use mlx_layers::exec_policy::{
+    compile_glue, exercise_retained_compile_inventory, max_rel_diff,
+    prepare_retained_compilation_thread, release_retained_compile_glue,
+    retained_compilation_requested, retained_compile_glue_installed, set_compile_glue,
+    CompileGlueGuard, DitCompileGlue, DitGlue, RetainedBinary, RetainedSlice, RetainedTernary,
+    RetainedUnary, TernaryGlueFn, COMPILED_GLUE_F32_ULP_TOL, DIT_GLUE_RETAINED_HANDLES,
+};
+
+// AdaLN / gated-residual primitives owned by `mlx_layers::adaln`.
+pub use mlx_layers::adaln::{
+    gated, gated_residual_impl, modulate, modulate_eager, modulate_f32_one_impl,
+    modulate_matching_one_impl, scale_shift,
+};
+
+// Activations & SwiGLU MLP owned by `mlx_layers::mlp`.
+pub use mlx_layers::mlp::{gelu_exact, gelu_quick, gelu_tanh, gelu_tanh_ffn_impl, silu, SwiGluMlp};
+
+// Group normalization owned by `mlx_layers::norm`.
+pub use mlx_layers::norm::group_norm;
+
+// RoPE primitives & TextRope owned by `mlx_layers::rope`.
+pub use mlx_layers::rope::{
+    apply_rope_rotate_half_f32, apply_text_rope, rope_rotate, rope_rotate_eager,
+    rope_sincos_from_ids, rotate_half, rotate_pairwise, TextRope,
+};
+
+// Sinusoidal timestep embedding owned by `mlx_layers::timestep`.
+pub use mlx_layers::timestep::timestep_sincos;
+
+// 2-D / 3-D convolutions owned by `mlx_layers::patchify`.
+pub use mlx_layers::patchify::{conv2d_general, conv3d};
 
 /// `y = x · Wᵀ + b` for a stored `[out, in]` weight + bias (PyTorch `nn.Linear` convention).
 ///
-/// FUSED `addmm(bias, x, Wᵀ)` — matching MLX's own `nn.Linear` (and the core `AdaptableLinear`
-/// dense path, sc-2779). A separate `matmul` then `add` double-rounds the bias add in bf16
-/// (~1.4e-3/Linear, compounding over a deep net); `addmm` rounds once. f32-invisible (`addmm ==
-/// matmul+add` bit-for-bit with f32 activations, even over bf16 weights), so this is safe for the
-/// current f32-activation text-encoder consumers (LTX, Qwen) and correct once they go bf16.
+/// FUSED `addmm(bias, x, Wᵀ)` — matching MLX's own `nn.Linear` (and `AdaptableLinear`, sc-2779).
 pub fn linear(x: &Array, w: &Array, b: &Array) -> Result<Array> {
     Ok(addmm(b, x, w.t(), 1.0, 1.0)?)
 }
 
 /// `y = x · Wᵀ (+ b)` that keeps full FP32 accumulation for FP32 operands on every Metal family.
-///
-/// F32 storage alone is not a precision policy: on NAX hardware MLX may run an ordinary F32
-/// `addmm` / `matmul` as a TF32 GEMM (10 fraction bits). Projecting each row as an independent
-/// column vector (`W @ x[..., :, None]`) keeps the dispatcher at N=1, which selects the
-/// float-accumulating GEMV on both older Metal and NAX. `W` broadcasts over the leading axes as a
-/// view; it is not replicated per row, and the output has the same shape and bytes as [`linear`].
-/// The bias, when given, is a separate add after the projection.
 pub fn linear_precise(x: &Array, w: &Array, b: Option<&Array>) -> Result<Array> {
     let y = w.matmul(&x.expand_dims(-1)?)?.squeeze_axes(&[-1])?;
     Ok(match b {
@@ -957,10 +63,7 @@ pub fn linear_precise(x: &Array, w: &Array, b: Option<&Array>) -> Result<Array> 
 }
 
 /// Affine Q4/Q8 matmul over an already-packed `[out, in]` weight, with an optional dense output
-/// bias. With P3 selected, the biased case first attempts the strict exact native epilogue. Any
-/// unsupported dtype, shape, group size, or Metal dispatcher executes the original
-/// `quantized_matmul` then `add` expression and emits a truthful per-operation fallback receipt.
-/// Biasless paths are not a P3 composition and remain a plain quantized matmul.
+/// bias.
 #[allow(clippy::too_many_arguments)]
 pub fn quantized_matmul_with_bias(
     x: &Array,
@@ -983,255 +86,16 @@ pub fn quantized_matmul_with_bias(
     )
 }
 
-/// SiLU / swish activation: `x · sigmoid(x)`.
-pub fn silu(x: &Array) -> Result<Array> {
-    if exact_epilogues_enabled() {
-        match silu_exact(x) {
-            Ok(y) => {
-                record_exact_epilogue_applied(crate::diagnostics::EXACT_SILU);
-                return Ok(y);
-            }
-            Err(_) => record_exact_epilogue_fallback(crate::diagnostics::EXACT_SILU),
-        }
-    }
-    Ok(multiply(x, &sigmoid(x)?)?)
-}
-
-/// GELU tanh approximation — `0.5·x·(1 + tanh(√(2/π)·(x + 0.044715·x³)))` — **dtype-preserving**
-/// and **bit-exact** to MLX-Python's `nn.GELU(approx="tanh")` / `mx.nn.gelu_approx`.
-///
-/// Two traps this avoids, both latent in f32 and surfacing only on a bf16 FFN path (sc-2779):
-///   1. **Scalar dtype.** MLX weak-casts its python-float constants to the *input* dtype, so a
-///      bf16 input computes in bf16. `mlx_rs::nn::gelu_approximate` (and any `scalar(..)`-based
-///      hand-roll) uses f32 constants, which promote a bf16 input to f32 — a ~2.4e-3 mismatch
-///      vs the golden. We cast every constant to `x.dtype()` so bf16 stays bf16 and f32 stays f32.
-///   2. **The `√(2/π)` constant.** `mlx_rs::nn::gelu_approximate` builds it with an f32 MLX `sqrt`
-///      op (1 ULP off MLX-Python's f64-host `math.sqrt`); over a deep f32 path that 1-ULP seed
-///      amplifies (Wan UMT5: ~5e-7 → ~1e-3 over 24 layers — see [[mlx-rs-gelu-approx-f64-constant]]).
-///      We compute it in f64 on the host, then cast.
-///
-/// Result: the f32 path is bit-exact to the reference and a bf16 input is preserved in bf16.
-/// Shared across the family crates' tanh-approx FFNs (Wan today; Qwen/FLUX/FLUX.2/Z-Image as their
-/// forwards move f32→bf16, sc-2718–2721). `x³` via integer-exponent `power`, as MLX does.
-pub fn gelu_tanh(x: &Array) -> Result<Array> {
-    if exact_epilogues_enabled() {
-        match gelu_tanh_exact(x) {
-            Ok(y) => {
-                record_exact_epilogue_applied(crate::diagnostics::EXACT_GELU_TANH);
-                return Ok(y);
-            }
-            Err(_) => record_exact_epilogue_fallback(crate::diagnostics::EXACT_GELU_TANH),
-        }
-    }
-    let dt = x.dtype();
-    let s = |v: f32| -> Result<Array> { Ok(scalar(v).as_dtype(dt)?) };
-    let c = (2.0_f64 / std::f64::consts::PI).sqrt() as f32;
-    let x3 = power(x, Array::from_int(3))?;
-    let inner = multiply(&add(x, &multiply(&x3, &s(0.044_715)?)?)?, &s(c)?)?;
-    let gate = add(&tanh(&inner)?, &s(1.0)?)?;
-    Ok(multiply(&multiply(x, &s(0.5)?)?, &gate)?)
-}
-
-/// Exact GELU — `x · (1 + erf(x/√2)) / 2` — **dtype-preserving** and **byte-identical to MLX-Python's
-/// `nn.gelu`** (the activation in the SDXL GEGLU FFN — `y_a · gelu(y_b)`).
-///
-/// Two things are required to match the reference bit-for-bit, both fp16-only traps (f32-invisible):
-///   1. **Dtype-weak constants.** Each python-float constant is cast to `x.dtype()` so an f16 input
-///      stays f16. `mlx_rs::nn::gelu` builds `1/√2` / `2` as f32 *arrays* (`array!(2f32.sqrt())`),
-///      which promote an f16 input to f32 — the silent f16→f32 leak that made the SDXL fp16 U-Net run
-///      (and return) f32 (sc-2721). `√2` is taken in f64 (python `math.sqrt(2)`) before the cast.
-///   2. **`mx.compile`.** MLX-Python decorates `nn.gelu` with `@mx.compile`; the fused kernel rounds
-///      fp16 differently from the same ops run unfused (a 1-ULP/elem gap — measured as the *sole*
-///      SDXL fp16 U-Net divergence: replacing the reference's compiled gelu with an unfused literal
-///      reproduces the 57.7%-byte-exact / 5.3e-4 gap exactly). Compiling the identical graph here
-///      reproduces the fused rounding → bit-exact. f32-safe: an f32 input is unchanged either way.
-pub fn gelu_exact(x: &Array) -> Result<Array> {
-    if retained_compilation_requested() {
-        Ok(with_retained_compile_glue(|compiled| {
-            compiled.gelu_exact.call(SITE_GELU_EXACT, x)
-        })?)
-    } else {
-        crate::diagnostics::record_compile(
-            SITE_GELU_EXACT,
-            crate::diagnostics::CompileDisposition::OneShot,
-        );
-        Ok(compile(compiled_gelu_exact, true)(x)?)
-    }
-}
-
-/// Fast-approx GELU ("quick_gelu") — `x · sigmoid(1.702·x)` — **byte-identical to MLX-Python's
-/// `nn.gelu_fast_approx`** (the CLIP-L / `quick_gelu` activation). Same two requirements as
-/// [`gelu_exact`]: the `1.702` constant is weak-cast to `x.dtype()` (an f32 scalar would promote an
-/// f16 input to f32), and the graph is `mx.compile`'d so the fused fp16 rounding matches the
-/// reference. f32-safe (no-op cast, fusion numerically identical).
-pub fn gelu_quick(x: &Array) -> Result<Array> {
-    if retained_compilation_requested() {
-        Ok(with_retained_compile_glue(|compiled| {
-            compiled.gelu_quick.call(SITE_GELU_QUICK, x)
-        })?)
-    } else {
-        crate::diagnostics::record_compile(
-            SITE_GELU_QUICK,
-            crate::diagnostics::CompileDisposition::OneShot,
-        );
-        Ok(compile(compiled_gelu_quick, true)(x)?)
-    }
-}
-
 /// 2-D conv over NHWC `x` with an mlx `[out, kH, kW, in]` weight (+ optional bias).
 pub fn conv2d(x: &Array, w: &Array, b: Option<&Array>, stride: i32, padding: i32) -> Result<Array> {
-    conv2d_general(x, w, b, (stride, stride), (padding, padding), (1, 1), 1)
-}
-
-/// General 2-D channels-last convolution used by the remaining grouped/dilated call sites. The P3
-/// native operation deliberately rejects grouped, Winograd, and unfold/explicit-GEMM dispatches;
-/// those cases preserve the composed `conv2d` then `add` path and report Fallback.
-#[allow(clippy::too_many_arguments)]
-pub fn conv2d_general(
-    x: &Array,
-    w: &Array,
-    b: Option<&Array>,
-    stride: (i32, i32),
-    padding: (i32, i32),
-    dilation: (i32, i32),
-    groups: i32,
-) -> Result<Array> {
-    if let Some(b) = b {
-        if exact_epilogues_enabled() {
-            match conv_general_bias(
-                x,
-                w,
-                b,
-                &[stride.0, stride.1][..],
-                &[padding.0, padding.1][..],
-                &[dilation.0, dilation.1][..],
-                &[1, 1][..],
-                groups,
-                false,
-            ) {
-                Ok(y) => {
-                    record_exact_epilogue_applied(crate::diagnostics::EXACT_CONV2D_BIAS);
-                    return Ok(y);
-                }
-                Err(_) => record_exact_epilogue_fallback(crate::diagnostics::EXACT_CONV2D_BIAS),
-            }
-        }
-    }
-
-    let y = conv2d_op(x, w, stride, padding, dilation, groups)?;
-    match b {
-        Some(b) => Ok(add(&y, b)?),
-        None => Ok(y),
-    }
-}
-
-/// 3-D conv over NDHWC `x` with an mlx `[out, kD, kH, kW, in]` weight (+ optional bias).
-/// `stride`/`padding` are per-axis `(depth, height, width)`. Qwen's causal-Conv3d VAE applies
-/// its asymmetric temporal padding manually and calls this with `padding (0, 0, 0)`; future
-/// video families (Wan2.2 / LTX) reuse it directly — hence it lives in shared core `nn`.
-pub fn conv3d(
-    x: &Array,
-    w: &Array,
-    b: Option<&Array>,
-    stride: (i32, i32, i32),
-    padding: (i32, i32, i32),
-) -> Result<Array> {
-    if let Some(b) = b {
-        if exact_epilogues_enabled() {
-            match conv_general_bias(
-                x,
-                w,
-                b,
-                &[stride.0, stride.1, stride.2][..],
-                &[padding.0, padding.1, padding.2][..],
-                &[1, 1, 1][..],
-                &[1, 1, 1][..],
-                1,
-                false,
-            ) {
-                Ok(y) => {
-                    record_exact_epilogue_applied(crate::diagnostics::EXACT_CONV3D_BIAS);
-                    return Ok(y);
-                }
-                Err(_) => record_exact_epilogue_fallback(crate::diagnostics::EXACT_CONV3D_BIAS),
-            }
-        }
-    }
-
-    let y = conv3d_op(x, w, stride, padding, (1, 1, 1), 1)?;
-    match b {
-        Some(b) => Ok(add(&y, b)?),
-        None => Ok(y),
-    }
-}
-
-/// PyTorch-compatible group normalization over NHWC `x` (`weight`/`bias` are per-channel).
-/// Mirrors mlx-rs `GroupNorm::pytorch_group_norm` + affine: split channels into `num_groups`,
-/// layer-norm each group, then scale/shift by `weight`/`bias`.
-pub fn group_norm(
-    x: &Array,
-    weight: &Array,
-    bias: &Array,
-    num_groups: i32,
-    eps: f32,
-) -> Result<Array> {
-    let sh = x.shape();
-    // Shared pub primitive: all current callers satisfy the rank/group contract, but a malformed
-    // caller would panic on the `sh[1..sh.len()-1]` slice (rank<2) or divide-by-zero / mis-group on
-    // `dims / num_groups`. Reject those with a typed error instead (F-041).
-    if sh.len() < 2 {
-        return Err(Error::Msg(format!(
-            "group_norm: expected a rank>=2 tensor, got shape {sh:?}"
-        )));
-    }
-    let batch = sh[0];
-    let dims = sh[sh.len() - 1];
-    let rest = &sh[1..sh.len() - 1];
-    if num_groups <= 0 || dims % num_groups != 0 {
-        return Err(Error::Msg(format!(
-            "group_norm: channel count {dims} not divisible by num_groups {num_groups}"
-        )));
-    }
-    let group_size = dims / num_groups;
-
-    if exact_epilogues_enabled() {
-        // sc-18316: the native epilogue reads `x` as if it were row-contiguous. Handed a strided
-        // view it silently returns wrong values — no error, no fallback receipt. The standard VAE
-        // pattern `x_nchw.transpose_axes(&[0, 2, 3, 1])` is exactly such a view, and it corrupted the
-        // Z-Image mid-block attention by 1.4e-1 against a fork golden the composed path tracks to
-        // 3.2e-4 (`mlx-gen-z-image/tests/vae_submodules.rs::vae_attention_matches_fork`, and
-        // `channel_strided_group_norm_is_exact` below).
-        //
-        // This cannot be guarded by inspecting `x.strides()`: an unscheduled array carries only
-        // *provisional* contiguity metadata, which is precisely how the native dispatcher is misled
-        // in the first place. Normalize the layout instead and let MLX decide at evaluation time
-        // whether a copy is required. On an already-contiguous input this is two metadata-only
-        // reshapes; on a strided one it is the same materialization the composed path's first
-        // `reshape` performs anyway, so the fused path is never the more expensive of the two.
-        let contiguous_x = crate::array::contiguous(x)?;
-        match group_norm_affine(&contiguous_x, weight, bias, num_groups, eps) {
-            Ok(y) => {
-                record_exact_epilogue_applied(crate::diagnostics::EXACT_GROUP_NORM_AFFINE);
-                return Ok(y);
-            }
-            Err(_) => record_exact_epilogue_fallback(crate::diagnostics::EXACT_GROUP_NORM_AFFINE),
-        }
-    }
-
-    let g = x
-        .reshape(&[batch, -1, num_groups, group_size])?
-        .transpose_axes(&[0, 2, 1, 3])?
-        .reshape(&[batch, num_groups, -1])?;
-    let g = layer_norm(&g, None, None, eps)?;
-    let g = g
-        .reshape(&[batch, num_groups, -1, group_size])?
-        .transpose_axes(&[0, 2, 1, 3])?;
-
-    let mut shape = vec![batch];
-    shape.extend_from_slice(rest);
-    shape.push(dims);
-    let normed = g.reshape(&shape)?;
-    Ok(add(&multiply(&normed, weight)?, bias)?)
+    mlx_layers::patchify::conv2d(
+        x,
+        w,
+        b,
+        stride,
+        padding,
+        mlx_layers::patchify::ConvLayout::Nhwc,
+    )
 }
 
 /// Nearest-neighbor upsample of NHWC `x` by `scale` (broadcast + reshape).
@@ -1248,205 +112,22 @@ pub fn upsample_nearest(x: &Array, scale: i32) -> Result<Array> {
     Ok(bc.reshape(&[b, h * scale, w * scale, c])?)
 }
 
-/// Rotary position embedding for **text encoders** — the HF "half-split" convention (distinct from
-/// the DiT's interleaved RoPE, which stays family-owned). Port of the fork's `RotaryEmbedding`:
-/// `inv_freq = 1/θ^(arange(0,dim,2)/dim)`; `freqs = outer(arange(seq), inv_freq)`;
-/// `emb = concat([freqs, freqs])`; `cos/sin = cos/sin(emb)[None]`. Shared by the Z-Image and
-/// Qwen-Image text encoders, which use the identical layout (the second-family trigger for lifting
-/// this to core — F-006).
-pub struct TextRope {
-    inv_freq: Vec<f32>,
-    dim: i32,
-}
-
-impl TextRope {
-    /// `dim` = head_dim, `theta` = rope base (1e6 for both Z-Image and Qwen-Image).
-    pub fn new(dim: i32, theta: f32) -> Self {
-        let half = (dim / 2) as usize;
-        let inv_freq = (0..half)
-            .map(|i| 1.0 / theta.powf((2 * i) as f32 / dim as f32))
-            .collect();
-        Self { inv_freq, dim }
-    }
-
-    /// Returns `(cos, sin)`, each `[1, seq_len, dim]`, for positions `0..seq_len`.
-    pub fn forward(&self, seq_len: i32) -> Result<(Array, Array)> {
-        self.forward_offset(seq_len, 0)
-    }
-
-    /// Returns `(cos, sin)`, each `[1, q_len, dim]`, for the absolute positions
-    /// `offset..offset+q_len`. The autoregressive-decode companion to [`forward`](Self::forward)
-    /// (`offset == 0` is exactly `forward`): a KV-cached generate step embeds `q_len` fresh queries
-    /// sitting at positions `offset..` over the cached keys, so it needs the RoPE table at those
-    /// absolute positions, not `0..q_len`. Mirrors the per-step `Llama3Rope::forward(seq_len, offset)`
-    /// the caption decoders use.
-    pub fn forward_offset(&self, q_len: i32, offset: i32) -> Result<(Array, Array)> {
-        let half = self.inv_freq.len();
-        // freqs[s, j] = (offset + s) * inv_freq[j]  → [q_len, half]
-        let mut freqs = Vec::with_capacity(q_len as usize * half);
-        for s in 0..q_len {
-            let pos = (offset + s) as f32;
-            for &f in &self.inv_freq {
-                freqs.push(pos * f);
-            }
-        }
-        let freqs = Array::from_slice(&freqs, &[q_len, half as i32]);
-        // emb = concat([freqs, freqs], -1) → [q_len, dim]
-        let emb = mlx_rs::ops::concatenate_axis(&[&freqs, &freqs], 1)?;
-        let cos = mlx_rs::ops::cos(&emb)?.reshape(&[1, q_len, self.dim])?;
-        let sin = mlx_rs::ops::sin(&emb)?.reshape(&[1, q_len, self.dim])?;
-        Ok((cos, sin))
-    }
-}
-
-/// HF **half-split** RoPE apply: `x·cos + rotate_half(x)·sin`, where `rotate_half([x1, x2]) =
-/// [-x2, x1]` splits `x` on the head dim. `x` is `[b, s, heads, head_dim]`; `cos`/`sin` are
-/// `[1, s, head_dim]` (from [`TextRope::forward`]) and broadcast over the head axis (2). This is the
-/// GQA text-encoder RoPE convention (distinct from the DiT's interleaved rotation); shared by the
-/// Qwen-Image and Krea Qwen3-VL text-encoder attentions, which open-coded the identical op sequence
-/// (F-078).
-pub fn apply_text_rope(x: &Array, cos: &Array, sin: &Array) -> Result<Array> {
-    let cos = cos.expand_dims(2)?; // [1,s,1,hd]
-    let sin = sin.expand_dims(2)?;
-    let parts = mlx_rs::ops::split(x, 2, 3)?; // halves along the head dim
-    let rot = mlx_rs::ops::concatenate_axis(&[&parts[1].negative()?, &parts[0]], 3)?;
-    Ok(add(&multiply(x, &cos)?, &multiply(&rot, &sin)?)?)
-}
-
-/// HF **half-split** (NeoX) `rotate_half` on the **last** axis: `cat(-x[d/2:], x[:d/2])`, i.e.
-/// `[x1, x2] → [-x2, x1]`. Rank-agnostic. NOT the interleaved-pair rotation (seedvr2's DiT, PuLID's
-/// EVA-CLIP `rotate_half_interleaved`) — those are a different op. Shared by the bernini / boogu /
-/// pid / Qwen-style vision RoPEs that open-coded the identical `split` + `negative` + `concatenate`
-/// sequence (sc-27441).
-pub fn rotate_half(x: &Array) -> Result<Array> {
-    let ax = x.ndim() as i32 - 1;
-    let parts = mlx_rs::ops::split(x, 2, ax)?;
-    Ok(mlx_rs::ops::concatenate_axis(
-        &[&parts[1].negative()?, &parts[0]],
-        ax,
-    )?)
-}
-
-/// The **adjacent-pair** (interleaved, GPT-J) `rotate_pairwise` on the last axis: lanes
-/// `(x[2i], x[2i+1]) → (−x[2i+1], x[2i])`. Rank-agnostic. The rotation partner of a full-width,
-/// repeat-interleaved `(cos, sin)` table (`x·cos + rotate_pairwise(x)·sin`) — the SAM3, SeedVR2 and
-/// PuLID EVA-CLIP form, each of which open-coded it (SW-6140); see
-/// [`RopeStyle::InterleavedFull`](crate::qkv::RopeStyle::InterleavedFull). NOT [`rotate_half`],
-/// whose partner is lane `i + d/2`.
-pub fn rotate_pairwise(x: &Array) -> Result<Array> {
-    let sh = x.shape().to_vec();
-    let last = *sh
-        .last()
-        .ok_or_else(|| Error::Msg("nn::rotate_pairwise needs a rank >= 1 input".to_string()))?;
-    let mut paired: Vec<i32> = sh[..sh.len() - 1].to_vec();
-    paired.push(last / 2);
-    paired.push(2);
-    let xr = x.reshape(&paired)?; // [.., d/2, 2]
-    let axis = (paired.len() - 1) as i32;
-    let lanes = mlx_rs::ops::split(&xr, 2, axis)?; // even = [.., d/2, 1], odd = [.., d/2, 1]
-    let rotated = mlx_rs::ops::concatenate_axis(&[&lanes[1].negative()?, &lanes[0]], axis)?;
-    Ok(rotated.reshape(&sh)?)
-}
-
-/// Vision-tower half-split RoPE computed **in f32** and cast back to `x`'s dtype:
-/// `x·cos + rotate_half(x)·sin`. `x` is `[heads, seq, head_dim]`; `cos`/`sin` are `[seq, head_dim]`
-/// and broadcast over the head axis. The exact op sequence of the Qwen2.5-VL (qwen-image) and
-/// Pixtral (flux2) vision attentions, which each carried a private copy (sc-27431).
-pub fn apply_rope_rotate_half_f32(x: &Array, cos: &Array, sin: &Array) -> Result<Array> {
-    let orig = x.dtype();
-    let xf = x.as_dtype(Dtype::Float32)?;
-    let cos = cos.expand_dims(0)?.as_dtype(Dtype::Float32)?; // [1, seq, hd]
-    let sin = sin.expand_dims(0)?.as_dtype(Dtype::Float32)?;
-    let rotated = rotate_half(&xf)?;
-    let out = add(&multiply(&xf, &cos)?, &multiply(&rotated, &sin)?)?;
-    Ok(out.as_dtype(orig)?)
-}
-
-/// Bias-free **SwiGLU** feed-forward `down(silu(gate(x)) · up(x))` over three
-/// [`AdaptableLinear`](crate::adapters::AdaptableLinear)s — the Qwen/Qwen3(-VL) text-encoder MLP the
-/// z-image, krea, boogu, ideogram and mage text encoders each re-declared (sc-27326). The provider
-/// loads the projections through its own seam (packed-detect vs dense, its group size) and picks the
-/// forward that matches its parity regime: [`forward`](Self::forward) (activation-dtype matmuls) or
-/// [`forward_upcast`](Self::forward_upcast). Same op sequence as each prior copy.
-pub struct SwiGluMlp {
-    gate: crate::adapters::AdaptableLinear,
-    up: crate::adapters::AdaptableLinear,
-    down: crate::adapters::AdaptableLinear,
-}
-
-impl SwiGluMlp {
-    /// Assemble from already-loaded `gate_proj` / `up_proj` / `down_proj`.
-    pub fn new(
-        gate: crate::adapters::AdaptableLinear,
-        up: crate::adapters::AdaptableLinear,
-        down: crate::adapters::AdaptableLinear,
-    ) -> Self {
-        Self { gate, up, down }
-    }
-
-    /// `down(silu(gate(x)) · up(x))` with each projection's plain
-    /// [`forward`](crate::adapters::AdaptableLinear::forward).
-    pub fn forward(&self, x: &Array) -> Result<Array> {
-        let gated = multiply(&silu(&self.gate.forward(x)?)?, &self.up.forward(x)?)?;
-        self.down.forward(&gated)
-    }
-
-    /// As [`forward`](Self::forward), through each projection's
-    /// [`forward_upcast`](crate::adapters::AdaptableLinear::forward_upcast).
-    pub fn forward_upcast(&self, x: &Array) -> Result<Array> {
-        let gated = multiply(
-            &silu(&self.gate.forward_upcast(x)?)?,
-            &self.up.forward_upcast(x)?,
-        )?;
-        self.down.forward_upcast(&gated)
-    }
-
-    /// Quantize all three projections to `bits` at `group_size` (`None` = the default 64).
-    pub fn quantize(&mut self, bits: i32, group_size: Option<i32>) -> Result<()> {
-        for lin in [&mut self.gate, &mut self.up, &mut self.down] {
-            lin.quantize(bits, group_size)?;
-        }
-        Ok(())
-    }
-
-    /// The three projections, in `gate, up, down` order.
-    pub fn projections(&self) -> [&crate::adapters::AdaptableLinear; 3] {
-        [&self.gate, &self.up, &self.down]
-    }
-
-    /// Materialize the three projections' (lazy) weights.
-    pub fn materialize_weights(&self) -> Result<()> {
-        for lin in self.projections() {
-            lin.materialize_weights()?;
-        }
-        Ok(())
-    }
-}
-
-/// Grouped-query-attention key/value expansion: `[b, s, hkv, hd]` → `[b, s, hkv·groups, hd]`,
-/// repeating each kv head `groups` times consecutively (`repeat_interleave` over the head axis,
-/// matching `mx.repeat(x, groups, axis=2)` / torch `enable_gqa`). `groups == 1` is the identity.
-/// Shared by the Qwen-Image / Krea text-encoder attentions and the Krea DiT (F-078).
+/// Grouped-query-attention key/value expansion: `[b, s, hkv, hd]` → `[b, s, hkv·groups, hd]`.
 pub fn repeat_kv(x: &Array, groups: i32) -> Result<Array> {
     if groups == 1 {
         return Ok(x.clone());
     }
     let sh = x.shape();
     let (b, s, hkv, hd) = (sh[0], sh[1], sh[2], sh[3]);
-    let x = x.expand_dims(3)?; // [b,s,hkv,1,hd]
+    let x = x.expand_dims(3)?;
     let x = broadcast_to(&x, &[b, s, hkv, groups, hd])?;
     Ok(x.reshape(&[b, s, hkv * groups, hd])?)
 }
 
-/// Additive attention mask `[b, 1, s, s]` for a **causal** LM: `0` where a query may attend (the key
-/// is at or before the query position **and** is not padding per `attention_mask` `[b, s]` of 0/1),
-/// `-inf` otherwise. Built on the host from the i32 attention mask, mirroring the fork's
-/// `causal & key_padding` mask assembly. Shared by the Qwen3-VL text encoders (boogu/ideogram).
+/// Additive attention mask `[b, 1, s, s]` for a causal LM.
 pub fn build_mask(attention_mask: &Array, b: i32, s: i32) -> Result<Array> {
     let am = crate::array::host_i32(attention_mask)?;
     let (b, s) = (b as usize, s as usize);
-    // F-061: `am[bi*s + j]` indexes this caller-supplied slice against the independent `b`/`s` params;
-    // a mask shorter than `b*s` (a provider bug) would otherwise panic (process abort) in shared core.
     if am.len() != b * s {
         return Err(Error::Msg(format!(
             "build_mask: attention_mask has {} elements, expected b*s = {}*{} = {}",
@@ -1471,12 +152,9 @@ pub fn build_mask(attention_mask: &Array, b: i32, s: i32) -> Result<Array> {
 }
 
 /// Partition NHWC `x` into `window`×`window` windows along H/W, zero-padding to a multiple of
-/// `window`. Returns the `[-1, window, window, c]` windows plus the padded `(hp, wp)`; the inverse is
-/// [`window_unpartition`]. Shared by the SAM2/SAM3 vision trunks' windowed-attention blocks (6940).
+/// `window`.
 pub fn window_partition(x: &Array, window: i32) -> Result<(Array, (i32, i32))> {
     let sh = x.shape();
-    // F-062: mirror the F-041 sibling guards (`upsample_nearest`/`group_norm`). A non-NHWC input
-    // panics on `sh[1..4]`; `window <= 0` divides by zero in the pad/reshape math below.
     if sh.len() != 4 {
         return Err(Error::Msg(format!(
             "window_partition: expected an NHWC (rank 4) tensor, got shape {sh:?}"
@@ -1503,8 +181,7 @@ pub fn window_partition(x: &Array, window: i32) -> Result<(Array, (i32, i32))> {
     Ok((windows, (hp, wp)))
 }
 
-/// Inverse of [`window_partition`]: stitch the `[-1, window, window, c]` windows back to
-/// `[b, h, w, c]`, cropping the window padding `(hp, wp)` back to the unpadded `hw = (h, w)`.
+/// Inverse of [`window_partition`].
 pub fn window_unpartition(
     windows: &Array,
     window: i32,
@@ -1513,8 +190,6 @@ pub fn window_unpartition(
 ) -> Result<Array> {
     let (hp, wp) = pad_hw;
     let (h, w) = hw;
-    // F-062: `window <= 0` divides by zero below, and a degenerate `pad_hw` (`hp*wp < window²`) makes
-    // `num_per_image == 0` → a second divide-by-zero on `windows.shape()[0] / num_per_image`.
     if window <= 0 {
         return Err(Error::Msg(format!(
             "window_unpartition: window must be > 0, got {window}"
@@ -1543,10 +218,25 @@ pub fn window_unpartition(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::array::scalar;
     use crate::diagnostics::{self, DiagnosticCounter, ToggleDisposition, EXACT_EPILOGUES};
+    use mlx_layers::exec_policy::{
+        all_compile_trace_counts, compile_trace_count, reset_compile_trace_counts, SITE_GATED,
+        SITE_GELU_EXACT, SITE_GELU_QUICK, SITE_MODULATE, SITE_ROPE_ROTATE, TRACE_GATED,
+        TRACE_GELU_EXACT,
+    };
+    use mlx_layers::rope::rope_rotate_impl;
+    use mlx_rs::error::Exception;
     use mlx_rs::ops::indexing::{IndexOp, IntoStrideBy};
-    use mlx_rs::ops::{abs, array_eq, max, quantize, subtract};
+    use mlx_rs::ops::{abs, array_eq, max, multiply, power, quantize, subtract, tanh};
+    use mlx_rs::transforms::compile::compile;
     use mlx_rs::Dtype;
+
+    const EXACT_EPILOGUE_FALLBACK_REASON: &str = "unsupported_dtype_shape_or_dispatch";
+
+    fn exact_epilogues_enabled() -> bool {
+        crate::capability::enabled(crate::capability::PipelineCapability::ExactEpilogues)
+    }
 
     /// sc-27453: the Wan / Z-Image / Qwen-Image RoPE glue computed the imaginary part as
     /// `real·sin + imag·cos`, core [`rope_rotate`] as `imag·cos + real·sin`. IEEE addition is
@@ -1855,10 +545,9 @@ mod tests {
         use crate::diagnostics::{
             self, CompileDisposition, DiagnosticCounter, ToggleDisposition, RETAINED_COMPILATION,
         };
-        use std::sync::atomic::Ordering;
         let _counts = hold_compile_trace_counts();
 
-        RETAINED_COMPILE_GLUE.with(|slot| *slot.borrow_mut() = None);
+        release_retained_compile_glue();
         set_compile_glue(true);
 
         let x = Array::from_slice(&[1.0f32, -2.0, 3.0, 0.5], &[1, 1, 4]);
@@ -1891,9 +580,7 @@ mod tests {
             )
         };
         release_retained_compile_glue();
-        for count in &COMPILE_TRACE_COUNTS {
-            count.store(0, Ordering::Relaxed);
-        }
+        reset_compile_trace_counts();
 
         let scope = diagnostics::begin_request_with_toggles(
             "retained-shared-nn",
@@ -1987,9 +674,7 @@ mod tests {
                 count: 12,
             }
         )));
-        assert!(COMPILE_TRACE_COUNTS
-            .iter()
-            .all(|count| count.load(Ordering::Relaxed) == 1));
+        assert!(all_compile_trace_counts().iter().all(|&count| count == 1));
 
         // Finishing diagnostics must not drop the retained handle. The same dtype at a new shape is
         // a shapeless-cache hit in the next request; a genuinely new dtype signature is a miss.
@@ -2036,7 +721,7 @@ mod tests {
             }
         )));
         assert_eq!(
-            COMPILE_TRACE_COUNTS[TRACE_GATED].load(Ordering::Relaxed),
+            compile_trace_count(TRACE_GATED),
             2,
             "only the new dtype signature should retrace"
         );
@@ -2101,7 +786,7 @@ mod tests {
         )));
 
         set_compile_glue(false);
-        RETAINED_COMPILE_GLUE.with(|slot| *slot.borrow_mut() = None);
+        release_retained_compile_glue();
     }
 
     #[test]
@@ -2112,7 +797,7 @@ mod tests {
         use mlx_rs::ops::ones;
 
         set_compile_glue(false);
-        RETAINED_COMPILE_GLUE.with(|slot| *slot.borrow_mut() = None);
+        release_retained_compile_glue();
         clear_cache();
         let baseline_active = get_active_memory();
 
@@ -2148,7 +833,7 @@ mod tests {
             "clear_cache must release allocator cache"
         );
 
-        RETAINED_COMPILE_GLUE.with(|slot| *slot.borrow_mut() = None);
+        release_retained_compile_glue();
         clear_cache();
         let released_active = get_active_memory();
         let released_cache = get_cache_memory();
@@ -2973,7 +1658,6 @@ mod tests {
     #[test]
     fn production_default_reaches_the_retained_arm_with_no_diagnostic_scope() {
         use crate::capability::{CapabilityOptOut, PipelineCapability};
-        use std::sync::atomic::Ordering;
         let _counts = hold_compile_trace_counts();
 
         const CALLS: usize = 4;
@@ -2982,11 +1666,9 @@ mod tests {
         let y = patterned(&[2, 3, 8], false);
         let reset = || {
             release_retained_compile_glue();
-            for count in &COMPILE_TRACE_COUNTS {
-                count.store(0, Ordering::Relaxed);
-            }
+            reset_compile_trace_counts();
         };
-        let traces = |index: usize| COMPILE_TRACE_COUNTS[index].load(Ordering::Relaxed);
+        let traces = compile_trace_count;
 
         // The production denoise loops bind exactly this guard and install no diagnostic scope.
         let _glue = CompileGlueGuard::enable();

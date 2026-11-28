@@ -1,5 +1,6 @@
 use super::*;
 use mlx_rs::ops::subtract;
+use mlx_rs::transforms::eval;
 use std::collections::HashMap;
 pub(super) fn fixture(name: &str) -> serde_json::Value {
     serde_json::from_str(match name{"ordinary"=>include_str!("../../../../../contracts/gen-core/tests/fixtures/moss_image/tiny_author/fixture.json"),_=>include_str!("../../../../../contracts/gen-core/tests/fixtures/moss_image/tiny_author/dmd_fixture.json")}).unwrap()

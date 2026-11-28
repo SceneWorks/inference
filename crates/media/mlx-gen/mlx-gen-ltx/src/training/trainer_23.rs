@@ -103,7 +103,7 @@ impl LtxTrainer {
                 )?;
                 let (ids, mask) = tok.encode(&item.caption, MAX_PROMPT_TOKENS)?;
                 let ctx = to_dtype(&te.encode(&ids, &mask)?, Dtype::Float32)?; // (1, L, 4096)
-                eval([&ctx])?;
+                materialize(&ctx)?;
                 for (clean, mask_weight) in encode_bucket_latents(
                     &edges,
                     |edge| {
@@ -125,7 +125,7 @@ impl LtxTrainer {
                 for prompt in cfg.sample_prompts.iter().take(SAMPLE_PROMPT_CAP) {
                     let (ids, mask) = tok.encode(prompt, MAX_PROMPT_TOKENS)?;
                     let ctx = to_dtype(&te.encode(&ids, &mask)?, Dtype::Float32)?;
-                    eval([&ctx])?;
+                    materialize(&ctx)?;
                     sample_ctxs.push((prompt.clone(), ctx));
                 }
             }
@@ -521,7 +521,7 @@ pub(super) fn encode_bucket_latents(
                 .map(|w| flatten_latent(&w))
                 .transpose()?;
             let clean = flatten_latent(&latent)?;
-            eval(std::iter::once(&clean).chain(weight.as_ref()))?;
+            materialize_all(std::iter::once(&clean).chain(weight.as_ref()))?;
             Ok((clean, weight))
         })
         .collect()

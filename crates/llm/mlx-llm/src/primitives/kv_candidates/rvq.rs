@@ -346,8 +346,12 @@ impl CompressedKvCandidate for RvqKvCandidate {
             Array::from_slice(&self.values.stage2, &value_shape),
             Array::from_slice(&self.values.norms, &norm_shape),
         ];
-        for array in arrays.iter().chain(&self.constants) {
-            array.eval()?;
+        {
+            use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+            let policy = mlx_layers::exec_policy::MlxExecPolicy::new();
+            for array in arrays.iter().chain(&self.constants) {
+                policy.materialize(array)?;
+            }
         }
         self.device = Some(RvqDevice { arrays });
         Ok(())

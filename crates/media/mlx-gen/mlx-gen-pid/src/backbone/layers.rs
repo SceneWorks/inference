@@ -3,12 +3,14 @@
 //! position table, and the unfold/fold patchify pair. Faithful port of the `modules.py` /
 //! `pixeldit_c2i.py` blocks merged into `pixeldit_official.py`.
 
-use mlx_rs::fast::rms_norm;
-use mlx_rs::ops::{concatenate_axis, multiply};
-use mlx_rs::{Array, Dtype};
+use mlx_rs::Array;
 
 use mlx_gen::adapters::AdaptableLinear;
-use mlx_gen::nn::{gelu_exact, silu};
+use mlx_gen::mlp::{ActivationKind, FeedForward as SharedFeedForward, SwiGluMlp};
+use mlx_gen::nn::silu;
+use mlx_gen::norm::rms_norm_f32;
+use mlx_gen::patchify::{patchify_2d, PatchOrder};
+use mlx_gen::timestep::{timestep_sincos_with_spec, SinusoidSpec};
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
 
@@ -33,50 +35,41 @@ pub fn lin(w: &Weights, prefix: &str) -> Result<AdaptableLinear> {
 /// bf16 decode (a bf16-internal reduction drifts over the stack's ~60 norms), and a no-op on the f32
 /// fixtures. We upcast x + weight to f32, normalize, and cast back to the input dtype.
 pub fn rms(x: &Array, w: &Array) -> Result<Array> {
-    let xf = x.as_dtype(Dtype::Float32)?;
-    let wf = w.as_dtype(Dtype::Float32)?;
-    Ok(rms_norm(&xf, &wf, RMS_EPS)?.as_dtype(x.dtype())?)
+    rms_norm_f32(x, w, RMS_EPS)
 }
 
 /// SwiGLU `FeedForward`: `w2(silu(w1(x)) · w3(x))`. Inner width = `int(2·(dim·mlp_ratio)/3)` is
 /// baked into the loaded weight shapes; all three projections are bias-less.
-pub struct FeedForward {
-    w1: AdaptableLinear,
-    w2: AdaptableLinear,
-    w3: AdaptableLinear,
-}
+pub struct FeedForward(SwiGluMlp);
 
 impl FeedForward {
     pub fn from_weights(w: &Weights, prefix: &str) -> Result<Self> {
-        Ok(Self {
-            w1: lin(w, &format!("{prefix}.w1"))?,
-            w2: lin(w, &format!("{prefix}.w2"))?,
-            w3: lin(w, &format!("{prefix}.w3"))?,
-        })
+        Ok(Self(SwiGluMlp::new(
+            lin(w, &format!("{prefix}.w1"))?,
+            lin(w, &format!("{prefix}.w3"))?,
+            lin(w, &format!("{prefix}.w2"))?,
+        )))
     }
 
     pub fn forward(&self, x: &Array) -> Result<Array> {
-        let gate = silu(&self.w1.forward(x)?)?;
-        self.w2.forward(&multiply(&gate, &self.w3.forward(x)?)?)
+        self.0.forward(x)
     }
 }
 
 /// `MLP`: `fc2(gelu(fc1(x)))` with exact (erf) GELU and biased projections (pixel-stream FFN).
-pub struct Mlp {
-    fc1: AdaptableLinear,
-    fc2: AdaptableLinear,
-}
+pub struct Mlp(SharedFeedForward);
 
 impl Mlp {
     pub fn from_weights(w: &Weights, prefix: &str) -> Result<Self> {
-        Ok(Self {
-            fc1: lin(w, &format!("{prefix}.fc1"))?,
-            fc2: lin(w, &format!("{prefix}.fc2"))?,
-        })
+        Ok(Self(SharedFeedForward::new(
+            lin(w, &format!("{prefix}.fc1"))?,
+            lin(w, &format!("{prefix}.fc2"))?,
+            ActivationKind::GeluExact,
+        )))
     }
 
     pub fn forward(&self, x: &Array) -> Result<Array> {
-        self.fc2.forward(&gelu_exact(&self.fc1.forward(x)?)?)
+        self.0.forward(x)
     }
 }
 
@@ -108,16 +101,8 @@ impl TimestepConditioner {
 /// `concat([cos(t·freqs), sin(t·freqs)])`, `freqs[i] = exp(-ln(max_period)·i/half)`, `half = dim/2`.
 /// `t`: `[N]` → `[N, dim]` (dim even, so no zero-pad branch). cos-then-sin, matching the reference.
 pub fn timestep_embedding(t: &Array, dim: i32, max_period: f32) -> Result<Array> {
-    let half = (dim / 2) as usize;
-    let lp = (max_period as f64).ln();
-    let freqs: Vec<f32> = (0..half)
-        .map(|i| (-lp * i as f64 / half as f64).exp() as f32)
-        .collect();
-    let freqs = Array::from_slice(&freqs, &[1, half as i32]);
-    let n = t.shape()[0];
-    let t = t.reshape(&[n, 1])?;
-    let args = multiply(&t, &freqs)?;
-    Ok(concatenate_axis(&[&args.cos()?, &args.sin()?], 1)?)
+    let spec = SinusoidSpec::host_f64_freqs().with_max_period(f64::from(max_period));
+    timestep_sincos_with_spec(t, dim as usize, &spec)
 }
 
 /// `PatchTokenEmbedder`: a Linear `proj` with an optional trailing RMSNorm. `s_embedder` has no
@@ -239,12 +224,7 @@ pub fn sincos_2d_pos(embed_dim: i32, h: i32, w: i32) -> Array {
 /// `F.unfold(x, kernel=p, stride=p).transpose(1,2)`: `[B, C, H, W]` → `[B, L, C·p²]`, patch order
 /// row-major over `(Hs, Ws)` with `Ws` fastest, inner flatten `(C, pH, pW)` C-outermost.
 pub fn unfold_patches(x: &Array, patch: i32) -> Result<Array> {
-    let sh = x.shape();
-    let (b, c, h, w) = (sh[0], sh[1], sh[2], sh[3]);
-    let (hs, ws) = (h / patch, w / patch);
-    Ok(x.reshape(&[b, c, hs, patch, ws, patch])?
-        .transpose_axes(&[0, 2, 4, 1, 3, 5])?
-        .reshape(&[b, hs * ws, c * patch * patch])?)
+    patchify_2d(x, patch as usize, PatchOrder::ChannelFirst)
 }
 
 /// Inverse of [`unfold_patches`] for the final fold: `[B, C, P², L]` → `[B, C, H, W]` (non-overlapping

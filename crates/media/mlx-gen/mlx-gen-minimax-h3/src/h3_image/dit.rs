@@ -543,7 +543,7 @@ fn project_modulation(
                 )
             })?;
             let norm_out = dit.projections.norm_out.modulation(&temb)?;
-            mlx_rs::transforms::eval([&norm_out.shift, &norm_out.scale, &temb])?;
+            mlx_gen::exec_policy::materialize_all([&norm_out.shift, &norm_out.scale, &temb])?;
             UnverifiedSources::verify(&mut dit.unverified.body)?;
             Ok(Modulation {
                 cache,
@@ -557,10 +557,10 @@ fn project_modulation(
                 .projections
                 .time_embedder
                 .forward(schedule.distinct_timesteps())?;
-            mlx_rs::transforms::eval([&temb])?;
+            mlx_gen::exec_policy::materialize(&temb)?;
             let cache = precompute_adaln_windowed(&stream, plan, cancel, schedule, &temb)?;
             let norm_out = dit.projections.norm_out.modulation(&temb)?;
-            mlx_rs::transforms::eval([&norm_out.shift, &norm_out.scale])?;
+            mlx_gen::exec_policy::materialize_all([&norm_out.shift, &norm_out.scale])?;
             // Nothing was released, because nothing was ever resident.
             Ok(Modulation {
                 cache,
@@ -974,7 +974,7 @@ impl ImageDenoiser {
                     // LOAD-BEARING: the carried activation references this window's weights until it
                     // is forced (H3's `run_windowed_stack` measured 8.0 MiB with against 238.4 MiB
                     // without).
-                    |hidden: &Array| mlx_rs::transforms::eval([hidden]).map_err(Into::into),
+                    |hidden: &Array| mlx_gen::exec_policy::materialize(hidden),
                 )?,
                 _ => return Err(Error::Msg(
                     "minimax-h3-image dit: the block window and the DiT's residency disagree — a \

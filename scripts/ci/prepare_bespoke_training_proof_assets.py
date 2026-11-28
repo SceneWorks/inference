@@ -15,6 +15,7 @@ import sys
 from pathlib import Path, PureWindowsPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts.ci.dev_host_layout import is_job_parent  # noqa: E402
 from scripts.ci.proof_asset_snapshots import Input, manifest_bindings, manifest_keys, materialize  # noqa: E402
 
 ANIMA = Input("anima-base-train-proof", "split_files")
@@ -81,8 +82,7 @@ def owned_runtime_root(identity: str, environ: dict | None = None) -> Path:
     run = env["GITHUB_RUN_ID"] + "-" + env["GITHUB_RUN_ATTEMPT"]
     if not re.fullmatch(r"[0-9]+-[0-9]+", run): raise ValueError("invalid runner run identity")
     work = Path(env["DEV_HOST_JOB_ROOT"])
-    parent = Path(env["DEV_HOST_ROOT"]) / "t"
-    if work.is_symlink() or work.resolve().parent != parent.resolve() or not re.fullmatch(r"[a-f0-9]{8}", work.name):
+    if work.is_symlink() or not is_job_parent(Path(env["DEV_HOST_ROOT"]).resolve(), work.resolve().parent) or not re.fullmatch(r"[a-f0-9]{8}", work.name):
         raise ValueError("bespoke runtime must be in a dev-host t/ entry")
     owner = json.loads((work / ".actions-owner.json").read_text(encoding="utf-8"))
     for field, key in (("repository", "GITHUB_REPOSITORY"), ("run", "GITHUB_RUN_ID"), ("attempt", "GITHUB_RUN_ATTEMPT"), ("job", "GITHUB_JOB"), ("runner", "RUNNER_NAME")):

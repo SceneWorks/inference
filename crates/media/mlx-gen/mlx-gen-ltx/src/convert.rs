@@ -46,10 +46,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use mlx_gen::exec_policy::materialize_all;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 use mlx_rs::ops::quantize;
-use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Dtype};
 
 /// The reference `_quantize_ltx_predicate`: a transformer Linear is Q4-quantized iff its weight key
@@ -412,7 +412,7 @@ fn cast_floats_bf16(map: &mut HashMap<String, Array>) -> Result<()> {
 /// Materialize then write a component weight map to `dir/<name>.safetensors`.
 fn save_component(dir: &Path, name: &str, weights: &HashMap<String, Array>) -> Result<()> {
     let arrays: Vec<&Array> = weights.values().collect();
-    eval(arrays)?;
+    materialize_all(arrays)?;
     Array::save_safetensors(
         weights.iter().map(|(k, v)| (k.as_str(), v)),
         None::<&HashMap<String, String>>,

@@ -17,91 +17,11 @@
 //! grounded edit encode stays byte-for-byte what it was. The per-crate encoders keep their own
 //! architecture-specific `MROPE_SECTION` / `mrope_section` value and pass it in.
 
-use candle_core::{DType, Device, Result, Tensor};
-use candle_nn::rotary_emb::rope;
+use candle_core::{Device, Result, Tensor};
 
-/// HF half-split RoPE table (θ over `head_dim`), built once for the max sequence length (f32). The
-/// plain 1-D RoPE the **text** path uses (Qwen3-VL's MRoPE sections all index the same sequential text
-/// position when there are no image tokens).
-#[derive(Debug, Clone)]
-pub struct Rotary {
-    cos: Tensor,
-    sin: Tensor,
-}
-
-impl Rotary {
-    /// Build the `cos`/`sin` tables `[max_seq, head_dim/2]` (f32) for sequential positions `0..max_seq`.
-    pub fn new(head_dim: usize, theta: f32, max_seq: usize, device: &Device) -> Result<Self> {
-        let inv_freq: Vec<f32> = (0..head_dim)
-            .step_by(2)
-            .map(|i| 1f32 / theta.powf(i as f32 / head_dim as f32))
-            .collect();
-        let n = inv_freq.len();
-        let inv_freq = Tensor::from_vec(inv_freq, (1, n), device)?;
-        let t = Tensor::arange(0u32, max_seq as u32, device)?
-            .to_dtype(DType::F32)?
-            .reshape((max_seq, 1))?;
-        let freqs = t.matmul(&inv_freq)?; // (max_seq, head_dim/2)
-        Ok(Self {
-            cos: freqs.cos()?,
-            sin: freqs.sin()?,
-        })
-    }
-
-    /// Wrap tables a tower builds its own way (a different `inv_freq` precision, YaRN scaling, …) so it
-    /// shares [`Self::apply`] / [`Self::apply_at`] (sc-27284). `cos`/`sin` are `[max_seq, head_dim/2]`.
-    pub fn from_tables(cos: Tensor, sin: Tensor) -> Self {
-        Self { cos, sin }
-    }
-
-    /// The plain 1-D RoPE `(cos, sin)` `[seq, head_dim/2]` for the text path (sequential positions).
-    pub fn text(&self, seq: usize) -> Result<(Tensor, Tensor)> {
-        Ok((self.cos.narrow(0, 0, seq)?, self.sin.narrow(0, 0, seq)?))
-    }
-
-    /// Cast both tables to `dtype` (computed in f32 first, so the cast is the only rounding) — for a
-    /// tower whose rope kernel wants the compute dtype throughout (sc-27284).
-    pub fn to_dtype(&self, dtype: DType) -> Result<Self> {
-        Ok(Self {
-            cos: self.cos.to_dtype(dtype)?,
-            sin: self.sin.to_dtype(dtype)?,
-        })
-    }
-
-    /// Move both tables to `device` (a CPU-staged quantize path).
-    pub fn to_device(&self, device: &Device) -> Result<Self> {
-        Ok(Self {
-            cos: self.cos.to_device(device)?,
-            sin: self.sin.to_device(device)?,
-        })
-    }
-
-    /// The device the tables live on.
-    pub fn device(&self) -> &Device {
-        self.cos.device()
-    }
-
-    /// Rows of the precomputed tables — the max sequence length this table was sized for.
-    pub fn max_seq(&self) -> Result<usize> {
-        self.cos.dim(0)
-    }
-
-    /// Rotate `q`/`k` (`[B, H, S, D]`) at sequential positions `0..S` with candle's half-split `rope`.
-    pub fn apply(&self, q: &Tensor, k: &Tensor) -> Result<(Tensor, Tensor)> {
-        self.apply_at(q, k, 0)
-    }
-
-    /// [`Self::apply`] at positions `offset..offset + S` (an incremental decode step).
-    pub fn apply_at(&self, q: &Tensor, k: &Tensor, offset: usize) -> Result<(Tensor, Tensor)> {
-        let seq = q.dim(2)?;
-        let cos = self.cos.narrow(0, offset, seq)?;
-        let sin = self.sin.narrow(0, offset, seq)?;
-        Ok((
-            rope(&q.contiguous()?, &cos, &sin)?,
-            rope(&k.contiguous()?, &cos, &sin)?,
-        ))
-    }
-}
+/// HF half-split RoPE table (θ over `head_dim`), built once for the max sequence length (f32).
+/// Delegated to [`candle_layers::rope::TextRope`] (`SW-6987` / `BACK-4`).
+pub use candle_layers::rope::{mrope_cos_sin, mrope_positions, Rotary};
 
 /// The GQA key/value broadcast the Qwen3-VL text tower's attention needs (32 query / 8 kv heads),
 /// re-exported from its shared home in [`crate::attention`] (sc-27283).
@@ -142,86 +62,6 @@ pub fn image_blocks(ids: &[u32], image_token_id: u32) -> Vec<(usize, usize)> {
         }
     }
     blocks
-}
-
-/// Vision spatial merge — the LM sees one token per `merge²` patches (Qwen3-VL `spatial_merge_size`).
-const SPATIAL_MERGE: i64 = 2;
-
-/// 3-D MRoPE positions per token (mirrors `get_rope_index` + `get_vision_position_ids`): text tokens
-/// advance `(i, i, i)`; the k-th image block (at running offset `cur`) takes `grids[k] = [t, h, w]`,
-/// gets `t = cur`, `h = cur + row`, `w = cur + col` over its `(h/merge)×(w/merge)` merged grid, then
-/// advances `cur += max(h, w) / merge`. Multiple image blocks consume `grids` in order.
-pub fn mrope_positions(
-    ids: &[u32],
-    image_token_id: u32,
-    grids: &[[i32; 3]],
-) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
-    let (mut pt, mut ph, mut pw) = (Vec::new(), Vec::new(), Vec::new());
-    let mut cur = 0i64;
-    let mut i = 0usize;
-    let mut img_k = 0usize;
-    while i < ids.len() {
-        if ids[i] == image_token_id {
-            let g = grids[img_k];
-            let (llm_h, llm_w) = (g[1] as i64 / SPATIAL_MERGE, g[2] as i64 / SPATIAL_MERGE);
-            let step = (g[1].max(g[2]) as i64) / SPATIAL_MERGE;
-            for idx in 0..(llm_h * llm_w) {
-                pt.push(cur);
-                ph.push(cur + idx / llm_w);
-                pw.push(cur + idx % llm_w);
-            }
-            cur += step;
-            i += (llm_h * llm_w) as usize;
-            img_k += 1;
-        } else {
-            pt.push(cur);
-            ph.push(cur);
-            pw.push(cur);
-            cur += 1;
-            i += 1;
-        }
-    }
-    (pt, ph, pw)
-}
-
-/// Build the interleaved-MRoPE `cos`/`sin` `[s, head_dim/2]` (f32) for the image-grounded path. Each of
-/// the `head_dim/2` frequencies takes its position from the T/H/W axis per the Qwen3-VL interleave:
-/// within the first `mrope_section[1]·3` indices, `j%3==1 → H`, `j%3==2 → W`, else `T` (the tail stays
-/// `T`). `mrope_section` is the per-axis (T/H/W) frequency counts over `head_dim/2` (`[24, 20, 20]` for
-/// both Boogu and Krea); each provider threads its own config value so a future divergence stays local.
-pub fn mrope_cos_sin(
-    head_dim: usize,
-    mrope_section: [usize; 3],
-    rope_theta: f32,
-    pt: &[i64],
-    ph: &[i64],
-    pw: &[i64],
-    device: &Device,
-) -> Result<(Tensor, Tensor)> {
-    let s = pt.len();
-    let hd = head_dim;
-    let half = hd / 2;
-    let sec_h = mrope_section[1] * 3;
-    let sec_w = mrope_section[2] * 3;
-    let inv: Vec<f32> = (0..half)
-        .map(|j| (rope_theta as f64).powf(-(2.0 * j as f64) / hd as f64) as f32)
-        .collect();
-
-    let mut freqs = vec![0f32; s * half];
-    for (i, ((&t, &h), &w)) in pt.iter().zip(ph).zip(pw).enumerate() {
-        for j in 0..half {
-            let pos = if j < sec_h && j % 3 == 1 {
-                h
-            } else if j < sec_w && j % 3 == 2 {
-                w
-            } else {
-                t
-            };
-            freqs[i * half + j] = pos as f32 * inv[j];
-        }
-    }
-    let freqs = Tensor::from_vec(freqs, (s, half), device)?;
-    Ok((freqs.cos()?, freqs.sin()?))
 }
 
 /// Additive causal mask `[B, 1, S, S]` (f32): `0` where query `i` may attend key `j` (`j ≤ i`),

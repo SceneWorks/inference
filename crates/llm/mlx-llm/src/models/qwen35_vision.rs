@@ -380,7 +380,10 @@ impl Qwen35VisionModel {
         w.verify_accessed_gpu_view()?;
         // The patch kernel is the tower's one derived array (a channels-last kernel is
         // transposed into a contiguous copy); it exists before a request needs it (sc-24446).
-        model.patch_embed.weight.eval()?;
+        {
+            use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+            mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&model.patch_embed.weight)?;
+        }
         Ok(model)
     }
 
@@ -428,7 +431,10 @@ impl Qwen35VisionModel {
             if self.frozen_hf_bf16 {
                 // Release each block's attention and FFN scratch before the
                 // next block on full-resolution product images.
-                hs.eval()?;
+                {
+                    use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+                    mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&hs)?;
+                }
             }
             if let Some(tap) = cfg
                 .deepstack_visual_indexes

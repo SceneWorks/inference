@@ -21,6 +21,7 @@
 //! [`crate::transformer::Flux2ControlBranch`] for the hint-injection forward.
 
 use mlx_gen::array::scalar;
+use mlx_gen::exec_policy::{materialize, materialize_all};
 use mlx_gen::image::decoded_to_image;
 use mlx_gen::tokenizer::TextTokenizer;
 use mlx_gen::{
@@ -30,7 +31,6 @@ use mlx_gen::{
     Residency, Result, SamplerRun, TimestepConvention,
 };
 use mlx_rs::ops::{add, multiply, subtract};
-use mlx_rs::transforms::eval;
 use mlx_rs::Array;
 
 use crate::chunk::MemoryConfig;
@@ -447,7 +447,7 @@ impl Flux2DevControl {
                 let Some((prompt_embeds, _text_ids)) = encoded else {
                     return Ok(());
                 };
-                eval([prompt_embeds])?;
+                materialize(prompt_embeds)?;
                 Ok(())
             },
             |heavy, (prompt_embeds, text_ids), on_progress| {
@@ -465,8 +465,8 @@ impl Flux2DevControl {
                 // F-037: force the control-context (and any img2img init) VAE encode so the check
                 // observes it, then honor a cancel arriving during that encode before the denoise loop.
                 match &clean_init {
-                    Some(ci) => eval([&control_context, ci])?,
-                    None => eval([&control_context])?,
+                    Some(ci) => materialize_all([&control_context, ci])?,
+                    None => materialize(&control_context)?,
                 }
                 if req.cancel.is_cancelled() {
                     return Err(Error::Canceled);
@@ -532,7 +532,7 @@ impl Flux2DevControl {
                                 .as_ref()
                                 .map_or(0.0, |p| p.step_scale(step_idx, total_steps));
                             if step_pag > 0.0 {
-                                eval([&pos])?;
+                                materialize(&pos)?;
                                 let layers = pag
                                     .as_ref()
                                     .map_or(&[][..], |p| p.step_layers(step_idx, total_steps));

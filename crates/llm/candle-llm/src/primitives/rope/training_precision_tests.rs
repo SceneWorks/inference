@@ -3,18 +3,20 @@ use super::*;
 #[test]
 fn selected_storage_rounds_frequency_values_then_keeps_f32_phase_math() {
     let original = Rope::standard(16, 5_000_000.0);
-    let original_values = original.inv_freq.clone();
+    let original_values = original.inv_freq().to_vec();
     for (dtype, expected) in [
         (DType::BF16, 149.0f32 / 1024.0),
         (DType::F16, 1191.0 / 8192.0),
     ] {
         let rounded = original.with_training_frequency_storage(dtype).unwrap();
         assert_eq!(
-            rounded.inv_freq[1], expected,
+            rounded.inv_freq()[1],
+            expected,
             "actual tinyHFModule.to observation"
         );
         assert_eq!(
-            original.inv_freq, original_values,
+            original.inv_freq(),
+            original_values.as_slice(),
             "inference schedule must not mutate"
         );
         let positions = [0, 1, 127, 511];
@@ -35,8 +37,8 @@ fn selected_storage_rounds_frequency_values_then_keeps_f32_phase_math() {
         original
             .with_training_frequency_storage(DType::F32)
             .unwrap()
-            .inv_freq,
-        original_values
+            .inv_freq(),
+        original_values.as_slice()
     );
     assert!(original
         .with_training_frequency_storage(DType::U32)

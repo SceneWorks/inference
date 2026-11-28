@@ -11,9 +11,10 @@ use gen_core_flux3::{
     },
     BASE_WEIGHTS_REPO, BASE_WEIGHTS_REVISION,
 };
+use mlx_gen::exec_policy::materialize;
 use mlx_gen::gen_core::CancelFlag;
 use mlx_gen::{train::lora::LoraParams, Error, Result};
-use mlx_rs::{transforms::eval, Array, Dtype};
+use mlx_rs::{Array, Dtype};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -117,7 +118,7 @@ fn buffer(array: &Array) -> Result<Buffer> {
         return Err(invalid("snapshot tensors must retain master f32 precision"));
     }
     let flat = array.reshape(&[-1])?;
-    eval([&flat])?;
+    materialize(&flat)?;
     let values = flat.as_slice::<f32>();
     if values.iter().any(|v| !v.is_finite()) {
         return Err(invalid("nonfinite factor/optimizer/accumulation tensor"));

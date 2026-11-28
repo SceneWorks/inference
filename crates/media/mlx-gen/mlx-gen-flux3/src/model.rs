@@ -9,6 +9,7 @@ use gen_core_flux3::{
     validate_generation_request, Flux3Config, GenerationParams, GenerationResources, FAMILY,
     SAMPLERS,
 };
+use mlx_gen::exec_policy::{materialize, materialize_all, materialize_pending_loads};
 use mlx_gen::gen_core::{
     AdapterInstallPolicy, AdapterSurface, ConditioningSurface, FamilyDriverSpec,
     LatentCodecDeclaration, ModelBinding, OutputSurface, Pass0ConditioningRequirement,
@@ -22,7 +23,6 @@ use mlx_gen::{
     gen_core, Error, GenerationOutput, GenerationRequest, Generator, LoadSpec, Modality,
     ModelDescriptor, Precision, Progress, Residency, Result, SizeFloor,
 };
-use mlx_rs::transforms::eval;
 use mlx_rs::Dtype;
 
 use crate::autoencoder::Flux3AutoEncoder;
@@ -52,7 +52,7 @@ fn new_image_fence() -> gen_core::core_llm::text_llm::OwnedExecutionFence<mlx_rs
     )
 }
 fn synchronize_image_stream(stream: &mlx_rs::Stream) -> Result<()> {
-    mlx_llm::primitives::synchronize_stream(stream).map_err(|error| {
+    mlx_gen::exec_policy::synchronize_stream(stream).map_err(|error| {
         Error::Msg(format!(
             "FLUX3 image stream fence failed; no release claimed: {error}"
         ))
@@ -384,20 +384,20 @@ pub fn load_dit_with_storage(
         };
         // Read the file bytes on MLX's CPU stream first: a GPU cast over an unread `Load` makes
         // the Metal command buffer wait on the disk (sc-24245).
-        mlx_rs::transforms::eval_pending_loads([&array])?;
+        materialize_pending_loads([&array])?;
         let packed_codes = packed_targets.contains(&key);
         let array = if array.ndim() >= 2 && !packed_codes {
             array.as_dtype(compute)?
         } else {
             array
         };
-        eval([&array])?;
+        materialize(&array)?;
         weights.insert(key, array);
     }
     let dit = Flux3Dit::from_weights_affine(&weights, &config.dit, compute, affine.as_ref())?;
     let arrays = dit.arrays();
     for group in arrays.chunks(64) {
-        eval(group.iter().copied())?;
+        materialize_all(group.iter().copied())?;
     }
     drop(weights);
     Ok(dit)
@@ -410,7 +410,7 @@ pub fn load_autoencoder(path: &Path) -> Result<Flux3AutoEncoder> {
     let ae = Flux3AutoEncoder::from_weights(&weights)?;
     let arrays = ae.arrays();
     for group in arrays.chunks(64) {
-        eval(group.iter().copied())?;
+        materialize_all(group.iter().copied())?;
     }
     Ok(ae)
 }
@@ -676,7 +676,7 @@ impl Flux3Klein {
             },
             |encoded:Option<&(TextConditioning,Option<TextConditioning>,GenerationParams)>| {
                 if let Some((text,negative,_))=encoded {
-                    text.tokens.eval()?;if let Some(negative)=negative {negative.tokens.eval()?;}
+                    materialize(&text.tokens)?;if let Some(negative)=negative {materialize(&negative.tokens)?;}
                 }
                 self.synchronize_image()
             },
@@ -684,9 +684,9 @@ impl Flux3Klein {
                 let reference_tokens=prepared.map(|p|crate::references::encode(&heavy.ae,p,&req.cancel)).transpose()?;
                 gen_core_flux3::phase_resource::conditioning_complete(&req.cancel, || {
                     (|| -> Result<()> {
-                        text.tokens.eval()?;
-                        if let Some(negative) = negative.as_ref() { negative.tokens.eval()?; }
-                        if let Some(references) = reference_tokens.as_ref() { references.tokens.eval()?; }
+                        materialize(&text.tokens)?;
+                        if let Some(negative) = negative.as_ref() { materialize(&negative.tokens)?; }
+                        if let Some(references) = reference_tokens.as_ref() { materialize(&references.tokens)?; }
                         self.synchronize_image()
                     })().map_err(gen_core::Error::from)
                 }, progress)?;
@@ -700,7 +700,7 @@ impl Flux3Klein {
                 Ok((tokens,params))
             },
             |mid:Option<&(Vec<mlx_rs::Array>,GenerationParams)>| {
-                if let Some((tokens,_))=mid {eval(tokens.iter().collect::<Vec<_>>())?;}
+                if let Some((tokens,_))=mid {materialize_all(tokens.iter())?;}
                 self.synchronize_image()
             },
             |ae,(tokens,params),progress| {
@@ -836,9 +836,9 @@ impl Flux3Klein {
                     .transpose()?;
                 gen_core_flux3::phase_resource::conditioning_complete(&req.cancel, || {
                     (|| -> Result<()> {
-                        text.tokens.eval()?;
-                        if let Some(negative) = negative.as_ref() { negative.tokens.eval()?; }
-                        if let Some(references) = reference_tokens.as_ref() { references.tokens.eval()?; }
+                        materialize(&text.tokens)?;
+                        if let Some(negative) = negative.as_ref() { materialize(&negative.tokens)?; }
+                        if let Some(references) = reference_tokens.as_ref() { materialize(&references.tokens)?; }
                         self.synchronize_image()
                     })().map_err(gen_core::Error::from)
                 }, on_progress)?;

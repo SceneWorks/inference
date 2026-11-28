@@ -441,7 +441,9 @@ impl TimestepSchedule {
 /// it, and it needs a GPU to run. Deleting the *drop* that precedes this call, by contrast, is
 /// caught immediately.
 pub fn release_device_memory(device: &Device) -> Result<()> {
-    Ok(device.synchronize()?)
+    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+    )
 }
 
 /// The precomputed AdaLN modulation for a whole denoise run — one table per block, covering every

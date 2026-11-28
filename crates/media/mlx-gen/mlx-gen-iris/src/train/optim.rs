@@ -22,9 +22,9 @@ use gen_core_iris::train::{
     muon_split_scales, MuonAdjustLr, OptimizerKind, OptimizerPlan, ParamRoute, ADAMW_EPSILON,
     MUON_EPSILON, NEWTON_SCHULZ_COEFFS,
 };
+use mlx_gen::exec_policy::materialize_all;
 use mlx_gen::{Error, Result};
 use mlx_rs::ops::{concatenate_axis, matmul, sqrt, sum_axes};
-use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Dtype};
 
 /// A keyed tensor map (parameters, gradients, EMA, optimizer slots).
@@ -312,7 +312,7 @@ impl IrisOptimizer {
             }
         }
         for chunk in refs.chunks(256) {
-            eval(chunk.iter().copied())?;
+            materialize_all(chunk.iter().copied())?;
         }
         Ok(())
     }
@@ -417,7 +417,7 @@ pub fn ema_update(ema: &mut Params, params: &Params, decay: f64) -> Result<()> {
     }
     let refs: Vec<&Array> = ema.values().collect();
     for chunk in refs.chunks(256) {
-        eval(chunk.iter().copied())?;
+        materialize_all(chunk.iter().copied())?;
     }
     Ok(())
 }

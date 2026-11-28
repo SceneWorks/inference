@@ -18,11 +18,12 @@
 //! tower has biased q/k/v over raw arrays and no q/k norm; Z-Image's layer carries its streamed /
 //! compiled forward variants), so only their SwiGLU MLP is shared.
 
-use mlx_rs::fast::{rms_norm, scaled_dot_product_attention};
+use mlx_rs::fast::rms_norm;
 use mlx_rs::ops::add;
 use mlx_rs::Array;
 
 use crate::adapters::AdaptableLinear;
+use crate::attention::{AttentionOp, AttnMask, AttnPolicy};
 use crate::nn::{apply_text_rope, repeat_kv, SwiGluMlp};
 use crate::weights::{join, Weights};
 use crate::Result;
@@ -183,7 +184,14 @@ impl Qwen3TextAttention {
         let v = v.transpose_axes(&[0, 2, 1, 3])?;
 
         let mask = mask.as_dtype(q.dtype())?;
-        let o = scaled_dot_product_attention(&q, &k, &v, self.scale, &mask, None)?;
+        let o = AttentionOp::attend_bhsd(
+            &q,
+            &k,
+            &v,
+            self.scale,
+            AttnMask::Additive(&mask),
+            AttnPolicy::dense(),
+        )?;
         let o = o.transpose_axes(&[0, 2, 1, 3])?.reshape(&[
             b,
             s,

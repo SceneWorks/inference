@@ -164,7 +164,7 @@ impl CausalConv3d {
                 // 61.00 → 37.69 GiB at chunk=2 and 35.01 → 24.70 GiB at chunk=1, for ~1.5× decode
                 // wall-clock (the eval serializes on a GPU sync per conv). The decode runs once per
                 // generation, after minutes of denoise, so the memory is the better side of that trade.
-                mlx_rs::transforms::eval([&tail])?;
+                mlx_gen::exec_policy::materialize(&tail)?;
                 c.slots[c.idx] = Some(tail);
             }
             c.idx += 1;
@@ -605,7 +605,7 @@ impl MochiVaeDecoder {
             // chunk's full-resolution intermediates at once and defeat the chunking entirely.
             let mut ev: Vec<&Array> = cache.slots.iter().flatten().collect();
             ev.push(chunks.last().expect("just pushed"));
-            mlx_rs::transforms::eval(ev)?;
+            mlx_gen::exec_policy::materialize_all(ev)?;
             start = end;
         }
 

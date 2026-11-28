@@ -39,10 +39,16 @@ pub const MAX_SIZE: u32 = gen_core_flux3::MAX_SIDE;
 /// Images per request (rendered one after another, each from `seed + i`).
 pub const MAX_COUNT: u32 = 8;
 
+fn sync_device(device: &Device) -> Result<()> {
+    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+    )
+}
+
 fn fenced_image_load<T>(device: &Device, load: impl FnOnce() -> Result<T>) -> Result<T> {
     let primary = load();
     if primary.is_err() {
-        if let Err(cleanup) = device.synchronize() {
+        if let Err(cleanup) = sync_device(device) {
             eprintln!("FLUX3 partial image-load cleanup fence failed; primary error preserved, no release claimed: {cleanup}");
         }
     }
@@ -633,7 +639,7 @@ impl Flux3Klein {
     ) -> Result<Vec<gen_core::Image>> {
         self.residency.run_staged_request_scoped_with_prepare(
             true,false,&req.cancel,false,on_progress,
-            Some(||Ok(self.device.synchronize()?)),
+            Some(|| sync_device(&self.device)),
             |progress|self.effective_params(req,progress),
             |te:&Flux3TextEncoder,params:GenerationParams| ->Result<(TextConditioning,Option<TextConditioning>,GenerationParams)> {
                 let text=te.encode(&params.prompt)?;
@@ -641,11 +647,11 @@ impl Flux3Klein {
                 let negative=if encode_neg{Some(te.encode(&params.negative_prompt)?)}else{None};
                 Ok((text,negative,params))
             },
-            encoder_materialization_boundary(||Ok(self.device.synchronize()?)),
+            encoder_materialization_boundary(|| sync_device(&self.device)),
             |heavy:&Heavy,(text,negative,params):(TextConditioning,Option<TextConditioning>,GenerationParams),progress| {
                 let reference_tokens=prepared.map(|p|crate::references::encode(&heavy.ae,p,&self.device,&req.cancel)).transpose()?;
                 gen_core_flux3::phase_resource::conditioning_complete(&req.cancel, || {
-                    self.device.synchronize().map_err(Error::from).map_err(gen_core::Error::from)
+                    sync_device(&self.device).map_err(gen_core::Error::from)
                 }, progress)?;
                 let total=params.steps*req.count;
                 let mut tokens=Vec::with_capacity(req.count as usize);
@@ -657,7 +663,7 @@ impl Flux3Klein {
                 }
                 Ok((tokens,params))
             },
-            |_mid|Ok(self.device.synchronize()?),
+            |_mid| sync_device(&self.device),
             |ae,(tokens,params),progress| {
                 progress(Progress::Decoding);
                 if req.cancel.is_cancelled(){return Err(Error::Canceled);}
@@ -666,7 +672,7 @@ impl Flux3Klein {
                     let image=decode_tokens(ae,token,h,w)?;
                     match prepared {Some(p)=>Ok(references::crop_output(image,&p.output)?),None=>Ok(image)}
                 });
-                let fence=self.device.synchronize().map_err(Error::from);
+                let fence = sync_device(&self.device);
                 match primary {
                     Err(primary)=>{if let Err(cleanup)=fence{eprintln!("FLUX3 decode cleanup fence failed; primary error preserved: {cleanup}");}Err(primary)},
                     Ok(images)=>{fence?;Ok(images)},
@@ -762,7 +768,7 @@ impl Flux3Klein {
                 };
                 Ok((text, negative, params))
             },
-            encoder_materialization_boundary(|| Ok(self.device.synchronize()?)),
+            encoder_materialization_boundary(|| sync_device(&self.device)),
             |heavy: &Heavy,
              (text, negative, params): (
                 TextConditioning,
@@ -775,7 +781,7 @@ impl Flux3Klein {
                     .map(|p| crate::references::encode(&heavy.ae, p, &self.device, &req.cancel))
                     .transpose()?;
                 gen_core_flux3::phase_resource::conditioning_complete(&req.cancel, || {
-                    self.device.synchronize().map_err(Error::from).map_err(gen_core::Error::from)
+                    sync_device(&self.device).map_err(gen_core::Error::from)
                 }, on_progress)?;
                 let total = params.steps * req.count;
                 // Every image's Euler loop first, then ONE `Decoding` and the decodes: the

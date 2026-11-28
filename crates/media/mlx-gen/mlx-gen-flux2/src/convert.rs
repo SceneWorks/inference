@@ -28,11 +28,11 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use mlx_gen::exec_policy::materialize_all;
 use mlx_gen::quant::{load_dir_map, quantize_map, save_map};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 use mlx_rs::ops::{concatenate_axis, split};
-use mlx_rs::transforms::eval;
 use mlx_rs::Array;
 
 /// Borrowed-from-base subdirs: a transformer-only fine-tune does not touch these, so taking them
@@ -352,7 +352,7 @@ pub fn convert_and_assemble(
 
     // Materialize before saving (mirrors the fork's explicit `mx.eval`).
     let arrays: Vec<&Array> = produced.values().collect();
-    eval(arrays)?;
+    materialize_all(arrays)?;
 
     let out_transformer = out.join("transformer");
     std::fs::create_dir_all(&out_transformer)?;

@@ -21,8 +21,8 @@
 
 use std::path::Path;
 
+use mlx_gen::exec_policy::materialize;
 use mlx_rs::ops::{add, concatenate_axis, divide, multiply, split_sections, subtract};
-use mlx_rs::transforms::eval;
 use mlx_rs::{random, Array, Dtype};
 
 use mlx_gen::driver::{
@@ -821,7 +821,7 @@ impl Ideogram4Heavy {
             Ok(latent)
         };
         let mut on_materialize = |_info: &DriverStepInfo, latent: &Array| -> gen_core::Result<()> {
-            eval([latent]).map_err(|err| gen_core::Error::from(Error::from(err)))?;
+            materialize(latent).map_err(gen_core::Error::from)?;
             Ok(())
         };
         let mut hooks = StepHooks::new(on_progress);
@@ -1224,6 +1224,7 @@ impl Packing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mlx_rs::transforms::eval;
 
     /// F-002: a request-supplied mask with a short pixel buffer must be a typed error, not an OOB
     /// panic in the luma indexing (same-size path) or the resampler (resize path).

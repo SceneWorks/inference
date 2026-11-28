@@ -44443,8 +44443,8 @@
     "package": "candle-gen-krea",
     "target": "candle_gen_krea",
     "target_kind": "lib",
-    "fqn": "train_dit::tests::convrot_time_mod_projection_is_exposed_to_additive_adapter_walk",
-    "source": "crates/media/candle-gen/candle-gen-krea/src/train_dit.rs",
+    "fqn": "transformer::tests::convrot_time_mod_projection_is_exposed_to_additive_adapter_walk",
+    "source": "crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs",
     "cargo_target_metadata": {
       "name": "candle_gen_krea",
       "kind": [
@@ -44463,8 +44463,8 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "crates/media/candle-gen/candle-gen-krea/src/train_dit.rs::train_dit::tests::convrot_time_mod_projection_is_exposed_to_additive_adapter_walk; Synthetic 16x64 G64 stored-code CUDA time-modulation projection; one adapter visit, rank-one LoRA (0.5), maximum output shift > 1e-4 and preserved ConvRot base",
-    "configuration_source": "crates/media/candle-gen/candle-gen-krea/src/train_dit.rs::train_dit::tests::convrot_time_mod_projection_is_exposed_to_additive_adapter_walk",
+    "fixture_identity": "crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs::transformer::tests::convrot_time_mod_projection_is_exposed_to_additive_adapter_walk; Synthetic 16x64 G64 stored-code CUDA time-modulation projection; one adapter visit, rank-one LoRA (0.5), maximum output shift > 1e-4 and preserved ConvRot base",
+    "configuration_source": "crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs::transformer::tests::convrot_time_mod_projection_is_exposed_to_additive_adapter_walk",
     "required_environment": [],
     "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
     "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
@@ -44472,7 +44472,7 @@
     "default_configuration": "fixed_cuda",
     "configurations": {
       "fixed_cuda": {
-        "source_identity": "crates/media/candle-gen/candle-gen-krea/src/train_dit.rs::train_dit::tests::convrot_time_mod_projection_is_exposed_to_additive_adapter_walk/fixed_cuda",
+        "source_identity": "crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs::transformer::tests::convrot_time_mod_projection_is_exposed_to_additive_adapter_walk/fixed_cuda",
         "environment": {},
         "cargo_features": [
           "cuda",
@@ -44493,7 +44493,7 @@
     "configuration_kind": "feature-only",
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/candle-gen/candle-gen-krea/src/train_dit.rs::train_dit::tests::convrot_time_mod_projection_is_exposed_to_additive_adapter_walk",
+      "source_identity": "crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs::transformer::tests::convrot_time_mod_projection_is_exposed_to_additive_adapter_walk",
       "requirements": []
     },
     "required_cuda_device_uuid": "GPU-b1a31911-c7b4-2901-3d8b-9a62e228bfc0"
@@ -44502,8 +44502,8 @@
     "package": "candle-gen-krea",
     "target": "candle_gen_krea",
     "target_kind": "lib",
-    "fqn": "train_dit::tests::frozen_caption_lifecycle_and_live_input_guard",
-    "source": "crates/media/candle-gen/candle-gen-krea/src/train_dit.rs",
+    "fqn": "transformer::tests::frozen_caption_lifecycle_and_live_input_guard",
+    "source": "crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs",
     "cargo_target_metadata": {
       "name": "candle_gen_krea",
       "kind": [
@@ -44521,8 +44521,8 @@
     "cargo_features": [
       "model-inference-proof"
     ],
-    "fixture_identity": "CPU synthetic/committed Krea projection/DiT/TE/control/train/perceptual/native-file fixtures; crates/media/candle-gen/candle-gen-krea/src/train_dit.rs::train_dit::tests::frozen_caption_lifecycle_and_live_input_guard",
-    "configuration_source": "crates/media/candle-gen/candle-gen-krea/src/train_dit.rs::train_dit::tests::frozen_caption_lifecycle_and_live_input_guard",
+    "fixture_identity": "CPU synthetic/committed Krea projection/DiT/TE/control/train/perceptual/native-file fixtures; crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs::transformer::tests::frozen_caption_lifecycle_and_live_input_guard",
+    "configuration_source": "crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs::transformer::tests::frozen_caption_lifecycle_and_live_input_guard",
     "required_environment": [],
     "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
     "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
@@ -44530,7 +44530,7 @@
     "default_configuration": "fixed_cpu",
     "configurations": {
       "fixed_cpu": {
-        "source_identity": "crates/media/candle-gen/candle-gen-krea/src/train_dit.rs::train_dit::tests::frozen_caption_lifecycle_and_live_input_guard/fixed_cpu",
+        "source_identity": "crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs::transformer::tests::frozen_caption_lifecycle_and_live_input_guard/fixed_cpu",
         "environment": {},
         "cargo_features": [
           "model-inference-proof"
@@ -44548,7 +44548,7 @@
     "configuration_kind": "feature-only",
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/candle-gen/candle-gen-krea/src/train_dit.rs::train_dit::tests::frozen_caption_lifecycle_and_live_input_guard",
+      "source_identity": "crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs::transformer::tests::frozen_caption_lifecycle_and_live_input_guard",
       "requirements": []
     }
   },
@@ -44556,8 +44556,8 @@
     "package": "candle-gen-krea",
     "target": "candle_gen_krea",
     "target_kind": "lib",
-    "fqn": "train_dit::tests::prepared_control_accepts_a_normalizable_sampler_dtype_and_binds_model_dtype",
-    "source": "crates/media/candle-gen/candle-gen-krea/src/train_dit.rs",
+    "fqn": "transformer::tests::prepared_control_accepts_a_normalizable_sampler_dtype_and_binds_model_dtype",
+    "source": "crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs",
     "cargo_target_metadata": {
       "name": "candle_gen_krea",
       "kind": [
@@ -44575,8 +44575,8 @@
     "cargo_features": [
       "model-inference-proof"
     ],
-    "fixture_identity": "CPU synthetic/committed Krea projection/DiT/TE/control/train/perceptual/native-file fixtures; crates/media/candle-gen/candle-gen-krea/src/train_dit.rs::train_dit::tests::prepared_control_accepts_a_normalizable_sampler_dtype_and_binds_model_dtype",
-    "configuration_source": "crates/media/candle-gen/candle-gen-krea/src/train_dit.rs::train_dit::tests::prepared_control_accepts_a_normalizable_sampler_dtype_and_binds_model_dtype",
+    "fixture_identity": "CPU synthetic/committed Krea projection/DiT/TE/control/train/perceptual/native-file fixtures; crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs::transformer::tests::prepared_control_accepts_a_normalizable_sampler_dtype_and_binds_model_dtype",
+    "configuration_source": "crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs::transformer::tests::prepared_control_accepts_a_normalizable_sampler_dtype_and_binds_model_dtype",
     "required_environment": [],
     "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
     "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
@@ -44584,7 +44584,7 @@
     "default_configuration": "fixed_cpu",
     "configurations": {
       "fixed_cpu": {
-        "source_identity": "crates/media/candle-gen/candle-gen-krea/src/train_dit.rs::train_dit::tests::prepared_control_accepts_a_normalizable_sampler_dtype_and_binds_model_dtype/fixed_cpu",
+        "source_identity": "crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs::transformer::tests::prepared_control_accepts_a_normalizable_sampler_dtype_and_binds_model_dtype/fixed_cpu",
         "environment": {},
         "cargo_features": [
           "model-inference-proof"
@@ -44602,7 +44602,7 @@
     "configuration_kind": "feature-only",
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/candle-gen/candle-gen-krea/src/train_dit.rs::train_dit::tests::prepared_control_accepts_a_normalizable_sampler_dtype_and_binds_model_dtype",
+      "source_identity": "crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs::transformer::tests::prepared_control_accepts_a_normalizable_sampler_dtype_and_binds_model_dtype",
       "requirements": []
     }
   },
@@ -50662,8 +50662,8 @@
     "package": "candle-gen-ltx",
     "target": "candle_gen_ltx",
     "target_kind": "lib",
-    "fqn": "dit_train::tests::av_training_host_enumerates_video_audio_cross_modal_and_ff_targets",
-    "source": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs",
+    "fqn": "transformer::tests::av_training_host_enumerates_video_audio_cross_modal_and_ff_targets",
+    "source": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs",
     "cargo_target_metadata": {
       "name": "candle_gen_ltx",
       "kind": [
@@ -50681,8 +50681,8 @@
     "cargo_features": [
       "model-inference-proof"
     ],
-    "fixture_identity": "CPU tiny LTX DiT/DiffVAE/duration/Gemma4/perceptual/upsampler/LoRA learned fixtures; crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::av_training_host_enumerates_video_audio_cross_modal_and_ff_targets",
-    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::av_training_host_enumerates_video_audio_cross_modal_and_ff_targets",
+    "fixture_identity": "CPU tiny LTX DiT/DiffVAE/duration/Gemma4/perceptual/upsampler/LoRA learned fixtures; crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::av_training_host_enumerates_video_audio_cross_modal_and_ff_targets",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::av_training_host_enumerates_video_audio_cross_modal_and_ff_targets",
     "required_environment": [],
     "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
     "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
@@ -50690,7 +50690,7 @@
     "default_configuration": "fixed_cpu",
     "configurations": {
       "fixed_cpu": {
-        "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::av_training_host_enumerates_video_audio_cross_modal_and_ff_targets/fixed_cpu",
+        "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::av_training_host_enumerates_video_audio_cross_modal_and_ff_targets/fixed_cpu",
         "environment": {},
         "cargo_features": [
           "model-inference-proof"
@@ -50708,7 +50708,7 @@
     "configuration_kind": "feature-only",
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::av_training_host_enumerates_video_audio_cross_modal_and_ff_targets",
+      "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::av_training_host_enumerates_video_audio_cross_modal_and_ff_targets",
       "requirements": []
     }
   },
@@ -50716,8 +50716,8 @@
     "package": "candle-gen-ltx",
     "target": "candle_gen_ltx",
     "target_kind": "lib",
-    "fqn": "dit_train::tests::backward_reaches_attention_lora_factors",
-    "source": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs",
+    "fqn": "transformer::tests::backward_reaches_attention_lora_factors",
+    "source": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs",
     "cargo_target_metadata": {
       "name": "candle_gen_ltx",
       "kind": [
@@ -50735,8 +50735,8 @@
     "cargo_features": [
       "model-inference-proof"
     ],
-    "fixture_identity": "CPU tiny LTX DiT/DiffVAE/duration/Gemma4/perceptual/upsampler/LoRA learned fixtures; crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::backward_reaches_attention_lora_factors",
-    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::backward_reaches_attention_lora_factors",
+    "fixture_identity": "CPU tiny LTX DiT/DiffVAE/duration/Gemma4/perceptual/upsampler/LoRA learned fixtures; crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::backward_reaches_attention_lora_factors",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::backward_reaches_attention_lora_factors",
     "required_environment": [],
     "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
     "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
@@ -50744,7 +50744,7 @@
     "default_configuration": "fixed_cpu",
     "configurations": {
       "fixed_cpu": {
-        "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::backward_reaches_attention_lora_factors/fixed_cpu",
+        "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::backward_reaches_attention_lora_factors/fixed_cpu",
         "environment": {},
         "cargo_features": [
           "model-inference-proof"
@@ -50762,7 +50762,7 @@
     "configuration_kind": "feature-only",
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::backward_reaches_attention_lora_factors",
+      "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::backward_reaches_attention_lora_factors",
       "requirements": []
     }
   },
@@ -50770,8 +50770,8 @@
     "package": "candle-gen-ltx",
     "target": "candle_gen_ltx",
     "target_kind": "lib",
-    "fqn": "dit_train::tests::lora_host_and_segments_cover_every_block",
-    "source": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs",
+    "fqn": "transformer::tests::lora_host_and_segments_cover_every_block",
+    "source": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs",
     "cargo_target_metadata": {
       "name": "candle_gen_ltx",
       "kind": [
@@ -50789,8 +50789,8 @@
     "cargo_features": [
       "model-inference-proof"
     ],
-    "fixture_identity": "CPU tiny LTX DiT/DiffVAE/duration/Gemma4/perceptual/upsampler/LoRA learned fixtures; crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::lora_host_and_segments_cover_every_block",
-    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::lora_host_and_segments_cover_every_block",
+    "fixture_identity": "CPU tiny LTX DiT/DiffVAE/duration/Gemma4/perceptual/upsampler/LoRA learned fixtures; crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::lora_host_and_segments_cover_every_block",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::lora_host_and_segments_cover_every_block",
     "required_environment": [],
     "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
     "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
@@ -50798,7 +50798,7 @@
     "default_configuration": "fixed_cpu",
     "configurations": {
       "fixed_cpu": {
-        "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::lora_host_and_segments_cover_every_block/fixed_cpu",
+        "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::lora_host_and_segments_cover_every_block/fixed_cpu",
         "environment": {},
         "cargo_features": [
           "model-inference-proof"
@@ -50816,7 +50816,7 @@
     "configuration_kind": "feature-only",
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::lora_host_and_segments_cover_every_block",
+      "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::lora_host_and_segments_cover_every_block",
       "requirements": []
     }
   },
@@ -50824,8 +50824,8 @@
     "package": "candle-gen-ltx",
     "target": "candle_gen_ltx",
     "target_kind": "lib",
-    "fqn": "dit_train::tests::ltx25_av_qlora_train_shifts_output_and_strictly_reloads",
-    "source": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs",
+    "fqn": "transformer::tests::ltx25_av_qlora_train_shifts_output_and_strictly_reloads",
+    "source": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs",
     "cargo_target_metadata": {
       "name": "candle_gen_ltx",
       "kind": [
@@ -50843,8 +50843,8 @@
     "cargo_features": [
       "model-inference-proof"
     ],
-    "fixture_identity": "CPU tiny LTX DiT/DiffVAE/duration/Gemma4/perceptual/upsampler/LoRA learned fixtures; crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::ltx25_av_qlora_train_shifts_output_and_strictly_reloads",
-    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::ltx25_av_qlora_train_shifts_output_and_strictly_reloads",
+    "fixture_identity": "CPU tiny LTX DiT/DiffVAE/duration/Gemma4/perceptual/upsampler/LoRA learned fixtures; crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::ltx25_av_qlora_train_shifts_output_and_strictly_reloads",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::ltx25_av_qlora_train_shifts_output_and_strictly_reloads",
     "required_environment": [],
     "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
     "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
@@ -50852,7 +50852,7 @@
     "default_configuration": "fixed_cpu",
     "configurations": {
       "fixed_cpu": {
-        "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::ltx25_av_qlora_train_shifts_output_and_strictly_reloads/fixed_cpu",
+        "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::ltx25_av_qlora_train_shifts_output_and_strictly_reloads/fixed_cpu",
         "environment": {},
         "cargo_features": [
           "model-inference-proof"
@@ -50870,7 +50870,7 @@
     "configuration_kind": "feature-only",
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::ltx25_av_qlora_train_shifts_output_and_strictly_reloads",
+      "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::ltx25_av_qlora_train_shifts_output_and_strictly_reloads",
       "requirements": []
     }
   },
@@ -50878,8 +50878,8 @@
     "package": "candle-gen-ltx",
     "target": "candle_gen_ltx",
     "target_kind": "lib",
-    "fqn": "dit_train::tests::trained_lora_reloads_into_inference_and_changes_velocity",
-    "source": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs",
+    "fqn": "transformer::tests::trained_lora_reloads_into_inference_and_changes_velocity",
+    "source": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs",
     "cargo_target_metadata": {
       "name": "candle_gen_ltx",
       "kind": [
@@ -50897,8 +50897,8 @@
     "cargo_features": [
       "model-inference-proof"
     ],
-    "fixture_identity": "CPU tiny LTX DiT/DiffVAE/duration/Gemma4/perceptual/upsampler/LoRA learned fixtures; crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::trained_lora_reloads_into_inference_and_changes_velocity",
-    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::trained_lora_reloads_into_inference_and_changes_velocity",
+    "fixture_identity": "CPU tiny LTX DiT/DiffVAE/duration/Gemma4/perceptual/upsampler/LoRA learned fixtures; crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::trained_lora_reloads_into_inference_and_changes_velocity",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::trained_lora_reloads_into_inference_and_changes_velocity",
     "required_environment": [],
     "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
     "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
@@ -50906,7 +50906,7 @@
     "default_configuration": "fixed_cpu",
     "configurations": {
       "fixed_cpu": {
-        "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::trained_lora_reloads_into_inference_and_changes_velocity/fixed_cpu",
+        "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::trained_lora_reloads_into_inference_and_changes_velocity/fixed_cpu",
         "environment": {},
         "cargo_features": [
           "model-inference-proof"
@@ -50924,7 +50924,7 @@
     "configuration_kind": "feature-only",
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::trained_lora_reloads_into_inference_and_changes_velocity",
+      "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::trained_lora_reloads_into_inference_and_changes_velocity",
       "requirements": []
     }
   },
@@ -50932,8 +50932,8 @@
     "package": "candle-gen-ltx",
     "target": "candle_gen_ltx",
     "target_kind": "lib",
-    "fqn": "dit_train::tests::trained_lora_reloads_into_inference_and_changes_velocity_cuda",
-    "source": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs",
+    "fqn": "transformer::tests::trained_lora_reloads_into_inference_and_changes_velocity_cuda",
+    "source": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs",
     "cargo_target_metadata": {
       "name": "candle_gen_ltx",
       "kind": [
@@ -50947,8 +50947,8 @@
     "backend": null,
     "expected_devices": [],
     "cargo_features": [],
-    "fixture_identity": "Real LTX generation/training/connector/TE/VAE probes or explicit CUDA learned roundtrip; crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::trained_lora_reloads_into_inference_and_changes_velocity_cuda",
-    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::trained_lora_reloads_into_inference_and_changes_velocity_cuda",
+    "fixture_identity": "Real LTX generation/training/connector/TE/VAE probes or explicit CUDA learned roundtrip; crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::trained_lora_reloads_into_inference_and_changes_velocity_cuda",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::trained_lora_reloads_into_inference_and_changes_velocity_cuda",
     "required_environment": [],
     "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
     "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
@@ -50956,7 +50956,7 @@
     "default_configuration": null,
     "configurations": {
       "fixed_cuda": {
-        "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::trained_lora_reloads_into_inference_and_changes_velocity_cuda/fixed_cuda",
+        "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::trained_lora_reloads_into_inference_and_changes_velocity_cuda/fixed_cuda",
         "environment": {},
         "cargo_features": [
           "cuda",
@@ -50975,7 +50975,7 @@
     "configuration_kind": "feature-only",
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::trained_lora_reloads_into_inference_and_changes_velocity_cuda",
+      "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::trained_lora_reloads_into_inference_and_changes_velocity_cuda",
       "requirements": []
     }
   },
@@ -50983,8 +50983,8 @@
     "package": "candle-gen-ltx",
     "target": "candle_gen_ltx",
     "target_kind": "lib",
-    "fqn": "dit_train::tests::zero_adapter_matches_inference_avdit_video_path",
-    "source": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs",
+    "fqn": "transformer::tests::zero_adapter_matches_inference_avdit_video_path",
+    "source": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs",
     "cargo_target_metadata": {
       "name": "candle_gen_ltx",
       "kind": [
@@ -51002,8 +51002,8 @@
     "cargo_features": [
       "model-inference-proof"
     ],
-    "fixture_identity": "CPU tiny LTX DiT/DiffVAE/duration/Gemma4/perceptual/upsampler/LoRA learned fixtures; crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::zero_adapter_matches_inference_avdit_video_path",
-    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::zero_adapter_matches_inference_avdit_video_path",
+    "fixture_identity": "CPU tiny LTX DiT/DiffVAE/duration/Gemma4/perceptual/upsampler/LoRA learned fixtures; crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::zero_adapter_matches_inference_avdit_video_path",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::zero_adapter_matches_inference_avdit_video_path",
     "required_environment": [],
     "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
     "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
@@ -51011,7 +51011,7 @@
     "default_configuration": "fixed_cpu",
     "configurations": {
       "fixed_cpu": {
-        "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::zero_adapter_matches_inference_avdit_video_path/fixed_cpu",
+        "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::zero_adapter_matches_inference_avdit_video_path/fixed_cpu",
         "environment": {},
         "cargo_features": [
           "model-inference-proof"
@@ -51029,7 +51029,7 @@
     "configuration_kind": "feature-only",
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs::dit_train::tests::zero_adapter_matches_inference_avdit_video_path",
+      "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::zero_adapter_matches_inference_avdit_video_path",
       "requirements": []
     }
   },
@@ -96337,8 +96337,8 @@
     "package": "candle-gen-wan",
     "target": "candle_gen_wan",
     "target_kind": "lib",
-    "fqn": "dit_train::parity_tests::vendored_dit_matches_stock_forward",
-    "source": "crates/media/candle-gen/candle-gen-wan/src/dit_train.rs",
+    "fqn": "transformer::parity_tests::vendored_dit_matches_stock_forward",
+    "source": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
     "cargo_target_metadata": {
       "name": "candle_gen_wan",
       "kind": [
@@ -96356,8 +96356,8 @@
     "cargo_features": [
       "model-inference-proof"
     ],
-    "fixture_identity": "CPU deterministic/tiny Wan DiT/UMT5/VACE/VAE/LoRA/perceptual and packed/gguf learned fixtures; crates/media/candle-gen/candle-gen-wan/src/dit_train.rs::dit_train::parity_tests::vendored_dit_matches_stock_forward",
-    "configuration_source": "crates/media/candle-gen/candle-gen-wan/src/dit_train.rs::dit_train::parity_tests::vendored_dit_matches_stock_forward",
+    "fixture_identity": "CPU deterministic/tiny Wan DiT/UMT5/VACE/VAE/LoRA/perceptual and packed/gguf learned fixtures; crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::parity_tests::vendored_dit_matches_stock_forward",
+    "configuration_source": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::parity_tests::vendored_dit_matches_stock_forward",
     "required_environment": [],
     "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
     "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
@@ -96365,7 +96365,7 @@
     "default_configuration": "fixed_cpu",
     "configurations": {
       "fixed_cpu": {
-        "source_identity": "crates/media/candle-gen/candle-gen-wan/src/dit_train.rs::dit_train::parity_tests::vendored_dit_matches_stock_forward/fixed_cpu",
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::parity_tests::vendored_dit_matches_stock_forward/fixed_cpu",
         "environment": {},
         "cargo_features": [
           "model-inference-proof"
@@ -96383,7 +96383,7 @@
     "configuration_kind": "feature-only",
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/candle-gen/candle-gen-wan/src/dit_train.rs::dit_train::parity_tests::vendored_dit_matches_stock_forward",
+      "source_identity": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::parity_tests::vendored_dit_matches_stock_forward",
       "requirements": []
     }
   },
@@ -303787,6 +303787,60 @@
     }
   },
   {
+    "package": "candle-gen-krea",
+    "target": "candle_gen_krea",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::m4_unified_graph_two_step_update_and_resume_parity",
+    "source": "crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_krea",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU synthetic 2-layer Krea2Transformer M4 unified trainable graph 2-step AdamW update, dense-vs-checkpointed, frozen-base, and checkpoint-resume parity fixture; crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs::transformer::tests::m4_unified_graph_two_step_update_and_resume_parity",
+    "configuration_source": "crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs::transformer::tests::m4_unified_graph_two_step_update_and_resume_parity",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs::transformer::tests::m4_unified_graph_two_step_update_and_resume_parity/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-krea/src/transformer/mod.rs::transformer::tests::m4_unified_graph_two_step_update_and_resume_parity",
+      "requirements": []
+    }
+  },
+  {
     "package": "candle-gen",
     "target": "integration",
     "target_kind": "test",
@@ -304191,6 +304245,60 @@
     }
   },
   {
+    "package": "candle-gen-wan",
+    "target": "candle_gen_wan",
+    "target_kind": "lib",
+    "fqn": "transformer::parity_tests::m4_unified_graph_two_step_update_and_resume_parity",
+    "source": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_wan",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU synthetic 2-layer WanTransformer M4 unified trainable graph 2-step AdamW update, dense-vs-checkpointed, frozen-base, and checkpoint-resume parity fixture; crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::parity_tests::m4_unified_graph_two_step_update_and_resume_parity",
+    "configuration_source": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::parity_tests::m4_unified_graph_two_step_update_and_resume_parity",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::parity_tests::m4_unified_graph_two_step_update_and_resume_parity/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs::transformer::parity_tests::m4_unified_graph_two_step_update_and_resume_parity",
+      "requirements": []
+    }
+  },
+  {
     "package": "candle-gen-ltx",
     "target": "candle_gen_ltx",
     "target_kind": "lib",
@@ -304243,6 +304351,114 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/vae.rs::vae::fused_norm_silu_pad_tests::cuda_ltx_blocks_fused_norm_silu_pad_equal_op_chain",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-ltx",
+    "target": "candle_gen_ltx",
+    "target_kind": "lib",
+    "fqn": "transformer::tests::m4_unified_graph_two_step_update_and_resume_parity",
+    "source": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_ltx",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU synthetic 2-layer AvDiT video-only M4 unified trainable graph 2-step AdamW update, dense-vs-checkpointed, frozen-base, and checkpoint-resume parity fixture; crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::m4_unified_graph_two_step_update_and_resume_parity",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::m4_unified_graph_two_step_update_and_resume_parity",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::m4_unified_graph_two_step_update_and_resume_parity/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::m4_unified_graph_two_step_update_and_resume_parity",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-layers",
+    "target": "candle_layers",
+    "target_kind": "lib",
+    "fqn": "op_mode::tests::composable_mode_differentiates_learned_adaln_and_adapt_linear",
+    "source": "crates/layers/candle-layers/src/op_mode.rs",
+    "cargo_target_metadata": {
+      "name": "candle_layers",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU synthetic AdaLayerNormZero/Continuous/Single + AdaptLinear trainable LoRA/LoKr composable backward fixture; crates/layers/candle-layers/src/op_mode.rs::op_mode::tests::composable_mode_differentiates_learned_adaln_and_adapt_linear",
+    "configuration_source": "crates/layers/candle-layers/src/op_mode.rs::op_mode::tests::composable_mode_differentiates_learned_adaln_and_adapt_linear",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/layers/candle-layers/src/op_mode.rs::op_mode::tests::composable_mode_differentiates_learned_adaln_and_adapt_linear/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/layers/candle-layers/src/op_mode.rs::op_mode::tests::composable_mode_differentiates_learned_adaln_and_adapt_linear",
       "requirements": []
     }
   }

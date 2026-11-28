@@ -530,7 +530,10 @@ impl Gemma4Mm {
         if let Some(a) = &model.audio {
             arrays.push(&a.proj_w);
         }
-        mlx_rs::transforms::eval(arrays)?;
+        {
+            use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+            mlx_layers::exec_policy::MlxExecPolicy::new().materialize_all(arrays)?;
+        }
         Ok(model)
     }
 }

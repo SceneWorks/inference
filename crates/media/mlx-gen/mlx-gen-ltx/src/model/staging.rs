@@ -165,13 +165,15 @@ impl Ltx {
                     // Force the encode to complete before `te` (the ~24 GB Gemma) drops at end of scope — otherwise
                     // the lazy graph would keep the TE weights alive into the DiT phase, defeating the staging.
                     match &negative {
-                        Some((negative_video, negative_audio)) => mlx_rs::transforms::eval([
-                            &video_ctx,
-                            &audio_ctx,
-                            negative_video,
-                            negative_audio,
-                        ])?,
-                        None => mlx_rs::transforms::eval([&video_ctx, &audio_ctx])?,
+                        Some((negative_video, negative_audio)) => {
+                            mlx_gen::exec_policy::materialize_all([
+                                &video_ctx,
+                                &audio_ctx,
+                                negative_video,
+                                negative_audio,
+                            ])?
+                        }
+                        None => mlx_gen::exec_policy::materialize_all([&video_ctx, &audio_ctx])?,
                     }
                     let (negative_video, negative_audio) = match negative {
                         Some((video, audio)) => (Some(video), Some(audio)),

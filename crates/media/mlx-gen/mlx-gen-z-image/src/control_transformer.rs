@@ -26,6 +26,8 @@ use crate::transformer::{apply_pad, ZImageTransformer};
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
 use mlx_gen::array::scalar;
 use mlx_gen::attention::AttentionPlan;
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 
@@ -83,7 +85,7 @@ fn retained_add_hint(args: (&Array, &Array, &Array)) -> std::result::Result<Arra
 #[doc(hidden)]
 pub fn exercise_retained_compile_inventory(input: &Array) -> Result<()> {
     let output = retained_add_hint((input, input, input))?;
-    output.eval()?;
+    MlxExecPolicy::new().materialize(&output)?;
     drop(output);
     Ok(())
 }
@@ -834,9 +836,7 @@ impl ZImageControlTransformer {
                 Ok((hints, c))
             },
             |(hints, c): &(Vec<Array>, Array)| {
-                Ok(mlx_rs::transforms::eval(
-                    hints.iter().chain(std::iter::once(c)),
-                )?)
+                MlxExecPolicy::new().materialize_all(hints.iter().chain(std::iter::once(c)))
             },
         )?;
         Ok((hints, c))

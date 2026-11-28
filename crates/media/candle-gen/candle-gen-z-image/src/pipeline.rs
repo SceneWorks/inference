@@ -422,7 +422,9 @@ fn run_three_stage<Text, Encoded, Renderer, Latents, Decoder, Output>(
     on_progress(Progress::Loading(LoadPhase::TextEncoder));
     let text = load_text()?;
     let encoded = candle_gen::gen_core::with_prompt_encoding(on_progress, || encode(&text));
-    let text_sync = device.synchronize();
+    let text_sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+    );
     drop(text);
     let encoded = encoded?;
     text_sync?;
@@ -431,7 +433,9 @@ fn run_three_stage<Text, Encoded, Renderer, Latents, Decoder, Output>(
     on_progress(Progress::Loading(LoadPhase::Renderer));
     let renderer = load_renderer()?;
     let latents = denoise(&renderer, encoded, on_progress);
-    let renderer_sync = device.synchronize();
+    let renderer_sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+    );
     drop(renderer);
     let latents = latents?;
     renderer_sync?;
@@ -442,7 +446,9 @@ fn run_three_stage<Text, Encoded, Renderer, Latents, Decoder, Output>(
     on_progress(Progress::Loading(LoadPhase::Renderer));
     let decoder = load_decoder()?;
     let output = decode(&decoder, latents, on_progress);
-    let decoder_sync = device.synchronize();
+    let decoder_sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+    );
     drop(decoder);
     let output = output?;
     decoder_sync?;
@@ -1131,7 +1137,9 @@ impl Pipeline {
                 Some((image, _)) => self.encode_reference(&encoder, image, init_w, init_h),
                 None => unreachable!("start_step > 0 implies a reference"),
             };
-            let sync = self.device.synchronize();
+            let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            );
             drop(encoder);
             let encoded = encoded?;
             sync?;
@@ -1256,7 +1264,9 @@ impl Pipeline {
                 Some((image, _)) => self.encode_reference(&encoder, image, init_w, init_h),
                 None => unreachable!("start_step > 0 implies a reference"),
             };
-            let sync = self.device.synchronize();
+            let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            );
             drop(encoder);
             let encoded = encoded?;
             sync?;

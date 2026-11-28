@@ -17,10 +17,10 @@ use gen_core_iris::depth::{
 };
 use gen_core_iris::downstream::{EmptyPrompt, TaskExport};
 use gen_core_iris::IrisTask;
+use mlx_gen::exec_policy::{materialize, materialize_all, materialize_pending_loads};
 use mlx_gen::weights::Weights;
 use mlx_gen::{gen_core, Error, LoadSpec, Progress, Result};
 use mlx_rs::ops::{addmm, concatenate_axis, zeros};
-use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Dtype};
 
 use crate::dit::{ForwardHooks, IrisDiT, TextBatch};
@@ -244,10 +244,10 @@ fn load_depth_export_as(export: TaskExport, compute: Dtype, streamed: bool) -> R
             continue;
         }
         if key == REDUCER_WEIGHT {
-            mlx_rs::transforms::eval_pending_loads([&array])?;
+            materialize_pending_loads([&array])?;
             reducer_weight = Some(array);
         } else if key == REDUCER_BIAS {
-            mlx_rs::transforms::eval_pending_loads([&array])?;
+            materialize_pending_loads([&array])?;
             reducer_bias = Some(array);
         } else {
             return Err(Error::Msg(format!(
@@ -302,7 +302,7 @@ fn load_depth_export_as(export: TaskExport, compute: Dtype, streamed: bool) -> R
     let mut arrays = dit.arrays();
     arrays.extend([&reducer_weight, &reducer_bias, &embeddings]);
     for group in arrays.chunks(64) {
-        eval(group.iter().copied())?;
+        materialize_all(group.iter().copied())?;
     }
     let precision = match compute {
         Dtype::Float32 => mlx_gen::Precision::Fp32,
@@ -623,7 +623,7 @@ impl IrisDepth {
         let rgb = Array::from_slice(input, &[1, 3, h, w]);
         mlx_gen::ios_quantum::finish(quanta::RGB, &[&rgb])?;
         let depth = self.forward(&rgb)?;
-        eval([&depth])?;
+        materialize(&depth)?;
         mlx_gen::ios_quantum::before(
             quanta::HOST_MAP,
             mlx_gen::ios_quantum::tensor_bytes(4, &[u64::from(height), u64::from(width)]),

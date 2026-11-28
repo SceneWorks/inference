@@ -12,6 +12,8 @@
 //! branch's [`PrefixKvCache`], every later one decodes the target tokens against it.
 
 use gen_core_family::qwen_image_2_1::pag::{pag_perturb_block_flags, pag_step_index_for_eval};
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::gen_core::sampling::TimestepConvention;
 use mlx_gen::gen_core::PagResolved;
 use mlx_gen::image::{decoded_to_image, decoded_to_rgba_image};
@@ -699,9 +701,9 @@ pub fn denoise_reported_with_pag_and_run(
                 pag_perturb_block_flags(pag, num_blocks, step_idx, total_steps)
             {
                 if has_negative {
-                    mlx_rs::transforms::eval([&velocity, &guided])?;
+                    MlxExecPolicy::new().materialize_all([&velocity, &guided])?;
                 } else {
-                    mlx_rs::transforms::eval([&velocity])?;
+                    MlxExecPolicy::new().materialize(&velocity)?;
                 }
                 let perturbed = positive.evaluate_perturbed(
                     transformer,
@@ -775,7 +777,7 @@ pub fn denoise_reported_with_pag_and_run(
             let (x0_low, source) = boundary_state.into_clean_estimate().map_err(Error::from)?;
             let target_dtype = x0_low.dtype();
             let x0_f32 = mlx_gen::array::contiguous(&x0_low.as_dtype(Dtype::Float32)?)?;
-            mlx_rs::transforms::eval([&x0_f32])?;
+            MlxExecPolicy::new().materialize(&x0_f32)?;
             let low_slice = x0_f32.as_slice::<f32>();
             let shape = x0_low.shape();
             let b_sz = shape.first().copied().unwrap_or(1) as usize;

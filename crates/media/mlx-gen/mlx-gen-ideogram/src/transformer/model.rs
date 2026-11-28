@@ -6,13 +6,14 @@
 //! positions carry the patchified noise latents (`input_proj`). Both streams live in one sequence,
 //! mixed every block by full (segment-masked) attention + interleaved 3D MRoPE.
 
-use mlx_rs::fast::{layer_norm, rms_norm};
-use mlx_rs::ops::{add, concatenate_axis, cos as mcos, multiply, sin as msin};
+use mlx_rs::ops::{add, multiply};
 use mlx_rs::Array;
 
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
 use mlx_gen::array::host_i32;
 use mlx_gen::nn::{silu, TokenEmbedding};
+use mlx_gen::norm::{layer_norm_no_affine, rms_norm};
+use mlx_gen::timestep::{timestep_sincos_with_spec, SinusoidSpec};
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
 
@@ -38,8 +39,8 @@ pub struct Ideogram4Transformer {
     final_norm_eps: f32,
     final_adaln: mlx_gen::adapters::AdaptableLinear,
     final_linear: mlx_gen::adapters::AdaptableLinear,
-    /// Sinusoidal frequencies for the `t` embedding (`[emb_dim/2]`).
-    t_freqs: Array,
+    /// Sinusoidal `t`-embedding width (`cfg.emb_dim`).
+    t_emb_dim: usize,
 }
 
 impl Ideogram4Transformer {
@@ -56,10 +57,6 @@ impl Ideogram4Transformer {
                 cfg.norm_eps,
             )?);
         }
-        // Sinusoidal freqs: half = emb_dim/2, freq = log(1e4)/(half-1), f[d] = exp(-freq·d).
-        let half = (cfg.emb_dim / 2) as usize;
-        let lf = (1e4f32).ln() / (half as f32 - 1.0);
-        let t_freqs: Vec<f32> = (0..half).map(|d| (-lf * d as f32).exp()).collect();
         Ok(Self {
             input_proj: lin(w, &p("input_proj"), true)?,
             llm_cond_norm: w.require(&p("llm_cond_norm.weight"))?.clone(),
@@ -75,7 +72,7 @@ impl Ideogram4Transformer {
             final_norm_eps: 1e-6,
             final_adaln: lin(w, &p("final_layer.adaln_modulation"), true)?,
             final_linear: lin(w, &p("final_layer.linear"), true)?,
-            t_freqs: Array::from_slice(&t_freqs, &[1, half as i32]),
+            t_emb_dim: cfg.emb_dim as usize,
         })
     }
 
@@ -99,9 +96,10 @@ impl Ideogram4Transformer {
 
     /// Sinusoidal scalar-`t` embedding → MLP. `t`: `[B]` in `[0,1]` → `[B, emb_dim]`.
     fn t_embedding(&self, t: &Array) -> Result<Array> {
-        let scaled = multiply(&t.as_dtype(mlx_rs::Dtype::Float32)?, Array::from_f32(1e4))?;
-        let emb = multiply(&scaled.expand_dims(1)?, &self.t_freqs)?; // [B, half]
-        let emb = concatenate_axis(&[&msin(&emb)?, &mcos(&emb)?], 1)?; // [B, emb_dim]
+        let spec = SinusoidSpec::sin_first()
+            .with_downscale_freq_shift(1.0)
+            .with_scale(1e4);
+        let emb = timestep_sincos_with_spec(t, self.t_emb_dim, &spec)?;
         let h = silu(&self.t_mlp_in.forward(&emb)?)?;
         self.t_mlp_out.forward(&h)
     }
@@ -203,7 +201,7 @@ impl Ideogram4Transformer {
             &self.final_adaln.forward(&silu(&adaln_input)?)?,
             Array::from_f32(1.0),
         )?;
-        let normed = layer_norm(&h, None, None, self.final_norm_eps)?;
+        let normed = layer_norm_no_affine(&h, self.final_norm_eps)?;
         let out = self.final_linear.forward(&multiply(&normed, &scale)?)?;
         Ok(out.as_dtype(mlx_rs::Dtype::Float32)?)
     }

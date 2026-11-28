@@ -88,7 +88,7 @@ impl Encoder {
         let mut owned_weight_bytes = 0u64;
         for array in model.param_groups().into_iter().flatten() {
             crate::transformer::check(cancel)?;
-            mlx_rs::transforms::eval([&array])?;
+            mlx_gen::exec_policy::materialize(&array)?;
             owned_weight_bytes = owned_weight_bytes.saturating_add(array.nbytes() as u64);
         }
         Ok(Self {
@@ -124,7 +124,8 @@ impl Encoder {
                 if cancel.is_cancelled() {
                     return Err(mlx_llm::Error::Canceled);
                 }
-                mlx_rs::transforms::eval([hidden])?;
+                mlx_gen::exec_policy::materialize(hidden)
+                    .map_err(|e| mlx_llm::Error::Msg(e.to_string()))?;
                 if cancel.is_cancelled() {
                     return Err(mlx_llm::Error::Canceled);
                 }
@@ -134,7 +135,7 @@ impl Encoder {
                 mlx_llm::Error::Canceled => Error::Canceled,
                 other => Error::Msg(other.to_string()),
             })?;
-        mlx_rs::transforms::eval([&hidden])?;
+        mlx_gen::exec_policy::materialize(&hidden)?;
         if cancel.is_cancelled() {
             return Err(Error::Canceled);
         }

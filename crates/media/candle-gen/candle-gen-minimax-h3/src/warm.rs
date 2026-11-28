@@ -41,7 +41,10 @@ pub(crate) fn warm_set_fits(
 pub(crate) fn device_free_bytes(device: &Device) -> Option<u64> {
     #[cfg(feature = "cuda")]
     if let Ok(cuda) = device.as_cuda_device() {
-        device.synchronize().ok()?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+        )
+        .ok()?;
         return cuda
             .cuda_stream()
             .context()

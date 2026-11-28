@@ -205,29 +205,9 @@ impl QLinear {
         }
     }
 
-    /// Wrap this frozen projection in the shared training-time LoRA seam without changing its
-    /// forward. Dense bases remain dense; an MLX-packed base remains packed (and therefore
-    /// inference-only, as required by [`candle_gen::train::lora::LoraLinear`]).
-    pub(crate) fn into_lora(
-        self,
-        in_features: usize,
-        out_features: usize,
-        path: String,
-    ) -> LoraLinear {
-        debug_assert_eq!(self.in_features, in_features);
-        debug_assert_eq!(self.out_features, out_features);
-        debug_assert_eq!(self.path, path);
-        match self.base {
-            QLinearBase::Adapt(linear) => linear,
-            QLinearBase::ConvRot(_) | QLinearBase::Nvfp4(_) => {
-                panic!("advanced native quant projections are inference-only")
-            }
-        }
-    }
-
-    /// Expose the same trainable residual seam used by the standalone training DiT.  Keeping this
-    /// on the packed-aware wrapper is what makes full AV QLoRA train the actual loaded projection
-    /// instead of rebuilding a dense video-only shadow model.
+    /// Expose the same trainable residual seam used by the unified AV DiT. Keeping this on the
+    /// packed-aware wrapper is what makes full AV QLoRA and video-only LTX-2.3 LoRA train the
+    /// actual loaded projection instead of rebuilding a separate shadow model.
     pub(crate) fn lora(&self) -> Option<&LoraLinear> {
         match &self.base {
             QLinearBase::Adapt(linear) => Some(linear),

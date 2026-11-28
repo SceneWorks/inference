@@ -1062,9 +1062,7 @@ impl ChromaTransformer {
                     // LOAD-BEARING: MLX is lazy, so the carried activation is an unevaluated graph
                     // node still referencing the window's weights. Dropping before forcing
                     // evaluation frees nothing and the bound silently does not hold.
-                    |(encoder, hidden)| {
-                        mlx_rs::transforms::eval([encoder, hidden]).map_err(Into::into)
-                    },
+                    |(encoder, hidden)| mlx_gen::exec_policy::materialize_all([encoder, hidden]),
                 )?;
                 encoder = e;
                 hidden = h;
@@ -1105,7 +1103,7 @@ impl ChromaTransformer {
                         }
                         Ok(joint)
                     },
-                    |joint: &Array| mlx_rs::transforms::eval([joint]).map_err(Into::into),
+                    mlx_gen::exec_policy::materialize,
                 )?;
             }
         }

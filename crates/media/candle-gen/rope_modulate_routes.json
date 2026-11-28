@@ -140,31 +140,7 @@
       "file": "crates/media/candle-gen/candle-gen-krea/src/control.rs",
       "fn": "<inline modulate>",
       "route": "trainer",
-      "reason": "the trainable pose-ControlNet branch reuses train_dit's composable, differentiable ops (epic E9); trainer numerics are untouched"
-    },
-    {
-      "file": "crates/media/candle-gen/candle-gen-krea/src/train_dit.rs",
-      "fn": "<inline modulate>",
-      "route": "trainer",
-      "reason": "the Krea LoRA trainer DiT keeps its composable, differentiable modulation (epic E9); trainer numerics are untouched"
-    },
-    {
-      "file": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs",
-      "fn": "<inline modulate>",
-      "route": "trainer",
-      "reason": "the LTX trainer DiT keeps its composable, differentiable modulation (epic E9); trainer numerics are untouched"
-    },
-    {
-      "file": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs",
-      "fn": "apply_rope_diff",
-      "route": "trainer",
-      "reason": "the differentiable split RoPE of the LTX trainer (candle's fused rope has no backward; epic E9); trainer numerics are untouched"
-    },
-    {
-      "file": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs",
-      "fn": "modulate",
-      "route": "trainer",
-      "reason": "the LTX trainer DiT keeps its composable, differentiable modulation (epic E9); trainer numerics are untouched"
+      "reason": "the trainable pose-ControlNet branch keeps its composable, differentiable modulation over Var-backed weights (SW-6989); trainer numerics are untouched"
     },
     {
       "file": "crates/media/candle-gen/candle-gen-ltx/src/rope.rs",
@@ -183,18 +159,6 @@
       "fn": "modulate_out",
       "route": "kept",
       "reason": "a residual gate multiply hidden*(emb+learned gate), not the norm*(1+scale)+shift modulate affine"
-    },
-    {
-      "file": "crates/media/candle-gen/candle-gen-wan/src/dit_train.rs",
-      "fn": "<inline modulate>",
-      "route": "trainer",
-      "reason": "the Wan trainer DiT keeps its composable, differentiable modulation (epic E9); trainer numerics are untouched"
-    },
-    {
-      "file": "crates/media/candle-gen/candle-gen-wan/src/dit_train.rs",
-      "fn": "apply_rope_diff",
-      "route": "trainer",
-      "reason": "the differentiable interleaved RoPE of the Wan trainer (rope_i has no backward; epic E9); trainer numerics are untouched"
     }
   ]
 }

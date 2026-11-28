@@ -158,30 +158,25 @@ impl ClipAttention {
     fn forward(&self, xs: &Tensor, causal_mask: &Tensor) -> Result<Tensor> {
         let in_dtype = xs.dtype();
         let (bsz, seq_len, embed_dim) = xs.dims3()?;
-        let proj_shape = (bsz * self.num_heads, seq_len, self.head_dim);
         let q = (self.q_proj.forward(xs)? * self.scale)?;
-        let q = self
-            .shape(&q, seq_len, bsz)?
-            .reshape(proj_shape)?
-            .to_dtype(DType::F32)?;
+        let q = self.shape(&q, seq_len, bsz)?.to_dtype(DType::F32)?;
         let k = self
             .shape(&self.k_proj.forward(xs)?, seq_len, bsz)?
-            .reshape(proj_shape)?
             .to_dtype(DType::F32)?;
         let v = self
             .shape(&self.v_proj.forward(xs)?, seq_len, bsz)?
-            .reshape(proj_shape)?
             .to_dtype(DType::F32)?;
-        let attn_weights = q.matmul(&k.transpose(1, 2)?)?;
-        let src_len = k.dim(1)?;
-        let attn_weights = attn_weights
-            .reshape((bsz, self.num_heads, seq_len, src_len))?
-            .broadcast_add(causal_mask)?
-            .reshape((bsz * self.num_heads, seq_len, src_len))?;
-        let attn_weights = candle_nn::ops::softmax(&attn_weights, D::Minus1)?;
-        let attn_output = attn_weights.matmul(&v)?.to_dtype(in_dtype)?;
+        let attn_output = candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            &q,
+            &k,
+            &v,
+            1.0,
+            Some(causal_mask),
+            |s| candle_nn::ops::softmax(s, D::Minus1),
+            crate::attention::ATTN_SCORES_BUDGET,
+        )?
+        .to_dtype(in_dtype)?;
         let attn_output = attn_output
-            .reshape((bsz, self.num_heads, seq_len, self.head_dim))?
             .transpose(1, 2)?
             .reshape((bsz, seq_len, embed_dim))?;
         self.out_proj.forward(&attn_output)
@@ -542,7 +537,6 @@ impl T5Attention {
         let q = to_heads(q)?;
         let k = to_heads(k)?;
         let v = to_heads(v)?;
-        let scores = q.matmul(&k.t()?)?;
         let position_bias = match position_bias {
             Some(pb) => pb.clone(),
             None => {
@@ -553,17 +547,23 @@ impl T5Attention {
                     .forward(&buckets)?
                     .permute((2, 0, 1))?
                     .unsqueeze(0)?
-                    .to_dtype(scores.dtype())?
+                    .to_dtype(q.dtype())?
             }
         };
-        let scores = scores.broadcast_add(&position_bias)?;
         // Additive key-padding mask (Mochi's masked encode); `None` = the FLUX byte-exact path.
-        let scores = match mask {
-            Some(m) => scores.broadcast_add(&m.to_dtype(scores.dtype())?)?,
-            None => scores,
-        };
-        let attn = candle_nn::ops::softmax_last_dim(&scores)?;
-        let out = attn.matmul(&v)?;
+        let mask = mask.map(|m| m.to_dtype(q.dtype())).transpose()?;
+        let out = candle_layers::attention::AttentionOp::attend_bhsd_rel_pos_bias(
+            &q,
+            &k,
+            &v,
+            &position_bias,
+            1.0,
+            mask.as_ref(),
+        )
+        .map_err(|e| match e {
+            candle_layers::CandleError::Candle(err) => err,
+            other => candle_core::Error::Msg(other.to_string()),
+        })?;
         let out = out
             .transpose(1, 2)?
             .reshape((b_sz, q_len, self.inner_dim))?;

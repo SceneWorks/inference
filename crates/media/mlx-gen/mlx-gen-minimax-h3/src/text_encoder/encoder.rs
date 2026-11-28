@@ -409,7 +409,7 @@ impl MiniMaxH3TextEncoder {
                 },
                 // LOAD-BEARING: MLX is lazy, so the carried activation still references this
                 // window's weights until it is forced.
-                |hidden: &Array| mlx_rs::transforms::eval([hidden]).map_err(Into::into),
+                |hidden: &Array| mlx_gen::exec_policy::materialize(hidden),
             ),
             (Some(_), None) => Err(Error::Msg(
                 "minimax-h3 te: a deferred encoder has no block window; call `set_block_window` \

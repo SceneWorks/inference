@@ -5,14 +5,14 @@
 //! ([`ControlBranch`]), driven by the same frozen pre-main front-end the base uses. The branch input
 //! is the base's joint `[ctx; img]` sequence with the **control latent embedding** (the VAE-encoded
 //! pose skeleton, patch-embedded through the *frozen* base `img_in` —
-//! `KreaTrainDit::embed_latent` added onto the image-token slice. After each branch block `i` a
+//! `Krea2Transformer::embed_latent` added onto the image-token slice. After each branch block `i` a
 //! **zero-initialized** output projection produces a per-block residual that is added (scaled by
 //! `control_scale`) onto the frozen main stream's **image tokens** entering main block `i` — so at
 //! step 0 the branch is an exact identity over the base model (the ControlNet zero-init property).
 //!
 //! Everything in the branch trains (attention, gate, SwiGLU, norms, modulation table, and the output
 //! projections); the entire base (DiT + text encoder + VAE) stays frozen. The branch reuses the
-//! composable (differentiable) ops of `crate::train_dit` — the fused `softmax_last_dim` /
+//! composable (differentiable) ops of `crate::transformer` — the fused `softmax_last_dim` /
 //! `ops::rms_norm` kernels have no backward.
 //!
 //! **Dtype.** Branch matmul weights live in a configurable dtype (bf16 default — full f32 master
@@ -43,7 +43,10 @@ use candle_gen::{CandleError, Result};
 
 use crate::config::Krea2Config;
 use crate::loader::{rms_scale_weight, Weights};
-use crate::train_dit::{repeat_kv, rms_scale_diff, sdpa_diff_budgeted, KreaTrainDit, MainCtx};
+use crate::transformer::{
+    repeat_kv, rms_scale_diff, sdpa_diff_budgeted, Krea2Transformer, MainCtx,
+    PreparedControlConditioning,
+};
 use candle_gen::train::krea_ops::rotary_interleaved as apply_interleaved_rope;
 
 /// Default residual RMS clamp τ. The run-3 probe showed `τ = 1.0` is destruction-permissive: the
@@ -213,7 +216,7 @@ struct ControlAttention {
     /// Query-row chunking budget for the branch's joint `[ctx; img]` attention (sc-11745). Defaults to
     /// the i32 guard ([`candle_gen::ATTN_SCORES_BUDGET`]) — unchunked at ≤1024²; the Krea control
     /// fit-gate lowers it via [`ControlBranch::set_attention_budget`] (the branch twin of the base
-    /// [`KreaTrainDit::set_attention_budget`]).
+    /// [`Krea2Transformer::set_attention_budget`]).
     attn_budget: usize,
 }
 
@@ -297,7 +300,7 @@ impl ControlBlock {
         })
     }
 
-    /// Mirror of [`crate::train_dit`]'s `TrainBlock::forward` over the `Var`-backed weights.
+    /// Mirror of [`crate::transformer::block::SingleStreamBlock::forward`] over the `Var`-backed weights.
     fn forward(
         &self,
         x: &Tensor,
@@ -568,8 +571,8 @@ impl ControlBranch {
 
     /// Set the per-block joint-attention scores budget on the branch blocks — the Krea control
     /// **activation-chunking rung** (sc-11745), the branch twin of
-    /// [`KreaTrainDit::set_attention_budget`]. Load default (`ATTN_SCORES_BUDGET`) = unchunked at
-    /// ≤1024²; the fit-gate lowers it to [`crate::train_dit::KREA_ATTN_CHUNK_BUDGET`] to bound the
+    /// [`Krea2Transformer::set_attention_budget`]. Load default (`ATTN_SCORES_BUDGET`) = unchunked at
+    /// ≤1024²; the fit-gate lowers it to [`crate::transformer::KREA_ATTN_CHUNK_BUDGET`] to bound the
     /// branch's per-block attention scratch alongside the base stack. Idempotent.
     pub fn set_attention_budget(&mut self, budget: usize) {
         for blk in &mut self.blocks {
@@ -725,7 +728,7 @@ fn split_block_key(key: &str) -> Result<(usize, &str)> {
 /// `ctrl_latent` is the VAE-encoded pose skeleton `[b, 16, H/8, W/8]` (the same normalized latent
 /// space as the noisy latent); it is patch-embedded through the frozen base `img_in`.
 pub fn forward_with_control(
-    dit: &KreaTrainDit,
+    dit: &Krea2Transformer,
     branch: &ControlBranch,
     latent: &Tensor,
     timestep: &Tensor,
@@ -741,7 +744,7 @@ pub fn forward_with_control(
     let residuals = branch.residuals(&combined, &ctrl_tokens, &ctx)?;
 
     let mut x = combined;
-    for (j, blk) in dit.blocks().iter().enumerate() {
+    for (j, blk) in dit.blocks()?.iter().enumerate() {
         if let Some(r) = branch
             .residual_index_for_main_block(j)
             .and_then(|k| residuals.get(k))
@@ -761,16 +764,16 @@ pub fn forward_with_control(
 /// Prepared-state twin of [`forward_with_control`]. The provider creates the plan once per request,
 /// so text fusion, joint RoPE, and pose-token embedding never repeat in the denoise loop.
 pub(crate) fn forward_with_prepared_control(
-    dit: &KreaTrainDit,
+    dit: &Krea2Transformer,
     branch: &ControlBranch,
     latent: &Tensor,
     timestep: &Tensor,
-    prepared: &crate::train_dit::PreparedControlConditioning,
+    prepared: &PreparedControlConditioning,
     control_scale: f64,
 ) -> Result<Tensor> {
     if control_scale == 0.0 {
         let (mut x, ctx) = dit.forward_pre_main_prepared(latent, timestep, prepared)?;
-        for blk in dit.blocks() {
+        for blk in dit.blocks()? {
             x = blk.forward(&x, &ctx.tvec, &ctx.rcos, &ctx.rsin)?;
         }
         return Ok(dit.velocity_out(&x, &ctx)?);
@@ -779,7 +782,7 @@ pub(crate) fn forward_with_prepared_control(
     let residuals = branch.residuals(&combined, &prepared.ctrl_tokens, &ctx)?;
 
     let mut x = combined;
-    for (j, blk) in dit.blocks().iter().enumerate() {
+    for (j, blk) in dit.blocks()?.iter().enumerate() {
         if let Some(r) = branch
             .residual_index_for_main_block(j)
             .and_then(|k| residuals.get(k))
@@ -805,7 +808,7 @@ pub(crate) fn forward_with_prepared_control(
 /// mid-run for live ratio telemetry without retaining a training-sized graph.
 #[allow(clippy::type_complexity)]
 pub fn probe_forward(
-    dit: &KreaTrainDit,
+    dit: &Krea2Transformer,
     branch: &ControlBranch,
     latent: &Tensor,
     timestep: &Tensor,
@@ -828,7 +831,7 @@ pub fn probe_forward(
 
 #[allow(clippy::type_complexity)]
 pub(crate) fn probe_forward_conditioning(
-    dit: &KreaTrainDit,
+    dit: &Krea2Transformer,
     branch: &ControlBranch,
     latent: &Tensor,
     timestep: &Tensor,
@@ -844,7 +847,8 @@ pub(crate) fn probe_forward_conditioning(
 
     let mut report = Vec::with_capacity(residuals.len());
     let mut x = combined.clone();
-    for (j, blk) in dit.blocks().iter().enumerate() {
+    let blocks = dit.blocks()?;
+    for (j, blk) in blocks.iter().enumerate() {
         if let Some(r) = branch
             .residual_index_for_main_block(j)
             .and_then(|k| residuals.get(k))
@@ -863,7 +867,7 @@ pub(crate) fn probe_forward_conditioning(
 
     // Un-branched base velocity over the SAME pre-main output.
     let mut xb = combined;
-    for blk in dit.blocks() {
+    for blk in blocks {
         xb = blk.forward(&xb, &ctx.tvec, &ctx.rcos, &ctx.rsin)?;
     }
     let v_base = dit.velocity_out(&xb, &ctx)?;
@@ -875,13 +879,13 @@ pub(crate) enum ControlConditioning<'a> {
         context: &'a Tensor,
         control: &'a Tensor,
     },
-    Prepared(&'a crate::train_dit::PreparedControlConditioning),
+    Prepared(&'a PreparedControlConditioning),
 }
 
 impl ControlConditioning<'_> {
     fn pre_main(
         &self,
-        dit: &KreaTrainDit,
+        dit: &Krea2Transformer,
         latent: &Tensor,
         timestep: &Tensor,
     ) -> Result<(Tensor, MainCtx, Tensor)> {
@@ -916,7 +920,7 @@ impl ControlConditioning<'_> {
 /// detached.
 #[allow(clippy::too_many_arguments)]
 pub fn control_loss_grads(
-    dit: &KreaTrainDit,
+    dit: &Krea2Transformer,
     branch: &ControlBranch,
     x0: &Tensor,
     ctrl_latent: &Tensor,
@@ -946,7 +950,7 @@ pub fn control_loss_grads(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn control_loss_grads_conditioning(
-    dit: &KreaTrainDit,
+    dit: &Krea2Transformer,
     branch: &ControlBranch,
     x0: &Tensor,
     conditioning: ControlConditioning<'_>,
@@ -956,99 +960,101 @@ pub(crate) fn control_loss_grads_conditioning(
     compute_dtype: DType,
     use_checkpoint: bool,
 ) -> Result<(f32, GradStore)> {
-    let device = x0.device();
-    let (x_t, target) = flow_match::build_batch(x0, noise, sigma as f64)?;
-    let x_t = x_t.to_dtype(compute_dtype)?;
-    let t = Tensor::from_vec(vec![sigma], (1,), device)?;
+    candle_gen::op_mode::with_op_mode(candle_gen::op_mode::OpMode::Composable, || {
+        let device = x0.device();
+        let (x_t, target) = flow_match::build_batch(x0, noise, sigma as f64)?;
+        let x_t = x_t.to_dtype(compute_dtype)?;
+        let t = Tensor::from_vec(vec![sigma], (1,), device)?;
 
-    if !use_checkpoint {
-        let v = match &conditioning {
-            ControlConditioning::Raw { context, control } => {
-                forward_with_control(dit, branch, &x_t, &t, context, control, 1.0)?
-            }
-            ControlConditioning::Prepared(prepared) => {
-                forward_with_prepared_control(dit, branch, &x_t, &t, prepared, 1.0)?
-            }
-        };
-        let loss = velocity_loss(&v, &target, mae)?;
-        let loss_val = loss.to_dtype(DType::F32)?.to_scalar::<f32>()?;
-        let grads = loss.backward()?;
-        return Ok((loss_val, grads));
-    }
-
-    // Frozen pre-main + control embedding (no Vars upstream → the detached seed boundary).
-    let (combined, ctx, ctrl_tokens) = conditioning.pre_main(dit, &x_t, &t)?;
-    let branch_input = {
-        let txt = combined.narrow(1, 0, ctx.cap_len)?;
-        let img = (combined.narrow(1, ctx.cap_len, ctx.img_len)? + &ctrl_tokens)?;
-        Tensor::cat(&[&txt, &img], 1)?
-    };
-
-    let n = branch.blocks.len();
-    let offset = branch.inject_offset;
-    let blocks = dit.blocks();
-    let ctx_ref = &ctx;
-    let mut segs: Vec<Segment> = Vec::with_capacity(blocks.len() + 1);
-    for (j, blk) in blocks.iter().enumerate() {
-        if j < offset {
-            // Before the injection window: [main_h, branch_h] -> run main block j, pass the
-            // (still-unconsumed) branch input through the boundary untouched.
-            segs.push(Box::new(move |st: &[Tensor]| {
-                let mh = blk.forward(&st[0], &ctx_ref.tvec, &ctx_ref.rcos, &ctx_ref.rsin)?;
-                Ok(vec![mh, st[1].clone()])
-            }));
-        } else if let Some(i) = branch.residual_index_for_main_block(j) {
-            // [main_h, branch_h] -> advance branch block i = j - offset, inject its residual into
-            // main block j's input, run main block j.
-            let cblk = &branch.blocks[i];
-            let drop_branch = i + 1 == n; // last injection: the branch stream leaves the state
-            segs.push(Box::new(move |st: &[Tensor]| {
-                use candle_gen::candle_core::Error as CoreError;
-                let (main_h, branch_h) = (&st[0], &st[1]);
-                let bh = cblk
-                    .forward(branch_h, &ctx_ref.tvec, &ctx_ref.rcos, &ctx_ref.rsin, false)
-                    .map_err(CoreError::wrap)?;
-                let bh_img = bh.narrow(1, ctx_ref.cap_len, ctx_ref.img_len)?;
-                let res = cblk
-                    .proj_out
-                    .forward(&bh_img, false)
-                    .map_err(CoreError::wrap)?;
-                let txt = main_h.narrow(1, 0, ctx_ref.cap_len)?;
-                let img = main_h.narrow(1, ctx_ref.cap_len, ctx_ref.img_len)?;
-                let res = branch
-                    .apply_clamp(&res.to_dtype(main_h.dtype())?, &img)
-                    .map_err(CoreError::wrap)?;
-                let img = (img + res)?;
-                let inj = Tensor::cat(&[&txt, &img], 1)?;
-                let mh = blk.forward(&inj, &ctx_ref.tvec, &ctx_ref.rcos, &ctx_ref.rsin)?;
-                if drop_branch {
-                    Ok(vec![mh])
-                } else {
-                    Ok(vec![mh, bh])
+        if !use_checkpoint {
+            let v = match &conditioning {
+                ControlConditioning::Raw { context, control } => {
+                    forward_with_control(dit, branch, &x_t, &t, context, control, 1.0)?
                 }
-            }));
-        } else {
-            // Past the injection window: [main_h] -> plain frozen main block.
-            segs.push(Box::new(move |st: &[Tensor]| {
-                Ok(vec![blk.forward(
-                    &st[0],
-                    &ctx_ref.tvec,
-                    &ctx_ref.rcos,
-                    &ctx_ref.rsin,
-                )?])
-            }));
+                ControlConditioning::Prepared(prepared) => {
+                    forward_with_prepared_control(dit, branch, &x_t, &t, prepared, 1.0)?
+                }
+            };
+            let loss = velocity_loss(&v, &target, mae)?;
+            let loss_val = loss.to_dtype(DType::F32)?.to_scalar::<f32>()?;
+            let grads = loss.backward()?;
+            return Ok((loss_val, grads));
         }
-    }
-    // Final segment: the output head + the flow-match regression -> [loss].
-    let target_owned = target.clone();
-    segs.push(Box::new(move |st: &[Tensor]| {
-        let v = dit.velocity_out(&st[0], ctx_ref)?;
-        Ok(vec![velocity_loss(&v, &target_owned, mae)?])
-    }));
 
-    let seed = [combined.detach(), branch_input.detach()];
-    let vars = branch.vars();
-    checkpointed_backward(&segs, &seed, &vars)
+        // Frozen pre-main + control embedding (no Vars upstream → the detached seed boundary).
+        let (combined, ctx, ctrl_tokens) = conditioning.pre_main(dit, &x_t, &t)?;
+        let branch_input = {
+            let txt = combined.narrow(1, 0, ctx.cap_len)?;
+            let img = (combined.narrow(1, ctx.cap_len, ctx.img_len)? + &ctrl_tokens)?;
+            Tensor::cat(&[&txt, &img], 1)?
+        };
+
+        let n = branch.blocks.len();
+        let offset = branch.inject_offset;
+        let blocks = dit.blocks()?;
+        let ctx_ref = &ctx;
+        let mut segs: Vec<Segment> = Vec::with_capacity(blocks.len() + 1);
+        for (j, blk) in blocks.iter().enumerate() {
+            if j < offset {
+                // Before the injection window: [main_h, branch_h] -> run main block j, pass the
+                // (still-unconsumed) branch input through the boundary untouched.
+                segs.push(Box::new(move |st: &[Tensor]| {
+                    let mh = blk.forward(&st[0], &ctx_ref.tvec, &ctx_ref.rcos, &ctx_ref.rsin)?;
+                    Ok(vec![mh, st[1].clone()])
+                }));
+            } else if let Some(i) = branch.residual_index_for_main_block(j) {
+                // [main_h, branch_h] -> advance branch block i = j - offset, inject its residual into
+                // main block j's input, run main block j.
+                let cblk = &branch.blocks[i];
+                let drop_branch = i + 1 == n; // last injection: the branch stream leaves the state
+                segs.push(Box::new(move |st: &[Tensor]| {
+                    use candle_gen::candle_core::Error as CoreError;
+                    let (main_h, branch_h) = (&st[0], &st[1]);
+                    let bh = cblk
+                        .forward(branch_h, &ctx_ref.tvec, &ctx_ref.rcos, &ctx_ref.rsin, false)
+                        .map_err(CoreError::wrap)?;
+                    let bh_img = bh.narrow(1, ctx_ref.cap_len, ctx_ref.img_len)?;
+                    let res = cblk
+                        .proj_out
+                        .forward(&bh_img, false)
+                        .map_err(CoreError::wrap)?;
+                    let txt = main_h.narrow(1, 0, ctx_ref.cap_len)?;
+                    let img = main_h.narrow(1, ctx_ref.cap_len, ctx_ref.img_len)?;
+                    let res = branch
+                        .apply_clamp(&res.to_dtype(main_h.dtype())?, &img)
+                        .map_err(CoreError::wrap)?;
+                    let img = (img + res)?;
+                    let inj = Tensor::cat(&[&txt, &img], 1)?;
+                    let mh = blk.forward(&inj, &ctx_ref.tvec, &ctx_ref.rcos, &ctx_ref.rsin)?;
+                    if drop_branch {
+                        Ok(vec![mh])
+                    } else {
+                        Ok(vec![mh, bh])
+                    }
+                }));
+            } else {
+                // Past the injection window: [main_h] -> plain frozen main block.
+                segs.push(Box::new(move |st: &[Tensor]| {
+                    Ok(vec![blk.forward(
+                        &st[0],
+                        &ctx_ref.tvec,
+                        &ctx_ref.rcos,
+                        &ctx_ref.rsin,
+                    )?])
+                }));
+            }
+        }
+        // Final segment: the output head + the flow-match regression -> [loss].
+        let target_owned = target.clone();
+        segs.push(Box::new(move |st: &[Tensor]| {
+            let v = dit.velocity_out(&st[0], ctx_ref)?;
+            Ok(vec![velocity_loss(&v, &target_owned, mae)?])
+        }));
+
+        let seed = [combined.detach(), branch_input.detach()];
+        let vars = branch.vars();
+        checkpointed_backward(&segs, &seed, &vars)
+    })
 }
 
 #[cfg(test)]
@@ -1115,11 +1121,39 @@ mod tests {
         let ctxt = cap.unsqueeze(0).unwrap();
         let t = Tensor::from_vec(vec![0.5f32], (1,), &dev).unwrap();
 
-        let base = dit.forward(&x0, &t, &ctxt).unwrap();
-        let with = forward_with_control(&dit, &branch, &x0, &t, &ctxt, &ctrl, 1.0).unwrap();
-        let a = base.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        let b = with.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        assert_eq!(a, b, "zero-init projections must be a step-0 identity");
+        let (base_comp, with_comp) =
+            candle_gen::op_mode::with_op_mode(candle_gen::op_mode::OpMode::Composable, || {
+                let base = dit.forward(&x0, &t, &ctxt).unwrap();
+                let with = forward_with_control(&dit, &branch, &x0, &t, &ctxt, &ctrl, 1.0).unwrap();
+                (
+                    base.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                    with.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                )
+            });
+        assert_eq!(
+            base_comp, with_comp,
+            "zero-init projections must be a step-0 identity under Composable OpMode"
+        );
+        // Frozen (inference) branch matches bare inference `dit.forward` bit-identically under Fused OpMode.
+        let mut frozen = ControlBranch::from_base(&w, &c, 1, DType::F32, 0).unwrap();
+        frozen.freeze();
+        let base_fused = dit
+            .forward(&x0, &t, &ctxt)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let with_fused = forward_with_control(&dit, &frozen, &x0, &t, &ctxt, &ctrl, 1.0)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert_eq!(
+            base_fused, with_fused,
+            "frozen zero-init branch must be a step-0 identity under Fused OpMode"
+        );
         let _ = std::fs::remove_file(path);
 
         #[cfg(feature = "model-inference-proof")]
@@ -1475,14 +1509,30 @@ mod tests {
         let t = Tensor::from_vec(vec![0.5f32], (1,), &dev).unwrap();
 
         let flat = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        let v_train =
-            flat(&forward_with_control(&dit, &train_b, &x0, &t, &ctxt, &ctrl, 1.0).unwrap());
+        let (v_train_comp, v_infer_comp) =
+            candle_gen::op_mode::with_op_mode(candle_gen::op_mode::OpMode::Composable, || {
+                (
+                    flat(
+                        &forward_with_control(&dit, &train_b, &x0, &t, &ctxt, &ctrl, 1.0).unwrap(),
+                    ),
+                    flat(
+                        &forward_with_control(&dit, &infer_b, &x0, &t, &ctxt, &ctrl, 1.0).unwrap(),
+                    ),
+                )
+            });
+        assert_eq!(
+            v_train_comp, v_infer_comp,
+            "train-mode and frozen forwards must be bit-identical under Composable OpMode"
+        );
+
         let v_infer =
             flat(&forward_with_control(&dit, &infer_b, &x0, &t, &ctxt, &ctrl, 1.0).unwrap());
-        assert_eq!(
-            v_train, v_infer,
-            "train-mode and frozen forwards must be identical"
-        );
+        for (a, b) in v_train_comp.iter().zip(v_infer.iter()) {
+            assert!(
+                (a - b).abs() < 1e-5,
+                "train-mode (Composable) vs frozen (Fused) parity: {a} vs {b}"
+            );
+        }
 
         let (report, v_probe, v_base) =
             probe_forward(&dit, &infer_b, &x0, &t, &ctxt, &ctrl, 1.0).unwrap();
@@ -1584,10 +1634,15 @@ mod tests {
         // zero-init residual stays an identity with the clamp on.
         let mut small = ControlBranch::from_base(&w, &c, 1, DType::F32, 0).unwrap();
         let flat = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-        let v_id = flat(&forward_with_control(&dit, &small, &x0, &t, &ctxt, &ctrl, 1.0).unwrap());
+        let (v_id, v_base_comp) =
+            candle_gen::op_mode::with_op_mode(candle_gen::op_mode::OpMode::Composable, || {
+                (
+                    flat(&forward_with_control(&dit, &small, &x0, &t, &ctxt, &ctrl, 1.0).unwrap()),
+                    flat(&dit.forward(&x0, &t, &ctxt).unwrap()),
+                )
+            });
         assert_eq!(
-            v_id,
-            flat(&dit.forward(&x0, &t, &ctxt).unwrap()),
+            v_id, v_base_comp,
             "zero residual + clamp must stay a step-0 identity"
         );
         nudge_vars(&small, &dev);
@@ -1635,19 +1690,35 @@ mod tests {
         let ctrl = Tensor::randn(0f32, 1f32, x0.dims(), &dev).unwrap();
         let ctxt = cap.unsqueeze(0).unwrap();
         let t = Tensor::from_vec(vec![0.5f32], (1,), &dev).unwrap();
-        let a = forward_with_control(&dit, &branch, &x0, &t, &ctxt, &ctrl, 1.0)
-            .unwrap()
-            .flatten_all()
-            .unwrap()
-            .to_vec1::<f32>()
-            .unwrap();
-        let b = forward_with_control(&dit, &loaded, &x0, &t, &ctxt, &ctrl, 1.0)
-            .unwrap()
-            .flatten_all()
-            .unwrap()
-            .to_vec1::<f32>()
-            .unwrap();
+        let (a, b) =
+            candle_gen::op_mode::with_op_mode(candle_gen::op_mode::OpMode::Composable, || {
+                let a = forward_with_control(&dit, &branch, &x0, &t, &ctxt, &ctrl, 1.0)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                let b = forward_with_control(&dit, &loaded, &x0, &t, &ctxt, &ctrl, 1.0)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                (a, b)
+            });
         assert_eq!(a, b, "checkpoint roundtrip must reproduce the forward");
+        let b_fused = forward_with_control(&dit, &loaded, &x0, &t, &ctxt, &ctrl, 1.0)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        for (x, y) in a.iter().zip(b_fused.iter()) {
+            assert!(
+                (x - y).abs() < 1e-5,
+                "checkpoint roundtrip Composable vs Fused parity: {x} vs {y}"
+            );
+        }
         let _ = std::fs::remove_file(ckpt);
         let _ = std::fs::remove_file(path);
 
@@ -1712,8 +1783,14 @@ mod tests {
         let flat = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
 
         // Zero-init identity holds under the offset.
-        let v_id = flat(&forward_with_control(&dit, &branch, &x0, &t, &ctxt, &ctrl, 1.0).unwrap());
-        assert_eq!(v_id, flat(&dit.forward(&x0, &t, &ctxt).unwrap()));
+        let (v_id, v_base_comp) =
+            candle_gen::op_mode::with_op_mode(candle_gen::op_mode::OpMode::Composable, || {
+                (
+                    flat(&forward_with_control(&dit, &branch, &x0, &t, &ctxt, &ctrl, 1.0).unwrap()),
+                    flat(&dit.forward(&x0, &t, &ctxt).unwrap()),
+                )
+            });
+        assert_eq!(v_id, v_base_comp);
 
         // Nudged: dense vs checkpointed grads match under the offset topology.
         nudge_vars(&branch, &dev);

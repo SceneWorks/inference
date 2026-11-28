@@ -8,12 +8,17 @@
 //! `state_dict` names verbatim.
 
 use gen_core_checkpoint::supra2::{timestep_features, Supra2Config};
+use mlx_gen::adaln::Modulation;
 use mlx_gen::adapters::AdaptableLinear;
-use mlx_gen::nn::{gelu_tanh, silu};
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
+use mlx_gen::mlp::{ActivationKind, FeedForward};
+use mlx_gen::nn::silu;
+use mlx_gen::norm::layer_norm_no_affine;
+use mlx_gen::patchify::{patchify_2d, unpatchify_2d, PatchOrder};
+use mlx_gen::qkv::{merge_heads, split_heads, transpose_heads};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention, ScaledDotProductAttentionMask};
-use mlx_rs::ops::{add, multiply, split};
+use mlx_rs::ops::{add, multiply};
 use mlx_rs::Array;
 
 const LN_EPS: f32 = 1e-6;
@@ -40,36 +45,30 @@ fn modulate(x: &Array, shift: &Array, scale: &Array) -> Result<Array> {
 }
 
 fn norm(x: &Array) -> Result<Array> {
-    Ok(layer_norm(x, None, None, LN_EPS)?)
+    layer_norm_no_affine(x, LN_EPS)
 }
 
 /// `[B, N, H·D]` → `[B, H, N, D]`.
 fn heads(x: &Array, h: i32) -> Result<Array> {
     let sh = x.shape();
-    Ok(x.reshape(&[sh[0], sh[1], h, sh[2] / h])?
-        .transpose_axes(&[0, 2, 1, 3])?)
+    transpose_heads(&split_heads(x, h, sh[2] / h)?)
 }
 
 fn merge(x: &Array) -> Result<Array> {
-    let sh = x.shape();
-    Ok(x.transpose_axes(&[0, 2, 1, 3])?
-        .reshape(&[sh[0], sh[2], sh[1] * sh[3]])?)
+    merge_heads(x)
 }
 
 fn sdpa(q: &Array, k: &Array, v: &Array, mask: Option<&Array>) -> Result<Array> {
     let d = q.shape()[3];
     let scale = 1.0 / (d as f32).sqrt();
-    Ok(match mask {
-        Some(m) => scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            scale,
-            ScaledDotProductAttentionMask::Array(m),
-            None,
-        )?,
-        None => scaled_dot_product_attention(q, k, v, scale, None, None)?,
-    })
+    AttentionOp::attend_bhsd(
+        q,
+        k,
+        v,
+        scale,
+        mask.map_or(AttnMask::None, AttnMask::Additive),
+        AttnPolicy::dense(),
+    )
 }
 
 struct Block {
@@ -78,9 +77,8 @@ struct Block {
     q: AdaptableLinear,
     kv: AdaptableLinear,
     cross_proj: AdaptableLinear,
-    mlp0: AdaptableLinear,
-    mlp2: AdaptableLinear,
-    adaln: AdaptableLinear,
+    mlp: FeedForward,
+    adaln: Modulation,
     heads: i32,
 }
 
@@ -94,9 +92,12 @@ impl Block {
             q: lin(w, &p("cross_attn.q"), [d, d])?,
             kv: lin(w, &p("cross_attn.kv"), [2 * d, d])?,
             cross_proj: lin(w, &p("cross_attn.proj"), [d, d])?,
-            mlp0: lin(w, &p("mlp.0"), [c.mlp_hidden, d])?,
-            mlp2: lin(w, &p("mlp.2"), [d, c.mlp_hidden])?,
-            adaln: lin(w, &p("adaln.1"), [6 * d, d])?,
+            mlp: FeedForward::new(
+                lin(w, &p("mlp.0"), [c.mlp_hidden, d])?,
+                lin(w, &p("mlp.2"), [d, c.mlp_hidden])?,
+                ActivationKind::GeluTanh,
+            ),
+            adaln: Modulation::new(lin(w, &p("adaln.1"), [6 * d, d])?, 6),
             heads: c.num_heads as i32,
         })
     }
@@ -104,7 +105,7 @@ impl Block {
     /// `x`: `[B, N, D]`; `c`: `[B, D]` conditioning; `ctx`: `[B, M, D]` projected context;
     /// `mask`: additive `[B, 1, 1, M]`.
     fn forward(&self, x: &Array, c: &Array, ctx: &Array, mask: &Array) -> Result<Array> {
-        let m = split(&self.adaln.forward(&silu(c)?)?, 6, 1)?;
+        let m = self.adaln.forward(c)?;
         let (shift_sa, scale_sa, gate_sa, shift_mlp, scale_mlp, gate_mlp) =
             (&m[0], &m[1], &m[2], &m[3], &m[4], &m[5]);
         let h = self.heads;
@@ -141,7 +142,7 @@ impl Block {
 
         // MLP, AdaLN-Zero gated.
         let y = modulate(&norm(&x)?, shift_mlp, scale_mlp)?;
-        let y = self.mlp2.forward(&gelu_tanh(&self.mlp0.forward(&y)?)?)?;
+        let y = self.mlp.forward(&y)?;
         Ok(add(&x, &multiply(&gate_mlp.expand_dims(1)?, &y)?)?)
     }
 }
@@ -156,7 +157,7 @@ pub struct SupraDit {
     ctx_proj: AdaptableLinear,
     blocks: Vec<Block>,
     final_linear: AdaptableLinear,
-    final_adaln: AdaptableLinear,
+    final_adaln: Modulation,
 }
 
 impl SupraDit {
@@ -192,7 +193,7 @@ impl SupraDit {
                 .map(|i| Block::from_weights(w, i, config))
                 .collect::<Result<_>>()?,
             final_linear: lin(w, "final.linear", [config.patch_dim(), d])?,
-            final_adaln: lin(w, "final.adaln.1", [2 * d, d])?,
+            final_adaln: Modulation::new(lin(w, "final.adaln.1", [2 * d, d])?, 2),
         })
     }
 
@@ -234,14 +235,11 @@ impl SupraDit {
     ) -> Result<Array> {
         let c = &self.config;
         let sh = z.shape();
-        let (b, ch, hh, ww) = (sh[0], sh[1], sh[2], sh[3]);
+        let (ch, hh, ww) = (sh[1], sh[2], sh[3]);
         let p = c.patch as i32;
         let (h, w) = (hh / p, ww / p);
         // z.view(B, C, h, P, w, P).permute(0, 2, 4, 1, 3, 5).reshape(B, h*w, C*P*P)
-        let x = z
-            .reshape(&[b, ch, h, p, w, p])?
-            .transpose_axes(&[0, 2, 4, 1, 3, 5])?
-            .reshape(&[b, h * w, ch * p * p])?;
+        let x = patchify_2d(z, c.patch, PatchOrder::ChannelFirst)?;
         let x = add(&self.x_embed.forward(&x)?, &self.pos_embed)?;
         let cond = self
             .t_mlp2
@@ -251,13 +249,18 @@ impl SupraDit {
         for block in &self.blocks {
             x = block.forward(&x, &cond, &ctx, mask)?;
         }
-        let m = split(&self.final_adaln.forward(&silu(&cond)?)?, 2, 1)?;
+        let m = self.final_adaln.forward(&cond)?;
         let x = self
             .final_linear
             .forward(&modulate(&norm(&x)?, &m[0], &m[1])?)?;
         // x.view(B, h, w, C, P, P).permute(0, 3, 1, 4, 2, 5).reshape(B, C, H, W)
-        Ok(x.reshape(&[b, h, w, ch, p, p])?
-            .transpose_axes(&[0, 3, 1, 4, 2, 5])?
-            .reshape(&[b, ch, hh, ww])?)
+        unpatchify_2d(
+            &x,
+            h as usize,
+            w as usize,
+            c.patch,
+            ch as usize,
+            PatchOrder::ChannelFirst,
+        )
     }
 }

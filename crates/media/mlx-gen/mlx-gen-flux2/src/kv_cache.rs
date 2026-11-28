@@ -270,7 +270,7 @@ impl Flux2KvCfgCaches {
         let out = match &self.negative {
             Some(negative) => {
                 if step_pag_scale > 0.0 && !extract {
-                    mlx_rs::transforms::eval([&v])?;
+                    mlx_gen::exec_policy::materialize(&v)?;
                 }
                 let vn = run(CfgBranch::Negative, extract, negative, None)?;
                 mlx_rs::ops::add(
@@ -292,11 +292,11 @@ impl Flux2KvCfgCaches {
             if let Some(negative) = &self.negative {
                 to_eval.extend(negative.slot_arrays());
             }
-            mlx_rs::transforms::eval(to_eval.iter())?;
+            mlx_gen::exec_policy::materialize_all(to_eval.iter())?;
         }
         if step_pag_scale > 0.0 {
             if !extract {
-                mlx_rs::transforms::eval([&out, &v])?;
+                mlx_gen::exec_policy::materialize_all([&out, &v])?;
             }
             self.positive.configure(CacheMode::Cached, self.num_ref);
             let v_pert = run(CfgBranch::Positive, false, &self.positive, Some(pag_layers))?;

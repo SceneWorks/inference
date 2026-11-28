@@ -493,7 +493,9 @@ impl Generator for SdxlControlGenerator {
         let negative = req.negative_prompt.as_deref().unwrap_or("");
         if staged {
             crate::clear_resident_caches(&self.components, &self.conditioner, || {
-                Ok(self.device.synchronize()?)
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )
             })?;
         }
         let images = if staged {
@@ -527,7 +529,11 @@ impl Generator for SdxlControlGenerator {
                     self.load_vae()
                 },
                 |vae, state| self.decode_images(req, &state.1, vae, state.2),
-                || Ok(self.device.synchronize()?),
+                || {
+                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                        &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                    )
+                },
             )?
         } else {
             let conditioner = candle_gen::cached(&self.conditioner, || self.load_conditioner())?;

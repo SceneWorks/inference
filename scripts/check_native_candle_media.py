@@ -43,7 +43,7 @@ ROUTES = {
     "wan": ("text_encode:mmap_var_builder(", "quant:AdaptLinear as QLinear"),
     "z_image": (
         "comfyui:remap_file_var_builder(",
-        "dit:Execution::Inference => AdaptLinear::linear_detect(",
+        "dit:OpMode::Fused => AdaptLinear::linear_detect(",
         "text_encoder:Self::Dense => QLinear::linear_no_bias(",
         "text_encoder:Self::DetectPacked => QLinear::linear_detect(",
     ),
