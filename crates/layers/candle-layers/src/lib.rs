@@ -34,6 +34,7 @@ pub mod qkv;
 pub mod quant;
 pub mod repack;
 pub mod rope;
+pub mod stored_ggml;
 pub mod switch;
 pub mod timestep;
 pub mod w4a8_int8;

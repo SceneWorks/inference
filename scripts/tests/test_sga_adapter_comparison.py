@@ -36,6 +36,14 @@ class ProtocolTests(unittest.TestCase):
                 compare.attempt_work_root(dict(env, GITHUB_RUN_ATTEMPT="2"), "candle-cuda")
             with self.assertRaisesRegex(ValueError, "requires the registered dev-host"):
                 compare.attempt_work_root(dict(env, DEV_HOST_JOB_ROOT=stage), "candle-cuda")
+            # dev-host 0.2.0 and later put job folders in hosts/<host>/t.
+            hosted = dev_host / "hosts" / "cuda-host" / "t" / "cd234567"
+            hosted.mkdir(parents=True)
+            (hosted / ".actions-owner.json").write_text(json.dumps(owner), encoding="utf-8")
+            self.assertEqual(compare.attempt_work_root(dict(env, DEV_HOST_JOB_ROOT=str(hosted)), "candle-cuda"), hosted)
+            for stray in (dev_host / "hosts" / "t" / "de345678", dev_host / "other" / "h" / "t" / "ef456789"):
+                with self.subTest(stray=stray), self.assertRaisesRegex(ValueError, "requires the registered dev-host"):
+                    compare.attempt_work_root(dict(env, DEV_HOST_JOB_ROOT=str(stray)), "candle-cuda")
 
     def test_only_source_owned_profile_and_secondary_runner(self):
         self.assertIs(compare.request_value("mlx", REQUEST), wan)
