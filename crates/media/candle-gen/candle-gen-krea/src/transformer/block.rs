@@ -14,13 +14,17 @@ use candle_gen::modulate::{adaln, AdaLn};
 
 use super::rope::KREA_ROPE;
 use crate::adapters::PhaseAdapterSelection;
-use crate::loader::{linear_detect, linear_detect_planned, rms_scale, rms_scale_weight, Weights};
+use crate::loader::{
+    linear, linear_detect, linear_detect_planned, rms_scale, rms_scale_weight, Weights,
+};
 use crate::nvfp4_dit::{BlockLeaf, DitPlan};
 use crate::quant::QLinear;
 use candle_gen::attention::repeat_kv_bshd;
 #[cfg(test)]
 use candle_gen::gen_core::attention_budget::AttentionBudget;
 use candle_gen::gen_core::attention_budget::AttentionPlan;
+use candle_gen::quant::AdaptLinear;
+use candle_gen::train::projection::FrozenProjectionPack;
 
 fn plan_from_budget(budget: usize) -> AttentionPlan<'static> {
     AttentionPlan::budgeted(candle_gen::attention::attention_budget_from_usize(budget))
@@ -219,6 +223,7 @@ pub(crate) mod adaln_mutation {
 
 // ── Sigmoid-gated GQA attention (reference `Attention`) ─────────────────────────────────────
 pub struct GatedAttention {
+    projections: Option<FrozenProjectionPack>,
     q: QLinear,
     k: QLinear,
     v: QLinear,
@@ -230,6 +235,10 @@ pub struct GatedAttention {
     kv_heads: usize,
     head_dim: usize,
     scale: f64,
+    /// Query-row / head chunking budget used by [`Self::forward`] (and [`SingleStreamBlock::forward`]).
+    /// Defaults to [`candle_gen::ATTN_SCORES_BUDGET`]; the Krea control fit-gate lowers it to
+    /// [`super::KREA_ATTN_CHUNK_BUDGET`] via [`super::Krea2Transformer::set_attention_budget`].
+    attn_budget: usize,
 }
 
 impl GatedAttention {
@@ -250,6 +259,41 @@ impl GatedAttention {
             eps,
             &DitPlan::baseline(),
         )
+    }
+
+    /// Dense training loader: loads every projection as a dense `AdaptLinear` (dequantizing
+    /// MLX-packed tiers and rejecting packed-native inference rows).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_dense(
+        w: &Weights,
+        prefix: &str,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        eps: f64,
+    ) -> Result<Self> {
+        let p = |leaf: BlockLeaf| {
+            Ok::<_, candle_gen::candle_core::Error>(QLinear::dense(linear(
+                w,
+                &join(prefix, leaf.module_leaf()),
+                false,
+            )?))
+        };
+        Ok(Self {
+            projections: None,
+            q: p(BlockLeaf::AttnQ)?,
+            k: p(BlockLeaf::AttnK)?,
+            v: p(BlockLeaf::AttnV)?,
+            gate: p(BlockLeaf::AttnGate)?,
+            o: p(BlockLeaf::AttnOut)?,
+            norm_q: RmsScale::load(w, &join(prefix, "norm_q.weight"), eps)?,
+            norm_k: RmsScale::load(w, &join(prefix, "norm_k.weight"), eps)?,
+            heads,
+            kv_heads,
+            head_dim,
+            scale: (head_dim as f64).powf(-0.5),
+            attn_budget: candle_gen::ATTN_SCORES_BUDGET,
+        })
     }
 
     /// [`Self::load`] under a [`DitPlan`] (sc-12110) — every one of the five projections is served
@@ -277,6 +321,7 @@ impl GatedAttention {
             linear_detect_planned(w, &join(prefix, leaf.module_leaf()), false, plan)
         };
         Ok(Self {
+            projections: None,
             q: p(BlockLeaf::AttnQ)?,
             k: p(BlockLeaf::AttnK)?,
             v: p(BlockLeaf::AttnV)?,
@@ -288,7 +333,60 @@ impl GatedAttention {
             kv_heads,
             head_dim,
             scale: (head_dim as f64).powf(-0.5),
+            attn_budget: candle_gen::ATTN_SCORES_BUDGET,
         })
+    }
+
+    /// Pack the four frozen Q/K/V/gate dense bases into one shared GEMM while keeping independent
+    /// adapter residuals on each [`AdaptLinear`].
+    pub(crate) fn prepare_projections(&mut self) -> Result<()> {
+        // All four inputs are the same pre-attention state. Keep actual widths: Q/gate
+        // are H*D, K/V are KV*D. Packed, ConvRot, NVFP4, and W4A8 weights keep their native paths.
+        self.projections = match (&mut self.q, &mut self.k, &mut self.v, &mut self.gate) {
+            (QLinear::Adapt(q), QLinear::Adapt(k), QLinear::Adapt(v), QLinear::Adapt(gate)) => {
+                FrozenProjectionPack::prepare_adapt(&mut [q, k, v, gate])?
+            }
+            _ => None,
+        };
+        Ok(())
+    }
+
+    pub(crate) fn projection_pack_bytes(&self) -> Option<usize> {
+        self.projections
+            .as_ref()
+            .map(FrozenProjectionPack::resident_bytes)
+    }
+
+    pub(crate) fn set_attention_budget(&mut self, budget: usize) {
+        self.attn_budget = budget;
+    }
+
+    /// Visit the four trainable attention projections (`to_q`, `to_k`, `to_v`, `to_out.0`) in exact
+    /// install order, refusing any non-`Adapt` or unsupported quantized base with a typed error.
+    pub(crate) fn visit_trainable_mut(
+        &mut self,
+        prefix: &str,
+        f: &mut dyn FnMut(&str, &mut AdaptLinear) -> candle_gen::Result<()>,
+    ) -> candle_gen::Result<()> {
+        for (leaf, proj) in [
+            ("to_q", &mut self.q),
+            ("to_k", &mut self.k),
+            ("to_v", &mut self.v),
+            ("to_out.0", &mut self.o),
+        ] {
+            let path = join(prefix, leaf);
+            match proj {
+                QLinear::Adapt(linear) if !linear.is_convrot_int8() && !linear.is_w4a8() => {
+                    f(&path, linear)?;
+                }
+                _ => {
+                    return Err(candle_gen::CandleError::Msg(format!(
+                        "Krea trainable adapter target `{path}` requires an AdaptLinear projection"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Every projection in this attention module, paired with its dotted key — the walk
@@ -312,7 +410,7 @@ impl GatedAttention {
     /// `x`: `[b, s, hidden]`. `rope`: `Some((cos, sin))` (`[1, s, head_dim/2]`) for the single-stream
     /// blocks; `None` for the text-fusion blocks (no positional encoding). Unmasked (B=1 full sequence).
     pub fn forward(&self, x: &Tensor, rope: Option<(&Tensor, &Tensor)>) -> Result<Tensor> {
-        self.forward_with_attention_budget(x, rope, candle_gen::ATTN_SCORES_BUDGET)
+        self.forward_with_attention_budget(x, rope, self.attn_budget)
     }
 
     /// [`Self::forward`] with an explicit score element budget. Lowering the budget chunks complete
@@ -365,10 +463,47 @@ impl GatedAttention {
         let (b, s, _) = x.dims3()?;
         let (nh, nkv, hd) = (self.heads, self.kv_heads, self.head_dim);
 
-        let q = self.q.forward_phase(x, phase)?.reshape((b, s, nh, hd))?;
-        let k = self.k.forward_phase(x, phase)?.reshape((b, s, nkv, hd))?;
-        let v = self.v.forward_phase(x, phase)?.reshape((b, s, nkv, hd))?;
-        let gate = self.gate.forward_phase(x, phase)?; // [b, s, hidden]
+        let (q, k, v, gate) = if phase.is_none() {
+            if let Some(pack) = &self.projections {
+                let projected = candle_gen::train::profile::span(
+                    "qkvg_projection_forward",
+                    x.device(),
+                    || match (&self.q, &self.k, &self.v, &self.gate) {
+                        (
+                            QLinear::Adapt(q),
+                            QLinear::Adapt(k),
+                            QLinear::Adapt(v),
+                            QLinear::Adapt(gate),
+                        ) => pack.forward_adapt(x, &[q, k, v, gate]),
+                        _ => candle_gen::candle_core::bail!(
+                            "frozen projection pack requires AdaptLinear projections"
+                        ),
+                    },
+                )?;
+                (
+                    projected[0].reshape((b, s, nh, hd))?,
+                    projected[1].reshape((b, s, nkv, hd))?,
+                    projected[2].reshape((b, s, nkv, hd))?,
+                    projected[3].clone(),
+                )
+            } else {
+                candle_gen::train::profile::span("qkvg_projection_forward", x.device(), || {
+                    Ok((
+                        self.q.forward(x)?.reshape((b, s, nh, hd))?,
+                        self.k.forward(x)?.reshape((b, s, nkv, hd))?,
+                        self.v.forward(x)?.reshape((b, s, nkv, hd))?,
+                        self.gate.forward(x)?,
+                    ))
+                })?
+            }
+        } else {
+            (
+                self.q.forward_phase(x, phase)?.reshape((b, s, nh, hd))?,
+                self.k.forward_phase(x, phase)?.reshape((b, s, nkv, hd))?,
+                self.v.forward_phase(x, phase)?.reshape((b, s, nkv, hd))?,
+                self.gate.forward_phase(x, phase)?, // [b, s, hidden]
+            )
+        };
 
         // QK-norm (+ RoPE on the single-stream blocks). q and k are this call's own projection
         // outputs, so the fused QK-norm + RoPE may rotate them in place.
@@ -387,17 +522,52 @@ impl GatedAttention {
         let q = q.transpose(1, 2)?;
         let k = k.transpose(1, 2)?;
         let v = v.transpose(1, 2)?;
-        let o = match perturb_after_prefix {
-            Some(prefix_len) => {
-                pag_attention_bhsd(&q, &k, &v, self.scale, prefix_len, attention_plan)?
+        let o = if candle_gen::op_mode::is_composable_mode()
+            || q.track_op()
+            || k.track_op()
+            || v.track_op()
+        {
+            let mut typed_err = None;
+            let out = candle_gen::train::profile::span("attention_forward", q.device(), || {
+                match candle_gen::fused_attention::training_sdpa_standard_bhsd(
+                    &q,
+                    &k,
+                    &v,
+                    self.scale,
+                    None,
+                    attention_plan,
+                ) {
+                    Ok(t) => Ok(t),
+                    Err(candle_gen::CandleError::Candle(e)) => Err(e),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        typed_err = Some(e);
+                        Err(candle_gen::candle_core::Error::Msg(msg))
+                    }
+                }
+            });
+            match out {
+                Ok(t) => t,
+                Err(e) => return Err(typed_err.unwrap_or(candle_gen::CandleError::Candle(e))),
             }
-            None => sdpa_planned(&q, &k, &v, self.scale, attention_plan)?,
+        } else {
+            match perturb_after_prefix {
+                Some(prefix_len) => {
+                    pag_attention_bhsd(&q, &k, &v, self.scale, prefix_len, attention_plan)?
+                }
+                None => sdpa_planned(&q, &k, &v, self.scale, attention_plan)?,
+            }
         };
         let o = o.transpose(1, 2)?.contiguous()?.reshape((b, s, nh * hd))?;
 
         // Sigmoid gate the attention output, then the shared output projection.
-        let gated = (o * sigmoid(&gate)?)?;
-        Ok(self.o.forward_phase(&gated, phase)?)
+        let gated =
+            candle_gen::train::profile::span("attention_gate", x.device(), || o * sigmoid(&gate)?)?;
+        Ok(candle_gen::train::profile::span(
+            "output_projection_forward",
+            x.device(),
+            || self.o.forward_phase(&gated, phase),
+        )?)
     }
 
     /// Visit the five gated-attention projections under `{prefix}` (`to_q/to_k/to_v/to_gate/to_out.0`) —
@@ -408,6 +578,7 @@ impl GatedAttention {
         prefix: &str,
         f: &mut dyn FnMut(&str, &mut QLinear) -> candle_gen::Result<()>,
     ) -> candle_gen::Result<()> {
+        self.projections = None;
         for (leaf, proj) in [
             ("to_q", &mut self.q),
             ("to_k", &mut self.k),
@@ -427,6 +598,7 @@ impl GatedAttention {
         quant: candle_gen::gen_core::Quant,
         device: &candle_gen::candle_core::Device,
     ) -> Result<()> {
+        self.projections = None;
         for projection in [
             &mut self.q,
             &mut self.k,
@@ -753,6 +925,57 @@ impl SingleStreamBlock {
         })
     }
 
+    /// Dense training loader: attention projections load as dense `AdaptLinear`s (dequantizing
+    /// MLX-packed tiers and rejecting packed-native inference rows).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_dense(
+        w: &Weights,
+        prefix: &str,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        hidden: usize,
+        eps: f64,
+    ) -> Result<Self> {
+        let sst = w
+            .get(&join(prefix, "scale_shift_table"))?
+            .reshape((1, 1, 6 * hidden))?;
+        Ok(Self {
+            scale_shift_table: sst,
+            prenorm: RmsScale::load(w, &join(prefix, "norm1.weight"), eps)?,
+            postnorm: RmsScale::load(w, &join(prefix, "norm2.weight"), eps)?,
+            attn: GatedAttention::load_dense(
+                w,
+                &join(prefix, BlockLeaf::AttnQ.module()),
+                heads,
+                kv_heads,
+                head_dim,
+                eps,
+            )?,
+            mlp: SwiGlu::load(w, &join(prefix, BlockLeaf::FfGate.module()))?,
+        })
+    }
+
+    pub(crate) fn prepare_training_projections(&mut self) -> Result<Option<usize>> {
+        if self.attn.projection_pack_bytes().is_none() {
+            self.attn.prepare_projections()?;
+        }
+        Ok(self.attn.projection_pack_bytes())
+    }
+
+    pub(crate) fn set_attention_budget(&mut self, budget: usize) {
+        self.attn.set_attention_budget(budget);
+    }
+
+    pub(crate) fn visit_trainable_attn_mut(
+        &mut self,
+        prefix: &str,
+        f: &mut dyn FnMut(&str, &mut AdaptLinear) -> candle_gen::Result<()>,
+    ) -> candle_gen::Result<()> {
+        self.attn
+            .visit_trainable_mut(&join(prefix, BlockLeaf::AttnQ.module()), f)
+    }
+
     /// Every projection in this block, paired with its dotted key (SC#6/SC#4 accounting walk).
     pub(crate) fn projections<'a>(
         &'a self,
@@ -771,7 +994,7 @@ impl SingleStreamBlock {
     /// `x`: `[b, s, hidden]`, `tvec`: `[b, 1, 6·hidden]` (shared `time_mod_proj` output), `cos`/`sin`:
     /// `[1, s, head_dim/2]`.
     pub fn forward(&self, x: &Tensor, tvec: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
-        self.forward_with_attention_budget(x, tvec, cos, sin, candle_gen::ATTN_SCORES_BUDGET)
+        self.forward_with_attention_budget(x, tvec, cos, sin, self.attn.attn_budget)
     }
 
     /// [`Self::forward`] with an explicit attention-score budget for the joint attention. All
@@ -850,11 +1073,19 @@ impl SingleStreamBlock {
             perturb_after_prefix,
             phase,
         )?;
-        let x = (x + attn.broadcast_mul(pregate)?)?;
+        let x = candle_gen::train::profile::span("residual_forward", x.device(), || {
+            x + attn.broadcast_mul(pregate)?
+        })?;
 
         let post = self.postnorm.modulate(&x, postscale, postshift)?;
-        let mlp = self.mlp.forward_phase(&post, phase)?;
-        Ok((&x + mlp.broadcast_mul(postgate)?)?)
+        let mlp = candle_gen::train::profile::span("ffn_forward", x.device(), || {
+            self.mlp.forward_phase(&post, phase)
+        })?;
+        Ok(candle_gen::train::profile::span(
+            "residual_forward",
+            x.device(),
+            || &x + mlp.broadcast_mul(postgate)?,
+        )?)
     }
 
     /// Visit the block's attention + SwiGLU projections under `{prefix}.attn` / `{prefix}.ff` — sc-11105.

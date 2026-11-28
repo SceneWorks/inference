@@ -1,6 +1,6 @@
 //! Krea 2 **pose-ControlNet inference hook** — the sc-8460 spike validation harness (epic 8459).
 //!
-//! Loads the frozen Krea 2 Turbo base (through the composable [`KreaTrainDit`] — the same forward
+//! Loads the frozen Krea 2 Turbo base (through the unified [`Krea2Transformer`] — the same forward
 //! the branch trains against) plus an optional trained
 //! [`ControlBranch`](candle_gen_krea::control::ControlBranch) checkpoint, and renders the standard
 //! 8-step CFG-free Turbo denoise from (pose PNG, prompt, control_scale, seed).
@@ -30,7 +30,8 @@ use candle_gen_krea::loader::Weights;
 // The crate's single canonical prompt-token cap (sc-11205 / F-120) — no longer a per-example const.
 use candle_gen_krea::pipeline::MAX_TEXT_TOKENS;
 use candle_gen_krea::{
-    load_vae, turbo_sigmas, Krea2Config, KreaTeConfig, KreaTextEncoder, KreaTokenizer, KreaTrainDit,
+    load_vae, turbo_sigmas, Krea2Config, Krea2Transformer, KreaTeConfig, KreaTextEncoder,
+    KreaTokenizer,
 };
 use candle_gen_qwen_image::vae::QwenVaeEncoder;
 use rand::{rngs::StdRng, SeedableRng};
@@ -142,7 +143,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // packed q4/q8 base packed in VRAM (dequant-on-forward); identical on a dense bf16 tier (sc-11727).
     let cfg = Krea2Config::from_snapshot(&a.snapshot)?;
     let dit_w = Weights::from_dir(&a.snapshot.join("transformer"), &device, DType::BF16)?;
-    let dit = KreaTrainDit::load_inference(&dit_w, &cfg)?;
+    let dit = Krea2Transformer::load_inference(&dit_w, &cfg)?;
     let branch = match (&a.ckpt, use_branch) {
         (Some(p), true) => {
             // Small-card load (sc-11743): quantize each branch matmul leaf to a packed q4/q8 QLinear
