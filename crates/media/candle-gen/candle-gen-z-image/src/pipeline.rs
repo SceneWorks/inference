@@ -47,15 +47,16 @@
 #[cfg(test)]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use candle_gen::candle_core::{DType, Device, Tensor};
 use candle_gen::candle_nn::VarBuilder;
 use candle_gen::gen_core::attention_budget::{AttentionBudget, AttentionPlan};
 use candle_gen::gen_core::sampling::TimestepConvention;
+use candle_gen::gen_core::weight_plan::{NoopLifecycleHooks, WeightPlanReceipt};
 use candle_gen::gen_core::{
     self, AdapterSpec, CancelFlag, Conditioning, GenerationRequest, Image, LoadPhase, PidWeights,
-    Progress, WeightsSource,
+    PreparedFilePins, Progress, Quant, WeightsSource,
 };
 // Shared per-image batch seed (`base + index`) — one home in `candle-gen` (sc-9043 / F-059).
 use candle_gen::{CandleError, Result};
@@ -368,6 +369,12 @@ pub(crate) struct Pipeline {
     tokenizer_source: Option<gen_core::ValidatedTokenizerSource>,
     device: Device,
     dtype: DType,
+    /// Caller's requested quantization tier (from `LoadSpec::quantize` or verified snapshot tier),
+    /// threaded into `WeightPlan` compilation so tier-integrity enforcement uses caller intent
+    /// rather than trusting an artifact's own `config.json`.
+    selected_tier: Option<Quant>,
+    /// Optional caller-prepared lexical file pins validated during Stage 2 (`PinSeal`).
+    prepared_pins: Option<PreparedFilePins>,
     /// Adapters merged into the DiT weights at load. Empty ⇒ the stock mmap build (zero regression).
     adapters: Vec<AdapterSpec>,
     /// The `LoadSpec::pid` component captured at load (epic 7840 / sc-7853), built into the cached
@@ -378,6 +385,9 @@ pub(crate) struct Pipeline {
     /// instead of a diffusers snapshot dir. Integer-packed sources and PiD are unavailable; adapters
     /// select the existing adaptable dense DiT.
     comfyui: Option<std::sync::Arc<crate::comfyui::ComfyuiSources>>,
+    /// Retained deterministic [`WeightPlanReceipt`]s emitted by every component load through the
+    /// 10-stage weight lifecycle (`SW-6992`, `WGT-1`, `WGT-2`).
+    weight_plan_receipts: Mutex<Vec<WeightPlanReceipt>>,
 }
 
 /// The loaded Z-Image components, `Arc`-shared so the generator can cache them across `generate`
@@ -393,6 +403,14 @@ pub(crate) struct Components {
     tokenizer: Arc<TextTokenizer>,
     /// Optional NVIDIA PiD super-resolving decoder (epic 7840 / sc-7853); None ⇒ native VAE decode.
     pid: Option<Arc<PidEngine>>,
+    /// Typed pre-GPU weight-plan receipts emitted while building this resident component bundle.
+    weight_plan_receipts: Vec<WeightPlanReceipt>,
+}
+
+impl Components {
+    pub(crate) fn weight_plan_receipts(&self) -> &[WeightPlanReceipt] {
+        &self.weight_plan_receipts
+    }
 }
 
 /// The prompt-encode phase kept physically separate on the sequential path. The tokenizer is small,
@@ -519,9 +537,12 @@ impl Pipeline {
             tokenizer_source: None,
             device: device.clone(),
             dtype,
+            selected_tier: None,
+            prepared_pins: None,
             adapters: adapters.to_vec(),
             pid_spec,
             comfyui: None,
+            weight_plan_receipts: Mutex::new(Vec::new()),
         }
     }
 
@@ -540,9 +561,12 @@ impl Pipeline {
             tokenizer_source,
             device: device.clone(),
             dtype,
+            selected_tier: None,
+            prepared_pins: None,
             adapters: adapters.to_vec(),
             pid_spec,
             comfyui: None,
+            weight_plan_receipts: Mutex::new(Vec::new()),
         }
     }
 
@@ -568,9 +592,50 @@ impl Pipeline {
             tokenizer_source: Some(tokenizer_source),
             device: device.clone(),
             dtype,
+            selected_tier: None,
+            prepared_pins: None,
             adapters: adapters.to_vec(),
             pid_spec,
             comfyui: Some(sources),
+            weight_plan_receipts: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn with_selected_tier(mut self, selected_tier: Option<Quant>) -> Self {
+        self.selected_tier = selected_tier;
+        self
+    }
+
+    pub(crate) fn with_prepared_pins(mut self, prepared_pins: PreparedFilePins) -> Self {
+        self.prepared_pins = Some(prepared_pins);
+        self
+    }
+
+    pub(crate) fn weight_plan_receipts(&self) -> Vec<WeightPlanReceipt> {
+        candle_gen::lock_recover(&self.weight_plan_receipts).clone()
+    }
+
+    fn record_receipt(&self, receipt: WeightPlanReceipt) {
+        candle_gen::lock_recover(&self.weight_plan_receipts).push(receipt);
+    }
+
+    /// Return caller-prepared lexical file pins applicable to `source`.
+    ///
+    /// For a [`WeightsSource::File`], a prepared pin set is ALWAYS enforced (so an unpinned file
+    /// fails closed with `ArtifactSealDrift`). For a [`WeightsSource::Dir`], a prepared pin set is
+    /// forwarded whenever it pins members under `dir` (a Dir-only spec with no dir-member pins or
+    /// only adapter File pins does not pin directory shards).
+    fn pins_for_source(&self, source: &WeightsSource) -> Option<&PreparedFilePins> {
+        let pins = self.prepared_pins.as_ref()?;
+        if !pins.is_prepared() {
+            return None;
+        }
+        match source {
+            WeightsSource::File(_) => Some(pins),
+            WeightsSource::Dir(dir) => {
+                let abs_dir = std::path::absolute(dir).ok()?;
+                pins.keys().any(|k| k.starts_with(&abs_dir)).then_some(pins)
+            }
         }
     }
 
@@ -582,6 +647,10 @@ impl Pipeline {
     /// Load only the tokenizer + Qwen3 text encoder. This is the first sequential-residency phase and
     /// is also reused by the resident aggregate loader so both policies build identical components.
     pub(crate) fn load_text_phase(&self) -> Result<TextPhase> {
+        self.load_text_phase_cancelable(&CancelFlag::default())
+    }
+
+    fn load_text_phase_cancelable(&self, cancel: &CancelFlag) -> Result<TextPhase> {
         let tokenizer_source = self.tokenizer_source.as_ref().ok_or_else(|| {
             CandleError::Msg(
                 "z-image tokenizer parsing requires a retained validation receipt".into(),
@@ -590,7 +659,7 @@ impl Pipeline {
         let tokenizer = common::build_tokenizer(tokenizer_source, "z-image")?;
         // Tokenizer identity is part of the selected encoder contract. Parse it before opening any
         // tensor payload so a post-validation tokenizer replacement fails at the cheap receipt gate.
-        let text_encoder = self.load_text_encoder_component()?;
+        let text_encoder = self.load_text_encoder_component(cancel)?;
         Ok(TextPhase {
             text_encoder,
             tokenizer,
@@ -620,6 +689,15 @@ impl Pipeline {
     ) -> Result<DiT> {
         let mut dit_cfg = DitConfig::z_image_turbo();
         dit_cfg.set_use_accelerated_attn(use_accelerated_attn);
+        self.load_transformer_with_cfg(&dit_cfg, stream_transformer_blocks, cancel)
+    }
+
+    pub(crate) fn load_transformer_with_cfg(
+        &self,
+        dit_cfg: &DitConfig,
+        stream_transformer_blocks: bool,
+        cancel: &CancelFlag,
+    ) -> Result<DiT> {
         if let Some(sources) = &self.comfyui {
             if stream_transformer_blocks {
                 return Err(CandleError::Msg(
@@ -627,84 +705,121 @@ impl Pipeline {
                         .into(),
                 ));
             }
-            candle_gen::check_cancel(cancel)?;
-            let vb = sources.builder(
-                crate::comfyui::CombinedComponent::Transformer,
-                self.dtype,
-                &self.device,
+            let (source, combined) =
+                sources.component_source(crate::comfyui::CombinedComponent::Transformer)?;
+            let plan = if combined {
+                crate::weight_plan::transformer_plan_for_layers_fused(dit_cfg.n_layers)
+            } else {
+                crate::weight_plan::transformer_plan_for_layers(dit_cfg.n_layers)
+            };
+            let mut hooks = NoopLifecycleHooks;
+            let (dit, receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+                &plan,
+                "transformer",
+                &source,
+                self.selected_tier,
+                self.pins_for_source(&source),
+                cancel,
+                &mut hooks,
+                |_compiled| {
+                    sources.builder(
+                        crate::comfyui::CombinedComponent::Transformer,
+                        self.dtype,
+                        &self.device,
+                    )
+                },
+                |_compiled, vb| Ok(vb),
+                |_compiled, vb| Ok(vb),
+                |_compiled, vb| Ok(vb),
+                |_compiled, vb| Ok(DiT::new_inference(dit_cfg, vb)?),
+                |_compiled, mut dit| {
+                    if !self.adapters.is_empty() {
+                        crate::adapters::install_additive(&mut dit, &self.adapters)?;
+                    }
+                    Ok(dit)
+                },
+                |dit, receipt| Ok((dit, receipt)),
             )?;
-            let mut dit = DiT::new_inference(&dit_cfg, vb)?;
-            if !self.adapters.is_empty() {
-                crate::adapters::install_additive(&mut dit, &self.adapters)?;
-            }
-            candle_gen::check_cancel(cancel)?;
+            self.record_receipt(receipt);
             return Ok(dit);
         }
-        let packed = self.component_packed_config("transformer")?;
-        let (vb, sidecars) = if stream_transformer_blocks {
-            if let Some(packed) = packed {
-                use candle_gen::quant::PackedWeightSidecars;
 
-                let files = self.component_files("transformer")?;
-                let prepared = PackedWeightSidecars::open_and_prepare_prefix_cancelable(
-                    &files,
-                    &self.root.join("transformer"),
-                    packed,
-                    &self.device,
-                    cancel,
-                    "layers.",
-                );
-                // The shared cache layer reports cancellation through candle-core because it is
-                // reusable below provider boundaries. Restore the provider's typed cancellation
-                // before `?` can erase it into a generic backend error.
-                if cancel.is_cancelled() {
-                    return Err(CandleError::Canceled);
+        let dir = self.root.join("transformer");
+        let source = WeightsSource::Dir(dir.clone());
+        let plan = crate::weight_plan::transformer_plan_for_layers(dit_cfg.n_layers);
+        let mut hooks = NoopLifecycleHooks;
+        let (dit, receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &plan,
+            "transformer",
+            &source,
+            self.selected_tier,
+            self.pins_for_source(&source),
+            cancel,
+            &mut hooks,
+            |_compiled| {
+                let packed = self.component_packed_config("transformer")?;
+                if stream_transformer_blocks {
+                    if let Some(packed) = packed {
+                        use candle_gen::quant::PackedWeightSidecars;
+
+                        let files = self.component_files("transformer")?;
+                        let prepared = PackedWeightSidecars::open_and_prepare_prefix_cancelable(
+                            &files,
+                            &dir,
+                            packed,
+                            &self.device,
+                            cancel,
+                            "layers.",
+                        );
+                        // The shared cache layer reports cancellation through candle-core because it is
+                        // reusable below provider boundaries. Restore the provider's typed cancellation
+                        // before `?` can erase it into a generic backend error.
+                        if cancel.is_cancelled() {
+                            return Err(CandleError::Canceled);
+                        }
+                        let (sidecar_src, sidecars) = prepared?;
+                        let vb = VarBuilder::from_backend(
+                            Box::new(sidecar_src),
+                            self.dtype,
+                            self.device.clone(),
+                        );
+                        Ok((vb, Some(Arc::new(sidecars))))
+                    } else {
+                        Ok((self.component_vb("transformer")?, None))
+                    }
+                } else {
+                    Ok((self.component_vb("transformer")?, None))
                 }
-                let (source, sidecars) = prepared?;
-                let vb =
-                    VarBuilder::from_backend(Box::new(source), self.dtype, self.device.clone());
-                (vb, Some(Arc::new(sidecars)))
-            } else {
-                (self.component_vb("transformer")?, None)
-            }
-        } else {
-            (self.component_vb("transformer")?, None)
-        };
-        let mut dit = if let Some(sidecars) = sidecars {
-            DiT::new_block_streamed_with_sidecars(&dit_cfg, vb, sidecars)?
-        } else if stream_transformer_blocks {
-            DiT::new_block_streamed(&dit_cfg, vb)?
-        } else {
-            DiT::new_inference(&dit_cfg, vb)?
-        };
-        if !self.adapters.is_empty() {
-            crate::adapters::install_additive(&mut dit, &self.adapters)?;
-        }
+            },
+            |_compiled, state| Ok(state),
+            |_compiled, state| Ok(state),
+            |_compiled, state| Ok(state),
+            |_compiled, (vb, sidecars)| {
+                let dit = if let Some(sidecars) = sidecars {
+                    DiT::new_block_streamed_with_sidecars(dit_cfg, vb, sidecars)?
+                } else if stream_transformer_blocks {
+                    DiT::new_block_streamed(dit_cfg, vb)?
+                } else {
+                    DiT::new_inference(dit_cfg, vb)?
+                };
+                Ok(dit)
+            },
+            |_compiled, mut dit| {
+                if !self.adapters.is_empty() {
+                    crate::adapters::install_additive(&mut dit, &self.adapters)?;
+                }
+                Ok(dit)
+            },
+            |dit, receipt| Ok((dit, receipt)),
+        )?;
+        self.record_receipt(receipt);
         Ok(dit)
     }
 
     /// Load only the native AutoencoderKL decoder. Packed tiers dequantize their tiny mid-block
     /// attention projections exactly as the historical resident aggregate did.
     pub(crate) fn load_vae(&self) -> Result<AutoEncoderKL> {
-        if let Some(sources) = &self.comfyui {
-            let vb = sources.builder(
-                crate::comfyui::CombinedComponent::Vae,
-                self.dtype,
-                &self.device,
-            )?;
-            return Ok(AutoEncoderKL::new(&VaeConfig::z_image(), vb)?);
-        }
-        if self.component_is_packed("vae")? {
-            Ok(AutoEncoderKL::new(
-                &VaeConfig::z_image(),
-                self.vae_vb_dequantized(self.dtype)?,
-            )?)
-        } else {
-            Ok(AutoEncoderKL::new(
-                &VaeConfig::z_image(),
-                self.component_vb("vae")?,
-            )?)
-        }
+        self.load_vae_on(self.dtype, &self.device, &CancelFlag::default())
     }
 
     /// Load the native decoder on host memory for the bounded-decode rung. Z-Image's VAE contains
@@ -713,21 +828,57 @@ impl Pipeline {
     /// decode preserves the model's global statistics while bounding CUDA residency to the final
     /// latent transfer; this is slower, but it is the quality-preserving constrained path.
     pub(crate) fn load_vae_cpu(&self) -> Result<AutoEncoderKL> {
-        if let Some(sources) = &self.comfyui {
-            let vb = sources.builder(
-                crate::comfyui::CombinedComponent::Vae,
-                DType::F32,
-                &Device::Cpu,
-            )?;
-            return Ok(AutoEncoderKL::new(&VaeConfig::z_image(), vb)?);
-        }
-        let device = Device::Cpu;
-        let vb = if self.component_is_packed("vae")? {
-            self.vae_vb_dequantized_on(DType::F32, &device)?
+        self.load_vae_on(DType::F32, &Device::Cpu, &CancelFlag::default())
+    }
+
+    fn load_vae_on(
+        &self,
+        dtype: DType,
+        device: &Device,
+        cancel: &CancelFlag,
+    ) -> Result<AutoEncoderKL> {
+        let (source, plan) = if let Some(sources) = &self.comfyui {
+            let (src, combined) =
+                sources.component_source(crate::comfyui::CombinedComponent::Vae)?;
+            let plan = if combined {
+                crate::weight_plan::vae_plan_fused()
+            } else {
+                crate::weight_plan::vae_plan()
+            };
+            (src, plan)
         } else {
-            self.component_vb_on("vae", DType::F32, &device)?
+            (
+                WeightsSource::Dir(self.root.join("vae")),
+                crate::weight_plan::vae_plan(),
+            )
         };
-        Ok(AutoEncoderKL::new(&VaeConfig::z_image(), vb)?)
+        let mut hooks = NoopLifecycleHooks;
+        let (vae, receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &plan,
+            "vae",
+            &source,
+            self.selected_tier,
+            self.pins_for_source(&source),
+            cancel,
+            &mut hooks,
+            |_compiled| {
+                if let Some(sources) = &self.comfyui {
+                    sources.builder(crate::comfyui::CombinedComponent::Vae, dtype, device)
+                } else if self.component_is_packed("vae")? {
+                    self.vae_vb_dequantized_on(dtype, device)
+                } else {
+                    self.component_vb_on("vae", dtype, device)
+                }
+            },
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(AutoEncoderKL::new(&VaeConfig::z_image(), vb)?),
+            |_compiled, vae| Ok(vae),
+            |vae, receipt| Ok((vae, receipt)),
+        )?;
+        self.record_receipt(receipt);
+        Ok(vae)
     }
 
     pub(crate) fn decode_cpu(
@@ -760,59 +911,33 @@ impl Pipeline {
     /// (`text_encoder/`, `transformer/`, `vae/`). `use_accelerated_attn` enables the DiT's fused
     /// attention dispatch (CUDA flash-attn / Metal SDPA); on a build without those features the
     /// reference falls back to the backend-agnostic manual path, so this is inert there.
+    #[cfg(test)]
     pub(crate) fn load_components(&self, use_accelerated_attn: bool) -> Result<Components> {
+        self.load_components_cancelable(use_accelerated_attn, &CancelFlag::default())
+    }
+
+    pub(crate) fn load_components_cancelable(
+        &self,
+        use_accelerated_attn: bool,
+        cancel: &CancelFlag,
+    ) -> Result<Components> {
+        let receipt_start = candle_gen::lock_recover(&self.weight_plan_receipts).len();
         // sc-10668: an in-place ComfyUI load remaps the DiT/VAE and loads the Qwen3 TE verbatim from
-        // the three ComfyUI single-files — no snapshot dir, no packed detection, no adapters/PiD.
+        // the ComfyUI single-files — routed through the same 10-stage weight-plan lifecycle.
         if let Some(sources) = self.comfyui.clone() {
-            return self.load_comfyui_components(&sources, use_accelerated_attn);
+            return self.load_comfyui_components(
+                &sources,
+                use_accelerated_attn,
+                cancel,
+                receipt_start,
+            );
         }
-        // A pre-quantized MLX-packed tier (`SceneWorks/z-image-turbo-mlx` q4/q8) carries a
-        // `quantization` block in each component's `config.json`; on detection the TE + DiT + VAE load
-        // **straight from the packed parts** (sc-9408, no dense bf16 staging). A dense snapshot
-        // (`Tongyi-MAI/Z-Image-Turbo`, no `quantization` block) takes the stock path unchanged. Adapters
-        // (LoRA/LoKr) fold into *dense* DiT weights on the dense tier; on a **packed** tier they ride as
-        // **forward-time additive residuals** on the packed base (sc-11105), so a user LoRA no longer
-        // forces a full dense build.
-        let packed = self.component_is_packed("transformer")?;
-
-        let text_encoder = self.load_text_encoder_component()?;
-
-        let mut dit_cfg = DitConfig::z_image_turbo();
-        dit_cfg.set_use_accelerated_attn(use_accelerated_attn);
-        let transformer = if packed || !self.adapters.is_empty() {
-            // A packed tier OR any adapter load builds the **vendored** packed-detect DiT: a packed tier
-            // loads straight from the packed parts; a dense tier loads bf16 unchanged (the vendored dense
-            // forward is byte-identical to the stock model — `dit::inference_tests`). Any adapters
-            // install as **forward-time additive residuals** on that base (sc-11105, additive-everywhere
-            // for epic 10765): the base is never folded — a packed base stays packed, a dense base stays
-            // an unmutated mmap — so a user LoRA never pins an un-evictable folded weight (the fold path,
-            // `merge_adapters`, is retained as a public utility but no longer on the load path). Additive
-            // equals the old dense fold to f32 tolerance (~1 ULP). The stock model can't carry residuals,
-            // so an adapter load on a dense tier uses the vendored DiT here.
-            let vb = self.component_vb("transformer")?;
-            let mut dit = DiT::new_inference(&dit_cfg, vb)?;
-            if !self.adapters.is_empty() {
-                crate::adapters::install_additive(&mut dit, &self.adapters)?;
-            }
-            dit
-        } else {
-            // The plain resident dense render runs the INFERENCE graph too (SW-7284): the
-            // differentiable graph (`DiT::new`) is the trainer's, and its attention is pinned to the
-            // materialized path because the fused kernel has no backward, so building it here kept
-            // every stock-tier render off FlashAttention. The vendored dense inference forward is
-            // the stock model's (`dit::inference_tests`).
-            DiT::new_inference(&dit_cfg, self.component_vb("transformer")?)?
-        };
-
-        // The VAE packs only its 8 tiny (512×64) mid-block attention projections; rather than vendor the
-        // whole 685-line `AutoEncoderKL` for negligible weights, a packed VAE dequantizes those 8 to
-        // dense (from the packed parts — no dense tier downloaded) and feeds the STOCK VAE. A dense VAE
-        // mmaps as before.
-        let vae = if self.component_is_packed("vae")? {
-            AutoEncoderKL::new(&VaeConfig::z_image(), self.vae_vb_dequantized(self.dtype)?)?
-        } else {
-            AutoEncoderKL::new(&VaeConfig::z_image(), self.component_vb("vae")?)?
-        };
+        // Every component routes through `execute_candle_weight_lifecycle` (header-only Stages 1–3
+        // BEFORE any mmap/GPU read), preserving packed-detect, additive adapters, and dequantized
+        // VAE mid-block attention behavior identically to the sequential path.
+        let text_encoder = self.load_text_encoder_component(cancel)?;
+        let transformer = self.load_transformer_cancelable(use_accelerated_attn, false, cancel)?;
+        let vae = self.load_vae_on(self.dtype, &self.device, cancel)?;
 
         let tokenizer_source = self.tokenizer_source.as_ref().ok_or_else(|| {
             CandleError::Msg(
@@ -831,12 +956,15 @@ impl Pipeline {
             )?)),
             None => None,
         };
+        let weight_plan_receipts =
+            candle_gen::lock_recover(&self.weight_plan_receipts)[receipt_start..].to_vec();
         Ok(Components {
             text_encoder: Arc::new(text_encoder),
             transformer: Arc::new(transformer),
             vae: Arc::new(vae),
             tokenizer: Arc::new(tokenizer),
             pid,
+            weight_plan_receipts,
         })
     }
 
@@ -848,55 +976,113 @@ impl Pipeline {
         &self,
         sources: &crate::comfyui::ComfyuiSources,
         use_accelerated_attn: bool,
+        cancel: &CancelFlag,
+        receipt_start: usize,
     ) -> Result<Components> {
         // The component loaders below are ComfyUI-aware (`load_transformer_cancelable` remaps the
         // native keys and installs the ordered adapter stack. `load_text_encoder_component` reads
         // the sealed ComfyUI text encoder.
         sources.ensure_unchanged()?;
-        let text = self.load_text_phase()?;
-        let transformer = self.load_transformer(use_accelerated_attn, false)?;
-        let vae = self.load_vae()?;
+        let text = self.load_text_phase_cancelable(cancel)?;
+        let transformer = self.load_transformer_cancelable(use_accelerated_attn, false, cancel)?;
+        let vae = self.load_vae_on(self.dtype, &self.device, cancel)?;
         let pid = self
             .pid_spec
             .as_ref()
             .map(|spec| PidEngine::from_spec(spec, PID_BACKBONE, &self.device).map(Arc::new))
             .transpose()?;
+        let weight_plan_receipts =
+            candle_gen::lock_recover(&self.weight_plan_receipts)[receipt_start..].to_vec();
         Ok(Components {
             text_encoder: Arc::new(text.text_encoder),
             transformer: Arc::new(transformer),
             vae: Arc::new(vae),
             tokenizer: Arc::new(text.tokenizer),
             pid,
+            weight_plan_receipts,
         })
     }
 
-    fn load_text_encoder_component(&self) -> Result<TextEnc> {
+    fn load_text_encoder_component(&self, cancel: &CancelFlag) -> Result<TextEnc> {
         let Some(source) = self.text_encoder_source.as_ref() else {
             let sources = self.comfyui.as_ref().ok_or_else(|| {
                 CandleError::Msg("z-image text encoder source is unavailable".into())
             })?;
-            let vb = sources.builder(
-                crate::comfyui::CombinedComponent::TextEncoder,
-                self.dtype,
-                &self.device,
+            let (weight_src, combined) =
+                sources.component_source(crate::comfyui::CombinedComponent::TextEncoder)?;
+            let plan = if combined {
+                crate::weight_plan::text_encoder_plan_fused()
+            } else {
+                crate::weight_plan::text_encoder_plan()
+            };
+            let mut hooks = NoopLifecycleHooks;
+            let (te, receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+                &plan,
+                "text_encoder",
+                &weight_src,
+                self.selected_tier,
+                self.pins_for_source(&weight_src),
+                cancel,
+                &mut hooks,
+                |_compiled| {
+                    sources.builder(
+                        crate::comfyui::CombinedComponent::TextEncoder,
+                        self.dtype,
+                        &self.device,
+                    )
+                },
+                |_compiled, vb| Ok(vb),
+                |_compiled, vb| Ok(vb),
+                |_compiled, vb| Ok(vb),
+                |_compiled, vb| Ok(ZImageTextEncoder::new(&TextEncoderConfig::z_image(), vb)?),
+                |_compiled, te| Ok(te),
+                |te, receipt| Ok((te, receipt)),
             )?;
-            return Ok(ZImageTextEncoder::new(&TextEncoderConfig::z_image(), vb)?);
+            self.record_receipt(receipt);
+            return Ok(te);
         };
 
-        source.read_unchanged(|source| self.load_text_encoder_from_source(source))
+        source.read_unchanged(|weight_src| self.load_text_encoder_from_source(weight_src, cancel))
     }
 
-    fn load_text_encoder_from_source(&self, source: &WeightsSource) -> Result<TextEnc> {
-        if self.text_encoder_is_packed(source)? {
-            return Ok(ZImageTextEncoder::new_packed(
-                &TextEncoderConfig::z_image(),
-                self.text_encoder_vb(source)?,
-            )?);
-        }
-        Ok(ZImageTextEncoder::new(
-            &TextEncoderConfig::z_image(),
-            self.text_encoder_vb(source)?,
-        )?)
+    fn load_text_encoder_from_source(
+        &self,
+        source: &WeightsSource,
+        cancel: &CancelFlag,
+    ) -> Result<TextEnc> {
+        let plan = crate::weight_plan::text_encoder_plan();
+        let mut hooks = NoopLifecycleHooks;
+        let (te, receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &plan,
+            "text_encoder",
+            source,
+            self.selected_tier,
+            self.pins_for_source(source),
+            cancel,
+            &mut hooks,
+            |_compiled| {
+                let packed = self.text_encoder_is_packed(source)?;
+                let vb = self.text_encoder_vb(source)?;
+                Ok((vb, packed))
+            },
+            |_compiled, state| Ok(state),
+            |_compiled, state| Ok(state),
+            |_compiled, state| Ok(state),
+            |_compiled, (vb, packed)| {
+                if packed {
+                    Ok(ZImageTextEncoder::new_packed(
+                        &TextEncoderConfig::z_image(),
+                        vb,
+                    )?)
+                } else {
+                    Ok(ZImageTextEncoder::new(&TextEncoderConfig::z_image(), vb)?)
+                }
+            },
+            |_compiled, te| Ok(te),
+            |te, receipt| Ok((te, receipt)),
+        )?;
+        self.record_receipt(receipt);
+        Ok(te)
     }
 
     fn text_encoder_is_packed(&self, source: &WeightsSource) -> Result<bool> {
@@ -1016,19 +1202,57 @@ impl Pipeline {
     /// distribution **mean** deterministically. Only built on the first img2img request (cached by the
     /// generator), so the txt2img / Turbo path never pays for it.
     pub(crate) fn load_vae_encoder(&self) -> Result<VaeEncoder> {
-        let vb = if let Some(sources) = &self.comfyui {
-            sources.builder(
-                crate::comfyui::CombinedComponent::Vae,
-                ENC_DTYPE,
-                &self.device,
-            )?
-        } else if self.component_is_packed("vae")? {
-            self.vae_vb_dequantized(ENC_DTYPE)?
+        self.load_vae_encoder_cancelable(&CancelFlag::default())
+    }
+
+    fn load_vae_encoder_cancelable(&self, cancel: &CancelFlag) -> Result<VaeEncoder> {
+        let (source, plan) = if let Some(sources) = &self.comfyui {
+            let (src, combined) =
+                sources.component_source(crate::comfyui::CombinedComponent::Vae)?;
+            let plan = if combined {
+                crate::weight_plan::vae_plan_fused()
+            } else {
+                crate::weight_plan::vae_plan()
+            };
+            (src, plan)
         } else {
-            let files = self.component_files("vae")?;
-            candle_gen::mmap_var_builder(&files, ENC_DTYPE, &self.device)?
+            (
+                WeightsSource::Dir(self.root.join("vae")),
+                crate::weight_plan::vae_plan(),
+            )
         };
-        Ok(VaeEncoder::new(&VaeConfig::z_image(), vb.pp("encoder"))?)
+        let mut hooks = NoopLifecycleHooks;
+        let (encoder, receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &plan,
+            "vae",
+            &source,
+            self.selected_tier,
+            self.pins_for_source(&source),
+            cancel,
+            &mut hooks,
+            |_compiled| {
+                if let Some(sources) = &self.comfyui {
+                    sources.builder(
+                        crate::comfyui::CombinedComponent::Vae,
+                        ENC_DTYPE,
+                        &self.device,
+                    )
+                } else if self.component_is_packed("vae")? {
+                    self.vae_vb_dequantized(ENC_DTYPE)
+                } else {
+                    let files = self.component_files("vae")?;
+                    candle_gen::mmap_var_builder(&files, ENC_DTYPE, &self.device)
+                }
+            },
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(VaeEncoder::new(&VaeConfig::z_image(), vb.pp("encoder"))?),
+            |_compiled, enc| Ok(enc),
+            |enc, receipt| Ok((enc, receipt)),
+        )?;
+        self.record_receipt(receipt);
+        Ok(encoder)
     }
 
     /// VAE-encode `source` (LANCZOS-resized to the render size, normalized to `[-1, 1]` NCHW) to the
@@ -1132,7 +1356,7 @@ impl Pipeline {
         let clean = if start_step > 0 {
             candle_gen::check_cancel(&req.cancel)?;
             on_progress(Progress::Loading(LoadPhase::Renderer));
-            let encoder = self.load_vae_encoder()?;
+            let encoder = self.load_vae_encoder_cancelable(&req.cancel)?;
             let encoded = match reference {
                 Some((image, _)) => self.encode_reference(&encoder, image, init_w, init_h),
                 None => unreachable!("start_step > 0 implies a reference"),
@@ -1152,7 +1376,7 @@ impl Pipeline {
             &req.cancel,
             &self.device,
             on_progress,
-            || self.load_text_phase(),
+            || self.load_text_phase_cancelable(&req.cancel),
             |text| match run {
                 Some(run) => run.encode(|| {
                     self.text_embeddings(&text.text_encoder, &text.tokenizer, &req.prompt)
@@ -1182,9 +1406,9 @@ impl Pipeline {
             },
             || {
                 if memory.tile_vae_decode {
-                    self.load_vae_cpu()
+                    self.load_vae_on(DType::F32, &Device::Cpu, &req.cancel)
                 } else {
-                    self.load_vae()
+                    self.load_vae_on(self.dtype, &self.device, &req.cancel)
                 }
             },
             |vae, (latents, actual_steps), on_progress| {
@@ -1259,7 +1483,7 @@ impl Pipeline {
         let clean = if start_step > 0 {
             candle_gen::check_cancel(&req.cancel)?;
             on_progress(Progress::Loading(LoadPhase::Renderer));
-            let encoder = self.load_vae_encoder()?;
+            let encoder = self.load_vae_encoder_cancelable(&req.cancel)?;
             let encoded = match reference {
                 Some((image, _)) => self.encode_reference(&encoder, image, init_w, init_h),
                 None => unreachable!("start_step > 0 implies a reference"),
@@ -1279,7 +1503,7 @@ impl Pipeline {
             &req.cancel,
             &self.device,
             on_progress,
-            || self.load_text_phase(),
+            || self.load_text_phase_cancelable(&req.cancel),
             |text| {
                 let encode_both = || -> Result<(Tensor, Option<Tensor>)> {
                     let cap =
@@ -1327,9 +1551,9 @@ impl Pipeline {
             },
             || {
                 if memory.tile_vae_decode {
-                    self.load_vae_cpu()
+                    self.load_vae_on(DType::F32, &Device::Cpu, &req.cancel)
                 } else {
-                    self.load_vae()
+                    self.load_vae_on(self.dtype, &self.device, &req.cancel)
                 }
             },
             |vae, (latents, actual_steps), on_progress| {

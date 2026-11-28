@@ -164,6 +164,7 @@ pub mod vector;
 pub mod vision_encoder_contract;
 pub mod voice_embed;
 pub mod w4a8_int8;
+pub mod weight_plan;
 pub mod weightsmeta;
 
 pub use approximation::{
@@ -195,7 +196,10 @@ pub use checkpoint_codec::{
     ResidencyMode, ResidentTensorHeadersError, ScalarScaleSource, StoredTensorFormat,
     TensorCodecSpec, WeightEncoding, COMFY_QUANT_CODECS, DENSE_BF16_CODEC, DENSE_CODECS,
     DENSE_F16_CODEC, DENSE_F32_CODEC, FP8_E4M3_ROWWISE_CODEC, FP8_E4M3_SCALAR_CODEC,
-    FP8_E5M2_SCALAR_CODEC, GGUF_CONTAINER_CODEC, INT8_PER_ROW_CODEC, MXFP8_CODEC, NVFP4_CODEC,
+    FP8_E5M2_SCALAR_CODEC, GGUF_CONTAINER_CODEC, GGUF_K_QUANT_CODEC, INT8_PER_ROW_CODEC,
+    MLX_AFFINE_CODEC, MXFP8_CODEC, NVFP4_CODEC, STORED_GGML_CODECS, STORED_GGML_Q4K_CODEC,
+    STORED_GGML_Q4_0_CODEC, STORED_GGML_Q4_1_CODEC, STORED_GGML_Q8_0_CODEC,
+    TIER_AND_CONTAINER_CODECS, WEIGHT_PLAN_CODECS,
 };
 pub use checkpoint_facts::{
     CheckpointFactsSink, CheckpointWeightFacts, CheckpointWeightFactsError,
@@ -455,4 +459,16 @@ pub mod quantization_cache;
 pub use quantization_cache::{
     QuantizationArtifact, QuantizationArtifactCache, QuantizationArtifactKey,
     QuantizationCacheContext,
+};
+pub use weight_plan::{
+    compile_weight_plan, AlignmentFallback, BlockLayout, CodecReceiptRow, CompiledComponentPlan,
+    CompiledTensorPlan, CompiledWeightPlan, ComponentHeaderInventory, ComponentPlan,
+    ComponentReceipt, ComponentTier, DialectKeyRules, DtypeIsland, DtypePolicy, GgufQuantType,
+    GgufTensorHeader, HeaderInventory, KeyExpectation, KeyMatcher, KeyRule, LayoutRule,
+    LayoutTransform, LifecycleTransitionKind, NoopLifecycleHooks, PlannedDtype, PlannedQuantTier,
+    PlannedRowSlice, PlannedTensorCodec, QuantDecision, QuantPredicate, RecordingLifecycleHooks,
+    RowSplitOutput, SourceDialect, TierFloor, TierIntegrityPolicy, WeightExpectation,
+    WeightLifecycleDriver, WeightLifecycleError, WeightLifecycleEvent, WeightLifecycleHooks,
+    WeightLifecycleStage, WeightPlan, WeightPlanBackend, WeightPlanCompileTarget, WeightPlanError,
+    WeightPlanReceipt, WEIGHT_PLAN_SCHEMA_VERSION,
 };

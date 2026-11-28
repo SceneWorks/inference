@@ -451,6 +451,13 @@ pub fn route_record_conformance_errors(record: &RouteRecord) -> Vec<String> {
         }
     }
 
+    // 11. Declarative WeightPlan conformance (`WGT-1`, `REG-1`).
+    if let Some(plan) = &s.weight_plan.plan {
+        if let Err(err) = plan.validate_definition() {
+            errs.push(format!("{ctx}: weight_plan.plan invalid: {err}"));
+        }
+    }
+
     errs
 }
 

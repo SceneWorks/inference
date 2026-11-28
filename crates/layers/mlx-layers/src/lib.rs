@@ -30,6 +30,7 @@ pub mod quant;
 pub mod rope;
 pub mod timestep;
 pub mod w4a8_int8;
+pub mod weight_plan;
 
 pub use adapters::{
     AdaptableConv2d, AdaptableHost, AdaptableLinear, Adapter, DiffPatchPart, Linear, LinearBase,
