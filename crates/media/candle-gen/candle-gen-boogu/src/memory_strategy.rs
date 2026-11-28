@@ -262,6 +262,34 @@ fn detect_tier(root: &Path) -> gen_core::Result<Option<Quant>> {
     let mut observed: Option<Quant> = None;
     for component in ["transformer", "mllm"] {
         let headers = component_headers(root, component)?;
+        // A stored-GGML component that declares its widths is judged by that declaration (the
+        // shared rule: `bits` plus any `overrides`); its tier is the declared `bits`, not any one
+        // block's width. Without a declaration every stored block must agree, as before.
+        let declared = candle_gen::quant::stored_ggml::StoredGgmlWidths::from_component_dir(
+            &root.join(component),
+        )?;
+        if let Some(widths) = &declared {
+            if headers.iter().any(|header| header.is_stored_ggml_block()) {
+                widths.admit_headers(&headers).map_err(|error| {
+                    gen_core::Error::Unsupported(format!("boogu: {component}: {error}"))
+                })?;
+                let tier = match widths.bits() {
+                    4 => Quant::Q4,
+                    8 => Quant::Q8,
+                    bits => {
+                        return Err(gen_core::Error::Unsupported(format!(
+                            "boogu: {component} declares an unsupported Q{bits} stored tier"
+                        )))
+                    }
+                };
+                if observed.is_some_and(|prior| prior != tier) {
+                    return Err(gen_core::Error::Unsupported(
+                        "boogu: artifact mixes q4 and q8 packed tensors".into(),
+                    ));
+                }
+                observed = Some(tier);
+            }
+        }
         let by_name = headers
             .iter()
             .map(|h| (h.name.as_str(), h))
@@ -289,7 +317,10 @@ fn detect_tier(root: &Path) -> gen_core::Result<Option<Quant>> {
             let scales = by_name.get(format!("{base}.scales").as_str());
             let biases = by_name.get(format!("{base}.biases").as_str());
             match (scales, biases) {
-                // A Candle-native GGML tier (SW-7285): the stored block type is the physical tier.
+                // Admitted above against the component's declaration.
+                (None, None) if weight.is_stored_ggml_block() && declared.is_some() => {}
+                // A Candle-native GGML tier (SW-7285) with no declaration: the stored block type
+                // is the physical tier.
                 (None, None) if weight.is_stored_ggml_block() => {
                     let tier = match weight.stored_ggml_block_bits() {
                         Some(4) => Quant::Q4,
@@ -1580,6 +1611,31 @@ mod tests {
         )]);
         candle_safetensors::save(&tensors, mixed.join("mllm/model.safetensors")).unwrap();
         assert!(detect_tier(&mixed).is_err());
+
+        // SW-7285 review: the same Q8_0 `mllm` block under a q4 marker that declares it as a
+        // `--keep-q8` override is the q4 tier; a miscounted declaration is refused.
+        let declare = |count: usize| {
+            for component in ["transformer", "mllm"] {
+                let overrides = if component == "mllm" {
+                    serde_json::json!([{"pattern": "^a$", "bits": 8, "count": count}])
+                } else {
+                    serde_json::json!([])
+                };
+                std::fs::write(
+                    mixed.join(component).join("config.json"),
+                    serde_json::json!({"quantization": {
+                        "bits": 4, "storage": "ggml", "overrides": overrides
+                    }})
+                    .to_string(),
+                )
+                .unwrap();
+            }
+        };
+        declare(1);
+        assert_eq!(detect_tier(&mixed).unwrap(), Some(Quant::Q4));
+        declare(2);
+        let error = detect_tier(&mixed).unwrap_err().to_string();
+        assert!(error.contains("records count 2, but 1"), "{error}");
     }
 
     /// A snapshot whose `transformer/config.json` carries the published Boogu-Image-0.1 axes the

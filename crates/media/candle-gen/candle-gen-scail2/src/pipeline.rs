@@ -448,6 +448,9 @@ fn validate_shared_packed_dit(root: &Path, cfg: &Scail2Config) -> CResult<()> {
     };
 
     let expected = expected_packed_dit_projections(cfg);
+    // The stored-GGML width declaration: the marker's `bits` plus any `overrides` the tier builder
+    // recorded (`--keep-q8`), admitted by the one shared rule.
+    let widths = stored_dit_widths(cfg, quant)?;
     for name in tensors
         .keys()
         .filter(|name| name.ends_with(".scales") || name.ends_with(".biases"))
@@ -487,7 +490,7 @@ fn validate_shared_packed_dit(root: &Path, cfg: &Scail2Config) -> CResult<()> {
                 &base,
                 (dtype, rows, cols),
                 schema,
-                quant,
+                &widths,
                 tensors.contains_key(&scales_key) || tensors.contains_key(&biases_key),
                 tensors.get(&bias_key).map(|bias| bias.shape.as_slice()),
             )?;
@@ -554,17 +557,36 @@ fn validate_shared_packed_dit(root: &Path, cfg: &Scail2Config) -> CResult<()> {
             )));
         }
     }
+    // Every override's recorded `count` against the stored blocks of the DiT (the only packed
+    // file of the shared tier).
+    widths
+        .admit_headers(tensors.values())
+        .map_err(|e| CandleError::Msg(format!("scail2: packed DiT: {e}")))?;
     Ok(())
 }
 
+/// The stored-GGML width declaration a `quant` DiT is admitted against: `config.json`'s
+/// (`bits` plus any `overrides`), else a uniform `quant` tier.
+pub(crate) fn stored_dit_widths(
+    cfg: &Scail2Config,
+    quant: Quant,
+) -> CResult<candle_gen::quant::stored_ggml::StoredGgmlWidths> {
+    candle_gen::quant::stored_ggml::StoredGgmlWidths::resolve(
+        cfg.stored_widths.as_ref(),
+        quant.bits() as usize,
+    )
+    .map_err(|e| CandleError::Msg(format!("scail2: config.json: {e}")))
+}
+
 /// One stored-GGML SCAIL2 projection (SW-7285) against its schema: the blocks decode to exactly the
-/// logical `[output, input]`, their block type is the declared width, no affine sidecar rides beside
-/// them (a projection is stored one way, never both), and the dense `.bias` is present.
+/// logical `[output, input]`, their block type is admitted by the declared widths (the marker's
+/// `bits` or a declared override), no affine sidecar rides beside them (a projection is stored one
+/// way, never both), and the dense `.bias` is present.
 fn validate_stored_projection(
     base: &str,
     (dtype, rows, cols): (candle_gen::candle_core::quantized::GgmlDType, usize, usize),
     schema: PackedProjectionSchema,
-    quant: Quant,
+    widths: &candle_gen::quant::stored_ggml::StoredGgmlWidths,
     has_affine_sidecar: bool,
     bias: Option<&[usize]>,
 ) -> CResult<()> {
@@ -581,12 +603,7 @@ fn validate_stored_projection(
             schema.output, schema.input
         )));
     }
-    if candle_gen::quant::stored_ggml::stored_ggml_bits(dtype) != Some(quant.bits() as usize) {
-        return Err(CandleError::Msg(format!(
-            "scail2: packed DiT {base} is stored {dtype:?}, but config.json declares Q{}",
-            quant.bits()
-        )));
-    }
+    candle_gen::quant::stored_ggml::admit_stored(widths, "scail2: packed DiT", base, dtype)?;
     if bias != Some(&[schema.output][..]) {
         return Err(CandleError::Msg(format!(
             "scail2: packed DiT {base} bias must be [{}], got {bias:?}",
@@ -1513,7 +1530,7 @@ mod tests {
             let err = validate_shared_packed_dit(tmp.path(), &mini_packed_config(Some(other)))
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains("config.json declares"), "{err}");
+            assert!(err.contains("blocks (Q") && err.contains("marker"), "{err}");
             let err = validate_shared_packed_dit(tmp.path(), &mini_packed_config(None))
                 .unwrap_err()
                 .to_string();
@@ -1531,6 +1548,109 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("never both"), "{err}");
+        }
+    }
+
+    /// SW-7285 review: a q4 SCAIL2 tier the family-generic builder converts with `--keep-q8`
+    /// stores the named projection as Q8_0 and declares it in `quantization.overrides`; the
+    /// `pipeline::load` published-format gate (and the memory pricer) admit exactly that tier
+    /// through the shared `StoredGgmlWidths` rule, and refuse it once the declaration is dropped
+    /// or miscounted. Conversion and headers only; no forward runs.
+    #[test]
+    fn keep_q8_scail2_tier_round_trips_through_the_load_gate() {
+        use candle_gen::ggml_tier::{
+            convert_component_with, Bf16Source, ConvertOptions, KeepQ8, KeepQ8Spec, SourceMode,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dense, dst) = (
+            tmp.path().join("q4"),
+            tmp.path().join("bf16"),
+            tmp.path().join("ggml"),
+        );
+        std::fs::create_dir_all(&src).unwrap();
+        let cfg = mini_packed_config(Some(Quant::Q4));
+        write_dit(&src, &packed_dit_map(4));
+        let config = |quantization: serde_json::Value| {
+            serde_json::json!({
+                "dim": cfg.dim, "ffn_dim": cfg.ffn_dim, "num_heads": cfg.num_heads,
+                "num_layers": cfg.num_layers, "quantization": quantization,
+            })
+            .to_string()
+        };
+        std::fs::write(
+            src.join("config.json"),
+            config(serde_json::json!({"bits": 4, "group_size": 64})),
+        )
+        .unwrap();
+        let (q, pattern) = ("blocks.0.self_attn.q", r"^blocks\.0\.self_attn\.q$");
+        std::fs::create_dir_all(&dense).unwrap();
+        cst::save(
+            &HashMap::from([(
+                format!("{q}.weight"),
+                Tensor::from_vec(
+                    vec![0.25_f32; cfg.dim * cfg.dim],
+                    (cfg.dim, cfg.dim),
+                    &Device::Cpu,
+                )
+                .unwrap(),
+            )]),
+            dense.join("dit.safetensors"),
+        )
+        .unwrap();
+        let options = ConvertOptions {
+            keep_q8: Some(KeepQ8 {
+                patterns: KeepQ8Spec::new(&[pattern.to_owned()], std::path::PathBuf::new())
+                    .unwrap()
+                    .patterns,
+                source: Bf16Source {
+                    dir: dense,
+                    prefix_maps: Vec::new(),
+                },
+            }),
+        };
+        let report =
+            convert_component_with(&src, &dst, &SourceMode::FromMlx, &options, &mut |_, _| {
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(report.keep_q8, 1);
+        let headers = candle_gen::gen_core::weightsmeta::safetensors_path_tensor_headers(
+            dst.join("dit.safetensors"),
+        )
+        .unwrap();
+        let block = |name: &str| {
+            headers
+                .iter()
+                .find(|h| h.name == format!("{name}.weight"))
+                .unwrap()
+                .shape[2]
+        };
+        assert_eq!((block(q), block("blocks.0.self_attn.k")), (34, 20));
+
+        // The load path reads the converted config and gates the DiT against its declaration.
+        let converted = Scail2Config::from_model_dir(&dst).unwrap();
+        assert_eq!(converted.packed_quant, Some(Quant::Q4));
+        validate_shared_packed_dit(&dst, &converted).unwrap();
+        let widths = stored_dit_widths(&converted, Quant::Q4).unwrap();
+        assert_eq!(widths.overrides().len(), 1);
+
+        // Without the declaration (or with a miscounted one) the same blocks are refused.
+        for quantization in [
+            serde_json::json!({"bits": 4, "storage": "ggml"}),
+            serde_json::json!({"bits": 4, "storage": "ggml", "overrides": [
+                {"pattern": pattern, "bits": 8, "count": 2}
+            ]}),
+        ] {
+            std::fs::write(dst.join("config.json"), config(quantization)).unwrap();
+            let cfg = Scail2Config::from_model_dir(&dst).unwrap();
+            let err = validate_shared_packed_dit(&dst, &cfg)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("no `quantization.overrides` pattern declares it")
+                    || err.contains("records count 2, but 1"),
+                "{err}"
+            );
         }
     }
 

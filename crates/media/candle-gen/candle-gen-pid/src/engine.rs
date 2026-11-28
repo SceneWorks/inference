@@ -93,7 +93,17 @@ impl PidEngine {
             let files = candle_gen::sorted_safetensors(gemma_dir, "pid gemma encoder")?;
             Weights::from_files(&files, device, LOAD_DTYPE)?
         };
-        let gemma = Gemma2::from_weights(&gw, "model.", &Gemma2Config::gemma_2_2b())?;
+        // A Candle-native stored-GGML encoder's declared widths (SW-7285): its blocks are admitted
+        // against the marker's `bits` plus any `overrides`, not a uniform width.
+        let declared =
+            candle_gen::quant::stored_ggml::StoredGgmlWidths::from_component_dir(gemma_dir)
+                .map_err(|e| candle_gen::CandleError::Msg(e.to_string()))?;
+        let gemma = Gemma2::from_weights_declared(
+            &gw,
+            "model.",
+            &Gemma2Config::gemma_2_2b(),
+            declared.as_ref(),
+        )?;
         let caption = CaptionEncoder::new(gemma, gemma_dir.join("tokenizer.json"))?;
 
         Ok(Self {

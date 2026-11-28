@@ -1373,11 +1373,21 @@ impl Ltx25Tier {
                         "also carries `{base}.scales` — a projection is stored as GGML blocks or as \
                          an affine triple, never both"
                     ))
-                } else if candle_gen::quant::stored_ggml::stored_ggml_bits(dtype)
-                    != Some(quant.bits)
+                } else if let Err(error) =
+                    // A split tier's manifest records no per-tensor widths, and the tier builder
+                    // refuses `--keep-q8` and precision floors for split tiers, so its declaration
+                    // is uniform at the manifest's bits — judged by the one shared rule.
+                    candle_gen::quant::stored_ggml::StoredGgmlWidths::uniform(
+                            quant.bits,
+                        )
+                        .admit(
+                            base,
+                            candle_gen::quant::stored_ggml::stored_ggml_block(dtype)
+                                .expect("a classified stored block type"),
+                        )
                 {
                     Some(format!(
-                        "stores {dtype:?} blocks, which is not the manifest's {} bits",
+                        "is not the manifest's {} bits: {error}",
                         quant.bits
                     ))
                 } else {

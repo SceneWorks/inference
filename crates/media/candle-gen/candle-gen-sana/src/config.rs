@@ -149,9 +149,22 @@ pub struct SanaTransformerConfig {
     /// self-attn) and `attn2` (cross-attn). `false` for base SANA-1.6B (`qk_norm = None`), `true` for
     /// Sprint. When set the loader requires `attn1.norm_q/k.weight` + `attn2.norm_q/k.weight`.
     pub qk_norm: bool,
+    /// A Candle-native stored-GGML transformer's width declaration (`quantization.bits` plus any
+    /// `overrides`, SW-7285), read from the component `config.json` by
+    /// [`Self::with_stored_widths_from`]. Its stored blocks are admitted against it by the shared
+    /// rule rather than required to share one width. `None` for every other tier.
+    pub stored_widths: Option<candle_gen::quant::stored_ggml::StoredGgmlWidths>,
 }
 
 impl SanaTransformerConfig {
+    /// This config with the stored-GGML width declaration `dir/config.json` makes, if any.
+    pub fn with_stored_widths_from(mut self, dir: &std::path::Path) -> candle_gen::Result<Self> {
+        self.stored_widths =
+            candle_gen::quant::stored_ggml::StoredGgmlWidths::from_component_dir(dir)
+                .map_err(|e| candle_gen::CandleError::Msg(e.to_string()))?;
+        Ok(self)
+    }
+
     /// `inner_dim = num_attention_heads * attention_head_dim`.
     pub fn inner_dim(&self) -> i32 {
         self.num_attention_heads * self.attention_head_dim
@@ -178,6 +191,7 @@ impl SanaTransformerConfig {
             guidance_embeds: false,
             guidance_embeds_scale: 0.1,
             qk_norm: false,
+            stored_widths: None,
         }
     }
 

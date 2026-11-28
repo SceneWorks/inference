@@ -224,7 +224,11 @@ fn projected_dense_component_bytes(
     })
 }
 
-fn packed_marker(transformer: &Path) -> gen_core::Result<Option<Quant>> {
+/// The transformer's packed tier and the stored-GGML width declaration (`bits` plus any
+/// `overrides`, SW-7285) its `quantize_config.json` makes, resolved against that tier.
+type PackedMarker = (Quant, candle_gen::quant::stored_ggml::StoredGgmlWidths);
+
+fn packed_marker(transformer: &Path) -> gen_core::Result<Option<PackedMarker>> {
     let path = transformer.join("quantize_config.json");
     if !path.is_file() {
         return Ok(None);
@@ -254,13 +258,26 @@ ArtifactInput,
             "{MODEL_ID}: transformer packed marker declares group size {group}; the Wan loader consumes group {PACK_GROUP_SIZE}"
         )));
     }
-    match bits {
-        Some(4) => Ok(Some(Quant::Q4)),
-        Some(8) => Ok(Some(Quant::Q8)),
-        _ => Err(gen_core::Error::Unsupported(format!(
-            "{MODEL_ID}: transformer packed marker must declare top-level bits 4 or 8"
-        ))),
-    }
+    let quant = match bits {
+        Some(4) => Quant::Q4,
+        Some(8) => Quant::Q8,
+        _ => {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{MODEL_ID}: transformer packed marker must declare top-level bits 4 or 8"
+            )))
+        }
+    };
+    let widths = candle_gen::quant::stored_ggml::StoredGgmlWidths::declared(
+        Some(&json),
+        quant.bits() as usize,
+    )
+    .map_err(|error| {
+        gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: transformer quantize_config.json at {}: {error}",
+            path.display()
+        ))
+    })?;
+    Ok(Some((quant, widths)))
 }
 
 fn is_packed_leaf(name: &str) -> bool {
@@ -425,7 +442,7 @@ fn transformer_assets(root: &Path) -> gen_core::Result<TransformerAssets> {
         Err(error) => return Err(error),
     };
 
-    let Some(quant) = marker else {
+    let Some((quant, widths)) = marker else {
         if carries_packed_leaves {
             return Err(gen_core::Error::Unsupported(format!(
                 "{MODEL_ID}: dense transformer contains affine-packed leaves without a valid quantize_config.json"
@@ -458,8 +475,12 @@ fn transformer_assets(root: &Path) -> gen_core::Result<TransformerAssets> {
 
     let mut packed_bases = BTreeSet::new();
     let mut packed_bytes = 0_u64;
-    // Stored GGML block projections (SW-7285): built as published, resident at their stored bytes,
-    // at the marker's width, and never also carrying an affine triple.
+    // Stored GGML block projections (SW-7285): built as published, resident at their own stored
+    // bytes (a declared Q8_0 override included), at a width the marker declares (`bits` or an
+    // override, the shared rule), and never also carrying an affine triple.
+    widths.admit_headers(tensors.values()).map_err(|error| {
+        gen_core::Error::Unsupported(format!("{MODEL_ID}: transformer: {error}"))
+    })?;
     for weight in tensors
         .values()
         .filter(|tensor| tensor.name.ends_with(".weight") && tensor.is_stored_ggml_block())
@@ -467,12 +488,10 @@ fn transformer_assets(root: &Path) -> gen_core::Result<TransformerAssets> {
         let base = weight.name.strip_suffix(".weight").expect("suffix checked");
         if tensors.contains_key(&format!("{base}.scales"))
             || tensors.contains_key(&format!("{base}.biases"))
-            || weight.stored_ggml_block_bits() != Some(quant.bits() as usize)
         {
             return Err(gen_core::Error::Unsupported(format!(
-                "{MODEL_ID}: stored GGML transformer weight {base} is not a Q{} block weight \
-                 stored one way",
-                quant.bits()
+                "{MODEL_ID}: stored GGML transformer weight {base} is not a block weight stored \
+                 one way"
             )));
         }
         packed_bytes = packed_bytes.checked_add(weight.data_bytes).ok_or_else(|| {

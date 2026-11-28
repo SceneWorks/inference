@@ -81,7 +81,16 @@ impl SanaTextEncoder {
             let files = sorted_safetensors(dir, "sana gemma text encoder")?;
             Weights::from_files(&files, device, DType::F32)?
         };
-        let gemma = Gemma2::from_weights(&gw, "model.", &Gemma2Config::gemma_2_2b())?;
+        // A Candle-native stored-GGML encoder's declared widths (SW-7285): its blocks are admitted
+        // against the marker's `bits` plus any `overrides`, not a uniform width.
+        let declared = candle_gen::quant::stored_ggml::StoredGgmlWidths::from_component_dir(dir)
+            .map_err(|e| candle_gen::CandleError::Msg(e.to_string()))?;
+        let gemma = Gemma2::from_weights_declared(
+            &gw,
+            "model.",
+            &Gemma2Config::gemma_2_2b(),
+            declared.as_ref(),
+        )?;
         Self::new(gemma, dir.join("tokenizer.json"))
     }
 

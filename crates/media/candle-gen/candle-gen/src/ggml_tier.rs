@@ -4392,6 +4392,31 @@ mod tests {
         .is_err());
     }
 
+    /// SW-7285 review (the LTX decision): a split tier's manifest records no per-tensor width, so
+    /// the builder never writes width overrides for one — a split `Job` carrying `--keep-q8` is a
+    /// typed refusal before anything is read, and a split conversion judges every triple at the
+    /// manifest's uniform width (a precision floor is refused, [`Widths::uniform`]). The split
+    /// loaders' uniform rule is therefore the whole contract.
+    #[test]
+    fn split_tiers_never_declare_width_overrides() {
+        let root = tmp();
+        let job = Job {
+            label: "q4 (split)".into(),
+            src: root.path().join("missing"),
+            dst: root.path().join("out"),
+            mode: SourceMode::FromMlx,
+            split: true,
+            options: keep(&[r"x"], root.path().join("bf16"), vec![]),
+        };
+        assert!(matches!(
+            job.run(&mut noop),
+            Err(GgmlTierError::Spec(detail)) if detail.contains("not split tiers")
+        ));
+        assert!(!root.path().join("out").exists());
+        assert!(Widths::uniform(4).check("x", 8, 64).is_err());
+        assert_eq!(Widths::uniform(4).admitted, &[4]);
+    }
+
     #[test]
     fn spec_parsing_and_job_planning() {
         assert_eq!(

@@ -11,12 +11,15 @@
 //! exists to avoid. `candle-gen-minimax-h3`'s DiT / text-encoder loaders route through here.
 
 pub use candle_layers::stored_ggml::{
-    config_declares_ggml_storage, guard_dense_vb, qtensor_from_stored, stored_block_geometry,
-    stored_block_tensor, stored_ggml_bits, stored_ggml_mmap_geometry, stored_ggml_mmap_host,
-    stored_ggml_qtensor_vb, stored_ggml_vb, stored_ggml_vb_key, stored_header_geometry,
-    stored_stacked_header_geometry, validate_stored, StoredGgmlRefusal, GGML_STORAGE,
-    SHARED_CONTEXT,
+    admit_stored, config_declares_ggml_storage, guard_dense_vb, qtensor_from_stored,
+    stored_block_geometry, stored_block_tensor, stored_ggml_bits, stored_ggml_block,
+    stored_ggml_mmap_geometry, stored_ggml_mmap_host, stored_ggml_qtensor_vb, stored_ggml_vb,
+    stored_ggml_vb_key, stored_header_geometry, stored_stacked_header_geometry, validate_stored,
+    StoredGgmlRefusal, GGML_STORAGE, SHARED_CONTEXT,
 };
+/// The one stored-GGML width declaration (tier `bits` plus the marker's `overrides`) every
+/// family's stored-tier validator and pricer admits its blocks against.
+pub use gen_core::stored_ggml::{StoredGgmlWidthError, StoredGgmlWidths};
 
 use candle_core::quantized::{GgmlDType, QTensor};
 use candle_core::Device;
@@ -36,6 +39,27 @@ pub fn stored_ggml_storage(w: &Weights, base: &str) -> Option<(GgmlDType, usize,
     }
     let t = w.require(&key).ok()?;
     stored_block_tensor(&t)
+}
+
+/// Admit every stored GGML block of a [`Weights`] set — a whole component — against `widths`
+/// (the marker's `bits` plus any declared `overrides`, SW-7285), each override's count included:
+/// [`StoredGgmlWidths::admit_surface`] for a `Weights`-fed loader. `context` attributes a refusal.
+pub fn admit_weights(widths: &StoredGgmlWidths, w: &Weights, context: &str) -> Result<()> {
+    let mut stored = Vec::new();
+    for key in w.keys() {
+        let Some(base) = key.strip_suffix(".weight") else {
+            continue;
+        };
+        if let Some((dtype, ..)) = stored_ggml_storage(w, base) {
+            let block = stored_ggml_block(dtype).ok_or_else(|| {
+                CandleError::Msg(format!("{context} {base}: {dtype:?} is not a stored block"))
+            })?;
+            stored.push((base.to_owned(), block));
+        }
+    }
+    widths
+        .admit_surface(stored.iter().map(|(base, block)| (base.as_str(), *block)))
+        .map_err(|e| CandleError::Msg(format!("{context}: {e}")))
 }
 
 /// Rebuild `{base}.weight`'s stored GGML blocks as a resident [`QTensor`] — the blocks used

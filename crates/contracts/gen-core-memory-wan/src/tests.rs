@@ -1366,6 +1366,46 @@ fn stored_ggml_blocks_are_priced_at_their_stored_bytes_on_candle() {
     assert!(packed_transformer_bytes(&path, Quant::Q4, WanI2vBackend::Candle).is_err());
 }
 
+/// SW-7285 review: a q4 Candle GGML Wan transformer whose `quantize_config.json` declares one
+/// `--keep-q8` override is priced at each block's own stored bytes (the Q8_0 override at 34 B per
+/// block, the rest at Q4_1's 20 B); without the declaration the Q8_0 block is refused.
+#[test]
+fn declared_q8_overrides_are_admitted_and_priced_at_their_own_blocks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("model.safetensors");
+    write_safetensors(
+        &path,
+        &[
+            ("blocks.0.self_attn.q.weight", "U8", &[64, 2, 34]),
+            ("blocks.0.self_attn.k.weight", "U8", &[64, 2, 20]),
+            ("blocks.0.norm1.weight", "BF16", &[64]),
+        ],
+    );
+    let marker = tmp.path().join("quantize_config.json");
+    std::fs::write(
+        &marker,
+        r#"{"bits":4,"quantization":{"bits":4,"storage":"ggml","overrides":[
+            {"pattern":"self_attn\\.q$","bits":8,"count":1}]}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        packed_transformer_bytes(&path, Quant::Q4, WanI2vBackend::Candle).unwrap(),
+        64 * 2 * 34 + 64 * 2 * 20 + 64 * 2
+    );
+    std::fs::write(
+        &marker,
+        r#"{"bits":4,"quantization":{"bits":4,"storage":"ggml"}}"#,
+    )
+    .unwrap();
+    let error = packed_transformer_bytes(&path, Quant::Q4, WanI2vBackend::Candle)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("no `quantization.overrides` pattern declares it"),
+        "{error}"
+    );
+}
+
 /// SW-7285: a Candle-native GGML Wan tier's per-expert `quantize_config.json` declares
 /// `quantization = {"bits": N, "storage": "ggml"}` and, by the stored-GGML rule, no `group_size`.
 /// `prepare_load_spec` admits that marker at the selected width; a GGML marker at the other width,
@@ -1413,6 +1453,17 @@ fn candle_ggml_tier_markers_are_admitted_at_their_declared_width() {
                 "{route:?} {refused}: {error}"
             );
         }
+        // A declared override the component contradicts (its Q4_1 `proj` named Q8) is refused by
+        // the whole-component admission of the marker's widths.
+        write_markers(
+            r#"{"bits":4,"quantization":{"bits":4,"storage":"ggml","overrides":[
+                {"pattern":"^proj$","bits":8,"count":1}]}}"#,
+        );
+        let error = prepare().expect_err("contradicted override").to_string();
+        assert!(
+            error.contains("override `^proj$` declares Q8"),
+            "{route:?}: {error}"
+        );
     }
 }
 

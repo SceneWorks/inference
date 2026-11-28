@@ -577,6 +577,21 @@ pub(super) fn structural_files(
                         quant.bits()
                     )));
                 }
+                // A GGML marker's width declaration over the whole component: every stored block
+                // admitted and each `overrides` record's count matched (the shared rule).
+                if let Some(widths) = gen_core::stored_ggml::StoredGgmlWidths::from_config(&value)
+                    .map_err(|error| {
+                    gen_core::Error::Unsupported(format!("{}: {error}", marker.display()))
+                })? {
+                    let headers = gen_core::weightsmeta::safetensors_path_tensor_headers(
+                        root.join(component),
+                    )?;
+                    widths.admit_headers(&headers).map_err(|error| {
+                        gen_core::Error::Unsupported(format!(
+                            "Wan transformer {component}: {error}"
+                        ))
+                    })?;
+                }
                 files.push(marker);
             }
         }
@@ -678,6 +693,35 @@ pub(super) fn stored_tensor_bytes(path: &Path) -> gen_core::Result<u64> {
     })
 }
 
+/// The stored-GGML width declaration of the component holding `path` (a transformer directory, or
+/// one of its shards): its `quantize_config.json`'s (`bits` plus any `overrides`), else a uniform
+/// `quant` tier.
+fn stored_widths_beside(
+    path: &Path,
+    quant: Quant,
+) -> gen_core::Result<gen_core::stored_ggml::StoredGgmlWidths> {
+    let component = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    let marker = component.join("quantize_config.json");
+    let value = match std::fs::read(&marker) {
+        Ok(bytes) => Some(serde_json::from_slice::<serde_json::Value>(&bytes).map_err(
+            |error| {
+                gen_core::Error::Unsupported(format!(
+                    "invalid Wan packed marker {}: {error}",
+                    marker.display()
+                ))
+            },
+        )?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    gen_core::stored_ggml::StoredGgmlWidths::declared(value.as_ref(), quant.bits() as usize)
+        .map_err(|error| gen_core::Error::Unsupported(format!("{}: {error}", marker.display())))
+}
+
 pub(super) fn packed_transformer_bytes(
     path: &Path,
     quant: Quant,
@@ -693,7 +737,11 @@ pub(super) fn packed_transformer_bytes(
     let mut packed = 0_u64;
     // A Candle-native GGML tier (SW-7285): `{base}.weight` stored as GGML blocks `U8 [out, in / 32,
     // block_bytes]`, no affine leaves. The Candle loader builds the blocks as published, so they are
-    // resident at their stored bytes; MLX has no reader for them, so that backend refuses.
+    // resident at their own stored bytes (a declared Q8_0 override included); MLX has no reader for
+    // them, so that backend refuses. Each block's width is admitted against the component marker's
+    // declaration (`bits` plus any `overrides`, the shared rule); the override counts are checked
+    // over the whole component where the marker is admitted (`structural_files`).
+    let widths = stored_widths_beside(path, quant)?;
     for weight in tensors
         .values()
         .filter(|header| header.name.ends_with(".weight") && header.is_stored_ggml_block())
@@ -702,14 +750,18 @@ pub(super) fn packed_transformer_bytes(
         if backend == WanI2vBackend::Mlx
             || tensors.contains_key(&format!("{base}.scales"))
             || tensors.contains_key(&format!("{base}.biases"))
-            || weight.stored_ggml_block_bits() != Some(quant.bits() as usize)
         {
             return Err(gen_core::Error::Unsupported(format!(
-                "{} stored GGML {base} is not a Q{} Candle block weight stored one way",
+                "{} stored GGML {base} is not a Candle block weight stored one way",
                 path.display(),
-                quant.bits()
             )));
         }
+        let block = gen_core::stored_ggml::stored_ggml_header_geometry(weight)
+            .expect("is_stored_ggml_block classified this header")
+            .block;
+        widths.admit(base, block).map_err(|error| {
+            gen_core::Error::Unsupported(format!("{}: {error}", path.display()))
+        })?;
         packed = packed
             .checked_add(weight.data_bytes)
             .ok_or_else(|| gen_core::Error::Msg("Wan packed resident total overflow".to_owned()))?;
