@@ -156,6 +156,24 @@ def check_mlx(root: Path) -> list[str]:
         export = rf"pub\s+use\s+mlx_layers::{module}::(?:\{{[^}}]*\b{symbol}\b[^}}]*\}}|{symbol}|\*)\s*;"
         if not re.search(export, _production(path)):
             issues.append(f"{path.relative_to(root)} lost the shared {module}::{symbol} export")
+    for path, needle in (
+        (media / "src/weights.rs", "mlx_layers::source::prepare_sources("),
+        (llm / "primitives/weights.rs", "mlx_layers::source::prepare_sources_for_consumers("),
+        (llm / "primitives/weights.rs", "crate::models::qwen35::stacked_expert_key,"),
+        (llm / "primitives/moe.rs", "obs.expert("),
+        (llm / "models/qwen35.rs", "SwitchLinear::from_checkpoint("),
+        (media / "mlx-gen-sdxl/src/ldm.rs", "insert_source_projection("),
+        (media / "mlx-gen-z-image/src/comfyui.rs", "insert_split_projection("),
+        (media / "mlx-gen-qwen-image-2-1/src/loader.rs", "visual.into_language_weights("),
+        (media / "mlx-gen-flux3/src/model.rs", "weights.native_tensor_keys()"),
+        (media / "mlx-gen-flux3/src/model.rs", "storage.validate_source_headers("),
+        (media / "mlx-gen-wan/src/memory_strategy.rs", "plan_projection_sources("),
+        (media / "mlx-gen-svd/src/memory_strategy.rs", "projected_float_component_bytes("),
+        (media / "mlx-gen-minimax-h3/src/text_encoder/mod.rs", "Weights::from_selected_files("),
+        (media / "mlx-gen-minimax-h3/src/dit/heads.rs", "source_projection("),
+        (layers / "quant.rs", "NativeProjection::from_weights("),
+        (layers / "llm_projection.rs", "NativeProjection::from_key("),
+    ):
         if needle not in _production(path):
             issues.append(f"{path.relative_to(root)} lacks {needle}")
     return issues
