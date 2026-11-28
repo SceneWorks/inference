@@ -140,7 +140,10 @@
 use candle_core::DType;
 use candle_core::Tensor;
 
-use crate::attention::{sdpa_budgeted_bhsd, sdpa_planned_bhsd, AttentionPlan};
+use crate::attention::{
+    sdpa_budgeted_bhsd, sdpa_budgeted_bhsd_materialized, sdpa_planned_bhsd,
+    sdpa_planned_bhsd_materialized, AttentionPlan,
+};
 
 #[cfg(test)]
 use candle_layers::attention::{
@@ -210,11 +213,12 @@ pub fn training_sdpa_bhsd(
     if let Some(out) = crate::training_attention::try_streaming(q, k, v, scale, mask.is_some())? {
         return Ok(out);
     }
-    if q.track_op() || k.track_op() || v.track_op() {
-        // A real training call: the materialized path, counted as such (not as a leak).
-        return with_materialized_attention(|| {
-            sdpa_planned_bhsd(q, k, v, scale, mask, softmax, plan)
-        });
+    if q.track_op() || k.track_op() || v.track_op() || candle_layers::op_mode::is_composable_mode()
+    {
+        // A real training or composable-mode call: take the materialized path directly so it
+        // counts as materialized (not as a leak), never re-enters `try_training_sdpa_hook`, and
+        // preserves the caller's exact `softmax` closure.
+        return sdpa_planned_bhsd_materialized(q, k, v, scale, mask, softmax, plan);
     }
     sdpa_planned_bhsd(q, k, v, scale, mask, softmax, plan)
 }
@@ -235,10 +239,9 @@ pub fn training_sdpa_budgeted_bhsd(
     if let Some(out) = crate::training_attention::try_streaming(q, k, v, scale, mask.is_some())? {
         return Ok(out);
     }
-    if q.track_op() || k.track_op() || v.track_op() {
-        return with_materialized_attention(|| {
-            sdpa_budgeted_bhsd(q, k, v, scale, mask, softmax, budget)
-        });
+    if q.track_op() || k.track_op() || v.track_op() || candle_layers::op_mode::is_composable_mode()
+    {
+        return sdpa_budgeted_bhsd_materialized(q, k, v, scale, mask, softmax, budget);
     }
     sdpa_budgeted_bhsd(q, k, v, scale, mask, softmax, budget)
 }
@@ -2395,5 +2398,95 @@ mod tests {
             int8_eligibility(true, sm75, true, dit, dit, dit, false),
             Err(Int8Refusal::UnsupportedArch(Some(75)))
         );
+    }
+
+    #[test]
+    fn training_sdpa_bhsd_with_hook_counts_once_and_runs_caller_softmax() -> crate::Result<()> {
+        use std::cell::Cell;
+
+        crate::ensure_training_sdpa_hook();
+        let dev = Device::Cpu;
+        let q = candle_core::Var::zeros((1, 2, 3, 4), DType::F32, &dev)?;
+        let k = candle_core::Var::zeros((1, 2, 3, 4), DType::F32, &dev)?;
+        let v = candle_core::Var::zeros((1, 2, 3, 4), DType::F32, &dev)?;
+        let scale = 0.5;
+        let plan = AttentionPlan::UNBOUNDED;
+
+        candle_layers::op_mode::with_op_mode(
+            candle_layers::op_mode::OpMode::Composable,
+            || -> crate::Result<()> {
+                let calls = Cell::new(0usize);
+                let _ = crate::training_attention::take_training_attention_counts();
+                let out = training_sdpa_bhsd(
+                    q.as_tensor(),
+                    k.as_tensor(),
+                    v.as_tensor(),
+                    scale,
+                    None,
+                    |scores| {
+                        calls.set(calls.get() + 1);
+                        candle_nn::ops::softmax(scores, candle_core::D::Minus1)
+                    },
+                    plan,
+                )?;
+                assert_eq!(
+                    crate::training_attention::take_training_attention_counts(),
+                    (0, 1),
+                    "training_sdpa_bhsd must not re-enter try_training_sdpa_hook"
+                );
+                assert_eq!(
+                    calls.get(),
+                    1,
+                    "training_sdpa_bhsd must invoke caller's differentiable softmax closure"
+                );
+                assert!(out.track_op(), "tracked inputs must keep autograd tracking");
+
+                let budgeted_calls = Cell::new(0usize);
+                let _ = crate::training_attention::take_training_attention_counts();
+                let out_budgeted = training_sdpa_budgeted_bhsd(
+                    q.as_tensor(),
+                    k.as_tensor(),
+                    v.as_tensor(),
+                    scale,
+                    None,
+                    |scores| {
+                        budgeted_calls.set(budgeted_calls.get() + 1);
+                        candle_nn::ops::softmax(scores, candle_core::D::Minus1)
+                    },
+                    usize::MAX,
+                )?;
+                assert_eq!(
+                    crate::training_attention::take_training_attention_counts(),
+                    (0, 1),
+                    "training_sdpa_budgeted_bhsd must not re-enter try_training_sdpa_hook"
+                );
+                assert_eq!(budgeted_calls.get(), 1);
+                assert!(out_budgeted.track_op());
+
+                // Untracked tensors inside Composable mode must also avoid hook re-entry.
+                let q_plain = Tensor::zeros((1, 2, 3, 4), DType::F32, &dev)?;
+                let plain_calls = Cell::new(0usize);
+                let _ = crate::training_attention::take_training_attention_counts();
+                let _ = training_sdpa_bhsd(
+                    &q_plain,
+                    &q_plain,
+                    &q_plain,
+                    scale,
+                    None,
+                    |scores| {
+                        plain_calls.set(plain_calls.get() + 1);
+                        candle_nn::ops::softmax(scores, candle_core::D::Minus1)
+                    },
+                    plan,
+                )?;
+                assert_eq!(
+                    crate::training_attention::take_training_attention_counts(),
+                    (0, 1),
+                    "untracked training_sdpa_bhsd in Composable mode must not re-enter hook"
+                );
+                assert_eq!(plain_calls.get(), 1);
+                Ok(())
+            },
+        )
     }
 }

@@ -132,6 +132,7 @@ mod moss_image_assets;
 pub mod moss_image_edit;
 pub use headwise::{HeadwiseProjection, HeadwiseWeights};
 pub mod numeric;
+pub mod op_mode;
 pub mod phase;
 pub mod registry;
 pub mod render;
@@ -331,6 +332,7 @@ pub use memory_strategy::{
     MemoryProfileGates, MemoryProfileScope, MemoryProfileTier, MemoryProfileTierResolver,
     MemoryRejectionRendering, ProviderMemoryProfile,
 };
+pub use op_mode::OpMode;
 pub use registry::{
     candle_memory_contract_surface_specs, candle_nvfp4_memory_contract_surface_specs,
     candle_publisher_memory_contract_surface_specs, mlx_memory_contract_surface_specs,

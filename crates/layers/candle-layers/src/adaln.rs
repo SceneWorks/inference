@@ -6,21 +6,132 @@
 //! [`scale_shift`], [`gated`], [`Modulation`], [`AdaLayerNormZero`], [`AdaLayerNormContinuous`],
 //! and [`AdaLayerNormSingle`].
 
-use candle_core::{Result, Tensor};
+use candle_core::{DType, Result, Tensor, D};
 pub use candle_quant_kernels::adaln::{
-    adaln, adaln_block_dim, adaln_norm_reference, adaln_reference, adaln_scale_only,
-    adaln_scale_only_reference, check_adaln, layer_adaln, modulate, modulate_with, plan_adaln,
-    rms_adaln, AdaLn, AdaLnPlan, AdaLnRefusal, AdaNorm, OperandMeta, ParamKind, ScaleForm,
-    ADALN_MAX_ELEMS, ADALN_PATH, ADALN_SRC,
+    adaln_block_dim, adaln_norm_reference, adaln_reference, adaln_scale_only_reference,
+    check_adaln, modulate, modulate_with, plan_adaln, AdaLn, AdaLnPlan, AdaLnRefusal, AdaNorm,
+    OperandMeta, ParamKind, ScaleForm, ADALN_MAX_ELEMS, ADALN_PATH, ADALN_SRC,
 };
 pub use candle_quant_kernels::adaln_chain::{
-    adaln_chain, adaln_chain_norm_reference, adaln_chain_reference, adaln_chain_scale_only,
-    adaln_chain_scale_only_reference, chain_block_dim, check_adaln_chain, plan_adaln_chain,
-    AdaLnChain, ChainNorm, ChainPlan, ChainPrecision, ADALN_CHAIN_SRC,
+    adaln_chain_norm_reference, adaln_chain_reference, adaln_chain_scale_only_reference,
+    chain_block_dim, check_adaln_chain, plan_adaln_chain, AdaLnChain, ChainNorm, ChainPlan,
+    ChainPrecision, ADALN_CHAIN_SRC,
 };
 
 use crate::adapt::AdaptLinear;
 use crate::mlp::silu;
+
+fn adaln_norm_composable(x: &Tensor, spec: &AdaLn<'_>) -> Result<Tensor> {
+    if spec.norm == AdaNorm::Rms && spec.bias.is_some() {
+        candle_core::bail!("adaln: a bias is a LayerNorm parameter, not an RMSNorm one");
+    }
+    let dtype = x.dtype();
+    let xc = if spec.norm_in_f32 {
+        x.to_dtype(DType::F32)?
+    } else {
+        x.clone()
+    }
+    .contiguous()?;
+    let n = xc.dim(D::Minus1)?;
+    let weight = match spec.weight {
+        Some(w) => w.clone(),
+        None => Tensor::ones(n, xc.dtype(), xc.device())?,
+    };
+    let normed = match spec.norm {
+        AdaNorm::Rms => candle_nn::ops::rms_norm_slow(&xc, &weight, spec.eps)?,
+        AdaNorm::Layer => {
+            let bias = match spec.bias {
+                Some(b) => b.clone(),
+                None => Tensor::zeros(n, xc.dtype(), xc.device())?,
+            };
+            candle_nn::ops::layer_norm_slow(&xc, &weight, &bias, spec.eps)?
+        }
+    };
+    normed.to_dtype(dtype)
+}
+
+/// `norm(x) · (1 + scale) + shift` (per `spec`): dispatches the fused CUDA AdaLN kernel in
+/// [`crate::op_mode::OpMode::Fused`] and differentiable composable ops in
+/// [`crate::op_mode::OpMode::Composable`] (or when any operand is gradient-tracked).
+pub fn adaln(x: &Tensor, spec: &AdaLn<'_>, scale: &Tensor, shift: &Tensor) -> Result<Tensor> {
+    if crate::op_mode::is_composable_mode() {
+        return modulate_with(
+            &adaln_norm_composable(x, spec)?,
+            scale,
+            shift,
+            spec.scale_form,
+        );
+    }
+    candle_quant_kernels::adaln::adaln(x, spec, scale, shift)
+}
+
+/// [`adaln`] for RMSNorm with an optional weight, `(1 + scale)`, norm in `x`'s dtype.
+pub fn rms_adaln(
+    x: &Tensor,
+    weight: Option<&Tensor>,
+    eps: f64,
+    scale: &Tensor,
+    shift: &Tensor,
+) -> Result<Tensor> {
+    let spec = AdaLn {
+        weight,
+        ..AdaLn::rms(eps)
+    };
+    adaln(x, &spec, scale, shift)
+}
+
+/// [`adaln`] for LayerNorm with an optional weight and bias, `(1 + scale)`, norm in `x`'s dtype.
+pub fn layer_adaln(
+    x: &Tensor,
+    weight: Option<&Tensor>,
+    bias: Option<&Tensor>,
+    eps: f64,
+    scale: &Tensor,
+    shift: &Tensor,
+) -> Result<Tensor> {
+    let spec = AdaLn {
+        weight,
+        bias,
+        ..AdaLn::layer(eps)
+    };
+    adaln(x, &spec, scale, shift)
+}
+
+/// Scale-only AdaLN `norm(x) · (1 + scale)` (or `· scale`) with no shift, honoring
+/// [`crate::op_mode::OpMode`].
+pub fn adaln_scale_only(x: &Tensor, spec: &AdaLn<'_>, scale: &Tensor) -> Result<Tensor> {
+    if crate::op_mode::is_composable_mode() {
+        let normed = adaln_norm_composable(x, spec)?;
+        return match spec.scale_form {
+            ScaleForm::OnePlus => normed.broadcast_mul(&(scale + 1.0)?),
+            ScaleForm::Direct => normed.broadcast_mul(scale),
+        };
+    }
+    candle_quant_kernels::adaln::adaln_scale_only(x, spec, scale)
+}
+
+/// `norm(x) · (1 + scale) + shift` over the composable chain `spec`, bypassing fused CUDA
+/// execution in [`crate::op_mode::OpMode::Composable`].
+pub fn adaln_chain(
+    x: &Tensor,
+    spec: &AdaLnChain<'_>,
+    scale: &Tensor,
+    shift: &Tensor,
+) -> Result<Tensor> {
+    if crate::op_mode::is_composable_mode() {
+        return adaln_chain_reference(x, spec, scale, shift);
+    }
+    candle_quant_kernels::adaln_chain::adaln_chain(x, spec, scale, shift)
+}
+
+/// [`adaln_chain`] without a shift, bypassing fused CUDA execution in
+/// [`crate::op_mode::OpMode::Composable`].
+pub fn adaln_chain_scale_only(x: &Tensor, spec: &AdaLnChain<'_>, scale: &Tensor) -> Result<Tensor> {
+    if crate::op_mode::is_composable_mode() {
+        return adaln_chain_scale_only_reference(x, spec, scale);
+    }
+    candle_quant_kernels::adaln_chain::adaln_chain_scale_only(x, spec, scale)
+}
 
 /// Composable eager adaLN affine `norm · (1 + scale) + shift` (identical to [`modulate`], matching
 /// `mlx_layers::adaln::modulate_eager` for cross-backend API symmetry).

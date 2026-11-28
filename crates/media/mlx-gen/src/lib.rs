@@ -24,7 +24,7 @@ pub use gen_core::{
     impl_generator, register_captioner, register_generators, register_image_embedder,
     register_text_embedder, register_trainer,
 };
-pub use mlx_layers::{Linear, MlxWeightSource, ScaleContext};
+pub use mlx_layers::{Linear, MlxWeightSource, OpMode, OpModeGuard, ScaleContext};
 
 #[inline]
 pub(crate) fn ensure_exact_epilogue_hooks() {
@@ -81,8 +81,8 @@ pub(crate) fn ensure_exact_epilogue_hooks() {
 
 // Local MLX modules (tensor ops, weights, quant, samplers' tensor application, error w/ mlx variants).
 pub use mlx_layers::{
-    adaln, exec_policy, fp8::METAL_FP8_HEADER, mlp, norm, patchify, rope, source::metal_available,
-    timestep, NativeProjection,
+    adaln, exec_policy, fp8::METAL_FP8_HEADER, mlp, norm, op_mode, patchify, rope,
+    source::metal_available, timestep, NativeProjection,
 };
 
 pub mod adapters;

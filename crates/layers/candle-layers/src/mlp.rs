@@ -41,6 +41,10 @@ pub fn gelu_quick(x: &Tensor) -> Result<Tensor> {
 /// NVRTC kernel (`candle_quant_kernels::fused_decode::swiglu`), falling back to `silu * up`
 /// otherwise.
 pub fn swiglu(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
+    if crate::op_mode::any_composable(&[gate, up]) {
+        crate::fused::note_reference(crate::fused::REASON_COMPOSABLE);
+        return silu(gate)?.broadcast_mul(up);
+    }
     #[cfg(feature = "cuda")]
     if crate::fused::try_fused() {
         if let Some(out) =

@@ -22,6 +22,7 @@ pub mod int8_gemm;
 pub mod llm_projection;
 pub mod mlp;
 pub mod norm;
+pub mod op_mode;
 pub mod patchify;
 pub mod prism;
 pub mod qkv;
@@ -39,6 +40,7 @@ pub use llm_projection::{
     quantize_on_stored_grid, KvProjection, Projection, QuantGrid, QuantSpec, QuantizedEmbedding,
     QuantizedLinear,
 };
+pub use op_mode::{current_op_mode, is_composable_mode, with_op_mode, OpMode, OpModeGuard};
 pub use prism::{PrismEmbedding, PrismLinear};
 pub use quant::TokenEmbedding;
 
@@ -160,7 +162,8 @@ pub fn register_compile_diagnostic_hooks(
 
 #[inline]
 pub(crate) fn exact_epilogues_enabled() -> bool {
-    EXACT_EPILOGUE_HOOKS.get().is_none_or(|h| (h.enabled)())
+    !crate::op_mode::is_composable_mode()
+        && EXACT_EPILOGUE_HOOKS.get().is_none_or(|h| (h.enabled)())
 }
 
 #[inline]

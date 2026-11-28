@@ -29,6 +29,8 @@ pub const FUSED_KERNELS_ENV: &str = "CANDLE_LLM_FUSED_KERNELS";
 pub const REASON_DISABLED: &str = "disabled";
 /// Reference-run reason: this build has no `cuda` feature, so no fused path exists.
 pub const REASON_CUDA_FEATURE_OFF: &str = "cuda_feature_off";
+/// Reference-run reason: [`crate::op_mode::OpMode::Composable`] or autograd tracking bypassed fused ops.
+pub const REASON_COMPOSABLE: &str = "composable";
 
 fn env_value_enables(v: &str) -> bool {
     !matches!(v, "0" | "off" | "false" | "no" | "reference")

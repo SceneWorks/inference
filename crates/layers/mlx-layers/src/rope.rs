@@ -50,6 +50,9 @@ pub fn rope_rotate_impl(inp: &[Array]) -> std::result::Result<Vec<Array>, Except
 /// Complex RoPE rotation `(real + imag·i)·(cos + sin·i) → (out_real, out_imag)`.
 /// One fused kernel when [`compile_glue`] is on (vs 6 eager ops).
 pub fn rope_rotate(real: &Array, imag: &Array, cos: &Array, sin: &Array) -> Result<(Array, Array)> {
+    if crate::op_mode::is_composable_mode() {
+        return rope_rotate_eager(real, imag, cos, sin);
+    }
     let args = [real.clone(), imag.clone(), cos.clone(), sin.clone()];
     let mut out = if compile_glue() {
         if retained_compilation_requested() {
@@ -184,7 +187,12 @@ pub fn apply_rope(
     rot_dims: Option<i32>,
     dtype: RopeDtype,
 ) -> Result<Array> {
-    rotate(x, tables, style, axes, rot_dims, dtype, PairGlue::Shared)
+    let glue = if crate::op_mode::is_composable_mode() {
+        PairGlue::Eager
+    } else {
+        PairGlue::Shared
+    };
+    rotate(x, tables, style, axes, rot_dims, dtype, glue)
 }
 
 /// [`apply_rope`] with pair rotation pinned eager ([`rope_rotate_eager`]), never routed through
@@ -582,6 +590,9 @@ pub fn apply_rope_1d(
     rot_dims: Option<i32>,
     dtype: RopeDtype,
 ) -> Result<Array> {
+    if crate::op_mode::is_composable_mode() {
+        return apply_rope_eager(x, tables, style, axes, rot_dims, dtype);
+    }
     let refusal = if fused_rope() {
         match plan_fused_rope(
             x.shape(),

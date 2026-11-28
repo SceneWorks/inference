@@ -27,6 +27,7 @@ pub mod mlp;
 pub mod norm;
 pub mod nvfp4_kitchen;
 pub mod nvfp4_path;
+pub mod op_mode;
 pub mod patchify;
 pub mod prism;
 pub mod qkv;
@@ -48,6 +49,10 @@ pub use llm_projection::{
     from_ggml_block_tensor, to_ggml_block_tensor, KvProjection, Projection, ProjectionCensus,
     ProjectionFormat, ProjectionKind, ProjectionTally, Q8RowEmbedding, QuantSpec, QuantizedLinear,
     WeightCensus,
+};
+pub use op_mode::{
+    any_composable, current_op_mode, is_composable_mode, should_use_composable, with_op_mode,
+    OpMode, OpModeGuard,
 };
 pub use prism::{GdnRowMap, PrismPackedWeight, PrismRegistry};
 pub use quant::{

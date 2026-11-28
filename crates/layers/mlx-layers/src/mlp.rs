@@ -89,6 +89,9 @@ pub fn gelu_tanh_f32_approx(x: &Array) -> Result<Array> {
 /// Exact GELU — `x · (1 + erf(x/√2)) / 2` — dtype-preserving and compiled via retained handle so
 /// fp16 fused rounding matches MLX-Python's `@mx.compile nn.gelu`.
 pub fn gelu_exact(x: &Array) -> Result<Array> {
+    if crate::op_mode::is_composable_mode() {
+        return Ok(gelu_exact_impl(x)?);
+    }
     if retained_compilation_requested() {
         Ok(with_retained_compile_glue(|compiled| {
             compiled.gelu_exact.call(SITE_GELU_EXACT, x)
@@ -102,6 +105,9 @@ pub fn gelu_exact(x: &Array) -> Result<Array> {
 /// Fast-approx GELU ("quick_gelu") — `x · sigmoid(1.702·x)` — dtype-preserving and compiled via
 /// retained handle so fp16 fused rounding matches MLX-Python's `nn.gelu_fast_approx`.
 pub fn gelu_quick(x: &Array) -> Result<Array> {
+    if crate::op_mode::is_composable_mode() {
+        return Ok(gelu_quick_impl(x)?);
+    }
     if retained_compilation_requested() {
         Ok(with_retained_compile_glue(|compiled| {
             compiled.gelu_quick.call(SITE_GELU_QUICK, x)

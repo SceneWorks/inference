@@ -15,6 +15,10 @@ pub use gen_core::layer_kit::{NormDtype, QkNormPlacement};
 /// fused NVRTC kernel (`candle_quant_kernels::fused_decode::rms_norm`), falling back transparently
 /// to [`rms_norm_reference`] otherwise.
 pub fn rms_norm(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
+    if crate::op_mode::any_composable(&[x, weight]) {
+        crate::fused::note_reference(crate::fused::REASON_COMPOSABLE);
+        return rms_norm_reference(x, weight, eps);
+    }
     #[cfg(feature = "cuda")]
     if crate::fused::try_fused() {
         if let Some(out) =
@@ -49,6 +53,12 @@ pub fn rms_norm_residual(
     weight: &Tensor,
     eps: f64,
 ) -> Result<(Tensor, Tensor)> {
+    if crate::op_mode::any_composable(&[x, residual, weight]) {
+        crate::fused::note_reference(crate::fused::REASON_COMPOSABLE);
+        let h = x.broadcast_add(residual)?;
+        let normed = rms_norm_reference(&h, weight, eps)?;
+        return Ok((h, normed));
+    }
     #[cfg(feature = "cuda")]
     if crate::fused::try_fused() {
         if let Some(out) = crate::fused::outcome(
@@ -74,14 +84,22 @@ pub fn rms_norm_unscaled(x: &Tensor, eps: f64) -> Result<Tensor> {
     xf.broadcast_div(&denom)?.to_dtype(orig)
 }
 
-/// RMSNorm via `candle_nn::ops::rms_norm` (or autograd-compatible `rms_norm_slow` when operands
-/// are gradient-tracked) computed in `f32` and cast back to `x`'s original dtype.
+/// Composable RMSNorm that casts the f32-normalized activation back to `x.dtype()` **before**
+/// multiplying `weight` (matching `candle_gen::train::norm::rms_norm_cast_before_weight` and
+/// `candle_nn::ops::rms_norm_slow` rounding boundaries).
+pub fn rms_norm_cast_before_weight(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
+    rms_norm_unscaled(x, eps)?.broadcast_mul(weight)
+}
+
+/// RMSNorm via `candle_nn::ops::rms_norm` (or differentiable composable `rms_norm_slow` when
+/// [`crate::op_mode::OpMode::Composable`] is active or operands are gradient-tracked) computed in
+/// `f32` and cast back to `x`'s original dtype.
 pub fn rms_norm_f32(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
     let orig = x.dtype();
-    let tracked = x.track_op() || weight.track_op();
+    let composable = crate::op_mode::any_composable(&[x, weight]);
     let xf = x.to_dtype(DType::F32)?.contiguous()?;
     let wf = weight.to_dtype(DType::F32)?.contiguous()?;
-    let normed = if tracked {
+    let normed = if composable {
         candle_nn::ops::rms_norm_slow(&xf, &wf, eps as f32)?
     } else {
         candle_nn::ops::rms_norm(&xf, &wf, eps as f32)?
@@ -101,9 +119,9 @@ pub fn rms_norm_with_dtype(
     eps: f64,
     dtype: NormDtype,
 ) -> Result<Tensor> {
-    let tracked = x.track_op() || weight.track_op();
+    let composable = crate::op_mode::any_composable(&[x, weight]);
     let run_op = |xv: &Tensor, wv: &Tensor| {
-        if tracked {
+        if composable {
             candle_nn::ops::rms_norm_slow(xv, wv, eps as f32)
         } else {
             candle_nn::ops::rms_norm(xv, wv, eps as f32)

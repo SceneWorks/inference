@@ -925,9 +925,12 @@ impl AttentionOp {
             }
         };
         check()?;
+        let composable = crate::op_mode::is_composable_mode();
         let keys = k.as_dtype(Dtype::Float32)?;
         let values = v.as_dtype(Dtype::Float32)?.transpose_axes(&[0, 1, 3, 2])?;
-        mlx_rs::transforms::eval([&keys, &values])?;
+        if !composable {
+            mlx_rs::transforms::eval([&keys, &values])?;
+        }
         let divisor = Array::from_slice(&[(q.shape()[3] as f32).sqrt()], &[1]);
         let rows = q.shape()[2];
         let mut outputs = Vec::new();
@@ -952,7 +955,9 @@ impl AttentionOp {
                     .squeeze_axes(&[-1])?;
                 let normalized = divide(&numerator, &denominator)?;
                 let output = normalized.as_dtype(Dtype::Bfloat16)?;
-                mlx_rs::transforms::eval([&output])?;
+                if !composable {
+                    mlx_rs::transforms::eval([&output])?;
+                }
                 output
             };
             outputs.push(output);
@@ -960,7 +965,9 @@ impl AttentionOp {
         }
         let refs: Vec<&Array> = outputs.iter().collect();
         let output = concatenate_axis(&refs, 2)?;
-        mlx_rs::transforms::eval([&output])?;
+        if !composable {
+            mlx_rs::transforms::eval([&output])?;
+        }
         check()?;
         Ok(output)
     }
@@ -1267,7 +1274,7 @@ fn sdpa_budgeted_bhsd_impl(
                 .map(ScaledDotProductAttentionMask::Array),
             None,
         )?;
-        if plan.budget.eval_per_chunk() {
+        if !crate::op_mode::is_composable_mode() && plan.budget.eval_per_chunk() {
             mlx_rs::transforms::eval([&out])?;
         }
         outs.push(out);
@@ -1369,7 +1376,7 @@ fn head_budgeted_bhsd_impl(
                 plan,
             )?
         };
-        if !recompute && plan.budget.eval_per_chunk() {
+        if !recompute && !crate::op_mode::is_composable_mode() && plan.budget.eval_per_chunk() {
             mlx_rs::transforms::eval([&out])?;
         }
         outs.push(out);
@@ -1523,7 +1530,7 @@ fn sdpa_tiled_prefill_impl(
     on_fused_call: Option<FusedCallHook<'_>>,
 ) -> Result<Array> {
     let q_len = queries.shape()[2];
-    let checkpoint = q_len > eval_rows;
+    let checkpoint = !crate::op_mode::is_composable_mode() && q_len > eval_rows;
     let mut outs: Vec<Array> =
         Vec::with_capacity(((q_len.min(eval_rows) + rows - 1) / rows) as usize);
     let mut groups = Vec::new();

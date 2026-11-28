@@ -1249,7 +1249,7 @@ fn route_attention(
     mask: Option<&Tensor>,
 ) -> (AttentionKernel, OptInRefusals) {
     let gate = FlashGate {
-        materialized: in_materialized_attention_scope(),
+        materialized: in_materialized_attention_scope() || crate::op_mode::is_composable_mode(),
         enabled: flash_attention_enabled(),
         grad_tracked: q.track_op() || k.track_op() || v.track_op(),
     };
@@ -1963,6 +1963,65 @@ pub fn flash_bhsd(
 // Single production Candle `AttentionOp` (`BACK-2`).
 // =================================================================================================
 
+/// Optional first-order training SDPA hook (e.g. `candle-gen`'s streaming or single-owner
+/// reference attention) consulted by [`AttentionOp::attend_bhsd`] and
+/// [`AttentionOp::attend_bhsd_budgeted`] when [`crate::op_mode::OpMode::Composable`] is active.
+pub type TrainingSdpaHook = fn(
+    &Tensor,
+    &Tensor,
+    &Tensor,
+    f64,
+    Option<&Tensor>,
+    AttentionPlan<'_>,
+) -> Result<Option<Tensor>>;
+
+static TRAINING_SDPA_HOOK: std::sync::OnceLock<TrainingSdpaHook> = std::sync::OnceLock::new();
+
+/// Register a process-wide training SDPA hook from `candle-gen` without an upward crate
+/// dependency. Safe to call repeatedly; the first registration wins.
+pub fn register_training_sdpa_hook(hook: TrainingSdpaHook) {
+    let _ = TRAINING_SDPA_HOOK.set(hook);
+}
+
+#[inline]
+fn try_training_sdpa_hook(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f64,
+    mask: Option<&Tensor>,
+    plan: AttentionPlan<'_>,
+) -> Result<Option<Tensor>> {
+    if !crate::op_mode::is_composable_mode() {
+        return Ok(None);
+    }
+    match TRAINING_SDPA_HOOK.get() {
+        Some(hook) => hook(q, k, v, scale, mask, plan),
+        None => Ok(None),
+    }
+}
+
+/// Differentiable composable softmax over the last axis (`f32` internal accumulation for half
+/// dtypes, direct `candle_nn::ops::softmax` for `f32`).
+#[inline]
+fn composable_softmax(scores: &Tensor) -> candle_core::Result<Tensor> {
+    let orig = scores.dtype();
+    if orig == DType::F32 {
+        candle_nn::ops::softmax(scores, D::Minus1)
+    } else {
+        candle_nn::ops::softmax(&scores.to_dtype(DType::F32)?, D::Minus1)?.to_dtype(orig)
+    }
+}
+
+#[inline]
+fn select_softmax(scores: &Tensor, composable: bool) -> candle_core::Result<Tensor> {
+    if composable {
+        composable_softmax(scores)
+    } else {
+        softmax_last_dim(scores)
+    }
+}
+
 /// Single production Candle attention operator (`BACK-2`).
 pub struct AttentionOp;
 
@@ -1971,6 +2030,7 @@ impl AttentionOp {
     pub fn attend(inputs: AttnInputs<'_>, policy: AttnPolicy<'_>) -> Result<Tensor> {
         let head_dim = inputs.q.dims().last().copied().unwrap_or(0);
         let scale = effective_scale_f64(head_dim, policy.scale);
+        let composable = crate::op_mode::any_composable(&[inputs.q, inputs.k, inputs.v]);
 
         match policy.perturbation {
             AttnPerturbation::StgBypass => {
@@ -1998,7 +2058,7 @@ impl AttentionOp {
                     scale,
                     prefix_len,
                     mask,
-                    softmax_last_dim,
+                    |s| select_softmax(s, composable),
                     policy.plan,
                 );
             }
@@ -2073,7 +2133,7 @@ impl AttentionOp {
                     inputs.v,
                     scale,
                     materialized.as_ref(),
-                    softmax_last_dim,
+                    |s| select_softmax(s, composable),
                     policy.plan,
                 )
             }
@@ -2087,7 +2147,7 @@ impl AttentionOp {
                     materialized.as_ref(),
                     |s| {
                         let orig = s.dtype();
-                        softmax_last_dim(&s.to_dtype(DType::F32)?)?.to_dtype(orig)
+                        select_softmax(&s.to_dtype(DType::F32)?, composable)?.to_dtype(orig)
                     },
                     policy.plan,
                 )
@@ -2100,7 +2160,7 @@ impl AttentionOp {
                     inputs.v,
                     scale,
                     materialized.as_ref(),
-                    |s| candle_nn::ops::softmax(s, D::Minus1),
+                    composable_softmax,
                     policy.plan,
                 )
             }
@@ -2111,7 +2171,7 @@ impl AttentionOp {
                     inputs.v,
                     scale,
                     None,
-                    softmax_last_dim,
+                    |s| select_softmax(s, composable),
                     policy.plan,
                 ),
                 AttnMask::Additive(m) => Self::attend_bhsd(
@@ -2120,7 +2180,7 @@ impl AttentionOp {
                     inputs.v,
                     scale,
                     Some(m),
-                    softmax_last_dim,
+                    |s| select_softmax(s, composable),
                     policy.plan,
                 ),
                 AttnMask::Causal
@@ -2148,6 +2208,9 @@ impl AttentionOp {
         softmax: impl Fn(&Tensor) -> candle_core::Result<Tensor>,
         plan: AttentionPlan<'_>,
     ) -> Result<Tensor> {
+        if let Some(out) = try_training_sdpa_hook(q, k, v, scale, mask, plan)? {
+            return Ok(out);
+        }
         if let Some(kernel) = take_fused(AttentionSite::PlannedBhsd, q, k, v, mask) {
             if plan.is_cancelled() {
                 return Err(CandleError::Canceled);
@@ -2174,6 +2237,15 @@ impl AttentionOp {
         softmax: impl Fn(&Tensor) -> candle_core::Result<Tensor>,
         budget: usize,
     ) -> candle_core::Result<Tensor> {
+        let plan = AttentionPlan::budgeted(attention_budget_from_usize(budget));
+        if let Some(out) =
+            try_training_sdpa_hook(q, k, v, scale, mask, plan).map_err(|e| match e {
+                CandleError::Candle(err) => err,
+                other => candle_core::Error::Msg(other.to_string()),
+            })?
+        {
+            return Ok(out);
+        }
         if let Some(kernel) = take_fused(AttentionSite::BudgetedBhsd, q, k, v, mask) {
             return fused_bhsd(kernel, q, k, v, scale);
         }
@@ -2522,8 +2594,17 @@ impl AttentionOp {
         plan: AttentionPlan<'_>,
         refusal_for_counting: Option<FlashRefusal>,
     ) -> Result<Tensor> {
+        let composable = crate::op_mode::any_composable(&[q, k, v]);
         if q.dtype() == DType::F32 {
-            return Self::attend_bhsd(q, k, v, scale, None, softmax_last_dim, plan);
+            return Self::attend_bhsd(
+                q,
+                k,
+                v,
+                scale,
+                None,
+                |s| select_softmax(s, composable),
+                plan,
+            );
         }
         if let Some(refusal) = refusal_for_counting {
             record_attention_path(AttentionKernel::Budgeted(refusal));
@@ -2536,7 +2617,7 @@ impl AttentionOp {
             let probs = {
                 let q = q.narrow(2, start, len)?.to_dtype(DType::F32)?;
                 let scores = (q.matmul(&k_t)? * scale)?;
-                softmax_last_dim(&scores)?
+                select_softmax(&scores, composable)?
             };
             Ok(probs.to_dtype(v.dtype())?.matmul(&v)?)
         };
@@ -2587,8 +2668,9 @@ impl AttentionOp {
             .broadcast_as((b, h, sq, 1))?
             .to_dtype(scores.dtype())?
             .contiguous()?;
+        let composable = crate::op_mode::any_composable(&[q, &k, &v, &sinks]);
         let logits = Tensor::cat(&[&scores, &sinks], D::Minus1)?;
-        let probs = softmax_last_dim(&logits)?;
+        let probs = select_softmax(&logits, composable)?;
         let probs = probs.narrow(D::Minus1, 0, n_keys)?;
         Ok(probs.contiguous()?.matmul(&v.contiguous()?)?)
     }
@@ -2616,6 +2698,7 @@ impl AttentionOp {
         scale: f64,
         mask: Option<&Tensor>,
     ) -> Result<Tensor> {
+        let composable = crate::op_mode::any_composable(&[q, k, v, rel_pos_bias]);
         let q = q.contiguous()?;
         let k_t = k.transpose(D::Minus2, D::Minus1)?.contiguous()?;
         let v = v.contiguous()?;
@@ -2627,7 +2710,7 @@ impl AttentionOp {
         if let Some(m) = mask {
             scores = scores.broadcast_add(m)?;
         }
-        let attn = softmax_last_dim(&scores)?;
+        let attn = select_softmax(&scores, composable)?;
         Ok(attn.matmul(&v)?)
     }
 
@@ -2635,6 +2718,7 @@ impl AttentionOp {
     /// unnormalized `bf16` exponentials for `BF16` values (exact PyTorch SDPA operand boundary),
     /// `f32` value product and normalization, cast back to `v.dtype()`.
     pub fn attend_bhsd_bf16_rounded(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
+        let composable = crate::op_mode::any_composable(&[q, k, v]);
         let q = q.to_dtype(DType::F32)?.contiguous()?;
         let k_t = k.to_dtype(DType::F32)?.contiguous()?.transpose(2, 3)?;
         let scores = (q.matmul(&k_t)? / (q.dim(3)? as f64).sqrt())?;
@@ -2648,12 +2732,14 @@ impl AttentionOp {
                 .matmul(&values)?
                 .broadcast_div(&denominator)?
         } else {
-            softmax_last_dim(&scores)?.matmul(&values)?
+            select_softmax(&scores, composable)?.matmul(&values)?
         };
         Ok(output.to_dtype(v.dtype())?)
     }
 
-    /// Accelerated Metal SDPA via `candle_nn::ops::sdpa` (Z-Image Metal path).
+    /// Accelerated Metal SDPA via `candle_nn::ops::sdpa` (Z-Image Metal path), falling back to
+    /// differentiable composable attention whenever [`crate::op_mode::OpMode::Composable`] is
+    /// active or any operand is gradient-tracked.
     pub fn attend_bhsd_metal_sdpa(
         q: &Tensor,
         k: &Tensor,
@@ -2663,6 +2749,41 @@ impl AttentionOp {
         scale: f32,
         softcapping: f32,
     ) -> candle_core::Result<Tensor> {
+        if crate::op_mode::any_composable(&[q, k, v]) {
+            let (_, h, q_len, _) = q.dims4()?;
+            let (_, kh, k_len, _) = k.dims4()?;
+            let groups = h / kh.max(1);
+            let k_exp = repeat_kv(k, groups)?;
+            let v_exp = repeat_kv(v, groups)?;
+            let softcap = (softcapping != 1.0).then_some(softcapping);
+            let combined_mask;
+            let attn_mask = match (do_causal, mask) {
+                (false, None) => AttnMask::None,
+                (false, Some(m)) => AttnMask::Additive(m),
+                (true, None) => AttnMask::Causal,
+                (true, Some(m)) => {
+                    let causal =
+                        causal_mask_chunk(0, q_len, q_len, k_len, q.dtype(), q.device(), None)
+                            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+                    combined_mask = m.broadcast_add(&causal)?;
+                    AttnMask::Additive(&combined_mask)
+                }
+            };
+            return Self::attend_llm_eager(
+                q,
+                &k_exp,
+                &v_exp,
+                scale,
+                softcap,
+                attn_mask,
+                EAGER_ATTN_QUERY_CHUNK_SIZE,
+                None,
+            )
+            .map_err(|e| match e {
+                CandleError::Candle(err) => err,
+                other => candle_core::Error::Msg(other.to_string()),
+            });
+        }
         candle_nn::ops::sdpa(q, k, v, mask, do_causal, scale, softcapping)
     }
 
@@ -2704,6 +2825,7 @@ impl AttentionOp {
         query_chunk_size: usize,
         on_causal_mask_build: Option<&dyn Fn(usize)>,
     ) -> Result<Tensor> {
+        let composable = crate::op_mode::any_composable(&[queries, keys, values]);
         let (b, h, q_len, _d) = queries.dims4()?;
         let k_len = keys.dim(2)?;
         let query_chunk_size = i32_safe_query_chunk_rows(b, h, k_len, query_chunk_size)?;
@@ -2764,7 +2886,7 @@ impl AttentionOp {
                     scores.broadcast_add(&combined)?
                 }
             };
-            let weights = softmax_last_dim(&scores)?;
+            let weights = select_softmax(&scores, composable)?;
             chunks.push(weights.matmul(&values)?);
         }
         if chunks.len() == 1 {
@@ -2785,6 +2907,7 @@ impl AttentionOp {
         on_kv_materialize: Option<&dyn Fn()>,
         on_causal_mask_build: Option<&dyn Fn(usize)>,
     ) -> Result<Tensor> {
+        let composable = crate::op_mode::any_composable(&[queries, keys, values]);
         let (b, h, q_len, d) = queries.dims4()?;
         let (bk, hkv, k_len, dk) = keys.dims4()?;
         if bk != b || dk != d || values.dims() != keys.dims() || hkv == 0 || h % hkv != 0 {
@@ -2853,7 +2976,7 @@ impl AttentionOp {
                     .broadcast_add(&tile)?
                     .reshape((b, hkv, groups * query_len, k_len))?,
             };
-            let weights = softmax_last_dim(&scores)?;
+            let weights = select_softmax(&scores, composable)?;
             chunks.push(weights.matmul(&values)?.reshape((b, h, query_len, d))?);
         }
         if chunks.len() == 1 {
@@ -2874,7 +2997,7 @@ impl AttentionOp {
         softcap: Option<f32>,
         mask: AttnMask<'_>,
     ) -> Result<Option<Tensor>> {
-        if softcap.is_some() {
+        if crate::op_mode::any_composable(&[queries, keys, values]) || softcap.is_some() {
             return Ok(None);
         }
         let causal = match mask {
@@ -2927,7 +3050,10 @@ impl AttentionOp {
         scale: f32,
         softcap: Option<f32>,
     ) -> Result<Option<Tensor>> {
-        if softcap.is_some() || !q.device().is_cuda() {
+        if crate::op_mode::any_composable(&[q, k_ragged, v_ragged])
+            || softcap.is_some()
+            || !q.device().is_cuda()
+        {
             return Ok(None);
         }
         match q.dtype() {
@@ -3041,6 +3167,15 @@ where
     let k_t = k.transpose(2, 3)?.contiguous()?;
     let v = v.contiguous()?;
 
+    let run_softmax = |scores: &Tensor| -> candle_core::Result<Tensor> {
+        let probs = softmax(scores)?;
+        if scores.track_op() && !probs.track_op() {
+            composable_softmax(scores)
+        } else {
+            Ok(probs)
+        }
+    };
+
     let block = budget.query_block_rows((b * h * sk) as u64, sq as u64) as usize;
     if block >= sq {
         chunk_probe::record_chunk_count(1);
@@ -3048,7 +3183,7 @@ where
         if let Some(m) = mask {
             scores = scores.broadcast_add(m)?;
         }
-        let probs = softmax(&scores)?;
+        let probs = run_softmax(&scores)?;
         return Ok(probs.matmul(&v)?);
     }
 
@@ -3066,7 +3201,7 @@ where
             };
             scores = scores.broadcast_add(&m)?;
         }
-        let probs = softmax(&scores)?;
+        let probs = run_softmax(&scores)?;
         blocks.push(probs.matmul(&v)?);
         start += len;
     }
@@ -3107,11 +3242,20 @@ where
     let k_t = k.transpose(D::Minus1, D::Minus2)?.contiguous()?;
     let v = v.contiguous()?;
 
+    let run_softmax = |scores: &Tensor| -> candle_core::Result<Tensor> {
+        let probs = softmax(scores)?;
+        if scores.track_op() && !probs.track_op() {
+            composable_softmax(scores)
+        } else {
+            Ok(probs)
+        }
+    };
+
     let block = budget.query_block_rows((n * sk) as u64, sq as u64) as usize;
     if block >= sq {
         chunk_probe::record_chunk_count(1);
         let scores = (q.matmul(&k_t)? * scale)?;
-        let probs = softmax(&scores)?;
+        let probs = run_softmax(&scores)?;
         return Ok(probs.matmul(&v)?);
     }
 
@@ -3121,7 +3265,7 @@ where
         before_chunk()?;
         let len = block.min(sq - start);
         let scores = (q.narrow(1, start, len)?.matmul(&k_t)? * scale)?;
-        let probs = softmax(&scores)?;
+        let probs = run_softmax(&scores)?;
         blocks.push(probs.matmul(&v)?);
         start += len;
     }
