@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -29,6 +30,13 @@ class Qwen38LoraFixtureTests(unittest.TestCase):
 
         cfg_sha_adp = fixture["adapter"]["files"]["adapter_config.json"]["sha256"]
         wts_sha_adp = fixture["adapter"]["files"]["adapter_model.safetensors"]["sha256"]
+        for fname, file_meta in fixture["adapter"]["files"].items():
+            git_oid = file_meta.get("git_oid")
+            self.assertIsInstance(git_oid, str, f"missing git_oid for {fname}")
+            self.assertIsNotNone(
+                re.fullmatch(r"[0-9a-f]{40}", git_oid),
+                f"invalid git_oid for {fname}: {git_oid!r} (expected 40 lowercase hex chars)",
+            )
         expected_digest = (
             "sha256:"
             + hashlib.sha256(

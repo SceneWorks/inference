@@ -161,6 +161,7 @@ impl PrefixIndex {
         adapter_key: Option<&str>,
         tokens: &[i32],
     ) -> Option<PrefixMatch> {
+        let adapter_key = normalize_adapter_key_ref(adapter_key);
         if tokens.is_empty() {
             return None;
         }
@@ -194,6 +195,7 @@ impl PrefixIndex {
         adapter_key: Option<&str>,
         tokens: Vec<i32>,
     ) -> InsertOutcome {
+        let adapter_key = normalize_adapter_key_ref(adapter_key);
         if let Some(idx) = self
             .entries
             .iter()
@@ -3578,5 +3580,61 @@ mod tests {
         assert!(tiny.contains_exact_for_adapter(Some("sha256:adapter-a"), &[1, 2]));
         tiny.set_active_adapter(None);
         assert!(tiny.lookup(&[1, 2, 3], |_| Some(2)).is_none());
+    }
+
+    #[test]
+    fn prefix_index_normalizes_adapter_keys_for_direct_lookup_and_insert() {
+        let mut idx = PrefixIndex::new(8);
+        let base_id = idx.insert_for_adapter(None, vec![10, 20, 30]).id;
+
+        // Empty and whitespace-only adapter keys map to base (`None`).
+        assert_eq!(
+            idx.longest_match_for_adapter(Some(""), &[10, 20, 99])
+                .unwrap()
+                .id,
+            base_id
+        );
+        assert_eq!(
+            idx.longest_match_for_adapter(Some("  "), &[10, 20, 99])
+                .unwrap()
+                .id,
+            base_id
+        );
+        let refreshed_empty = idx.insert_for_adapter(Some(""), vec![10, 20, 30]);
+        assert_eq!(refreshed_empty.id, base_id);
+        let refreshed_ws = idx.insert_for_adapter(Some("  "), vec![10, 20, 30]);
+        assert_eq!(refreshed_ws.id, base_id);
+        assert_eq!(idx.len(), 1);
+
+        let ws_base_id = idx.insert_for_adapter(Some("  "), vec![40, 50]).id;
+        assert_eq!(
+            idx.longest_match_for_adapter(None, &[40, 50, 60])
+                .unwrap()
+                .id,
+            ws_base_id
+        );
+
+        // Leading/trailing whitespace is trimmed to match the canonical adapter key.
+        let padded_a_id = idx
+            .insert_for_adapter(Some(" sha256:aaa "), vec![10, 20, 30])
+            .id;
+        assert_ne!(padded_a_id, base_id);
+        assert_eq!(
+            idx.longest_match_for_adapter(Some("sha256:aaa"), &[10, 20, 99])
+                .unwrap()
+                .id,
+            padded_a_id
+        );
+        assert_eq!(
+            idx.insert_for_adapter(Some("sha256:aaa"), vec![10, 20, 30])
+                .id,
+            padded_a_id
+        );
+        assert_eq!(
+            idx.longest_match_for_adapter(Some(" sha256:aaa "), &[10, 20, 99])
+                .unwrap()
+                .id,
+            padded_a_id
+        );
     }
 }

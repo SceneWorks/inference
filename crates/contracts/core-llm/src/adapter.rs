@@ -406,7 +406,12 @@ impl QwenAdapterGeometry {
         };
 
         for (scope, obj) in [("config.json", root_obj), ("text_config", text)] {
-            for quant_key in ["quantization_config", "quantization"] {
+            for quant_key in [
+                "quantization_config",
+                "quantization",
+                "compression_config",
+                "quant_method",
+            ] {
                 if obj.get(quant_key).is_some_and(|v| !v.is_null()) {
                     return Err(Error::Unsupported(format!(
                         "LoRA adapter requires a dense unquantized base checkpoint, but `{scope}.{quant_key}` is set"
@@ -844,6 +849,26 @@ impl PeftLoraConfig {
                 return Err(Error::Unsupported(
                     "unsupported PEFT `loftq_config` (LoftQ re-quantization is unsupported)".into(),
                 ))
+            }
+        }
+
+        // Reject initialization methods that alter base weights (e.g. PiSSA, OLoRA) or otherwise
+        // rely on unsupported initialization metadata.
+        match obj.get("init_lora_weights") {
+            None | Some(Value::Null) | Some(Value::Bool(_)) => {}
+            Some(Value::String(s)) => {
+                let normalized = s.trim().to_ascii_lowercase();
+                if !matches!(normalized.as_str(), "gaussian" | "orthogonal") {
+                    return Err(Error::Unsupported(format!(
+                        "unsupported PEFT `init_lora_weights` `{}` (only boolean, null, `gaussian`, and `orthogonal` are supported; base-modifying initializers like PiSSA/OLoRA are unsupported)",
+                        s.trim()
+                    )));
+                }
+            }
+            Some(other) => {
+                return Err(Error::Unsupported(format!(
+                    "unsupported PEFT `init_lora_weights` value `{other}`; expected boolean, null, `gaussian`, or `orthogonal`"
+                )))
             }
         }
 
@@ -1580,7 +1605,6 @@ pub fn validate_qwen_peft_adapter(
                     )));
                 }
                 entry.a = Some((key.clone(), meta));
-                entry.module_path = Some(parsed.full_module_path);
             }
             LoraRole::B => {
                 if let Some((prev_key, _)) = &entry.b {
@@ -1591,10 +1615,32 @@ pub fn validate_qwen_peft_adapter(
                     )));
                 }
                 entry.b = Some((key.clone(), meta));
-                if entry.module_path.is_none() {
-                    entry.module_path = Some(parsed.full_module_path);
-                }
             }
+        }
+        match &entry.module_path {
+            Some(existing) if existing != &parsed.full_module_path => {
+                return Err(Error::Load(format!(
+                    "mismatched module prefix between lora_A and lora_B for layer {} `{}`: `{existing}` vs `{}` (tensor `{key}`)",
+                    parsed.layer,
+                    parsed.projection.peft_suffix(),
+                    parsed.full_module_path
+                )));
+            }
+            None => entry.module_path = Some(parsed.full_module_path),
+            Some(_) => {}
+        }
+        match entry.suffix_variant {
+            Some(existing) if existing != parsed.suffix_variant => {
+                return Err(Error::Load(format!(
+                    "mismatched adapter suffix variant between lora_A and lora_B for layer {} `{}`: `{}` vs `{}` (tensor `{key}`)",
+                    parsed.layer,
+                    parsed.projection.peft_suffix(),
+                    existing.as_str(),
+                    parsed.suffix_variant.as_str()
+                )));
+            }
+            None => entry.suffix_variant = Some(parsed.suffix_variant),
+            Some(_) => {}
         }
     }
 
@@ -1757,6 +1803,7 @@ struct PartialPair<'a> {
     a: Option<(String, &'a SafetensorsTensorMeta)>,
     b: Option<(String, &'a SafetensorsTensorMeta)>,
     module_path: Option<String>,
+    suffix_variant: Option<LoraSuffixVariant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1765,10 +1812,26 @@ enum LoraRole {
     B,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoraSuffixVariant {
+    Weight,
+    DefaultWeight,
+}
+
+impl LoraSuffixVariant {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Weight => ".weight",
+            Self::DefaultWeight => ".default.weight",
+        }
+    }
+}
+
 struct ParsedPeftKey {
     layer: usize,
     projection: QwenLoraProjection,
     role: LoraRole,
+    suffix_variant: LoraSuffixVariant,
     full_module_path: String,
 }
 
@@ -1805,18 +1868,30 @@ fn parse_peft_tensor_key(key: &str) -> Result<ParsedPeftKey> {
         ))
     })?;
 
-    let (stem, role) = if let Some(s) = remainder.strip_suffix(".lora_A.weight") {
-        (s, LoraRole::A)
+    let (stem, role, suffix_variant, full_suffix) = if let Some(s) =
+        remainder.strip_suffix(".lora_A.weight")
+    {
+        (s, LoraRole::A, LoraSuffixVariant::Weight, ".lora_A.weight")
     } else if let Some(s) = remainder.strip_suffix(".lora_A.default.weight") {
-        (s, LoraRole::A)
+        (
+            s,
+            LoraRole::A,
+            LoraSuffixVariant::DefaultWeight,
+            ".lora_A.default.weight",
+        )
     } else if let Some(s) = remainder.strip_suffix(".lora_B.weight") {
-        (s, LoraRole::B)
+        (s, LoraRole::B, LoraSuffixVariant::Weight, ".lora_B.weight")
     } else if let Some(s) = remainder.strip_suffix(".lora_B.default.weight") {
-        (s, LoraRole::B)
+        (
+            s,
+            LoraRole::B,
+            LoraSuffixVariant::DefaultWeight,
+            ".lora_B.default.weight",
+        )
     } else {
         return Err(Error::Load(format!(
-            "unmapped/unsupported adapter tensor key `{key}` (expected `.lora_A[.default].weight` or `.lora_B[.default].weight`)"
-        )));
+                "unmapped/unsupported adapter tensor key `{key}` (expected `.lora_A[.default].weight` or `.lora_B[.default].weight`)"
+            )));
     };
 
     let projection = QwenLoraProjection::from_peft_suffix(stem).ok_or_else(|| {
@@ -1825,18 +1900,13 @@ fn parse_peft_tensor_key(key: &str) -> Result<ParsedPeftKey> {
         ))
     })?;
 
-    let full_module_path = key
-        .strip_suffix(".lora_A.default.weight")
-        .or_else(|| key.strip_suffix(".lora_B.default.weight"))
-        .or_else(|| key.strip_suffix(".lora_A.weight"))
-        .or_else(|| key.strip_suffix(".lora_B.weight"))
-        .unwrap_or(key)
-        .to_string();
+    let full_module_path = key.strip_suffix(full_suffix).unwrap_or(key).to_string();
 
     Ok(ParsedPeftKey {
         layer,
         projection,
         role,
+        suffix_variant,
         full_module_path,
     })
 }
@@ -2364,6 +2434,50 @@ mod tests {
     }
 
     #[test]
+    fn validates_and_rejects_init_lora_weights_modes() {
+        let base_cfg: Value =
+            serde_json::from_str(&pi_adapter_config_json(QWEN38_PI_BASE_MODEL_ID)).unwrap();
+
+        for valid_init in [
+            Value::Null,
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::String("gaussian".into()),
+            Value::String("orthogonal".into()),
+        ] {
+            let mut val = base_cfg.clone();
+            val.as_object_mut()
+                .unwrap()
+                .insert("init_lora_weights".into(), valid_init.clone());
+            PeftLoraConfig::from_json_value(&val)
+                .unwrap_or_else(|e| panic!("valid init_lora_weights {valid_init} failed: {e}"));
+        }
+
+        for unsupported_init in [
+            Value::String("pissa".into()),
+            Value::String("pissa_niter_4".into()),
+            Value::String("olora".into()),
+            Value::String("loftq".into()),
+            Value::String("eva".into()),
+            Value::String("corda".into()),
+            Value::String("unknown".into()),
+            serde_json::json!(42),
+        ] {
+            let mut val = base_cfg.clone();
+            val.as_object_mut()
+                .unwrap()
+                .insert("init_lora_weights".into(), unsupported_init.clone());
+            let err = PeftLoraConfig::from_json_value(&val).expect_err(&format!(
+                "unsupported init_lora_weights {unsupported_init} must fail"
+            ));
+            assert!(
+                matches!(err, Error::Unsupported(_)),
+                "expected Error::Unsupported for {unsupported_init}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_mismatched_base_quantized_bases_and_corrupt_or_incomplete_safetensors() {
         let dir = tempfile::tempdir().unwrap();
         let base_dir = dir.path().join("base");
@@ -2440,19 +2554,42 @@ mod tests {
             .with_expected_digest(format!("sha256:{}", "f".repeat(64)));
         assert!(validate_qwen_peft_adapter(&base_cfg_path, &spec, None).is_err());
 
-        // 3. Quantized base config.json is refused.
-        let quant_base_path = dir.path().join("quant_config.json");
-        let mut quant_cfg = base_cfg.clone();
-        quant_cfg["quantization_config"] = serde_json::json!({"bits": 4});
-        std::fs::write(&quant_base_path, quant_cfg.to_string()).unwrap();
-        assert!(matches!(
-            validate_qwen_peft_adapter(
-                &quant_base_path,
-                &LlmAdapterSpec::from_source(adapter_dir.to_string_lossy().as_ref()),
-                None
+        // 3. Quantized / compressed base config.json is refused (root and nested text_config).
+        for (scope_nested, key, val) in [
+            (false, "quantization_config", serde_json::json!({"bits": 4})),
+            (
+                false,
+                "compression_config",
+                serde_json::json!({"format": "nvfp4"}),
             ),
-            Err(Error::Unsupported(msg)) if msg.contains("quantization_config")
-        ));
+            (false, "quant_method", serde_json::json!("awq")),
+            (
+                true,
+                "compression_config",
+                serde_json::json!({"format": "fp8"}),
+            ),
+            (true, "quant_method", serde_json::json!("gptq")),
+        ] {
+            let quant_base_path = dir.path().join("quant_config.json");
+            let mut quant_cfg = base_cfg.clone();
+            if scope_nested {
+                quant_cfg["text_config"][key] = val;
+            } else {
+                quant_cfg[key] = val;
+            }
+            std::fs::write(&quant_base_path, quant_cfg.to_string()).unwrap();
+            assert!(
+                matches!(
+                    validate_qwen_peft_adapter(
+                        &quant_base_path,
+                        &LlmAdapterSpec::from_source(adapter_dir.to_string_lossy().as_ref()),
+                        None
+                    ),
+                    Err(Error::Unsupported(ref msg)) if msg.contains(key)
+                ),
+                "expected Error::Unsupported mentioning `{key}` (nested={scope_nested})"
+            );
+        }
 
         // 4. Partial adaptation (missing layer 1) is rejected.
         write_synthetic_safetensors(&adapter_wt_path, &valid_pair[..2], None).unwrap();
@@ -2547,6 +2684,65 @@ mod tests {
         // 10. Truncated safetensors payload beyond EOF is rejected before allocation.
         write_synthetic_safetensors(&adapter_wt_path, &valid_pair, Some(4)).unwrap();
         assert!(inspect_safetensors_header(&adapter_wt_path).is_err());
+
+        // 11. Mixed-prefix A/B pairs and mismatched suffix variants (.default.weight vs .weight) fail closed.
+        std::fs::write(&adapter_cfg_path, cfg.to_string()).unwrap();
+        let mixed_prefix = vec![
+            (
+                "base_model.model.model.language_model.layers.0.mlp.gate_proj.lora_A.weight",
+                "F32",
+                vec![2, 16],
+                4u64,
+            ),
+            (
+                "model.layers.0.mlp.gate_proj.lora_B.weight",
+                "F32",
+                vec![32, 2],
+                4u64,
+            ),
+            valid_pair[2].clone(),
+            valid_pair[3].clone(),
+        ];
+        write_synthetic_safetensors(&adapter_wt_path, &mixed_prefix, None).unwrap();
+        let err = validate_qwen_peft_adapter(
+            &base_cfg_path,
+            &LlmAdapterSpec::from_source(adapter_dir.to_string_lossy().as_ref()),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("mismatched module prefix"),
+            "{err}"
+        );
+
+        let mixed_suffix = vec![
+            (
+                "base_model.model.model.language_model.layers.0.mlp.gate_proj.lora_A.default.weight",
+                "F32",
+                vec![2, 16],
+                4u64,
+            ),
+            (
+                "base_model.model.model.language_model.layers.0.mlp.gate_proj.lora_B.weight",
+                "F32",
+                vec![32, 2],
+                4u64,
+            ),
+            valid_pair[2].clone(),
+            valid_pair[3].clone(),
+        ];
+        write_synthetic_safetensors(&adapter_wt_path, &mixed_suffix, None).unwrap();
+        let err = validate_qwen_peft_adapter(
+            &base_cfg_path,
+            &LlmAdapterSpec::from_source(adapter_dir.to_string_lossy().as_ref()),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("mismatched adapter suffix variant"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2573,6 +2769,23 @@ mod tests {
             fixture["adapter"]["files"]["adapter_model.safetensors"]["sha256"],
             QWEN38_PI_ADAPTER_WEIGHTS_SHA256
         );
+        let fixture_files = fixture["adapter"]["files"]
+            .as_object()
+            .expect("adapter.files must be an object");
+        for (fname, meta) in fixture_files {
+            let oid = meta["git_oid"]
+                .as_str()
+                .unwrap_or_else(|| panic!("missing git_oid for {fname}"));
+            assert_eq!(
+                oid.len(),
+                40,
+                "git_oid for {fname} must be 40 hex chars, got `{oid}`"
+            );
+            assert!(
+                oid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "git_oid for {fname} must be lowercase hex, got `{oid}`"
+            );
+        }
 
         let expected_pi_digest = canonical_adapter_digest(
             QWEN38_PI_ADAPTER_CONFIG_SHA256,

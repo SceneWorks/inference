@@ -53,7 +53,7 @@
       "adapter_config.json": {
         "size": 1171,
         "sha256": "bf046ce17e9cfb0651b1f64f0d1cf9d312c140aaaf03c2e8a3a35e846cd307db",
-        "git_oid": "cb1814360d6ee9549e6b4f0d1cf9d312c5ad5c8856a237"
+        "git_oid": "cb1814360d6ee9549e6b34b532c5ad5c8856a237"
       },
       "adapter_model.safetensors": {
         "size": 637610624,

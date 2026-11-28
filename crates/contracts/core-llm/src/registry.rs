@@ -138,6 +138,16 @@ impl TextLlmRegistry {
         let registration = self
             .find(id)
             .ok_or_else(|| Error::Msg(format!("no textllm registered for id '{id}'")))?;
+        if spec.adapter.is_some() {
+            crate::adapter::reject_quantized_adapter_load(spec.quantize)?;
+            let desc = (registration.descriptor)();
+            if !desc.capabilities.supports_lora_adapter {
+                return Err(Error::Unsupported(format!(
+                    "provider '{}' ({}) does not support LoRA adapters (`supports_lora_adapter=false`)",
+                    desc.id, desc.backend
+                )));
+            }
+        }
         (registration.load)(spec)
     }
 
@@ -1206,5 +1216,71 @@ mod tests {
             picked_for(&[&lora], &quantized_adapted, &ModelRequirements::default()),
             Err(Error::Unsupported(ref m)) if m.contains("dense unquantized")
         ));
+    }
+
+    #[test]
+    fn load_textllm_enforces_lora_capability_and_refuses_quantized_adapter_load() {
+        fn panic_if_loaded(_spec: &LoadSpec) -> Result<Box<dyn TextLlm>> {
+            panic!(
+                "load_textllm must reject unsupported adapter loads before invoking provider load"
+            );
+        }
+        fn loaded_dense_lora(spec: &LoadSpec) -> Result<Box<dyn TextLlm>> {
+            assert!(
+                spec.quantize.is_none(),
+                "load_textllm must reject quantized adapter load before invoking provider load"
+            );
+            Ok(Box::new(LoadedNonStar {
+                descriptor: lora_desc(),
+            }))
+        }
+
+        let registry = TextLlmRegistryBuilder::new()
+            .register(TextLlmRegistration {
+                descriptor: text_desc,
+                load: panic_if_loaded,
+                can_load: yes,
+                weightless_vision: None,
+                weightless_audio: None,
+            })
+            .register(TextLlmRegistration {
+                descriptor: lora_desc,
+                load: loaded_dense_lora,
+                can_load: yes,
+                weightless_vision: None,
+                weightless_audio: None,
+            })
+            .build()
+            .unwrap();
+
+        let adapted_spec = LoadSpec::dense("/tmp/base").with_adapter("/tmp/pi-adapter");
+
+        // Rejects adapter load on a provider with `supports_lora_adapter = false`.
+        let err = registry
+            .load_textllm("text", &adapted_spec)
+            .err()
+            .expect("non-LoRA provider must reject adapter load");
+        assert!(
+            matches!(err, Error::Unsupported(ref m) if m.contains("supports_lora_adapter=false")),
+            "{err}"
+        );
+
+        // Rejects quantized + adapter load even on a LoRA-capable provider.
+        let mut quantized_adapted = adapted_spec.clone();
+        quantized_adapted.quantize = Some(crate::Quantize::Q4);
+        let err = registry
+            .load_textllm("lora-capable", &quantized_adapted)
+            .err()
+            .expect("quantized+adapter load must be rejected");
+        assert!(
+            matches!(err, Error::Unsupported(ref m) if m.contains("dense unquantized")),
+            "{err}"
+        );
+
+        // Unquantized adapter load on a LoRA-capable provider proceeds to provider load.
+        let loaded = registry
+            .load_textllm("lora-capable", &adapted_spec)
+            .expect("LoRA-capable provider should load unquantized adapter");
+        assert_eq!(loaded.descriptor().id, "lora-capable");
     }
 }
