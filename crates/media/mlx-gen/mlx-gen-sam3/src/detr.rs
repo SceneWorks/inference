@@ -11,7 +11,7 @@
 use std::cell::RefCell;
 use std::f32::consts::PI;
 
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::nn::relu;
 use mlx_rs::ops::{
     abs, add, concatenate_axis, cos, divide, log, maximum, minimum, multiply, pad, sigmoid, sign,
@@ -20,6 +20,7 @@ use mlx_rs::ops::{
 use mlx_rs::Array;
 
 use mlx_gen::adapters::AdaptableLinear;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 
@@ -54,10 +55,14 @@ fn dim_t() -> Vec<f32> {
 
 /// Additive SDPA over `[b, nh, *, hd]` q/k/v with an optional additive `mask`.
 fn attend(q: &Array, k: &Array, v: &Array, scale: f32, mask: Option<&Array>) -> Result<Array> {
-    Ok(match mask {
-        Some(m) => scaled_dot_product_attention(q, k, v, scale, m, None)?,
-        None => scaled_dot_product_attention(q, k, v, scale, None, None)?,
-    })
+    AttentionOp::attend_bhsd(
+        q,
+        k,
+        v,
+        scale,
+        mask.map_or(AttnMask::None, AttnMask::Additive),
+        AttnPolicy::dense(),
+    )
 }
 
 /// Generic multi-head attention (`Sam3Attention`): separate q/k/v/o, optional additive mask.

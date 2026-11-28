@@ -32,6 +32,7 @@ use mlx_rs::ops::{
 };
 use mlx_rs::{Array, Dtype};
 
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::gen_core::{WAN_Z48_MEAN as VAE22_MEAN, WAN_Z48_STD as VAE22_STD};
 use mlx_gen::nn::{conv2d, conv3d, silu, upsample_nearest};
 use mlx_gen::tiling::{TilingConfig, VaeTiling};
@@ -657,7 +658,7 @@ impl AttentionBlock {
         let k = parts[1].expand_dims(1)?;
         let v = parts[2].expand_dims(1)?;
         let scale = (c as f32).powf(-0.5);
-        let o = mlx_rs::fast::scaled_dot_product_attention(&q, &k, &v, scale, None, None)?;
+        let o = AttentionOp::attend_bhsd(&q, &k, &v, scale, AttnMask::None, AttnPolicy::dense())?;
         let o = o.reshape(&[bt, h, w, c])?;
         let o = conv2d(&o, &self.proj_w, Some(&self.proj_b), 1, 0)?; // (BT,H,W,C)
         let o = o.reshape(&[b, t, h, w, c])?;

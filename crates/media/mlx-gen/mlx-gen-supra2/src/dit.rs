@@ -9,10 +9,11 @@
 
 use gen_core_checkpoint::supra2::{timestep_features, Supra2Config};
 use mlx_gen::adapters::AdaptableLinear;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::{gelu_tanh, silu};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention, ScaledDotProductAttentionMask};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::ops::{add, multiply, split};
 use mlx_rs::Array;
 
@@ -59,17 +60,14 @@ fn merge(x: &Array) -> Result<Array> {
 fn sdpa(q: &Array, k: &Array, v: &Array, mask: Option<&Array>) -> Result<Array> {
     let d = q.shape()[3];
     let scale = 1.0 / (d as f32).sqrt();
-    Ok(match mask {
-        Some(m) => scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            scale,
-            ScaledDotProductAttentionMask::Array(m),
-            None,
-        )?,
-        None => scaled_dot_product_attention(q, k, v, scale, None, None)?,
-    })
+    AttentionOp::attend_bhsd(
+        q,
+        k,
+        v,
+        scale,
+        mask.map_or(AttnMask::None, AttnMask::Additive),
+        AttnPolicy::dense(),
+    )
 }
 
 struct Block {

@@ -33,14 +33,13 @@ use std::rc::Rc;
 
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
 use mlx_gen::array::scalar;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::{gelu_tanh, rope_sincos_from_ids, silu, timestep_sincos};
 use mlx_gen::train::lora::{LoraParams, TrainAdapter};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 use mlx_rs::error::{Exception, Result as MlxResult};
-use mlx_rs::fast::{
-    layer_norm, rms_norm, scaled_dot_product_attention, ScaledDotProductAttentionMask,
-};
+use mlx_rs::fast::{layer_norm, rms_norm};
 use mlx_rs::ops::indexing::IndexOp;
 use mlx_rs::ops::{add, broadcast_to, concatenate_axis, mean_axis, multiply, r#where, split, tanh};
 use mlx_rs::transforms::checkpoint;
@@ -308,9 +307,18 @@ impl Attention {
             // A text run attends causally within itself and to everything before it; MLX's causal
             // mask aligns the diagonal to the last key, which is exactly that when the keys are
             // `[0, end)` and the queries `[start, end)`. An image block sees all of `[0, end)`.
-            let mask = is_text.then_some(ScaledDotProductAttentionMask::Causal);
-            outputs.push(scaled_dot_product_attention(
-                &qs, &ks, &vs, scale, mask, None,
+            let mask = if is_text {
+                AttnMask::Causal
+            } else {
+                AttnMask::None
+            };
+            outputs.push(AttentionOp::attend_bhsd(
+                &qs,
+                &ks,
+                &vs,
+                scale,
+                mask,
+                AttnPolicy::dense(),
             )?);
         }
         let prefix_len = prefix_len as i32;
@@ -318,8 +326,13 @@ impl Attention {
             outputs.push(v.index((.., .., prefix_len..s, ..)));
         } else {
             let qt = q.index((.., .., prefix_len..s, ..));
-            outputs.push(scaled_dot_product_attention(
-                &qt, &k, &v, scale, None, None,
+            outputs.push(AttentionOp::attend_bhsd(
+                &qt,
+                &k,
+                &v,
+                scale,
+                AttnMask::None,
+                AttnPolicy::dense(),
             )?);
         }
         let refs: Vec<&Array> = outputs.iter().collect();
@@ -361,7 +374,7 @@ impl Attention {
         let k = k.transpose_axes(&[0, 2, 1, 3])?;
         let v = v.transpose_axes(&[0, 2, 1, 3])?;
         let scale = (self.head_dim as f32).powf(-0.5);
-        let out = scaled_dot_product_attention(&q, &k, &v, scale, None, None)?;
+        let out = AttentionOp::attend_bhsd(&q, &k, &v, scale, AttnMask::None, AttnPolicy::dense())?;
         self.merge(&out, b, s)
     }
 }

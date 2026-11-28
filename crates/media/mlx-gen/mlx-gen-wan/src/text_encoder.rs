@@ -43,13 +43,14 @@
 
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::array::scalar;
+use mlx_gen::attention::AttentionOp;
 use mlx_gen::nn::TokenEmbedding;
 use mlx_gen::quant::{self, DEFAULT_GROUP_SIZE};
 use mlx_gen::tokenizer::{ChatTemplate, TextTokenizer, TokenizerConfig};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 use mlx_rs::fast::rms_norm;
-use mlx_rs::ops::{add, matmul, multiply, softmax_axis, subtract};
+use mlx_rs::ops::{add, multiply, subtract};
 use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Dtype};
 
@@ -374,11 +375,8 @@ impl Umt5Block {
         let q = shape(&self.q)?;
         let k = shape(&self.k)?;
         let v = shape(&self.v)?;
-        let scores = matmul(&q, &k.transpose_axes(&[0, 1, 3, 2])?)?; // [1, heads, L, L]
         let bias = self.position_bias(buckets)?; // [1, heads, L, L]
-        let scores = add(&add(&scores, &bias)?, add_mask)?;
-        let weights = softmax_axis(&scores, -1, true)?;
-        let out = matmul(&weights, &v)? // [1, heads, L, head_dim]
+        let out = AttentionOp::attend_rel_pos_bias_bhsd(&q, &k, &v, &bias, 1.0, Some(add_mask))? // [1, heads, L, head_dim]
             .transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[1, seq, h * c])?;
         self.o.forward(&out)

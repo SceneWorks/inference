@@ -12,11 +12,12 @@
 //! perceiver attention factors the scale as `(q·s)@(k·s)`, s=dim_head^-0.25 (≡ scale dim_head^-0.5)
 //! with softmax in f32 — reproduced by MLX SDPA(scale=dim_head^-0.5).
 
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::ops::{broadcast_to, concatenate_axis, matmul, maximum, multiply};
 use mlx_rs::Array;
 
 use mlx_gen::array::scalar;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::gelu_exact;
 use mlx_gen::weights::{join, Weights};
 use mlx_gen::{Error, Result};
@@ -156,7 +157,8 @@ impl PerceiverAttention {
         let v = to_heads(&kv_parts[1], n_kv)?;
 
         let scale = (hd as f32).powf(-0.5);
-        let attn = scaled_dot_product_attention(&q, &k, &v, scale, None, None)?;
+        let attn =
+            AttentionOp::attend_bhsd(&q, &k, &v, scale, AttnMask::None, AttnPolicy::dense())?;
         let out = attn
             .transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[b, n_lat, h * hd])?;

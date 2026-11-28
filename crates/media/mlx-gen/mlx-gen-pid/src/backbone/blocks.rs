@@ -2,11 +2,11 @@
 //! `MMDiTBlockT2I` (dual-stream patch blocks), and `PiTBlock` (per-pixel block). Faithful port of
 //! the corresponding classes in `pixeldit_official.py`.
 
-use mlx_rs::fast::scaled_dot_product_attention;
 use mlx_rs::ops::{pad, split, split_sections};
 use mlx_rs::Array;
 
 use mlx_gen::adapters::AdaptableLinear;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::{gated, modulate};
 use mlx_gen::qkv::{
     self, AttnPrepSpec, NormDtype, QkNormSpec, QkvHeads, QkvSource, RopeSpec, RopeStyle,
@@ -69,12 +69,19 @@ fn flash_sdpa(q: &Array, k: &Array, v: &Array, scale: f32) -> Result<Array> {
             let qp = pad(q, &w[..], None, None)?;
             let kp = pad(k, &w[..], None, None)?;
             let vp = pad(v, &w[..], None, None)?;
-            let o = scaled_dot_product_attention(&qp, &kp, &vp, scale, None, None)?;
+            let o = AttentionOp::attend_bhsd(
+                &qp,
+                &kp,
+                &vp,
+                scale,
+                AttnMask::None,
+                AttnPolicy::dense(),
+            )?;
             // Drop the zero-pad tail with a zero-copy strided split at the fixed head_dim boundary,
             // vs. an arange `take_axis` gather run per pixel-stream attention (F-152).
             Ok(split_sections(&o, &[hd], 3)?.swap_remove(0))
         }
-        _ => Ok(scaled_dot_product_attention(q, k, v, scale, None, None)?),
+        _ => AttentionOp::attend_bhsd(q, k, v, scale, AttnMask::None, AttnPolicy::dense()),
     }
 }
 

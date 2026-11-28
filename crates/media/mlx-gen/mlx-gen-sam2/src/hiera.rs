@@ -10,12 +10,13 @@
 //! transposes each stage output to NCHW only for the neck's benefit; we keep NHWC end-to-end and
 //! transpose once at the encoder boundary, which is numerically identical and avoids double work.
 
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::module::Module;
 use mlx_rs::nn::MaxPool2d;
 use mlx_rs::ops::add;
 use mlx_rs::Array;
 
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::{conv2d, gelu_exact, linear, window_partition, window_unpartition};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
@@ -126,13 +127,13 @@ impl MultiScaleAttention {
 
         // [b, tokens, nh, hd] → [b, nh, tokens, hd] for SDPA.
         let scale = 1.0 / (hd as f32).sqrt();
-        let attn = scaled_dot_product_attention(
+        let attn = AttentionOp::attend_bhsd(
             &q.transpose_axes(&[0, 2, 1, 3])?,
             &k.transpose_axes(&[0, 2, 1, 3])?,
             &v.transpose_axes(&[0, 2, 1, 3])?,
             scale,
-            None,
-            None,
+            AttnMask::None,
+            AttnPolicy::dense(),
         )?;
         let out = attn
             .transpose_axes(&[0, 2, 1, 3])?

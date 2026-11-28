@@ -58,13 +58,14 @@
 //! forward feeds `quantized_matmul` f32 inputs.
 
 use mlx_rs::error::{Exception, Result as MlxResult};
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::ops::split;
 use mlx_rs::transforms::checkpoint;
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::LinearFacts;
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear, Adapter};
+use mlx_gen::attention::{AttentionOp, AttnMask};
 use mlx_gen::nn::{conv2d, gelu_tanh, modulate, silu, timestep_sincos};
 use mlx_gen::qkv::{
     self, AttnPrepSpec, FusedQkvProjection, QkNormSpec, QkvHeads, QkvPart, QkvSource, RotationAxes,
@@ -150,15 +151,7 @@ fn attention(
     let num_heads = q.shape()[1];
     let scale = (head_dim as f32).powf(-0.5);
     let o = if sdpa_checkpoint {
-        let mut seg = checkpoint(move |inp: &[Array]| -> MlxResult<Vec<Array>> {
-            Ok(vec![scaled_dot_product_attention(
-                &inp[0], &inp[1], &inp[2], scale, None, None,
-            )?])
-        });
-        seg(&[q.clone(), k.clone(), v.clone()])?
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::Msg("sd3: SDPA checkpoint produced no output".into()))?
+        AttentionOp::attend_checkpointed(q, k, v, scale, AttnMask::None, true)?
     } else {
         mlx_gen::attention::sdpa_budgeted_bhsd(q, k, v, scale, None, plan)?
     };

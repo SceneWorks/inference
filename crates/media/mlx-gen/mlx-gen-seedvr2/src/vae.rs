@@ -12,10 +12,10 @@
 //!     asymmetric `(0,1)` H/W pad before a stride-2 / 1×1 conv.
 //!   * GroupNorm (32 groups, eps 1e-6) runs in f32 (channels-last), pytorch-compatible.
 
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::{conv3d, group_norm, silu};
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
-use mlx_rs::fast::scaled_dot_product_attention;
 use mlx_rs::ops::{add, concatenate_axis, matmul, multiply, pad, split};
 use mlx_rs::{Array, Dtype};
 
@@ -230,7 +230,7 @@ impl Attention3d {
         let k = self.to_k.forward(&xn)?.reshape(&[b * t, 1, h * wd, c])?;
         let v = self.to_v.forward(&xn)?.reshape(&[b * t, 1, h * wd, c])?;
         let scale = (c as f32).powf(-0.5);
-        let o = scaled_dot_product_attention(&q, &k, &v, scale, None, None)?;
+        let o = AttentionOp::attend_bhsd(&q, &k, &v, scale, AttnMask::None, AttnPolicy::dense())?;
         let o = o.reshape(&[b * t, h * wd, c])?;
         let o = self.to_out.forward(&o)?;
         // back to NCTHW

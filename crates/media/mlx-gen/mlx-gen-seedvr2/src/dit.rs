@@ -18,10 +18,11 @@
 
 use std::cell::RefCell;
 
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::{gelu_tanh, quantized_matmul_with_bias, silu};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
-use mlx_rs::fast::{rms_norm, scaled_dot_product_attention};
+use mlx_rs::fast::rms_norm;
 use mlx_rs::ops::{
     add, broadcast_to, concatenate_axis, cos, matmul, multiply, quantize as quantize_affine, sin,
 };
@@ -770,13 +771,13 @@ impl MMAttention {
                 Ok(x.reshape(&[1, vlen + lt, h, hd])?
                     .transpose_axes(&[0, 2, 1, 3])?)
             };
-            let o = scaled_dot_product_attention(
+            let o = AttentionOp::attend_bhsd(
                 &to_bhsd(&q)?,
                 &to_bhsd(&k)?,
                 &to_bhsd(&v)?,
                 self.scale,
-                None,
-                None,
+                AttnMask::None,
+                AttnPolicy::dense(),
             )?;
             let o = o
                 .transpose_axes(&[0, 2, 1, 3])?

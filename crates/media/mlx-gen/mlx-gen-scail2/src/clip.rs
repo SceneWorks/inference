@@ -18,10 +18,11 @@
 //! `[B, 3, 224, 224]` pixel tensor.
 
 use mlx_gen::adapters::AdaptableLinear;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::gelu_exact;
 use mlx_gen::weights::{to_f32, Weights};
 use mlx_gen::Result;
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::ops::{add, concatenate_axis, split};
 use mlx_rs::{Array, Dtype};
 
@@ -111,7 +112,8 @@ impl ClipBlock {
         let q = head(&parts[0])?;
         let k = head(&parts[1])?;
         let v = head(&parts[2])?;
-        let out = scaled_dot_product_attention(&q, &k, &v, self.scale, None, None)?;
+        let out =
+            AttentionOp::attend_bhsd(&q, &k, &v, self.scale, AttnMask::None, AttnPolicy::dense())?;
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, s, n * d])?;
         self.proj.forward(&out)
     }
