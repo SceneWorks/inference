@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "source_contract_sha256": "d861abb2679c5096cab8e66bdaa8b4579eb2650f03e6965c48f395dc22f30fe0",
+  "source_contract_sha256": "023964be496188501be1707ce13120dc4e8bbd0141c478d65392e9e47e9dfe94",
   "scope": "Source-declared role/grade registry, Iris source extension and explicit H3 fixture verified-content observers. source_contract_sha256 hashes canonical readers/supporting/source-extension metadata; not runtime evidence.",
   "supporting_not_consumption": [
     "candle-audio-yue2::snapshot::verify_component"
@@ -862,7 +862,7 @@
         "reader-binding"
       ]
     },
-    "crates/media/candle-gen/candle-gen-krea/src/loader.rs::read_packed_config::std::fs::read_to_string@77173": {
+    "crates/media/candle-gen/candle-gen/src/quant/mod.rs::read_packed_config::std::fs::read_to_string@77173": {
       "role": "artifact-input",
       "grades": [
         "reader-binding"

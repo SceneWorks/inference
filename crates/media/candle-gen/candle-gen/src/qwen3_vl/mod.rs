@@ -394,7 +394,7 @@ impl VisionTower {
     /// `pos_embed` and the norms load dense unconditionally because the MLX converter's
     /// `TE_DENSE_BY_POLICY` keeps them dense in *every* tier, and all three are fronted by
     /// `require_dense` so a snapshot that violates that policy fails loudly rather than having its
-    /// codes silently cast to floats by [`Weights::get_f32`].
+    /// codes silently cast to floats.
     pub fn load(w: &Weights, cfg: VisionConfig, prefix: &str) -> Result<Self> {
         // `patch_embed.proj` is dense in every tier by converter policy (`TE_DENSE_BY_POLICY`), and
         // this 5-D conv fold cannot read a packed code stream anyway — so a `.scales` sibling here is
