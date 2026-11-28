@@ -205,6 +205,9 @@ impl ExecPolicy for MlxExecPolicy {
     }
 
     fn fuse<T>(&self, _region: FuseRegion, body: impl FnOnce() -> Result<T>) -> Result<T> {
+        if crate::op_mode::is_composable_mode() {
+            return body();
+        }
         let _guard = CompileGlueGuard::enable();
         body()
     }
@@ -495,6 +498,9 @@ impl DitGlue {
         retained: impl FnOnce(&mut DitCompileGlue) -> &mut RetainedTernary,
         args: (&Array, &Array, &Array),
     ) -> Result<Array> {
+        if crate::op_mode::is_composable_mode() {
+            return Ok(body(args)?);
+        }
         if compile_glue() {
             if retained_compilation_requested() {
                 Ok(self.with_retained(|compiled| retained(compiled).call(site, args))?)
@@ -532,6 +538,9 @@ impl DitGlue {
     /// The tanh-GELU FFN activation ([`gelu_tanh_ffn_impl`]): its ~8 elementwise ops fused into one
     /// kernel when [`compile_glue`] is on; off ⇒ the eager [`gelu_tanh`], byte-for-byte the same.
     pub fn gelu_ffn(&self, x: &Array) -> Result<Array> {
+        if crate::op_mode::is_composable_mode() {
+            return gelu_tanh(x);
+        }
         if !compile_glue() {
             record_fallback_event(self.gelu_ffn_site, "compiled_glue_disabled");
             return gelu_tanh(x);
@@ -706,9 +715,10 @@ pub fn set_compile_glue(on: bool) {
     COMPILE_GLUE.set(on);
 }
 
-/// Whether the compiled elementwise glue is currently enabled on the current thread.
+/// Whether the compiled elementwise glue is currently enabled on the current thread (always
+/// `false` while [`crate::op_mode::OpMode::Composable`] is active).
 pub fn compile_glue() -> bool {
-    COMPILE_GLUE.get()
+    !crate::op_mode::is_composable_mode() && COMPILE_GLUE.get()
 }
 
 /// RAII guard that enables the compiled elementwise glue for its lifetime and restores the current

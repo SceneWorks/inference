@@ -307,9 +307,27 @@ pub mod testkit;
 
 pub extern crate candle_layers;
 pub use candle_layers::{
-    adaln, exec_policy, mlp, norm, patchify, qkv, quantization_cache, timestep, CandleError,
-    CandleWeightSource, Linear, Result, ScaleContext,
+    adaln, exec_policy, mlp, norm, op_mode, patchify, qkv, quantization_cache, timestep,
+    CandleError, CandleWeightSource, Linear, OpMode, OpModeGuard, Result, ScaleContext,
 };
+
+/// Install `candle-gen`'s first-order training SDPA hook (streaming candidate + bounded
+/// single-owner reference attention) onto [`candle_layers::attention::AttentionOp`] so shared
+/// inference graphs driven inside [`op_mode::with_op_mode`]`(OpMode::Composable, ...)`
+/// transparently reuse the custom backward attention kernels.
+#[inline]
+pub fn ensure_training_sdpa_hook() {
+    candle_layers::attention::register_training_sdpa_hook(|q, k, v, scale, mask, plan| {
+        if plan.is_cancelled() {
+            return Err(CandleError::Canceled);
+        }
+        if let Some(out) = crate::training_attention::try_streaming(q, k, v, scale, mask.is_some())?
+        {
+            return Ok(Some(out));
+        }
+        crate::reference_training_attention::try_forward(q, k, v, scale, mask, plan)
+    });
+}
 
 #[inline]
 pub(crate) fn ensure_reference_math_hook() {

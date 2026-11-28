@@ -54,6 +54,9 @@ pub fn modulate_f32_one_impl(
 /// Gated residual `x + gate·y` (`gate` pre-broadcast). One fused kernel when [`compile_glue`] is
 /// on; bit-identical to the eager `add(x, gate·y)`.
 pub fn gated(x: &Array, gate: &Array, y: &Array) -> Result<Array> {
+    if crate::op_mode::is_composable_mode() {
+        return Ok(gated_impl((x, gate, y))?);
+    }
     if compile_glue() {
         if retained_compilation_requested() {
             Ok(with_retained_compile_glue(|compiled| {
@@ -78,6 +81,9 @@ pub fn modulate(
     shift: &Array,
     one_matches_scale: bool,
 ) -> Result<Array> {
+    if crate::op_mode::is_composable_mode() {
+        return modulate_eager(norm, scale, shift, one_matches_scale);
+    }
     if compile_glue() {
         if retained_compilation_requested() {
             if one_matches_scale {

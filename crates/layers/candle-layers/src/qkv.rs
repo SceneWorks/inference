@@ -423,7 +423,7 @@ fn rotate(
         } else {
             x.clone()
         };
-        return if allow_fused {
+        return if allow_fused && !crate::op_mode::any_composable(&[&input, &cos_b, &sin_b]) {
             kernel_apply_rope(&input, &cos_b, &sin_b, &spec)
         } else {
             kernel_apply_rope_reference(&input, &cos_b, &sin_b, &spec)

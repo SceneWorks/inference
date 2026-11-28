@@ -185,9 +185,9 @@ fn rope_chain(x: &Tensor, cos: &Tensor, sin: &Tensor, spec: &RopeSpec) -> Result
 
 fn rms_norm_chain(x: &Tensor, weight: &Tensor, eps: f64, math: RopeMath) -> Result<Tensor> {
     let dt = x.dtype();
-    let tracked = x.track_op() || weight.track_op();
+    let composable = crate::op_mode::any_composable(&[x, weight]);
     let norm = |x: &Tensor, w: &Tensor| {
-        if tracked {
+        if composable {
             candle_nn::ops::rms_norm_slow(x, w, eps as f32)
         } else {
             candle_nn::ops::rms_norm(x, w, eps as f32)
@@ -276,6 +276,12 @@ fn rope_dispatch(
     in_place: bool,
 ) -> Result<Tensor> {
     let (cos, sin) = (canonical_table(cos, spec)?, canonical_table(sin, spec)?);
+    if crate::op_mode::is_composable_mode() {
+        return match weight {
+            Some((w, eps)) => rope_chain(&rms_norm_chain(x, w, eps, spec.math)?, &cos, &sin, spec),
+            None => rope_chain(x, &cos, &sin, spec),
+        };
+    }
     let path = if weight.is_some() {
         &RMS_NORM_ROPE_PATH
     } else {
@@ -617,10 +623,17 @@ impl TextRope {
         let seq = q.dim(2)?;
         let cos = self.cos.narrow(0, offset, seq)?;
         let sin = self.sin.narrow(0, offset, seq)?;
-        Ok((
-            candle_half_rope(&q.contiguous()?, &cos, &sin)?,
-            candle_half_rope(&k.contiguous()?, &cos, &sin)?,
-        ))
+        if crate::op_mode::any_composable(&[q, k, &cos, &sin]) {
+            Ok((
+                candle_nn::rotary_emb::rope_slow(&q.contiguous()?, &cos, &sin)?,
+                candle_nn::rotary_emb::rope_slow(&k.contiguous()?, &cos, &sin)?,
+            ))
+        } else {
+            Ok((
+                candle_half_rope(&q.contiguous()?, &cos, &sin)?,
+                candle_half_rope(&k.contiguous()?, &cos, &sin)?,
+            ))
+        }
     }
 }
 
@@ -906,6 +919,10 @@ pub fn rms_norm_rope_llm(
     sin: &Tensor,
     interleaved: bool,
 ) -> Result<Tensor> {
+    if crate::op_mode::any_composable(&[x, weight, cos, sin]) {
+        crate::fused::note_reference(crate::fused::REASON_COMPOSABLE);
+        return apply_rope_llm(&rms_norm_reference(x, weight, eps)?, cos, sin, interleaved);
+    }
     #[cfg(feature = "cuda")]
     if crate::fused::try_fused() {
         if let Some(out) = crate::fused::outcome(candle_quant_kernels::fused_decode::rms_norm_rope(

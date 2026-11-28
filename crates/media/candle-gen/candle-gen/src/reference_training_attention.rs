@@ -87,15 +87,17 @@ pub(crate) fn try_forward(
     // Same per-query standard-softmax arithmetic/dtype. Internal query tiles
     // respect (and can be smaller than) the caller's scratch upper limit.
     let plan = reference_plan(plan);
-    let out = crate::attention::sdpa_planned_bhsd_materialized(
-        &q.detach(),
-        &k.detach(),
-        &v.detach(),
-        scale,
-        None,
-        reference_softmax,
-        plan,
-    )?
+    let out = candle_layers::op_mode::with_op_mode(candle_layers::op_mode::OpMode::Fused, || {
+        crate::attention::sdpa_planned_bhsd_materialized(
+            &q.detach(),
+            &k.detach(),
+            &v.detach(),
+            scale,
+            None,
+            reference_softmax,
+            plan,
+        )
+    })?
     .contiguous()?;
     if !q.track_op() && !k.track_op() && !v.track_op() {
         return Ok(Some(out));
