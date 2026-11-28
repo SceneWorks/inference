@@ -72,7 +72,17 @@ fn lin(w: &Weights, key: &str) -> Result<QLinear> {
 /// Validate the full Gemma affine tier before building any layer. SANA publishes this component as
 /// one coherent q4 or q8 tier: allowing one missing sidecar to fall through to a dense `Linear`
 /// would interpret U32 codes as weights and fail only after the expensive pipeline has started.
-fn validate_packed_tier(w: &Weights, prefix: &str, cfg: &Gemma2Config) -> Result<Option<usize>> {
+///
+/// A Candle-native stored-GGML component (SW-7285) whose marker declares its widths (`declared`:
+/// `bits` plus any `overrides`) is judged by that declaration through the shared rule — every
+/// stored block admitted, each override's count matched — and is its declared tier; without one
+/// every stored projection must agree.
+fn validate_packed_tier(
+    w: &Weights,
+    prefix: &str,
+    cfg: &Gemma2Config,
+    declared: Option<&candle_gen::quant::stored_ggml::StoredGgmlWidths>,
+) -> Result<Option<usize>> {
     const GROUP: usize = 64;
     const TARGETS: [&str; 7] = [
         "self_attn.q_proj",
@@ -88,12 +98,20 @@ fn validate_packed_tier(w: &Weights, prefix: &str, cfg: &Gemma2Config) -> Result
             .iter()
             .map(move |tail| format!("{prefix}layers.{index}.{tail}"))
     });
+    use candle_gen::quant::stored_ggml::{stored_ggml_bits, stored_ggml_storage};
     let bases = bases.collect::<Vec<_>>();
+    // A Candle-native GGML tier (SW-7285) stores a projection as ONE `{base}.weight` of GGML blocks
+    // (`U8 [out, in / 32, block_bytes]`) — the packed equivalent of the affine triple.
     let packed = bases.iter().any(|base| {
-        w.contains(&format!("{base}.scales")) || w.is_affine_codes(&format!("{base}.weight"))
+        w.contains(&format!("{base}.scales"))
+            || w.is_affine_codes(&format!("{base}.weight"))
+            || stored_ggml_storage(w, base).is_some()
     });
     if !packed {
         return Ok(None);
+    }
+    if let Some(widths) = declared {
+        candle_gen::quant::stored_ggml::admit_weights(widths, w, "Gemma packed tier")?;
     }
 
     let mut bits = None;
@@ -101,6 +119,30 @@ fn validate_packed_tier(w: &Weights, prefix: &str, cfg: &Gemma2Config) -> Result
         let weight_key = format!("{base}.weight");
         let scales_key = format!("{base}.scales");
         let biases_key = format!("{base}.biases");
+        if let Some((dtype, ..)) = stored_ggml_storage(w, &base) {
+            if w.contains(&scales_key) || w.contains(&biases_key) {
+                return Err(candle_gen::CandleError::Msg(format!(
+                    "Gemma packed tier stores {base} as GGML blocks and also carries affine parts — \
+                     a tier stores a projection one way, never both"
+                )));
+            }
+            let block_bits = stored_ggml_bits(dtype).ok_or_else(|| {
+                candle_gen::CandleError::Msg(format!(
+                    "Gemma packed tier stores {base} as unsupported {dtype:?} blocks"
+                ))
+            })?;
+            // Admitted above against the declaration, whose tier it then is.
+            let this_bits = declared.map_or(block_bits, |widths| widths.bits());
+            if bits.is_some_and(|expected| expected != this_bits) {
+                return Err(candle_gen::CandleError::Msg(format!(
+                    "Gemma packed tier mixes Q{} and Q{this_bits} projections; select one coherent \
+                     Q4 or Q8 tier",
+                    bits.unwrap_or_default()
+                )));
+            }
+            bits = Some(this_bits);
+            continue;
+        }
         for key in [&weight_key, &scales_key, &biases_key] {
             if !w.contains(key) {
                 return Err(candle_gen::CandleError::Msg(format!(
@@ -301,7 +343,19 @@ pub struct Gemma2 {
 impl Gemma2 {
     /// `prefix` is `"model."` for the HF checkpoint layout.
     pub fn from_weights(w: &Weights, prefix: &str, cfg: &Gemma2Config) -> Result<Self> {
-        validate_packed_tier(w, prefix, cfg)?;
+        Self::from_weights_declared(w, prefix, cfg, None)
+    }
+
+    /// [`Self::from_weights`] for a Candle-native stored-GGML component whose marker declares its
+    /// widths (`quantization.bits` plus any `overrides`, SW-7285;
+    /// [`candle_gen::quant::stored_ggml::StoredGgmlWidths::from_component_dir`]).
+    pub fn from_weights_declared(
+        w: &Weights,
+        prefix: &str,
+        cfg: &Gemma2Config,
+        declared: Option<&candle_gen::quant::stored_ggml::StoredGgmlWidths>,
+    ) -> Result<Self> {
+        validate_packed_tier(w, prefix, cfg, declared)?;
         let layers = (0..cfg.num_layers)
             .map(|i| Layer::from_weights(w, &format!("{prefix}layers.{i}"), cfg))
             .collect::<Result<Vec<_>>>()?;
@@ -421,10 +475,104 @@ mod tests {
         let (wq, _, _) = pack_mlx_affine(&dense, 4, MLX_GROUP_SIZE).unwrap();
         let mut map = HashMap::new();
         map.insert("layers.0.self_attn.q_proj.weight".into(), wq);
-        let error = validate_packed_tier(&Weights::from_map(map), "", &cfg)
+        let error = validate_packed_tier(&Weights::from_map(map), "", &cfg, None)
             .expect_err("orphaned U32 Gemma codes must fail before construction")
             .to_string();
         assert!(error.contains("packed tier is incomplete"), "got: {error}");
+    }
+
+    /// SW-7285: a Candle-native GGML Gemma tier (stored blocks, no affine parts) validates at the
+    /// width its blocks encode — including beside MLX triples of the same width — while a mixed
+    /// width or a both-forms projection is refused. Construction-free.
+    #[test]
+    fn stored_ggml_gemma_projections_validate_at_their_block_width() {
+        let dev = Device::Cpu;
+        let cfg = Gemma2Config {
+            hidden_size: 64,
+            num_layers: 1,
+            num_heads: 1,
+            num_kv_heads: 1,
+            head_dim: 64,
+            intermediate_size: 64,
+            rope_theta: 10_000.0,
+            attn_softcap: 50.0,
+            query_pre_attn_scalar: 64.0,
+            rms_eps: 1e-6,
+        };
+        let targets = [
+            "self_attn.q_proj",
+            "self_attn.k_proj",
+            "self_attn.v_proj",
+            "self_attn.o_proj",
+            "mlp.gate_proj",
+            "mlp.up_proj",
+            "mlp.down_proj",
+        ];
+        let dense = Tensor::zeros((2, 64), DType::F32, &dev).unwrap();
+        let stored = |bits: usize| {
+            let (wq, s, b) = pack_mlx_affine(&dense, bits, MLX_GROUP_SIZE).unwrap();
+            let qt =
+                candle_gen::quant::repack_packed_weight_uncached(&wq, &s, &b, MLX_GROUP_SIZE, &dev)
+                    .unwrap();
+            candle_gen::candle_layers::llm_projection::to_ggml_block_tensor(&qt).unwrap()
+        };
+        for bits in [4usize, 8] {
+            let mut map = HashMap::new();
+            for (i, tail) in targets.iter().enumerate() {
+                let base = format!("layers.0.{tail}");
+                if i == 0 {
+                    // One MLX triple of the same width beside the stored blocks.
+                    let (wq, s, b) = pack_mlx_affine(&dense, bits, MLX_GROUP_SIZE).unwrap();
+                    map.insert(format!("{base}.weight"), wq);
+                    map.insert(format!("{base}.scales"), s);
+                    map.insert(format!("{base}.biases"), b);
+                } else {
+                    map.insert(format!("{base}.weight"), stored(bits));
+                }
+            }
+            assert_eq!(
+                validate_packed_tier(&Weights::from_map(map.clone()), "", &cfg, None).unwrap(),
+                Some(bits)
+            );
+            let other = if bits == 4 { 8 } else { 4 };
+            let mut mixed = map.clone();
+            mixed.insert("layers.0.mlp.down_proj.weight".into(), stored(other));
+            assert!(
+                validate_packed_tier(&Weights::from_map(mixed.clone()), "", &cfg, None).is_err()
+            );
+            if bits == 4 {
+                // SW-7285 review: the Q8_0 `down_proj` a q4 marker declares as a `--keep-q8`
+                // override is the q4 tier; undeclared or miscounted it is refused.
+                let declared = |count: usize| {
+                    candle_gen::quant::stored_ggml::StoredGgmlWidths::new(
+                        4,
+                        vec![
+                            candle_gen::gen_core::stored_ggml::StoredGgmlOverride::parse(
+                                r"mlp\.down_proj$",
+                                8,
+                                count,
+                            )
+                            .unwrap(),
+                        ],
+                    )
+                    .unwrap()
+                };
+                let w = Weights::from_map(mixed);
+                assert_eq!(
+                    validate_packed_tier(&w, "", &cfg, Some(&declared(1))).unwrap(),
+                    Some(4)
+                );
+                assert!(validate_packed_tier(&w, "", &cfg, Some(&declared(2))).is_err());
+                let uniform = candle_gen::quant::stored_ggml::StoredGgmlWidths::uniform(4);
+                assert!(validate_packed_tier(&w, "", &cfg, Some(&uniform)).is_err());
+            }
+            let (_, s, _) = pack_mlx_affine(&dense, bits, MLX_GROUP_SIZE).unwrap();
+            map.insert("layers.0.mlp.up_proj.scales".into(), s);
+            let error = validate_packed_tier(&Weights::from_map(map), "", &cfg, None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("never both"), "{error}");
+        }
     }
 }
 

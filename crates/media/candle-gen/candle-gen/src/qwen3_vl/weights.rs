@@ -2,7 +2,8 @@
 
 use crate::loader::MappedWeights;
 use crate::quant::{read_packed_config, PackedConfig};
-use candle_core::{DType, Device, Result, Tensor};
+use candle_core::safetensors::MmapedSafetensors;
+use candle_core::{Device, Result, Tensor};
 use candle_nn::Linear;
 use std::path::Path;
 
@@ -52,9 +53,8 @@ impl VisionWeights {
     pub(super) fn get_f32(&self, name: &str) -> Result<Tensor> {
         self.mapped.read(name, super::VISION_DTYPE, &self.device)
     }
-    pub(super) fn native_header(&self, name: &str) -> Option<(DType, Vec<usize>)> {
-        let view = self.mapped.mmap().get(name).ok()?;
-        Some((DType::try_from(view.dtype()).ok()?, view.shape().to_vec()))
+    pub(super) fn mmap(&self) -> &MmapedSafetensors {
+        self.mapped.mmap()
     }
     pub(super) fn vector_len(&self, name: &str) -> Result<usize> {
         match self.mapped.mmap().get(name)?.shape() {

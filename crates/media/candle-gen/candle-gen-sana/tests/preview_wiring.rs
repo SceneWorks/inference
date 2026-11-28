@@ -52,6 +52,7 @@ fn tiny_base_config() -> SanaTransformerConfig {
         guidance_embeds: false,
         guidance_embeds_scale: 0.1,
         qk_norm: false,
+        stored_widths: None,
     }
 }
 

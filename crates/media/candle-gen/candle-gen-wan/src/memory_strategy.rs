@@ -224,7 +224,11 @@ fn projected_dense_component_bytes(
     })
 }
 
-fn packed_marker(transformer: &Path) -> gen_core::Result<Option<Quant>> {
+/// The transformer's packed tier and the stored-GGML width declaration (`bits` plus any
+/// `overrides`, SW-7285) its `quantize_config.json` makes, resolved against that tier.
+type PackedMarker = (Quant, candle_gen::quant::stored_ggml::StoredGgmlWidths);
+
+fn packed_marker(transformer: &Path) -> gen_core::Result<Option<PackedMarker>> {
     let path = transformer.join("quantize_config.json");
     if !path.is_file() {
         return Ok(None);
@@ -254,13 +258,26 @@ ArtifactInput,
             "{MODEL_ID}: transformer packed marker declares group size {group}; the Wan loader consumes group {PACK_GROUP_SIZE}"
         )));
     }
-    match bits {
-        Some(4) => Ok(Some(Quant::Q4)),
-        Some(8) => Ok(Some(Quant::Q8)),
-        _ => Err(gen_core::Error::Unsupported(format!(
-            "{MODEL_ID}: transformer packed marker must declare top-level bits 4 or 8"
-        ))),
-    }
+    let quant = match bits {
+        Some(4) => Quant::Q4,
+        Some(8) => Quant::Q8,
+        _ => {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{MODEL_ID}: transformer packed marker must declare top-level bits 4 or 8"
+            )))
+        }
+    };
+    let widths = candle_gen::quant::stored_ggml::StoredGgmlWidths::declared(
+        Some(&json),
+        quant.bits() as usize,
+    )
+    .map_err(|error| {
+        gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: transformer quantize_config.json at {}: {error}",
+            path.display()
+        ))
+    })?;
+    Ok(Some((quant, widths)))
 }
 
 fn is_packed_leaf(name: &str) -> bool {
@@ -397,9 +414,11 @@ fn transformer_assets(root: &Path) -> gen_core::Result<TransformerAssets> {
         .into_iter()
         .map(|tensor| (tensor.name.clone(), tensor))
         .collect::<BTreeMap<_, _>>();
+    // A Candle-native GGML tier's stored block weights (SW-7285) are packed leaves too.
     let carries_packed_leaves = tensors.values().any(|tensor| {
         is_packed_leaf(&tensor.name)
-            || (tensor.name.ends_with(".weight") && tensor.dtype == Dtype::U32)
+            || (tensor.name.ends_with(".weight")
+                && (tensor.dtype == Dtype::U32 || tensor.is_stored_ggml_block()))
     });
 
     let marker = match packed_marker(&path) {
@@ -423,7 +442,7 @@ fn transformer_assets(root: &Path) -> gen_core::Result<TransformerAssets> {
         Err(error) => return Err(error),
     };
 
-    let Some(quant) = marker else {
+    let Some((quant, widths)) = marker else {
         if carries_packed_leaves {
             return Err(gen_core::Error::Unsupported(format!(
                 "{MODEL_ID}: dense transformer contains affine-packed leaves without a valid quantize_config.json"
@@ -456,6 +475,32 @@ fn transformer_assets(root: &Path) -> gen_core::Result<TransformerAssets> {
 
     let mut packed_bases = BTreeSet::new();
     let mut packed_bytes = 0_u64;
+    // Stored GGML block projections (SW-7285): built as published, resident at their own stored
+    // bytes (a declared Q8_0 override included), at a width the marker declares (`bits` or an
+    // override, the shared rule), and never also carrying an affine triple.
+    widths.admit_headers(tensors.values()).map_err(|error| {
+        gen_core::Error::Unsupported(format!("{MODEL_ID}: transformer: {error}"))
+    })?;
+    for weight in tensors
+        .values()
+        .filter(|tensor| tensor.name.ends_with(".weight") && tensor.is_stored_ggml_block())
+    {
+        let base = weight.name.strip_suffix(".weight").expect("suffix checked");
+        if tensors.contains_key(&format!("{base}.scales"))
+            || tensors.contains_key(&format!("{base}.biases"))
+        {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{MODEL_ID}: stored GGML transformer weight {base} is not a block weight stored \
+                 one way"
+            )));
+        }
+        packed_bytes = packed_bytes.checked_add(weight.data_bytes).ok_or_else(|| {
+            gen_core::Error::Msg(format!(
+                "{MODEL_ID}: packed transformer resident byte total overflows u64"
+            ))
+        })?;
+        packed_bases.insert(base.to_owned());
+    }
     for weight in tensors
         .values()
         .filter(|tensor| tensor.name.ends_with(".weight") && tensor.shape.len() == 2)
@@ -1234,6 +1279,45 @@ mod tests {
         let dir = root.join(name);
         std::fs::create_dir_all(&dir).unwrap();
         write_shard(&dir.join("model.safetensors"), tensors);
+    }
+
+    /// SW-7285: a Candle-native GGML transformer (stored `U8 [out, in / 32, block_bytes]` blocks
+    /// under the `bits` marker) prices each block at its stored bytes plus the bf16 residual, and
+    /// is refused at the other width. Header-only.
+    #[test]
+    fn stored_ggml_transformer_assets_price_blocks_at_their_stored_bytes() {
+        let cpu = candle_gen::candle_core::Device::Cpu;
+        let tmp = tempfile::tempdir().unwrap();
+        let u8s = |shape: &[usize]| Tensor::zeros(shape, CandleDType::U8, &cpu).unwrap();
+        let norm = || Tensor::zeros(64, CandleDType::BF16, &cpu).unwrap();
+        for (bits, block, other) in [(4, 20usize, 34usize), (8, 34, 20)] {
+            let root = tmp.path().join(format!("q{bits}"));
+            write_component(
+                &root,
+                "transformer",
+                [
+                    ("blocks.0.attn1.to_q.weight", u8s(&[64, 2, block])),
+                    ("blocks.0.norm.weight", norm()),
+                ],
+            );
+            std::fs::write(
+                root.join("transformer/quantize_config.json"),
+                format!(r#"{{"bits":{bits},"quantization":{{"bits":{bits},"storage":"ggml"}}}}"#),
+            )
+            .unwrap();
+            let assets = transformer_assets(&root).unwrap();
+            assert_eq!(assets.bytes, (64 * 2 * block + 64 * 2) as u64);
+            assert_eq!(assets.tier.map(|q| q.bits()), Some(bits));
+            write_component(
+                &root,
+                "transformer",
+                [("blocks.0.attn1.to_q.weight", u8s(&[64, 2, other]))],
+            );
+            assert!(
+                transformer_assets(&root).is_err(),
+                "q{bits} marker, other blocks"
+            );
+        }
     }
 
     fn write_shard(path: &Path, tensors: impl IntoIterator<Item = (&'static str, Tensor)>) {

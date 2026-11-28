@@ -11,6 +11,9 @@ use crate::candle_nn::rotary_emb::rope;
 use crate::candle_nn::{LayerNorm, Linear, Module};
 
 mod weights;
+use crate::quant::stored_ggml::{
+    qtensor_from_stored, stored_block_tensor, stored_ggml_mmap_geometry, stored_ggml_mmap_host,
+};
 use crate::quant::{DenseLinear, QLinear};
 pub use weights::VisionWeights;
 use VisionWeights as Weights;
@@ -90,7 +93,7 @@ fn layer_norm(w: &Weights, prefix: &str, eps: f64) -> Result<LayerNorm> {
 /// merely happens to carry a similarly-named tensor is untouched — the marker is what makes the
 /// sibling mean "packed".
 fn require_dense(w: &Weights, base: &str, why: &str) -> Result<()> {
-    if w.packed().is_some() && stored_ggml(w, base)?.is_some() {
+    if w.packed().is_some() && stored_ggml_mmap_geometry(w.mmap(), base).is_some() {
         return Err(crate::candle_core::Error::Msg(format!(
             "Qwen3-VL: `{base}.weight` is a stored GGML block tensor, but it is loaded by a \
              dense-only path ({why}). Reading GGML blocks as floats is silent garbage (sc-14980), \
@@ -133,17 +136,12 @@ fn vision_linear(
     let weight_key = format!("{base}.weight");
     let scales_key = format!("{base}.scales");
     if w.packed().is_some() {
-        if let Some(stored) = stored_ggml(w, base)? {
-            if w.contains(&scales_key) {
-                return Err(crate::candle_core::Error::Msg(format!(
-                    "Qwen3-VL vision `{base}`: `{weight_key}` is a stored GGML block tensor but \
-                     `{scales_key}` is also present — a tier stores a projection one way, never both"
-                )));
-            }
+        // Read on the host by the shared mapped-set helper, which also refuses a `.scales` sibling
+        // (a tier stores a projection one way, never both); the device receives only the final
+        // `QTensor`.
+        if let Some(stored) = stored_ggml_mmap_host(w.mmap(), "Qwen3-VL vision", base)? {
             if let Some([out, inp]) = shape {
-                let decoded =
-                    candle_layers::llm_projection::ggml_block_storage(true, stored.dims())
-                        .map(|(_, rows, cols)| [rows, cols]);
+                let decoded = stored_block_tensor(&stored).map(|(_, rows, cols)| [rows, cols]);
                 if decoded != Some([out, inp]) {
                     return Err(crate::candle_core::Error::Msg(format!(
                         "Qwen3-VL vision `{base}`: stored GGML blocks decode to {decoded:?}, \
@@ -154,8 +152,7 @@ fn vision_linear(
             let dense_bias = bias
                 .then(|| w.get_f32(&format!("{base}.bias")))
                 .transpose()?;
-            let qt = candle_layers::llm_projection::from_ggml_block_tensor(&stored, w.device())
-                .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+            let qt = qtensor_from_stored(&stored, w.device())?;
             return Ok(QLinear::from_qtensor_dequant(
                 std::sync::Arc::new(qt),
                 dense_bias,
@@ -191,22 +188,6 @@ fn vision_linear(
         bias,
         shape.as_ref().map(|s| s.as_slice()),
     )?)))
-}
-
-/// `{base}.weight` when it is a **stored GGML block tensor** (a Candle-native tier), read at its
-/// native `U8` width; `None` for any other weight (absent, dense, MLX-packed or encoded).
-fn stored_ggml(w: &Weights, base: &str) -> Result<Option<Tensor>> {
-    let key = format!("{base}.weight");
-    if !w.contains(&key) {
-        return Ok(None);
-    }
-    let Some((dtype, shape)) = w.native_header(&key) else {
-        return Ok(None);
-    };
-    if candle_layers::llm_projection::ggml_block_storage(dtype == DType::U8, &shape).is_none() {
-        return Ok(None);
-    }
-    Ok(Some(w.get_native(&key)?))
 }
 
 /// One vision block: pre-LayerNorm full attention + pre-LayerNorm GELU-tanh MLP, both residual.
@@ -951,14 +932,35 @@ mod tests {
         let grid = insert_packed(&mut map, "attn.proj", out_dim, in_dim, 5);
         let bias = Tensor::randn(0f32, 0.5f32, out_dim, &dev)?;
         map.insert("attn.proj.bias".to_string(), bias.clone());
+        // Store the same packed weights a second way in this checkpoint. Both projections
+        // must reproduce the same grid with the same input and bias.
+        let qt = crate::quant::repack_packed_weight_uncached(
+            &map["attn.proj.weight"],
+            &map["attn.proj.scales"],
+            &map["attn.proj.biases"],
+            G,
+            &dev,
+        )?;
+        let blocks = candle_layers::llm_projection::to_ggml_block_tensor(&qt)
+            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+        map.insert("attn.stored_proj.weight".to_owned(), blocks);
+        map.insert("attn.stored_proj.bias".to_owned(), bias.clone());
         let (_dir, w) = weights_from(&map, Some(G));
 
+        let stored = vision_linear(&w, "attn.stored_proj", true, Some([out_dim, in_dim]))?;
+        assert!(stored.is_quantized());
         let packed = vision_linear(&w, "attn.proj", true, None)?;
         assert!(packed.is_quantized());
         let reference = QLinear::Dense(DenseLinear::Linear(Linear::new(grid, Some(bias))));
 
         let x = Tensor::randn(0f32, 1f32, (6usize, in_dim), &dev)?;
-        let drift = tensor_peak_rel_or_abs(&packed.forward(&x)?, &reference.forward(&x)?);
+        let expected = reference.forward(&x)?;
+        let stored_drift = tensor_peak_rel_or_abs(&stored.forward(&x)?, &expected);
+        assert!(
+            stored_drift < 1e-6,
+            "stored GGML vs affine-grid relative max-abs drift {stored_drift:e} exceeds 1e-6"
+        );
+        let drift = tensor_peak_rel_or_abs(&packed.forward(&x)?, &expected);
         assert!(
             drift < 1e-6,
             "packed vs affine-grid relative max-abs drift {drift:e} exceeds 1e-6"
