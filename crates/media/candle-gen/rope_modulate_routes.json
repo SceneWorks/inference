@@ -48,7 +48,7 @@
     },
     "candle-gen-lens": {
       "rope": "shared: rope::apply_interleaved_rope (DiT); text encoder via shared Rotary; CPU exact, CUDA within one product rounding of the former rope_i",
-      "modulate": "shared fused: modulate::adaln AdaLn::rms + norm weight (block RmsNorm on contiguous x) + adaln_chain Layer f32 (NormOut); exact; dit_train keeps composable modulate"
+      "modulate": "shared fused: modulate::adaln AdaLn::rms + norm weight (block RmsNorm on contiguous x) + adaln_chain Layer f32 (NormOut); exact"
     },
     "candle-gen-ltx": {
       "rope": "shared: rope::apply_rope split-half BHSD f32 (Gemma text encoder) + interleaved BSHD native over the folded axis (diff_vae NaAttention rotate_axis); exact. DiT split RoPE kept private (per-head tables)",
@@ -152,43 +152,13 @@
       "file": "crates/media/candle-gen/candle-gen-krea/src/control.rs",
       "fn": "<inline modulate>",
       "route": "trainer",
-      "reason": "the trainable pose-ControlNet branch reuses train_dit's composable, differentiable ops (epic E9); trainer numerics are untouched"
-    },
-    {
-      "file": "crates/media/candle-gen/candle-gen-krea/src/train_dit.rs",
-      "fn": "<inline modulate>",
-      "route": "trainer",
-      "reason": "the Krea LoRA trainer DiT keeps its composable, differentiable modulation (epic E9); trainer numerics are untouched"
-    },
-    {
-      "file": "crates/media/candle-gen/candle-gen-lens/src/dit_train.rs",
-      "fn": "apply_rope_diff",
-      "route": "trainer",
-      "reason": "the Lens LoRA trainer's differentiable interleaved RoPE (candle rope_i has no backward); trainer numerics untouched (epic E9)"
+      "reason": "the trainable pose-ControlNet branch keeps its composable, differentiable modulation over Var-backed weights (SW-6989); trainer numerics are untouched"
     },
     {
       "file": "crates/media/candle-gen/candle-gen-lens/src/text_encoder.rs",
       "fn": "rotary_embedding",
       "route": "table",
       "reason": "builds the gpt-oss YaRN cos/sin tables (mscale folded in) for the shared Rotary; table arithmetic, not a rotation"
-    },
-    {
-      "file": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs",
-      "fn": "<inline modulate>",
-      "route": "trainer",
-      "reason": "the LTX trainer DiT keeps its composable, differentiable modulation (epic E9); trainer numerics are untouched"
-    },
-    {
-      "file": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs",
-      "fn": "apply_rope_diff",
-      "route": "trainer",
-      "reason": "the differentiable split RoPE of the LTX trainer (candle's fused rope has no backward; epic E9); trainer numerics are untouched"
-    },
-    {
-      "file": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs",
-      "fn": "modulate",
-      "route": "trainer",
-      "reason": "the LTX trainer DiT keeps its composable, differentiable modulation (epic E9); trainer numerics are untouched"
     },
     {
       "file": "crates/media/candle-gen/candle-gen-ltx/src/rope.rs",
@@ -207,18 +177,6 @@
       "fn": "modulate_out",
       "route": "kept",
       "reason": "a residual gate multiply hidden*(emb+learned gate), not the norm*(1+scale)+shift modulate affine"
-    },
-    {
-      "file": "crates/media/candle-gen/candle-gen-wan/src/dit_train.rs",
-      "fn": "<inline modulate>",
-      "route": "trainer",
-      "reason": "the Wan trainer DiT keeps its composable, differentiable modulation (epic E9); trainer numerics are untouched"
-    },
-    {
-      "file": "crates/media/candle-gen/candle-gen-wan/src/dit_train.rs",
-      "fn": "apply_rope_diff",
-      "route": "trainer",
-      "reason": "the differentiable interleaved RoPE of the Wan trainer (rope_i has no backward; epic E9); trainer numerics are untouched"
     }
   ]
 }
