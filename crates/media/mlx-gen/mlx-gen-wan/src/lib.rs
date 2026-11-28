@@ -399,12 +399,15 @@ pub use vace::{
 pub use vae::WanVae;
 pub use vae22::Wan22Vae;
 
-fn attach_weight_plan(
-    mut route: mlx_gen::gen_core::RouteRecord,
-    plan: mlx_gen::gen_core::weight_plan::WeightPlan,
-) -> mlx_gen::gen_core::RouteRecord {
-    route.structure.weight_plan.plan = Some(plan);
-    route
+trait RouteRecordWeightPlanExt {
+    fn with_wan_weight_plan(self, plan: mlx_gen::gen_core::weight_plan::WeightPlan) -> Self;
+}
+
+impl RouteRecordWeightPlanExt for mlx_gen::gen_core::RouteRecord {
+    fn with_wan_weight_plan(mut self, plan: mlx_gen::gen_core::weight_plan::WeightPlan) -> Self {
+        self.structure.weight_plan.plan = Some(plan);
+        self
+    }
 }
 
 /// Add all MLX Wan generators and trainers to an explicit media registry builder.
@@ -412,26 +415,25 @@ pub fn register_providers(
     registry: mlx_gen::gen_core::ProviderRegistryBuilder,
 ) -> mlx_gen::gen_core::ProviderRegistryBuilder {
     let registry = registry
-        .register_route(attach_weight_plan(
-            model::route_ti2v(),
-            weight_plan::wan_ti2v_5b_weight_plan(),
-        ))
-        .register_route(attach_weight_plan(
-            model::route_t2v_14b(),
-            weight_plan::wan_14b_moe_weight_plan("wan2_2_t2v_14b_mlx"),
-        ))
-        .register_route(attach_weight_plan(
-            model::route_i2v_14b(),
-            weight_plan::wan_14b_moe_weight_plan("wan2_2_i2v_14b_mlx"),
-        ))
-        .register_route(attach_weight_plan(
-            model_vace::route_vace(),
-            weight_plan::wan_vace_weight_plan("wan_vace_mlx"),
-        ))
-        .register_route(attach_weight_plan(
-            model_vace::route_vace_fun(),
-            weight_plan::wan_vace_weight_plan("wan2_2_vace_fun_14b_mlx"),
-        ));
+        .register_route(
+            model::route_ti2v().with_wan_weight_plan(weight_plan::wan_ti2v_5b_weight_plan()),
+        )
+        .register_route(
+            model::route_t2v_14b()
+                .with_wan_weight_plan(weight_plan::wan_14b_moe_weight_plan("wan2_2_t2v_14b_mlx")),
+        )
+        .register_route(
+            model::route_i2v_14b()
+                .with_wan_weight_plan(weight_plan::wan_14b_moe_weight_plan("wan2_2_i2v_14b_mlx")),
+        )
+        .register_route(
+            model_vace::route_vace()
+                .with_wan_weight_plan(weight_plan::wan_vace_weight_plan("wan_vace_mlx")),
+        )
+        .register_route(
+            model_vace::route_vace_fun()
+                .with_wan_weight_plan(weight_plan::wan_vace_weight_plan("wan2_2_vace_fun_14b_mlx")),
+        );
     // The trainers (and their perceptual/dataset deps) are the `training` feature: an inference-only
     // consumer — the iOS bundle, through `mlx-gen-qwen-image`'s single-frame decoder — compiles none
     // of them.
