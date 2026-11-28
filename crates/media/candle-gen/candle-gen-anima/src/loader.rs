@@ -429,10 +429,26 @@ impl AnimaComponents {
         // Encoded checkpoints keep their base operators and install forward-time residuals.
         // Dense weights retain the existing CPU coefficient fold.
         let (dit_vb, packed_with_adapters) = if adapters.is_empty() {
-            (
-                candle_gen::mmap_var_builder(std::slice::from_ref(&dit_path), dtype, device)?,
-                false,
-            )
+            let source = WeightsSource::File(dit_path.clone());
+            let (_receipt, vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+                &crate::weight_plan::transformer_load_plan(),
+                "transformer",
+                &source,
+                None,
+                None,
+                &candle_gen::gen_core::CancelFlag::new(),
+                &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+                |_compiled| {
+                    candle_gen::mmap_var_builder(std::slice::from_ref(&dit_path), dtype, device)
+                },
+                |_compiled, v| Ok(v),
+                |_compiled, v| Ok(v),
+                |_compiled, v| Ok(v),
+                |_compiled, v| Ok(v),
+                |_compiled, v| Ok(v),
+                |v, receipt| Ok((receipt, v)),
+            )?;
+            (vb, false)
         } else {
             use candle_gen::loader::{mmap_safetensors, MappedWeights};
             let mapped = MappedWeights::new(
@@ -479,7 +495,23 @@ impl AnimaComponents {
         }
 
         let te_path = root.join(TEXT_ENCODER_FILE);
-        let te_vb = candle_gen::mmap_var_builder(std::slice::from_ref(&te_path), dtype, device)?;
+        let te_source = WeightsSource::File(te_path.clone());
+        let (_te_receipt, te_vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &crate::weight_plan::text_encoder_load_plan(),
+            "text_encoder",
+            &te_source,
+            None,
+            None,
+            &candle_gen::gen_core::CancelFlag::new(),
+            &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+            |_compiled| candle_gen::mmap_var_builder(std::slice::from_ref(&te_path), dtype, device),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |v, receipt| Ok((receipt, v)),
+        )?;
         let text_encoder = AnimaQwen3::new(&te_vb.pp("model"), &Qwen3Config::anima())?;
 
         let vae = load_vae(root.join(VAE_FILE), device)?;
@@ -511,13 +543,47 @@ impl AnimaConditioningComponents {
         }
         let dtype = compute_dtype();
         let prefix = detect_dit_prefix(&dit_path)?;
-        let dit_vb = candle_gen::mmap_var_builder(std::slice::from_ref(&dit_path), dtype, device)?;
+        let dit_source = WeightsSource::File(dit_path.clone());
+        let (_dit_receipt, dit_vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &crate::weight_plan::transformer_load_plan(),
+            "transformer",
+            &dit_source,
+            None,
+            None,
+            &candle_gen::gen_core::CancelFlag::new(),
+            &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+            |_compiled| {
+                candle_gen::mmap_var_builder(std::slice::from_ref(&dit_path), dtype, device)
+            },
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |v, receipt| Ok((receipt, v)),
+        )?;
         let conditioner = AnimaTextConditioner::new(
             &dit_vb.pp(&prefix).pp("llm_adapter"),
             ConditionerConfig::anima(),
         )?;
         let te_path = root.join(TEXT_ENCODER_FILE);
-        let te_vb = candle_gen::mmap_var_builder(std::slice::from_ref(&te_path), dtype, device)?;
+        let te_source = WeightsSource::File(te_path.clone());
+        let (_te_receipt, te_vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &crate::weight_plan::text_encoder_load_plan(),
+            "text_encoder",
+            &te_source,
+            None,
+            None,
+            &candle_gen::gen_core::CancelFlag::new(),
+            &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+            |_compiled| candle_gen::mmap_var_builder(std::slice::from_ref(&te_path), dtype, device),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |v, receipt| Ok((receipt, v)),
+        )?;
         Ok(Self {
             conditioner,
             text_encoder: AnimaQwen3::new(&te_vb.pp("model"), &Qwen3Config::anima())?,
@@ -541,7 +607,25 @@ impl AnimaRenderComponents {
         }
         let dtype = compute_dtype();
         let prefix = detect_dit_prefix(&dit_path)?;
-        let dit_vb = candle_gen::mmap_var_builder(std::slice::from_ref(&dit_path), dtype, device)?;
+        let dit_source = WeightsSource::File(dit_path.clone());
+        let (_dit_receipt, dit_vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &crate::weight_plan::transformer_load_plan(),
+            "transformer",
+            &dit_source,
+            None,
+            None,
+            &candle_gen::gen_core::CancelFlag::new(),
+            &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+            |_compiled| {
+                candle_gen::mmap_var_builder(std::slice::from_ref(&dit_path), dtype, device)
+            },
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |v, receipt| Ok((receipt, v)),
+        )?;
         Ok(Self {
             dit: CosmosDiT::new(&dit_vb.pp(&prefix), DitConfig::anima())?,
             vae: load_vae(root.join(VAE_FILE), device)?,

@@ -83,6 +83,7 @@ pub mod transformer;
 pub mod upsampler;
 pub mod vae;
 pub mod vocoder;
+pub mod weight_plan;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -2121,6 +2122,7 @@ pub(crate) fn route_ltx_2_3() -> gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::ltx_2_3_weight_plan()),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {
@@ -2182,6 +2184,7 @@ pub(crate) fn route_ltx_2_5_for_variant(
         gen_core::FamilyDriverSpec::new(drivers::ltx_driver_support("candle_ltx_2_5")),
     );
     route.structure.weight_plan.supported_quants = &[Quant::Q4, Quant::Q8];
+    route.structure.weight_plan.plan = Some(crate::weight_plan::ltx_2_5_weight_plan());
     match transformer_variant {
         TransformerVariant::Distilled => {
             route.limits.supported_steps = StepSupport::Exact(vec![NATIVE_STEPS]);

@@ -54,6 +54,7 @@ mod control_provider;
 mod memory_strategy;
 mod pipeline;
 mod route_wrappers;
+pub mod weight_plan;
 // The PiD backbone (latent-space) tag (epic 7840 / sc-8373), re-exported so `candle-gen-instantid`
 // loads the same `sdxl` student through its own `with_pid` (it composes the SDXL VAE).
 pub use pipeline::{SdxlLatentDecoder, PID_BACKBONE};
@@ -1244,6 +1245,7 @@ pub(crate) fn route_sdxl() -> gen_core::RouteRecord {
                 source_kind: gen_core::WeightSourceKind::DirectoryOrFile,
                 supported_quants: &[Quant::Q4, Quant::Q8],
                 required_components: pipeline::REQUIRED_COMPONENTS,
+                plan: Some(crate::weight_plan::sdxl_weight_plan()),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {

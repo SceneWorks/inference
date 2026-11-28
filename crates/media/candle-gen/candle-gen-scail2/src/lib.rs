@@ -51,6 +51,7 @@ pub mod pipeline;
 pub mod preprocess;
 pub mod resize;
 pub mod rope;
+pub mod weight_plan;
 
 /// The single VAE implementation used by SCAIL-2.
 pub type ProviderVae = candle_gen_wan::vae16::WanVae16;

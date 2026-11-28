@@ -68,6 +68,7 @@ pub mod pipeline;
 pub mod preview;
 pub mod text_encoder;
 pub mod transformer;
+pub mod weight_plan;
 
 pub use candle_gen::gen_core;
 pub use config::{BlockType, DcAeConfig, SanaTransformerConfig};

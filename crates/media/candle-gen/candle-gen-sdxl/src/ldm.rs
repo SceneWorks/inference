@@ -12,6 +12,7 @@ use gen_core_family::sdxl_ldm::{remap_sdxl_ldm_key, SdxlComponent, TensorRemap};
 pub struct LdmComponents {
     weights: VarBuilder<'static>,
     pub(crate) kohya_targets: BTreeMap<String, String>,
+    weight_plan_receipt: candle_gen::gen_core::weight_plan::WeightPlanReceipt,
 }
 
 fn component_prefix(component: SdxlComponent) -> &'static str {
@@ -35,90 +36,124 @@ impl LdmComponents {
             .set_dtype(dtype)
             .set_device(device.clone())
     }
+
+    /// Deterministic pre-GPU [`candle_gen::gen_core::weight_plan::WeightPlanReceipt`] emitted
+    /// during header-only compilation before mmap/remapping (`SW-6993`, `WGT-1`).
+    pub fn weight_plan_receipt(&self) -> &candle_gen::gen_core::weight_plan::WeightPlanReceipt {
+        &self.weight_plan_receipt
+    }
 }
 
 pub fn split_ldm_checkpoint(path: &Path, device: &Device) -> Result<LdmComponents> {
-    let mut found = Vec::new();
-    let mut kohya_targets = BTreeMap::new();
-    let weights = remap_file_var_builder(path, DType::F32, device, |key, shape| {
-        let Some(remap) = remap_sdxl_ldm_key(key) else {
-            return Ok(Vec::new());
-        };
-        let component = match &remap {
-            TensorRemap::Rename(component, _)
-            | TensorRemap::Transpose(component, _)
-            | TensorRemap::Squeeze(component, _)
-            | TensorRemap::SplitQkv(component, _) => *component,
-        };
-        if !found.contains(&component) {
-            found.push(component);
-        }
-        let name = |key: &str| format!("{}.{key}", component_prefix(component));
-        Ok(match remap {
-            TensorRemap::Rename(_, target) => {
-                if component == SdxlComponent::Unet {
-                    crate::adapters::add_kohya_target(&mut kohya_targets, &target, shape.len());
+    let plan = crate::weight_plan::ldm_single_file_plan();
+    let source = candle_gen::gen_core::WeightsSource::File(path.to_path_buf());
+    let cancel = candle_gen::gen_core::CancelFlag::default();
+    let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    candle_gen::weight_plan::execute_candle_weight_lifecycle(
+        &plan,
+        "ldm_checkpoint",
+        &source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| {
+            let mut found = Vec::new();
+            let mut kohya_targets = BTreeMap::new();
+            let weights = remap_file_var_builder(path, DType::F32, device, |key, shape| {
+                let Some(remap) = remap_sdxl_ldm_key(key) else {
+                    return Ok(Vec::new());
+                };
+                let component = match &remap {
+                    TensorRemap::Rename(component, _)
+                    | TensorRemap::Transpose(component, _)
+                    | TensorRemap::Squeeze(component, _)
+                    | TensorRemap::SplitQkv(component, _) => *component,
+                };
+                if !found.contains(&component) {
+                    found.push(component);
                 }
-                vec![SourceView::Whole(name(&target))]
-            }
-            TensorRemap::Transpose(_, target) => {
-                if shape.len() != 2 {
+                let name = |key: &str| format!("{}.{key}", component_prefix(component));
+                Ok(match remap {
+                    TensorRemap::Rename(_, target) => {
+                        if component == SdxlComponent::Unet {
+                            crate::adapters::add_kohya_target(
+                                &mut kohya_targets,
+                                &target,
+                                shape.len(),
+                            );
+                        }
+                        vec![SourceView::Whole(name(&target))]
+                    }
+                    TensorRemap::Transpose(_, target) => {
+                        if shape.len() != 2 {
+                            return Err(CandleError::Msg(format!(
+                                "sdxl LDM {key}: text projection requires a matrix, got {shape:?}"
+                            )));
+                        }
+                        vec![SourceView::Transposed(name(&target))]
+                    }
+                    TensorRemap::Squeeze(_, target) => {
+                        let shape: Vec<_> = shape.iter().copied().filter(|&dim| dim != 1).collect();
+                        let name = name(&target);
+                        vec![match shape.as_slice() {
+                            [rows, cols] => SourceView::Matrix {
+                                name,
+                                rows: *rows,
+                                cols: *cols,
+                            },
+                            _ => SourceView::Reshape { name, shape },
+                        }]
+                    }
+                    TensorRemap::SplitQkv(_, targets) => {
+                        let rows = *shape.first().ok_or_else(|| {
+                            CandleError::Msg(format!("sdxl LDM {key}: scalar fused QKV"))
+                        })?;
+                        if rows % 3 != 0 {
+                            return Err(CandleError::Msg(format!(
+                                "sdxl LDM {key}: fused QKV row count {rows} is not divisible by 3"
+                            )));
+                        }
+                        let rows = rows / 3;
+                        targets
+                            .into_iter()
+                            .enumerate()
+                            .map(|(part, target)| SourceView::Rows {
+                                name: name(&target),
+                                first: part * rows,
+                                rows,
+                            })
+                            .collect()
+                    }
+                })
+            })?;
+            for (component, label) in [
+                (SdxlComponent::Unet, "UNet"),
+                (SdxlComponent::ClipL, "CLIP-L"),
+                (SdxlComponent::ClipBigG, "OpenCLIP-bigG"),
+                (SdxlComponent::Vae, "VAE"),
+            ] {
+                if !found.contains(&component) {
                     return Err(CandleError::Msg(format!(
-                        "sdxl LDM {key}: text projection requires a matrix, got {shape:?}"
+                        "sdxl LDM checkpoint is missing the {label} component"
                     )));
                 }
-                vec![SourceView::Transposed(name(&target))]
             }
-            TensorRemap::Squeeze(_, target) => {
-                let shape: Vec<_> = shape.iter().copied().filter(|&dim| dim != 1).collect();
-                let name = name(&target);
-                vec![match shape.as_slice() {
-                    [rows, cols] => SourceView::Matrix {
-                        name,
-                        rows: *rows,
-                        cols: *cols,
-                    },
-                    _ => SourceView::Reshape { name, shape },
-                }]
-            }
-            TensorRemap::SplitQkv(_, targets) => {
-                let rows = *shape
-                    .first()
-                    .ok_or_else(|| CandleError::Msg(format!("sdxl LDM {key}: scalar fused QKV")))?;
-                if rows % 3 != 0 {
-                    return Err(CandleError::Msg(format!(
-                        "sdxl LDM {key}: fused QKV row count {rows} is not divisible by 3"
-                    )));
-                }
-                let rows = rows / 3;
-                targets
-                    .into_iter()
-                    .enumerate()
-                    .map(|(part, target)| SourceView::Rows {
-                        name: name(&target),
-                        first: part * rows,
-                        rows,
-                    })
-                    .collect()
-            }
-        })
-    })?;
-    for (component, label) in [
-        (SdxlComponent::Unet, "UNet"),
-        (SdxlComponent::ClipL, "CLIP-L"),
-        (SdxlComponent::ClipBigG, "OpenCLIP-bigG"),
-        (SdxlComponent::Vae, "VAE"),
-    ] {
-        if !found.contains(&component) {
-            return Err(CandleError::Msg(format!(
-                "sdxl LDM checkpoint is missing the {label} component"
-            )));
-        }
-    }
-    Ok(LdmComponents {
-        weights,
-        kohya_targets,
-    })
+            Ok((weights, kohya_targets))
+        },
+        |_compiled, state| Ok(state),
+        |_compiled, state| Ok(state),
+        |_compiled, state| Ok(state),
+        |_compiled, state| Ok(state),
+        |_compiled, state| Ok(state),
+        |(weights, kohya_targets), weight_plan_receipt| {
+            Ok(LdmComponents {
+                weights,
+                kohya_targets,
+                weight_plan_receipt,
+            })
+        },
+    )
 }
 
 #[cfg(test)]

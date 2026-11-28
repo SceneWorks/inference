@@ -711,7 +711,24 @@ pub fn load_transformer_var_builder(
             .map_err(|e| CandleError::Msg(format!("mochi dit: {e}")))?
     };
     let files: Vec<_> = files.into_iter().map(|path| path.canonical_path).collect();
-    candle_gen::mmap_var_builder(&files, dtype, device)
+    let source = candle_gen::gen_core::WeightsSource::Dir(dir.clone());
+    let (_receipt, vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+        &crate::weight_plan::transformer_load_plan(),
+        "transformer",
+        &source,
+        None,
+        None,
+        &candle_gen::gen_core::CancelFlag::new(),
+        &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+        |_compiled| candle_gen::mmap_var_builder(&files, dtype, device),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |v, receipt| Ok((receipt, v)),
+    )?;
+    Ok(vb)
 }
 
 #[cfg(test)]

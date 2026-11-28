@@ -37,6 +37,7 @@ pub mod memory_strategy;
 pub mod preview;
 pub mod pulid_flux;
 mod registry;
+pub mod weight_plan;
 
 pub use pulid_flux::{
     compile_pulid_plan, pulid_load_spec, PulidFlux, PulidFluxPaths, PulidFluxRequest,

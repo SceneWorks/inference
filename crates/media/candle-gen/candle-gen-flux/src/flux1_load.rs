@@ -71,13 +71,38 @@ pub(crate) fn text_encoders(
 ) -> Result<(ClipTextEncoder, T5Encoder)> {
     // CLIP-L (openai/clip-vit-large-patch14 layout) under `text_encoder/`; the candle transformer pools
     // under the `text_model.` prefix. Config is fixed for FLUX.
-    let clip_vb = mmap_vb(
-        &[root.join("text_encoder/model.safetensors")],
-        dtype,
-        device,
-        label,
+    let clip_file = root.join("text_encoder/model.safetensors");
+    if !clip_file.is_file() {
+        return Err(CandleError::Msg(format!(
+            "{label} snapshot is missing {}",
+            clip_file.display()
+        )));
+    }
+    let cancel = candle_gen::gen_core::CancelFlag::default();
+    let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    let clip_plan = crate::weight_plan::clip_load_plan();
+    let clip_src = candle_gen::gen_core::WeightsSource::File(clip_file.clone());
+    let (clip, _clip_receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+        &clip_plan,
+        "text_encoder",
+        &clip_src,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| mmap_vb(&[clip_file], dtype, device, label),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, clip_vb| {
+            Ok(ClipTextEncoder::new_bfl(
+                &ClipConfig::flux(),
+                clip_vb.pp("text_model"),
+            )?)
+        },
+        |_compiled, clip| Ok(clip),
+        |clip, receipt| Ok((clip, receipt)),
     )?;
-    let clip = ClipTextEncoder::new_bfl(&ClipConfig::flux(), clip_vb.pp("text_model"))?;
 
     // T5-XXL under `text_encoder_2/` (sharded; config.json alongside).
     let t5_dir = root.join("text_encoder_2");
@@ -103,7 +128,6 @@ pub(crate) fn text_encoders(
             )?
         }
     );
-    let t5_vb = mmap_vb(&safetensors_in(&t5_dir, label)?, dtype, device, label)?;
     if t5_cfg.is_decoder {
         return Err(CandleError::Msg(format!(
             "{label}: T5 config selects a decoder, expected an encoder"
@@ -124,7 +148,24 @@ pub(crate) fn text_encoders(
         .feed_forward_proj
         .gated
         .then_some(t5_cfg.feed_forward_proj.activation);
-    let t5 = T5Encoder::new_bfl(&cfg, t5_vb, gated_activation)?;
+    let t5_plan = crate::weight_plan::t5_load_plan();
+    let t5_src = candle_gen::gen_core::WeightsSource::Dir(t5_dir.clone());
+    let (t5, _t5_receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+        &t5_plan,
+        "text_encoder_2",
+        &t5_src,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| mmap_vb(&safetensors_in(&t5_dir, label)?, dtype, device, label),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, t5_vb| Ok(T5Encoder::new_bfl(&cfg, t5_vb, gated_activation)?),
+        |_compiled, t5| Ok(t5),
+        |t5, receipt| Ok((t5, receipt)),
+    )?;
 
     Ok((clip, t5))
 }
@@ -140,12 +181,34 @@ pub(crate) fn dit_vb(
     device: &Device,
     label: &str,
 ) -> Result<VarBuilder<'static>> {
-    mmap_vb(
-        &[root.join(variant.transformer_file())],
-        dtype,
-        device,
-        label,
-    )
+    let file = root.join(variant.transformer_file());
+    if !file.is_file() {
+        return Err(CandleError::Msg(format!(
+            "{label} snapshot is missing {}",
+            file.display()
+        )));
+    }
+    let plan = crate::weight_plan::transformer_load_plan();
+    let source = candle_gen::gen_core::WeightsSource::File(file.clone());
+    let cancel = candle_gen::gen_core::CancelFlag::default();
+    let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    let (vb, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+        &plan,
+        "transformer",
+        &source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| mmap_vb(&[file], dtype, device, label),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |vb, receipt| Ok((vb, receipt)),
+    )?;
+    Ok(vb)
 }
 
 /// Load the FLUX **AutoEncoder** VAE (`ae.safetensors` at the snapshot root) for `variant` at
@@ -159,9 +222,37 @@ pub(crate) fn vae(
     device: &Device,
     label: &str,
 ) -> Result<(AutoEncoder, VarBuilder<'static>)> {
-    let vae_vb = mmap_vb(&[root.join("ae.safetensors")], dtype, device, label)?;
-    let vae = AutoEncoder::new(&ae_config(variant), vae_vb.clone())?;
-    Ok((vae, vae_vb))
+    let file = root.join("ae.safetensors");
+    if !file.is_file() {
+        return Err(CandleError::Msg(format!(
+            "{label} snapshot is missing {}",
+            file.display()
+        )));
+    }
+    let plan = crate::weight_plan::vae_load_plan();
+    let source = candle_gen::gen_core::WeightsSource::File(file.clone());
+    let cancel = candle_gen::gen_core::CancelFlag::default();
+    let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    let (out, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+        &plan,
+        "vae",
+        &source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| mmap_vb(&[file], dtype, device, label),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vae_vb| {
+            let vae = AutoEncoder::new(&ae_config(variant), vae_vb.clone())?;
+            Ok((vae, vae_vb))
+        },
+        |_compiled, out| Ok(out),
+        |out, receipt| Ok((out, receipt)),
+    )?;
+    Ok(out)
 }
 
 /// The FLUX deterministic, launch-portable initial latent noise (sc-3673): `N(0,1)` in candle's

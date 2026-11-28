@@ -45,6 +45,7 @@ pub use sampler::{KolorsLeadingEulerDriver, KolorsLeadingEulerForward};
 mod tokenizer;
 mod training;
 mod unet;
+pub mod weight_plan;
 
 // IP-Adapter-Plus reference-image (identity) provider (sc-5488, epic 5480) — CLIP ViT-L/14-336 image
 // tokens injected into the vendored SDXL `UNet2DConditionModel` (candle-gen-sdxl) alongside the
@@ -721,6 +722,7 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::kolors_weight_plan()),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {
