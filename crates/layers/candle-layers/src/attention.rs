@@ -3168,15 +3168,11 @@ where
     let v = v.contiguous()?;
 
     let run_softmax = |scores: &Tensor| -> candle_core::Result<Tensor> {
-        if crate::op_mode::is_composable_mode() {
+        let probs = softmax(scores)?;
+        if scores.track_op() && !probs.track_op() {
             composable_softmax(scores)
         } else {
-            let probs = softmax(scores)?;
-            if scores.track_op() && !probs.track_op() {
-                composable_softmax(scores)
-            } else {
-                Ok(probs)
-            }
+            Ok(probs)
         }
     };
 
@@ -3247,15 +3243,11 @@ where
     let v = v.contiguous()?;
 
     let run_softmax = |scores: &Tensor| -> candle_core::Result<Tensor> {
-        if crate::op_mode::is_composable_mode() {
+        let probs = softmax(scores)?;
+        if scores.track_op() && !probs.track_op() {
             composable_softmax(scores)
         } else {
-            let probs = softmax(scores)?;
-            if scores.track_op() && !probs.track_op() {
-                composable_softmax(scores)
-            } else {
-                Ok(probs)
-            }
+            Ok(probs)
         }
     };
 

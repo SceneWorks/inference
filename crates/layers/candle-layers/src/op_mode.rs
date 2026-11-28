@@ -681,4 +681,153 @@ mod tests {
             Ok(())
         })
     }
+
+    #[test]
+    fn composable_mode_preserves_custom_differentiable_softmax_and_falls_back_on_nondiff(
+    ) -> candle_core::Result<()> {
+        use crate::attention::{AttentionOp, AttentionPlan};
+        use candle_core::D;
+        use candle_nn::ops::{softmax, softmax_last_dim};
+
+        let dev = Device::Cpu;
+        let (b, h, s, d) = (1usize, 2usize, 3usize, 8usize);
+        let q = Var::from_tensor(&Tensor::from_vec(
+            sample_vec(b * h * s * d, 40),
+            (b, h, s, d),
+            &dev,
+        )?)?;
+        let k = Var::from_tensor(&Tensor::from_vec(
+            sample_vec(b * h * s * d, 41),
+            (b, h, s, d),
+            &dev,
+        )?)?;
+        let v = Var::from_tensor(&Tensor::from_vec(
+            sample_vec(b * h * s * d, 42),
+            (b, h, s, d),
+            &dev,
+        )?)?;
+        let q3 = Var::from_tensor(&q.as_tensor().reshape((b * h, s, d))?)?;
+        let k3 = Var::from_tensor(&k.as_tensor().reshape((b * h, s, d))?)?;
+        let v3 = Var::from_tensor(&v.as_tensor().reshape((b * h, s, d))?)?;
+        let scale = (d as f64).powf(-0.5);
+        let plan = AttentionPlan::UNBOUNDED;
+
+        with_op_mode(OpMode::Composable, || -> candle_core::Result<()> {
+            // (a) Non-differentiable `softmax_last_dim` still falls back to `composable_softmax`
+            // and preserves gradients for both BHSD and flat SDPA.
+            let out_bhsd_nondiff = AttentionOp::attend_bhsd_materialized(
+                q.as_tensor(),
+                k.as_tensor(),
+                v.as_tensor(),
+                scale,
+                None,
+                softmax_last_dim,
+                plan,
+            )
+            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+            assert_nonzero_finite_grad("bhsd_nondiff_fallback", &out_bhsd_nondiff, &[&q, &k, &v])?;
+
+            let out_flat_nondiff = AttentionOp::attend_flat_materialized(
+                q3.as_tensor(),
+                k3.as_tensor(),
+                v3.as_tensor(),
+                scale,
+                softmax_last_dim,
+                plan,
+            )
+            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+            assert_nonzero_finite_grad(
+                "flat_nondiff_fallback",
+                &out_flat_nondiff,
+                &[&q3, &k3, &v3],
+            )?;
+
+            // (b) Custom differentiable softmax closure is invoked verbatim and its exact output
+            // (distinct temperature) is returned without falling back to `composable_softmax`.
+            let bhsd_calls = Cell::new(0usize);
+            let out_bhsd_custom = AttentionOp::attend_bhsd_materialized(
+                q.as_tensor(),
+                k.as_tensor(),
+                v.as_tensor(),
+                scale,
+                None,
+                |scores| {
+                    bhsd_calls.set(bhsd_calls.get() + 1);
+                    softmax(&(scores * 0.5)?, D::Minus1)
+                },
+                plan,
+            )
+            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+            assert_eq!(bhsd_calls.get(), 1, "custom BHSD softmax must run verbatim");
+            assert_nonzero_finite_grad("bhsd_custom_softmax", &out_bhsd_custom, &[&q, &k, &v])?;
+            let bhsd_expected = AttentionOp::attend_bhsd_materialized(
+                q.as_tensor(),
+                k.as_tensor(),
+                v.as_tensor(),
+                scale * 0.5,
+                None,
+                |scores| softmax(scores, D::Minus1),
+                plan,
+            )
+            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+            let bhsd_diff_expected = (&out_bhsd_custom - &bhsd_expected)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            let bhsd_diff_plain = (&out_bhsd_custom - &out_bhsd_nondiff)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert!(
+                bhsd_diff_expected < 1e-6,
+                "custom BHSD softmax output diverged: {bhsd_diff_expected}"
+            );
+            assert!(
+                bhsd_diff_plain > 1e-4,
+                "custom BHSD softmax should differ from unscaled fallback: {bhsd_diff_plain}"
+            );
+
+            let flat_calls = Cell::new(0usize);
+            let out_flat_custom = AttentionOp::attend_flat_materialized(
+                q3.as_tensor(),
+                k3.as_tensor(),
+                v3.as_tensor(),
+                scale,
+                |scores| {
+                    flat_calls.set(flat_calls.get() + 1);
+                    softmax(&(scores * 0.5)?, D::Minus1)
+                },
+                plan,
+            )
+            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+            assert_eq!(flat_calls.get(), 1, "custom flat softmax must run verbatim");
+            assert_nonzero_finite_grad("flat_custom_softmax", &out_flat_custom, &[&q3, &k3, &v3])?;
+            let flat_expected = AttentionOp::attend_flat_materialized(
+                q3.as_tensor(),
+                k3.as_tensor(),
+                v3.as_tensor(),
+                scale * 0.5,
+                |scores| softmax(scores, D::Minus1),
+                plan,
+            )
+            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+            let flat_diff_expected = (&out_flat_custom - &flat_expected)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            let flat_diff_plain = (&out_flat_custom - &out_flat_nondiff)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert!(
+                flat_diff_expected < 1e-6,
+                "custom flat softmax output diverged: {flat_diff_expected}"
+            );
+            assert!(
+                flat_diff_plain > 1e-4,
+                "custom flat softmax should differ from unscaled fallback: {flat_diff_plain}"
+            );
+            Ok(())
+        })
+    }
 }
