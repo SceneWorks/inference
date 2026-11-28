@@ -14,7 +14,8 @@ from scripts.ci import scail2_plural_fit as runner
 from scripts.ci.scail_plural import contract as c
 
 
-def native(backend, count):
+def native(backend, count, artifact=None):
+    files = (artifact or c.ARTIFACTS[backend]).files
     size = (2 * count + 90) * 832 * 480 * 3
     digest = hashlib.sha256(b"scail2-plural-weights-v1")
     for n in (
@@ -25,13 +26,13 @@ def native(backend, count):
         "clip.safetensors",
         "vae.safetensors",
     ):
-        digest.update(bytes.fromhex(c.FILES[n][1]))
+        digest.update(bytes.fromhex(files[n][1]))
     return {
         "schema": 1,
         "backend": backend,
         "count": count,
         "pid": 31,
-        "files": [{"name": n, "sha256": v[1]} for n, v in c.FILES.items()],
+        "files": [{"name": n, "sha256": v[1]} for n, v in files.items()],
         "axes": {
             "backend": "mlx" if backend == "mlx" else "cuda",
             "artifact_tier": "q4",
@@ -107,7 +108,7 @@ class PluralQualification(unittest.TestCase):
             plan = runner.plan("candle-cuda", selected, "head")
             self.assertEqual(plan, dict(previous, request=selected, cuda_completion="supervisor-owned-windows-job",
                 fixture_module_sha256=hashlib.sha256(runner.source("candle-cuda", c.GPU0).encode()).hexdigest()))
-            self.assertEqual(previous["fixture_module_sha256"], "ea14d6259e4c2bfc903c69bb34178f413585e91eeeec48649d78d6a67377a67c")
+            self.assertEqual(previous["fixture_module_sha256"], "757a0938be6355b539ffd91474c48c30ebd95d274ebbdca8318d78fb97185f04")
             self.assertEqual(selected["policy"], dict(request["policy"], cudaDeviceUuid=c.GPU0))
             self.assertEqual(previous["request"]["policy"]["cudaDeviceUuid"], c.GPU)
             self.assertNotEqual(c.digest_json(plan), c.digest_json(previous))
@@ -326,29 +327,71 @@ class PluralQualification(unittest.TestCase):
                         c.validate_native(bad, backend, count)
 
     def test_stage_binds_six_complete_checked_files(self):
-        files = [
-            {"path": "q4/" + n, "bytes": v[0], "kind": "lfs_sha256", "digest": v[1]}
-            for n, v in c.FILES.items()
-        ]
-        files[1].update(kind="git_blob_sha1", digest="2f1647f3edc2ec8d1c9660f3910a91f45d06a675")
-        root = Path("cache/q4")
-        stage = dict(
-            repository=c.REPO,
-            revision=c.REV,
-            subfolder="q4",
-            path=str(root),
-            status="hub_content_verified",
-            files=files,
-        )
-        c.validate_stage(stage, root)
-        for bad in [
-            dict(stage, revision="0" * 40),
-            dict(stage, files=files[:-1]),
-            dict(stage, files=files[::-1]),
-            dict(stage, files=[dict(files[0], bytes=1), *files[1:]]),
-        ]:
+        blobs = {"mlx": "2f1647f3edc2ec8d1c9660f3910a91f45d06a675",
+                 "candle-cuda": "d197ec3a8451d6b34e043833c51e914790984b64"}
+        for backend, artifact in c.ARTIFACTS.items():
+            files = [
+                {"path": "q4/" + n, "bytes": v[0], "kind": "lfs_sha256", "digest": v[1]}
+                for n, v in artifact.files.items()
+            ]
+            files[1].update(kind="git_blob_sha1", digest=blobs[backend])
+            root = Path("cache/q4")
+            stage = dict(
+                repository=artifact.repository,
+                revision=artifact.revision,
+                subfolder="q4",
+                path=str(root),
+                status="hub_content_verified",
+                files=files,
+            )
+            c.validate_stage(stage, root, backend)
+            other = "mlx" if backend == "candle-cuda" else "candle-cuda"
+            for bad in [
+                dict(stage, revision="0" * 40),
+                dict(stage, repository=c.ARTIFACTS[other].repository, revision=c.ARTIFACTS[other].revision),
+                dict(stage, files=files[:-1]),
+                dict(stage, files=files[::-1]),
+                dict(stage, files=[dict(files[0], bytes=1), *files[1:]]),
+                dict(stage, files=[files[0], dict(files[1], digest=blobs[other]), *files[2:]]),
+            ]:
+                with self.subTest(backend=backend), self.assertRaises(ValueError):
+                    c.validate_stage(bad, root, backend)
+
+    def test_each_lane_measures_exactly_the_artifact_its_platform_installs(self):
+        # macOS installs the MLX q4 tier; Windows/Linux CUDA install the Candle GGML twin (SW-7285).
+        self.assertEqual(c.ARTIFACTS["mlx"].pin(), {"repository": "SceneWorks/scail2-mlx",
+                         "revision": "ce88cfdb1008f395e9c820e525e6db7b6695f7b3", "subfolder": "q4"})
+        self.assertEqual(c.ARTIFACTS["candle-cuda"].pin(), {"repository": "SceneWorks/scail2-candle",
+                         "revision": "b091ec1e6b8e528b55707d4dc88c4f49a4c1ae6e", "subfolder": "q4"})
+        self.assertEqual(set(c.ARTIFACTS), set(c.COUNTS))
+        mlx, twin = c.ARTIFACTS["mlx"].files, c.ARTIFACTS["candle-cuda"].files
+        self.assertEqual(list(mlx), list(twin))
+        self.assertEqual({n for n in mlx if mlx[n] != twin[n]}, {"config.json", "dit.safetensors"})
+        for backend, artifact in c.ARTIFACTS.items():
+            # The SceneWorks artifact inventory digest (scripts/hash-artifact-inventory.mjs).
+            inventory = hashlib.sha256()
+            for name, (size, digest) in sorted(artifact.files.items()):
+                inventory.update(b"\0".join([name.encode(), str(size).encode(), digest.encode()]) + b"\n")
+            self.assertEqual(artifact.inventory, inventory.hexdigest())
+            with patch.object(runner.proof, "repository_identity", return_value={"tree": "tree", "revision": "head"}):
+                plan = runner.plan(backend, {"selection": c.SELECTION, "policy": c.policy(backend)}, "head")
+            self.assertEqual(plan["hub_snapshots"], {c.SLOT: artifact.pin()})
+            self.assertEqual((plan["inventory_sha256"], plan["files"]), (artifact.inventory, artifact.files))
+            self.assertIs(c.archived_artifact(json.loads(json.dumps(plan))), artifact)
+            source = runner.source(backend)
+            for name, (_, digest) in artifact.files.items():
+                self.assertIn(f'("{name}","{digest}")', source)
+            other = c.ARTIFACTS["mlx" if backend == "candle-cuda" else "candle-cuda"]
+            self.assertNotIn(other.files["dit.safetensors"][1], source)
+            count = c.COUNTS[backend][0]
+            c.validate_native(native(backend, count), backend, count)
             with self.assertRaises(ValueError):
-                c.validate_stage(bad, root)
+                c.validate_native(native(backend, count, other), backend, count)
+            # A sealed archive replays against the artifact it measured, never the lane's current one.
+            c.validate_native(native(backend, count, other), backend, count, other)
+        with self.assertRaises(ValueError):
+            c.archived_artifact({"hub_snapshots": {c.SLOT: c.MLX_Q4.pin()}, "inventory_sha256": c.CANDLE_Q4.inventory,
+                                 "files": c.MLX_Q4.files})
 
     def test_one_same_tick_retry_retains_fresh_data_only(self):
         from scripts.ci import wddm_process_memory as w

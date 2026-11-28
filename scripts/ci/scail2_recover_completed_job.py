@@ -36,9 +36,11 @@ def replay_files(dest, policy):
     if record["accepted"] is not False or record["body"] != body or guard.get("owned_completion") is not None:
         raise ValueError("original native body or expected historical supervision changed")
     args = (native, guard, pool, receipt["adapter"], receipt["hardware"], "candle-cuda", 6, policy, original["head"])
+    # The archive measured the artifact its sealed plan names (the pre-SW-7285 MLX q4 tier).
+    artifact = c.archived_artifact(original)
     runner.require_release(claim, "candle-cuda", receipt["hardware"], policy)
     try:
-        runner.measured_outcome(*args)
+        runner.measured_outcome(*args, artifact=artifact)
     except ValueError as exc:
         if str(exc) != FAILURE:
             raise
@@ -47,7 +49,7 @@ def replay_files(dest, policy):
     # At this immutable source, run_guarded can return its successful RunResult
     # only after child.poll() is zero AND Job.members() is empty. The archive
     # has the actual successful return; no synthetic owned-zero sample is added.
-    result = runner.measured_outcome(*args, completed_job=(claim, "archived-supervisor-return"))
+    result = runner.measured_outcome(*args, completed_job=(claim, "archived-supervisor-return"), artifact=artifact)
     if not result["accepted"] or "cuda_completed_job" not in result["candidate_row_pending_physical_review"]:
         raise ValueError("completed Job could not independently qualify the source measurements")
     return dict(schema="scail2-quiet-gpu0-six-recovery-v1", capture=c.RECOVERED_SIX, references=6,

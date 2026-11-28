@@ -44,12 +44,13 @@ def source(backend, cuda_uuid=None):
         .replace("@RECORD_CUDA_DEVICE@", '    let mut result = result;\n    result["cuda_device"] = cuda_device;\n' if gpu0 else "")
         .replace("@BACKEND@", shim)
         .replace("@CARRIERS@", json.dumps(c.CARRIERS, separators=(",", ":")))
-        .replace("@PINS@", ",\n".join(f'("{n}","{d}")' for n, (_, d) in c.FILES.items()))
+        .replace("@PINS@", ",\n".join(f'("{n}","{d}")' for n, (_, d) in c.ARTIFACTS[backend].files.items()))
     ) + ((directory / "cuda_identity.rs.in").read_text(encoding="utf-8") if gpu0 else "")
 
 
 def plan(backend, request, head):
     identity = proof.repository_identity(head)
+    artifact = c.ARTIFACTS[backend]
     devices = (*c.CUDA_INDICES, None) if backend == "candle-cuda" else (None,)
     continuation = (backend == "candle-cuda" and c.digest_json(request) == c.digest_json(
         {"selection": c.SELECTION, "policy": c.policy(backend, cuda_uuid=c.GPU0), "continuation": c.CONTINUATION}))
@@ -75,11 +76,11 @@ def plan(backend, request, head):
         **({"cuda_card_selection": CARD_SELECTION_RULE}
            if backend == "candle-cuda" and "cudaDeviceUuid" not in request["policy"] else {}),
         "asset_setup": "hub-snapshots",
-        "hub_snapshots": {c.SLOT: {"repository": c.REPO, "revision": c.REV, "subfolder": "q4"}},
+        "hub_snapshots": {c.SLOT: artifact.pin()},
         "fixture_module_sha256": hashlib.sha256(source(backend, request["policy"].get(
             "cudaDeviceUuid", c.ANY_CARD if backend == "candle-cuda" else None)).encode()).hexdigest(),
-        "inventory_sha256": c.INVENTORY,
-        "files": c.FILES,
+        "inventory_sha256": artifact.inventory,
+        "files": artifact.files,
         "case": row(backend),
     }
 
@@ -208,7 +209,7 @@ def build(work, contract, policy):
 
 
 def measured_outcome(native, guard, pool, adapter, hw, backend, count, approved, head, *, completed_job=None, fresh_cuda=False,
-                     card_free=False):
+                     card_free=False, artifact=None):
     if fresh_cuda and (completed_job is None or completed_job[1] != "owned-job-completion"):
         raise ValueError("fresh GPU 0 qualification requires the supervised Windows Job")
     if completed_job is not None:
@@ -227,7 +228,8 @@ def measured_outcome(native, guard, pool, adapter, hw, backend, count, approved,
         elif not (basis == "archived-supervisor-return" and count == 6 and head == c.RECOVERED_SIX["inference_revision"]):
             raise ValueError("unexpected completed Job evidence source")
     try:
-        candidate = c.measured_row(native, guard, pool, adapter, hw, backend, count, approved, head, completed_job=completed_job, fresh_cuda=fresh_cuda)
+        candidate = c.measured_row(native, guard, pool, adapter, hw, backend, count, approved, head, completed_job=completed_job,
+                                   fresh_cuda=fresh_cuda, artifact=artifact)
     except c.IncompleteWddmSamples:
         return {"accepted": False, "telemetry_failure": "incomplete_wddm_samples"}
     return {"accepted": True, "candidate_row_pending_physical_review": candidate}
@@ -362,7 +364,7 @@ def execute(args, contract):
             "snapshots"
         ][c.SLOT]
         snapshot = Path(os.environ[c.SLOT])
-        c.validate_stage(stage, snapshot)
+        c.validate_stage(stage, snapshot, backend)
         receipt["stage"] = stage
         # The build never touches a GPU; a card-free campaign builds before choosing its card so
         # the selection and the first claim share one admission window.
