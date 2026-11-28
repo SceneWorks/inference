@@ -20,6 +20,7 @@ from scripts.ci import krea_phase_tier1_fixture as krea
 from scripts.ci import ltx_adapter_tier1_fixture as ltx
 from scripts.ci import model_inference_proofs as proof
 from scripts.ci import wan_adapter_tier1_fixture as wan
+from scripts.ci.dev_host_layout import is_job_parent
 from scripts.ci import z_image_tier1_fixture as z_image
 from scripts.ci.flux1_pair.fixture import sha
 from scripts.ci.model_proof_resources import execution_claim
@@ -180,9 +181,10 @@ def attempt_identity(env):
 def attempt_work_root(env, backend):
     if backend != "candle-cuda":
         return Path(env["RUNNER_TEMP"])
-    parent = Path(env["DEV_HOST_ROOT"]) / "t"
+    dev_host = Path(env["DEV_HOST_ROOT"])
     root = Path(env["DEV_HOST_JOB_ROOT"])
-    if not parent.is_absolute() or root.parent != parent or not re.fullmatch(r"[0-9a-f]{8}", root.name):
+    parent = root.parent
+    if not dev_host.is_absolute() or not is_job_parent(dev_host, parent) or not re.fullmatch(r"[0-9a-f]{8}", root.name):
         raise ValueError("Windows SGA proof requires the registered dev-host job directory")
     proof.unlinked_path(root, parent)
     owner_path = bounded_owned_file(root / ".actions-owner.json", root, 4096)
