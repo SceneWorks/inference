@@ -240,12 +240,14 @@ test('job-work cleanup accepts both dev-host layouts and refuses other parents',
   assert.equal(await check('D:\\dev-host\\hosts\\t'), 'no');
   assert.equal(await check('D:\\dev-host\\other\\h\\t'), 'no');
   assert.equal(await check('D:\\dev-host\\hosts\\h\\x'), 'no');
+  assert.equal(await check('D:\\dev-host\\hosts\\h\\sub\\t'), 'no');
   assert.equal(await check('D:\\elsewhere\\t'), 'no');
 });
 
 test('dev-host setup binds a fresh invocation, preserves Cargo consumers and keeps downloads on E', { skip: process.platform !== 'win32' }, async t => {
-  const managed = process.env.DEV_HOST_ROOT && join(process.env.DEV_HOST_ROOT, 't');
-  const base = managed && existsSync(managed) ? managed : process.env.RUNNER_TEMP || tmpdir();
+  // dev-host before 0.2.0 keeps job folders in <root>\\t; 0.2.0 and later in <root>\\hosts\\<host>\\t.
+  const managed = process.env.DEV_HOST_ROOT && [join(process.env.DEV_HOST_ROOT, 't'), join(process.env.DEV_HOST_ROOT, 'hosts', process.env.COMPUTERNAME ?? '', 't')].find(dir => existsSync(dir));
+  const base = managed || process.env.RUNNER_TEMP || tmpdir();
   if (!/^D:[\\/]/i.test(base)) { t.skip('A D: fixture directory is required for the Windows host storage policy'); return; }
   const root = await fixture(t, base), work = join(root, 't/1234abcd'), binary = join(root, 'dev-host.exe');
   await mkdir(work, { recursive: true }); await writeFile(binary, 'fixture');
@@ -266,6 +268,17 @@ test('dev-host setup binds a fresh invocation, preserves Cargo consumers and kee
   const giving = tmp => async (_binary, args) => ({ stdout: args[0] === '--version' ? 'dev-host 0.3.1' : args[0] === 'check' ? 'ok' : `TMPDIR=${tmp}\n` });
   assert.equal((await prepareDevHost(env, { run: giving(hostedWork), nonce: 'hosted' })).DEV_HOST_JOB_ROOT, hostedWork);
   await assert.rejects(prepareDevHost(env, { run: giving(strayWork), nonce: 'stray' }), /unexpected job temp directory/);
+});
+
+test('post-job cleanup checks each job folder against its own t/ parent in both layouts', { skip: process.platform !== 'win32' }, async t => {
+  const root = await fixture(t);
+  for (const work of [join(root, 't', '1234abcd'), join(root, 'hosts', 'HOST', 't', '2345abcd')]) {
+    await mkdir(work, { recursive: true });
+    const calls = [];
+    await main({ RUNNER_ENVIRONMENT: 'self-hosted', GITHUB_WORKSPACE: root, STATE_registered: 'true', STATE_dev_host_root: work, DEV_HOST_ROOT: root, DEV_HOST_WORK_UPLOADS_COMPLETE: 'true' },
+      { storage: async (...args) => { calls.push(args); return { status: 'skipped' }; } });
+    assert.deepEqual(calls.filter(call => call[0] === 'job-work'), [['job-work', work, dirname(work)]]);
+  }
 });
 
 test('failed or unconfirmed publication preserves owned job work', { skip: process.platform !== 'win32' }, async t => {
