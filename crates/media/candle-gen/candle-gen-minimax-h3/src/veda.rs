@@ -296,7 +296,8 @@ impl VedaRuntime {
                         }
                         Err(CandleError::Canceled) => return Err(CandleError::Canceled),
                         Err(e) => {
-                            *self.failure.borrow_mut() = Some(format!("Veda execution failed: {e}"));
+                            *self.failure.borrow_mut() =
+                                Some(format!("Veda execution failed: {e}"));
                             // Failed before any sparse call (e.g. the first-use self-test): no call
                             // ever executed under the chosen plan, so none is reported.
                             let mut r = self.report.borrow_mut();

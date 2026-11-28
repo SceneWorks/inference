@@ -2175,7 +2175,7 @@ impl NaDiffusionDecoder {
                         Some(acc) => add(&acc, &placed)?,
                     });
                     if let Some(acc) = accumulator.as_ref() {
-                        mlx_gen::exec_policy::materialize(&acc)?;
+                        mlx_gen::exec_policy::materialize(acc)?;
                     }
 
                     for (axis, (interval, mask_1d)) in [(*t_px, &mt), (*h_px, &mh), (*w_px, &mw)]

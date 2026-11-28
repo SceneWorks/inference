@@ -2610,6 +2610,7 @@ impl AttentionOp {
             record_attention_path(AttentionKernel::Budgeted(refusal));
         }
         let (b, h, sq, _) = q.dims4()?;
+        let (k, v) = expand_kv_bhsd_if_grouped(q, k, v)?;
         let sk = k.dim(2)?;
         let k_t = k.transpose(2, 3)?.to_dtype(DType::F32)?;
         let v = v.contiguous()?;
@@ -2719,6 +2720,7 @@ impl AttentionOp {
     /// `f32` value product and normalization, cast back to `v.dtype()`.
     pub fn attend_bhsd_bf16_rounded(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
         let composable = crate::op_mode::any_composable(&[q, k, v]);
+        let (k, v) = expand_kv_bhsd_if_grouped(q, k, v)?;
         let q = q.to_dtype(DType::F32)?.contiguous()?;
         let k_t = k.to_dtype(DType::F32)?.contiguous()?.transpose(2, 3)?;
         let scores = (q.matmul(&k_t)? / (q.dim(3)? as f64).sqrt())?;
@@ -3147,6 +3149,29 @@ fn materialize_mask_bhsd(q: &Tensor, k: &Tensor, mask: AttnMask<'_>) -> Result<O
     }
 }
 
+/// Expand grouped-query `[B, H_kv, Sk, D]` K/V operands to `[B, H_q, Sk, D]` before entering
+/// materialized `q.matmul(&k_t)` paths that require equal head counts. FlashAttention and LLM
+/// GQA paths handle unexpanded K/V natively and skip this helper.
+fn expand_kv_bhsd_if_grouped(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+) -> candle_core::Result<(Tensor, Tensor)> {
+    let (_b, qh, _sq, _dq) = q.dims4()?;
+    let (_bk, kh, _sk, _dk) = k.dims4()?;
+    let (_bv, vh, _sv, _dv) = v.dims4()?;
+    if kh == qh && vh == qh {
+        return Ok((k.clone(), v.clone()));
+    }
+    if kh == 0 || vh != kh || !qh.is_multiple_of(kh) {
+        candle_core::bail!(
+            "attention: incompatible grouped-query head counts q_heads={qh}, k_heads={kh}, v_heads={vh}"
+        );
+    }
+    let groups = qh / kh;
+    Ok((repeat_kv(k, groups)?, repeat_kv(v, groups)?))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sdpa_bhsd_impl<E>(
     q: &Tensor,
@@ -3162,6 +3187,7 @@ where
     E: From<candle_core::Error>,
 {
     let (b, h, sq, _d) = q.dims4()?;
+    let (k, v) = expand_kv_bhsd_if_grouped(q, k, v)?;
     let sk = k.dim(2)?;
     let q = q.contiguous()?;
     let k_t = k.transpose(2, 3)?.contiguous()?;
@@ -3271,4 +3297,66 @@ where
     }
     chunk_probe::record_chunk_count(blocks.len());
     Ok(Tensor::cat(&blocks, 1)?)
+}
+
+#[cfg(test)]
+mod gqa_fallback_tests {
+    use super::*;
+    use candle_core::Device;
+
+    #[test]
+    fn attend_dense_cpu_fallback_handles_grouped_kv_heads() {
+        let dev = Device::Cpu;
+        let q = Tensor::from_vec(
+            (0..(4 * 3 * 8))
+                .map(|i| ((i * 7 % 29) as f32 - 14.0) / 16.0)
+                .collect::<Vec<_>>(),
+            (1, 4, 3, 8),
+            &dev,
+        )
+        .unwrap();
+        let k = Tensor::from_vec(
+            (0..(2 * 3 * 8))
+                .map(|i| ((i * 11 % 31) as f32 - 15.0) / 16.0)
+                .collect::<Vec<_>>(),
+            (1, 2, 3, 8),
+            &dev,
+        )
+        .unwrap();
+        let v = Tensor::from_vec(
+            (0..(2 * 3 * 8))
+                .map(|i| ((i * 13 % 37) as f32 - 18.0) / 16.0)
+                .collect::<Vec<_>>(),
+            (1, 2, 3, 8),
+            &dev,
+        )
+        .unwrap();
+
+        let grouped = AttentionOp::attend(AttnInputs::new(&q, &k, &v), AttnPolicy::dense())
+            .expect("GQA dense CPU fallback must succeed");
+        assert_eq!(grouped.dims(), &[1, 4, 3, 8]);
+
+        let k_exp = repeat_kv(&k, 2).unwrap();
+        let v_exp = repeat_kv(&v, 2).unwrap();
+        let expanded =
+            AttentionOp::attend(AttnInputs::new(&q, &k_exp, &v_exp), AttnPolicy::dense()).unwrap();
+        let max_diff = (grouped - expanded)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert_eq!(max_diff, 0.0, "GQA CPU fallback must match expanded K/V");
+
+        // Incompatible head count (4 % 3 != 0) must return a clear error.
+        let bad_k = Tensor::zeros((1, 3, 3, 8), DType::F32, &dev).unwrap();
+        let bad_v = Tensor::zeros((1, 3, 3, 8), DType::F32, &dev).unwrap();
+        assert!(
+            AttentionOp::attend(AttnInputs::new(&q, &bad_k, &bad_v), AttnPolicy::dense()).is_err()
+        );
+    }
 }

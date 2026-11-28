@@ -1,7 +1,7 @@
 //! `AdaLayerNormContinuous` (FLUX-style): affine-less LayerNorm scaled/shifted by a conditioning
 //! projection. `linear(silu(c))` → `[scale | shift]`; `x = norm(x)·(1+scale) + shift`. The fork's
 //! linear is **bias-less** (`bias=False`); the diffusers checkpoint ships a `linear.bias` but the
-//! fork ignores it. The Linear is an [`AdaptableLinear`] (Q8-quantizable).
+//! fork ignores it. The Linear is an `AdaptableLinear` (Q8-quantizable).
 
 use mlx_rs::Array;
 

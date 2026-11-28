@@ -546,33 +546,29 @@ impl Attention {
         context: &Tensor,
         rope: Option<(&Tensor, &Tensor)>,
     ) -> Result<Tensor> {
+        let Some(pack) = &self.projection_pack else {
+            let kv = self.prepare_kv_impl(context, false)?;
+            return self.forward_prepared_impl(hidden, &kv, rope, false);
+        };
         let (b, s, _) = hidden.dims3()?;
         let s_kv = context.dim(1)?;
-        let (q, k, v) = match &self.projection_pack {
-            Some(pack) if pack.widths().len() == 3 => {
-                if hidden.id() != context.id() {
-                    candle_gen::candle_core::bail!(
-                        "Wan self-attention pack requires identical Q/K/V input"
-                    );
-                }
-                let values = pack.forward_adapt(hidden, &[&self.to_q, &self.to_k, &self.to_v])?;
-                candle_gen::train::profile::cohort_reuse("wan:actual-frozen-projection-pack");
-                (values[0].clone(), values[1].clone(), values[2].clone())
+        let (q, k, v) = if pack.widths().len() == 3 {
+            if hidden.id() != context.id() {
+                candle_gen::candle_core::bail!(
+                    "Wan self-attention pack requires identical Q/K/V input"
+                );
             }
-            Some(pack) => {
-                let values = pack.forward_adapt(context, &[&self.to_k, &self.to_v])?;
-                candle_gen::train::profile::cohort_reuse("wan:actual-frozen-projection-pack");
-                (
-                    self.to_q.forward(hidden)?,
-                    values[0].clone(),
-                    values[1].clone(),
-                )
-            }
-            None => (
+            let values = pack.forward_adapt(hidden, &[&self.to_q, &self.to_k, &self.to_v])?;
+            candle_gen::train::profile::cohort_reuse("wan:actual-frozen-projection-pack");
+            (values[0].clone(), values[1].clone(), values[2].clone())
+        } else {
+            let values = pack.forward_adapt(context, &[&self.to_k, &self.to_v])?;
+            candle_gen::train::profile::cohort_reuse("wan:actual-frozen-projection-pack");
+            (
                 self.to_q.forward(hidden)?,
-                self.to_k.forward(context)?,
-                self.to_v.forward(context)?,
-            ),
+                values[0].clone(),
+                values[1].clone(),
+            )
         };
         let q = rms(&q, &self.norm_q, self.eps)?;
         let k = rms(&k, &self.norm_k, self.eps)?;

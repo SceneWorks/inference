@@ -357,11 +357,13 @@ mod tests {
 
     #[test]
     fn capabilities_capture_backend_differences() {
-        assert!(ExecCapabilities::MLX.lazy_graph);
-        assert!(ExecCapabilities::MLX.supports_async_eval);
-        assert!(ExecCapabilities::MLX.supports_compile_fuse);
-        assert!(ExecCapabilities::MLX.requires_pending_load_barrier);
-        assert!(!ExecCapabilities::MLX.requires_device_sync_on_drop);
+        const {
+            assert!(ExecCapabilities::MLX.lazy_graph);
+            assert!(ExecCapabilities::MLX.supports_async_eval);
+            assert!(ExecCapabilities::MLX.supports_compile_fuse);
+            assert!(ExecCapabilities::MLX.requires_pending_load_barrier);
+            assert!(!ExecCapabilities::MLX.requires_device_sync_on_drop);
+        }
 
         let cuda = ExecCapabilities::candle(true);
         assert!(!cuda.lazy_graph);

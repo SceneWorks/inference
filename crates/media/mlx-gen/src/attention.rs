@@ -23,7 +23,7 @@
 //! of the other rows, so running the attention over blocks of query rows leaves each query's complete
 //! key/value domain intact while bounding the per-call attention scratch to `chunk_rows × Sk` scores
 //! instead of `Sq × Sk`. Precision, schedule, seed, conditioning, and the output contract are
-//! untouched: the same [`scaled_dot_product_attention`] is called with the same `scale`, the same
+//! untouched: the same `scaled_dot_product_attention` is called with the same `scale`, the same
 //! dtypes, and the same k/v.
 //!
 //! ## What this bounds on MLX — measured (SC-15615)

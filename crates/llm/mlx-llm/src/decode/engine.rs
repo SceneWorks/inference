@@ -1571,7 +1571,7 @@ impl SpeculativeRun {
 /// The token-at-a-time loop ([`NoProposer`]) is **pipelined** when the draws are device-resident
 /// and independent of the host: no constraint, and a sampler that does not read the history
 /// ([`TokenSampler::reads_history`]). Step `t + 1`'s forward and draw are enqueued on step `t`'s
-/// unevaluated token and handed to the device ([`async_eval`]) *before* step `t`'s id is read back,
+/// unevaluated token and handed to the device (`async_eval`) *before* step `t`'s id is read back,
 /// so the device computes the next step while the host commits this one. The look-ahead is never
 /// enqueued past the budget; when step `t` ends the run (a stop token, the caller's stop predicate,
 /// a cancel) the already-enqueued step `t + 1` is discarded unread — never emitted — and counted
@@ -2599,7 +2599,7 @@ thread_local! {
     static TOKEN_DISPATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Hand a drawn, device-resident token to the device ([`async_eval`]) so it is computed before
+/// Hand a drawn, device-resident token to the device (`async_eval`) so it is computed before
 /// any later step enqueued behind it — the read-back then waits for this token only, never for the
 /// step enqueued after it. Counted ([`token_dispatches`]) so the order is observable.
 fn dispatch_token(id: &Array) -> Result<()> {

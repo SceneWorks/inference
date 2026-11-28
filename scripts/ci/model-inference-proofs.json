@@ -324119,5 +324119,59 @@
       "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/transformer.rs::transformer::tests::m4_unified_graph_two_step_update_and_resume_parity",
       "requirements": []
     }
+  },
+  {
+    "package": "candle-layers",
+    "target": "candle_layers",
+    "target_kind": "lib",
+    "fqn": "op_mode::tests::composable_mode_differentiates_learned_adaln_and_adapt_linear",
+    "source": "crates/layers/candle-layers/src/op_mode.rs",
+    "cargo_target_metadata": {
+      "name": "candle_layers",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU synthetic AdaLayerNormZero/Continuous/Single + AdaptLinear trainable LoRA/LoKr composable backward fixture; crates/layers/candle-layers/src/op_mode.rs::op_mode::tests::composable_mode_differentiates_learned_adaln_and_adapt_linear",
+    "configuration_source": "crates/layers/candle-layers/src/op_mode.rs::op_mode::tests::composable_mode_differentiates_learned_adaln_and_adapt_linear",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/layers/candle-layers/src/op_mode.rs::op_mode::tests::composable_mode_differentiates_learned_adaln_and_adapt_linear/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/layers/candle-layers/src/op_mode.rs::op_mode::tests::composable_mode_differentiates_learned_adaln_and_adapt_linear",
+      "requirements": []
+    }
   }
 ]

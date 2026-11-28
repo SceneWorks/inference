@@ -202,10 +202,8 @@ mod tests {
     fn composable_mode_differentiates_norms_adaln_and_mlps() -> candle_core::Result<()> {
         use crate::adaln::{
             adaln, adaln_chain, adaln_chain_scale_only, adaln_scale_only, gated, layer_adaln,
-            modulate, rms_adaln, scale_shift, AdaLayerNormContinuous, AdaLayerNormSingle,
-            AdaLayerNormZero, AdaLn, AdaLnChain,
+            modulate, rms_adaln, scale_shift, AdaLn, AdaLnChain,
         };
-        use crate::adapt::AdaptLinear;
         use crate::mlp::{apply_activation, geglu, geglu_exact, swiglu, ActivationKind};
         use crate::norm::{
             group_norm, layer_norm, layer_norm_no_affine, rms_norm, rms_norm_cast_before_weight,
@@ -370,7 +368,45 @@ mod tests {
                 &[&x, &w, &scale],
             )?;
 
-            let emb = Var::from_tensor(&Tensor::from_vec(sample_vec(8, 10), (1, 8), &dev)?)?;
+            // MLPs & activations (pure stateless math ops)
+            for kind in [
+                ActivationKind::Silu,
+                ActivationKind::GeluTanh,
+                ActivationKind::GeluExact,
+                ActivationKind::GeluQuick,
+            ] {
+                assert_nonzero_finite_grad(
+                    "apply_activation",
+                    &apply_activation(x.as_tensor(), kind)?,
+                    &[&x],
+                )?;
+            }
+            assert_nonzero_finite_grad(
+                "swiglu",
+                &swiglu(x.as_tensor(), r.as_tensor())?,
+                &[&x, &r],
+            )?;
+            assert_nonzero_finite_grad("geglu", &geglu(x.as_tensor(), r.as_tensor())?, &[&x, &r])?;
+            assert_nonzero_finite_grad(
+                "geglu_exact",
+                &geglu_exact(x.as_tensor(), r.as_tensor())?,
+                &[&x, &r],
+            )?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn composable_mode_differentiates_learned_adaln_and_adapt_linear() -> candle_core::Result<()> {
+        use crate::adaln::{AdaLayerNormContinuous, AdaLayerNormSingle, AdaLayerNormZero};
+        use crate::adapt::AdaptLinear;
+
+        let dev = Device::Cpu;
+        let x = Var::from_tensor(&Tensor::from_vec(sample_vec(16, 1), (1, 2, 8), &dev)?)?;
+        let emb = Var::from_tensor(&Tensor::from_vec(sample_vec(8, 10), (1, 8), &dev)?)?;
+
+        with_op_mode(OpMode::Composable, || -> candle_core::Result<()> {
             let w_six = Tensor::from_vec(sample_vec(48 * 8, 11), (48, 8), &dev)?;
             let zero_mod = AdaLayerNormZero::new(
                 AdaptLinear::from_dense(candle_nn::Linear::new(w_six, None), 8, 48),
@@ -405,31 +441,6 @@ mod tests {
                 &[&emb],
             )?;
 
-            // MLPs & activations
-            for kind in [
-                ActivationKind::Silu,
-                ActivationKind::GeluTanh,
-                ActivationKind::GeluExact,
-                ActivationKind::GeluQuick,
-            ] {
-                assert_nonzero_finite_grad(
-                    "apply_activation",
-                    &apply_activation(x.as_tensor(), kind)?,
-                    &[&x],
-                )?;
-            }
-            assert_nonzero_finite_grad(
-                "swiglu",
-                &swiglu(x.as_tensor(), r.as_tensor())?,
-                &[&x, &r],
-            )?;
-            assert_nonzero_finite_grad("geglu", &geglu(x.as_tensor(), r.as_tensor())?, &[&x, &r])?;
-            assert_nonzero_finite_grad(
-                "geglu_exact",
-                &geglu_exact(x.as_tensor(), r.as_tensor())?,
-                &[&x, &r],
-            )?;
-
             // AdaptLinear with trainable LoRA + LoKr leaves
             let base_w = Tensor::from_vec(sample_vec(8 * 8, 13), (8, 8), &dev)?;
             let mut lin = AdaptLinear::from_dense(candle_nn::Linear::new(base_w, None), 8, 8);
@@ -457,7 +468,12 @@ mod tests {
                 &[&x, &lora_down, &lora_up, &lokr_w1, &lokr_w2],
             )?;
             Ok(())
-        })
+        })?;
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "MODEL_INFERENCE_BODY_COMPLETED op_mode::tests::composable_mode_differentiates_learned_adaln_and_adapt_linear"
+        );
+        Ok(())
     }
 
     #[test]

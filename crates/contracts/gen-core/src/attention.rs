@@ -309,7 +309,7 @@ impl Default for AttnPolicy<'static> {
 ///
 /// - [`AttnScale::Default`] returns `head_dim^(-0.5)` (`1.0 / (head_dim as f32).sqrt()`), or
 ///   `1.0` if `head_dim == 0` so degenerate shapes never produce `+inf`.
-/// - [`AttnScale::Explicit(s)`] returns `s` verbatim.
+/// - [`AttnScale::Explicit`] returns `s` verbatim.
 /// - [`AttnScale::Unscaled`] returns `1.0`.
 #[inline]
 pub fn effective_scale(head_dim: usize, scale: AttnScale) -> f32 {

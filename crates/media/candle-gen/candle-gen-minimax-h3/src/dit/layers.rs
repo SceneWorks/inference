@@ -659,19 +659,22 @@ impl DitAttention {
         let (h, d) = (self.heads, self.head_dim);
 
         if let Some(prefix_len) = pag_prefix_len {
-            let pag_plan = candle_gen::candle_layers::attention::validate_pag_prefix(seq, prefix_len)
-                .map_err(|_| {
-                    CandleError::Msg(format!(
-                        "minimax-h3 dit attention: pag_prefix_len {prefix_len} out of range 0..={seq}"
-                    ))
-                })?;
+            let pag_plan =
+                candle_gen::candle_layers::attention::validate_pag_prefix(seq, prefix_len)
+                    .map_err(|_| {
+                        CandleError::Msg(format!(
+                    "minimax-h3 dit attention: pag_prefix_len {prefix_len} out of range 0..={seq}"
+                ))
+                    })?;
             match pag_plan {
                 candle_gen::candle_layers::attention::PagPrefixPlan::BypassAll => {
                     let v_flat = self.to_v.forward(x)?;
                     return self.to_out.forward(&v_flat);
                 }
                 candle_gen::candle_layers::attention::PagPrefixPlan::AttendAll => {}
-                candle_gen::candle_layers::attention::PagPrefixPlan::Split { prefix_len, .. } => {
+                candle_gen::candle_layers::attention::PagPrefixPlan::Split {
+                    prefix_len, ..
+                } => {
                     let x_prefix = x.narrow(1, 0, prefix_len)?.contiguous()?;
                     let prefix_tables;
                     let prefix_rope = match rope {
@@ -735,11 +738,12 @@ impl DitAttention {
                     let kh = k.transpose(1, 2)?;
                     let vh = v.transpose(1, 2)?;
                     let scale = 1.0 / (d as f64).sqrt();
-                    let out =
-                        crate::nn::sdpa_planned_pag(&qh_prefix, &kh, &vh, scale, prefix_len, cancel)?
-                            .transpose(1, 2)?
-                            .contiguous()?
-                            .reshape((b, seq, h * d))?;
+                    let out = crate::nn::sdpa_planned_pag(
+                        &qh_prefix, &kh, &vh, scale, prefix_len, cancel,
+                    )?
+                    .transpose(1, 2)?
+                    .contiguous()?
+                    .reshape((b, seq, h * d))?;
                     return self.to_out.forward(&out);
                 }
             }
