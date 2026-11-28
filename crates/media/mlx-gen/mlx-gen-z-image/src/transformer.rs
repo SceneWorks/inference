@@ -79,7 +79,7 @@ impl ZImageTransformerConfig {
             norm_eps: self.norm_eps,
         }
     }
-    fn embed_key(&self) -> String {
+    pub(crate) fn embed_key(&self) -> String {
         format!("{}-{}", self.patch_size, self.f_patch_size)
     }
 }

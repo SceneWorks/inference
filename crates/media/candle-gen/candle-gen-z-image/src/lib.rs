@@ -52,6 +52,7 @@ mod quant;
 mod text_encoder;
 mod training;
 mod training_adapter;
+pub mod weight_plan;
 
 // Base (non-Turbo) `z_image` text-to-image generator (sc-8414, the candle sibling of mlx sc-8320).
 // Registers its own engine id `z_image` alongside the Turbo `z_image_turbo` below; it
@@ -1138,6 +1139,7 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::DirectoryOrFile,
                 supported_quants: &[],
+                plan: Some(crate::weight_plan::z_image_weight_plan()),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {

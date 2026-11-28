@@ -2293,6 +2293,116 @@ fn stored_ggml_encoder_is_admitted_at_q4_and_q8() {
     }
 }
 
+/// Stored GGML Q4K (256-weight / 144-byte super-block) is also recognized as packed Q4 evidence
+/// by `encoder_contract` rather than refused as dense (`SW-6992`).
+#[test]
+fn stored_ggml_q4k_encoder_is_admitted_at_q4() {
+    let temp = tempfile::tempdir().unwrap();
+    let contract = EncoderContract {
+        hidden_size: 256,
+        intermediate_size: 256,
+        num_attention_heads: 8,
+        num_key_value_heads: 4,
+        head_dim: 32,
+        output_width: 256,
+        num_hidden_layers: 1,
+        loaded_hidden_layers: 1,
+        selected_hidden_layers: &[1],
+        ..PACKED_CONTRACT
+    };
+    let config = json!({
+        "model_type": "qwen3",
+        "hidden_size": 256,
+        "intermediate_size": 256,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 4,
+        "head_dim": 32,
+        "vocab_size": 16,
+        "hidden_act": "silu",
+        "attention_dropout": 0.0,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1_000_000.0,
+        "max_position_embeddings": 4096,
+        "attention_bias": false,
+        "tie_word_embeddings": true,
+        "bos_token_id": 1,
+        "eos_token_id": 2,
+        "quantization": ggml_marker(4),
+    });
+    std::fs::write(
+        temp.path().join("config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let entries = vec![
+        ("model.embed_tokens.weight", "F16", vec![16usize, 256]),
+        (
+            "model.layers.0.self_attn.q_proj.weight",
+            "U8",
+            vec![256, 1, 144],
+        ),
+        (
+            "model.layers.0.self_attn.k_proj.weight",
+            "U8",
+            vec![128, 1, 144],
+        ),
+        (
+            "model.layers.0.self_attn.v_proj.weight",
+            "U8",
+            vec![128, 1, 144],
+        ),
+        (
+            "model.layers.0.self_attn.o_proj.weight",
+            "U8",
+            vec![256, 1, 144],
+        ),
+        (
+            "model.layers.0.mlp.gate_proj.weight",
+            "U8",
+            vec![256, 1, 144],
+        ),
+        ("model.layers.0.mlp.up_proj.weight", "U8", vec![256, 1, 144]),
+        (
+            "model.layers.0.mlp.down_proj.weight",
+            "U8",
+            vec![256, 1, 144],
+        ),
+        ("model.layers.0.self_attn.q_norm.weight", "F16", vec![32]),
+        ("model.layers.0.self_attn.k_norm.weight", "F16", vec![32]),
+        ("model.layers.0.input_layernorm.weight", "F16", vec![256]),
+        (
+            "model.layers.0.post_attention_layernorm.weight",
+            "F16",
+            vec![256],
+        ),
+        ("model.norm.weight", "F16", vec![256]),
+    ];
+    let mut offset = 0usize;
+    let mut header = serde_json::Map::new();
+    for (name, dtype, shape) in entries {
+        let elem_bytes = if dtype == "U8" { 1 } else { 2 };
+        let bytes = shape.iter().product::<usize>() * elem_bytes;
+        header.insert(
+            name.to_owned(),
+            json!({"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + bytes]}),
+        );
+        offset += bytes;
+    }
+    let encoded = serde_json::to_vec(&header).unwrap();
+    let mut file = Vec::with_capacity(8 + encoded.len() + offset);
+    file.extend_from_slice(&(encoded.len() as u64).to_le_bytes());
+    file.extend_from_slice(&encoded);
+    file.resize(8 + encoded.len() + offset, 0);
+    std::fs::write(temp.path().join("model.safetensors"), file).unwrap();
+
+    let source = WeightsSource::Dir(temp.path().to_path_buf());
+    let validated = contract.validate_source(&source).unwrap();
+    assert!(validated.packed_quant_is_stored_ggml());
+    assert_eq!(validated.packed_quant_bits(), Some(4));
+    assert_eq!(text_encoder_packed_quant_bits(&source).unwrap(), Some(4));
+}
+
 /// A stored embedding is admitted exactly where the provider packs the embedding (FLUX.2 dev).
 #[test]
 fn stored_ggml_embedding_follows_the_provider_packing_contract() {

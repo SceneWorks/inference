@@ -63,6 +63,7 @@ mod training_adapter;
 pub mod transformer;
 pub mod transformer_block;
 pub mod vae;
+pub mod weight_plan;
 
 pub const TOKENIZER_CONTRACT: mlx_gen::gen_core::EncoderTokenizerContract =
     mlx_gen::gen_core::EncoderTokenizerContract {

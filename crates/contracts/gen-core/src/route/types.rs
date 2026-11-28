@@ -551,6 +551,11 @@ pub struct WeightPlanDeclaration {
     /// Whether this route honors autoregressive load-time mode/compute policies (e.g. YuE2 AR mode
     /// and compute policy). Replaces model-id string gating in registry load admission (`REG-4`).
     pub supports_ar_load_controls: bool,
+    /// Optional declarative [`crate::weight_plan::WeightPlan`] carrying component dialects, key
+    /// rules, layout/dtype/quant policies, and expectations (`WGT-1`, `REG-1`). Skipped during
+    /// `sga.capabilities/2` serialization so existing wire contracts remain unchanged.
+    #[serde(skip)]
+    pub plan: Option<crate::weight_plan::WeightPlan>,
 }
 
 /// How intermediate denoise previews are produced by a route.

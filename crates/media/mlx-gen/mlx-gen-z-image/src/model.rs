@@ -150,6 +150,7 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::z_image_weight_plan()),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {

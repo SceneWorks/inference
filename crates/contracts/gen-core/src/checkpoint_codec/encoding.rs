@@ -2,7 +2,10 @@
 
 use super::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum WeightEncoding {
     DenseBf16,
     DenseF16,
@@ -30,9 +33,33 @@ pub enum WeightEncoding {
     /// A GGUF plan producer looks the row up directly (`for_encoding(GgufContainer)`) and measures
     /// every byte from the container's own ggml block/type sizes — see [`GGUF_CONTAINER_CODEC`].
     GgufContainer,
+    /// SceneWorks MLX affine quantized tier (`U32` packed codes + `.scales` + `.biases`,
+    /// configurable group size; `WGT-1`). Unreachable from [`WeightEncoding::from_dtype`] so plain
+    /// `U32` control/index tensors remain [`WeightEncoding::UInt32`].
+    MlxAffine,
+    /// Candle-native stored GGML `Q4_0` block tensor (`U8 [..., rows, blocks, 18]`; `WGT-1`).
+    StoredGgmlQ4_0,
+    /// Candle-native stored GGML `Q4_1` block tensor (`U8 [..., rows, blocks, 20]`; `WGT-1`).
+    StoredGgmlQ4_1,
+    /// Candle-native stored GGML `Q8_0` block tensor (`U8 [..., rows, blocks, 34]`; `WGT-1`).
+    StoredGgmlQ8_0,
+    /// Candle-native stored GGML `Q4_K` super-block tensor (`U8 [..., rows, blocks, 144]`; `WGT-1`).
+    StoredGgmlQ4K,
+    /// GGUF K-quant super-block tensor (`Q2_K`/`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_K`; `WGT-1`).
+    GgufKQuant,
 }
 
 impl WeightEncoding {
+    /// Map one classified [`crate::stored_ggml::StoredGgmlBlock`] to its registered encoding.
+    pub const fn from_stored_ggml_block(block: crate::stored_ggml::StoredGgmlBlock) -> Self {
+        match block {
+            crate::stored_ggml::StoredGgmlBlock::Q4_0 => Self::StoredGgmlQ4_0,
+            crate::stored_ggml::StoredGgmlBlock::Q4_1 => Self::StoredGgmlQ4_1,
+            crate::stored_ggml::StoredGgmlBlock::Q8_0 => Self::StoredGgmlQ8_0,
+            crate::stored_ggml::StoredGgmlBlock::Q4K => Self::StoredGgmlQ4K,
+        }
+    }
+
     /// Classify one stored safetensors dtype. `F8_E8M0` deliberately maps to `None`: a shared
     /// exponent is only ever a *companion* (MXFP8 block scales), never a weight element type, so a
     /// checkpoint storing weights as `F8_E8M0` is unclassifiable rather than mis-decoded.
@@ -58,11 +85,20 @@ impl WeightEncoding {
     }
 
     /// Bytes one element occupies when resident in this encoding. `0` for
-    /// [`WeightEncoding::GgufContainer`], which is block-quantized and has no integral per-element
-    /// width — see that variant's documentation.
+    /// [`WeightEncoding::GgufContainer`], [`WeightEncoding::MlxAffine`],
+    /// [`WeightEncoding::StoredGgmlQ4_0`], [`WeightEncoding::StoredGgmlQ4_1`],
+    /// [`WeightEncoding::StoredGgmlQ8_0`], [`WeightEncoding::StoredGgmlQ4K`], and
+    /// [`WeightEncoding::GgufKQuant`], which are packed/block-quantized and have no integral
+    /// per-element width.
     pub fn element_bytes(self) -> u64 {
         match self {
-            Self::GgufContainer => 0,
+            Self::GgufContainer
+            | Self::MlxAffine
+            | Self::StoredGgmlQ4_0
+            | Self::StoredGgmlQ4_1
+            | Self::StoredGgmlQ8_0
+            | Self::StoredGgmlQ4K
+            | Self::GgufKQuant => 0,
             Self::Bool | Self::Int8 | Self::UInt8 | Self::Fp8E4M3 | Self::Fp8E5M2 => 1,
             Self::DenseBf16 | Self::DenseF16 | Self::Int16 | Self::UInt16 => 2,
             Self::DenseF32 | Self::Int32 | Self::UInt32 => 4,
@@ -94,15 +130,19 @@ impl WeightEncoding {
             Self::Int32 => Dtype::I32,
             Self::Int64 => Dtype::I64,
             Self::UInt16 => Dtype::U16,
-            Self::UInt32 => Dtype::U32,
+            Self::UInt32 | Self::MlxAffine => Dtype::U32,
             Self::UInt64 => Dtype::U64,
             Self::Bool => Dtype::BOOL,
-            // GGUF is a different *container*: its tensors carry a ggml block type, not a
-            // safetensors dtype, and a block quant has no integral bytes-per-element. `from_dtype`
-            // can never produce this variant, so this arm exists only so the map stays total; the
-            // opaque byte view is the honest projection of ggml blocks, and the `data_bytes` a
-            // pricing consumer reads alongside it carries the measured size regardless.
-            Self::GgufContainer => Dtype::U8,
+            // GGUF and stored GGML blocks are block-quantized containers with no integral
+            // bytes-per-element. `from_dtype` can never produce these variants, so this arm exists
+            // only so the map stays total; the opaque byte view is the honest projection of ggml
+            // blocks, and `data_bytes` carries the measured size regardless.
+            Self::GgufContainer
+            | Self::StoredGgmlQ4_0
+            | Self::StoredGgmlQ4_1
+            | Self::StoredGgmlQ8_0
+            | Self::StoredGgmlQ4K
+            | Self::GgufKQuant => Dtype::U8,
         }
     }
 
@@ -124,6 +164,12 @@ impl WeightEncoding {
             Self::UInt64 => "uint64",
             Self::Bool => "bool",
             Self::GgufContainer => "gguf-container",
+            Self::MlxAffine => "mlx-affine",
+            Self::StoredGgmlQ4_0 => "stored-ggml-q4-0",
+            Self::StoredGgmlQ4_1 => "stored-ggml-q4-1",
+            Self::StoredGgmlQ8_0 => "stored-ggml-q8-0",
+            Self::StoredGgmlQ4K => "stored-ggml-q4k",
+            Self::GgufKQuant => "gguf-k-quant",
         }
     }
 }
@@ -362,6 +408,99 @@ pub const GGUF_CONTAINER_CODEC: CheckpointCodecRegistration = CheckpointCodecReg
     resident_encoding: WeightEncoding::DenseBf16,
 };
 
+/// SceneWorks MLX affine packed tier (`U32` codes + `.scales` + `.biases` with configurable
+/// group size, e.g. 32/64/128; `WGT-1`).
+pub const MLX_AFFINE_CODEC: CheckpointCodecRegistration = CheckpointCodecRegistration {
+    codec_id: "mlx-affine-v1",
+    stored: &[StoredTensorFormat::undescribed(WeightEncoding::MlxAffine)],
+    resident_encoding: WeightEncoding::DenseBf16,
+};
+
+/// Candle-native stored GGML `Q4_0` block tensor (`U8 [..., rows, blocks, 18]`; `WGT-1`).
+pub const STORED_GGML_Q4_0_CODEC: CheckpointCodecRegistration = CheckpointCodecRegistration {
+    codec_id: "stored-ggml-q4-0-v1",
+    stored: &[StoredTensorFormat::undescribed(
+        WeightEncoding::StoredGgmlQ4_0,
+    )],
+    resident_encoding: WeightEncoding::DenseBf16,
+};
+
+/// Candle-native stored GGML `Q4_1` block tensor (`U8 [..., rows, blocks, 20]`; `WGT-1`).
+pub const STORED_GGML_Q4_1_CODEC: CheckpointCodecRegistration = CheckpointCodecRegistration {
+    codec_id: "stored-ggml-q4-1-v1",
+    stored: &[StoredTensorFormat::undescribed(
+        WeightEncoding::StoredGgmlQ4_1,
+    )],
+    resident_encoding: WeightEncoding::DenseBf16,
+};
+
+/// Candle-native stored GGML `Q8_0` block tensor (`U8 [..., rows, blocks, 34]`; `WGT-1`).
+pub const STORED_GGML_Q8_0_CODEC: CheckpointCodecRegistration = CheckpointCodecRegistration {
+    codec_id: "stored-ggml-q8-0-v1",
+    stored: &[StoredTensorFormat::undescribed(
+        WeightEncoding::StoredGgmlQ8_0,
+    )],
+    resident_encoding: WeightEncoding::DenseBf16,
+};
+
+/// Candle-native stored GGML `Q4_K` super-block tensor (`U8 [..., rows, blocks, 144]`; `WGT-1`).
+pub const STORED_GGML_Q4K_CODEC: CheckpointCodecRegistration = CheckpointCodecRegistration {
+    codec_id: "stored-ggml-q4k-v1",
+    stored: &[StoredTensorFormat::undescribed(
+        WeightEncoding::StoredGgmlQ4K,
+    )],
+    resident_encoding: WeightEncoding::DenseBf16,
+};
+
+/// GGUF K-quant super-block codec (`Q2_K`/`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_K`; `WGT-1`).
+pub const GGUF_K_QUANT_CODEC: CheckpointCodecRegistration = CheckpointCodecRegistration {
+    codec_id: "gguf-k-quant-v1",
+    stored: &[StoredTensorFormat::undescribed(WeightEncoding::GgufKQuant)],
+    resident_encoding: WeightEncoding::DenseBf16,
+};
+
+/// All four Candle-native stored GGML block codecs (`Q4_0`, `Q4_1`, `Q8_0`, `Q4K`).
+pub const STORED_GGML_CODECS: &[CheckpointCodecRegistration] = &[
+    STORED_GGML_Q4_0_CODEC,
+    STORED_GGML_Q4_1_CODEC,
+    STORED_GGML_Q8_0_CODEC,
+    STORED_GGML_Q4K_CODEC,
+];
+
+/// SceneWorks split-tier and container codecs registered alongside [`BASELINE_CHECKPOINT_CODECS`].
+pub const TIER_AND_CONTAINER_CODECS: &[CheckpointCodecRegistration] = &[
+    MLX_AFFINE_CODEC,
+    STORED_GGML_Q4_0_CODEC,
+    STORED_GGML_Q4_1_CODEC,
+    STORED_GGML_Q8_0_CODEC,
+    STORED_GGML_Q4K_CODEC,
+    GGUF_CONTAINER_CODEC,
+    GGUF_K_QUANT_CODEC,
+];
+
+/// Complete declarative [`crate::weight_plan::WeightPlan`] codec table: every row of
+/// [`BASELINE_CHECKPOINT_CODECS`] plus SceneWorks MLX affine tiers, stored GGML (`Q4_0`/`Q4_1`/
+/// `Q8_0`/`Q4K`), GGUF container, and GGUF K-quants (`WGT-1`).
+pub const WEIGHT_PLAN_CODECS: &[CheckpointCodecRegistration] = &[
+    DENSE_BF16_CODEC,
+    DENSE_F16_CODEC,
+    DENSE_F32_CODEC,
+    FP8_E4M3_SCALAR_CODEC,
+    FP8_E5M2_SCALAR_CODEC,
+    FP8_E4M3_ROWWISE_CODEC,
+    MXFP8_CODEC,
+    INT8_PER_ROW_CODEC,
+    CONVROT_INT8_CODEC,
+    NVFP4_CODEC,
+    MLX_AFFINE_CODEC,
+    STORED_GGML_Q4_0_CODEC,
+    STORED_GGML_Q4_1_CODEC,
+    STORED_GGML_Q8_0_CODEC,
+    STORED_GGML_Q4K_CODEC,
+    GGUF_CONTAINER_CODEC,
+    GGUF_K_QUANT_CODEC,
+];
+
 /// Validated, immutable set of codecs keyed by stored format. Built by
 /// [`CheckpointCodecRegistry::new`] (and by `ProviderRegistryBuilder::build` from the rows a catalog
 /// registers); duplicate ids or two codecs claiming one stored format fail closed.
@@ -372,6 +511,14 @@ pub struct CheckpointCodecRegistry {
 }
 
 impl CheckpointCodecRegistry {
+    /// Validated codec registry containing all [`WEIGHT_PLAN_CODECS`] — baseline dense/ComfyUI
+    /// codecs alongside SceneWorks MLX affine, stored GGML (`Q4_0`/`Q4_1`/`Q8_0`/`Q4K`), GGUF
+    /// container, and GGUF K-quants.
+    pub fn weight_plan_default() -> Self {
+        Self::new(WEIGHT_PLAN_CODECS.iter().copied())
+            .expect("WEIGHT_PLAN_CODECS is a valid, collision-free codec table")
+    }
+
     pub fn new(
         codecs: impl IntoIterator<Item = CheckpointCodecRegistration>,
     ) -> crate::Result<Self> {
@@ -437,6 +584,14 @@ impl CheckpointCodecRegistry {
     /// The codec registered for an **undescribed** stored encoding, or `None`.
     pub fn for_encoding(&self, encoding: WeightEncoding) -> Option<&CheckpointCodecRegistration> {
         self.for_format(StoredTensorFormat::undescribed(encoding))
+    }
+
+    /// The codec registered for one Candle-native stored GGML block type, or `None`.
+    pub fn for_stored_ggml(
+        &self,
+        block: crate::stored_ggml::StoredGgmlBlock,
+    ) -> Option<&CheckpointCodecRegistration> {
+        self.for_encoding(WeightEncoding::from_stored_ggml_block(block))
     }
 
     pub fn by_id(&self, codec_id: &str) -> Option<&CheckpointCodecRegistration> {

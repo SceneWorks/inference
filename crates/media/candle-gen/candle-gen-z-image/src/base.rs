@@ -400,6 +400,7 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[],
+                plan: Some(crate::weight_plan::z_image_weight_plan()),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {

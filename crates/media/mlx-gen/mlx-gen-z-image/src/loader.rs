@@ -222,6 +222,9 @@ pub(crate) fn load_transformer_with_stream_cfg(
         &WeightsSource::Dir(dir.clone()),
         |name| dit_load_keeps(streamed, name),
     )?;
+    // SW-6992: compile declarative WeightPlan from headers ONLY before MLX maps or moves GPU
+    // payloads — fails closed on missing required keys, missing blocks, or dialect/codec mismatch.
+    let _plan_receipt = crate::weight_plan::preflight_transformer_dir(&dir, &cfg)?;
     let mut w = Weights::from_dir(&dir)?;
     remap_transformer_keys(&mut w);
     let transformer = ZImageTransformer::from_weights(&w, "", cfg)?;
@@ -333,12 +336,15 @@ pub(crate) fn before_control_load(control: &WeightsSource, streamed: bool) -> Re
 /// Load the full VAE (decoder + encoder), remapping both diffusers trees to the internal naming
 /// and transposing conv weights to NHWC. The encoder powers img2img (`Conditioning::Reference`).
 pub fn load_vae(root: &Path) -> Result<Vae> {
+    let vae_dir = root.join("vae");
     crate::quantum::before_load(
         crate::quantum::VAE_LOAD,
-        &WeightsSource::Dir(root.join("vae")),
+        &WeightsSource::Dir(vae_dir.clone()),
         |_| true,
     )?;
-    let mut w = Weights::from_dir(root.join("vae"))?;
+    // SW-6992: compile declarative VAE WeightPlan from headers ONLY before MLX reads payloads.
+    let _plan_receipt = crate::weight_plan::preflight_vae_dir(&vae_dir)?;
+    let mut w = Weights::from_dir(vae_dir)?;
     let vae = build_vae(&mut w)?;
     // Materialize at load (sc-24245; see `materialize_built`).
     w.materialize_accessed()?;

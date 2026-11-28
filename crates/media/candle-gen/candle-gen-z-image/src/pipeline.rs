@@ -641,6 +641,20 @@ impl Pipeline {
             return Ok(dit);
         }
         let packed = self.component_packed_config("transformer")?;
+        // SW-6992: compile declarative WeightPlan from headers ONLY before Candle mmaps or moves
+        // any GPU payload — fails closed on missing required keys, missing blocks, or dialect/codec
+        // mismatch.
+        let selected_tier = packed.and_then(|p| match p.bits {
+            4 => Some(gen_core::Quant::Q4),
+            8 => Some(gen_core::Quant::Q8),
+            _ => None,
+        });
+        let _plan_receipt = crate::weight_plan::preflight_transformer_dir(
+            &self.root.join("transformer"),
+            dit_cfg.n_layers,
+            selected_tier,
+            cancel,
+        )?;
         let (vb, sidecars) = if stream_transformer_blocks {
             if let Some(packed) = packed {
                 use candle_gen::quant::PackedWeightSidecars;
@@ -694,6 +708,16 @@ impl Pipeline {
             )?;
             return Ok(AutoEncoderKL::new(&VaeConfig::z_image(), vb)?);
         }
+        // SW-6992: compile declarative VAE WeightPlan from headers ONLY before mmap/GPU load.
+        let vae_tier = self
+            .component_packed_config("vae")?
+            .and_then(|p| match p.bits {
+                4 => Some(gen_core::Quant::Q4),
+                8 => Some(gen_core::Quant::Q8),
+                _ => None,
+            });
+        let _plan_receipt =
+            crate::weight_plan::preflight_vae_dir(&self.root.join("vae"), vae_tier)?;
         if self.component_is_packed("vae")? {
             Ok(AutoEncoderKL::new(
                 &VaeConfig::z_image(),
