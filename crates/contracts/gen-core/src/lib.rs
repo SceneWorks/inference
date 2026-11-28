@@ -37,6 +37,7 @@ const _: fn() = || {
 };
 
 pub mod approximation;
+pub mod attention;
 pub mod attention_budget;
 pub mod audio_dsp;
 pub mod audio_embed;

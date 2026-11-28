@@ -13,8 +13,10 @@ mod model_proof;
 
 pub mod act_probe;
 pub mod adapt;
+pub mod attention;
 pub mod convrot;
 pub mod convrot_int8;
+pub mod cuda_arch;
 #[cfg(feature = "cuda")]
 pub mod eight_bit_linear;
 pub mod fused;
