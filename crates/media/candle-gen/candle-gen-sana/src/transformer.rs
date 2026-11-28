@@ -482,11 +482,6 @@ impl CrossAttn {
         let k = split(&k, m)?; // [B,H,M,hd]
         let v = split(&v, m)?; // [B,H,M,hd]
 
-        let kt = k.transpose(D::Minus1, D::Minus2)?.contiguous()?;
-        let rows = score_budget
-            .map(|budget| (budget / b.max(1) / self.heads.max(1) / m.max(1)).max(1))
-            .unwrap_or(n)
-            .min(n);
         let bias = kv_mask
             .map(|mask| -> Result<Tensor> {
                 let (mask_b, mask_m) = mask.dims2()?;
@@ -501,24 +496,16 @@ impl CrossAttn {
                     .affine(1e9, -1e9)
             })
             .transpose()?;
-        let attend = |query: &Tensor| -> Result<Tensor> {
-            let scores = query.matmul(&kt)?.affine(scale, 0.0)?;
-            let scores = match &bias {
-                Some(bias) => scores.broadcast_add(bias)?,
-                None => scores,
-            };
-            softmax_last_dim(&scores)?.matmul(&v)
-        };
-        let ctx = if rows == n {
-            attend(&q)?
-        } else {
-            let mut chunks = Vec::with_capacity(n.div_ceil(rows));
-            for first in (0..n).step_by(rows) {
-                let count = rows.min(n - first);
-                chunks.push(attend(&q.narrow(2, first, count)?)?);
-            }
-            Tensor::cat(&chunks, 2)?
-        };
+        let budget = score_budget.unwrap_or(candle_gen::ATTN_SCORES_BUDGET);
+        let ctx = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            &q,
+            &k,
+            &v,
+            scale,
+            bias.as_ref(),
+            softmax_last_dim,
+            budget,
+        )?;
 
         let ctx = ctx.permute((0, 2, 1, 3))?.reshape((b, n, inner))?;
         self.to_out.forward(&ctx)

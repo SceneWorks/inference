@@ -468,14 +468,24 @@ pub(crate) fn attention_with_pag(
         let (qh, kt) = attention_qk_operands(q, k, output_dtype, r, heads)?;
         let vh = attention_value_operand(v, heads)?;
         let qh_text = qh.narrow(2, video_len, text_len)?.contiguous()?;
-        let scores = (qh_text.matmul(&kt)? / ((d / heads) as f64).sqrt())?;
-        let p = if scores.track_op() {
-            candle_nn::ops::softmax(&scores, candle_gen::candle_core::D::Minus1)?
-        } else {
-            candle_nn::ops::softmax_last_dim(&scores)?
-        };
-        let attn_text = p
-            .matmul(&vh)?
+        let kh = kt.transpose(2, 3)?;
+        let scale = 1.0 / ((d / heads) as f64).sqrt();
+        let attn_text =
+            candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted_materialized(
+                &qh_text,
+                &kh,
+                &vh,
+                scale,
+                None,
+                |scores| {
+                    if scores.track_op() {
+                        candle_nn::ops::softmax(scores, candle_gen::candle_core::D::Minus1)
+                    } else {
+                        candle_nn::ops::softmax_last_dim(scores)
+                    }
+                },
+                candle_gen::ATTN_SCORES_BUDGET,
+            )?
             .to_dtype(output_dtype)?
             .transpose(1, 2)?
             .reshape((b, text_len, d))?;
@@ -484,13 +494,11 @@ pub(crate) fn attention_with_pag(
     // Explicit FP32 score and value accumulation, then round to the activation dtype.
     let (qh, kt) = attention_qk_operands(q, k, output_dtype, r, heads)?;
     let vh = attention_value_operand(v, heads)?;
-    if let Some(out) = candle_gen::fused_attention::try_training_sdpa_bhsd(
-        &qh,
-        &kt.transpose(2, 3)?,
-        &vh,
-        1.0 / ((d / heads) as f64).sqrt(),
-        None,
-    )? {
+    let kh = kt.transpose(2, 3)?;
+    let scale = 1.0 / ((d / heads) as f64).sqrt();
+    if let Some(out) =
+        candle_gen::fused_attention::try_training_sdpa_bhsd(&qh, &kh, &vh, scale, None)?
+    {
         return Ok(out
             .to_dtype(output_dtype)?
             .transpose(1, 2)?
@@ -499,15 +507,25 @@ pub(crate) fn attention_with_pag(
     if candle_gen::train::comparison::active_stage().is_some() {
         candle_gen::train::profile::cohort_reuse("moss:preexisting-composable-reference-attention");
     }
-    let scores = (qh.matmul(&kt)? / ((d / heads) as f64).sqrt())?;
     // The optimized inference kernel uses apply_op1_no_bwd and severs every Q/K adapter
     // gradient. Recorded training/recomputation graphs must use differentiable FP32 softmax.
-    let p = if scores.track_op() {
-        candle_nn::ops::softmax(&scores, candle_gen::candle_core::D::Minus1)?
-    } else {
-        candle_nn::ops::softmax_last_dim(&scores)?
-    };
-    Ok(p.matmul(&vh)?
+    let out =
+        candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted_materialized(
+            &qh,
+            &kh,
+            &vh,
+            scale,
+            None,
+            |scores| {
+                if scores.track_op() {
+                    candle_nn::ops::softmax(scores, candle_gen::candle_core::D::Minus1)
+                } else {
+                    candle_nn::ops::softmax_last_dim(scores)
+                }
+            },
+            candle_gen::ATTN_SCORES_BUDGET,
+        )?;
+    Ok(out
         .to_dtype(output_dtype)?
         .transpose(1, 2)?
         .reshape((b, s, d))?)

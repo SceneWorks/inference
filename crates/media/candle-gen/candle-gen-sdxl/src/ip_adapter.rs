@@ -115,9 +115,15 @@ fn sdpa(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64) -> Result<Tensor> {
     let q = q.to_dtype(DType::F32)?;
     let k = k.to_dtype(DType::F32)?;
     let v = v.to_dtype(DType::F32)?;
-    let scores = (q.matmul(&k.transpose(D::Minus1, D::Minus2)?.contiguous()?)? * scale)?;
-    let probs = softmax(&scores, D::Minus1)?;
-    let o = probs.matmul(&v.contiguous()?)?;
+    let o = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+        &q,
+        &k,
+        &v,
+        scale,
+        None,
+        |s| softmax(s, D::Minus1),
+        candle_gen::ATTN_SCORES_BUDGET,
+    )?;
     Ok(o.to_dtype(in_dtype)?)
 }
 

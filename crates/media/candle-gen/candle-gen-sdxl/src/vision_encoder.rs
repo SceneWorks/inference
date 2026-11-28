@@ -181,9 +181,16 @@ impl VisionEncoderLayer {
         let v = self
             .to_heads(&__model_proof_output!(self.v.forward(x))?)?
             .to_dtype(DType::F32)?;
-        let scores = (q.matmul(&k.transpose(D::Minus1, D::Minus2)?.contiguous()?)? * self.scale)?;
-        let probs = softmax(&scores, D::Minus1)?;
-        let o = probs.matmul(&v.contiguous()?)?.to_dtype(in_dtype)?;
+        let o = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            &q,
+            &k,
+            &v,
+            self.scale,
+            None,
+            |s| softmax(s, D::Minus1),
+            candle_gen::ATTN_SCORES_BUDGET,
+        )?
+        .to_dtype(in_dtype)?;
         let o = o
             .transpose(1, 2)?
             .contiguous()?

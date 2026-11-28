@@ -196,12 +196,18 @@ impl Teacher {
             .permute((2, 0, 3, 1, 4))?
             .contiguous()?;
         let (q, k, v) = (qkv.get(0)?, qkv.get(1)?, qkv.get(2)?);
-        let scores = (q.matmul(&k.t()?.contiguous()?)? * (hd as f64).powf(-0.5))?;
-        let attn = softmax_last_dim(&scores)?
-            .matmul(&v)?
-            .permute((0, 2, 1, 3))?
-            .contiguous()?
-            .reshape((b, n, heads * hd))?;
+        let attn = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            &q,
+            &k,
+            &v,
+            (hd as f64).powf(-0.5),
+            None,
+            softmax_last_dim,
+            candle_gen::ATTN_SCORES_BUDGET,
+        )?
+        .permute((0, 2, 1, 3))?
+        .contiguous()?
+        .reshape((b, n, heads * hd))?;
         let attn = self
             .linear(&attn, &format!("{pre}.attn.proj"))?
             .broadcast_mul(self.get(&format!("{pre}.ls1.gamma")))?;

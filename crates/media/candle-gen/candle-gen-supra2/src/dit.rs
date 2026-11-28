@@ -68,12 +68,17 @@ fn merge(x: &Tensor) -> Result<Tensor> {
 fn sdpa(q: &Tensor, k: &Tensor, v: &Tensor, mask: Option<&Tensor>) -> Result<Tensor> {
     let d = q.dim(D::Minus1)?;
     let scale = 1.0 / (d as f64).sqrt();
-    let scores = (q.matmul(&k.t()?.contiguous()?)? * scale)?;
-    let scores = match mask {
-        Some(m) => scores.broadcast_add(m)?,
-        None => scores,
-    };
-    Ok(softmax_last_dim(&scores)?.matmul(v)?)
+    Ok(
+        candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            q,
+            k,
+            v,
+            scale,
+            mask,
+            softmax_last_dim,
+            candle_gen::ATTN_SCORES_BUDGET,
+        )?,
+    )
 }
 
 struct Block {

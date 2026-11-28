@@ -173,9 +173,17 @@ impl DurationHead {
             .transpose(1, 2)?
             .contiguous()?;
         let scale = 1.0 / (head_dim as f64).sqrt();
-        let scores = (q.matmul(&k.transpose(2, 3)?.contiguous()?)? * scale)?;
-        let weights = candle_gen::candle_nn::ops::softmax_last_dim(&scores)?;
-        let attn = __model_proof_output!(weights.matmul(&v))?; // (b,nh,nq,head_dim)
+        let attn = __model_proof_output!(
+            candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+                &q,
+                &k,
+                &v,
+                scale,
+                None,
+                candle_gen::candle_nn::ops::softmax_last_dim,
+                candle_gen::ATTN_SCORES_BUDGET,
+            )
+        )?; // (b,nh,nq,head_dim)
         let attn = attn.transpose(1, 2)?.reshape((b, nq, hd))?.contiguous()?;
         let pooled = __model_proof_output!(linear(&attn, &self.out_proj_w, &self.out_proj_b))?;
 
