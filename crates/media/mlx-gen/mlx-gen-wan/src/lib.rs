@@ -78,6 +78,7 @@ pub mod vace;
 pub mod vae;
 pub mod vae22;
 mod vae_common;
+pub mod weight_plan;
 
 /// Operational Wan video ceiling: `1 + 4 * 256` pixel frames.
 pub(crate) const MAX_WAN_FRAMES: usize = 1025;
@@ -398,16 +399,39 @@ pub use vace::{
 pub use vae::WanVae;
 pub use vae22::Wan22Vae;
 
+fn attach_weight_plan(
+    mut route: mlx_gen::gen_core::RouteRecord,
+    plan: mlx_gen::gen_core::weight_plan::WeightPlan,
+) -> mlx_gen::gen_core::RouteRecord {
+    route.structure.weight_plan.plan = Some(plan);
+    route
+}
+
 /// Add all MLX Wan generators and trainers to an explicit media registry builder.
 pub fn register_providers(
     registry: mlx_gen::gen_core::ProviderRegistryBuilder,
 ) -> mlx_gen::gen_core::ProviderRegistryBuilder {
     let registry = registry
-        .register_route(model::route_ti2v())
-        .register_route(model::route_t2v_14b())
-        .register_route(model::route_i2v_14b())
-        .register_route(model_vace::route_vace())
-        .register_route(model_vace::route_vace_fun());
+        .register_route(attach_weight_plan(
+            model::route_ti2v(),
+            weight_plan::wan_ti2v_5b_weight_plan(),
+        ))
+        .register_route(attach_weight_plan(
+            model::route_t2v_14b(),
+            weight_plan::wan_14b_moe_weight_plan("wan2_2_t2v_14b_mlx"),
+        ))
+        .register_route(attach_weight_plan(
+            model::route_i2v_14b(),
+            weight_plan::wan_14b_moe_weight_plan("wan2_2_i2v_14b_mlx"),
+        ))
+        .register_route(attach_weight_plan(
+            model_vace::route_vace(),
+            weight_plan::wan_vace_weight_plan("wan_vace_mlx"),
+        ))
+        .register_route(attach_weight_plan(
+            model_vace::route_vace_fun(),
+            weight_plan::wan_vace_weight_plan("wan2_2_vace_fun_14b_mlx"),
+        ));
     // The trainers (and their perceptual/dataset deps) are the `training` feature: an inference-only
     // consumer — the iOS bundle, through `mlx-gen-qwen-image`'s single-frame decoder — compiles none
     // of them.
