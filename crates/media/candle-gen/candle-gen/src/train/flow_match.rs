@@ -54,9 +54,11 @@ use crate::gen_core::{BucketSchedule, Image};
 use crate::train::checkpoint::{
     checkpoint_filename, file_stem, find_latest_resume, load_resume, save_resume,
 };
+pub use crate::train::lora::TrainAdapterHostRef;
 use crate::train::lora::{
-    adapter_optimizer_step, build_lokr_targets, build_lora_targets, save_lokr, save_lora_peft,
-    AdapterKind, LoraHost, LoraSet,
+    adapter_optimizer_step, build_adapt_lokr_targets_peft, build_adapt_lora_targets,
+    build_lokr_targets, build_lora_targets, save_lokr, save_lora_peft, AdaptLoraHost, AdapterKind,
+    LoraHost, LoraSet,
 };
 use crate::train::optim::{accumulate_grads, scale_grads, TrainOptimizer};
 use crate::train::perceptual::{
@@ -448,6 +450,46 @@ pub fn install_adapters(
     }
 }
 
+/// Install LoRA/LoKr adapters on an [`AdaptLoraHost`] using the PEFT LoKr factor surface
+/// ([`build_adapt_lokr_targets_peft`]) so migrated trainers preserve exact factor names, shapes,
+/// and RNG draws relative to [`install_adapters`].
+pub fn install_adapt_adapters(
+    host: &mut dyn AdaptLoraHost,
+    cfg: &TrainingConfig,
+    suffixes: &[String],
+    seed: u64,
+    device: &Device,
+) -> Result<LoraSet> {
+    match cfg.network_type {
+        NetworkType::Lora => {
+            build_adapt_lora_targets(host, suffixes, cfg.rank, cfg.alpha, seed, device)
+        }
+        NetworkType::Lokr => build_adapt_lokr_targets_peft(
+            host,
+            suffixes,
+            cfg.rank,
+            cfg.alpha,
+            cfg.decompose_factor,
+            seed,
+            device,
+        ),
+    }
+}
+
+/// Install LoRA/LoKr adapters on either a [`LoraHost`] or an [`AdaptLoraHost`].
+pub fn install_adapters_for_host(
+    host: TrainAdapterHostRef<'_>,
+    cfg: &TrainingConfig,
+    suffixes: &[String],
+    seed: u64,
+    device: &Device,
+) -> Result<LoraSet> {
+    match host {
+        TrainAdapterHostRef::Lora(h) => install_adapters(h, cfg, suffixes, seed, device),
+        TrainAdapterHostRef::Adapt(h) => install_adapt_adapters(h, cfg, suffixes, seed, device),
+    }
+}
+
 /// Fire one optimizer update: LR-schedule, average the accumulated grads by `1/micro_count`, then the
 /// shared [`adapter_optimizer_step`] — grad-norm clip, epic 2123 gradient noise, step, weight noise
 /// (sc-24827), seeded by `noise_seed` (the job seed; Wan passes its per-expert seed). `micro_count` is the ACTUAL number of micro-grads accumulated into this window — for a
@@ -800,8 +842,8 @@ pub fn check_aux_memory(
 /// owns the cache → loop → save scaffolding around it. (Wan's dual-expert loop does not use this — it
 /// consumes only the Tier-1 helpers.)
 pub trait FlowMatchTrainer {
-    /// The trainable DiT — must expose its adaptable projections to the harness.
-    type Dit: LoraHost;
+    /// The trainable DiT — exposes its adaptable projections via [`adapter_host_mut`](Self::adapter_host_mut).
+    type Dit;
     /// One dataset sample's cached latent + conditioning (e.g. `(x0, caption_embed)`).
     type Cached;
     /// Run-derived state shared across steps (e.g. Lens's latent grid `(h, w)`; `()` when unused).
@@ -813,6 +855,9 @@ pub trait FlowMatchTrainer {
 
     /// Error-message prefix + the `no usable dataset items` label (e.g. `"z_image trainer"`).
     const LABEL: &'static str;
+
+    /// Expose `dit` as either a [`LoraHost`] or an [`AdaptLoraHost`] for adapter install and preview freeze/thaw.
+    fn adapter_host_mut(dit: &mut Self::Dit) -> TrainAdapterHostRef<'_>;
 
     /// The compute device the trainer loads onto.
     fn device(&self) -> &Device;
@@ -1088,7 +1133,13 @@ pub fn run_flow_match_training<T: FlowMatchTrainer>(
     let mut dit = model.build_dit(req, device)?;
     super::profile::boundary("phase=dit-build-complete")?;
     let suffixes = resolve_target_suffixes(cfg, model.default_targets());
-    let set = install_adapters(&mut dit, cfg, &suffixes, cfg.seed, device)?;
+    let set = install_adapters_for_host(
+        T::adapter_host_mut(&mut dit),
+        cfg,
+        &suffixes,
+        cfg.seed,
+        device,
+    )?;
 
     // --- optimizer + schedule ---
     let mut opt = TrainOptimizer::from_config(
@@ -1430,10 +1481,7 @@ pub fn run_flow_match_training<T: FlowMatchTrainer>(
                 // that the adapters are back in their training grad state after the preview even on the
                 // freeze/render-error path, so THAW ALWAYS RUNS and is propagated; a freeze error is only
                 // surfaced after the restore, and a per-prompt render error is already logged+skipped below.
-                let freeze = dit.visit_lora_mut(&mut |ll| {
-                    ll.freeze_adapter();
-                    Ok(())
-                });
+                let freeze = T::adapter_host_mut(&mut dit).freeze_adapters();
                 if freeze.is_ok() {
                     for (index, prompt) in sample_plan.prompts.iter().enumerate() {
                         if req.cancel.is_cancelled() {
@@ -1468,10 +1516,7 @@ pub fn run_flow_match_training<T: FlowMatchTrainer>(
                 }
                 // Always thaw (even if freeze failed partway, or a render errored) so training never
                 // resumes with detached adapters; propagate a thaw failure. Then surface any freeze error.
-                dit.visit_lora_mut(&mut |ll| {
-                    ll.thaw_adapter();
-                    Ok(())
-                })?;
+                T::adapter_host_mut(&mut dit).thaw_adapters()?;
                 freeze?;
             }
         }
@@ -1989,6 +2034,10 @@ mod tests {
         type SampleState = ();
         const LABEL: &'static str = "partial-cache cancel trainer";
 
+        fn adapter_host_mut(dit: &mut Self::Dit) -> TrainAdapterHostRef<'_> {
+            TrainAdapterHostRef::Lora(dit)
+        }
+
         fn device(&self) -> &Device {
             &self.device
         }
@@ -2039,6 +2088,10 @@ mod tests {
         type Aux = ();
         type SampleState = ();
         const LABEL: &'static str = "mock trainer";
+
+        fn adapter_host_mut(dit: &mut Self::Dit) -> TrainAdapterHostRef<'_> {
+            TrainAdapterHostRef::Lora(dit)
+        }
 
         fn device(&self) -> &Device {
             &self.device
@@ -2111,6 +2164,10 @@ mod tests {
         type Aux = ();
         type SampleState = ();
         const LABEL: &'static str = "index-recording trainer";
+
+        fn adapter_host_mut(dit: &mut Self::Dit) -> TrainAdapterHostRef<'_> {
+            TrainAdapterHostRef::Lora(dit)
+        }
 
         fn device(&self) -> &Device {
             self.inner.device()
@@ -2241,6 +2298,10 @@ mod tests {
         type Aux = ();
         type SampleState = ();
         const LABEL: &'static str = "perceptual trainer";
+
+        fn adapter_host_mut(dit: &mut Self::Dit) -> TrainAdapterHostRef<'_> {
+            TrainAdapterHostRef::Lora(dit)
+        }
 
         fn device(&self) -> &Device {
             self.inner.device()
@@ -2927,6 +2988,10 @@ mod tests {
         type SampleState = ();
         const LABEL: &'static str = "preview mock trainer";
 
+        fn adapter_host_mut(dit: &mut Self::Dit) -> TrainAdapterHostRef<'_> {
+            TrainAdapterHostRef::Lora(dit)
+        }
+
         fn device(&self) -> &Device {
             &self.device
         }
@@ -3108,6 +3173,10 @@ mod tests {
         type SampleState = ();
         const LABEL: &'static str = "capture trainer";
 
+        fn adapter_host_mut(dit: &mut Self::Dit) -> TrainAdapterHostRef<'_> {
+            TrainAdapterHostRef::Lora(dit)
+        }
+
         fn device(&self) -> &Device {
             self.inner.device()
         }
@@ -3280,5 +3349,122 @@ mod preparation_admission_tests {
         assert!(check_preparation_memory("resident hit", 0, 0, 0).is_ok());
         assert!(check_preparation_memory("unknown", 1, 0, 0).is_err());
         assert!(check_preparation_memory("overflow", u64::MAX, 1, 12).is_err());
+    }
+
+    #[test]
+    fn adapt_host_ref_installs_peft_lora_and_lokr_and_freezes_thaws() {
+        use crate::gen_core::train::{NetworkType, TrainingConfig};
+        use crate::quant::{AdaptLinear, DenseLinear, QLinear};
+        use crate::train::lora::{AdaptLoraHost, LoraHost, LoraLinear};
+        use candle_core::{DType, Device, Tensor};
+        use candle_nn::Linear;
+
+        struct SingleAdaptHost {
+            path: String,
+            lin: AdaptLinear,
+        }
+        impl AdaptLoraHost for SingleAdaptHost {
+            fn visit_adapt_lora_mut(
+                &mut self,
+                f: &mut dyn FnMut(&str, &mut AdaptLinear) -> crate::Result<()>,
+            ) -> crate::Result<()> {
+                f(&self.path, &mut self.lin)
+            }
+        }
+        struct SingleLoraHost(LoraLinear);
+        impl LoraHost for SingleLoraHost {
+            fn visit_lora_mut(
+                &mut self,
+                f: &mut dyn FnMut(&mut LoraLinear) -> crate::Result<()>,
+            ) -> crate::Result<()> {
+                f(&mut self.0)
+            }
+        }
+
+        let dev = Device::Cpu;
+        let suffixes = vec!["to_q".to_string()];
+        for net in [NetworkType::Lora, NetworkType::Lokr] {
+            let cfg = TrainingConfig {
+                network_type: net,
+                rank: 2,
+                alpha: 4.0,
+                ..Default::default()
+            };
+            let w = Tensor::zeros((16, 16), DType::F32, &dev).unwrap();
+            let mut adapt_host = SingleAdaptHost {
+                path: "blocks.0.attn.to_q".into(),
+                lin: AdaptLinear::from_qlinear(
+                    QLinear::from_dense(DenseLinear::Linear(Linear::new(w.clone(), None))),
+                    16,
+                    16,
+                ),
+            };
+            let mut lora_host = SingleLoraHost(LoraLinear::from_linear(
+                Linear::new(w, None),
+                16,
+                16,
+                "blocks.0.attn.to_q".into(),
+            ));
+
+            let adapt_set = super::install_adapters_for_host(
+                super::TrainAdapterHostRef::Adapt(&mut adapt_host),
+                &cfg,
+                &suffixes,
+                17,
+                &dev,
+            )
+            .unwrap();
+            let lora_set = super::install_adapters_for_host(
+                super::TrainAdapterHostRef::Lora(&mut lora_host),
+                &cfg,
+                &suffixes,
+                17,
+                &dev,
+            )
+            .unwrap();
+
+            let adapt_names: Vec<String> =
+                adapt_set.named_vars().into_iter().map(|(k, _)| k).collect();
+            let lora_names: Vec<String> =
+                lora_set.named_vars().into_iter().map(|(k, _)| k).collect();
+            assert_eq!(
+                adapt_names, lora_names,
+                "factor surface must match for {net:?}"
+            );
+            for ((_, av), (_, lv)) in adapt_set
+                .named_vars()
+                .iter()
+                .zip(lora_set.named_vars().iter())
+            {
+                assert_eq!(av.dims(), lv.dims());
+                let a_vec = av
+                    .as_tensor()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                let l_vec = lv
+                    .as_tensor()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                assert_eq!(
+                    a_vec, l_vec,
+                    "seeded initial factors must match bit-for-bit for {net:?}"
+                );
+            }
+
+            assert!(adapt_host.lin.has_trainable_adapter());
+            assert!(!adapt_host.lin.is_trainable_frozen());
+            super::TrainAdapterHostRef::Adapt(&mut adapt_host)
+                .freeze_adapters()
+                .unwrap();
+            assert!(adapt_host.lin.is_trainable_frozen());
+            super::TrainAdapterHostRef::Adapt(&mut adapt_host)
+                .thaw_adapters()
+                .unwrap();
+            assert!(!adapt_host.lin.is_trainable_frozen());
+        }
     }
 }

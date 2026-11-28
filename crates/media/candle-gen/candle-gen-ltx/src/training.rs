@@ -3386,6 +3386,12 @@ impl FlowMatchTrainer for LtxTrainer {
     type SampleState = LtxSampleState;
     const LABEL: &'static str = LABEL;
 
+    fn adapter_host_mut(
+        dit: &mut Self::Dit,
+    ) -> candle_gen::train::flow_match::TrainAdapterHostRef<'_> {
+        candle_gen::train::flow_match::TrainAdapterHostRef::Lora(dit)
+    }
+
     fn device(&self) -> &Device {
         &self.device
     }
