@@ -398,6 +398,18 @@ fn is_backbone_linear(base: &str) -> bool {
     })
 }
 
+/// The stored-GGML width declaration (`quantization.bits` plus any `overrides`, SW-7285) the
+/// checkpoint directory's `config.json` makes, when it declares one.
+fn checkpoint_stored_widths(
+    files: &[(PathBuf, gen_core::PinnedWeightsFile)],
+) -> gen_core::Result<Option<candle_gen::quant::stored_ggml::StoredGgmlWidths>> {
+    let Some(dir) = files.first().and_then(|(path, _)| path.parent()) else {
+        return Ok(None);
+    };
+    candle_gen::quant::stored_ggml::StoredGgmlWidths::from_component_dir(dir)
+        .map_err(|error| gen_core::Error::Unsupported(format!("sensenova: {error}")))
+}
+
 /// Header-only mirror of `quant::detect_linear`: no tensor data is materialized. Returns the
 /// packed bit width (`None` for dense) and whether the packed projections are Candle-native stored
 /// GGML blocks (SW-7285) rather than affine triples.
@@ -414,6 +426,15 @@ fn detect_checkpoint_quantization(
         .iter()
         .map(|view| view.name.as_str())
         .collect::<std::collections::BTreeSet<_>>();
+    // A stored-GGML checkpoint whose `config.json` declares its widths (SW-7285) is judged by that
+    // declaration — the shared rule: `bits` plus any `overrides` — and every stored projection
+    // counts as the declared tier; without one every stored block must agree, as before.
+    let declared = checkpoint_stored_widths(files)?;
+    if let Some(widths) = &declared {
+        widths.admit_headers(&views).map_err(|error| {
+            gen_core::Error::Unsupported(format!("sensenova: checkpoint: {error}"))
+        })?;
+    }
     let mut detected = None;
     let mut projections = 0_usize;
     let mut stored_form = false;
@@ -438,16 +459,19 @@ fn detect_checkpoint_quantization(
         }
         stored_form = stored;
         let tier = if stored {
-            // A Candle-native GGML tier (SW-7285): the stored block type is the tier; a projection
-            // is stored one way, never as blocks AND an affine triple.
+            // A Candle-native GGML tier (SW-7285): the declared tier (each block admitted above),
+            // else the stored block type; a projection is stored one way, never as blocks AND an
+            // affine triple.
             if packed || names.contains(biases_name.as_str()) {
                 return Err(gen_core::Error::Unsupported(format!(
                     "sensenova: projection {base} is stored as GGML blocks and also carries \
                      affine sidecars — never both"
                 )));
             }
-            let bits = weight
-                .stored_ggml_block_bits()
+            let bits = declared
+                .as_ref()
+                .map(|widths| widths.bits())
+                .or_else(|| weight.stored_ggml_block_bits())
                 .and_then(|bits| u8::try_from(bits).ok())
                 .expect("a stored GGML block header has a bit width");
             Some(bits)
@@ -2046,6 +2070,20 @@ mod tests {
             write(block, &ggml, true);
             assert!(validate_artifact_tier(&spec.clone().with_quant(quant)).is_err());
         }
+        // SW-7285 review: a Q8_0 projection a q4 marker declares as a `--keep-q8` override is the
+        // q4 tier; the same block undeclared or miscounted is refused.
+        let marker = |count: usize| {
+            format!(
+                r#"{{"quantization":{{"bits":4,"storage":"ggml","overrides":[
+                    {{"pattern":"k_proj$","bits":8,"count":{count}}}]}}}}"#
+            )
+        };
+        write(34, &marker(1), false);
+        validate_artifact_tier(&spec.clone().with_quant(Quant::Q4)).unwrap();
+        write(34, &marker(2), false);
+        assert!(validate_artifact_tier(&spec.clone().with_quant(Quant::Q4)).is_err());
+        write(34, r#"{"quantization":{"bits":4,"storage":"ggml"}}"#, false);
+        assert!(validate_artifact_tier(&spec.clone().with_quant(Quant::Q4)).is_err());
     }
 
     #[test]

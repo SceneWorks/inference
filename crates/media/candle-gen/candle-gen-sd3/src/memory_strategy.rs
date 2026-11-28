@@ -625,7 +625,14 @@ fn selected_float_bytes_where(
         })
 }
 
-fn config_quant(config: &gen_core::PinnedWeightsFile) -> gen_core::Result<Option<(u8, usize)>> {
+/// The transformer config's packed `(bits, group)` and, for a stored-GGML tier, its width
+/// declaration (`bits` plus any `overrides`, SW-7285).
+type ConfigQuant = (
+    Option<(u8, usize)>,
+    Option<candle_gen::quant::stored_ggml::StoredGgmlWidths>,
+);
+
+fn config_quant(config: &gen_core::PinnedWeightsFile) -> gen_core::Result<ConfigQuant> {
     config.read_unchanged(|path| {
         let value: serde_json::Value = serde_json::from_reader(std::fs::File::open(path)?)
             .map_err(|error| {
@@ -634,14 +641,16 @@ fn config_quant(config: &gen_core::PinnedWeightsFile) -> gen_core::Result<Option
                     path.display()
                 ))
             })?;
+        let widths = candle_gen::quant::stored_ggml::StoredGgmlWidths::from_config(&value)
+            .map_err(|error| gen_core::Error::Unsupported(format!("SD3.5 {error}")))?;
         let Some(packed) = candle_gen::quant::PackedConfig::from_config(&value) else {
-            return Ok(None);
+            return Ok((None, widths));
         };
         let bits = u8::try_from(packed.bits)
             .map_err(|_| gen_core::Error::Unsupported("SD3.5 quant bits overflow".into()))?;
         let group = usize::try_from(packed.group_size)
             .map_err(|_| gen_core::Error::Unsupported("SD3.5 group size overflow".into()))?;
-        Ok(Some((bits, group)))
+        Ok((Some((bits, group)), widths))
     })
 }
 
@@ -655,9 +664,10 @@ fn inspect_transformer(
         .keys()
         .filter_map(|name| name.strip_suffix(".scales").map(str::to_owned))
         .collect::<BTreeSet<_>>();
-    let config_packed = config_quant(config)?;
+    let (config_packed, stored_widths) = config_quant(config)?;
     // A Candle-native GGML tier (SW-7285): `{base}.weight` stored as GGML blocks (`U8 [out, in /
-    // 32, block_bytes]`, no affine sidecars), resident at its stored bytes.
+    // 32, block_bytes]`, no affine sidecars), resident at its own stored bytes (a declared Q8_0
+    // override included) and admitted against the marker's declared widths.
     let stored_bases = headers
         .values()
         .filter(|header| header.is_stored_ggml_block())
@@ -694,13 +704,19 @@ fn inspect_transformer(
             "SD3.5 transformer mixes stored GGML blocks with affine triples".into(),
         ));
     }
+    if !stored_bases.is_empty() {
+        candle_gen::quant::stored_ggml::StoredGgmlWidths::resolve(
+            stored_widths.as_ref(),
+            usize::from(bits),
+        )
+        .and_then(|widths| widths.admit_headers(headers.values()))
+        .map_err(|error| gen_core::Error::Unsupported(format!("SD3.5 transformer: {error}")))?;
+    }
     for base in &stored_bases {
         let weight = &headers[&format!("{base}.weight")];
-        if headers.contains_key(&format!("{base}.biases"))
-            || weight.stored_ggml_block_bits() != Some(usize::from(bits))
-        {
+        if headers.contains_key(&format!("{base}.biases")) {
             return Err(gen_core::Error::Unsupported(format!(
-                "SD3.5 stored GGML {base} crosses config width q{bits} or carries affine sidecars"
+                "SD3.5 stored GGML {base} carries affine sidecars"
             )));
         }
         bytes = checked_add(bytes, weight.data_bytes, "stored transformer bytes")?;

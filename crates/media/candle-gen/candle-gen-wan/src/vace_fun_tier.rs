@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use candle_gen::candle_core::{DType, Device};
 use candle_gen::candle_nn::VarBuilder;
 use candle_gen::gen_core::Quant;
+use candle_gen::quant::stored_ggml::StoredGgmlWidths;
 use candle_gen::quant::{PackedConfig, MLX_GROUP_SIZE};
 use candle_gen::{CandleError, Result};
 
@@ -63,7 +64,7 @@ impl VaceFunTierPaths {
                 root.display()
             )));
         }
-        let cfg = read_config(root)?;
+        let (cfg, widths) = read_config(root)?;
         let bits = match cfg.bits {
             4 => Quant::Q4,
             8 => Quant::Q8,
@@ -79,8 +80,15 @@ impl VaceFunTierPaths {
                 root.display(), cfg.group_size, MLX_GROUP_SIZE
             )));
         }
-        validate_expert(&high, "high", cfg.bits)?;
-        validate_expert(&low, "low", cfg.bits)?;
+        validate_expert(&high, "high", cfg.bits, &widths)?;
+        validate_expert(&low, "low", cfg.bits, &widths)?;
+        // The declaration covers the whole tier: each `overrides` record's count against the
+        // stored blocks of both experts together.
+        let mut experts = candle_gen::gen_core::safetensors_path_tensor_headers(&high)?;
+        experts.extend(candle_gen::gen_core::safetensors_path_tensor_headers(&low)?);
+        widths
+            .admit_headers(&experts)
+            .map_err(|e| CandleError::Msg(format!("wan VACE-Fun tier {}: {e}", root.display())))?;
         Ok(Some(Self {
             root: root.to_path_buf(),
             shared_root,
@@ -138,7 +146,9 @@ fn has_shared_components(root: &Path) -> bool {
         .all(|component| root.join(component).is_dir())
 }
 
-fn read_config(root: &Path) -> Result<PackedConfig> {
+/// The tier marker's packed config and its stored-GGML width declaration (`bits` plus any
+/// `overrides`, SW-7285; uniform at `bits` when the marker records none).
+fn read_config(root: &Path) -> Result<(PackedConfig, StoredGgmlWidths)> {
     let path = root.join("quantize_config.json");
     let text = std::fs::read_to_string(&path).map_err(|e| {
         CandleError::Msg(format!("wan VACE-Fun tier: read {}: {e}", path.display()))
@@ -158,13 +168,15 @@ fn read_config(root: &Path) -> Result<PackedConfig> {
         .and_then(|q| q.get("group_size"))
         .and_then(|v| v.as_i64())
         .unwrap_or(MLX_GROUP_SIZE as i64) as i32;
-    Ok(PackedConfig { bits, group_size })
+    let widths = StoredGgmlWidths::declared(Some(&value), usize::try_from(bits).unwrap_or(0))
+        .map_err(|e| CandleError::Msg(format!("wan VACE-Fun tier: {}: {e}", path.display())))?;
+    Ok((PackedConfig { bits, group_size }, widths))
 }
 
 /// Header-only validation: every required VACE-Fun projection is a complete MLX-affine triple with
 /// its dense output bias, its q4/q8 geometry agrees with the tier marker, and both experts spell the
 /// diffusers keys Candle reads. No tensor is copied or dequantized here.
-fn validate_expert(path: &Path, label: &str, bits: i32) -> Result<()> {
+fn validate_expert(path: &Path, label: &str, bits: i32, widths: &StoredGgmlWidths) -> Result<()> {
     // Capped header-only read (no mmap). gen-core's `Dtype` debug names match safetensors'.
     let headers: BTreeMap<String, TensorHeader> =
         candle_gen::gen_core::safetensors_path_tensor_headers(path)?
@@ -228,10 +240,10 @@ fn validate_expert(path: &Path, label: &str, bits: i32) -> Result<()> {
         }
     }
     for base in packed {
-        validate_packed_projection(&headers, base, label, path, bits, false)?;
+        validate_packed_projection(&headers, base, label, path, (bits, widths), false)?;
     }
     for base in required_packed_bases() {
-        validate_packed_projection(&headers, &base, label, path, bits, true)?;
+        validate_packed_projection(&headers, &base, label, path, (bits, widths), true)?;
     }
     Ok(())
 }
@@ -258,7 +270,7 @@ fn validate_packed_projection(
     base: &str,
     label: &str,
     path: &Path,
-    expected_bits: i32,
+    (expected_bits, widths): (i32, &StoredGgmlWidths),
     require_dense_bias: bool,
 ) -> Result<()> {
     let key = |suffix: &str| format!("{base}.{suffix}");
@@ -272,8 +284,9 @@ fn validate_packed_projection(
     let weight = headers
         .get(&key("weight"))
         .ok_or_else(|| missing("weight"))?;
-    // A stored GGML block projection (SW-7285): no affine sidecars, the declared width, and the
-    // same dense output bias the triple carries.
+    // A stored GGML block projection (SW-7285): no affine sidecars, a declared width (the marker's
+    // `bits` or a declared override, the shared rule), and the same dense output bias the triple
+    // carries.
     if let Some((dtype, out, _)) = stored_geometry(weight) {
         if headers.contains_key(&key("scales")) || headers.contains_key(&key("biases")) {
             return Err(CandleError::Msg(format!(
@@ -282,14 +295,12 @@ fn validate_packed_projection(
                 path.display()
             )));
         }
-        let actual = candle_gen::quant::stored_ggml::stored_ggml_bits(dtype);
-        if actual != Some(expected_bits as usize) {
-            return Err(CandleError::Msg(format!(
-                "wan VACE-Fun {label} expert {} marker says q{expected_bits}, but {base} stores \
-                 {dtype:?} blocks; refusing a mixed tier",
-                path.display()
-            )));
-        }
+        candle_gen::quant::stored_ggml::admit_stored(
+            widths,
+            &format!("wan VACE-Fun {label} expert {}", path.display()),
+            base,
+            dtype,
+        )?;
         if require_dense_bias {
             let bias = headers.get(&key("bias")).ok_or_else(|| missing("bias"))?;
             if !is_floating_dtype(&bias.dtype) || bias.shape.as_slice() != [out] {
@@ -579,12 +590,60 @@ mod tests {
                     .is_some(),
                 "the stored blocks are classified from the header"
             );
+            // Release the mapping before the expert files are rewritten (Windows refuses to
+            // replace a file with a user-mapped section open).
+            drop(vb);
 
             write_expert(&tmp.path().join(LOW), bits, |map| to_stored(map, other));
             let err = VaceFunTierPaths::detect(tmp.path())
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains("refusing a mixed tier"), "{err}");
+            assert!(err.contains("blocks (Q") && err.contains("marker"), "{err}");
+
+            if bits == 4 {
+                // SW-7285 review: a q4 tier whose marker declares one expert projection as a
+                // `--keep-q8` override admits its Q8_0 blocks; the same marker miscounted refuses.
+                write_expert(&tmp.path().join(LOW), bits, |map| {
+                    to_stored(map, block);
+                    map.insert(
+                        "blocks.0.attn1.to_q.weight".into(),
+                        Tensor::zeros((OUT, IN / 32, 34), DType::U8, &Device::Cpu).unwrap(),
+                    );
+                });
+                let marker = |count: usize| {
+                    std::fs::write(
+                        tmp.path().join("quantize_config.json"),
+                        format!(
+                            r#"{{"bits":4,"quantization":{{"bits":4,"storage":"ggml","overrides":[
+                                {{"pattern":"^blocks\\.0\\.attn1\\.to_q$","bits":8,"count":{count}}}]}}}}"#
+                        ),
+                    )
+                    .unwrap();
+                };
+                // The high expert keeps its Q4_1 `to_q`, which the override names: contradicted.
+                marker(1);
+                assert!(VaceFunTierPaths::detect(tmp.path()).is_err());
+                write_expert(&tmp.path().join(HIGH), bits, |map| {
+                    to_stored(map, block);
+                    map.insert(
+                        "blocks.0.attn1.to_q.weight".into(),
+                        Tensor::zeros((OUT, IN / 32, 34), DType::U8, &Device::Cpu).unwrap(),
+                    );
+                });
+                marker(2);
+                VaceFunTierPaths::detect(tmp.path()).unwrap();
+                marker(3);
+                let err = VaceFunTierPaths::detect(tmp.path())
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("records count 3, but 2"), "{err}");
+                write_expert(&tmp.path().join(HIGH), bits, |map| to_stored(map, block));
+                std::fs::write(
+                    tmp.path().join("quantize_config.json"),
+                    r#"{"bits":4,"quantization":{"bits":4,"storage":"ggml"}}"#,
+                )
+                .unwrap();
+            }
 
             write_expert(&tmp.path().join(LOW), bits, |map| {
                 to_stored(map, block);

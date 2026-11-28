@@ -105,6 +105,34 @@ pub fn stored_ggml_bits(dtype: GgmlDType) -> Option<usize> {
     }
 }
 
+/// The contract-layer [`gen_core::stored_ggml::StoredGgmlBlock`] a persisted GGML block type is, the
+/// key [`gen_core::stored_ggml::StoredGgmlWidths::admit`] judges a classified tensor by. `None` for
+/// a block type no SceneWorks tier persists.
+pub fn stored_ggml_block(dtype: GgmlDType) -> Option<gen_core::stored_ggml::StoredGgmlBlock> {
+    gen_core::stored_ggml::STORED_GGML_BLOCKS
+        .into_iter()
+        .find(|&block| crate::llm_projection::stored_block_dtype(block) == dtype)
+}
+
+/// [`gen_core::stored_ggml::StoredGgmlWidths::admit`] of one classified stored block, as a candle
+/// error attributed to `context`: the one width rule every candle-side loader and validator
+/// applies to a stored-GGML tier (a declared override admitted, anything else refused).
+pub fn admit_stored(
+    widths: &gen_core::stored_ggml::StoredGgmlWidths,
+    context: &str,
+    base: &str,
+    dtype: GgmlDType,
+) -> Result<()> {
+    let block = stored_ggml_block(dtype).ok_or_else(|| {
+        candle_core::Error::Msg(format!(
+            "{context} {base}: {dtype:?} is not a stored GGML block type"
+        ))
+    })?;
+    widths
+        .admit(base, block)
+        .map_err(|e| candle_core::Error::Msg(format!("{context}: {e}")))
+}
+
 /// A typed refusal of a malformed stored GGML projection. `context` names the loader (e.g.
 /// `minimax-h3 dit`, `stored-ggml`) so the message attributes the failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

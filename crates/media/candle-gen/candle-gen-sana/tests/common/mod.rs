@@ -83,6 +83,7 @@ pub fn tiny_config() -> SanaTransformerConfig {
         guidance_embeds: SHARED_FIXTURE_TINY_GUIDANCE_EMBEDS,
         guidance_embeds_scale: SHARED_FIXTURE_TINY_GUIDANCE_EMBEDS_SCALE,
         qk_norm: SHARED_FIXTURE_TINY_QK_NORM,
+        stored_widths: None,
     }
 }
 

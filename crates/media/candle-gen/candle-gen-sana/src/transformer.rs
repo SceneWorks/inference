@@ -121,6 +121,13 @@ fn validate_packed_tier(
     if !is_packed {
         return Ok(None);
     }
+    // A stored-GGML trunk whose marker declares its widths (`cfg.stored_widths`, SW-7285) is
+    // judged by that declaration through the shared rule — every stored block admitted, each
+    // override's count matched — and is its declared tier; without one every projection agrees.
+    let declared = cfg.stored_widths.as_ref();
+    if let Some(widths) = declared {
+        candle_gen::quant::stored_ggml::admit_weights(widths, w, "SANA packed tier")?;
+    }
 
     let mut bits = None;
     let mut merge_bits = |base: &str, this_bits: usize| -> candle_gen::Result<()> {
@@ -151,12 +158,13 @@ fn validate_packed_tier(
                     "SANA packed tier is incomplete: missing {base}.bias for its biased projection"
                 )));
             }
-            let this_bits = stored_ggml_bits(dtype).ok_or_else(|| {
+            let block_bits = stored_ggml_bits(dtype).ok_or_else(|| {
                 candle_gen::CandleError::Msg(format!(
                     "SANA packed tier stores {base} as unsupported {dtype:?} blocks"
                 ))
             })?;
-            merge_bits(&base, this_bits)?;
+            // Admitted above against the declaration, whose tier it then is.
+            merge_bits(&base, declared.map_or(block_bits, |widths| widths.bits()))?;
             continue;
         }
         for key in [&weight_key, &scales_key, &biases_key] {
@@ -1309,6 +1317,7 @@ mod tests {
             guidance_embeds: false,
             guidance_embeds_scale: 0.1,
             qk_norm: false,
+            stored_widths: None,
         }
     }
 
@@ -1577,6 +1586,54 @@ mod tests {
                 .to_string();
             assert!(error.contains("never both"), "{error}");
         }
+
+        // SW-7285 review: one Q8_0 projection a q4 marker declares as a `--keep-q8` override is
+        // the q4 tier; undeclared (a mixed trunk) or miscounted it is refused.
+        let mut map = synthetic_trunk_map(&cfg, &dev);
+        let bases = packed_linear_bases(&cfg);
+        let kept = bases[0].0.clone();
+        for (i, (base, _)) in bases.iter().enumerate() {
+            let weight = map.remove(&format!("{base}.weight")).unwrap();
+            let bits = if i == 0 { 8 } else { 4 };
+            let (wq, s, b) =
+                candle_gen::quant::pack_mlx_affine(&weight, bits, MLX_PACKED_GROUP).unwrap();
+            let qt = candle_gen::quant::repack_packed_weight_uncached(
+                &wq,
+                &s,
+                &b,
+                MLX_PACKED_GROUP,
+                &dev,
+            )
+            .unwrap();
+            map.insert(
+                format!("{base}.weight"),
+                candle_gen::candle_layers::llm_projection::to_ggml_block_tensor(&qt).unwrap(),
+            );
+        }
+        let w = Weights::from_map(map);
+        assert!(
+            validate_packed_tier(&w, &cfg).is_err(),
+            "undeclared mixed widths"
+        );
+        let declared = |count: usize| SanaTransformerConfig {
+            stored_widths: Some(
+                candle_gen::quant::stored_ggml::StoredGgmlWidths::new(
+                    4,
+                    vec![
+                        candle_gen::gen_core::stored_ggml::StoredGgmlOverride::parse(
+                            &format!("^{}$", kept.replace('.', r"\.")),
+                            8,
+                            count,
+                        )
+                        .unwrap(),
+                    ],
+                )
+                .unwrap(),
+            ),
+            ..cfg.clone()
+        };
+        assert_eq!(validate_packed_tier(&w, &declared(1)).unwrap(), Some(4));
+        assert!(validate_packed_tier(&w, &declared(2)).is_err());
     }
 
     #[test]

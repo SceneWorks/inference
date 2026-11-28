@@ -89,7 +89,7 @@ pub fn inspect_transformer_source(
     let tensors = st.tensors();
     // Candle-native GGML tier projections (SW-7285): `{base}.weight` stored as GGML blocks
     // `U8 [out, in / 32, block_bytes]`, no affine sidecars — the packed equivalent of a triple.
-    let stored: Vec<(&str, Option<usize>)> = tensors
+    let stored: Vec<(&str, candle_gen::gen_core::stored_ggml::StoredGgmlBlock)> = tensors
         .iter()
         .filter_map(|(name, view)| {
             let base = name.strip_suffix(".weight")?;
@@ -102,7 +102,7 @@ pub fn inspect_transformer_source(
             )?;
             Some((
                 base,
-                candle_gen::quant::stored_ggml::stored_ggml_bits(dtype),
+                candle_gen::quant::stored_ggml::stored_ggml_block(dtype)?,
             ))
         })
         .collect();
@@ -167,20 +167,32 @@ pub fn inspect_transformer_source(
                 }
                 keys.insert(base.to_owned());
             }
-            for &(base, bits) in &stored {
+            for &(base, _) in &stored {
                 if keys.contains(base) || st.get(&format!("{base}.scales")).is_ok() {
                     return Err(invalid(format!(
                         "packed projection `{base}` is stored both as GGML blocks and as an \
                          MLX-affine triple — a tier stores a projection one way, never both"
                     )));
                 }
-                if bits != Some(expected_bits) {
-                    return Err(invalid(format!(
-                        "packed projection `{base}` is stored as {bits:?}-bit GGML blocks, \
-                         expected {expected_bits}-bit"
-                    )));
-                }
                 keys.insert(base.to_owned());
+            }
+            // Every stored block at a width the tier declares — the marker beside the transformer
+            // (`bits` plus any `overrides`, SW-7285), else uniform at the mode's bits; a split
+            // tier's manifest records no per-tensor widths and the builder refuses overrides for
+            // it — each override's count included (the shared rule).
+            if !stored.is_empty() {
+                let declared = path
+                    .parent()
+                    .map(candle_gen::quant::stored_ggml::StoredGgmlWidths::from_component_dir)
+                    .transpose()
+                    .map_err(|error| invalid(error.to_string()))?
+                    .flatten();
+                candle_gen::quant::stored_ggml::StoredGgmlWidths::resolve(
+                    declared.as_ref(),
+                    expected_bits,
+                )
+                .and_then(|widths| widths.admit_surface(stored.iter().copied()))
+                .map_err(|error| invalid(format!("LTX {} transformer: {error}", mode.id())))?;
             }
             if keys.is_empty() {
                 return Err(invalid(format!(

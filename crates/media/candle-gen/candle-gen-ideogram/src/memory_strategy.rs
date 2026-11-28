@@ -659,6 +659,19 @@ fn validate_load_shape(provider_id: &str, spec: &LoadSpec) -> gen_core::Result<(
     Ok(())
 }
 
+/// The stored-GGML width declaration (`quantization.bits` plus any `overrides`, SW-7285) of the
+/// component directory holding `paths`, when its `config.json` declares one.
+fn component_stored_widths(
+    paths: &[PathBuf],
+    component: &str,
+) -> gen_core::Result<Option<candle_gen::quant::stored_ggml::StoredGgmlWidths>> {
+    let Some(dir) = paths.first().and_then(|path| path.parent()) else {
+        return Ok(None);
+    };
+    candle_gen::quant::stored_ggml::StoredGgmlWidths::from_component_dir(dir)
+        .map_err(|error| gen_core::Error::Unsupported(format!("ideogram: {component}: {error}")))
+}
+
 fn inspect_component_tier(paths: &[PathBuf], component: &str) -> gen_core::Result<Option<Quant>> {
     use gen_core::weightsmeta::Dtype;
     let mut headers = BTreeMap::new();
@@ -671,22 +684,31 @@ fn inspect_component_tier(paths: &[PathBuf], component: &str) -> gen_core::Resul
         .keys()
         .filter_map(|name| name.strip_suffix(".scales").map(str::to_owned))
         .collect::<BTreeSet<_>>();
-    // A Candle-native GGML tier (SW-7285): stored block weights carry their tier in their block
-    // type, with no affine sidecars. Every one must agree, and none may also carry a triple.
+    // A Candle-native GGML tier (SW-7285): stored block weights with no affine sidecars, none also
+    // carrying a triple. A component whose `config.json` declares its stored widths is judged by
+    // that declaration (the shared rule: `bits` plus any `overrides`) and is its declared tier;
+    // without one every stored block must agree.
+    let declared = component_stored_widths(paths, component)?;
     let mut stored_bits = None;
     for header in headers.values().filter(|h| h.name.ends_with(".weight")) {
         let Some(bits) = header.stored_ggml_block_bits() else {
             continue;
         };
         let base = header.name.strip_suffix(".weight").expect("suffix checked");
+        let tier = declared.as_ref().map_or(bits, |widths| widths.bits());
         if packed.contains(base)
             || headers.contains_key(&format!("{base}.biases"))
-            || stored_bits.replace(bits).is_some_and(|prior| prior != bits)
+            || stored_bits.replace(tier).is_some_and(|prior| prior != tier)
         {
             return Err(gen_core::Error::Unsupported(format!(
                 "ideogram: mixed or both-forms stored {component} {base}"
             )));
         }
+    }
+    if let (Some(widths), Some(_)) = (&declared, stored_bits) {
+        widths.admit_headers(headers.values()).map_err(|error| {
+            gen_core::Error::Unsupported(format!("ideogram: {component}: {error}"))
+        })?;
     }
     if packed.is_empty() {
         if let Some(bits) = stored_bits {
@@ -2214,6 +2236,33 @@ mod tests {
             ],
         );
         assert!(inspect_component_tier(&both, "transformer").is_err());
+
+        // SW-7285 review: the mixed component under a q4 marker that declares `b` as a Q8_0
+        // `--keep-q8` override is the q4 tier; an undeclared or miscounted marker is refused.
+        let config = tmp.path().join("config.json");
+        let marker = |overrides: serde_json::Value| {
+            std::fs::write(
+                &config,
+                serde_json::json!({"quantization": {
+                    "bits": 4, "storage": "ggml", "overrides": overrides
+                }})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        marker(serde_json::json!([{"pattern": "^b$", "bits": 8, "count": 1}]));
+        assert_eq!(
+            inspect_component_tier(&mixed, "transformer").unwrap(),
+            Some(Quant::Q4)
+        );
+        for overrides in [
+            serde_json::json!([]),
+            serde_json::json!([{"pattern": "^b$", "bits": 8, "count": 2}]),
+        ] {
+            marker(overrides);
+            assert!(inspect_component_tier(&mixed, "transformer").is_err());
+        }
+        std::fs::remove_file(&config).unwrap();
     }
 
     /// AC (epic SC-22657, E2): both Ideogram providers publish the geometry the loader actually

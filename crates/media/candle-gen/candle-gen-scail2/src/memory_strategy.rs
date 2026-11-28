@@ -373,7 +373,12 @@ impl ArtifactReceipt {
         // the whole of the TE, CLIP and VAE, which the packer never touches — is upcast to F32.
         let transformer_bytes = match packed {
             None => component_bytes("dit.safetensors")?,
-            Some(quant) => packed_dit_bytes(&root.join("dit.safetensors"), quant)?,
+            Some(quant) => packed_dit_bytes(
+                &root.join("dit.safetensors"),
+                quant,
+                &crate::pipeline::stored_dit_widths(&config, quant)
+                    .map_err(|error| gen_core::Error::Unsupported(error.to_string()))?,
+            )?,
         };
         let decoder_bytes = component_bytes("vae.safetensors")?;
         let base_bytes = conditioning_bytes
@@ -440,7 +445,15 @@ const fn tier_directory(packed: Option<Quant>) -> &'static str {
 /// `.scales` / `.biases` or an unaccounted non-float leaf is a refusal. That is the same shape
 /// `gen_core_memory_wan`'s `packed_transformer_bytes` enforces for the Wan tiers, which is the
 /// other consumer of these same MLX-affine rehosts.
-fn packed_dit_bytes(path: &Path, quant: Quant) -> gen_core::Result<u64> {
+///
+/// A stored GGML block is admitted against `widths` — the marker's `bits` plus any declared
+/// `overrides` (SW-7285) — and charged its own stored bytes, so a declared Q8_0 override under a
+/// Q4 marker is priced at its 34-byte blocks.
+fn packed_dit_bytes(
+    path: &Path,
+    quant: Quant,
+    widths: &candle_gen::quant::stored_ggml::StoredGgmlWidths,
+) -> gen_core::Result<u64> {
     use std::collections::{BTreeMap, BTreeSet};
 
     const GROUP: usize = 64;
@@ -454,7 +467,11 @@ fn packed_dit_bytes(path: &Path, quant: Quant) -> gen_core::Result<u64> {
     let mut packed_bases = BTreeSet::new();
     let mut packed = 0_u64;
     // A Candle-native GGML tier (SW-7285): the stored blocks ARE the resident GGUF weight, so they
-    // are charged their own stored bytes — never a float width — and must be the declared width.
+    // are charged their own stored bytes — never a float width — and their widths must be the
+    // declared ones (every override's count included).
+    widths
+        .admit_headers(tensors.values())
+        .map_err(|error| gen_core::Error::Unsupported(format!("{PROVIDER_ID}: {error}")))?;
     for weight in tensors
         .values()
         .filter(|header| header.name.ends_with(".weight"))
@@ -466,13 +483,10 @@ fn packed_dit_bytes(path: &Path, quant: Quant) -> gen_core::Result<u64> {
         let base = weight.name.strip_suffix(".weight").expect("suffix checked");
         if tensors.contains_key(&format!("{base}.scales"))
             || tensors.contains_key(&format!("{base}.biases"))
-            || candle_gen::quant::stored_ggml::stored_ggml_bits(dtype)
-                != Some(quant.bits() as usize)
         {
             return Err(gen_core::Error::Unsupported(format!(
-                "{PROVIDER_ID}: stored {dtype:?} projection {base} is not a Q{} GGML block weight \
-                 stored one way",
-                quant.bits()
+                "{PROVIDER_ID}: stored {dtype:?} projection {base} is not a GGML block weight \
+                 stored one way"
             )));
         }
         packed = packed.checked_add(weight.data_bytes).ok_or_else(|| {
@@ -1802,15 +1816,38 @@ pub(crate) mod tests {
                 }
                 std::fs::write(&path, serialize(tensors, None).unwrap()).unwrap();
             };
+            let uniform = |q: Quant| {
+                candle_gen::quant::stored_ggml::StoredGgmlWidths::uniform(q.bits() as usize)
+            };
             write(false);
             assert_eq!(
-                packed_dit_bytes(&path, quant).unwrap(),
+                packed_dit_bytes(&path, quant, &uniform(quant)).unwrap(),
                 (rows * blocks * block + rows * 4) as u64,
                 "stored blocks at their bytes + the F32 bias"
             );
-            assert!(packed_dit_bytes(&path, other).is_err());
+            assert!(packed_dit_bytes(&path, other, &uniform(other)).is_err());
+            if quant == Quant::Q8 {
+                // A Q4 marker that declares `proj` as a Q8_0 override admits these blocks and
+                // prices them at their own 34-byte blocks; the same marker miscounted refuses.
+                let declared = |count: usize| {
+                    candle_gen::quant::stored_ggml::StoredGgmlWidths::from_config(
+                        &serde_json::json!({"quantization": {"bits": 4, "storage": "ggml",
+                            "overrides": [{"pattern": "^proj$", "bits": 8, "count": count}]}}),
+                    )
+                    .unwrap()
+                    .unwrap()
+                };
+                assert_eq!(
+                    packed_dit_bytes(&path, Quant::Q4, &declared(1)).unwrap(),
+                    (rows * blocks * block + rows * 4) as u64
+                );
+                assert!(packed_dit_bytes(&path, Quant::Q4, &declared(2)).is_err());
+            }
             write(true);
-            assert!(packed_dit_bytes(&path, quant).is_err(), "stored both ways");
+            assert!(
+                packed_dit_bytes(&path, quant, &uniform(quant)).is_err(),
+                "stored both ways"
+            );
         }
     }
 

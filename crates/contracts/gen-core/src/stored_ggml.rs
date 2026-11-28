@@ -189,6 +189,11 @@ pub enum StoredGgmlWidthError {
         pattern: String,
         bits: usize,
     },
+    /// The marker's stored-GGML `bits` disagree with the tier the caller resolved.
+    #[error(
+        "stored GGML marker declares a Q{declared} tier, but the component resolves as Q{tier}"
+    )]
+    TierMismatch { declared: usize, tier: usize },
     /// An override's recorded `count` disagrees with the stored blocks it matches.
     #[error(
         "stored GGML marker override `{pattern}` records count {declared}, but {found} stored \
@@ -362,16 +367,33 @@ impl StoredGgmlWidths {
         Self::new(bits, overrides)
     }
 
-    /// [`Self::from_marker`] of a component `config.json` value: `None` unless it declares a
-    /// stored-GGML tier ([`config_declares_ggml_storage`]) with an integer `bits`.
+    /// [`Self::from_marker`] of a component marker file's value (`config.json`, or the
+    /// `quantize_config.json` a Wan tier carries): the first stored-GGML `quantization` object,
+    /// top level first and then nested (a `text_config` block) — every block the tier builder
+    /// marks, where it records the same `overrides`. `None` when no block declares a stored-GGML
+    /// tier ([`GGML_STORAGE`]); a declared block without an integer `bits` is malformed.
     pub fn from_config(cfg: &serde_json::Value) -> Result<Option<Self>, StoredGgmlWidthError> {
-        if !config_declares_ggml_storage(cfg) {
-            return Ok(None);
+        fn find(v: &serde_json::Value) -> Option<&serde_json::Map<String, serde_json::Value>> {
+            match v {
+                serde_json::Value::Object(map) => {
+                    if let Some(serde_json::Value::Object(q)) = map.get("quantization") {
+                        if q.get("storage").and_then(serde_json::Value::as_str)
+                            == Some(GGML_STORAGE)
+                        {
+                            return Some(q);
+                        }
+                    }
+                    map.iter()
+                        .filter(|(key, _)| key.as_str() != "quantization")
+                        .find_map(|(_, child)| find(child))
+                }
+                serde_json::Value::Array(items) => items.iter().find_map(find),
+                _ => None,
+            }
         }
-        let quantization = cfg
-            .get("quantization")
-            .and_then(serde_json::Value::as_object)
-            .expect("config_declares_ggml_storage read an object");
+        let Some(quantization) = find(cfg) else {
+            return Ok(None);
+        };
         let bits = quantization
             .get("bits")
             .and_then(serde_json::Value::as_u64)
@@ -380,6 +402,63 @@ impl StoredGgmlWidths {
                 StoredGgmlWidthError::Malformed("the marker has no integer `bits`".into())
             })?;
         Self::from_marker(bits, quantization).map(Some)
+    }
+
+    /// [`Self::from_config`] of a component directory's marker file — `config.json`, else the
+    /// `quantize_config.json` a Wan / LTX-2.3 tier carries (the two files the tier builder
+    /// rewrites): `None` when neither declares a stored-GGML tier. A malformed file or declaration
+    /// is a typed [`crate::Error::Unsupported`].
+    pub fn from_component_dir(dir: &std::path::Path) -> crate::Result<Option<Self>> {
+        for name in ["config.json", "quantize_config.json"] {
+            let path = dir.join(name);
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(crate::Error::Msg(format!(
+                        "stored GGML marker: read {}: {error}",
+                        path.display()
+                    )))
+                }
+            };
+            let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+                crate::Error::Unsupported(format!(
+                    "stored GGML marker: malformed {}: {error}",
+                    path.display()
+                ))
+            })?;
+            if let Some(widths) = Self::from_config(&value).map_err(|error| {
+                crate::Error::Unsupported(format!("{}: {error}", path.display()))
+            })? {
+                return Ok(Some(widths));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The declaration a stored component's loader or pricer admits its blocks against: the one
+    /// `marker` (its parsed marker file, when the caller has one) declares ([`Self::from_config`]),
+    /// else a uniform `tier_bits` tier (a marker that records no overrides). A declaration whose
+    /// `bits` is not the `tier_bits` the caller resolved is
+    /// [`StoredGgmlWidthError::TierMismatch`].
+    pub fn declared(
+        marker: Option<&serde_json::Value>,
+        tier_bits: usize,
+    ) -> Result<Self, StoredGgmlWidthError> {
+        let parsed = marker.map(Self::from_config).transpose()?.flatten();
+        Self::resolve(parsed.as_ref(), tier_bits)
+    }
+
+    /// [`Self::declared`] for a declaration the caller already parsed with [`Self::from_config`].
+    pub fn resolve(parsed: Option<&Self>, tier_bits: usize) -> Result<Self, StoredGgmlWidthError> {
+        match parsed {
+            Some(widths) if widths.bits != tier_bits => Err(StoredGgmlWidthError::TierMismatch {
+                declared: widths.bits,
+                tier: tier_bits,
+            }),
+            Some(widths) => Ok(widths.clone()),
+            None => Ok(Self::uniform(tier_bits)),
+        }
     }
 
     /// The tier width (`quantization.bits`).

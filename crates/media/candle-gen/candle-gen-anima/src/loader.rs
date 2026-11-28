@@ -89,7 +89,7 @@ fn dit_path_quant_tier(dit_path: &Path) -> Result<Option<Quant>> {
     let config_path = dit_path.with_file_name("config.json");
     #[cfg(feature = "model-inference-proof")]
     let mut config_consumed = false;
-    let packed_config = if config_path.is_file() {
+    let (packed_config, declared_widths) = if config_path.is_file() {
         let text = std::fs::read_to_string(&config_path).map_err(|error| {
             CandleError::Msg(format!(
                 "anima: cannot read packed config {}: {error}",
@@ -106,9 +106,17 @@ fn dit_path_quant_tier(dit_path: &Path) -> Result<Option<Quant>> {
         {
             config_consumed = true;
         }
-        candle_gen::quant::PackedConfig::from_config(&config)
+        // A Candle-native GGML tier's width declaration (`bits` plus any `overrides`, SW-7285).
+        let widths = candle_gen::quant::stored_ggml::StoredGgmlWidths::from_config(&config)
+            .map_err(|error| {
+                CandleError::Msg(format!("anima: {}: {error}", config_path.display()))
+            })?;
+        (
+            candle_gen::quant::PackedConfig::from_config(&config),
+            widths,
+        )
     } else {
-        None
+        (None, None)
     };
     let group_size = packed_config
         .map(|config| usize::try_from(config.group_size))
@@ -227,8 +235,15 @@ fn dit_path_quant_tier(dit_path: &Path) -> Result<Option<Quant>> {
         }
     }
     // A Candle-native GGML tier (SW-7285) stores a packed projection as ONE `{base}.weight` of GGML
-    // blocks (`U8 [out, in / 32, block_bytes]`); its block type is its physical width, and it must
-    // agree with the config and every other packed tensor exactly like an affine triple.
+    // blocks (`U8 [out, in / 32, block_bytes]`). Under a stored-GGML marker every block is admitted
+    // against its declaration (`bits` plus any `overrides`, the shared rule) and is the declared
+    // tier; without one its block type is its physical width, and it must agree with the config
+    // and every other packed tensor exactly like an affine triple.
+    if let Some(widths) = &declared_widths {
+        widths.admit_headers(headers.values()).map_err(|error| {
+            CandleError::Msg(format!("anima: packed DiT {}: {error}", dit_path.display()))
+        })?;
+    }
     for key in &tensor_names {
         let Some(base) = key.strip_suffix(".weight") else {
             continue;
@@ -247,7 +262,8 @@ fn dit_path_quant_tier(dit_path: &Path) -> Result<Option<Quant>> {
                 dit_path.display()
             )));
         }
-        let observed = match candle_gen::quant::stored_ggml::stored_ggml_bits(dtype) {
+        let physical = candle_gen::quant::stored_ggml::stored_ggml_bits(dtype);
+        let observed = match declared_widths.as_ref().map(|w| w.bits()).or(physical) {
             Some(4) => Quant::Q4,
             Some(8) => Quant::Q8,
             _ => {
@@ -700,6 +716,23 @@ mod tests {
         assert!(dit_path_quant_tier(&write("lie", &[(q, 20)], Some(8), false)).is_err());
         assert!(dit_path_quant_tier(&write("mixed", &[(q, 20), (o, 34)], None, false)).is_err());
         assert!(dit_path_quant_tier(&write("both", &[(q, 20)], Some(4), true)).is_err());
+
+        // SW-7285 review: the mixed file under a q4 marker that declares `fc1` as a `--keep-q8`
+        // override is the q4 tier; a miscounted declaration is refused.
+        let declared = |count: usize| {
+            let path = write("declared", &[(q, 20), (o, 34)], Some(4), false);
+            std::fs::write(
+                path.with_file_name("config.json"),
+                format!(
+                    r#"{{"quantization":{{"bits":4,"storage":"ggml","overrides":[
+                        {{"pattern":"mlp\\.fc1$","bits":8,"count":{count}}}]}}}}"#
+                ),
+            )
+            .unwrap();
+            dit_path_quant_tier(&path)
+        };
+        assert_eq!(declared(1).unwrap(), Some(Quant::Q4));
+        assert!(declared(2).is_err());
     }
 
     #[test]
