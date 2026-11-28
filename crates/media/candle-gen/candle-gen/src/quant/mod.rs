@@ -17,6 +17,34 @@ pub use adapters::{install_dotted_adapters, AdditiveAdapterReport};
 pub use candle_layers::quant::*;
 pub use sidecar::PackedWeightSidecars;
 
+/// Read an optional component quantization declaration. A present, unreadable config is an error.
+pub fn read_packed_config(dir: &std::path::Path) -> candle_core::Result<Option<PackedConfig>> {
+    let path = dir.join("config.json");
+    let text = match crate::gen_core::__model_input_reader!(
+std::fs::read_to_string(&path),
+"crates/media/candle-gen/candle-gen/src/quant/mod.rs::read_packed_config::std::fs::read_to_string@77173",
+ArtifactInput,
+&path,
+|__model_input_path| std::fs::read_to_string(__model_input_path)
+) {
+        Ok(t) => t,
+        // No config.json at all → legitimate dense / single-file fixture tier.
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // Present but unreadable (permissions, partial download) → surface, don't swallow.
+        Err(e) => {
+            return Err(crate::candle_core::Error::Msg(format!(
+                "read {}: {e}",
+                path.display()
+            )))
+        }
+    };
+    // Present but malformed JSON → corrupt snapshot, error rather than fall to dense.
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+        crate::candle_core::Error::Msg(format!("parse {} (corrupt snapshot?): {e}", path.display()))
+    })?;
+    Ok(PackedConfig::from_config(&v))
+}
+
 /// Decode the affine group-64 grid used by diffusers VAE attention projections.
 pub fn dequant_packed_to_dense(
     vb: &candle_nn::VarBuilder,

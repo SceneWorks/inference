@@ -1324,16 +1324,6 @@ mod tests {
                 "Krea2Config::turbo().num_layers",
             ),
             (
-                "lens",
-                include_str!("../mlx-gen-lens/src/memory_strategy.rs"),
-                "GptOssConfig::lens().num_layers",
-            ),
-            (
-                "mage",
-                include_str!("../mlx-gen-mage/src/model.rs"),
-                "MageFlowConfig::mage_flow().depth",
-            ),
-            (
                 "sana",
                 include_str!("../mlx-gen-sana/src/memory_strategy.rs"),
                 "SanaTransformerConfig::sana_1600m().num_layers",
@@ -1363,9 +1353,7 @@ mod tests {
                 !source.contains("struct ZImageMemoryScope")
                     && !source.contains("struct QwenMemoryScope")
                     && !source.contains("struct KreaMemoryScope")
-                    && !source.contains("struct KreaControlMemoryScope")
-                    && !source.contains("struct LensMemoryScope")
-                    && !source.contains("struct MageMemoryScope"),
+                    && !source.contains("struct KreaControlMemoryScope"),
                 "{name} retained a duplicate provider scope"
             );
             assert!(

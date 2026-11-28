@@ -66,7 +66,6 @@
 //! | id(s) | why |
 //! | --- | --- |
 //! | `ltx_2_5` | the product ships the distinct August 11, 2026 LTX-2.x agreement plus Apache-2.0 and the Gemma Prohibited Use Policy; the shared component table only models the older LTX-2.3/Gemma-3 terms and must not be reused |
-//! | the six `mage_flow*` generators | every `microsoft/Mage-Flow*` repository 404s and the bundled Qwen3-VL-4B tower's upstream is unnamed, so neither the DiT, the VAE nor the encoder has a row |
 //! | `fancyfeast/llama-joycaption-beta-one-hf-llava` | one snapshot carries the whole captioner, and its only declaration is second-hand (`release/real-weight-models.toml`) |
 //! | `clip_vit_l14`, `clip_vit_l14_text` | both read one `openai/clip-vit-large-patch14` snapshot, whose card declares nothing |
 //!
@@ -117,22 +116,6 @@ pub const MLX_MEDIA_PROVIDER_COMPONENTS: &[ProviderComponents] = &[
     ProviderComponents {
         provider_id: "bernini",
         components: &["bernini_diffusers", "wan2_2_t2v_a14b", "umt5_xxl"],
-    },
-    // --- boogu -------------------------------------------------------------------------------
-    // Three separate snapshots, three separate DiT rows. The bundled Qwen3-VL-8B condition encoder
-    // and the bundled "FLUX.1 VAE" are pinned holes — the latter because Boogu's own README does not
-    // say whether that is FLUX.1 [dev] or FLUX.1-schnell, two different texts.
-    ProviderComponents {
-        provider_id: "boogu_image",
-        components: &["boogu_image_0_1_base", "nvidia_pid_students"],
-    },
-    ProviderComponents {
-        provider_id: "boogu_image_turbo",
-        components: &["boogu_image_0_1_turbo", "nvidia_pid_students"],
-    },
-    ProviderComponents {
-        provider_id: "boogu_image_edit",
-        components: &["boogu_image_0_1_edit", "nvidia_pid_students"],
     },
     // --- chroma ------------------------------------------------------------------------------
     // Chroma's Apache declaration covers the `vae/` and `text_encoder/` its own repository ships;
@@ -362,19 +345,6 @@ pub const MLX_MEDIA_PROVIDER_COMPONENTS: &[ProviderComponents] = &[
             "wan2_1_t2v_14b_diffusers",
             "umt5_xxl",
         ],
-    },
-    // --- lens --------------------------------------------------------------------------------
-    // Both ids resolve to the same two components because both DiTs are holes: Microsoft pulled the
-    // `microsoft/Lens` repository (`mlx-gen-lens/src/training.rs:993`) and the rehost's MIT survives
-    // only second-hand. What does resolve is the `SceneWorks/Lens` split its own README states — the
-    // `text_encoder/` half is gpt-oss-20b, the `vae/` half is FLUX.2-dev's.
-    ProviderComponents {
-        provider_id: "lens_turbo",
-        components: &["gpt_oss_20b", "flux2_dev", "nvidia_pid_students"],
-    },
-    ProviderComponents {
-        provider_id: "lens",
-        components: &["gpt_oss_20b", "flux2_dev", "nvidia_pid_students"],
     },
     // --- ltx ---------------------------------------------------------------------------------
     // One bundled `Lightricks/LTX-2.3` file carries the DiT, both VAEs, the vocoder and the
@@ -760,31 +730,6 @@ mod tests {
             "ltx_2_5",
             "DISTINCT TERMS — product license surface is authoritative; shared table has only the older LTX-2.3/Gemma-3 rows",
         ),
-        // Every `microsoft/Mage-Flow*` repository 404s (six NOT FOUND holes) and the Qwen3-VL-4B
-        // tower bit-identical across all six is UNDETERMINED, so the DiT, the Mage-VAE and the
-        // encoder are all unrowed. Four of the six are pinned with `license = "MIT"` in
-        // `release/real-weight-models.toml`, which is second-hand and was not written as a row.
-        ("mage_flow", "NOT FOUND — microsoft/Mage-Flow 404s"),
-        (
-            "mage_flow_base",
-            "NOT FOUND — microsoft/Mage-Flow-Base 404s",
-        ),
-        (
-            "mage_flow_turbo",
-            "NOT FOUND — microsoft/Mage-Flow-Turbo 404s",
-        ),
-        (
-            "mage_flow_edit",
-            "NOT FOUND — microsoft/Mage-Flow-Edit 404s",
-        ),
-        (
-            "mage_flow_edit_base",
-            "NOT FOUND — microsoft/Mage-Flow-Edit-Base 404s",
-        ),
-        (
-            "mage_flow_edit_turbo",
-            "NOT FOUND — microsoft/Mage-Flow-Edit-Turbo 404s",
-        ),
         // The vision tower, projector, decoder and tokenizer are one snapshot, and its only
         // declaration in this repository is `release/real-weight-models.toml`'s own record.
         (
@@ -820,15 +765,6 @@ mod tests {
         (
             "anima_turbo",
             &["anima_qwen3_0_6b_text_encoder", "anima_qwen_image_vae"],
-        ),
-        ("boogu_image", &["boogu_qwen3_vl_8b", "boogu_flux1_vae"]),
-        (
-            "boogu_image_turbo",
-            &["boogu_qwen3_vl_8b", "boogu_flux1_vae"],
-        ),
-        (
-            "boogu_image_edit",
-            &["boogu_qwen3_vl_8b", "boogu_flux1_vae"],
         ),
         ("flux1_schnell", &["clip_vit_large_patch14"]),
         ("flux1_dev", &["clip_vit_large_patch14"]),
@@ -884,8 +820,6 @@ mod tests {
             "krea_2_turbo_control",
             &["krea_qwen3_vl_4b", "krea2_pose_controlnet_beta"],
         ),
-        ("lens_turbo", &["microsoft_lens_turbo", "lens_transformer"]),
-        ("lens", &["microsoft_lens", "lens_transformer"]),
         ("ltx_2_3", &["amoral_gemma_3_12b_v2_mlx_4bit"]),
         (
             "pulid_flux",
@@ -1002,10 +936,10 @@ mod tests {
         // sc-24213: `supra2_img` registers with its own complete row (80 / 70).
         // SW-7090: `minimax_h3_image` registers with its own complete row (81 / 71).
         // SW-6982: `instantid` joins as a registered MLX generator (82 / 72).
-        assert_eq!(registered.len(), 82, "registered ids: {registered:?}");
-        assert_eq!(mapped.len(), 72);
+        assert_eq!(registered.len(), 71, "registered ids: {registered:?}");
+        assert_eq!(mapped.len(), 67);
         assert_eq!(pinned.len(), IDS_WITHOUT_A_RESOLVABLE_COMPONENT.len());
-        assert_eq!(pinned.len(), 10);
+        assert_eq!(pinned.len(), 4);
 
         let unaccounted: Vec<&String> = registered
             .iter()
@@ -1062,7 +996,7 @@ mod tests {
             .collect();
 
         assert_eq!(incomplete.len(), INCOMPLETE_MAPPED_IDS.len());
-        assert_eq!(incomplete.len(), 40);
+        assert_eq!(incomplete.len(), 35);
         let unknown: Vec<&String> = incomplete.difference(&mapped).collect();
         assert!(
             unknown.is_empty(),
@@ -1120,7 +1054,7 @@ mod tests {
             trainers.len(),
             "duplicate native trainer registrations"
         );
-        assert_eq!(trainers.len(), 24);
+        assert_eq!(trainers.len(), 22);
         for id in ["moss_image_base", "moss_image_sft"] {
             assert!(
                 trainers.iter().any(|trainer| trainer == id),

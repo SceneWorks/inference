@@ -579,31 +579,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "candle-gen-boogu"
-version = "0.0.0"
-dependencies = [
- "candle-gen",
- "candle-gen-flux",
- "candle-gen-pid",
- "candle-transformers",
- "image",
- "rand",
- "rand_distr",
- "sceneworks-gen-core-testkit",
- "sceneworks-gen-core-tokenizer",
- "serde_json",
- "sha2",
- "tempfile",
-]
-
-[[package]]
 name = "candle-gen-catalog"
 version = "0.0.0"
 dependencies = [
  "candle-gen",
  "candle-gen-anima",
  "candle-gen-bernini",
- "candle-gen-boogu",
  "candle-gen-chroma",
  "candle-gen-clip",
  "candle-gen-depth",
@@ -617,9 +598,7 @@ dependencies = [
  "candle-gen-joycaption",
  "candle-gen-kolors",
  "candle-gen-krea",
- "candle-gen-lens",
  "candle-gen-ltx",
- "candle-gen-mage",
  "candle-gen-minimax-h3",
  "candle-gen-mochi",
  "candle-gen-moss-image",
@@ -848,33 +827,10 @@ name = "candle-gen-krea"
 version = "0.0.0"
 dependencies = [
  "candle-gen",
- "candle-gen-boogu",
  "candle-gen-depth",
  "candle-gen-perceptual",
  "candle-gen-pid",
  "candle-gen-qwen-image",
- "image",
- "rand",
- "rand_distr",
- "safetensors 0.7.0",
- "sceneworks-gen-core-family",
- "sceneworks-gen-core-testkit",
- "sceneworks-gen-core-tokenizer",
- "sceneworks-gen-core-train",
- "serde_json",
- "sha2",
- "tempfile",
-]
-
-[[package]]
-name = "candle-gen-lens"
-version = "0.0.0"
-dependencies = [
- "candle-gen",
- "candle-gen-flux2",
- "candle-gen-perceptual",
- "candle-gen-pid",
- "candle-llm",
  "image",
  "rand",
  "rand_distr",
@@ -912,35 +868,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "candle-gen-mage"
-version = "0.0.0"
-dependencies = [
- "candle-core",
- "candle-gen",
- "candle-gen-boogu",
- "candle-gen-depth",
- "candle-gen-perceptual",
- "candle-nn",
- "candle-transformers",
- "image",
- "rand",
- "safetensors 0.7.0",
- "sceneworks-gen-core",
- "sceneworks-gen-core-family",
- "sceneworks-gen-core-testkit",
- "sceneworks-gen-core-train",
- "serde_json",
- "sha2",
- "tempfile",
- "tokenizers 0.22.2",
-]
-
-[[package]]
 name = "candle-gen-minimax-h3"
 version = "0.0.0"
 dependencies = [
  "candle-gen",
- "candle-gen-boogu",
  "half",
  "image",
  "rand",
@@ -2644,20 +2575,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mlx-gen-boogu"
-version = "0.0.0"
-dependencies = [
- "image",
- "mlx-gen",
- "mlx-gen-pid",
- "mlx-gen-z-image",
- "pmetal-mlx-rs",
- "sceneworks-gen-core-testkit",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "mlx-gen-catalog"
 version = "0.0.0"
 dependencies = [
@@ -2665,7 +2582,6 @@ dependencies = [
  "mlx-gen",
  "mlx-gen-anima",
  "mlx-gen-bernini",
- "mlx-gen-boogu",
  "mlx-gen-chroma",
  "mlx-gen-clip",
  "mlx-gen-depth",
@@ -2680,9 +2596,7 @@ dependencies = [
  "mlx-gen-kolors",
  "mlx-gen-krea",
  "mlx-gen-krea-realtime",
- "mlx-gen-lens",
  "mlx-gen-ltx",
- "mlx-gen-mage",
  "mlx-gen-minimax-h3",
  "mlx-gen-mochi",
  "mlx-gen-moss-image",
@@ -2910,7 +2824,6 @@ version = "0.0.0"
 dependencies = [
  "image",
  "mlx-gen",
- "mlx-gen-boogu",
  "mlx-gen-depth",
  "mlx-gen-perceptual",
  "mlx-gen-pid",
@@ -2939,24 +2852,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mlx-gen-lens"
-version = "0.0.0"
-dependencies = [
- "image",
- "mlx-gen",
- "mlx-gen-flux2",
- "mlx-gen-perceptual",
- "mlx-gen-pid",
- "mlx-llm",
- "pmetal-mlx-rs",
- "sceneworks-gen-core-family",
- "sceneworks-gen-core-testkit",
- "sceneworks-gen-core-train",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "mlx-gen-ltx"
 version = "0.0.0"
 dependencies = [
@@ -2975,29 +2870,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "mlx-gen-mage"
-version = "0.0.0"
-dependencies = [
- "image",
- "mlx-gen",
- "mlx-gen-boogu",
- "mlx-gen-perceptual",
- "pmetal-mlx-rs",
- "sceneworks-gen-core-family",
- "sceneworks-gen-core-testkit",
- "sceneworks-gen-core-train",
- "serde_json",
- "sha2",
- "tempfile",
-]
-
-[[package]]
 name = "mlx-gen-minimax-h3"
 version = "0.0.0"
 dependencies = [
  "image",
  "mlx-gen",
- "mlx-gen-boogu",
  "pmetal-mlx-rs",
  "pmetal-mlx-sys",
  "sceneworks-gen-core-h3",

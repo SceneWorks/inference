@@ -10,7 +10,7 @@
 //!
 //! Inputs: `IRIS_WEIGHTS_DIR`, `IRIS_TEXT_ENCODER_DIR`, `IRIS_OUT`, and optionally
 //! `IRIS_TRAIN_DATA` (a directory of PNGs); without it the dataset is four crops/flips of the
-//! repository photo `crates/media/mlx-gen/_vendor/mage_flow/assets/dog.jpg`, so the CUDA dispatch
+//! repository photo `tests/fixtures/iris/dog.jpg`, so the CUDA dispatch
 //! lane needs no extra input.
 //!
 //! `cargo test -p candle-gen-iris --release --features cuda --test integration -- --ignored
@@ -49,7 +49,7 @@ fn dataset(out: &Path) -> Vec<TrainingItem> {
             .collect(),
         Err(_) => {
             let photo = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../mlx-gen/_vendor/mage_flow/assets/dog.jpg");
+                .join("../../../../tests/fixtures/iris/dog.jpg");
             let rgb = candle_gen::gen_core::__model_input_reader!(
                 image::open(photo),
                 "crates/media/candle-gen/candle-gen-iris/tests/train_real_weights.rs::dataset/image::open",

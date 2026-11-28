@@ -55,9 +55,6 @@ Grouped by provider family. `✓` = shipped on that platform; `—` = not shippe
 | | `anima_turbo` | ✓ | ✓ |
 | **bernini** | `bernini_renderer` | ✓ | ✓ |
 | | `bernini` | ✓ | ✓ |
-| **boogu** | `boogu_image` | ✓ | ✓ |
-| | `boogu_image_turbo` | ✓ | ✓ |
-| | `boogu_image_edit` | ✓ | ✓ |
 | **chroma** | `chroma1_hd` | ✓ | ✓ |
 | | `chroma1_base` | ✓ | ✓ |
 | | `chroma1_flash` | ✓ | ✓ |
@@ -80,8 +77,6 @@ Grouped by provider family. `✓` = shipped on that platform; `—` = not shippe
 | | `krea_2_edit` | ✓ | ✓ |
 | | `krea_2_turbo_edit` | ✓ | — |
 | | `krea_2_turbo_control` | ✓ | — |
-| **lens** | `lens_turbo` | ✓ | ✓ |
-| | `lens` | ✓ | ✓ |
 | **ltx** (video + audio) | `ltx_2_3` | ✓ | — |
 | | `ltx_2_3_distilled` | — | ✓ |
 | **minimax-h3** (video + audio) | `minimax_h3` | ✓ | — |
@@ -129,11 +124,9 @@ LoRA/LoKr fine-tuning is available for a subset of generator families. Load with
 | `kolors` | ✓ | ✓ |
 | `krea_2_raw` | ✓ | ✓ |
 | `krea_2_control` | — | ✓ |
-| `lens` | ✓ | ✓ |
 | `ltx_2_3` | ✓ | ✓ |
 | `ltx_2_5` | ✓ | — |
 | `ltx_2_5_distilled` | — | ✓ |
-| `mage_flow_base` | ✓ | ✓ |
 | `qwen_image_2_1` | ✓ | ✓ |
 | `sd3_5_large` | ✓ | ✓ |
 | `sd3_5_medium` | ✓ | ✓ |

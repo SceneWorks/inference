@@ -615,7 +615,7 @@ impl MiniMaxH3Image {
             )));
         }
         let mut w = crate::text_encoder::map_shards(&self.text_encoder_dir, true)?;
-        let vision = mlx_gen_boogu::vision::VisionTower::from_weights(
+        let vision = mlx_gen::qwen3_vl::VisionTower::from_weights(
             &w,
             crate::text_encoder::minimax_h3_vision_config(),
             VISION_PREFIX,

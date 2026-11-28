@@ -28,7 +28,7 @@
 //!
 //! The DiT and the Qwen3 decoder half of the text encoder load through [`lin`] / [`embed`] /
 //! [`guard_dense`] here. The Qwen3-VL **vision tower** does not — it is
-//! `candle_gen_boogu::vision::VisionTower`, with its own packed detect and its own dense-by-policy
+//! `candle_gen::qwen3_vl::VisionTower`, with its own packed detect and its own dense-by-policy
 //! refusals, tested at the tower in that crate. This file therefore covers the keys this crate
 //! actually routes, and says so rather than reaching across the boundary to assert a guard the
 //! production vision path never calls.
@@ -43,7 +43,7 @@
 //! * `TE_DENSE_BY_POLICY` — text encoder, suffix-matched, and it **wins** over the pack list:
 //!   `.input_layernorm`, `.post_attention_layernorm`, `.q_norm`, `.k_norm`, `.norm`, `.norm1`,
 //!   `.norm2`, `.pos_embed`, `.patch_embed.proj`. The last four of those are **vision** keys, loaded
-//!   by `candle_gen_boogu::vision::VisionTower` and guarded there rather than here — see
+//!   by `candle_gen::qwen3_vl::VisionTower` and guarded there rather than here — see
 //!   [`TE_DENSE_KEYS`].
 //! * `TE_PACK_SUFFIXES` — text encoder, suffix-matched: the seven Qwen3 decoder projections
 //!   (`.self_attn.{q,k,v,o}_proj`, `.mlp.{gate,up,down}_proj`), `.embed_tokens`, and the four
@@ -150,13 +150,13 @@ const TE_PACKED_KEYS: &[&str] = &[
 ///
 /// `.pos_embed`, `.patch_embed.proj` and the vision `norm*` are also `TE_DENSE_BY_POLICY` members,
 /// but this crate never calls `guard_dense` for them: they are loaded by
-/// `candle_gen_boogu::vision::VisionTower`, which owns its own refusal (`require_dense`) at each of
+/// `candle_gen::qwen3_vl::VisionTower`, which owns its own refusal (`require_dense`) at each of
 /// the three sites. Asserting them here would prove a guard that production never reaches for those
 /// keys — a green test over a path that does not exist, which is worse than no test because it reads
 /// as coverage.
 ///
 /// They are covered where they actually run, at the tower, by
-/// `candle-gen-boogu/src/vision/mod.rs`'s `packed_pos_embed_is_refused_rather_than_silently_cast_to_floats`,
+/// `candle-gen/src/qwen3_vl/mod.rs`'s `packed_pos_embed_is_refused_rather_than_silently_cast_to_floats`,
 /// `packed_vision_norm_is_refused` and `packed_patch_embed_is_still_rejected` — all three driving
 /// `VisionTower::load` rather than a standalone helper.
 const TE_DENSE_KEYS: &[&str] = &[

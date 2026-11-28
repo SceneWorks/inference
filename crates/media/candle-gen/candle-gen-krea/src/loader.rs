@@ -1369,43 +1369,7 @@ pub(crate) fn native_import_residency(device: &Device) -> CandleCodecResidency {
     CandleCodecResidency::probe(device)
 }
 
-/// Read `{dir}/config.json`'s `quantization` block: `Ok(Some(cfg))` for a packed tier, `Ok(None)` for
-/// a dense tier (a genuinely-absent `config.json` — a single-file fixture — still loads dense).
-///
-/// A **present-but-corrupt** `config.json` (I/O error or malformed JSON — e.g. a partial download)
-/// returns an `Err` naming the file rather than silently swallowing to the dense path, so a damaged
-/// packed snapshot surfaces instead of loading the wrong (dense) tier with no diagnostic (sc-9426,
-/// F-073 sibling — the `component_is_packed` twin in flux2). Mirrors boogu's `read_packed_config`
-/// (sc-9410) and z-image's `component_is_packed` (sc-9408).
-pub(crate) fn read_packed_config(dir: &Path) -> Result<Option<PackedConfig>> {
-    let path = dir.join("config.json");
-    let text = match candle_gen::gen_core::__model_input_reader!(
-std::fs::read_to_string(&path),
-"crates/media/candle-gen/candle-gen-krea/src/loader.rs::read_packed_config::std::fs::read_to_string@77173",
-ArtifactInput,
-&path,
-|__model_input_path| std::fs::read_to_string(__model_input_path)
-) {
-        Ok(t) => t,
-        // No config.json at all → legitimate dense / single-file fixture tier.
-        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        // Present but unreadable (permissions, partial download) → surface, don't swallow.
-        Err(e) => {
-            return Err(candle_gen::candle_core::Error::Msg(format!(
-                "krea: read {}: {e}",
-                path.display()
-            )))
-        }
-    };
-    // Present but malformed JSON → corrupt snapshot, error rather than fall to dense.
-    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
-        candle_gen::candle_core::Error::Msg(format!(
-            "krea: parse {} (corrupt snapshot?): {e}",
-            path.display()
-        ))
-    })?;
-    Ok(PackedConfig::from_config(&v))
-}
+pub(crate) use candle_gen::quant::read_packed_config;
 
 /// Reconstruct the **dense** f32 grid a packed triple (`{base}.weight` u32 codes + `.scales` +
 /// `.biases`) represents, at the tier's `group_size` — the adapter-merge base (sc-9411). The

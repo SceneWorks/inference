@@ -3,7 +3,7 @@
 Runs the FROZEN upstream `DepthPredictor` (see `_iris_common.py` and the pins in
 `dump_iris_depth.py`) on CPU in FP32 — upstream's CPU path — against the pinned `depth/` export, on
 a real photograph that ships in this repository
-(`crates/media/mlx-gen/_vendor/mage_flow/assets/dog.jpg`), at upstream's default `max_side` (1024).
+(`tests/fixtures/iris/dog.jpg`), at upstream's default `max_side` (1024).
 
 Writes two files:
 
@@ -43,7 +43,7 @@ from PIL import Image, ImageOps  # noqa: E402
 
 from iris3b.downstream.depth import DepthPredictor  # noqa: E402
 
-PHOTO = REPO_ROOT / "_vendor/mage_flow/assets/dog.jpg"
+PHOTO = REPO_ROOT.parents[2] / "tests/fixtures/iris/dog.jpg"
 MAX_SIDE = 1024
 POOL = 16
 

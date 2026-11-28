@@ -54,9 +54,9 @@ use std::path::Path;
 
 use candle_gen::candle_core::{DType, Device, Tensor};
 use candle_gen::gen_core::Image;
+use candle_gen::qwen3_vl::preprocess::{preprocess_frames, preprocess_image};
+use candle_gen::qwen3_vl::{VisionConfig, VisionTower};
 use candle_gen::{CandleError, Result};
-use candle_gen_boogu::vision::preprocess::{preprocess_frames, preprocess_image};
-use candle_gen_boogu::vision::{VisionConfig, VisionTower};
 
 /// Weight-key prefix of the text tower inside `text_encoder/`. The published checkpoint nests the
 /// Qwen3-VL submodules under `model.` (`model.language_model.*`, `model.visual.*`, plus a top-level
@@ -300,7 +300,7 @@ pub fn lm_prefixes(prefix: &str, cfg: &MiniMaxH3TeConfig) -> Vec<String> {
 /// H3's Qwen3-VL-32B **vision tower** config, read from the shipped `text_encoder/config.json`
 /// `vision_config`.
 ///
-/// Identical to [`VisionConfig::qwen3_vl`] (boogu's 8B tower) in every field except
+/// Identical to [`VisionConfig::qwen3_vl`] (the reference 8B tower) in every field except
 /// `out_hidden_size`, which must equal the LM width so merged image embeds splice straight into the
 /// token stream: **5120** here vs boogu's 4096. Feeds the shared [`VisionTower`] so the
 /// parity-critical tower is not duplicated.
@@ -309,7 +309,7 @@ pub fn lm_prefixes(prefix: &str, cfg: &MiniMaxH3TeConfig) -> Vec<String> {
 /// has no such field because its tower infers the MLP width from the `linear_fc1` / `linear_fc2`
 /// weight shapes. That is a loader difference, not a geometry one — the same 4304 is read off the
 /// checkpoint either way — so there is nothing to declare here, and
-/// `tests::vision_config_matches_boogu_except_the_lm_width` compares only fields that exist on
+/// `tests::vision_config_matches_reference_except_the_lm_width` compares only fields that exist on
 /// both.
 pub fn minimax_h3_vision_config() -> VisionConfig {
     VisionConfig {
@@ -332,7 +332,7 @@ pub fn minimax_h3_vision_config() -> VisionConfig {
 ///
 /// The tower lives entirely in shard 14 (all 351 `model.visual.*` tensors), alongside the
 /// never-executed decoder tail — so a *directory* read that materialized everything would carry
-/// ~15 GB for nothing. `candle_gen_boogu::loader::Weights` mmaps headers and materializes only the
+/// ~15 GB for nothing. `candle_gen::qwen3_vl::VisionWeights` mmaps headers and materializes only the
 /// tensors the tower asks for by name, so the prefix does the trim without a shard allowlist.
 ///
 /// # This takes the COMPONENT DIRECTORY, not the snapshot root (sc-20267)
@@ -347,7 +347,7 @@ pub fn minimax_h3_vision_config() -> VisionConfig {
 ///
 /// `mlx_gen_minimax_h3::convert::TE_PACK_SUFFIXES` packs the tower's `.attn.qkv`, `.attn.proj`,
 /// `.linear_fc1` and `.linear_fc2` into every packed text-encoder tier, and the MLX lane loads them
-/// back packed. The shared `candle_gen_boogu::vision::VisionTower` now auto-detects the same
+/// back packed. The shared `candle_gen::qwen3_vl::VisionTower` now auto-detects the same
 /// `{base}.scales` triple, at the group size the tier's own `config.json` marker declares, so a `q4`
 /// or `q8` text encoder loads here without a dense transient. It used to refuse them outright, which
 /// is what made a packed TE tier unloadable on this lane.
@@ -368,7 +368,7 @@ pub fn load_vision_tower(te_dir: impl AsRef<Path>, device: &Device) -> Result<Vi
     // gain — each source is its own forward over one image's patches (a few thousand tokens), which
     // is a single un-chunked attention pass, not the long-sequence chunk storm the DiT had.
     let dir = te_dir.as_ref();
-    let w = candle_gen_boogu::loader::Weights::from_dir(dir, device, DType::F32)?;
+    let w = candle_gen::qwen3_vl::VisionWeights::from_dir(dir, device)?;
     Ok(VisionTower::load(
         &w,
         minimax_h3_vision_config(),
@@ -624,24 +624,30 @@ mod tests {
     /// H3's vision tower differs from boogu's ONLY in `out_hidden_size`, and that field must track
     /// the LM width or the merged embeds cannot splice into the token stream.
     #[test]
-    fn vision_config_matches_boogu_except_the_lm_width() {
+    fn vision_config_matches_reference_except_the_lm_width() {
         let h3 = minimax_h3_vision_config();
-        let boogu = VisionConfig::qwen3_vl();
+        let reference = VisionConfig::qwen3_vl();
         assert_eq!(
             h3.out_hidden_size,
             MiniMaxH3TeConfig::qwen3_vl_32b().hidden_size
         );
         assert_eq!(h3.out_hidden_size, 5120);
-        assert_ne!(h3.out_hidden_size, boogu.out_hidden_size);
+        assert_ne!(h3.out_hidden_size, reference.out_hidden_size);
         // Everything else is the shared tower.
-        assert_eq!(h3.hidden_size, boogu.hidden_size);
-        assert_eq!(h3.depth, boogu.depth);
-        assert_eq!(h3.num_heads, boogu.num_heads);
-        assert_eq!(h3.patch_size, boogu.patch_size);
-        assert_eq!(h3.spatial_merge_size, boogu.spatial_merge_size);
-        assert_eq!(h3.temporal_patch_size, boogu.temporal_patch_size);
-        assert_eq!(h3.num_position_embeddings, boogu.num_position_embeddings);
-        assert_eq!(h3.deepstack_visual_indexes, boogu.deepstack_visual_indexes);
+        assert_eq!(h3.hidden_size, reference.hidden_size);
+        assert_eq!(h3.depth, reference.depth);
+        assert_eq!(h3.num_heads, reference.num_heads);
+        assert_eq!(h3.patch_size, reference.patch_size);
+        assert_eq!(h3.spatial_merge_size, reference.spatial_merge_size);
+        assert_eq!(h3.temporal_patch_size, reference.temporal_patch_size);
+        assert_eq!(
+            h3.num_position_embeddings,
+            reference.num_position_embeddings
+        );
+        assert_eq!(
+            h3.deepstack_visual_indexes,
+            reference.deepstack_visual_indexes
+        );
     }
 
     /// **The trim is the prefix list.** It must name `embed_tokens` and exactly the layers that run,

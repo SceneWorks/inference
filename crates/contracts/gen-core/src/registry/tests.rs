@@ -103,31 +103,31 @@ crate::register_generators! {
     const DUMMY_OTHER_CANDLE_GENERATOR_REGISTRATION = dummy_other_candle_descriptor => dummy_load
 }
 
-fn dummy_mage_mlx_descriptor() -> ModelDescriptor {
+fn dummy_aliased_mlx_descriptor() -> ModelDescriptor {
     ModelDescriptor {
-        id: "mage_flow_base",
-        family: "mage_flow",
+        id: "fixture_family_base",
+        family: "fixture_family",
         backend: "mlx",
         ..dummy_descriptor()
     }
 }
 
 crate::register_generators! {
-    const DUMMY_MAGE_MLX_GENERATOR_REGISTRATION = dummy_mage_mlx_descriptor => dummy_load
+    const DUMMY_ALIASED_MLX_GENERATOR_REGISTRATION = dummy_aliased_mlx_descriptor => dummy_load
 }
 
-fn dummy_legacy_mage_candle_descriptor() -> ModelDescriptor {
+fn dummy_legacy_aliased_candle_descriptor() -> ModelDescriptor {
     ModelDescriptor {
-        id: "dummy_legacy_mage_candle_model",
-        family: "mage-flow",
+        id: "dummy_legacy_aliased_candle_model",
+        family: "fixture-family",
         backend: "candle",
         ..dummy_descriptor()
     }
 }
 
 crate::register_generators! {
-    const DUMMY_LEGACY_MAGE_CANDLE_GENERATOR_REGISTRATION =
-        dummy_legacy_mage_candle_descriptor => dummy_load
+    const DUMMY_LEGACY_ALIASED_CANDLE_GENERATOR_REGISTRATION =
+        dummy_legacy_aliased_candle_descriptor => dummy_load
 }
 
 struct DummyDelegatedGen {
@@ -1591,19 +1591,19 @@ const FIXTURE_OTHER_CANDLE_BINDINGS: &[CheckpointBackendBindingRegistration] =
         provider_id: "dummy_other_candle_model",
         ..FIXTURE_CANDLE_BINDINGS[0]
     }];
-const FIXTURE_MAGE_MLX_BINDINGS: &[CheckpointBackendBindingRegistration] =
+const FIXTURE_ALIASED_MLX_BINDINGS: &[CheckpointBackendBindingRegistration] =
     &[CheckpointBackendBindingRegistration {
         backend: CheckpointBackend::Mlx,
         source: ImportedModelSource::TransformerDirectory,
         operation: ImportedModelOperation::Generate,
-        provider_id: "mage_flow_base",
+        provider_id: "fixture_family_base",
         required_components: Some(&["base_snapshot"]),
         inherit_adapters: false,
     }];
-const FIXTURE_LEGACY_MAGE_CANDLE_BINDINGS: &[CheckpointBackendBindingRegistration] =
+const FIXTURE_LEGACY_ALIASED_CANDLE_BINDINGS: &[CheckpointBackendBindingRegistration] =
     &[CheckpointBackendBindingRegistration {
         backend: CheckpointBackend::Candle,
-        provider_id: "dummy_legacy_mage_candle_model",
+        provider_id: "dummy_legacy_aliased_candle_model",
         ..FIXTURE_MLX_BINDINGS[0]
     }];
 
@@ -1627,6 +1627,21 @@ fn fixture_adapter(
         backend_bindings: bindings,
         operations: FIXTURE_OPERATIONS,
         capabilities: FIXTURE_CAPABILITIES,
+    }
+}
+
+fn fixture_aliased_adapter() -> CheckpointAdapterRegistration {
+    CheckpointAdapterRegistration {
+        adapter_id: "fixture-family-diffusers-v1",
+        family: "fixture_family",
+        compatibility_projection: ImportedModelCompatibilityProjectionRegistration {
+            family: "fixture-family",
+        },
+        dialects: &[CheckpointDialectRegistration {
+            id: "fixture-diffusers",
+            source: ImportedModelSource::TransformerDirectory,
+        }],
+        ..fixture_adapter(FIXTURE_ALIASED_MLX_BINDINGS)
     }
 }
 
@@ -1695,26 +1710,26 @@ fn checkpoint_adapter_is_the_authority_and_projects_legacy_import_routes() {
 }
 
 #[test]
-fn mage_adapter_binds_provider_truth_and_preserves_the_exact_legacy_family() {
+fn aliased_adapter_binds_provider_truth_and_preserves_the_exact_legacy_family() {
     let adapter = CheckpointAdapterRegistration {
-        backend_bindings: FIXTURE_MAGE_MLX_BINDINGS,
-        ..MAGE_FLOW_CHECKPOINT_ADAPTER
+        backend_bindings: FIXTURE_ALIASED_MLX_BINDINGS,
+        ..fixture_aliased_adapter()
     };
-    assert_eq!(adapter.family, "mage_flow");
+    assert_eq!(adapter.family, "fixture_family");
 
     let registry = ProviderRegistryBuilder::new()
-        .register_generator(DUMMY_MAGE_MLX_GENERATOR_REGISTRATION)
+        .register_generator(DUMMY_ALIASED_MLX_GENERATOR_REGISTRATION)
         .register_checkpoint_adapter(adapter)
         .build()
-        .expect("provider-truth Mage family must bind the real MLX route");
+        .expect("provider-truth fixture family must bind the real MLX route");
 
     assert_eq!(
         registry.imported_models().copied().collect::<Vec<_>>(),
         [ImportedModelRegistration {
-            family: "mage-flow",
+            family: "fixture-family",
             source: ImportedModelSource::TransformerDirectory,
             operation: ImportedModelOperation::Generate,
-            provider_id: "mage_flow_base",
+            provider_id: "fixture_family_base",
             required_components: Some(&["base_snapshot"]),
             inherit_adapters: false,
         }]
@@ -1810,7 +1825,6 @@ fn portable_adapter_families_and_legacy_projections_are_explicit_for_every_famil
     let identities = [
         (&KREA_2_CHECKPOINT_ADAPTER, "krea_2", "krea_2"),
         (&SDXL_CHECKPOINT_ADAPTER, "sdxl", "sdxl"),
-        (&MAGE_FLOW_CHECKPOINT_ADAPTER, "mage_flow", "mage-flow"),
         (&Z_IMAGE_CHECKPOINT_ADAPTER, "z-image", "z-image"),
         (&QWEN_IMAGE_CHECKPOINT_ADAPTER, "qwen-image", "qwen-image"),
         (&FLUX2_CHECKPOINT_ADAPTER, "flux2", "flux2"),
@@ -1825,31 +1839,24 @@ fn portable_adapter_families_and_legacy_projections_are_explicit_for_every_famil
             adapter.adapter_id
         );
     }
-    assert_eq!(
-        MAGE_FLOW_CHECKPOINT_ADAPTER.base_compatibility,
-        [CheckpointBaseCompatibilityRegistration {
-            component_role: "base-snapshot",
-            compatible_families: &["mage_flow"],
-        }]
-    );
 }
 
 #[test]
 fn compatibility_projection_rejects_alias_collisions_and_duplicate_legacy_families() {
-    let mage = CheckpointAdapterRegistration {
-        backend_bindings: FIXTURE_MAGE_MLX_BINDINGS,
-        ..MAGE_FLOW_CHECKPOINT_ADAPTER
+    let aliased = CheckpointAdapterRegistration {
+        backend_bindings: FIXTURE_ALIASED_MLX_BINDINGS,
+        ..fixture_aliased_adapter()
     };
-    let mut legacy_family_owner = fixture_adapter(FIXTURE_LEGACY_MAGE_CANDLE_BINDINGS);
-    legacy_family_owner.adapter_id = "legacy-mage-family-v1";
-    legacy_family_owner.family = "mage-flow";
-    legacy_family_owner.compatibility_projection.family = "legacy-mage";
+    let mut legacy_family_owner = fixture_adapter(FIXTURE_LEGACY_ALIASED_CANDLE_BINDINGS);
+    legacy_family_owner.adapter_id = "legacy-aliased-family-v1";
+    legacy_family_owner.family = "fixture-family";
+    legacy_family_owner.compatibility_projection.family = "legacy-aliased";
     legacy_family_owner.eligible_backends = &[CheckpointBackend::Candle];
 
     let error = ProviderRegistryBuilder::new()
-        .register_generator(DUMMY_MAGE_MLX_GENERATOR_REGISTRATION)
-        .register_generator(DUMMY_LEGACY_MAGE_CANDLE_GENERATOR_REGISTRATION)
-        .register_checkpoint_adapter(mage)
+        .register_generator(DUMMY_ALIASED_MLX_GENERATOR_REGISTRATION)
+        .register_generator(DUMMY_LEGACY_ALIASED_CANDLE_GENERATOR_REGISTRATION)
+        .register_checkpoint_adapter(aliased)
         .register_checkpoint_adapter(legacy_family_owner)
         .build()
         .err()
@@ -1857,7 +1864,7 @@ fn compatibility_projection_rejects_alias_collisions_and_duplicate_legacy_famili
         .to_string();
     assert_eq!(
         error,
-        "checkpoint-adapter compatibility family 'mage-flow' for 'mage-flow-diffusers-v1' collides with portable family owned by 'legacy-mage-family-v1'"
+        "checkpoint-adapter compatibility family 'fixture-family' for 'fixture-family-diffusers-v1' collides with portable family owned by 'legacy-aliased-family-v1'"
     );
 
     let first = fixture_adapter(FIXTURE_MLX_BINDINGS);
@@ -2282,10 +2289,6 @@ fn shipped_canonical_mapping_posture_is_pinned_per_dialect() {
             &[("ldm", "sdxl-ldm-to-diffusers-v1", &[])],
         ),
         (
-            MAGE_FLOW_CHECKPOINT_ADAPTER.adapter_id,
-            &[("diffusers", "identity-v1", &[])],
-        ),
-        (
             Z_IMAGE_CHECKPOINT_ADAPTER.adapter_id,
             &[("comfyui", "z-image-comfyui-to-diffusers-v1", &[])],
         ),
@@ -2322,7 +2325,6 @@ fn shipped_canonical_mapping_posture_is_pinned_per_dialect() {
     let shipped: &[&CheckpointAdapterRegistration] = &[
         &KREA_2_CHECKPOINT_ADAPTER,
         &SDXL_CHECKPOINT_ADAPTER,
-        &MAGE_FLOW_CHECKPOINT_ADAPTER,
         &Z_IMAGE_CHECKPOINT_ADAPTER,
         &QWEN_IMAGE_CHECKPOINT_ADAPTER,
         &FLUX2_CHECKPOINT_ADAPTER,
@@ -2539,32 +2541,34 @@ fn checkpoint_adapter_catalog_conformance_rejects_family_id_drift_deterministica
         "adapter-id/family drift diagnostics must not depend on catalog argument order"
     );
 
-    let mage_mlx = ProviderRegistryBuilder::new()
-        .register_generator(DUMMY_MAGE_MLX_GENERATOR_REGISTRATION)
+    let aliased_mlx = ProviderRegistryBuilder::new()
+        .register_generator(DUMMY_ALIASED_MLX_GENERATOR_REGISTRATION)
         .register_checkpoint_adapter(CheckpointAdapterRegistration {
-            backend_bindings: FIXTURE_MAGE_MLX_BINDINGS,
-            ..MAGE_FLOW_CHECKPOINT_ADAPTER
+            backend_bindings: FIXTURE_ALIASED_MLX_BINDINGS,
+            ..fixture_aliased_adapter()
         })
         .build()
         .unwrap();
-    let mut normalized_legacy_family = fixture_adapter(FIXTURE_LEGACY_MAGE_CANDLE_BINDINGS);
-    normalized_legacy_family.adapter_id = MAGE_FLOW_CHECKPOINT_ADAPTER.adapter_id;
-    normalized_legacy_family.family = "mage-flow";
-    normalized_legacy_family.compatibility_projection.family = "mage-flow";
+    let mut normalized_legacy_family = fixture_adapter(FIXTURE_LEGACY_ALIASED_CANDLE_BINDINGS);
+    normalized_legacy_family.adapter_id = fixture_aliased_adapter().adapter_id;
+    normalized_legacy_family.family = "fixture-family";
+    normalized_legacy_family.compatibility_projection.family = "fixture-family";
     normalized_legacy_family.eligible_backends = &[CheckpointBackend::Candle];
-    let mage_candle_with_normalized_family = ProviderRegistryBuilder::new()
-        .register_generator(DUMMY_LEGACY_MAGE_CANDLE_GENERATOR_REGISTRATION)
+    let aliased_candle_with_normalized_family = ProviderRegistryBuilder::new()
+        .register_generator(DUMMY_LEGACY_ALIASED_CANDLE_GENERATOR_REGISTRATION)
         .register_checkpoint_adapter(normalized_legacy_family)
         .build()
         .unwrap();
-    let expected_normalization_drift = ["checkpoint-adapter id 'mage-flow-diffusers-v1' maps to different families 'mage-flow' and 'mage_flow' across catalogs"];
+    let expected_normalization_drift = ["checkpoint-adapter id 'fixture-family-diffusers-v1' maps to different families 'fixture-family' and 'fixture_family' across catalogs"];
     assert_eq!(
-        mage_mlx.checkpoint_adapter_catalog_conformance_errors(&mage_candle_with_normalized_family),
+        aliased_mlx
+            .checkpoint_adapter_catalog_conformance_errors(&aliased_candle_with_normalized_family),
         expected_normalization_drift,
         "hyphen/underscore normalization must not hide portable-family drift"
     );
     assert_eq!(
-        mage_candle_with_normalized_family.checkpoint_adapter_catalog_conformance_errors(&mage_mlx),
+        aliased_candle_with_normalized_family
+            .checkpoint_adapter_catalog_conformance_errors(&aliased_mlx),
         expected_normalization_drift,
         "normalization-drift diagnostics must not depend on catalog argument order"
     );

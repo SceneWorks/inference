@@ -10,10 +10,6 @@
       "rope": "shared fused: rope::apply_rope split-half BSHD native (Qwen2.5-VL M-RoPE apply_mrope; vision tower vision_rope); exact",
       "modulate": "shared fused: modulate::adaln_chain Layer f32 with f32 weight/bias (clip_diff ResBlock / FinalLayer, [N,1,W]); exact"
     },
-    "candle-gen-boogu": {
-      "rope": "shared fused: rope::apply_rope BOOGU_ROPE interleaved BSHD f32 (= KREA_ROPE); exact",
-      "modulate": "shared fused: modulate::adaln_scale_only AdaLn::rms (ModNorm, FFN) + adaln_chain_scale_only Layer f32 (norm_out); exact; the double-stream re-modulation of a ModNorm output has no norm of its own and stays composable modulate"
-    },
     "candle-gen-chroma": {
       "rope": "shared fused: rope::apply_interleaved_rope (RopeTable::apply, f32; CUDA within one product rounding of rope_i); exact on CPU",
       "modulate": "shared fused: modulate::adaln_chain Layer f32, modulated in f32; exact"
@@ -46,17 +42,9 @@
       "rope": "shared fused: rope::rms_norm_rope_in_place KREA_ROPE (DiT q/k, SW-6128); transformer::rope::apply_interleaved_rope = rope::apply_rope KREA_ROPE; exact",
       "modulate": "shared fused: modulate::adaln RMS +1-weight norm_in_f32 (blocks + final layer, SW-6127); exact"
     },
-    "candle-gen-lens": {
-      "rope": "shared: rope::apply_interleaved_rope (DiT); text encoder via shared Rotary; CPU exact, CUDA within one product rounding of the former rope_i",
-      "modulate": "shared fused: modulate::adaln AdaLn::rms + norm weight (block RmsNorm on contiguous x) + adaln_chain Layer f32 (NormOut); exact; dit_train keeps composable modulate"
-    },
     "candle-gen-ltx": {
       "rope": "shared: rope::apply_rope split-half BHSD f32 (Gemma text encoder) + interleaved BSHD native over the folded axis (diff_vae NaAttention rotate_axis); exact. DiT split RoPE kept private (per-head tables)",
       "modulate": "shared fused: modulate::adaln_chain RmsRecip f32 cast back (block self/text-cross/cross-modal/FFN) + Layer f32 (output head); diff_vae DiffusionBlock fused rms_adaln; the prompt-context modulate has no norm and stays composable modulate; exact"
-    },
-    "candle-gen-mage": {
-      "rope": "shared fused: rope::apply_rope interleaved BSHD f32 (MSRoPE apply); exact",
-      "modulate": "shared fused: modulate::adaln_chain Layer f32 (DiT; VAE channel AdaLN via [B,HW,C]; pixel-MLP with f32 weight+bias); exact"
     },
     "candle-gen-minimax-h3": {
       "rope": "shared: rope::apply_rope split-half BSHD native partial rotary (DiT MmRope::apply, video-VAE Rope3d::apply); exact",
@@ -159,18 +147,6 @@
       "fn": "<inline modulate>",
       "route": "trainer",
       "reason": "the Krea LoRA trainer DiT keeps its composable, differentiable modulation (epic E9); trainer numerics are untouched"
-    },
-    {
-      "file": "crates/media/candle-gen/candle-gen-lens/src/dit_train.rs",
-      "fn": "apply_rope_diff",
-      "route": "trainer",
-      "reason": "the Lens LoRA trainer's differentiable interleaved RoPE (candle rope_i has no backward); trainer numerics untouched (epic E9)"
-    },
-    {
-      "file": "crates/media/candle-gen/candle-gen-lens/src/text_encoder.rs",
-      "fn": "rotary_embedding",
-      "route": "table",
-      "reason": "builds the gpt-oss YaRN cos/sin tables (mscale folded in) for the shared Rotary; table arithmetic, not a rotation"
     },
     {
       "file": "crates/media/candle-gen/candle-gen-ltx/src/dit_train.rs",

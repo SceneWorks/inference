@@ -73,7 +73,7 @@ impl JobTrainingPolicy {
             },
             resumed: false,
         };
-        if req.config.full_finetune && matches!(model, "mage_flow_base" | "iris_3b") {
+        if req.config.full_finetune && model == "iris_3b" {
             result = result.for_unmeasured_mode();
         }
         // CUDA LTX25 and ZImage own this shared snapshot contract. Other native
@@ -132,7 +132,6 @@ fn selected_profile(model: &str, cuda: bool) -> (&'static str, TrainingProfile) 
     let (model, selected) = match model {
         "wan2_2_ti2v_5b" => ("wan2_2_ti2v_5b", TrainingProfile::WithoutE1),
         "wan2_2_t2v_14b" => ("wan2_2_t2v_14b", TrainingProfile::WithoutE3),
-        "mage_flow_base" => ("mage_flow_base", TrainingProfile::WithoutE3),
         "iris_3b" => ("iris_3b", TrainingProfile::WithoutE3),
         "iris_3b_restore" => ("iris_3b_restore", TrainingProfile::WithoutE3),
         "anima_base" => ("anima_base", TrainingProfile::WithoutE1),
@@ -390,7 +389,6 @@ mod selector_metadata_tests {
         for (id, profile) in [
             ("wan2_2_ti2v_5b", TrainingProfile::WithoutE1),
             ("wan2_2_t2v_14b", TrainingProfile::WithoutE3),
-            ("mage_flow_base", TrainingProfile::WithoutE3),
             ("iris_3b", TrainingProfile::WithoutE3),
             ("iris_3b_restore", TrainingProfile::WithoutE3),
             ("anima_base", TrainingProfile::WithoutE1),
@@ -661,53 +659,50 @@ mod selector_metadata_tests {
     #[test]
     fn native_profile_modes_and_private_state_identity_are_bounded() {
         let mut req = request(std::path::Path::new("unused-native-profile"));
-        for model in ["mage_flow_base", "iris_3b"] {
-            let job = JobTrainingPolicy::resolve(model, true, &req).unwrap();
-            assert_eq!(job.profile(), TrainingProfile::WithoutE3);
-            assert_eq!(
-                job.for_unmeasured_mode().profile(),
-                TrainingProfile::Current
-            );
-            assert_eq!(
-                job.with_native_resume_profile(TrainingProfile::Current)
-                    .unwrap()
-                    .profile(),
-                TrainingProfile::Current
-            );
-            assert!(job
-                .with_native_resume_profile(TrainingProfile::WithoutE1)
-                .is_err());
-            let bound = bind_state_identity("native-private-config", job.profile());
-            assert_eq!(
-                profile_from_state_identity(&bound).unwrap(),
-                TrainingProfile::WithoutE3
-            );
-            assert_eq!(private_state_of(&bound), "native-private-config");
-            assert_eq!(private_state_of("historical"), "historical");
-            assert_eq!(
-                bind_state_identity("historical", TrainingProfile::Current),
-                "historical"
-            );
-            assert_eq!(
-                profile_from_state_identity("historical").unwrap(),
-                TrainingProfile::Current
-            );
-            assert!(
-                profile_from_state_identity("x;execution_profile=future/plus-streaming").is_err()
-            );
-            req.config.full_finetune = true;
-            assert_eq!(
-                JobTrainingPolicy::resolve(model, true, &req)
-                    .unwrap()
-                    .profile(),
-                TrainingProfile::Current
-            );
-            req.config.full_finetune = false;
-            assert!(JobTrainingPolicy::resolve(model, false, &req)
+        let model = "iris_3b";
+        let job = JobTrainingPolicy::resolve(model, true, &req).unwrap();
+        assert_eq!(job.profile(), TrainingProfile::WithoutE3);
+        assert_eq!(
+            job.for_unmeasured_mode().profile(),
+            TrainingProfile::Current
+        );
+        assert_eq!(
+            job.with_native_resume_profile(TrainingProfile::Current)
                 .unwrap()
-                .with_native_resume_profile(TrainingProfile::WithoutE3)
-                .is_err());
-        }
+                .profile(),
+            TrainingProfile::Current
+        );
+        assert!(job
+            .with_native_resume_profile(TrainingProfile::WithoutE1)
+            .is_err());
+        let bound = bind_state_identity("native-private-config", job.profile());
+        assert_eq!(
+            profile_from_state_identity(&bound).unwrap(),
+            TrainingProfile::WithoutE3
+        );
+        assert_eq!(private_state_of(&bound), "native-private-config");
+        assert_eq!(private_state_of("historical"), "historical");
+        assert_eq!(
+            bind_state_identity("historical", TrainingProfile::Current),
+            "historical"
+        );
+        assert_eq!(
+            profile_from_state_identity("historical").unwrap(),
+            TrainingProfile::Current
+        );
+        assert!(profile_from_state_identity("x;execution_profile=future/plus-streaming").is_err());
+        req.config.full_finetune = true;
+        assert_eq!(
+            JobTrainingPolicy::resolve(model, true, &req)
+                .unwrap()
+                .profile(),
+            TrainingProfile::Current
+        );
+        req.config.full_finetune = false;
+        assert!(JobTrainingPolicy::resolve(model, false, &req)
+            .unwrap()
+            .with_native_resume_profile(TrainingProfile::WithoutE3)
+            .is_err());
     }
 
     #[test]
@@ -761,7 +756,6 @@ mod historical_acceptance_metadata_tests {
                     assert_eq!(comparison::active_stage(), None);
                     for model in [
                         "z_image_turbo",
-                        "mage_flow_base",
                         "kolors",
                         "iris_3b",
                         "iris_3b_restore",
