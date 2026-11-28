@@ -4,7 +4,7 @@
 # 1. Materialize ONLY `vae_diffusers/` of MiniMaxAI/MiniMax-H3-Image @492fd8c4 (the `minimax-h3-image`
 #    row, 2.34 GB) into the runner's Hugging Face cache, as the other per-run-materializing MLX
 #    lanes do (plain HTTPS, two retries; a pinned, verified snapshot is a no-op).
-# 2. Produce the diffusers reference with the hash-pinned producer, in the reviewed hash-locked Mage
+# 2. Produce the diffusers reference with the hash-pinned producer, in the reviewed hash-locked
 #    reference environment (CPU torch + diffusers 0.38.0; the producer loads the pinned upstream
 #    `AutoencoderKLMiniMaxH3Image` module by SHA-256). The reference lands in the workspace-relative
 #    `minimax-h3-image-vae-reference/`, the directory the runner store publishes and the artifact uploads.
@@ -21,11 +21,11 @@ for attempt in 1 2 3; do
   echo "::warning::minimax-h3-image materialization attempt $attempt failed"
   sleep 30
 done
-if [[ ! -x "$RUNNER_TEMP/mage-reference/bin/python" ]]; then
-  python3.12 -m venv "$RUNNER_TEMP/mage-reference"
-  "$RUNNER_TEMP/mage-reference/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r crates/media/mlx-gen/_vendor/mage_flow/requirements-oracles.txt
+if [[ ! -x "$RUNNER_TEMP/h3-image-reference/bin/python" ]]; then
+  python3.12 -m venv "$RUNNER_TEMP/h3-image-reference"
+  "$RUNNER_TEMP/h3-image-reference/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r tests/fixtures/reference-python/requirements-oracles.txt
 fi
 reference_dir="$GITHUB_WORKSPACE/minimax-h3-image-vae-reference"
 mkdir -p "$reference_dir"
-"$RUNNER_TEMP/mage-reference/bin/python" -I crates/media/mlx-gen/tools/dump_minimax_h3_image_vae_real.py \
+"$RUNNER_TEMP/h3-image-reference/bin/python" -I crates/media/mlx-gen/tools/dump_minimax_h3_image_vae_real.py \
   --out "$reference_dir/reference.safetensors"

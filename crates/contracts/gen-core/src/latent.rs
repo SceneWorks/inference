@@ -470,18 +470,6 @@ pub const MOCHI_VIDEO_LATENT_SPACE: LatentSpace = LatentSpace {
     },
 };
 
-/// Mage-Flow's raw 128-channel image latent (no scale, shift, or per-channel fit).
-pub const MAGE_LATENT_SPACE: LatentSpace = LatentSpace {
-    channels: 128,
-    spatial_compression: SpatialCompression {
-        height: 16,
-        width: 16,
-    },
-    patch_layout: LatentPatchLayout::Unpacked,
-    temporal_law: LatentTemporalLaw::None,
-    normalization: LatentNormalization::Identity,
-};
-
 /// SANA's 32-channel DC-AE image latent.
 pub const SANA_LATENT_SPACE: LatentSpace = LatentSpace {
     channels: 32,
@@ -555,9 +543,6 @@ pub const FLUX2_PACKED_LATENT_SPACE: LatentSpace = LatentSpace {
         identity: "flux2-batchnorm-v1",
     },
 };
-
-/// Lens shares the FLUX.2 `AutoencoderKLFlux2` 32-channel 2×2-patchified BatchNorm latent space.
-pub const LENS_LATENT_SPACE: LatentSpace = FLUX2_PACKED_LATENT_SPACE;
 
 #[cfg(test)]
 mod tests {
@@ -683,10 +668,6 @@ mod tests {
     fn provider_specific_spaces_do_not_collapse_distinct_lineages() {
         assert_ne!(SEEDVR2_VIDEO_LATENT_SPACE, WAN_Z16_VIDEO_LATENT_SPACE);
         assert_ne!(SVD_LATENT_SPACE, SDXL_LATENT_SPACE);
-        assert_eq!(
-            MAGE_LATENT_SPACE.normalization,
-            LatentNormalization::Identity
-        );
         assert_eq!(
             SANA_LATENT_SPACE.normalization.affine_values(),
             Some((0.41407, 0.0))

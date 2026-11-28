@@ -6,9 +6,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
-import types
 import unittest
-from unittest.mock import patch
 
 try:
     import torch
@@ -111,7 +109,7 @@ class SafeCheckpointLoadingTests(unittest.TestCase):
             vocos.load_decoder_state(self.unsafe)
         self.assertFalse(self.marker.exists())
 
-    def test_vendored_bigvgan_and_mage_vae(self):
+    def test_vendored_bigvgan(self):
         paths = (
             "crates/audio/candle-audio-mmaudio/_vendor/mmaudio/ext/bigvgan/utils.py",
             "crates/audio/candle-audio-mmaudio/_vendor/mmaudio/ext/bigvgan_v2/utils.py",
@@ -124,44 +122,6 @@ class SafeCheckpointLoadingTests(unittest.TestCase):
                     module.load_checkpoint(self.unsafe, "cpu")
                 self.assertFalse(self.marker.exists())
 
-        loguru = types.ModuleType("loguru")
-        loguru.logger = types.SimpleNamespace(info=lambda *a: None, warning=lambda *a: None)
-        with patch.dict(sys.modules, {"loguru": loguru}):
-            module = _load("mage_vae_checkpoint", "crates/media/mlx-gen/_vendor/mage_flow/models/modules/mage_vae.py")
-        torch.save({"state_dict": {"encoder.weight": self.tensor}}, self.root / "mage-vae.pt")
-        self.assert_tensor(module._load_state_dict(str(self.root / "mage-vae.pt"))["encoder.weight"])
-        with self.assertRaisesRegex(ValueError, "tensor-only weights"):
-            module._load_state_dict(str(self.unsafe))
-        self.assertFalse(self.marker.exists())
-
-    def test_mage_model_weight_loader(self):
-        messages = []
-        loguru = types.ModuleType("loguru")
-        loguru.logger = types.SimpleNamespace(info=lambda message: messages.append(message),
-                                              warning=lambda *a: None)
-        package = types.ModuleType("checkpoint_test_mage")
-        package.__path__ = []
-        models = types.ModuleType("checkpoint_test_mage.models")
-        models.__path__ = []
-        mage_flow = types.ModuleType("checkpoint_test_mage.models.mage_flow")
-        mage_flow.MageFlow = object
-        mage_flow.MageFlowParams = object
-        checkpoint_paths = _load("checkpoint_test_mage.checkpoint_paths",
-                                 "crates/media/mlx-gen/_vendor/mage_flow/checkpoint_paths.py")
-        modules = {"loguru": loguru, package.__name__: package, models.__name__: models,
-                   mage_flow.__name__: mage_flow, checkpoint_paths.__name__: checkpoint_paths}
-        with patch.dict(sys.modules, modules):
-            utils = _load("checkpoint_test_mage.models.utils",
-                          "crates/media/mlx-gen/_vendor/mage_flow/models/utils.py")
-        model = torch.nn.Linear(2, 2)
-        torch.save({"weight": self.tensor, "bias": torch.tensor([0.5, -1.0])}, self.root / "mage-model.pt")
-        self.assertTrue(utils.load_model_weight(model, str(self.root / "mage-model.pt")))
-        self.assert_tensor(model.weight.detach())
-        self.assertTrue(torch.equal(model.bias.detach(), torch.tensor([0.5, -1.0])))
-        self.assertFalse(utils.load_model_weight(model, str(self.unsafe)))
-        self.assertTrue(any("tensor-only weights" in message for message in messages))
-        self.assertFalse(self.marker.exists())
-
     def test_every_target_load_uses_explicit_safe_policy(self):
         paths = (
             "crates/media/mlx-gen/tools/convert_pid.py",
@@ -173,9 +133,6 @@ class SafeCheckpointLoadingTests(unittest.TestCase):
             "crates/audio/candle-audio-mmaudio/_vendor/mmaudio/ext/bigvgan/utils.py",
             "crates/audio/candle-audio-mmaudio/_vendor/mmaudio/ext/bigvgan_v2/utils.py",
             "crates/audio/candle-audio-mmaudio/_vendor/mmaudio/ext/synchformer/motionformer.py",
-            "crates/media/mlx-gen/_vendor/mage_flow/models/mage_flow.py",
-            "crates/media/mlx-gen/_vendor/mage_flow/models/modules/mage_vae.py",
-            "crates/media/mlx-gen/_vendor/mage_flow/models/utils.py",
         )
         for path in paths:
             with self.subTest(path=path):

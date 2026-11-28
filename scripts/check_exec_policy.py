@@ -3,7 +3,8 @@
 
 Every production MLX evaluation/synchronization call and every production Candle device
 synchronization call across family and LLM crates must route through the single canonical backend
-execution policy owner:
+execution policy owner. The rehomed shared Qwen3-VL modules are scanned with their backend's
+family crates:
 
 - MLX:    `crates/layers/mlx-layers/src/exec_policy.rs` (`MlxExecPolicy` / `mlx_gen::exec_policy`)
 - Candle: `crates/layers/candle-layers/src/exec_policy.rs` (`CandleExecPolicy` / `candle_gen::exec_policy`)
@@ -57,8 +58,16 @@ MLX_OWNER = "crates/layers/mlx-layers/src/exec_policy.rs"
 CANDLE_OWNER = "crates/layers/candle-layers/src/exec_policy.rs"
 CANONICAL_OWNERS = frozenset({MLX_OWNER, CANDLE_OWNER})
 
-MLX_SCAN_GLOBS = ("crates/media/mlx-gen/mlx-gen-*", "crates/llm/mlx-llm")
-CANDLE_SCAN_GLOBS = ("crates/media/candle-gen/candle-gen-*", "crates/llm/candle-llm")
+MLX_SCAN_GLOBS = (
+    "crates/media/mlx-gen/mlx-gen-*",
+    "crates/media/mlx-gen/src/qwen3_vl",
+    "crates/llm/mlx-llm",
+)
+CANDLE_SCAN_GLOBS = (
+    "crates/media/candle-gen/candle-gen-*",
+    "crates/media/candle-gen/candle-gen/src/qwen3_vl",
+    "crates/llm/candle-llm",
+)
 EXCLUDED_DIR_PARTS = IGNORED_DIR_PARTS | {"_vendor"}
 
 # Out-of-line module / include! extraction for resolving `#[cfg(test)] mod foo;` files.

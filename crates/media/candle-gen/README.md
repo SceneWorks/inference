@@ -30,10 +30,8 @@ backend is underneath.
 > | Kolors | `kolors` | SDXL UNet + ChatGLM3-6B encoder |
 > | SenseNova-U1 | `sensenova_u1_8b` | NEO-Unify dual-path Qwen3 MoT + flow head; + distilled fast tier |
 > | Ideogram 4 | `ideogram_4` | + Turbo + edit |
-> | Boogu-Image | `boogu_image`, `boogu_image_turbo`, `boogu_image_edit` | Lumina2/OmniGen2 MMDiT; Base/Turbo/Edit |
 > | Krea 2 | `krea_2_turbo`, `krea_2_raw`, `krea_2_edit`, `krea_2_control`, `krea_2_turbo_edit` | 12B DiT; Turbo/Raw/Edit/Control + CFG-free Turbo-edit; LoRA/LoKr trainer |
 > | SD3.5 | `sd3_5_large`, `sd3_5_large_turbo`, `sd3_5_medium` | MMDiT + triple text-encoder aggregator + 16-ch VAE |
-> | Lens | `lens`, `lens_turbo` | gpt-oss-20B MoE encoder + dual-stream MMDiT + FLUX.2 VAE |
 > | Bernini | `bernini`, `bernini_renderer` | ByteDance Wan2.2-T2V-A14B dual-expert renderer (planner + renderer) |
 > | Iris-3B | `iris_3b` | pixel-space hybrid dual/single-stream DiT + PiT pixel head (no VAE); Qwen3-VL-4B 12-layer conditioning; FlowDPM-Solver++ |
 >
@@ -89,10 +87,8 @@ candle-gen/                 # workspace root
   candle-gen-kolors/        # Kolors (SDXL UNet + ChatGLM3-6B encoder)
   candle-gen-sensenova/     # SenseNova-U1 (NEO-Unify Qwen3 MoT + flow head) + distilled fast tier
   candle-gen-ideogram/      # Ideogram 4 (+ Turbo, edit)
-  candle-gen-boogu/         # Boogu-Image-0.1 (Lumina2/OmniGen2 MMDiT) — base/turbo/edit
   candle-gen-krea/          # Krea 2 — turbo/raw/edit/control/turbo-edit + LoRA/LoKr trainer
   candle-gen-sd3/           # Stable Diffusion 3.5 Large/Large-Turbo/Medium (MMDiT + triple TE + 16-ch VAE)
-  candle-gen-lens/          # Lens / Lens-Turbo (gpt-oss-20B MoE encoder + dual-stream MMDiT + FLUX.2 VAE)
   candle-gen-bernini/       # Bernini (ByteDance Wan2.2-T2V-A14B dual-expert renderer)
   candle-gen-iris/          # Iris-3B (pixel-space DiT + PiT head, Qwen3-VL-4B conditioning, FlowDPM-Solver++)
   candle-gen-instantid/     # InstantID identity-preserving SDXL (IP-Adapter/ControlNet + FaceEmbedder)

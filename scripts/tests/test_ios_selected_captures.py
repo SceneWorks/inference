@@ -179,7 +179,6 @@ class SelectedCaptures(unittest.TestCase):
                 ("mlx-gen-sdxl/src/text_encoder.rs", "final_pool_prices_live_eos_and_native_fallback_scalar_operands"),
                 ("mlx-gen-sdxl/src/ios_pricing.rs", "ancestral_body_matching_preserves_precision_and_cfg_coordinates"),
                 ("mlx-gen-z-image/src/quantum_tests.rs", "streamed_read_capacity_distinguishes_dtype_and_each_page_boundary"),
-                ("mlx-gen-lens/src/registry.rs", "sparse_footprint_growth_rewrites_the_exact_payload_extent"),
                 ("mlx-gen-anima/src/quantum_tests.rs", "sdpa_scores_follow_the_metal_kernel_support")]
         for rel, name in rows:
             source = (ROOT / 'crates/media/mlx-gen' / rel).read_text(encoding='utf-8')
