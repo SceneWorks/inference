@@ -11,16 +11,17 @@
 //! (`extra_pos_embed_type=null`), cross-attn projection, ControlNet hooks, img-context.
 
 #[cfg(feature = "training")]
-use mlx_rs::error::Exception;
-use mlx_rs::error::Result as MlxResult;
-use mlx_rs::fast::{layer_norm, rms_norm, scaled_dot_product_attention};
+use mlx_rs::error::{Exception, Result as MlxResult};
+use mlx_rs::fast::{layer_norm, rms_norm};
 use mlx_rs::ops::{add, concatenate_axis, multiply, split, zeros_dtype};
+#[cfg(feature = "training")]
 use mlx_rs::transforms::checkpoint;
 use mlx_rs::{Array, Dtype};
 
 #[cfg(feature = "training")]
 use mlx_gen::adapters::Adapter;
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear, LinearFacts};
+use mlx_gen::attention::{AttentionOp, AttnMask};
 use mlx_gen::nn::{gelu_exact, modulate, silu, timestep_sincos};
 use mlx_gen::qkv::{
     self, AttnPrepSpec, FusedQkvProjection, QkNormSpec, QkvPart, QkvSource, RopeSpec, RopeStyle,
@@ -405,15 +406,7 @@ impl Attention {
             // projections — and their LoRA — flow back through them); only the f32 scale is captured.
             // The backward recomputes THIS layer's decomposed attention alone, so the seq² probability
             // matrix is a per-layer transient, never retained across the 28 blocks.
-            let scale = self.scale;
-            let mut seg = checkpoint(move |inp: &[Array]| -> MlxResult<Vec<Array>> {
-                Ok(vec![scaled_dot_product_attention(
-                    &inp[0], &inp[1], &inp[2], scale, None, None,
-                )?])
-            });
-            seg(&[q, k, v])?.into_iter().next().ok_or_else(|| {
-                mlx_gen::Error::Msg("anima: checkpoint SDPA produced no output".into())
-            })?
+            AttentionOp::attend_checkpointed(&q, &k, &v, self.scale, AttnMask::None, true)?
         } else {
             mlx_gen::attention::sdpa_budgeted_bhsd(&q, &k, &v, self.scale, None, plan)?
         };

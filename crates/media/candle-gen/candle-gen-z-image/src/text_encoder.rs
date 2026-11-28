@@ -225,12 +225,15 @@ impl Attention {
         let v = repeat_kv(&v, self.num_kv_groups)?.contiguous()?;
 
         let scale = 1.0 / (self.head_dim as f64).sqrt();
-        let mut scores = (q.matmul(&k.transpose(2, 3)?)? * scale)?;
-        if let Some(m) = attn_mask {
-            scores = scores.broadcast_add(m)?;
-        }
-        let probs = candle_gen::candle_nn::ops::softmax_last_dim(&scores)?;
-        let ctx = probs.matmul(&v)?;
+        let ctx = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            &q,
+            &k,
+            &v,
+            scale,
+            attn_mask,
+            candle_gen::candle_nn::ops::softmax_last_dim,
+            candle_gen::ATTN_SCORES_BUDGET,
+        )?;
 
         let ctx = ctx.transpose(1, 2)?.reshape((b, l, self.hidden_size))?;
         self.o_proj.forward(&ctx)

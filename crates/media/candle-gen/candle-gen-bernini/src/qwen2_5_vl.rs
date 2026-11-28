@@ -14,7 +14,7 @@
 //! two-layer golden the MLX lane asserts): the MRoPE table (trig only, ~1e-4 f32 floor) and the
 //! penultimate hidden state through the residual stack (~5e-3 f32 matmul floor).
 
-use candle_gen::candle_core::{DType, Device, Tensor, D};
+use candle_gen::candle_core::{DType, Device, Tensor};
 use candle_gen::candle_nn::{ops::softmax_last_dim, VarBuilder};
 use candle_gen::quant::AdaptLinear as QLinear;
 use candle_gen::{CandleError, Result as CResult};
@@ -316,15 +316,19 @@ impl Qwen25VlText {
             .contiguous()?;
 
         let scale = (hd as f64).powf(-0.5);
-        let scores = (q.matmul(&k.transpose(D::Minus1, D::Minus2)?.contiguous()?)? * scale)?;
         // mask is [1,1,L,L] (broadcast over B and H).
-        let scores = scores.broadcast_add(mask)?;
-        let weights = softmax_last_dim(&scores)?;
-        let out = weights
-            .matmul(&v)?
-            .permute((0, 2, 1, 3))?
-            .contiguous()?
-            .reshape((b, s, nh * hd))?;
+        let out = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            &q,
+            &k,
+            &v,
+            scale,
+            Some(mask),
+            softmax_last_dim,
+            candle_gen::ATTN_SCORES_BUDGET,
+        )?
+        .permute((0, 2, 1, 3))?
+        .contiguous()?
+        .reshape((b, s, nh * hd))?;
         Ok(a.o.forward(&out)?)
     }
 

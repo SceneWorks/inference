@@ -1,0 +1,1589 @@
+//! Unified MLX backend `AttentionOp` (`SW-6986` / `BACK-2` / `BACK-4`).
+//!
+//! Single production home for MLX scaled-dot-product attention across both media (`mlx-gen*`) and
+//! LLM (`mlx-llm`) engines:
+//!
+//! - Bounded `[B, H, Sq, D]` SDPA on [`AttnChunkAxis::QueryRows`], [`AttnChunkAxis::Heads`], and
+//!   [`AttnChunkAxis::HeadsRecomputed`] (checkpointed training axis, `SW-7097`).
+//! - Kernel-aware LLM prefill tiling (`vector` ≤ 8 rows, `full` 2048-row blocks, 256 MiB unfused
+//!   tile fallback, sliding-window causal tiles, Gemma-2 softcap, MLA mismatched `q_hd != v_hd`).
+//! - Perturbed-Attention Guidance (`PagPrefix`) and Spatio-Temporal Guidance (`StgBypass`).
+//! - Structured sparse dispatch seam (`Veda` with automatic dense fallback).
+//! - Block-diagonal `cu_seqlens` vision attention (`attend_windowed_cu_seqlens`) and 3-D `[H, S, D]`
+//!   attention (`attend_3d_hsd`).
+//! - Specialized exact numeric modes: learnable per-head sinks (GPT-OSS), relative-position bias
+//!   (T5 / UMT5), `f32`-precise eager (`precise = true`), Gemma-2 soft-cap `f32`-softmax eager,
+//!   Apple M5 NAX-safe `f32` GEMV, and MOSS-Image edit `bf16`-rounded eager.
+//! - Training activation-checkpoint wrapper (`attend_checkpointed`).
+
+use mlx_rs::fast::{scaled_dot_product_attention, ScaledDotProductAttentionMask};
+use mlx_rs::ops::indexing::TryIndexOp;
+use mlx_rs::ops::{
+    add, broadcast_to, concatenate_axis, divide, matmul, max_axes, maximum, multiply, softmax_axis,
+    subtract, sum_axes, tanh, which,
+};
+use mlx_rs::{Array, Dtype};
+
+pub use gen_core::attention::{
+    effective_scale, validate_pag_prefix, AttentionBudget, AttentionPlan, AttnChunkAxis,
+    AttnKernelPreference, AttnMaskMode, AttnPerturbation, AttnPolicy, AttnScale, AttnSparseMode,
+    PagPrefixPlan, CONSTRAINED_ATTN_SCORES_BUDGET,
+};
+use gen_core::runtime::CancelFlag;
+
+use crate::{slice_axis, Error, Result};
+
+/// Disallowed-attention fill for additive causal/sliding masks: a large finite negative avoiding
+/// `-inf` propagation through softmax.
+pub const MASK_NEG: f32 = -1e30;
+
+/// Max query rows MLX serves with its single-pass *vector* SDPA kernel, and the floor of every
+/// chunked prefill tile ([`prefill_tiles`]).
+pub const SDPA_MAX_FUSED_QLEN: i32 = 8;
+
+/// Alias of [`SDPA_MAX_FUSED_QLEN`] used by speculative verify depth bounds (sc-24438).
+pub const MLX_SDPA_VECTOR_MAX_QLEN: i32 = SDPA_MAX_FUSED_QLEN;
+
+/// MLX 0.32 serves `q_len <= 8` with its vector kernel only while `q_len * gqa_factor <= 32`.
+pub const SDPA_VECTOR_MAX_QUERY_HEAD_ROWS: i32 = 32;
+
+/// Maximum query rows left in one unevaluated attention graph on the row-chunk prefill path.
+pub const SDPA_EVAL_GROUP_QLEN: i32 = 256;
+
+/// Query rows per fused-full-kernel call in a long prefill (sc-20676).
+pub const SDPA_PREFILL_BLOCK_QLEN: i32 = 2048;
+
+/// Budget for one unfused LLM attention tile's transient (scores, softmax, mask copies).
+pub const SDPA_UNFUSED_TILE_BUDGET_BYTES: u64 = 256 << 20;
+const SDPA_UNFUSED_TILE_COPIES: u64 = 3;
+const SDPA_UNFUSED_SCORE_BYTES: u64 = 4;
+
+/// Query tiling for MOSS-Image edit BF16-rounded attention parity.
+const EDIT_BF16_QUERY_ROWS: usize = 8;
+
+/// How attention should be masked on MLX.
+#[derive(Debug, Clone, Copy)]
+pub enum AttnMask<'a> {
+    /// No mask (fully bidirectional).
+    None,
+    /// Implicit bottom-right-aligned causal mask (`offset = k_len - q_len`).
+    Causal,
+    /// Explicit additive (or boolean) mask broadcast over the score tensor.
+    Additive(&'a Array),
+    /// Per-query additive mask `[.., Sq, Sk]` narrowed along query-row chunks.
+    PerQueryAdditive(&'a Array),
+    /// Sliding-window causal mask limited to the `window` most recent keys (inclusive).
+    SlidingCausal { window: i32 },
+}
+
+impl<'a> AttnMask<'a> {
+    /// Extract the underlying array for `Additive` / `PerQueryAdditive` masks.
+    pub fn as_array(self) -> Option<&'a Array> {
+        match self {
+            AttnMask::Additive(a) | AttnMask::PerQueryAdditive(a) => Some(a),
+            AttnMask::None | AttnMask::Causal | AttnMask::SlidingCausal { .. } => None,
+        }
+    }
+}
+
+/// Complete tensor operand bundle for [`AttentionOp::attend`].
+#[derive(Debug, Clone, Copy)]
+pub struct AttnInputs<'a> {
+    /// Query tensor (`[B, H, Sq, D]`).
+    pub q: &'a Array,
+    /// Key tensor (`[B, H_kv, Sk, D]`).
+    pub k: &'a Array,
+    /// Value tensor (`[B, H_kv, Sk, D_v]`).
+    pub v: &'a Array,
+    /// Masking mode and optional tensor mask.
+    pub mask: AttnMask<'a>,
+    /// Optional learnable per-head attention sinks `[H]` (GPT-OSS).
+    pub sinks: Option<&'a Array>,
+    /// Optional additive relative-position bias `[1 | B, H, Sq, Sk]` (T5 / UMT5).
+    pub rel_pos_bias: Option<&'a Array>,
+}
+
+impl<'a> AttnInputs<'a> {
+    /// Construct unmasked, dense inputs with no sinks or relative-position bias.
+    pub const fn new(q: &'a Array, k: &'a Array, v: &'a Array) -> Self {
+        Self {
+            q,
+            k,
+            v,
+            mask: AttnMask::None,
+            sinks: None,
+            rel_pos_bias: None,
+        }
+    }
+
+    /// Attach a mask.
+    pub const fn with_mask(mut self, mask: AttnMask<'a>) -> Self {
+        self.mask = mask;
+        self
+    }
+
+    /// Attach learnable per-head attention sinks `[H]`.
+    pub const fn with_sinks(mut self, sinks: &'a Array) -> Self {
+        self.sinks = Some(sinks);
+        self
+    }
+
+    /// Attach a relative-position attention bias tensor.
+    pub const fn with_rel_pos_bias(mut self, rel_pos_bias: &'a Array) -> Self {
+        self.rel_pos_bias = Some(rel_pos_bias);
+        self
+    }
+}
+
+/// Observation counters for the most recent bounded attention call (`QueryRows` / `Heads`).
+pub mod chunk_probe {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static LAST_CHUNK_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static LAST_HEAD_CHUNK_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    /// Query-row chunks run by the most recent bounded attention call (`1` = unchunked).
+    pub fn last_chunk_count() -> usize {
+        LAST_CHUNK_COUNT.load(Ordering::Relaxed)
+    }
+
+    /// Head chunks run by the most recent head-bounded attention call (`1` = did not split heads).
+    pub fn last_head_chunk_count() -> usize {
+        LAST_HEAD_CHUNK_COUNT.load(Ordering::Relaxed)
+    }
+
+    /// Reset both counters so stale values cannot satisfy an assertion.
+    pub fn reset() {
+        LAST_CHUNK_COUNT.store(0, Ordering::Relaxed);
+        LAST_HEAD_CHUNK_COUNT.store(0, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_chunk_count(n: usize) {
+        LAST_CHUNK_COUNT.store(n, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_head_chunk_count(n: usize) {
+        LAST_HEAD_CHUNK_COUNT.store(n, Ordering::Relaxed);
+    }
+}
+
+/// Expand grouped-query KV heads `[B, H_kv, S, D]` -> `[B, H_kv * groups, S, D]`.
+pub fn repeat_kv(x: &Array, groups: i32) -> Result<Array> {
+    if groups == 1 {
+        return Ok(x.clone());
+    }
+    let sh = x.shape();
+    let (b, hkv, s, hd) = (sh[0], sh[1], sh[2], sh[3]);
+    let expanded = x.expand_dims(2)?;
+    let broad = broadcast_to(&expanded, &[b, hkv, groups, s, hd])?;
+    Ok(broad.reshape(&[b, hkv * groups, s, hd])?)
+}
+
+/// Logit soft-cap `cap * tanh(x / cap)` (Gemma-2), dtype-preserving.
+pub fn soft_cap(x: &Array, cap: f32) -> Result<Array> {
+    let inv = Array::from_f32(1.0 / cap).as_dtype(x.dtype())?;
+    let c = Array::from_f32(cap).as_dtype(x.dtype())?;
+    let capped = tanh(&multiply(x, &inv)?)?;
+    Ok(multiply(&capped, &c)?)
+}
+
+/// `gqa_factor = q_heads / kv_heads` as MLX derives it.
+#[inline]
+pub fn gqa_factor(hq: i32, hkv: i32) -> i32 {
+    (hq / hkv.max(1)).max(1)
+}
+
+/// Whether MLX 0.32's fused *full* (steel / NAX) kernel serves `q_len > 8` at these head dims.
+#[inline]
+pub fn fused_full_kernel_serves(q_head_dim: i32, v_head_dim: i32) -> bool {
+    q_head_dim == v_head_dim && matches!(q_head_dim, 64 | 80 | 128)
+}
+
+/// Whether MLX 0.32's *vector* kernel serves `<= 8`-row chunks of this shape.
+#[inline]
+pub fn vector_kernel_serves(q_head_dim: i32, v_head_dim: i32, gqa: i32) -> bool {
+    let head_dim = (q_head_dim == v_head_dim && matches!(q_head_dim, 64 | 96 | 128 | 256))
+        || (q_head_dim == 192 && v_head_dim == 128);
+    head_dim && gqa <= SDPA_VECTOR_MAX_QUERY_HEAD_ROWS
+}
+
+/// The widest speculative verify (`1 + depth` rows) served in one fused vector call (sc-24438).
+#[inline]
+pub fn vector_verify_rows(hq: i32, hkv: i32, qd: i32, vd: i32) -> i32 {
+    let gqa = gqa_factor(hq, hkv);
+    if vector_kernel_serves(qd, vd, gqa) {
+        MLX_SDPA_VECTOR_MAX_QLEN.min(SDPA_VECTOR_MAX_QUERY_HEAD_ROWS / gqa)
+    } else {
+        SDPA_MAX_FUSED_QLEN
+    }
+}
+
+/// Rows per unfused tile under [`SDPA_UNFUSED_TILE_BUDGET_BYTES`], floored at [`SDPA_MAX_FUSED_QLEN`].
+pub fn unfused_tile_rows(heads: i32, k_len: i32) -> i32 {
+    let per_row = (heads.max(1) as u64)
+        * (k_len.max(1) as u64)
+        * SDPA_UNFUSED_SCORE_BYTES
+        * SDPA_UNFUSED_TILE_COPIES;
+    let rows = SDPA_UNFUSED_TILE_BUDGET_BYTES / per_row;
+    rows.clamp(SDPA_MAX_FUSED_QLEN as u64, i32::MAX as u64) as i32
+}
+
+/// The `(rows, eval_rows)` prefill tiling, or `None` for a single call.
+pub fn prefill_tiles(
+    q_len: i32,
+    heads: i32,
+    kv_heads: i32,
+    q_head_dim: i32,
+    v_head_dim: i32,
+    k_len: i32,
+) -> Option<(i32, i32)> {
+    let gqa = gqa_factor(heads, kv_heads);
+    if q_len <= SDPA_MAX_FUSED_QLEN {
+        let rows = (SDPA_VECTOR_MAX_QUERY_HEAD_ROWS / gqa).clamp(1, SDPA_MAX_FUSED_QLEN);
+        let vector_tiles = vector_kernel_serves(q_head_dim, v_head_dim, gqa) && q_len > rows;
+        return vector_tiles.then_some((rows, SDPA_EVAL_GROUP_QLEN));
+    }
+    if fused_full_kernel_serves(q_head_dim, v_head_dim) {
+        return Some((SDPA_PREFILL_BLOCK_QLEN, SDPA_PREFILL_BLOCK_QLEN));
+    }
+    if vector_kernel_serves(q_head_dim, v_head_dim, gqa) {
+        let rows = (SDPA_VECTOR_MAX_QUERY_HEAD_ROWS / gqa).clamp(1, SDPA_MAX_FUSED_QLEN);
+        return Some((rows, SDPA_EVAL_GROUP_QLEN));
+    }
+    let rows = unfused_tile_rows(heads, k_len);
+    (rows < q_len).then_some((rows, rows))
+}
+
+/// Upper bound on the attention transient materialized by one LLM prefill tile.
+pub fn prefill_attention_tile_bytes(
+    prompt: u64,
+    query_heads: u64,
+    kv_heads: u64,
+    head_dim: u64,
+    score_element_bytes: u64,
+) -> Option<u64> {
+    let narrow = |v: u64| i32::try_from(v).ok();
+    let (heads, kv, hd) = (narrow(query_heads)?, narrow(kv_heads)?, narrow(head_dim)?);
+    let q_len = i32::try_from(prompt).unwrap_or(i32::MAX);
+    match prefill_tiles(q_len, heads, kv, hd, hd, q_len) {
+        Some((rows, _)) if fused_full_kernel_serves(hd, hd) => prompt
+            .checked_mul(prompt.min(rows as u64))?
+            .checked_mul(score_element_bytes),
+        tiles => {
+            let rows = tiles.map_or(prompt, |(rows, _)| prompt.min(rows as u64));
+            prompt
+                .checked_mul(rows)?
+                .checked_mul(query_heads)?
+                .checked_mul(score_element_bytes)?
+                .checked_mul(3)
+        }
+    }
+}
+
+/// Pre-sc-24442 routing table for comparison and fallback when `sdpa_kernel_routing == false`.
+pub fn pre_sc24442_route(queries: &Array) -> Option<(i32, i32)> {
+    let (heads, q_len, head_dim) = (queries.shape()[1], queries.shape()[2], queries.shape()[3]);
+    (q_len > 8 && heads >= 2 && head_dim >= 64 && (head_dim as u32).is_power_of_two())
+        .then_some((8, i32::MAX))
+}
+
+/// Resolve the active LLM SDPA tiling route respecting [`core_llm::defaults::MLX`].
+pub fn sdpa_route(queries: &Array, keys: &Array, values: &Array) -> Option<(i32, i32)> {
+    if !core_llm::defaults::MLX.sdpa_kernel_routing {
+        return pre_sc24442_route(queries);
+    }
+    let (heads, q_len, head_dim) = (queries.shape()[1], queries.shape()[2], queries.shape()[3]);
+    let (kv_heads, k_len, v_head_dim) = (keys.shape()[1], keys.shape()[2], values.shape()[3]);
+    prefill_tiles(q_len, heads, kv_heads, head_dim, v_head_dim, k_len)
+}
+
+/// The additive causal mask `[1, 1, q_len, k_len]` (`0` keep / [`MASK_NEG`] block), bottom-right
+/// aligned (`offset = k_len - q_len`).
+pub fn causal_mask(q_len: i32, k_len: i32) -> Result<Array> {
+    let offset = k_len - q_len;
+    let mut data = vec![0f32; (q_len * k_len) as usize];
+    for r in 0..q_len {
+        for j in 0..k_len {
+            if j > offset + r {
+                data[(r * k_len + j) as usize] = MASK_NEG;
+            }
+        }
+    }
+    Ok(Array::from_slice(&data, &[1, 1, q_len, k_len]))
+}
+
+/// The additive sliding-window causal mask `[1, 1, q_len, k_len]` (`0` keep / [`MASK_NEG`] block),
+/// bottom-right aligned.
+pub fn sliding_causal_mask(q_len: i32, k_len: i32, window: i32) -> Result<Array> {
+    if window <= 0 {
+        return Err(Error::Msg(format!(
+            "sliding_causal_mask: window must be positive, got {window}"
+        )));
+    }
+    let offset = k_len - q_len;
+    let mut data = vec![0f32; (q_len * k_len) as usize];
+    for r in 0..q_len {
+        let pos = offset + r;
+        for j in 0..k_len {
+            let delta = pos - j;
+            if !(0..window).contains(&delta) {
+                data[(r * k_len + j) as usize] = MASK_NEG;
+            }
+        }
+    }
+    Ok(Array::from_slice(&data, &[1, 1, q_len, k_len]))
+}
+
+/// For sliding-window rows `[c0, c1)` after `offset` cached keys: `(first, start, end)`.
+pub fn sliding_tile_keys(offset: i32, c0: i32, c1: i32, window: i32) -> (i32, i32, i32) {
+    let first = offset + c0;
+    (first, (first - window + 1).max(0), offset + c1)
+}
+
+/// Additive sliding-window mask tile `[1, 1, rows, keys]` built on device.
+pub fn sliding_mask_tile(
+    first: i32,
+    rows: i32,
+    key0: i32,
+    keys: i32,
+    window: i32,
+    dtype: Dtype,
+) -> Result<Array> {
+    let q_pos = Array::from_slice(&(first..first + rows).collect::<Vec<i32>>(), &[rows, 1]);
+    let k_pos = Array::from_slice(&(key0..key0 + keys).collect::<Vec<i32>>(), &[1, keys]);
+    let causal = k_pos.le(&q_pos)?;
+    let recent = k_pos.gt(&subtract(&q_pos, Array::from_int(window))?)?;
+    let keep = causal.logical_and(&recent)?;
+    let zero = Array::from_f32(0.0).as_dtype(dtype)?;
+    let blocked = Array::from_f32(MASK_NEG).as_dtype(dtype)?;
+    Ok(which(&keep, &zero, &blocked)?.reshape(&[1, 1, rows, keys])?)
+}
+
+fn range_index(start: i32, end: i32) -> Array {
+    Array::from_slice(&(start..end).collect::<Vec<i32>>(), &[end - start])
+}
+
+/// Optional observation callback invoked before each fused MLX SDPA launch.
+pub type FusedCallHook<'a> = &'a dyn Fn(&Array, &Array, &Array);
+
+/// Single production MLX attention operator (`BACK-2`).
+pub struct AttentionOp;
+
+impl AttentionOp {
+    /// Unified entry point dispatching [`AttnInputs`] under [`AttnPolicy`].
+    pub fn attend(inputs: AttnInputs<'_>, policy: AttnPolicy<'_>) -> Result<Array> {
+        let head_dim = inputs.q.shape().last().copied().unwrap_or(0).max(0) as usize;
+        let scale = effective_scale(head_dim, policy.scale);
+
+        match policy.perturbation {
+            AttnPerturbation::StgBypass => {
+                if policy.is_cancelled() {
+                    return Err(Error::Canceled);
+                }
+                return Ok(inputs.v.clone());
+            }
+            AttnPerturbation::PagPrefix { prefix_len } => {
+                return Self::attend_bhsd_pag(
+                    inputs.q,
+                    inputs.k,
+                    inputs.v,
+                    scale,
+                    prefix_len,
+                    inputs.mask,
+                    policy.with_perturbation(AttnPerturbation::None),
+                );
+            }
+            AttnPerturbation::None => {}
+        }
+
+        if let Some(sinks) = inputs.sinks {
+            let materialized = materialize_mask_bhsd(inputs.q, inputs.k, inputs.mask)?;
+            return Self::attend_sinks_bhsd(
+                inputs.q,
+                inputs.k,
+                inputs.v,
+                sinks,
+                scale,
+                materialized.as_ref(),
+            );
+        }
+
+        if let Some(bias) = inputs.rel_pos_bias {
+            let materialized = materialize_mask_bhsd(inputs.q, inputs.k, inputs.mask)?;
+            return Self::attend_rel_pos_bias_bhsd(
+                inputs.q,
+                inputs.k,
+                inputs.v,
+                bias,
+                scale,
+                materialized.as_ref(),
+            );
+        }
+
+        match policy.kernel {
+            AttnKernelPreference::Bf16RoundedEager => {
+                if !matches!(inputs.mask, AttnMask::None) {
+                    return Err(Error::Unsupported(
+                        "AttentionOp::attend: Bf16RoundedEager does not support attention masks"
+                            .into(),
+                    ));
+                }
+                Self::attend_bf16_rounded_bhsd(inputs.q, inputs.k, inputs.v, policy.plan.cancel)
+            }
+            AttnKernelPreference::EagerPreciseF32 | AttnKernelPreference::Materialized => {
+                Self::attend_eager_precise_f32_bhsd(
+                    inputs.q,
+                    inputs.k,
+                    inputs.v,
+                    scale,
+                    inputs.mask,
+                    policy.softcap,
+                )
+            }
+            AttnKernelPreference::MaterializedF32Scores => Self::attend_llm_eager(
+                inputs.q,
+                inputs.k,
+                inputs.v,
+                scale,
+                policy.softcap,
+                inputs.mask,
+            ),
+            AttnKernelPreference::Differentiable => {
+                if policy.chunk_axis == AttnChunkAxis::HeadsRecomputed {
+                    Self::attend_bhsd(inputs.q, inputs.k, inputs.v, scale, inputs.mask, policy)
+                } else {
+                    let materialized = materialize_mask_bhsd(inputs.q, inputs.k, inputs.mask)?;
+                    sdpa_unfused_bhsd(inputs.q, inputs.k, inputs.v, scale, materialized.as_ref())
+                }
+            }
+            AttnKernelPreference::Auto | AttnKernelPreference::FusedOnly => {
+                if policy.softcap.is_some()
+                    || (inputs.q.shape().len() == 4
+                        && inputs.v.shape().len() == 4
+                        && inputs.q.shape()[3] != inputs.v.shape()[3])
+                {
+                    return Self::attend_llm_capped(
+                        inputs.q,
+                        inputs.k,
+                        inputs.v,
+                        scale,
+                        policy.softcap,
+                        inputs.mask,
+                    );
+                }
+                Self::attend_bhsd(inputs.q, inputs.k, inputs.v, scale, inputs.mask, policy)
+            }
+        }
+    }
+
+    /// Canonical 4-D `[B, H, Sq, D]` bounded SDPA path honoring [`AttnPolicy::chunk_axis`],
+    /// [`AttnPolicy::plan`], `eval_per_chunk`, cancellation, and guidance perturbations.
+    pub fn attend_bhsd(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        scale: f32,
+        mask: AttnMask<'_>,
+        policy: AttnPolicy<'_>,
+    ) -> Result<Array> {
+        match policy.perturbation {
+            AttnPerturbation::StgBypass => {
+                if policy.is_cancelled() {
+                    return Err(Error::Canceled);
+                }
+                return Ok(v.clone());
+            }
+            AttnPerturbation::PagPrefix { prefix_len } => {
+                return Self::attend_bhsd_pag(
+                    q,
+                    k,
+                    v,
+                    scale,
+                    prefix_len,
+                    mask,
+                    policy.with_perturbation(AttnPerturbation::None),
+                );
+            }
+            AttnPerturbation::None => {}
+        }
+
+        match mask {
+            AttnMask::Causal
+                if policy.plan.budget.is_unbounded()
+                    && policy.chunk_axis == AttnChunkAxis::QueryRows =>
+            {
+                let qs = q.shape();
+                if qs.len() != 4 {
+                    return Err(Error::Msg(format!(
+                        "attend_bhsd expects q as [B, H, Sq, D], got {qs:?}"
+                    )));
+                }
+                for (name, a) in [("k", k), ("v", v)] {
+                    if a.shape().len() != 4 {
+                        return Err(Error::Msg(format!(
+                            "attend_bhsd expects {name} as [B, H, Sk, D], got {:?}",
+                            a.shape()
+                        )));
+                    }
+                }
+                chunk_probe::record_chunk_count(1);
+                Ok(scaled_dot_product_attention(
+                    q,
+                    k,
+                    v,
+                    scale,
+                    Some(ScaledDotProductAttentionMask::Causal),
+                    None,
+                )?)
+            }
+            AttnMask::Causal => {
+                let q_len = q.shape().get(2).copied().unwrap_or(0);
+                let k_len = k.shape().get(2).copied().unwrap_or(0);
+                let cm = causal_mask(q_len, k_len)?.as_dtype(q.dtype())?;
+                Self::attend_bhsd_array_mask(q, k, v, scale, Some(&cm), policy)
+            }
+            AttnMask::SlidingCausal { window } => {
+                let q_len = q.shape().get(2).copied().unwrap_or(0);
+                let k_len = k.shape().get(2).copied().unwrap_or(0);
+                let sm = sliding_causal_mask(q_len, k_len, window)?.as_dtype(q.dtype())?;
+                Self::attend_bhsd_array_mask(q, k, v, scale, Some(&sm), policy)
+            }
+            AttnMask::None => Self::attend_bhsd_array_mask(q, k, v, scale, None, policy),
+            AttnMask::Additive(m) | AttnMask::PerQueryAdditive(m) => {
+                Self::attend_bhsd_array_mask(q, k, v, scale, Some(m), policy)
+            }
+        }
+    }
+
+    fn attend_bhsd_array_mask(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        scale: f32,
+        mask: Option<&Array>,
+        policy: AttnPolicy<'_>,
+    ) -> Result<Array> {
+        match policy.chunk_axis {
+            AttnChunkAxis::QueryRows => sdpa_budgeted_bhsd_impl(q, k, v, scale, mask, policy.plan),
+            AttnChunkAxis::Heads => {
+                head_budgeted_bhsd_impl(q, k, v, scale, mask, policy.plan, false)
+            }
+            AttnChunkAxis::HeadsRecomputed => {
+                head_budgeted_bhsd_impl(q, k, v, scale, mask, policy.plan, true)
+            }
+        }
+    }
+
+    /// Perturbed-Attention Guidance (PAG) over 4-D `[B, H, Sq, D]` (`SW-7175`):
+    ///
+    /// - Leading conditioning rows `0..prefix_len` attend normally over full `k, v` (`[B, H, S, D]`).
+    /// - Trailing target rows `prefix_len..S` bypass spatial self-attention directly to `v`.
+    ///
+    /// Accepts either full-sequence `q` (`[B, H, S, D]`) or pre-sliced prefix `q`
+    /// (`[B, H, prefix_len, D]`) so callers can skip projecting `Q` on bypassed target rows.
+    pub fn attend_bhsd_pag(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        scale: f32,
+        prefix_len: usize,
+        mask: AttnMask<'_>,
+        policy: AttnPolicy<'_>,
+    ) -> Result<Array> {
+        let vs = v.shape();
+        if vs.len() != 4 {
+            return Err(Error::Msg(format!(
+                "attend_bhsd_pag expects v as [B, H, S, D], got {vs:?}"
+            )));
+        }
+        if matches!(mask, AttnMask::Causal | AttnMask::SlidingCausal { .. }) {
+            return Err(Error::Unsupported(
+                "attend_bhsd_pag does not support implicit Causal/SlidingCausal masks".into(),
+            ));
+        }
+        let seq = vs[2].max(0) as usize;
+        match validate_pag_prefix(seq, prefix_len)? {
+            PagPrefixPlan::BypassAll => {
+                if policy.is_cancelled() {
+                    return Err(Error::Canceled);
+                }
+                Ok(v.clone())
+            }
+            PagPrefixPlan::AttendAll => Self::attend_bhsd(
+                q,
+                k,
+                v,
+                scale,
+                mask,
+                policy.with_perturbation(AttnPerturbation::None),
+            ),
+            PagPrefixPlan::Split {
+                prefix_len,
+                suffix_len,
+            } => {
+                let qs = q.shape();
+                if qs.len() != 4 {
+                    return Err(Error::Msg(format!(
+                        "attend_bhsd_pag expects q as [B, H, Sq, D], got {qs:?}"
+                    )));
+                }
+                let p = prefix_len as i32;
+                let s_len = suffix_len as i32;
+                let q_prefix = if qs[2] == vs[2] {
+                    slice_axis(q, 2, 0, p)?
+                } else if qs[2] == p {
+                    q.clone()
+                } else {
+                    return Err(Error::Msg(format!(
+                        "attend_bhsd_pag: q query len {} must equal seq {} or prefix_len {p}",
+                        qs[2], vs[2]
+                    )));
+                };
+                let prefix_mask_storage;
+                let prefix_mask = match mask {
+                    AttnMask::None => AttnMask::None,
+                    AttnMask::Additive(m) | AttnMask::PerQueryAdditive(m)
+                        if m.shape().len() >= 2 && m.shape()[m.shape().len() - 2] == vs[2] =>
+                    {
+                        prefix_mask_storage = slice_axis(m, (m.shape().len() - 2) as i32, 0, p)?;
+                        AttnMask::Additive(&prefix_mask_storage)
+                    }
+                    AttnMask::Additive(m) | AttnMask::PerQueryAdditive(m) => AttnMask::Additive(m),
+                    AttnMask::Causal | AttnMask::SlidingCausal { .. } => {
+                        return Err(Error::Unsupported(
+                            "attend_bhsd_pag does not support implicit Causal/SlidingCausal masks"
+                                .into(),
+                        ));
+                    }
+                };
+                let out_prefix = Self::attend_bhsd(
+                    &q_prefix,
+                    k,
+                    v,
+                    scale,
+                    prefix_mask,
+                    policy.with_perturbation(AttnPerturbation::None),
+                )?;
+                let v_suffix = slice_axis(v, 2, p, s_len)?;
+                Ok(concatenate_axis(&[&out_prefix, &v_suffix], 2)?)
+            }
+        }
+    }
+
+    /// Training activation-checkpoint wrapper over MLX fused `scaled_dot_product_attention`.
+    ///
+    /// When `enabled` is `false`, dispatches directly with zero checkpoint overhead.
+    pub fn attend_checkpointed(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        scale: f32,
+        mask: AttnMask<'_>,
+        enabled: bool,
+    ) -> Result<Array> {
+        if !enabled {
+            return match mask {
+                AttnMask::None => Ok(scaled_dot_product_attention(q, k, v, scale, None, None)?),
+                AttnMask::Causal => Ok(scaled_dot_product_attention(
+                    q,
+                    k,
+                    v,
+                    scale,
+                    Some(ScaledDotProductAttentionMask::Causal),
+                    None,
+                )?),
+                AttnMask::Additive(a) | AttnMask::PerQueryAdditive(a) => {
+                    Ok(scaled_dot_product_attention(
+                        q,
+                        k,
+                        v,
+                        scale,
+                        Some(ScaledDotProductAttentionMask::Array(a)),
+                        None,
+                    )?)
+                }
+                AttnMask::SlidingCausal { window } => {
+                    let q_len = q.shape()[2];
+                    let k_len = k.shape()[2];
+                    let sm = sliding_causal_mask(q_len, k_len, window)?.as_dtype(q.dtype())?;
+                    Ok(scaled_dot_product_attention(
+                        q,
+                        k,
+                        v,
+                        scale,
+                        Some(ScaledDotProductAttentionMask::Array(&sm)),
+                        None,
+                    )?)
+                }
+            };
+        }
+
+        let is_causal = matches!(mask, AttnMask::Causal);
+        let mask_array = match mask {
+            AttnMask::Additive(a) | AttnMask::PerQueryAdditive(a) => Some(a.clone()),
+            AttnMask::SlidingCausal { window } => {
+                let q_len = q.shape()[2];
+                let k_len = k.shape()[2];
+                Some(sliding_causal_mask(q_len, k_len, window)?.as_dtype(q.dtype())?)
+            }
+            AttnMask::None | AttnMask::Causal => None,
+        };
+        let mut checkpointed = mlx_rs::transforms::checkpoint(
+            move |xs: &[Array]| -> mlx_rs::error::Result<Vec<Array>> {
+                let m = if let Some(arr) = mask_array.as_ref() {
+                    Some(ScaledDotProductAttentionMask::Array(arr))
+                } else if is_causal {
+                    Some(ScaledDotProductAttentionMask::Causal)
+                } else {
+                    None
+                };
+                Ok(vec![scaled_dot_product_attention(
+                    &xs[0], &xs[1], &xs[2], scale, m, None,
+                )?])
+            },
+        );
+        let inputs = [q.clone(), k.clone(), v.clone()];
+        Ok(checkpointed(&inputs)?.remove(0))
+    }
+
+    /// 3-D `[H, Sq, D]` (or `[B, Sq, D]` single-head VAE/audio) SDPA via the canonical 4-D path.
+    pub fn attend_3d_hsd(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        scale: f32,
+        mask: AttnMask<'_>,
+        policy: AttnPolicy<'_>,
+    ) -> Result<Array> {
+        let qs = q.shape();
+        let ks = k.shape();
+        let vs = v.shape();
+        if qs.len() != 3 || ks.len() != 3 || vs.len() != 3 {
+            return Err(Error::Msg(format!(
+                "attend_3d_hsd expects 3-D [H, S, D] tensors, got q={qs:?}, k={ks:?}, v={vs:?}"
+            )));
+        }
+        let q4 = q.reshape(&[1, qs[0], qs[1], qs[2]])?;
+        let k4 = k.reshape(&[1, ks[0], ks[1], ks[2]])?;
+        let v4 = v.reshape(&[1, vs[0], vs[1], vs[2]])?;
+        let out4 = Self::attend(
+            AttnInputs::new(&q4, &k4, &v4).with_mask(mask),
+            policy.with_scale(AttnScale::Explicit(scale)),
+        )?;
+        Ok(out4.reshape(&[qs[0], qs[1], vs[2]])?)
+    }
+
+    /// Block-diagonal ("windowed") SDPA over `[heads, seq, head_dim]` keyed by cumulative window
+    /// lengths `cu` (`[0, ..., seq]`, as `cu_seqlens`), preserving the exact op sequence of
+    /// Qwen2.5-VL / Pixtral vision attention (`sc-27431`).
+    pub fn attend_windowed_cu_seqlens(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        cu: &[i32],
+        scale: f32,
+    ) -> Result<Array> {
+        let sh = q.shape();
+        if sh.len() != 3 {
+            return Err(Error::Msg(format!(
+                "windowed_sdpa: expected [heads, seq, head_dim] q, got shape {sh:?}"
+            )));
+        }
+        let (h, seq, hd) = (sh[0], sh[1], sh[2]);
+        if cu.len() > 2 {
+            let mut outs = Vec::with_capacity(cu.len() - 1);
+            for i in 0..cu.len() - 1 {
+                let (off, len) = (cu[i], cu[i + 1] - cu[i]);
+                let idx = Array::from_slice(&(off..off + len).collect::<Vec<i32>>(), &[len]);
+                let qc = q.take_axis(&idx, 1)?.reshape(&[1, h, len, hd])?;
+                let kc = k.take_axis(&idx, 1)?.reshape(&[1, h, len, hd])?;
+                let vc = v.take_axis(&idx, 1)?.reshape(&[1, h, len, hd])?;
+                let o = scaled_dot_product_attention(&qc, &kc, &vc, scale, None, None)?;
+                outs.push(o.reshape(&[h, len, hd])?);
+            }
+            let refs: Vec<&Array> = outs.iter().collect();
+            Ok(concatenate_axis(&refs, 1)?)
+        } else {
+            let q4 = q.reshape(&[1, h, seq, hd])?;
+            let k4 = k.reshape(&[1, h, seq, hd])?;
+            let v4 = v.reshape(&[1, h, seq, hd])?;
+            Ok(
+                scaled_dot_product_attention(&q4, &k4, &v4, scale, None, None)?
+                    .reshape(&[h, seq, hd])?,
+            )
+        }
+    }
+
+    /// Structured sparse attention dispatch seam (e.g., MiniMax-H3 VEDA).
+    ///
+    /// When `policy.sparse != AttnSparseMode::Dense`, invokes `sparse_fn(q, k, v, scale)`. If
+    /// `sparse_fn` returns `Ok(Some(out))`, that sparse output is returned; if it returns
+    /// `Ok(None)`, execution falls back automatically to dense [`AttentionOp::attend_bhsd`].
+    pub fn attend_sparse(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        scale: f32,
+        mask: AttnMask<'_>,
+        policy: AttnPolicy<'_>,
+        sparse_fn: impl FnOnce(&Array, &Array, &Array, f32) -> Result<Option<Array>>,
+    ) -> Result<Array> {
+        if policy.sparse != AttnSparseMode::Dense {
+            if let Some(out) = sparse_fn(q, k, v, scale)? {
+                return Ok(out);
+            }
+        }
+        Self::attend_bhsd(
+            q,
+            k,
+            v,
+            scale,
+            mask,
+            policy.with_sparse(AttnSparseMode::Dense),
+        )
+    }
+
+    /// Attention with learnable per-head sink logits `sinks: [H]` (GPT-OSS, sc-3165).
+    ///
+    /// Computes `scores = (q @ k^T) * scale [+ mask]`, appends `sinks[h]` as an extra stabilized
+    /// softmax column, and drops the sink mass before `@ v`.
+    pub fn attend_sinks_bhsd(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        sinks: &Array,
+        scale: f32,
+        mask: Option<&Array>,
+    ) -> Result<Array> {
+        let qs = q.shape();
+        if qs.len() != 4 {
+            return Err(Error::Msg(format!(
+                "attend_sinks_bhsd expects q as [B, H, Sq, D], got {qs:?}"
+            )));
+        }
+        let (b, h, l) = (qs[0], qs[1], qs[2]);
+        let groups = h / k.shape()[1].max(1);
+        let k = repeat_kv(k, groups)?;
+        let v = repeat_kv(v, groups)?;
+
+        let mut scores = multiply(
+            &matmul(q, &k.transpose_axes(&[0, 1, 3, 2])?)?,
+            crate::scalar(scale),
+        )?;
+        if let Some(m) = mask {
+            scores = add(&scores, m)?;
+        }
+        let sink = broadcast_to(&sinks.reshape(&[1, h, 1, 1])?, &[b, h, l, 1])?;
+        let row_max = max_axes(&scores, &[-1], true)?;
+        let m = maximum(&row_max, &sink)?;
+        let exp_scores = subtract(&scores, &m)?.exp()?;
+        let exp_sink = subtract(&sink, &m)?.exp()?;
+        let denom = add(&sum_axes(&exp_scores, &[-1], true)?, &exp_sink)?;
+        let probs = divide(&exp_scores, &denom)?;
+        Ok(matmul(&probs, &v)?)
+    }
+
+    /// Attention with additive relative-position bias (T5 / UMT5).
+    ///
+    /// When `scale == 1.0`, omits the score multiply (matching T5's unscaled `Q @ K^T + bias`).
+    pub fn attend_rel_pos_bias_bhsd(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        rel_pos_bias: &Array,
+        scale: f32,
+        mask: Option<&Array>,
+    ) -> Result<Array> {
+        let mut scores = matmul(q, &k.transpose_axes(&[0, 1, 3, 2])?)?;
+        if scale != 1.0 {
+            scores = multiply(&scores, crate::scalar(scale))?;
+        }
+        scores = add(&scores, rel_pos_bias)?;
+        if let Some(m) = mask {
+            scores = add(&scores, m)?;
+        }
+        let probs = softmax_axis(&scores, -1, true)?;
+        Ok(matmul(&probs, v)?)
+    }
+
+    /// MOSS-Image edit BF16-rounded eager attention parity: 8-row query tiles, `f32` GEMV dots
+    /// (avoiding NAX TF32), `bf16`-rounded unnormalized exponentials, `f32` numerator and
+    /// normalization, cast to `bf16`, evaluated per chunk with cooperative cancellation checks.
+    pub fn attend_bf16_rounded_bhsd(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        let check = || -> Result<()> {
+            if cancel.is_some_and(CancelFlag::is_cancelled) {
+                Err(Error::Canceled)
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
+        let keys = k.as_dtype(Dtype::Float32)?;
+        let values = v.as_dtype(Dtype::Float32)?.transpose_axes(&[0, 1, 3, 2])?;
+        mlx_rs::transforms::eval([&keys, &values])?;
+        let divisor = Array::from_slice(&[(q.shape()[3] as f32).sqrt()], &[1]);
+        let rows = q.shape()[2];
+        let mut outputs = Vec::new();
+        for start in (0..rows).step_by(EDIT_BF16_QUERY_ROWS) {
+            check()?;
+            let length = (EDIT_BF16_QUERY_ROWS as i32).min(rows - start);
+            let output = {
+                let query = slice_axis(q, 2, start, length)?.as_dtype(Dtype::Float32)?;
+                let dot = keys
+                    .expand_dims(2)?
+                    .matmul(&query.expand_dims(-1)?)?
+                    .squeeze_axes(&[-1])?;
+                let scores = divide(&dot, &divisor)?;
+                let centered = subtract(&scores, scores.max_axis(-1, true)?)?;
+                let exponentials = centered.exp()?;
+                let denominator = exponentials.sum_axis(-1, true)?;
+                let rounded = exponentials.as_dtype(Dtype::Bfloat16)?;
+                let operand = rounded.as_dtype(Dtype::Float32)?;
+                let numerator = values
+                    .expand_dims(2)?
+                    .matmul(&operand.expand_dims(-1)?)?
+                    .squeeze_axes(&[-1])?;
+                let normalized = divide(&numerator, &denominator)?;
+                let output = normalized.as_dtype(Dtype::Bfloat16)?;
+                mlx_rs::transforms::eval([&output])?;
+                output
+            };
+            outputs.push(output);
+            check()?;
+        }
+        let refs: Vec<&Array> = outputs.iter().collect();
+        let output = concatenate_axis(&refs, 2)?;
+        mlx_rs::transforms::eval([&output])?;
+        check()?;
+        Ok(output)
+    }
+
+    /// Native-dtype eager attention with `f32`-accumulated softmax (`softmax(..., precise = true)`),
+    /// supporting GQA, MLA (`q_hd != v_hd`), optional soft-cap, and every [`AttnMask`] variant
+    /// without upcasting `q`, `k`, `v`, `scores`, or `weights` to `Float32`.
+    pub fn attend_eager_precise_f32_bhsd(
+        queries: &Array,
+        keys: &Array,
+        values: &Array,
+        scale: f32,
+        mask: AttnMask<'_>,
+        softcap: Option<f32>,
+    ) -> Result<Array> {
+        let qs = queries.shape();
+        if qs.len() != 4 || keys.shape().len() != 4 || values.shape().len() != 4 {
+            return Err(Error::Msg(format!(
+                "attend_eager_precise_f32_bhsd expects 4-D [B, H, S, D] operands, got q={qs:?}, k={:?}, v={:?}",
+                keys.shape(),
+                values.shape(),
+            )));
+        }
+        let groups = qs[1] / keys.shape()[1].max(1);
+        let k = repeat_kv(keys, groups)?;
+        let v = repeat_kv(values, groups)?;
+        let q_len = qs[2];
+        let k_len = k.shape()[2];
+
+        let kt = k.transpose_axes(&[0, 1, 3, 2])?;
+        let scores = matmul(queries, &kt)?;
+        let scale_arr = Array::from_f32(scale).as_dtype(scores.dtype())?;
+        let mut scores = multiply(&scores, &scale_arr)?;
+        if let Some(c) = softcap {
+            scores = soft_cap(&scores, c)?;
+        }
+        let scores = match mask {
+            AttnMask::None => scores,
+            AttnMask::Causal => add(
+                &scores,
+                &causal_mask(q_len, k_len)?.as_dtype(scores.dtype())?,
+            )?,
+            AttnMask::Additive(a) | AttnMask::PerQueryAdditive(a) => {
+                if a.dtype() == Dtype::Bool {
+                    let min = Array::from_f32(f32::MIN).as_dtype(scores.dtype())?;
+                    which(a, &scores, &min)?
+                } else {
+                    add(&scores, &a.as_dtype(scores.dtype())?)?
+                }
+            }
+            AttnMask::SlidingCausal { window } => add(
+                &scores,
+                &sliding_causal_mask(q_len, k_len, window)?.as_dtype(scores.dtype())?,
+            )?,
+        };
+        let weights = softmax_axis(&scores, -1, true)?;
+        Ok(matmul(&weights, &v)?)
+    }
+
+    /// Gemma-2 soft-capped attention matching HF eager numerics: keeps `q @ k^T * scale` and
+    /// `softcap * tanh(scores / softcap)` in `q.dtype()`, upcasts only `scores + mask` to `f32`
+    /// for `softmax_axis(&scores, -1, false)`, casts weights back to `q.dtype()`, and multiplies
+    /// by `v` in `q.dtype()`.
+    pub fn attend_softcap_f32_softmax_bhsd(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        scale: f32,
+        softcap: f32,
+        mask: &Array,
+    ) -> Result<Array> {
+        let scores = multiply(
+            &matmul(q, &k.transpose_axes(&[0, 1, 3, 2])?)?,
+            &crate::scalar(scale).as_dtype(q.dtype())?,
+        )?;
+        let scores = soft_cap(&scores, softcap)?;
+        let scores = add(
+            &scores.as_dtype(Dtype::Float32)?,
+            &mask.as_dtype(Dtype::Float32)?,
+        )?;
+        let attn = softmax_axis(&scores, -1, false)?.as_dtype(q.dtype())?;
+        Ok(matmul(&attn, v)?)
+    }
+
+    /// Apple M5 NAX-safe `f32` GEMV attention (`expand_dims(2) @ expand_dims(-1)` +
+    /// `squeeze_axes(&[-1])`, `softmax_axis(..., -1, true)`, restoring `v.dtype()`).
+    ///
+    /// Keeps `N = 1` per query row so Metal dispatches float-accumulating GEMV rather than NAX
+    /// TF32 GEMM, and stays differentiable with zero intermediate `eval` calls.
+    pub fn attend_gemv_fp32_bhsd(q: &Array, k: &Array, v: &Array, scale: f32) -> Result<Array> {
+        let out_dtype = v.dtype();
+        let q = if q.dtype() == Dtype::Float32 {
+            q.clone()
+        } else {
+            q.as_dtype(Dtype::Float32)?
+        };
+        let k = if k.dtype() == Dtype::Float32 {
+            k.clone()
+        } else {
+            k.as_dtype(Dtype::Float32)?
+        };
+        let v = if v.dtype() == Dtype::Float32 {
+            v.clone()
+        } else {
+            v.as_dtype(Dtype::Float32)?
+        };
+        let scaled = multiply(&q, Array::from_slice(&[scale], &[1]))?;
+        let scores = k
+            .expand_dims(2)?
+            .matmul(&scaled.expand_dims(-1)?)?
+            .squeeze_axes(&[-1])?;
+        let probs = softmax_axis(&scores, -1, true)?;
+        let out = v
+            .transpose_axes(&[0, 1, 3, 2])?
+            .expand_dims(2)?
+            .matmul(&probs.expand_dims(-1)?)?
+            .squeeze_axes(&[-1])?;
+        if out_dtype == Dtype::Float32 {
+            Ok(out)
+        } else {
+            Ok(out.as_dtype(out_dtype)?)
+        }
+    }
+
+    /// Kernel-aware LLM attention over `[B, H, Sq, D]` with native GQA and prefill tiling
+    /// (sc-20676 / sc-24442).
+    pub fn attend_llm(
+        queries: &Array,
+        keys: &Array,
+        values: &Array,
+        scale: f32,
+        mask: AttnMask<'_>,
+    ) -> Result<Array> {
+        let route = sdpa_route(queries, keys, values);
+        Self::attend_llm_with_hooks(queries, keys, values, scale, mask, route, None)
+    }
+
+    /// [`Self::attend_llm`] with explicit prefill tiling `route` and an optional observation
+    /// callback invoked right before each fused MLX SDPA call (used by `mlx-llm` test probes).
+    pub fn attend_llm_with_hooks(
+        queries: &Array,
+        keys: &Array,
+        values: &Array,
+        scale: f32,
+        mask: AttnMask<'_>,
+        route: Option<(i32, i32)>,
+        on_fused_call: Option<FusedCallHook<'_>>,
+    ) -> Result<Array> {
+        let q_len = queries.shape()[2];
+        match route {
+            Some((rows, eval_rows)) => sdpa_tiled_prefill_impl(
+                queries,
+                keys,
+                values,
+                scale,
+                mask,
+                rows,
+                eval_rows,
+                on_fused_call,
+            ),
+            None => sdpa_tile_impl(queries, keys, values, scale, mask, 0, q_len, on_fused_call),
+        }
+    }
+
+    /// Causal LLM attention convenience wrapper.
+    pub fn attend_llm_causal(
+        queries: &Array,
+        keys: &Array,
+        values: &Array,
+        scale: f32,
+    ) -> Result<Array> {
+        Self::attend_llm(queries, keys, values, scale, AttnMask::Causal)
+    }
+
+    /// LLM attention with optional Gemma-2 score soft-cap and MLA mismatched `q_hd != v_hd`.
+    pub fn attend_llm_capped(
+        queries: &Array,
+        keys: &Array,
+        values: &Array,
+        scale: f32,
+        softcap: Option<f32>,
+        mask: AttnMask<'_>,
+    ) -> Result<Array> {
+        let q_hd = queries.shape()[3];
+        let v_hd = values.shape()[3];
+        if softcap.is_none() && q_hd == v_hd {
+            return Self::attend_llm(queries, keys, values, scale, mask);
+        }
+        Self::attend_llm_eager(queries, keys, values, scale, softcap, mask)
+    }
+
+    /// Eager `f32` LLM attention (`softmax(scale * QK^T [+ softcap] + mask) @ V`, cast back to
+    /// query dtype) used when fused SDPA cannot express soft-cap or MLA mismatched head dims.
+    pub fn attend_llm_eager(
+        queries: &Array,
+        keys: &Array,
+        values: &Array,
+        scale: f32,
+        softcap: Option<f32>,
+        mask: AttnMask<'_>,
+    ) -> Result<Array> {
+        sdpa_eager_impl(queries, keys, values, scale, softcap, mask)
+    }
+}
+
+fn materialize_mask_bhsd(q: &Array, k: &Array, mask: AttnMask<'_>) -> Result<Option<Array>> {
+    match mask {
+        AttnMask::None => Ok(None),
+        AttnMask::Additive(a) | AttnMask::PerQueryAdditive(a) => Ok(Some(a.clone())),
+        AttnMask::Causal => {
+            if q.shape().len() < 4 || k.shape().len() < 4 {
+                return Err(Error::Msg(format!(
+                    "causal mask expects 4-D [B, H, S, D] operands, got q={:?}, k={:?}",
+                    q.shape(),
+                    k.shape()
+                )));
+            }
+            Ok(Some(
+                causal_mask(q.shape()[2], k.shape()[2])?.as_dtype(q.dtype())?,
+            ))
+        }
+        AttnMask::SlidingCausal { window } => {
+            if q.shape().len() < 4 || k.shape().len() < 4 {
+                return Err(Error::Msg(format!(
+                    "sliding causal mask expects 4-D [B, H, S, D] operands, got q={:?}, k={:?}",
+                    q.shape(),
+                    k.shape()
+                )));
+            }
+            Ok(Some(
+                sliding_causal_mask(q.shape()[2], k.shape()[2], window)?.as_dtype(q.dtype())?,
+            ))
+        }
+    }
+}
+
+fn sdpa_budgeted_bhsd_impl(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    scale: f32,
+    mask: Option<&Array>,
+    plan: AttentionPlan<'_>,
+) -> Result<Array> {
+    let qs = q.shape();
+    if qs.len() != 4 {
+        return Err(Error::Msg(format!(
+            "sdpa_budgeted_bhsd expects q as [B, H, Sq, D], got {qs:?}"
+        )));
+    }
+    for (name, a) in [("k", k), ("v", v)] {
+        if a.shape().len() != 4 {
+            return Err(Error::Msg(format!(
+                "sdpa_budgeted_bhsd expects {name} as [B, H, Sk, D], got {:?}",
+                a.shape()
+            )));
+        }
+    }
+    if let Some(m) = mask {
+        if m.shape().len() < 2 {
+            return Err(Error::Msg(format!(
+                "sdpa_budgeted_bhsd expects a mask with a query and a key axis, got {:?}",
+                m.shape()
+            )));
+        }
+    }
+    let (b, h, sq) = (qs[0], qs[1], qs[2]);
+    let sk = k.shape()[2];
+
+    let block = plan.budget.query_block(b, h, sq, sk);
+    if block >= sq {
+        chunk_probe::record_chunk_count(1);
+        return Ok(scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            scale,
+            mask.map(ScaledDotProductAttentionMask::Array),
+            None,
+        )?);
+    }
+
+    let mut outs: Vec<Array> = Vec::with_capacity(sq.div_euclid(block) as usize + 1);
+    let mut start = 0;
+    while start < sq {
+        if plan.is_cancelled() {
+            return Err(Error::Canceled);
+        }
+        let len = block.min(sq - start);
+        let q_chunk = slice_axis(q, 2, start, len)?;
+        let chunk_mask = match mask {
+            Some(m) if m.shape()[m.shape().len() - 2] == sq => {
+                Some(slice_axis(m, (m.shape().len() - 2) as i32, start, len)?)
+            }
+            other => other.cloned(),
+        };
+        let out = scaled_dot_product_attention(
+            &q_chunk,
+            k,
+            v,
+            scale,
+            chunk_mask
+                .as_ref()
+                .map(ScaledDotProductAttentionMask::Array),
+            None,
+        )?;
+        if plan.budget.eval_per_chunk() {
+            mlx_rs::transforms::eval([&out])?;
+        }
+        outs.push(out);
+        start += len;
+    }
+    chunk_probe::record_chunk_count(outs.len());
+    let refs: Vec<&Array> = outs.iter().collect();
+    Ok(concatenate_axis(&refs, 2)?)
+}
+
+fn head_budgeted_bhsd_impl(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    scale: f32,
+    mask: Option<&Array>,
+    plan: AttentionPlan<'_>,
+    recompute: bool,
+) -> Result<Array> {
+    let qs = q.shape();
+    if qs.len() != 4 {
+        return Err(Error::Msg(format!(
+            "sdpa_head_budgeted_bhsd expects q as [B, H, Sq, D], got {qs:?}"
+        )));
+    }
+    for (name, a) in [("k", k), ("v", v)] {
+        if a.shape().len() != 4 {
+            return Err(Error::Msg(format!(
+                "sdpa_head_budgeted_bhsd expects {name} as [B, H, Sk, D], got {:?}",
+                a.shape()
+            )));
+        }
+    }
+    let (b, h, sq) = (qs[0], qs[1], qs[2]);
+    let sk = k.shape()[2];
+    for (name, a) in [("k", k), ("v", v)] {
+        if a.shape()[1] != h {
+            return Err(Error::Msg(format!(
+                "sdpa_head_budgeted_bhsd expects {name} to carry q's {h} heads, got {:?}",
+                a.shape()
+            )));
+        }
+    }
+
+    let heads = plan.budget.head_chunks(
+        b.max(0) as u64,
+        h.max(0) as u64,
+        sq.max(0) as u64,
+        sk.max(0) as u64,
+    );
+    if !heads.chunks_heads() {
+        chunk_probe::record_head_chunk_count(1);
+        if recompute {
+            return sdpa_unfused_bhsd(q, k, v, scale, mask);
+        }
+        return sdpa_budgeted_bhsd_impl(q, k, v, scale, mask, plan);
+    }
+    let per_chunk = (heads.heads_per_chunk().max(1) as i32).min(h);
+
+    let mask_head_axis = mask.and_then(|m| {
+        let ms = m.shape();
+        (ms.len() >= 3 && ms[ms.len() - 3] == h).then_some((ms.len() - 3) as i32)
+    });
+
+    let mut outs: Vec<Array> = Vec::with_capacity(h.div_euclid(per_chunk) as usize + 1);
+    let mut start = 0;
+    while start < h {
+        if plan.is_cancelled() {
+            return Err(Error::Canceled);
+        }
+        let len = per_chunk.min(h - start);
+        let q_chunk = slice_axis(q, 1, start, len)?;
+        let k_chunk = slice_axis(k, 1, start, len)?;
+        let v_chunk = slice_axis(v, 1, start, len)?;
+        let chunk_mask = match (mask, mask_head_axis) {
+            (Some(m), Some(axis)) => Some(slice_axis(m, axis, start, len)?),
+            (other, _) => other.cloned(),
+        };
+        let out = if recompute {
+            let mut chunk = mlx_rs::transforms::checkpoint(
+                move |xs: &[Array]| -> mlx_rs::error::Result<Vec<Array>> {
+                    let mask = xs.get(3);
+                    Ok(vec![sdpa_unfused_bhsd(&xs[0], &xs[1], &xs[2], scale, mask)
+                        .map_err(|e| {
+                            mlx_rs::error::Exception::custom(e.to_string())
+                        })?])
+                },
+            );
+            let mut inputs = vec![q_chunk, k_chunk, v_chunk];
+            inputs.extend(chunk_mask);
+            chunk(&inputs)?.remove(0)
+        } else {
+            sdpa_budgeted_bhsd_impl(
+                &q_chunk,
+                &k_chunk,
+                &v_chunk,
+                scale,
+                chunk_mask.as_ref(),
+                plan,
+            )?
+        };
+        if !recompute && plan.budget.eval_per_chunk() {
+            mlx_rs::transforms::eval([&out])?;
+        }
+        outs.push(out);
+        start += len;
+    }
+    chunk_probe::record_head_chunk_count(outs.len());
+    let refs: Vec<&Array> = outs.iter().collect();
+    Ok(concatenate_axis(&refs, 1)?)
+}
+
+/// MLX's own unfused SDPA (`mlx/fast.cpp` v0.32.0): `softmax(q * scale @ k^T, precise) @ v`.
+fn sdpa_unfused_bhsd(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    scale: f32,
+    mask: Option<&Array>,
+) -> Result<Array> {
+    let q = multiply(Array::from_f32(scale).as_dtype(q.dtype())?, q)?;
+    let mut scores = matmul(&q, k.swap_axes(-1, -2)?)?;
+    if let Some(m) = mask {
+        scores = if m.dtype() == Dtype::Bool {
+            let min = Array::from_f32(f32::MIN).as_dtype(scores.dtype())?;
+            mlx_rs::ops::r#where(m, &scores, &min)?
+        } else {
+            add(&scores, m)?
+        };
+    }
+    let probs = softmax_axis(&scores, -1, true)?;
+    Ok(matmul(&probs, v)?)
+}
+
+fn sdpa_fused_impl(
+    queries: &Array,
+    keys: &Array,
+    values: &Array,
+    scale: f32,
+    mask: AttnMask<'_>,
+    on_fused_call: Option<FusedCallHook<'_>>,
+) -> Result<Array> {
+    let m: Option<ScaledDotProductAttentionMask> = match mask {
+        AttnMask::None => None,
+        AttnMask::Causal => Some(ScaledDotProductAttentionMask::Causal),
+        AttnMask::Additive(a) | AttnMask::PerQueryAdditive(a) => {
+            Some(ScaledDotProductAttentionMask::Array(a))
+        }
+        AttnMask::SlidingCausal { .. } => {
+            return Err(Error::Msg(
+                "sliding-window masks must be materialized by `sdpa` before dispatch (internal invariant)"
+                    .into(),
+            ));
+        }
+    };
+    if let Some(cb) = on_fused_call {
+        cb(queries, keys, values);
+    }
+    Ok(scaled_dot_product_attention(
+        queries, keys, values, scale, m, None,
+    )?)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sdpa_tile_impl(
+    queries: &Array,
+    keys: &Array,
+    values: &Array,
+    scale: f32,
+    mask: AttnMask<'_>,
+    c0: i32,
+    c1: i32,
+    on_fused_call: Option<FusedCallHook<'_>>,
+) -> Result<Array> {
+    let (q_len, k_len) = (queries.shape()[2], keys.shape()[2]);
+    let offset = k_len - q_len;
+    let whole = c0 == 0 && c1 == q_len;
+    let q_tile = if whole {
+        queries.clone()
+    } else {
+        queries.try_index((.., .., c0..c1, ..))?
+    };
+    let key_range = |start: i32, end: i32| -> Result<(Array, Array)> {
+        if start == 0 && end == k_len {
+            return Ok((keys.clone(), values.clone()));
+        }
+        Ok((
+            keys.try_index((.., .., start..end, ..))?,
+            values.try_index((.., .., start..end, ..))?,
+        ))
+    };
+    match mask {
+        AttnMask::None => {
+            sdpa_fused_impl(&q_tile, keys, values, scale, AttnMask::None, on_fused_call)
+        }
+        AttnMask::Causal => {
+            let (k, v) = key_range(0, offset + c1)?;
+            sdpa_fused_impl(&q_tile, &k, &v, scale, AttnMask::Causal, on_fused_call)
+        }
+        AttnMask::SlidingCausal { window } => {
+            if window <= 0 {
+                return Err(Error::Msg(format!(
+                    "sliding-window attention: window must be positive, got {window}"
+                )));
+            }
+            let (first, start, end) = sliding_tile_keys(offset, c0, c1, window);
+            let (k, v) = key_range(start, end)?;
+            let m = sliding_mask_tile(first, c1 - c0, start, end - start, window, queries.dtype())?;
+            sdpa_fused_impl(
+                &q_tile,
+                &k,
+                &v,
+                scale,
+                AttnMask::Additive(&m),
+                on_fused_call,
+            )
+        }
+        AttnMask::Additive(a) | AttnMask::PerQueryAdditive(a) => {
+            let q_axis = a.ndim() as i32 - 2;
+            if !whole && a.shape()[q_axis as usize] == q_len {
+                let a_tile = a.take_axis(range_index(c0, c1), q_axis)?;
+                sdpa_fused_impl(
+                    &q_tile,
+                    keys,
+                    values,
+                    scale,
+                    AttnMask::Additive(&a_tile),
+                    on_fused_call,
+                )
+            } else {
+                sdpa_fused_impl(
+                    &q_tile,
+                    keys,
+                    values,
+                    scale,
+                    AttnMask::Additive(a),
+                    on_fused_call,
+                )
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sdpa_tiled_prefill_impl(
+    queries: &Array,
+    keys: &Array,
+    values: &Array,
+    scale: f32,
+    mask: AttnMask<'_>,
+    rows: i32,
+    eval_rows: i32,
+    on_fused_call: Option<FusedCallHook<'_>>,
+) -> Result<Array> {
+    let q_len = queries.shape()[2];
+    let checkpoint = q_len > eval_rows;
+    let mut outs: Vec<Array> =
+        Vec::with_capacity(((q_len.min(eval_rows) + rows - 1) / rows) as usize);
+    let mut groups = Vec::new();
+    let (mut c0, mut group_start) = (0, 0);
+    while c0 < q_len {
+        let c1 = (c0 + rows).min(q_len);
+        let out = sdpa_tile_impl(queries, keys, values, scale, mask, c0, c1, on_fused_call)?;
+        outs.push(out);
+        if checkpoint && (c1 - group_start >= eval_rows || c1 == q_len) {
+            let refs: Vec<&Array> = outs.iter().collect();
+            let group = concatenate_axis(&refs, 2)?;
+            group.eval()?;
+            groups.push(group);
+            outs.clear();
+            group_start = c1;
+        }
+        c0 = c1;
+    }
+    let refs: Vec<&Array> = if checkpoint {
+        groups.iter().collect()
+    } else {
+        outs.iter().collect()
+    };
+    Ok(concatenate_axis(&refs, 2)?)
+}
+
+fn sdpa_eager_impl(
+    queries: &Array,
+    keys: &Array,
+    values: &Array,
+    scale: f32,
+    softcap: Option<f32>,
+    mask: AttnMask<'_>,
+) -> Result<Array> {
+    let out_dtype = queries.dtype();
+    let groups = queries.shape()[1] / keys.shape()[1];
+    let q = queries.as_dtype(Dtype::Float32)?;
+    let k = repeat_kv(&keys.as_dtype(Dtype::Float32)?, groups)?;
+    let v = repeat_kv(&values.as_dtype(Dtype::Float32)?, groups)?;
+    let q_len = q.shape()[2];
+    let k_len = k.shape()[2];
+
+    let kt = k.transpose_axes(&[0, 1, 3, 2])?;
+    let scores = matmul(&q, &kt)?;
+    let mut scores = multiply(&scores, Array::from_f32(scale))?;
+    if let Some(c) = softcap {
+        scores = soft_cap(&scores, c)?;
+    }
+    let scores = match mask {
+        AttnMask::None => scores,
+        AttnMask::Causal => add(&scores, &causal_mask(q_len, k_len)?)?,
+        AttnMask::Additive(a) | AttnMask::PerQueryAdditive(a) => {
+            add(&scores, &a.as_dtype(Dtype::Float32)?)?
+        }
+        AttnMask::SlidingCausal { window } => {
+            add(&scores, &sliding_causal_mask(q_len, k_len, window)?)?
+        }
+    };
+    let last_axis = scores.ndim() as i32 - 1;
+    let weights = softmax_axis(&scores, last_axis, None)?;
+    let out = matmul(&weights, &v)?;
+    Ok(out.as_dtype(out_dtype)?)
+}

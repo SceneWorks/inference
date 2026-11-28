@@ -27,26 +27,7 @@ pub(super) fn edit_situ(hidden: &Tensor, gate: &Tensor) -> Result<Tensor> {
     Ok(gated.mul(&(divide(hidden, 25.)?.tanh()? * 25.)?)?)
 }
 fn attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
-    // K is already rotated. Pack heads before the cuBLAS-supported transpose, including F32.
-    let q = q.to_dtype(DType::F32)?.contiguous()?;
-    let k = k.to_dtype(DType::F32)?.contiguous()?.transpose(2, 3)?;
-    let scores = (q.matmul(&k)? / (q.dim(3)? as f64).sqrt())?;
-    let values = v.to_dtype(DType::F32)?.contiguous()?;
-    let output = if v.dtype() == DType::BF16 {
-        // The frozen source's BF16 SDPA uses a rounded, unnormalized exponential operand.
-        // Accumulate both the value numerator and normalization in F32; rounding normalized
-        // probabilities instead changes the source operation boundaries.
-        let exponentials = scores.broadcast_sub(&scores.max_keepdim(3)?)?.exp()?;
-        let denominator = exponentials.sum_keepdim(3)?;
-        exponentials
-            .to_dtype(DType::BF16)?
-            .to_dtype(DType::F32)?
-            .matmul(&values)?
-            .broadcast_div(&denominator)?
-    } else {
-        candle_nn::ops::softmax_last_dim(&scores)?.matmul(&values)?
-    };
-    Ok(output.to_dtype(v.dtype())?)
+    candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_bf16_rounded(q, k, v)
 }
 pub(super) fn text_attention(
     q: &Tensor,

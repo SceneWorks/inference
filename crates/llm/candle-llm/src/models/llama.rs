@@ -2837,12 +2837,12 @@ impl LlamaAttention {
                             "device-positions step on a cache without device positions".into(),
                         )
                     })?;
-                let out = candle_quant_kernels::decode_attention(
+                let out = candle_layers::attention::AttentionOp::attend_decode_cuda(
                     &q,
                     &kv.keys,
                     &kv.values,
                     &kv.start,
-                    candle_quant_kernels::DecodeAttnSpec {
+                    candle_layers::attention::DecodeAttnSpec {
                         scale: self.scale,
                         softcap: self.softcap,
                         window: self.sliding_window.map(|w| w.max(1) as usize),
@@ -2862,12 +2862,12 @@ impl LlamaAttention {
             }
         };
         if let StepAttention::Decode(start) = state.step {
-            let out = candle_quant_kernels::decode_attention(
+            let out = candle_layers::attention::AttentionOp::attend_decode_cuda(
                 &q,
                 &k_all.contiguous()?,
                 &v_all.contiguous()?,
                 start,
-                candle_quant_kernels::DecodeAttnSpec {
+                candle_layers::attention::DecodeAttnSpec {
                     scale: self.scale,
                     softcap: self.softcap,
                     window: self.sliding_window.map(|w| w.max(1) as usize),
@@ -3149,7 +3149,7 @@ impl MlaAttention {
 
         // The device-positions step (sc-24441): the same write and length-aware attention as the
         // grouped-query layers, with keys (`qk_nope + qk_rope`) wider than values.
-        let spec = candle_quant_kernels::DecodeAttnSpec {
+        let spec = candle_layers::attention::DecodeAttnSpec {
             scale: self.scale,
             softcap: None,
             window: None,
@@ -3159,11 +3159,17 @@ impl MlaAttention {
                 let kv = cache.update_indexed(layer_idx, &k, &v)?.ok_or_else(|| {
                     Error::Msg("device-positions step on a cache without device positions".into())
                 })?;
-                candle_quant_kernels::decode_attention(&q, &kv.keys, &kv.values, &kv.start, spec)?
+                candle_layers::attention::AttentionOp::attend_decode_cuda(
+                    &q,
+                    &kv.keys,
+                    &kv.values,
+                    &kv.start,
+                    spec,
+                )?
             }
             StepAttention::Decode(start) => {
                 let (k_all, v_all) = cache.update(layer_idx, &k, &v)?;
-                candle_quant_kernels::decode_attention(
+                candle_layers::attention::AttentionOp::attend_decode_cuda(
                     &q,
                     &k_all.contiguous()?,
                     &v_all.contiguous()?,

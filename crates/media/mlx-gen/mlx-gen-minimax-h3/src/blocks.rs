@@ -21,9 +21,11 @@
 //! them would make every block an exact identity and pass against a port that implements neither
 //! attention nor the feed-forward — see the generator's `randomize`.
 
-use mlx_rs::fast::{rms_norm, scaled_dot_product_attention};
+use mlx_rs::fast::rms_norm;
 use mlx_rs::ops::{add, concatenate_axis, multiply};
 use mlx_rs::{Array, Dtype};
+
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 
 use mlx_gen::nn::{linear, silu};
 use mlx_gen::weights::Weights;
@@ -129,7 +131,8 @@ impl Attention {
         let kh = k.transpose_axes(&[0, 2, 1, 3])?;
         let vh = v.transpose_axes(&[0, 2, 1, 3])?;
         let scale = 1.0 / (d as f32).sqrt();
-        let out = scaled_dot_product_attention(&qh, &kh, &vh, scale, None, None)?;
+        let out =
+            AttentionOp::attend_bhsd(&qh, &kh, &vh, scale, AttnMask::None, AttnPolicy::dense())?;
 
         let out = out
             .transpose_axes(&[0, 2, 1, 3])?

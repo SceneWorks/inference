@@ -13,11 +13,12 @@
 //! the local/global distinction collapses and a single causal (+ optional padding) mask suffices.
 
 use mlx_rs::fast::rms_norm;
-use mlx_rs::ops::{add, matmul, multiply, softmax_axis, tanh};
+use mlx_rs::ops::{add, multiply};
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::array::scalar;
+use mlx_gen::attention::AttentionOp;
 use mlx_gen::nn::{gelu_tanh, TokenEmbedding};
 use mlx_gen::qkv::{repeat_kv, RotationAxes};
 use mlx_gen::weights::Weights;
@@ -179,27 +180,15 @@ impl Attention {
         let k = repeat_kv(&k, n_rep, RotationAxes::HeadMajor)?;
         let v = repeat_kv(&v, n_rep, RotationAxes::HeadMajor)?;
 
-        // explicit attention (logit soft-cap blocks fused SDPA)
-        let scores = multiply(
-            &matmul(&q, &k.transpose_axes(&[0, 1, 3, 2])?)?,
-            &scalar(self.scale).as_dtype(q.dtype())?,
-        )?;
-        // softcap·tanh(scores/softcap)
-        let cap = scalar(self.softcap).as_dtype(scores.dtype())?;
-        let scores = multiply(
-            &tanh(&multiply(
-                &scores,
-                &scalar(1.0 / self.softcap).as_dtype(scores.dtype())?,
-            )?)?,
-            &cap,
-        )?;
-        // softmax in f32 then back to the input dtype (HF eager: `softmax(..., dtype=float32)`).
-        let scores = add(
-            &scores.as_dtype(Dtype::Float32)?,
-            &mask.as_dtype(Dtype::Float32)?,
-        )?;
-        let attn = softmax_axis(&scores, -1, false)?.as_dtype(x.dtype())?;
-        let out = matmul(&attn, &v)?; // [B,H,L,D]
+        // explicit attention (logit soft-cap blocks fused SDPA; HF eager f32 softmax)
+        let out = AttentionOp::attend_softcap_f32_softmax_bhsd(
+            &q,
+            &k,
+            &v,
+            self.scale,
+            self.softcap,
+            mask,
+        )?; // [B,H,L,D]
         let out = out
             .transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[b, l, self.num_heads * hd])?;

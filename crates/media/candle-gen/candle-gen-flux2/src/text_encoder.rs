@@ -118,10 +118,15 @@ impl Attention {
         let v = repeat_kv(&v, nh / nkv)?;
 
         let scale = (hd as f64).powf(-0.5);
-        let scores = (q.contiguous()?.matmul(&k.transpose(2, 3)?.contiguous()?)? * scale)?;
-        let scores = scores.broadcast_add(mask)?; // [B, nh, S, S] + [B, 1, S, S]
-        let probs = softmax_last_dim(&scores)?;
-        let o = probs.matmul(&v)?; // [B, nh, S, D]
+        let o = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            &q,
+            &k,
+            &v,
+            scale,
+            Some(mask),
+            softmax_last_dim,
+            candle_gen::ATTN_SCORES_BUDGET,
+        )?; // [B, nh, S, D]
         let o = o.transpose(1, 2)?.reshape((b, s, nh * hd))?;
         self.o_proj.forward(&o)
     }
@@ -158,8 +163,7 @@ impl Attention {
         let k = repeat_kv(&k, nh / nkv)?;
         let v = repeat_kv(&v, nh / nkv)?;
         let scale = (hd as f64).powf(-0.5);
-        let mut scores = (q.contiguous()?.matmul(&k.transpose(2, 3)?.contiguous()?)? * scale)?;
-        if q_len > 1 {
+        let mask = if q_len > 1 {
             let mut data = vec![0f32; b * q_len * total];
             for bi in 0..b {
                 for qi in 0..q_len {
@@ -170,11 +174,19 @@ impl Attention {
                     }
                 }
             }
-            let mask = Tensor::from_vec(data, (b, 1, q_len, total), x.device())?;
-            scores = scores.broadcast_add(&mask)?;
-        }
-        let probs = softmax_last_dim(&scores)?;
-        let o = probs.matmul(&v)?;
+            Some(Tensor::from_vec(data, (b, 1, q_len, total), x.device())?)
+        } else {
+            None
+        };
+        let o = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            &q,
+            &k,
+            &v,
+            scale,
+            mask.as_ref(),
+            softmax_last_dim,
+            candle_gen::ATTN_SCORES_BUDGET,
+        )?;
         self.o_proj
             .forward(&o.transpose(1, 2)?.reshape((b, q_len, nh * hd))?)
     }

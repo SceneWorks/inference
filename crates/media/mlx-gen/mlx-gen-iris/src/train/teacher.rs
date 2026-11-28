@@ -21,9 +21,10 @@ use gen_core_iris::train::{
         SPATIAL_NORM_EPS, TEACHER_LN_EPS,
     },
 };
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::nn::silu;
 use mlx_rs::ops::indexing::IndexOp;
 use mlx_rs::ops::{concatenate_axis, matmul, mean_axes, sqrt, var_axes};
@@ -214,9 +215,16 @@ impl Teacher {
             qkv.index_device(1, cur()),
             qkv.index_device(2, cur()),
         );
-        let attn = scaled_dot_product_attention(&q, &k, &v, (hd as f32).powf(-0.5), None, None)?
-            .transpose_axes(&[0, 2, 1, 3])?
-            .reshape(&[b, n, heads * hd])?;
+        let attn = AttentionOp::attend_bhsd(
+            &q,
+            &k,
+            &v,
+            (hd as f32).powf(-0.5),
+            AttnMask::None,
+            AttnPolicy::dense(),
+        )?
+        .transpose_axes(&[0, 2, 1, 3])?
+        .reshape(&[b, n, heads * hd])?;
         let attn = lin(&attn, "attn.proj")?.multiply(g("ls1.gamma"))?;
         let x = x.add(&attn)?;
         let h = layer_norm(

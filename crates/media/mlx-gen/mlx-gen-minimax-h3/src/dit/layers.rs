@@ -24,7 +24,9 @@ use mlx_rs::transforms::compile::compile;
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
-use mlx_gen::attention::{sdpa_bounded_bhsd, AttentionChunkAxis, BoundedAttention};
+use mlx_gen::attention::{
+    AttentionChunkAxis, AttentionOp, AttnMask, AttnPolicy, AttnSparseMode, BoundedAttention,
+};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 
@@ -396,11 +398,20 @@ impl DitAttention {
                 let kh = k.transpose_axes(&[0, 2, 1, 3])?;
                 let vh = v.transpose_axes(&[0, 2, 1, 3])?;
                 let scale = 1.0 / (d as f32).sqrt();
-                let out_prefix = sdpa_bounded_bhsd(&qh_prefix, &kh, &vh, scale, None, bounded)?
-                    .transpose_axes(&[0, 2, 1, 3])?
-                    .reshape(&[b, prefix_len, h * d])?;
-                let v_gen = crate::tensor::slice_axis(&v_flat, 1, prefix_len, seq)?;
-                let out = mlx_rs::ops::concatenate_axis(&[out_prefix, v_gen], 1)?;
+                let policy = AttnPolicy::dense()
+                    .with_plan(bounded.plan)
+                    .with_chunk_axis(bounded.axis);
+                let out = AttentionOp::attend_bhsd_pag(
+                    &qh_prefix,
+                    &kh,
+                    &vh,
+                    scale,
+                    prefix_len as usize,
+                    AttnMask::None,
+                    policy,
+                )?
+                .transpose_axes(&[0, 2, 1, 3])?
+                .reshape(&[b, seq, h * d])?;
                 return self.to_out.forward(&out);
             }
         }
@@ -429,12 +440,24 @@ impl DitAttention {
         // than from local arithmetic — a probe that re-derived the boundaries could agree with itself
         // while the kernel did something else.
         record_planned_attention(bounded, b, h, seq);
-        let out = match veda {
-            Some((runtime, layer, step)) => {
-                runtime.attention(layer, step, &qh, &kh, &vh, bounded)?
-            }
-            None => sdpa_bounded_bhsd(&qh, &kh, &vh, scale, None, bounded)?,
-        };
+        let mut policy = AttnPolicy::dense()
+            .with_plan(bounded.plan)
+            .with_chunk_axis(bounded.axis);
+        if veda.is_some() {
+            policy = policy.with_sparse(AttnSparseMode::Veda);
+        }
+        let out = AttentionOp::attend_sparse(
+            &qh,
+            &kh,
+            &vh,
+            scale,
+            AttnMask::None,
+            policy,
+            |q, k, v, _scale| match veda {
+                Some((runtime, layer, step)) => runtime.try_sparse(layer, step, q, k, v, bounded),
+                None => Ok(None),
+            },
+        )?;
 
         let out = out
             .transpose_axes(&[0, 2, 1, 3])?

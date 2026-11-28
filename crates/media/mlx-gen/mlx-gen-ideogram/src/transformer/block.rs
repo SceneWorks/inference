@@ -3,11 +3,12 @@
 //! RMSNorm, and interleaved 3D MRoPE. Port of `Ideogram4Attention` / `Ideogram4MLP` /
 //! `Ideogram4TransformerBlock`.
 
-use mlx_rs::fast::{rms_norm, scaled_dot_product_attention};
+use mlx_rs::fast::rms_norm;
 use mlx_rs::ops::{add, multiply, split, tanh};
 use mlx_rs::Array;
 
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::silu;
 use mlx_gen::qkv::{
     self, AttnPrepSpec, QkNormSpec, QkvSource, RopeSpec, RopeStyle, RopeTables, RotationAxes,
@@ -77,10 +78,8 @@ impl Ideogram4Attention {
         let (q, k, v) = (heads.q, heads.k, heads.v);
 
         let mask = mask.map(|m| m.as_dtype(q.dtype())).transpose()?;
-        let sdpa_mask = mask
-            .as_ref()
-            .map(mlx_rs::fast::ScaledDotProductAttentionMask::from);
-        let o = scaled_dot_product_attention(&q, &k, &v, self.scale, sdpa_mask, None)?;
+        let attn_mask = mask.as_ref().map_or(AttnMask::None, AttnMask::Additive);
+        let o = AttentionOp::attend_bhsd(&q, &k, &v, self.scale, attn_mask, AttnPolicy::dense())?;
         self.o.forward(&qkv::merge_heads(&o)?)
     }
 

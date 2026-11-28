@@ -67,7 +67,7 @@ metal = ["candle-checkpoint/metal", "candle-core/metal", "candle-nn/metal", "can
 # which the attention seam (`primitives::attention::sdpa`) dispatches to for the dense causal path,
 # falling back to the eager softmax SDPA for the cases the kernel can't serve (soft-cap, mismatched
 # q/v head dims, padded-batch masks, f32/CPU). NOTE: candle-flash-attn ships sm80 kernels.
-flash-attn = ["cuda", "dep:candle-flash-attn"]
+flash-attn = ["cuda", "dep:candle-flash-attn", "candle-layers/flash-attn"]
 # Test seam only (sc-20688 review): `LlamaProvider::arm_kv_model_family_for_tests`, enabled for
 # this crate's integration tests by its dev-dependency on itself. Never enable it in a product.
 test-kv-arm = []

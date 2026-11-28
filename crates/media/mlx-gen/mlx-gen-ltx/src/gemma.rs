@@ -31,10 +31,12 @@
 //! ≤ sliding_window (1024) the sliding mask equals the full causal+padding mask, so a single
 //! additive causal+padding mask is used for all layers (only the RoPE base differs per layer).
 
-use mlx_rs::fast::{rms_norm, rope, scaled_dot_product_attention, ScaledDotProductAttentionMask};
+use mlx_rs::fast::{rms_norm, rope};
 use mlx_rs::nn::gelu_approximate;
 use mlx_rs::ops::{add, concatenate_axis, dequantize, matmul, multiply, quantized_matmul};
 use mlx_rs::{Array, Dtype};
+
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
@@ -290,7 +292,14 @@ impl GemmaModel {
         let q = rope(&q, d, false, Some(layer.rope_base), 1.0, 0, None)?;
         let k = rope(&k, d, false, Some(layer.rope_base), 1.0, 0, None)?;
         let scale = self.cfg.query_pre_attn_scalar.powf(-0.5);
-        let out = scaled_dot_product_attention(&q, &k, &v, scale, mask, None)?; // GQA-aware
+        let out = AttentionOp::attend_bhsd(
+            &q,
+            &k,
+            &v,
+            scale,
+            AttnMask::Additive(mask),
+            AttnPolicy::dense(),
+        )?; // GQA-aware
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, l, h * d])?;
         layer.o_proj.forward(&out)
     }
@@ -476,14 +485,9 @@ impl GemmaModel {
         let scale = self.cfg.query_pre_attn_scalar.powf(-0.5);
         // `None` mask → SDPA's default (no additive mask) — bit-identical to an all-zeros mask, which
         // is what the full-causal / pre-window decode case reduces to (F-050).
-        let out = scaled_dot_product_attention(
-            &q,
-            &k_all,
-            &v_all,
-            scale,
-            mask.map(ScaledDotProductAttentionMask::from),
-            None,
-        )?;
+        let attn_mask = mask.map_or(AttnMask::None, AttnMask::Additive);
+        let out =
+            AttentionOp::attend_bhsd(&q, &k_all, &v_all, scale, attn_mask, AttnPolicy::dense())?;
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, l, h * d])?;
         layer.o_proj.forward(&out)
     }

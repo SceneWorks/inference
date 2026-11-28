@@ -28,10 +28,11 @@
 
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::array::scalar;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::silu;
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Error, GenerationRequest, Result};
-use mlx_rs::fast::{layer_norm, rms_norm, scaled_dot_product_attention};
+use mlx_rs::fast::{layer_norm, rms_norm};
 use mlx_rs::ops::{add, concatenate_axis, cos, gt, multiply, sin, split, subtract};
 use mlx_rs::{Array, Dtype};
 
@@ -179,7 +180,8 @@ impl Attn {
             .forward(&xw)?
             .reshape(&[b, s, n, d])?
             .transpose_axes(&[0, 2, 1, 3])?;
-        let out = scaled_dot_product_attention(&q, &k, &v, self.scale, None, None)?;
+        let out =
+            AttentionOp::attend_bhsd(&q, &k, &v, self.scale, AttnMask::None, AttnPolicy::dense())?;
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, s, n * d])?;
         self.o.forward(&out)
     }
@@ -219,7 +221,8 @@ impl Attn {
         } else {
             None
         };
-        let out = scaled_dot_product_attention(&q, &k, &v, self.scale, None, None)?;
+        let out =
+            AttentionOp::attend_bhsd(&q, &k, &v, self.scale, AttnMask::None, AttnPolicy::dense())?;
         mlx_gen::sc20686::finish_read(sc20686, &out, SC20686_VACE_TEXT_KV_READ, true)?;
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, s, n * d])?;
         self.o.forward(&out)

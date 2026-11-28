@@ -17,13 +17,14 @@
 
 use std::rc::Rc;
 
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::module::Module;
 use mlx_rs::nn::MaxPool2d;
 use mlx_rs::ops::{add, concatenate_axis, conv_transpose2d};
 use mlx_rs::Array;
 
 use mlx_gen::adapters::AdaptableLinear;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::{conv2d, gelu_exact, window_partition, window_unpartition};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
@@ -165,7 +166,8 @@ impl Attention {
         let v = to_heads(self.v.forward(x)?)?;
 
         let scale = 1.0 / (hd as f32).sqrt();
-        let attn = scaled_dot_product_attention(&q, &k, &v, scale, None, None)?;
+        let attn =
+            AttentionOp::attend_bhsd(&q, &k, &v, scale, AttnMask::None, AttnPolicy::dense())?;
         let out = attn
             .transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[b, h, w, nh * hd])?;

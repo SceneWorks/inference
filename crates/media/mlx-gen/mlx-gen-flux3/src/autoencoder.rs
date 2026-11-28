@@ -38,11 +38,11 @@
 //!
 //! [`gen_core_flux3::UPSTREAM_CODE_REVISION`]: gen_core_flux3::UPSTREAM_CODE_REVISION
 
-use mlx_rs::fast::scaled_dot_product_attention;
 use mlx_rs::ops::{add, divide, multiply, pad, sqrt, subtract};
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::array::scalar;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::{conv2d, group_norm, linear, silu, upsample_nearest};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
@@ -244,7 +244,7 @@ impl AttnBlock {
         let k = seq(&self.k)?;
         let v = seq(&self.v)?;
         let scale = 1.0 / (c as f32).sqrt();
-        let o = scaled_dot_product_attention(&q, &k, &v, scale, None, None)?;
+        let o = AttentionOp::attend_bhsd(&q, &k, &v, scale, AttnMask::None, AttnPolicy::dense())?;
         let o = linear(
             &o.reshape(&[b, h, w, c])?,
             &self.proj_out.0,
@@ -835,9 +835,16 @@ impl AttnBlock {
                 .reshape(&[b, 1, h * w, c])?)
         };
         let (q, k, v) = (seq(&self.q)?, seq(&self.k)?, seq(&self.v)?);
-        let o = scaled_dot_product_attention(&q, &k, &v, 1.0 / (c as f32).sqrt(), None, None)?
-            .reshape(&[b, h, w, c])?
-            .as_dtype(x.dtype())?;
+        let o = AttentionOp::attend_bhsd(
+            &q,
+            &k,
+            &v,
+            1.0 / (c as f32).sqrt(),
+            AttnMask::None,
+            AttnPolicy::dense(),
+        )?
+        .reshape(&[b, h, w, c])?
+        .as_dtype(x.dtype())?;
         Ok(add(x, &training_linear(&o, &self.proj_out)?)?)
     }
 }

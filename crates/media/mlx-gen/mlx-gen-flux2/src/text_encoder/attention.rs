@@ -3,9 +3,9 @@
 //! q/k RMSNorm for the klein Qwen3 encoder and none for the FLUX.2-dev Mistral encoder (sc-5915),
 //! HF half-split RoPE, masked SDPA — is the shared core [`Qwen3TextAttention`] (sc-27326).
 
-use mlx_rs::fast::{scaled_dot_product_attention, ScaledDotProductAttentionMask};
 use mlx_rs::Array;
 
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::apply_text_rope;
 use mlx_gen::qkv::{repeat_kv, RotationAxes};
 use mlx_gen::text_decoder::Qwen3TextAttention;
@@ -47,13 +47,13 @@ pub(crate) fn forward_step(
     let k_all = repeat_kv(&k_all, groups, RotationAxes::HeadMajor)?;
     let v_all = repeat_kv(&v_all, groups, RotationAxes::HeadMajor)?;
 
-    let o = scaled_dot_product_attention(
+    let o = AttentionOp::attend_bhsd(
         &q,
         &k_all,
         &v_all,
         attn.scale(),
-        ScaledDotProductAttentionMask::Causal,
-        None,
+        AttnMask::Causal,
+        AttnPolicy::dense(),
     )?;
     let o =
         o.transpose_axes(&[0, 2, 1, 3])?

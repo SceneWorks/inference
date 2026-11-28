@@ -5,12 +5,13 @@
 //! inference). Port of diffusers `transformer_temporal.TransformerSpatioTemporalModel` +
 //! `attention.{BasicTransformerBlock,TemporalBasicTransformerBlock}`. NHWC I/O.
 
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::ops::{add, broadcast_to, multiply, sigmoid, split, subtract};
 use mlx_rs::Array;
 
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::array::scalar;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::{gelu_exact, group_norm};
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
@@ -93,7 +94,7 @@ impl Attention {
         let q = to_heads(q, lq)?;
         let k = to_heads(k, lk)?;
         let v = to_heads(v, lk)?;
-        let o = scaled_dot_product_attention(&q, &k, &v, scale, None, None)?;
+        let o = AttentionOp::attend_bhsd(&q, &k, &v, scale, AttnMask::None, AttnPolicy::dense())?;
         let o = o.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, lq, inner])?;
         self.out.forward(&o)
     }

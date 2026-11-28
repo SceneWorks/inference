@@ -9,14 +9,13 @@
 //! mask to wire (see `transformer.rs`).
 
 use mlx_rs::{
-    fast::{rms_norm, scaled_dot_product_attention},
+    fast::rms_norm,
     ops::{concatenate_axis, split},
-    transforms::checkpoint,
     Array, Dtype,
 };
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
-use mlx_gen::attention::{sdpa_budgeted_bhsd, slice_axis, AttentionPlan};
+use mlx_gen::attention::{sdpa_budgeted_bhsd, slice_axis, AttentionOp, AttentionPlan, AttnMask};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 
@@ -257,16 +256,7 @@ impl ZImageAttention {
             // QKV projections — and their LoRA — flow through them); only the f32 scale is
             // captured. The backward recomputes the decomposed attention for THIS layer alone,
             // so the seq² probability matrix is a per-layer transient, never 30× retained.
-            let scale = self.scale;
-            let mut seg = checkpoint(move |inp: &[Array]| -> mlx_rs::error::Result<Vec<Array>> {
-                Ok(vec![scaled_dot_product_attention(
-                    &inp[0], &inp[1], &inp[2], scale, None, None,
-                )?])
-            });
-            seg(&[q, k, v])?
-                .into_iter()
-                .next()
-                .ok_or_else(|| Error::Msg("z-image: checkpoint SDPA produced no output".into()))?
+            AttentionOp::attend_checkpointed(&q, &k, &v, self.scale, AttnMask::None, true)?
         } else {
             apply_attention_with_pag(&q, &k, &v, pag_x_len, |q_in, k_in, v_in| {
                 sdpa_budgeted_bhsd(q_in, k_in, v_in, self.scale, None, plan)

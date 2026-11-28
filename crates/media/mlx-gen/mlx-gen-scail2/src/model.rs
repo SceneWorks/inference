@@ -22,6 +22,7 @@
 //! parity gate, bf16 in production). RoPE is applied in f32.
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::{gelu_exact, gelu_tanh, silu};
 use mlx_gen::weights::{to_f32, Weights};
 use mlx_gen::{Error, Result};
@@ -29,7 +30,7 @@ use mlx_gen_wan::chunk::{map_seq_chunks, slice_axis0, DitMemoryConfig};
 use mlx_gen_wan::config::WanQuant;
 use mlx_gen_wan::patchify::{patchify, unpatchify};
 use mlx_gen_wan::rope::rope_apply;
-use mlx_rs::fast::{layer_norm, rms_norm, scaled_dot_product_attention};
+use mlx_rs::fast::{layer_norm, rms_norm};
 use mlx_rs::ops::{add, concatenate_axis, multiply, split};
 use mlx_rs::{Array, Dtype};
 
@@ -220,7 +221,14 @@ impl SelfAttn {
             let q = rope_apply(&to_f32(&q)?.reshape(&[b, len, n, d])?, &cos_c, &sin_c)?
                 .as_dtype(cdt)?
                 .transpose_axes(&[0, 2, 1, 3])?;
-            let out = scaled_dot_product_attention(&q, &k, &v, self.scale, None, None)?;
+            let out = AttentionOp::attend_bhsd(
+                &q,
+                &k,
+                &v,
+                self.scale,
+                AttnMask::None,
+                AttnPolicy::dense(),
+            )?;
             Ok(out
                 .transpose_axes(&[0, 2, 1, 3])?
                 .reshape(&[b, len, n * d])?)
@@ -337,11 +345,21 @@ impl CrossAttnI2V {
             let flat = |o: Array| -> Result<Array> {
                 Ok(o.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, len, n * d])?)
             };
-            let x_txt = flat(scaled_dot_product_attention(
-                &q, &k, &v, self.scale, None, None,
+            let x_txt = flat(AttentionOp::attend_bhsd(
+                &q,
+                &k,
+                &v,
+                self.scale,
+                AttnMask::None,
+                AttnPolicy::dense(),
             )?)?;
-            let x_img = flat(scaled_dot_product_attention(
-                &q, &k_img, &v_img, self.scale, None, None,
+            let x_img = flat(AttentionOp::attend_bhsd(
+                &q,
+                &k_img,
+                &v_img,
+                self.scale,
+                AttnMask::None,
+                AttnPolicy::dense(),
             )?)?;
             Ok(add(&x_txt, &x_img)?)
         })?;

@@ -23,13 +23,14 @@
 use mlx_rs::fast::rms_norm;
 use mlx_rs::ops::indexing::argmax_axis;
 use mlx_rs::ops::{
-    add, argsort_axis, broadcast_to, concatenate_axis, cos as cos_op, divide, floor_divide,
-    gather_mm, gather_qmm, matmul, max_axes, maximum, minimum, multiply, sigmoid, sin as sin_op,
-    softmax_axis, split, split_sections, subtract, sum_axes,
+    add, argsort_axis, broadcast_to, concatenate_axis, cos as cos_op, floor_divide, gather_mm,
+    gather_qmm, matmul, maximum, minimum, multiply, sigmoid, sin as sin_op, softmax_axis, split,
+    split_sections, sum_axes,
 };
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::array::scalar;
+use mlx_gen::attention::AttentionOp;
 use mlx_gen::quant::quantize_cached as quantize;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Quant, Result};
@@ -117,30 +118,7 @@ impl GptOssAttention {
         let q = apply_half_rope(&q, &cos, &sin)?;
         let k = apply_half_rope(&k, &cos, &sin)?;
 
-        // GQA: repeat K/V from `kv` heads to `h` heads (n_rep = h/kv).
-        let k = repeat_kv(&k, h)?; // [B,H,L,d]
-        let v = repeat_kv(&v, h)?; // [B,H,L,d]
-
-        // scores = (q·kᵀ)·scale + mask   → [B,H,L,L]
-        let scores = multiply(
-            &matmul(&q, &k.transpose_axes(&[0, 1, 3, 2])?)?,
-            scalar(self.scale),
-        )?;
-        let scores = add(&scores, mask)?;
-
-        // Sink column: sinks[h] → [1,H,1,1] → broadcast [B,H,L,1].
-        let sink = broadcast_to(&self.sinks.reshape(&[1, h, 1, 1])?, &[b, h, l, 1])?;
-
-        // Softmax over [scores, sink] with the reference's −(row-max incl. sink) stabilization, then
-        // drop the sink column: probs = exp(scores−m) / (Σ exp(scores−m) + exp(sink−m)).
-        let row_max = max_axes(&scores, &[-1], true)?; // [B,H,L,1]
-        let m = maximum(&row_max, &sink)?; // [B,H,L,1]
-        let exp_scores = subtract(&scores, &m)?.exp()?; // [B,H,L,L]
-        let exp_sink = subtract(&sink, &m)?.exp()?; // [B,H,L,1]
-        let denom = add(&sum_axes(&exp_scores, &[-1], true)?, &exp_sink)?; // [B,H,L,1]
-        let probs = divide(&exp_scores, &denom)?; // [B,H,L,L]
-
-        let out = matmul(&probs, &v)?; // [B,H,L,d]
+        let out = AttentionOp::attend_sinks_bhsd(&q, &k, &v, &self.sinks, self.scale, Some(mask))?; // [B,H,L,d]
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, l, h * d])?;
         self.o_proj.forward(&out)
     }
@@ -205,25 +183,14 @@ impl GptOssAttention {
                 cache.truncate_last(w)?;
             }
         }
-        let k_all = repeat_kv(cache.k.as_ref().unwrap(), h)?; // [B,H,cache_len,d]
-        let v_all = repeat_kv(cache.v.as_ref().unwrap(), h)?;
-
-        let mut scores = multiply(
-            &matmul(&q, &k_all.transpose_axes(&[0, 1, 3, 2])?)?,
-            scalar(self.scale),
-        )?; // [B,H,T,cache_len]
-        if let Some(m) = mask {
-            scores = add(&scores, m)?;
-        }
-        let sink = broadcast_to(&self.sinks.reshape(&[1, h, 1, 1])?, &[b, h, t, 1])?;
-        let row_max = max_axes(&scores, &[-1], true)?;
-        let m = maximum(&row_max, &sink)?;
-        let exp_scores = subtract(&scores, &m)?.exp()?;
-        let exp_sink = subtract(&sink, &m)?.exp()?;
-        let denom = add(&sum_axes(&exp_scores, &[-1], true)?, &exp_sink)?;
-        let probs = divide(&exp_scores, &denom)?;
-
-        let out = matmul(&probs, &v_all)?; // [B,H,T,d]
+        let out = AttentionOp::attend_sinks_bhsd(
+            &q,
+            cache.k.as_ref().unwrap(),
+            cache.v.as_ref().unwrap(),
+            &self.sinks,
+            self.scale,
+            mask,
+        )?; // [B,H,T,d]
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, t, h * d])?;
 
         // Prefill: prime the sliding cache to the last `window` keys for the next (decode) step.
@@ -337,14 +304,6 @@ fn apply_half_rope(x: &Array, cos: &Array, sin: &Array) -> Result<Array> {
         None,
         mlx_gen::qkv::RopeDtype::Promoted,
     )
-}
-
-/// `repeat_kv`: expand `[B, kv, L, d]` to `[B, H, L, d]` by repeat-interleaving each KV head
-/// `H/kv` times (matching `transformers.repeat_kv`).
-fn repeat_kv(x: &Array, num_heads: i32) -> Result<Array> {
-    // The head-major GQA expand is core's `qkv::repeat_kv` (sc-27429); `groups == 1` is the identity.
-    let kv = x.shape()[1];
-    mlx_gen::qkv::repeat_kv(x, num_heads / kv, mlx_gen::qkv::RotationAxes::HeadMajor)
 }
 
 /// Build the additive attention mask `[1, 1, L, L]` for a single un-padded sequence: causal, and —

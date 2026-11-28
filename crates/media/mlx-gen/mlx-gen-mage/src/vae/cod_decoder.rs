@@ -12,9 +12,10 @@
 //!
 //! `self.ada` is `nn.Identity` (`:391`) and carries no weights, so it is not modelled.
 
-use mlx_rs::fast::scaled_dot_product_attention;
 use mlx_rs::ops::{add, pad, PadMode};
 use mlx_rs::Array;
+
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 
 use mlx_gen::nn::{silu, window_unpartition};
 use mlx_gen::weights::Weights;
@@ -155,7 +156,7 @@ impl AttnBlock {
         // `c ** -0.5` over the CHANNEL count (`mage_vae.py:330`), single head.
         let scale = (c as f32).powf(-0.5);
         // Trailing `None` is the MLX >= 0.30 `sinks` argument (no attention sinks).
-        let o = scaled_dot_product_attention(&q, &k, &v, scale, None, None)?;
+        let o = AttentionOp::attend_bhsd(&q, &k, &v, scale, AttnMask::None, AttnPolicy::dense())?;
 
         let o = window_unpartition(&o.reshape(&[-1, d, d, c])?, d, (hp, wp), (h, w))?;
         Ok(add(x_nhwc, &self.proj_out.forward(&o)?)?)

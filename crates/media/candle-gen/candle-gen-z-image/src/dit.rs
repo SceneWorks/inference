@@ -509,7 +509,15 @@ impl ZImageAttention {
         scale: f64,
     ) -> Result<Tensor> {
         let sdpa_mask = self.prepare_sdpa_mask(mask, q, k.dim(2)?)?;
-        candle_gen::candle_nn::ops::sdpa(q, k, v, sdpa_mask.as_ref(), false, scale as f32, 1.0)
+        candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_metal_sdpa(
+            q,
+            k,
+            v,
+            sdpa_mask.as_ref(),
+            false,
+            scale as f32,
+            1.0,
+        )
     }
 
     fn attention_basic(

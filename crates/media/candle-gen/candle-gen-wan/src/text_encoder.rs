@@ -10,7 +10,6 @@
 //!    subtraction, no bias).
 
 use candle_gen::candle_core::{DType, Device, Result, Tensor, D};
-use candle_gen::candle_nn::ops::softmax_last_dim;
 use candle_gen::candle_nn::VarBuilder;
 use candle_gen::quant::{embedding_gs, QEmbedding, MLX_GROUP_SIZE};
 
@@ -65,8 +64,7 @@ impl Attention {
         let k = to_heads(&self.k.forward(x)?)?;
         let v = to_heads(&self.v.forward(x)?)?;
         // No 1/sqrt(d) scaling (T5 convention).
-        let scores = q.matmul(&k.transpose(D::Minus2, D::Minus1)?.contiguous()?)?; // [B,H,S,S]
-                                                                                   // position bias: gather rel_bias[bucket] → [S*S,H] → [H,S,S].
+        // position bias: gather rel_bias[bucket] → [S*S,H] → [H,S,S].
         let bias = self
             .rel_bias
             .index_select(bucket_idx, 0)? // [S*S, H]
@@ -74,8 +72,13 @@ impl Attention {
             .permute((2, 0, 1))?
             .unsqueeze(0)?
             .contiguous()?; // [1,H,S,S]
-        let attn = softmax_last_dim(&scores.broadcast_add(&bias)?)?;
-        let ctx = attn.matmul(&v)?; // [B,H,S,d_kv]
+        let ctx = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_rel_pos_bias(
+            &q, &k, &v, &bias, 1.0, None,
+        )
+        .map_err(|e| match e {
+            candle_gen::CandleError::Candle(err) => err,
+            other => candle_gen::candle_core::Error::Msg(other.to_string()),
+        })?; // [B,H,S,d_kv]
         let ctx = ctx
             .transpose(1, 2)?
             .reshape((b, s, self.num_heads * self.d_kv))?;

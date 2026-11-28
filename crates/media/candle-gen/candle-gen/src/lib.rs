@@ -278,10 +278,9 @@ pub use residency::{
 #[cfg(feature = "cuda")]
 pub mod cuda_mempool;
 
-// sc-19545: the runtime arch-coverage diagnostic. NOT cuda-gated as a whole — the comparison is a
-// pure function over a baked-in ladder, so it stays unit-testable on the CPU/Metal lanes, which are
-// the only ones most contributors can run. Only the device read inside it is cuda-gated.
-pub mod cuda_arch;
+// sc-19545: the runtime arch-coverage diagnostic, shared in `candle-layers` so both the
+// fused-attention router and media device initialization read one baked ladder (`SW-6986`).
+pub use candle_layers::cuda_arch;
 
 // Rung-4 bounded transformer residency, the candle half (SC-15792, epic 15448). The schedule lives
 // in `gen_core::block_window` (hoisted by SC-15790 so candle would not fork it); this binds candle's

@@ -190,39 +190,17 @@ impl Attention {
             // non-differentiated) additive mask are captured. The backward recomputes the decomposed
             // attention for THIS layer alone, so the seq² probability matrix is a per-layer transient,
             // never 48× retained — the flash-backward surrogate every torch trainer gets free.
-            let m = mask.cloned();
-            let mut seg = checkpoint(move |inp: &[Array]| -> MlxResult<Vec<Array>> {
-                let o = match &m {
-                    Some(m) => {
-                        scaled_dot_product_attention(&inp[0], &inp[1], &inp[2], scale, m, None)?
-                    }
-                    None => {
-                        scaled_dot_product_attention(&inp[0], &inp[1], &inp[2], scale, None, None)?
-                    }
-                };
-                Ok(vec![o])
-            });
-            seg(&[qh, kh, vh])?
-                .into_iter()
-                .next()
-                .ok_or_else(|| Error::Msg("ltx: checkpoint SDPA produced no output".into()))?
-        } else if self.attn_budget.is_unbounded() {
-            match mask {
-                Some(m) => scaled_dot_product_attention(&qh, &kh, &vh, scale, m, None)?,
-                None => scaled_dot_product_attention(&qh, &kh, &vh, scale, None, None)?,
-            }
+            let attn_mask = mask.map_or(AttnMask::None, AttnMask::Additive);
+            AttentionOp::attend_checkpointed(&qh, &kh, &vh, scale, attn_mask, true)?
         } else {
-            // Ladder rung 3 (sc-18797). On MLX the saving is NOT a bounded score tensor — `fast::sdpa`
-            // is a fused Metal kernel that already streams them — it is the per-chunk `eval` cutting
-            // the lazy graph. See `mlx_gen::attention`'s module docs; the Candle magnitude (-32% on
-            // the denoise phase against -1.7% here) must NOT be carried across.
-            mlx_gen::attention::sdpa_budgeted_bhsd(
+            let attn_mask = mask.map_or(AttnMask::None, AttnMask::Additive);
+            AttentionOp::attend_bhsd(
                 &qh,
                 &kh,
                 &vh,
                 scale,
-                mask,
-                AttentionPlan::budgeted(self.attn_budget),
+                attn_mask,
+                AttnPolicy::dense().with_plan(AttentionPlan::budgeted(self.attn_budget)),
             )?
         };
         let sh = x.shape();

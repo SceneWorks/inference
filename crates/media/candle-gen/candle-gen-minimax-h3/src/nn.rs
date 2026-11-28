@@ -212,7 +212,6 @@ fn sdpa_materialized(
     plan: AttentionPlan<'_>,
     refusal: candle_gen::FlashRefusal,
 ) -> Result<Tensor> {
-    use candle_gen::candle_nn::ops::softmax_last_dim;
     if q.dtype() == DType::F32 {
         // Routed (and counted) by the shared helper; f32 never takes the fused kernel.
         return candle_gen::attention::sdpa_planned_bhsd(
@@ -221,44 +220,84 @@ fn sdpa_materialized(
             v,
             scale,
             None,
-            softmax_last_dim,
+            candle_gen::candle_nn::ops::softmax_last_dim,
             plan,
         );
     }
-    // This half-dtype route bypasses the shared helpers, so count it here (SW-6130 E4).
-    candle_gen::fused_attention::record_attention_path(candle_gen::AttentionKernel::Budgeted(
-        refusal,
-    ));
-    let (b, h, sq, _) = q.dims4()?;
+    candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_f32_scores(
+        q,
+        k,
+        v,
+        scale,
+        plan,
+        Some(refusal),
+    )
+}
+
+/// Perturbed-Attention Guidance (PAG) over `[B, H, Sq, D]` (`SW-7175`), routing through
+/// [`AttentionOp::attend_bhsd_pag`] while preserving SW-7091 half-dtype `f32`-score fallback,
+/// `force_materialized_attention()`, `differentiable_attention()`, and `AttentionExecutionReport`.
+pub(crate) fn sdpa_planned_pag(
+    q_prefix: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f64,
+    prefix_len: usize,
+    cancel: Option<&CancelFlag>,
+) -> Result<Tensor> {
+    let plan = attention_plan(cancel);
+    let (b, h, sq, _) = q_prefix.dims4()?;
     let sk = k.dim(2)?;
-    // A cast writes a contiguous tensor, so the f32 `kᵀ` and each f32 query chunk are their own
-    // GEMM operands with no separate `contiguous` copy.
-    let k_t = k.transpose(2, 3)?.to_dtype(DType::F32)?;
-    let v = v.contiguous()?;
-    let attend = |start: usize, len: usize| -> Result<Tensor> {
-        let probs = {
-            let q = q.narrow(2, start, len)?.to_dtype(DType::F32)?;
-            let scores = (q.matmul(&k_t)? * scale)?;
-            softmax_last_dim(&scores)?
-        };
-        Ok(probs.to_dtype(v.dtype())?.matmul(&v)?)
+    let (query_rows, score_elements) = materializing_chunk_shape(b, h, sq, sk, plan.budget)?;
+    if differentiable_attention() {
+        let out_prefix = differentiable_sdpa(q_prefix, k, v, scale, plan)?;
+        let v_suffix = v.narrow(2, prefix_len, sk - prefix_len)?;
+        return Ok(Tensor::cat(&[&out_prefix, &v_suffix], 2)?);
+    }
+    let force_materialized = force_materialized_attention();
+    let kernel = if force_materialized {
+        candle_gen::AttentionKernel::Budgeted(candle_gen::FlashRefusal::Materialized)
+    } else {
+        candle_gen::fused_attention::route_attention_kernel(q_prefix, k, v, None)
     };
-    let block = plan.budget.query_block_rows((b * h * sk) as u64, sq as u64) as usize;
-    if block >= sq {
-        // One pass, like the shared helper's unbounded fast path: no per-chunk cancel check.
-        return attend(0, sq);
-    }
-    let mut blocks = Vec::new();
-    let mut start = 0;
-    while start < sq {
-        if plan.is_cancelled() {
-            return Err(candle_gen::CandleError::Canceled);
+    let materialized = matches!(kernel, candle_gen::AttentionKernel::Budgeted(_));
+    let out = if let candle_gen::AttentionKernel::Budgeted(refusal) = kernel {
+        if q_prefix.dtype() != DType::F32 || force_materialized {
+            let out_prefix = sdpa_materialized(q_prefix, k, v, scale, plan, refusal)?;
+            let v_suffix = v.narrow(2, prefix_len, sk - prefix_len)?;
+            Tensor::cat(&[&out_prefix, &v_suffix], 2)?
+        } else {
+            candle_gen::execution::policy("attention_budget", format!("{:?}", plan.budget).into());
+            candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_pag(
+                q_prefix,
+                k,
+                v,
+                scale,
+                prefix_len,
+                None,
+                candle_gen::candle_nn::ops::softmax_last_dim,
+                plan,
+            )?
         }
-        let len = block.min(sq - start);
-        blocks.push(attend(start, len)?);
-        start += len;
-    }
-    Ok(Tensor::cat(&blocks, 2)?)
+    } else {
+        candle_gen::execution::policy("attention_budget", format!("{:?}", plan.budget).into());
+        candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_pag(
+            q_prefix,
+            k,
+            v,
+            scale,
+            prefix_len,
+            None,
+            candle_gen::candle_nn::ops::softmax_last_dim,
+            plan,
+        )?
+    };
+    record_attention_execution(
+        materialized,
+        if materialized { query_rows } else { sq as u64 },
+        if materialized { score_elements } else { 0 },
+    )?;
+    Ok(out)
 }
 
 /// Masked TE attention always uses the shared materializing plan. Record its actual largest
@@ -474,7 +513,7 @@ fn force_materialized_attention() -> bool {
 }
 
 /// The bounded fallback plan carries cancellation between query chunks.
-fn attention_plan(cancel: Option<&CancelFlag>) -> AttentionPlan<'_> {
+pub(crate) fn attention_plan(cancel: Option<&CancelFlag>) -> AttentionPlan<'_> {
     let plan = AttentionPlan::budgeted(attention_budget());
     match cancel {
         Some(c) => plan.with_cancel(c),

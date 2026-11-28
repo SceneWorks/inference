@@ -7,11 +7,12 @@
 //! before the interleaved RoPE; GQA repeats each kv head to match the query heads (matching the
 //! reference's explicit `repeat_interleave`).
 
-use mlx_rs::fast::{rms_norm, scaled_dot_product_attention};
+use mlx_rs::fast::rms_norm;
 use mlx_rs::ops::{add, concatenate_axis, multiply, tanh};
 use mlx_rs::Array;
 
 use mlx_gen::adapters::AdaptableLinear;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::silu;
 use mlx_gen::qkv::{
     self, AttnPrepSpec, FusedQkvProjection, QkNormSpec, QkvSource, RopeDtype, RopeSpec, RopeStyle,
@@ -158,7 +159,14 @@ impl SelfAttention {
                 sin,
             ),
         )?;
-        let o = scaled_dot_product_attention(&heads.q, &heads.k, &heads.v, self.scale, None, None)?;
+        let o = AttentionOp::attend_bhsd(
+            &heads.q,
+            &heads.k,
+            &heads.v,
+            self.scale,
+            AttnMask::None,
+            AttnPolicy::dense(),
+        )?;
         self.o.forward(&qkv::merge_heads(&o)?)
     }
 
@@ -262,7 +270,14 @@ impl JointAttention {
                 sin,
             ),
         )?;
-        let o = scaled_dot_product_attention(&heads.q, &heads.k, &heads.v, self.scale, None, None)?;
+        let o = AttentionOp::attend_bhsd(
+            &heads.q,
+            &heads.k,
+            &heads.v,
+            self.scale,
+            AttnMask::None,
+            AttnPolicy::dense(),
+        )?;
         let o = qkv::merge_heads(&o)?;
 
         // Split → separate output projections → re-merge → shared output projection.

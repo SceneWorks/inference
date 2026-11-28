@@ -1,10 +1,10 @@
 //! Qwen2.5 self-attention: GQA (28 query / 4 kv heads), **biased** q/k/v projections + bias-less
 //! o_proj, HF half-split RoPE, masked SDPA. No per-head q_norm/k_norm (that's Qwen3 / Z-Image).
 
-use mlx_rs::fast::scaled_dot_product_attention;
 use mlx_rs::Array;
 
 use mlx_gen::adapters::AdaptableLinear;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::{apply_text_rope as apply_rope, repeat_kv};
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
@@ -96,7 +96,14 @@ impl QwenTextAttention {
         // Match the mask dtype to the query (the fork's `mask.astype(query.dtype)`), else a dtype
         // mismatch can drop the additive mask in SDPA. trailing `None` = MLX ≥0.30 `sinks` arg.
         let mask = mask.as_dtype(q.dtype())?;
-        let o = scaled_dot_product_attention(&q, &k, &v, self.scale, &mask, None)?;
+        let o = AttentionOp::attend_bhsd(
+            &q,
+            &k,
+            &v,
+            self.scale,
+            AttnMask::Additive(&mask),
+            AttnPolicy::dense(),
+        )?;
         let o =
             o.transpose_axes(&[0, 2, 1, 3])?
                 .reshape(&[b, s, self.num_heads * self.head_dim])?;

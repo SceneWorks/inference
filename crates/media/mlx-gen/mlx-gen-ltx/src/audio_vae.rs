@@ -13,10 +13,11 @@
 //! future `true`-with-weights checkpoint; see [`crate::config::AudioVaeConfig`] for the reference-bug
 //! note (its `load_audio_decoder` builds a random-weight mid attention).
 
-use mlx_rs::ops::{add, broadcast_to, divide, matmul, multiply, pad, softmax_axis};
+use mlx_rs::ops::{add, broadcast_to, divide, multiply, pad};
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::array::scalar;
+use mlx_gen::attention::{AttentionOp, AttnMask};
 use mlx_gen::nn::{conv2d, silu};
 use mlx_gen::weights::{to_dtype, Weights};
 use mlx_gen::{Error, Result};
@@ -171,14 +172,13 @@ impl AttnBlock {
         let sh = q.shape();
         let (b, hh, ww, c) = (sh[0], sh[1], sh[2], sh[3]);
         let n = hh * ww;
-        let q = q.reshape(&[b, n, c])?;
-        let k = k.reshape(&[b, n, c])?;
-        let v = v.reshape(&[b, n, c])?;
+        let q = q.reshape(&[b, 1, n, c])?;
+        let k = k.reshape(&[b, 1, n, c])?;
+        let v = v.reshape(&[b, 1, n, c])?;
         // w_ = softmax(q @ kᵀ · C^-0.5); h_ = w_ @ v. (Reference scales q@kᵀ, not via SDPA's mask path.)
         let scale = (c as f32).powf(-0.5);
-        let scores = multiply(&matmul(&q, &k.transpose_axes(&[0, 2, 1])?)?, scalar(scale))?;
-        let attn = softmax_axis(&scores, -1, None)?;
-        let out = matmul(&attn, &v)?.reshape(&[b, hh, ww, c])?;
+        let out = AttentionOp::attend_llm_eager(&q, &k, &v, scale, None, AttnMask::None)?
+            .reshape(&[b, hh, ww, c])?;
         Ok(add(x, &self.proj_out.forward(&out)?)?)
     }
 }

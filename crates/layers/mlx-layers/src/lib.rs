@@ -13,6 +13,7 @@ pub use ::gen_core;
 mod model_proof;
 
 pub mod adapters;
+pub mod attention;
 pub mod convrot_int8;
 pub mod error;
 pub mod int8_gemm;

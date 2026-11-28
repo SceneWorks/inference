@@ -3,14 +3,13 @@
 //! Port of the vendored `unet.Transformer2D` / `TransformerBlock`. SDXL uses linear `proj_in/out`
 //! (`use_linear_projection`), no attention masks, and exact `gelu` in the GEGLU. NHWC I/O.
 
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::ops::{add, multiply};
-use mlx_rs::transforms::checkpoint;
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
 use mlx_gen::array::scalar;
-use mlx_gen::attention::sdpa_budgeted_bhsd;
+use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionOp, AttnMask};
 use mlx_gen::nn::{gelu_exact, group_norm};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
@@ -214,16 +213,7 @@ impl AttentionMHA {
         // SDPA so its backward recomputes the decomposed attention (q/k/v threaded as inputs, scale
         // captured) rather than retaining the seq² probability matrix. Grads stay bit-identical.
         let mut o = if self.ckpt_sdpa {
-            let scale = self.scale;
-            let mut seg = checkpoint(move |inp: &[Array]| -> mlx_rs::error::Result<Vec<Array>> {
-                Ok(vec![scaled_dot_product_attention(
-                    &inp[0], &inp[1], &inp[2], scale, None, None,
-                )?])
-            });
-            seg(&[q.clone(), k.clone(), v.clone()])?
-                .into_iter()
-                .next()
-                .ok_or_else(|| Error::Msg("sdxl: checkpoint SDPA produced no output".into()))?
+            AttentionOp::attend_checkpointed(&q, &k, &v, self.scale, AttnMask::None, true)?
         } else {
             sdpa_budgeted_bhsd(&q, &k, &v, self.scale, None, plan.attention)?
         };

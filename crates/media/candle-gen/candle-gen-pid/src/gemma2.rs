@@ -14,7 +14,6 @@
 //! single causal (+ optional padding) mask suffices.
 
 use candle_gen::candle_core::{DType, Device, Tensor};
-use candle_gen::candle_nn::ops::softmax_last_dim;
 use candle_gen::quant::{linear_from_weights, QLinear};
 use candle_gen::{Result, Weights};
 
@@ -222,11 +221,14 @@ impl Attention {
         let v = repeat_kv(&v, n_rep)?;
 
         // explicit attention (logit soft-cap blocks fused SDPA): softcap·tanh(scores/softcap)
-        let scores = (q.contiguous()?.matmul(&k.transpose(2, 3)?.contiguous()?)? * self.scale)?;
-        let scores = ((scores * (1.0 / self.softcap))?.tanh()? * self.softcap)?;
-        let scores = scores.broadcast_add(mask)?;
-        let attn = softmax_last_dim(&scores)?;
-        let out = attn.matmul(&v.contiguous()?)?; // [B,H,L,D]
+        let out = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_softcap(
+            &q,
+            &k,
+            &v,
+            self.scale as f32,
+            self.softcap as f32,
+            candle_gen::attention::AttnMask::Additive(mask),
+        )?; // [B,H,L,D]
         let out = out
             .transpose(1, 2)?
             .contiguous()?

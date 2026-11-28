@@ -69,11 +69,12 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use mlx_rs::fast::{rms_norm, scaled_dot_product_attention};
+use mlx_rs::fast::rms_norm;
 use mlx_rs::ops::{add, concatenate_axis, divide, matmul, multiply, subtract};
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::array::slice_range;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::{linear, quantized_matmul_with_bias, silu, timestep_sincos};
 use mlx_gen::weights::{to_dtype, Weights};
 use mlx_gen::{Error, Result};
@@ -997,13 +998,13 @@ pub fn na3d(q: &Array, k: &Array, v: &Array, kernel: [i32; 3]) -> Result<Array> 
                     .reshape(&[b, nk, nh, hd])?
                     .transpose_axes(&[0, 2, 1, 3])?;
 
-                let out = scaled_dot_product_attention(
+                let out = AttentionOp::attend_bhsd(
                     &contiguous(&qs)?,
                     &contiguous(&ks)?,
                     &contiguous(&vs)?,
                     1.0,
-                    &mask,
-                    None,
+                    AttnMask::Additive(&mask),
+                    AttnPolicy::dense(),
                 )?;
                 let out = out
                     .transpose_axes(&[0, 2, 1, 3])?

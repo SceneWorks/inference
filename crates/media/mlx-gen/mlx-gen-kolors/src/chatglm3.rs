@@ -30,11 +30,13 @@
 //! `final_layernorm` weight is therefore never consumed — Kolors conditioning is entirely pre-norm —
 //! so it is not loaded.
 
-use mlx_rs::fast::{rms_norm, scaled_dot_product_attention};
+use mlx_rs::fast::rms_norm;
 use mlx_rs::module::Param;
 use mlx_rs::nn::Linear;
 use mlx_rs::ops::{add, addmm, cos as cos_op, dequantize, matmul, multiply, sin as sin_op, split};
 use mlx_rs::{Array, Dtype};
+
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 
 use mlx_gen::nn::{quantized_matmul_with_bias, silu};
 use mlx_gen::quant::{packed_bits, DEFAULT_GROUP_SIZE};
@@ -440,7 +442,14 @@ impl ChatGlmModel {
 
         let scale = (d as f32).powf(-0.5);
         let mask = mask.as_dtype(q.dtype())?;
-        let out = scaled_dot_product_attention(&q, &k, &v, scale, &mask, None)?; // GQA-aware
+        let out = AttentionOp::attend_bhsd(
+            &q,
+            &k,
+            &v,
+            scale,
+            AttnMask::Additive(&mask),
+            AttnPolicy::dense(),
+        )?; // GQA-aware
         let out = out
             .transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[b, s, nh * d])?;

@@ -170,9 +170,32 @@ pub(crate) fn layer_norm(x: &Tensor, w: &Tensor, b: &Tensor, eps: f64) -> Result
 
 /// No-mask scaled-dot-product attention over `[b, h, n, d]`.
 pub(crate) fn sdpa(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64) -> Result<Tensor> {
-    let kt = k.transpose(D::Minus2, D::Minus1)?.contiguous()?;
-    let attn = (q.contiguous()?.matmul(&kt)? * scale)?;
-    Ok(softmax(&attn, D::Minus1)?.matmul(&v.contiguous()?)?)
+    let sm = |s: &Tensor| softmax(s, D::Minus1);
+    if q.track_op() || k.track_op() || v.track_op() {
+        Ok(
+            candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted_materialized(
+                q,
+                k,
+                v,
+                scale,
+                None,
+                sm,
+                candle_gen::ATTN_SCORES_BUDGET,
+            )?,
+        )
+    } else {
+        Ok(
+            candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+                q,
+                k,
+                v,
+                scale,
+                None,
+                sm,
+                candle_gen::ATTN_SCORES_BUDGET,
+            )?,
+        )
+    }
 }
 
 /// `(x − mean) / std` over the channel axis of an NHWC map.

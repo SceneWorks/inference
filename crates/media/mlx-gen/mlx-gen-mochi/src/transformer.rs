@@ -27,11 +27,13 @@
 
 use std::path::Path;
 
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::ops::{
     add, concatenate_axis, log, matmul, maximum, mean_axis, multiply, rsqrt, split, sum_axis, tanh,
 };
 use mlx_rs::{Array, Dtype};
+
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 
 use mlx_gen::gen_core::safetensors_shards::{
     resolve_directory_safetensors_shards, resolve_indexed_safetensors_shards, snapshot_shard_roots,
@@ -456,8 +458,14 @@ impl MochiAttention {
         let joint = StreamOrder::ImageFirst.join(&cast(vis_heads)?, &cast(txt_heads)?)?;
 
         let scale = 1.0f32 / (self.head_dim as f32).sqrt();
-        let out =
-            scaled_dot_product_attention(&joint.q, &joint.k, &joint.v, scale, joint_mask, None)?;
+        let out = AttentionOp::attend_bhsd(
+            &joint.q,
+            &joint.k,
+            &joint.v,
+            scale,
+            AttnMask::Additive(joint_mask),
+            AttnPolicy::dense(),
+        )?;
 
         // → [B, Sv+St, inner]; split back to visual / text.
         let out = qkv::merge_heads(&out)?;
@@ -765,7 +773,14 @@ impl AttentionPool {
         let attn_mask = concatenate_axis(&[&pooled_key, &text], 1)?.reshape(&[b, 1, 1, lk])?;
 
         let scale = 1.0f32 / (head_dim as f32).sqrt();
-        let out = scaled_dot_product_attention(&q, &k, &v, scale, &attn_mask, None)?; // [B,H,1,hd]
+        let out = AttentionOp::attend_bhsd(
+            &q,
+            &k,
+            &v,
+            scale,
+            AttnMask::Additive(&attn_mask),
+            AttnPolicy::dense(),
+        )?; // [B,H,1,hd]
         let out = out.reshape(&[b, self.embed_dim as i32])?; // squeeze(2).flatten(1,2)
         linear_b(&out.as_dtype(cd)?, &self.to_out_w, &self.to_out_b)
     }

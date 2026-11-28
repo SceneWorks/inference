@@ -19,11 +19,12 @@
 
 use std::f64::consts::PI;
 
-use mlx_rs::fast::{rms_norm, scaled_dot_product_attention};
+use mlx_rs::fast::rms_norm;
 use mlx_rs::ops::{add, concatenate_axis, multiply, sigmoid, sum, tile};
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::array::scalar;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::gelu_tanh;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
@@ -282,13 +283,13 @@ impl Connector {
         // patched matmul.cpp only). The reference's wheel MLX has a correct bf16 SDPA, so an f32
         // SDPA matches it to bf16 rounding. (No-op when the connector already runs f32.) See
         // tests/bf16_sdpa_bug.rs.
-        let out = scaled_dot_product_attention(
+        let out = AttentionOp::attend_bhsd(
             &q.as_dtype(Dtype::Float32)?,
             &k.as_dtype(Dtype::Float32)?,
             &v.as_dtype(Dtype::Float32)?,
             scale,
-            None,
-            None,
+            AttnMask::None,
+            AttnPolicy::dense(),
         )?
         .as_dtype(self.dtype)?; // (b,h,s,d)
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, s, -1])?;

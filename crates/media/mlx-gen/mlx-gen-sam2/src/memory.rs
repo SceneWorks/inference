@@ -22,13 +22,14 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::nn::relu;
 #[cfg(test)]
 use mlx_rs::ops;
 use mlx_rs::ops::{add, broadcast_to, concatenate_axis, multiply, sigmoid};
 use mlx_rs::Array;
 
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::{conv2d_general, gelu_exact, linear};
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
@@ -442,7 +443,7 @@ impl RoPEAttention {
         };
 
         let scale = 1.0 / (head_dim as f32).sqrt();
-        let out = scaled_dot_product_attention(&q, &k, &v, scale, None, None)?;
+        let out = AttentionOp::attend_bhsd(&q, &k, &v, scale, AttnMask::None, AttnPolicy::dense())?;
         // Recombine heads → [b, n, num_heads·head_dim].
         let sh = out.shape();
         let (b, h, n, c) = (sh[0], sh[1], sh[2], sh[3]);

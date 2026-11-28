@@ -18,10 +18,12 @@
 //! interpolation is needed (that path is only exercised at off-default resolutions, which
 //! the preprocessor never produces).
 
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::ops::indexing::IndexOp;
 use mlx_rs::ops::{add, broadcast_to, concatenate_axis, multiply};
 use mlx_rs::Array;
+
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 
 use mlx_gen::nn::{conv2d, gelu_exact, linear};
 use mlx_gen::weights::Weights;
@@ -100,7 +102,8 @@ impl Dinov2Layer {
             Ok(t.reshape(&[b, n, h, hd])?.transpose_axes(&[0, 2, 1, 3])?)
         };
         let (q, k, v) = (to_heads(&q)?, to_heads(&k)?, to_heads(&v)?);
-        let attn = scaled_dot_product_attention(&q, &k, &v, self.scale, None, None)?;
+        let attn =
+            AttentionOp::attend_bhsd(&q, &k, &v, self.scale, AttnMask::None, AttnPolicy::dense())?;
         // [B, heads, N, hd] -> [B, N, C]
         let attn = attn
             .transpose_axes(&[0, 2, 1, 3])?
