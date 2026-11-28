@@ -6,9 +6,12 @@
 //! Runs in **bf16** (the 5B checkpoint's native dtype) with norms / modulation / RoPE upcast to f32,
 //! mirroring diffusers' `FP32LayerNorm` + `.float()` modulation.
 
-use candle_gen::candle_core::{DType, Device, Result, Tensor, D};
-use candle_gen::candle_nn::ops::softmax_last_dim;
-use candle_gen::candle_nn::{Linear, VarBuilder};
+use candle_gen::candle_core::{DType, Device, Result, Tensor, TensorId, D};
+use candle_gen::candle_nn::ops::{softmax, softmax_last_dim};
+use candle_gen::candle_nn::VarBuilder;
+use candle_gen::train::gradient_checkpoint::Segment;
+use candle_gen::train::lora::AdaptLoraHost;
+use candle_gen::train::projection::FrozenProjectionPack;
 
 use crate::config::TransformerConfig;
 use crate::gguf::{GgufDit, WeightSrc};
@@ -16,14 +19,11 @@ use crate::quant::QLinear;
 use crate::rope::apply_rope;
 use candle_gen::modulate::{adaln_chain, AdaLnChain};
 
-/// Dense Linear loader — retained for the VACE model (`vace.rs`) and the training DiT (`dit_train.rs`),
-/// whose tiers are not packed. The inference DiT Linears route through [`qlinear`] (packed-detect).
-pub(crate) fn linear(in_c: usize, out_c: usize, vb: VarBuilder) -> Result<Linear> {
-    Ok(Linear::new(
-        vb.get((out_c, in_c), "weight")?,
-        Some(vb.get(out_c, "bias")?),
-    ))
-}
+/// The default LoRA target suffixes — the attention projections, matching the diffusers
+/// `WanTransformer3DModel` LoRA surface, the torch `DEFAULT_LORA_TARGET_MODULES`
+/// (`["to_q","to_k","to_v","to_out.0"]`), and the MLX Wan trainer. `to_out.0` is the first element of
+/// diffusers' `to_out` `ModuleList`, so its path segment literally contains the `.0`.
+pub const WAN_ATTN_TARGETS: [&str; 4] = ["to_q", "to_k", "to_v", "to_out.0"];
 
 /// LayerNorm over the last dim with no learnable affine, in f32.
 pub(crate) fn ln_no_affine(x: &Tensor, eps: f64) -> Result<Tensor> {
@@ -48,7 +48,14 @@ pub(crate) fn wan_adaln(
 }
 
 /// RMSNorm over the last dim (qk-norm "across heads") with affine weight, in f32.
+/// In composable/training mode (`OpMode::Composable` or gradient-tracked operands), routes through
+/// the shared bounded-tape [`candle_gen::train::norm::rms_norm_diff`] so gradients flow without
+/// retaining intermediate normalization buffers.
 pub(crate) fn rms(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
+    if candle_gen::op_mode::any_composable(&[x, weight]) {
+        candle_gen::train::profile::cohort_reuse("wan:shared-differentiable-RMS");
+        return candle_gen::train::norm::rms_norm_diff(x, &weight.to_dtype(DType::F32)?, eps);
+    }
     let dt = x.dtype();
     let xf = x.to_dtype(DType::F32)?;
     let var = xf.sqr()?.mean_keepdim(D::Minus1)?;
@@ -124,6 +131,21 @@ fn wan_self_attn_bf16_softmax() -> bool {
 /// (S_kv = text tokens) and every in-budget size.
 fn sdpa(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64) -> Result<Tensor> {
     let dtype = q.dtype();
+    if candle_gen::op_mode::any_composable(&[q, k, v]) {
+        // Composable training SDPA (NOT fused `softmax_last_dim` — that CustomOp has no backward).
+        // Pinned to the materialized/training path at the shared scores budget.
+        return candle_gen::fused_attention::with_materialized_attention(|| {
+            candle_gen::fused_attention::training_sdpa_budgeted_bhsd(
+                q,
+                k,
+                v,
+                scale,
+                None,
+                |scores| softmax(&scores.to_dtype(DType::F32)?, D::Minus1)?.to_dtype(dtype),
+                candle_gen::ATTN_SCORES_BUDGET,
+            )
+        });
+    }
     let bf16 = wan_self_attn_bf16_softmax();
     sdpa_budgeted(
         q,
@@ -173,8 +195,7 @@ thread_local! {
 /// [`candle_gen::fused_attention::enter_sol_attention`] scope, so an eligible call takes the opt-in,
 /// lossy Sol-Attn sparse kernel and anything else keeps FlashAttention / the budgeted path, counted in
 /// `candle_gen::AttentionPathCounts::sol_refusals`. The text cross-attention, the UMT5 encoder, the
-/// VAE and the training DiT (`dit_train.rs`, its own blocks, under the training scope anyway) are
-/// outside the scope. `None` (the default) is off.
+/// VAE, and composable training runs (`OpMode::Composable`) are outside the scope. `None` (the default) is off.
 pub fn with_dit_sol_attention<T>(
     config: Option<candle_gen::SolConfig>,
     f: impl FnOnce() -> T,
@@ -195,7 +216,11 @@ pub fn dit_sol_attention() -> Option<candle_gen::SolConfig> {
 }
 
 /// One block's self-attention, inside the Sol-Attn scope when the render asked for it.
+/// Composable / training mode bypasses Sol-Attn entirely.
 fn self_attention_scope<T>(f: impl FnOnce() -> T) -> T {
+    if candle_gen::op_mode::is_composable_mode() {
+        return f();
+    }
     match DIT_SOL_ATTENTION.get() {
         Some(config) => candle_gen::with_sol_attention(config, f),
         None => f(),
@@ -203,6 +228,7 @@ fn self_attention_scope<T>(f: impl FnOnce() -> T) -> T {
 }
 
 struct Attention {
+    projection_pack: Option<FrozenProjectionPack>,
     to_q: QLinear,
     to_k: QLinear,
     to_v: QLinear,
@@ -305,6 +331,7 @@ impl Attention {
     fn build(cfg: &TransformerConfig, src: WeightSrc) -> Result<Self> {
         let inner = cfg.dim;
         Ok(Self {
+            projection_pack: None,
             to_q: src.qlinear(cfg.dim, inner, "to_q", true)?,
             to_k: src.qlinear(cfg.dim, inner, "to_k", true)?,
             to_v: src.qlinear(cfg.dim, inner, "to_v", true)?,
@@ -315,6 +342,34 @@ impl Attention {
             head_dim: cfg.head_dim,
             eps: cfg.eps,
         })
+    }
+
+    fn prepare_training(&mut self, self_attention: bool) -> Result<()> {
+        if !candle_gen::train::policy::projection_enabled() {
+            return Ok(());
+        }
+        self.projection_pack = if self_attention {
+            FrozenProjectionPack::prepare_adapt(&mut [
+                &mut self.to_q,
+                &mut self.to_k,
+                &mut self.to_v,
+            ])?
+        } else {
+            FrozenProjectionPack::prepare_adapt(&mut [&mut self.to_k, &mut self.to_v])?
+        };
+        Ok(())
+    }
+
+    fn visit_adapt_lora_mut(
+        &mut self,
+        prefix: &str,
+        f: &mut dyn FnMut(&str, &mut QLinear) -> candle_gen::Result<()>,
+    ) -> candle_gen::Result<()> {
+        f(&format!("{prefix}.to_q"), &mut self.to_q)?;
+        f(&format!("{prefix}.to_k"), &mut self.to_k)?;
+        f(&format!("{prefix}.to_v"), &mut self.to_v)?;
+        f(&format!("{prefix}.to_out.0"), &mut self.to_out)?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -346,8 +401,9 @@ impl Attention {
         context: &Tensor,
         observe_cross_attention: bool,
     ) -> Result<PreparedBlockCrossKv> {
-        let observe_cross_attention =
-            observe_cross_attention && crate::sc20686_observer::campaign_active();
+        let observe_cross_attention = observe_cross_attention
+            && !candle_gen::op_mode::is_composable_mode()
+            && crate::sc20686_observer::campaign_active();
         let measured = observe_cross_attention.then(std::time::Instant::now);
         let (b, s_kv, _) = context.dims3()?;
         if observe_cross_attention {
@@ -421,8 +477,9 @@ impl Attention {
         rope: Option<(&Tensor, &Tensor)>,
         observe_cross_attention: bool,
     ) -> Result<Tensor> {
-        let observe_cross_attention =
-            observe_cross_attention && crate::sc20686_observer::campaign_active();
+        let observe_cross_attention = observe_cross_attention
+            && !candle_gen::op_mode::is_composable_mode()
+            && crate::sc20686_observer::campaign_active();
         let measured = observe_cross_attention.then(std::time::Instant::now);
         let (b, s, _) = hidden.dims3()?;
         if observe_cross_attention {
@@ -480,16 +537,63 @@ impl Attention {
         self.forward_prepared_impl(hidden, kv, rope, true)
     }
 
-    /// Compatibility path for self-attention and one-off callers. Request render paths use
-    /// [`Self::prepare_kv`] outside the step loop instead.
+    /// Direct attention over `hidden` and `context` (self-attention, training cross-attention, and
+    /// one-off callers). Request inference render paths use [`Self::prepare_kv`] outside the step
+    /// loop for cross-attention instead.
     fn forward(
         &self,
         hidden: &Tensor,
         context: &Tensor,
         rope: Option<(&Tensor, &Tensor)>,
     ) -> Result<Tensor> {
-        let kv = self.prepare_kv_impl(context, false)?;
-        self.forward_prepared_impl(hidden, &kv, rope, false)
+        let (b, s, _) = hidden.dims3()?;
+        let s_kv = context.dim(1)?;
+        let (q, k, v) = match &self.projection_pack {
+            Some(pack) if pack.widths().len() == 3 => {
+                if hidden.id() != context.id() {
+                    candle_gen::candle_core::bail!(
+                        "Wan self-attention pack requires identical Q/K/V input"
+                    );
+                }
+                let values = pack.forward_adapt(hidden, &[&self.to_q, &self.to_k, &self.to_v])?;
+                candle_gen::train::profile::cohort_reuse("wan:actual-frozen-projection-pack");
+                (values[0].clone(), values[1].clone(), values[2].clone())
+            }
+            Some(pack) => {
+                let values = pack.forward_adapt(context, &[&self.to_k, &self.to_v])?;
+                candle_gen::train::profile::cohort_reuse("wan:actual-frozen-projection-pack");
+                (
+                    self.to_q.forward(hidden)?,
+                    values[0].clone(),
+                    values[1].clone(),
+                )
+            }
+            None => (
+                self.to_q.forward(hidden)?,
+                self.to_k.forward(context)?,
+                self.to_v.forward(context)?,
+            ),
+        };
+        let q = rms(&q, &self.norm_q, self.eps)?;
+        let k = rms(&k, &self.norm_k, self.eps)?;
+        let to_heads = |t: &Tensor, len: usize| -> Result<Tensor> {
+            t.reshape((b, len, self.num_heads, self.head_dim))?
+                .transpose(1, 2)?
+                .contiguous()
+        };
+        let mut q = to_heads(&q, s)?; // [B,H,S,d]
+        let mut k = to_heads(&k, s_kv)?;
+        let v = to_heads(&v, s_kv)?;
+        if let Some((cos, sin)) = rope {
+            q = apply_rope(&q, cos, sin)?;
+            k = apply_rope(&k, cos, sin)?;
+        }
+        let scale = (self.head_dim as f64).powf(-0.5);
+        let out = sdpa(&q, &k, &v, scale)?; // [B,H,S,d]
+        let out = out
+            .transpose(1, 2)?
+            .reshape((b, s, self.num_heads * self.head_dim))?;
+        self.to_out.forward(&out)
     }
 }
 
@@ -513,7 +617,9 @@ impl Ffn {
         self.proj.is_packed() && self.out.is_packed()
     }
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        self.out.forward(&self.proj.forward(x)?.gelu()?)
+        __model_proof_output!(self
+            .out
+            .forward(&__model_proof_output!(self.proj.forward(x))?.gelu()?))
     }
 
     /// Visit the FFN's two adaptable projections (`{prefix}.net.0.proj`, `{prefix}.net.2`) for the
@@ -578,13 +684,11 @@ impl Block {
         self.attn2.prepare_kv(context)
     }
 
-    /// `hidden`: `[B,S,dim]` (bf16); `temb6`: `[B,6,dim]` (f32); `cross_kv`: request-scoped
-    /// prepared text K/V for this block.
-    pub(crate) fn forward_prepared(
+    fn forward_impl(
         &self,
         hidden: &Tensor,
         temb6: &Tensor,
-        cross_kv: &PreparedBlockCrossKv,
+        cross: impl FnOnce(&Tensor) -> Result<Tensor>,
         cos: &Tensor,
         sin: &Tensor,
     ) -> Result<Tensor> {
@@ -620,7 +724,7 @@ impl Block {
         )?
         .broadcast_add(&self.norm2_b))?
         .to_dtype(dt)?;
-        let a = self.attn2.forward_prepared(&n, cross_kv, None)?;
+        let a = cross(&n)?;
         let hf = (hf + a.to_dtype(DType::F32)?)?;
 
         // 3. feed-forward
@@ -628,6 +732,45 @@ impl Block {
         let f = self.ffn.forward(&n)?;
         let hf = (hf + f.to_dtype(DType::F32)?.broadcast_mul(&c_gate)?)?;
         hf.to_dtype(dt)
+    }
+
+    /// `hidden`: `[B,S,dim]` (bf16); `temb6`: `[B,6,dim]` (f32); `cross_kv`: request-scoped
+    /// prepared text K/V for this block.
+    pub(crate) fn forward_prepared(
+        &self,
+        hidden: &Tensor,
+        temb6: &Tensor,
+        cross_kv: &PreparedBlockCrossKv,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<Tensor> {
+        self.forward_impl(
+            hidden,
+            temb6,
+            |n| self.attn2.forward_prepared(n, cross_kv, None),
+            cos,
+            sin,
+        )
+    }
+
+    /// `hidden`: `[B,S,dim]`; `temb6`: `[B,6,dim]` (f32); `context`: projected text context `[B,S_kv,dim]`.
+    /// Evaluates cross-attention K/V directly through `attn2.to_k` / `attn2.to_v` (or its frozen
+    /// projection pack) so trainable cross-attention adapters remain on the autograd tape.
+    pub(crate) fn forward_with_context(
+        &self,
+        hidden: &Tensor,
+        temb6: &Tensor,
+        context: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<Tensor> {
+        self.forward_impl(
+            hidden,
+            temb6,
+            |n| self.attn2.forward(n, context, None),
+            cos,
+            sin,
+        )
     }
 
     /// Visit this block's adaptable projections (`{prefix}.attn1/attn2.*`, `{prefix}.ffn.*`) for the
@@ -701,6 +844,7 @@ pub struct WanTransformer {
     /// in-flight set so the reuse is ordered. Numerically inert: `synchronize()` changes only ordering,
     /// never a value (sc-12768).
     bounded_offload: bool,
+    prepared_context_ids: Vec<TensorId>,
 }
 
 impl WanTransformer {
@@ -769,7 +913,26 @@ impl WanTransformer {
             device: src.device(),
             dtype: src.dtype(),
             bounded_offload: false,
+            prepared_context_ids: Vec::new(),
         })
+    }
+
+    pub fn prepare_training(&mut self) -> Result<()> {
+        for block in &mut self.blocks {
+            block.attn1.prepare_training(true)?;
+            block.attn2.prepare_training(false)?;
+        }
+        Ok(())
+    }
+
+    /// Each expert prepares its own caption projection: their frozen text embedders differ.
+    pub fn prepare_training_context(&mut self, prompt_embeds: &Tensor) -> Result<Tensor> {
+        if !candle_gen::train::policy::cache_enabled() {
+            return Ok(prompt_embeds.clone());
+        }
+        let context = self.embed_text(prompt_embeds)?;
+        self.prepared_context_ids.push(context.id());
+        Ok(context)
     }
 
     /// Enable per-block CUDA-stream draining for the **sequential-offload** denoise (sc-12768). The
@@ -785,8 +948,14 @@ impl WanTransformer {
     /// Project UMT5 prompt embeds `[B,S,4096]` → cross-attn context `[B,S,dim]` (constant across the
     /// denoise loop). `gelu_tanh` between the two linears (PixArtAlphaTextProjection).
     pub fn embed_text(&self, prompt_embeds: &Tensor) -> Result<Tensor> {
+        if self.prepared_context_ids.contains(&prompt_embeds.id()) {
+            candle_gen::train::profile::cohort_reuse("wan:expert-owned-caption-storage-hit");
+            return Ok(prompt_embeds.clone());
+        }
         let x = prompt_embeds.to_dtype(self.dtype)?;
-        self.text_l2.forward(&self.text_l1.forward(&x)?.gelu()?)
+        __model_proof_output!(self
+            .text_l2
+            .forward(&__model_proof_output!(self.text_l1.forward(&x))?.gelu()?))
     }
 
     /// Prepare all step-invariant text cross-attention K/V heads for one projected conditioning
@@ -832,10 +1001,78 @@ impl WanTransformer {
         cos: &Tensor,
         sin: &Tensor,
     ) -> Result<Tensor> {
+        if candle_gen::op_mode::is_composable_mode() {
+            let (mut hidden, ctx) = self.forward_pre_main(latents, t)?;
+            for blk in &self.blocks {
+                hidden = blk.forward_with_context(&hidden, &ctx.temb6, context, cos, sin)?;
+            }
+            return self.velocity_out(&hidden, &ctx);
+        }
         let (tokens, grid) = self.patch_embed_tokens(latents)?;
         let cross_kv = self.prepare_cross_kv(context)?;
         let out = self.forward_packed_prepared(&tokens, t, &cross_kv, cos, sin)?;
         self.unpatchify_tokens(&out, grid)
+    }
+
+    /// The **pre-main** forward: patchify+embed the latent into the token stream and build the timestep
+    /// modulation. Returns `(hidden, ctx)` where `ctx` ([`MainCtx`]) carries the constants the per-block
+    /// stack + head consume (`temb6`/`temb` modulation, token geometry). None of these depend on an
+    /// adapter `Var` (the patch/time/text embeds are frozen, NOT adapter targets), so the
+    /// gradient-checkpointing path runs this **detached** — there are no upstream adapter grads to stitch
+    /// (unlike Z-Image's pre-main refiners). `context` (the text embed) is likewise a frozen constant the
+    /// caller passes straight to the block segments.
+    pub fn forward_pre_main(&self, latents: &Tensor, t: f64) -> Result<(Tensor, MainCtx)> {
+        let (hidden, grid) = self.patch_embed_tokens(latents)?;
+        let b = latents.dim(0)?;
+        let device = latents.device();
+
+        let sinus = timestep_sinusoid(t, self.cfg.freq_dim, b, device)?.to_dtype(self.dtype)?;
+        let temb = __model_proof_output!(self
+            .time_l2
+            .forward(&__model_proof_output!(self.time_l1.forward(&sinus))?.silu()?))?;
+        let temb6 = __model_proof_output!(self.time_proj.forward(&temb.silu()?))?
+            .reshape((b, 6, self.cfg.dim))?
+            .to_dtype(DType::F32)?;
+        Ok((hidden, MainCtx { temb, temb6, grid }))
+    }
+
+    /// One [`Segment`] per transformer block, each mapping `[hidden] → [hidden]` using `ctx`'s `temb6`
+    /// modulation + the (constant) `context`/`cos`/`sin`. Fed to
+    /// [`checkpointed_backward`](candle_gen::train::gradient_checkpoint::checkpointed_backward) so each
+    /// block is recomputed in the backward — bounding the peak to **one** block's transient weight
+    /// gradients. The trainer appends a final `[hidden] → [loss]` segment ([`velocity_out`](Self::velocity_out)
+    /// + the flow-match regression).
+    pub fn main_block_segments<'a>(
+        &'a self,
+        ctx: &'a MainCtx,
+        context: &'a Tensor,
+        cos: &'a Tensor,
+        sin: &'a Tensor,
+    ) -> Vec<Segment<'a>> {
+        self.blocks
+            .iter()
+            .map(|blk| -> Segment<'a> {
+                Box::new(move |st: &[Tensor]| {
+                    Ok(vec![blk.forward_with_context(
+                        &st[0], &ctx.temb6, context, cos, sin,
+                    )?])
+                })
+            })
+            .collect()
+    }
+
+    /// The **post-main** head: AdaLN-modulated `norm_out` (by `scale_shift_table + temb`) → `proj_out` →
+    /// unpatchify back to the raw velocity `[B, C, F, Hl, Wl]` (f32). `hidden` is the last block's output.
+    pub fn velocity_out(&self, hidden: &Tensor, ctx: &MainCtx) -> Result<Tensor> {
+        let head_mod = self
+            .scale_shift_table
+            .broadcast_add(&ctx.temb.unsqueeze(1)?.to_dtype(DType::F32)?)?;
+        let shift = head_mod.narrow(1, 0, 1)?;
+        let scale = head_mod.narrow(1, 1, 1)?;
+        let hf = hidden.to_dtype(DType::F32)?;
+        let normed = wan_adaln(&hf, self.norm_out_eps, &scale, &shift, self.dtype)?;
+        let out = __model_proof_output!(self.proj_out.forward(&normed))?;
+        self.unpatchify_tokens(&out, ctx.grid)
     }
 
     /// Denoise one scalar-timestep latent against request-scoped prepared text K/V.
@@ -869,8 +1106,8 @@ impl WanTransformer {
             .reshape((b * f, self.cfg.in_channels, hl, wl))?
             .contiguous()?
             .to_dtype(self.dtype)?;
-        let y = merged.conv2d(&self.patch_w, 0, ph, 1, 1)?; // [B*F,dim,pph,ppw]
-        let y = y.broadcast_add(&self.patch_b)?;
+        let y = __model_proof_output!(merged.conv2d(&self.patch_w, 0, ph, 1, 1))?; // [B*F,dim,pph,ppw]
+        let y = __model_proof_output!(y.broadcast_add(&self.patch_b))?;
         let hidden = y
             .reshape((b, f, self.cfg.dim, pph, ppw))?
             .permute((0, 1, 3, 4, 2))? // [B,F,pph,ppw,dim]
@@ -1114,6 +1351,35 @@ impl WanTransformer {
             blk.visit_adaptable_mut(&format!("blocks.{i}"), f)?;
         }
         f("proj_out", &mut self.proj_out)?;
+        Ok(())
+    }
+}
+
+/// The constant side tensors the per-block stack + head consume, produced once by
+/// [`WanTransformer::forward_pre_main`]. None depend on an adapter `Var`, so the
+/// gradient-checkpointing path captures them as detached constants shared across every recomputed block.
+#[derive(Debug, Clone)]
+pub struct MainCtx {
+    /// `[B, dim]` timestep embedding (the head modulation).
+    temb: Tensor,
+    /// `[B, 6, dim]` f32 per-block modulation (`scale_shift_table + time_proj`).
+    temb6: Tensor,
+    /// `(ppf, pph, ppw)` patch grid geometry for the head's unpatchify.
+    grid: (usize, usize, usize),
+}
+
+impl AdaptLoraHost for WanTransformer {
+    fn visit_adapt_lora_mut(
+        &mut self,
+        f: &mut dyn FnMut(&str, &mut QLinear) -> candle_gen::Result<()>,
+    ) -> candle_gen::Result<()> {
+        for (i, blk) in self.blocks.iter_mut().enumerate() {
+            let prefix = format!("blocks.{i}");
+            blk.attn1
+                .visit_adapt_lora_mut(&format!("{prefix}.attn1"), f)?;
+            blk.attn2
+                .visit_adapt_lora_mut(&format!("{prefix}.attn2"), f)?;
+        }
         Ok(())
     }
 }
@@ -1856,5 +2122,393 @@ mod wan_adaln_route_tests {
             );
             assert_eq!(mismatches, 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    //! Pin the unified trainable [`WanTransformer`] (in [`OpMode::Composable`] with zero-init
+    //! adapters) to the stock [`OpMode::Fused`] inference forward, verify the [`AdaptLoraHost`]
+    //! projection surface, and guard M4 unified-graph update + checkpoint resume parity.
+    use super::*;
+    use crate::rope::WanRope;
+    use candle_gen::candle_core::{Device, Tensor};
+    use candle_gen::candle_nn::{VarBuilder, VarMap};
+    use candle_gen::gen_core::train::{NetworkType, TrainingConfig};
+    use candle_gen::op_mode::{with_op_mode, OpMode};
+    use candle_gen::train::checkpoint::{load_resume, save_resume};
+    use candle_gen::train::flow_match::{
+        build_batch, install_adapt_adapters, weighted_velocity_loss,
+    };
+    use candle_gen::train::gradient_checkpoint::checkpointed_backward;
+    use candle_gen::train::lora::{
+        build_adapt_lora_targets, freeze_adapt_adapters, thaw_adapt_adapters,
+    };
+    use candle_gen::train::optim::TrainOptimizer;
+    use candle_gen::train::taehv::splitmix_uniform;
+    use std::collections::HashMap;
+
+    /// A tiny Wan-shaped config (head_dim 128, 1 head, 2 layers, z16) — exercises every training
+    /// and inference path cheaply on CPU.
+    fn tiny_cfg() -> TransformerConfig {
+        TransformerConfig {
+            in_channels: 16,
+            out_channels: 16,
+            num_layers: 2,
+            num_heads: 1,
+            head_dim: 128,
+            dim: 128,
+            ffn_dim: 256,
+            freq_dim: 256,
+            text_dim: 64,
+            patch: (1, 2, 2),
+            eps: 1e-6,
+            rope_theta: 10000.0,
+            rope_max_seq_len: 1024,
+        }
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn vendored_dit_matches_stock_forward() {
+        let dev = Device::Cpu;
+        let cfg = tiny_cfg();
+        let vm = VarMap::new();
+        let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
+        let mut trainable = WanTransformer::new(&cfg, vb.clone()).unwrap();
+        let stock = WanTransformer::new(&cfg, vb).unwrap();
+        for v in vm.all_vars() {
+            v.set(&Tensor::randn(0f32, 0.1f32, v.dims(), &dev).unwrap())
+                .unwrap();
+        }
+        let suffixes: Vec<String> = WAN_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
+        let _set = build_adapt_lora_targets(&mut trainable, &suffixes, 4, 8.0, 7, &dev).unwrap();
+
+        // latent [1,16,1,4,4] → patch (1,2,2) → 2×2 = 4 image tokens; tiny 3-token text context.
+        let latent = Tensor::randn(0f32, 1f32, (1, cfg.in_channels, 1, 4, 4), &dev).unwrap();
+        let umt5 = Tensor::randn(0f32, 1f32, (1, 3, cfg.text_dim), &dev).unwrap();
+        let (ppf, pph, ppw) = (1usize, 2usize, 2usize);
+        let (cos, sin) = WanRope::new(&cfg).cos_sin(ppf, pph, ppw, &dev).unwrap();
+
+        let y_train = with_op_mode(OpMode::Composable, || {
+            let ctx = trainable.embed_text(&umt5)?;
+            trainable.forward(&latent, &ctx, 500.0, &cos, &sin)
+        })
+        .unwrap();
+        let ctx_s = stock.embed_text(&umt5).unwrap();
+        let y_s = stock.forward(&latent, &ctx_s, 500.0, &cos, &sin).unwrap();
+
+        assert_eq!(y_train.dims(), y_s.dims());
+        let diff = (y_train - y_s)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(
+            diff < 1e-5,
+            "composable Wan DiT diverged from stock inference by {diff}"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED transformer::parity_tests::vendored_dit_matches_stock_forward"
+        );
+    }
+
+    /// The [`AdaptLoraHost`] walk reaches exactly `4 × 2 × num_layers` projections — the four
+    /// attention projections in both `attn1` (self) and `attn2` (cross) of every block.
+    #[test]
+    fn lora_host_visits_every_attention_projection() {
+        let dev = Device::Cpu;
+        let cfg = tiny_cfg();
+        let vm = VarMap::new();
+        let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
+        let mut model = WanTransformer::new(&cfg, vb).unwrap();
+        let mut paths: Vec<String> = Vec::new();
+        model
+            .visit_adapt_lora_mut(&mut |path, _lin| {
+                paths.push(path.to_string());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(paths.len(), 4 * 2 * cfg.num_layers);
+        for suffix in WAN_ATTN_TARGETS {
+            assert!(
+                paths
+                    .iter()
+                    .any(|p| p == suffix || p.ends_with(&format!(".{suffix}"))),
+                "no visited projection matched suffix {suffix}"
+            );
+        }
+        assert!(paths.contains(&"blocks.0.attn1.to_q".to_string()));
+        assert!(paths.contains(&"blocks.0.attn2.to_out.0".to_string()));
+    }
+
+    /// Permanent M4 unified-graph proof: verifies trainable/frozen sets (LoRA & LoKr, freeze/thaw
+    /// toggles), unchanged frozen base weights, dense vs gradient-checkpointed 2-step AdamW update
+    /// delta parity (with `FrozenProjectionPack` and `prepare_training_context`), and checkpoint
+    /// save/resume parity against uninterrupted 2-step execution.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn m4_unified_graph_two_step_update_and_resume_parity() {
+        let dev = Device::Cpu;
+        let cfg = tiny_cfg();
+        let vm = VarMap::new();
+        let vb_init = VarBuilder::from_varmap(&vm, DType::F32, &dev);
+        let _template = WanTransformer::new(&cfg, vb_init).unwrap();
+        let mut sorted_keys: Vec<String> = vm.data().lock().unwrap().keys().cloned().collect();
+        sorted_keys.sort();
+        let base_weights: HashMap<String, Tensor> = sorted_keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let dims = vm.data().lock().unwrap()[k].dims().to_vec();
+                let t = splitmix_uniform(&dims, 1000 + i as u64, 0.1, 0.0, &dev).unwrap();
+                (k.clone(), t)
+            })
+            .collect();
+        let snapshot_base = |weights: &HashMap<String, Tensor>| -> HashMap<String, Vec<f32>> {
+            weights
+                .iter()
+                .map(|(k, t)| {
+                    (
+                        k.clone(),
+                        t.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                    )
+                })
+                .collect()
+        };
+        let initial_base_snapshot = snapshot_base(&base_weights);
+        let suffixes: Vec<String> = WAN_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
+
+        let x0_1 = splitmix_uniform(&[1, cfg.in_channels, 1, 4, 4], 101, 1.0, 0.0, &dev).unwrap();
+        let noise_1 =
+            splitmix_uniform(&[1, cfg.in_channels, 1, 4, 4], 102, 1.0, 0.0, &dev).unwrap();
+        let x0_2 = splitmix_uniform(&[1, cfg.in_channels, 1, 4, 4], 103, 1.0, 0.0, &dev).unwrap();
+        let noise_2 =
+            splitmix_uniform(&[1, cfg.in_channels, 1, 4, 4], 104, 1.0, 0.0, &dev).unwrap();
+        let umt5 = splitmix_uniform(&[1, 3, cfg.text_dim], 105, 1.0, 0.0, &dev).unwrap();
+        let (cos, sin) = WanRope::new(&cfg).cos_sin(1, 2, 2, &dev).unwrap();
+        let steps_data = [(&x0_1, &noise_1, 0.6_f64), (&x0_2, &noise_2, 0.3_f64)];
+        let max_abs = |a: &Tensor, b: &Tensor| -> f32 {
+            (a - b)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap()
+        };
+
+        for net in [NetworkType::Lora, NetworkType::Lokr] {
+            let train_cfg = TrainingConfig {
+                network_type: net,
+                rank: 4,
+                alpha: 8.0,
+                optimizer: "adamw".into(),
+                learning_rate: 1e-2,
+                weight_decay: 0.01,
+                seed: 42,
+                ..Default::default()
+            };
+
+            let build_model = |seed: u64| {
+                let mut m = WanTransformer::new(
+                    &cfg,
+                    VarBuilder::from_tensors(base_weights.clone(), DType::F32, &dev),
+                )
+                .unwrap();
+                let set =
+                    install_adapt_adapters(&mut m, &train_cfg, &suffixes, seed, &dev).unwrap();
+                m.prepare_training().unwrap();
+                let ctx = m.prepare_training_context(&umt5).unwrap();
+                (m, set, ctx)
+            };
+
+            let (mut dense_m, dense_set, dense_ctx) = build_model(42);
+            let (ckpt_m, ckpt_set, ckpt_ctx) = build_model(42);
+
+            // Verify trainable/frozen adapter surface and freeze/thaw toggles.
+            let expected_per_proj = match net {
+                NetworkType::Lora => 2,
+                NetworkType::Lokr => 3,
+            };
+            assert_eq!(
+                dense_set.named_vars().len(),
+                4 * 2 * cfg.num_layers * expected_per_proj
+            );
+            freeze_adapt_adapters(&mut dense_m).unwrap();
+            dense_m
+                .visit_adapt_lora_mut(&mut |path, lin| {
+                    assert!(lin.has_trainable_adapter(), "{path} must carry adapter");
+                    assert!(lin.is_trainable_frozen(), "{path} must freeze");
+                    Ok(())
+                })
+                .unwrap();
+            thaw_adapt_adapters(&mut dense_m).unwrap();
+            dense_m
+                .visit_adapt_lora_mut(&mut |path, lin| {
+                    assert!(!lin.is_trainable_frozen(), "{path} must thaw");
+                    Ok(())
+                })
+                .unwrap();
+
+            let dense_init: Vec<Tensor> = dense_set
+                .vars
+                .iter()
+                .map(|v| v.as_tensor().detach().copy().unwrap())
+                .collect();
+            let ckpt_init: Vec<Tensor> = ckpt_set
+                .vars
+                .iter()
+                .map(|v| v.as_tensor().detach().copy().unwrap())
+                .collect();
+
+            let mut dense_opt =
+                TrainOptimizer::from_config("adamw", dense_set.vars.clone(), 1e-2, 0.01).unwrap();
+            let mut ckpt_opt =
+                TrainOptimizer::from_config("adamw", ckpt_set.vars.clone(), 1e-2, 0.01).unwrap();
+
+            let tmp_dir = tempfile::tempdir().unwrap();
+            let mut resume_path = None;
+
+            let run_ckpt_step = |m: &WanTransformer,
+                                 ctx: &Tensor,
+                                 vars: &[candle_gen::candle_core::Var],
+                                 x0: &Tensor,
+                                 noise: &Tensor,
+                                 t: f64| {
+                let (x_t, target) = build_batch(x0, noise, t).unwrap();
+                let ts = t * 1000.0;
+                with_op_mode(OpMode::Composable, || {
+                    let (h, mctx) = m.forward_pre_main(&x_t, ts).unwrap();
+                    let hd = h.detach();
+                    let mut segs = m.main_block_segments(&mctx, ctx, &cos, &sin);
+                    let target_c = target.clone();
+                    let mctx_ref = &mctx;
+                    segs.push(Box::new(move |st: &[Tensor]| {
+                        let v = m.velocity_out(&st[0], mctx_ref)?;
+                        Ok(vec![weighted_velocity_loss(&v, &target_c, None, false)?])
+                    }));
+                    checkpointed_backward(&segs, std::slice::from_ref(&hd), vars).unwrap()
+                })
+            };
+
+            for (step_idx, &(x0, noise, t)) in steps_data.iter().enumerate() {
+                let (x_t, target) = build_batch(x0, noise, t).unwrap();
+                let ts = t * 1000.0;
+
+                let (dense_loss, dense_grads) = with_op_mode(OpMode::Composable, || {
+                    let v = dense_m.forward(&x_t, &dense_ctx, ts, &cos, &sin).unwrap();
+                    let loss = weighted_velocity_loss(&v, &target, None, false).unwrap();
+                    let val = loss.to_scalar::<f32>().unwrap();
+                    let grads = loss.backward().unwrap();
+                    (val, grads)
+                });
+                let (ckpt_loss, ckpt_grads) =
+                    run_ckpt_step(&ckpt_m, &ckpt_ctx, &ckpt_set.vars, x0, noise, t);
+
+                assert!(
+                    (dense_loss - ckpt_loss).abs() < 1e-5,
+                    "{net:?} step {step_idx}: dense loss {dense_loss} vs ckpt {ckpt_loss}"
+                );
+                for (dv, cv) in dense_set.vars.iter().zip(&ckpt_set.vars) {
+                    let dg = dense_grads.get(dv.as_tensor()).unwrap();
+                    let cg = ckpt_grads.get(cv.as_tensor()).unwrap();
+                    let gd = max_abs(dg, cg);
+                    assert!(gd < 1e-5, "{net:?} step {step_idx}: grad diff {gd}");
+                }
+
+                dense_opt.step(&dense_grads).unwrap();
+                ckpt_opt.step(&ckpt_grads).unwrap();
+
+                if step_idx == 0 {
+                    resume_path = Some(
+                        save_resume(
+                            tmp_dir.path(),
+                            "wan-m4-perm",
+                            1,
+                            1,
+                            &ckpt_opt,
+                            &ckpt_set,
+                            &train_cfg,
+                            "fp-m4-perm",
+                        )
+                        .unwrap(),
+                    );
+                }
+            }
+
+            // Dense vs gradient-checkpointed 2-step update delta parity.
+            let mut max_delta_diff = 0.0f32;
+            let mut max_update_mag = 0.0f32;
+            for ((dv, di), (cv, ci)) in dense_set
+                .vars
+                .iter()
+                .zip(&dense_init)
+                .zip(ckpt_set.vars.iter().zip(&ckpt_init))
+            {
+                let d_delta = (dv.as_tensor() - di).unwrap();
+                let c_delta = (cv.as_tensor() - ci).unwrap();
+                max_delta_diff = max_delta_diff.max(max_abs(&d_delta, &c_delta));
+                max_update_mag = max_update_mag.max(
+                    c_delta
+                        .abs()
+                        .unwrap()
+                        .max_all()
+                        .unwrap()
+                        .to_scalar::<f32>()
+                        .unwrap(),
+                );
+            }
+            assert!(
+                max_update_mag > 1e-4,
+                "{net:?}: non-trivial update expected"
+            );
+            assert!(
+                max_delta_diff < 1e-5,
+                "{net:?}: dense vs ckpt delta diff {max_delta_diff}"
+            );
+
+            // Frozen base weights must remain untouched.
+            assert_eq!(snapshot_base(&base_weights), initial_base_snapshot);
+
+            // Resume after step 1 into a fresh WanTransformer + fresh TrainOptimizer and run step 2.
+            let (resumed_m, resumed_set, resumed_ctx) = build_model(999);
+            let mut resumed_opt =
+                TrainOptimizer::from_config("adamw", resumed_set.vars.clone(), 1e-2, 0.01).unwrap();
+            let meta = load_resume(
+                resume_path.as_ref().unwrap(),
+                &mut resumed_opt,
+                &resumed_set,
+                &train_cfg,
+                "fp-m4-perm",
+            )
+            .unwrap();
+            assert_eq!((meta.step, meta.update_idx), (1, 1));
+            let (_, resumed_grads) = run_ckpt_step(
+                &resumed_m,
+                &resumed_ctx,
+                &resumed_set.vars,
+                &x0_2,
+                &noise_2,
+                0.3,
+            );
+            resumed_opt.step(&resumed_grads).unwrap();
+
+            for (cv, rv) in ckpt_set.vars.iter().zip(&resumed_set.vars) {
+                let rd = max_abs(cv.as_tensor(), rv.as_tensor());
+                assert!(rd < 1e-6, "{net:?}: resume diff {rd}");
+            }
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED transformer::parity_tests::m4_unified_graph_two_step_update_and_resume_parity"
+        );
     }
 }

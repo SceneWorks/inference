@@ -42,7 +42,6 @@ pub mod candle_tier_build;
 mod comfyui;
 pub mod config;
 pub mod conv3d;
-pub mod dit_train;
 // Native GGUF k-quant DiT loader (sc-12735, epic 12732 Pillar 2 — the 24 GB lever): opens a
 // `QuantStack/Wan2.2-TI2V-5B-GGUF` `.gguf` and holds the DiT as resident Q4_K_M `QTensor`s that
 // dequantize per-matmul (ComfyUI-GGUF parity), NEVER pre-dequantized to dense at load. Selected on the
@@ -2679,7 +2678,7 @@ mod tests {
 
     use candle_gen::candle_nn::VarMap;
 
-    /// A tiny Wan DiT config — the dit_train shape (z16, 2 layers), enough to exercise the packed-detect
+    /// A tiny Wan DiT config — the `transformer::parity_tests` shape (z16, 2 layers), enough to exercise the packed-detect
     /// + additive-route path in `Pipeline::build_dit` cheaply on CPU.
     fn tiny_cfg() -> TransformerConfig {
         TransformerConfig {
