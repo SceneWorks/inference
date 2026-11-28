@@ -125,6 +125,19 @@ pub fn read_logical_weights(
     plan: &LogicalWeightPlan,
     mode: LogicalReadMode<'_>,
 ) -> Result<LogicalWeights> {
+    read_logical_weights_cancelable(path, plan, mode, &gen_core::CancelFlag::new())
+}
+
+/// Cancellation-aware counterpart of [`read_logical_weights`]: polls `cancel` before loading, at
+/// every tensor decode boundary, and before materialization while reporting truthful monotonic
+/// byte progress through [`gen_core::weight_plan::LoadProgressTracker`] (`WGT-2`, `WGT-5`).
+pub fn read_logical_weights_cancelable(
+    path: &Path,
+    plan: &LogicalWeightPlan,
+    mode: LogicalReadMode<'_>,
+    cancel: &gen_core::CancelFlag,
+) -> Result<LogicalWeights> {
+    cancel.check_or(|| Error::Canceled)?;
     // Adapter-declared logical transforms (sc-21547) are a Candle-side capability today: this
     // reader removes each physical tensor from the map as it decodes, so a one-to-many entry would
     // find its source already taken. Refuse by name rather than fail as a missing tensor — a
@@ -168,7 +181,17 @@ pub fn read_logical_weights(
             return Err(Error::Msg(format!("{}: {} has no Packed operator for this device and geometry; replan with a dense residency policy", row.physical_key, row.codec_id)));
         }
     }
+    let tracker = gen_core::weight_plan::LoadProgressTracker::from_current_context(
+        gen_core::LoadActivityContext::capture().component(path),
+        path,
+        gen_core::LoadActivityPhase::Loading,
+        (plan.source_bytes > 0).then_some(plan.source_bytes),
+        cancel.clone(),
+    );
+    let mut guard = gen_core::weight_plan::BatchCancelGuard::with_tracker(cancel, &tracker);
+    guard.checkpoint_or(|| Error::Canceled)?;
     let mut physical = load_planned_file(path)?;
+    guard.checkpoint_or(|| Error::Canceled)?;
     let mut on_disk: Vec<&str> = physical.keys().map(String::as_str).collect();
     on_disk.sort_unstable();
     let mut planned: Vec<&str> = plan.all_physical_keys().collect();
@@ -196,6 +219,7 @@ pub fn read_logical_weights(
     logical.source_reads =
         mlx_layers::source::SourceReads::new(Arc::new(plan.clone()), &[path.to_owned()]);
     for tensor in &plan.tensors {
+        guard.checkpoint_or(|| Error::Canceled)?;
         let array = if tensor.transform.is_some() {
             physical.get(&tensor.physical_key).cloned()
         } else {
@@ -228,6 +252,7 @@ pub fn read_logical_weights(
                 fp8.materialize()?;
             }
             logical.insert_fp8(base, fp8, scale, input);
+            guard.checkpoint_batch_or(tensor.source_bytes, || Error::Canceled)?;
             continue;
         }
         if let TensorCodecSpec::ConvRotInt8 { scale, geometry } = &tensor.codec {
@@ -303,6 +328,7 @@ pub fn read_logical_weights(
                 scales.eval()?;
             }
             logical.insert_convrot(base, layout, codes, scales);
+            guard.checkpoint_batch_or(tensor.source_bytes, || Error::Canceled)?;
             continue;
         }
         let decoded = decode(tensor, array, &physical)?;
@@ -313,16 +339,21 @@ pub fn read_logical_weights(
             decoded.eval()?;
         }
         logical.insert(tensor.logical_key.clone(), decoded);
+        guard.checkpoint_batch_or(tensor.source_bytes, || Error::Canceled)?;
     }
     drop(physical);
 
+    guard.checkpoint_or(|| Error::Canceled)?;
     let materialization = match mode {
         LogicalReadMode::Eager(materialize) => {
             materialize(&mut logical)?;
+            guard.checkpoint_or(|| Error::Canceled)?;
             LogicalReadMaterialization::Materialized
         }
         LogicalReadMode::Deferred => LogicalReadMaterialization::Deferred,
     };
+    guard.commit();
+    tracker.finish();
     let residency = match materialization {
         LogicalReadMaterialization::Materialized => measure_residency(plan, &logical)?,
         // MLX reads are all-or-nothing at this seam: `Partial` (a candle block-streamed state,
@@ -2442,5 +2473,90 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn logical_weights_cancelable_stops_at_tensor_boundary_clears_activity_and_recovers() {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transformer.safetensors");
+        let w0 = Array::from_slice(&[1.0f32, 2.0, 3.0, 4.0], &[2, 2])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let w1 = Array::from_slice(&[5.0f32, 6.0, 7.0, 8.0], &[2, 2])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        Array::save_safetensors(vec![("w0", &w0), ("w1", &w1)], None, &path).unwrap();
+
+        let plan = LogicalWeightPlan {
+            mapping_id: "test-cancel",
+            tensors: vec![
+                LogicalTensorPlan {
+                    logical_key: "w0".into(),
+                    physical_key: "w0".into(),
+                    shape: vec![2, 2],
+                    encoding: WeightEncoding::DenseBf16,
+                    source_bytes: 8,
+                    codec_id: DENSE_BF16_CODEC.codec_id,
+                    resident_encoding: WeightEncoding::DenseBf16,
+                    codec: TensorCodecSpec::Dense,
+                    residency: PlannedResidency {
+                        mode: ResidencyMode::Dense,
+                        resident_bytes: 8,
+                    },
+                    transform: None,
+                },
+                LogicalTensorPlan {
+                    logical_key: "w1".into(),
+                    physical_key: "w1".into(),
+                    shape: vec![2, 2],
+                    encoding: WeightEncoding::DenseBf16,
+                    source_bytes: 8,
+                    codec_id: DENSE_BF16_CODEC.codec_id,
+                    resident_encoding: WeightEncoding::DenseBf16,
+                    codec: TensorCodecSpec::Dense,
+                    residency: PlannedResidency {
+                        mode: ResidencyMode::Dense,
+                        resident_bytes: 8,
+                    },
+                    transform: None,
+                },
+            ],
+            companions: Vec::new(),
+            source_bytes: 16,
+        };
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let cancel = gen_core::CancelFlag::new();
+        let trigger = cancel.clone();
+        let _observer = gen_core::LoadActivityObserver::new(move |ev| {
+            if ev.as_ref().is_some_and(|a| a.bytes_read >= 8) {
+                trigger.cancel();
+            }
+            sink.lock().unwrap().push(ev);
+        });
+
+        let err = read_logical_weights_cancelable(&path, &plan, LogicalReadMode::Deferred, &cancel)
+            .err()
+            .expect("mid-tensor cancel must abort logical weight read");
+        assert!(
+            matches!(err, Error::Canceled),
+            "expected Canceled, got {err}"
+        );
+        assert_eq!(
+            events.lock().unwrap().last(),
+            Some(&None),
+            "cancelled logical read must clear LoadActivity"
+        );
+
+        // Fresh request succeeds cleanly with monotonic byte progress!
+        let fresh = gen_core::CancelFlag::new();
+        let loaded =
+            read_logical_weights_cancelable(&path, &plan, LogicalReadMode::Deferred, &fresh)
+                .expect("subsequent logical read must succeed");
+        assert_eq!(loaded.receipt.tensor_count, 2);
+        assert_eq!(loaded.weights.len(), 2);
+        assert_eq!(events.lock().unwrap().last(), Some(&None));
     }
 }

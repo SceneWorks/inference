@@ -315,21 +315,57 @@ pub fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
 
 /// Read an owned file buffer for a specific operation, retaining bounded I/O and error clearing.
 pub fn read_with_phase(path: impl AsRef<Path>, phase: LoadActivityPhase) -> io::Result<Vec<u8>> {
-    let reader = open_with_phase(path, phase)?;
+    read_with_phase_cancelable(path, phase, || false)
+}
+
+/// Read an owned file buffer cooperatively, checking `is_cancelled` before opening and between
+/// bounded chunks. Cancelling drops the active [`ProgressReader`] (clearing `LoadActivity`) and
+/// releases the partial buffer before returning [`io::ErrorKind::Interrupted`].
+pub fn read_with_phase_cancelable(
+    path: impl AsRef<Path>,
+    phase: LoadActivityPhase,
+    is_cancelled: impl Fn() -> bool,
+) -> io::Result<Vec<u8>> {
+    read_with_phase_cancelable_chunked(path, phase, 32 * 1024 * 1024, is_cancelled)
+}
+
+fn read_with_phase_cancelable_chunked(
+    path: impl AsRef<Path>,
+    phase: LoadActivityPhase,
+    chunk_bytes: usize,
+    is_cancelled: impl Fn() -> bool,
+) -> io::Result<Vec<u8>> {
+    if is_cancelled() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "load cancelled"));
+    }
+    let mut reader = open_with_phase(path, phase)?;
     let len = usize::try_from(reader.get_ref().metadata()?.len())
         .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "file exceeds address space"))?;
+    read_reader_cancelable_chunked(&mut reader, len, chunk_bytes, is_cancelled)
+}
+
+fn read_reader_cancelable_chunked<R: Read>(
+    reader: &mut ProgressReader<R>,
+    expected_len: usize,
+    chunk_bytes: usize,
+    is_cancelled: impl Fn() -> bool,
+) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     bytes
-        .try_reserve_exact(len)
+        .try_reserve_exact(expected_len)
         .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
-    struct Chunked<R>(R);
-    impl<R: Read> Read for Chunked<R> {
-        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-            let len = out.len().min(32 * 1024 * 1024);
-            self.0.read(&mut out[..len])
+    let chunk_limit = chunk_bytes.max(1);
+    let mut chunk = vec![0u8; chunk_limit.min(expected_len.max(1))];
+    loop {
+        if is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "load cancelled"));
         }
+        let read = reader.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
     }
-    Chunked(reader).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -515,5 +551,52 @@ mod tests {
         assert_eq!(events.len(), 3);
         assert_eq!(events[1].as_ref().unwrap().bytes_read, 1000);
         assert_eq!(events.last(), Some(&None));
+    }
+
+    #[test]
+    fn cancelable_chunked_read_clears_activity_and_subsequent_read_succeeds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let output = events.clone();
+        let _observer = LoadActivityObserver::new(move |v| output.lock().unwrap().push(v));
+
+        let payload = vec![0xABu8; 256];
+        let checks = AtomicUsize::new(0);
+        let err = {
+            let source = SourceProgress::new_with_phase(
+                "transformer/model.safetensors",
+                Some(payload.len() as u64),
+                LoadActivityPhase::Loading,
+            );
+            let mut reader = source.reader(io::Cursor::new(payload.clone())).unwrap();
+            reader.begin();
+            read_reader_cancelable_chunked(&mut reader, payload.len(), 64, || {
+                checks.fetch_add(1, Ordering::Relaxed) >= 2
+            })
+        }
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(
+            events.lock().unwrap().last(),
+            Some(&None),
+            "cancelled read must clear LoadActivity scope"
+        );
+
+        let recovered = {
+            let source = SourceProgress::new_with_phase(
+                "transformer/model.safetensors",
+                Some(payload.len() as u64),
+                LoadActivityPhase::Loading,
+            );
+            let mut reader = source.reader(io::Cursor::new(payload.clone())).unwrap();
+            reader.begin();
+            read_reader_cancelable_chunked(&mut reader, payload.len(), 64, || false)
+        }
+        .unwrap();
+        assert_eq!(recovered, payload);
+
+        let events = events.lock().unwrap();
+        assert_eq!(events.last(), Some(&None));
+        assert!(events.iter().flatten().any(|v| v.bytes_read == 256));
     }
 }

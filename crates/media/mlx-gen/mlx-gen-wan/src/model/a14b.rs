@@ -125,12 +125,29 @@ impl Wan14b {
         &self,
         which: MoeExpert,
     ) -> Result<(WanTransformer, Option<WanLoraReport>)> {
+        self.build_expert_staged_cancelable(which, &CancelFlag::new())
+    }
+
+    /// Cancellation-aware counterpart of [`Self::build_expert_staged`]: polls `cancel` across
+    /// file load, adapter fold/install, transformer build, and quantization, and flushes MLX's
+    /// buffer cache via [`mlx_gen::gen_core::weight_plan::SlotSwapGuard`] if cancelled mid-load so
+    /// partial weights are released cleanly (`WGT-5`, `PIPE-15`).
+    pub(super) fn build_expert_staged_cancelable(
+        &self,
+        which: MoeExpert,
+        cancel: &CancelFlag,
+    ) -> Result<(WanTransformer, Option<WanLoraReport>)> {
+        let guard = mlx_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(|| {
+            mlx_rs::memory::clear_cache();
+        });
+        cancel.check_or(|| Error::Canceled)?;
         let cfg = &self.config;
         let file = match which {
             MoeExpert::Low => "low_noise_model.safetensors",
             MoeExpert::High => "high_noise_model.safetensors",
         };
-        let mut w = Weights::from_file(self.root.join(file))?;
+        let mut w = Weights::from_file_cancelable(self.root.join(file), cancel)?;
+        cancel.check_or(|| Error::Canceled)?;
         let prequantized = cfg.quantization.is_some();
         mlx_gen::video_execution::policy(
             "wan_expert_weight_tier",
@@ -140,26 +157,30 @@ impl Wan14b {
         // DENSE bf16 snapshot: FOLD this expert's LoRA/LoKr into the weights BEFORE building (fold,
         // then `spec.quantize` may quantize the merged weight) — mirrors `merge_adapters`, per expert.
         let fold_report = if !prequantized && has_adapters {
-            Some(merge_wan_adapters(&mut w, &self.adapters, which)?)
+            let report = merge_wan_adapters(&mut w, &self.adapters, which)?;
+            cancel.check_or(|| Error::Canceled)?;
+            Some(report)
         } else {
             None
         };
         let mut dit = WanTransformer::from_weights(&w, cfg)?;
+        drop(w);
+        cancel.check_or(|| Error::Canceled)?;
         if let Some(q) = self.quant {
             dit.quantize(q.bits(), None)?;
+            cancel.check_or(|| Error::Canceled)?;
         }
         // PRE-QUANTIZED (packed Q4/Q8) snapshot: install this expert's adapters as forward-time
         // residuals AFTER building (the bases stay packed) — mirrors `install_adapters_additive`.
         let report = if prequantized && has_adapters {
             reject_loha_on_packed(self.descriptor.id, &self.adapters)?;
-            Some(apply_wan_adapters_additive(
-                &mut dit,
-                &self.adapters,
-                which,
-            )?)
+            let report = apply_wan_adapters_additive(&mut dit, &self.adapters, which)?;
+            cancel.check_or(|| Error::Canceled)?;
+            Some(report)
         } else {
             fold_report
         };
+        guard.commit();
         Ok((dit, report))
     }
 
@@ -228,12 +249,14 @@ impl Wan14b {
                               range: std::ops::Range<usize>,
                               phase: usize,
                               st: &mut SwapState| {
+            cancel.check_or(|| Error::Canceled)?;
             let e = Expert {
                 transformer: dit,
                 ctx_cond: dit.embed_text(context)?,
                 ctx_uncond: Some(dit.embed_text(context_null)?),
                 guidance,
             };
+            cancel.check_or(|| Error::Canceled)?;
             let grid = dit.patch_grid(init_noise);
             let op = &mut *st.on_progress;
             let mut on_step = |i: usize| {
@@ -264,17 +287,17 @@ impl Wan14b {
             latents: &mut latents,
             on_progress: &mut *on_progress,
         };
+        cancel.check_or(|| Error::Canceled)?;
         staged_expert_swap(
             k,
             steps,
             &mut state,
             // load high
             |st| {
-                if cancel.is_cancelled() {
-                    return Err(Error::Canceled);
-                }
+                cancel.check_or(|| Error::Canceled)?;
                 (st.on_progress)(Progress::Loading(LoadPhase::Renderer));
-                let (dit, report) = self.build_expert_staged(MoeExpert::High)?;
+                let (dit, report) = self.build_expert_staged_cancelable(MoeExpert::High, cancel)?;
+                cancel.check_or(|| Error::Canceled)?;
                 high_report.set(report);
                 Ok(dit)
             },
@@ -282,11 +305,10 @@ impl Wan14b {
             |dit, st| denoise_expert(dit, high_gs, 0..k, 0, st),
             // load low
             |st| {
-                if cancel.is_cancelled() {
-                    return Err(Error::Canceled);
-                }
+                cancel.check_or(|| Error::Canceled)?;
                 (st.on_progress)(Progress::Loading(LoadPhase::Renderer));
-                let (dit, report) = self.build_expert_staged(MoeExpert::Low)?;
+                let (dit, report) = self.build_expert_staged_cancelable(MoeExpert::Low, cancel)?;
+                cancel.check_or(|| Error::Canceled)?;
                 low_report.set(report);
                 // Both experts' reports are now known → run the cross-expert zero-match guard before
                 // the low denoise (fail fast). An expert that owned no steps (didn't load) contributes

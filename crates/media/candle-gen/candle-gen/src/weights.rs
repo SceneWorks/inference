@@ -131,13 +131,24 @@ impl Weights {
     /// production, f32 for CPU parity), matching how `mlx-gen-sdxl` casts the IP-Adapter bundle to the
     /// UNet dtype before building.
     pub fn from_file(path: &Path, device: &Device, dtype: DType) -> Result<Self> {
-        Self::load_selected(
+        Self::from_file_cancelable(path, device, dtype, &crate::gen_core::CancelFlag::new())
+    }
+
+    /// Cancellation-aware counterpart of [`Self::from_file`].
+    pub fn from_file_cancelable(
+        path: &Path,
+        device: &Device,
+        dtype: DType,
+        cancel: &crate::gen_core::CancelFlag,
+    ) -> Result<Self> {
+        Self::load_selected_cancelable(
             &[path],
             device,
             dtype,
             &[""],
             false,
             "candle-gen::Weights::from_file",
+            cancel,
         )
     }
 
@@ -155,13 +166,24 @@ impl Weights {
     /// [`crate::loader::sorted_safetensors`]); this is the shard-aware path for snapshots that
     /// ship the checkpoint across multiple `*.safetensors` instead of a single file (F-037, sc-9021).
     pub fn from_files(files: &[impl AsRef<Path>], device: &Device, dtype: DType) -> Result<Self> {
-        Self::load_selected(
+        Self::from_files_cancelable(files, device, dtype, &crate::gen_core::CancelFlag::new())
+    }
+
+    /// Cancellation-aware counterpart of [`Self::from_files`].
+    pub fn from_files_cancelable(
+        files: &[impl AsRef<Path>],
+        device: &Device,
+        dtype: DType,
+        cancel: &crate::gen_core::CancelFlag,
+    ) -> Result<Self> {
+        Self::load_selected_cancelable(
             files,
             device,
             dtype,
             &[""],
             false,
             "candle-gen::Weights::from_files",
+            cancel,
         )
     }
 
@@ -179,13 +201,31 @@ impl Weights {
         dtype: DType,
         prefixes: &[&str],
     ) -> Result<Self> {
-        Self::load_selected(
+        Self::from_file_filtered_cancelable(
+            path,
+            device,
+            dtype,
+            prefixes,
+            &crate::gen_core::CancelFlag::new(),
+        )
+    }
+
+    /// Cancellation-aware counterpart of [`Self::from_file_filtered`].
+    pub fn from_file_filtered_cancelable(
+        path: &Path,
+        device: &Device,
+        dtype: DType,
+        prefixes: &[&str],
+        cancel: &crate::gen_core::CancelFlag,
+    ) -> Result<Self> {
+        Self::load_selected_cancelable(
             &[path],
             device,
             dtype,
             prefixes,
             false,
             "candle-gen::Weights::from_file_filtered",
+            cancel,
         )
     }
 
@@ -202,13 +242,31 @@ impl Weights {
         dtype: DType,
         prefixes: &[&str],
     ) -> Result<Self> {
-        Self::load_selected(
+        Self::from_files_filtered_cancelable(
+            files,
+            device,
+            dtype,
+            prefixes,
+            &crate::gen_core::CancelFlag::new(),
+        )
+    }
+
+    /// Cancellation-aware counterpart of [`Self::from_files_filtered`].
+    pub fn from_files_filtered_cancelable(
+        files: &[impl AsRef<Path>],
+        device: &Device,
+        dtype: DType,
+        prefixes: &[&str],
+        cancel: &crate::gen_core::CancelFlag,
+    ) -> Result<Self> {
+        Self::load_selected_cancelable(
             files,
             device,
             dtype,
             prefixes,
             false,
             "candle-gen::Weights::from_files_filtered",
+            cancel,
         )
     }
 
@@ -229,13 +287,31 @@ impl Weights {
         dtype: DType,
         prefixes: &[&str],
     ) -> Result<Self> {
-        Self::load_selected(
+        Self::from_files_filtered_host_packed_cancelable(
+            files,
+            device,
+            dtype,
+            prefixes,
+            &crate::gen_core::CancelFlag::new(),
+        )
+    }
+
+    /// Cancellation-aware counterpart of [`Self::from_files_filtered_host_packed`].
+    pub fn from_files_filtered_host_packed_cancelable(
+        files: &[impl AsRef<Path>],
+        device: &Device,
+        dtype: DType,
+        prefixes: &[&str],
+        cancel: &crate::gen_core::CancelFlag,
+    ) -> Result<Self> {
+        Self::load_selected_cancelable(
             files,
             device,
             dtype,
             prefixes,
             true,
             "candle-gen::Weights::from_files_filtered_host_packed",
+            cancel,
         )
     }
 
@@ -262,14 +338,16 @@ impl Weights {
         )
     }
 
-    fn load_selected(
+    fn load_selected_cancelable(
         files: &[impl AsRef<Path>],
         device: &Device,
         dtype: DType,
         prefixes: &[&str],
         host_packed: bool,
         proof_site: &'static str,
+        cancel: &crate::gen_core::CancelFlag,
     ) -> Result<Self> {
+        cancel.check_or(|| CandleError::Canceled)?;
         let paths: Vec<_> = files.iter().map(|p| p.as_ref().to_path_buf()).collect();
         let st = crate::loader::mmap_safetensors_multi(&paths)?;
         Self::from_selected_source(
@@ -280,7 +358,7 @@ impl Weights {
             prefixes,
             host_packed,
             proof_site,
-            || Ok(()),
+            || cancel.check_or(|| CandleError::Canceled),
             None,
         )
     }
@@ -325,7 +403,9 @@ impl Weights {
         let mut execution_metadata = std::collections::BTreeSet::new();
         let mut packed_bases = std::collections::HashSet::new();
         let mut stored_blocks = false;
+        let mut tensor_bytes = HashMap::<String, u64>::new();
         for (key, view) in st.tensors() {
+            check()?;
             if !prefixes.iter().any(|prefix| key.starts_with(prefix)) {
                 continue;
             }
@@ -349,6 +429,7 @@ impl Weights {
                     "duplicate tensor key {key:?} while merging shards {paths:?}"
                 )));
             }
+            tensor_bytes.insert(key.clone(), view.data().len() as u64);
             if host_packed {
                 if let Some(base) = key.strip_suffix(".scales") {
                     packed_bases.insert(base.to_owned());
@@ -371,6 +452,7 @@ impl Weights {
                 }
             }
         }
+        check()?;
         let source =
             candle_checkpoint::ProjectionSource::from_mapped_selected(st, paths, device, |key| {
                 prefixes.iter().any(|prefix| key.starts_with(prefix))
@@ -390,6 +472,27 @@ impl Weights {
                     .map(|c| c.physical_key.clone()),
             );
         }
+        let selected_total_bytes: u64 = names
+            .iter()
+            .filter(|key| {
+                !weights.companion_keys.contains(*key)
+                    && !source
+                        .as_ref()
+                        .is_ok_and(|src| src.reader().planned(key).is_some())
+            })
+            .filter_map(|key| tensor_bytes.get(key))
+            .fold(0u64, |acc, &b| acc.saturating_add(b));
+        let activity_path = paths
+            .first()
+            .map(std::path::PathBuf::as_path)
+            .unwrap_or_else(|| Path::new("weights"));
+        let tracker = crate::gen_core::weight_plan::LoadProgressTracker::from_current_context(
+            crate::gen_core::LoadActivityContext::capture().component(activity_path),
+            activity_path,
+            crate::gen_core::LoadActivityPhase::Loading,
+            (selected_total_bytes > 0).then_some(selected_total_bytes),
+            crate::gen_core::CancelFlag::new(),
+        );
         for key in names {
             check()?;
             if weights.companion_keys.contains(&key) {
@@ -422,8 +525,11 @@ impl Weights {
             } else {
                 load_map_tensor(mmap, &key, device, dtype)?
             };
+            let bytes = tensor_bytes.get(&key).copied().unwrap_or(0);
+            let _ = tracker.record_bytes(bytes);
             weights.map.insert(key, t);
         }
+        tracker.finish();
         weights.source = source.ok().map(|src| (src, device.clone(), dtype));
         // A host-resident stored block names its destination explicitly, as a host-packed triple
         // does; every other tensor is already on `device`, so the target is the same device the
@@ -695,13 +801,27 @@ impl Weights {
     /// BF16 reduced projections and F16 folded biases. Compute conversion belongs to the
     /// projection, not the checkpoint reader; one read preserves source identity and precision.
     pub fn from_files_native_int8(files: &[impl AsRef<Path>], device: &Device) -> Result<Self> {
+        Self::from_files_native_int8_cancelable(files, device, &crate::gen_core::CancelFlag::new())
+    }
+
+    /// Cancellation-aware counterpart of [`Self::from_files_native_int8`]: polls `cancel` at every
+    /// shard, descriptor-validation, and tensor-load boundary while reporting truthful byte
+    /// progress (`WGT-2`, `WGT-5`).
+    pub fn from_files_native_int8_cancelable(
+        files: &[impl AsRef<Path>],
+        device: &Device,
+        cancel: &crate::gen_core::CancelFlag,
+    ) -> Result<Self> {
+        cancel.check_or(|| CandleError::Canceled)?;
         // Header/descriptor/scale pass first: no tensor, CUDA handle or rotation is allocated
         // until every native projection is validated, even when companions live in other shards.
         let mut stores = Vec::with_capacity(files.len());
         let mut headers = HashMap::new();
         for (index, path) in files.iter().enumerate() {
+            cancel.check_or(|| CandleError::Canceled)?;
             let st = crate::loader::mmap_safetensors(path.as_ref())?;
             for (key, view) in st.tensors() {
+                cancel.check_or(|| CandleError::Canceled)?;
                 if key.ends_with(".comfy_quant")
                     && (view.dtype() != safetensors::Dtype::U8
                         || view.shape().len() != 1
@@ -896,11 +1016,30 @@ impl Weights {
         weights
             .map
             .reserve(headers.len() - weights.encoded_keys.len());
+        let activity_path = files
+            .first()
+            .map(|p| p.as_ref())
+            .unwrap_or_else(|| Path::new("weights"));
+        let total_bytes: u64 = files
+            .iter()
+            .filter_map(|p| std::fs::metadata(p.as_ref()).ok().map(|m| m.len()))
+            .sum();
+        let tracker = crate::gen_core::weight_plan::LoadProgressTracker::from_current_context(
+            crate::gen_core::LoadActivityContext::capture().component(activity_path),
+            activity_path,
+            crate::gen_core::LoadActivityPhase::Loading,
+            (total_bytes > 0).then_some(total_bytes),
+            cancel.clone(),
+        );
+        let mut guard =
+            crate::gen_core::weight_plan::BatchCancelGuard::with_tracker(cancel, &tracker);
         for st in &stores {
             for (key, view) in st.tensors() {
+                guard.checkpoint_or(|| CandleError::Canceled)?;
                 if weights.encoded_keys.contains(&key) || weights.companion_keys.contains(&key) {
                     continue;
                 }
+                let byte_len = view.data().len() as u64;
                 // A stored GGML block tensor (a Candle-native pre-quantized tier) stays on the
                 // host: its consumer builds the device `QTensor` from these bytes, so uploading
                 // them first would hold every projection on the device twice until the map drops.
@@ -918,9 +1057,12 @@ impl Weights {
                 } else {
                     st.load(&key, device)?
                 };
+                guard.checkpoint_batch_or(byte_len, || CandleError::Canceled)?;
                 weights.map.insert(key, tensor);
             }
         }
+        guard.commit();
+        tracker.finish();
         Ok(weights)
     }
 
@@ -1234,5 +1376,61 @@ mod tests {
             Ok(_) => panic!("expected a duplicate-key error, but from_files_filtered succeeded"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn weights_cancelable_aborts_at_tensor_boundary_clears_activity_and_recovers() {
+        use std::sync::{Arc, Mutex};
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("model.safetensors");
+        let t0 = Tensor::new(&[1.0f32, 2.0, 3.0, 4.0], &Device::Cpu).unwrap();
+        let t1 = Tensor::new(&[5.0f32, 6.0, 7.0, 8.0], &Device::Cpu).unwrap();
+        cst::save(
+            &HashMap::from([("a.weight".to_string(), t0), ("b.weight".to_string(), t1)]),
+            &file,
+        )
+        .unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let cancel = crate::gen_core::CancelFlag::new();
+        let trigger = cancel.clone();
+        let _observer = crate::gen_core::LoadActivityObserver::new(move |ev| {
+            if ev.as_ref().is_some_and(|a| a.bytes_read >= 16) {
+                trigger.cancel();
+            }
+            sink.lock().unwrap().push(ev);
+        });
+
+        let err = Weights::from_file_cancelable(&file, &Device::Cpu, DType::F32, &cancel)
+            .err()
+            .expect("mid-tensor cancel must abort Weights::from_file_cancelable");
+        assert!(
+            matches!(err, CandleError::Canceled),
+            "expected Canceled, got {err}"
+        );
+        assert_eq!(
+            events.lock().unwrap().last(),
+            Some(&None),
+            "cancelled load must clear LoadActivity"
+        );
+
+        let fresh = crate::gen_core::CancelFlag::new();
+        let loaded = Weights::from_file_cancelable(&file, &Device::Cpu, DType::F32, &fresh)
+            .expect("subsequent load with fresh CancelFlag must succeed");
+        assert!(loaded.contains("a.weight"));
+        assert!(loaded.contains("b.weight"));
+        assert_eq!(events.lock().unwrap().last(), Some(&None));
+
+        // Same contract on native_int8 path.
+        let cancel_i8 = crate::gen_core::CancelFlag::new();
+        cancel_i8.cancel();
+        assert!(matches!(
+            Weights::from_files_native_int8_cancelable(&[&file], &Device::Cpu, &cancel_i8),
+            Err(CandleError::Canceled)
+        ));
+        let loaded_i8 = Weights::from_files_native_int8_cancelable(&[&file], &Device::Cpu, &fresh)
+            .expect("subsequent native_int8 load succeeds");
+        assert!(loaded_i8.contains("a.weight"));
     }
 }

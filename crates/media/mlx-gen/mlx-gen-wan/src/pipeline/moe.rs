@@ -309,12 +309,12 @@ pub(crate) fn denoise_moe_curated_prepared(
 }
 
 /// Keep the prepared expert across adjacent evaluations. Release the outgoing weights
-/// and cache before loading the incoming slot, including when cancellation races eviction.
+/// and cache before loading the incoming slot, including when cancellation races eviction or load.
 pub(super) fn select_curated_expert<'a, E>(
     active: &'a mut Option<(MoeExpert, E)>,
     slot: MoeExpert,
     cancel: &CancelFlag,
-    release: impl FnOnce(E),
+    mut release: impl FnMut(E),
     load: impl FnOnce(MoeExpert) -> Result<E>,
 ) -> Result<&'a E> {
     if cancel.is_cancelled() {
@@ -327,10 +327,12 @@ pub(super) fn select_curated_expert<'a, E>(
         if cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
-        *active = Some((slot, load(slot)?));
+        let incoming = load(slot)?;
         if cancel.is_cancelled() {
+            release(incoming);
             return Err(Error::Canceled);
         }
+        *active = Some((slot, incoming));
     }
     Ok(&active.as_ref().expect("selected expert").1)
 }
@@ -432,21 +434,325 @@ pub fn staged_expert_swap<E, St>(
     use_high: impl FnOnce(&E, &mut St) -> Result<()>,
     load_low: impl FnOnce(&mut St) -> Result<E>,
     use_low: impl FnOnce(&E, &mut St) -> Result<()>,
+    evict: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    staged_expert_swap_cancelable(
+        k,
+        steps,
+        &CancelFlag::new(),
+        state,
+        load_high,
+        use_high,
+        load_low,
+        use_low,
+        evict,
+    )
+}
+
+/// Cancellation-aware counterpart of [`staged_expert_swap`] (`WGT-5`, `PIPE-15`).
+///
+/// Polls `cancel` before and after each expert load and guarantees via
+/// [`mlx_gen::gen_core::weight_plan::SlotSwapGuard`] that any loaded expert is dropped AND
+/// `evict()` runs on cancellation or error before returning, preserving the never-co-resident
+/// invariant and leaving the pipeline clean for the next request.
+#[allow(clippy::too_many_arguments)]
+pub fn staged_expert_swap_cancelable<E, St>(
+    k: usize,
+    steps: usize,
+    cancel: &CancelFlag,
+    state: &mut St,
+    load_high: impl FnOnce(&mut St) -> Result<E>,
+    use_high: impl FnOnce(&E, &mut St) -> Result<()>,
+    load_low: impl FnOnce(&mut St) -> Result<E>,
+    use_low: impl FnOnce(&E, &mut St) -> Result<()>,
     mut evict: impl FnMut() -> Result<()>,
 ) -> Result<()> {
+    cancel.check_or(|| Error::Canceled)?;
     if k > 0 {
-        let high = load_high(state)?;
-        use_high(&high, state)?;
+        let high = match load_high(state) {
+            Ok(expert) => expert,
+            Err(err) => {
+                let _ = evict();
+                return Err(err);
+            }
+        };
+        if cancel.is_cancelled() {
+            drop(high);
+            let _ = evict();
+            return Err(Error::Canceled);
+        }
+        let use_res = use_high(&high, state);
         // Evict-then-load: drop the high expert (its arrays return to MLX's buffer cache) BEFORE the
         // low expert is ever loaded, then flush the cache to the OS — the never-co-resident invariant.
         drop(high);
+        if let Err(err) = use_res {
+            let _ = evict();
+            return Err(err);
+        }
         evict()?;
     }
+    cancel.check_or(|| Error::Canceled)?;
     if k < steps {
-        let low = load_low(state)?;
-        use_low(&low, state)?;
+        let low = match load_low(state) {
+            Ok(expert) => expert,
+            Err(err) => {
+                let _ = evict();
+                return Err(err);
+            }
+        };
+        if cancel.is_cancelled() {
+            drop(low);
+            let _ = evict();
+            return Err(Error::Canceled);
+        }
+        let use_res = use_low(&low, state);
         drop(low);
+        if let Err(err) = use_res {
+            let _ = evict();
+            return Err(err);
+        }
         evict()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod swap_cancel_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    struct SwapWitness<'a> {
+        live: &'a Cell<usize>,
+        peak: &'a Cell<usize>,
+        log: &'a RefCell<Vec<&'static str>>,
+        drop_tag: &'static str,
+    }
+    impl<'a> SwapWitness<'a> {
+        fn new(
+            live: &'a Cell<usize>,
+            peak: &'a Cell<usize>,
+            log: &'a RefCell<Vec<&'static str>>,
+            born_tag: &'static str,
+            drop_tag: &'static str,
+        ) -> Self {
+            let now = live.get() + 1;
+            live.set(now);
+            if now > peak.get() {
+                peak.set(now);
+            }
+            log.borrow_mut().push(born_tag);
+            Self {
+                live,
+                peak,
+                log,
+                drop_tag,
+            }
+        }
+    }
+    impl Drop for SwapWitness<'_> {
+        fn drop(&mut self) {
+            self.live.set(self.live.get() - 1);
+            self.log.borrow_mut().push(self.drop_tag);
+            let _ = self.peak.get();
+        }
+    }
+
+    #[test]
+    fn mlx_staged_expert_swap_cancels_mid_swap_releases_state_and_subsequent_request_recovers() {
+        let live = Cell::new(0usize);
+        let peak = Cell::new(0usize);
+        let log = RefCell::new(Vec::<&'static str>::new());
+
+        // Case 1: cancel arrives mid-load of the replacement low expert.
+        let cancel1 = CancelFlag::new();
+        let mut st = ();
+        let err = staged_expert_swap_cancelable(
+            3,
+            8,
+            &cancel1,
+            &mut st,
+            |_| {
+                Ok(SwapWitness::new(
+                    &live,
+                    &peak,
+                    &log,
+                    "load-high",
+                    "drop-high",
+                ))
+            },
+            |_, _| {
+                log.borrow_mut().push("use-high");
+                Ok(())
+            },
+            |_| {
+                let _partial =
+                    SwapWitness::new(&live, &peak, &log, "partial-low", "drop-partial-low");
+                cancel1.cancel();
+                Err::<SwapWitness<'_>, _>(Error::Canceled)
+            },
+            |_, _| panic!("use_low must not run after cancelled load_low"),
+            || {
+                log.borrow_mut().push("evict");
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Canceled));
+        assert_eq!(
+            live.get(),
+            0,
+            "all partial expert state must drop on cancel"
+        );
+        assert_eq!(peak.get(), 1, "experts must never be co-resident");
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "load-high",
+                "use-high",
+                "drop-high",
+                "evict",
+                "partial-low",
+                "drop-partial-low",
+                "evict",
+            ]
+        );
+
+        // Case 2: cancel arrives right after load_low returns -> low drops and evict runs.
+        log.borrow_mut().clear();
+        let cancel2 = CancelFlag::new();
+        let err2 = staged_expert_swap_cancelable(
+            3,
+            8,
+            &cancel2,
+            &mut st,
+            |_| {
+                Ok(SwapWitness::new(
+                    &live,
+                    &peak,
+                    &log,
+                    "load-high",
+                    "drop-high",
+                ))
+            },
+            |_, _| Ok(()),
+            |_| {
+                let w = SwapWitness::new(&live, &peak, &log, "load-low", "drop-low");
+                cancel2.cancel();
+                Ok(w)
+            },
+            |_, _| panic!("use_low must not run after post-load cancel"),
+            || {
+                log.borrow_mut().push("evict");
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err2, Error::Canceled));
+        assert_eq!(live.get(), 0);
+        assert_eq!(peak.get(), 1);
+        assert_eq!(log.borrow().last(), Some(&"evict"));
+
+        // Case 3: subsequent request with fresh CancelFlag runs cleanly end-to-end.
+        log.borrow_mut().clear();
+        let fresh = CancelFlag::new();
+        staged_expert_swap_cancelable(
+            3,
+            8,
+            &fresh,
+            &mut st,
+            |_| {
+                Ok(SwapWitness::new(
+                    &live,
+                    &peak,
+                    &log,
+                    "load-high",
+                    "drop-high",
+                ))
+            },
+            |_, _| {
+                log.borrow_mut().push("use-high");
+                Ok(())
+            },
+            |_| Ok(SwapWitness::new(&live, &peak, &log, "load-low", "drop-low")),
+            |_, _| {
+                log.borrow_mut().push("use-low");
+                Ok(())
+            },
+            || {
+                log.borrow_mut().push("evict");
+                Ok(())
+            },
+        )
+        .expect("subsequent request after cancelled swap must succeed");
+        assert_eq!(live.get(), 0);
+        assert_eq!(peak.get(), 1);
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "load-high",
+                "use-high",
+                "drop-high",
+                "evict",
+                "load-low",
+                "use-low",
+                "drop-low",
+                "evict",
+            ]
+        );
+    }
+
+    #[test]
+    fn mlx_curated_slot_releases_newly_loaded_expert_on_post_load_cancel_and_recovers() {
+        let live = Cell::new(0usize);
+        let peak = Cell::new(0usize);
+        let log = RefCell::new(Vec::<&'static str>::new());
+        let mut active: Option<(MoeExpert, SwapWitness<'_>)> = None;
+
+        let cancel = CancelFlag::new();
+        let release = |w: SwapWitness<'_>| {
+            drop(w);
+            log.borrow_mut().push("release");
+        };
+        select_curated_expert(&mut active, MoeExpert::High, &cancel, release, |_| {
+            Ok(SwapWitness::new(
+                &live,
+                &peak,
+                &log,
+                "load-high",
+                "drop-high",
+            ))
+        })
+        .unwrap();
+
+        // Cancel arrives right after Low finishes loading -> Low MUST be released and slot left None!
+        let err = select_curated_expert(&mut active, MoeExpert::Low, &cancel, release, |_| {
+            let w = SwapWitness::new(&live, &peak, &log, "load-low", "drop-low");
+            cancel.cancel();
+            Ok(w)
+        })
+        .err();
+        assert!(matches!(err, Some(Error::Canceled)));
+        assert!(
+            active.is_none(),
+            "post-load cancel must not retain cancelled expert"
+        );
+        assert_eq!(live.get(), 0);
+        assert_eq!(peak.get(), 1);
+
+        // Subsequent request with fresh CancelFlag loads cleanly into the same slot.
+        let fresh = CancelFlag::new();
+        select_curated_expert(&mut active, MoeExpert::Low, &fresh, release, |_| {
+            Ok(SwapWitness::new(
+                &live,
+                &peak,
+                &log,
+                "load-low-2",
+                "drop-low-2",
+            ))
+        })
+        .unwrap();
+        assert_eq!(active.as_ref().map(|(k, _)| *k), Some(MoeExpert::Low));
+        drop(active);
+        assert_eq!(live.get(), 0);
+    }
 }

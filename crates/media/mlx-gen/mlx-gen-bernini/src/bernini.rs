@@ -1046,19 +1046,29 @@ impl Bernini {
         // renderer `Progress::Step` — which fires only once BOTH ~28 GB experts are resident
         // (sc-22738).
         on_progress(Progress::Loading(LoadPhase::Renderer));
-        let (low_dit, low_stream) =
-            self.load_expert("low_noise_model.safetensors", window.is_some(), attn_budget)?;
-        if req.cancel.is_cancelled() {
-            return Err(Error::Canceled);
-        }
-        let (high_dit, high_stream) = self.load_expert(
-            "high_noise_model.safetensors",
-            window.is_some(),
-            attn_budget,
-        )?;
-        if req.cancel.is_cancelled() {
-            return Err(Error::Canceled);
-        }
+        let _denoise_cleanup =
+            mlx_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(clear_cache);
+        let ((low_dit, low_stream), (high_dit, high_stream)) =
+            crate::pipeline::stage_dual_experts_cancelable(
+                &req.cancel,
+                || {
+                    self.load_expert(
+                        "low_noise_model.safetensors",
+                        window.is_some(),
+                        attn_budget,
+                        &req.cancel,
+                    )
+                },
+                || {
+                    self.load_expert(
+                        "high_noise_model.safetensors",
+                        window.is_some(),
+                        attn_budget,
+                        &req.cancel,
+                    )
+                },
+                clear_cache,
+            )?;
         let streams4 = [
             &renderer_streams[0],
             &renderer_streams[1],
@@ -1069,10 +1079,12 @@ impl Bernini {
             Trunk::for_load(&low_dit, low_stream.as_ref(), plan.as_ref(), &req.cancel),
             streams4,
         )?;
+        req.cancel.check_or(|| Error::Canceled)?;
         let high = BVitExpert::build(
             Trunk::for_load(&high_dit, high_stream.as_ref(), plan.as_ref(), &req.cancel),
             streams4,
         )?;
+        req.cancel.check_or(|| Error::Canceled)?;
         let pf = PackedForward::new(
             cfg.dim / cfg.num_heads,
             cfg.out_dim,
@@ -1144,16 +1156,21 @@ impl Bernini {
         name: &str,
         windowed: bool,
         attn_budget: mlx_gen::attention::AttentionBudget,
+        cancel: &mlx_gen::CancelFlag,
     ) -> Result<(WanTransformer, Option<WanBlockStream>)> {
+        let guard = mlx_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(clear_cache);
+        cancel.check_or(|| Error::Canceled)?;
         let cfg = &self.config;
         let path = self.root.join(name);
-        let w = Weights::from_file(&path)?;
+        let w = Weights::from_file_cancelable(&path, cancel)?;
+        cancel.check_or(|| Error::Canceled)?;
         mlx_gen::video_execution::policy(
             "bernini_expert_weights",
             crate::pipeline::expert_weight_policy(cfg, self.quant),
         );
-        if windowed {
+        let loaded = if windowed {
             let dit = WanTransformer::from_weights_deferred(&w, cfg)?;
+            cancel.check_or(|| Error::Canceled)?;
             // No adapters can reach here (`supports_lora: false`), and the stream refuses an
             // adapted load anyway -- Wan MERGES deltas at load, so a streamed block re-read from
             // the snapshot would silently carry none of them.
@@ -1165,15 +1182,20 @@ impl Bernini {
                 stream.set_quant_bits(q.bits());
             }
             stream.set_attention_budget(attn_budget);
-            Ok((dit, Some(stream)))
+            (dit, Some(stream))
         } else {
             let mut dit = WanTransformer::from_weights(&w, cfg)?;
+            drop(w);
+            cancel.check_or(|| Error::Canceled)?;
             if let Some(q) = self.quant {
                 dit.quantize(q.bits(), None)?;
+                cancel.check_or(|| Error::Canceled)?;
             }
             dit.set_attention_budget(attn_budget);
-            Ok((dit, None))
-        }
+            (dit, None)
+        };
+        guard.commit();
+        Ok(loaded)
     }
 
     /// Stage 4: the z16 VAE decode → one image, or a video.
