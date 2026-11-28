@@ -40,7 +40,7 @@ def case_manifest(row: dict) -> dict:
     return found[0]
 
 # Exact existing registered FQNs. N/A is source applicability, never a successful
-# zero-dispatch stage. The reference owner is absent from all seventeen callers.
+# zero-dispatch stage. The reference owner is absent from the registered callers.
 _CASES = {
     'z_image_bounded_acceleration_acceptance': ('z_image_turbo', 'ordinary', True, True, False),
     'qwen21_bounded_acceleration_acceptance': ('qwen_image_2_1', 'ordinary', True, True, True),
@@ -83,7 +83,7 @@ _WITNESSES = {
 def spec(row: dict) -> dict:
     key = row.get('fqn', '').split('::')[-1]
     if key not in _CASES or not row.get('package', '').startswith('candle-gen-') or 'krea' in row['package']:
-        raise ValueError('comparison is limited to the seventeen exact non-Krea training cases')
+        raise ValueError('comparison is limited to exact registered non-Krea training cases')
     model, cadence, e1, e3, e4 = _CASES[key]
     provider = case_manifest(row)
     if provider['model_id'] != model:

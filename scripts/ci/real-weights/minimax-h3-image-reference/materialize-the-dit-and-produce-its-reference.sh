@@ -2,7 +2,7 @@
 # Runs only on a reference cache miss.
 #
 # Runs after the image VAE step in the same job, so the snapshot path, the pinned
-# huggingface-hub install and the reviewed Mage reference venv already exist.
+# huggingface-hub install and the reviewed H3-Image reference venv already exist.
 # 1. Materialize `transformer_diffusers/` + `tokenizer/` of MiniMaxAI/MiniMax-H3-Image @492fd8c4
 #    (the `minimax-h3-image-dit` row, ~66 GB) into the same snapshot. Neither producer reads
 #    MiniMax-H3's text encoder or vision tower (the DiT context is seeded noise); the MLX gate job
@@ -22,5 +22,5 @@ for attempt in 1 2 3; do
   sleep 30
 done
 reference_dir="$GITHUB_WORKSPACE/minimax-h3-image-vae-reference"
-"$RUNNER_TEMP/mage-reference/bin/python" -I crates/media/mlx-gen/tools/dump_minimax_h3_image_dit_real.py --out "$reference_dir/dit-reference.safetensors"
-"$RUNNER_TEMP/mage-reference/bin/python" -I crates/media/mlx-gen/tools/dump_minimax_h3_image_edit_real.py --out "$reference_dir/edit-reference.safetensors"
+"$RUNNER_TEMP/h3-image-reference/bin/python" -I crates/media/mlx-gen/tools/dump_minimax_h3_image_dit_real.py --out "$reference_dir/dit-reference.safetensors"
+"$RUNNER_TEMP/h3-image-reference/bin/python" -I crates/media/mlx-gen/tools/dump_minimax_h3_image_edit_real.py --out "$reference_dir/edit-reference.safetensors"

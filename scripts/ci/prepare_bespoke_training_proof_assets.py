@@ -44,9 +44,6 @@ MANIFEST_KEYS = manifest_keys(BESPOKE_TRAINING_PROOFS)
 
 REQUIRED_FILES = {
     "ANIMA_TRAIN_SNAPSHOT": ("diffusion_models/anima-base-v1.0.safetensors", "text_encoders/qwen_3_06b_base.safetensors", "vae/qwen_image_vae.safetensors"),
-    "MAGE_BASE_TRAIN_SNAPSHOT": ("transformer/config.json", "transformer/diffusion_pytorch_model.safetensors"),
-    "MAGE_TRAIN_TEXT_ENCODER": ("config.json", "tokenizer.json"),
-    "MAGE_TRAIN_VAE": ("config.json", "diffusion_pytorch_model.safetensors"),
     "MOSS_BASE_SNAPSHOT": ("transformer/config.json", "transformer/diffusion_pytorch_model.safetensors.index.json"),
     "MOSS_SHARED_SNAPSHOT": ("text_encoder/config.json", "tokenizer/tokenizer.json", "vae/config.json"),
     "FLUX3_BASE_PACKAGE_DIR": ("config.json", "model.safetensors", "ae.safetensors"),

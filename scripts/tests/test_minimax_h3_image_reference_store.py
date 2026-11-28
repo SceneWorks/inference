@@ -1,10 +1,13 @@
 """The MiniMax-H3-Image reference job uses a runner-local, branch-independent store."""
 
 import contextlib
+import hashlib
 import io
 import json
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,6 +31,25 @@ def key(char: str) -> str:
 class ReferenceJobPolicyTests(unittest.TestCase):
     def setUp(self) -> None:
         self.steps = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"][JOB]["steps"]
+
+    def test_reference_cache_key_hashes_the_oracle_lock(self) -> None:
+        step = next(step for step in self.steps if step.get("id") == "key")
+        launcher, script = step["run"].split()
+        self.assertEqual(launcher, "source")
+        source = (ROOT / script).read_text(encoding="utf-8")
+        command, embedded = source.split("<<'PY'\n", 1)
+        self.assertIn("python3.12 -I -", command)
+        salt = command.split("salt=", 1)[1].splitlines()[0]
+        program = embedded.split("\nPY\n", 1)[0]
+        result = subprocess.run(
+            [sys.executable, "-I", "-", salt, str(Path(script).parent)],
+            cwd=ROOT, input=program, encoding="utf-8", capture_output=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout.strip(), r"^h3img-ref-v1-[a-f0-9]{64}$")
+        lock = "tests/fixtures/reference-python/requirements-oracles.txt"
+        sha256 = hashlib.sha256((ROOT / lock).read_bytes()).hexdigest()
+        self.assertIn(f"  {lock}: {sha256}", result.stderr.splitlines())
 
     def test_job_does_not_use_actions_cache(self) -> None:
         # actions/cache is branch-scoped: a new story branch never restores a sibling's entry.

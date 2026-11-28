@@ -339,9 +339,9 @@ class RealWorkspaceTests(unittest.TestCase):
             "mlx-gen-kolors", "mlx-gen-mochi", "mlx-gen-pulid", "mlx-gen-sd3", "mlx-gen-supra2", "mlx-gen-svd",
             "mlx-gen-catalog", "mlx-gen-ios-catalog",
             # Independent tests that conservatively read their containing MLX source tree.
-            "mlx-gen-ltx", "mlx-gen-mage", "mlx-gen-sensenova", "mlx-gen-wan",
+            "mlx-gen-ltx", "mlx-gen-sensenova", "mlx-gen-wan",
         })
-        for reader in ("mlx-gen-ltx", "mlx-gen-mage", "mlx-gen-sensenova", "mlx-gen-wan"):
+        for reader in ("mlx-gen-ltx", "mlx-gen-sensenova", "mlx-gen-wan"):
             self.assertIn("crates/media/mlx-gen", self.test_reads[reader])
             self.assertNotIn("crates/media/mlx-gen", self.lib_reads[reader])
         self.assertTrue({"runtime-macos", "runtime-ios", "ios-smoke"}.issubset(affected))

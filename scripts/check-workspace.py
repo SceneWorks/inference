@@ -14,7 +14,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_MEMBER_COUNT = 137
+EXPECTED_MEMBER_COUNT = 131
 INTERNAL_PACKAGES = {
     "sceneworks-gen-cv",
     "candle-audio",
@@ -438,8 +438,8 @@ CROSS_BACKEND_GEOMETRY_EXEMPTIONS: dict[tuple[str, str], str] = {
         "satisfy the mlx handshake — the same reasoning as flux2's CALIBRATION_FINGERPRINT above."
     ),
     ("qwen-image-2-1", "MEMORY_CALIBRATION_FINGERPRINT"): (
-        "a calibration identity, per-backend by construction — the same reason as lens's entry "
-        "below. Neither value names a measured campaign yet: sc-24112 publishes a DERIVED memory "
+        "a calibration identity, per-backend by construction. Neither value names a measured "
+        "campaign yet: sc-24112 publishes a derived memory "
         "model on both backends, and the two derivations are genuinely different quantities (each "
         "prices its components at the width ITS loader materializes them at). Letting the two "
         "share one fingerprint would let a record built against one backend satisfy the other's "

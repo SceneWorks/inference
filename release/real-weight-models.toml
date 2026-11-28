@@ -2377,8 +2377,7 @@ unwired_reason = "sc-15528 landed the Bernini ladder mechanism; the real-weight 
 # `MINIMAX_H3_VIDEO_VAE_ENCODE_REFERENCE` (~5.7 MB, sc-19445) and `MINIMAX_H3_TE_REFERENCE`
 # (~226 KB, sc-19438) each point at a file an operator PRODUCES from the snapshot with a
 # `crates/media/mlx-gen/tools/dump_minimax_h3_*_real.py` script. Listing them would claim the pin
-# describes bytes no revision can. They live in the `mlx-minimax-h3` job instead, the way
-# `MAGE_ORACLE_SEED_DIR` lives only in `mlx-media` — recorded here so a census reader finds them.
+# describes bytes no revision can. The `mlx-minimax-h3` job records these operator inputs.
 #
 # THE TWO HEAVY COMPONENTS ARE NOT IN THIS ROW, AND THAT IS STILL THE RIGHT SHAPE. Adding
 # `transformer/*` or `text_encoder/*` here would multiply the cost of the row EVERY H3 lane fetches

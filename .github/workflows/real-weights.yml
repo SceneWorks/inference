@@ -959,11 +959,6 @@ jobs:
           if-no-files-found: warn
           path: ${{ runner.temp }}/chroma-ladder-*.log
 
-  # SC-15507: a narrow, independently dispatchable acceptance lane for the request-scoped
-  # MLX lifecycle. The broader `media` profile also runs this test, but it requires the complete
-  # frozen-Torch Mage oracle bundle before reaching it. This lane intentionally needs only the
-  # immutable Mage snapshot consumed by the lifecycle test itself, so an unrelated oracle-cache
-  # miss cannot suppress the real-Apple seam gate.
   mlx-sana-drift-ceiling:
     needs: validate-selection
     defaults:
@@ -1666,9 +1661,6 @@ jobs:
     timeout-minutes: 120
     env:
       ZIMAGE_SNAPSHOT: ${{ vars.ZIMAGE_SNAPSHOT }}
-      # Operator-provisioned, runner-local bundle required on an exact cache miss. This keeps the
-      # multi-hour frozen-Torch CPU producer out of the shared Actions queue; the normal fail-closed
-      # verification below must accept every file before the bundle can be cached or consumed.
       # Explicit operator-provided models root for the mlx-gen real-weight resolvers that resolve a
       # repo-keyed snapshot (sc-13755); inference never self-fetches or derives a cache location.
       MLX_GEN_MODELS_ROOT: ${{ vars.MLX_GEN_MODELS_ROOT }}
@@ -2084,18 +2076,14 @@ jobs:
           path: crates/media/mlx-gen/tools/golden/pid/runb_*.safetensors
           if-no-files-found: error
 
-  # sc-8446 (epic 8431) — the FIRST real-weight video lane. Kept a separate job from `mlx-media`
-  # because that one is entirely Mage-Flow oracle machinery (a pinned reference Python, a
-  # multi-GB golden cache, an operator seed dir) that a video smoke needs none of, and because a 20 GB
-  # tier fetch should be able to fail without taking the image lane's oracle work with it.
+  # sc-8446 (epic 8431) — the first real-weight video lane, with its own 20 GB tier fetch.
   mlx-krea-realtime:
     needs: validate-selection
     defaults:
       run:
         shell: python3.12 -I scripts/ci/inference_metal_launcher.py --wait-seconds 7200 -- /bin/bash -e {0}
     name: MLX Krea Realtime video real weights
-    # `krea-realtime` is selectable on its own so the 20 GB tier fetch does not require running the
-    # Mage-oracle job that shares the `media` profile. `krea-kv-cache` runs only the two count-pinned
+    # `krea-realtime` selects the video lane independently. `krea-kv-cache` runs only the two count-pinned
     # KV acceptance tests below, so an unrelated blanket e2e or LoRA failure cannot hide their
     # verdict (sc-17894).
     if: inputs.profile == 'all' || inputs.profile == 'media' || inputs.profile == 'krea-realtime' || inputs.profile == 'krea-kv-cache'
@@ -2523,8 +2511,7 @@ jobs:
       run:
         shell: python3.12 -I scripts/ci/inference_metal_launcher.py --wait-seconds 9000 -- /bin/bash -e {0}
     name: MLX MiniMax-H3 real weights
-    # Selectable on its own so the 70.21 GB fetch does not require running the Mage-oracle job that
-    # shares the `media` profile — the same split `krea-realtime` gets, for the same reason.
+    # Selectable independently of the remaining `media` jobs.
     if: inputs.profile == 'all' || inputs.profile == 'media' || inputs.profile == 'minimax-h3'
     runs-on: [self-hosted, macOS, ARM64, rw-mage]
     # 60 -> 150 (sc-19438). The 60 was sized for an 11.638 GB first transfer plus nine gates; this
@@ -2694,8 +2681,7 @@ jobs:
       #   MINIMAX_H3_SNAPSHOT=<root> python3 crates/media/mlx-gen/tools/dump_minimax_h3_video_vae_real.py \
       #     --out ~/minimax-h3-real-vae-reference.safetensors
       # then set the repository variable to `~/minimax-h3-real-vae-reference.safetensors` (the leading
-      # `~/` is resolved per-runner above). EVERY box carrying `rw-mage` needs its own copy, exactly
-      # as this file's header says of the Mage oracle bundle.
+      # `~/` is resolved per-runner above). Every box carrying `rw-mage` needs its own copy.
       - name: Require the operator-provisioned diffusers VAE reference
         run: source scripts/ci/real-weights/mlx-minimax-h3/require-the-operator-provisioned-diffusers-vae-reference.sh
       # THIS LANE'S MEMORY PEAK, and the reason the job header carries a memory budget at all. The
