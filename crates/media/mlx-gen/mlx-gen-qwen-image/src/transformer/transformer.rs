@@ -14,6 +14,8 @@ use mlx_rs::Array;
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
 use mlx_gen::array::host_i32;
 use mlx_gen::attention::AttentionPlan;
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 
@@ -535,7 +537,7 @@ impl QwenTransformer {
                         }
                         Ok((encoder, hidden))
                     },
-                    |(encoder, hidden)| Ok(mlx_rs::transforms::eval([encoder, hidden])?),
+                    |(encoder, hidden)| MlxExecPolicy::new().materialize_all([encoder, hidden]),
                 )?
             }
         };

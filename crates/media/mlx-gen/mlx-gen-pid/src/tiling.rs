@@ -35,9 +35,10 @@
 //!   stack.
 
 use mlx_rs::ops::{divide, multiply, split_sections};
-use mlx_rs::transforms::eval;
 use mlx_rs::Array;
 
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::vae_tiling::accumulate_along_axis;
 use mlx_gen::Result;
 
@@ -319,10 +320,11 @@ fn feathered_assembly(
             }
             // Materialize so this tile's activations (and prior graph) are freed before the next
             // tile, and so each Metal command buffer stays short (watchdog).
+            let policy = MlxExecPolicy::new();
             match (row_acc.as_ref(), acc.as_ref()) {
-                (Some(r), Some(a)) => eval([r, a])?,
-                (Some(r), None) => eval([r])?,
-                (None, Some(a)) => eval([a])?,
+                (Some(r), Some(a)) => policy.materialize_all([r, a])?,
+                (Some(r), None) => policy.materialize(r)?,
+                (None, Some(a)) => policy.materialize(a)?,
                 (None, None) => {}
             }
         }
@@ -461,7 +463,8 @@ mod tests {
                 Some(a) => add(&a, &wp)?,
                 None => wp,
             });
-            eval([acc.as_ref().unwrap(), wsum.as_ref().unwrap()])?;
+            MlxExecPolicy::new()
+                .materialize_all([acc.as_ref().unwrap(), wsum.as_ref().unwrap()])?;
         }
         Ok(divide(acc.expect("≥1 tile"), wsum.expect("≥1 tile"))?)
     }

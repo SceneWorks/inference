@@ -10,6 +10,8 @@ use mlx_rs::{Array, Dtype};
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
 use mlx_gen::array::scalar;
 use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionOp, AttnMask};
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::nn::{gelu_exact, group_norm};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
@@ -378,7 +380,7 @@ impl TransformerBlock {
     }
 
     pub(crate) fn materialize_weights(&self) -> Result<()> {
-        mlx_rs::transforms::eval([
+        MlxExecPolicy::new().materialize_all([
             &self.norm1_w,
             &self.norm1_b,
             &self.norm2_w,
@@ -575,7 +577,7 @@ impl TransformerBlock {
         // graph is exactly the historical one.
         let barrier = |x: &Array| -> Result<()> {
             if mlx_gen::ios_quantum::enabled() {
-                x.eval()?;
+                MlxExecPolicy::new().materialize(x)?;
             }
             Ok(())
         };
@@ -752,7 +754,7 @@ impl Transformer2D {
     }
 
     pub(crate) fn materialize_weights(&self) -> Result<()> {
-        mlx_rs::transforms::eval([&self.norm_w, &self.norm_b])?;
+        MlxExecPolicy::new().materialize_all([&self.norm_w, &self.norm_b])?;
         self.proj_in.materialize_weights()?;
         for block in &self.blocks {
             block.materialize_weights()?;
@@ -1156,7 +1158,7 @@ impl Transformer2D {
                 }
                 Ok(y)
             },
-            |y| Ok(mlx_rs::transforms::eval([y])?),
+            |y| MlxExecPolicy::new().materialize(y),
         )
     }
 

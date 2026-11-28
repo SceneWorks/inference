@@ -25,6 +25,8 @@ use std::path::Path;
 
 use gen_core_family::sdxl_ldm::SdxlComponent as SdxlLdmComponent;
 use mlx_gen::array::scalar;
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::gen_core::sampling::{vp_capture_plan, VpCapturePlan};
 use mlx_gen_pid::{resolve_pid_decoder_at_sigma, PidDecoder, PidEngine};
 
@@ -542,7 +544,7 @@ impl SdxlHeavyOwned {
         if shed {
             // Materialize before the release: a lazy token graph still references the encoder's
             // weights, and dropping it first would free nothing.
-            tokens.eval()?;
+            MlxExecPolicy::new().materialize(&tokens)?;
             *slot = None;
             drop(slot);
             mlx_gen::residency::drain_allocator_cache();
@@ -1466,13 +1468,13 @@ impl Sdxl {
                 run.encode(|| encode_conditioning_windows(&text.0, &text.1, &request.tokens))
             },
             |enc| match enc {
-                Some(enc) => Ok(mlx_rs::transforms::eval([&enc.0, &enc.1])?),
+                Some(enc) => MlxExecPolicy::new().materialize_all([&enc.0, &enc.1]),
                 None => Ok(()),
             },
             |heavy_owned: &SdxlHeavyOwned, enc, on_progress| {
                 self.denoise_phase_planned(&request, Some(&run), heavy_owned, enc, on_progress)
             },
-            |(finals, _pid): &SdxlDenoised| Ok(mlx_rs::transforms::eval(finals.iter())?),
+            |(finals, _pid): &SdxlDenoised| MlxExecPolicy::new().materialize_all(finals.iter()),
             |view: SdxlDecodeView<'_>, denoised: SdxlDenoised, on_progress| {
                 let output = run.decode_phase(|| {
                     decode_phase(
@@ -1511,7 +1513,7 @@ impl Sdxl {
                                latent: &mlx_rs::Array,
                                pid: Option<&dyn LatentDecoder>|
              -> Result<()> {
-                latent.eval()?;
+                MlxExecPolicy::new().materialize(latent)?;
                 let dense =
                     crate::pipeline::decode_image_tiled(vae, latent, pid, None, Some(&req.cancel))?;
                 let tiled = crate::pipeline::decode_image_tiled(
@@ -1574,7 +1576,7 @@ impl Sdxl {
             // only) — MLX is lazy, so an un-evaluated output keeps the encoders referenced through the
             // graph and the drop would free nothing (cf. Wan's `encode_text_staged`).
             |enc| match enc {
-                Some(enc) => Ok(mlx_rs::transforms::eval([&enc.0, &enc.1])?),
+                Some(enc) => MlxExecPolicy::new().materialize_all([&enc.0, &enc.1]),
                 None => Ok(()),
             },
             // ── Phase B (denoise): the heavy render components (U-Net + control/IP + VAE + PiD) run
@@ -1587,7 +1589,7 @@ impl Sdxl {
             // Materialize every final latent while the U-Net is still alive: MLX is lazy, so an
             // un-evaluated latent keeps the whole denoise graph — and through it the U-Net — referenced,
             // and the shed below would free nothing.
-            |(finals, _pid): &SdxlDenoised| Ok(mlx_rs::transforms::eval(finals.iter())?),
+            |(finals, _pid): &SdxlDenoised| MlxExecPolicy::new().materialize_all(finals.iter()),
             // ── Phase C (decode): on a staged request the U-Net, control branches and IP encoder
             // have been dropped (`StagedHeavy::shed_dit`) and the cache cleared before this runs; a
             // resident request decodes against the warm bundle exactly as before.

@@ -276,7 +276,10 @@ impl DecodeCapture {
 }
 
 fn host_eval(array: &Array) -> Result<(), String> {
-    array.eval().map_err(|e| e.to_string())
+    use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+    mlx_layers::exec_policy::MlxExecPolicy::new()
+        .materialize(array)
+        .map_err(|e| e.to_string())
 }
 
 /// Prefill `tokens[..N-1]` at offset 0, then decode `tokens[N-1]` at offset `N-1` with the query

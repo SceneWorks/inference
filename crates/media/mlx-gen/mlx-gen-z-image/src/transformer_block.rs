@@ -15,6 +15,8 @@ use crate::feed_forward::FeedForward;
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
 use mlx_gen::array::scalar;
 use mlx_gen::attention::AttentionPlan;
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
 
@@ -46,7 +48,7 @@ fn retained_gated(args: (&Array, &Array, &Array)) -> std::result::Result<Array, 
 #[doc(hidden)]
 pub fn exercise_retained_compile_inventory(input: &Array) -> Result<()> {
     let output = retained_gated((input, input, input))?;
-    output.eval()?;
+    MlxExecPolicy::new().materialize(&output)?;
     drop(output);
     Ok(())
 }

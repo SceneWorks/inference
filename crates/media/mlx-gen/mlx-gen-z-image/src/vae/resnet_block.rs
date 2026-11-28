@@ -170,7 +170,10 @@ impl ResnetBlock2D {
             None => x,
         };
         let out = add(&residual, &h)?;
-        out.eval()?;
+        {
+            use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+            mlx_gen::exec_policy::MlxExecPolicy::new().materialize(&out)?;
+        }
         if mlx_gen::ios_quantum::enabled() {
             mlx_gen::ios_quantum::finish(self.labels.stage, &[&out])?;
         }

@@ -1910,7 +1910,7 @@ fn stochastic_decision_preserves_the_target_distribution_chi_square() {
     };
     // Rows: position 0 (the draft's) and the bonus row (uniform, irrelevant to token 0).
     let logits = rows(&[&p_logits, &[0.0; 5]]);
-    eval([&logits]).unwrap();
+    MlxExecPolicy::new().materialize(&logits).unwrap();
     let q: Vec<(i32, f32)> = vec![(0, 0.4), (1, 0.1), (2, 0.2), (3, 0.1), (4, 0.2)];
     let draw = |u: f32| {
         let mut target = u;

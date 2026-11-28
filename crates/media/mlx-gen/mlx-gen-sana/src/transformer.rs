@@ -47,6 +47,8 @@ use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::array::scalar;
 use mlx_gen::attention::{slice_axis, AttentionBudget, AttentionOp, AttnMask};
 use mlx_gen::block_residency::BlockPlan;
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::nn::{conv2d_general, gelu_tanh, silu, timestep_sincos};
 use mlx_gen::qkv::{FusedQkvProjection, QkvPart};
 use mlx_gen::weights::Weights;
@@ -456,7 +458,7 @@ impl CrossAttn {
                 let len = block.min(n - start);
                 let out = attend(&slice_axis(&qf, 2, start, len)?)?;
                 if budget.eval_per_chunk() {
-                    mlx_rs::transforms::eval([&out])?;
+                    MlxExecPolicy::new().materialize(&out)?;
                 }
                 outs.push(out);
                 start += len;
@@ -1218,7 +1220,7 @@ impl SanaTransformer {
                 }
                 Ok(cur)
             },
-            |state| Ok(mlx_rs::transforms::eval([state])?),
+            |state| MlxExecPolicy::new().materialize(state),
         )
     }
 }

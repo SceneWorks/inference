@@ -10,6 +10,8 @@ use mlx_rs::Array;
 
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
 use mlx_gen::attention::AttentionPlan;
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::nn::silu;
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
@@ -61,16 +63,17 @@ fn with_retained_block_glue<T>(
 /// Exercise every retained handle owned by the Qwen block once for the release memory audit.
 #[doc(hidden)]
 pub fn exercise_retained_compile_inventory(input: &Array) -> Result<()> {
+    let policy = MlxExecPolicy::new();
     let output = with_retained_block_glue(|compiled| {
         compiled.modulate.call(SITE_MODULATE, (input, input, input))
     })?;
-    output.eval()?;
+    policy.materialize(&output)?;
     drop(output);
 
     let output = with_retained_block_glue(|compiled| {
         compiled.gated.call(SITE_GATED, (input, input, input))
     })?;
-    output.eval()?;
+    policy.materialize(&output)?;
     drop(output);
     Ok(())
 }

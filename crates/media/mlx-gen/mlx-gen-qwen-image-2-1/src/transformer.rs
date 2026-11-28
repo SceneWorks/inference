@@ -34,6 +34,9 @@ use std::rc::Rc;
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
 use mlx_gen::array::scalar;
 use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+use mlx_gen::mlp::SwiGluMlp;
 use mlx_gen::nn::{gelu_tanh, rope_sincos_from_ids, silu, timestep_sincos};
 use mlx_gen::train::lora::{LoraParams, TrainAdapter};
 use mlx_gen::weights::Weights;
@@ -403,27 +406,22 @@ impl AdaptableHost for Attention {
 }
 
 #[derive(Clone)]
-struct FeedForward {
-    gate_layer: AdaptableLinear,
-    proj: AdaptableLinear,
-    out: AdaptableLinear,
-}
+struct FeedForward(SwiGluMlp);
 
 impl FeedForward {
     fn from_weights(w: &Weights, prefix: &str) -> Result<Self> {
         let lin =
             |name: &str| mlx_gen::quant::lin(w, &format!("{prefix}.{name}"), false, GROUP_SIZE);
-        Ok(Self {
-            gate_layer: lin("gate_layer")?,
-            proj: lin("proj")?,
-            out: lin("out")?,
-        })
+        Ok(Self(SwiGluMlp::new(
+            lin("gate_layer")?,
+            lin("proj")?,
+            lin("out")?,
+        )))
     }
 
     /// `out(silu(gate(x)) · proj(x))`.
     fn forward(&self, x: &Array) -> Result<Array> {
-        let gated = multiply(&silu(&self.gate_layer.forward(x)?)?, &self.proj.forward(x)?)?;
-        self.out.forward(&gated)
+        self.0.forward(x)
     }
 }
 
@@ -431,10 +429,11 @@ impl FeedForward {
 /// stream has no `txt_mlp`.
 impl AdaptableHost for FeedForward {
     fn adaptable_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableLinear> {
+        let [gate, up, down] = self.0.projections_mut();
         match path {
-            ["gate_layer"] => Some(&mut self.gate_layer),
-            ["proj"] => Some(&mut self.proj),
-            ["out"] => Some(&mut self.out),
+            ["gate_layer"] => Some(gate),
+            ["proj"] => Some(up),
+            ["out"] => Some(down),
             _ => None,
         }
     }
@@ -588,12 +587,10 @@ impl Block {
         let h = scale_residual(&layer_norm(&x, None, None, self.eps)?, &m.scale2)?;
         #[cfg(test)]
         if index == 0 && crate::q4_diagnostic::capture_enabled() {
-            crate::q4_diagnostic::capture_linear("img_mlp.gate_layer", &self.mlp.gate_layer, &h)?;
-            let gated = multiply(
-                &silu(&self.mlp.gate_layer.forward(&h)?)?,
-                &self.mlp.proj.forward(&h)?,
-            )?;
-            crate::q4_diagnostic::capture_linear("img_mlp.out", &self.mlp.out, &gated)?;
+            let [gate_layer, proj, out] = self.mlp.0.projections();
+            crate::q4_diagnostic::capture_linear("img_mlp.gate_layer", gate_layer, &h)?;
+            let gated = multiply(&silu(&gate_layer.forward(&h)?)?, &proj.forward(&h)?)?;
+            crate::q4_diagnostic::capture_linear("img_mlp.out", out, &gated)?;
         }
         let f = self.mlp.forward(&h)?;
         trace.push(format!("block_{index}_mlp"), &f)?;
@@ -893,11 +890,9 @@ impl QwenImage21Transformer {
                     &block.attn.to_k,
                     &block.attn.to_v,
                     &block.attn.to_out,
-                    &block.mlp.gate_layer,
-                    &block.mlp.proj,
-                    &block.mlp.out,
                 ]
-                .iter()
+                .into_iter()
+                .chain(block.mlp.0.projections())
                 .any(|lin| lin.is_quantized())
             })
     }
@@ -923,11 +918,7 @@ impl QwenImage21Transformer {
             for lin in block.attn.linears() {
                 lin.cast_weights(dtype)?;
             }
-            for lin in [
-                &mut block.mlp.gate_layer,
-                &mut block.mlp.proj,
-                &mut block.mlp.out,
-            ] {
+            for lin in block.mlp.0.projections_mut() {
                 lin.cast_weights(dtype)?;
             }
             block.attn.norm_q = block.attn.norm_q.as_dtype(dtype)?;
@@ -972,11 +963,7 @@ impl QwenImage21Transformer {
             for lin in block.attn.linears() {
                 quantize_one(lin, bits)?;
             }
-            for lin in [
-                &mut block.mlp.gate_layer,
-                &mut block.mlp.proj,
-                &mut block.mlp.out,
-            ] {
+            for lin in block.mlp.0.projections_mut() {
                 quantize_one(lin, bits)?;
             }
         }
@@ -1383,7 +1370,7 @@ impl QwenImage21Transformer {
             // (`blocks · 2 · (prefix + target) · inner · itemsize` on top of the prefill). After
             // this eval the copies are plain buffers and the block's K/V are released exactly as
             // on the prefill path.
-            mlx_rs::transforms::eval([&x, &owned.0, &owned.1])?;
+            MlxExecPolicy::new().materialize_all([&x, &owned.0, &owned.1])?;
             layers.push(owned);
         }
         let block_tokens = x.shape()[1] as usize;
@@ -1400,7 +1387,7 @@ impl QwenImage21Transformer {
         };
         // The K/V are already materialized block by block; this covers the head and the target's
         // RoPE rows, so the returned velocity and cache are plain buffers.
-        mlx_rs::transforms::eval([&velocity, &cache.target_cos, &cache.target_sin])?;
+        MlxExecPolicy::new().materialize_all([&velocity, &cache.target_cos, &cache.target_sin])?;
         Ok((velocity, cache, block_tokens))
     }
 

@@ -8,6 +8,8 @@ use mlx_rs::ops::add;
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::{AdaptableConv2d, AdaptableHost, AdaptableLinear};
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::nn::{conv2d, group_norm};
 use mlx_gen::vae_tiling::{tiled_conv2d_3x3_nhwc, GlobalGroupNorm};
 
@@ -124,7 +126,12 @@ impl ResnetBlock2D {
     }
 
     pub(crate) fn materialize_weights(&self) -> Result<()> {
-        mlx_rs::transforms::eval([&self.norm1_w, &self.norm1_b, &self.norm2_w, &self.norm2_b])?;
+        MlxExecPolicy::new().materialize_all([
+            &self.norm1_w,
+            &self.norm1_b,
+            &self.norm2_w,
+            &self.norm2_b,
+        ])?;
         self.conv1.materialize_weights()?;
         self.conv2.materialize_weights()?;
         if let Some(projection) = &self.time_emb_proj {
@@ -195,7 +202,7 @@ impl ResnetBlock2D {
             1,
         )?;
         if evaluate {
-            y.eval()?;
+            MlxExecPolicy::new().materialize(&y)?;
         }
         // Add the projected time embedding (UNet only), broadcast over H,W.
         if let (Some(proj), Some(t)) = (&self.time_emb_proj, temb) {
@@ -213,7 +220,7 @@ impl ResnetBlock2D {
         )?;
 
         if evaluate {
-            y.eval()?;
+            MlxExecPolicy::new().materialize(&y)?;
         }
         let residual = match &self.shortcut {
             Some(sc) => sc.forward(x)?,
@@ -221,7 +228,7 @@ impl ResnetBlock2D {
         };
         let out = add(&residual, &y)?;
         if evaluate {
-            out.eval()?;
+            MlxExecPolicy::new().materialize(&out)?;
         }
         Ok(out)
     }
@@ -396,7 +403,7 @@ impl ResnetBlock2D {
             None => x.clone(),
         };
         let out = add(&residual, &y)?;
-        out.eval()?;
+        MlxExecPolicy::new().materialize(&out)?;
         mlx_gen::ios_quantum::finish(labels.tiled_stage, &[&out])?;
         Ok(out)
     }

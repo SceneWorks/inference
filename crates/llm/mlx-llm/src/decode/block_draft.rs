@@ -25,7 +25,8 @@
 //! causal DSpine as for the non-causal DFlash2: a branch is scored per its own parent, never from
 //! the greedy path, and no branch needs a second draft forward.
 
-use mlx_rs::transforms::eval;
+use mlx_layers::exec_policy::MlxExecPolicy;
+use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 use mlx_rs::{Array, Dtype};
 
 use core_llm::{build_lattice_tree, DraftLattice, DraftTree, ProposerKind};
@@ -142,7 +143,7 @@ impl SpeculativeTarget for TappedQwen35<'_> {
             &inputs.mask,
             &self.layers,
         )?;
-        eval([&hidden, &logits])?;
+        MlxExecPolicy::new().materialize_all([&hidden, &logits])?;
         Ok(TargetOutput {
             logits,
             hidden: Some(hidden),
@@ -234,7 +235,7 @@ impl<'d> BlockDraftProposer<'d> {
             &|rows| model.lm_head(rows),
             &|ids| model.lm_head_rows(ids),
         )?;
-        eval([&cand, &table])?;
+        MlxExecPolicy::new().materialize_all([&cand, &table])?;
         self.draft_forwards += 1;
         let k = cand.shape()[1] as usize;
         self.candidates = cand

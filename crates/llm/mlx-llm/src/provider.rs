@@ -373,7 +373,10 @@ fn chunked_prefill(
             cache,
             offset,
         )?;
-        logits.eval()?;
+        {
+            use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+            mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&logits)?;
+        }
         drop(logits);
         mlx_rs::memory::clear_cache();
     }

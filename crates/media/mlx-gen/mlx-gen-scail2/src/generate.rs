@@ -26,6 +26,8 @@ use gen_core_family::scail2::{resolve_segments, Scail2Segment, SegmentTail};
 use std::path::Path;
 
 use mlx_gen::array::scalar;
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::gen_core::{FfnChunk, GraphEvalCadence};
 use mlx_gen::weights::Weights;
 use mlx_gen::{AdapterSpec, CancelFlag, Error, GenerationOutput, Image, Progress, Quant, Result};
@@ -421,7 +423,7 @@ pub(crate) fn generate_scoped(
                 Ok((c, cn))
             },
         )?;
-        mlx_rs::transforms::eval([&c, &cn])?;
+        MlxExecPolicy::new().materialize_all([&c, &cn])?;
         (c, cn)
     };
 
@@ -431,7 +433,7 @@ pub(crate) fn generate_scoped(
         let clip = ScailClip::from_weights(&w, &ClipVisionConfig::vit_h_14())?;
         let pixel = clip_preprocess(&ref_chw.reshape(&[1, 3, th as i32, tw as i32])?, 224)?;
         let f = clip.encode(&pixel)?;
-        mlx_rs::transforms::eval([&f])?;
+        MlxExecPolicy::new().materialize(&f)?;
         f
     };
 
@@ -741,7 +743,7 @@ pub(crate) fn generate_scoped(
             ),
             1,
         )?;
-        mlx_rs::transforms::eval([&piece])?;
+        MlxExecPolicy::new().materialize(&piece)?;
         out_pieces.push(piece);
 
         let ov = segments
@@ -802,7 +804,7 @@ fn denoise_segment(
         let x = apply_clean_history(&latent, history)?;
         latent = advance(step.index, &x, &latent)?;
         latent = apply_clean_history(&latent, history)?;
-        mlx_rs::transforms::eval([&latent])?;
+        MlxExecPolicy::new().materialize(&latent)?;
         let current = (segment * steps + step.index + 1) as u32;
         let total = (steps * segment_count) as u32;
         on_progress(Progress::Step { current, total });

@@ -36,6 +36,8 @@
 
 use std::path::Path;
 
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::tokenizer::TextTokenizer;
 use mlx_gen::{
     Conditioning, Error, GenerationOutput, GenerationRequest, Generator, Image, LoadSpec,
@@ -152,7 +154,7 @@ impl Sd3ReferencePreparer<Image, Array, Error> for MlxReferencePreparer<'_> {
         let clean = pipeline::encode_reference(self.vae, init, self.width, self.height)?;
         // MLX is lazy: force the clean latent while the one reference-encode graph is current so
         // every seed reuses data, not a deferred VAE graph.
-        mlx_rs::transforms::eval([&clean])?;
+        MlxExecPolicy::new().materialize(&clean)?;
         Ok(clean)
     }
 }
@@ -538,7 +540,7 @@ impl Sd3Large {
                     arrays.push(&uc.context);
                     arrays.push(&uc.pooled);
                 }
-                mlx_rs::transforms::eval(arrays)?;
+                MlxExecPolicy::new().materialize_all(arrays)?;
                 Ok(())
             },
             // ── Phase B: denoise from the heavy bundle (MMDiT + VAE).
@@ -605,10 +607,7 @@ impl Sd3Large {
                 )
             },
             // Materialize every denoised latent before shedding the MMDiT when staged.
-            |latents: &Vec<Array>| {
-                mlx_rs::transforms::eval(latents.iter())?;
-                Ok(())
-            },
+            |latents: &Vec<Array>| MlxExecPolicy::new().materialize_all(latents.iter()),
             // ── Phase C: decode from the surviving VAE.
             |vae: &Vae, latents, on_progress: &mut dyn FnMut(Progress)| {
                 let decode_tiling = crate::memory_strategy::decode_tiling(req)?;

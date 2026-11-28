@@ -44,6 +44,8 @@
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::array::scalar;
 use mlx_gen::attention::AttentionOp;
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::nn::TokenEmbedding;
 use mlx_gen::quant::{self, DEFAULT_GROUP_SIZE};
 use mlx_gen::tokenizer::{ChatTemplate, TextTokenizer, TokenizerConfig};
@@ -51,7 +53,6 @@ use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 use mlx_rs::fast::rms_norm;
 use mlx_rs::ops::{add, multiply, subtract};
-use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Dtype};
 
 use crate::config::{WanModelConfig, WanQuant};
@@ -223,7 +224,7 @@ impl Umt5Encoder {
             let mut arrays = vec![block.norm1_w.clone(), block.norm2_w.clone()];
             block.pos_embedding.materialize_weights()?;
             block.push_quant_arrays(&mut arrays);
-            eval(arrays.iter())?;
+            MlxExecPolicy::new().materialize_all(arrays.iter())?;
             w.remove_prefix(&format!("blocks.{i}."));
             blocks.push(block);
         }
@@ -599,9 +600,10 @@ fn encode_text_staged(
             } else {
                 Some(enc.encode(&tokenizer, neg_prompt)?)
             };
+            let policy = MlxExecPolicy::new();
             match &context_null {
-                Some(cn) => mlx_rs::transforms::eval([&context, cn])?,
-                None => mlx_rs::transforms::eval([&context])?,
+                Some(cn) => policy.materialize_all([&context, cn])?,
+                None => policy.materialize(&context)?,
             }
             Ok((context, context_null))
         },

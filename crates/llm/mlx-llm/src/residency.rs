@@ -67,7 +67,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use mlx_rs::transforms::eval;
+use mlx_layers::exec_policy::MlxExecPolicy;
+use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 use mlx_rs::Array;
 
 use crate::config::ModelConfig;
@@ -235,7 +236,7 @@ impl SequentialStack {
             view.verify_accessed_gpu_view()?;
             self.observation.record_layer();
             let out = layer.forward(h, ropes, mask, cache, i, shared)?;
-            eval([&out])?;
+            MlxExecPolicy::new().materialize(&out)?;
             out
             // `layer` drops here, after its output is materialized.
         };

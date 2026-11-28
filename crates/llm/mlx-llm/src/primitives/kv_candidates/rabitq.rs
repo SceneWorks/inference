@@ -428,8 +428,12 @@ impl CompressedKvCandidate for RabitqKvCandidate {
             Array::from_slice(&self.value_nibbles, &mlx_dims(&[s, b, h, d / 2])?),
             Array::from_slice(&self.value_norms, &mlx_dims(&[s, b, h])?),
         ];
-        for array in arrays.iter().chain(&self.constants) {
-            array.eval()?;
+        {
+            use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+            let policy = mlx_layers::exec_policy::MlxExecPolicy::new();
+            for array in arrays.iter().chain(&self.constants) {
+                policy.materialize(array)?;
+            }
         }
         self.device = Some(arrays);
         Ok(())

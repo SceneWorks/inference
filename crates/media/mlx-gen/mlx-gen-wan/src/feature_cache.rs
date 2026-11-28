@@ -195,8 +195,9 @@ impl TrunkCache {
     /// `transformer.rs`'s windowed barrier documents. Forcing it at capture also means the reuse step
     /// adds two materialized tensors instead of replaying a graph.
     pub(crate) fn capture(&mut self, x_in: &Array, x_out: &Array) -> Result<()> {
+        use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
         let delta = mlx_rs::ops::subtract(x_out, x_in)?;
-        mlx_rs::transforms::eval([&delta])?;
+        mlx_gen::exec_policy::MlxExecPolicy::new().materialize(&delta)?;
         self.retained = Some(delta);
         Ok(())
     }
