@@ -3160,11 +3160,7 @@ impl MlaAttention {
                     Error::Msg("device-positions step on a cache without device positions".into())
                 })?;
                 candle_layers::attention::AttentionOp::attend_decode_cuda(
-                    &q,
-                    &kv.keys,
-                    &kv.values,
-                    &kv.start,
-                    spec,
+                    &q, &kv.keys, &kv.values, &kv.start, spec,
                 )?
             }
             StepAttention::Decode(start) => {

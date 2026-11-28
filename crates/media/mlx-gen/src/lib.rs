@@ -45,10 +45,45 @@ pub(crate) fn ensure_exact_epilogue_hooks() {
             );
         },
     );
+    mlx_layers::register_compile_diagnostic_hooks(
+        || crate::capability::enabled(crate::capability::PipelineCapability::RetainedCompilation),
+        |site, disp| {
+            let mapped = match disp {
+                mlx_layers::CompileDisposition::OneShot => {
+                    crate::diagnostics::CompileDisposition::OneShot
+                }
+                mlx_layers::CompileDisposition::RetainedMiss => {
+                    crate::diagnostics::CompileDisposition::RetainedMiss
+                }
+                mlx_layers::CompileDisposition::RetainedHit => {
+                    crate::diagnostics::CompileDisposition::RetainedHit
+                }
+            };
+            crate::diagnostics::record_compile(site, mapped);
+        },
+        crate::diagnostics::record_fallback,
+        |toggle, disp| {
+            let mapped = match disp {
+                mlx_layers::ToggleDisposition::Applied => {
+                    crate::diagnostics::ToggleDisposition::Applied
+                }
+                mlx_layers::ToggleDisposition::Fallback => {
+                    crate::diagnostics::ToggleDisposition::Fallback
+                }
+                mlx_layers::ToggleDisposition::Unavailable => {
+                    crate::diagnostics::ToggleDisposition::Unavailable
+                }
+            };
+            crate::diagnostics::record_toggle(toggle, mapped);
+        },
+    );
 }
 
 // Local MLX modules (tensor ops, weights, quant, samplers' tensor application, error w/ mlx variants).
-pub use mlx_layers::{fp8::METAL_FP8_HEADER, source::metal_available, NativeProjection};
+pub use mlx_layers::{
+    adaln, exec_policy, fp8::METAL_FP8_HEADER, mlp, norm, patchify, rope, source::metal_available,
+    timestep, NativeProjection,
+};
 
 pub mod adapters;
 // Narrowing helpers for the provider-declared architecture axes (epic SC-22657): shared so a

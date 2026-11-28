@@ -12,14 +12,22 @@ pub use ::gen_core;
 #[path = "../../../llm/test-support/model_proof.rs"]
 mod model_proof;
 
+pub mod adaln;
 pub mod adapters;
 pub mod attention;
 pub mod convrot_int8;
 pub mod error;
+pub mod exec_policy;
 pub mod int8_gemm;
 pub mod llm_projection;
+pub mod mlp;
+pub mod norm;
+pub mod patchify;
 pub mod prism;
+pub mod qkv;
 pub mod quant;
+pub mod rope;
+pub mod timestep;
 pub mod w4a8_int8;
 
 pub use adapters::{
@@ -74,10 +82,33 @@ pub fn scalar(v: f32) -> Array {
     Array::from_f32(v)
 }
 
+/// 1-element `[1]` `f32` `Array` constructor matching `mlx_gen::array::scalar` for bit-exact
+/// elementwise broadcast parity in ported `nn` / `timestep` / `rope` kernels.
+#[inline]
+pub(crate) fn scalar_1d(v: f32) -> Array {
+    Array::from_slice(&[v], &[1])
+}
+
 /// Contiguous `[.., start..start+len, ..]` slice along `axis` via boundary splits.
 #[inline]
 pub fn slice_axis(a: &Array, axis: i32, start: i32, len: i32) -> Result<Array> {
     Ok(a.split_axis(&[start, start + len], axis)?.swap_remove(1))
+}
+
+/// Disposition reported for a compiled-glue invocation (`mlx-gen` diagnostics bridge).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompileDisposition {
+    OneShot,
+    RetainedMiss,
+    RetainedHit,
+}
+
+/// Disposition reported for an independently selectable optimization toggle (`mlx-gen` bridge).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToggleDisposition {
+    Applied,
+    Fallback,
+    Unavailable,
 }
 
 struct ExactEpilogueHooks {
@@ -86,7 +117,15 @@ struct ExactEpilogueHooks {
     record_fallback: fn(&'static str),
 }
 
+struct CompileDiagnosticHooks {
+    retained_enabled: fn() -> bool,
+    record_compile: fn(&'static str, CompileDisposition),
+    record_fallback: fn(&'static str, &'static str),
+    record_toggle: fn(&'static str, ToggleDisposition),
+}
+
 static EXACT_EPILOGUE_HOOKS: OnceLock<ExactEpilogueHooks> = OnceLock::new();
+static COMPILE_DIAGNOSTIC_HOOKS: OnceLock<CompileDiagnosticHooks> = OnceLock::new();
 
 /// Register process-wide exact-epilogue capability and diagnostic hooks from `mlx-gen` without an
 /// upward crate dependency. Safe to call repeatedly; the first registration wins.
@@ -99,6 +138,23 @@ pub fn register_exact_epilogue_hooks(
         enabled,
         record_applied,
         record_fallback,
+    });
+}
+
+/// Register process-wide retained-compilation capability and diagnostic recording hooks from
+/// `mlx-gen` without an upward crate dependency. Safe to call repeatedly; the first registration
+/// wins.
+pub fn register_compile_diagnostic_hooks(
+    retained_enabled: fn() -> bool,
+    record_compile: fn(&'static str, CompileDisposition),
+    record_fallback: fn(&'static str, &'static str),
+    record_toggle: fn(&'static str, ToggleDisposition),
+) {
+    let _ = COMPILE_DIAGNOSTIC_HOOKS.set(CompileDiagnosticHooks {
+        retained_enabled,
+        record_compile,
+        record_fallback,
+        record_toggle,
     });
 }
 
@@ -118,6 +174,34 @@ pub(crate) fn record_exact_epilogue_applied(op: &'static str) {
 pub(crate) fn record_exact_epilogue_fallback(op: &'static str) {
     if let Some(h) = EXACT_EPILOGUE_HOOKS.get() {
         (h.record_fallback)(op);
+    }
+}
+
+#[inline]
+pub(crate) fn retained_compilation_enabled() -> bool {
+    COMPILE_DIAGNOSTIC_HOOKS
+        .get()
+        .is_none_or(|h| (h.retained_enabled)())
+}
+
+#[inline]
+pub(crate) fn record_compile_event(site: &'static str, disposition: CompileDisposition) {
+    if let Some(h) = COMPILE_DIAGNOSTIC_HOOKS.get() {
+        (h.record_compile)(site, disposition);
+    }
+}
+
+#[inline]
+pub(crate) fn record_fallback_event(site: &'static str, reason: &'static str) {
+    if let Some(h) = COMPILE_DIAGNOSTIC_HOOKS.get() {
+        (h.record_fallback)(site, reason);
+    }
+}
+
+#[inline]
+pub(crate) fn record_toggle_event(toggle: &'static str, disposition: ToggleDisposition) {
+    if let Some(h) = COMPILE_DIAGNOSTIC_HOOKS.get() {
+        (h.record_toggle)(toggle, disposition);
     }
 }
 

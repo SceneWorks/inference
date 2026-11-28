@@ -45,9 +45,9 @@
 //! loop stays the fallback for the cases varlen cannot serve (soft-cap, f32/CPU, no `flash-attn`).
 
 use candle_core::{DType, Device, Tensor};
-use candle_layers::attention::AttentionOp;
 #[cfg(test)]
 use candle_layers::attention::gemm_rhs_readable;
+use candle_layers::attention::AttentionOp;
 
 use crate::error::Result;
 

@@ -54,7 +54,7 @@ pub const fn gelu_precision(role: ActivationRole) -> GeluPrecision {
 /// Tanh-approximate GELU for `role` (do not unify with the exact [`crate::primitives::nn::gelu`]:
 /// the two are numerically distinct and both appear in the JoyCaption VLM).
 pub fn gelu_tanh(x: &Array, role: ActivationRole) -> Result<Array> {
-    let y = mlx_rs::nn::gelu_approximate(x)?;
+    let y = mlx_layers::mlp::gelu_tanh_f32_approx(x)?;
     #[cfg(test)]
     let precision = parity::OVERRIDE
         .with(std::cell::Cell::get)
