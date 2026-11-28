@@ -5,7 +5,7 @@
 //! ```text
 //! CHROMA_TIER_DIR=<tier root (transformer/, text_encoder/, vae/, tokenizer/)> \
 //! CHROMA_TIER_ID=chroma1_hd|chroma1_base|chroma1_flash CHROMA_TIER=q4|q8|bf16 \
-//! CHROMA_TIER_OUT=<dir for image + report> \
+//! CHROMA_TIER_OUT=<dir for image + report> [CHROMA_TIER_NEGATIVE=<negative prompt>] \
 //!   cargo run --release --features cuda --example chroma_tier_render -p candle-gen-chroma
 //! ```
 //!
@@ -94,6 +94,8 @@ fn main() {
         env("CHROMA_TIER_STEPS").map(|s| s.parse().expect("CHROMA_TIER_STEPS"));
     let prompt = env("CHROMA_TIER_PROMPT")
         .unwrap_or_else(|| "a red fox sitting in a snowy forest, photorealistic".into());
+    // HD and base run real CFG, so the negative prompt is part of the request (unset = none).
+    let negative_prompt = env("CHROMA_TIER_NEGATIVE");
     std::fs::create_dir_all(&out).expect("create CHROMA_TIER_OUT");
 
     let scratch = out.join("saved-quantization");
@@ -146,6 +148,7 @@ fn main() {
     };
     let req = GenerationRequest {
         prompt: prompt.clone(),
+        negative_prompt: negative_prompt.clone(),
         width,
         height,
         count: 1,
@@ -181,6 +184,7 @@ fn main() {
         "tier": tier,
         "tierDir": tier_dir,
         "prompt": prompt,
+        "negativePrompt": negative_prompt,
         "width": image.width, "height": image.height,
         "steps": steps_total.or(steps),
         "seed": seed,
