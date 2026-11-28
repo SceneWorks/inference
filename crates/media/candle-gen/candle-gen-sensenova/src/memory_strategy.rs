@@ -41,7 +41,50 @@ const ADVERTISED_GENERATION_COUNTS: &[u32] = &[1, 2, 4];
 /// route, which SceneWorks resolves on Windows/Linux instead of the MLX tree. Empty until they are
 /// published: each is one exact `(route, SceneWorksSnapshot::new("sensenova-…-candle", "<rev>"))`
 /// row. A twin binds only by its exact repository + revision layout at q4/q8.
-const CANDLE_TWINS: &[(&str, SceneWorksSnapshot)] = &[];
+const CANDLE_TWINS: &[(&str, SceneWorksSnapshot)] = &[
+    (
+        "sensenova_u1_8b",
+        SceneWorksSnapshot::new(
+            "sensenova-u1-8b-candle",
+            "7ecedfae635cf04c2a22a3afcd73f25d3054f52b",
+        ),
+    ),
+    (
+        "sensenova_u1_8b_fast",
+        SceneWorksSnapshot::new(
+            "sensenova-u1-8b-fast-candle",
+            "e0f59c035b7986ff2e940419d022b7223f49f6f6",
+        ),
+    ),
+    (
+        "sensenova_u1_8b_infographic_v2",
+        SceneWorksSnapshot::new(
+            "sensenova-u1-8b-infographic-v2-candle",
+            "738070842bad2d9cc7ee5a01d64bdb74902a7801",
+        ),
+    ),
+    (
+        "sensenova_u1_8b_infographic_v2_fast",
+        SceneWorksSnapshot::new(
+            "sensenova-u1-8b-infographic-v2-fast-candle",
+            "94ddf3faccc4e64a614405876c036a16081592eb",
+        ),
+    ),
+    (
+        "sensenova_u1_8b_infographic_v3",
+        SceneWorksSnapshot::new(
+            "sensenova-u1-8b-infographic-v3-candle",
+            "dfac137ebc8fa6faba13e420812dcdac04492fe8",
+        ),
+    ),
+    (
+        "sensenova_u1_8b_infographic_v3_fast",
+        SceneWorksSnapshot::new(
+            "sensenova-u1-8b-infographic-v3-fast-candle",
+            "bd99b2ee7dc1ddf5cf5e8599a72648d4ecdc2209",
+        ),
+    ),
+];
 
 fn candle_twin(route: &str) -> Option<SceneWorksSnapshot> {
     CANDLE_TWINS

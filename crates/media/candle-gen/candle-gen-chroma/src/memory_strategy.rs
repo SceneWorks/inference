@@ -55,19 +55,28 @@ pub(crate) const ROUTES: &[RouteIdentity] = &[
         provider: crate::CHROMA1_HD_ID,
         repository: "chroma1-hd-mlx",
         revision: "9d99afe1ebca67032476756bc70d4a7152bc1bd5",
-        candle_twin: None,
+        candle_twin: Some(SceneWorksSnapshot::new(
+            "chroma1-hd-candle",
+            "3155327b2dacb32a3c7c99120e4357e0c228b3e6",
+        )),
     },
     RouteIdentity {
         provider: crate::CHROMA1_BASE_ID,
         repository: "chroma1-base-mlx",
         revision: "e7330dda29d00ffdeeb719b28e92ee74cff0884c",
-        candle_twin: None,
+        candle_twin: Some(SceneWorksSnapshot::new(
+            "chroma1-base-candle",
+            "97eb0a64249717d4f738079acf95fb177c419131",
+        )),
     },
     RouteIdentity {
         provider: crate::CHROMA1_FLASH_ID,
         repository: "chroma1-flash-mlx",
         revision: "6a9cb6178709559461506bf247f708d0d1008d00",
-        candle_twin: None,
+        candle_twin: Some(SceneWorksSnapshot::new(
+            "chroma1-flash-candle",
+            "43deb464e00e36e364e8b8304add8a7e72f809e5",
+        )),
     },
 ];
 
