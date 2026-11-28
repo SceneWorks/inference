@@ -92,7 +92,7 @@ W2_POLICY=media-64.json
 W2_KREA_OBSERVER="generate_smoke::sc20684_packed_campaign_observer"
 # The two reference images the SC-20686 coordinates read (FLUX --reference/--reference2, Wan I2V
 # --image, VACE --reference), copied from the frozen inference tree into $F2/inputs: path:sha256.
-W2_REFERENCES="crates/media/mlx-gen/_vendor/mage_flow/assets/dog.jpg:164d8dfe707fb854e288ad2eea65c2db87e90af11f689c85502860eeaf3f4794
+W2_REFERENCES="tests/fixtures/iris/dog.jpg:164d8dfe707fb854e288ad2eea65c2db87e90af11f689c85502860eeaf3f4794
 docs/migration/evidence/sc-16956/pulid-reference.png:3995f2e856346748588e76a5557516d0218f44f5663701c5a50139d50c86a7be"
 
 KV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

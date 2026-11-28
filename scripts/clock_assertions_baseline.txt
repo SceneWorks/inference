@@ -62,8 +62,6 @@ crates/media/mlx-gen/mlx-gen-ltx/tests/duration_head_golden.rs: 1
 crates/media/mlx-gen/mlx-gen-ltx/tests/ltx_2_5_vae_real_weights.rs: 1
 crates/media/mlx-gen/mlx-gen-ltx/tests/split_checkpoint.rs: 2
 crates/media/mlx-gen/mlx-gen-ltx/tests/vae_decode_sweep.rs: 4
-crates/media/mlx-gen/mlx-gen-mage/tests/config_conformance.rs: 1
-crates/media/mlx-gen/mlx-gen-mage/tests/gaussian_shading_parity.rs: 1
 crates/media/mlx-gen/mlx-gen-minimax-h3/src/cost.rs: 2
 crates/media/mlx-gen/mlx-gen-minimax-h3/src/denoise/geometry.rs: 4
 crates/media/mlx-gen/mlx-gen-minimax-h3/src/model/tests.rs: 1

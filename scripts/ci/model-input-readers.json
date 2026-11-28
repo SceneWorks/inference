@@ -192,12 +192,6 @@
         "reader-binding"
       ]
     },
-    "candle-gen-boogu::config::BooguConfig::from_snapshot/configuration": {
-      "role": "configuration",
-      "grades": [
-        "reader-binding"
-      ]
-    },
     "candle-gen-chroma::pipeline::Pipeline::transformer_group_size/configuration": {
       "role": "configuration",
       "grades": [
@@ -241,12 +235,6 @@
       ]
     },
     "candle-gen-krea::text_encoder::KreaTeConfig::from_snapshot": {
-      "role": "configuration",
-      "grades": [
-        "reader-binding"
-      ]
-    },
-    "candle-gen-lens::Pipeline::packed_config/configuration": {
       "role": "configuration",
       "grades": [
         "reader-binding"
@@ -784,18 +772,6 @@
         "reader-binding"
       ]
     },
-    "crates/media/candle-gen/candle-gen-boogu/src/loader.rs::read_packed_config::std::fs::read_to_string@8917": {
-      "role": "artifact-input",
-      "grades": [
-        "reader-binding"
-      ]
-    },
-    "crates/media/candle-gen/candle-gen-boogu/tests/preview_real_weights.rs::read_reference::image::open@3576": {
-      "role": "reference",
-      "grades": [
-        "reader-binding"
-      ]
-    },
     "crates/media/candle-gen/candle-gen-clip/src/lib.rs::from_snapshot::Tokenizer::from_file@9378": {
       "role": "tokenizer",
       "grades": [
@@ -922,62 +898,8 @@
         "reader-binding"
       ]
     },
-    "crates/media/candle-gen/candle-gen-lens/src/lib.rs::component_marker_bits::std::fs::read_to_string@93300": {
-      "role": "artifact-input",
-      "grades": [
-        "reader-binding"
-      ]
-    },
-    "crates/media/candle-gen/candle-gen-lens/src/lib.rs::packed_text_encoder_config::std::fs::read_to_string@86323": {
-      "role": "artifact-input",
-      "grades": [
-        "reader-binding"
-      ]
-    },
-    "crates/media/candle-gen/candle-gen-lens/src/lib.rs::transformer_numeric_tier_matches::std::fs::read_to_string@89075": {
-      "role": "artifact-input",
-      "grades": [
-        "reader-binding"
-      ]
-    },
     "crates/media/candle-gen/candle-gen-ltx/src/tier.rs::read_manifest_json::std::fs::read_to_string@74840": {
       "role": "artifact-input",
-      "grades": [
-        "reader-binding"
-      ]
-    },
-    "crates/media/candle-gen/candle-gen-mage/src/memory_strategy.rs::architecture_facts::std::fs::read_to_string@24049": {
-      "role": "artifact-input",
-      "grades": [
-        "reader-binding"
-      ]
-    },
-    "crates/media/candle-gen/candle-gen-mage/src/memory_strategy.rs::packed_group_size::std::fs::read_to_string@11147": {
-      "role": "artifact-input",
-      "grades": [
-        "reader-binding"
-      ]
-    },
-    "crates/media/candle-gen/candle-gen-mage/src/memory_strategy.rs::transformer_has_device_format::std::fs::read_to_string@4618": {
-      "role": "artifact-input",
-      "grades": [
-        "reader-binding"
-      ]
-    },
-    "crates/media/candle-gen/candle-gen-mage/tests/memory_ladder_real_weights.rs::representative_route_exercises_advertised_rung::std::fs::read@11609": {
-      "role": "tensor-input",
-      "grades": [
-        "reader-binding"
-      ]
-    },
-    "crates/media/candle-gen/candle-gen-mage/tests/memory_ladder_real_weights.rs::representative_route_exercises_advertised_rung::std::fs::read@13436": {
-      "role": "tensor-input",
-      "grades": [
-        "reader-binding"
-      ]
-    },
-    "crates/media/candle-gen/candle-gen-mage/tests/real_parity.rs::twelve_block_nr_mmdit_matches_torch::std::fs::read_to_string@3923": {
-      "role": "configuration",
       "grades": [
         "reader-binding"
       ]
@@ -1252,12 +1174,6 @@
         "reader-binding"
       ]
     },
-    "crates/media/mlx-gen/mlx-gen-boogu/src/config.rs::from_snapshot::std::fs::read_to_string@2856": {
-      "role": "artifact-input",
-      "grades": [
-        "reader-binding"
-      ]
-    },
     "crates/media/mlx-gen/mlx-gen-flux/src/artifact_inventory.rs::quant_marker_at::std::fs::read@16685": {
       "role": "artifact-input",
       "grades": [
@@ -1360,12 +1276,6 @@
         "reader-binding"
       ]
     },
-    "crates/media/mlx-gen/mlx-gen-lens/src/registry.rs::text_encoder_storage::std::fs::read@3688": {
-      "role": "artifact-input",
-      "grades": [
-        "reader-binding"
-      ]
-    },
     "crates/media/mlx-gen/mlx-gen-ltx/src/config.rs::from_model_dir::std::fs::read_to_string@17772": {
       "role": "artifact-input",
       "grades": [
@@ -1403,36 +1313,6 @@
       ]
     },
     "crates/media/mlx-gen/mlx-gen-ltx/src/model/load.rs::resolve_gemma_quant::std::fs::read_to_string@3041": {
-      "role": "artifact-input",
-      "grades": [
-        "reader-binding"
-      ]
-    },
-    "crates/media/mlx-gen/mlx-gen-mage/src/model.rs::dit_config::std::fs::read_to_string@28598": {
-      "role": "artifact-input",
-      "grades": [
-        "reader-binding"
-      ]
-    },
-    "crates/media/mlx-gen/mlx-gen-mage/src/text_encoder/load.rs::load_lm_dir_with::std::fs::read_to_string@5702": {
-      "role": "artifact-input",
-      "grades": [
-        "reader-binding"
-      ]
-    },
-    "crates/media/mlx-gen/mlx-gen-mage/src/training.rs::load_master_weights::std::fs::read_to_string@64128": {
-      "role": "artifact-input",
-      "grades": [
-        "reader-binding"
-      ]
-    },
-    "crates/media/mlx-gen/mlx-gen-mage/src/transformer.rs::load::std::fs::read_to_string@9377": {
-      "role": "artifact-input",
-      "grades": [
-        "reader-binding"
-      ]
-    },
-    "crates/media/mlx-gen/mlx-gen-mage/src/transformer.rs::load_streamed::std::fs::read_to_string@10003": {
       "role": "artifact-input",
       "grades": [
         "reader-binding"
@@ -3688,53 +3568,6 @@
       ],
       "hook_sha256": "fbda2e783e8de431403dbaf3b38411e780bc3b9c30374a477151365ae8c7a63a",
       "span_convention": "zero-based UTF-8 byte offsets, end exclusive"
-    },
-    "candle-gen-mage::text_encoder::MageTextEncoder::load_inner/tokenizer": {
-      "role": "tokenizer",
-      "grades": [
-        "reader-binding"
-      ],
-      "condition": "Direct tokenizers::Tokenizer::from_file success after its original load/parse/validation; no delegation to gen-core TextTokenizer, no MLX identity alias."
-    },
-    "gen-core::model_input_proof::read_configuration_to_string#candle-gen-mage::pipeline::MagePipeline::load_components": {
-      "role": "configuration",
-      "grades": [
-        "reader-binding"
-      ],
-      "selector": "candle-gen-mage::pipeline::MagePipeline::load_components",
-      "condition": "Original required selected transformer configuration read; raw successful UTF-8 reader binding only; caller parse/validation unchanged; distinct containing-function selector avoids required/conditional or branch identity collision"
-    },
-    "gen-core::model_input_proof::read_configuration_to_string#candle-gen-mage::pipeline::MagePipeline::load_heavy": {
-      "role": "configuration",
-      "grades": [
-        "reader-binding"
-      ],
-      "selector": "candle-gen-mage::pipeline::MagePipeline::load_heavy",
-      "condition": "Original required selected transformer configuration read; raw successful UTF-8 reader binding only; caller parse/validation unchanged; distinct containing-function selector avoids required/conditional or branch identity collision"
-    },
-    "gen-core::model_input_proof::read_configuration_to_string#candle-gen-mage::edit_provider::MageEdit::load_components": {
-      "role": "configuration",
-      "grades": [
-        "reader-binding"
-      ],
-      "selector": "candle-gen-mage::edit_provider::MageEdit::load_components",
-      "condition": "Original required selected transformer configuration read; raw successful UTF-8 reader binding only; caller parse/validation unchanged; distinct containing-function selector avoids required/conditional or branch identity collision"
-    },
-    "gen-core::model_input_proof::read_configuration_to_string#candle-gen-mage::training::MageTrainer::train_impl": {
-      "role": "configuration",
-      "grades": [
-        "reader-binding"
-      ],
-      "selector": "candle-gen-mage::training::MageTrainer::train_impl",
-      "condition": "Original required selected transformer configuration read; raw successful UTF-8 reader binding only; caller parse/validation unchanged; distinct containing-function selector avoids required/conditional or branch identity collision"
-    },
-    "gen-core::model_input_proof::read_configuration_to_string#candle-gen-mage::training::packed_component": {
-      "role": "configuration",
-      "grades": [
-        "reader-binding"
-      ],
-      "selector": "candle-gen-mage::training::packed_component",
-      "condition": "Optional packed-component metadata; NotFound returns false, successful read may return dense false; raw successful UTF-8 reader binding only; caller parse/validation unchanged; distinct containing-function selector avoids required/conditional or branch identity collision"
     },
     "gen-core::model_input_proof::read_configuration_to_string#mlx-gen-krea::text_encoder::KreaTeConfig::from_snapshot/architecture": {
       "role": "configuration",

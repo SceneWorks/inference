@@ -16,7 +16,6 @@ name: Real-weight validation
 # keep moving, and it should not cost a workflow PR each time.
 #
 #   LABEL       WEIGHT SET                                          ON DISK
-#   rw-mage     Mage-Flow x4 + Z-Image + the Mage oracle bundle      ~96 GiB
 #   rw-mage     Qwen-Image + Qwen-Image-Edit + Fun-Controlnet-Union  ~170 GiB
 #               MLX re-hosts, both PiD students, Gemma-2-2B,
 #               FLUX.1-dev, two lightx2v Lightning LoRAs  (sc-17284)
@@ -47,27 +46,6 @@ name: Real-weight validation
 # MEASURED 2026-08-03 (sc-17271). If you edit a row, measure it — and say which unit, because
 # 42 GiB and 45 GB are the same number of bytes.
 #
-# The invariant that makes moving `rw-mage` safe is the oracle bundle. `MAGE_ORACLE_SEED_DIR` is
-# `~/Library/Application Support/SceneWorks/oracles/sc-14052-mage-flow` — a `~/`-relative value
-# resolved per-runner by `resolve_snapshot_paths.py`, so it is ONE setting naming a DIFFERENT
-# directory on each box. It exists on no Hub and this workflow deliberately refuses to regenerate it
-# in Actions, so it cannot self-heal. Therefore: **every box carrying `rw-mage` must have the bundle
-# provisioned by hand, and adding the label to a box without it is what actually breaks `mlx-media`
-# — not moving the label around.**
-#
-# sc-18932 added a SECOND asset in that class, and it is a per-box requirement for the same reason:
-# `MINIMAX_H3_VIDEO_VAE_REFERENCE`, the ~840 KB `(latent, decoded)` pair produced by running the
-# official diffusers `AutoencoderKLMiniMaxH3` over the real `vae/`. It exists on no Hub, this
-# workflow refuses to regenerate it (no approved wheel lock is a torch environment), and without it
-# `mlx-minimax-h3` fails closed on its last step — deliberately, because that step is the only gate
-# in either backend that can catch a layout error against real weights. Producer command and the
-# variable convention are in that job.
-#
-# Both boxes had the bundle when checked on 2026-08-05, but that historical fact is not a current
-# label or filesystem guarantee. `Require operator-provisioned Mage oracle seed` remains the live
-# enforcement: it fails closed with a named error on a cache miss, so a box that quietly loses its
-# copy surfaces as a red `mlx-media`, never a wrong oracle.
-
 # `rw-sa3` materializes its SA3/SAME rows into the runner's Hugging Face cache. SC-18315 also needs
 # the large F3 Krea q4 base operator-provisioned on whichever box carries the label. The lane
 # materializes the manifest-pinned Krea license and standalone Wan z16 donor itself, then verifies
@@ -140,7 +118,7 @@ on:
         default: ""
         # `audio` still runs every audio family. The `audio-*` entries are the per-family split
         # (sc-16981) — dispatch one provider family without taking the Metal runner for the rest.
-        options: ["", synthetic-w4a8-mlx, synthetic-w4a8-cuda, synthetic-w4a8-both, moss-edit-cuda, moss-edit-metal, moss-cpu-fixture, moss-metal-fixture, llm-decoder-fixture, moss-cuda-unit, model-exhaustive-tests, model-inference-proofs, ios-selected-captures, ios-pricing-compile-only, ios-prequant, ios-simulator-sana, veda-s3-cuda, all, llm, llm-joycaption, starvector-terminal, qwen38-bonsai, media, mage-memory-ladder, chroma-auxiliary, chroma-memory-ladder, decode-quality-kolors, decode-quality-sdxl, decode-quality-chroma, qwen-image, qwen-image-pid, qwen-image-producers, request-memory-scope, memory-evidence-v1, sana-drift-ceiling, krea-realtime, krea-kv-cache, krea-alternate-decoder, krea-s18-sweep, minimax-h3, scail2, audio, audio-kokoro, audio-moss-sfx, audio-acestep, audio-voice, audio-chatterbox, audio-asr, audio-moss-tts, audio-moss-tts-realtime, same-l, same-chunked, sa3-small-music, sa3-small-sfx, sa3-medium, sa3-base-identity, sa3-small-base, qwen-image-2-1, qwen-image-2-1-turbo, qwen-image-2-1-train, decode-speedups-bench, decode-speedups-bench-mlx, qwen-image-2-1-lora-mlx, iris, iris-depth-train-mlx, iris-restore-mlx, iris-curricula-mlx, iris-curricula-cuda, iris-memory-mlx, iris-memory-cuda, veda-mlx, flux3-klein-mlx, flux3-klein-cuda, supra2, minimax-h3-image, minimax-h3-image-acceptance, minimax-h3-image-pe, minimax-h3-image-train, minimax-h3-image-train-cuda, minimax-h3-image-publish, minimax-h3-image-publish-mlx, minimax-h3-image-publish-candle, minimax-h3-image-publish-candle-bf16, minimax-h3-image-publish-mlx-nax-macos, minimax-h3-image-publish-mlx-pe, minimax-h3-image-publish-mlx-nax-macos-pe, qwen38-full-tiers-describer-mlx-nax-macos, qwen38-full-tiers-describer-mlx-nax-macos-2, qwen38-full-tiers-describer-candle, qwen38-full-tiers-expander-mlx-nax-macos, qwen38-full-tiers-expander-mlx-nax-macos-2, qwen38-full-tiers-expander-candle, qwen38-full-tiers-describer-mlx-nax-macos-convert-only, qwen38-full-tiers-describer-mlx-nax-macos-2-convert-only, qwen38-full-tiers-describer-candle-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-2-convert-only, qwen38-full-tiers-expander-candle-convert-only]
+        options: ["", synthetic-w4a8-mlx, synthetic-w4a8-cuda, synthetic-w4a8-both, moss-edit-cuda, moss-edit-metal, moss-cpu-fixture, moss-metal-fixture, llm-decoder-fixture, moss-cuda-unit, model-exhaustive-tests, model-inference-proofs, ios-selected-captures, ios-pricing-compile-only, ios-prequant, ios-simulator-sana, veda-s3-cuda, all, llm, llm-joycaption, starvector-terminal, qwen38-bonsai, media, chroma-auxiliary, chroma-memory-ladder, decode-quality-kolors, decode-quality-sdxl, decode-quality-chroma, qwen-image, qwen-image-pid, qwen-image-producers, memory-evidence-v1, sana-drift-ceiling, krea-realtime, krea-kv-cache, krea-alternate-decoder, krea-s18-sweep, minimax-h3, scail2, audio, audio-kokoro, audio-moss-sfx, audio-acestep, audio-voice, audio-chatterbox, audio-asr, audio-moss-tts, audio-moss-tts-realtime, same-l, same-chunked, sa3-small-music, sa3-small-sfx, sa3-medium, sa3-base-identity, sa3-small-base, qwen-image-2-1, qwen-image-2-1-turbo, qwen-image-2-1-train, decode-speedups-bench, decode-speedups-bench-mlx, qwen-image-2-1-lora-mlx, iris, iris-depth-train-mlx, iris-restore-mlx, iris-curricula-mlx, iris-curricula-cuda, iris-memory-mlx, iris-memory-cuda, veda-mlx, flux3-klein-mlx, flux3-klein-cuda, supra2, minimax-h3-image, minimax-h3-image-acceptance, minimax-h3-image-pe, minimax-h3-image-train, minimax-h3-image-train-cuda, minimax-h3-image-publish, minimax-h3-image-publish-mlx, minimax-h3-image-publish-candle, minimax-h3-image-publish-candle-bf16, minimax-h3-image-publish-mlx-nax-macos, minimax-h3-image-publish-mlx-pe, minimax-h3-image-publish-mlx-nax-macos-pe, qwen38-full-tiers-describer-mlx-nax-macos, qwen38-full-tiers-describer-mlx-nax-macos-2, qwen38-full-tiers-describer-candle, qwen38-full-tiers-expander-mlx-nax-macos, qwen38-full-tiers-expander-mlx-nax-macos-2, qwen38-full-tiers-expander-candle, qwen38-full-tiers-describer-mlx-nax-macos-convert-only, qwen38-full-tiers-describer-mlx-nax-macos-2-convert-only, qwen38-full-tiers-describer-candle-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-2-convert-only, qwen38-full-tiers-expander-candle-convert-only]
       qwen38_bonsai_preflight_only:
         description: Qualify Qwen/Bonsai host capacity and CUDA operators without provisioning or loading models
         type: boolean
@@ -156,17 +134,6 @@ on:
         type: string
         required: false
         default: ""
-      migrate_mage_edit_variant_manifest:
-        description: Converge and durably certify the exact Mage manifest pair on the active rw-mage seed after full validation (media only)
-        type: boolean
-        required: false
-        default: false
-      # sc-17156 — OFF by default and deliberately not a `profile` option, so it can never ride a
-      # bulk `all` sweep. The two reasons are in the step itself; the short version is that the box
-      # behind `[self-hosted, windows, cuda, real-weights]` is ONE machine (`MICHAEL-TRX50`) with two
-      # listeners, `default_device()` hardcodes `cuda:0`, and the probe's own idle-baseline guard
-      # turns a co-tenant into a red rather than a wrong number — so a multi-hour render must be
-      # dispatched alone rather than raced against whatever else the sweep put on the card.
       minimax_h3_vram_probe:
         description: Measure MiniMax-H3 candle vramGbByTier (minimax-h3 profile; needs the FULL snapshot and an idle card)
         type: boolean
@@ -997,61 +964,6 @@ jobs:
   # frozen-Torch Mage oracle bundle before reaching it. This lane intentionally needs only the
   # immutable Mage snapshot consumed by the lifecycle test itself, so an unrelated oracle-cache
   # miss cannot suppress the real-Apple seam gate.
-  mlx-request-memory-scope:
-    needs: validate-selection
-    defaults:
-      run:
-        shell: python3.12 -I scripts/ci/inference_metal_launcher.py --wait-seconds 7200 -- /bin/bash -e {0}
-    name: MLX request-memory scope real weights
-    if: inputs.profile == 'request-memory-scope'
-    runs-on: [self-hosted, macOS, ARM64, rw-mage]
-    timeout-minutes: 120
-    env:
-      MAGE_REQUEST_SCOPE_SNAPSHOT: ${{ vars.MAGE_SNAPSHOT }}
-      MAGE_REQUEST_SCOPE_QUANT: bf16
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
-      # Repository variables hold ONE value for every runner in a label pool, but the two
-      # macOS boxes do not share a home directory. A `~/`-relative value is resolved here
-      # against the home of whichever runner actually claimed this job; absolute values
-      # pass through untouched, so variables can be flipped one at a time.
-      - name: Resolve runner-local snapshot paths
-        run: >-
-          python3.12 scripts/release/resolve_snapshot_paths.py
-          MAGE_REQUEST_SCOPE_SNAPSHOT
-      - name: Toolchain versions
-        run: rustc --version && cargo --version
-      # Report-only: what this box had free, and which of these snapshots it already holds,
-      # BEFORE anything transfers. Also names the runner -- `rw-*` labels live in org settings
-      # and are invisible from the runners themselves, so a run log is the only record of
-      # which of the two Macs actually took a lane. Never fails the job; see the script.
-      - name: Report runner disk headroom
-        # The script exits 0 on every path, but the STEP can still fail for reasons it never
-        # sees -- a lost exec bit, a wrong working directory. A step that only produces a
-        # record must not be able to kill a multi-hour real-weight lane.
-        continue-on-error: true
-        run: >-
-          scripts/ci/report_runner_disk_headroom.sh
-          MAGE_REQUEST_SCOPE_SNAPSHOT
-      - name: Materialize and verify immutable Mage snapshot
-        run: source scripts/ci/real-weights/mlx-request-memory-scope/materialize-and-verify-immutable-mage-snapshot.sh
-      - name: Run Mage request-memory lifecycle
-        run: >-
-          cargo test --locked --release -p mlx-gen-mage
-          --test integration request_memory_scope_real_weights:: -- --ignored --nocapture
-
-  # sc-18249: the SANA tiled-decode drift ceiling (`DECODE_TILING_MEAN_ABS_U8 = 6.0`) was enforced
-  # only by `#[ignore]` real-weight tests no workflow referenced — the exact sc-17250 shape: a
-  # pinned snapshot holding runner disk while the gates it backs ran nowhere. This lane runs the
-  # two ceiling-bearing tests. Unlike the Z-Image `mlx-memory-evidence-v1` lane below there is NO
-  # out-of-band verifier
-  # (`verify_residency_ab.py` re-derives z-image's drift from bound artifacts; no SANA equivalent
-  # exists): the ceiling is asserted INSIDE the tests, so the job's contract is `set -o pipefail`
-  # plus the test exit code, and the artifacts (full log, model inventory, PPM renders + 8x
-  # amplified diffs from `SANA_SWEEP_OUT`) are the reviewable evidence rather than a verdict file.
-  # Operator-dispatched, not scheduled: base SANA runs its true 20-step CFG schedule (40 trunk
-  # forwards per 1024² render) and the two tests render ~27 images with a fresh model load per
-  # measured row, which is hours on `rw-mage` hardware — the sc-16981 head-of-line shape.
   mlx-sana-drift-ceiling:
     needs: validate-selection
     defaults:
@@ -1748,34 +1660,18 @@ jobs:
     defaults:
       run:
         shell: python3.12 -I scripts/ci/inference_metal_launcher.py --wait-seconds 7200 -- /bin/bash -e {0}
-    name: MLX media real weights (${{ matrix.mage_seed_slot }})
+    name: MLX media real weights
     if: inputs.profile == 'all' || inputs.profile == 'media'
     runs-on: [self-hosted, macOS, ARM64, rw-mage]
     timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      # The label is the live placement source of truth. Certification must mutate and re-verify
-      # the seed on the one runner that actually claims the rw-mage job; inactive historical hosts
-      # are not part of this run's evidence.
-      matrix:
-        mage_seed_slot: [single]
     env:
       ZIMAGE_SNAPSHOT: ${{ vars.ZIMAGE_SNAPSHOT }}
-      MAGE_SNAPSHOT: ${{ vars.MAGE_SNAPSHOT }}
-      MAGE_EDIT_SNAPSHOT: ${{ vars.MAGE_EDIT_SNAPSHOT }}
-      MAGE_EDIT_BASE_SNAPSHOT: ${{ vars.MAGE_EDIT_BASE_SNAPSHOT }}
-      MAGE_EDIT_TURBO_SNAPSHOT: ${{ vars.MAGE_EDIT_TURBO_SNAPSHOT }}
       # Operator-provisioned, runner-local bundle required on an exact cache miss. This keeps the
       # multi-hour frozen-Torch CPU producer out of the shared Actions queue; the normal fail-closed
       # verification below must accept every file before the bundle can be cached or consumed.
-      MAGE_ORACLE_SEED_DIR: ${{ vars.MAGE_ORACLE_SEED_DIR }}
       # Explicit operator-provided models root for the mlx-gen real-weight resolvers that resolve a
       # repo-keyed snapshot (sc-13755); inference never self-fetches or derives a cache location.
       MLX_GEN_MODELS_ROOT: ${{ vars.MLX_GEN_MODELS_ROOT }}
-      # sc-17739 — the Lens snapshot. `mlx-gen-lens` ships in the macOS catalog but had no real-weight
-      # coverage at all until this lane; see the `lens-turbo` row in release/real-weight-models.toml.
-      LENS_SNAPSHOT: ${{ vars.LENS_SNAPSHOT }}
-      MAGE_REQUIRE_GOLDENS: "1"
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
       # Repository variables hold ONE value for every runner in a label pool, but the two
@@ -1785,8 +1681,7 @@ jobs:
       - name: Resolve runner-local snapshot paths
         run: >-
           python3.12 scripts/release/resolve_snapshot_paths.py
-          ZIMAGE_SNAPSHOT MAGE_SNAPSHOT MAGE_EDIT_SNAPSHOT MAGE_EDIT_BASE_SNAPSHOT
-          MAGE_EDIT_TURBO_SNAPSHOT MAGE_ORACLE_SEED_DIR MLX_GEN_MODELS_ROOT LENS_SNAPSHOT
+          ZIMAGE_SNAPSHOT MLX_GEN_MODELS_ROOT
       - name: Configure the immutable SDXL N1 VAE snapshot path
         run: >-
           python3.12 scripts/release/export_model_snapshot_paths.py
@@ -1804,31 +1699,8 @@ jobs:
           python_path="$(uv python find 3.12.10)"
           dirname "$python_path" >> "$GITHUB_PATH"
           "$python_path" --version
-      - name: Configure runner-local Mage oracle path
-        run: echo "MAGE_GOLDEN_DIR=$RUNNER_TEMP/mage-flow-oracles" >> "$GITHUB_ENV"
       - name: Toolchain versions
         run: rustc --version && cargo --version
-      - name: Recover any interrupted persistent Mage seed promotion
-        id: mage-seed-recovery
-        run: |
-          if [[ -z "$MAGE_ORACLE_SEED_DIR" || "$MAGE_ORACLE_SEED_DIR" != /* ]]; then
-            echo "MAGE_ORACLE_SEED_DIR must resolve to an absolute path before recovery" >&2
-            exit 1
-          fi
-          python3.12 scripts/release/promote_mage_oracle_seed.py \
-            --seed "$MAGE_ORACLE_SEED_DIR" \
-            --recover-only \
-            --runner-name "$RUNNER_NAME" \
-            --slot "${{ matrix.mage_seed_slot }}" \
-            --revision "$GITHUB_SHA" \
-            --receipt "$RUNNER_TEMP/mage-seed-promotion-${{ matrix.mage_seed_slot }}.json"
-          if [[ -f "$RUNNER_TEMP/mage-seed-promotion-${{ matrix.mage_seed_slot }}.json" ]]; then
-            echo "completed=true" >> "$GITHUB_OUTPUT"
-          fi
-      # Report-only: what this box had free, and which of these snapshots it already holds,
-      # BEFORE anything transfers. Also names the runner -- `rw-*` labels live in org settings
-      # and are invisible from the runners themselves, so a run log is the only record of
-      # which of the two Macs actually took a lane. Never fails the job; see the script.
       - name: Report runner disk headroom
         # The script exits 0 on every path, but the STEP can still fail for reasons it never
         # sees -- a lost exec bit, a wrong working directory. A step that only produces a
@@ -1836,219 +1708,16 @@ jobs:
         continue-on-error: true
         run: >-
           scripts/ci/report_runner_disk_headroom.sh
-          ZIMAGE_SNAPSHOT MAGE_SNAPSHOT MAGE_EDIT_SNAPSHOT MAGE_EDIT_BASE_SNAPSHOT
-          MAGE_EDIT_TURBO_SNAPSHOT MAGE_ORACLE_SEED_DIR MLX_GEN_MODELS_ROOT LENS_SNAPSHOT
+          ZIMAGE_SNAPSHOT MLX_GEN_MODELS_ROOT
       - name: Materialize and verify immutable snapshot
         run: source scripts/ci/real-weights/mlx-media/materialize-and-verify-immutable-snapshot.sh
       - name: Prove the SDXL native decode seam on real weights
         run: source scripts/ci/real-weights/mlx-media/prove-the-sdxl-native-decode-seam-on-real-weights.sh
-      - name: Derive immutable Mage oracle cache key
-        id: mage-oracle-key
-        env:
-          MAGE_ORACLE_PRODUCER: ${{ hashFiles('.github/workflows/real-weights.yml', 'scripts/ci/real-weights/mlx-media/**', 'crates/media/mlx-gen/_vendor/mage_flow/**', 'crates/media/mlx-gen/_vendor/mage_flow/assets/dog.jpg', 'crates/media/mlx-gen/_vendor/mage_flow/requirements-oracles.txt', 'crates/media/mlx-gen/tools/_paths.py', 'crates/media/mlx-gen/tools/dump_mage_flow_golden.py', 'crates/media/mlx-gen/tools/dump_mage_vae_sizes.py', 'scripts/release/mage_reference_environment.py', 'scripts/release/provision_mage_oracles.py', 'scripts/release/provision_mage_edit_variants.py', 'scripts/release/promote_mage_oracle_seed.py', 'scripts/release/verify_mage_candle_oracles.py', 'scripts/release/verify_mage_candle_transfer.py') }}
-        run: source scripts/ci/real-weights/mlx-media/derive-immutable-mage-oracle-cache-key.sh
-      - name: Restore verified Mage oracle cache
-        id: mage-oracle-cache
-        # Certification must inspect the persistent seed on the runner that actually claimed each
-        # matrix leg. A normal exact-head cache would bypass that seed and make retries impossible.
-        if: github.event_name != 'workflow_dispatch' || inputs.profile != 'media' || inputs.migrate_mage_edit_variant_manifest != true
-        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: ${{ runner.temp }}/mage-flow-oracles
-          key: ${{ steps.mage-oracle-key.outputs.key }}
-      - name: Require operator-provisioned Mage oracle seed
-        id: mage-oracle-seed
-        if: steps.mage-oracle-cache.outputs.cache-hit != 'true'
-        run: source scripts/ci/real-weights/mlx-media/require-operator-provisioned-mage-oracle-seed.sh
-      - name: Require an uncached operator seed for durable Mage certification
-        if: github.event_name == 'workflow_dispatch' && inputs.profile == 'media' && inputs.migrate_mage_edit_variant_manifest
-        run: |
-          if [[ "${{ steps.mage-oracle-cache.outputs.cache-hit }}" == "true" || \
-                "${{ steps.mage-oracle-seed.outputs.imported }}" != "true" ]]; then
-            echo "Durable Mage certification requires a cache miss copied from this runner's persistent operator seed" >&2
-            exit 1
-          fi
-      - name: Prepare pinned Mage reference environment
-        run: source scripts/ci/real-weights/mlx-media/prepare-pinned-mage-reference-environment.sh
-      - name: Classify the copied Mage manifest pair
-        id: mage-seed-state
-        if: github.event_name == 'workflow_dispatch' && inputs.profile == 'media' && inputs.migrate_mage_edit_variant_manifest && steps.mage-seed-recovery.outputs.completed != 'true'
-        run: source scripts/ci/real-weights/mlx-media/classify-the-copied-mage-manifest-pair.sh
-      - name: Migrate only the copied Mage edit-variant manifest
-        if: github.event_name == 'workflow_dispatch' && inputs.profile == 'media' && inputs.migrate_mage_edit_variant_manifest && steps.mage-seed-recovery.outputs.completed != 'true' && steps.mage-seed-state.outputs.current != 'true'
-        run: source scripts/ci/real-weights/mlx-media/migrate-only-the-copied-mage-edit-variant-manifest.sh
-      # sc-14051 Candle acceptance oracle: one frozen-Torch 1024²/20-step reference run emits
-      # both the step-zero full-DiT boundary and the final e2e image. It is generated on a
-      # different backend/process from the Candle implementation and transferred as an immutable
-      # workflow artifact; Candle never blesses its own output. Cache misses require that
-      # operator-generated bundle above instead of running the multi-hour producer in Actions.
-      - name: Verify restored or operator-provisioned Mage oracle cache
-        run: source scripts/ci/real-weights/mlx-media/verify-restored-or-operator-provisioned-mage-oracle-cache.sh
       - name: Run provider conformance
         run: >-
           cargo test --locked -p mlx-gen-z-image --test integration
           conformance::z_image_turbo_satisfies_gen_core_contract -- --ignored --nocapture
-      # sc-17739 — the first real-weight gate `mlx-gen-lens` has ever had. Run as TWO cargo
-      # invocations, deliberately: each conformance run holds a ~21 GiB model resident across ~8
-      # renders, and running both ids in one process was SIGKILLed on the dev Mac. Separate processes
-      # bound the peak to one model at a time. `lens_turbo` is the pointed arm — its default guidance
-      # is 1.0, so sc-17418's `check_cfg_off_render` exercises the production default path; `lens`
-      # covers the guided `[pos; neg]` path. Both resolve from the one snapshot.
-      - name: Run Lens provider conformance (turbo — the CFG-off default path)
-        run: >-
-          cargo test --locked --release -p mlx-gen-lens --test integration
-          conformance::lens_turbo_satisfies_gen_core_contract -- --ignored --nocapture
-      - name: Run Lens provider conformance (base — the guided path)
-        run: >-
-          cargo test --locked --release -p mlx-gen-lens --test integration
-          conformance::lens_base_satisfies_gen_core_contract -- --ignored --nocapture
-      # sc-14038 DoD gate — the ONLY automatic run of the Qwen3-VL text-encoder parity suite. It
-      # needs both the 8.875 GB `text_encoder/` component and the CPU-dumped boundary golden,
-      # neither of which the PR lanes have. It also carries the self-invalidating assertion that
-      # reports if the bf16 noise floor ever moves far enough to gate the QK-norm epsilon
-      # numerically (today it cannot, so `verify_text_config` guards that instead).
-      - name: Run Mage-Flow text-encoder parity
-        run: >-
-          cargo test --locked --release -p mlx-gen-mage --test integration te_parity_real_weights::
-          -- --ignored --nocapture
-      - name: Run Mage-VAE all-geometry parity
-        run: >-
-          cargo test --locked --release -p mlx-gen-mage --test integration vae_decode_real_weights::
-          -- --ignored --nocapture
-      # SC-15507: one loaded provider executes A -> B -> A request scopes, observes cancellation at
-      # Mage's terminal post-trace check, injects an error outcome after real work, and proves both
-      # cleanup paths permit follow-ups. SceneWorks owns selector/cache-state coverage; this workflow
-      # has the Apple MLX hardware and complete snapshot needed for the provider half.
-      - name: Run Mage request-memory lifecycle
-        env:
-          MAGE_REQUEST_SCOPE_SNAPSHOT: ${{ env.MAGE_SNAPSHOT }}
-          MAGE_REQUEST_SCOPE_QUANT: bf16
-        run: >-
-          cargo test --locked --release -p mlx-gen-mage
-          --test integration request_memory_scope_real_weights:: -- --ignored --nocapture
-      - name: Run Mage-Flow instruction-edit parity
-        run: source scripts/ci/real-weights/mlx-media/run-mage-flow-instruction-edit-parity.sh
-      - name: Atomically promote the verified Mage manifests into this runner's operator seed
-        if: github.event_name == 'workflow_dispatch' && inputs.profile == 'media' && inputs.migrate_mage_edit_variant_manifest && steps.mage-seed-recovery.outputs.completed != 'true'
-        run: |
-          python3.12 scripts/release/promote_mage_oracle_seed.py \
-            --source "$MAGE_GOLDEN_DIR" \
-            --seed "$MAGE_ORACLE_SEED_DIR" \
-            --expected-old-edit-sha "${{ steps.mage-oracle-seed.outputs.edit-sha }}" \
-            --expected-old-transfer-sha "${{ steps.mage-oracle-seed.outputs.transfer-sha }}" \
-            --runner-name "$RUNNER_NAME" \
-            --slot "${{ matrix.mage_seed_slot }}" \
-            --revision "$GITHUB_SHA" \
-            --receipt "$RUNNER_TEMP/mage-seed-promotion-${{ matrix.mage_seed_slot }}.json" \
-            --allow-already-current
-      - name: Verify the promoted persistent Mage oracle seed
-        if: github.event_name == 'workflow_dispatch' && inputs.profile == 'media' && inputs.migrate_mage_edit_variant_manifest
-        run: source scripts/ci/real-weights/mlx-media/verify-the-promoted-persistent-mage-oracle-seed.sh
-      - name: Upload persistent Mage seed promotion receipt
-        if: github.event_name == 'workflow_dispatch' && inputs.profile == 'media' && inputs.migrate_mage_edit_variant_manifest
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: mage-seed-promotion-${{ matrix.mage_seed_slot }}-${{ github.sha }}
-          path: ${{ runner.temp }}/mage-seed-promotion-${{ matrix.mage_seed_slot }}.json
-          if-no-files-found: error
-      - name: Save verified Mage oracle cache
-        if: steps.mage-oracle-cache.outputs.cache-hit != 'true' && inputs.migrate_mage_edit_variant_manifest != true
-        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: ${{ runner.temp }}/mage-flow-oracles
-          key: ${{ steps.mage-oracle-key.outputs.key }}
-      - name: Upload verified Mage edit oracle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: mage-flow-edit-oracle-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/mage-flow-oracles/mage_flow_edit_golden.safetensors
-            ${{ runner.temp }}/mage-flow-oracles/mage_flow_edit_base_golden.safetensors
-            ${{ runner.temp }}/mage-flow-oracles/mage_flow_edit_turbo_golden.safetensors
-            ${{ runner.temp }}/mage-flow-oracles/mage_edit_oracle_manifest.json
-            ${{ runner.temp }}/mage-flow-oracles/mage_edit_variants_manifest.json
-          if-no-files-found: error
-      - name: Upload Candle Mage acceptance oracles
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: mage-flow-candle-oracles-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/mage-flow-oracles/mage_flow_te_golden.safetensors
-            ${{ runner.temp }}/mage-flow-oracles/mage_flow_dit_golden.safetensors
-            ${{ runner.temp }}/mage-flow-oracles/mage_flow_vae_f32_1024.safetensors
-            ${{ runner.temp }}/mage-flow-oracles/mage_flow_e2e_golden.safetensors
-            ${{ runner.temp }}/mage-flow-oracles/mage_flow_edit_golden.safetensors
-            ${{ runner.temp }}/mage-flow-oracles/mage_flow_edit_base_golden.safetensors
-            ${{ runner.temp }}/mage-flow-oracles/mage_flow_edit_turbo_golden.safetensors
-            ${{ runner.temp }}/mage-flow-oracles/mage_edit_oracle_manifest.json
-            ${{ runner.temp }}/mage-flow-oracles/mage_edit_variants_manifest.json
-            ${{ runner.temp }}/mage-flow-oracles/mage_candle_oracles_manifest.json
-            ${{ runner.temp }}/mage-flow-oracles/mage_candle_transfer_manifest.json
-          if-no-files-found: error
 
-  mage-seed-promotion-gate:
-    name: Mage seed promotion receipts
-    if: always() && (inputs.profile == 'all' || inputs.profile == 'media')
-    needs: mlx-media
-    runs-on: ubuntu-latest
-    steps:
-      - name: Require MLX media success
-        run: |
-          if [[ "${{ needs.mlx-media.result }}" != "success" ]]; then
-            echo "MLX media did not complete successfully: ${{ needs.mlx-media.result }}" >&2
-            exit 1
-          fi
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
-        if: github.event_name == 'workflow_dispatch' && inputs.profile == 'media' && inputs.migrate_mage_edit_variant_manifest
-      - name: Download the persistent Mage seed receipt
-        if: github.event_name == 'workflow_dispatch' && inputs.profile == 'media' && inputs.migrate_mage_edit_variant_manifest
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: mage-seed-promotion-*-${{ github.sha }}
-          path: ${{ runner.temp }}/mage-seed-promotion-receipts
-          merge-multiple: true
-      - name: Require the exact-run Mage seed certification
-        if: github.event_name == 'workflow_dispatch' && inputs.profile == 'media' && inputs.migrate_mage_edit_variant_manifest
-        run: >-
-          python3.12 scripts/release/promote_mage_oracle_seed.py
-          --verify-receipts "$RUNNER_TEMP/mage-seed-promotion-receipts"
-          --revision "$GITHUB_SHA"
-
-  # sc-17284 — the FIRST CI lane for the mlx-gen-qwen-image real-weight surface.
-  #
-  # WHY THIS DID NOT EXIST, AND WHY IT COSTS NO DISK. All 45 `#[ignore]` tests in this crate read one
-  # snapshot variable, and until this story that variable was spelled QWEN_IMAGE_SNAPSHOT — the same
-  # name the CUDA residency A/B uses for `Qwen/Qwen-Image@75e0b4be`, an ~60 GB torch original that is
-  # on neither runner. That collision is what made this surface look like a hardware-budget decision.
-  # It is not. `mlx-gen-qwen-image` never loads the torch original: it loads a tier directory of the
-  # SceneWorks MLX re-host `qwen-image-mlx@8080a417`, which the repo's own
-  # `tools/adapter_parity_receipt.json` already recorded as the value those tests were actually fed.
-  # The re-host is ALREADY RESIDENT on the box that carries `rw-mage`, so this lane transfers nothing
-  # on a warm runner. The MLX half is now MLX_GEN_QWEN_SNAPSHOT with its own manifest row;
-  # QWEN_IMAGE_SNAPSHOT keeps its exemption and still names the torch original for the CUDA half.
-  #
-  # WHAT THIS LANE DELIBERATELY DOES NOT COVER. 21 of the 41 tests these three variables gate
-  # (e2e x7, img2img x6, adapter x6, text_encoder x2) compare against goldens under
-  # `crates/media/mlx-gen/tools/golden/`. That directory is gitignored BY DESIGN (see its README) and
-  # its contents are produced by the frozen Python `mflux` fork run against the torch original. A CI
-  # checkout has none of them, so those 21 cannot be made to pass by wiring alone — they need the
-  # Mage-shaped operator seed bundle (`MAGE_ORACLE_SEED_DIR`) plus the ~60 GB original to mint from.
-  # That is a separate decision and is tracked separately; it is NOT resolved here. The 19 wired
-  # tests need weights only.
-  #
-  # sc-17519 corrected both figures, which had drifted in opposite directions and disagreed with
-  # `release/real-weight-models.toml` in the same repo. Denominator: 45 -> 41, because the old count
-  # was enumerated per test FILE and per job STEP and so swept in four Edit-only tests that read
-  # `QWEN_IMAGE_EDIT_SNAPSHOT` and none of this job's three variables (they are accounted for on the
-  # `qwen-image-edit-2511-mlx` row). Numerator: 24 -> 21, because "adapter x9" counted the whole file
-  # when three of its nine — `routing_map_covers_full_fork_surface`, `kohya_matches_peft_on_real_tree`,
-  # `lightning_loras_apply_cleanly` — resolve no golden at all and are WIRED in the step below. A test
-  # cannot be both wired and blocked on the bundle.
-  #
-  # ON `rw-mage`, NOT A NEW LABEL. The weight set is where the label already points, and the header
-  # warns that a label no runner carries queues silently until the run is cancelled. Splitting this
-  # set onto its own `rw-qwen` label is a one-line change here plus an org-settings change, and is
-  # the right move the moment the disk budget wants these bytes on the other box.
   mlx-qwen-image:
     needs: validate-selection
     defaults:
@@ -2880,7 +2549,7 @@ jobs:
       # An OPERATOR-PROVISIONED file, not a snapshot: the `(latent, decoded)` pair
       # `crates/media/mlx-gen/tools/dump_minimax_h3_video_vae_real.py` writes by running the official
       # diffusers `AutoencoderKLMiniMaxH3` over the real `vae/`. ~840 KB, deliberately uncommitted
-      # (real-weight bytes). Same class as `MAGE_ORACLE_SEED_DIR`: it exists on no Hub, this workflow
+      # (real-weight bytes). Same class as ``: it exists on no Hub, this workflow
       # deliberately refuses to regenerate it in Actions (that would need a pinned torch+diffusers
       # environment, and none of the four approved wheel locks is one), and it cannot self-heal.
       MINIMAX_H3_VIDEO_VAE_REFERENCE: ${{ vars.MINIMAX_H3_VIDEO_VAE_REFERENCE }}
@@ -4195,49 +3864,6 @@ jobs:
   # SC-15813 authoritative implementation evidence. This is a deliberately narrow dispatch instead
   # of another arm of `media`: every rung needs a fresh CUDA process, while the unrelated media
   # matrix can occupy both real-weight hosts for hours. Catalog calibration remains entry-owned.
-  candle-mage-memory-ladder:
-    needs: validate-selection
-    name: Candle Mage memory ladder (CUDA)
-    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'mage-memory-ladder'
-    runs-on: [self-hosted, windows, cuda, real-weights]
-    timeout-minutes: 120
-    env:
-      CANDLE_MAGE_SNAPSHOT: ${{ vars.CANDLE_MAGE_SNAPSHOT }}
-      CUDA_COMPUTE_CAP: "80"
-      CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
-      VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
-      - name: Install pinned uv
-        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
-        with:
-          version: "0.12.3"
-          enable-cache: false
-      - name: Install reviewed CPython 3.12
-        shell: cmd
-        run: call scripts\ci\real-weights\candle-mage-memory-ladder\install-reviewed-cpython-3-12.cmd
-      - name: Select Git Bash
-        shell: cmd
-        run: |
-          if not exist "C:\Program Files\Git\bin\bash.exe" exit /b 1
-          echo C:\Program Files\Git\bin>>"%GITHUB_PATH%"
-      - uses: ./.github/actions/setup-rust
-        with:
-          components: rustfmt, clippy
-      - name: Require and verify the operator-provisioned immutable Mage snapshot
-        shell: cmd
-        run: call scripts\ci\real-weights\candle-mage-memory-ladder\require-and-verify-the-operator-provisioned-immutable-mage-s.cmd
-      - name: Exercise every advertised Mage memory rung
-        shell: cmd
-        run: call scripts\ci\real-weights\candle-mage-memory-ladder\exercise-every-advertised-mage-memory-rung.cmd
-      - name: Upload Mage rung outputs
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: mage-memory-ladder-${{ github.sha }}
-          path: ${{ runner.temp }}\mage-memory-*.rgb
-          if-no-files-found: error
-
   candle-scail2-shared:
     needs: validate-selection
     name: SCAIL-2 shared bf16 package (CUDA)
@@ -4305,19 +3931,11 @@ jobs:
     if: inputs.profile == 'all' || inputs.profile == 'media'
     runs-on: [self-hosted, windows, cuda, real-weights]
     timeout-minutes: 120
-    needs: [mlx-media, mage-seed-promotion-gate]
+    needs: validate-selection
     env:
       Z_IMAGE_SNAPSHOT: ${{ vars.Z_IMAGE_SNAPSHOT }}
-      # This is intentionally distinct from the macOS MAGE_SNAPSHOT path: repository variables
+      # This is intentionally distinct from the macOS  path: repository variables
       # contain runner-local absolute paths, so the Windows CUDA runner needs its own snapshot.
-      CANDLE_MAGE_SNAPSHOT: ${{ vars.CANDLE_MAGE_SNAPSHOT }}
-      MAGE_SNAPSHOT: ${{ vars.CANDLE_MAGE_SNAPSHOT }}
-      CANDLE_MAGE_EDIT_SNAPSHOT: ${{ vars.CANDLE_MAGE_EDIT_SNAPSHOT }}
-      CANDLE_MAGE_EDIT_BASE_SNAPSHOT: ${{ vars.CANDLE_MAGE_EDIT_BASE_SNAPSHOT }}
-      CANDLE_MAGE_EDIT_TURBO_SNAPSHOT: ${{ vars.CANDLE_MAGE_EDIT_TURBO_SNAPSHOT }}
-      MAGE_EDIT_SNAPSHOT: ${{ vars.CANDLE_MAGE_EDIT_SNAPSHOT }}
-      MAGE_EDIT_BASE_SNAPSHOT: ${{ vars.CANDLE_MAGE_EDIT_BASE_SNAPSHOT }}
-      MAGE_EDIT_TURBO_SNAPSHOT: ${{ vars.CANDLE_MAGE_EDIT_TURBO_SNAPSHOT }}
       # Explicit operator-provided models root for the candle-gen real-weight resolvers that resolve
       # a repo-keyed snapshot (sc-13755); inference never self-fetches or derives a cache location.
       CANDLE_GEN_MODELS_ROOT: ${{ vars.CANDLE_GEN_MODELS_ROOT }}
@@ -4346,20 +3964,9 @@ jobs:
         shell: cmd
         run: |
           "%REVIEWED_PYTHON%" -c "import sys; assert sys.version_info[:2] == (3, 12), sys.version" || exit /b 1
-      - name: Download independent Candle Mage acceptance oracles
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: mage-flow-candle-oracles-${{ github.sha }}
-          path: ${{ runner.temp }}\mage-flow-oracles
-      - name: Require operator-provided Candle Mage snapshot
-        shell: cmd
-        run: call scripts\ci\real-weights\candle-media\require-operator-provided-candle-mage-snapshot.cmd
       - name: Materialize and verify immutable snapshot
         shell: cmd
         run: call scripts\ci\real-weights\candle-media\materialize-and-verify-immutable-snapshot.cmd
-      - name: Verify transferred Candle Mage acceptance oracles
-        shell: cmd
-        run: call scripts\ci\real-weights\candle-media\verify-transferred-candle-mage-acceptance-oracles.cmd
       - name: Run provider conformance
         shell: cmd
         run: call scripts\ci\real-weights\candle-media\run-provider-conformance.cmd

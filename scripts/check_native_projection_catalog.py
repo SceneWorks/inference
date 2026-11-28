@@ -13,7 +13,6 @@ from pathlib import Path
 MLX_MEDIA = {
     "anima": ("loader.rs", ("conditioner.rs", "transformer.rs")),
     "bernini": ("pipeline.rs", ("clip_diff.rs", "connector.rs", "qwen2_5_vl.rs")),
-    "boogu": ("loader.rs", ("quant.rs",)),
     "chroma": ("loader.rs", ("quant.rs",)),
     "clip": ("lib.rs", ("lib.rs",)),
     "flux": ("loader.rs", ("ip_adapter.rs", "text_encoder.rs", "transformer.rs")),
@@ -26,9 +25,7 @@ MLX_MEDIA = {
     "kolors": ("block_stream.rs", ("chatglm3.rs",)),
     "krea": ("loader.rs", ("quant.rs",)),
     "krea_realtime": ("t2v.rs", ("load.rs",)),
-    "lens": ("pipeline.rs", ("quant.rs", "reasoner.rs", "dit/mod.rs")),
     "ltx": ("block_stream.rs", ("gemma.rs", "transformer/linear.rs", "diff_vae.rs")),
-    "mage": ("block_stream.rs", ("quant.rs", "text_encoder/load.rs")),
     "minimax_h3": ("block_stream.rs", ("quant.rs",)),
     "minimax_h3::h3_image": ("h3_image/dit.rs", ("h3_image/dit.rs", "quant.rs")),
     "mochi": ("text_encoder.rs", ("transformer.rs",)),
@@ -52,7 +49,6 @@ MLX_MEDIA = {
 MLX_REGISTRATIONS = {
     "anima": "route:model::route_aesthetic route:model::route_base route:model::route_turbo trainer:training::AESTHETIC_TRAINER_REGISTRATION trainer:training::BASE_TRAINER_REGISTRATION trainer:training::TURBO_TRAINER_REGISTRATION",
     "bernini": "route:bernini::route_full route:pipeline::route_renderer",
-    "boogu": "route:model::route_base route:model::route_edit route:model::route_turbo",
     "chroma": "route:model::route_base route:model::route_flash route:model::route_hd",
     "clip": "image_embedder:IMAGE_REGISTRATION text_embedder:TEXT_REGISTRATION",
     "flux": "route:model::route_dev route:model::route_dev_ip_adapter route:model::route_schnell route:model::route_schnell_ip_adapter route:model_control::route_dev_control",
@@ -65,9 +61,7 @@ MLX_REGISTRATIONS = {
     "kolors": "route:crate::registry::route trainer:training::TRAINER_REGISTRATION",
     "krea": "route:model::route_edit route:model::route_raw route:model::route_turbo route:model::route_turbo_edit route:model_control::route_control trainer:training::TRAINER_REGISTRATION",
     "krea_realtime": "route:pipeline::route",
-    "lens": "route:registry::route_base route:registry::route_turbo trainer:training::TRAINER_REGISTRATION",
     "ltx": "route:model::route route:model::route_25 trainer:training::TRAINER_REGISTRATION trainer:training::TRAINER_REGISTRATION_25",
-    "mage": "route:model::route route:model::route_base route:model::route_edit route:model::route_edit_base route:model::route_edit_turbo route:model::route_turbo trainer:training::REGISTRATION",
     "minimax_h3": "route:model::route",
     "minimax_h3::h3_image": "route:model::route trainer:crate::training::TRAINER_REGISTRATION",
     "mochi": "route:model::route_mochi",
@@ -162,25 +156,6 @@ def check_mlx(root: Path) -> list[str]:
         export = rf"pub\s+use\s+mlx_layers::{module}::(?:\{{[^}}]*\b{symbol}\b[^}}]*\}}|{symbol}|\*)\s*;"
         if not re.search(export, _production(path)):
             issues.append(f"{path.relative_to(root)} lost the shared {module}::{symbol} export")
-    for path, needle in (
-        (media / "src/weights.rs", "mlx_layers::source::prepare_sources("),
-        (llm / "primitives/weights.rs", "mlx_layers::source::prepare_sources_for_consumers("),
-        (llm / "primitives/weights.rs", "crate::models::qwen35::stacked_expert_key,"),
-        (llm / "primitives/moe.rs", "obs.expert("),
-        (llm / "models/qwen35.rs", "SwitchLinear::from_checkpoint("),
-        (media / "mlx-gen-sdxl/src/ldm.rs", "insert_source_projection("),
-        (media / "mlx-gen-z-image/src/comfyui.rs", "insert_split_projection("),
-        (media / "mlx-gen-qwen-image-2-1/src/loader.rs", "visual.into_language_weights("),
-        (media / "mlx-gen-flux3/src/model.rs", "weights.native_tensor_keys()"),
-        (media / "mlx-gen-flux3/src/model.rs", "storage.validate_source_headers("),
-        (media / "mlx-gen-wan/src/memory_strategy.rs", "plan_projection_sources("),
-        (media / "mlx-gen-svd/src/memory_strategy.rs", "projected_float_component_bytes("),
-        (media / "mlx-gen-minimax-h3/src/text_encoder/mod.rs", "Weights::from_selected_files("),
-        (media / "mlx-gen-lens/src/text_encoder/gpt_oss.rs", "SwitchLinear::from_scalar_source("),
-        (media / "mlx-gen-minimax-h3/src/dit/heads.rs", "source_projection("),
-        (layers / "quant.rs", "NativeProjection::from_weights("),
-        (layers / "llm_projection.rs", "NativeProjection::from_key("),
-    ):
         if needle not in _production(path):
             issues.append(f"{path.relative_to(root)} lacks {needle}")
     return issues

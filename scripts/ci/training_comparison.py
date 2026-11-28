@@ -42,7 +42,6 @@ def case_manifest(row: dict) -> dict:
 # Exact existing registered FQNs. N/A is source applicability, never a successful
 # zero-dispatch stage. The reference owner is absent from all seventeen callers.
 _CASES = {
-    'lens_bounded_acceleration_acceptance': ('lens', 'ordinary', True, False, True),
     'z_image_bounded_acceleration_acceptance': ('z_image_turbo', 'ordinary', True, True, False),
     'qwen21_bounded_acceleration_acceptance': ('qwen_image_2_1', 'ordinary', True, True, True),
     'wan_t2v_14b_bounded_acceleration_acceptance': ('wan2_2_t2v_14b', 'wan-dual', True, True, True),
@@ -54,7 +53,6 @@ _CASES = {
     'sd35_medium_bounded_acceleration_acceptance': ('sd3_5_medium', 'ordinary', True, True, True),
     'anima_bounded_acceleration_acceptance': ('anima_base', 'ordinary_short', True, True, True),
     'moss_bounded_acceleration_acceptance': ('moss', 'ordinary_short', True, True, True),
-    'mage_bounded_acceleration_acceptance': ('mage-adapter', 'ordinary', True, True, True),
     'flux3_bounded_acceleration_acceptance': ('flux3', 'ordinary_short', True, True, True),
     'iris_generation_bounded_acceleration_acceptance': ('iris-generation', 'ordinary', False, True, True),
     'iris_depth_bounded_acceleration_acceptance': ('iris-depth', 'depth_recovery', False, False, True),
@@ -64,7 +62,6 @@ _CASES = {
 # These are consuming branches, not preparation counters. Pre-existing caches,
 # fused projections, and constant packed-input VJP repair are deliberately absent.
 _WITNESSES = {
-    'lens': (['lens:frozen-caption-storage-hit', 'lens:rope-storage-hit;E3-already-fused-native-QKV'], []),
     'z_image_turbo': (['zimage:frozen-caption-and-mask-storage-hit', 'zimage:exact-geometry-mask-storage-hit'], ['zimage:actual-frozen-QKV-pack']),
     'qwen_image_2_1': (['qwen21_frozen_initial_text', 'qwen21_frozen_reference_input', 'qwen21_joint_geometry'], ['qwen21_frozen_qkv_pack']),
     'wan2_2_t2v_14b': (['wan:expert-owned-caption-storage-hit'], ['wan:actual-frozen-projection-pack']),
@@ -76,7 +73,6 @@ _WITNESSES = {
     'sd3_5_medium': (['sd3:frozen-context-storage-hit'], ['sd3:actual-frozen-QKV-pack']),
     'anima_base': (['anima:geometry-storage-hit'], ['anima:frozen-projection-pack']),
     'moss': (['moss:geometry-storage-hit', 'moss:frozen-caption-storage-hit'], ['moss:frozen-projection-pack']),
-    'mage-adapter': (['mage:geometry-storage-hit', 'mage:frozen-caption-base-hit-live-residual'], ['mage:frozen-projection-pack']),
     'flux3': (['flux3:geometry-storage-hit', 'flux3:frozen-caption-projection-consumed'], ['flux3:frozen-projection-pack']),
     'iris-generation': (['iris:geometry-storage-hit'], ['iris:frozen-GQA-projection-pack']),
     'iris-depth': (['iris:geometry-storage-hit'], []),

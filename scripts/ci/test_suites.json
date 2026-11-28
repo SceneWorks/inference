@@ -616,32 +616,6 @@
       ]
     },
     {
-      "package": "candle-gen-lens",
-      "kind": "lib",
-      "target": "candle_gen_lens",
-      "test": "training::tests::dense_and_checkpoint_grads_match",
-      "source": "crates/media/candle-gen/candle-gen-lens/src/training.rs",
-      "reason": "tiny provider DiT with nonzero factors; executes dense and checkpointed full backward, compares loss and every factor gradient.",
-      "platforms": [
-        "darwin",
-        "linux",
-        "win32"
-      ]
-    },
-    {
-      "package": "candle-gen-lens",
-      "kind": "lib",
-      "target": "candle_gen_lens",
-      "test": "training::tests::one_optimizer_step_descends",
-      "source": "crates/media/candle-gen/candle-gen-lens/src/training.rs",
-      "reason": "5 real loss/backward/clip/optimizer updates on tiny synthetic provider DiT; gates fixed-batch loss decrease. Function names understate repeated work.",
-      "platforms": [
-        "darwin",
-        "linux",
-        "win32"
-      ]
-    },
-    {
       "package": "candle-gen-qwen-image-2-1",
       "kind": "lib",
       "target": "candle_gen_qwen_image_2_1",
@@ -2780,21 +2754,6 @@
       ]
     },
     {
-      "package": "candle-gen-mage",
-      "kind": "lib",
-      "target": "candle_gen_mage",
-      "test": "rope::sw6129_rope_route_tests::cuda_bf16_rope_route_is_fused_and_bit_identical",
-      "source": "crates/media/candle-gen/candle-gen-mage/src/rope.rs",
-      "reason": "SW-6129 CUDA smoke: Mage MSRoPE apply (shared apply_rope, bf16, fused-CFG 64x64 table) is fused (2 calls) and bit-identical to the switch-off reference. cfg(cuda), Device::new_cuda(0).",
-      "platforms": [
-        "linux",
-        "win32"
-      ],
-      "features": [
-        "cuda"
-      ]
-    },
-    {
       "package": "candle-gen-iris",
       "kind": "lib",
       "target": "candle_gen_iris",
@@ -2875,21 +2834,6 @@
       "target": "candle_gen_bernini",
       "test": "vision::tests::cuda_bf16_rope_route_is_fused_and_bit_identical",
       "source": "crates/media/candle-gen/candle-gen-bernini/src/vision.rs",
-      "reason": "SW-6129 CUDA bf16 smoke of the crate's RoPE route through the shared fused media_rope kernel: switch on counts fused only, bit-identical to the shared reference (switch off). cfg(cuda), Device::new_cuda(0).",
-      "platforms": [
-        "linux",
-        "win32"
-      ],
-      "features": [
-        "cuda"
-      ]
-    },
-    {
-      "package": "candle-gen-boogu",
-      "kind": "lib",
-      "target": "candle_gen_boogu",
-      "test": "transformer::rope::rope_route_tests::cuda_bf16_rope_route_is_fused_and_bit_identical",
-      "source": "crates/media/candle-gen/candle-gen-boogu/src/transformer/rope.rs",
       "reason": "SW-6129 CUDA bf16 smoke of the crate's RoPE route through the shared fused media_rope kernel: switch on counts fused only, bit-identical to the shared reference (switch off). cfg(cuda), Device::new_cuda(0).",
       "platforms": [
         "linux",
@@ -3200,21 +3144,6 @@
       ]
     },
     {
-      "package": "candle-gen-mage",
-      "kind": "lib",
-      "target": "candle_gen_mage",
-      "test": "transformer::sw6129_adaln_route_tests::cuda_bf16_adaln_route_is_fused_and_bit_identical",
-      "source": "crates/media/candle-gen/candle-gen-mage/src/transformer.rs",
-      "reason": "SW-6129 CUDA smoke: Mage DiT ln_modulate (bf16 [1,4096,3072] + [1,512,3072], per-token rows) is fused (2 calls), bit-identical to the switch-off chain. cfg(cuda), Device::new_cuda(0).",
-      "platforms": [
-        "linux",
-        "win32"
-      ],
-      "features": [
-        "cuda"
-      ]
-    },
-    {
       "package": "candle-gen-qwen-image",
       "kind": "lib",
       "target": "candle_gen_qwen_image",
@@ -3265,21 +3194,6 @@
       "target": "candle_gen_bernini",
       "test": "clip_diff::adaln_route_tests::cuda_bf16_adaln_route_is_fused_and_bit_identical",
       "source": "crates/media/candle-gen/candle-gen-bernini/src/clip_diff.rs",
-      "reason": "SW-6129 CUDA bf16 smoke of the crate's AdaLN route through the shared fused AdaLN: switch on counts 2 fused calls only, bit-identical to the switch-off reference. cfg(cuda), Device::new_cuda(0).",
-      "platforms": [
-        "linux",
-        "win32"
-      ],
-      "features": [
-        "cuda"
-      ]
-    },
-    {
-      "package": "candle-gen-boogu",
-      "kind": "lib",
-      "target": "candle_gen_boogu",
-      "test": "transformer::block::adaln_route_tests::cuda_bf16_adaln_route_is_fused_and_bit_identical",
-      "source": "crates/media/candle-gen/candle-gen-boogu/src/transformer/block.rs",
       "reason": "SW-6129 CUDA bf16 smoke of the crate's AdaLN route through the shared fused AdaLN: switch on counts 2 fused calls only, bit-identical to the switch-off reference. cfg(cuda), Device::new_cuda(0).",
       "platforms": [
         "linux",

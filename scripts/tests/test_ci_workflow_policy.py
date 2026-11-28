@@ -61,7 +61,7 @@ WINDOWS_MAGE_LOCK = (
     ".github/requirements/real-weights-mage-verify-windows-x64-py312.txt"
 )
 MACOS_MAGE_LOCK = (
-    "crates/media/mlx-gen/_vendor/mage_flow/requirements-oracles.txt"
+    "tests/fixtures/reference-python/requirements-oracles.txt"
 )
 # sc-19387: the dispatch-only YuE CUDA lane, in its own file because `real-weights.yml` is at
 # GitHub's 500 KB workflow-size limit, and the lock that decodes YuE's upstream ICL reference clip.
@@ -2702,8 +2702,8 @@ class CiWorkflowPolicyTests(unittest.TestCase):
             ".github/workflows/real-weights.yml",
             "scripts/ci/real-weights/mlx-media/**",
             "crates/media/mlx-gen/_vendor/mage_flow/**",
-            "crates/media/mlx-gen/_vendor/mage_flow/assets/dog.jpg",
-            "crates/media/mlx-gen/_vendor/mage_flow/requirements-oracles.txt",
+            "tests/fixtures/iris/dog.jpg",
+            "tests/fixtures/reference-python/requirements-oracles.txt",
             "crates/media/mlx-gen/tools/_paths.py",
             "crates/media/mlx-gen/tools/dump_mage_flow_golden.py",
             "crates/media/mlx-gen/tools/dump_mage_vae_sizes.py",
@@ -2907,7 +2907,7 @@ class CiWorkflowPolicyTests(unittest.TestCase):
 
         lock = (
             WORKFLOW.parents[2]
-            / "crates/media/mlx-gen/_vendor/mage_flow/requirements-oracles.txt"
+            / "tests/fixtures/reference-python/requirements-oracles.txt"
         ).read_text(encoding="utf-8")
         requirement_lines = [
             line for line in lock.splitlines() if line and not line.startswith((" ", "#"))
