@@ -280,9 +280,27 @@ impl Drop for PrefixCache {
 impl PrefixCache {
     /// A cache holding at most `budget_bytes` of stored state (`0` stores nothing).
     pub fn with_budget(budget_bytes: u64) -> Self {
+        Self::with_budget_and_adapter(budget_bytes, None)
+    }
+
+    /// A cache holding at most `budget_bytes` of stored state scoped by `active_adapter`
+    /// (`None` for unadapted base weights, `Some(adapter_digest)` for an adapted load).
+    pub fn with_budget_and_adapter(budget_bytes: u64, active_adapter: Option<&str>) -> Self {
         Self {
-            store: PrefixStore::new(budget_bytes),
+            store: PrefixStore::new(budget_bytes)
+                .with_active_adapter(active_adapter.map(ToString::to_string)),
         }
+    }
+
+    /// Active adapter isolation key (`None` for unadapted base weights).
+    pub fn active_adapter(&self) -> Option<&str> {
+        self.store.active_adapter()
+    }
+
+    /// Update the active adapter isolation key without discarding entries held for other keys.
+    pub fn set_active_adapter(&mut self, adapter_key: Option<&str>) {
+        self.store
+            .set_active_adapter(adapter_key.map(ToString::to_string));
     }
 
     /// Cumulative reuse accounting since construction.
@@ -320,9 +338,14 @@ impl PrefixCache {
         self.store.clear();
     }
 
-    /// Whether an entry with exact token key `tokens` is currently held.
+    /// Whether an entry with exact token key `tokens` is currently held for the active adapter.
     pub fn contains_exact(&self, tokens: &[i32]) -> bool {
         self.store.contains_exact(tokens)
+    }
+
+    /// Adapter-isolated [`contains_exact`](Self::contains_exact).
+    pub fn contains_exact_for_adapter(&self, adapter_key: Option<&str>, tokens: &[i32]) -> bool {
+        self.store.contains_exact_for_adapter(adapter_key, tokens)
     }
 
     /// Read-only inspection returning the index and reused token count of the best matching
@@ -332,6 +355,18 @@ impl PrefixCache {
             .peek_match(prompt, |e| e.serves(mtp).then(|| e.positions()))
     }
 
+    /// Adapter-isolated [`peek_match`](Self::peek_match).
+    pub fn peek_match_for_adapter(
+        &self,
+        adapter_key: Option<&str>,
+        prompt: &[i32],
+        mtp: bool,
+    ) -> Option<(usize, usize)> {
+        self.store.peek_match_for_adapter(adapter_key, prompt, |e| {
+            e.serves(mtp).then(|| e.positions())
+        })
+    }
+
     /// Read-only inspection returning how many leading prompt tokens would be reused right now
     /// without updating lookup statistics or recency (SW-F356).
     pub fn peek_reused(&self, prompt: &[i32], mtp: bool) -> usize {
@@ -339,11 +374,36 @@ impl PrefixCache {
             .peek_reused(prompt, |e| e.serves(mtp).then(|| e.positions()))
     }
 
+    /// Adapter-isolated [`peek_reused`](Self::peek_reused).
+    pub fn peek_reused_for_adapter(
+        &self,
+        adapter_key: Option<&str>,
+        prompt: &[i32],
+        mtp: bool,
+    ) -> usize {
+        self.store
+            .peek_reused_for_adapter(adapter_key, prompt, |e| {
+                e.serves(mtp).then(|| e.positions())
+            })
+    }
+
     /// Promote an existing exact entry `tokens` to protected `kind` in-place when permitted.
     pub fn promote_protected(&mut self, tokens: &[i32], kind: PrefixKind) -> bool {
         self.store.promote_protected(tokens, kind)
     }
 
+    /// Adapter-isolated [`promote_protected`](Self::promote_protected).
+    pub fn promote_protected_for_adapter(
+        &mut self,
+        adapter_key: Option<&str>,
+        tokens: &[i32],
+        kind: PrefixKind,
+    ) -> bool {
+        self.store
+            .promote_protected_for_adapter(adapter_key, tokens, kind)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn promote_protected_counting_evictions(
         &mut self,
         tokens: &[i32],
@@ -352,6 +412,21 @@ impl PrefixCache {
     ) -> bool {
         self.store
             .promote_protected_counting_evictions(tokens, kind, evicted_entries)
+    }
+
+    pub(crate) fn promote_protected_counting_evictions_for_adapter(
+        &mut self,
+        adapter_key: Option<&str>,
+        tokens: &[i32],
+        kind: PrefixKind,
+        evicted_entries: &mut u32,
+    ) -> bool {
+        self.store.promote_protected_counting_evictions_for_adapter(
+            adapter_key,
+            tokens,
+            kind,
+            evicted_entries,
+        )
     }
 
     /// The held entries' token keys, least-recently-used first.
@@ -411,10 +486,26 @@ impl PrefixCache {
         prompt: &[i32],
         mtp: bool,
     ) -> Result<PrefixRestoreOutcome> {
+        let adapter_key = self.active_adapter().map(str::to_string);
+        self.restore_with_diagnostic_for_adapter(adapter_key.as_deref(), cache, prompt, mtp)
+    }
+
+    /// Adapter-isolated [`restore_with_diagnostic`](Self::restore_with_diagnostic): only cached
+    /// entries tagged with `adapter_key` (`None` for base, `Some(adapter_digest)` for adapted) are
+    /// eligible to match or seed `cache`.
+    pub fn restore_with_diagnostic_for_adapter<C: PrefixSnapshot>(
+        &mut self,
+        adapter_key: Option<&str>,
+        cache: &mut C,
+        prompt: &[i32],
+        mtp: bool,
+    ) -> Result<PrefixRestoreOutcome> {
         let started = Instant::now();
-        let lookup = self
-            .store
-            .lookup_with_proposer_diagnostic(prompt, |e| e.serves(mtp).then(|| e.positions()));
+        let lookup =
+            self.store
+                .lookup_with_proposer_diagnostic_for_adapter(adapter_key, prompt, |e| {
+                    e.serves(mtp).then(|| e.positions())
+                });
         let proposer_skipped_longer = lookup.proposer_skipped_longer;
         let Some(hit) = lookup.hit else {
             return Ok(PrefixRestoreOutcome {
@@ -519,6 +610,36 @@ impl PrefixCache {
         mtp_captured: &[MtpBoundary],
         promote_reused: Option<PlannedBoundary>,
     ) -> Result<PrefixStoreOutcome> {
+        let adapter_key = self.active_adapter().map(str::to_string);
+        self.store_checkpoints_for_adapter(
+            adapter_key.as_deref(),
+            prompt,
+            generated,
+            finish_reason,
+            cache,
+            planned,
+            boundaries,
+            mtp_captured,
+            promote_reused,
+        )
+    }
+
+    /// Adapter-isolated [`store_checkpoints`](Self::store_checkpoints): tags every inserted entry
+    /// and promoted checkpoint with `adapter_key` (`None` for base, `Some(adapter_digest)` for an
+    /// adapted load).
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_checkpoints_for_adapter<C: PrefixSnapshot>(
+        &mut self,
+        adapter_key: Option<&str>,
+        prompt: &[i32],
+        generated: &[i32],
+        finish_reason: crate::decode::FinishReason,
+        cache: &C,
+        planned: &[PlannedBoundary],
+        boundaries: Vec<Boundary>,
+        mtp_captured: &[MtpBoundary],
+        promote_reused: Option<PlannedBoundary>,
+    ) -> Result<PrefixStoreOutcome> {
         if finish_reason == crate::decode::FinishReason::Cancelled {
             return Ok(PrefixStoreOutcome {
                 fallbacks: vec![PREFIX_CANCELLED_NOT_STORED.to_string()],
@@ -545,13 +666,19 @@ impl PrefixCache {
                     if !promoted {
                         if let Some(promo) = promote_reused {
                             if promo.kind.priority() <= pb.kind.priority() {
-                                self.try_promote_reused(prompt, promo, &mut outcome);
+                                self.try_promote_reused_for_adapter(
+                                    adapter_key,
+                                    prompt,
+                                    promo,
+                                    &mut outcome,
+                                );
                                 promoted = true;
                             }
                         }
                     }
                     let entry = cache.snapshot(pb.position)?;
-                    self.record_checkpoint_entry(
+                    self.record_checkpoint_entry_for_adapter(
+                        adapter_key,
                         prompt[..pb.position].to_vec(),
                         entry,
                         pb.kind,
@@ -561,7 +688,12 @@ impl PrefixCache {
                 }
                 if !promoted {
                     if let Some(promo) = promote_reused {
-                        self.try_promote_reused(prompt, promo, &mut outcome);
+                        self.try_promote_reused_for_adapter(
+                            adapter_key,
+                            prompt,
+                            promo,
+                            &mut outcome,
+                        );
                     }
                 }
                 let store_conversation = planned.is_empty()
@@ -572,7 +704,8 @@ impl PrefixCache {
                     tokens.truncate(cache.positions());
                     if !tokens.is_empty() {
                         let entry = cache.snapshot(tokens.len())?;
-                        self.record_checkpoint_entry(
+                        self.record_checkpoint_entry_for_adapter(
+                            adapter_key,
                             tokens,
                             entry,
                             PrefixKind::Conversation,
@@ -607,7 +740,12 @@ impl PrefixCache {
                     if !promoted {
                         if let Some(promo) = promote_reused {
                             if promo.kind.priority() <= kind.priority() {
-                                self.try_promote_reused(prompt, promo, &mut outcome);
+                                self.try_promote_reused_for_adapter(
+                                    adapter_key,
+                                    prompt,
+                                    promo,
+                                    &mut outcome,
+                                );
                                 promoted = true;
                             }
                         }
@@ -619,7 +757,8 @@ impl PrefixCache {
                         },
                         kv => kv,
                     };
-                    self.record_checkpoint_entry(
+                    self.record_checkpoint_entry_for_adapter(
+                        adapter_key,
                         prompt[..len].to_vec(),
                         entry,
                         kind,
@@ -629,7 +768,12 @@ impl PrefixCache {
                 }
                 if !promoted {
                     if let Some(promo) = promote_reused {
-                        self.try_promote_reused(prompt, promo, &mut outcome);
+                        self.try_promote_reused_for_adapter(
+                            adapter_key,
+                            prompt,
+                            promo,
+                            &mut outcome,
+                        );
                     }
                 }
                 for Boundary {
@@ -646,7 +790,8 @@ impl PrefixCache {
                         },
                         kv => kv,
                     };
-                    self.record_checkpoint_entry(
+                    self.record_checkpoint_entry_for_adapter(
+                        adapter_key,
                         prompt[..len].to_vec(),
                         entry,
                         kind,
@@ -681,8 +826,9 @@ impl PrefixCache {
         }
     }
 
-    fn record_checkpoint_entry(
+    fn record_checkpoint_entry_for_adapter(
         &mut self,
+        adapter_key: Option<&str>,
         tokens: Vec<i32>,
         entry: PrefixEntry,
         kind: PrefixKind,
@@ -690,7 +836,7 @@ impl PrefixCache {
         outcome: &mut PrefixStoreOutcome,
     ) {
         let bytes = entry.bytes();
-        let out = self.insert_entry(tokens, entry, kind, protected);
+        let out = self.insert_entry_for_adapter(adapter_key, tokens, entry, kind, protected);
         if out.stored {
             outcome.checkpoints_captured = outcome.checkpoints_captured.saturating_add(1);
             outcome.captured_bytes = outcome.captured_bytes.saturating_add(bytes);
@@ -720,19 +866,32 @@ impl PrefixCache {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn try_promote_reused(
         &mut self,
         prompt: &[i32],
         pb: PlannedBoundary,
         outcome: &mut PrefixStoreOutcome,
     ) {
+        let adapter_key = self.active_adapter().map(str::to_string);
+        self.try_promote_reused_for_adapter(adapter_key.as_deref(), prompt, pb, outcome);
+    }
+
+    fn try_promote_reused_for_adapter(
+        &mut self,
+        adapter_key: Option<&str>,
+        prompt: &[i32],
+        pb: PlannedBoundary,
+        outcome: &mut PrefixStoreOutcome,
+    ) {
         if pb.position > 0 && pb.position <= prompt.len() {
             let key = &prompt[..pb.position];
-            if !self.promote_protected_counting_evictions(
+            if !self.promote_protected_counting_evictions_for_adapter(
+                adapter_key,
                 key,
                 pb.kind,
                 &mut outcome.evicted_entries,
-            ) && self.store.contains_exact(key)
+            ) && self.contains_exact_for_adapter(adapter_key, key)
                 && !outcome
                     .fallbacks
                     .iter()
@@ -752,13 +911,32 @@ impl PrefixCache {
         kind: PrefixKind,
         protected: bool,
     ) -> core_llm::PrefixInsertOutcome {
+        let adapter_key = self.active_adapter().map(str::to_string);
+        self.insert_entry_for_adapter(adapter_key.as_deref(), tokens, entry, kind, protected)
+    }
+
+    fn insert_entry_for_adapter(
+        &mut self,
+        adapter_key: Option<&str>,
+        tokens: Vec<i32>,
+        entry: PrefixEntry,
+        kind: PrefixKind,
+        protected: bool,
+    ) -> core_llm::PrefixInsertOutcome {
         let bytes = entry.bytes();
         let reuse = match entry {
             PrefixEntry::Kv(_) => PrefixReuse::AnyPrefix,
             PrefixEntry::Hybrid { .. } => PrefixReuse::WholeEntry,
         };
-        self.store
-            .insert_with_meta(tokens, reuse, bytes, entry, kind, protected)
+        self.store.insert_with_meta_for_adapter(
+            adapter_key,
+            tokens,
+            reuse,
+            bytes,
+            entry,
+            kind,
+            protected,
+        )
     }
 
     #[cfg(test)]
@@ -1471,6 +1649,114 @@ mod tests {
         assert!(pc.is_empty());
         assert_eq!(pc.resident_bytes(), 0);
         assert_eq!(pc.protected_bytes(), 0);
+    }
+
+    #[test]
+    fn prefix_cache_isolates_base_and_distinct_adapters_across_reuse_and_eviction() {
+        let prompt = vec![101, 102, 103, 104, 105, 106];
+        let ext = vec![101, 102, 103, 104, 105, 106, 200];
+        let base_kv = kv(prompt.len(), 1.0);
+        let a_kv = kv(prompt.len(), 2.0);
+        let b_kv = kv(prompt.len(), 3.0);
+        let entry_bytes = base_kv.snapshot(prompt.len()).unwrap().bytes();
+
+        // Capacity fits at most two entries so storing a third forces LRU eviction.
+        let mut pc = PrefixCache::with_budget_and_adapter(entry_bytes * 2 + 1, None);
+        assert_eq!(pc.active_adapter(), None);
+        pc.store_checkpoints_for_adapter(
+            None,
+            &prompt,
+            &[],
+            crate::decode::FinishReason::StopToken,
+            &base_kv,
+            &[],
+            Vec::new(),
+            &[],
+            None,
+        )
+        .unwrap();
+        let a_key = Some("sha256:adapter-a");
+        let b_key = Some("sha256:adapter-b");
+        pc.store_checkpoints_for_adapter(
+            a_key,
+            &prompt,
+            &[],
+            crate::decode::FinishReason::StopToken,
+            &a_kv,
+            &[],
+            Vec::new(),
+            &[],
+            None,
+        )
+        .unwrap();
+
+        assert!(pc.contains_exact_for_adapter(None, &prompt));
+        assert!(pc.contains_exact_for_adapter(a_key, &prompt));
+        assert!(!pc.contains_exact_for_adapter(b_key, &prompt));
+        assert_eq!(pc.peek_reused_for_adapter(b_key, &ext, false), 0);
+
+        // Restoring under base vs adapter_a yields the exact tensor value stored for each identity.
+        let mut out_base = ContiguousKvCache::new(1);
+        let res_base = pc
+            .restore_with_diagnostic_for_adapter(None, &mut out_base, &ext, false)
+            .unwrap();
+        assert_eq!(res_base.restored.unwrap().reused, prompt.len());
+        let base_val = out_base
+            .peek(0)
+            .unwrap()
+            .0
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert!(base_val.iter().all(|&v| v == 1.0));
+
+        let mut out_a = ContiguousKvCache::new(1);
+        let res_a = pc
+            .restore_with_diagnostic_for_adapter(a_key, &mut out_a, &ext, false)
+            .unwrap();
+        assert_eq!(res_a.restored.unwrap().reused, prompt.len());
+        let a_val = out_a
+            .peek(0)
+            .unwrap()
+            .0
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert!(a_val.iter().all(|&v| v == 2.0));
+
+        // Storing adapter_b under tight budget evicts base (now LRU after a's hit) and leaves b isolated.
+        pc.store_checkpoints_for_adapter(
+            b_key,
+            &prompt,
+            &[],
+            crate::decode::FinishReason::StopToken,
+            &b_kv,
+            &[],
+            Vec::new(),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(!pc.contains_exact_for_adapter(None, &prompt));
+        assert!(pc.contains_exact_for_adapter(a_key, &prompt));
+        assert!(pc.contains_exact_for_adapter(b_key, &prompt));
+
+        // Reloading with empty/unrelated cache or active adapter switch never cross-reads.
+        pc.set_active_adapter(b_key);
+        let mut out_b = ContiguousKvCache::new(1);
+        let res_b = pc.restore_with_diagnostic(&mut out_b, &ext, false).unwrap();
+        assert_eq!(res_b.restored.unwrap().reused, prompt.len());
+        let b_val = out_b
+            .peek(0)
+            .unwrap()
+            .0
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert!(b_val.iter().all(|&v| v == 3.0));
     }
 
     struct DummyKvModel;

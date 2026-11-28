@@ -109,8 +109,13 @@ impl TextLlm for LlamaProvider {
     fn load_report(&self) -> Option<core_llm::LoadReport> {
         Some(core_llm::LoadReport {
             draft: self.draft_report.clone(),
+            adapter: self.adapter_identity.clone(),
             ..self.load_record.report()
         })
+    }
+
+    fn adapter_identity(&self) -> Option<&core_llm::AdapterIdentity> {
+        self.adapter_identity.as_ref()
     }
 
     fn plan_execution(
@@ -135,6 +140,9 @@ impl TextLlm for LlamaProvider {
             .numeric_policy(format!("{:?}", self.model.device()))
         {
             scope.observe_numeric_policy(policy);
+        }
+        if let Some(adapter) = &self.adapter_identity {
+            scope.observe_adapter_digest(&adapter.adapter_digest);
         }
         let output = self.generate(request, &mut |event| {
             core_llm::token_execution::without_observations(|| events(event))
@@ -517,6 +525,9 @@ impl LlamaProvider {
         } else {
             BoundaryCandidates::default()
         };
+        let adapter_key_owned =
+            core_llm::prefix::prefix_adapter_key(self.adapter_identity.as_ref());
+        let adapter_key = adapter_key_owned.as_deref();
         let reuse_mode = match &self.model {
             Decoder::Causal(_) => PrefixReuse::AnyPrefix,
             Decoder::Qwen35(_) => PrefixReuse::WholeEntry,
@@ -529,7 +540,10 @@ impl LlamaProvider {
                 checkpoint_policy,
                 boundary_candidates,
                 NearTailConfig::default(),
-                |pos| pos <= prompt_ids.len() && prefix.contains_exact(&prompt_ids[..pos]),
+                |pos| {
+                    pos <= prompt_ids.len()
+                        && prefix.contains_exact_for_adapter(adapter_key, &prompt_ids[..pos])
+                },
             );
             let mut items = Vec::with_capacity(plan.captures.len() + 1);
             for &b in &plan.captures {
@@ -562,7 +576,7 @@ impl LlamaProvider {
         let available = request_available_memory(self.model.device())?;
         let (boundary_plan, planned_with_costs, planned_admission) = if prefix_store {
             let mut prefix = self.prefix_cache();
-            let hit = prefix.peek_match(&prompt_ids, prefix_mtp);
+            let hit = prefix.peek_match_for_adapter(adapter_key, &prompt_ids, prefix_mtp);
             let match_idx = hit.map(|(idx, _)| idx);
             let peeked_reused = hit.map_or(0, |(_, len)| len);
             let (mut plan, mut items) = build_plan(&prefix, peeked_reused)?;
@@ -575,13 +589,13 @@ impl LlamaProvider {
                 available,
                 PrefixPlannedContext {
                     prompt: Some(&prompt_ids),
-                    adapter_key: None,
+                    adapter_key,
                     keep_match: match_idx,
                     promote_reused: plan.promote_reused,
                     conversation_reuse: Some(reuse_mode),
                 },
             );
-            let after_hit = prefix.peek_match(&prompt_ids, prefix_mtp);
+            let after_hit = prefix.peek_match_for_adapter(adapter_key, &prompt_ids, prefix_mtp);
             let reused_after = after_hit.map_or(0, |(_, len)| len);
             let final_adm = if reused_after < peeked_reused {
                 let (new_plan, new_items) = build_plan(&prefix, reused_after)?;
@@ -604,7 +618,7 @@ impl LlamaProvider {
                         adm.admission.available,
                         PrefixPlannedContext {
                             prompt: Some(&prompt_ids),
-                            adapter_key: None,
+                            adapter_key,
                             keep_match: after_hit.map(|(idx, _)| idx),
                             promote_reused: plan.promote_reused,
                             conversation_reuse: Some(reuse_mode),
@@ -1139,7 +1153,12 @@ impl LlamaProvider {
                             .map_err(|e| self.request_error(e, prompt_len, req.max_new_tokens))?;
                         let restore_outcome = if prefix_on && prefix_route {
                             self.prefix_cache()
-                                .restore_with_diagnostic(&mut cache, &prompt_ids, speculative)
+                                .restore_with_diagnostic_for_adapter(
+                                    adapter_key,
+                                    &mut cache,
+                                    &prompt_ids,
+                                    speculative,
+                                )
                                 .map_err(to_core)?
                         } else {
                             PrefixRestoreOutcome {
@@ -1237,7 +1256,8 @@ impl LlamaProvider {
                             if let Err(e) = self.prefix_cache().record_checkpoint_store(
                                 &mut checkpoint_telemetry,
                                 |prefix| {
-                                    prefix.store_checkpoints(
+                                    prefix.store_checkpoints_for_adapter(
+                                        adapter_key,
                                         &prompt_ids,
                                         &[],
                                         run.output.finish_reason,
@@ -1258,11 +1278,14 @@ impl LlamaProvider {
                                 && run.output.finish_reason != FinishReason::Cancelled
                                 && pb.position <= prompt_ids.len()
                             {
-                                let _ = self.prefix_cache().promote_protected_counting_evictions(
-                                    &prompt_ids[..pb.position],
-                                    pb.kind,
-                                    &mut checkpoint_telemetry.evicted_entries,
-                                );
+                                let _ = self
+                                    .prefix_cache()
+                                    .promote_protected_counting_evictions_for_adapter(
+                                        adapter_key,
+                                        &prompt_ids[..pb.position],
+                                        pb.kind,
+                                        &mut checkpoint_telemetry.evicted_entries,
+                                    );
                             }
                         }
                         run
@@ -1494,7 +1517,12 @@ impl LlamaProvider {
                             .map_err(|e| self.request_error(e, prompt_len, req.max_new_tokens))?;
                         let restore_outcome = if prefix_on && prefix_route {
                             self.prefix_cache()
-                                .restore_with_diagnostic(&mut cache, &prompt_ids, false)
+                                .restore_with_diagnostic_for_adapter(
+                                    adapter_key,
+                                    &mut cache,
+                                    &prompt_ids,
+                                    false,
+                                )
                                 .map_err(to_core)?
                         } else {
                             PrefixRestoreOutcome {
@@ -1567,7 +1595,8 @@ impl LlamaProvider {
                             if let Err(e) = self.prefix_cache().record_checkpoint_store(
                                 &mut checkpoint_telemetry,
                                 |prefix| {
-                                    prefix.store_checkpoints(
+                                    prefix.store_checkpoints_for_adapter(
+                                        adapter_key,
                                         &prompt_ids,
                                         &run.output.tokens,
                                         run.output.finish_reason,
@@ -1588,11 +1617,14 @@ impl LlamaProvider {
                                 && run.output.finish_reason != FinishReason::Cancelled
                                 && pb.position <= prompt_ids.len()
                             {
-                                let _ = self.prefix_cache().promote_protected_counting_evictions(
-                                    &prompt_ids[..pb.position],
-                                    pb.kind,
-                                    &mut checkpoint_telemetry.evicted_entries,
-                                );
+                                let _ = self
+                                    .prefix_cache()
+                                    .promote_protected_counting_evictions_for_adapter(
+                                        adapter_key,
+                                        &prompt_ids[..pb.position],
+                                        pb.kind,
+                                        &mut checkpoint_telemetry.evicted_entries,
+                                    );
                             }
                         }
                         run

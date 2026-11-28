@@ -47,6 +47,7 @@ use crate::primitives::projection::{Projection, ProjectionFormat, QuantSpec, Wei
 use crate::primitives::quant::is_ggml_block_tensor;
 use crate::primitives::rope::{rms_norm_rope, Rope};
 use crate::primitives::{KvCache, PrismRegistry, Weights};
+use core_llm::adapter::{QwenLoraProjection, ValidatedLlmAdapter};
 use core_llm::sensenova_loop::SenseNovaLoop;
 
 /// Whether a dense [`Qwen35Model`] / [`Qwen35Mtp`] load stores the checkpoint tensor `key` in a
@@ -2913,6 +2914,138 @@ impl Qwen35Model {
     /// The compute dtype (bf16 on GPU, f32 on CPU).
     pub fn compute_dtype(&self) -> DType {
         self.dtype
+    }
+
+    /// Apply every validated PEFT LoRA projection in `validated` onto this dense Qwen3.5/3.8
+    /// decoder via the shared [`Projection::with_lora`] / [`AdaptLinear`](crate::candle_layers::AdaptLinear)
+    /// seam without mutating base weights, pre-transposing and pre-casting factors to `self.dtype`
+    /// contiguously on `&self.device`.
+    pub fn apply_qwen_lora_adapter(
+        &mut self,
+        validated: &ValidatedLlmAdapter,
+        adapter_weights: &Weights,
+    ) -> Result<()> {
+        if self.prism
+            || self.quantized
+            || self.cfg.moe.is_some()
+            || self.cfg.sensenova_loop.is_some()
+        {
+            return Err(Error::Unsupported(
+                "LoRA adapter requires a dense unquantized Qwen3.5/3.8 decoder".into(),
+            ));
+        }
+        if validated.projections.is_empty() {
+            return Err(Error::Config(
+                "LoRA adapter resolved zero target projections".into(),
+            ));
+        }
+        if self.layers.len() != validated.geometry.num_hidden_layers {
+            return Err(Error::Config(format!(
+                "LoRA adapter geometry mismatch: model has {} layers, validated adapter expects {}",
+                self.layers.len(),
+                validated.geometry.num_hidden_layers
+            )));
+        }
+        let mut applied_count = 0usize;
+        let num_layers = self.layers.len();
+        for item in &validated.projections {
+            let layer = self.layers.get_mut(item.layer).ok_or_else(|| {
+                Error::Config(format!(
+                    "LoRA adapter references layer {} out of {num_layers} layers",
+                    item.layer,
+                ))
+            })?;
+            let proj_slot: &mut Projection =
+                match (&mut layer.mixer, &mut layer.ffn, item.projection) {
+                    (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnQProj) => &mut a.q_proj,
+                    (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnKProj) => &mut a.k_proj,
+                    (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnVProj) => &mut a.v_proj,
+                    (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnOProj) => &mut a.o_proj,
+                    (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjQkv) => {
+                        &mut d.in_proj_qkv
+                    }
+                    (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjZ) => &mut d.in_proj_z,
+                    (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjA) => &mut d.in_proj_a,
+                    (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjB) => &mut d.in_proj_b,
+                    (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnOutProj) => &mut d.out_proj,
+                    (_, Ffn::Dense(m), QwenLoraProjection::MlpGateProj) => &mut m.gate,
+                    (_, Ffn::Dense(m), QwenLoraProjection::MlpUpProj) => &mut m.up,
+                    (_, Ffn::Dense(m), QwenLoraProjection::MlpDownProj) => &mut m.down,
+                    (_, Ffn::Moe(_), _) => {
+                        return Err(Error::Unsupported(
+                            "LoRA adapter cannot target sparse MoE layers".into(),
+                        ));
+                    }
+                    (Mixer::Attn(_), _, proj) | (Mixer::Delta(_), _, proj) => {
+                        return Err(Error::Config(format!(
+                            "LoRA adapter layer {} mixer type does not match projection `{}`",
+                            item.layer,
+                            proj.peft_suffix()
+                        )));
+                    }
+                };
+            if matches!(proj_slot, Projection::Adapted(_)) {
+                return Err(Error::Config(format!(
+                    "LoRA adapter targets layer {} `{}` more than once",
+                    item.layer,
+                    item.projection.peft_suffix()
+                )));
+            }
+            if !matches!(proj_slot, Projection::Dense(_)) {
+                return Err(Error::Unsupported(format!(
+                    "LoRA adapter layer {} `{}` base projection is not dense ({:?})",
+                    item.layer,
+                    item.projection.peft_suffix(),
+                    proj_slot.kind()
+                )));
+            }
+            let actual_dims = proj_slot.dims();
+            let expected_dims = (item.out_features, item.in_features);
+            if actual_dims != expected_dims {
+                return Err(Error::Config(format!(
+                    "LoRA adapter layer {} `{}` base dims {:?} differ from validated {:?}",
+                    item.layer,
+                    item.projection.peft_suffix(),
+                    actual_dims,
+                    expected_dims
+                )));
+            }
+            let raw_a = adapter_weights.require(&item.lora_a_key)?;
+            let raw_b = adapter_weights.require(&item.lora_b_key)?;
+            let a_dims = raw_a.dims2()?;
+            let b_dims = raw_b.dims2()?;
+            let rank = item.rank as usize;
+            if a_dims != (rank, item.in_features) || b_dims != (item.out_features, rank) {
+                return Err(Error::Config(format!(
+                    "LoRA adapter factor shapes for layer {} `{}`: expected A [{}, {}] B [{}, {}], got A {a_dims:?} B {b_dims:?}",
+                    item.layer,
+                    item.projection.peft_suffix(),
+                    rank,
+                    item.in_features,
+                    item.out_features,
+                    rank,
+                )));
+            }
+            let a_t = raw_a
+                .t()?
+                .to_device(&self.device)?
+                .to_dtype(self.dtype)?
+                .contiguous()?;
+            let b_t = raw_b
+                .t()?
+                .to_device(&self.device)?
+                .to_dtype(self.dtype)?
+                .contiguous()?;
+            *proj_slot = proj_slot.with_lora(a_t, b_t, item.scale, self.dtype)?;
+            applied_count += 1;
+        }
+        if applied_count != validated.projections.len() {
+            return Err(Error::Config(format!(
+                "LoRA adapter application mismatch: applied {applied_count} of {} validated projections",
+                validated.projections.len()
+            )));
+        }
+        Ok(())
     }
 
     /// A fresh per-layer cache (linear vs full-attn slot per the schedule) for the reference and MTP

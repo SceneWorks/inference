@@ -1105,6 +1105,8 @@ pub struct LlamaProvider {
     /// policy decision on both backends. Candle has no fused compressed-domain reader, so every
     /// generation runs dense and reports why ([`LlamaProvider::kv_cache_plan`]).
     kv_family: Option<core_llm::KvModelFamily>,
+    /// Validated external PEFT LoRA adapter identity bound to this loaded provider, if any.
+    adapter_identity: Option<core_llm::AdapterIdentity>,
 }
 
 // The partial model's tensors unwind before this earlier-declared guard. Fence
@@ -1818,6 +1820,9 @@ impl LlamaProvider {
         if spec.projector_source.is_some() && !crate::gguf::is_gguf_path(&spec.source) {
             return Err(CoreError::Load("an external projector is only valid with a GGUF language checkpoint; safetensors vision must be embedded".into()));
         }
+        // Pre-allocation LoRA contract gate (SW-7292 / SW-F382): validate base family, density,
+        // PEFT configuration, layer mapping, and tensor digests before selecting devices or reading weights.
+        let validated_adapter = validated_adapter_for_load(spec)?;
         // The load's CUDA-graph policy (sc-24139): settled before the device is opened — the
         // graph runner needs the model on its own CUDA stream, which the device selection picks
         // under this switch — and held for the whole load, then recorded so every generation on
@@ -1840,7 +1845,13 @@ impl LlamaProvider {
             host_required_bytes: host_required,
             device_required_bytes: device_required,
             ..
-        } = Self::load_memory_estimate_for_device(spec, device.is_cuda(), true, Some(&device))?;
+        } = Self::load_memory_estimate_for_device_with_adapter(
+            spec,
+            device.is_cuda(),
+            true,
+            Some(&device),
+            validated_adapter.as_ref(),
+        )?;
         let budget = load_memory_budget()?;
         // A discrete CUDA launcher's override describes device headroom. Host staging is a separate
         // allocation domain and must be checked against host capacity rather than GPU capacity.
@@ -1934,6 +1945,36 @@ impl LlamaProvider {
         };
         provider.load_record.requested = spec.quantize;
         provider.load_record.cuda_graphs = Some(cuda_graphs);
+        if let Some(validated) = validated_adapter {
+            let adapter_weights =
+                Weights::from_file(&validated.weights_path, &device).map_err(to_core)?;
+            let adapted_census = match &mut provider.model {
+                Decoder::Qwen35(model) => {
+                    model
+                        .apply_qwen_lora_adapter(&validated, &adapter_weights)
+                        .map_err(to_core)?;
+                    model.weight_census()
+                }
+                Decoder::Causal(_) => {
+                    return Err(CoreError::Unsupported(
+                        "LoRA adapter requires a dense Qwen3.5/3.8 decoder".into(),
+                    ));
+                }
+            };
+            let native_census = provider.load_record.census.map(|c| c.projections);
+            let mut updated_record = LoadRecord::of_target(Some(adapted_census));
+            if let Some(mtp) = &provider.mtp {
+                updated_record.record_predictor(&mtp.weight_census());
+            }
+            if let (Some(census), Some(native)) = (&mut updated_record.census, native_census) {
+                census.projections.replace_native(native);
+            }
+            updated_record.requested = provider.load_record.requested;
+            updated_record.cuda_graphs = provider.load_record.cuda_graphs;
+            updated_record.fallbacks = provider.load_record.fallbacks;
+            provider.load_record = updated_record;
+            provider.adapter_identity = Some(validated.identity);
+        }
         // The load's own fallbacks (a refused companion head) join what the decoder's load named
         // (a configured native MTP head the snapshot does not carry).
         provider.load_record.fallbacks.splice(0..0, fallbacks);
@@ -1947,7 +1988,10 @@ impl LlamaProvider {
                 spec.prefix_cache_bytes,
                 prefix_budget,
             ));
-        provider.prefix = Mutex::new(PrefixCache::with_budget(prefix_budget));
+        provider.prefix = Mutex::new(PrefixCache::with_budget_and_adapter(
+            prefix_budget,
+            core_llm::prefix::prefix_adapter_key(provider.adapter_identity.as_ref()).as_deref(),
+        ));
         match draft {
             None => {}
             Some((draft_spec, Err(refusal))) => {
@@ -2371,6 +2415,23 @@ impl LlamaProvider {
         target: bool,
         device: Option<&Device>,
     ) -> CoreResult<LoadMemoryEstimate> {
+        let validated_adapter = validated_adapter_for_load(spec)?;
+        Self::load_memory_estimate_for_device_with_adapter(
+            spec,
+            cuda,
+            target,
+            device,
+            validated_adapter.as_ref(),
+        )
+    }
+
+    fn load_memory_estimate_for_device_with_adapter(
+        spec: &LoadSpec,
+        cuda: bool,
+        target: bool,
+        device: Option<&Device>,
+        validated_adapter: Option<&core_llm::ValidatedLlmAdapter>,
+    ) -> CoreResult<LoadMemoryEstimate> {
         let source = Path::new(&spec.source);
         let config = source
             .is_dir()
@@ -2416,7 +2477,7 @@ impl LlamaProvider {
                 .draft_source
                 .as_deref()
                 .is_some_and(|d| core_llm::BlockDraftFormat::of_dir(Path::new(d)).is_some());
-        let working = if crate::gguf::is_gguf_path(&spec.source) {
+        let mut working = if crate::gguf::is_gguf_path(&spec.source) {
             if crate::prism_checkpoint::PrismGgufCheckpoint::is_prism(source).map_err(to_core)? {
                 // Prism GGUF: packed blocks the loader wraps, never re-quantized.
                 LoadWorkingSet::resident_payload(payload, 0, 0, true)
@@ -2486,11 +2547,26 @@ impl LlamaProvider {
             LoadWorkingSet::resident_payload(resident_payload, cast, copy, decoder.is_packed())
                 .holding_on_host(held)
         };
+        let base_working_source = working.source;
+        let mut adapter_host_bytes = 0u64;
+        if let Some(validated) = validated_adapter {
+            let (host_extra, adapter_source, adapter_resident) =
+                adapter_load_memory_bytes(validated, cuda)?;
+            working.source = working
+                .source
+                .checked_add(adapter_source)
+                .ok_or_else(overflow)?;
+            working.cast = working
+                .cast
+                .checked_add(if cuda { adapter_resident } else { 0 })
+                .ok_or_else(overflow)?;
+            adapter_host_bytes = host_extra;
+        }
         let (mut host_required, device_required) =
             load_memory_requirements(payload, staging, projector, cuda, working)
                 .ok_or_else(overflow)?;
         // A one-byte source can expand beyond the historical three-payload host estimate.
-        if !cuda && working.source > payload {
+        if !cuda && base_working_source > payload {
             host_required = host_required.max(
                 working
                     .source
@@ -2500,6 +2576,9 @@ impl LlamaProvider {
                     .ok_or_else(overflow)?,
             );
         }
+        host_required = host_required
+            .checked_add(adapter_host_bytes)
+            .ok_or_else(overflow)?;
         let on_device = |bytes: u64| if cuda { bytes } else { 0 };
         let graphs = target
             && spec
@@ -2835,6 +2914,7 @@ impl LlamaProvider {
             block_draft: None,
             draft_report: None,
             kv_family: kv_family_of(arch, &cfg_value),
+            adapter_identity: None,
             vision,
             gemma4,
             load_record,
@@ -2982,6 +3062,7 @@ impl LlamaProvider {
                 draft_report: None,
                 // The Prism/Bonsai hybrid has no table family.
                 kv_family: None,
+                adapter_identity: None,
                 constraint_table: OnceCell::new(),
                 vision,
                 gemma4: None,
@@ -3050,6 +3131,7 @@ impl LlamaProvider {
             // llama.cpp labels Mistral and other llama-shaped fine-tunes `"llama"` too, so a GGUF
             // cannot be told to be the Llama family the evidence measured (as `from_parts`).
             kv_family: None,
+            adapter_identity: None,
             constraint_table: OnceCell::new(),
             vision: None, // GGUF is the dense Llama-family path only — no Qwen3.6 VLM.
             // Likewise no Gemma 4 front-ends: the GGUF path reconstructs a dense text decoder,
@@ -3184,6 +3266,7 @@ impl LlamaProvider {
             // No config identity, so no table family: a Llama decoder assembled from parts cannot
             // be told from a Mistral or dense Qwen2 one (as MLX's `from_parts`).
             kv_family: None,
+            adapter_identity: None,
             descriptor,
             model,
             mtp: None,

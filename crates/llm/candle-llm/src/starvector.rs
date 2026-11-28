@@ -383,6 +383,11 @@ pub(crate) fn nvfp4_gate(spec: &core_llm::LoadSpec) -> core_llm::Result<()> {
 
 impl CandleStarVectorProvider {
     pub fn load(spec: &core_llm::LoadSpec) -> core_llm::Result<Self> {
+        if spec.adapter.is_some() {
+            return Err(core_llm::Error::Unsupported(
+                "candle-starvector-1b does not support LoRA adapters (`LoadSpec::adapter`)".into(),
+            ));
+        }
         nvfp4_gate(spec)?;
         read_config(&spec.source).map_err(to_core)?;
         let device = crate::device::select_eager_device().map_err(to_core)?;

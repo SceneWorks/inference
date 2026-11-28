@@ -675,6 +675,45 @@ mod tests {
     }
 
     #[test]
+    fn llm_descriptors_and_capabilities_export_expose_lora_adapter_support() {
+        let catalog = super::catalog().expect("CUDA bundle catalog");
+        let by_id: std::collections::BTreeMap<String, bool> = catalog
+            .text()
+            .registrations()
+            .map(|registration| {
+                let descriptor = (registration.descriptor)();
+                (descriptor.id, descriptor.capabilities.supports_lora_adapter)
+            })
+            .collect();
+        assert_eq!(by_id.get("candle-llama").copied(), Some(true));
+        assert_eq!(by_id.get("candle-llava").copied(), Some(false));
+        assert_eq!(by_id.get("candle-starvector-1b").copied(), Some(false));
+        assert_eq!(by_id.get("candle-starvector-8b").copied(), Some(false));
+
+        let export = super::capabilities_export().expect("CUDA bundle capabilities export");
+        assert!(
+            export.llm_models["candle-llama"]
+                .capabilities
+                .supports_lora_adapter
+        );
+        assert!(
+            !export.llm_models["candle-llava"]
+                .capabilities
+                .supports_lora_adapter
+        );
+        assert!(
+            !export.llm_models["candle-starvector-1b"]
+                .capabilities
+                .supports_lora_adapter
+        );
+        assert!(
+            !export.llm_models["candle-starvector-8b"]
+                .capabilities
+                .supports_lora_adapter
+        );
+    }
+
+    #[test]
     fn bundle_reexports_shared_candle_layers_spine_in_both_partitions() {
         assert_eq!(
             std::any::TypeId::of::<super::layers::Linear>(),

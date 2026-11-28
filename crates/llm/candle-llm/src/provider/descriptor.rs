@@ -109,7 +109,7 @@ pub(super) fn provider_descriptor_on(backend: core_llm::DecodeBackend) -> TextLl
                 supports_document_span: true,
                 supports_hybrid_boundaries: true,
             }),
-            supports_lora_adapter: false,
+            supports_lora_adapter: true,
         },
     }
 }

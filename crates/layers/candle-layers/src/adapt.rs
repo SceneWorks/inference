@@ -87,7 +87,15 @@ pub fn apply_factor(x: &Tensor, w: &Tensor) -> candle_core::Result<Tensor> {
     let mut output = dims[..dims.len() - 1].to_vec();
     let rows: usize = output.iter().product();
     output.push(w.dim(1)?);
-    x.reshape((rows, dims[dims.len() - 1]))?
+    let x_contig;
+    let x_ref = if x.is_contiguous() {
+        x
+    } else {
+        x_contig = x.contiguous()?;
+        &x_contig
+    };
+    x_ref
+        .reshape((rows, dims[dims.len() - 1]))?
         .matmul(w)?
         .reshape(output)
 }
@@ -1682,10 +1690,16 @@ impl AdaptLinear {
                 self.admission_subject()
             )));
         }
-        if a_dims[0] != in_f || b_dims[1] != out_f || a_dims[1] != b_dims[0] {
+        if a_dims[0] != in_f || b_dims[1] != out_f || a_dims[1] != b_dims[0] || a_dims[1] == 0 {
             return Err(CandleError::Msg(format!(
                 "{}: LoRA factor shapes a{a_dims:?}·b{b_dims:?} do not compose against the base \
                  [out={out_f}, in={in_f}]",
+                self.admission_subject()
+            )));
+        }
+        if !scale.is_finite() {
+            return Err(CandleError::Msg(format!(
+                "{}: LoRA scale must be finite, got {scale}",
                 self.admission_subject()
             )));
         }
@@ -1697,6 +1711,17 @@ impl AdaptLinear {
             scale,
             prepared: PreparedLora::default(),
         });
+        Ok(())
+    }
+
+    /// Pre-populate cached compute-dtype LoRA factor views so subsequent forwards and CUDA graph
+    /// captures perform zero lazy dtype casts or preparation allocations.
+    pub fn prepare_lora(&self, dtype: DType) -> candle_core::Result<()> {
+        for adapter in &self.adapters {
+            if let Adapter::Lora { a, b, prepared, .. } = adapter {
+                prepared.factors(a, b, dtype)?;
+            }
+        }
         Ok(())
     }
 
