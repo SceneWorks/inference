@@ -139,6 +139,7 @@ pub(crate) fn route_svd() -> gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::svd_weight_plan()),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {
@@ -264,9 +265,29 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
         } else {
             dir.join(format!("{stem}.safetensors"))
         };
-        let mut w = Weights::from_file(path)?;
-        w.cast_all(dtype)?;
-        Ok(w)
+        let plan = crate::weight_plan::svd_component_plan(sub);
+        let cancel = mlx_gen::CancelFlag::new();
+        let mut hooks = gen_core::weight_plan::NoopLifecycleHooks;
+        mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+            &plan,
+            sub,
+            &WeightsSource::File(path.clone()),
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| {
+                let mut w = Weights::from_file(&path)?;
+                w.cast_all(dtype)?;
+                Ok(w)
+            },
+            |_compiled, w| Ok(w),
+            |_compiled, w| Ok(w),
+            |_compiled, w| Ok(w),
+            |_compiled, w| Ok(w),
+            |_compiled, w| Ok(w),
+            |w, _receipt| Ok(w),
+        )
     };
 
     // Each component is materialized at load (after its cast): left lazy, the first forward's

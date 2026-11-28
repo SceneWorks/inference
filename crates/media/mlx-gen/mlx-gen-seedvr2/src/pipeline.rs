@@ -272,6 +272,26 @@ impl Seedvr2Pipeline {
         let dir = raw_dir.as_ref();
         let vae_path = dir.join("ema_vae_fp16.safetensors");
         let dit_path = dir.join(dit_file);
+        let cancel = CancelFlag::new();
+        let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        let _vae_plan = mlx_gen::weight_plan::compile_mlx_component_source(
+            &crate::weight_plan::seedvr2_vae_plan(),
+            "vae",
+            &mlx_gen::WeightsSource::File(vae_path.clone()),
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+        )?;
+        let _dit_plan = mlx_gen::weight_plan::compile_mlx_component_source(
+            &crate::weight_plan::seedvr2_transformer_plan(cfg.num_layers.max(1) as usize),
+            "transformer",
+            &mlx_gen::WeightsSource::File(dit_path.clone()),
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+        )?;
         let weights_bytes = resident_weight_bytes(&[&vae_path, &dit_path], dt);
         let vae_w = cast_weights(&convert::convert_vae(&Weights::from_file(&vae_path)?)?, dt)?;
         // DiT: cast BEFORE converting (F-012). `convert_dit` duplicates each shared-block

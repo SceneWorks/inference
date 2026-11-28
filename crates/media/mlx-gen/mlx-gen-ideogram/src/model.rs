@@ -121,6 +121,7 @@ pub fn route_quality() -> RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::ideogram_weight_plan(MODEL_ID, false)),
                 ..Default::default()
             },
             output: OutputSurface {
@@ -174,6 +175,10 @@ pub fn route_turbo() -> RouteRecord {
         crate::pipeline::ideogram_euler_driver_support("ideogram_4_turbo"),
     ));
     route.structure.residency.lifetime_graph[1].components = vec!["ideogram4_cond_dit"];
+    route.structure.weight_plan.plan = Some(crate::weight_plan::ideogram_weight_plan(
+        MODEL_ID_TURBO,
+        true,
+    ));
     route.defaults.steps = Some(DEFAULT_TURBO_STEPS);
     route.defaults.guidance = None;
     route.bindings = RouteBindings::generator(descriptor_turbo, |spec| {

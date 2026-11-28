@@ -19,6 +19,7 @@ pub mod model;
 pub mod quant;
 pub mod text;
 pub mod transformer;
+pub mod weight_plan;
 
 pub use adapters::apply_chroma_adapters;
 pub use config::{

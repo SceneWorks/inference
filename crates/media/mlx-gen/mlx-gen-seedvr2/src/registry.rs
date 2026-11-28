@@ -118,6 +118,10 @@ fn route_for(
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::seedvr2_weight_plan(
+                    id,
+                    if id == MODEL_ID_7B { 36 } else { 32 },
+                )),
                 ..Default::default()
             },
             output: mlx_gen::gen_core::OutputSurface {

@@ -152,6 +152,7 @@ pub fn route() -> RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::flux3_weight_plan(MODEL_ID)),
                 ..Default::default()
             },
             output: OutputSurface {
@@ -209,6 +210,9 @@ pub fn route_base() -> RouteRecord {
         FamilyDriverSpec::new(crate::pipeline::flux3_driver_support("flux3_klein_base"))
             .with_pag(gen_core_flux3::flux3_pag_capability(false)),
     );
+    r.structure.weight_plan.plan = Some(crate::weight_plan::flux3_weight_plan(
+        gen_core::flux3::BASE_MODEL_ID,
+    ));
     r.defaults.steps = Some(gen_core_flux3::BASE_DEFAULT_STEPS);
     r.defaults.guidance = Some(gen_core_flux3::BASE_DEFAULT_GUIDANCE);
     r.bindings =
@@ -342,6 +346,17 @@ pub fn load_dit_with_storage(
         weights,
         &gen_core::weightsmeta::safetensors_path_tensor_headers(weights)?,
     )?;
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    let _compiled_plan = mlx_gen::weight_plan::compile_mlx_component_source(
+        &crate::weight_plan::flux3_dit_plan(),
+        "transformer",
+        &mlx_gen::WeightsSource::File(weights.to_path_buf()),
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+    )?;
     let mut weights = Weights::from_file_with_layout(
         weights,
         |_| false,
@@ -405,14 +420,35 @@ pub fn load_dit_with_storage(
 
 /// Load the autoencoder (f32) and evaluate every parameter.
 pub fn load_autoencoder(path: &Path) -> Result<Flux3AutoEncoder> {
-    let weights = Weights::from_file(path)
-        .map_err(|e| Error::Msg(format!("flux3: loading {}: {e}", path.display())))?;
-    let ae = Flux3AutoEncoder::from_weights(&weights)?;
-    let arrays = ae.arrays();
-    for group in arrays.chunks(64) {
-        materialize_all(group.iter().copied())?;
-    }
-    Ok(ae)
+    let plan = crate::weight_plan::flux3_autoencoder_plan();
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "autoencoder",
+        &mlx_gen::WeightsSource::File(path.to_path_buf()),
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| {
+            Weights::from_file(path)
+                .map_err(|e| Error::Msg(format!("flux3: loading {}: {e}", path.display())))
+        },
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, weights| {
+            let ae = Flux3AutoEncoder::from_weights(&weights)?;
+            let arrays = ae.arrays();
+            for group in arrays.chunks(64) {
+                materialize_all(group.iter().copied())?;
+            }
+            Ok(ae)
+        },
+        |_compiled, ae| Ok(ae),
+        |ae, _receipt| Ok(ae),
+    )
 }
 
 /// A native package loads only with its conversion receipt: owned outputs verified (by their sealed

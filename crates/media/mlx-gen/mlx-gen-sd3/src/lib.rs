@@ -75,6 +75,7 @@ pub mod text;
 pub mod training;
 pub mod transformer;
 pub mod vae;
+pub mod weight_plan;
 
 pub use model::{
     compile_trajectory_for, Sd3Large, MEDIUM_MODEL_ID, MODEL_ID, SIZE_MULTIPLE, TURBO_MODEL_ID,

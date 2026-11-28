@@ -49,6 +49,20 @@ pub fn load_joycaption(spec: &LoadSpec) -> Result<JoyCaption> {
         }
     };
 
+    // Header-only preflight via declarative WeightPlan before handing off to mlx-llm.
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    let _compiled_plan = mlx_gen::weight_plan::compile_mlx_component_source(
+        &crate::weight_plan::joycaption_weight_plan(),
+        "joycaption_vlm",
+        &WeightsSource::Dir(root.clone()),
+        spec.quantize,
+        None,
+        &cancel,
+        &mut hooks,
+    )
+    .map_err(|e| Error::Msg(e.to_string()))?;
+
     // Model-first resolution: the `mlx-joycaption` vision provider's weightless `can_load` claims the
     // LLaVA snapshot; `with_vision()` disambiguates it from the text-only `mlx-llama` provider.
     let provider = mlx_llm::text_registry()

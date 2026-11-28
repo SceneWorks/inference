@@ -402,17 +402,43 @@ impl InstantId {
             te1.quantize(bits)?;
             te2.quantize(bits)?;
         }
-        let mut ipa = Weights::from_file(&self.reload.paths.ip_adapter).map_err(|e| {
-            Error::Msg(format!(
-                "instantid: load ip-adapter {:?} (run tools/convert_instantid.py): {e}",
-                self.reload.paths.ip_adapter
-            ))
-        })?;
-        ipa.cast_all(DTYPE)?;
-        let resampler =
-            Resampler::from_weights(&ipa, "image_proj", &ResamplerConfig::instantid_face())?;
-        // Materialize at load (sc-24245; see `load_face_analysis`).
-        ipa.materialize_accessed()?;
+        let ip_plan = crate::weight_plan::instantid_ip_adapter_plan();
+        let cancel = CancelFlag::new();
+        let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        let resampler = mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+            &ip_plan,
+            "ip_adapter",
+            &WeightsSource::File(self.reload.paths.ip_adapter.clone()),
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| {
+                let mut ipa = Weights::from_file(&self.reload.paths.ip_adapter).map_err(|e| {
+                    Error::Msg(format!(
+                        "instantid: load ip-adapter {:?} (run tools/convert_instantid.py): {e}",
+                        self.reload.paths.ip_adapter
+                    ))
+                })?;
+                ipa.cast_all(DTYPE)?;
+                Ok(ipa)
+            },
+            |_compiled, ipa| Ok(ipa),
+            |_compiled, ipa| Ok(ipa),
+            |_compiled, ipa| Ok(ipa),
+            |_compiled, ipa| {
+                let resampler = Resampler::from_weights(
+                    &ipa,
+                    "image_proj",
+                    &ResamplerConfig::instantid_face(),
+                )?;
+                // Materialize at load (sc-24245; see `load_face_analysis`).
+                ipa.materialize_accessed()?;
+                Ok(resampler)
+            },
+            |_compiled, resampler| Ok(resampler),
+            |resampler, _receipt| Ok(resampler),
+        )?;
         let face = match &self.reload.face_paths {
             Some((scrfd, arcface)) => Some(load_face_analysis(
                 &Weights::from_file(scrfd)?,
@@ -442,16 +468,39 @@ impl InstantId {
             };
             apply_sdxl_adapters_with(&mut unet, &self.reload.paths.adapters, coverage)?;
         }
-        let mut ipa = Weights::from_file(&self.reload.paths.ip_adapter).map_err(|e| {
-            Error::Msg(format!(
-                "instantid: load ip-adapter {:?} (run tools/convert_instantid.py): {e}",
-                self.reload.paths.ip_adapter
-            ))
-        })?;
-        ipa.cast_all(DTYPE)?;
-        let pairs = load_ip_kv_pairs(&ipa)?;
-        // Materialize at load, before the pairs quantize with the U-Net (sc-24245).
-        ipa.materialize_accessed()?;
+        let ip_plan = crate::weight_plan::instantid_ip_adapter_plan();
+        let cancel = CancelFlag::new();
+        let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        let pairs = mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+            &ip_plan,
+            "ip_adapter",
+            &WeightsSource::File(self.reload.paths.ip_adapter.clone()),
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| {
+                let mut ipa = Weights::from_file(&self.reload.paths.ip_adapter).map_err(|e| {
+                    Error::Msg(format!(
+                        "instantid: load ip-adapter {:?} (run tools/convert_instantid.py): {e}",
+                        self.reload.paths.ip_adapter
+                    ))
+                })?;
+                ipa.cast_all(DTYPE)?;
+                Ok(ipa)
+            },
+            |_compiled, ipa| Ok(ipa),
+            |_compiled, ipa| Ok(ipa),
+            |_compiled, ipa| Ok(ipa),
+            |_compiled, ipa| {
+                let pairs = load_ip_kv_pairs(&ipa)?;
+                // Materialize at load, before the pairs quantize with the U-Net (sc-24245).
+                ipa.materialize_accessed()?;
+                Ok(pairs)
+            },
+            |_compiled, pairs| Ok(pairs),
+            |pairs, _receipt| Ok(pairs),
+        )?;
         unet.install_ip_adapter(pairs)?;
         let mut identitynet = load_controlnet(&self.reload.paths.identitynet, DTYPE)?;
         let mut openpose = match &self.reload.openpose {
