@@ -41,7 +41,6 @@ use crate::config::{
     compute_audio_frames, AvConfig, ConnectorConfig, GemmaConfig, DEFAULT_FPS, LATENT_CHANNELS,
     SPATIAL_SCALE, STAGE1_SIGMAS, TRAINER_ID,
 };
-use crate::dit_train::{LtxDiT, LTX_ATTN_TARGETS};
 use crate::gemma4_te::Ltx25TextEncoder;
 use crate::params::GuiderParams;
 use crate::pipeline::{flatten_audio_latent, flatten_latent, frames_to_images, unflatten_latent};
@@ -50,7 +49,7 @@ use crate::text_encoder::LtxTextEncoder;
 use crate::tier::TierPaths;
 use crate::tier::{Ltx25Component, Ltx25Tier};
 use crate::tokenizer::Ltx25Tokenizer;
-use crate::transformer::AvDiT;
+use crate::transformer::{AvDiT, LTX_ATTN_TARGETS};
 use crate::vae::LtxVideoVae;
 use crate::MODEL_25_ID;
 use candle_gen::train::lora::{LoraHost, LoraLinear};
@@ -1296,7 +1295,7 @@ pub enum TrainingAux {
 }
 
 pub enum TrainingDiT {
-    Ltx23(Box<LtxDiT>),
+    Ltx23(Box<AvDiT>),
     Ltx25(Box<AvDiT>),
 }
 
@@ -1499,7 +1498,7 @@ pub fn load_trainer(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
 }
 
 /// Construct the QLoRA-capable LTX-2.5 trainer from the same split bundle used by the ordinary
-/// generator.  `AvConfig::from_bundle` carries the real `ff_bias:false` shape into `LtxDiT`; the
+/// generator.  `AvConfig::from_bundle` carries the real `ff_bias:false` shape into `AvDiT`; the
 /// bundle resolver and Gemma-version assertion make a mismatched 2.3/Gemma-3 layout fail before
 /// any trainable factor is built.
 pub fn load_trainer_25(spec: &LoadSpec) -> Result<Box<dyn Trainer>> {
@@ -2021,7 +2020,7 @@ fn ltx23_latent_hw(canvas: &TrainingCanvas) -> (usize, usize) {
 
 /// The single-frame RoPE position grids of the LTX-2.3 cache, one per distinct latent grid `(h, w)`.
 /// Every entry of one grid shares the SAME tensor (refcounted clone), so the DiT's training RoPE
-/// cache — keyed by the positions tensor's id ([`LtxDiT::prepare_training_positions`]) — holds one
+/// cache — keyed by the positions tensor's id ([`AvDiT::prepare_training_positions`]) — holds one
 /// table per distinct canvas shape, not one per cache entry.
 #[derive(Default)]
 struct Ltx23PositionGrids(Vec<((usize, usize), Tensor)>);
@@ -2936,106 +2935,108 @@ fn compute_av_step_loss_grads(
             "{MODEL_25_ID} trainer: depth anchoring needs the generated video stream"
         )));
     }
-    match (video, audio) {
-        (Some(video), Some(audio)) => {
-            let (video_velocity, audio_velocity) = dit.forward_token_timed(
-                &video.input,
-                &audio.input,
-                &video.timesteps,
-                &audio.timesteps,
-                &video.context,
-                &audio.context,
-                &video.positions,
-                &audio.positions,
-            )?;
-            if aux_on {
-                video_out = Some((
-                    video.input.clone(),
-                    video.timesteps.clone(),
-                    video_velocity.clone(),
-                ));
-            }
-            if diffusion_on && video.generated {
-                losses.push(velocity_term(&video_velocity, &video)?);
-            }
-            if diffusion_on && audio.generated {
-                losses.push(velocity_term(&audio_velocity, &audio)?);
-            }
-        }
-        (Some(video), None) => {
-            if video.generated {
-                let velocity = dit.forward_video_only_token_timed(
+    candle_gen::op_mode::with_op_mode(candle_gen::op_mode::OpMode::Composable, || {
+        match (video, audio) {
+            (Some(video), Some(audio)) => {
+                let (video_velocity, audio_velocity) = dit.forward_token_timed(
                     &video.input,
+                    &audio.input,
                     &video.timesteps,
+                    &audio.timesteps,
                     &video.context,
+                    &audio.context,
                     &video.positions,
+                    &audio.positions,
                 )?;
                 if aux_on {
                     video_out = Some((
                         video.input.clone(),
                         video.timesteps.clone(),
-                        velocity.clone(),
+                        video_velocity.clone(),
                     ));
                 }
-                if diffusion_on {
-                    losses.push(velocity_term(&velocity, &video)?);
+                if diffusion_on && video.generated {
+                    losses.push(velocity_term(&video_velocity, &video)?);
+                }
+                if diffusion_on && audio.generated {
+                    losses.push(velocity_term(&audio_velocity, &audio)?);
                 }
             }
-        }
-        (None, Some(audio)) => {
-            if audio.generated {
-                let velocity = dit.forward_audio_only_token_timed(
-                    &audio.input,
-                    &audio.timesteps,
-                    &audio.context,
-                    &audio.positions,
-                )?;
-                if diffusion_on {
-                    losses.push(velocity_term(&velocity, &audio)?);
+            (Some(video), None) => {
+                if video.generated {
+                    let velocity = dit.forward_video_only_token_timed(
+                        &video.input,
+                        &video.timesteps,
+                        &video.context,
+                        &video.positions,
+                    )?;
+                    if aux_on {
+                        video_out = Some((
+                            video.input.clone(),
+                            video.timesteps.clone(),
+                            velocity.clone(),
+                        ));
+                    }
+                    if diffusion_on {
+                        losses.push(velocity_term(&velocity, &video)?);
+                    }
                 }
             }
+            (None, Some(audio)) => {
+                if audio.generated {
+                    let velocity = dit.forward_audio_only_token_timed(
+                        &audio.input,
+                        &audio.timesteps,
+                        &audio.context,
+                        &audio.positions,
+                    )?;
+                    if diffusion_on {
+                        losses.push(velocity_term(&velocity, &audio)?);
+                    }
+                }
+            }
+            (None, None) => {
+                return Err(CandleError::Msg(
+                    "ltx_2_5 trainer: workflow selected no executable modality".into(),
+                ));
+            }
         }
-        (None, None) => {
-            return Err(CandleError::Msg(
-                "ltx_2_5 trainer: workflow selected no executable modality".into(),
-            ));
-        }
-    }
-    let diffusion = if diffusion_on {
-        let active = losses.len();
-        let mut losses = losses.into_iter();
-        let mut loss = losses.next().ok_or_else(|| {
-            CandleError::Msg(
-                "ltx_2_5 trainer: no generated modality contributed to the loss".into(),
-            )
-        })?;
-        for next in losses {
-            loss = (loss + next)?;
-        }
-        Some((loss / active as f64)?)
-    } else {
-        None
-    };
-    let aux_term = match (aux, video_out) {
-        (Some(a), Some((input, timesteps, velocity))) if aux_on => {
-            let geometry = cached.video_geometry.ok_or_else(|| {
-                CandleError::Msg(format!(
-                    "{MODEL_25_ID} trainer: depth needs the video geometry"
-                ))
+        let diffusion = if diffusion_on {
+            let active = losses.len();
+            let mut losses = losses.into_iter();
+            let mut loss = losses.next().ok_or_else(|| {
+                CandleError::Msg(
+                    "ltx_2_5 trainer: no generated modality contributed to the loss".into(),
+                )
             })?;
-            let x0 = ltx25_video_x0(
-                &input,
-                &timesteps,
-                &velocity,
-                geometry,
-                &cached.depth_frames,
-            )?;
-            a.aux_loss(&x0)?
-        }
-        _ => None,
-    };
-    let (loss, step_losses) = combine_terms(diffusion, aux_term)?;
-    Ok((step_losses, loss.backward()?))
+            for next in losses {
+                loss = (loss + next)?;
+            }
+            Some((loss / active as f64)?)
+        } else {
+            None
+        };
+        let aux_term = match (aux, video_out) {
+            (Some(a), Some((input, timesteps, velocity))) if aux_on => {
+                let geometry = cached.video_geometry.ok_or_else(|| {
+                    CandleError::Msg(format!(
+                        "{MODEL_25_ID} trainer: depth needs the video geometry"
+                    ))
+                })?;
+                let x0 = ltx25_video_x0(
+                    &input,
+                    &timesteps,
+                    &velocity,
+                    geometry,
+                    &cached.depth_frames,
+                )?;
+                a.aux_loss(&x0)?
+            }
+            _ => None,
+        };
+        let (loss, step_losses) = combine_terms(diffusion, aux_term)?;
+        Ok((step_losses, loss.backward()?))
+    })
 }
 
 /// CPU-only production-lifecycle modes.  Keep both shapes live: a joint objective exercises the
@@ -3242,7 +3243,7 @@ fn ltx23_item_buckets(
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn compute_ltx23_loss_grads(
-    dit: &LtxDiT,
+    dit: &AvDiT,
     vars: &[Var],
     clean: &Tensor,
     latent_hw: (usize, usize),
@@ -3312,7 +3313,7 @@ fn ltx23_step_loss(
 /// graph.
 #[allow(clippy::too_many_arguments)]
 fn compute_ltx23_step_loss_grads(
-    dit: &LtxDiT,
+    dit: &AvDiT,
     vars: &[Var],
     clean: &Tensor,
     latent_hw: (usize, usize),
@@ -3325,58 +3326,60 @@ fn compute_ltx23_step_loss_grads(
     checkpoint: bool,
     aux: Option<&AuxStep<'_>>,
 ) -> Result<(StepLosses, GradStore)> {
-    let (x_t, target) = flow_match::build_batch(clean, noise, sigma)?;
-    if checkpoint {
-        // The breakdown of the final segment's last evaluation, kept for reporting.
-        let breakdown = std::cell::Cell::new(None);
-        let (hidden, ctx) = dit.forward_pre_main(&x_t, sigma, context, positions)?;
-        let mut segments = dit.main_block_segments(&ctx);
-        let target = target.clone();
-        let ctx_ref = &ctx;
-        let x_t_ref = &x_t;
-        let breakdown_ref = &breakdown;
-        segments.push(Box::new(move |state: &[Tensor]| {
-            let velocity = dit.velocity_out(&state[0], ctx_ref)?;
+    candle_gen::op_mode::with_op_mode(candle_gen::op_mode::OpMode::Composable, || {
+        let (x_t, target) = flow_match::build_batch(clean, noise, sigma)?;
+        if checkpoint {
+            // The breakdown of the final segment's last evaluation, kept for reporting.
+            let breakdown = std::cell::Cell::new(None);
+            let (hidden, ctx) = dit.forward_video_pre_main(&x_t, sigma, context, positions)?;
+            let mut segments = dit.video_main_block_segments(&ctx)?;
+            let target = target.clone();
+            let ctx_ref = &ctx;
+            let x_t_ref = &x_t;
+            let breakdown_ref = &breakdown;
+            segments.push(Box::new(move |state: &[Tensor]| {
+                let velocity = dit.video_velocity_out(&state[0], ctx_ref)?;
+                let (loss, losses) = ltx23_step_loss(
+                    &velocity,
+                    &target,
+                    x_t_ref,
+                    latent_hw,
+                    sigma,
+                    mask_weight,
+                    mae,
+                    aux,
+                )
+                .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+                breakdown_ref.set(Some(losses));
+                Ok(vec![loss])
+            }));
+            let (loss_val, grads) = checkpointed_backward(&segments, &[hidden.detach()], vars)?;
+            drop(segments);
+            let losses = breakdown.get().ok_or_else(|| {
+                CandleError::Msg(format!("{LABEL}: the final checkpoint segment never ran"))
+            })?;
+            Ok((
+                StepLosses {
+                    total: loss_val,
+                    ..losses
+                },
+                grads,
+            ))
+        } else {
+            let velocity = dit.forward_video_only(&x_t, sigma, context, positions)?;
             let (loss, losses) = ltx23_step_loss(
                 &velocity,
                 &target,
-                x_t_ref,
+                &x_t,
                 latent_hw,
                 sigma,
                 mask_weight,
                 mae,
                 aux,
-            )
-            .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
-            breakdown_ref.set(Some(losses));
-            Ok(vec![loss])
-        }));
-        let (loss_val, grads) = checkpointed_backward(&segments, &[hidden.detach()], vars)?;
-        drop(segments);
-        let losses = breakdown.get().ok_or_else(|| {
-            CandleError::Msg(format!("{LABEL}: the final checkpoint segment never ran"))
-        })?;
-        Ok((
-            StepLosses {
-                total: loss_val,
-                ..losses
-            },
-            grads,
-        ))
-    } else {
-        let velocity = dit.forward(&x_t, sigma, context, positions)?;
-        let (loss, losses) = ltx23_step_loss(
-            &velocity,
-            &target,
-            &x_t,
-            latent_hw,
-            sigma,
-            mask_weight,
-            mae,
-            aux,
-        )?;
-        Ok((losses, loss.backward()?))
-    }
+            )?;
+            Ok((losses, loss.backward()?))
+        }
+    })
 }
 
 impl FlowMatchTrainer for LtxTrainer {
@@ -3771,7 +3774,7 @@ impl FlowMatchTrainer for LtxTrainer {
                     } = item
                     {
                         *context = context.to_dtype(DType::F32)?;
-                        dit.prepare_training_positions(positions)?;
+                        dit.prepare_training_positions(Some(positions), None)?;
                     }
                 }
             }
@@ -3867,7 +3870,7 @@ impl FlowMatchTrainer for LtxTrainer {
             } => {
                 let paths = tier(root, gemma_override.as_deref())?;
                 paths.validate_group_size()?;
-                Ok(TrainingDiT::Ltx23(Box::new(LtxDiT::new(
+                Ok(TrainingDiT::Ltx23(Box::new(AvDiT::new_video_only(
                     paths
                         .dit_vb(DType::F32, device)?
                         .pp("model.diffusion_model"),
@@ -4017,7 +4020,7 @@ impl FlowMatchTrainer for LtxTrainer {
                     &cancel,
                     &mut progress,
                     None,
-                    |x, sigma| Ok(dit.forward(x, sigma as f64, context, positions)?),
+                    |x, sigma| Ok(dit.forward_video_only(x, sigma as f64, context, positions)?),
                 )?;
                 let latent = unflatten_latent(&out.to_dtype(DType::F32)?, 1, h, w)?;
                 frames_to_images(&state.vae.decode(&latent)?)?
@@ -4464,10 +4467,11 @@ mod tests {
         use candle_gen::candle_nn::VarBuilder;
         use candle_gen::train::lora::build_lora_targets;
         let dev = Device::Cpu;
-        let cfg = crate::dit_train::tests::tiny_cfg();
-        let map = crate::dit_train::tests::weights(&cfg, &dev);
+        let cfg = crate::transformer::tests::tiny_cfg();
+        let map = crate::transformer::tests::weights(&cfg, &dev);
         let mut dit =
-            LtxDiT::new(VarBuilder::from_tensors(map, DType::F32, &dev), &cfg.video).unwrap();
+            AvDiT::new_video_only(VarBuilder::from_tensors(map, DType::F32, &dev), &cfg.video)
+                .unwrap();
         let suffixes = LTX_ATTN_TARGETS.map(str::to_string);
         let set = build_lora_targets(&mut dit, &suffixes, 2, 2.0, 7, &dev).unwrap();
         for v in &set.vars {
@@ -5342,7 +5346,7 @@ mod tests {
 }
 
 /// sc-24830 (epic 2123 depth anchoring) — the candle LTX-2.3 step seam on the tiny video DiT
-/// (`dit_train::tests::tiny_cfg`, 8 latent channels, a 2×2 single-frame grid) with a random-init
+/// (`transformer::tests::tiny_cfg`, 8 latent channels, a 2×2 single-frame grid) with a random-init
 /// tiny-width TAEHV carrying TAELTX2.3's hyperparameters (patch 4, 8× temporal) at 8 latent channels
 /// and a random-init tiny Depth-Anything-V2, planned through the shared flow-match `AuxDriver`
 /// exactly as the driver plans `micro_step`; the LTX-2.5 refusal through its typed reason. CPU.
@@ -5389,7 +5393,7 @@ mod depth_anchoring_tests {
     }
 
     struct Fixture {
-        dit: LtxDiT,
+        dit: AvDiT,
         set: LoraSet,
         clean: Tensor,
         noise: Tensor,
@@ -5399,10 +5403,11 @@ mod depth_anchoring_tests {
 
     fn fixture() -> Fixture {
         let dev = Device::Cpu;
-        let cfg = crate::dit_train::tests::tiny_cfg();
-        let map = crate::dit_train::tests::weights(&cfg, &dev);
+        let cfg = crate::transformer::tests::tiny_cfg();
+        let map = crate::transformer::tests::weights(&cfg, &dev);
         let mut dit =
-            LtxDiT::new(VarBuilder::from_tensors(map, DType::F32, &dev), &cfg.video).unwrap();
+            AvDiT::new_video_only(VarBuilder::from_tensors(map, DType::F32, &dev), &cfg.video)
+                .unwrap();
         let suffixes = LTX_ATTN_TARGETS.map(str::to_string);
         let set = build_lora_targets(&mut dit, &suffixes, 2, 2.0, 7, &dev).unwrap();
         let clean = splitmix_uniform(&[1, 4, 8], 1, 1.0, 0.0, &dev).unwrap();
@@ -5555,10 +5560,17 @@ mod depth_anchoring_tests {
         }
         let (off, g_off) = step(&f, 0.4, false, None);
         let (x_t, target) = flow_match::build_batch(&f.clean, &f.noise, 0.4).unwrap();
-        let velocity = f.dit.forward(&x_t, 0.4, &f.context, &f.positions).unwrap();
-        let loss = weighted_velocity_loss(&velocity, &target, None, false).unwrap();
-        let legacy = loss.to_scalar::<f32>().unwrap();
-        let g_legacy = loss.backward().unwrap();
+        let (legacy, g_legacy) =
+            candle_gen::op_mode::with_op_mode(candle_gen::op_mode::OpMode::Composable, || {
+                let velocity = f
+                    .dit
+                    .forward_video_only(&x_t, 0.4, &f.context, &f.positions)
+                    .unwrap();
+                let loss = weighted_velocity_loss(&velocity, &target, None, false).unwrap();
+                let legacy = loss.to_scalar::<f32>().unwrap();
+                let g_legacy = loss.backward().unwrap();
+                (legacy, g_legacy)
+            });
         assert_eq!(off.total.to_bits(), legacy.to_bits());
         assert_eq!(
             grad_bits(&g_off, &f.set.vars),
@@ -5683,7 +5695,7 @@ mod depth_anchoring_tests {
     }
 }
 
-/// sc-24830 — LTX-2.5 depth anchoring on the tiny synthetic AV DiT (`dit_train::tests::tiny_cfg`
+/// sc-24830 — LTX-2.5 depth anchoring on the tiny synthetic AV DiT (`transformer::tests::tiny_cfg`
 /// with the 2.5 deltas: 8 latent channels, video 2 frames × 2 × 2 tokens + generated audio) with a
 /// random-init tiny-width TAEHV carrying TAELTX2.3's hyperparameters at 8 latent channels and a
 /// random-init tiny Depth-Anything-V2, planned through the shared flow-match `AuxDriver` exactly as
@@ -5758,12 +5770,12 @@ mod ltx25_depth_anchoring_tests {
 
     fn fixture(with_audio: bool) -> Fixture {
         let dev = Device::Cpu;
-        let mut cfg = crate::dit_train::tests::tiny_cfg();
+        let mut cfg = crate::transformer::tests::tiny_cfg();
         cfg.video.ff_bias = false;
         cfg.video.use_keyframes_abs_pos_embedding = true;
         let mut dit = AvDiT::new(
             VarBuilder::from_tensors(
-                crate::dit_train::tests::weights(&cfg, &dev),
+                crate::transformer::tests::weights(&cfg, &dev),
                 DType::F32,
                 &dev,
             ),

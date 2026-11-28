@@ -61,7 +61,6 @@ pub mod conv3d;
 pub mod dev_sampler;
 pub mod dfr;
 pub mod diff_vae;
-pub mod dit_train;
 pub mod drivers;
 pub mod duration_head;
 pub mod gemma;
