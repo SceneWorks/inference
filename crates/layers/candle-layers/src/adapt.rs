@@ -185,7 +185,7 @@ fn external_base_refusal(action: &str) -> candle_core::Error {
 impl Base {
     pub fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
         match self {
-            Base::Dense(l) => l.forward(x),
+            Base::Dense(l) => __model_proof_output!(l.forward(x)),
             Base::Packed(q) => q.forward(x),
             Base::Nvfp4(q) => q.forward(x),
             Base::ConvRot(q) => q.forward(x),

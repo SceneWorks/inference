@@ -1964,8 +1964,9 @@ pub fn flash_bhsd(
 // =================================================================================================
 
 /// Optional first-order training SDPA hook (e.g. `candle-gen`'s streaming or single-owner
-/// reference attention) consulted by [`AttentionOp::attend_bhsd`] and
-/// [`AttentionOp::attend_bhsd_budgeted`] when [`crate::op_mode::OpMode::Composable`] is active.
+/// reference attention) consulted by [`AttentionOp::attend`] when
+/// [`crate::op_mode::OpMode::Composable`] is active (standard softmax, no caller-supplied softmax
+/// closure).
 pub type TrainingSdpaHook = fn(
     &Tensor,
     &Tensor,
@@ -2165,24 +2166,48 @@ impl AttentionOp {
                 )
             }
             AttnKernelPreference::Auto | AttnKernelPreference::FusedOnly => match inputs.mask {
-                AttnMask::None => Self::attend_bhsd(
-                    inputs.q,
-                    inputs.k,
-                    inputs.v,
-                    scale,
-                    None,
-                    |s| select_softmax(s, composable),
-                    policy.plan,
-                ),
-                AttnMask::Additive(m) => Self::attend_bhsd(
-                    inputs.q,
-                    inputs.k,
-                    inputs.v,
-                    scale,
-                    Some(m),
-                    |s| select_softmax(s, composable),
-                    policy.plan,
-                ),
+                AttnMask::None => {
+                    if let Some(out) = try_training_sdpa_hook(
+                        inputs.q,
+                        inputs.k,
+                        inputs.v,
+                        scale,
+                        None,
+                        policy.plan,
+                    )? {
+                        return Ok(out);
+                    }
+                    Self::attend_bhsd(
+                        inputs.q,
+                        inputs.k,
+                        inputs.v,
+                        scale,
+                        None,
+                        |s| select_softmax(s, composable),
+                        policy.plan,
+                    )
+                }
+                AttnMask::Additive(m) => {
+                    if let Some(out) = try_training_sdpa_hook(
+                        inputs.q,
+                        inputs.k,
+                        inputs.v,
+                        scale,
+                        Some(m),
+                        policy.plan,
+                    )? {
+                        return Ok(out);
+                    }
+                    Self::attend_bhsd(
+                        inputs.q,
+                        inputs.k,
+                        inputs.v,
+                        scale,
+                        Some(m),
+                        |s| select_softmax(s, composable),
+                        policy.plan,
+                    )
+                }
                 AttnMask::Causal
                 | AttnMask::SlidingCausal { .. }
                 | AttnMask::AdditiveSliding { .. } => Self::attend_llm(
@@ -2208,9 +2233,6 @@ impl AttentionOp {
         softmax: impl Fn(&Tensor) -> candle_core::Result<Tensor>,
         plan: AttentionPlan<'_>,
     ) -> Result<Tensor> {
-        if let Some(out) = try_training_sdpa_hook(q, k, v, scale, mask, plan)? {
-            return Ok(out);
-        }
         if let Some(kernel) = take_fused(AttentionSite::PlannedBhsd, q, k, v, mask) {
             if plan.is_cancelled() {
                 return Err(CandleError::Canceled);
@@ -2237,15 +2259,6 @@ impl AttentionOp {
         softmax: impl Fn(&Tensor) -> candle_core::Result<Tensor>,
         budget: usize,
     ) -> candle_core::Result<Tensor> {
-        let plan = AttentionPlan::budgeted(attention_budget_from_usize(budget));
-        if let Some(out) =
-            try_training_sdpa_hook(q, k, v, scale, mask, plan).map_err(|e| match e {
-                CandleError::Candle(err) => err,
-                other => candle_core::Error::Msg(other.to_string()),
-            })?
-        {
-            return Ok(out);
-        }
         if let Some(kernel) = take_fused(AttentionSite::BudgetedBhsd, q, k, v, mask) {
             return fused_bhsd(kernel, q, k, v, scale);
         }

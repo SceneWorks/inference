@@ -2489,4 +2489,128 @@ mod tests {
             },
         )
     }
+
+    #[test]
+    fn attend_bhsd_preserves_custom_softmax_even_when_training_hook_is_installed(
+    ) -> crate::Result<()> {
+        use candle_layers::attention::{AttentionOp, AttnInputs, AttnPolicy};
+        use std::cell::Cell;
+
+        crate::ensure_training_sdpa_hook();
+        let dev = Device::Cpu;
+        let (b, h, s, d) = (1usize, 2usize, 3usize, 4usize);
+        let mk = |offset: usize| -> candle_core::Result<candle_core::Var> {
+            let vals: Vec<f32> = (0..(b * h * s * d))
+                .map(|i| (((i + offset) as f32) * 0.37).sin())
+                .collect();
+            candle_core::Var::from_tensor(&Tensor::from_vec(vals, (b, h, s, d), &dev)?)
+        };
+        let q = mk(1)?;
+        let k = mk(17)?;
+        let v = mk(31)?;
+        let scale = (d as f64).powf(-0.5);
+        let plan = AttentionPlan::UNBOUNDED;
+
+        candle_layers::op_mode::with_op_mode(
+            candle_layers::op_mode::OpMode::Composable,
+            || -> crate::Result<()> {
+                let bhsd_calls = Cell::new(0usize);
+                let out_bhsd = AttentionOp::attend_bhsd(
+                    q.as_tensor(),
+                    k.as_tensor(),
+                    v.as_tensor(),
+                    scale,
+                    None,
+                    |scores| {
+                        bhsd_calls.set(bhsd_calls.get() + 1);
+                        candle_nn::ops::softmax(&(scores * 0.5)?, candle_core::D::Minus1)
+                    },
+                    plan,
+                )?;
+                assert_eq!(
+                    bhsd_calls.get(),
+                    1,
+                    "AttentionOp::attend_bhsd must run the caller's custom softmax closure verbatim"
+                );
+                let expected = AttentionOp::attend_bhsd_materialized(
+                    q.as_tensor(),
+                    k.as_tensor(),
+                    v.as_tensor(),
+                    scale * 0.5,
+                    None,
+                    |scores| candle_nn::ops::softmax(scores, candle_core::D::Minus1),
+                    plan,
+                )?;
+                let plain = AttentionOp::attend(
+                    AttnInputs::new(q.as_tensor(), k.as_tensor(), v.as_tensor()),
+                    AttnPolicy::dense().with_plan(plan),
+                )?;
+                let diff_expected = (&out_bhsd - &expected)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?;
+                let diff_plain = (&out_bhsd - &plain)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                assert!(
+                    diff_expected < 1e-6,
+                    "attend_bhsd custom softmax diverged from expected output: {diff_expected}"
+                );
+                assert!(
+                    diff_plain > 1e-4,
+                    "attend_bhsd custom softmax was silently overridden by standard hook: {diff_plain}"
+                );
+                let grads = out_bhsd.sqr()?.mean_all()?.backward()?;
+                assert!(
+                    grads.get(q.as_tensor()).is_some()
+                        && grads.get(k.as_tensor()).is_some()
+                        && grads.get(v.as_tensor()).is_some(),
+                    "attend_bhsd custom softmax must preserve autograd gradients"
+                );
+
+                let budgeted_calls = Cell::new(0usize);
+                let out_budgeted = AttentionOp::attend_bhsd_budgeted(
+                    q.as_tensor(),
+                    k.as_tensor(),
+                    v.as_tensor(),
+                    scale,
+                    None,
+                    |scores| {
+                        budgeted_calls.set(budgeted_calls.get() + 1);
+                        candle_nn::ops::softmax(&(scores * 0.5)?, candle_core::D::Minus1)
+                    },
+                    usize::MAX,
+                )?;
+                assert_eq!(
+                    budgeted_calls.get(),
+                    1,
+                    "AttentionOp::attend_bhsd_budgeted must run the caller's custom softmax closure verbatim"
+                );
+                let budgeted_diff = (&out_budgeted - &expected)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?;
+                assert!(
+                    budgeted_diff < 1e-6,
+                    "attend_bhsd_budgeted custom softmax diverged: {budgeted_diff}"
+                );
+                let budgeted_grads = out_budgeted.sqr()?.mean_all()?.backward()?;
+                assert!(
+                    budgeted_grads.get(q.as_tensor()).is_some()
+                        && budgeted_grads.get(k.as_tensor()).is_some()
+                        && budgeted_grads.get(v.as_tensor()).is_some(),
+                    "attend_bhsd_budgeted custom softmax must preserve autograd gradients"
+                );
+
+                // Standard `AttentionOp::attend` still routes through the installed training SDPA
+                // hook when in Composable mode.
+                let plain_grads = plain.sqr()?.mean_all()?.backward()?;
+                assert!(
+                    plain_grads.get(q.as_tensor()).is_some()
+                        && plain_grads.get(k.as_tensor()).is_some()
+                        && plain_grads.get(v.as_tensor()).is_some(),
+                    "AttentionOp::attend must remain differentiable via the training SDPA hook"
+                );
+                Ok(())
+            },
+        )
+    }
 }

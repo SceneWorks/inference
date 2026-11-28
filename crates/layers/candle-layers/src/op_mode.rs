@@ -471,7 +471,7 @@ mod tests {
         })?;
         #[cfg(feature = "model-inference-proof")]
         println!(
-            "MODEL_INFERENCE_BODY_COMPLETED op_mode::tests::composable_mode_differentiates_learned_adaln_and_adapt_linear"
+            "\nMODEL_INFERENCE_BODY_COMPLETED op_mode::tests::composable_mode_differentiates_learned_adaln_and_adapt_linear"
         );
         Ok(())
     }

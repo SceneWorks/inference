@@ -128,7 +128,6 @@ impl candle_core::CustomOp1 for FrozenPackedInput {
 #[cfg(test)]
 pub(crate) fn apply_factor(x: &Tensor, w: &Tensor) -> candle_core::Result<Tensor> {
     crate::ensure_reference_math_hook();
-    crate::ensure_training_sdpa_hook();
     candle_layers::adapt::apply_factor(x, w)
 }
 
@@ -141,7 +140,6 @@ pub(crate) fn scaled_lora(
     scale: f64,
 ) -> candle_core::Result<Tensor> {
     crate::ensure_reference_math_hook();
-    crate::ensure_training_sdpa_hook();
     candle_layers::adapt::scaled_lora(x, down, up, scale)
 }
 
