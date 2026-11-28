@@ -22,7 +22,7 @@
 //!  2. **Loop** (driver-owned) — sample a flow-match `σ ∈ [1e-3, 1−1e-3]`
 //!     ([`sample_unit_timestep`](candle_gen::train::flow_match::sample_unit_timestep)), form
 //!     `x_t = (1−σ)·x0 + σ·noise`, predict the velocity through the vendored trainable DiT
-//!     ([`KreaTrainDit`]) at timestep `σ` (the raw flow time the DiT's `temb` scales ×1000 — the
+//!     ([`Krea2Transformer`]) at timestep `σ` (the raw flow time the DiT's `temb` scales ×1000 — the
 //!     [`TimestepConvention::Sigma`](candle_gen::gen_core::sampling) inference uses), and regress it
 //!     toward `noise − x0`.
 //!  3. **Save** — a PEFT `.safetensors` (`save_lora_peft` with the DiT's **bare** key prefix /
@@ -30,7 +30,7 @@
 //!     inference-side merge (sc-7578) reads back.
 //!
 //! **Velocity sign.** Krea's inference pipeline consumes the **raw** DiT velocity (`x + v·Δσ`,
-//! [`crate::pipeline`]) — unlike Z-Image it does not negate — so [`KreaTrainDit::forward`] returns the
+//! [`crate::pipeline`]) — unlike Z-Image it does not negate — so [`Krea2Transformer::forward`] returns the
 //! raw velocity and the trainer regresses it toward `noise − x0` directly (the Lens convention). The
 //! timestep fed to the DiT is the raw `σ` (NOT `1−σ`), matching the inference `TimestepConvention::Sigma`
 //! — which (with the absence of a pre-main adapter stitch) is why [`compute_loss_grads`] stays local.
@@ -82,7 +82,7 @@ use crate::pipeline::krea_cfg_combine;
 use crate::schedule::{dynamic_mu, krea_sigmas};
 use crate::text_encoder::{KreaTeConfig, KreaTextEncoder};
 use crate::tokenizer::KreaTokenizer;
-use crate::train_dit::{KreaTrainDit, PreparedCaption, KREA_ATTN_TARGETS};
+use crate::transformer::{Krea2Transformer, PreparedCaption, KREA_ATTN_TARGETS};
 
 /// VAE spatial downscale (the latent is image/8 per side) and latent channel count — the Turbo
 /// inference constants ([`crate::pipeline`]) the preview-sample render mirrors.
@@ -129,11 +129,11 @@ fn build_batch(x0: &Tensor, noise: &Tensor, sigma: f32) -> Result<(Tensor, Tenso
 ///
 /// `use_checkpoint` selects the gradient-checkpointed backward over the dense `loss.backward()`. Because
 /// every adapter lives in the checkpointed `blocks` stack, the frozen front-end is run once via
-/// [`KreaTrainDit::forward_pre_main`] and detached at the joint-sequence boundary — no pre-main stitch.
+/// [`Krea2Transformer::forward_pre_main`] and detached at the joint-sequence boundary — no pre-main stitch.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn compute_loss_grads(
-    dit: &KreaTrainDit,
+    dit: &Krea2Transformer,
     lora_vars: &[Var],
     x0: &Tensor,
     cap: &Tensor,
@@ -199,7 +199,7 @@ fn step_loss(
 #[allow(clippy::too_many_arguments)]
 #[cfg(test)]
 fn compute_step_loss_grads(
-    dit: &KreaTrainDit,
+    dit: &Krea2Transformer,
     lora_vars: &[Var],
     x0: &Tensor,
     cap: &Tensor,
@@ -228,7 +228,7 @@ fn compute_step_loss_grads(
 
 #[allow(clippy::too_many_arguments)]
 fn compute_conditioned_step_loss_grads(
-    dit: &KreaTrainDit,
+    dit: &Krea2Transformer,
     lora_vars: &[Var],
     x0: &Tensor,
     conditioning: &TrainingConditioning,
@@ -240,62 +240,65 @@ fn compute_conditioned_step_loss_grads(
     use_checkpoint: bool,
     aux: Option<&AuxStep<'_>>,
 ) -> Result<(StepLosses, GradStore)> {
-    let device = x0.device();
-    let (x_t_f32, target, timestep) = build_batch(x0, noise, sigma)?;
-    let x_t = x_t_f32.to_dtype(compute_dtype)?;
-    let t = Tensor::from_vec(vec![timestep], (1,), device)?;
+    candle_gen::op_mode::with_op_mode(candle_gen::op_mode::OpMode::Composable, || {
+        let device = x0.device();
+        let (x_t_f32, target, timestep) = build_batch(x0, noise, sigma)?;
+        let x_t = x_t_f32.to_dtype(compute_dtype)?;
+        let t = Tensor::from_vec(vec![timestep], (1,), device)?;
 
-    let (combined, ctx) =
-        candle_gen::train::profile::span("conditioning_pre_main", device, || {
-            Ok(match conditioning {
-                TrainingConditioning::Raw(cap) => {
-                    dit.forward_pre_main(&x_t, &t, &cap.unsqueeze(0)?)?
-                }
-                TrainingConditioning::Prepared(cap) => {
-                    dit.forward_pre_main_caption(&x_t, &t, cap)?
-                }
-            })
-        })?;
-    if use_checkpoint {
-        // The breakdown of the final segment's last evaluation, kept for reporting.
-        let breakdown = std::cell::Cell::new(None);
-        let mut segs = dit.main_layer_segments(&ctx);
-        // Final segment: the post-main head + the (raw-velocity) flow-match regression (and the
-        // step's aux term) -> [loss].
-        let target_owned = target.clone();
-        let ctx_ref = &ctx;
-        let x_t_ref = &x_t_f32;
-        let breakdown_ref = &breakdown;
-        segs.push(Box::new(move |st: &[Tensor]| {
-            let v = dit.velocity_out(&st[0], ctx_ref)?;
-            let (loss, losses) =
-                step_loss(&v, &target_owned, x_t_ref, sigma, mask_weight, mae, aux)
-                    .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
-            breakdown_ref.set(Some(losses));
-            Ok(vec![loss])
-        }));
-        // Seed the checkpointed chain with the detached joint-sequence boundary (no adapters upstream).
-        let combined_d = combined.detach();
-        let (loss_val, grads) =
-            checkpointed_backward(&segs, std::slice::from_ref(&combined_d), lora_vars)?;
-        drop(segs);
-        let losses = breakdown.get().ok_or_else(|| {
-            CandleError::Msg(format!("{LABEL}: the final checkpoint segment never ran"))
-        })?;
-        Ok((
-            StepLosses {
-                total: loss_val,
-                ..losses
-            },
-            grads,
-        ))
-    } else {
-        // Dense backward: one monolithic `loss.backward()`. Raw DiT velocity (no negation).
-        let v = dit.forward_main(combined, &ctx)?;
-        let (loss, losses) = step_loss(&v, &target, &x_t_f32, sigma, mask_weight, mae, aux)?;
-        let grads = candle_gen::train::profile::span("whole_backward", device, || loss.backward())?;
-        Ok((losses, grads))
-    }
+        let (combined, ctx) =
+            candle_gen::train::profile::span("conditioning_pre_main", device, || {
+                Ok(match conditioning {
+                    TrainingConditioning::Raw(cap) => {
+                        dit.forward_pre_main(&x_t, &t, &cap.unsqueeze(0)?)?
+                    }
+                    TrainingConditioning::Prepared(cap) => {
+                        dit.forward_pre_main_caption(&x_t, &t, cap)?
+                    }
+                })
+            })?;
+        if use_checkpoint {
+            // The breakdown of the final segment's last evaluation, kept for reporting.
+            let breakdown = std::cell::Cell::new(None);
+            let mut segs = dit.main_layer_segments(&ctx)?;
+            // Final segment: the post-main head + the (raw-velocity) flow-match regression (and the
+            // step's aux term) -> [loss].
+            let target_owned = target.clone();
+            let ctx_ref = &ctx;
+            let x_t_ref = &x_t_f32;
+            let breakdown_ref = &breakdown;
+            segs.push(Box::new(move |st: &[Tensor]| {
+                let v = dit.velocity_out(&st[0], ctx_ref)?;
+                let (loss, losses) =
+                    step_loss(&v, &target_owned, x_t_ref, sigma, mask_weight, mae, aux)
+                        .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+                breakdown_ref.set(Some(losses));
+                Ok(vec![loss])
+            }));
+            // Seed the checkpointed chain with the detached joint-sequence boundary (no adapters upstream).
+            let combined_d = combined.detach();
+            let (loss_val, grads) =
+                checkpointed_backward(&segs, std::slice::from_ref(&combined_d), lora_vars)?;
+            drop(segs);
+            let losses = breakdown.get().ok_or_else(|| {
+                CandleError::Msg(format!("{LABEL}: the final checkpoint segment never ran"))
+            })?;
+            Ok((
+                StepLosses {
+                    total: loss_val,
+                    ..losses
+                },
+                grads,
+            ))
+        } else {
+            // Dense backward: one monolithic `loss.backward()`. Raw DiT velocity (no negation).
+            let v = dit.forward_main(combined, &ctx)?;
+            let (loss, losses) = step_loss(&v, &target, &x_t_f32, sigma, mask_weight, mae, aux)?;
+            let grads =
+                candle_gen::train::profile::span("whole_backward", device, || loss.backward())?;
+            Ok((losses, grads))
+        }
+    })
 }
 
 /// Krea's latent family for the shared aux-loss builder (epic 2123 E8): the Qwen-Image VAE's
@@ -368,7 +371,7 @@ pub(crate) fn encode_caption(
 /// schedule + classifier-free guidance), NOT the deployed few-step CFG-free `krea_2_turbo` render:
 ///
 ///  * `contexts` — the per-prompt pre-encoded Qwen3-VL conditioning, each `(L, num_text_layers,
-///    text_hidden)` at f32 (exactly what [`encode_caption`] returns and [`KreaTrainDit::forward`]
+///    text_hidden)` at f32 (exactly what [`encode_caption`] returns and [`Krea2Transformer::forward`]
 ///    consumes once unsqueezed to a batch axis), 1:1 with [`SamplePlan::prompts`].
 ///  * `ctx_neg` — one shared **empty-prompt** unconditional context (same shape/dtype) for the CFG
 ///    branch; pre-encoded once here while the encoder is resident (mirrors the MLX trainer).
@@ -566,7 +569,7 @@ pub struct KreaTrainingCached {
 /// Replace caption stacks after target/resume installation; item clones across buckets
 /// share one projection. The raw tensors drop as each entry is replaced.
 fn prepare_training_cache(
-    dit: &KreaTrainDit,
+    dit: &Krea2Transformer,
     cache: &mut [KreaTrainingCached],
     cancel: &CancelFlag,
 ) -> Result<usize> {
@@ -597,7 +600,7 @@ fn prepare_training_cache(
 }
 
 impl FlowMatchTrainer for KreaTrainer {
-    type Dit = KreaTrainDit;
+    type Dit = Krea2Transformer;
     /// Run/item/bucket latent, caption and loss mask. Preparation replaces frozen raw
     /// caption stacks with shared projected captions after adapter/resume installation.
     type Cached = KreaTrainingCached;
@@ -610,7 +613,7 @@ impl FlowMatchTrainer for KreaTrainer {
     fn adapter_host_mut(
         dit: &mut Self::Dit,
     ) -> candle_gen::train::flow_match::TrainAdapterHostRef<'_> {
-        candle_gen::train::flow_match::TrainAdapterHostRef::Lora(dit)
+        candle_gen::train::flow_match::TrainAdapterHostRef::Adapt(dit)
     }
 
     fn device(&self) -> &Device {
@@ -760,16 +763,16 @@ impl FlowMatchTrainer for KreaTrainer {
         Ok((cache, (), sample_plan))
     }
 
-    fn build_dit(&self, req: &TrainingRequest, device: &Device) -> Result<KreaTrainDit> {
+    fn build_dit(&self, req: &TrainingRequest, device: &Device) -> Result<Krea2Transformer> {
         let compute_dtype = flow_match::parse_compute_dtype(&req.config.train_dtype);
         let dit_cfg = Krea2Config::from_snapshot(&self.root)?;
         let dit_w = Weights::from_dir(&self.root.join("transformer"), device, compute_dtype)?;
-        Ok(KreaTrainDit::load(&dit_w, &dit_cfg)?)
+        Ok(Krea2Transformer::load_dense(&dit_w, &dit_cfg)?)
     }
 
     fn prepare_training(
         &self,
-        dit: &mut KreaTrainDit,
+        dit: &mut Krea2Transformer,
         cache: &mut [Self::Cached],
         _aux: &mut (),
         req: &TrainingRequest,
@@ -784,7 +787,7 @@ impl FlowMatchTrainer for KreaTrainer {
 
     fn micro_step(
         &self,
-        dit: &KreaTrainDit,
+        dit: &Krea2Transformer,
         vars: &[Var],
         cached: &Self::Cached,
         _aux: &(),
@@ -836,7 +839,7 @@ impl FlowMatchTrainer for KreaTrainer {
     /// driver, never aborting the run.
     fn render_sample(
         &self,
-        dit: &KreaTrainDit,
+        dit: &Krea2Transformer,
         state: &KreaSampleState,
         index: usize,
         cfg: &TrainingConfig,
@@ -907,7 +910,7 @@ impl FlowMatchTrainer for KreaTrainer {
 mod tests {
     use super::*;
     use crate::testfix::{randn_seeded, tiny_batch, tiny_batch_seeded, tiny_dit, tiny_dit_seeded};
-    use candle_gen::train::lora::build_lora_targets;
+    use candle_gen::train::lora::build_adapt_lora_targets;
     use candle_gen::train::optim::{clip_grad_norm, TrainOptimizer};
 
     /// The captioned-item canvas keeps the source aspect on the DiT's 16 px grid (no square crop,
@@ -960,7 +963,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (mut dit, c, path) = tiny_dit(&tmp);
         let suffixes: Vec<String> = KREA_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
-        let set = build_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
+        let set = build_adapt_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
         // Move B off zero so both A and B grads are nonzero (a no-op-init adapter zeros A's grad).
         for v in &set.vars {
             v.set(&Tensor::randn(0f32, 0.02f32, v.as_tensor().dims(), &dev).unwrap())
@@ -1016,7 +1019,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (mut dit, c, path) = tiny_dit(&tmp);
         let suffixes: Vec<String> = KREA_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
-        let set = build_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
+        let set = build_adapt_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
         for v in &set.vars {
             v.set(&Tensor::randn(0f32, 0.02f32, v.as_tensor().dims(), &dev).unwrap())
                 .unwrap();
@@ -1149,7 +1152,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (mut dit, c, path) = tiny_dit(&tmp);
         let suffixes: Vec<String> = KREA_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
-        let set = build_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
+        let set = build_adapt_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
         for v in &set.vars {
             v.set(&Tensor::randn(0f32, 0.02f32, v.as_tensor().dims(), &dev).unwrap())
                 .unwrap();
@@ -1231,7 +1234,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (mut dit, c, path) = tiny_dit_seeded(&tmp, &mut rng);
         let suffixes: Vec<String> = KREA_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
-        let set = build_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
+        let set = build_adapt_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
         for v in &set.vars {
             v.set(&randn_seeded(&mut rng, 0.0, 0.02, v.as_tensor().dims()))
                 .unwrap();
@@ -1379,7 +1382,7 @@ mod depth_anchoring_tests {
     use candle_gen::gen_core::train::{AuxLossSchedule, ResolutionBucket};
     use candle_gen::gen_core::BucketSchedule;
     use candle_gen::train::flow_match::AuxDriver;
-    use candle_gen::train::lora::build_lora_targets;
+    use candle_gen::train::lora::build_adapt_lora_targets;
     use candle_gen::train::perceptual::AuxLoss;
     use candle_gen::train::taehv::{synthetic_taehv_weights, TaehvDecoder};
 
@@ -1454,7 +1457,7 @@ mod depth_anchoring_tests {
         let tmp = tempfile::tempdir().unwrap();
         let (mut dit, c, _p) = tiny_dit(&tmp);
         let suffixes: Vec<String> = KREA_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
-        let set = build_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
+        let set = build_adapt_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
         let (x0, cap, noise) = tiny_batch(&c);
         let sched = one_item_schedule();
         for ckpt in [false, true] {
@@ -1545,7 +1548,7 @@ mod depth_anchoring_tests {
         let tmp = tempfile::tempdir().unwrap();
         let (mut dit, c, _p) = tiny_dit(&tmp);
         let suffixes: Vec<String> = KREA_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
-        let set = build_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
+        let set = build_adapt_lora_targets(&mut dit, &suffixes, 4, 8.0, 7, &dev).unwrap();
         for (i, v) in set.vars.iter().enumerate() {
             v.set(
                 &candle_gen::train::taehv::splitmix_uniform(
@@ -1576,12 +1579,16 @@ mod depth_anchoring_tests {
         .unwrap();
         assert_eq!(off.aux, None);
         // The pre-sc-24830 dense body.
-        let (x_t, target, timestep) = build_batch(&x0, &noise, 0.5).unwrap();
-        let t = Tensor::from_vec(vec![timestep], (1,), &dev).unwrap();
-        let v = dit.forward(&x_t, &t, &cap.unsqueeze(0).unwrap()).unwrap();
-        let loss = weighted_velocity_loss(&v, &target, None, false).unwrap();
-        let legacy = loss.to_scalar::<f32>().unwrap();
-        let g_legacy = loss.backward().unwrap();
+        let (legacy, g_legacy) =
+            candle_gen::op_mode::with_op_mode(candle_gen::op_mode::OpMode::Composable, || {
+                let (x_t, target, timestep) = build_batch(&x0, &noise, 0.5).unwrap();
+                let t = Tensor::from_vec(vec![timestep], (1,), &dev).unwrap();
+                let v = dit.forward(&x_t, &t, &cap.unsqueeze(0).unwrap()).unwrap();
+                let loss = weighted_velocity_loss(&v, &target, None, false).unwrap();
+                let legacy = loss.to_scalar::<f32>().unwrap();
+                let g_legacy = loss.backward().unwrap();
+                (legacy, g_legacy)
+            });
         assert_eq!(off.total.to_bits(), legacy.to_bits());
         assert_eq!(
             grad_bits(&g_off, &set.vars),

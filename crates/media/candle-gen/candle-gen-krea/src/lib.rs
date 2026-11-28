@@ -63,9 +63,8 @@ pub mod vae;
 pub mod vision;
 pub mod w4a8_tier;
 
-// The candle Krea LoRA/LoKr trainer (sc-7577) + its vendored composable-op trainable DiT. Private
-// (reached through the explicit family registry by id, like the SDXL/Z-Image trainers).
-mod train_dit;
+// The candle Krea LoRA/LoKr trainer (sc-7577), running directly on the unified `Krea2Transformer`.
+// Private (reached through the explicit family registry by id, like the SDXL/Z-Image trainers).
 mod training;
 
 // The pose-ControlNet control branch (sc-8460 spike / sc-8462, epic 8459): a trainable N-block side
@@ -117,10 +116,7 @@ pub use pipeline::Components;
 pub use schedule::{krea_sigmas, turbo_sigmas, TURBO_MU, TURBO_STEPS};
 pub use text_encoder::{KreaTeConfig, KreaTextEncoder};
 pub use tokenizer::KreaTokenizer;
-// The composable trainable DiT, exposed for the sc-8460 control-branch spike binaries (the branch
-// injects into its block stack; its forward is the spike's inference surface).
-pub use train_dit::{KreaTrainDit, KREA_ATTN_CHUNK_BUDGET};
-pub use transformer::Krea2Transformer;
+pub use transformer::{Krea2Transformer, KREA_ATTN_CHUNK_BUDGET};
 pub use vae::{load_vae, QwenVae, QwenVaeEncoder};
 
 use std::path::PathBuf;

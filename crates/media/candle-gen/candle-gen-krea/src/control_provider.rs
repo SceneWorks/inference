@@ -1,7 +1,7 @@
 //! Krea 2 Turbo **pose-ControlNet inference** provider (sc-8464, epic 8459) — candle (Windows/CUDA).
 //!
 //! The deployable sibling of the sc-8460 spike harness (`examples/krea-control-infer.rs`): loads the
-//! frozen Krea 2 Turbo base (through the composable [`KreaTrainDit`] — the same forward the branch
+//! frozen Krea 2 Turbo base (through the unified [`Krea2Transformer`] — the same forward the branch
 //! trains against) plus a trained [`ControlBranch`] overlay, and renders
 //! the standard 8-step CFG-free Turbo denoise conditioned on a rendered OpenPose skeleton.
 //!
@@ -43,7 +43,7 @@ use crate::pipeline::to_image;
 use crate::pipeline::MAX_TEXT_TOKENS;
 use crate::text_encoder::{KreaTeConfig, KreaTextEncoder};
 use crate::tokenizer::KreaTokenizer;
-use crate::train_dit::{KreaTrainDit, KREA_ATTN_CHUNK_BUDGET};
+use crate::transformer::{Krea2Transformer, KREA_ATTN_CHUNK_BUDGET};
 use crate::{load_vae, turbo_sigmas, TURBO_STEPS};
 
 /// Qwen-Image VAE 8× spatial compression (latent side = pixels / 8).
@@ -205,7 +205,7 @@ impl Krea2ControlText {
 /// The heavy render phase: composable Turbo DiT + pose-control branch + both Qwen-Image VAE halves.
 /// The control branch deliberately stays beside the DiT rather than spanning the two phases.
 struct Krea2ControlHeavy {
-    dit: KreaTrainDit,
+    dit: Krea2Transformer,
     branch: ControlBranch,
     vae: QwenVae,
     vae_encoder: QwenVaeEncoder,
@@ -645,7 +645,7 @@ fn load_control_heavy(
             // builds (the projector filter-bypass is outside the additive residual surface); low-rank
             // user adapters then ride as residuals. The pose control branch is never adapted either way.
             let diff = crate::adapters::fold_diff_patch(&mut dit_w, adapters)?;
-            let mut dit = KreaTrainDit::load_inference(&dit_w, &cfg)?;
+            let mut dit = Krea2Transformer::load_inference(&dit_w, &cfg)?;
             drop(dit_w);
             if !adapters.is_empty() {
                 crate::adapters::install_additive_with_diff(
@@ -664,7 +664,7 @@ fn load_control_heavy(
             let dit_w = Weights::from_convrot_file(convrot_dit, device, DType::BF16)?
                 .with_int8_context(int8);
             crate::convert::validate_transformer(&dit_w, &cfg)?;
-            let mut dit = KreaTrainDit::load_inference(&dit_w, &cfg)?;
+            let mut dit = Krea2Transformer::load_inference(&dit_w, &cfg)?;
             if !adapters.is_empty() {
                 crate::adapters::install_additive(&mut dit, adapters, 0)?;
             }
@@ -715,7 +715,7 @@ pub(crate) fn load_control_native_dit(
     quant: Option<Quant>,
     device: &Device,
     facts: &candle_gen::gen_core::CheckpointFactsSink,
-) -> Result<(KreaTrainDit, bool)> {
+) -> Result<(Krea2Transformer, bool)> {
     native_dit
         .read_unchanged(|_| {
             let mut weights = Weights::from_pinned_native_file_for(
@@ -730,8 +730,7 @@ pub(crate) fn load_control_native_dit(
                 .is_some_and(|plan| plan.has_encoded_weights());
             let native_nvfp4 = weights.is_native_nvfp4();
             if weights.is_native_w4a8() {
-                // SW-6135: the control trunk is the composable `KreaTrainDit`, whose projections
-                // are dense/LoRA leaves; a packed W4A8 projection has no dense form to give it.
+                // SW-6135: pose control keeps the W4A8 tier disabled by policy.
                 return Err(CandleError::Unsupported(
                     "Krea pose control does not run on the W4A8 tier; select the bf16, q8, q4 or \
                      INT8-ConvRot tier for control"
@@ -745,7 +744,7 @@ pub(crate) fn load_control_native_dit(
             }
             crate::convert::validate_native_transformer(&weights, cfg)?;
             let diff = crate::adapters::fold_diff_patch(&mut weights, adapters)?;
-            let mut dit = KreaTrainDit::load_inference(&weights, cfg)?;
+            let mut dit = Krea2Transformer::load_inference(&weights, cfg)?;
             if let Some(quant) = quant.filter(|_| !source_encoded) {
                 dit.quantize_imported_onto(quant, device)?;
             }

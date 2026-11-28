@@ -16,7 +16,7 @@
 //! (the example's cache builder; the studio's ingest stage) so this stays gen-core-neutral and the
 //! MLX training lane (epic 10159 B5) is a bounded add, not a rewrite.
 //!
-//! The frozen base ([`KreaTrainDit`]) and the trainable [`ControlBranch`] are built by the caller and
+//! The frozen base ([`Krea2Transformer`]) and the trainable [`ControlBranch`] are built by the caller and
 //! moved in — branch construction (block count, inject offset, dtype, residual clamp) lives on
 //! [`ControlBranch`], not here.
 
@@ -35,8 +35,7 @@ use candle_gen::{CandleError, Result};
 use crate::control::{
     control_loss_grads_conditioning, probe_forward_conditioning, ControlBranch, ControlConditioning,
 };
-use crate::train_dit::KreaTrainDit;
-use crate::train_dit::{PreparedCaption, PreparedControlConditioning};
+use crate::transformer::{Krea2Transformer, PreparedCaption, PreparedControlConditioning};
 
 /// One pre-encoded training example, CPU-resident: the VAE-encoded target latent `x0`, the
 /// VAE-encoded pose-skeleton control latent `ctrl`, and the caption embedding stack `cap` (the
@@ -201,7 +200,7 @@ struct TrainingSample {
 impl TrainingSample {
     fn prepare_control(
         &self,
-        dit: &KreaTrainDit,
+        dit: &Krea2Transformer,
         device: &Device,
     ) -> Result<Option<PreparedControlConditioning>> {
         match &self.conditioning {
@@ -215,7 +214,7 @@ impl TrainingSample {
 
     fn with_conditioning<T>(
         &self,
-        dit: &KreaTrainDit,
+        dit: &Krea2Transformer,
         device: &Device,
         active: Option<&PreparedControlConditioning>,
         f: impl FnOnce(ControlConditioning<'_>) -> Result<T>,
@@ -243,10 +242,10 @@ impl TrainingSample {
 }
 
 /// Drives control-branch training over a fixed set of pre-encoded [`ControlSample`]s against a frozen
-/// [`KreaTrainDit`] base. Construct with [`ControlTrainer::new`], then either [`run`](Self::run) to
+/// [`Krea2Transformer`] base. Construct with [`ControlTrainer::new`], then either [`run`](Self::run) to
 /// completion (streaming [`TrainEvent`]s) or single-step with [`step`](Self::step).
 pub struct ControlTrainer {
-    dit: KreaTrainDit,
+    dit: Krea2Transformer,
     branch: ControlBranch,
     samples: Vec<TrainingSample>,
     // One active item/bucket bounds expanded control-token residency independently
@@ -277,7 +276,7 @@ impl ControlTrainer {
     /// resume point (0 for a fresh branch, the checkpoint's step when resuming). Checkpoints land in
     /// `out_dir`.
     pub fn new(
-        mut dit: KreaTrainDit,
+        mut dit: Krea2Transformer,
         branch: ControlBranch,
         samples: Vec<ControlSample>,
         cfg: ControlTrainConfig,

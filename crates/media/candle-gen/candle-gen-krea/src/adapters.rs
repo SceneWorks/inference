@@ -465,7 +465,7 @@ pub fn merge_adapters(
 /// the SwiGLU FFN (`ff.<gate|up|down>`), across the single-stream `transformer_blocks` **and** the
 /// `text_fusion` `layerwise_blocks` / `refiner_blocks`. This is the full 256-Linear surface MLX's Krea
 /// [`AdaptableHost`] exposes (sc-8776); the candle `krea_2_raw` trainer's own default is a subset
-/// ([`crate::train_dit::KREA_ATTN_TARGETS`], the 112 attention matrices), but an ai-toolkit LoKr adapts `to_gate` + the
+/// ([`crate::transformer::KREA_ATTN_TARGETS`], the 112 attention matrices), but an ai-toolkit LoKr adapts `to_gate` + the
 /// FFN too, so preloading only the attention subset would silently skip half its targets. Preloading
 /// exactly this surface (rather than the whole 12B model — norms, embedders, modulation stay out)
 /// bounds the merge's transient host memory while letting every trained target resolve; a key absent
@@ -1314,7 +1314,7 @@ impl AdditiveProj for LoraLinear {
 }
 
 /// A Krea DiT that exposes its adaptable projection surface to [`install_additive`]. Both the txt2img
-/// [`crate::Krea2Transformer`] and the control [`crate::KreaTrainDit`] implement it; the closure is invoked once per
+/// [`crate::Krea2Transformer`] implements it; the closure is invoked once per
 /// leaf with its canonical dotted path (the key a PEFT/kohya adapter targets) and the projection as a
 /// `&mut dyn AdditiveProj`, so one resolve+attach body drives either DiT regardless of its leaf type.
 pub trait AdditiveDit {
@@ -1646,7 +1646,7 @@ fn install_additive_inner<D: AdditiveDit + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::train_dit::KREA_ATTN_TARGETS;
+    use crate::transformer::KREA_ATTN_TARGETS;
     use candle_gen::candle_core::safetensors::save as save_tensors;
     use candle_gen::candle_core::{DType, Device};
     use candle_gen::testkit::tensor_max_abs;
