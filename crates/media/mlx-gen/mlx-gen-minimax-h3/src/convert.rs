@@ -431,7 +431,7 @@ fn write_index_named(
 ///
 /// * **`.pos_embed`** — `model.visual.pos_embed.weight` is `[2304, 1152]`. It is 2-D and its input
 ///   width divides [`GROUP_SIZE`], so [`mlx_gen::quant::quantize_map`]'s shape guard would happily
-///   pack it — and [`mlx_gen_boogu::vision::VisionTower::from_weights`] reads it with a raw
+///   pack it — and [`mlx_gen::qwen3_vl::VisionTower::from_weights`] reads it with a raw
 ///   `Weights::require`. A packed tensor arriving there loads u32 codes where a float is expected
 ///   and reports **no error at all**: precisely the Mage `pos_embed` failure (sc-14980). This is
 ///   the one entry in the list that the shape guard does not already cover, and
@@ -463,7 +463,7 @@ pub const TE_DENSE_BY_POLICY: &[&str] = &[
 ///
 /// The DiT is one module in this crate, so "everything except the declared dense set" is safe
 /// there: a new tensor cannot appear without this crate's own loader gaining a reader for it. The
-/// text encoder is **two** towers and one of them ([`mlx_gen_boogu::vision::VisionTower`]) is a
+/// text encoder is **two** towers and one of them ([`mlx_gen::qwen3_vl::VisionTower`]) is a
 /// shared crate that other providers evolve. Under a negative predicate a tensor added there would
 /// default to *packed* and meet a raw `require` — the silent failure mode this whole policy exists
 /// to prevent. Under this one it defaults to *dense*, which is merely larger.
@@ -827,7 +827,7 @@ mod tests {
 
     /// **The sc-14980 guard.** `model.visual.pos_embed.weight` is `[2304, 1152]`: 2-D, and 1152
     /// divides [`GROUP_SIZE`], so [`mlx_gen::quant::quantize_map`]'s shape guard would pack it
-    /// happily. And [`mlx_gen_boogu::vision::VisionTower::from_weights`] reads it with a raw
+    /// happily. And [`mlx_gen::qwen3_vl::VisionTower::from_weights`] reads it with a raw
     /// `Weights::require`, which would load u32 codes where a float is expected and report **no
     /// error at all**.
     ///

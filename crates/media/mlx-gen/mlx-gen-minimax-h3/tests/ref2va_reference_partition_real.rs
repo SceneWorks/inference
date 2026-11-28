@@ -46,8 +46,8 @@ use mlx_gen::gen_core::{
     WeightsSource,
 };
 use mlx_gen::media::Image;
+use mlx_gen::qwen3_vl::VisionTower;
 use mlx_gen::testing::env_or_nonempty;
-use mlx_gen_boogu::VisionTower;
 use mlx_gen_minimax_h3::model::{load, DIT_COMPONENT, TEXT_ENCODER_COMPONENT};
 use mlx_gen_minimax_h3::pipeline::{resolve_geometry, PATCH_SIZE, SPATIAL_STRIDE};
 use mlx_gen_minimax_h3::reference::{

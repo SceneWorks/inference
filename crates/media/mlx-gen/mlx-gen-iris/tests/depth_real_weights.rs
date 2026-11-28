@@ -1,5 +1,5 @@
 //! Real-weight depth checks against the pinned `speridlabs/iris-3b` `depth/` export, on a real
-//! photograph that ships in this repository (`crates/media/mlx-gen/_vendor/mage_flow/assets/dog.jpg`)
+//! photograph that ships in this repository (`tests/fixtures/iris/dog.jpg`)
 //! at upstream's default `max_side` (1024). `#[ignore]`d: they need the 12 GB export and the GPU.
 //! Inputs come from the environment:
 //!
@@ -28,7 +28,7 @@ fn env_dir(name: &str) -> PathBuf {
 }
 
 fn photo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../_vendor/mage_flow/assets/dog.jpg")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../tests/fixtures/iris/dog.jpg")
 }
 
 fn decode_photo() -> Image {

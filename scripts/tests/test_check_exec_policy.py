@@ -280,6 +280,31 @@ class ExecPolicyGuardTests(unittest.TestCase):
         )
         self.assertEqual(guard.check(root), [])
 
+    def test_rehomed_qwen3_vl_cannot_bypass_exec_policy(self) -> None:
+        cases = (
+            (
+                "crates/media/mlx-gen/src/qwen3_vl/mod.rs",
+                "fn run(tensor: &Array) { crate::exec_policy::materialize(tensor).unwrap(); }",
+                "fn run(tensor: &Array) { tensor.eval().unwrap(); }",
+                "[mlx-direct-eval]",
+            ),
+            (
+                "crates/media/candle-gen/candle-gen/src/qwen3_vl/mod.rs",
+                "fn run(device: &Device) { CandleExecPolicy::new(device.clone()).synchronize().unwrap(); }",
+                "fn run(device: &Device) { device.synchronize().unwrap(); }",
+                "[candle-direct-sync]",
+            ),
+        )
+        for rel, routed, direct, error in cases:
+            with self.subTest(path=rel):
+                root = self.tree({rel: routed})
+                self.assertEqual(guard.check(root), [])
+                (root / rel).write_text(direct, encoding="utf-8")
+                violations = guard.check(root)
+                self.assertEqual(len(violations), 1, violations)
+                self.assertIn(rel, violations[0])
+                self.assertIn(error, violations[0])
+
     def test_file_declared_in_both_prod_and_test_is_still_checked(self) -> None:
         root = self.tree(
             {

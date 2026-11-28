@@ -5,13 +5,12 @@ The complete provider surface shipped by each platform bundle, as of release
 (and the per-kind `load_trainer` / `load_captioner` / `load_image_embedder` /
 `load_text_embedder`).
 
-These lists are **authoritative** — they are asserted verbatim by the exact-surface tests
-in [`mlx-gen-catalog`](../../crates/media/mlx-gen/mlx-gen-catalog/src/lib.rs) and
-[`candle-gen-catalog`](../../crates/media/candle-gen/candle-gen-catalog/src/lib.rs), which
-also run the weights-free descriptor conformance sweep. If a bundle's shipped surface
-changes, those tests fail until updated, and this document should be updated with them. To
-read the surface programmatically at runtime, call `catalog().snapshot()` (see the
-[Getting Started guide](../guide/getting-started.md#4-inspect-the-surface-without-loading-weights)).
+This table records the released catalog. Boogu, Lens and Mage-Flow were retired after this
+release. For the current provider IDs, use `catalog().snapshot()` or the exact-surface tests in
+[mlx-gen-catalog](../../crates/media/mlx-gen/mlx-gen-catalog/src/lib.rs) and
+[candle-gen-catalog](../../crates/media/candle-gen/candle-gen-catalog/src/tests.rs).
+See the [Getting Started guide](../guide/getting-started.md#4-inspect-the-surface-without-loading-weights)
+for a weights-free runtime query.
 
 ## Platforms at a glance
 

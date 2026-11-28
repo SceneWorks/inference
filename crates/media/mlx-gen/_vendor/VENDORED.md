@@ -1,5 +1,7 @@
 # Vendored `mage_flow` — the frozen Mage-Flow parity oracle (sc-14036, epic 14034)
 
+This record and MAGE_FLOW_GAPS.md describe the historical reference. The frozen source tree is available at inference commit `292d49ff77bf2d8293e131f61a1e478998bf94b9`. The shared Iris sample image and reference Python lock are retained in the repository’s tests/fixtures directory.
+
 `mage_flow/` was imported from the reference PyTorch inference implementation at
 
     https://github.com/microsoft/Mage @ df7f84d9f8fc991d189d929f03cff623b430a4a2
