@@ -108,7 +108,7 @@ pub(super) fn prepare(
         None,
         Some(&random::key(probe.evaluation().noise_seed)?),
     )?;
-    eval([&noise])?;
+    mlx_gen::exec_policy::materialize(&noise)?;
     let context_tokens = u64::try_from(context.shape()[1])
         .map_err(|_| Error::Msg("invalid heldout context shape".into()))?;
     probe.update(|r| r.actual_context_max = r.actual_context_max.max(context_tokens))?;
@@ -126,7 +126,7 @@ impl Evaluation {
         crate::pipeline::check(cancel)?;
         // MLX reports placeholder contiguous strides until evaluation; inspect only
         // after materialization of the original array, never of the flattened copy.
-        eval([tensor])?;
+        mlx_gen::exec_policy::materialize(tensor)?;
         crate::pipeline::check(cancel)?;
         let shape = tensor
             .shape()

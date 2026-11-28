@@ -598,9 +598,10 @@ impl Generator for MageEditGenerator {
                 .map_err(candle_gen::CandleError::from)?;
             let resident = candle_gen::lock_recover(&self.components).take();
             drop(resident);
-            self.device
-                .synchronize()
-                .map_err(gen_core::Error::backend)?;
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            )
+            .map_err(gen_core::Error::from)?;
             let dirs = self.component_dirs.clone();
             let quant = self.quant;
             let device = self.device.clone();
@@ -871,9 +872,10 @@ impl Generator for MageGenerator {
         } else {
             let resident = candle_gen::lock_recover(&self.components).take();
             drop(resident);
-            self.device
-                .synchronize()
-                .map_err(gen_core::Error::backend)?;
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            )
+            .map_err(gen_core::Error::from)?;
             let dirs = self.component_dirs.clone();
             let quant = self.quant;
             let device = self.device.clone();

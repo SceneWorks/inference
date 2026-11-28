@@ -3,24 +3,25 @@ use super::*;
 #[test]
 fn selected_storage_rebuilds_both_host_schedule_and_device_frequency_row() {
     let original = Rope::standard(16, 5_000_000.0);
-    let original_values = original.inv_freq.clone();
+    let original_values = original.inv_freq().to_vec();
     for (dtype, expected) in [
         (Dtype::Bfloat16, 149.0f32 / 1024.0),
         (Dtype::Float16, 1191.0 / 8192.0),
     ] {
         let rounded = original.with_training_frequency_storage(dtype).unwrap();
         assert_eq!(
-            rounded.inv_freq[1], expected,
+            rounded.inv_freq()[1],
+            expected,
             "actual tinyHFModule.to observation"
         );
-        assert_eq!(original.inv_freq, original_values);
-        mlx_rs::transforms::eval([&rounded.freq_row]).unwrap();
+        assert_eq!(original.inv_freq(), original_values.as_slice());
+        mlx_rs::transforms::eval([rounded.freq_row()]).unwrap();
         assert_eq!(
-            rounded.freq_row.dtype(),
+            rounded.freq_row().dtype(),
             Dtype::Float32,
             "rounded values are widened for source F32 phase math"
         );
-        let row = rounded.freq_row.as_slice::<f32>();
+        let row = rounded.freq_row().as_slice::<f32>();
         assert_eq!(row[1], expected);
         assert_eq!(row[9], expected);
         let positions = [0, 1, 127, 511];
@@ -48,8 +49,8 @@ fn selected_storage_rebuilds_both_host_schedule_and_device_frequency_row() {
         original
             .with_training_frequency_storage(Dtype::Float32)
             .unwrap()
-            .inv_freq,
-        original_values
+            .inv_freq(),
+        original_values.as_slice()
     );
     assert!(original
         .with_training_frequency_storage(Dtype::Uint32)

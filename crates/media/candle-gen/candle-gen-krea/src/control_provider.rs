@@ -496,7 +496,11 @@ impl Krea2Control {
                 req,
                 on_progress,
                 |text| text.encode(req),
-                |_| Ok(self.device.synchronize()?),
+                |_| {
+                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                        &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                    )
+                },
                 |heavy, context, on_progress| {
                     let result =
                         heavy.render(&self.device, req, control_image, context, on_progress);
@@ -752,7 +756,9 @@ pub(crate) fn load_control_native_dit(
                     &diff.applied_by_spec,
                 )?;
             }
-            device.synchronize()?;
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+            )?;
             let receipt = weights.checkpoint_weight_facts()?;
             Ok((dit, native_nvfp4, receipt))
         })

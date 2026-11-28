@@ -445,7 +445,7 @@ pub(crate) fn prequantize_expert_proj(
     };
     // Materialize so the dense bf16 dequant transient frees before the next layer (the converter
     // packs one layer at a time; a live lazy graph would keep the whole 20 B bf16 stack resident).
-    mlx_rs::transforms::eval([&pack.weight, &pack.scales, &pack.biases, &pack.bias])?;
+    mlx_gen::exec_policy::materialize_all([&pack.weight, &pack.scales, &pack.biases, &pack.bias])?;
     Ok(pack)
 }
 

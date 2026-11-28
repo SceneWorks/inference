@@ -640,12 +640,14 @@ fn measure_accepted(
             request.head_dim,
         ])?,
     );
-    query.eval()?;
+    use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+    let policy = mlx_layers::exec_policy::MlxExecPolicy::new();
+    policy.materialize(&query)?;
     let dequantizations_before = candidate.full_cache_dequantizations();
 
     let started = Instant::now();
     let cold = candidate.attend(&query, request)?;
-    cold.eval()?;
+    policy.materialize(&cold)?;
     let attend_cold_ms = elapsed_ms(started);
 
     let (probed, materialization) =
@@ -655,17 +657,20 @@ fn measure_accepted(
     let mut warm = Vec::with_capacity(warm_iterations);
     for _ in 0..warm_iterations {
         let started = Instant::now();
-        candidate.attend(&query, request)?.eval()?;
+        let warm_out = candidate.attend(&query, request)?;
+        policy.materialize(&warm_out)?;
         warm.push(elapsed_ms(started));
     }
     warm.sort_by(f64::total_cmp);
     let mut excluding_staging = Vec::new();
     if let Some(first) = candidate.attend_excluding_staging(&query, request) {
-        first?.eval()?; // stages the reader arguments once, outside the timed loop
+        let first = first?;
+        policy.materialize(&first)?; // stages the reader arguments once, outside the timed loop
         for _ in 0..warm_iterations {
             let started = Instant::now();
             if let Some(output) = candidate.attend_excluding_staging(&query, request) {
-                output?.eval()?;
+                let output = output?;
+                policy.materialize(&output)?;
             }
             excluding_staging.push(elapsed_ms(started));
         }

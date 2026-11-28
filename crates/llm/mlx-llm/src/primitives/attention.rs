@@ -13,10 +13,12 @@ use mlx_rs::Dtype;
 
 use crate::error::Result;
 
+#[cfg(any(test, feature = "campaign"))]
+pub(crate) use mlx_layers::attention::SDPA_PREFILL_BLOCK_QLEN;
 #[cfg(test)]
 use mlx_layers::attention::{
     causal_mask, gqa_factor, pre_sc24442_route, prefill_tiles, sliding_mask_tile,
-    sliding_tile_keys, unfused_tile_rows, vector_kernel_serves, MASK_NEG, SDPA_PREFILL_BLOCK_QLEN,
+    sliding_tile_keys, unfused_tile_rows, vector_kernel_serves, MASK_NEG,
     SDPA_UNFUSED_TILE_BUDGET_BYTES, SDPA_VECTOR_MAX_QUERY_HEAD_ROWS,
 };
 pub(crate) use mlx_layers::attention::{

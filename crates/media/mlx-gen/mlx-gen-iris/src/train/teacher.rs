@@ -22,13 +22,13 @@ use gen_core_iris::train::{
     },
 };
 use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
+use mlx_gen::exec_policy::materialize;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 use mlx_rs::fast::layer_norm;
 use mlx_rs::nn::silu;
 use mlx_rs::ops::indexing::IndexOp;
 use mlx_rs::ops::{concatenate_axis, matmul, mean_axes, sqrt, var_axes};
-use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Dtype, Stream};
 
 /// The caller's stream (`with_new_default_stream`'s, e.g. the CPU stream), else the default
@@ -100,7 +100,7 @@ impl Teacher {
                     arch.entrypoint
                 )));
             }
-            eval([&a])?;
+            materialize(&a)?;
             w.insert(key, a);
         }
         Ok(Self { arch, w })

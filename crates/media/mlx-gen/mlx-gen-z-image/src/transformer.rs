@@ -848,7 +848,10 @@ impl ZImageTransformer {
                 }
                 Ok(cur)
             },
-            |state: &Array| Ok(mlx_rs::transforms::eval([state])?),
+            |state: &Array| {
+                use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+                mlx_gen::exec_policy::MlxExecPolicy::new().materialize(state)
+            },
         )
     }
 

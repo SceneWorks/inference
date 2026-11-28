@@ -909,7 +909,9 @@ struct Scope {
 impl Drop for Scope {
     fn drop(&mut self) {
         if !self.finished {
-            let _ = self.device.synchronize();
+            let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            );
             self.admission.abandon(self.token);
         }
     }
@@ -933,7 +935,10 @@ impl MemoryRequestScope for Scope {
         if self.finished {
             return Err(gen_core::Error::Unsupported("SANA scope finished".into()));
         }
-        self.device.synchronize().map_err(gen_core::Error::backend)
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        )
+        .map_err(gen_core::Error::from)
     }
     fn configure_decode(
         &mut self,
@@ -989,9 +994,10 @@ impl MemoryRequestScope for Scope {
                 "SANA scope was already finished".into(),
             ));
         }
-        self.device
-            .synchronize()
-            .map_err(gen_core::Error::backend)?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        )
+        .map_err(gen_core::Error::from)?;
         self.admission.finish(self.token)?;
         self.finished = true;
         Ok(())

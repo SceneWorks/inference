@@ -62,6 +62,8 @@
 use std::path::PathBuf;
 
 use mlx_gen::adapters::AdaptableHost;
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::gen_core::{self, BucketSchedule};
 use mlx_gen::img2img::preprocess_init_image;
 use mlx_gen::media::Image;
@@ -90,7 +92,7 @@ use mlx_gen::{
 use mlx_rs::error::{Exception, Result as MlxResult};
 use mlx_rs::memory::get_memory_limit;
 use mlx_rs::ops::{add, multiply, subtract};
-use mlx_rs::transforms::{eval, keyed_value_and_grad};
+use mlx_rs::transforms::keyed_value_and_grad;
 use mlx_rs::{random, Array, Dtype};
 
 use mlx_gen_sdxl::tokenizer::ClipBpeTokenizer;
@@ -650,7 +652,7 @@ impl Sd3LoraTrainer {
                 &self.t5_tokenizer,
                 &item.caption,
             )?;
-            eval([&cond.context, &cond.pooled])?;
+            MlxExecPolicy::new().materialize_all([&cond.context, &cond.pooled])?;
             // The caption conditioning is resolution-independent: encode it once, then one latent per
             // bucket edge (the MMDiT derives its patch grid + positional crop from the latent's own
             // `(h, w)`).
@@ -1296,7 +1298,7 @@ fn encode_buckets(
             let x0 = encode(edge)?;
             let mask_weight =
                 prepared_subject_mask_weight("sd3 trainer", mask, |_, _| crop, x0.shape())?;
-            eval([&x0])?;
+            MlxExecPolicy::new().materialize(&x0)?;
             Ok((x0, mask_weight))
         })
         .collect()
@@ -1307,6 +1309,7 @@ mod tests {
     use super::*;
     use mlx_gen::train::lora::build_lora_targets;
     use mlx_gen::CancelFlag;
+    use mlx_rs::transforms::eval;
     use std::path::PathBuf;
 
     /// sc-24828 × sc-2127: with mask loss on and two buckets, each bucket's weight map has THAT
@@ -1871,6 +1874,7 @@ mod tests {
 mod real_weight_repro {
     use super::*;
     use mlx_gen::train::lora::build_lora_targets;
+    use mlx_rs::transforms::eval;
     use std::path::PathBuf;
 
     /// The `stabilityai/stable-diffusion-3.5-large` snapshot root from the required `SD3_LARGE_DIR`

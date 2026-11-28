@@ -19,7 +19,7 @@
 pub mod block;
 pub mod rope;
 
-use candle_gen::candle_core::{DType, Device, Result, Tensor, D};
+use candle_gen::candle_core::{DType, Device, Result, Tensor};
 use candle_gen::gen_core::attention_budget::AttentionPlan;
 use candle_gen::quant::Nvfp4Context;
 use candle_gen::BlockPlan;
@@ -958,7 +958,15 @@ impl Krea2Transformer {
                             // Candle's CUDA copies are asynchronous. Drain them before the pin's
                             // post-read check so source replacement during the last/single window is
                             // rejected before the materialized block can execute.
-                            view.device().synchronize()?;
+                            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                                &candle_gen::exec_policy::CandleExecPolicy::new(
+                                    view.device().clone(),
+                                ),
+                            )
+                            .map_err(|err| match err {
+                                candle_gen::CandleError::Candle(ce) => ce,
+                                other => candle_gen::candle_core::Error::Msg(other.to_string()),
+                            })?;
                             Ok(blocks)
                         })?;
                         for (offset, block) in blocks.iter().enumerate() {
@@ -1212,17 +1220,13 @@ impl crate::adapters::AdditiveDit for Krea2Transformer {
 /// broadcasts over the sequence). Built in f32 (the reference upcasts).
 ///
 /// `pub(crate)` so the trainable DiT ([`crate::train_dit`]) shares the exact embedding (parity).
-pub(crate) fn temb(timestep: &Tensor, dim: usize, device: &Device) -> Result<Tensor> {
-    let half = dim / 2;
-    let neg_ln = -(10000f64.ln()) as f32;
-    let freqs: Vec<f32> = (0..half)
-        .map(|i| (neg_ln * i as f32 / half as f32).exp())
-        .collect();
-    let freqs = Tensor::from_vec(freqs, (1, half), device)?; // [1, half]
-    let b = timestep.dim(0)?;
-    let scaled = (timestep.to_dtype(DType::F32)?.reshape((b, 1, 1))? * 1000.0)?; // [b, 1, 1]
-    let args = scaled.broadcast_mul(&freqs.reshape((1, 1, half))?)?; // [b, 1, half]
-    Tensor::cat(&[args.cos()?, args.sin()?], D::Minus1) // [b, 1, dim]
+pub(crate) fn temb(timestep: &Tensor, dim: usize, _device: &Device) -> Result<Tensor> {
+    candle_gen::timestep::timestep_sincos_with_spec(
+        timestep,
+        dim,
+        &candle_gen::timestep::SinusoidSpec::diffusers_scaled(1000.0),
+    )?
+    .unsqueeze(1)
 }
 
 /// Reference `rearrange("b c (h ph) (w pw) -> b (h w) (c ph pw)")`: `[b, C, H, W] →
@@ -1230,11 +1234,7 @@ pub(crate) fn temb(timestep: &Tensor, dim: usize, device: &Device) -> Result<Ten
 ///
 /// `pub(crate)` so the trainable DiT ([`crate::train_dit`]) patchifies identically.
 pub(crate) fn patchify(latent: &Tensor, p: usize) -> Result<Tensor> {
-    let (b, c, h, w) = latent.dims4()?;
-    let (ht, wt) = (h / p, w / p);
-    let x = latent.reshape((b, c, ht, p, wt, p))?; // b, c, ht, ph, wt, pw
-    let x = x.permute((0, 2, 4, 1, 3, 5))?; // b, ht, wt, c, ph, pw
-    x.contiguous()?.reshape((b, ht * wt, c * p * p))
+    candle_gen::patchify::patchify_2d(latent, p, candle_gen::patchify::PatchOrder::ChannelFirst)
 }
 
 /// Inverse of [`patchify`] (`"b (h w) (c ph pw) -> b c (h ph) (w pw)"`): `[b, (h)(w), C·p·p] →
@@ -1248,10 +1248,14 @@ pub(crate) fn unpatchify(
     p: usize,
     c: usize,
 ) -> Result<Tensor> {
-    let b = tokens.dim(0)?;
-    let x = tokens.contiguous()?.reshape((b, ht, wt, c, p, p))?; // b, ht, wt, c, ph, pw
-    let x = x.permute((0, 3, 1, 4, 2, 5))?; // b, c, ht, ph, wt, pw
-    x.contiguous()?.reshape((b, c, ht * p, wt * p))
+    candle_gen::patchify::unpatchify_2d(
+        tokens,
+        ht,
+        wt,
+        p,
+        c,
+        candle_gen::patchify::PatchOrder::ChannelFirst,
+    )
 }
 
 #[cfg(test)]

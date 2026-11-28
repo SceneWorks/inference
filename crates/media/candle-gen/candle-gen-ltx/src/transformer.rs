@@ -93,17 +93,9 @@ fn rms_noweight(x: &Tensor, eps: f64) -> Result<Tensor> {
 
 /// PixArt sinusoidal timestep embedding (flip_sin_to_cos, cos first), `[N,256]` f32. `ts` is `[N]`
 /// f32 (already × timestep_scale_multiplier).
-fn timestep_embedding(ts: &Tensor, device: &Device) -> Result<Tensor> {
+fn timestep_embedding(ts: &Tensor, _device: &Device) -> Result<Tensor> {
     const TIME_PROJ_DIM: usize = 256;
-    let half = TIME_PROJ_DIM / 2;
-    let neg_ln = -(10000f64).ln();
-    let freqs: Vec<f32> = (0..half)
-        .map(|i| (neg_ln * i as f64 / half as f64).exp() as f32)
-        .collect();
-    let n = ts.dim(0)?;
-    let freq = Tensor::from_vec(freqs, (1, half), device)?;
-    let emb = ts.reshape((n, 1))?.broadcast_mul(&freq)?; // (N, half)
-    Tensor::cat(&[&emb.cos()?, &emb.sin()?], 1) // (N, 256)
+    candle_gen::timestep::timestep_sincos(ts, TIME_PROJ_DIM, 10_000.0, 0.0)
 }
 
 /// `table[row] + ts4[:,:,row,:]` for `row in [lo,hi)`; each result `[B,1,inner]`.
@@ -215,9 +207,11 @@ impl Attention {
     }
 
     fn to_heads(&self, x: &Tensor) -> Result<Tensor> {
-        let (b, s, _) = x.dims3()?;
-        x.reshape((b, s, self.heads, self.dim_head))?
-            .transpose(1, 2)
+        candle_gen::qkv::transpose_heads(&candle_gen::qkv::split_heads(
+            x,
+            self.heads,
+            self.dim_head,
+        )?)
     }
 
     /// `rope` rotates the query (and the key when `k_rope` is `None`); `k_rope` rotates the key

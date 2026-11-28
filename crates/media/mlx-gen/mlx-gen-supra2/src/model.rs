@@ -12,6 +12,8 @@ use gen_core_checkpoint::{
         Supra2Resolved, Supra2Tokenizer, PROVIDER_ID, TEXT_ENCODER_COMPONENT, VAE_COMPONENT,
     },
 };
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::gen_core::{
     self, GenerationReport, LoadShape, MemoryAssetFacts, MemoryProviderContract, MemoryRunContext,
     MemorySafetyDecision, Modality, PerComponentBytes, SizeFloor,
@@ -24,7 +26,6 @@ use mlx_gen::{
 use mlx_gen_flux::text_encoder::{T5Geometry, T5TextEncoder};
 use mlx_gen_sdxl::config::VaeConfig;
 use mlx_gen_sdxl::vae::Autoencoder;
-use mlx_rs::transforms::eval;
 use mlx_rs::Array;
 
 use crate::dit::SupraDit;
@@ -303,7 +304,7 @@ impl Supra2Image {
                 let mask = mlx_gen::array::contiguous(
                     &w.require("uncond_mask")?.as_dtype(mlx_rs::Dtype::Float32)?,
                 )?;
-                eval([&text, &mask])?;
+                MlxExecPolicy::new().materialize_all([&text, &mask])?;
                 Some(TextConditioning {
                     context: text.reshape(&[1, cfg.ctx_len as i32, cfg.ctx_dim as i32])?,
                     mask: mask.as_slice::<f32>().to_vec(),
@@ -388,7 +389,7 @@ impl Supra2Image {
             .collect();
         let mask = Array::from_slice(&additive, &[1, 1, 1, ctx_len as i32]);
         let context = self.text_encoder.forward_masked(&ids, Some(&mask))?;
-        eval([&context])?;
+        MlxExecPolicy::new().materialize(&context)?;
         Ok((
             TextConditioning {
                 context,
@@ -503,7 +504,7 @@ impl Supra2Image {
             }
         }
         let flat = mlx_gen::array::contiguous(&z)?;
-        eval([&flat])?;
+        MlxExecPolicy::new().materialize(&flat)?;
         let latents = flat.as_slice::<f32>().to_vec();
         if latents.iter().any(|v| !v.is_finite()) {
             return Err(Error::Msg("supra2: non-finite latents".into()));
@@ -518,7 +519,7 @@ impl Supra2Image {
             let decoded = mlx_gen::array::contiguous(
                 &self.vae.decode(&zi)?.as_dtype(mlx_rs::Dtype::Float32)?,
             )?;
-            eval([&decoded])?;
+            MlxExecPolicy::new().materialize(&decoded)?;
             let sh = decoded.shape();
             images.push(Image {
                 width: sh[2] as u32,

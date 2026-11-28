@@ -169,7 +169,7 @@ impl SwiGlu {
         // (byte-identical to the old `linear_nb`); the packed arm dequantizes to f32 and matmuls (sc-7702).
         let h = self.proj.forward_upcast(x)?;
         let parts = chunk_last(&h, 2)?;
-        let gated = (&parts[0] * silu(&parts[1])?)?;
+        let gated = candle_gen::mlp::swiglu(&parts[1], &parts[0])?;
         Ok(self.out.forward_upcast(&gated)?)
     }
 }
@@ -237,8 +237,11 @@ impl MochiAttention {
 
     /// Split `[B, S, inner]` → `[B, S, heads, head_dim]`.
     fn to_heads(&self, x: &Tensor) -> Result<Tensor> {
-        let (b, s, _) = x.dims3()?;
-        Ok(x.reshape((b, s, self.num_heads, self.head_dim))?)
+        Ok(candle_gen::qkv::split_heads(
+            x,
+            self.num_heads,
+            self.head_dim,
+        )?)
     }
 
     /// Joint attention. `visual [B, Sv, inner]`, `text [B, St, pooled]`, and `joint_mask` is the

@@ -260,14 +260,7 @@ fn zero_center_rms_norm(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor>
 /// Affine-free LayerNorm over the last axis, computed in f32 (`mlx_rs::fast::layer_norm(x, None,
 /// None, eps)`).
 fn layer_norm(x: &Tensor, eps: f64) -> Result<Tensor> {
-    let dtype = x.dtype();
-    let x32 = x.to_dtype(DType::F32)?;
-    let mean = x32.mean_keepdim(D::Minus1)?;
-    let centred = x32.broadcast_sub(&mean)?;
-    let var = centred.sqr()?.mean_keepdim(D::Minus1)?;
-    Ok(centred
-        .broadcast_div(&(var + eps)?.sqrt()?)?
-        .to_dtype(dtype)?)
+    Ok(candle_gen::norm::layer_norm_no_affine(x, eps)?)
 }
 
 /// `x · (1 + scale)` — upstream's `1 + scale` in the modulation's own dtype.
@@ -353,29 +346,23 @@ fn timestep_sincos(
     max_period: f64,
     device: &Device,
 ) -> Result<Tensor> {
-    let half = dim / 2;
-    let neg_log = -(max_period.ln()) as f32;
-    let denom = half as f32;
-    let n = timesteps.len();
-    let mut out = vec![0f32; n * dim];
-    for (row, &t) in timesteps.iter().enumerate() {
-        for i in 0..half {
-            let a = t * (i as f32 * neg_log / denom).exp();
-            out[row * dim + i] = a.cos();
-            out[row * dim + half + i] = a.sin();
-        }
-    }
-    Ok(Tensor::from_vec(out, (n, dim), device)?)
+    let spec =
+        candle_gen::timestep::SinusoidSpec::diffusers_cos_first().with_max_period(max_period);
+    Ok(
+        candle_gen::timestep::sinusoidal_timestep_embedding_with_spec(
+            timesteps, dim, &spec, device,
+        )?,
+    )
 }
 
 /// SiLU / swish: `x · sigmoid(x)`.
 fn silu(x: &Tensor) -> Result<Tensor> {
-    Ok(candle_gen::candle_nn::ops::silu(x)?)
+    Ok(candle_gen::mlp::silu(x)?)
 }
 
 /// GELU with the tanh approximation — candle's `Tensor::gelu` (`gelu_erf` is the exact one).
 fn gelu_tanh(x: &Tensor) -> Result<Tensor> {
-    Ok(x.gelu()?)
+    Ok(candle_gen::mlp::gelu_tanh(x)?)
 }
 
 /// Block-causal SDPA over `q, k, v: [B, H, S, D]`, returning `[B, H, S, D]`. One call per prefix

@@ -626,7 +626,7 @@ impl T5TextEncoder {
                     let mut view = stream.open()?;
                     let block0 = stream.materialize(&mut view, 0)?;
                     let bias = block0.attn.position_bias(seq_len)?;
-                    mlx_rs::transforms::eval([&bias])?;
+                    mlx_gen::exec_policy::materialize(&bias)?;
                     drop(block0);
                     drop(view);
                     mlx_rs::memory::clear_cache();
@@ -649,7 +649,7 @@ impl T5TextEncoder {
                     },
                     // LOAD-BEARING: MLX is lazy, so the carried activation still references the
                     // window's weights until it is forced.
-                    |hidden: &Array| mlx_rs::transforms::eval([hidden]).map_err(Into::into),
+                    mlx_gen::exec_policy::materialize,
                 )?
             }
         };

@@ -17,6 +17,8 @@ use mlx_rs::Array;
 
 // `x · f64`, the weak scalar rounded to the array's f32 dtype, is core's `fscale` (sc-27448).
 use mlx_gen::array::fscale;
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::{Error, Result};
 
 /// Which flow-match solver to use. `UniPC` is the Wan2.2 default.
@@ -878,7 +880,8 @@ impl<F: WanNativeForward> mlx_gen::driver::FamilyDriver<Array> for WanNativeDriv
             };
             latents = hooks.post_step(&info, latents)?;
             // Force per-step evaluation to bound MLX's lazy graph and keep cancellation responsive.
-            mlx_rs::transforms::eval([&latents])
+            MlxExecPolicy::new()
+                .materialize(&latents)
                 .map_err(|e| mlx_gen::gen_core::Error::Msg(e.to_string()))?;
             hooks.materialize(&info, &latents)?;
             state.record_outer_step(step);

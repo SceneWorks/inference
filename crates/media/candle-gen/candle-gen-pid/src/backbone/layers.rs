@@ -61,16 +61,13 @@ impl Mlp {
 /// `concat([cos(t·freqs), sin(t·freqs)])`, `freqs[i] = exp(-ln(max_period)·i/half)`, `half = dim/2`.
 /// `t`: `[N]` → `[N, dim]` (dim even). cos-then-sin, matching the reference.
 pub fn timestep_embedding(t: &Tensor, dim: i32, max_period: f32) -> Result<Tensor> {
-    let half = (dim / 2) as usize;
-    let lp = (max_period as f64).ln();
-    let freqs: Vec<f32> = (0..half)
-        .map(|i| (-lp * i as f64 / half as f64).exp() as f32)
-        .collect();
-    let freqs = Tensor::from_vec(freqs, (1, half), t.device())?;
-    let n = t.dims1()?;
-    let t = t.reshape((n, 1))?;
-    let args = t.broadcast_mul(&freqs)?; // [n, half]
-    Ok(Tensor::cat(&[&args.cos()?, &args.sin()?], 1)?)
+    let _ = t.dims1()?;
+    Ok(candle_gen::timestep::timestep_sincos(
+        t,
+        dim as usize,
+        f64::from(max_period),
+        0.0,
+    )?)
 }
 
 /// `TimestepConditioner`: sinusoidal embedding (size 256, **max_period = 10**) → Linear → SiLU →

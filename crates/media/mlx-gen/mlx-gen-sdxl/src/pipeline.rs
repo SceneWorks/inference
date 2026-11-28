@@ -11,7 +11,9 @@ use mlx_rs::ops::{add, concatenate_axis, maximum, minimum, multiply, round};
 use mlx_rs::{random, Array};
 
 use mlx_gen::array::scalar;
+use mlx_gen::exec_policy::MlxExecPolicy;
 use mlx_gen::gen_core;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::image::resize_lanczos_u8;
 use mlx_gen::{
     CancelFlag, DiffusionSampler, DriverEvaluationKind, DriverRefusalReasons, DriverRunState,
@@ -821,7 +823,7 @@ pub(crate) fn guided_eps_pair(
         )?;
         // Materialize this half before the other one is built, so the two forwards' activations
         // are never live together — the point of the sequential mode.
-        eps.eval()?;
+        MlxExecPolicy::new().materialize(&eps)?;
         Ok(eps)
     };
     let eps_text = half(0)?;
@@ -1236,9 +1238,9 @@ pub fn denoise_core_planned(
         // Force evaluation each step (the reference's per-step `mx.eval`). Beyond bounding the
         // lazy graph, this materializes the global-RNG state split between steps so the ancestral
         // noise stream is byte-identical to the reference (sc-2400 S5).
-        latents
-            .eval()
-            .map_err(|e| gen_core::Error::from(Error::from(e)))?;
+        MlxExecPolicy::new()
+            .materialize(latents)
+            .map_err(gen_core::Error::from)?;
         mlx_gen::ios_quantum::finish(crate::quantum::SAMPLER_STEP, &[latents])
             .map_err(gen_core::Error::from)?;
         mlx_gen::sampler::diagnostic_sampling_tensor(
@@ -1404,7 +1406,7 @@ fn transition_nhwc_clean_estimate(
             .transpose_axes(&[0, 3, 1, 2])?
             .as_dtype(mlx_rs::Dtype::Float32)?,
     )?;
-    nchw_low.eval()?;
+    MlxExecPolicy::new().materialize(&nchw_low)?;
     let low_slice = nchw_low.as_slice::<f32>();
     let vae_spatial_scale = ((low_res_plan.low_height as usize) / low_h.max(1)).max(1);
     let base_seed = run.plan().base_seed();

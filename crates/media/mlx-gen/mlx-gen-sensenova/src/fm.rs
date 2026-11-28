@@ -13,10 +13,12 @@
 //! "dynamic"/`_calculate_dynamic_mu` branch is dead code — the effective schedule is always
 //! `σ = shift·σ / (1 + (shift−1)·σ)` with `σ = 1−t`. [`apply_time_schedule`] implements that.
 
-use mlx_rs::ops::{add, concatenate_axis, divide, matmul, multiply, subtract};
+use mlx_rs::ops::{add, divide, multiply, subtract};
 use mlx_rs::Array;
 
 use mlx_gen::nn::{gelu_exact, linear, silu};
+use mlx_gen::patchify::{patchify_2d, unpatchify_2d, PatchOrder};
+use mlx_gen::timestep::{timestep_sincos_with_spec, SinusoidSpec};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 
@@ -103,21 +105,10 @@ impl TimestepEmbedder {
 /// GLIDE sinusoidal embedding: `freqs = exp(-ln(max_period)·arange(half)/half)`, then
 /// `cat(cos(t·freqs), sin(t·freqs))`. `dim` is even (256), so no zero-pad branch.
 ///
-/// Deliberately NOT [`mlx_gen::nn::timestep_sincos`]: the frequencies are built on the host, and the
-/// shared helper's on-device exponent differs by ~1e-7 (enough to flip bf16 ULPs that this crate's
-/// single-host parity goldens pin), so migrating would perturb pinned numerics (sc-27334).
+/// Uses [`SinusoidSpec::diffusers_cos_first`] (`HostF32` frequencies) to match the host-built
+/// exponent bit-for-bit without perturbing single-host parity goldens (sc-27334).
 fn timestep_embedding(t: &Array, dim: i32) -> Result<Array> {
-    const MAX_PERIOD: f32 = 10000.0;
-    let half = (dim / 2) as usize;
-    let log_max = MAX_PERIOD.ln(); // natural log of 10000
-    let freqs: Vec<f32> = (0..half)
-        .map(|i| (-log_max * i as f32 / half as f32).exp())
-        .collect();
-    let n = t.shape()[0];
-    let t = t.reshape(&[n, 1])?;
-    let freqs = Array::from_slice(&freqs, &[1, half as i32]);
-    let args = matmul(&t, &freqs)?; // [N, half]
-    concatenate_axis(&[&args.cos()?, &args.sin()?], 1).map_err(Error::from)
+    timestep_sincos_with_spec(t, dim as usize, &SinusoidSpec::diffusers_cos_first())
 }
 
 /// The flow-matching time schedule (always the standard branch): `σ = 1−t`,
@@ -151,11 +142,7 @@ pub fn patchify(images: &Array, patch_size: i32) -> Result<Array> {
             "sensenova patchify: expected a rank-4 [N,3,H,W] tensor, got shape {sh:?}"
         )));
     }
-    let (n, h, w) = (sh[0], sh[2] / patch_size, sh[3] / patch_size);
-    let x = images.reshape(&[n, 3, h, patch_size, w, patch_size])?;
-    let x = x.transpose_axes(&[0, 2, 4, 3, 5, 1])?; // nchpwq -> nhwpqc
-    x.reshape(&[n, h * w, patch_size * patch_size * 3])
-        .map_err(Error::from)
+    patchify_2d(images, patch_size as usize, PatchOrder::ChannelLast)
 }
 
 /// Channel-**first** patchify: `images` `[N,3,H,W]` → patches `[N, (H/ps)·(W/ps), 3·ps²]` with the
@@ -170,17 +157,12 @@ pub fn patchify_channel_first(images: &Array, patch_size: i32) -> Result<Array> 
             "sensenova patchify_channel_first: expected a rank-4 [N,3,H,W] tensor, got shape {sh:?}"
         )));
     }
-    let (n, h, w) = (sh[0], sh[2] / patch_size, sh[3] / patch_size);
-    let x = images.reshape(&[n, 3, h, patch_size, w, patch_size])?;
-    let x = x.transpose_axes(&[0, 2, 4, 1, 3, 5])?; // nchpwq -> nhwcpq
-    x.reshape(&[n, h * w, 3 * patch_size * patch_size])
-        .map_err(Error::from)
+    patchify_2d(images, patch_size as usize, PatchOrder::ChannelFirst)
 }
 
 /// Inverse of [`patchify`]: patches `[N,L,ps²·3]` → `[N,3,H,W]` (`nhwpqc → nchpwq`). `h`/`w` are
 /// the token-grid dims; if `None`, a square grid is assumed.
 pub fn unpatchify(x: &Array, patch_size: i32, h: Option<i32>, w: Option<i32>) -> Result<Array> {
-    let n = x.shape()[0];
     let (h, w) = match (h, w) {
         (Some(h), Some(w)) => (h, w),
         _ => {
@@ -188,8 +170,12 @@ pub fn unpatchify(x: &Array, patch_size: i32, h: Option<i32>, w: Option<i32>) ->
             (g, g)
         }
     };
-    let x = x.reshape(&[n, h, w, patch_size, patch_size, 3])?;
-    let x = x.transpose_axes(&[0, 5, 1, 3, 2, 4])?; // nhwpqc -> nchpwq
-    x.reshape(&[n, 3, h * patch_size, w * patch_size])
-        .map_err(Error::from)
+    unpatchify_2d(
+        x,
+        h as usize,
+        w as usize,
+        patch_size as usize,
+        3,
+        PatchOrder::ChannelLast,
+    )
 }

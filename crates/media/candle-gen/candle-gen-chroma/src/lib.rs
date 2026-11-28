@@ -107,7 +107,9 @@ fn evict_warm_for_staged<T>(slot: &Mutex<Option<T>>) -> Option<T> {
 }
 
 fn release_warm_after_synchronize<T>(device: &Device, component: T) -> gen_core::Result<()> {
-    match device.synchronize() {
+    match candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+    ) {
         Ok(()) => {
             drop(component);
             Ok(())
@@ -116,7 +118,7 @@ fn release_warm_after_synchronize<T>(device: &Device, component: T) -> gen_core:
             // Releasing storage while queued work may still reference it is unsafe. A failed device
             // synchronization is already terminal for the generator, so retain the allocation.
             std::mem::forget(component);
-            Err(gen_core::Error::backend(error))
+            Err(gen_core::Error::from(error))
         }
     }
 }
@@ -283,9 +285,10 @@ impl Generator for ChromaGenerator {
             if let Some(warm) = evict_warm_for_staged(&self.components) {
                 release_warm_after_synchronize(&self.device, warm)?;
             } else {
-                self.device
-                    .synchronize()
-                    .map_err(gen_core::Error::backend)?;
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )
+                .map_err(gen_core::Error::from)?;
             }
             pipe.render_staged_planned(req, &run, on_progress)?
         } else {

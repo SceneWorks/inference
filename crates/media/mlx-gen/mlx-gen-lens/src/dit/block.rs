@@ -19,11 +19,7 @@ const NORM_EPS: f32 = 1e-6;
 /// SwiGLU MLP (`GateMLP`): `w2(silu(w1(x)) · w3(x))`, all bias-less. Hidden width `dim/3·8`. The
 /// three projections are [`AdaptableLinear`] so they can be Q4/Q8-quantized (sc-3175).
 #[derive(Clone)]
-struct GateMlp {
-    w1: AdaptableLinear,
-    w2: AdaptableLinear,
-    w3: AdaptableLinear,
-}
+struct GateMlp(mlx_gen::mlp::SwiGluMlp);
 
 impl GateMlp {
     fn from_weights(w: &Weights, prefix: &str, dtype: Dtype) -> Result<Self> {
@@ -35,24 +31,19 @@ impl GateMlp {
             l.cast_weights(dtype)?;
             Ok(l)
         };
-        Ok(Self {
-            w1: load("w1")?,
-            w2: load("w2")?,
-            w3: load("w3")?,
-        })
+        Ok(Self(mlx_gen::mlp::SwiGluMlp::new(
+            load("w1")?,
+            load("w3")?,
+            load("w2")?,
+        )))
     }
 
     fn forward(&self, x: &Array) -> Result<Array> {
-        let gate = silu(&self.w1.forward(x)?)?;
-        let up = self.w3.forward(x)?;
-        self.w2.forward(&multiply(&gate, &up)?)
+        self.0.forward(x)
     }
 
     fn quantize(&mut self, bits: i32) -> Result<()> {
-        self.w1.quantize(bits, None)?;
-        self.w2.quantize(bits, None)?;
-        self.w3.quantize(bits, None)?;
-        Ok(())
+        self.0.quantize(bits, None)
     }
 }
 

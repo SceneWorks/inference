@@ -57,7 +57,9 @@ impl Drop for FluxRefHeavy {
         // Every success/error/cancel path synchronizes queued CUDA work before the phase fields are
         // dropped. A primary render error is already in flight here, so cleanup failure is deliberately
         // secondary and must not replace it.
-        let _ = self.device.synchronize();
+        let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        );
     }
 }
 

@@ -517,7 +517,10 @@ mod tests {
 
     #[test]
     fn validate_pag_prefix_partitions_and_rejects_out_of_range() {
-        assert_eq!(validate_pag_prefix(100, 0).unwrap(), PagPrefixPlan::BypassAll);
+        assert_eq!(
+            validate_pag_prefix(100, 0).unwrap(),
+            PagPrefixPlan::BypassAll
+        );
         assert_eq!(
             validate_pag_prefix(100, 100).unwrap(),
             PagPrefixPlan::AttendAll

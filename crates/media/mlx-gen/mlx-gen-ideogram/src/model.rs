@@ -541,7 +541,7 @@ impl Ideogram4 {
             // Materialize the Qwen3-VL embeds while the encoder is still alive (Sequential only).
             |te_out: Option<&Array>| {
                 let Some(te_out) = te_out else { return Ok(()) };
-                mlx_rs::transforms::eval([te_out])?;
+                mlx_gen::exec_policy::materialize(te_out)?;
                 Ok(())
             },
             // ── Phase B: edit prep (VAE) + PiD plan + the count loop of denoise/decode over the two

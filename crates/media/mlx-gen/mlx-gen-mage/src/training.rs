@@ -84,7 +84,7 @@ use mlx_gen::{
 use mlx_rs::error::{Exception, Result as MlxResult};
 use mlx_rs::ops::subtract;
 use mlx_rs::optimizers::clip_grad_norm;
-use mlx_rs::transforms::{eval, keyed_value_and_grad};
+use mlx_rs::transforms::keyed_value_and_grad;
 use mlx_rs::{Array, Dtype};
 
 use crate::config::{MageFlowConfig, FAMILY, MAX_SIZE, VAE_DOWNSAMPLE_FACTOR};
@@ -799,7 +799,7 @@ impl MageFlowTrainer {
             })?;
             // The caption is encoded once per item and shared (refcounted) by every bucket entry.
             let (txt, txt_tokens) = encode_caption(text_encoder, &item.caption)?;
-            eval([&txt])?;
+            mlx_gen::exec_policy::materialize(&txt)?;
             for (grid, latent_tokens, mask_weight) in
                 encode_buckets(&canvases, mask.as_ref(), |canvas| {
                     let nchw = preprocess_to_nchw(&img, canvas.size())?;
@@ -831,7 +831,7 @@ impl MageFlowTrainer {
                 )
             })?;
             let (txt, txt_tokens) = encode_caption(text_encoder, prompt)?;
-            eval([&txt])?;
+            mlx_gen::exec_policy::materialize(&txt)?;
             Ok((txt, txt_tokens))
         })?;
 
@@ -1130,7 +1130,7 @@ impl TrainLoopFamily for MageFullLoop<'_> {
             .map(|(k, v)| (k, v.into_owned()))
             .collect();
         opt.step(params, &clipped)?;
-        eval(params.values())?;
+        mlx_gen::exec_policy::materialize_all(params.values())?;
         Ok(())
     }
 
@@ -1221,7 +1221,7 @@ transformer_dir.join(TRANSFORMER_CONFIG_FILE),
         let w = weights.require(&key)?.as_dtype(Dtype::Float32)?;
         params.insert(Rc::from(key.as_str()), w);
     }
-    eval(params.values())?;
+    mlx_gen::exec_policy::materialize_all(params.values())?;
     Ok((params, cfg))
 }
 
@@ -1299,7 +1299,7 @@ fn save_full_checkpoint(
     for (k, v) in params {
         casted.push((k.to_string(), v.as_dtype(Dtype::Bfloat16)?));
     }
-    eval(casted.iter().map(|(_, v)| v))?;
+    mlx_gen::exec_policy::materialize_all(casted.iter().map(|(_, v)| v))?;
     let entries: Vec<(String, &Array)> = casted.iter().map(|(k, v)| (k.clone(), v)).collect();
     let mut meta: HashMap<String, String> = HashMap::new();
     meta.insert("networkType".to_string(), "full".to_string());
@@ -1574,7 +1574,7 @@ fn render_sample(
         &sigmas,
     )?;
     let image_u8 = crate::pipeline::decode(vae, &final_tokens, gh, gw)?;
-    eval([&image_u8])?;
+    mlx_gen::exec_policy::materialize(&image_u8)?;
     let pixels = image_u8
         .try_as_slice::<u8>()
         .map_err(|e| mlx_gen::Error::Msg(format!("mage_flow_base trainer preview: {e}")))?
@@ -1612,7 +1612,7 @@ fn encode_buckets(
             .map(|w| latent_grid_to_tokens(&w, grid))
             .transpose()?;
             let latent_tokens = latent_grid_to_tokens(&latent, grid)?;
-            eval([&latent_tokens])?;
+            mlx_gen::exec_policy::materialize(&latent_tokens)?;
             Ok((grid, latent_tokens, mask_weight))
         })
         .collect()
@@ -1627,6 +1627,7 @@ mod tests {
     use mlx_gen::{CancelFlag, TrainingItem};
     use mlx_rs::ops::multiply;
     use mlx_rs::random;
+    use mlx_rs::transforms::eval;
 
     fn base_request(
         tmp: &tempfile::TempDir,
@@ -2648,6 +2649,7 @@ mod depth_anchoring_tests {
     use mlx_gen::train::lora::build_lora_targets;
     use mlx_gen::train::vocab::sample_timestep;
     use mlx_rs::random;
+    use mlx_rs::transforms::eval;
 
     fn fixture_model() -> (MageTransformer, MageFlowConfig) {
         let fx = Weights::from_file(concat!(

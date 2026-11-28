@@ -304,10 +304,14 @@ where
     }
     // Materialize cond / CFG predictions before constructing the perturbed 30-block graph so
     // MLX's lazy graph never holds two un-evaluated full DiT graphs simultaneously.
-    if cfg_active {
-        mlx_rs::transforms::eval([v_cond, &eps_base])?;
-    } else {
-        mlx_rs::transforms::eval([v_cond])?;
+    {
+        use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+        let policy = mlx_gen::exec_policy::MlxExecPolicy::new();
+        if cfg_active {
+            policy.materialize_all([v_cond, &eps_base])?;
+        } else {
+            policy.materialize(v_cond)?;
+        }
     }
     let pag_ctx = crate::attention::PagStepContext {
         resolved: resolved_pag,
@@ -1493,7 +1497,10 @@ pub(crate) fn denoise_batch(
         let out = denoise(init, seed, on_progress)?;
         // Materialize so the DiT is no longer referenced through MLX's lazy graph (the caller's shed
         // would otherwise free nothing).
-        mlx_rs::transforms::eval([&out])?;
+        {
+            use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+            mlx_gen::exec_policy::MlxExecPolicy::new().materialize(&out)?;
+        }
         latents.push(out);
         mlx_gen::ios_quantum::diagnostic_metadata(
             "z_image",
@@ -1572,7 +1579,10 @@ pub(crate) fn denoise_batch_planned(
         run.reset_image_denoise_phases();
         let out = denoise(init, seed, on_progress)?;
         run.finish_image_denoise_phases()?;
-        mlx_rs::transforms::eval([&out])?;
+        {
+            use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+            mlx_gen::exec_policy::MlxExecPolicy::new().materialize(&out)?;
+        }
         latents.push(out);
         mlx_gen::ios_quantum::diagnostic_metadata(
             "z_image",

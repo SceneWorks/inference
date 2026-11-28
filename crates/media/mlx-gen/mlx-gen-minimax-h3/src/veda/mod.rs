@@ -412,7 +412,7 @@ impl VedaRuntime {
                     None,
                 )
             };
-            mlx_rs::transforms::eval(std::iter::once(&values).chain(scales.iter()))?;
+            mlx_gen::exec_policy::materialize_all(std::iter::once(&values).chain(scales.iter()))?;
             Ok(metal::HeadwiseWeights { values, scales })
         };
         let pair = (upload(true)?, upload(false)?);
@@ -618,7 +618,7 @@ impl VedaRuntime {
                         }
                     });
                     // Materialize each shape's output before the next shape's scorer graph (E8).
-                    mlx_rs::transforms::eval([acc.as_ref().unwrap()])?;
+                    mlx_gen::exec_policy::materialize(acc.as_ref().unwrap())?;
                     #[cfg(test)]
                     {
                         at.set(lap("attend", at.get()));
@@ -640,7 +640,7 @@ impl VedaRuntime {
                         bytes,
                         &bound.chunks[shape],
                     )?;
-                    mlx_rs::transforms::eval([&out])?;
+                    mlx_gen::exec_policy::materialize(&out)?;
                     pieces.push(out);
                     head_order.extend(group);
                 }
@@ -657,7 +657,7 @@ impl VedaRuntime {
             }
         };
         let out = out.reshape(&[1, heads as i32, seq as i32, dim as i32])?;
-        mlx_rs::transforms::eval([&out])?;
+        mlx_gen::exec_policy::materialize(&out)?;
         ensure_finite(&out)?;
         let mut report = self.report.borrow_mut();
         report.selected_token_pairs += pairs;
@@ -816,7 +816,7 @@ fn host_scores(
         let a = tile(a, heads, layout, bundle.dim)?
             .as_dtype(Dtype::Float32)?
             .reshape(&[-1])?;
-        mlx_rs::transforms::eval([&a])?;
+        mlx_gen::exec_policy::materialize(&a)?;
         Ok(contract::pool_video_tiles(
             a.as_slice::<f32>(),
             layout,
@@ -917,7 +917,7 @@ fn gather_attention(
             BoundedAttention::UNBOUNDED,
         )?
         .reshape(&[h as i32, (rows * TILE) as i32, dim as i32])?;
-        mlx_rs::transforms::eval([&out])?;
+        mlx_gen::exec_policy::materialize(&out)?;
         outputs.push(out);
     }
     // Globals never join sparse video query batches.
@@ -944,14 +944,14 @@ fn gather_attention(
                 BoundedAttention::UNBOUNDED,
             )?
             .reshape(&[h as i32, (rows * TILE) as i32, dim as i32])?;
-            mlx_rs::transforms::eval([&out])?;
+            mlx_gen::exec_policy::materialize(&out)?;
             outputs.push(out);
         }
     }
     let refs: Vec<&Array> = outputs.iter().collect();
     let tiled = concatenate_axis(&refs, 1)?;
     let out = tiled.take_axis(Array::from_slice(&l.inverse, &[l.seq as i32]), 1)?;
-    mlx_rs::transforms::eval([&out])?;
+    mlx_gen::exec_policy::materialize(&out)?;
     let scratch = reservation.attention_bytes + (l.perm.len() * dim * h) as u64 * bytes * 2;
     Ok((out, scratch))
 }
@@ -1036,7 +1036,7 @@ pub fn device_self_test() -> Result<()> {
     // MLX attention kernel with the sparse path under test.
     let host = |a: &Array| -> Result<Vec<f32>> {
         let a = a.as_dtype(Dtype::Float32)?.reshape(&[-1])?;
-        mlx_rs::transforms::eval([&a])?;
+        mlx_gen::exec_policy::materialize(&a)?;
         Ok(a.as_slice::<f32>().to_vec())
     };
     let reference = host_masked_attention(

@@ -171,7 +171,9 @@ impl EditAssets {
             );
         }
         transformer.install_edit(&Weights::from_map(arrays), 64)?;
-        transformer.device().synchronize()?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(transformer.device().clone()),
+        )?;
         check(cancel)?;
         self.ensure_unchanged()
     }
@@ -331,14 +333,18 @@ pub(crate) fn encode_references(
         });
         references.push(latent);
     }
-    device.synchronize()?;
+    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+    )?;
     check(cancel)?;
     Ok((references, receipts))
 }
 fn reference_latent(vae: &Flux2Vae, image: &Tensor, cancel: &CancelFlag) -> Result<Tensor> {
     check(cancel)?;
     let latent = vae.encode_packed(image)?;
-    image.device().synchronize()?;
+    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(image.device().clone()),
+    )?;
     check(cancel)?;
     Ok(latent)
 }
@@ -586,9 +592,10 @@ impl EditSampling<'_> {
         });
         let mut run_state = DriverRunState::new();
         let mut on_materialize = |_info: &DriverStepInfo, lat: &Tensor| {
-            lat.device()
-                .synchronize()
-                .map_err(|e| candle_gen::gen_core::Error::Msg(e.to_string()))
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(lat.device().clone()),
+            )
+            .map_err(|e| candle_gen::gen_core::Error::Msg(e.to_string()))
         };
         let mut hooks = StepHooks::new(progress);
         hooks.on_materialize = Some(&mut on_materialize);

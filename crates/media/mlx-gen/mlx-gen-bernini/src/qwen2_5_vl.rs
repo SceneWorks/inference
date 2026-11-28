@@ -18,12 +18,12 @@
 //! can quantize them Q4/Q8 at load.
 
 use mlx_rs::fast::rms_norm;
-use mlx_rs::ops::{add, concatenate_axis, matmul, multiply, split, split_sections};
+use mlx_rs::ops::{add, concatenate_axis, matmul, split, split_sections};
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::attention::{AttentionOp, AttnMask};
-use mlx_gen::nn::silu;
+use mlx_gen::mlp::SwiGluMlp;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 
@@ -185,30 +185,23 @@ impl Attn {
 }
 
 /// SwiGLU MLP (bias-free), the stock Qwen2 MLP.
-struct Mlp {
-    gate: AdaptableLinear,
-    up: AdaptableLinear,
-    down: AdaptableLinear,
-}
+struct Mlp(SwiGluMlp);
 
 impl Mlp {
     fn from_weights(w: &Weights, prefix: &str, quant: Option<(i32, i32)>) -> Result<Self> {
-        Ok(Self {
-            gate: linear(w, &format!("{prefix}.gate_proj"), false, quant)?,
-            up: linear(w, &format!("{prefix}.up_proj"), false, quant)?,
-            down: linear(w, &format!("{prefix}.down_proj"), false, quant)?,
-        })
+        Ok(Self(SwiGluMlp::new(
+            linear(w, &format!("{prefix}.gate_proj"), false, quant)?,
+            linear(w, &format!("{prefix}.up_proj"), false, quant)?,
+            linear(w, &format!("{prefix}.down_proj"), false, quant)?,
+        )))
     }
 
     fn forward(&self, x: &Array) -> Result<Array> {
-        let gated = multiply(&silu(&self.gate.forward(x)?)?, &self.up.forward(x)?)?;
-        self.down.forward(&gated)
+        self.0.forward(x)
     }
 
     fn quantize(&mut self, bits: i32) -> Result<()> {
-        self.gate.quantize(bits, None)?;
-        self.up.quantize(bits, None)?;
-        self.down.quantize(bits, None)
+        self.0.quantize(bits, None)
     }
 }
 

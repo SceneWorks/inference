@@ -27,8 +27,8 @@
 //! drive directly; the [`crate::model`] generator wires the two bundles onto the shared
 //! [`mlx_gen::Residency`] seam.
 
+use mlx_gen::exec_policy::{materialize, materialize_all};
 use mlx_rs::ops::{add, multiply, subtract};
-use mlx_rs::transforms::eval;
 use mlx_rs::{random, Array, Dtype};
 
 use mlx_gen::driver::{
@@ -370,7 +370,7 @@ impl BooguBaseCond {
             arrays.push(hidden);
             arrays.push(mask);
         }
-        eval(arrays)?;
+        materialize_all(arrays)?;
         Ok(())
     }
 }
@@ -1249,7 +1249,7 @@ impl BooguHeavy {
         });
         let mut run_state = DriverRunState::new();
         let mut on_materialize = |_info: &DriverStepInfo, lat: &Array| {
-            eval([lat]).map_err(|e| mlx_gen::gen_core::Error::Msg(e.to_string()))
+            materialize(lat).map_err(|e| mlx_gen::gen_core::Error::Msg(e.to_string()))
         };
         let mut hooks = StepHooks::new(on_progress);
         hooks.on_materialize = Some(&mut on_materialize);

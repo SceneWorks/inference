@@ -55,10 +55,10 @@ impl TimestepEmbedder {
     /// (`mage_vae.py:90`, the opposite order from the more common `sin ‖ cos`).
     pub fn timestep_embedding(t: &Array, dtype: mlx_rs::Dtype) -> Result<Array> {
         let half = (FREQUENCY_EMBEDDING_SIZE / 2) as usize;
-        let ln_max_period = MAX_PERIOD.ln();
-        let freqs: Vec<f32> = (0..half)
-            .map(|i| (-ln_max_period * i as f32 / half as f32).exp())
-            .collect();
+        let spec = mlx_gen::timestep::SinusoidSpec::diffusers_cos_first()
+            .with_max_period(f64::from(MAX_PERIOD));
+        let freqs =
+            mlx_gen::timestep::sinusoid_inv_freq_f32(FREQUENCY_EMBEDDING_SIZE as usize, &spec)?;
         let freqs = Array::from_slice(&freqs, &[1, half as i32]).as_dtype(dtype)?;
         let args = multiply(&t.reshape(&[-1, 1])?.as_dtype(dtype)?, &freqs)?;
         Ok(concatenate_axis(&[cos(&args)?, sin(&args)?], -1)?)

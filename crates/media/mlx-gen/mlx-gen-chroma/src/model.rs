@@ -1323,9 +1323,9 @@ impl Chroma {
                 };
                 match &encoded.neg {
                     Some((neg_embeds, _)) => {
-                        mlx_rs::transforms::eval([&encoded.pos_embeds, neg_embeds])?
+                        mlx_gen::exec_policy::materialize_all([&encoded.pos_embeds, neg_embeds])?
                     }
-                    None => mlx_rs::transforms::eval([&encoded.pos_embeds])?,
+                    None => mlx_gen::exec_policy::materialize(&encoded.pos_embeds)?,
                 }
                 crate::memory_strategy::calibration_fault(
                     req,
@@ -1365,7 +1365,7 @@ impl Chroma {
                             rung_plan.dit_window(),
                             on_progress,
                         )?;
-                        mlx_rs::transforms::eval([&final_latents])?;
+                        mlx_gen::exec_policy::materialize(&final_latents)?;
                         crate::memory_strategy::calibration_fault(
                             req,
                             mlx_gen::gen_core::MemoryPhase::Denoise,

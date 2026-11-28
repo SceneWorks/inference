@@ -16,7 +16,6 @@ use mlx_rs::{Array, Dtype};
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
 use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionOp, AttentionPlan, AttnMask, AttnPolicy};
 use mlx_gen::gen_core::phase::PhaseAdapterScale;
-use mlx_gen::nn::silu;
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
 
@@ -87,7 +86,7 @@ impl RmsScale {
     }
 
     pub(super) fn materialize_weights(&self) -> Result<()> {
-        mlx_rs::transforms::eval([&self.weight])?;
+        mlx_gen::exec_policy::materialize(&self.weight)?;
         Ok(())
     }
 }
@@ -331,8 +330,8 @@ impl SwiGlu {
         x: &Array,
         adapters: Option<&[PhaseAdapterScale]>,
     ) -> Result<Array> {
-        let gated = multiply(
-            &silu(&self.gate.forward_with_phase(x, adapters)?)?,
+        let gated = mlx_gen::mlp::swiglu(
+            &self.gate.forward_with_phase(x, adapters)?,
             &self.up.forward_with_phase(x, adapters)?,
         )?;
         self.down.forward_with_phase(&gated, adapters)
@@ -625,7 +624,7 @@ impl SingleStreamBlock {
     }
 
     pub(crate) fn materialize_weights(&self) -> Result<()> {
-        mlx_rs::transforms::eval([&self.scale_shift_table])?;
+        mlx_gen::exec_policy::materialize(&self.scale_shift_table)?;
         self.prenorm.materialize_weights()?;
         self.postnorm.materialize_weights()?;
         self.attn.materialize_weights()?;

@@ -18,7 +18,8 @@ use mlx_rs::Array;
 
 use mlx_gen::array::scalar;
 use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
-use mlx_gen::nn::gelu_exact;
+use mlx_gen::mlp::{ActivationKind, FeedForward as SharedFeedForward};
+use mlx_gen::norm::LayerNorm;
 use mlx_gen::weights::{join, Weights};
 use mlx_gen::{Error, Result};
 
@@ -168,27 +169,29 @@ impl PerceiverAttention {
 
 /// FeedForward: `LN → Linear(no bias) → GELU(exact) → Linear(no bias)` (Sequential 0,1,3).
 struct FeedForward {
-    ln_w: Array,
-    ln_b: Array,
-    l1: mlx_gen::adapters::AdaptableLinear,
-    l3: mlx_gen::adapters::AdaptableLinear,
+    ln: LayerNorm,
+    mlp: SharedFeedForward,
 }
 
 impl FeedForward {
     fn from_weights(w: &Weights, p: &str) -> Result<Self> {
         Ok(Self {
-            ln_w: w.require(&join(p, "0.weight"))?.clone(),
-            ln_b: w.require(&join(p, "0.bias"))?.clone(),
-            l1: mlx_gen::quant::lin(w, &join(p, "1"), false, mlx_gen::quant::DEFAULT_GROUP_SIZE)?,
-            l3: mlx_gen::quant::lin(w, &join(p, "3"), false, mlx_gen::quant::DEFAULT_GROUP_SIZE)?,
+            ln: LayerNorm::new(
+                Some(w.require(&join(p, "0.weight"))?.clone()),
+                Some(w.require(&join(p, "0.bias"))?.clone()),
+                EPS,
+            ),
+            mlp: SharedFeedForward::new(
+                mlx_gen::quant::lin(w, &join(p, "1"), false, mlx_gen::quant::DEFAULT_GROUP_SIZE)?,
+                mlx_gen::quant::lin(w, &join(p, "3"), false, mlx_gen::quant::DEFAULT_GROUP_SIZE)?,
+                ActivationKind::GeluExact,
+            ),
         })
     }
 
     fn forward(&self, x: &Array) -> Result<Array> {
-        let h = layer_norm(x, Some(&self.ln_w), Some(&self.ln_b), EPS)?;
-        let h = self.l1.forward(&h)?;
-        let h = gelu_exact(&h)?;
-        self.l3.forward(&h)
+        let h = self.ln.forward(x)?;
+        self.mlp.forward(&h)
     }
 }
 

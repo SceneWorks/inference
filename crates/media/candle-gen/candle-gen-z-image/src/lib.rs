@@ -600,9 +600,9 @@ impl Generator for ZImageGenerator {
                     }
                     // A warm request may have populated either cache. Synchronize before releasing those
                     // weights, then let the request-owned three-stage route load/drop each phase in turn.
-                    self.device
-                        .synchronize()
-                        .map_err(candle_gen::CandleError::from)?;
+                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                        &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                    )?;
                     drop(candle_gen::lock_recover(&self.components).take());
                     drop(candle_gen::lock_recover(&self.vae_encoder).take());
                     let (images, actual_steps) = if req.guidance.unwrap_or(0.0) != 0.0 || req.scheduler_shift.is_some() {

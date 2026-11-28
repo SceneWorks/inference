@@ -59,7 +59,7 @@ impl PerceptualLoss for DepthAnchorLoss {
     /// The clean round trip's depth. Every image is usable for depth.
     fn reference(&self, clean: &Array) -> Result<Option<LossReference>> {
         let depth = mlx_rs::stop_gradient(self.model.forward_pixels(clean)?)?;
-        depth.eval()?;
+        mlx_gen::exec_policy::materialize(&depth)?;
         Ok(Some(Box::new(DepthReference { depth })))
     }
 

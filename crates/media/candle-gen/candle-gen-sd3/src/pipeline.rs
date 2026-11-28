@@ -193,12 +193,14 @@ pub(crate) struct Components {
 }
 
 trait PhaseSynchronizer {
-    fn synchronize(&self) -> Result<()>;
+    fn sync_phase(&self) -> Result<()>;
 }
 
 impl PhaseSynchronizer for Device {
-    fn synchronize(&self) -> Result<()> {
-        Ok(Device::synchronize(self)?)
+    fn sync_phase(&self) -> Result<()> {
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.clone()),
+        )
     }
 }
 
@@ -223,7 +225,7 @@ impl<T, S: PhaseSynchronizer> SynchronizedPhase<T, S> {
         let Some(component) = self.component.take() else {
             return Ok(());
         };
-        match self.synchronizer.synchronize() {
+        match self.synchronizer.sync_phase() {
             Ok(()) => {
                 drop(component);
                 Ok(())
@@ -264,7 +266,9 @@ struct StagedCleanup {
 
 impl Drop for StagedCleanup {
     fn drop(&mut self) {
-        let _ = self.device.synchronize();
+        let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        );
     }
 }
 
@@ -910,7 +914,7 @@ mod tests {
     }
 
     impl PhaseSynchronizer for RecordingSynchronizer {
-        fn synchronize(&self) -> Result<()> {
+        fn sync_phase(&self) -> Result<()> {
             candle_gen::lock_recover(&self.events).push("synchronize");
             if self.fail {
                 Err(CandleError::Msg("expected synchronize failure".into()))

@@ -491,20 +491,23 @@ pub(crate) fn slice_axis1(x: &Array, start: i32, end: i32) -> Result<Array> {
 
 /// `c (h p1) (w p2) -> (h w) (p1 p2 c)` with batch: `[1, C, H, W] → [1, (H/p)(W/p), p·p·C]`.
 fn patchify(latent: &Array, p: i32) -> Result<Array> {
-    let sh = latent.shape();
-    let (b, c, h, w) = (sh[0], sh[1], sh[2], sh[3]);
-    let (ht, wt) = (h / p, w / p);
-    let x = latent.reshape(&[b, c, ht, p, wt, p])?; // B, C, h, p1, w, p2
-    let x = x.transpose_axes(&[0, 2, 4, 3, 5, 1])?; // B, h, w, p1, p2, C
-    Ok(x.reshape(&[b, ht * wt, p * p * c])?)
+    mlx_gen::patchify::patchify_2d(
+        latent,
+        p as usize,
+        mlx_gen::patchify::PatchOrder::ChannelLast,
+    )
 }
 
 /// `(h w) (p1 p2 c) -> c (h p1) (w p2)` with batch: `[1, (h)(w), p·p·C] → [1, C, h·p, w·p]`.
 fn unpatchify(tokens: &Array, ht: i32, wt: i32, p: i32, c: i32) -> Result<Array> {
-    let b = tokens.shape()[0];
-    let x = tokens.reshape(&[b, ht, wt, p, p, c])?; // B, h, w, p1, p2, C
-    let x = x.transpose_axes(&[0, 5, 1, 3, 2, 4])?; // B, C, h, p1, w, p2
-    Ok(x.reshape(&[b, c, ht * p, wt * p])?)
+    mlx_gen::patchify::unpatchify_2d(
+        tokens,
+        ht as usize,
+        wt as usize,
+        p as usize,
+        c as usize,
+        mlx_gen::patchify::PatchOrder::ChannelLast,
+    )
 }
 
 #[cfg(test)]

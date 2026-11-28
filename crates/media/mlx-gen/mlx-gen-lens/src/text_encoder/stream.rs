@@ -137,7 +137,7 @@ pub(super) fn run_windowed_layers(
             let mut arrays = Vec::with_capacity(1 + carry.captured.len());
             arrays.push(&carry.hidden);
             arrays.extend(carry.captured.iter().filter_map(Option::as_ref));
-            Ok(mlx_rs::transforms::eval(arrays)?)
+            mlx_gen::exec_policy::materialize_all(arrays)
         },
     )?;
     out.captured

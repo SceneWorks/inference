@@ -204,23 +204,19 @@ pub fn patchify_video_latents(latents: &Tensor, patch: [usize; 3]) -> Result<Ten
             "minimax_h3 patchify: expected [1, C, T, H, W], got {s:?}"
         )));
     }
-    let (c, t, h, w) = (s[1], s[2], s[3], s[4]);
+    let (t, h, w) = (s[2], s[3], s[4]);
     let [pt, ph, pw] = patch;
     if pt == 0 || ph == 0 || pw == 0 || t % pt != 0 || h % ph != 0 || w % pw != 0 {
         return Err(CandleError::Msg(format!(
             "minimax_h3 patchify: a {t}x{h}x{w} latent is not divisible by the patch {patch:?}"
         )));
     }
-    // Rank 8 — past the arity candle's tuple `Shape`/`Dims` impls cover, so both the reshape and
-    // the permutation are spelled as slices.
-    let blocked = latents
-        .reshape(&[1, c, t / pt, pt, h / ph, ph, w / pw, pw][..])?
-        .contiguous()?;
-    // (B, C, T', pt, H', ph, W', pw) -> (B, T', H', W', C, pt, ph, pw)
-    let rows = blocked
-        .permute(&[0, 2, 4, 6, 1, 3, 5, 7][..])?
-        .contiguous()?;
-    Ok(rows.reshape((1, (t / pt) * (h / ph) * (w / pw), c * pt * ph * pw))?)
+    let (rows, _) = candle_gen::patchify::patchify_3d(
+        latents,
+        (pt, ph, pw),
+        candle_gen::patchify::PatchOrder::ChannelFirst,
+    )?;
+    Ok(rows)
 }
 
 /// The exact inverse of [`patchify_video_latents`]: `[1, rows, C·prod(patch)]` → `[1, C, T, H, W]`.
@@ -250,14 +246,13 @@ pub fn unpatchify_video_rows(
             rows.dims()
         )));
     }
-    let blocked = rows
-        .reshape(&[1, tt, hh, ww, channels, pt, ph, pw][..])?
-        .contiguous()?;
-    // The inverse permutation of the patchify's (0, 2, 4, 6, 1, 3, 5, 7).
-    let back = blocked
-        .permute(&[0, 4, 1, 5, 2, 6, 3, 7][..])?
-        .contiguous()?;
-    Ok(back.reshape((1, channels, num_latent_frames, latent_height, latent_width))?)
+    Ok(candle_gen::patchify::unpatchify_3d(
+        rows,
+        (tt, hh, ww),
+        channels,
+        (pt, ph, pw),
+        candle_gen::patchify::PatchOrder::ChannelFirst,
+    )?)
 }
 
 /// Unpack the channel-major audio rows into the audio VAE's `[1, channels, latent_channels, T]`.

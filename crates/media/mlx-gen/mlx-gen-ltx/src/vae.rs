@@ -751,7 +751,7 @@ impl LtxVideoVae {
             |tile| decoder.decode(tile),
             |accumulators| {
                 for accumulator in accumulators {
-                    accumulator.eval()?;
+                    mlx_gen::exec_policy::materialize(accumulator)?;
                 }
                 Ok(())
             },

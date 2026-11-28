@@ -912,8 +912,8 @@ impl FrozenTrainingEncoder {
             // Original statistics captured and evaluated BEFORE half parameter casts.
             let bn_mean = f32w(w, "bn.running_mean")?;
             let bn_std = sqrt(&add(&f32w(w, "bn.running_var")?, scalar(BN_EPS))?)?;
-            bn_mean.eval()?;
-            bn_std.eval()?;
+            mlx_gen::exec_policy::materialize(&bn_mean)?;
+            mlx_gen::exec_policy::materialize(&bn_std)?;
             let (mut encoder, levels, _) = Encoder::from_weights(w)?;
             let two_e = encoder.quant_conv.0.shape()[0];
             if levels != 4
@@ -937,7 +937,7 @@ impl FrozenTrainingEncoder {
             let mut arrays = Vec::new();
             encoder.arrays(&mut arrays);
             for array in arrays {
-                array.eval()?;
+                mlx_gen::exec_policy::materialize(array)?;
             }
             Ok(Self {
                 encoder,
@@ -986,7 +986,7 @@ impl FrozenTrainingEncoder {
         let (h, w) = (sh[1] / DOWNSAMPLING_RATIO, sh[2] / DOWNSAMPLING_RATIO);
         let image = mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || -> Result<Array> {
             let selected = image.as_dtype(self.compute)?;
-            selected.eval()?;
+            mlx_gen::exec_policy::materialize(&selected)?;
             Ok(selected)
         })?;
         let moments = self.encoder.training_forward(&image)?;

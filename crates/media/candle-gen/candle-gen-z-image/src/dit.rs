@@ -1888,7 +1888,9 @@ impl ZImageTransformer2DModel {
                         weights.pp("layers").pp(i),
                     )?;
                     let visited = block.visit_adaptable_mut(&format!("layers.{i}"), f);
-                    let synchronized = weights.device().synchronize();
+                    let synchronized = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                        &candle_gen::exec_policy::CandleExecPolicy::new(weights.device().clone()),
+                    );
                     drop(block);
                     visited?;
                     synchronized?;

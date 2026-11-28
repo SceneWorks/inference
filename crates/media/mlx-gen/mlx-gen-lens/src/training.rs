@@ -60,6 +60,7 @@
 use std::path::PathBuf;
 
 use mlx_gen::adapters::AdaptableHost;
+use mlx_gen::exec_policy::{materialize, materialize_all};
 use mlx_gen::gen_core::{self, BucketSchedule};
 use mlx_gen::media::Image;
 use mlx_gen::train::canvas::canvas_crop;
@@ -87,7 +88,7 @@ use mlx_gen::{
 use mlx_rs::error::{Exception, Result as MlxResult};
 use mlx_rs::memory::get_memory_limit;
 use mlx_rs::ops::{ones, split_sections, subtract};
-use mlx_rs::transforms::{eval, keyed_value_and_grad};
+use mlx_rs::transforms::keyed_value_and_grad;
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen_flux2::{load_vae, pack_latents, patchify_latents, preprocess_ref_image, Flux2Vae};
@@ -507,7 +508,7 @@ impl LensTrainer {
             let mut to_eval: Vec<&Array> = Vec::with_capacity(features.len() + 1);
             to_eval.push(&mask);
             to_eval.extend(features.iter());
-            eval(to_eval)?;
+            materialize_all(to_eval)?;
             // The caption features + mask are resolution-independent: encode them once, then one
             // latent per bucket edge, each tagged with its own `(latent_h, latent_w)` grid and
             // (sc-24828) paired with its own packed subject-mask weight.
@@ -555,7 +556,7 @@ impl LensTrainer {
             let mut to_eval: Vec<&Array> = Vec::with_capacity(features.len() + 1);
             to_eval.push(&mask);
             to_eval.extend(features.iter());
-            eval(to_eval)?;
+            materialize_all(to_eval)?;
             Ok((features, mask))
         })
     }
@@ -1280,7 +1281,7 @@ fn encode_buckets(
         .map(|&edge| {
             let (x0, grid) = encode(edge)?;
             let mask_weight = latent_subject_mask_weight(mask, crop, &x0, grid)?;
-            eval([&x0])?;
+            materialize(&x0)?;
             Ok((x0, grid, mask_weight))
         })
         .collect()
@@ -1293,6 +1294,7 @@ mod first_step_repro {
     use mlx_gen::train::lora::build_lora_targets;
     use mlx_rs::memory::{clear_cache, get_active_memory, get_peak_memory, reset_peak_memory};
     use mlx_rs::random;
+    use mlx_rs::transforms::eval;
     use std::path::PathBuf;
 
     /// The base Lens snapshot root from the required `LENS_SNAPSHOT` env var. sc-13668: there is no
@@ -1819,6 +1821,7 @@ mod tests {
     use mlx_gen::CancelFlag;
     use mlx_rs::ops::multiply;
     use mlx_rs::random;
+    use mlx_rs::transforms::eval;
     use std::path::PathBuf;
 
     /// sc-24828 × sc-2127: with mask loss on and two buckets, each bucket's weight map has THAT
@@ -2368,6 +2371,7 @@ mod depth_anchoring_tests {
     use mlx_gen::train::vocab::sample_timestep;
     use mlx_rs::ops::multiply;
     use mlx_rs::random;
+    use mlx_rs::transforms::eval;
     use std::collections::HashMap;
 
     fn tiny_dit() -> LensTransformer {

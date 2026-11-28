@@ -296,14 +296,18 @@ impl MossImageGenerator {
         if result.is_err() || edit.is_some() {
             let sync = release_then_sync(
                 (state.text.take(), state.renderer.take(), state.vae.take()),
-                || self.device.synchronize(),
+                || {
+                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                        &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                    )
+                },
             );
             if result.is_err() || sync.is_err() {
                 state.report = None;
                 state.edit_report = None;
                 state.apply_reports.clear();
             }
-            sync.map_err(candle_gen::CandleError::from)?;
+            sync?;
         }
         if result.is_ok() && request.cancel.is_cancelled() {
             state.report = None;
@@ -361,16 +365,19 @@ impl MossImageGenerator {
         // Release a differently keyed renderer before conditioning, so its old residency cannot
         // overlap the new route's conditioning workspace after warm-budget credit is applied.
         state.release_for_request(r.acceleration, edit.is_some(), || {
-            self.device
-                .synchronize()
-                .map_err(candle_gen::CandleError::from)
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            )
         })?;
         if staged {
             release_then_sync(
                 (state.text.take(), state.renderer.take(), state.vae.take()),
-                || self.device.synchronize(),
-            )
-            .map_err(candle_gen::CandleError::from)?;
+                || {
+                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                        &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                    )
+                },
+            )?;
         }
         let prompts = if req.prompt_batch.is_empty() {
             vec![req.prompt.clone()]
@@ -433,8 +440,11 @@ impl MossImageGenerator {
         };
         transformer::check_cancel(&req.cancel)?;
         if staged {
-            release_then_sync(state.text.take(), || self.device.synchronize())
-                .map_err(candle_gen::CandleError::from)?;
+            release_then_sync(state.text.take(), || {
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )
+            })?;
         }
         let edit_references = edit
             .map(|e| edit::encode_references(&sources, e, &self.device, &req.cancel))
@@ -453,7 +463,11 @@ impl MossImageGenerator {
             transformer::check_cancel(&req.cancel)?;
             state.select_renderer(
                 r.acceleration,
-                || Ok(self.device.synchronize()?),
+                || {
+                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                        &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                    )
+                },
                 || pipeline::Renderer::load(&sources, r.acceleration, &self.device),
             )?;
         }
@@ -506,8 +520,11 @@ impl MossImageGenerator {
             .into_iter()
             .collect();
         if staged {
-            release_then_sync(state.renderer.take(), || self.device.synchronize())
-                .map_err(candle_gen::CandleError::from)?;
+            release_then_sync(state.renderer.take(), || {
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )
+            })?;
         }
         transformer::check_cancel(&req.cancel)?;
         let output = match inputs.output {
@@ -537,9 +554,9 @@ impl MossImageGenerator {
         if staged {
             state.vae = None;
         }
-        self.device
-            .synchronize()
-            .map_err(candle_gen::CandleError::from)?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        )?;
         transformer::check_cancel(&req.cancel)?;
         let actual_steps = match &sampled.sampling {
             MossImageSamplingReceipt::Euler { sigmas } => sigmas.len().saturating_sub(1) as u32,

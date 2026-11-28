@@ -114,7 +114,9 @@ impl Drop for MaterializedWindow {
     fn drop(&mut self) {
         // Transfers and kernels may still reference the current window. Always synchronize before the
         // device tensors are released, including error, cancellation, and panic unwinding.
-        let _ = self.device.synchronize();
+        let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        );
     }
 }
 

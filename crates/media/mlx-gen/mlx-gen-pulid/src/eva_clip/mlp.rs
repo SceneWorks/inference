@@ -2,11 +2,10 @@
 //! `eva_vit_model.py SwiGLU` (naiveswiglu + subln). All three linears are biased; `ffn_ln` is a
 //! LayerNorm over the hidden dim (2730).
 
-use mlx_rs::fast::layer_norm;
-use mlx_rs::ops::multiply;
 use mlx_rs::Array;
 
-use mlx_gen::nn::silu;
+use mlx_gen::mlp::swiglu;
+use mlx_gen::norm::LayerNorm;
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
 
@@ -17,8 +16,7 @@ pub struct SwiGlu {
 
     w2_w: mlx_gen::adapters::AdaptableLinear,
 
-    ffn_ln_w: Array,
-    ffn_ln_b: Array,
+    ffn_ln: LayerNorm,
     w3_w: mlx_gen::adapters::AdaptableLinear,
 }
 
@@ -37,8 +35,11 @@ impl SwiGlu {
                 Some(w.require(&join(prefix, "w2.bias"))?.clone()),
                 mlx_gen::quant::DEFAULT_GROUP_SIZE,
             )?,
-            ffn_ln_w: w.require(&join(prefix, "ffn_ln.weight"))?.clone(),
-            ffn_ln_b: w.require(&join(prefix, "ffn_ln.bias"))?.clone(),
+            ffn_ln: LayerNorm::new(
+                Some(w.require(&join(prefix, "ffn_ln.weight"))?.clone()),
+                Some(w.require(&join(prefix, "ffn_ln.bias"))?.clone()),
+                EPS,
+            ),
             w3_w: mlx_gen::quant::lin_with_bias(
                 w,
                 &join(prefix, "w3"),
@@ -51,8 +52,8 @@ impl SwiGlu {
     pub fn forward(&self, x: &Array) -> Result<Array> {
         let x1 = self.w1_w.forward(x)?;
         let x2 = self.w2_w.forward(x)?;
-        let hidden = multiply(&silu(&x1)?, &x2)?;
-        let hidden = layer_norm(&hidden, Some(&self.ffn_ln_w), Some(&self.ffn_ln_b), EPS)?;
+        let hidden = swiglu(&x1, &x2)?;
+        let hidden = self.ffn_ln.forward(&hidden)?;
         self.w3_w.forward(&hidden)
     }
 }

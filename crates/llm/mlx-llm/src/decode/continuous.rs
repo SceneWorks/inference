@@ -47,7 +47,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use mlx_rs::transforms::eval;
+use mlx_layers::exec_policy::MlxExecPolicy;
+use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 use mlx_rs::Array;
 
 use core_llm::schedule::{Scheduler, SeqId, SeqSpec};
@@ -879,7 +880,7 @@ fn step_logits(
                     off,
                 )?);
             }
-            eval(logits.iter())?; // force the whole step in one go
+            MlxExecPolicy::new().materialize_all(logits.iter())?; // force the whole step in one go
             Ok(logits)
         }
         BatchExactness::Throughput => {

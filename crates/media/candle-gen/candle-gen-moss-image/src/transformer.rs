@@ -509,22 +509,21 @@ pub(crate) fn attention_with_pag(
     }
     // The optimized inference kernel uses apply_op1_no_bwd and severs every Q/K adapter
     // gradient. Recorded training/recomputation graphs must use differentiable FP32 softmax.
-    let out =
-        candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted_materialized(
-            &qh,
-            &kh,
-            &vh,
-            scale,
-            None,
-            |scores| {
-                if scores.track_op() {
-                    candle_nn::ops::softmax(scores, candle_gen::candle_core::D::Minus1)
-                } else {
-                    candle_nn::ops::softmax_last_dim(scores)
-                }
-            },
-            candle_gen::ATTN_SCORES_BUDGET,
-        )?;
+    let out = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted_materialized(
+        &qh,
+        &kh,
+        &vh,
+        scale,
+        None,
+        |scores| {
+            if scores.track_op() {
+                candle_nn::ops::softmax(scores, candle_gen::candle_core::D::Minus1)
+            } else {
+                candle_nn::ops::softmax_last_dim(scores)
+            }
+        },
+        candle_gen::ATTN_SCORES_BUDGET,
+    )?;
     Ok(out
         .to_dtype(output_dtype)?
         .transpose(1, 2)?
@@ -1399,7 +1398,9 @@ impl Transformer {
             for block in &self.text_blocks {
                 check_cancel(cancel)?;
                 text = block.forward(&text, &r.narrow(1, video_len, indices.len())?)?;
-                x.device().synchronize()?;
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(x.device().clone()),
+                )?;
                 check_cancel(cancel)?;
             }
             let mut y = Tensor::cat(&[video, text], 1)?;
@@ -1408,7 +1409,9 @@ impl Transformer {
                 if !skip.contains(&(i as u32)) {
                     let perturbed = pag_layers.contains(&(i as u32)).then_some(video_len);
                     y = block.forward_with_pag(&y, &r, &m, perturbed)?;
-                    x.device().synchronize()?;
+                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                        &candle_gen::exec_policy::CandleExecPolicy::new(x.device().clone()),
+                    )?;
                     check_cancel(cancel)?;
                 }
             }

@@ -600,7 +600,8 @@ pub(crate) fn before_load(
 /// no-op off device.
 pub(crate) fn barrier(arrays: &[&Array]) -> mlx_gen::Result<()> {
     if mlx_gen::ios_quantum::enabled() {
-        mlx_rs::transforms::eval(arrays.iter().copied())?;
+        use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+        mlx_gen::exec_policy::MlxExecPolicy::new().materialize_all(arrays.iter().copied())?;
         #[cfg(test)]
         BARRIER_HOOK.with(|hook| {
             if let Some(hook) = hook.borrow_mut().as_mut() {

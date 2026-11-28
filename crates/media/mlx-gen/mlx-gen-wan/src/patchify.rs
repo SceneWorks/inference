@@ -8,6 +8,7 @@
 
 use mlx_rs::Array;
 
+use mlx_gen::patchify::{patchify_3d, unpatchify_3d, PatchOrder};
 use mlx_gen::Result;
 
 /// Reorder a latent video `[C, F, H, W]` into patch tokens `[L, C·pt·ph·pw]` and return the patch
@@ -16,23 +17,7 @@ pub fn patchify(
     x: &Array,
     patch_size: (usize, usize, usize),
 ) -> Result<(Array, (usize, usize, usize))> {
-    let shape = x.shape();
-    debug_assert_eq!(shape.len(), 4, "patchify expects [C, F, H, W]");
-    let (c, f, h, w) = (shape[0], shape[1], shape[2], shape[3]);
-    let (pt, ph, pw) = (
-        patch_size.0 as i32,
-        patch_size.1 as i32,
-        patch_size.2 as i32,
-    );
-    let (f_out, h_out, w_out) = (f / pt, h / ph, w / pw);
-
-    // [C, F', pt, H', ph, W', pw] → [F', H', W', C, pt, ph, pw] → [L, C·pt·ph·pw]
-    let tokens = x
-        .reshape(&[c, f_out, pt, h_out, ph, w_out, pw])?
-        .transpose_axes(&[1, 3, 5, 0, 2, 4, 6])?
-        .reshape(&[f_out * h_out * w_out, c * pt * ph * pw])?;
-
-    Ok((tokens, (f_out as usize, h_out as usize, w_out as usize)))
+    patchify_3d(x, patch_size, PatchOrder::ChannelFirst)
 }
 
 /// Inverse of [`patchify`]: reconstruct a latent video `[out_dim, F, H, W]` from head tokens
@@ -43,18 +28,7 @@ pub fn unpatchify(
     out_dim: usize,
     patch_size: (usize, usize, usize),
 ) -> Result<Array> {
-    let (f, h, w) = (grid.0 as i32, grid.1 as i32, grid.2 as i32);
-    let (pt, ph, pw) = (
-        patch_size.0 as i32,
-        patch_size.1 as i32,
-        patch_size.2 as i32,
-    );
-    let c = out_dim as i32;
-
-    // [F', H', W', pt, ph, pw, C] → [C, F', pt, H', ph, W', pw] → [C, F'·pt, H'·ph, W'·pw]
-    Ok(x.reshape(&[f, h, w, pt, ph, pw, c])?
-        .transpose_axes(&[6, 0, 3, 1, 4, 2, 5])?
-        .reshape(&[c, f * pt, h * ph, w * pw])?)
+    unpatchify_3d(x, grid, out_dim, patch_size, PatchOrder::ChannelLast)
 }
 
 #[cfg(test)]

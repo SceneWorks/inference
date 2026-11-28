@@ -9,7 +9,6 @@ use mlx_rs::Array;
 
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
 use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
-use mlx_gen::nn::silu;
 use mlx_gen::qkv::{
     self, AttnPrepSpec, QkNormSpec, QkvSource, RopeSpec, RopeStyle, RopeTables, RotationAxes,
 };
@@ -109,40 +108,33 @@ impl AdaptableHost for Ideogram4Attention {
 // the identical `x·cos + rotate_half(x)·sin` expression over a full-width table.
 
 // ── SwiGLU MLP ───────────────────────────────────────────────────────────────────────────
-pub struct Ideogram4Mlp {
-    w1: AdaptableLinear,
-    w2: AdaptableLinear,
-    w3: AdaptableLinear,
-}
+pub struct Ideogram4Mlp(mlx_gen::mlp::SwiGluMlp);
 
 impl Ideogram4Mlp {
     pub fn from_weights(w: &Weights, prefix: &str) -> Result<Self> {
-        Ok(Self {
-            w1: lin(w, &join(prefix, "w1"), false)?,
-            w2: lin(w, &join(prefix, "w2"), false)?,
-            w3: lin(w, &join(prefix, "w3"), false)?,
-        })
+        Ok(Self(mlx_gen::mlp::SwiGluMlp::new(
+            lin(w, &join(prefix, "w1"), false)?,
+            lin(w, &join(prefix, "w3"), false)?,
+            lin(w, &join(prefix, "w2"), false)?,
+        )))
     }
 
     pub fn forward(&self, x: &Array) -> Result<Array> {
-        let gated = multiply(&silu(&self.w1.forward(x)?)?, &self.w3.forward(x)?)?;
-        self.w2.forward(&gated)
+        self.0.forward(x)
     }
 
     pub fn quantize(&mut self, bits: i32) -> Result<()> {
-        self.w1.quantize(bits, None)?;
-        self.w2.quantize(bits, None)?;
-        self.w3.quantize(bits, None)?;
-        Ok(())
+        self.0.quantize(bits, None)
     }
 }
 
 impl AdaptableHost for Ideogram4Mlp {
     fn adaptable_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableLinear> {
+        let [gate, up, down] = self.0.projections_mut();
         match path {
-            ["w1"] => Some(&mut self.w1),
-            ["w2"] => Some(&mut self.w2),
-            ["w3"] => Some(&mut self.w3),
+            ["w1"] => Some(gate),
+            ["w2"] => Some(down),
+            ["w3"] => Some(up),
             _ => None,
         }
     }

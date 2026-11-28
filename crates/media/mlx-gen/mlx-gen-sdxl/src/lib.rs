@@ -190,8 +190,9 @@ fn retained_silu_glue(
 /// Exercise this crate's production retained handle once for the release memory audit.
 #[doc(hidden)]
 pub fn exercise_retained_compile_inventory(input: &mlx_rs::Array) -> mlx_gen::Result<()> {
+    use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
     let output = retained_silu_glue(input)?;
-    output.eval()?;
+    mlx_gen::exec_policy::MlxExecPolicy::new().materialize(&output)?;
     drop(output);
     Ok(())
 }

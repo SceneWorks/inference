@@ -104,7 +104,7 @@ impl Ltx {
             }
             let s1 = self.encode_conditioning(image, req.height / 2, req.width / 2)?;
             let s2 = self.encode_conditioning(image, req.height, req.width)?;
-            mlx_rs::transforms::eval([&s1, &s2])?;
+            mlx_gen::exec_policy::materialize_all([&s1, &s2])?;
             out.push((s1, s2, IMAGE_FRAME_IDX, strength));
         }
         if let Some(images) = req.conditioning.iter().find_map(|entry| match entry {
@@ -122,7 +122,7 @@ impl Ltx {
             )?;
             let s1 = self.encode_conditioning(&composite, req.height / 2, req.width / 2)?;
             let s2 = self.encode_conditioning(&composite, req.height, req.width)?;
-            mlx_rs::transforms::eval([&s1, &s2])?;
+            mlx_gen::exec_policy::materialize_all([&s1, &s2])?;
             out.push((s1, s2, IMAGE_FRAME_IDX, 1.0));
         }
         for kf in req.keyframes() {
@@ -142,7 +142,7 @@ impl Ltx {
             }
             let s1 = self.encode_conditioning(kf.image, req.height / 2, req.width / 2)?;
             let s2 = self.encode_conditioning(kf.image, req.height, req.width)?;
-            mlx_rs::transforms::eval([&s1, &s2])?;
+            mlx_gen::exec_policy::materialize_all([&s1, &s2])?;
             out.push((s1, s2, idx, kf.strength));
         }
         Ok(out)
@@ -181,7 +181,7 @@ impl Ltx {
             }
             let video = preprocess_conditioning_clip(clip.frames, req.width / 2, req.height / 2)?;
             let latent = self.vae.encode(&video)?;
-            latent.eval()?;
+            mlx_gen::exec_policy::materialize(&latent)?;
             out.push((
                 latent,
                 crate::conditioning::latent_frame_to_output_offset(
@@ -232,7 +232,7 @@ impl Ltx {
                 .collect::<Result<_>>()?;
             let video = preprocess_conditioning_clip(&masked, req.width / 2, req.height / 2)?;
             let latent = self.vae.encode(&video)?;
-            latent.eval()?;
+            mlx_gen::exec_policy::materialize(&latent)?;
             out.push((
                 latent,
                 crate::conditioning::latent_frame_to_output_offset(

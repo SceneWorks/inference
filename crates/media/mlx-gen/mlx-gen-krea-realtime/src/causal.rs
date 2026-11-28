@@ -36,6 +36,8 @@
 use std::time::Instant;
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear, DiffPatchPart};
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::{Error, Result};
 use mlx_gen_wan::patchify::unpatchify;
 use mlx_gen_wan::{normalize_wan_key, CausalPackedAttention, WanTransformer};
@@ -284,11 +286,12 @@ impl StoredKv {
 
     /// Materialize a staged successor before it becomes observable cache state. MLX concat and
     /// quantize are lazy, so publication without this barrier could poison a later dense retry.
-    fn eval(&self) -> Result<()> {
+    fn materialize(&self) -> Result<()> {
+        let policy = MlxExecPolicy::new();
         match self {
-            Self::Dense { k, v } => mlx_rs::transforms::eval([k, v])?,
+            Self::Dense { k, v } => policy.materialize_all([k, v])?,
             Self::Packed { k, v } => {
-                mlx_rs::transforms::eval([&k.w, &k.scales, &k.biases, &v.w, &v.scales, &v.biases])?
+                policy.materialize_all([&k.w, &k.scales, &k.biases, &v.w, &v.scales, &v.biases])?
             }
         }
         Ok(())
@@ -814,7 +817,7 @@ impl CausalKvCache {
                 }
             }
         }
-        mlx_rs::transforms::eval(arrays)?;
+        MlxExecPolicy::new().materialize_all(arrays)?;
         Ok(())
     }
 
@@ -1061,7 +1064,7 @@ impl CausalKvCache {
                     .sum::<usize>(),
             );
             for staged in staged_layers.iter().flatten() {
-                staged.eval()?;
+                staged.materialize()?;
             }
             self.peak_append_coexistence_bytes = self
                 .peak_append_coexistence_bytes
@@ -1322,7 +1325,9 @@ impl CausalKreaTransformer {
             // the unchanged dense cache is still available, so a JIT/command-buffer failure is
             // observed inside this fallback boundary instead of surfacing after the caller commits.
             if packed_result.is_ok() {
-                if let Err(error) = mlx_rs::transforms::eval(backend.dispatched_outputs.iter()) {
+                if let Err(error) =
+                    MlxExecPolicy::new().materialize_all(backend.dispatched_outputs.iter())
+                {
                     packed_result =
                         Err(Error::Msg(format!("{PACKED_DISPATCH_ERROR_PREFIX}{error}")));
                 }

@@ -536,7 +536,7 @@ impl AdaLnCache {
             ));
         }
         for layer in &layers {
-            mlx_rs::transforms::eval(layer.tables())?;
+            mlx_gen::exec_policy::materialize_all(layer.tables())?;
         }
 
         let bytes = layers

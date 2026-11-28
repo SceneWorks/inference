@@ -30,7 +30,7 @@ pub fn encode(
         let (t, (h, w)) = ae.encode(&input)?;
         let t = t.as_dtype(Dtype::Bfloat16)?;
         // Bound lazy AE graphs per reference; do not retain ten encoders' activation graphs.
-        mlx_rs::transforms::eval([&t])?;
+        mlx_gen::exec_policy::materialize(&t)?;
         tokens.push(t);
         ids.extend(conditioning_ids(h as usize, w as usize, index)?);
     }

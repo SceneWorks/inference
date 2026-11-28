@@ -956,7 +956,9 @@ impl Pipeline {
             } else {
                 let vae = self.load_vae_with_encoder()?;
                 let prepared = self.prepare_ti2v(req, &vae, &noise, t_lat, h_lat, w_lat)?;
-                self.device.synchronize()?;
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )?;
                 drop(vae);
                 prepared
             };
@@ -1061,7 +1063,11 @@ impl Pipeline {
                 Ok((images, knobs.fps))
             },
             // sc-12195 boundary sync: drain kernels before the used component's pool is reused.
-            || Ok(self.device.synchronize()?),
+            || {
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )
+            },
         )
     }
 }
@@ -1232,7 +1238,9 @@ impl WanGenerator {
             let (frames, fps) = match effective_offload {
                 OffloadPolicy::Sequential => {
                     release_warm_cache_for_staged(&self.components, || {
-                        Ok(self.device.synchronize()?)
+                        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                        )
                     })?;
                     pipe.render_sequential(req, scope, on_progress)?
                 }
@@ -1265,7 +1273,11 @@ impl WanGenerator {
         Ok(load_or_replace_cached_variant(
             &self.components,
             |components| components.vae_has_encoder != with_vae_encoder,
-            || Ok(self.device.synchronize()?),
+            || {
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )
+            },
             || pipe.load_components(with_vae_encoder),
         )?)
     }

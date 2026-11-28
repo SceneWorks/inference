@@ -790,7 +790,9 @@ impl Pipeline {
             if let Some(quant) = fold {
                 dit.quantize(quant, &self.device)?;
             }
-            self.device.synchronize()?;
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            )?;
             let facts = src
                 .checkpoint_weight_facts()?
                 .with_verified_source(dit_file)?;
@@ -1063,7 +1065,9 @@ impl Pipeline {
             None => None,
         };
         if req.use_pid() || clean_init.is_some() {
-            self.device.synchronize()?;
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            )?;
             run.end_conditioning().map_err(CandleError::from)?;
         }
         self.sample(
@@ -1364,6 +1368,16 @@ pub(crate) fn to_image(decoded: &Tensor) -> CResult<Image> {
 /// lifecycle lock. The request error wins when both execution and synchronization fail: callers
 /// must see cancellation/model failures, while a successful request still fails closed when its
 /// final device fence does not complete.
+pub(crate) fn sync_device(device: &Device) -> candle_gen::candle_core::Result<()> {
+    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+    )
+    .map_err(|err| match err {
+        CandleError::Candle(ce) => ce,
+        other => candle_gen::candle_core::Error::Msg(other.to_string()),
+    })
+}
+
 pub(crate) fn run_bespoke_request<T>(
     lifecycle: &std::sync::Mutex<()>,
     run: impl FnOnce() -> CResult<T>,
@@ -1932,12 +1946,20 @@ impl Generator for Flux2Generator {
                 } else {
                     run.encode(|| {
                         let encoded = self.pipe.encode_phase(text, req, plan.guidance())?;
-                        self.pipe.device.synchronize()?;
+                        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                            &candle_gen::exec_policy::CandleExecPolicy::new(
+                                self.pipe.device.clone(),
+                            ),
+                        )?;
                         Ok::<_, candle_gen::CandleError>(encoded)
                     })
                 }
             },
-            |_| Ok(self.pipe.device.synchronize()?),
+            |_| {
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.pipe.device.clone()),
+                )
+            },
             |heavy, encoded, on_progress| {
                 let result = self
                     .pipe

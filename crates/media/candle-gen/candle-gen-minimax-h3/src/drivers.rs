@@ -430,7 +430,10 @@ impl<M: JointVelocity> FamilyDriver<CandleH3AvState> for CandleH3JointDriver<'_,
             .map_err(core_err)?;
 
             cur = hooks.post_step(&info, cur)?;
-            self.device.synchronize().map_err(ccore_err)?;
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            )
+            .map_err(core_err)?;
             tracing::info!(
                 step = step + 1,
                 total = total_evals,
@@ -465,7 +468,10 @@ impl<M: JointVelocity> FamilyDriver<CandleH3AvState> for CandleH3JointDriver<'_,
                     self.layout.num_condition_audio_rows(),
                 )
                 .map_err(core_err)?;
-                self.device.synchronize().map_err(ccore_err)?;
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )
+                .map_err(core_err)?;
                 state.record_evaluation(DriverEvaluationKind::BoundaryEstimate);
                 return Ok(BoundaryState::CleanEstimate {
                     latent: CandleH3AvState {
@@ -698,7 +704,10 @@ impl<M: ImageVelocity> FamilyDriver<Tensor> for CandleH3ImageDriver<'_, M> {
             .map_err(core_err)?;
 
             x = hooks.post_step(&info, x)?;
-            self.device.synchronize().map_err(ccore_err)?;
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            )
+            .map_err(core_err)?;
             hooks.materialize(&info, &x)?;
             state.record_outer_step(step);
             hooks.emit_progress(&info);
@@ -733,7 +742,10 @@ impl<M: ImageVelocity> FamilyDriver<Tensor> for CandleH3ImageDriver<'_, M> {
                     .map_err(ccore_err)?;
                 let scaled = (&v_gen * f64::from(boundary_sigma)).map_err(ccore_err)?;
                 let x0 = (&x + &scaled).map_err(ccore_err)?;
-                self.device.synchronize().map_err(ccore_err)?;
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )
+                .map_err(core_err)?;
                 state.record_evaluation(DriverEvaluationKind::BoundaryEstimate);
                 return Ok(BoundaryState::CleanEstimate {
                     latent: x0,

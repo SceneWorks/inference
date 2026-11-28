@@ -713,7 +713,7 @@ impl MossImage {
             .run(&noise, &request.cancel, progress)?
         };
         check(&request.cancel)?;
-        mlx_rs::transforms::eval([&latents])?;
+        mlx_gen::exec_policy::materialize(&latents)?;
         let output = self.render_output(&latents, inputs.output, count, request, progress)?;
         let receipts = execution_receipts(&assets, &resolved, dataspace.as_ref(), renderer)?;
         sources.ensure_unchanged()?;
@@ -955,7 +955,7 @@ impl MossImage {
                     let packed = mlx_gen::attention::slice_axis(latents, 0, i as i32, 1)?
                         .transpose_axes(&[0, 2, 3, 1])?;
                     let decoded = self.vae.decode_packed_latents(&packed)?;
-                    mlx_rs::transforms::eval([&decoded])?;
+                    mlx_gen::exec_policy::materialize(&decoded)?;
                     check(&request.cancel)?;
                     let values = decoded
                         .try_as_slice::<f32>()

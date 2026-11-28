@@ -314,7 +314,7 @@ impl SwiGlu {
     fn forward(&self, x: &Array) -> Result<Array> {
         let h = self.proj.forward(x)?;
         let parts = chunk_last(&h, 2)?;
-        let gated = multiply(&parts[0], &silu(&parts[1])?)?;
+        let gated = mlx_gen::mlp::swiglu(&parts[1], &parts[0])?;
         self.out.forward(&gated)
     }
 }

@@ -29,6 +29,8 @@ use mlx_gen::driver::{
     DriverRunState, DriverStepInfo, DriverSupport, FamilyDriver, SliceInput, SliceSpec,
     SliceTransition, StepHooks,
 };
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::gen_core::{BoundaryState, Error as GenError, Result as GenResult};
 use mlx_gen::{CancelFlag, Error, Progress, Result};
 use mlx_rs::ops::concatenate_axis;
@@ -775,7 +777,9 @@ impl<F: KreaArBlockForward> FamilyDriver<Array> for KreaRealtimeArDriver<F> {
             let x0_i = euler_x0(&cur, &velocity, sigma_f64).map_err(GenError::from)?;
             if is_final {
                 cur = hooks.post_step(&info, x0_i)?;
-                mlx_rs::transforms::eval([&cur]).map_err(|e| GenError::Msg(e.to_string()))?;
+                MlxExecPolicy::new()
+                    .materialize(&cur)
+                    .map_err(|e| GenError::Msg(e.to_string()))?;
                 hooks.materialize(&info, &cur)?;
                 state.record_outer_step(outer_step);
                 hooks.emit_progress(&info);
@@ -817,7 +821,9 @@ impl<F: KreaArBlockForward> FamilyDriver<Array> for KreaRealtimeArDriver<F> {
                     .map_err(GenError::from)?;
                 let next_cur = renoise_step(&x0_i, &eps, next_sigma_f64).map_err(GenError::from)?;
                 let next_cur = hooks.post_step(&info, next_cur)?;
-                mlx_rs::transforms::eval([&next_cur]).map_err(|e| GenError::Msg(e.to_string()))?;
+                MlxExecPolicy::new()
+                    .materialize(&next_cur)
+                    .map_err(|e| GenError::Msg(e.to_string()))?;
                 hooks.materialize(&info, &next_cur)?;
                 ar_state.active_chunk = Some(next_cur);
                 state.record_outer_step(outer_step);

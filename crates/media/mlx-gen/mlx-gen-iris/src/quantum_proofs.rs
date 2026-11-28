@@ -14,11 +14,11 @@ use std::path::PathBuf;
 
 use gen_core_iris::downstream::TaskExport;
 use gen_core_iris::{DpmStep, DpmUpdate, IrisConfig, IrisTask, Prediction};
+use mlx_gen::exec_policy::{async_eval, materialize, materialize_all, materialize_pending_loads};
 use mlx_gen::ios_quantum::{
     assert_tracks_measured, measured_peak_bytes, with_cpu_diagnostic_headroom,
 };
 use mlx_gen::{AttentionBudget, AttentionPlan};
-use mlx_rs::transforms::eval;
 use mlx_rs::{random, Array, Dtype};
 
 use crate::nn::key_padding_mask;
@@ -112,7 +112,7 @@ fn rand(shape: &[i32], seed: u64, dtype: Dtype) -> Array {
         .unwrap()
         .as_dtype(dtype)
         .unwrap();
-    eval([&a]).unwrap();
+    materialize(&a).unwrap();
     a
 }
 
@@ -128,13 +128,13 @@ fn stall() -> Array {
     thread_local! {
         static OPERAND: Array = {
             let a = random::normal::<f32>(&[STALL_EDGE, STALL_EDGE], None, None, Some(&random::key(99).unwrap())).unwrap();
-            eval([&a]).unwrap();
+            materialize(&a).unwrap();
             a
         };
     }
     OPERAND.with(|a| {
         let s = a.matmul(a).unwrap();
-        mlx_rs::transforms::async_eval([&s]).unwrap();
+        async_eval([&s]).unwrap();
         s
     })
 }
@@ -233,7 +233,7 @@ fn measure_once(run: &dyn Fn() -> mlx_gen::Result<Vec<Array>>, stalled: bool) ->
         let evaluated = outputs
             .as_ref()
             .map_err(|e| mlx_gen::Error::Msg(e.to_string()))
-            .and_then(|o| Ok(eval(o.iter())?));
+            .and_then(|o| materialize_all(o.iter()));
         crate::nn::BARRIER_HOOK.with(|hook| hook.borrow_mut().take());
         let outputs = outputs?;
         evaluated?;
@@ -267,7 +267,7 @@ fn backbone_body() {
                 let states = rand(&[b, t_len, layers, dt], 2, Dtype::Float32);
                 let mut mask = vec![vec![1; t_len as usize]; b as usize];
                 mask[0][t_len as usize - 3..].fill(0);
-                eval([&t]).unwrap();
+                materialize(&t).unwrap();
 
                 let (peak, out) = measure(|| {
                     let e = dit.embed_body(&x, &t)?;
@@ -297,7 +297,7 @@ fn backbone_body() {
                 );
                 let mut y = out[0].clone();
                 let key_mask = key_padding_mask(&mask, t_len as usize);
-                eval([&key_mask]).unwrap();
+                materialize(&key_mask).unwrap();
                 for i in 0..2 {
                     let (peak, out) =
                         measure(|| Ok(vec![dit.text_refiner_body(i, &y, &key_mask, plan)?]));
@@ -315,7 +315,7 @@ fn backbone_body() {
                     peak,
                 );
                 let mut y = dit.text_positions(&out[0]).unwrap();
-                eval([&y]).unwrap();
+                materialize(&y).unwrap();
 
                 let ctx = dit.trunk_ctx(hp, wp, t_len, plan);
                 for i in 0..dit.trunk_depth() {
@@ -399,7 +399,7 @@ fn text_encoder_body() {
                         let mut cache = te.lm().new_cache();
                         let states = te.lm().hidden_states(&ids, &mut cache, 0).unwrap();
                         for state in &states[..=k] {
-                            eval([state]).unwrap();
+                            materialize(state).unwrap();
                         }
                         let next = states[k + 1].clone();
                         drop(states);
@@ -498,7 +498,7 @@ fn text_encoder_body() {
         let mut cache = te.lm().new_cache();
         let states = te.lm().hidden_states(&ids, &mut cache, 0).unwrap();
         for state in &states {
-            eval([state]).unwrap();
+            materialize(state).unwrap();
         }
         let states: Vec<Option<Array>> = states.into_iter().map(Some).collect();
         let start = window.prefix_len as i32;
@@ -658,12 +658,12 @@ fn rewrite_stream_snapshot(
     let mut tensors = Array::load_safetensors(&file).unwrap();
     // Materialize the source fixture before rewriting its independent temporary copy.
     for tensor in tensors.values() {
-        mlx_rs::transforms::eval_pending_loads([tensor]).unwrap();
-        eval([tensor]).unwrap();
+        materialize_pending_loads([tensor]).unwrap();
+        materialize(tensor).unwrap();
     }
     rewrite(&mut tensors);
     for tensor in tensors.values() {
-        eval([tensor]).unwrap();
+        materialize(tensor).unwrap();
     }
     let metadata: std::collections::HashMap<_, _> =
         mlx_gen::gen_core::weightsmeta::safetensors_file_metadata(&file)

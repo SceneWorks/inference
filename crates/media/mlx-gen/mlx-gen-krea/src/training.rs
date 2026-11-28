@@ -55,6 +55,7 @@ use std::path::PathBuf;
 
 use gen_core_train::canvas::canvas_crop;
 use mlx_gen::adapters::AdaptableHost;
+use mlx_gen::exec_policy::materialize;
 use mlx_gen::gen_core::{self, BucketSchedule};
 use mlx_gen::image::decoded_to_image;
 use mlx_gen::img2img::preprocess_init_image;
@@ -82,7 +83,7 @@ use mlx_gen::{
 use mlx_rs::error::{Exception, Result as MlxResult};
 use mlx_rs::memory::get_memory_limit;
 use mlx_rs::ops::subtract;
-use mlx_rs::transforms::{eval, keyed_value_and_grad};
+use mlx_rs::transforms::keyed_value_and_grad;
 use mlx_rs::{random, Array, Dtype};
 
 use crate::loader::{load_text_encoder, load_transformer};
@@ -510,7 +511,7 @@ impl KreaRawTrainer {
                 )
             })?;
             let context = encode_caption(&self.tokenizer, encoder, &item.caption)?;
-            eval([&context])?;
+            materialize(&context)?;
             // The caption context is resolution-independent: encode it once, then one latent per
             // bucket edge (the DiT derives its patch grid / RoPE from the latent's own shape).
             for (x0, mask_weight) in encode_buckets(edges, mask.as_ref(), |edge| {
@@ -533,7 +534,7 @@ impl KreaRawTrainer {
                 Error::Msg("krea trainer: text encoder already freed (sample pre-encode)".into())
             })?;
             let ctx = encode_caption(&self.tokenizer, encoder, prompt)?;
-            eval([&ctx])?;
+            materialize(&ctx)?;
             Ok(ctx)
         })?;
         let sample_neg: Option<Array> = if !sample_caps.is_empty() {
@@ -543,7 +544,7 @@ impl KreaRawTrainer {
                 )
             })?;
             let neg = encode_caption(&self.tokenizer, encoder, "")?;
-            eval([&neg])?;
+            materialize(&neg)?;
             Some(neg)
         } else {
             None
@@ -1136,7 +1137,7 @@ fn encode_buckets(
             let x0 = encode(edge)?;
             let mask_weight =
                 prepared_subject_mask_weight("krea trainer", mask, canvas_crop, x0.shape())?;
-            eval([&x0])?;
+            materialize(&x0)?;
             Ok((x0, mask_weight))
         })
         .collect()
@@ -1149,6 +1150,7 @@ mod tests {
     use mlx_gen::train::vocab::sample_timestep;
     use mlx_gen::CancelFlag;
     use mlx_rs::ops::multiply;
+    use mlx_rs::transforms::eval;
     use std::path::PathBuf;
 
     /// sc-24828 × sc-2127: with mask loss on and two buckets, each bucket's weight map has THAT
@@ -1586,6 +1588,7 @@ mod tests {
 mod real_weight_repro {
     use super::*;
     use mlx_gen::train::lora::build_lora_targets;
+    use mlx_rs::transforms::eval;
     use std::path::PathBuf;
 
     /// The base `krea/Krea-2-Raw` snapshot root from the required `KREA_RAW_DIR` env var. sc-13668:
@@ -1747,6 +1750,7 @@ mod depth_anchoring_tests {
     use mlx_gen::weights::Weights;
     use mlx_gen_depth::anchor::{synthetic_weights, tiny_config, DepthAnchorLoss};
     use mlx_gen_depth::DepthAnythingV2;
+    use mlx_rs::transforms::eval;
 
     fn schedule() -> AuxLossSchedule {
         AuxLossSchedule {

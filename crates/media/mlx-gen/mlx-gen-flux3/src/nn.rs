@@ -17,7 +17,7 @@ use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
-use mlx_rs::fast::{layer_norm, rms_norm};
+use mlx_rs::fast::rms_norm;
 use mlx_rs::ops::concatenate_axis;
 use mlx_rs::{Array, Dtype};
 
@@ -178,12 +178,7 @@ impl Linear {
 /// `F.layer_norm(x, (dim,), eps)` without affine parameters, computed and returned in **f32**
 /// (autocast's policy for `layer_norm`).
 pub fn layer_norm_f32(x: &Array) -> Result<Array> {
-    Ok(layer_norm(
-        &x.as_dtype(Dtype::Float32)?,
-        None,
-        None,
-        LN_EPS,
-    )?)
+    mlx_gen::norm::layer_norm_no_affine(&x.as_dtype(Dtype::Float32)?, LN_EPS)
 }
 
 /// `layernorm_modulation(x, scale, shift) = (1 + scale) · layer_norm(x) + shift`. The `1` is

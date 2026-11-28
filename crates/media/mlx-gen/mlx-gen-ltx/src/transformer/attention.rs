@@ -26,7 +26,7 @@ pub(super) fn rms_norm_noweight(x: &Array, eps: f32) -> Result<Array> {
         c.borrow_mut().insert((dim, dt), o.clone());
         Ok(o)
     })?;
-    Ok(fast_rms_norm(x, &ones, eps)?)
+    mlx_gen::norm::rms_norm(x, &ones, eps)
 }
 
 /// Multi-head attention with q/k RMSNorm, optional SPLIT RoPE, optional per-head gating. Self-attn

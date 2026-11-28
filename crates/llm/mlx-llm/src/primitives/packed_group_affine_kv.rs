@@ -837,8 +837,12 @@ impl DenseFallbackPackedDecoderCache {
             let (keys, values) =
                 self.staged
                     .dense_layer_arrays(layer_index, key_dtype, value_dtype)?;
-            keys.eval()?;
-            values.eval()?;
+            {
+                use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+                let policy = mlx_layers::exec_policy::MlxExecPolicy::new();
+                policy.materialize(&keys)?;
+                policy.materialize(&values)?;
+            }
             dense.update(layer_index, &keys, &values)?;
         }
 
@@ -1724,9 +1728,12 @@ fn group_affine_parity_case(
         .map_err(|e| format!("packed kernel parity dispatch: {e}"))?
         .as_dtype(Dtype::Float32)
         .map_err(|e| format!("packed kernel parity dtype: {e}"))?;
-    output
-        .eval()
-        .map_err(|e| format!("packed kernel parity evaluation: {e}"))?;
+    {
+        use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+        mlx_layers::exec_policy::MlxExecPolicy::new()
+            .materialize(&output)
+            .map_err(|e| format!("packed kernel parity evaluation: {e}"))?;
+    }
     if cache.direct_dispatches() != 1 || cache.full_cache_dequantizations() != 0 {
         return Err("packed kernel parity did not run exactly one fused dispatch".into());
     }
@@ -3422,23 +3429,10 @@ impl PackedGroupAffineKvCache {
                 "packed layer {layer} has no device store"
             )));
         };
-        mlx_rs::transforms::eval([
-            with,
-            &device.key_codes,
-            &device.key_scales,
-            &device.key_zeros,
-            &device.key_tail,
-            &device.value_codes,
-            &device.value_scales,
-            &device.value_zeros,
-            &device.value_tail,
-        ])?;
-        Ok(())
-    }
-
-    fn evaluate_device_store(&self) -> Result<()> {
-        mlx_rs::transforms::eval(self.device_layers.iter().flatten().flat_map(|device| {
-            [
+        {
+            use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+            mlx_layers::exec_policy::MlxExecPolicy::new().materialize_all([
+                with,
                 &device.key_codes,
                 &device.key_scales,
                 &device.key_zeros,
@@ -3447,8 +3441,29 @@ impl PackedGroupAffineKvCache {
                 &device.value_scales,
                 &device.value_zeros,
                 &device.value_tail,
-            ]
-        }))?;
+            ])?;
+        }
+        Ok(())
+    }
+
+    fn evaluate_device_store(&self) -> Result<()> {
+        {
+            use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+            mlx_layers::exec_policy::MlxExecPolicy::new().materialize_all(
+                self.device_layers.iter().flatten().flat_map(|device| {
+                    [
+                        &device.key_codes,
+                        &device.key_scales,
+                        &device.key_zeros,
+                        &device.key_tail,
+                        &device.value_codes,
+                        &device.value_scales,
+                        &device.value_zeros,
+                        &device.value_tail,
+                    ]
+                }),
+            )?;
+        }
         Ok(())
     }
 
@@ -3656,8 +3671,12 @@ impl PackedGroupAffineKvCache {
             .ok_or_else(|| Error::Config("packed layer is not resident".into()))?;
         let (keys, values) = device.dense_f32(self.geometry())?;
         let (keys, values) = (materialized(&keys)?, materialized(&values)?);
-        keys.eval()?;
-        values.eval()?;
+        {
+            use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+            let policy = mlx_layers::exec_policy::MlxExecPolicy::new();
+            policy.materialize(&keys)?;
+            policy.materialize(&values)?;
+        }
         Ok((
             device.kv_tokens(),
             keys.as_slice::<f32>().to_vec(),
@@ -3723,17 +3742,21 @@ impl PackedGroupAffineKvCache {
                 .cloned()
                 .ok_or_else(|| Error::Config("packed layer is not resident".into()))?
         };
-        for array in [
-            &device.key_codes,
-            &device.key_scales,
-            &device.key_zeros,
-            &device.key_tail,
-            &device.value_codes,
-            &device.value_scales,
-            &device.value_zeros,
-            &device.value_tail,
-        ] {
-            array.eval()?;
+        {
+            use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+            let policy = mlx_layers::exec_policy::MlxExecPolicy::new();
+            for array in [
+                &device.key_codes,
+                &device.key_scales,
+                &device.key_zeros,
+                &device.key_tail,
+                &device.value_codes,
+                &device.value_scales,
+                &device.value_zeros,
+                &device.value_tail,
+            ] {
+                policy.materialize(array)?;
+            }
         }
         Ok(StagedReaderLayer(device))
     }
@@ -3863,7 +3886,8 @@ impl PackedGroupAffineKvCache {
         let selection = handle.inner.kernel_selection(&args);
         let result = handle.inner.dispatch(&args).and_then(|output| {
             if evaluate || !was_warmed {
-                output.eval()?;
+                use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+                mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&output)?;
             }
             Ok(output)
         });

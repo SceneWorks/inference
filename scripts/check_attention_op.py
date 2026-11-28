@@ -288,13 +288,15 @@ def _cfg_test_item_end(code: str, after_attr: int) -> int:
     return n
 
 
+def cfg_test_spans(code: str) -> list[tuple[int, int]]:
+    """Return `(start, end)` spans of every `#[cfg(test)]` / `#[cfg(all(..., test, ...))]` item."""
+    return [(m.start(), _cfg_test_item_end(code, m.end())) for m in CFG_TEST.finditer(code)]
+
+
 def rust_production_mask(text: str) -> str:
     """Mask comments, string/char literals, and `#[cfg(test)]` items while keeping line numbers."""
     code = strip_comments_and_strings(text)
-    spans: list[tuple[int, int]] = []
-    for m in CFG_TEST.finditer(code):
-        end = _cfg_test_item_end(code, m.end())
-        spans.append((m.start(), end))
+    spans = cfg_test_spans(code)
     if not spans:
         return code
     chars = list(code)

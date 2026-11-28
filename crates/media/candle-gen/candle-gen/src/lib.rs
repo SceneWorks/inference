@@ -306,8 +306,10 @@ pub mod architecture_facts;
 pub mod testkit;
 
 pub extern crate candle_layers;
-pub use candle_layers::quantization_cache;
-pub use candle_layers::{CandleError, CandleWeightSource, Linear, Result, ScaleContext};
+pub use candle_layers::{
+    adaln, exec_policy, mlp, norm, patchify, qkv, quantization_cache, timestep, CandleError,
+    CandleWeightSource, Linear, Result, ScaleContext,
+};
 
 #[inline]
 pub(crate) fn ensure_reference_math_hook() {

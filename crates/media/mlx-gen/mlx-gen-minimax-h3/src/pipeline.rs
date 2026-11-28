@@ -223,17 +223,19 @@ pub fn patchify_video_latents(latents: &Array, patch: [i32; 3]) -> Result<Array>
             "minimax_h3 patchify: expected [1, C, T, H, W], got {s:?}"
         )));
     }
-    let (c, t, h, w) = (s[1], s[2], s[3], s[4]);
+    let (_c, t, h, w) = (s[1], s[2], s[3], s[4]);
     let [pt, ph, pw] = patch;
     if pt <= 0 || ph <= 0 || pw <= 0 || t % pt != 0 || h % ph != 0 || w % pw != 0 {
         return Err(Error::Msg(format!(
             "minimax_h3 patchify: a {t}x{h}x{w} latent is not divisible by the patch {patch:?}"
         )));
     }
-    let blocked = latents.reshape(&[1, c, t / pt, pt, h / ph, ph, w / pw, pw])?;
-    // (B, C, T', pt, H', ph, W', pw) -> (B, T', H', W', C, pt, ph, pw)
-    let rows = blocked.transpose_axes(&[0, 2, 4, 6, 1, 3, 5, 7])?;
-    Ok(rows.reshape(&[1, (t / pt) * (h / ph) * (w / pw), c * pt * ph * pw])?)
+    Ok(mlx_gen::patchify::patchify_3d(
+        latents,
+        (pt as usize, ph as usize, pw as usize),
+        mlx_gen::patchify::PatchOrder::ChannelFirst,
+    )?
+    .0)
 }
 
 /// The exact inverse of [`patchify_video_latents`]: `[1, rows, C·prod(patch)]` → `[1, C, T, H, W]`.
@@ -263,10 +265,13 @@ pub fn unpatchify_video_rows(
             rows.shape()
         )));
     }
-    let blocked = rows.reshape(&[1, tt, hh, ww, channels, pt, ph, pw])?;
-    // The inverse permutation of the patchify's (0, 2, 4, 6, 1, 3, 5, 7).
-    let back = blocked.transpose_axes(&[0, 4, 1, 5, 2, 6, 3, 7])?;
-    Ok(back.reshape(&[1, channels, num_latent_frames, latent_height, latent_width])?)
+    mlx_gen::patchify::unpatchify_3d(
+        rows,
+        (tt as usize, hh as usize, ww as usize),
+        channels as usize,
+        (pt as usize, ph as usize, pw as usize),
+        mlx_gen::patchify::PatchOrder::ChannelFirst,
+    )
 }
 
 /// Unpack the channel-major audio rows into the audio VAE's `[1, channels, latent_channels, T]`.
@@ -661,7 +666,7 @@ pub fn render_latents_with_observer(
             crate::audio_config::AUDIO_LATENT_CHANNELS as i32,
         )?,
     };
-    mlx_rs::transforms::eval([&out.video, &out.audio])?;
+    mlx_gen::exec_policy::materialize_all([&out.video, &out.audio])?;
     Ok(out)
 }
 

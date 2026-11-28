@@ -194,7 +194,7 @@ impl<'a> FluxIpInjector<'a> {
 
     /// Retire the lazy CLIP-to-IP projection while Conditioning is still active.
     pub(crate) fn materialize_tokens(&self) -> Result<()> {
-        mlx_rs::transforms::eval([&self.tokens])?;
+        mlx_gen::exec_policy::materialize(&self.tokens)?;
         Ok(())
     }
 

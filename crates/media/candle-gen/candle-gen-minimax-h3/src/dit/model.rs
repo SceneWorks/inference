@@ -694,7 +694,9 @@ impl MiniMaxH3Dit {
                 let block = self.window_block(layer)?;
                 if let Some(cancel) = cancel {
                     if sync_between_layers {
-                        self.device.synchronize()?;
+                        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                        )?;
                     }
                     if cancel.is_cancelled() {
                         return Err(CandleError::Canceled);

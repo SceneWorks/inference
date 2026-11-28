@@ -53,7 +53,7 @@ fn ln_modulate(x: &Tensor, scale: &Tensor, shift: &Tensor) -> Result<Tensor> {
 
 /// `x + gate·y`, broadcasting gate `[B,1,D]`.
 fn gated(x: &Tensor, gate: &Tensor, y: &Tensor) -> Result<Tensor> {
-    x + y.broadcast_mul(gate)?
+    candle_gen::adaln::gated(x, gate, y)
 }
 
 /// SwiGLU: split the last axis in half, `silu(a)·b`.
@@ -61,13 +61,13 @@ fn swiglu(x: &Tensor) -> Result<Tensor> {
     let half = x.dim(D::Minus1)? / 2;
     let a = x.narrow(D::Minus1, 0, half)?;
     let b = x.narrow(D::Minus1, half, half)?;
-    a.silu()? * b
+    candle_gen::mlp::swiglu(&a, &b)
 }
 
 /// Sinusoidal timestep embedding `[1, dim]`: `[cos(args) | sin(args)]`, `args = t · 10000^{-i/half}`
 /// (diffusers `flip_sin_to_cos = True`, cos first).
 fn timestep_embedding(t: f32, dim: usize, device: &Device) -> Result<Tensor> {
-    candle_gen::rope::sinusoidal_timestep_embedding(t, dim, 1.0, device)
+    candle_gen::timestep::sinusoidal_timestep_embedding(t, dim, 1.0, device)
 }
 
 /// SDPA over `[B,H,S,D]` q/k/v → `[B, S, H·D]`. scale = `head_dim^-0.5`. Delegates to the shared
@@ -85,11 +85,9 @@ fn attention(
     head_dim: usize,
     plan: AttentionPlan<'_>,
 ) -> GenResult<Tensor> {
-    let (b, _h, s, _d) = q.dims4()?;
     let scale = (head_dim as f64).powf(-0.5);
     let o = candle_gen::sdpa_planned_bhsd(q, k, v, scale, None, softmax_last_dim, plan)?; // [B,H,S,D]
-    let (_b, h, _s, d) = o.dims4()?;
-    Ok(o.transpose(1, 2)?.reshape((b, s, h * d))?)
+    Ok(candle_gen::qkv::merge_heads(&o)?)
 }
 
 /// Perturbed-attention guidance over FLUX.2 `[txt, target, ref...]` post-RoPE BHSD tensors:
@@ -133,13 +131,12 @@ pub(crate) fn pag_joint_attention_bhsd(
 /// Reshape `[B,S,inner]` → `[B,H,S,head_dim]`, applying per-head RMSNorm (over head_dim) when `norm`
 /// is given (q/k), none for v.
 fn to_heads(x: &Tensor, heads: usize, head_dim: usize, norm: Option<&RmsNorm>) -> Result<Tensor> {
-    let (b, s, _) = x.dims3()?;
-    let x = x.reshape((b, s, heads, head_dim))?;
+    let x = candle_gen::qkv::split_heads(x, heads, head_dim)?;
     let x = match norm {
         Some(n) => n.forward(&x)?,
         None => x,
     };
-    x.transpose(1, 2)?.contiguous() // [B,H,S,head_dim]
+    candle_gen::qkv::transpose_heads(&x)?.contiguous() // [B,H,S,head_dim]
 }
 
 /// Where DiT weights come from at construction (sc-21485): the diffusers-keyed **VarBuilder**
@@ -593,27 +590,39 @@ impl SingleBlock {
         let norm = ln_modulate(hidden, scale, shift)?;
         let proj = self.to_qkv_mlp.forward(&norm)?;
         let inner = self.inner;
-        let q = proj.narrow(D::Minus1, 0, inner)?;
-        let k = proj.narrow(D::Minus1, inner, inner)?;
-        let v = proj.narrow(D::Minus1, 2 * inner, inner)?;
+        let qkv = proj.narrow(D::Minus1, 0, 3 * inner)?;
         let mlp = proj.narrow(D::Minus1, 3 * inner, proj.dim(D::Minus1)? - 3 * inner)?;
 
-        let q = to_heads(&q, self.heads, self.head_dim, Some(&self.norm_q))?;
-        let k = to_heads(&k, self.heads, self.head_dim, Some(&self.norm_k))?;
-        let v = to_heads(&v, self.heads, self.head_dim, None)?;
-        let q = Flux2PosEmbed::apply(&q, cos, sin)?;
-        let k = Flux2PosEmbed::apply(&k, cos, sin)?;
+        let tables = candle_gen::qkv::RopeTables::new(cos, sin);
+        let spec = candle_gen::qkv::AttnPrepSpec::new(self.heads, self.head_dim)
+            .with_qk_norm(
+                candle_gen::qkv::QkNormSpec::per_head(
+                    self.norm_q.weight(),
+                    self.norm_k.weight(),
+                    RMS_EPS,
+                )
+                .with_dtype(candle_gen::qkv::NormDtype::Native),
+            )
+            .with_rotation_axes(candle_gen::qkv::RotationAxes::HeadMajor)
+            .with_rope(candle_gen::qkv::RopeSpec {
+                style: candle_gen::qkv::RopeStyle::AdjacentPair,
+                q: Some(tables),
+                k: Some(tables),
+                rot_dims: None,
+                dtype: candle_gen::qkv::RopeDtype::RestoreInput,
+            });
+        let heads = candle_gen::qkv::prepare(candle_gen::qkv::QkvSource::Packed(&qkv), &spec)?;
         let attn = match pag {
             Some((txt_seq, target_seq)) => pag_joint_attention_bhsd(
-                &q,
-                &k,
-                &v,
+                &heads.q,
+                &heads.k,
+                &heads.v,
                 txt_seq,
                 target_seq,
                 self.head_dim,
                 attention_plan,
             )?,
-            None => attention(&q, &k, &v, self.head_dim, attention_plan)?, // [B,S,inner]
+            None => attention(&heads.q, &heads.k, &heads.v, self.head_dim, attention_plan)?, // [B,S,inner]
         };
 
         let mlp = swiglu(&mlp)?; // [B,S,mlp_hidden]
