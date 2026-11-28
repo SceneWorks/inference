@@ -12,7 +12,8 @@
 //! - Block-diagonal `cu_seqlens` vision attention (`attend_windowed_cu_seqlens`) and 3-D `[H, S, D]`
 //!   attention (`attend_3d_hsd`).
 //! - Specialized exact numeric modes: learnable per-head sinks (GPT-OSS), relative-position bias
-//!   (T5 / UMT5), `f32`-precise eager (`precise = true`), and MOSS-Image edit `bf16`-rounded eager.
+//!   (T5 / UMT5), `f32`-precise eager (`precise = true`), Gemma-2 soft-cap `f32`-softmax eager,
+//!   Apple M5 NAX-safe `f32` GEMV, and MOSS-Image edit `bf16`-rounded eager.
 //! - Training activation-checkpoint wrapper (`attend_checkpointed`).
 
 use mlx_rs::fast::{scaled_dot_product_attention, ScaledDotProductAttentionMask};
@@ -437,13 +438,7 @@ impl AttentionOp {
                 if policy.chunk_axis == AttnChunkAxis::HeadsRecomputed {
                     Self::attend_bhsd(inputs.q, inputs.k, inputs.v, scale, inputs.mask, policy)
                 } else {
-                    sdpa_unfused_bhsd(
-                        inputs.q,
-                        inputs.k,
-                        inputs.v,
-                        scale,
-                        inputs.mask.as_array(),
-                    )
+                    sdpa_unfused_bhsd(inputs.q, inputs.k, inputs.v, scale, inputs.mask.as_array())
                 }
             }
             AttnKernelPreference::Auto | AttnKernelPreference::FusedOnly => {
@@ -702,7 +697,10 @@ impl AttentionOp {
         let q4 = q.reshape(&[1, qs[0], qs[1], qs[2]])?;
         let k4 = k.reshape(&[1, ks[0], ks[1], ks[2]])?;
         let v4 = v.reshape(&[1, vs[0], vs[1], vs[2]])?;
-        let out4 = Self::attend_bhsd(&q4, &k4, &v4, scale, mask, policy)?;
+        let out4 = Self::attend(
+            AttnInputs::new(&q4, &k4, &v4).with_mask(mask),
+            policy.with_scale(AttnScale::Explicit(scale)),
+        )?;
         Ok(out4.reshape(&[qs[0], qs[1], vs[2]])?)
     }
 
@@ -907,6 +905,71 @@ impl AttentionOp {
         softcap: Option<f32>,
     ) -> Result<Array> {
         sdpa_eager_impl(queries, keys, values, scale, softcap, mask, true)
+    }
+
+    /// Gemma-2 soft-capped attention matching HF eager numerics: keeps `q @ k^T * scale` and
+    /// `softcap * tanh(scores / softcap)` in `q.dtype()`, upcasts only `scores + mask` to `f32`
+    /// for `softmax_axis(&scores, -1, false)`, casts weights back to `q.dtype()`, and multiplies
+    /// by `v` in `q.dtype()`.
+    pub fn attend_softcap_f32_softmax_bhsd(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        scale: f32,
+        softcap: f32,
+        mask: &Array,
+    ) -> Result<Array> {
+        let scores = multiply(
+            &matmul(q, &k.transpose_axes(&[0, 1, 3, 2])?)?,
+            &crate::scalar(scale).as_dtype(q.dtype())?,
+        )?;
+        let scores = soft_cap(&scores, softcap)?;
+        let scores = add(
+            &scores.as_dtype(Dtype::Float32)?,
+            &mask.as_dtype(Dtype::Float32)?,
+        )?;
+        let attn = softmax_axis(&scores, -1, false)?.as_dtype(q.dtype())?;
+        Ok(matmul(&attn, v)?)
+    }
+
+    /// Apple M5 NAX-safe `f32` GEMV attention (`expand_dims(2) @ expand_dims(-1)` +
+    /// `squeeze_axes(&[-1])`, `softmax_axis(..., -1, true)`, restoring `v.dtype()`).
+    ///
+    /// Keeps `N = 1` per query row so Metal dispatches float-accumulating GEMV rather than NAX
+    /// TF32 GEMM, and stays differentiable with zero intermediate `eval` calls.
+    pub fn attend_gemv_fp32_bhsd(q: &Array, k: &Array, v: &Array, scale: f32) -> Result<Array> {
+        let out_dtype = v.dtype();
+        let q = if q.dtype() == Dtype::Float32 {
+            q.clone()
+        } else {
+            q.as_dtype(Dtype::Float32)?
+        };
+        let k = if k.dtype() == Dtype::Float32 {
+            k.clone()
+        } else {
+            k.as_dtype(Dtype::Float32)?
+        };
+        let v = if v.dtype() == Dtype::Float32 {
+            v.clone()
+        } else {
+            v.as_dtype(Dtype::Float32)?
+        };
+        let scaled = multiply(&q, Array::from_slice(&[scale], &[1]))?;
+        let scores = k
+            .expand_dims(2)?
+            .matmul(&scaled.expand_dims(-1)?)?
+            .squeeze_axes(&[-1])?;
+        let probs = softmax_axis(&scores, -1, true)?;
+        let out = v
+            .transpose_axes(&[0, 1, 3, 2])?
+            .expand_dims(2)?
+            .matmul(&probs.expand_dims(-1)?)?
+            .squeeze_axes(&[-1])?;
+        if out_dtype == Dtype::Float32 {
+            Ok(out)
+        } else {
+            Ok(out.as_dtype(out_dtype)?)
+        }
     }
 
     /// Kernel-aware LLM attention over `[B, H, Sq, D]` with native GQA and prefill tiling
@@ -1144,7 +1207,9 @@ fn head_budgeted_bhsd_impl(
                 move |xs: &[Array]| -> mlx_rs::error::Result<Vec<Array>> {
                     let mask = xs.get(3);
                     Ok(vec![sdpa_unfused_bhsd(&xs[0], &xs[1], &xs[2], scale, mask)
-                        .map_err(|e| mlx_rs::error::Exception::custom(e.to_string()))?])
+                        .map_err(|e| {
+                            mlx_rs::error::Exception::custom(e.to_string())
+                        })?])
                 },
             );
             let mut inputs = vec![q_chunk, k_chunk, v_chunk];

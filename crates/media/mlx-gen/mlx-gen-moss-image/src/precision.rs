@@ -1,7 +1,7 @@
 //! MOSS FP32 arithmetic must stay FP32 even when MLX enables TF32 on NAX hardware.
 use mlx_gen::attention::{slice_axis, AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::{CancelFlag, Result};
-use mlx_rs::ops::{concatenate_axis, multiply, softmax_axis};
+use mlx_rs::ops::concatenate_axis;
 use mlx_rs::transforms::eval;
 use mlx_rs::Array;
 
@@ -32,16 +32,7 @@ pub(crate) fn attention_fp32(
         let out = if vector_kernel {
             AttentionOp::attend_bhsd(&query, k, v, scale, AttnMask::None, AttnPolicy::dense())?
         } else {
-            let scaled = multiply(&query, Array::from_slice(&[scale], &[1]))?;
-            let scores = k
-                .expand_dims(2)?
-                .matmul(&scaled.expand_dims(-1)?)?
-                .squeeze_axes(&[-1])?;
-            let probabilities = softmax_axis(&scores, -1, true)?;
-            v.transpose_axes(&[0, 1, 3, 2])?
-                .expand_dims(2)?
-                .matmul(&probabilities.expand_dims(-1)?)?
-                .squeeze_axes(&[-1])?
+            AttentionOp::attend_gemv_fp32_bhsd(&query, k, v, scale)?
         };
         eval([&out])?;
         super::transformer::check(cancel)?;
