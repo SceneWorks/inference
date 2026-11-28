@@ -648,7 +648,9 @@ impl Generator for WanVaceFunGenerator {
             OffloadPolicy::Sequential => {
                 let shared = pipeline.load_shared()?;
                 let prepared = pipeline.prepare(req, &shared, on_progress)?;
-                self.device.synchronize().map_err(CandleError::from)?;
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )?;
                 drop(shared);
                 (prepared, None)
             }
@@ -730,7 +732,11 @@ impl Generator for WanVaceFunGenerator {
                             state.on_progress,
                         )
                     },
-                    || Ok(self.device.synchronize()?),
+                    || {
+                        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                        )
+                    },
                 )?;
             }
         }

@@ -28,11 +28,15 @@
 
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::array::scalar;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::nn::silu;
+use mlx_gen::timestep::{timestep_sincos_with_spec, SinusoidSpec};
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Error, GenerationRequest, Result};
-use mlx_rs::fast::{layer_norm, rms_norm, scaled_dot_product_attention};
-use mlx_rs::ops::{add, concatenate_axis, cos, gt, multiply, sin, split, subtract};
+use mlx_rs::fast::{layer_norm, rms_norm};
+use mlx_rs::ops::{add, concatenate_axis, gt, multiply, split, subtract};
 use mlx_rs::{Array, Dtype};
 
 use crate::config::WanVaceConfig;
@@ -96,7 +100,7 @@ fn load_as(w: &Weights, key: &str, dtype: Dtype) -> Result<Array> {
         return Ok(stored.clone());
     }
     let cast = stored.as_dtype(dtype)?;
-    cast.eval()?;
+    MlxExecPolicy::new().materialize(&cast)?;
     Ok(cast)
 }
 
@@ -179,7 +183,8 @@ impl Attn {
             .forward(&xw)?
             .reshape(&[b, s, n, d])?
             .transpose_axes(&[0, 2, 1, 3])?;
-        let out = scaled_dot_product_attention(&q, &k, &v, self.scale, None, None)?;
+        let out =
+            AttentionOp::attend_bhsd(&q, &k, &v, self.scale, AttnMask::None, AttnPolicy::dense())?;
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, s, n * d])?;
         self.o.forward(&out)
     }
@@ -219,7 +224,8 @@ impl Attn {
         } else {
             None
         };
-        let out = scaled_dot_product_attention(&q, &k, &v, self.scale, None, None)?;
+        let out =
+            AttentionOp::attend_bhsd(&q, &k, &v, self.scale, AttnMask::None, AttnPolicy::dense())?;
         mlx_gen::sc20686::finish_read(sc20686, &out, SC20686_VACE_TEXT_KV_READ, true)?;
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, s, n * d])?;
         self.o.forward(&out)
@@ -417,7 +423,6 @@ pub struct WanVaceTransformer {
     head_modulation: Array, // scale_shift_table [1, 2, dim] (f32)
     head: AdaptableLinear,  // proj_out [out·∏patch, dim]
     rope: RopeTable,
-    inv_freq: Array, // [freq_dim/2] f32
     cfg: WanVaceConfig,
     compute_dtype: Dtype,
 }
@@ -475,10 +480,6 @@ impl WanVaceTransformer {
                 compute_dtype,
             )?);
         }
-        let half = cfg.base.freq_dim / 2;
-        let inv: Vec<f32> = (0..half)
-            .map(|j| (10000.0_f64.powf(-(j as f64) / half as f64)) as f32)
-            .collect();
         let dit = Self {
             patch_embedding: load_patch_embedding(w, "patch_embedding")?,
             vace_patch_embedding: load_patch_embedding(w, "vace_patch_embedding")?,
@@ -508,7 +509,6 @@ impl WanVaceTransformer {
             head_modulation: f32c(&w.require("scale_shift_table")?.reshape(&[1, 2, dim])?)?,
             head: load_linear(w, "proj_out", Dtype::Float32)?,
             rope: RopeTable::new(cfg.head_dim()),
-            inv_freq: Array::from_slice(&inv, &[half as i32]),
             cfg: cfg.clone(),
             compute_dtype,
         };
@@ -544,7 +544,7 @@ impl WanVaceTransformer {
             vb.core.push_quant_arrays(&mut arrays);
         }
         if !arrays.is_empty() {
-            mlx_rs::transforms::eval(arrays)?;
+            MlxExecPolicy::new().materialize_all(arrays)?;
         }
         Ok(())
     }
@@ -579,9 +579,12 @@ impl WanVaceTransformer {
     /// `_keep_in_fp32` so this is always f32. Mirrors diffusers `condition_embedder`'s time path.
     fn time_embed(&self, t: f32) -> Result<(Array, Array)> {
         let dim = self.cfg.base.dim as i32;
-        let pos = Array::from_slice(&[t], &[1, 1]);
-        let sinusoid = multiply(&pos, &self.inv_freq)?; // [1, half]
-        let sin_emb = concatenate_axis(&[&cos(&sinusoid)?, &sin(&sinusoid)?], 1)?; // [1, freq_dim]
+        let pos = Array::from_slice(&[t], &[1]);
+        let sin_emb = timestep_sincos_with_spec(
+            &pos,
+            self.cfg.base.freq_dim,
+            &SinusoidSpec::host_f64_freqs(),
+        )?; // [1, freq_dim]
         let e = self
             .time_embedding_1
             .forward(&silu(&self.time_embedding_0.forward(&sin_emb)?)?)?; // [1, dim]
@@ -1185,7 +1188,7 @@ pub(crate) fn denoise_vace_slice(
     let cache = transformer.build_vace_cache(latents, control)?;
     let ctx_cond_emb = transformer.text_embed(ctx_cond)?;
     let ctx_uncond_emb = ctx_uncond.map(|u| transformer.text_embed(u)).transpose()?;
-    mlx_rs::transforms::eval([
+    MlxExecPolicy::new().materialize_all([
         &cache.cos_t,
         &cache.sin_t,
         &cache.control_emb,

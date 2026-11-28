@@ -279,10 +279,9 @@ pub use residency::{
 #[cfg(feature = "cuda")]
 pub mod cuda_mempool;
 
-// sc-19545: the runtime arch-coverage diagnostic. NOT cuda-gated as a whole — the comparison is a
-// pure function over a baked-in ladder, so it stays unit-testable on the CPU/Metal lanes, which are
-// the only ones most contributors can run. Only the device read inside it is cuda-gated.
-pub mod cuda_arch;
+// sc-19545: the runtime arch-coverage diagnostic, shared in `candle-layers` so both the
+// fused-attention router and media device initialization read one baked ladder (`SW-6986`).
+pub use candle_layers::cuda_arch;
 
 // Rung-4 bounded transformer residency, the candle half (SC-15792, epic 15448). The schedule lives
 // in `gen_core::block_window` (hoisted by SC-15790 so candle would not fork it); this binds candle's
@@ -308,8 +307,28 @@ pub mod architecture_facts;
 pub mod testkit;
 
 pub extern crate candle_layers;
-pub use candle_layers::quantization_cache;
-pub use candle_layers::{CandleError, CandleWeightSource, Linear, Result, ScaleContext};
+pub use candle_layers::{
+    adaln, exec_policy, mlp, norm, op_mode, patchify, qkv, quantization_cache, timestep,
+    CandleError, CandleWeightSource, Linear, OpMode, OpModeGuard, Result, ScaleContext,
+};
+
+/// Install `candle-gen`'s first-order training SDPA hook (streaming candidate + bounded
+/// single-owner reference attention) onto [`candle_layers::attention::AttentionOp`] so shared
+/// inference graphs driven inside [`op_mode::with_op_mode`]`(OpMode::Composable, ...)`
+/// transparently reuse the custom backward attention kernels.
+#[inline]
+pub fn ensure_training_sdpa_hook() {
+    candle_layers::attention::register_training_sdpa_hook(|q, k, v, scale, mask, plan| {
+        if plan.is_cancelled() {
+            return Err(CandleError::Canceled);
+        }
+        if let Some(out) = crate::training_attention::try_streaming(q, k, v, scale, mask.is_some())?
+        {
+            return Ok(Some(out));
+        }
+        crate::reference_training_attention::try_forward(q, k, v, scale, mask, plan)
+    });
+}
 
 #[inline]
 pub(crate) fn ensure_reference_math_hook() {

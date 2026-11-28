@@ -294,22 +294,20 @@ impl VisionAttention {
         let v = to_heads(2)?;
 
         // Block-diagonal SDPA: one attention per window/image, concatenated over the seq axis.
-        let mut outs: Vec<Tensor> = Vec::with_capacity(cu.len().saturating_sub(1));
-        for w in cu.windows(2) {
-            let (off, len) = (w[0] as usize, (w[1] - w[0]) as usize);
-            if len == 0 {
-                continue;
-            }
-            let qc = q.narrow(2, off, len)?.contiguous()?;
-            let kc = k.narrow(2, off, len)?.contiguous()?;
-            let vc = v.narrow(2, off, len)?.contiguous()?;
-            let scores = (qc.matmul(&kc.transpose(2, 3)?.contiguous()?)? * self.scale)?;
-            let probs = softmax_last_dim(&scores)?;
-            outs.push(probs.matmul(&vc)?); // [1, h, len, hd]
-        }
-        let attn = Tensor::cat(&outs, 2)?; // [1, h, seq, hd]
+        let mut cu_usize: Vec<usize> = cu.iter().map(|&x| x as usize).collect();
+        cu_usize.dedup();
+        let attn = candle_gen::candle_layers::attention::AttentionOp::attend_windowed_cu_seqlens(
+            &q.squeeze(0)?,
+            &k.squeeze(0)?,
+            &v.squeeze(0)?,
+            &cu_usize,
+            self.scale,
+            softmax_last_dim,
+            candle_gen::attention::AttentionPlan::budgeted(
+                candle_gen::attention::attention_budget_from_usize(candle_gen::ATTN_SCORES_BUDGET),
+            ),
+        )?; // [h, seq, hd]
         let out = attn
-            .squeeze(0)? // [h, seq, hd]
             .transpose(0, 1)? // [seq, h, hd]
             .contiguous()?
             .reshape((seq, h * hd))?;

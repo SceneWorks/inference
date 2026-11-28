@@ -7,11 +7,12 @@
 //! before the interleaved RoPE; GQA repeats each kv head to match the query heads (matching the
 //! reference's explicit `repeat_interleave`).
 
-use mlx_rs::fast::{rms_norm, scaled_dot_product_attention};
+use mlx_rs::fast::rms_norm;
 use mlx_rs::ops::{add, concatenate_axis, multiply, tanh};
 use mlx_rs::Array;
 
 use mlx_gen::adapters::AdaptableLinear;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::silu;
 use mlx_gen::qkv::{
     self, AttnPrepSpec, FusedQkvProjection, QkNormSpec, QkvSource, RopeDtype, RopeSpec, RopeStyle,
@@ -158,7 +159,14 @@ impl SelfAttention {
                 sin,
             ),
         )?;
-        let o = scaled_dot_product_attention(&heads.q, &heads.k, &heads.v, self.scale, None, None)?;
+        let o = AttentionOp::attend_bhsd(
+            &heads.q,
+            &heads.k,
+            &heads.v,
+            self.scale,
+            AttnMask::None,
+            AttnPolicy::dense(),
+        )?;
         self.o.forward(&qkv::merge_heads(&o)?)
     }
 
@@ -262,7 +270,14 @@ impl JointAttention {
                 sin,
             ),
         )?;
-        let o = scaled_dot_product_attention(&heads.q, &heads.k, &heads.v, self.scale, None, None)?;
+        let o = AttentionOp::attend_bhsd(
+            &heads.q,
+            &heads.k,
+            &heads.v,
+            self.scale,
+            AttnMask::None,
+            AttnPolicy::dense(),
+        )?;
         let o = qkv::merge_heads(&o)?;
 
         // Split → separate output projections → re-merge → shared output projection.
@@ -302,31 +317,23 @@ impl JointAttention {
 }
 
 // ── SwiGLU feed-forward (`LuminaFeedForward`) ───────────────────────────────────────────────
-pub struct SwiGlu {
-    w1: AdaptableLinear,
-    w2: AdaptableLinear,
-    w3: AdaptableLinear,
-}
+pub struct SwiGlu(mlx_gen::mlp::SwiGluMlp);
 
 impl SwiGlu {
     pub fn from_weights(w: &Weights, prefix: &str) -> Result<Self> {
-        Ok(Self {
-            w1: lin(w, &join(prefix, "linear_1"), false)?,
-            w2: lin(w, &join(prefix, "linear_2"), false)?,
-            w3: lin(w, &join(prefix, "linear_3"), false)?,
-        })
+        Ok(Self(mlx_gen::mlp::SwiGluMlp::new(
+            lin(w, &join(prefix, "linear_1"), false)?,
+            lin(w, &join(prefix, "linear_3"), false)?,
+            lin(w, &join(prefix, "linear_2"), false)?,
+        )))
     }
 
     pub fn forward(&self, x: &Array) -> Result<Array> {
-        let gated = multiply(&silu(&self.w1.forward(x)?)?, &self.w3.forward(x)?)?;
-        self.w2.forward(&gated)
+        self.0.forward(x)
     }
 
     pub fn quantize(&mut self, bits: i32) -> Result<()> {
-        self.w1.quantize(bits, Some(crate::quant::GROUP_SIZE))?;
-        self.w2.quantize(bits, Some(crate::quant::GROUP_SIZE))?;
-        self.w3.quantize(bits, Some(crate::quant::GROUP_SIZE))?;
-        Ok(())
+        self.0.quantize(bits, Some(crate::quant::GROUP_SIZE))
     }
 }
 

@@ -884,9 +884,11 @@ impl ZImageTurbo {
             // un-evaluated `cap` keeps the encoder referenced through the graph and the drop frees nothing.
             |encoded| {
                 if let Some((cap, negative)) = encoded {
+                    use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+                    let policy = mlx_gen::exec_policy::MlxExecPolicy::new();
                     match negative {
-                        Some(negative) => mlx_rs::transforms::eval([cap, negative])?,
-                        None => mlx_rs::transforms::eval([cap])?,
+                        Some(negative) => policy.materialize_all([cap, negative])?,
+                        None => policy.materialize(cap)?,
                     }
                 }
                 Ok(())
@@ -953,7 +955,8 @@ impl ZImageTurbo {
             },
             // Materialize the latents so the DiT is no longer held via the lazy graph, then it is shed.
             |(latents, _pid, _steps): &(Vec<_>, Option<PidDecoder>, u32)| {
-                Ok(mlx_rs::transforms::eval(latents.iter())?)
+                use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+                mlx_gen::exec_policy::MlxExecPolicy::new().materialize_all(latents.iter())
             },
             // ── Phase C (decode): light (VAE) view + latents → images. Tiled under `Sequential`.
             |view, (latents, pid_decoder, actual_steps), on_progress| {

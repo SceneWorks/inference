@@ -11,6 +11,8 @@ use mlx_rs::{Array, Dtype};
 
 use mlx_gen::decoder::LatentDecoder;
 use mlx_gen::driver::DriverRunState;
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::gen_core::{LatentSpace, RenderRun};
 use mlx_gen::{CancelFlag, Error, Result};
 
@@ -208,7 +210,7 @@ impl PidDecoder {
     /// that text-encoder work is attributed to Conditioning instead of running inside the first
     /// decode. Evaluating earlier computes the same values and copies nothing.
     pub fn materialize_caption(&self) -> Result<()> {
-        self.caption_embs.eval()?;
+        MlxExecPolicy::new().materialize(&self.caption_embs)?;
         Ok(())
     }
 

@@ -136,12 +136,41 @@
 //! `== AttentionKernel::Flash`: an opted-in INT8 / Sol-Attn route is fused too, and treating it as
 //! "not flash" would send the call to the fallback, losing flash without running the lossy kernel.
 
-use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(test)]
+use candle_core::DType;
+use candle_core::Tensor;
 
-use candle_core::{DType, Tensor};
+use crate::attention::{
+    sdpa_budgeted_bhsd, sdpa_budgeted_bhsd_materialized, sdpa_planned_bhsd,
+    sdpa_planned_bhsd_materialized, AttentionPlan,
+};
 
-use crate::attention::{sdpa_budgeted_bhsd, sdpa_planned_bhsd, AttentionPlan};
+#[cfg(test)]
+use candle_layers::attention::{
+    first_grad_tracked_refusal, flat_as_bhsd, lossy_adapt_for, record_route,
+    reset_grad_tracked_warned, route_ready, AttentionSite, FusedKernel, OptInRefusals,
+};
+
+pub use candle_layers::attention::{
+    arm_int8_operand_capture, attention_path_counts, enter_int8_attention,
+    enter_materialized_attention, enter_sol_attention, flash_arch_supported,
+    flash_attention_enabled, flash_device, flash_eligibility, flash_gate_refusal, flash_route,
+    in_int8_attention_scope, in_materialized_attention_scope, in_sol_attention_scope,
+    int8_attention_config, int8_device, int8_eligibility, int8_operand_adapt, int8_route,
+    lossy_attention, lossy_call_adapt, record_attention_path, record_int8_refusal,
+    record_sol_refusal, requested_lossy_attention, requested_opt_ins, route_attention_kernel,
+    select_attention_kernel, set_flash_attention_enabled, set_lossy_attention,
+    sol_attention_config, sol_eligibility, sol_operand_adapt, sol_route,
+    take_attention_path_counts, take_int8_operand_capture, with_int8_attention,
+    with_int8_attention_config, with_int8_attention_if, with_materialized_attention,
+    with_sol_attention, AttentionKernel, AttentionPathCounts, CapturedAttention, FlashDevice,
+    FlashGate, FlashOperand, FlashRefusal, Int8AttentionConfig, Int8AttentionScope, Int8Device,
+    Int8Refusal, Int8RefusalCounts, KCentering, LossyAdaptCounts, LossyAttentionOptIns,
+    LossyAttentionRefusal, LossyOperandAdapt, MaterializedAttentionScope, PvPrecision,
+    SolAttentionScope, SolConfig, SolRefusalCounts, SolRouteRefusal, SolSelection,
+    FLASH_ATTN_COMPILED, FLASH_MAX_HEAD_DIM, FLASH_MIN_COMPUTE_CAP, INT8_ATTN_COMPILED,
+    INT8_MIN_COMPUTE_CAP, SOL_ATTN_COMPILED, SOL_HEAD_DIM, SOL_MIN_COMPUTE_CAP,
+};
 
 /// Candidate-only seam for callers owning a separate replay/tape fallback.
 /// Select outside the tape fold: `Some` carries the native custom backward;
@@ -184,11 +213,12 @@ pub fn training_sdpa_bhsd(
     if let Some(out) = crate::training_attention::try_streaming(q, k, v, scale, mask.is_some())? {
         return Ok(out);
     }
-    if q.track_op() || k.track_op() || v.track_op() {
-        // A real training call: the materialized path, counted as such (not as a leak).
-        return with_materialized_attention(|| {
-            sdpa_planned_bhsd(q, k, v, scale, mask, softmax, plan)
-        });
+    if q.track_op() || k.track_op() || v.track_op() || candle_layers::op_mode::is_composable_mode()
+    {
+        // A real training or composable-mode call: take the materialized path directly so it
+        // counts as materialized (not as a leak), never re-enters `try_training_sdpa_hook`, and
+        // preserves the caller's exact `softmax` closure.
+        return sdpa_planned_bhsd_materialized(q, k, v, scale, mask, softmax, plan);
     }
     sdpa_planned_bhsd(q, k, v, scale, mask, softmax, plan)
 }
@@ -209,10 +239,9 @@ pub fn training_sdpa_budgeted_bhsd(
     if let Some(out) = crate::training_attention::try_streaming(q, k, v, scale, mask.is_some())? {
         return Ok(out);
     }
-    if q.track_op() || k.track_op() || v.track_op() {
-        return with_materialized_attention(|| {
-            sdpa_budgeted_bhsd(q, k, v, scale, mask, softmax, budget)
-        });
+    if q.track_op() || k.track_op() || v.track_op() || candle_layers::op_mode::is_composable_mode()
+    {
+        return sdpa_budgeted_bhsd_materialized(q, k, v, scale, mask, softmax, budget);
     }
     sdpa_budgeted_bhsd(q, k, v, scale, mask, softmax, budget)
 }
@@ -271,1905 +300,12 @@ pub fn training_sdpa_standard_bhsd(
     )
 }
 
-/// Largest `head_dim` the dispatcher hands to the fused kernel. candle-flash-attn compiles
-/// kernels up to 512 at this rev, but the 256 ceiling is the long-standing FA2 envelope and covers
-/// every media head dim in the tree (MiniMax-H3's DiT is 128, the Qwen3-VL tower 72).
-pub const FLASH_MAX_HEAD_DIM: usize = 256;
-
-/// `true` when this build compiled the fused kernel in (`candle-gen/flash-attn`).
-pub const FLASH_ATTN_COMPILED: bool = cfg!(feature = "flash-attn");
-
-/// Why one attention call did not take the fused kernel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FlashRefusal {
-    /// The build does not enable `candle-gen/flash-attn`.
-    NotCompiled,
-    /// The tensors are not on a CUDA device.
-    NotCuda,
-    /// The CUDA device's compute capability (`None`: unreadable) is below sm_8.0 or not served by
-    /// the compiled flash fatbin.
-    UnsupportedArch(Option<u32>),
-    /// The dtype has no fused kernel (only bf16 / f16 do).
-    Dtype(DType),
-    /// The call carries an additive mask, which the fused kernel cannot express.
-    Masked,
-    /// The `head_dim` is not a multiple of 8, exceeds [`FLASH_MAX_HEAD_DIM`], or differs across
-    /// q / k / v.
-    HeadDim(usize),
-    /// Rank, batch, K/V shape or head-group mismatch.
-    Shape,
-    /// q, k and v do not share one dtype.
-    MixedDtype,
-    /// q, k and v do not live on one device.
-    MixedDevice,
-    /// A stride or extent the kernel would receive exceeds `u32::MAX` (its parameter ABI).
-    IndexOverflow,
-    /// The process-wide toggle ([`set_flash_attention_enabled`]) is off.
-    Disabled,
-    /// The caller asked for the materialized path: a `*_materialized` entry point, or a call
-    /// inside a training scope ([`with_materialized_attention`]).
-    Materialized,
-    /// An operand is on the autograd tape, and the fused kernel has no backward.
-    GradTracked,
-}
-
-/// One attention operand as [`flash_eligibility`] sees it: dtype, `[B, H, S, D]` dims and element
-/// strides.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FlashOperand<'a> {
-    /// The element type.
-    pub dtype: DType,
-    /// The `[B, H, S, D]` dims.
-    pub dims: &'a [usize],
-    /// The element strides, one per dim.
-    pub strides: &'a [usize],
-}
-
-impl<'a> FlashOperand<'a> {
-    /// The operand view of a real tensor.
-    pub fn of(t: &'a Tensor) -> Self {
-        Self {
-            dtype: t.dtype(),
-            dims: t.dims(),
-            strides: t.stride(),
-        }
-    }
-}
-
-/// The `(batch, row, head)` element strides `flash_bhsd` hands the kernel for one `[B, H, S, D]`
-/// operand: the `[B, S, H, D]` transpose's own strides when the last dim is unit-stride, else
-/// those of the contiguous copy it makes. `None` when the copy's strides overflow `usize`.
-fn kernel_strides(dims: [usize; 4], strides: &[usize]) -> Option<[usize; 3]> {
-    let [_, h, s, d] = dims;
-    match *strides {
-        [sb, sh, ss, 1] => Some([sb, ss, sh]),
-        _ => {
-            let hd = h.checked_mul(d)?;
-            Some([s.checked_mul(hd)?, hd, d])
-        }
-    }
-}
-
-/// Whether every value the kernel's `u32` parameter ABI would carry for this call fits.
-fn fits_kernel_abi(
-    q: [usize; 4],
-    k: [usize; 4],
-    q_strides: &[usize],
-    k_strides: &[usize],
-    v_strides: &[usize],
-) -> bool {
-    let fits = |x: usize| u32::try_from(x).is_ok();
-    let strides_fit =
-        |dims, strides| kernel_strides(dims, strides).is_some_and(|s| s.into_iter().all(fits));
-    let [b, h, sq, d] = q;
-    let [_, kh, sk, _] = k;
-    // The output is a fresh contiguous `[B, Sq, H, D]`: batch stride `Sq·H·D`, row `H·D`.
-    let out_batch = h.checked_mul(d).and_then(|hd| hd.checked_mul(sq));
-    // The kernel also takes the 128-rounded sequence lengths.
-    let rounded = |x: usize| x.checked_next_multiple_of(128);
-    strides_fit(q, q_strides)
-        && strides_fit(k, k_strides)
-        && strides_fit(k, v_strides)
-        && out_batch.is_some_and(fits)
-        && rounded(sq).is_some_and(fits)
-        && rounded(sk).is_some_and(fits)
-        && [b, h, kh, d].into_iter().all(fits)
-}
-
-/// The kernel one call takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AttentionKernel {
-    /// candle-flash-attn's fused FA2 forward — scores never materialize.
-    Flash,
-    /// The opt-in, lossy SageAttention-style INT8 `Q·Kᵀ` kernel (SW-6131) — scores never
-    /// materialize. Only routed inside [`with_int8_attention`] or under the job switch
-    /// ([`set_lossy_attention`], SW-6132).
-    Int8,
-    /// The opt-in, lossy Sol-Attn sparse block-routed kernel (SW-6137) — scores never
-    /// materialize. Only routed inside [`with_sol_attention`] or under the job switch
-    /// ([`set_lossy_attention`], SW-6132).
-    Sol,
-    /// The materialized, query-chunked [`sdpa_planned_bhsd`], with the reason the fused kernel was
-    /// refused.
-    Budgeted(FlashRefusal),
-}
-
-impl AttentionKernel {
-    /// A stable short name for logs.
-    pub fn name(self) -> &'static str {
-        match self {
-            AttentionKernel::Flash => "flash_attn_v2",
-            AttentionKernel::Int8 => "sage_int8_qk",
-            AttentionKernel::Sol => "sol_sparse_block",
-            AttentionKernel::Budgeted(_) => "budgeted_sdpa",
-        }
-    }
-
-    /// Whether the call takes a fused kernel (no `[.., Sq, Sk]` scores tensor): flash, INT8 or
-    /// Sol-Attn.
-    pub fn is_fused(self) -> bool {
-        !matches!(self, AttentionKernel::Budgeted(_))
-    }
-}
-
-/// The device side of [`flash_eligibility`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FlashDevice {
-    /// CPU / Metal.
-    NotCuda,
-    /// A CUDA device with its packed compute capability (`120` = sm_12.0), `None` if unreadable,
-    /// and whether [`flash_arch_supported`] accepted it.
-    Cuda {
-        compute_cap: Option<u32>,
-        supported: bool,
-    },
-}
-
-/// FlashAttention-2's architecture floor: sm_8.0 (Ampere).
-pub const FLASH_MIN_COMPUTE_CAP: u32 = 80;
-
-/// Whether the fused kernel may launch on a device of `compute_cap` given the compiled `ladder`:
-/// the capability is known, at least [`FLASH_MIN_COMPUTE_CAP`], and covered by a non-empty ladder.
-/// Pure — the unit tests drive it with synthetic ladders.
-pub fn flash_arch_supported(
-    compute_cap: Option<u32>,
-    ladder: &crate::cuda_arch::FatbinLadder,
-) -> bool {
-    match compute_cap {
-        Some(cap) => cap >= FLASH_MIN_COMPUTE_CAP && !ladder.is_empty() && ladder.covers(cap),
-        None => false,
-    }
-}
-
-/// The pure selection rule (see the module docs). `q`/`k`/`v` carry the `[B, H, S, D]` dims and
-/// strides; `device` classifies q's device and `same_device` says whether k and v share it.
-pub fn flash_eligibility(
-    compiled: bool,
-    device: FlashDevice,
-    same_device: bool,
-    q: FlashOperand<'_>,
-    k: FlashOperand<'_>,
-    v: FlashOperand<'_>,
-    masked: bool,
-) -> AttentionKernel {
-    use AttentionKernel::Budgeted;
-    if !compiled {
-        return Budgeted(FlashRefusal::NotCompiled);
-    }
-    match device {
-        FlashDevice::NotCuda => return Budgeted(FlashRefusal::NotCuda),
-        FlashDevice::Cuda {
-            compute_cap,
-            supported: false,
-        } => return Budgeted(FlashRefusal::UnsupportedArch(compute_cap)),
-        FlashDevice::Cuda { .. } => {}
-    }
-    if !matches!(q.dtype, DType::BF16 | DType::F16) {
-        return Budgeted(FlashRefusal::Dtype(q.dtype));
-    }
-    if k.dtype != q.dtype || v.dtype != q.dtype {
-        return Budgeted(FlashRefusal::MixedDtype);
-    }
-    if !same_device {
-        return Budgeted(FlashRefusal::MixedDevice);
-    }
-    if masked {
-        return Budgeted(FlashRefusal::Masked);
-    }
-    let (qdims @ [qb, qh, qs, qd], kdims @ [kb, kh, ks, kd]) = match (q.dims, k.dims) {
-        (&[a, b, c, d], &[e, f, g, h]) => ([a, b, c, d], [e, f, g, h]),
-        _ => return Budgeted(FlashRefusal::Shape),
-    };
-    if v.dims.len() != 4
-        || qb != kb
-        || k.dims != v.dims
-        || qs == 0
-        || ks == 0
-        || kh == 0
-        || qh % kh != 0
-        || [q.strides.len(), k.strides.len(), v.strides.len()] != [4; 3]
-    {
-        return Budgeted(FlashRefusal::Shape);
-    }
-    if qd != kd || qd % 8 != 0 || qd == 0 || qd > FLASH_MAX_HEAD_DIM {
-        return Budgeted(FlashRefusal::HeadDim(qd));
-    }
-    if !fits_kernel_abi(qdims, kdims, q.strides, k.strides, v.strides) {
-        return Budgeted(FlashRefusal::IndexOverflow);
-    }
-    AttentionKernel::Flash
-}
-
-/// [`flash_eligibility`] for real tensors in this build.
-pub fn select_attention_kernel(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    mask: Option<&Tensor>,
-) -> AttentionKernel {
-    flash_eligibility(
-        FLASH_ATTN_COMPILED,
-        flash_device(q.device()),
-        q.device().same_device(k.device()) && q.device().same_device(v.device()),
-        FlashOperand::of(q),
-        FlashOperand::of(k),
-        FlashOperand::of(v),
-        mask.is_some(),
-    )
-}
-
-/// Classify a real device for [`flash_eligibility`]. The compute capability is cached per GPU
-/// ordinal ([`crate::cuda_arch::device_compute_cap`]) and the baked ladder parsed once, so this is
-/// a couple of lookups per attention call. Skipped entirely when the kernel is not compiled.
-pub fn flash_device(device: &candle_core::Device) -> FlashDevice {
-    if !device.is_cuda() {
-        return FlashDevice::NotCuda;
-    }
-    if !FLASH_ATTN_COMPILED {
-        return FlashDevice::Cuda {
-            compute_cap: None,
-            supported: false,
-        };
-    }
-    static LADDER: std::sync::OnceLock<crate::cuda_arch::FatbinLadder> = std::sync::OnceLock::new();
-    let ladder = LADDER.get_or_init(crate::cuda_arch::FatbinLadder::flash_from_build);
-    let compute_cap = crate::cuda_arch::device_compute_cap(device);
-    FlashDevice::Cuda {
-        compute_cap,
-        supported: flash_arch_supported(compute_cap, ladder),
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// The opt-in INT8 QK kernel (SW-6131).
-// ---------------------------------------------------------------------------------------------
-
-pub use candle_quant_kernels::sage_attention::{KCentering, PvPrecision};
-
-/// `true` when this build compiled the INT8 QK attention kernel in (`candle-gen/cuda`; it is
-/// nvrtc-compiled at first use, so it needs no `flash-attn`).
-pub const INT8_ATTN_COMPILED: bool = cfg!(feature = "cuda");
-
-/// The INT8 kernel's compute-capability floor (packed: `80` = sm_8.0).
-pub const INT8_MIN_COMPUTE_CAP: u32 = candle_quant_kernels::sage_attention::SAGE_MIN_COMPUTE_CAP;
-
-/// Why a call inside [`with_int8_attention`] did not take the INT8 kernel (it then follows the
-/// flash rule). Counted in [`AttentionPathCounts::int8_refusals`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Int8Refusal {
-    /// The build does not enable `candle-gen/cuda`.
-    NotCompiled,
-    /// The tensors are not on a CUDA device.
-    NotCuda,
-    /// The CUDA device's compute capability (`None`: unreadable) is below [`INT8_MIN_COMPUTE_CAP`].
-    UnsupportedArch(Option<u32>),
-    /// The dtype has no INT8 kernel (bf16 / f16 run as they are, f32 at bf16).
-    Dtype(DType),
-    /// q / k / v disagree on dtype or device.
-    MixedDtypeOrDevice,
-    /// The call carries an additive mask.
-    Masked,
-    /// The head dim is above 128 (no template; narrower heads are zero-padded) or differs across
-    /// q / k / v.
-    HeadDim(usize),
-    /// Rank, batch, K/V shape, empty sequence or head-group mismatch.
-    Shape,
-    /// A padded INT8 buffer exceeds `i32::MAX` elements, or a grid extent its limit.
-    IndexOverflow,
-    /// The kernel source failed to compile or load on this device (cached by the nvrtc seam).
-    Compile,
-}
-
-/// The device side of [`int8_eligibility`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Int8Device {
-    /// CPU / Metal.
-    NotCuda,
-    /// A CUDA device with its packed compute capability (`None` if unreadable).
-    Cuda(Option<u32>),
-}
-
-/// Classify a real device for [`int8_eligibility`] (the capability is cached per ordinal).
-pub fn int8_device(device: &candle_core::Device) -> Int8Device {
-    if device.is_cuda() {
-        Int8Device::Cuda(crate::cuda_arch::device_compute_cap(device))
-    } else {
-        Int8Device::NotCuda
-    }
-}
-
-/// How a lossy kernel (INT8 / Sol-Attn) takes operands it has no native template for: an exact
-/// layout adaptation in the shared dispatch, so every provider routed through the shared helpers
-/// can opt in (SW-6132), counted in [`AttentionPathCounts::lossy_adapted`].
-///
-/// - **f32 operands** run at bf16 and the output is cast back to f32. The kernels quantize `Q·Kᵀ`
-///   to INT8 and run `P·V` at bf16 / INT8 anyway, so the bf16 operand rounding adds nothing of
-///   substance, and bf16 keeps f32's exponent range (nothing overflows).
-/// - **A head dim the kernel has no template for** (INT8: below 128 and not 64; Sol-Attn: below
-///   128) is zero-padded to the next served width and the output sliced back. Exact: zero channels
-///   add nothing to `q·k` (the INT8 kernel's Hadamard rotation over the padded width is still
-///   orthogonal and applied to Q and K alike), zero V channels only produce the sliced-off output
-///   columns, and the softmax scale stays the caller's, for the original head dim (both kernels take
-///   it explicitly).
-///
-/// Head dims above 128 are never adapted: the kernels have no wider template, and padding cannot
-/// shrink a head. Q, K and V must share the head dim to be padded (each kernel has one width for
-/// all three); a call whose value width differs keeps the materialized path. One call's plan is
-/// [`lossy_call_adapt`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct LossyOperandAdapt {
-    /// The f32 operands run at bf16 (the output is cast back to f32).
-    pub cast_f32: bool,
-    /// The head dim is zero-padded to this width (the output is sliced back).
-    pub pad_head_dim: Option<usize>,
-}
-
-impl LossyOperandAdapt {
-    /// No adaptation: the kernel takes the operands as they are.
-    pub fn is_identity(self) -> bool {
-        !self.cast_f32 && self.pad_head_dim.is_none()
-    }
-}
-
-/// The adaptation the INT8 kernel applies to `dtype` operands of head dim `head_dim`.
-pub fn int8_operand_adapt(dtype: DType, head_dim: usize) -> LossyOperandAdapt {
-    LossyOperandAdapt {
-        cast_f32: dtype == DType::F32,
-        pad_head_dim: match head_dim {
-            1..=63 => Some(64),
-            65..=127 => Some(128),
-            _ => None,
-        },
-    }
-}
-
-/// The adaptation the Sol-Attn kernel applies to `dtype` operands of head dim `head_dim`.
-pub fn sol_operand_adapt(dtype: DType, head_dim: usize) -> LossyOperandAdapt {
-    LossyOperandAdapt {
-        cast_f32: dtype == DType::F32,
-        pad_head_dim: (1..SOL_HEAD_DIM)
-            .contains(&head_dim)
-            .then_some(SOL_HEAD_DIM),
-    }
-}
-
-/// One operand's dtype and dims as the kernel sees them after `adapt`.
-fn adapted_operand(op: FlashOperand<'_>, adapt: LossyOperandAdapt) -> (DType, Vec<usize>) {
-    let dtype = if adapt.cast_f32 && op.dtype == DType::F32 {
-        DType::BF16
-    } else {
-        op.dtype
-    };
-    let dims = match (adapt.pad_head_dim, op.dims) {
-        (Some(pad), &[b, h, s, _]) => vec![b, h, s, pad],
-        _ => op.dims.to_vec(),
-    };
-    (dtype, dims)
-}
-
-/// The adaptation `kernel` (INT8 or Sol-Attn) applies to one call's `q`, `k` and `v`: the single
-/// plan both its eligibility rule ([`int8_eligibility`] / [`sol_eligibility`]) and its launch
-/// (`run_adapted`) read, so the shapes the rule judges are exactly the shapes the kernel gets.
-/// Padding needs one head width shared by Q, K and V (each kernel has one width for all three;
-/// different widths keep the original shapes, which the rule then refuses as `head_dim`); the
-/// cast needs all three at f32. The identity for every other kernel. Pure.
-pub fn lossy_call_adapt(
-    kernel: AttentionKernel,
-    q: FlashOperand<'_>,
-    k: FlashOperand<'_>,
-    v: FlashOperand<'_>,
-) -> LossyOperandAdapt {
-    let width = |o: FlashOperand<'_>| o.dims.last().copied().unwrap_or(0);
-    let head_dim = width(q);
-    let base = match kernel {
-        AttentionKernel::Int8 => int8_operand_adapt(q.dtype, head_dim),
-        AttentionKernel::Sol => sol_operand_adapt(q.dtype, head_dim),
-        _ => return LossyOperandAdapt::default(),
-    };
-    let one_width = width(k) == head_dim && width(v) == head_dim;
-    let all_f32 = [q.dtype, k.dtype, v.dtype] == [DType::F32; 3];
-    LossyOperandAdapt {
-        cast_f32: base.cast_f32 && all_f32,
-        pad_head_dim: base.pad_head_dim.filter(|_| one_width),
-    }
-}
-
-/// [`lossy_call_adapt`] for real tensors.
-fn lossy_adapt_for(
-    kernel: AttentionKernel,
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-) -> LossyOperandAdapt {
-    lossy_call_adapt(
-        kernel,
-        FlashOperand::of(q),
-        FlashOperand::of(k),
-        FlashOperand::of(v),
-    )
-}
-
-/// The head width Q, K and V do not share, if any (`k`'s, else `v`'s): a lossy kernel has one
-/// width for all three, so such a call keeps the materialized path (which multiplies the
-/// probabilities into any value width), refused as `head_dim`.
-fn unequal_head_width(
-    q: FlashOperand<'_>,
-    k: FlashOperand<'_>,
-    v: FlashOperand<'_>,
-) -> Option<usize> {
-    let width = |o: FlashOperand<'_>| o.dims.last().copied().unwrap_or(0);
-    let d = width(q);
-    [width(k), width(v)].into_iter().find(|&w| w != d)
-}
-
-/// The pure INT8 eligibility rule (the envelope of `candle_quant_kernels::sage_attention`), on the
-/// operands as [`lossy_call_adapt`] presents them to the kernel (the plan the launch uses).
-pub fn int8_eligibility(
-    compiled: bool,
-    device: Int8Device,
-    same_device: bool,
-    q: FlashOperand<'_>,
-    k: FlashOperand<'_>,
-    v: FlashOperand<'_>,
-    masked: bool,
-) -> Result<(), Int8Refusal> {
-    use candle_quant_kernels::sage_attention::{check_sage_attention, SageRefusal};
-    if !compiled {
-        return Err(Int8Refusal::NotCompiled);
-    }
-    match device {
-        Int8Device::NotCuda => return Err(Int8Refusal::NotCuda),
-        Int8Device::Cuda(cap) if cap.is_none_or(|c| c < INT8_MIN_COMPUTE_CAP) => {
-            return Err(Int8Refusal::UnsupportedArch(cap))
-        }
-        Int8Device::Cuda(_) => {}
-    }
-    if !same_device {
-        return Err(Int8Refusal::MixedDtypeOrDevice);
-    }
-    if masked {
-        return Err(Int8Refusal::Masked);
-    }
-    // The adaptation is one dtype's (f32 -> bf16): operands that disagree are refused before it.
-    if k.dtype != q.dtype || v.dtype != q.dtype {
-        return Err(Int8Refusal::MixedDtypeOrDevice);
-    }
-    if let Some(width) = unequal_head_width(q, k, v) {
-        return Err(Int8Refusal::HeadDim(width));
-    }
-    let adapt = lossy_call_adapt(AttentionKernel::Int8, q, k, v);
-    let ((qt, qd), (kt, kd), (vt, vd)) = (
-        adapted_operand(q, adapt),
-        adapted_operand(k, adapt),
-        adapted_operand(v, adapt),
-    );
-    check_sage_attention(&qd, &kd, &vd, qt, kt, vt)
-        .map(|_| ())
-        .map_err(|r| match r {
-            SageRefusal::Dtype(d) => Int8Refusal::Dtype(d),
-            SageRefusal::MixedDtype => Int8Refusal::MixedDtypeOrDevice,
-            SageRefusal::HeadDim(d) => Int8Refusal::HeadDim(d),
-            SageRefusal::Shape => Int8Refusal::Shape,
-            SageRefusal::IndexOverflow => Int8Refusal::IndexOverflow,
-        })
-}
-
-/// How an INT8-scope call runs the INT8 kernel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Int8AttentionConfig {
-    /// When K is centered (default adaptive).
-    pub k_centering: KCentering,
-    /// How `P·V` runs: [`PvPrecision::ValueDtype`] (default: P and V stay bf16/f16, only `Q·Kᵀ`
-    /// is lossy) or [`PvPrecision::Int8`] (comfy-kitchen's `qk_int_sv_i8`: INT8 V, U8 P).
-    pub pv: PvPrecision,
-}
-
-thread_local! {
-    static INT8_SCOPE: Cell<u32> = const { Cell::new(0) };
-    static INT8_CONFIG: Cell<Int8AttentionConfig> = const {
-        Cell::new(Int8AttentionConfig {
-            k_centering: KCentering::Adaptive,
-            pv: PvPrecision::ValueDtype,
-        })
-    };
-}
-
-/// Run `f` with the opt-in INT8 QK kernel requested for every shared attention helper call on this
-/// thread (the default [`Int8AttentionConfig`]). Nests, and restores on unwind. Lossy: callers opt
-/// in explicitly (an engine option), never by default.
-pub fn with_int8_attention<T>(f: impl FnOnce() -> T) -> T {
-    let _scope = enter_int8_attention(Int8AttentionConfig::default());
-    f()
-}
-
-/// [`with_int8_attention`] with an explicit configuration.
-pub fn with_int8_attention_config<T>(config: Int8AttentionConfig, f: impl FnOnce() -> T) -> T {
-    let _scope = enter_int8_attention(config);
-    f()
-}
-
-/// [`with_int8_attention`] when `on`, else `f()` unchanged.
-pub fn with_int8_attention_if<T>(on: bool, f: impl FnOnce() -> T) -> T {
-    if on {
-        with_int8_attention(f)
-    } else {
-        f()
-    }
-}
-
-/// The guard form of [`with_int8_attention_config`]: the scope lasts until the returned value
-/// drops (restoring the previous depth and configuration). Thread-bound.
-pub fn enter_int8_attention(config: Int8AttentionConfig) -> Int8AttentionScope {
-    let previous = INT8_SCOPE.replace(INT8_SCOPE.get().saturating_add(1));
-    let previous_config = INT8_CONFIG.replace(config);
-    Int8AttentionScope {
-        previous,
-        previous_config,
-        _thread_bound: std::marker::PhantomData,
-    }
-}
-
-/// An active [`enter_int8_attention`] scope on this thread.
-#[must_use = "the INT8 attention scope ends when this guard drops"]
-pub struct Int8AttentionScope {
-    previous: u32,
-    previous_config: Int8AttentionConfig,
-    _thread_bound: std::marker::PhantomData<*const ()>,
-}
-
-impl Drop for Int8AttentionScope {
-    fn drop(&mut self) {
-        INT8_SCOPE.set(self.previous);
-        INT8_CONFIG.set(self.previous_config);
-    }
-}
-
-/// Whether this thread is inside [`with_int8_attention`].
-pub fn in_int8_attention_scope() -> bool {
-    INT8_SCOPE.get() > 0
-}
-
-/// The configuration of the innermost active INT8 scope.
-pub fn int8_attention_config() -> Int8AttentionConfig {
-    INT8_CONFIG.get()
-}
-
-// ---------------------------------------------------------------------------------------------
-// The opt-in Sol-Attn sparse kernel (SW-6137).
-// ---------------------------------------------------------------------------------------------
-
-pub use candle_quant_kernels::sol_attention::{SolConfig, SolSelection, SOL_HEAD_DIM};
-
-/// `true` when this build compiled the Sol-Attn kernel in (`candle-gen/cuda`; nvrtc at first use).
-pub const SOL_ATTN_COMPILED: bool = cfg!(feature = "cuda");
-
-/// The Sol-Attn kernel's compute-capability floor (packed: `80` = sm_8.0).
-pub const SOL_MIN_COMPUTE_CAP: u32 = candle_quant_kernels::sol_attention::SOL_MIN_COMPUTE_CAP;
-
-/// Why a call inside [`with_sol_attention`] did not take the Sol-Attn kernel (it then follows the
-/// INT8 / flash rule). Counted in [`AttentionPathCounts::sol_refusals`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SolRouteRefusal {
-    /// The build does not enable `candle-gen/cuda`.
-    NotCompiled,
-    /// The tensors are not on a CUDA device.
-    NotCuda,
-    /// The CUDA device's compute capability (`None`: unreadable) is below [`SOL_MIN_COMPUTE_CAP`].
-    UnsupportedArch(Option<u32>),
-    /// The dtype has no Sol-Attn kernel (bf16 / f16 run as they are, f32 at bf16).
-    Dtype(DType),
-    /// q / k / v disagree on dtype or device.
-    MixedDtypeOrDevice,
-    /// The call carries an additive mask.
-    Masked,
-    /// The head dim is above 128 (no template; narrower heads are zero-padded) or differs across
-    /// q / k / v.
-    HeadDim(usize),
-    /// Rank, batch, K/V shape, empty sequence or grouped KV heads.
-    Shape,
-    /// `Sq != Sk` (cross attention: block routing needs one token sequence).
-    CrossAttention,
-    /// More 64-token blocks than the routed lists / top-k selection hold (8,192).
-    SequenceTooLong,
-    /// A carrier / routing buffer exceeds `i32::MAX` elements, or `B·H` its grid limit.
-    IndexOverflow,
-    /// The kernel source failed to compile or load on this device (cached by the nvrtc seam).
-    Compile,
-    /// The scope's [`SolConfig`] is invalid ([`SolConfig::validate`]).
-    Config,
-}
-
-/// The pure Sol-Attn eligibility rule (the envelope of `candle_quant_kernels::sol_attention`), on
-/// the operands as [`lossy_call_adapt`] presents them to the kernel (the plan the launch uses).
-#[allow(clippy::too_many_arguments)]
-pub fn sol_eligibility(
-    compiled: bool,
-    device: Int8Device,
-    same_device: bool,
-    q: FlashOperand<'_>,
-    k: FlashOperand<'_>,
-    v: FlashOperand<'_>,
-    masked: bool,
-    config: &SolConfig,
-) -> Result<(), SolRouteRefusal> {
-    use candle_quant_kernels::sol_attention::{check_sol_attention, SolRefusal};
-    if !compiled {
-        return Err(SolRouteRefusal::NotCompiled);
-    }
-    match device {
-        Int8Device::NotCuda => return Err(SolRouteRefusal::NotCuda),
-        Int8Device::Cuda(cap) if cap.is_none_or(|c| c < SOL_MIN_COMPUTE_CAP) => {
-            return Err(SolRouteRefusal::UnsupportedArch(cap))
-        }
-        Int8Device::Cuda(_) => {}
-    }
-    if config.validate().is_err() {
-        return Err(SolRouteRefusal::Config);
-    }
-    if !same_device {
-        return Err(SolRouteRefusal::MixedDtypeOrDevice);
-    }
-    if masked {
-        return Err(SolRouteRefusal::Masked);
-    }
-    // The adaptation is one dtype's (f32 -> bf16): operands that disagree are refused before it.
-    if k.dtype != q.dtype || v.dtype != q.dtype {
-        return Err(SolRouteRefusal::MixedDtypeOrDevice);
-    }
-    if let Some(width) = unequal_head_width(q, k, v) {
-        return Err(SolRouteRefusal::HeadDim(width));
-    }
-    let adapt = lossy_call_adapt(AttentionKernel::Sol, q, k, v);
-    let ((qt, qd), (kt, kd), (vt, vd)) = (
-        adapted_operand(q, adapt),
-        adapted_operand(k, adapt),
-        adapted_operand(v, adapt),
-    );
-    check_sol_attention(&qd, &kd, &vd, qt, kt, vt)
-        .map(|_| ())
-        .map_err(|r| match r {
-            SolRefusal::Dtype(d) => SolRouteRefusal::Dtype(d),
-            SolRefusal::MixedDtype => SolRouteRefusal::MixedDtypeOrDevice,
-            SolRefusal::HeadDim(d) => SolRouteRefusal::HeadDim(d),
-            SolRefusal::Shape => SolRouteRefusal::Shape,
-            SolRefusal::CrossAttention => SolRouteRefusal::CrossAttention,
-            SolRefusal::SequenceTooLong(_) => SolRouteRefusal::SequenceTooLong,
-            SolRefusal::IndexOverflow => SolRouteRefusal::IndexOverflow,
-        })
-}
-
-thread_local! {
-    static SOL_SCOPE: Cell<u32> = const { Cell::new(0) };
-    static SOL_CONFIG: Cell<SolConfig> = const { Cell::new(SolConfig::top_k(1.0)) };
-}
-
-/// Run `f` with the opt-in Sol-Attn kernel requested, with `config`, for every shared attention
-/// helper call on this thread. Nests (the innermost configuration applies) and restores on unwind.
-/// Lossy: callers opt in explicitly (an engine option), never by default.
-pub fn with_sol_attention<T>(config: SolConfig, f: impl FnOnce() -> T) -> T {
-    let _scope = enter_sol_attention(config);
-    f()
-}
-
-/// The guard form of [`with_sol_attention`]: the scope lasts until the returned value drops
-/// (restoring the previous depth and configuration). Thread-bound.
-pub fn enter_sol_attention(config: SolConfig) -> SolAttentionScope {
-    let previous = SOL_SCOPE.replace(SOL_SCOPE.get().saturating_add(1));
-    let previous_config = SOL_CONFIG.replace(config);
-    SolAttentionScope {
-        previous,
-        previous_config,
-        _thread_bound: std::marker::PhantomData,
-    }
-}
-
-/// An active [`enter_sol_attention`] scope on this thread.
-#[must_use = "the Sol-Attn scope ends when this guard drops"]
-pub struct SolAttentionScope {
-    previous: u32,
-    previous_config: SolConfig,
-    _thread_bound: std::marker::PhantomData<*const ()>,
-}
-
-impl Drop for SolAttentionScope {
-    fn drop(&mut self) {
-        SOL_SCOPE.set(self.previous);
-        SOL_CONFIG.set(self.previous_config);
-    }
-}
-
-/// Whether this thread is inside [`with_sol_attention`].
-pub fn in_sol_attention_scope() -> bool {
-    SOL_SCOPE.get() > 0
-}
-
-/// The configuration of the innermost active Sol-Attn scope.
-pub fn sol_attention_config() -> SolConfig {
-    SOL_CONFIG.get()
-}
-
-// ---------------------------------------------------------------------------------------------
-// The shared, job-scoped lossy-attention opt-ins (SW-6132).
-// ---------------------------------------------------------------------------------------------
-
-/// The job-level lossy-attention opt-ins every Candle media provider that routes attention through
-/// the shared helpers honours (SW-6132): the INT8 QK kernel and the Sol-Attn sparse kernel, each
-/// `None` (off) by default. Set for a whole job with [`set_lossy_attention`], the opt-in twin of
-/// [`set_flash_attention_enabled`]: process-wide and read per attention call, so the product worker
-/// (one job at a time per GPU process) sets it at job start and resets it at job end, for any model.
-///
-/// Lossy (epic E2): neither is ever a default. Inside the opt-in, a call either kernel cannot serve
-/// (a mask, a head dim, a dtype, the device's compute capability, an autograd/training call, a
-/// cross-attention for Sol-Attn) keeps FlashAttention / the budgeted path and the reason is counted
-/// in [`AttentionPathCounts::int8_refusals`] / [`AttentionPathCounts::sol_refusals`] — never silent.
-/// A thread-scoped engine option ([`enter_int8_attention`] — Krea's `int8_attention`;
-/// [`enter_sol_attention`] — Wan's `sol_attention`) takes precedence over the job switch for the
-/// calls inside it.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct LossyAttentionOptIns {
-    /// The INT8 QK kernel with this configuration (`P·V` mode, K centering).
-    pub int8: Option<Int8AttentionConfig>,
-    /// The Sol-Attn sparse kernel with this configuration (validated by [`set_lossy_attention`]).
-    pub sol: Option<SolConfig>,
-}
-
-impl LossyAttentionOptIns {
-    /// Neither opt-in: the default, exact routing.
-    pub const OFF: Self = Self {
-        int8: None,
-        sol: None,
-    };
-
-    /// Whether any lossy kernel is requested.
-    pub fn any(&self) -> bool {
-        self.int8.is_some() || self.sol.is_some()
-    }
-
-    /// Why this selection cannot be set: an invalid [`SolConfig`].
-    pub fn validate(&self) -> Result<(), LossyAttentionRefusal> {
-        match self.sol.map(|c| c.validate()) {
-            Some(Err(reason)) => Err(LossyAttentionRefusal::InvalidSolConfig(reason)),
-            _ => Ok(()),
-        }
-    }
-}
-
-/// Why a lossy-attention opt-in was refused before any attention call ran.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LossyAttentionRefusal {
-    /// The Sol-Attn configuration is invalid (the reason from `SolConfig::validate`).
-    InvalidSolConfig(&'static str),
-}
-
-impl std::fmt::Display for LossyAttentionRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            LossyAttentionRefusal::InvalidSolConfig(reason) => {
-                write!(f, "invalid sol_attention configuration: {reason}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for LossyAttentionRefusal {}
-
-/// Fast path: whether the job switch carries any opt-in (one relaxed load per call when off).
-static LOSSY_ATTENTION_SET: AtomicBool = AtomicBool::new(false);
-static LOSSY_ATTENTION: std::sync::RwLock<LossyAttentionOptIns> =
-    std::sync::RwLock::new(LossyAttentionOptIns::OFF);
-
-/// Set the job-level lossy-attention opt-ins for every subsequent shared-helper attention call in
-/// this process ([`LossyAttentionOptIns`]; default [`LossyAttentionOptIns::OFF`]). An invalid
-/// selection is refused and leaves the switch unchanged. Read per call: flipping it between jobs
-/// takes effect at the next attention call, with no pipeline reload.
-pub fn set_lossy_attention(opt_ins: LossyAttentionOptIns) -> Result<(), LossyAttentionRefusal> {
-    opt_ins.validate()?;
-    let mut slot = LOSSY_ATTENTION
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *slot = opt_ins;
-    LOSSY_ATTENTION_SET.store(opt_ins.any(), Ordering::Release);
-    Ok(())
-}
-
-/// The job-level lossy-attention opt-ins currently set ([`set_lossy_attention`]).
-pub fn lossy_attention() -> LossyAttentionOptIns {
-    if !LOSSY_ATTENTION_SET.load(Ordering::Acquire) {
-        return LossyAttentionOptIns::OFF;
-    }
-    *LOSSY_ATTENTION
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// The precedence rule of the opt-ins in force for one call: each kernel's active thread scope
-/// (`int8_scope` / `sol_scope`, an engine option such as Krea's `int8_attention`) wins over the job
-/// switch (`job`, [`set_lossy_attention`]); with neither, that kernel is off. Pure.
-pub fn requested_opt_ins(
-    int8_scope: Option<Int8AttentionConfig>,
-    sol_scope: Option<SolConfig>,
-    job: LossyAttentionOptIns,
-) -> LossyAttentionOptIns {
-    LossyAttentionOptIns {
-        int8: int8_scope.or(job.int8),
-        sol: sol_scope.or(job.sol),
-    }
-}
-
-/// [`requested_opt_ins`] for this thread right now.
-pub fn requested_lossy_attention() -> LossyAttentionOptIns {
-    requested_opt_ins(
-        in_int8_attention_scope().then(int8_attention_config),
-        in_sol_attention_scope().then(sol_attention_config),
-        lossy_attention(),
-    )
-}
-// ---------------------------------------------------------------------------------------------
-// The process-wide toggle (SW-6130 E3).
-// ---------------------------------------------------------------------------------------------
-
-static FLASH_ATTENTION_ENABLED: AtomicBool = AtomicBool::new(true);
-
-/// Enable or disable the fused attention kernel for every subsequent call in this process (the
-/// one toggle; default **on**). Off, every shared helper takes the materialized path and counts
-/// [`FlashRefusal::Disabled`]. It has no effect on a build without `candle-gen/flash-attn`.
-///
-/// Read per call, so flipping it between requests takes effect at the next attention call — no
-/// pipeline reload. The SDXL `set_flash_attn` and Z-Image `set_accel_attn` knobs are thin wrappers
-/// over this one switch.
-pub fn set_flash_attention_enabled(on: bool) {
-    FLASH_ATTENTION_ENABLED.store(on, Ordering::Relaxed);
-}
-
-/// Whether the fused attention kernel is currently allowed ([`set_flash_attention_enabled`]).
-pub fn flash_attention_enabled() -> bool {
-    FLASH_ATTENTION_ENABLED.load(Ordering::Relaxed)
-}
-
-// ---------------------------------------------------------------------------------------------
-// The training scope (SW-6130 E2/E5).
-// ---------------------------------------------------------------------------------------------
-
-thread_local! {
-    static MATERIALIZED_SCOPE: Cell<u32> = const { Cell::new(0) };
-}
-
-/// Run `f` with every shared attention helper on this thread forced onto the materialized path
-/// (counted as [`FlashRefusal::Materialized`]). Nests, and restores on unwind.
-///
-/// The autograd check ([`Tensor::track_op`]) alone cannot see a training forward that runs on
-/// *detached* operands and recomputes later under the tape — the gradient-checkpoint stash forward,
-/// a tape fold, a custom-backward reference owner. The shared training-job scope
-/// (`train::policy::with_job_policy`) and the checkpointed backward driver enter this scope, so a
-/// training step is the materialized path it always was, bit for bit.
-pub fn with_materialized_attention<T>(f: impl FnOnce() -> T) -> T {
-    let _scope = enter_materialized_attention();
-    f()
-}
-
-/// The guard form of [`with_materialized_attention`]: the scope lasts until the returned value
-/// drops (nesting, and unwinding, restore the previous depth). Thread-bound, so not `Send`. For a
-/// test or harness that pins a whole body to the materialized path.
-pub fn enter_materialized_attention() -> MaterializedAttentionScope {
-    let previous = MATERIALIZED_SCOPE.replace(MATERIALIZED_SCOPE.get().saturating_add(1));
-    MaterializedAttentionScope {
-        previous,
-        _thread_bound: std::marker::PhantomData,
-    }
-}
-
-/// An active [`enter_materialized_attention`] scope on this thread.
-#[must_use = "the materialized-attention scope ends when this guard drops"]
-pub struct MaterializedAttentionScope {
-    previous: u32,
-    _thread_bound: std::marker::PhantomData<*const ()>,
-}
-
-impl Drop for MaterializedAttentionScope {
-    fn drop(&mut self) {
-        MATERIALIZED_SCOPE.set(self.previous);
-    }
-}
-
-/// Whether this thread is inside [`with_materialized_attention`].
-pub fn in_materialized_attention_scope() -> bool {
-    MATERIALIZED_SCOPE.get() > 0
-}
-
-// ---------------------------------------------------------------------------------------------
-// The router (SW-6130 E1).
-// ---------------------------------------------------------------------------------------------
-
-/// The per-call inputs of the router that are not properties of the operands' shapes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FlashGate {
-    /// The caller asked for the materialized path (a `*_materialized` entry point or a training
-    /// scope).
-    pub materialized: bool,
-    /// The process-wide toggle ([`flash_attention_enabled`]).
-    pub enabled: bool,
-    /// Some operand is on the autograd tape.
-    pub grad_tracked: bool,
-}
-
-/// The pure front half of the router: the refusal that applies before any operand inspection, or
-/// `None` when the call may go on to [`flash_eligibility`]. The order is the module-level rule's.
-pub fn flash_gate_refusal(gate: FlashGate, compiled: bool) -> Option<FlashRefusal> {
-    if gate.materialized {
-        Some(FlashRefusal::Materialized)
-    } else if !compiled {
-        Some(FlashRefusal::NotCompiled)
-    } else if !gate.enabled {
-        Some(FlashRefusal::Disabled)
-    } else if gate.grad_tracked {
-        Some(FlashRefusal::GradTracked)
-    } else {
-        None
-    }
-}
-
-/// The full pure router: [`flash_gate_refusal`], then [`flash_eligibility`].
-#[allow(clippy::too_many_arguments)]
-pub fn flash_route(
-    gate: FlashGate,
-    compiled: bool,
-    device: FlashDevice,
-    same_device: bool,
-    q: FlashOperand<'_>,
-    k: FlashOperand<'_>,
-    v: FlashOperand<'_>,
-    masked: bool,
-) -> AttentionKernel {
-    match flash_gate_refusal(gate, compiled) {
-        Some(refusal) => AttentionKernel::Budgeted(refusal),
-        None => flash_eligibility(compiled, device, same_device, q, k, v, masked),
-    }
-}
-
-/// The kernel a flash-eligible shared helper takes for these `[B, H, S, D]` operands right now:
-/// [`flash_route`] for real tensors, the toggle, the training scope and the autograd state. Pure
-/// with respect to the counters — the helpers count; callers that only need to *know* the route
-/// (MiniMax-H3's execution receipt) may call this freely. Inside an INT8 scope the answer already
-/// accounts for an INT8 kernel that failed to compile on the device (the seam caches the outcome).
-pub fn route_attention_kernel(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    mask: Option<&Tensor>,
-) -> AttentionKernel {
-    route_ready(q, k, v, mask).0
-}
-
-/// The pure INT8 front of the router: inside an INT8 scope, a call that passed the shared
-/// materialized / autograd gate is offered to the INT8 kernel first. `None` = not requested (or the
-/// gate refused, which the flash rule then reports).
-pub fn int8_route(
-    requested: bool,
-    gate: FlashGate,
-    eligibility: impl FnOnce() -> Result<(), Int8Refusal>,
-) -> Option<Result<(), Int8Refusal>> {
-    opt_in_route(requested, gate, eligibility)
-}
-
-/// The pure Sol-Attn front of the router, ahead of the INT8 one: inside a Sol-Attn scope, a call
-/// that passed the shared materialized / autograd gate is offered to the Sol-Attn kernel first.
-/// `None` = not requested (or the gate refused: training never reaches it, E9).
-pub fn sol_route(
-    requested: bool,
-    gate: FlashGate,
-    eligibility: impl FnOnce() -> Result<(), SolRouteRefusal>,
-) -> Option<Result<(), SolRouteRefusal>> {
-    opt_in_route(requested, gate, eligibility)
-}
-
-/// An opt-in (lossy) kernel is offered only when its scope asks and the shared gate passed; the
-/// flash toggle does not gate it (its scope is its own switch).
-fn opt_in_route<R>(
-    requested: bool,
-    gate: FlashGate,
-    eligibility: impl FnOnce() -> Result<(), R>,
-) -> Option<Result<(), R>> {
-    (requested && !gate.materialized && !gate.grad_tracked).then(eligibility)
-}
-
-/// Why the opt-in kernels a call's scopes requested did not take it (side tallies; the call itself
-/// is counted under the kernel it did take).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct OptInRefusals {
-    /// The INT8 scope's refusal.
-    pub(crate) int8: Option<Int8Refusal>,
-    /// The Sol-Attn scope's refusal.
-    pub(crate) sol: Option<SolRouteRefusal>,
-}
-
-/// [`route_attention_kernel`] plus, for an opt-in-scope call that fell through to the next rule,
-/// the opt-in refusal reasons. Sol-Attn is offered first, then INT8, then the flash rule.
-fn route_attention(
-    requested: LossyAttentionOptIns,
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    mask: Option<&Tensor>,
-) -> (AttentionKernel, OptInRefusals) {
-    let gate = FlashGate {
-        materialized: in_materialized_attention_scope(),
-        enabled: flash_attention_enabled(),
-        grad_tracked: q.track_op() || k.track_op() || v.track_op(),
-    };
-    let same_device = || q.device().same_device(k.device()) && q.device().same_device(v.device());
-    let mut refusals = OptInRefusals::default();
-    let sol = sol_route(requested.sol.is_some(), gate, || {
-        sol_eligibility(
-            SOL_ATTN_COMPILED,
-            int8_device(q.device()),
-            same_device(),
-            FlashOperand::of(q),
-            FlashOperand::of(k),
-            FlashOperand::of(v),
-            mask.is_some(),
-            requested.sol.as_ref().expect("sol requested"),
-        )
-    });
-    match sol {
-        Some(Ok(())) => return (AttentionKernel::Sol, refusals),
-        Some(Err(refusal)) => refusals.sol = Some(refusal),
-        None => {}
-    }
-    let int8 = int8_route(requested.int8.is_some(), gate, || {
-        int8_eligibility(
-            INT8_ATTN_COMPILED,
-            int8_device(q.device()),
-            same_device(),
-            FlashOperand::of(q),
-            FlashOperand::of(k),
-            FlashOperand::of(v),
-            mask.is_some(),
-        )
-    });
-    match int8 {
-        Some(Ok(())) => return (AttentionKernel::Int8, refusals),
-        Some(Err(refusal)) => refusals.int8 = Some(refusal),
-        None => {}
-    }
-    let kernel = match flash_gate_refusal(gate, FLASH_ATTN_COMPILED) {
-        Some(refusal) => AttentionKernel::Budgeted(refusal),
-        // The device classification only runs once the cheap gate passed.
-        None => select_attention_kernel(q, k, v, mask),
-    };
-    (kernel, refusals)
-}
-
-/// Which flash-eligible helper a call came through: the category the `GradTracked` leak warning is
-/// throttled by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AttentionSite {
-    BudgetedBhsd = 0,
-    PlannedBhsd = 1,
-    BudgetedFlat = 2,
-    PlannedFlat = 3,
-}
-
-const ATTENTION_SITES: usize = 4;
-static GRAD_TRACKED_WARNED: [AtomicBool; ATTENTION_SITES] =
-    [const { AtomicBool::new(false) }; ATTENTION_SITES];
-
-/// Whether this `GradTracked` refusal is the first for `site` in the process (then the caller
-/// warns). One relaxed load once a site has warned.
-fn first_grad_tracked_refusal(site: AttentionSite) -> bool {
-    let flag = &GRAD_TRACKED_WARNED[site as usize];
-    !flag.load(Ordering::Relaxed) && !flag.swap(true, Ordering::Relaxed)
-}
-
-/// A `GradTracked` refusal outside a training scope means an inference path leaked autograd-tracked
-/// tensors (a `Var` built at inference, an un-detached adapter) and silently lost the fused kernel.
-#[cold]
-fn warn_grad_tracked(site: AttentionSite, caller: &'static std::panic::Location<'static>) {
-    tracing::warn!(
-        target: "candle_gen::fused_attention",
-        ?site,
-        %caller,
-        "attention operands are on the autograd tape outside a training scope: the call takes the \
-         materialized path instead of FlashAttention-2 (counted as grad_tracked). Detach inference \
-         tensors, or pin a training call with with_materialized_attention. Warned once per helper \
-         kind per process."
-    );
-}
-
-/// A fused kernel a helper call takes ([`AttentionKernel::is_fused`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum FusedKernel {
-    Flash,
-    Int8(Int8AttentionConfig),
-    Sol(SolConfig),
-}
-
-impl FusedKernel {
-    /// The fused kernel `kernel` names (`None` for the materialized path), with the INT8 / Sol-Attn
-    /// configuration the call was routed under (`requested`, from [`route_ready`]).
-    pub(crate) fn of(kernel: AttentionKernel, requested: &LossyAttentionOptIns) -> Option<Self> {
-        match kernel {
-            AttentionKernel::Flash => Some(FusedKernel::Flash),
-            AttentionKernel::Int8 => Some(FusedKernel::Int8(requested.int8.unwrap_or_default())),
-            AttentionKernel::Sol => requested.sol.map(FusedKernel::Sol),
-            AttentionKernel::Budgeted(_) => None,
-        }
-    }
-}
-
-/// Whether the Sol-Attn kernel source compiles and loads on `device` (cached per device by the
-/// nvrtc seam, failure included).
-#[cfg(feature = "cuda")]
-fn sol_kernel_ready(device: &candle_core::Device) -> bool {
-    match device {
-        candle_core::Device::Cuda(dev) => candle_quant_kernels::sol_attention::SOURCE
-            .compiled(dev)
-            .is_ok(),
-        _ => false,
-    }
-}
-
-#[cfg(not(feature = "cuda"))]
-fn sol_kernel_ready(_device: &candle_core::Device) -> bool {
-    false
-}
-
-/// Whether the INT8 kernel source compiles and loads on `device` (the nvrtc seam caches the
-/// outcome per device, failure included, so this is a lookup after the first call).
-#[cfg(feature = "cuda")]
-fn int8_kernel_ready(device: &candle_core::Device) -> bool {
-    match device {
-        candle_core::Device::Cuda(dev) => candle_quant_kernels::sage_attention::SOURCE
-            .compiled(dev)
-            .is_ok(),
-        _ => false,
-    }
-}
-
-#[cfg(not(feature = "cuda"))]
-fn int8_kernel_ready(_device: &candle_core::Device) -> bool {
-    false
-}
-
-/// Route one call (without counting): the kernel, the opt-in refusals when an opt-in call fell
-/// through, and the opt-ins it was routed under ([`requested_lossy_attention`]: the thread scope's,
-/// else the job switch's — read once, so the launch uses the configuration the route checked). A
-/// routed Sol-Attn / INT8 call whose kernel failed to compile on the device re-routes by the next
-/// rule, refused as [`SolRouteRefusal::Compile`] / [`Int8Refusal::Compile`].
-pub(crate) fn route_ready(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    mask: Option<&Tensor>,
-) -> (AttentionKernel, OptInRefusals, LossyAttentionOptIns) {
-    let requested = requested_lossy_attention();
-    let mut tried = requested;
-    let mut compile = OptInRefusals::default();
-    loop {
-        let (kernel, mut refusals) = route_attention(tried, q, k, v, mask);
-        refusals.sol = refusals.sol.or(compile.sol);
-        refusals.int8 = refusals.int8.or(compile.int8);
-        match kernel {
-            AttentionKernel::Sol if !sol_kernel_ready(q.device()) => {
-                tried.sol = None;
-                compile.sol = Some(SolRouteRefusal::Compile);
-            }
-            AttentionKernel::Int8 if !int8_kernel_ready(q.device()) => {
-                tried.int8 = None;
-                compile.int8 = Some(Int8Refusal::Compile);
-            }
-            _ => return (kernel, refusals, requested),
-        }
-    }
-}
-
-/// Count one routed call: its path, the operand adaptation a lossy kernel applies to it
-/// ([`lossy_call_adapt`]), and its opt-in refusals if any.
-pub(crate) fn record_route(
-    kernel: AttentionKernel,
-    refusals: OptInRefusals,
-    (q, k, v): (&Tensor, &Tensor, &Tensor),
-) {
-    record_attention_path(kernel);
-    record_lossy_adapt(lossy_adapt_for(kernel, q, k, v));
-    if let Some(refusal) = refusals.int8 {
-        record_int8_refusal(refusal);
-    }
-    if let Some(refusal) = refusals.sol {
-        record_sol_refusal(refusal);
-    }
-}
-
-/// Route one helper call and count it: the fused kernel to take, or `None` for the materialized
-/// path.
-#[track_caller]
-pub(crate) fn take_fused(
-    site: AttentionSite,
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    mask: Option<&Tensor>,
-) -> Option<FusedKernel> {
-    let (kernel, refusals, requested) = route_ready(q, k, v, mask);
-    record_route(kernel, refusals, (q, k, v));
-    // `GradTracked` is only reachable outside a materialized (training) scope: the gate refuses
-    // `Materialized` first.
-    if kernel == AttentionKernel::Budgeted(FlashRefusal::GradTracked)
-        && first_grad_tracked_refusal(site)
-    {
-        warn_grad_tracked(site, std::panic::Location::caller());
-    }
-    FusedKernel::of(kernel, &requested)
-}
-
-/// The fused forward of `kernel` over `[B, H, S, D]` operands: the contiguous `[B, H, Sq, D]`
-/// output.
-pub(crate) fn fused_bhsd(
-    kernel: FusedKernel,
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    scale: f64,
-) -> candle_core::Result<Tensor> {
-    match kernel {
-        FusedKernel::Flash => flash_bhsd(q, k, v, scale),
-        FusedKernel::Int8(config) => {
-            capture_int8_call(q, k, v, scale);
-            let adapt = lossy_adapt_for(AttentionKernel::Int8, q, k, v);
-            run_adapted(adapt, q, k, v, |q, k, v| int8_bhsd(q, k, v, scale, config))
-        }
-        FusedKernel::Sol(config) => {
-            capture_int8_call(q, k, v, scale);
-            let adapt = lossy_adapt_for(AttentionKernel::Sol, q, k, v);
-            run_adapted(adapt, q, k, v, |q, k, v| sol_bhsd(q, k, v, scale, &config))
-        }
-    }
-}
-
-/// Run a lossy kernel `f` over the operands as `adapt` presents them (bf16 for f32, the head dim
-/// zero-padded), then undo the adaptation on its output: the contiguous `[B, H, Sq, D]` result in
-/// the operands' dtype. The softmax scale `f` closes over is the caller's, for the original head
-/// dim.
-fn run_adapted(
-    adapt: LossyOperandAdapt,
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    f: impl FnOnce(&Tensor, &Tensor, &Tensor) -> candle_core::Result<Tensor>,
-) -> candle_core::Result<Tensor> {
-    if adapt.is_identity() {
-        return f(q, k, v);
-    }
-    let d = q.dim(candle_core::D::Minus1)?;
-    let cast = adapt.cast_f32 && q.dtype() == DType::F32;
-    let prep = |t: &Tensor| -> candle_core::Result<Tensor> {
-        // `lossy_call_adapt` pads only when Q, K and V share one width; anything else here is a
-        // routing bug, never a silent mis-shape.
-        if adapt.pad_head_dim.is_some() && t.dim(candle_core::D::Minus1)? != d {
-            candle_core::bail!(
-                "lossy attention: a padded call needs one head width for q, k and v"
-            );
-        }
-        let t = if cast {
-            t.to_dtype(DType::BF16)?
-        } else {
-            t.clone()
-        };
-        match adapt.pad_head_dim {
-            Some(pad) if pad > d => t.pad_with_zeros(candle_core::D::Minus1, 0, pad - d),
-            _ => Ok(t),
-        }
-    };
-    let out = f(&prep(q)?, &prep(k)?, &prep(v)?)?;
-    let out = if adapt.pad_head_dim.is_some() {
-        out.narrow(candle_core::D::Minus1, 0, d)?
-    } else {
-        out
-    };
-    if cast {
-        out.to_dtype(DType::F32)
-    } else {
-        out.contiguous()
-    }
-}
-
-/// The Sol-Attn forward (`candle_quant_kernels::sol_attention`).
-#[cfg(feature = "cuda")]
-pub(crate) fn sol_bhsd(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    scale: f64,
-    config: &SolConfig,
-) -> candle_core::Result<Tensor> {
-    candle_quant_kernels::sol_attention::sol_attention(q, k, v, scale, config)
-}
-
-#[cfg(not(feature = "cuda"))]
-pub(crate) fn sol_bhsd(
-    _q: &Tensor,
-    _k: &Tensor,
-    _v: &Tensor,
-    _scale: f64,
-    _config: &SolConfig,
-) -> candle_core::Result<Tensor> {
-    // Unreachable: `sol_eligibility` refuses with `NotCompiled` first.
-    candle_core::bail!("candle-gen: the Sol-Attn kernel is not compiled into this build")
-}
-
-/// The operands of one opt-in-routed (INT8 or Sol-Attn) call, kept by
-/// [`arm_int8_operand_capture`] for evidence: the real-weights tests replay a production call's
-/// Q/K/V against the f32 reference.
-#[derive(Debug, Clone)]
-pub struct CapturedAttention {
-    /// `[B, H, Sq, D]`.
-    pub q: Tensor,
-    /// `[B, HK, Sk, D]`.
-    pub k: Tensor,
-    /// `[B, HK, Sk, D]`.
-    pub v: Tensor,
-    /// The softmax scale.
-    pub scale: f64,
-}
-
-/// Calls to skip before the capture (`u64::MAX` = disarmed).
-static INT8_CAPTURE_SKIP: AtomicU64 = AtomicU64::new(u64::MAX);
-static INT8_CAPTURED: std::sync::Mutex<Option<CapturedAttention>> = std::sync::Mutex::new(None);
-
-/// Arm a one-shot capture of the operands of the INT8-routed call that follows `skip` more such
-/// calls in this process (evidence tooling; disarmed by default, when it costs one relaxed load
-/// per INT8 call). The tensors are kept by reference (no copy) until [`take_int8_operand_capture`].
-pub fn arm_int8_operand_capture(skip: u64) {
-    if let Ok(mut slot) = INT8_CAPTURED.lock() {
-        *slot = None;
-    }
-    INT8_CAPTURE_SKIP.store(skip, Ordering::Relaxed);
-}
-
-/// The captured operands, if the armed call has run (disarms).
-pub fn take_int8_operand_capture() -> Option<CapturedAttention> {
-    INT8_CAPTURE_SKIP.store(u64::MAX, Ordering::Relaxed);
-    INT8_CAPTURED.lock().ok().and_then(|mut slot| slot.take())
-}
-
-fn capture_int8_call(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64) {
-    let skip = INT8_CAPTURE_SKIP.load(Ordering::Relaxed);
-    if skip == u64::MAX {
-        return;
-    }
-    if skip > 0 {
-        // A racing call may decrement past the armed one: evidence tooling, single-threaded use.
-        INT8_CAPTURE_SKIP.store(skip - 1, Ordering::Relaxed);
-        return;
-    }
-    INT8_CAPTURE_SKIP.store(u64::MAX, Ordering::Relaxed);
-    if let Ok(mut slot) = INT8_CAPTURED.lock() {
-        *slot = Some(CapturedAttention {
-            q: q.clone(),
-            k: k.clone(),
-            v: v.clone(),
-            scale,
-        });
-    }
-}
-
-/// The INT8 forward (`candle_quant_kernels::sage_attention`).
-#[cfg(feature = "cuda")]
-pub(crate) fn int8_bhsd(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    scale: f64,
-    config: Int8AttentionConfig,
-) -> candle_core::Result<Tensor> {
-    candle_quant_kernels::sage_attention::sage_attention(
-        q,
-        k,
-        v,
-        scale,
-        config.k_centering,
-        config.pv,
-    )
-}
-
-#[cfg(not(feature = "cuda"))]
-pub(crate) fn int8_bhsd(
-    _q: &Tensor,
-    _k: &Tensor,
-    _v: &Tensor,
-    _scale: f64,
-    _config: Int8AttentionConfig,
-) -> candle_core::Result<Tensor> {
-    // Unreachable: `int8_eligibility` refuses with `NotCompiled` first.
-    candle_core::bail!("candle-gen: the INT8 attention kernel is not compiled into this build")
-}
-
-/// Count one explicitly materialized helper call.
-pub(crate) fn record_materialized_call() {
-    record_attention_path(AttentionKernel::Budgeted(FlashRefusal::Materialized));
-}
-
-// ---------------------------------------------------------------------------------------------
-// The path counters (SW-6130 E4).
-// ---------------------------------------------------------------------------------------------
-
-/// Process-wide count of shared-helper attention calls by the path they took: a fused kernel
-/// (flash, INT8 or Sol-Attn), or the budgeted path with the reason the fused kernel was refused —
-/// each call in exactly one of those fields. A cheap `Copy` snapshot — read it with
-/// [`attention_path_counts`], or drain it per job with [`take_attention_path_counts`].
-///
-/// [`Self::int8_refusals`] and [`Self::sol_refusals`] are side tallies, not paths: for an opt-in
-/// scope call that did not take its kernel, why (the call itself is counted under the kernel it
-/// did take, or a budgeted reason).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct AttentionPathCounts {
-    /// Calls that ran the FlashAttention-2 kernel.
-    pub flash: u64,
-    /// Calls that ran the opt-in INT8 QK kernel (SW-6131).
-    pub int8: u64,
-    /// Budgeted: the build does not compile the kernel.
-    pub not_compiled: u64,
-    /// Budgeted: the operands are not on a CUDA device.
-    pub not_cuda: u64,
-    /// Budgeted: the CUDA device's compute capability is not served.
-    pub unsupported_arch: u64,
-    /// Budgeted: the dtype has no fused kernel (only bf16 / f16 do).
-    pub dtype: u64,
-    /// Budgeted: q / k / v disagree on dtype or device.
-    pub mixed_dtype_or_device: u64,
-    /// Budgeted: the call carries an additive mask.
-    pub masked: u64,
-    /// Budgeted: rank, batch, K/V shape or head-group mismatch.
-    pub shape: u64,
-    /// Budgeted: the head dim is unsupported.
-    pub head_dim: u64,
-    /// Budgeted: a stride or extent exceeds the kernel's `u32` ABI.
-    pub index_overflow: u64,
-    /// Budgeted: the process-wide toggle is off.
-    pub disabled: u64,
-    /// Budgeted: an operand is on the autograd tape.
-    pub grad_tracked: u64,
-    /// Budgeted: the caller asked for the materialized path.
-    pub materialized: u64,
-    /// INT8-scope calls that did not take the INT8 kernel, by reason.
-    pub int8_refusals: Int8RefusalCounts,
-    /// Calls that ran the opt-in Sol-Attn sparse kernel (SW-6137).
-    pub sol: u64,
-    /// Sol-Attn-scope calls that did not take the Sol-Attn kernel, by reason.
-    pub sol_refusals: SolRefusalCounts,
-    /// INT8 / Sol-Attn calls whose operands the shared dispatch adapted ([`LossyOperandAdapt`]):
-    /// a side tally of the `int8` / `sol` calls, by adaptation (one call may count under both).
-    pub lossy_adapted: LossyAdaptCounts,
-}
-
-/// Per-adaptation count of the INT8 / Sol-Attn calls the shared dispatch adapted
-/// ([`LossyOperandAdapt`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct LossyAdaptCounts {
-    /// f32 operands run at bf16, the output cast back.
-    pub f32_cast: u64,
-    /// The head dim zero-padded to the kernel's width, the output sliced back.
-    pub head_pad: u64,
-}
-
-/// Per-reason count of Sol-Attn-scope calls that fell through to the INT8 / flash rule
-/// ([`SolRouteRefusal`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SolRefusalCounts {
-    /// The build does not compile the kernel.
-    pub not_compiled: u64,
-    /// The operands are not on a CUDA device.
-    pub not_cuda: u64,
-    /// The device is below sm_8.0 or its capability is unreadable.
-    pub unsupported_arch: u64,
-    /// Not bf16 / f16.
-    pub dtype: u64,
-    /// q / k / v disagree on dtype or device.
-    pub mixed_dtype_or_device: u64,
-    /// An additive mask.
-    pub masked: u64,
-    /// The head dim is above 128 or differs across q / k / v.
-    pub head_dim: u64,
-    /// Rank, batch, K/V shape or grouped KV heads.
-    pub shape: u64,
-    /// `Sq != Sk` (cross attention).
-    pub cross_attention: u64,
-    /// More than 8,192 64-token blocks.
-    pub sequence_too_long: u64,
-    /// A buffer or grid extent past its limit.
-    pub index_overflow: u64,
-    /// The kernel failed to compile or load on the device.
-    pub compile: u64,
-    /// The scope's configuration is invalid.
-    pub config: u64,
-}
-
-impl SolRefusalCounts {
-    /// Every refused Sol-Attn-scope call.
-    pub fn total(&self) -> u64 {
-        self.not_compiled
-            + self.not_cuda
-            + self.unsupported_arch
-            + self.dtype
-            + self.mixed_dtype_or_device
-            + self.masked
-            + self.head_dim
-            + self.shape
-            + self.cross_attention
-            + self.sequence_too_long
-            + self.index_overflow
-            + self.compile
-            + self.config
-    }
-}
-
-/// Per-reason count of INT8-scope calls that fell through to the flash rule ([`Int8Refusal`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Int8RefusalCounts {
-    /// The build does not compile the kernel.
-    pub not_compiled: u64,
-    /// The operands are not on a CUDA device.
-    pub not_cuda: u64,
-    /// The device is below sm_8.0 or its capability is unreadable.
-    pub unsupported_arch: u64,
-    /// Not bf16 / f16.
-    pub dtype: u64,
-    /// q / k / v disagree on dtype or device.
-    pub mixed_dtype_or_device: u64,
-    /// An additive mask.
-    pub masked: u64,
-    /// The head dim is above 128 or differs across q / k / v.
-    pub head_dim: u64,
-    /// Rank, batch, K/V shape or head-group mismatch.
-    pub shape: u64,
-    /// A padded INT8 buffer or grid extent past its limit.
-    pub index_overflow: u64,
-    /// The kernel failed to compile or load on the device.
-    pub compile: u64,
-}
-
-impl Int8RefusalCounts {
-    /// Every refused INT8-scope call.
-    pub fn total(&self) -> u64 {
-        self.not_compiled
-            + self.not_cuda
-            + self.unsupported_arch
-            + self.dtype
-            + self.mixed_dtype_or_device
-            + self.masked
-            + self.head_dim
-            + self.shape
-            + self.index_overflow
-            + self.compile
-    }
-}
-
-impl AttentionPathCounts {
-    /// Every budgeted (non-fused) call, whatever the reason.
-    pub fn budgeted(&self) -> u64 {
-        self.not_compiled
-            + self.not_cuda
-            + self.unsupported_arch
-            + self.dtype
-            + self.mixed_dtype_or_device
-            + self.masked
-            + self.shape
-            + self.head_dim
-            + self.index_overflow
-            + self.disabled
-            + self.grad_tracked
-            + self.materialized
-    }
-
-    /// Every counted call.
-    pub fn total(&self) -> u64 {
-        self.flash + self.int8 + self.sol + self.budgeted()
-    }
-
-    /// The field-wise difference `self - earlier` (saturating), for a window between two snapshots.
-    pub fn since(&self, earlier: &Self) -> Self {
-        let d = |a: u64, b: u64| a.saturating_sub(b);
-        let (r, e) = (&self.int8_refusals, &earlier.int8_refusals);
-        let (sr, se) = (&self.sol_refusals, &earlier.sol_refusals);
-        Self {
-            flash: d(self.flash, earlier.flash),
-            int8: d(self.int8, earlier.int8),
-            not_compiled: d(self.not_compiled, earlier.not_compiled),
-            not_cuda: d(self.not_cuda, earlier.not_cuda),
-            unsupported_arch: d(self.unsupported_arch, earlier.unsupported_arch),
-            dtype: d(self.dtype, earlier.dtype),
-            mixed_dtype_or_device: d(self.mixed_dtype_or_device, earlier.mixed_dtype_or_device),
-            masked: d(self.masked, earlier.masked),
-            shape: d(self.shape, earlier.shape),
-            head_dim: d(self.head_dim, earlier.head_dim),
-            index_overflow: d(self.index_overflow, earlier.index_overflow),
-            disabled: d(self.disabled, earlier.disabled),
-            grad_tracked: d(self.grad_tracked, earlier.grad_tracked),
-            materialized: d(self.materialized, earlier.materialized),
-            int8_refusals: Int8RefusalCounts {
-                not_compiled: d(r.not_compiled, e.not_compiled),
-                not_cuda: d(r.not_cuda, e.not_cuda),
-                unsupported_arch: d(r.unsupported_arch, e.unsupported_arch),
-                dtype: d(r.dtype, e.dtype),
-                mixed_dtype_or_device: d(r.mixed_dtype_or_device, e.mixed_dtype_or_device),
-                masked: d(r.masked, e.masked),
-                head_dim: d(r.head_dim, e.head_dim),
-                shape: d(r.shape, e.shape),
-                index_overflow: d(r.index_overflow, e.index_overflow),
-                compile: d(r.compile, e.compile),
-            },
-            sol: d(self.sol, earlier.sol),
-            sol_refusals: SolRefusalCounts {
-                not_compiled: d(sr.not_compiled, se.not_compiled),
-                not_cuda: d(sr.not_cuda, se.not_cuda),
-                unsupported_arch: d(sr.unsupported_arch, se.unsupported_arch),
-                dtype: d(sr.dtype, se.dtype),
-                mixed_dtype_or_device: d(sr.mixed_dtype_or_device, se.mixed_dtype_or_device),
-                masked: d(sr.masked, se.masked),
-                head_dim: d(sr.head_dim, se.head_dim),
-                shape: d(sr.shape, se.shape),
-                cross_attention: d(sr.cross_attention, se.cross_attention),
-                sequence_too_long: d(sr.sequence_too_long, se.sequence_too_long),
-                index_overflow: d(sr.index_overflow, se.index_overflow),
-                compile: d(sr.compile, se.compile),
-                config: d(sr.config, se.config),
-            },
-            lossy_adapted: LossyAdaptCounts {
-                f32_cast: d(self.lossy_adapted.f32_cast, earlier.lossy_adapted.f32_cast),
-                head_pad: d(self.lossy_adapted.head_pad, earlier.lossy_adapted.head_pad),
-            },
-        }
-    }
-}
-
-/// One counter slot per [`AttentionPathCounts`] path field (slots `0..14`, field order but `int8`
-/// last), then one per [`Int8RefusalCounts`] field (slots `14..24`), the `sol` path (slot 24) and
-/// one per [`SolRefusalCounts`] field (slots `25..38`), then one per [`LossyAdaptCounts`] field
-/// (slots `38..40`).
-const PATH_SLOTS: usize = 40;
-
-/// The first [`LossyAdaptCounts`] slot.
-const LOSSY_ADAPT_SLOT: usize = 38;
-
-/// Count one lossy call's operand adaptation (nothing for the identity).
-fn record_lossy_adapt(adapt: LossyOperandAdapt) {
-    if adapt.cast_f32 {
-        PATH_COUNTS[LOSSY_ADAPT_SLOT].fetch_add(1, Ordering::Relaxed);
-    }
-    if adapt.pad_head_dim.is_some() {
-        PATH_COUNTS[LOSSY_ADAPT_SLOT + 1].fetch_add(1, Ordering::Relaxed);
-    }
-}
-static PATH_COUNTS: [AtomicU64; PATH_SLOTS] = [const { AtomicU64::new(0) }; PATH_SLOTS];
-
-/// The first [`Int8RefusalCounts`] slot.
-const INT8_REFUSAL_SLOT: usize = 14;
-
-/// The counter slot an INT8 refusal lands in.
-fn int8_refusal_slot(refusal: Int8Refusal) -> usize {
-    use Int8Refusal as R;
-    INT8_REFUSAL_SLOT
-        + match refusal {
-            R::NotCompiled => 0,
-            R::NotCuda => 1,
-            R::UnsupportedArch(_) => 2,
-            R::Dtype(_) => 3,
-            R::MixedDtypeOrDevice => 4,
-            R::Masked => 5,
-            R::HeadDim(_) => 6,
-            R::Shape => 7,
-            R::IndexOverflow => 8,
-            R::Compile => 9,
-        }
-}
-
-/// Count one INT8 refusal (the side tally; the call's path is counted separately).
-pub fn record_int8_refusal(refusal: Int8Refusal) {
-    PATH_COUNTS[int8_refusal_slot(refusal)].fetch_add(1, Ordering::Relaxed);
-}
-
-/// The `sol` path slot, and the first [`SolRefusalCounts`] slot after it.
-const SOL_PATH_SLOT: usize = 24;
-const SOL_REFUSAL_SLOT: usize = 25;
-
-/// The counter slot a Sol-Attn refusal lands in.
-fn sol_refusal_slot(refusal: SolRouteRefusal) -> usize {
-    use SolRouteRefusal as R;
-    SOL_REFUSAL_SLOT
-        + match refusal {
-            R::NotCompiled => 0,
-            R::NotCuda => 1,
-            R::UnsupportedArch(_) => 2,
-            R::Dtype(_) => 3,
-            R::MixedDtypeOrDevice => 4,
-            R::Masked => 5,
-            R::HeadDim(_) => 6,
-            R::Shape => 7,
-            R::CrossAttention => 8,
-            R::SequenceTooLong => 9,
-            R::IndexOverflow => 10,
-            R::Compile => 11,
-            R::Config => 12,
-        }
-}
-
-/// Count one Sol-Attn refusal (the side tally; the call's path is counted separately).
-pub fn record_sol_refusal(refusal: SolRouteRefusal) {
-    PATH_COUNTS[sol_refusal_slot(refusal)].fetch_add(1, Ordering::Relaxed);
-}
-
-/// The counter slot a routed call lands in.
-fn path_slot(kernel: AttentionKernel) -> usize {
-    use FlashRefusal as R;
-    match kernel {
-        AttentionKernel::Flash => 0,
-        AttentionKernel::Int8 => 13,
-        AttentionKernel::Sol => SOL_PATH_SLOT,
-        AttentionKernel::Budgeted(reason) => match reason {
-            R::NotCompiled => 1,
-            R::NotCuda => 2,
-            R::UnsupportedArch(_) => 3,
-            R::Dtype(_) => 4,
-            R::MixedDtype | R::MixedDevice => 5,
-            R::Masked => 6,
-            R::Shape => 7,
-            R::HeadDim(_) => 8,
-            R::IndexOverflow => 9,
-            R::Disabled => 10,
-            R::GradTracked => 11,
-            R::Materialized => 12,
-        },
-    }
-}
-
-/// Count one routed call. A single relaxed increment: no logging, no allocation.
-pub fn record_attention_path(kernel: AttentionKernel) {
-    PATH_COUNTS[path_slot(kernel)].fetch_add(1, Ordering::Relaxed);
-}
-
-fn counts_from(read: impl Fn(&AtomicU64) -> u64) -> AttentionPathCounts {
-    let c: [u64; PATH_SLOTS] = std::array::from_fn(|i| read(&PATH_COUNTS[i]));
-    counts_from_slots(&c)
-}
-
-fn counts_from_slots(c: &[u64; PATH_SLOTS]) -> AttentionPathCounts {
-    AttentionPathCounts {
-        flash: c[0],
-        not_compiled: c[1],
-        not_cuda: c[2],
-        unsupported_arch: c[3],
-        dtype: c[4],
-        mixed_dtype_or_device: c[5],
-        masked: c[6],
-        shape: c[7],
-        head_dim: c[8],
-        index_overflow: c[9],
-        disabled: c[10],
-        grad_tracked: c[11],
-        materialized: c[12],
-        int8: c[13],
-        int8_refusals: Int8RefusalCounts {
-            not_compiled: c[14],
-            not_cuda: c[15],
-            unsupported_arch: c[16],
-            dtype: c[17],
-            mixed_dtype_or_device: c[18],
-            masked: c[19],
-            head_dim: c[20],
-            shape: c[21],
-            index_overflow: c[22],
-            compile: c[23],
-        },
-        sol: c[24],
-        sol_refusals: SolRefusalCounts {
-            not_compiled: c[25],
-            not_cuda: c[26],
-            unsupported_arch: c[27],
-            dtype: c[28],
-            mixed_dtype_or_device: c[29],
-            masked: c[30],
-            head_dim: c[31],
-            shape: c[32],
-            cross_attention: c[33],
-            sequence_too_long: c[34],
-            index_overflow: c[35],
-            compile: c[36],
-            config: c[37],
-        },
-        lossy_adapted: LossyAdaptCounts {
-            f32_cast: c[38],
-            head_pad: c[39],
-        },
-    }
-}
-
-/// A snapshot of the process-wide attention path counters.
-pub fn attention_path_counts() -> AttentionPathCounts {
-    counts_from(|a| a.load(Ordering::Relaxed))
-}
-
-/// Drain the process-wide attention path counters: return their values and reset them to zero
-/// (each slot atomically; a call racing the drain lands in this snapshot or the next, never lost).
-pub fn take_attention_path_counts() -> AttentionPathCounts {
-    counts_from(|a| a.swap(0, Ordering::Relaxed))
-}
-
-// ---------------------------------------------------------------------------------------------
-// The fused forward.
-// ---------------------------------------------------------------------------------------------
-
-/// `[N, S, D]` as the `[B = N, H = 1, S, D]` view the router and kernel see: a free `unsqueeze`,
-/// no copy. The flat helpers fold heads into the batch (SDXL) or run single-head (a VAE mid
-/// block), and every one of the `N` rows is its own independent attention, so `N` is the batch.
-pub(crate) fn flat_as_bhsd(t: &Tensor) -> candle_core::Result<Tensor> {
-    t.unsqueeze(1)
-}
-
 /// The pure dims/strides of [`flat_as_bhsd`]'s view, for the routing unit tests.
 #[cfg(test)]
 fn flat_as_bhsd_layout(dims: [usize; 3], strides: [usize; 3]) -> ([usize; 4], [usize; 4]) {
     let [n, s, d] = dims;
     let [sn, ss, sd] = strides;
-    // candle's `unsqueeze(1)` gives the new unit dim the stride of the dim it displaces (`ss`); any
-    // stride is valid for an extent-1 dim, and this one keeps a contiguous view contiguous.
     ([n, 1, s, d], [sn, ss, ss, sd])
-}
-
-/// The fused forward. The kernel wants `[B, S, H, D]`, which is a free transpose of a `[B, H, S, D]`
-/// view (only the last dim must be unit-stride; the batch/row/head strides are passed through).
-#[cfg(feature = "flash-attn")]
-pub(crate) fn flash_bhsd(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    scale: f64,
-) -> candle_core::Result<Tensor> {
-    let unit_last = |t: &Tensor| -> candle_core::Result<Tensor> {
-        let t = t.transpose(1, 2)?;
-        if t.stride().last() == Some(&1) {
-            Ok(t)
-        } else {
-            t.contiguous()
-        }
-    };
-    let out = candle_flash_attn::flash_attn(
-        &unit_last(q)?,
-        &unit_last(k)?,
-        &unit_last(v)?,
-        scale as f32,
-        false,
-    )?; // [B, Sq, H, D]
-    out.transpose(1, 2)?.contiguous()
-}
-
-#[cfg(not(feature = "flash-attn"))]
-pub(crate) fn flash_bhsd(
-    _q: &Tensor,
-    _k: &Tensor,
-    _v: &Tensor,
-    _scale: f64,
-) -> candle_core::Result<Tensor> {
-    // Unreachable: `flash_eligibility` refuses with `NotCompiled` first.
-    candle_core::bail!("candle-gen: the fused attention kernel is not compiled into this build")
 }
 
 #[cfg(test)]
@@ -2753,7 +889,7 @@ mod tests {
     fn the_grad_tracked_leak_warning_is_throttled_per_site() {
         // A dedicated site so other tests' routing cannot pre-arm it.
         let site = AttentionSite::PlannedFlat;
-        GRAD_TRACKED_WARNED[site as usize].store(false, Ordering::Relaxed);
+        reset_grad_tracked_warned(site);
         assert!(first_grad_tracked_refusal(site));
         assert!(!first_grad_tracked_refusal(site));
         assert!(!first_grad_tracked_refusal(site));
@@ -4262,5 +2398,219 @@ mod tests {
             int8_eligibility(true, sm75, true, dit, dit, dit, false),
             Err(Int8Refusal::UnsupportedArch(Some(75)))
         );
+    }
+
+    #[test]
+    fn training_sdpa_bhsd_with_hook_counts_once_and_runs_caller_softmax() -> crate::Result<()> {
+        use std::cell::Cell;
+
+        crate::ensure_training_sdpa_hook();
+        let dev = Device::Cpu;
+        let q = candle_core::Var::zeros((1, 2, 3, 4), DType::F32, &dev)?;
+        let k = candle_core::Var::zeros((1, 2, 3, 4), DType::F32, &dev)?;
+        let v = candle_core::Var::zeros((1, 2, 3, 4), DType::F32, &dev)?;
+        let scale = 0.5;
+        let plan = AttentionPlan::UNBOUNDED;
+
+        candle_layers::op_mode::with_op_mode(
+            candle_layers::op_mode::OpMode::Composable,
+            || -> crate::Result<()> {
+                let calls = Cell::new(0usize);
+                let _ = crate::training_attention::take_training_attention_counts();
+                let out = training_sdpa_bhsd(
+                    q.as_tensor(),
+                    k.as_tensor(),
+                    v.as_tensor(),
+                    scale,
+                    None,
+                    |scores| {
+                        calls.set(calls.get() + 1);
+                        candle_nn::ops::softmax(scores, candle_core::D::Minus1)
+                    },
+                    plan,
+                )?;
+                assert_eq!(
+                    crate::training_attention::take_training_attention_counts(),
+                    (0, 1),
+                    "training_sdpa_bhsd must not re-enter try_training_sdpa_hook"
+                );
+                assert_eq!(
+                    calls.get(),
+                    1,
+                    "training_sdpa_bhsd must invoke caller's differentiable softmax closure"
+                );
+                assert!(out.track_op(), "tracked inputs must keep autograd tracking");
+
+                let budgeted_calls = Cell::new(0usize);
+                let _ = crate::training_attention::take_training_attention_counts();
+                let out_budgeted = training_sdpa_budgeted_bhsd(
+                    q.as_tensor(),
+                    k.as_tensor(),
+                    v.as_tensor(),
+                    scale,
+                    None,
+                    |scores| {
+                        budgeted_calls.set(budgeted_calls.get() + 1);
+                        candle_nn::ops::softmax(scores, candle_core::D::Minus1)
+                    },
+                    usize::MAX,
+                )?;
+                assert_eq!(
+                    crate::training_attention::take_training_attention_counts(),
+                    (0, 1),
+                    "training_sdpa_budgeted_bhsd must not re-enter try_training_sdpa_hook"
+                );
+                assert_eq!(budgeted_calls.get(), 1);
+                assert!(out_budgeted.track_op());
+
+                // Untracked tensors inside Composable mode must also avoid hook re-entry.
+                let q_plain = Tensor::zeros((1, 2, 3, 4), DType::F32, &dev)?;
+                let plain_calls = Cell::new(0usize);
+                let _ = crate::training_attention::take_training_attention_counts();
+                let _ = training_sdpa_bhsd(
+                    &q_plain,
+                    &q_plain,
+                    &q_plain,
+                    scale,
+                    None,
+                    |scores| {
+                        plain_calls.set(plain_calls.get() + 1);
+                        candle_nn::ops::softmax(scores, candle_core::D::Minus1)
+                    },
+                    plan,
+                )?;
+                assert_eq!(
+                    crate::training_attention::take_training_attention_counts(),
+                    (0, 1),
+                    "untracked training_sdpa_bhsd in Composable mode must not re-enter hook"
+                );
+                assert_eq!(plain_calls.get(), 1);
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn attend_bhsd_preserves_custom_softmax_even_when_training_hook_is_installed(
+    ) -> crate::Result<()> {
+        use candle_layers::attention::{AttentionOp, AttnInputs, AttnPolicy};
+        use std::cell::Cell;
+
+        crate::ensure_training_sdpa_hook();
+        let dev = Device::Cpu;
+        let (b, h, s, d) = (1usize, 2usize, 3usize, 4usize);
+        let mk = |offset: usize| -> candle_core::Result<candle_core::Var> {
+            let vals: Vec<f32> = (0..(b * h * s * d))
+                .map(|i| (((i + offset) as f32) * 0.37).sin())
+                .collect();
+            candle_core::Var::from_tensor(&Tensor::from_vec(vals, (b, h, s, d), &dev)?)
+        };
+        let q = mk(1)?;
+        let k = mk(17)?;
+        let v = mk(31)?;
+        let scale = (d as f64).powf(-0.5);
+        let plan = AttentionPlan::UNBOUNDED;
+
+        candle_layers::op_mode::with_op_mode(
+            candle_layers::op_mode::OpMode::Composable,
+            || -> crate::Result<()> {
+                let bhsd_calls = Cell::new(0usize);
+                let out_bhsd = AttentionOp::attend_bhsd(
+                    q.as_tensor(),
+                    k.as_tensor(),
+                    v.as_tensor(),
+                    scale,
+                    None,
+                    |scores| {
+                        bhsd_calls.set(bhsd_calls.get() + 1);
+                        candle_nn::ops::softmax(&(scores * 0.5)?, candle_core::D::Minus1)
+                    },
+                    plan,
+                )?;
+                assert_eq!(
+                    bhsd_calls.get(),
+                    1,
+                    "AttentionOp::attend_bhsd must run the caller's custom softmax closure verbatim"
+                );
+                let expected = AttentionOp::attend_bhsd_materialized(
+                    q.as_tensor(),
+                    k.as_tensor(),
+                    v.as_tensor(),
+                    scale * 0.5,
+                    None,
+                    |scores| candle_nn::ops::softmax(scores, candle_core::D::Minus1),
+                    plan,
+                )?;
+                let plain = AttentionOp::attend(
+                    AttnInputs::new(q.as_tensor(), k.as_tensor(), v.as_tensor()),
+                    AttnPolicy::dense().with_plan(plan),
+                )?;
+                let diff_expected = (&out_bhsd - &expected)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?;
+                let diff_plain = (&out_bhsd - &plain)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                assert!(
+                    diff_expected < 1e-6,
+                    "attend_bhsd custom softmax diverged from expected output: {diff_expected}"
+                );
+                assert!(
+                    diff_plain > 1e-4,
+                    "attend_bhsd custom softmax was silently overridden by standard hook: {diff_plain}"
+                );
+                let grads = out_bhsd.sqr()?.mean_all()?.backward()?;
+                assert!(
+                    grads.get(q.as_tensor()).is_some()
+                        && grads.get(k.as_tensor()).is_some()
+                        && grads.get(v.as_tensor()).is_some(),
+                    "attend_bhsd custom softmax must preserve autograd gradients"
+                );
+
+                let budgeted_calls = Cell::new(0usize);
+                let out_budgeted = AttentionOp::attend_bhsd_budgeted(
+                    q.as_tensor(),
+                    k.as_tensor(),
+                    v.as_tensor(),
+                    scale,
+                    None,
+                    |scores| {
+                        budgeted_calls.set(budgeted_calls.get() + 1);
+                        candle_nn::ops::softmax(&(scores * 0.5)?, candle_core::D::Minus1)
+                    },
+                    usize::MAX,
+                )?;
+                assert_eq!(
+                    budgeted_calls.get(),
+                    1,
+                    "AttentionOp::attend_bhsd_budgeted must run the caller's custom softmax closure verbatim"
+                );
+                let budgeted_diff = (&out_budgeted - &expected)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?;
+                assert!(
+                    budgeted_diff < 1e-6,
+                    "attend_bhsd_budgeted custom softmax diverged: {budgeted_diff}"
+                );
+                let budgeted_grads = out_budgeted.sqr()?.mean_all()?.backward()?;
+                assert!(
+                    budgeted_grads.get(q.as_tensor()).is_some()
+                        && budgeted_grads.get(k.as_tensor()).is_some()
+                        && budgeted_grads.get(v.as_tensor()).is_some(),
+                    "attend_bhsd_budgeted custom softmax must preserve autograd gradients"
+                );
+
+                // Standard `AttentionOp::attend` still routes through the installed training SDPA
+                // hook when in Composable mode.
+                let plain_grads = plain.sqr()?.mean_all()?.backward()?;
+                assert!(
+                    plain_grads.get(q.as_tensor()).is_some()
+                        && plain_grads.get(k.as_tensor()).is_some()
+                        && plain_grads.get(v.as_tensor()).is_some(),
+                    "AttentionOp::attend must remain differentiable via the training SDPA hook"
+                );
+                Ok(())
+            },
+        )
     }
 }

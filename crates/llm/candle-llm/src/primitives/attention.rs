@@ -45,122 +45,34 @@
 //! loop stays the fallback for the cases varlen cannot serve (soft-cap, f32/CPU, no `flash-attn`).
 
 use candle_core::{DType, Device, Tensor};
-use candle_nn::ops::softmax_last_dim;
+#[cfg(test)]
+use candle_layers::attention::gemm_rhs_readable;
+use candle_layers::attention::AttentionOp;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 
-/// Disallowed-attention fill for the additive mask: a large finite negative (matching the
-/// candle-gen slices — avoids `-inf` propagation through the softmax kernel).
-pub(crate) const MASK_NEG: f32 = -1e30;
-
-/// Maximum query rows in one portable eager-attention tile.
-///
-/// The resource estimator imports this exact constant. At the Qwen3-VL shape (32 heads), a tile
-/// keeps every score-like CUDA allocation below signed 32-bit element indexing even when the key
-/// run exceeds 8K tokens, and bounds CPU prefill workspace without changing attention semantics.
-/// [`sdpa_eager_with_query_chunk_size`] lowers it further when batch/head/key dimensions require
-/// that to keep the flattened tile within `i32::MAX`.
-pub(crate) const EAGER_ATTN_QUERY_CHUNK_SIZE: usize = 256;
-
-/// How attention should be masked.
-#[derive(Debug, Clone, Copy)]
-pub enum AttnMask<'a> {
-    /// No mask (fully bidirectional) — e.g. a vision tower.
-    None,
-    /// Bottom-right-aligned causal mask: query row `r` attends keys `0..=(k_len - q_len) + r`.
-    Causal,
-    /// An explicit additive mask broadcast over the score tensor (`0` keep, large-negative block).
-    Additive(&'a Tensor),
-    /// An explicit additive mask narrowed by a sliding causal band. This represents Gemma 4's
-    /// padded-batch sliding layers without first materializing a full combined square mask.
-    AdditiveSliding {
-        /// Caller-provided additive mask, broadcastable over `[batch, heads, q_len, k_len]`.
-        additive: &'a Tensor,
-        /// Number of recent keys visible to each query, including its own position.
-        window: i32,
-    },
-    /// **Sliding-window** causal mask (Gemma 4's `sliding_attention` layers): causal *and* limited
-    /// to the `window` most recent keys, so query `q` sees key `j` iff `0 <= q - j < window` (the
-    /// query's own position counts toward the window). Queries are bottom-right aligned over the
-    /// cached keys like [`AttnMask::Causal`], so a cached decode step attends the tail of its cache.
-    ///
-    /// Built by [`sliding_causal_mask`] and applied on the eager path; the fused FlashAttention
-    /// wrapper cannot express it, so [`sdpa`] falls back to eager for these layers.
-    SlidingCausal {
-        /// Number of most-recent keys a query may attend, inclusive of its own position. A window
-        /// `>= k_len` is exactly [`AttnMask::Causal`].
-        window: i32,
-    },
-}
-
-/// How grouped-query attention is computed over the cached K/V (story sc-24132) — surfaced per
-/// request through [`DecodeRecord::attn_formulation`](crate::decode::DecodeRecord::attn_formulation)
-/// so an evidence row says which arithmetic produced its tokens.
-///
-/// The two are **not** bit-identical on CUDA: cuBLAS picks its kernel (and with it the fp32
-/// reduction order that decides the last bf16 bit) by the GEMM's `m`, batch count and strides,
-/// and the un-expanded formulation issues different GEMMs (`m = groups`, `batch = b·kv_heads`)
-/// than the expanded one (`m = 1`, `batch = b·heads`). They differ by at most one bf16 ULP at
-/// attention-GEMM knife-edges; see `docs/migration/evidence/sc-24132/README.md`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AttnFormulation {
-    /// [`sdpa_gqa_causal`]: the query groups folded onto the sequence axis, attending the
-    /// un-expanded K/V views directly — the default for every path since S4 (the reference oracle
-    /// included, so static-vs-reference parity holds by construction).
-    #[default]
-    Gqa,
-    /// The pre-S4 arithmetic: [`repeat_kv`]-expanded K/V through [`sdpa`]. Kept selectable only as
-    /// a labelled comparison row against the sealed pre-epic baseline (it reproduces that
-    /// baseline's bits); it materializes the expansion every step, so it is never the fast path.
-    Expanded,
-    /// The length-aware [`candle_quant_kernels::decode_attention()`] over the cache (sc-24441):
-    /// what a request's cached decode / verify steps ran when its decoder stages device positions
-    /// (the CUDA default, [`DEVICE_POSITIONS_DEFAULT`](crate::primitives::DEVICE_POSITIONS_DEFAULT)).
-    /// Its prompt prefill still attends [`AttnFormulation::Gqa`]. A **report** label: as a
-    /// selector it is [`AttnFormulation::Gqa`] ([`AttnFormulation::selector`]) — which cached
-    /// steps run the decode attention is the device-positions setting's call, not the selector's.
-    DecodeAttention,
-}
-
-impl AttnFormulation {
-    /// Stable lower-case label for logs and evidence rows.
-    pub fn label(&self) -> &'static str {
-        match self {
-            AttnFormulation::Gqa => "gqa",
-            AttnFormulation::Expanded => "expanded",
-            AttnFormulation::DecodeAttention => "decode_attention",
-        }
-    }
-
-    /// The arithmetic selector this names: [`AttnFormulation::DecodeAttention`] (a report label)
-    /// selects [`AttnFormulation::Gqa`]; the others select themselves. Every model's
-    /// `set_attn_formulation` stores this, so a selector field never holds the report label.
-    pub fn selector(self) -> AttnFormulation {
-        match self {
-            AttnFormulation::DecodeAttention => AttnFormulation::Gqa,
-            other => other,
-        }
-    }
-}
+pub use candle_layers::attention::{AttnFormulation, AttnMask};
+pub(crate) use candle_layers::attention::{EAGER_ATTN_QUERY_CHUNK_SIZE, MASK_NEG};
 
 /// Expand grouped-query KV heads to the full query head count.
 ///
 /// `x` is `[batch, n_kv_heads, seq, head_dim]`; the result is `[batch, n_kv_heads * groups, seq,
 /// head_dim]` where `groups = n_query_heads / n_kv_heads`. `groups == 1` (MHA) is a no-op clone.
 pub fn repeat_kv(x: &Tensor, groups: usize) -> Result<Tensor> {
-    if groups == 1 {
-        return Ok(x.clone());
-    }
-    crate::primitives::kv_cache::note_kv_materialize();
-    let (b, hkv, s, d) = x.dims4()?;
-    Ok(x.unsqueeze(2)?
-        .broadcast_as((b, hkv, groups, s, d))?
-        .contiguous()?
-        .reshape((b, hkv * groups, s, d))?)
+    Ok(candle_layers::attention::repeat_kv_with_hook(
+        x,
+        groups,
+        Some(&crate::primitives::kv_cache::note_kv_materialize),
+    )?)
 }
 
-/// Build the additive causal mask `[1, 1, q_len, k_len]` (`0` keep / [`MASK_NEG`] block) for keys
-/// that include `offset = k_len - q_len` cached positions before the new queries.
+#[cfg(test)]
+fn note_causal_mask_build(query_len: usize) {
+    CAUSAL_MASK_BUILDS.with(|c| c.set(c.get() + 1));
+    MAX_CAUSAL_MASK_ROWS.with(|c| c.set(c.get().max(query_len)));
+}
+
+#[cfg(test)]
 fn causal_mask_chunk(
     query_start: usize,
     query_len: usize,
@@ -169,25 +81,15 @@ fn causal_mask_chunk(
     dtype: DType,
     device: &Device,
 ) -> Result<Tensor> {
-    #[cfg(test)]
-    {
-        CAUSAL_MASK_BUILDS.with(|c| c.set(c.get() + 1));
-        MAX_CAUSAL_MASK_ROWS.with(|c| c.set(c.get().max(query_len)));
-    }
-    let offset = k_len.checked_sub(total_query_len).ok_or_else(|| {
-        Error::Msg(format!(
-            "causal attention needs k_len >= q_len, got {k_len} keys and {total_query_len} queries"
-        ))
-    })?;
-    let mut data = vec![0f32; query_len * k_len];
-    for r in 0..query_len {
-        for j in 0..k_len {
-            if j > offset + query_start + r {
-                data[r * k_len + j] = MASK_NEG;
-            }
-        }
-    }
-    Ok(Tensor::from_vec(data, (1, 1, query_len, k_len), device)?.to_dtype(dtype)?)
+    Ok(candle_layers::attention::causal_mask_chunk(
+        query_start,
+        query_len,
+        total_query_len,
+        k_len,
+        dtype,
+        device,
+        Some(&note_causal_mask_build),
+    )?)
 }
 
 /// Build a complete bottom-right causal mask. Production eager attention uses bounded
@@ -199,12 +101,6 @@ fn causal_mask(q_len: usize, k_len: usize, dtype: DType, device: &Device) -> Res
 
 /// The additive **sliding-window** causal mask `[1, 1, q_len, k_len]` (`0` keep / a large finite
 /// negative to block) — Gemma 4's `sliding_attention` layers.
-///
-/// Queries are bottom-right aligned over the keys (`offset = k_len - q_len` cached positions come
-/// first), so query row `r` sits at absolute position `offset + r` and may attend key `j` iff
-/// `0 <= (offset + r) - j < window`: causal, *and* no further back than `window - 1` positions. A
-/// `window >= k_len` degenerates to the plain causal mask; a `window <= 0` is rejected rather than
-/// silently producing an all-blocked row (whose softmax is a uniform distribution over garbage).
 pub fn sliding_causal_mask(
     q_len: usize,
     k_len: usize,
@@ -212,57 +108,22 @@ pub fn sliding_causal_mask(
     dtype: DType,
     device: &Device,
 ) -> Result<Tensor> {
-    sliding_causal_mask_chunk(0, q_len, q_len, k_len, window, dtype, device)
-}
-
-fn sliding_causal_mask_chunk(
-    query_start: usize,
-    query_len: usize,
-    total_query_len: usize,
-    k_len: usize,
-    window: i32,
-    dtype: DType,
-    device: &Device,
-) -> Result<Tensor> {
-    if window <= 0 {
-        return Err(Error::Msg(format!(
-            "sliding_causal_mask: window must be positive, got {window}"
-        )));
-    }
-    let window = window as i64;
-    let offset = k_len.checked_sub(total_query_len).ok_or_else(|| {
-        Error::Msg(format!(
-            "sliding causal attention needs k_len >= q_len, got {k_len} keys and {total_query_len} queries"
-        ))
-    })? as i64;
-    let mut data = vec![0f32; query_len * k_len];
-    for r in 0..query_len {
-        let pos = offset + query_start as i64 + r as i64;
-        for j in 0..k_len {
-            let delta = pos - j as i64;
-            if !(0..window).contains(&delta) {
-                data[r * k_len + j] = MASK_NEG;
-            }
-        }
-    }
-    Ok(Tensor::from_vec(data, (1, 1, query_len, k_len), device)?.to_dtype(dtype)?)
+    Ok(candle_layers::attention::sliding_causal_mask(
+        q_len, k_len, window, dtype, device,
+    )?)
 }
 
 // Host-side causal-mask tiles built (and the widest), used to pin the decode fast path and tile
-// bound. Per thread (sc-24140): a test builds its masks on its own thread, and a process-wide
-// counter also counted every mask a concurrently running test built, so the tests that read it
-// flaked under the parallel test runner.
+// bound. Per thread (sc-24140).
 #[cfg(test)]
 thread_local! {
     static CAUSAL_MASK_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MAX_CAUSAL_MASK_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Eager scaled-dot-product attention over `[batch, heads, seq, head_dim]` tensors.
+/// Eager/Flash scaled-dot-product attention over `[batch, heads, seq, head_dim]` tensors.
 ///
-/// `scale` is the usual `head_dim^(-0.5)`. `softcap`, when set, applies Gemma-2's score soft-cap
-/// (`c·tanh(scores/c)`) after scaling and before masking. K/V must already be GQA-expanded (see
-/// [`repeat_kv`]).
+/// Delegates through [`candle_layers::attention::AttentionOp`] (`SW-6986`).
 pub fn sdpa(
     queries: &Tensor,
     keys: &Tensor,
@@ -272,15 +133,12 @@ pub fn sdpa(
     mask: AttnMask<'_>,
 ) -> Result<Tensor> {
     #[cfg(feature = "flash-attn")]
-    if let Some(out) = try_flash_attn(queries, keys, values, scale, softcap, mask)? {
+    if let Some(out) = AttentionOp::attend_llm_flash(queries, keys, values, scale, softcap, mask)? {
         return Ok(out);
     }
     sdpa_eager(queries, keys, values, scale, softcap, mask)
 }
 
-/// The eager `softmax(scale · QKᵀ + mask) · V` path — the portable fallback [`sdpa`] runs when the
-/// fused kernel is unavailable or ineligible. Kept as its own entry point so the flash-vs-eager
-/// parity test can compare the two paths directly on one device.
 fn sdpa_eager(
     queries: &Tensor,
     keys: &Tensor,
@@ -300,28 +158,6 @@ fn sdpa_eager(
     )
 }
 
-fn additive_mask_chunk(
-    mask: &Tensor,
-    query_start: usize,
-    query_len: usize,
-    total_query_len: usize,
-) -> Result<Tensor> {
-    let dims = mask.dims();
-    if dims.len() < 2 {
-        return Err(Error::Msg(format!(
-            "additive attention mask must have at least two dimensions, got {dims:?}"
-        )));
-    }
-    let query_axis = dims.len() - 2;
-    match dims[query_axis] {
-        1 => Ok(mask.clone()),
-        len if len == total_query_len => Ok(mask.narrow(query_axis, query_start, query_len)?),
-        len => Err(Error::Msg(format!(
-            "additive attention mask query dimension must be 1 or {total_query_len}, got {len}"
-        ))),
-    }
-}
-
 fn sdpa_eager_with_query_chunk_size(
     queries: &Tensor,
     keys: &Tensor,
@@ -331,95 +167,20 @@ fn sdpa_eager_with_query_chunk_size(
     mask: AttnMask<'_>,
     query_chunk_size: usize,
 ) -> Result<Tensor> {
-    if query_chunk_size == 0 {
-        return Err(Error::Msg(
-            "eager attention query chunk size must be positive".into(),
-        ));
-    }
-    let (b, h, q_len, _d) = queries.dims4()?;
-    let k_len = keys.dim(2)?;
-    let elements_per_query_row = b
-        .checked_mul(h)
-        .and_then(|elements| elements.checked_mul(k_len))
-        .ok_or_else(|| Error::Msg("eager attention tile size overflow".into()))?;
-    if elements_per_query_row == 0 {
-        return Err(Error::Msg(
-            "eager attention requires non-empty batch, heads, and keys".into(),
-        ));
-    }
-    let indexable_query_rows = (i32::MAX as usize) / elements_per_query_row;
-    if indexable_query_rows == 0 {
-        return Err(Error::Msg(format!(
-            "eager attention cannot index one query row with batch={b}, heads={h}, k_len={k_len}"
-        )));
-    }
-    let query_chunk_size = query_chunk_size.min(indexable_query_rows);
-    let queries = queries.contiguous()?;
-    let keys_t = keys.transpose(2, 3)?.contiguous()?;
-    let values = values.contiguous()?;
-    let mut chunks = Vec::with_capacity(q_len.div_ceil(query_chunk_size));
-    for query_start in (0..q_len).step_by(query_chunk_size) {
-        let query_len = query_chunk_size.min(q_len - query_start);
-        let query = queries.narrow(2, query_start, query_len)?.contiguous()?;
-        let mut scores = (query.matmul(&keys_t)? * scale as f64)?;
-        if let Some(c) = softcap {
-            scores = crate::primitives::nn::soft_cap(&scores, c)?;
-        }
-        let scores = match mask {
-            AttnMask::None => scores,
-            // A single-query bottom-right-aligned causal mask is provably all zeros (its one row
-            // blocks `j > k_len - 1`, impossible for `j < k_len`), so decode skips the mask build.
-            AttnMask::Causal if q_len == 1 => scores,
-            AttnMask::Causal => {
-                let tile = causal_mask_chunk(
-                    query_start,
-                    query_len,
-                    q_len,
-                    k_len,
-                    scores.dtype(),
-                    scores.device(),
-                )?;
-                scores.broadcast_add(&tile)?
-            }
-            AttnMask::Additive(additive) => {
-                let tile = additive_mask_chunk(additive, query_start, query_len, q_len)?;
-                scores.broadcast_add(&tile)?
-            }
-            AttnMask::SlidingCausal { window } => {
-                let tile = sliding_causal_mask_chunk(
-                    query_start,
-                    query_len,
-                    q_len,
-                    k_len,
-                    window,
-                    scores.dtype(),
-                    scores.device(),
-                )?;
-                scores.broadcast_add(&tile)?
-            }
-            AttnMask::AdditiveSliding { additive, window } => {
-                let additive = additive_mask_chunk(additive, query_start, query_len, q_len)?;
-                let band = sliding_causal_mask_chunk(
-                    query_start,
-                    query_len,
-                    q_len,
-                    k_len,
-                    window,
-                    scores.dtype(),
-                    scores.device(),
-                )?;
-                let combined = additive.broadcast_add(&band)?;
-                scores.broadcast_add(&combined)?
-            }
-        };
-        let weights = softmax_last_dim(&scores)?;
-        chunks.push(weights.matmul(&values)?);
-    }
-    if chunks.len() == 1 {
-        Ok(chunks.pop().expect("one eager attention output chunk"))
-    } else {
-        Ok(Tensor::cat(&chunks.iter().collect::<Vec<_>>(), 2)?)
-    }
+    #[cfg(test)]
+    let on_mask: Option<&dyn Fn(usize)> = Some(&note_causal_mask_build);
+    #[cfg(not(test))]
+    let on_mask: Option<&dyn Fn(usize)> = None;
+    Ok(AttentionOp::attend_llm_eager(
+        queries,
+        keys,
+        values,
+        scale,
+        softcap,
+        mask,
+        query_chunk_size,
+        on_mask,
+    )?)
 }
 
 /// Convenience: causal attention with no soft-cap (the decode default).
@@ -427,73 +188,7 @@ pub fn sdpa_causal(queries: &Tensor, keys: &Tensor, values: &Tensor, scale: f32)
     sdpa(queries, keys, values, scale, None, AttnMask::Causal)
 }
 
-/// Whether `t` (`[.., rows, cols]`) can be read **in place** as the right-hand operand of a batched
-/// matmul on every backend this crate runs (sc-24164).
-///
-/// This is the intersection of Candle's CUDA (`gemm_config`) and Metal (`call_mlx_gemm`)
-/// operand rules, which the CPU `gemm` path also accepts: the matrix must be dense in one of the two
-/// BLAS orders — row-major (`OP_N`: unit column stride, row stride equal to `cols`) or column-major
-/// (`OP_T`: unit row stride, column stride equal to `rows`), a size-1 axis's stride being
-/// irrelevant — and at most two batch axes that collapse to one uniform batch stride. A static
-/// cache's narrowed K/V views (and their `Kᵀ`) pass; a `[b, s, h, d] -> [b, h, s, d]` transpose of
-/// a multi-token, multi-head projection does not (its row stride is `h · d`, not `d`), and the
-/// CUDA matmul rejects it with "matmul is only supported for contiguous tensors".
-fn gemm_rhs_readable(t: &Tensor) -> bool {
-    let (dims, stride) = (t.dims(), t.stride());
-    let rank = dims.len();
-    if rank < 2 {
-        return false;
-    }
-    let (rows, cols) = (dims[rank - 2], dims[rank - 1]);
-    let (row_stride, col_stride) = (stride[rank - 2], stride[rank - 1]);
-    let row_major = (col_stride == 1 || cols == 1) && (row_stride == cols || rows == 1);
-    let col_major = (row_stride == 1 || rows == 1) && (col_stride == rows || cols == 1);
-    let batch_collapses = match (&dims[..rank - 2], &stride[..rank - 2]) {
-        ([], []) | ([_], [_]) => true,
-        ([d0, d1], [s0, s1]) => *s0 == s1 * d1 || *d0 == 1 || *d1 == 1,
-        _ => false,
-    };
-    (row_major || col_major) && batch_collapses
-}
-
-/// `t` itself when the matmul can read it in place as a right-hand operand — `transposed`: its
-/// last-two-axes transpose, the score matmul's `Kᵀ` — otherwise one contiguous copy of `t`
-/// (sc-24164). Copying `t` rather than the transposed view keeps a copied `Kᵀ` in the layout a
-/// static cache's views hand the matmul (the same `OP_T` GEMM), so the copy changes no arithmetic.
-/// A copy is a KV materialization and is counted as one
-/// ([`note_kv_materialize`](crate::primitives::kv_cache::note_kv_materialize)).
-fn gemm_rhs_or_contiguous(t: &Tensor, transposed: bool) -> Result<Tensor> {
-    let readable = if transposed {
-        gemm_rhs_readable(&t.transpose(2, 3)?)
-    } else {
-        gemm_rhs_readable(t)
-    };
-    if readable {
-        return Ok(t.clone());
-    }
-    crate::primitives::kv_cache::note_kv_materialize();
-    Ok(t.contiguous()?)
-}
-
-/// Zero-copy grouped-query causal attention (see the module docs).
-///
-/// `queries` is `[batch, heads, q_len, head_dim]`; `keys`/`values` are the **un-expanded**
-/// `[batch, kv_heads, k_len, head_dim]`, with `heads` a multiple of `kv_heads` and
-/// `k_len >= q_len`. Head `h` of the output attends KV head `h / groups`, the [`repeat_kv`]
-/// convention. Returns `[batch, heads, q_len, head_dim]`, contiguous.
-///
-/// Any strides are accepted (sc-24164). K/V the matmul can read in place — contiguous tensors and a
-/// static cache's narrowed views — are attended with no copy; anything else (for instance a
-/// head-transposed projection handed straight through a growing cache's first append) is copied
-/// contiguous once per call rather than failing the CUDA matmul. Each query tile is made
-/// contiguous before it is folded, so the query's layout never reaches the matmul either.
-///
-/// Always the folded eager path, on every device. The fused `flash-attn` kernel is deliberately
-/// **not** tried here (unlike [`sdpa`]): it would receive un-expanded, narrowed K/V — a GQA + stride
-/// combination no test covers on this repository's CUDA lane (the feature is not part of it), so
-/// until a flash-vs-eager parity test exists for those views the fused kernel stays out of this
-/// path. Query rows are tiled like [`sdpa`] so every score tile stays within signed 32-bit
-/// element indexing.
+/// Zero-copy grouped-query causal attention (`sc-24132`).
 pub fn sdpa_gqa_causal(
     queries: &Tensor,
     keys: &Tensor,
@@ -503,49 +198,7 @@ pub fn sdpa_gqa_causal(
     sdpa_gqa(queries, keys, values, scale, AttnMask::Causal)
 }
 
-/// The query tile of an additive mask, regrouped to broadcast over the folded grouped-query
-/// scores `[b, Hkv, groups, rows, L]`: a head-broadcast mask `[mb, 1, mq, L]` becomes
-/// `[mb, 1, 1, rows, L]`; a per-head one `[mb, H, mq, L]` becomes `[mb, Hkv, groups, rows, L]`
-/// (head `h = kv · groups + g`, the [`repeat_kv`] convention). Views only — no copy.
-fn gqa_additive_tile(
-    mask: &Tensor,
-    query_start: usize,
-    query_len: usize,
-    total_query_len: usize,
-    (heads, kv_heads, groups): (usize, usize, usize),
-) -> Result<Tensor> {
-    let (mb, mh, _mq, k_len) = mask.dims4().map_err(|_| {
-        Error::Msg(format!(
-            "sdpa_gqa: an additive mask must be [batch, heads, q_len, k_len], got {:?}",
-            mask.dims()
-        ))
-    })?;
-    let tile = additive_mask_chunk(mask, query_start, query_len, total_query_len)?;
-    let rows = tile.dim(2)?;
-    match mh {
-        1 => Ok(tile.unsqueeze(2)?),
-        mh if mh == heads => Ok(tile.reshape((mb, kv_heads, groups, rows, k_len))?),
-        mh => Err(Error::Msg(format!(
-            "sdpa_gqa: additive mask head axis must be 1 or {heads}, got {mh}"
-        ))),
-    }
-}
-
-/// [`sdpa_gqa_causal`] under an explicit `mask` — the same zero-copy grouped-query attention
-/// (query groups folded onto the sequence axis, un-expanded K/V views read in place) for the masks
-/// that fold over the groups without materializing anything per head:
-///
-/// * [`AttnMask::Causal`] — exactly [`sdpa_gqa_causal`];
-/// * [`AttnMask::None`] — bidirectional;
-/// * [`AttnMask::Additive`] — a caller-built additive mask `[batch | 1, 1 | heads, q_len | 1,
-///   k_len]` (a batched decode's per-row mask: a padded batch, or classifier-free guidance's
-///   restricted unconditional row). A per-head mask is regrouped `[b, Hkv, groups, q, k]`; a
-///   head-broadcast one broadcasts over the groups. The mask may be a strided view (a
-///   [`Tensor::narrow`] of a preallocated mask); it is read in place.
-///
-/// The sliding-window masks are [`Error::Unsupported`] here (their band is built on the expanded
-/// path). Numerically this is the eager path's arithmetic in a different batching, like
-/// [`sdpa_gqa_causal`]: it agrees with `repeat_kv` + [`sdpa`] to the backend's reduction order.
+/// Zero-copy grouped-query attention under an explicit `mask` (`sc-19373`, `sc-24132`).
 pub fn sdpa_gqa(
     queries: &Tensor,
     keys: &Tensor,
@@ -553,113 +206,22 @@ pub fn sdpa_gqa(
     scale: f32,
     mask: AttnMask<'_>,
 ) -> Result<Tensor> {
-    let (b, h, q_len, d) = queries.dims4()?;
-    let (bk, hkv, k_len, dk) = keys.dims4()?;
-    if bk != b || dk != d || values.dims() != keys.dims() || hkv == 0 || h % hkv != 0 {
-        return Err(Error::Msg(format!(
-            "sdpa_gqa_causal: queries {:?} do not group over keys {:?} / values {:?}",
-            queries.dims(),
-            keys.dims(),
-            values.dims()
-        )));
-    }
-    match mask {
-        AttnMask::Causal if k_len < q_len => {
-            return Err(Error::Msg(format!(
-                "causal attention needs k_len >= q_len, got {k_len} keys and {q_len} queries"
-            )));
-        }
-        AttnMask::SlidingCausal { .. } | AttnMask::AdditiveSliding { .. } => {
-            return Err(Error::Unsupported(
-                "sdpa_gqa: sliding-window masks attend on the expanded path".into(),
-            ));
-        }
-        _ => {}
-    }
-    let groups = h / hkv;
-    // Same tile bound as the eager path: the folded tile has `hkv * groups * rows == h * rows`
-    // score elements per batch row, so the arithmetic is unchanged.
-    let elements_per_query_row = b
-        .checked_mul(h)
-        .and_then(|e| e.checked_mul(k_len))
-        .ok_or_else(|| Error::Msg("eager attention tile size overflow".into()))?;
-    if elements_per_query_row == 0 {
-        return Err(Error::Msg(
-            "eager attention requires non-empty batch, heads, and keys".into(),
-        ));
-    }
-    let indexable_query_rows = (i32::MAX as usize) / elements_per_query_row;
-    if indexable_query_rows == 0 {
-        return Err(Error::Msg(format!(
-            "eager attention cannot index one query row with batch={b}, heads={h}, k_len={k_len}"
-        )));
-    }
-    let chunk = EAGER_ATTN_QUERY_CHUNK_SIZE.min(indexable_query_rows);
-    // Keys transposed for the score matmul — a strided view, materialized only when the matmul
-    // cannot read it in place (never for a static cache's views or a contiguous tensor).
-    let keys_t = gemm_rhs_or_contiguous(keys, true)?.transpose(2, 3)?;
-    let values = gemm_rhs_or_contiguous(values, false)?;
-    let mut chunks = Vec::with_capacity(q_len.div_ceil(chunk));
-    for query_start in (0..q_len).step_by(chunk) {
-        let query_len = chunk.min(q_len - query_start);
-        // [b, H, rows, d] -> [b, Hkv, groups * rows, d]: a free reshape of the contiguous query
-        // (a whole-range `narrow` is the tensor itself, so the decode step copies nothing).
-        let query = queries
-            .narrow(2, query_start, query_len)?
-            .contiguous()?
-            .reshape((b, hkv, groups * query_len, d))?;
-        let scores = (query.matmul(&keys_t)? * scale as f64)?; // [b, Hkv, groups * rows, L]
-        let tile = match mask {
-            AttnMask::None => None,
-            // A single-query bottom-right causal mask is all zeros: skip it (the decode step).
-            AttnMask::Causal if q_len == 1 => None,
-            AttnMask::Causal => Some(
-                causal_mask_chunk(
-                    query_start,
-                    query_len,
-                    q_len,
-                    k_len,
-                    scores.dtype(),
-                    scores.device(),
-                )?
-                .unsqueeze(2)?, // [1, 1, 1, rows, L]
-            ),
-            AttnMask::Additive(additive) => Some(gqa_additive_tile(
-                additive,
-                query_start,
-                query_len,
-                q_len,
-                (h, hkv, groups),
-            )?),
-            AttnMask::SlidingCausal { .. } | AttnMask::AdditiveSliding { .. } => {
-                unreachable!("sliding masks are refused before any tile is built")
-            }
-        };
-        let scores = match tile {
-            None => scores,
-            Some(tile) => scores
-                .reshape((b, hkv, groups, query_len, k_len))?
-                .broadcast_add(&tile)?
-                .reshape((b, hkv, groups * query_len, k_len))?,
-        };
-        let weights = softmax_last_dim(&scores)?;
-        // [b, Hkv, groups * rows, d] -> [b, H, rows, d] (head h = kv * groups + g).
-        chunks.push(weights.matmul(&values)?.reshape((b, h, query_len, d))?);
-    }
-    if chunks.len() == 1 {
-        Ok(chunks.pop().expect("one gqa attention output chunk"))
-    } else {
-        Ok(Tensor::cat(&chunks.iter().collect::<Vec<_>>(), 2)?)
-    }
+    #[cfg(test)]
+    let on_mask: Option<&dyn Fn(usize)> = Some(&note_causal_mask_build);
+    #[cfg(not(test))]
+    let on_mask: Option<&dyn Fn(usize)> = None;
+    Ok(AttentionOp::attend_llm_gqa(
+        queries,
+        keys,
+        values,
+        scale,
+        mask,
+        Some(&crate::primitives::kv_cache::note_kv_materialize),
+        on_mask,
+    )?)
 }
 
-/// Try the fused FlashAttention-2 kernel; `Ok(None)` means "this case is not flash-eligible, use the
-/// eager path". Inputs are the same `[batch, heads, seq, head_dim]` tensors [`sdpa`] takes (K/V
-/// already GQA-expanded); the kernel wants `[batch, seq, heads, head_dim]`, so q/k/v are transposed
-/// in and the result transposed back. Eligibility mirrors the kernel's own constraints: f16/bf16
-/// only, `head_dim ≤ 512` and a multiple of 8, equal q/k/v head dims, no soft-cap, and a causal or
-/// no-op mask (an explicit additive mask is left to the eager path).
-#[cfg(feature = "flash-attn")]
+#[cfg(all(test, feature = "flash-attn"))]
 fn try_flash_attn(
     queries: &Tensor,
     keys: &Tensor,
@@ -668,59 +230,13 @@ fn try_flash_attn(
     softcap: Option<f32>,
     mask: AttnMask<'_>,
 ) -> Result<Option<Tensor>> {
-    // Soft-cap (Gemma-2) and explicit additive (padded-batch) masks are not on the fused path.
-    if softcap.is_some() {
-        return Ok(None);
-    }
-    let causal = match mask {
-        AttnMask::None => false,
-        AttnMask::Causal => true,
-        // The wrapper exposes no left-window argument, so sliding layers take the eager path.
-        AttnMask::Additive(_)
-        | AttnMask::AdditiveSliding { .. }
-        | AttnMask::SlidingCausal { .. } => return Ok(None),
-    };
-    // The kernel is CUDA-only and f16/bf16-only.
-    if !queries.device().is_cuda() {
-        return Ok(None);
-    }
-    match queries.dtype() {
-        DType::F16 | DType::BF16 => {}
-        _ => return Ok(None),
-    }
-    // Equal, kernel-supported head dims (excludes MLA's q=192 / v=128 split).
-    let d = queries.dim(3)?;
-    if d % 8 != 0 || d > 512 || keys.dim(3)? != d || values.dim(3)? != d {
-        return Ok(None);
-    }
-    // [b, h, s, d] -> [b, s, h, d] (last dim stays contiguous, which the kernel requires).
-    let q = queries.transpose(1, 2)?;
-    let k = keys.transpose(1, 2)?;
-    let v = values.transpose(1, 2)?;
-    let out = candle_flash_attn::flash_attn(&q, &k, &v, scale, causal)?; // [b, s, h, d]
-    Ok(Some(out.transpose(1, 2)?.contiguous()?))
+    Ok(AttentionOp::attend_llm_flash(
+        queries, keys, values, scale, softcap, mask,
+    )?)
 }
 
-/// Batched per-sequence ("ragged") attention through a **single** [`candle_flash_attn::flash_attn_varlen`]
-/// call (stories 7351 + 7453) — the continuous-batching `Throughput` decode's attention without the
-/// per-sequence loop.
-///
-/// `q` is the batched projection `[batch, heads, s, head_dim]` (every row the same query length `s`,
-/// as the decode step produces). `k_ragged`/`v_ragged` are the **already-gathered** keys/values of
-/// every active sequence packed token-major into `[Σ lₖ, n_kv_heads, head_dim]` (sequence `i` owning
-/// the rows `cu_k[i] .. cu_k[i+1]`), as the pooled [`BlockPool`](crate::primitives::BlockPool) gather
-/// produces in **one** `index_select` — no per-sequence `squeeze`/`transpose`/`cat`. The kernel
-/// handles grouped-query natively (`n_kv_heads` divides `heads`), so K/V stay **un-expanded** — no
-/// [`repeat_kv`]. Queries are packed to `[Σ s, heads, head_dim]`; attention is bottom-right causal
-/// (`window_size_right = 0`), the decode convention (query row `r` of a sequence attends its keys
-/// `0..=(lₖ - s) + r`), with no padding mask.
-///
-/// `cu_k` is the cumulative key-offset table `[b + 1]` (u32-valued; `cu_k[0] == 0`,
-/// `cu_k[b] == Σ lₖ`) and `max_k` the longest cached key run. Returns `Some([batch, heads, s,
-/// head_dim])` when varlen is eligible — mirroring [`try_flash_attn`]: CUDA, f16/bf16, `head_dim` a
-/// multiple of 8 and `≤ 512`, no soft-cap — else `Ok(None)` so the caller runs the eager per-sequence
-/// fallback. Numerics differ from the eager loop by a few half-precision ULPs (different reduction
-/// order), the tolerance the `Throughput` path already carries.
+/// Batched per-sequence ("ragged") attention through a **single** `flash_attn_varlen` call
+/// (stories 7351 + 7453), delegating through [`AttentionOp::attend_llm_varlen`].
 #[cfg(feature = "flash-attn")]
 pub(crate) fn try_flash_attn_varlen(
     q: &Tensor,
@@ -731,45 +247,15 @@ pub(crate) fn try_flash_attn_varlen(
     scale: f32,
     softcap: Option<f32>,
 ) -> Result<Option<Tensor>> {
-    // Soft-cap (Gemma-2) is not on the fused path; nor is CPU / non-half-precision.
-    if softcap.is_some() || !q.device().is_cuda() {
-        return Ok(None);
-    }
-    match q.dtype() {
-        DType::F16 | DType::BF16 => {}
-        _ => return Ok(None),
-    }
-    let (b, h, s, d) = q.dims4()?;
-    if d % 8 != 0 || d > 512 {
-        return Ok(None);
-    }
-    debug_assert_eq!(
-        cu_k.len(),
-        b + 1,
-        "cu_k is one cumulative offset per sequence + 1"
-    );
-    let device = q.device();
-
-    // Sequence-major queries: [b, heads, s, d] -> [b, s, heads, d] -> [b*s, heads, d].
-    let q_ragged = q.transpose(1, 2)?.contiguous()?.reshape((b * s, h, d))?;
-    // Cumulative query offsets: every sequence contributes the same `s` queries (uniform decode step).
-    let cu_q: Vec<u32> = (0..=b).map(|i| (i * s) as u32).collect();
-    let cu_q = Tensor::from_vec(cu_q, (b + 1,), device)?;
-    let cu_k_t = Tensor::from_vec(cu_k.to_vec(), (b + 1,), device)?;
-
-    // One kernel over all sequences; bottom-right causal (window_size_right = 0). Output: [b*s, h, d].
-    let out = candle_flash_attn::flash_attn_varlen(
-        &q_ragged, k_ragged, v_ragged, &cu_q, &cu_k_t, s, max_k, scale, true,
-    )?;
-    // Back to [b, heads, s, d] for the shared output projection.
-    Ok(Some(
-        out.reshape((b, s, h, d))?.transpose(1, 2)?.contiguous()?,
-    ))
+    Ok(AttentionOp::attend_llm_varlen(
+        q, k_ragged, v_ragged, cu_k, max_k, scale, softcap,
+    )?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::Error;
 
     fn arange4(b: usize, h: usize, s: usize, d: usize) -> Tensor {
         let n = (b * h * s * d) as f32;
@@ -1382,6 +868,7 @@ mod tests {
     #[test]
     #[ignore = "sc-24132 formulation survey; needs CUDA"]
     fn gqa_variants_bit_match_survey() {
+        use candle_nn::ops::softmax_last_dim;
         let device = crate::device::new_cuda_for_test().expect("cuda device");
         let (b, h, hkv, d, cap) = (1usize, 24usize, 4usize, 256usize, 1024usize);
         let groups = h / hkv;

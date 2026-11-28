@@ -939,7 +939,7 @@ impl LensGenerator {
                 };
                 let mut to_eval: Vec<&Array> = features.iter().collect();
                 to_eval.push(mask);
-                mlx_rs::transforms::eval(to_eval)?;
+                mlx_gen::exec_policy::materialize_all(to_eval)?;
                 Ok(())
             },
             |heavy_owned, enc, on_progress| {
@@ -1108,7 +1108,7 @@ impl LensGenerator {
                 if let Some((features, mask)) = encoded {
                     let mut arrays: Vec<&Array> = features.iter().collect();
                     arrays.push(mask);
-                    mlx_rs::transforms::eval(arrays)?;
+                    mlx_gen::exec_policy::materialize_all(arrays)?;
                 }
                 Ok(())
             },
@@ -1153,7 +1153,7 @@ impl LensGenerator {
             },
             |denoised| {
                 let arrays: Vec<&Array> = denoised.iter().map(|item| &item.latents).collect();
-                mlx_rs::transforms::eval(arrays)?;
+                mlx_gen::exec_policy::materialize_all(arrays)?;
                 Ok(())
             },
             |decode, denoised, progress| {

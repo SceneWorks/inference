@@ -983,8 +983,8 @@ mod tests {
     use candle_gen::candle_nn::{VarBuilder, VarMap};
     use candle_gen::testkit::tensor_max_abs_diff;
 
-    /// A tiny Wan-shaped config (z16, 2 layers, 1 head, head_dim 128) — the dit_train test shape,
-    /// exercising every vendored DiT path cheaply on CPU.
+    /// A tiny Wan-shaped config (z16, 2 layers, 1 head, head_dim 128) — the `transformer::parity_tests`
+    /// shape, exercising every DiT path cheaply on CPU.
     fn tiny_cfg() -> TransformerConfig {
         TransformerConfig {
             in_channels: 16,

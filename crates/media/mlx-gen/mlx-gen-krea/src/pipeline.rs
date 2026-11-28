@@ -907,7 +907,7 @@ impl KreaHeavy {
         prep.pag = pag.cloned();
         let denoise = run.plan().executed_steps() > 0;
         if denoise {
-            mlx_rs::transforms::eval(
+            mlx_gen::exec_policy::materialize_all(
                 prep.prep_pos
                     .conditioning_arrays()
                     .into_iter()
@@ -920,7 +920,7 @@ impl KreaHeavy {
             )?;
         } else if let Some(clean) = &clean {
             // A terminal reference pass still encodes the source and skips unused DiT text fusion.
-            mlx_rs::transforms::eval([clean])?;
+            mlx_gen::exec_policy::materialize(clean)?;
         }
         run.end_conditioning()?;
 
@@ -951,7 +951,7 @@ impl KreaHeavy {
                         progress,
                     )?;
                     run.with_active_scope(|_| {
-                        mlx_rs::transforms::eval([&latent]).map_err(Error::from)?;
+                        mlx_gen::exec_policy::materialize(&latent)?;
                         Ok(())
                     })?;
                     denoise_exit_fault(&latent, opts)?;
@@ -1640,7 +1640,7 @@ impl KreaHeavy {
                             &previews,
                             progress,
                         )?;
-                        mlx_rs::transforms::eval([&latent])?;
+                        mlx_gen::exec_policy::materialize(&latent)?;
                         if phase.index() + 1 == plan.adapter_phases().len() {
                             denoise_exit_fault(&latent, opts)?;
                             if image_index.get() + 1 == plan.image_count() as usize {
@@ -2075,7 +2075,7 @@ fn denoise_exit_fault(lat: &Array, opts: &TurboOptions) -> Result<()> {
         Some(opts.memory),
         mlx_gen::gen_core::MemoryPhase::Denoise,
     ) {
-        mlx_rs::transforms::eval([lat])?;
+        mlx_gen::exec_policy::materialize(lat)?;
     }
     crate::memory_strategy::calibration_fault_for_memory(
         Some(opts.memory),
@@ -2856,14 +2856,14 @@ mod tests {
         assert!(offset("self.prepare_img2img(") < active);
         assert!(offset("self.prepare_t2i(") < active);
         for prepared in [
-            "transforms::eval(",
+            "exec_policy::materialize_all(",
             "prep.prep_pos",
             "prep.prep_neg",
             ".chain(clean.iter())",
         ] {
             assert!((active..zero).contains(&offset(prepared)));
         }
-        assert!((zero..end_conditioning).contains(&offset("eval([clean])")));
+        assert!((zero..end_conditioning).contains(&offset("exec_policy::materialize(clean)")));
         let run_images = offset("run.images(");
         let identity = offset("if !denoise {\n                    return Ok(initial);");
         let sample = offset("self.denoise_turbo_from(");
@@ -2926,7 +2926,9 @@ mod tests {
         let armed = body
             .find("calibration_fault_armed(")
             .expect("armed-only guard");
-        let eval = body.find("eval([lat])").expect("latent materialization");
+        let eval = body
+            .find("exec_policy::materialize(lat)")
+            .expect("latent materialization");
         let fault = body
             .rfind("calibration_fault_for_memory(")
             .expect("the fault itself");

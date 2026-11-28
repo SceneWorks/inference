@@ -94,7 +94,13 @@ pub(crate) fn strings(
                 &mut cache,
                 0,
                 &mut |hidden| {
-                    hidden.device().synchronize()?;
+                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                        &candle_gen::exec_policy::CandleExecPolicy::new(hidden.device().clone()),
+                    )
+                    .map_err(|e| match e {
+                        candle_gen::CandleError::Candle(ce) => candle_llm::Error::from(ce),
+                        other => candle_llm::Error::Msg(other.to_string()),
+                    })?;
                     if cancel.is_cancelled() {
                         Err(candle_llm::Error::Canceled)
                     } else {
@@ -107,7 +113,9 @@ pub(crate) fn strings(
                 other => candle_gen::CandleError::Msg(other.to_string()),
             })?;
         check_cancel(cancel)?;
-        device.synchronize()?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+        )?;
         // Reject failures before a later backend read can disguise them as output success.
         if tensor_f32(&row)?.iter().any(|v| !v.is_finite()) {
             return Err(candle_gen::CandleError::Msg(

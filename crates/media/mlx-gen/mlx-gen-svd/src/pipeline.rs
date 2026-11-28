@@ -9,6 +9,8 @@ use mlx_rs::ops::{add, concatenate_axis, multiply, subtract, zeros_like};
 use mlx_rs::Array;
 
 use mlx_gen::array::scalar;
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::gen_core::{
     render::video::{run_video_steps, VideoDenoisePhase},
     MemoryRequestScope,
@@ -300,7 +302,7 @@ impl SvdPipeline {
             let frames_chunk = self.vae.decode(&zc, n)?; // [n,H,W,3]
                                                          // Bound peak memory and surface liveness: materialize each decoded chunk and emit a
                                                          // per-chunk progress heartbeat (the decode no longer runs silently after one `Decoding`).
-            mlx_rs::transforms::eval([&frames_chunk])?;
+            MlxExecPolicy::new().materialize(&frames_chunk)?;
             chunks.push(frames_chunk);
             start += n;
             on_chunk();
@@ -342,7 +344,7 @@ fn sample_edm(
         let prediction = predict(&scaled, timesteps[step.index])?;
         let denoised = v_pred_denoised(&prediction, &latents, step.sigma)?;
         latents = euler_step(&latents, &denoised, step.sigma, step.next_sigma)?;
-        mlx_rs::transforms::eval([&latents])?;
+        MlxExecPolicy::new().materialize(&latents)?;
         on_progress(Progress::Step {
             current: (step.index + 1) as u32,
             total: timesteps.len() as u32,

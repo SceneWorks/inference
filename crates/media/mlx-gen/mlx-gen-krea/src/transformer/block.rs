@@ -7,16 +7,15 @@
 //! norms. Attention adds a `to_gate` projection: the post-attention output is multiplied by
 //! `sigmoid(to_gate(x))` before `to_out`. Block gates (`pregate`/`postgate`) are raw (no activation).
 
-use mlx_rs::error::Result as MlxResult;
-use mlx_rs::fast::{rms_norm, scaled_dot_product_attention};
-use mlx_rs::ops::{add, concatenate_axis, multiply, sigmoid, split};
-use mlx_rs::transforms::checkpoint;
+use mlx_rs::fast::rms_norm;
+#[cfg(test)]
+use mlx_rs::ops::concatenate_axis;
+use mlx_rs::ops::{add, multiply, sigmoid, split};
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
-use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionPlan};
+use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionOp, AttentionPlan, AttnMask, AttnPolicy};
 use mlx_gen::gen_core::phase::PhaseAdapterScale;
-use mlx_gen::nn::silu;
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
 
@@ -87,7 +86,7 @@ impl RmsScale {
     }
 
     pub(super) fn materialize_weights(&self) -> Result<()> {
-        mlx_rs::transforms::eval([&self.weight])?;
+        mlx_gen::exec_policy::materialize(&self.weight)?;
         Ok(())
     }
 }
@@ -246,15 +245,7 @@ impl GatedAttention {
         let o = if let Some(prefix_len) = perturb_after_prefix {
             pag_attention_bhsd(&q, &k, &v, self.scale, prefix_len, attention)?
         } else if self.sdpa_checkpoint {
-            let scale = self.scale;
-            let mut seg = checkpoint(move |inp: &[Array]| -> MlxResult<Vec<Array>> {
-                Ok(vec![scaled_dot_product_attention(
-                    &inp[0], &inp[1], &inp[2], scale, None, None,
-                )?])
-            });
-            seg(&[q, k, v])?.into_iter().next().ok_or_else(|| {
-                mlx_gen::Error::Msg("krea: SDPA checkpoint produced no output".into())
-            })?
+            AttentionOp::attend_checkpointed(&q, &k, &v, self.scale, AttnMask::None, true)?
         } else {
             sdpa_budgeted_bhsd(&q, &k, &v, self.scale, None, attention)?
         };
@@ -339,8 +330,8 @@ impl SwiGlu {
         x: &Array,
         adapters: Option<&[PhaseAdapterScale]>,
     ) -> Result<Array> {
-        let gated = multiply(
-            &silu(&self.gate.forward_with_phase(x, adapters)?)?,
+        let gated = mlx_gen::mlp::swiglu(
+            &self.gate.forward_with_phase(x, adapters)?,
             &self.up.forward_with_phase(x, adapters)?,
         )?;
         self.down.forward_with_phase(&gated, adapters)
@@ -519,16 +510,15 @@ pub(crate) fn pag_attention_bhsd(
             "krea PAG: prefix_len {prefix_len} out of bounds for sequence length {s} (target slice must be non-empty)"
         )));
     }
-    if prefix_len == 0 {
-        if attention.is_cancelled() {
-            return Err(mlx_gen::Error::Canceled);
-        }
-        return Ok(v.clone());
-    }
-    let q_prefix = q.split_axis(&[prefix_len], 2)?.swap_remove(0);
-    let v_target = v.split_axis(&[prefix_len], 2)?.swap_remove(1);
-    let o_prefix = sdpa_budgeted_bhsd(&q_prefix, k, v, scale, None, attention)?;
-    Ok(concatenate_axis(&[&o_prefix, &v_target], 2)?)
+    AttentionOp::attend_bhsd_pag(
+        q,
+        k,
+        v,
+        scale,
+        prefix_len as usize,
+        AttnMask::None,
+        AttnPolicy::dense().with_plan(attention),
+    )
 }
 
 impl SingleStreamBlock {
@@ -634,7 +624,7 @@ impl SingleStreamBlock {
     }
 
     pub(crate) fn materialize_weights(&self) -> Result<()> {
-        mlx_rs::transforms::eval([&self.scale_shift_table])?;
+        mlx_gen::exec_policy::materialize(&self.scale_shift_table)?;
         self.prenorm.materialize_weights()?;
         self.postnorm.materialize_weights()?;
         self.attn.materialize_weights()?;

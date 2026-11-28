@@ -10,9 +10,9 @@ use mlx_gen::driver::{
     run_mlx_driver_slices, DriverEvaluationKind, DriverRefusalReasons, DriverRunState,
     DriverStepInfo, DriverSupport, FamilyDriver, SliceInput, SliceSpec, StepHooks,
 };
+use mlx_gen::exec_policy::materialize_all;
 use mlx_gen::gen_core::{BoundaryState, EstimateSource};
 use mlx_gen::{CancelFlag, Error, MlxLatentOps, Result};
-use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Dtype};
 
 /// Label of one solver update's iOS execution quantum.
@@ -199,7 +199,7 @@ where
             }
             let (next, x0) = step_update(&x, &out, step, self.prediction, prev_x0.as_ref())?;
             x = next;
-            eval([&x, &x0]).map_err(|e| mlx_gen::gen_core::Error::Msg(e.to_string()))?;
+            materialize_all([&x, &x0]).map_err(|e| mlx_gen::gen_core::Error::Msg(e.to_string()))?;
             if self.emit_diagnostics {
                 mlx_gen::ios_quantum::finish(STEP_QUANTUM, &[&x, &x0])?;
             }

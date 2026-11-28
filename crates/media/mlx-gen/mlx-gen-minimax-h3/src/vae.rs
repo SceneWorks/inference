@@ -597,7 +597,7 @@ impl MiniMaxH3VideoVae {
                 // until `stitch_tiles` consumes them (6 x [1, 3, 17, 256, 256] f32 = 0.07 GiB). The
                 // crossover therefore sits above 6 tiles and at or below 28, and is not measured
                 // here; tiling is kept regardless because it is what the reference does.
-                mlx_rs::transforms::eval([&decoded])?;
+                mlx_gen::exec_policy::materialize(&decoded)?;
                 stitch.push(decoded)?;
             }
         }

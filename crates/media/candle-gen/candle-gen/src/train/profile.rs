@@ -84,6 +84,7 @@ pub fn active() -> bool {
 #[cfg(feature = "model-inference-proof")]
 pub fn with_bounded_krea_profile<T>(f: impl FnOnce() -> T) -> T {
     crate::ensure_reference_math_hook();
+    crate::ensure_training_sdpa_hook();
     assert!(!ACTIVE.replace(true), "nested bounded training profile");
     struct Reset;
     impl Drop for Reset {
@@ -546,6 +547,7 @@ fn with_observation<T>(
     f: impl FnOnce() -> T,
 ) -> T {
     crate::ensure_reference_math_hook();
+    crate::ensure_training_sdpa_hook();
     assert!(!active() && !cohort_active(), "nested bounded proof scope");
     COHORT.with(|state| {
         *state.borrow_mut() = Some(CohortObservation {

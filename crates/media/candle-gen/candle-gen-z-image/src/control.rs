@@ -1142,7 +1142,9 @@ impl ZImageControl {
         on_progress(Progress::Loading(LoadPhase::Renderer));
         let encoder = self.pipeline.load_vae_encoder()?;
         let control = self.encode_control_context_with(&encoder, skeleton, req.width, req.height);
-        let sync = self.device.synchronize();
+        let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        );
         drop(encoder);
         let control = control?;
         sync?;
@@ -1166,7 +1168,9 @@ impl ZImageControl {
             };
             Ok((cap, neg))
         })();
-        let sync = self.device.synchronize();
+        let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        );
         drop(text);
         let (cap, neg) = encoded?;
         sync?;
@@ -1179,7 +1183,9 @@ impl ZImageControl {
         } else {
             self.denoise_turbo_with(&transformer, req, &cap, &control, on_progress)
         };
-        let sync = self.device.synchronize();
+        let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        );
         drop(transformer);
         let latents = latents?;
         sync?;
@@ -1209,7 +1215,9 @@ impl ZImageControl {
         } else {
             common::decode(&vae, pid.as_ref(), &latents)
         };
-        let sync = self.device.synchronize();
+        let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        );
         drop(vae);
         let output = output?;
         sync?;

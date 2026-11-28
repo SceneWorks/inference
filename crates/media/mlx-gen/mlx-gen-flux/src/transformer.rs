@@ -12,7 +12,7 @@ use mlx_gen::Result;
 use mlx_rs::error::Exception;
 use mlx_rs::fast::{layer_norm, rms_norm};
 use mlx_rs::nn::gelu;
-use mlx_rs::ops::{add, concatenate_axis, multiply, split};
+use mlx_rs::ops::{add, concatenate_axis, multiply};
 use mlx_rs::transforms::compile::{compile, compile_retained};
 use mlx_rs::{Array, Dtype};
 use std::cell::Cell;
@@ -58,7 +58,7 @@ fn retained_gelu_ffn(x: &Array) -> std::result::Result<Array, Exception> {
 #[doc(hidden)]
 pub fn exercise_retained_compile_inventory(input: &Array) -> Result<()> {
     let output = retained_gelu_ffn(input)?;
-    output.eval()?;
+    mlx_gen::exec_policy::materialize(&output)?;
     drop(output);
     Ok(())
 }
@@ -684,7 +684,7 @@ impl FluxTransformer {
             },
             |(encoder, hidden)| {
                 let (start, end) = active_joint_window.get();
-                mlx_rs::transforms::eval([encoder, hidden]).map_err(|error| {
+                mlx_gen::exec_policy::materialize_all([encoder, hidden]).map_err(|error| {
                     mlx_gen::Error::Msg(format!(
                         "flux1 block stream: joint window {start}..{end} eval: {error}"
                     ))
@@ -759,7 +759,7 @@ impl FluxTransformer {
             },
             |joint: &Array| {
                 let (start, end) = active_single_window.get();
-                mlx_rs::transforms::eval([joint]).map_err(|error| {
+                mlx_gen::exec_policy::materialize(joint).map_err(|error| {
                     mlx_gen::Error::Msg(format!(
                         "flux1 block stream: single window {start}..{end} eval: {error}"
                     ))
@@ -1323,14 +1323,17 @@ impl SingleAttention {
 }
 
 struct AdaLayerNormZero {
-    linear: AdaptableLinear,
+    inner: mlx_gen::adaln::AdaLayerNormZero,
     chunks: usize,
 }
 
 impl AdaLayerNormZero {
     fn from_weights(w: &Weights, prefix: &str, chunks: usize) -> Result<Self> {
         Ok(Self {
-            linear: linear_from(w, &join(prefix, "linear"), true)?,
+            inner: mlx_gen::adaln::AdaLayerNormZero::new(
+                linear_from(w, &join(prefix, "linear"), true)?,
+                LN_EPS,
+            ),
             chunks,
         })
     }
@@ -1341,50 +1344,47 @@ impl AdaLayerNormZero {
         emb: &Array,
     ) -> Result<(Array, Array, Array, Array, Array)> {
         debug_assert_eq!(self.chunks, 6);
-        let p = split(&self.linear.forward(&silu(emb)?)?, 6, 1)?;
-        let normed = layer_norm(hidden, None, None, LN_EPS)?;
-        let normed = modulate(&normed, &p[1].expand_dims(1)?, &p[0].expand_dims(1)?)?;
-        Ok((
-            normed,
-            p[2].clone(),
-            p[3].clone(),
-            p[4].clone(),
-            p[5].clone(),
-        ))
+        self.inner.forward_six(hidden, emb)
     }
 
     fn forward_three(&self, hidden: &Array, emb: &Array) -> Result<(Array, Array)> {
         debug_assert_eq!(self.chunks, 3);
-        let p = split(&self.linear.forward(&silu(emb)?)?, 3, 1)?;
-        let normed = layer_norm(hidden, None, None, LN_EPS)?;
-        let normed = modulate(&normed, &p[1].expand_dims(1)?, &p[0].expand_dims(1)?)?;
-        Ok((normed, p[2].clone()))
+        self.inner.forward_three(hidden, emb)
     }
 
     fn quantize(&mut self, bits: i32) -> Result<()> {
-        self.linear.quantize(bits, None)
+        self.inner.quantize(bits, None)
+    }
+
+    fn linear_mut(&mut self) -> &mut AdaptableLinear {
+        self.inner.linear_mut()
     }
 }
 
 struct AdaLayerNormContinuous {
-    linear: AdaptableLinear,
+    inner: mlx_gen::adaln::AdaLayerNormContinuous,
 }
 
 impl AdaLayerNormContinuous {
     fn from_weights(w: &Weights, prefix: &str) -> Result<Self> {
         Ok(Self {
-            linear: linear_from(w, &join(prefix, "linear"), false)?,
+            inner: mlx_gen::adaln::AdaLayerNormContinuous::new(
+                linear_from(w, &join(prefix, "linear"), false)?,
+                LN_EPS,
+            ),
         })
     }
 
     fn forward(&self, x: &Array, emb: &Array) -> Result<Array> {
-        let p = split(&self.linear.forward(&silu(emb)?)?, 2, 1)?;
-        let normed = layer_norm(x, None, None, LN_EPS)?;
-        modulate(&normed, &p[0].expand_dims(1)?, &p[1].expand_dims(1)?)
+        self.inner.forward(x, emb)
     }
 
     fn quantize(&mut self, bits: i32) -> Result<()> {
-        self.linear.quantize(bits, None)
+        self.inner.quantize(bits, None)
+    }
+
+    fn linear_mut(&mut self) -> &mut AdaptableLinear {
+        self.inner.linear_mut()
     }
 }
 
@@ -1709,8 +1709,8 @@ impl AdaptableHost for JointBlock {
             ["attn", rest @ ..] => self.attn.adaptable_mut(rest),
             ["ff", rest @ ..] => self.ff.adaptable_mut(rest),
             ["ff_context", rest @ ..] => self.ff_context.adaptable_mut(rest),
-            ["norm1", "linear"] => Some(&mut self.norm1.linear),
-            ["norm1_context", "linear"] => Some(&mut self.norm1_context.linear),
+            ["norm1", "linear"] => Some(self.norm1.linear_mut()),
+            ["norm1_context", "linear"] => Some(self.norm1_context.linear_mut()),
             _ => None,
         }
     }
@@ -1731,7 +1731,7 @@ impl AdaptableHost for SingleBlock {
             ["attn", rest @ ..] => self.attn.adaptable_mut(rest),
             ["proj_mlp"] => Some(&mut self.proj_mlp),
             ["proj_out"] => Some(&mut self.proj_out),
-            ["norm", "linear"] => Some(&mut self.norm.linear),
+            ["norm", "linear"] => Some(self.norm.linear_mut()),
             _ => None,
         }
     }
@@ -1858,7 +1858,7 @@ impl AdaptableHost for FluxTransformer {
             ["x_embedder"] => Some(&mut self.x_embedder),
             ["context_embedder"] => Some(&mut self.context_embedder),
             ["proj_out"] => Some(&mut self.proj_out),
-            ["norm_out", "linear"] => Some(&mut self.norm_out.linear),
+            ["norm_out", "linear"] => Some(self.norm_out.linear_mut()),
             ["time_text_embed", rest @ ..] => self.time_text_embed.adaptable_mut(rest),
             _ => None,
         }
@@ -2165,7 +2165,7 @@ mod tests {
     }
     fn ada_zero(chunks: usize) -> AdaLayerNormZero {
         AdaLayerNormZero {
-            linear: dummy_lin(),
+            inner: mlx_gen::adaln::AdaLayerNormZero::new(dummy_lin(), LN_EPS),
             chunks,
         }
     }
@@ -2235,7 +2235,7 @@ mod tests {
             blocks: (0..n_double).map(|_| joint_block()).collect(),
             single_blocks: (0..n_single).map(|_| single_block()).collect(),
             norm_out: AdaLayerNormContinuous {
-                linear: dummy_lin(),
+                inner: mlx_gen::adaln::AdaLayerNormContinuous::new(dummy_lin(), LN_EPS),
             },
             proj_out: dummy_lin(),
             pos_embed: FluxRope::new(),

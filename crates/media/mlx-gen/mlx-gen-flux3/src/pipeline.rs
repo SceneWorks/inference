@@ -3,8 +3,8 @@
 //! flow-map Euler loop over `timesteps(steps, alpha)` → the autoencoder decode → RGB8.
 
 use gen_core_flux3::{latent_ids, scaled_image_ids, GenerationParams};
+use mlx_gen::exec_policy::{materialize, materialize_all};
 use mlx_gen::{CancelFlag, Error, Image, Result};
-use mlx_rs::transforms::eval;
 use mlx_rs::{random, Array, Dtype};
 
 use crate::autoencoder::Flux3AutoEncoder;
@@ -227,7 +227,7 @@ impl<F: Flux3FlowMapForward> mlx_gen::driver::FamilyDriver<Array> for Flux3FlowM
                 .as_ref()
                 .map_or(0.0, |p| p.step_scale(step, total_steps));
             let velocity = if step_pag > 0.0 {
-                eval([&cond]).map_err(|e| mlx_gen::gen_core::Error::Msg(e.to_string()))?;
+                materialize(&cond).map_err(|e| mlx_gen::gen_core::Error::Msg(e.to_string()))?;
                 let layers = self
                     .pag
                     .as_ref()
@@ -245,7 +245,7 @@ impl<F: Flux3FlowMapForward> mlx_gen::driver::FamilyDriver<Array> for Flux3FlowM
             x = flux3_euler_step_mlx(&x, &velocity, dt, self.compute)
                 .map_err(mlx_gen::gen_core::Error::from)?;
             x = hooks.post_step(&info, x)?;
-            eval([&x]).map_err(|e| mlx_gen::gen_core::Error::Msg(e.to_string()))?;
+            materialize(&x).map_err(|e| mlx_gen::gen_core::Error::Msg(e.to_string()))?;
             hooks.materialize(&info, &x)?;
             state.record_outer_step(step);
             hooks.emit_progress(&info);
@@ -342,7 +342,7 @@ where
             x = flux3_euler_step_mlx(&x, &velocity, dt, self.compute)
                 .map_err(mlx_gen::gen_core::Error::from)?;
             x = hooks.post_step(&info, x)?;
-            eval([&x]).map_err(|e| mlx_gen::gen_core::Error::Msg(e.to_string()))?;
+            materialize(&x).map_err(|e| mlx_gen::gen_core::Error::Msg(e.to_string()))?;
             hooks.materialize(&info, &x)?;
             state.record_outer_step(step);
             hooks.emit_progress(&info);
@@ -521,7 +521,7 @@ fn denoise_base_with_references_pag(
                 };
                 let cond = dit.forward_pag(std::slice::from_ref(&pos_sample), None)?;
                 if step_pag > 0.0 {
-                    eval([&cond])?;
+                    materialize(&cond)?;
                     let pert = dit.forward_pag(std::slice::from_ref(&pos_sample), Some(layers))?;
                     apply_pag_mlx(&cond, &cond, &pert, step_pag, compute)
                 } else {
@@ -552,7 +552,7 @@ fn denoise_base_with_references_pag(
                 let pred_cfg = rows[0].add(&scaled)?.as_dtype(compute)?;
                 if step_pag > 0.0 {
                     let cond = rows[1].clone();
-                    eval([&pred_cfg, &cond])?;
+                    materialize_all([&pred_cfg, &cond])?;
                     let pos_sample = SampleTokens {
                         text: &text.tokens,
                         text_ids: &text.ids,
@@ -743,7 +743,7 @@ pub fn float_image_to_rgb8(image: &Array) -> Result<Image> {
     // arithmetic need not change its strides; materialize logical C-order before host readback,
     // just like mlx-gen's shared decoded_to_interleaved_u8 boundary.
     let flat = scaled.reshape(&[-1])?;
-    eval([&flat])?;
+    materialize(&flat)?;
     let values = flat.as_slice::<f32>();
     let pixels: Vec<u8> = values.iter().map(|v| v.clamp(0.0, 255.0) as u8).collect();
     Ok(Image {
@@ -758,7 +758,7 @@ mod tests {
     use super::*;
 
     fn mlx_bit_equal(a: &Array, b: &Array) -> bool {
-        eval([a, b]).unwrap();
+        materialize_all([a, b]).unwrap();
         let sa = a.as_slice::<f32>();
         let sb = b.as_slice::<f32>();
         sa.len() == sb.len() && sa.iter().zip(sb).all(|(x, y)| x.to_bits() == y.to_bits())
@@ -946,7 +946,7 @@ mod tests {
                 .unwrap()
                 .as_dtype(Dtype::Float32)
                 .unwrap();
-            eval([&ref_x]).unwrap();
+            mlx_gen::exec_policy::materialize(&ref_x).unwrap();
         }
         assert!(mlx_bit_equal(&driver_x, &ref_x));
         assert_eq!(*seen_calls.borrow(), expected_calls);

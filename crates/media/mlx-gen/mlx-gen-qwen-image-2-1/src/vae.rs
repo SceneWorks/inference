@@ -19,13 +19,13 @@
 //! Latent normalisation (`latents_mean` / `latents_std`) is **not** applied here — the pipeline
 //! owns it, exactly as upstream's `QwenImage21Pipeline` does around `vae.encode` / `vae.decode`.
 
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::gen_core::LatentSpace;
 use mlx_gen::nn::{conv2d, silu, upsample_nearest};
 use mlx_gen::tiling::{TilingConfig, VaeTiling};
 use mlx_gen::vae_tiling::tiled_decode;
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Error, LatentDecoder, Result};
-use mlx_rs::fast::scaled_dot_product_attention;
 use mlx_rs::ops::indexing::IndexOp;
 use mlx_rs::ops::{
     add, clip, concatenate_axis, divide, maximum, mean_axis, multiply, pad, split, sum_axis,
@@ -178,8 +178,14 @@ impl AttentionBlock {
             .reshape(&[b, 1, h * w, 3 * c])?;
         let parts = split(&qkv, 3, 3)?;
         let scale = (c as f32).powf(-0.5);
-        let attended =
-            scaled_dot_product_attention(&parts[0], &parts[1], &parts[2], scale, None, None)?;
+        let attended = AttentionOp::attend_bhsd(
+            &parts[0],
+            &parts[1],
+            &parts[2],
+            scale,
+            AttnMask::None,
+            AttnPolicy::dense(),
+        )?;
         let attended = self.proj.forward(&attended.reshape(&[b, h, w, c])?)?;
         Ok(add(&attended, x)?)
     }

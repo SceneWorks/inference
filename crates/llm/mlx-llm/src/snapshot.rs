@@ -721,7 +721,11 @@ fn push_quantized(
     // Evaluate the packed triple now, while `w` is the only dense transient: the GPU quantize runs
     // over an already-resident input ([`read_then_cast`]) and the snapshot's dense peak stays one
     // tensor instead of the whole model accumulating as a lazy graph for the save to evaluate.
-    mlx_rs::transforms::eval([&q.weight, &q.scales, &q.biases])?;
+    {
+        use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+        mlx_layers::exec_policy::MlxExecPolicy::new()
+            .materialize_all([&q.weight, &q.scales, &q.biases])?;
+    }
     out.push((format!("{base}.weight"), q.weight));
     out.push((format!("{base}.scales"), q.scales));
     out.push((format!("{base}.biases"), q.biases));
@@ -741,9 +745,11 @@ fn push_quantized(
 /// `mlx_gen::weights::Weights::materialize_batch`, which this crate cannot depend on (mlx-gen
 /// depends on mlx-llm).
 fn read_then_cast(arr: &Array) -> Result<Array> {
-    mlx_rs::transforms::eval_pending_loads([arr])?;
+    use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+    let policy = mlx_layers::exec_policy::MlxExecPolicy::new();
+    policy.materialize_pending_loads([arr])?;
     let w = arr.as_dtype(STORE_DTYPE)?;
-    w.eval()?;
+    policy.materialize(&w)?;
     Ok(w)
 }
 
@@ -763,8 +769,12 @@ fn materialize_outputs(out: &[(String, Array)]) -> Result<()> {
         bytes = bytes.saturating_add(out[end].1.nbytes());
         if bytes >= OUTPUT_BATCH_BYTES || end + 1 == out.len() {
             let batch = &out[start..=end];
-            mlx_rs::transforms::eval_pending_loads(batch.iter().map(|(_, a)| a))?;
-            mlx_rs::transforms::eval(batch.iter().map(|(_, a)| a))?;
+            {
+                use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+                let policy = mlx_layers::exec_policy::MlxExecPolicy::new();
+                policy.materialize_pending_loads(batch.iter().map(|(_, a)| a))?;
+                policy.materialize_all(batch.iter().map(|(_, a)| a))?;
+            }
             start = end + 1;
             bytes = 0;
         }

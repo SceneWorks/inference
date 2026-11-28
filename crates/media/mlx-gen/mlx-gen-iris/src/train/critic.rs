@@ -24,10 +24,10 @@ use gen_core_iris::restoration_train::{
     CRITIC_LEAKY_SLOPE, SPECTRAL_EPS,
 };
 use mlx_gen::array::contiguous;
+use mlx_gen::exec_policy::materialize_all;
 use mlx_gen::nn::conv2d_general;
 use mlx_gen::{Error, Result};
 use mlx_rs::ops::{abs, erf, exp, log1p, matmul, maximum, pad, sqrt};
-use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Dtype};
 
 use super::optim::Params;
@@ -230,7 +230,7 @@ impl ConvNextTrunk {
             }
         }
         for chunk in all.chunks(128) {
-            eval(chunk.iter().copied())?;
+            materialize_all(chunk.iter().copied())?;
         }
         Ok(())
     }
@@ -336,7 +336,7 @@ pub fn head_from_arrays(
         .values()
         .chain(sn.values().flat_map(|(u, v)| [u, v]))
         .collect();
-    eval(refs)?;
+    materialize_all(refs)?;
     Ok((params, sn))
 }
 
@@ -364,7 +364,7 @@ pub fn power_iteration(
                 .reshape(&[cols as i32])?,
         )?;
         let u = normalize(&matmul(&w, &v.reshape(&[cols as i32, 1])?)?.reshape(&[rows as i32])?)?;
-        eval([&u, &v])?;
+        materialize_all([&u, &v])?;
         out.insert(layer.prefix.clone(), (u, v));
     }
     Ok(out)

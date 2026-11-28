@@ -532,7 +532,7 @@ impl InstantId {
 
     fn finish_conditioning_phase(&mut self, arrays: &[&Array]) -> Result<()> {
         if self.staged_residency {
-            mlx_rs::transforms::eval(arrays.iter().copied())?;
+            mlx_gen::exec_policy::materialize_all(arrays.iter().copied())?;
             self.release_conditioning_components();
             self.load_denoise_components()?;
         }
@@ -542,7 +542,7 @@ impl InstantId {
 
     fn finish_denoise_phase(&mut self, latents: &Array, use_pid: bool) -> Result<()> {
         if self.staged_residency {
-            mlx_rs::transforms::eval([latents])?;
+            mlx_gen::exec_policy::materialize(latents)?;
             self.release_denoise_components();
             self.load_decode_components(use_pid)?;
         }
@@ -1315,7 +1315,7 @@ impl InstantId {
                 })?
             };
             // Materialize lazy MLX RNG draws before releasing the global-RNG trajectory lease.
-            latents.eval()?;
+            mlx_gen::exec_policy::materialize(&latents)?;
             Ok(latents)
         })
     }

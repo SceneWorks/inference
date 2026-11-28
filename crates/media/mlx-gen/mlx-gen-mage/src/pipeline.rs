@@ -202,7 +202,7 @@ pub(crate) fn encode_generation_phase(
 
 pub(crate) fn materialize_generation_encoded(encoded: &Vec<EncodedGenerationPack>) -> Result<()> {
     for pack in encoded {
-        mlx_rs::transforms::eval(
+        mlx_gen::exec_policy::materialize_all(
             std::iter::once(&pack.cond).chain(pack.negative.as_ref().map(|(txt, _)| txt)),
         )?;
     }
@@ -362,7 +362,7 @@ pub(crate) fn decode_generation_phase(
 }
 
 pub(crate) fn materialize_generation_denoised(denoised: &DenoisedGenerationBatch) -> Result<()> {
-    mlx_rs::transforms::eval(denoised.samples.iter().map(|sample| &sample.tokens))?;
+    mlx_gen::exec_policy::materialize_all(denoised.samples.iter().map(|sample| &sample.tokens))?;
     Ok(())
 }
 
@@ -393,7 +393,7 @@ pub(crate) fn encode_edit_phase(
 }
 
 pub(crate) fn materialize_edit_encoded(encoded: &EncodedEdit) -> Result<()> {
-    mlx_rs::transforms::eval(
+    mlx_gen::exec_policy::materialize_all(
         std::iter::once(&encoded.cond).chain(encoded.negative.as_ref().map(|(txt, _)| txt)),
     )?;
     Ok(())
@@ -501,7 +501,7 @@ pub(crate) fn decode_edit_phase(
 }
 
 pub(crate) fn materialize_edit_denoised(denoised: &DenoisedEdit) -> Result<()> {
-    mlx_rs::transforms::eval([&denoised.target, &denoised.reference_tokens])?;
+    mlx_gen::exec_policy::materialize_all([&denoised.target, &denoised.reference_tokens])?;
     Ok(())
 }
 
@@ -1780,7 +1780,7 @@ impl<F: MageMlxForward> FamilyDriver<Array> for MageMlxDriver<F> {
             )
             .map_err(mlx_gen::gen_core::Error::from)?;
             target = hooks.post_step(&info, target)?;
-            mlx_rs::transforms::eval([&target])
+            mlx_gen::exec_policy::materialize(&target)
                 .map_err(|e| mlx_gen::gen_core::Error::Msg(e.to_string()))?;
             hooks.materialize(&info, &target)?;
             if let Some(history) = state.history_mut::<MageMlxDriverHistory>() {

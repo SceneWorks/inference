@@ -140,7 +140,8 @@ impl VaeAttention {
         // alive until its command buffer completes). Values are unchanged; off device the graph is
         // exactly the historical one.
         if mlx_gen::ios_quantum::enabled() {
-            mlx_rs::transforms::eval([&q, &k, &v])?;
+            use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+            mlx_gen::exec_policy::MlxExecPolicy::new().materialize_all([&q, &k, &v])?;
         }
 
         let scale = (c as f32).powf(-0.5);

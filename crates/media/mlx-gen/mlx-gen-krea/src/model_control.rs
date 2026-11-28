@@ -726,14 +726,18 @@ impl KreaTurboControl {
                     req.memory,
                     gen_core::MemoryPhase::Conditioning,
                 ) {
-                    mlx_rs::transforms::eval(std::iter::once(&context).chain(negative.as_ref()))?;
+                    mlx_gen::exec_policy::materialize_all(
+                        std::iter::once(&context).chain(negative.as_ref()),
+                    )?;
                     self.calibration_fault(req, gen_core::MemoryPhase::Conditioning)?;
                 }
                 Ok((context, negative))
             },
             |encoded| {
                 if let Some((positive, negative)) = encoded {
-                    mlx_rs::transforms::eval(std::iter::once(positive).chain(negative.as_ref()))?;
+                    mlx_gen::exec_policy::materialize_all(
+                        std::iter::once(positive).chain(negative.as_ref()),
+                    )?;
                 }
                 Ok(())
             },

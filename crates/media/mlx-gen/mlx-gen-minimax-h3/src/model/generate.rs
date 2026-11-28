@@ -150,7 +150,7 @@ impl MiniMaxH3 {
                     if let Some(r) = &rows {
                         // Force before the VAE is dropped, for the same lazy-evaluation reason the
                         // context is forced above.
-                        mlx_rs::transforms::eval([r])?;
+                        mlx_gen::exec_policy::materialize(r)?;
                     }
                     release((vae, pixels));
                     Ok(rows)
@@ -339,7 +339,7 @@ impl MiniMaxH3 {
         let vae = MiniMaxH3VideoVae::load(&self.root, self.dtype)?.with_tiling(tiling);
         let decoded = vae.decode(latents)?;
         let pixels = revert_pixel_normalization(&decoded)?;
-        mlx_rs::transforms::eval([&pixels])?;
+        mlx_gen::exec_policy::materialize(&pixels)?;
         release(vae);
         frames_to_images(&pixels)
     }

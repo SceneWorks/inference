@@ -590,7 +590,10 @@ pub fn probe_materialization(
     mlx_rs::memory::reset_peak_memory();
     let before = mlx_rs::memory::get_active_memory() as u64;
     let output = attend()?;
-    output.eval()?;
+    {
+        use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+        mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&output)?;
+    }
     let peak = mlx_rs::memory::get_peak_memory() as u64;
     Ok((
         output,

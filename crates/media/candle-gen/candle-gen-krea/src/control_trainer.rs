@@ -39,8 +39,8 @@ use crate::loader::Weights;
 use crate::pipeline::MAX_TEXT_TOKENS;
 use crate::text_encoder::{KreaTeConfig, KreaTextEncoder};
 use crate::tokenizer::KreaTokenizer;
-use crate::train_dit::KreaTrainDit;
 use crate::training::encode_caption;
+use crate::transformer::Krea2Transformer;
 
 /// Registry id for the candle Krea pose-ControlNet trainer. Distinct from the LoRA trainer's
 /// `krea_2_raw` — this trains a control branch, not a LoRA. The output overlay applies at
@@ -234,7 +234,7 @@ impl KreaControlTrainer {
         on_progress(TrainingProgress::LoadingModel);
         let dit_cfg = Krea2Config::from_snapshot(&self.root)?;
         let dit_w = Weights::from_dir(&self.root.join("transformer"), device, compute_dtype)?;
-        let dit = KreaTrainDit::load(&dit_w, &dit_cfg)?;
+        let dit = Krea2Transformer::load_dense(&dit_w, &dit_cfg)?;
         let branch = ControlBranch::from_base(
             &dit_w,
             &dit_cfg,

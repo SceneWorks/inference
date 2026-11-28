@@ -302,7 +302,9 @@ impl MossImageTrainer {
         #[cfg(not(feature = "test-support"))]
         let result = self.train_impl(req, progress, prepared);
         // Drain the actual owned context even on cancellation/error, after run locals drop.
-        let synchronized = self.device.synchronize().map_err(CandleError::from);
+        let synchronized = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        );
         let result = match synchronized {
             Ok(()) => result,
             Err(error) => Err(error),
@@ -854,7 +856,9 @@ impl MossImageTrainer {
                 probe.update(|r| r.actual_context_max = r.actual_context_max.max(tokens))?;
             }
         }
-        self.device.synchronize()?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        )?;
         let encoder = if c.cache_text_embeddings {
             None
         } else {

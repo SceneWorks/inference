@@ -279,11 +279,7 @@ fn layer_norm_affine_free(x: &Tensor, eps: f64) -> Result<Tensor> {
 /// `RMSNorm(elementwise_affine=True, bias=False)` over the last axis, f32 reduction (diffusers
 /// `caption_norm`, and — Sprint — the `rms_norm_across_heads` qk-norm). `weight` is `[C]`.
 fn rms_norm_last(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
-    let dt = x.dtype();
-    let xf = x.to_dtype(DType::F32)?;
-    let var = xf.sqr()?.mean_keepdim(D::Minus1)?;
-    let normed = xf.broadcast_div(&(var + eps)?.sqrt()?)?.to_dtype(dt)?;
-    normed.broadcast_mul(weight)
+    candle_gen::norm::rms_norm_unscaled(x, eps)?.broadcast_mul(weight)
 }
 
 // adaLN-single affine `norm · (1 + scale) + shift` (diffusers `hidden * (1 + scale) + shift`).
@@ -313,18 +309,10 @@ fn timestep_sincos(
     max_period: f64,
     downscale_freq_shift: f64,
 ) -> Result<Tensor> {
-    let half = dim / 2;
-    let neg_log = -(max_period.ln()) as f32;
-    let denom = (half as f64 - downscale_freq_shift) as f32;
-    let freqs: Vec<f32> = (0..half)
-        .map(|i| ((i as f32) * neg_log / denom).exp())
-        .collect();
-    let dev = t.device();
-    let f = Tensor::from_vec(freqs, (1, half), dev)?; // [1, half]
-    let b = t.dim(0)?;
-    let t = t.to_dtype(DType::F32)?.reshape((b, 1))?; // [B, 1]
-    let emb = t.broadcast_mul(&f)?; // [B, half]
-    Tensor::cat(&[&emb.cos()?, &emb.sin()?], 1) // [B, dim]  — cos first
+    let spec = candle_gen::timestep::SinusoidSpec::diffusers_cos_first()
+        .with_max_period(max_period)
+        .with_downscale_freq_shift(downscale_freq_shift);
+    candle_gen::timestep::timestep_sincos_with_spec(t, dim, &spec)
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -519,11 +507,6 @@ impl CrossAttn {
         let k = split(&k, m)?; // [B,H,M,hd]
         let v = split(&v, m)?; // [B,H,M,hd]
 
-        let kt = k.transpose(D::Minus1, D::Minus2)?.contiguous()?;
-        let rows = score_budget
-            .map(|budget| (budget / b.max(1) / self.heads.max(1) / m.max(1)).max(1))
-            .unwrap_or(n)
-            .min(n);
         let bias = kv_mask
             .map(|mask| -> Result<Tensor> {
                 let (mask_b, mask_m) = mask.dims2()?;
@@ -538,24 +521,16 @@ impl CrossAttn {
                     .affine(1e9, -1e9)
             })
             .transpose()?;
-        let attend = |query: &Tensor| -> Result<Tensor> {
-            let scores = query.matmul(&kt)?.affine(scale, 0.0)?;
-            let scores = match &bias {
-                Some(bias) => scores.broadcast_add(bias)?,
-                None => scores,
-            };
-            softmax_last_dim(&scores)?.matmul(&v)
-        };
-        let ctx = if rows == n {
-            attend(&q)?
-        } else {
-            let mut chunks = Vec::with_capacity(n.div_ceil(rows));
-            for first in (0..n).step_by(rows) {
-                let count = rows.min(n - first);
-                chunks.push(attend(&q.narrow(2, first, count)?)?);
-            }
-            Tensor::cat(&chunks, 2)?
-        };
+        let budget = score_budget.unwrap_or(candle_gen::ATTN_SCORES_BUDGET);
+        let ctx = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            &q,
+            &k,
+            &v,
+            scale,
+            bias.as_ref(),
+            softmax_last_dim,
+            budget,
+        )?;
 
         let ctx = ctx.permute((0, 2, 1, 3))?.reshape((b, n, inner))?;
         self.to_out.forward(&ctx)
@@ -1080,7 +1055,13 @@ impl SanaTransformer {
                         attention_budget,
                     )?;
                 }
-                source.device.synchronize()?;
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(source.device.clone()),
+                )
+                .map_err(|err| match err {
+                    candle_gen::CandleError::Candle(ce) => ce,
+                    other => candle_gen::candle_core::Error::Msg(other.to_string()),
+                })?;
             }
         } else {
             for block in &self.blocks {

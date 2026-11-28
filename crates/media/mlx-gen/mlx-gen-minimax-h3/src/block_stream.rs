@@ -419,7 +419,7 @@ pub fn precompute_adaln_windowed(
         // the same Metal submission and reintroduce the resident-stack timeout (sc-23108).
         |acc: &Vec<AdaLnModulation>| {
             for layer in acc {
-                mlx_rs::transforms::eval(layer.tables())?;
+                mlx_gen::exec_policy::materialize_all(layer.tables())?;
             }
             Ok(())
         },

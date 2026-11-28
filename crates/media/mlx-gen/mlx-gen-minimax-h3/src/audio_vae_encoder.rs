@@ -74,9 +74,11 @@
 //! fusion arithmetic (`w = g · v / ‖v‖`, norm over every axis but the first) is identical and is
 //! asserted against the same rule in both modules' unit tests.
 
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention, ScaledDotProductAttentionMask};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::ops::{add, concatenate_axis, conv1d, divide, exp, multiply, subtract};
 use mlx_rs::{Array, Dtype};
+
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 
 use mlx_gen::nn::{gelu_tanh, linear};
 use mlx_gen::weights::{to_dtype, Weights};
@@ -557,14 +559,14 @@ impl CausalAttention {
                     .transpose_axes(&[0, 2, 1, 3])?,
             );
         }
-        let attended = scaled_dot_product_attention(
+        let attended = AttentionOp::attend_bhsd(
             &parts[0],
             &parts[1],
             &parts[2],
             self.scale,
             // `is_causal=True` — every query attends to its own position and earlier ones only.
-            ScaledDotProductAttentionMask::Causal,
-            None,
+            AttnMask::Causal,
+            AttnPolicy::dense(),
         )?;
         // Mean-pool the HEADS away: `[B, H, N, Dh]` → `[B, N, Dh]`.
         let pooled = attended.mean_axes(&[1], false)?;

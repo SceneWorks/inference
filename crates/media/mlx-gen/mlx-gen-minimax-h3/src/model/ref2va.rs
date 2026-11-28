@@ -177,7 +177,7 @@ impl MiniMaxH3 {
             let mut forced: Vec<&mlx_rs::Array> = condition_rows.iter().collect();
             forced.extend(audio_rows_per_ref.iter());
             if !forced.is_empty() {
-                mlx_rs::transforms::eval(forced)?;
+                mlx_gen::exec_policy::materialize_all(forced)?;
             }
             release((vae, audio_enc));
         }

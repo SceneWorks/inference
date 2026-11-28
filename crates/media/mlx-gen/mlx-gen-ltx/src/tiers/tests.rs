@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use gen_core_ltx::ltx_checkpoint::{LtxBundleBuilder, LtxComponent};
 
 use super::*;
+use mlx_rs::transforms::eval;
 
 // =================================================================================================
 // Fixture: a miniature LTX-2.5 split bundle

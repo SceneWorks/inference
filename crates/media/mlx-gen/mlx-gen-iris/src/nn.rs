@@ -20,7 +20,6 @@ use gen_core_iris as iris;
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Quant, Result};
-use mlx_rs::fast::rms_norm;
 use mlx_rs::ops::{concatenate_axis, pad};
 use mlx_rs::{Array, Dtype};
 
@@ -510,11 +509,12 @@ pub struct RmsNorm {
 
 impl RmsNorm {
     pub fn forward(&self, x: &Array) -> Result<Array> {
-        Ok(rms_norm(
-            x.as_dtype(Dtype::Float32)?,
+        mlx_gen::norm::rms_norm_with_dtype(
+            x,
             &self.weight,
             self.eps,
-        )?)
+            mlx_gen::norm::NormDtype::PromoteToF32,
+        )
     }
 
     pub fn arrays(&self) -> Vec<&Array> {
@@ -665,7 +665,7 @@ pub fn dtype_bytes(dtype: Dtype) -> u64 {
 /// never changes a value, and off device the graph is exactly the historical one.
 pub(crate) fn barrier(arrays: &[&Array]) -> Result<()> {
     if mlx_gen::ios_quantum::enabled() {
-        mlx_rs::transforms::eval(arrays.iter().copied())?;
+        mlx_gen::exec_policy::materialize_all(arrays.iter().copied())?;
         #[cfg(test)]
         BARRIER_HOOK.with(|hook| {
             if let Some(hook) = hook.borrow_mut().as_mut() {

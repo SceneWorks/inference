@@ -99,7 +99,7 @@ impl Program {
             } else {
                 t
             };
-            t.eval()?;
+            mlx_gen::exec_policy::materialize(&t)?;
             params.insert(key, t);
         }
         Ok(Self { spec, params })

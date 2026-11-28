@@ -1,0 +1,575 @@
+//! Backend-neutral, tensor-free attention policy contracts (`SW-6986` / `BACK-2` / `BACK-4`).
+//!
+//! Every attention operation across `mlx-layers` and `candle-layers` routes through one backend
+//! `AttentionOp` governed by the pure contracts here:
+//!
+//! - [`AttnChunkAxis`] — how a bounded call splits its score domain (`QueryRows`, `Heads`,
+//!   `HeadsRecomputed`).
+//! - [`AttnMaskMode`] — mask semantics (`None`, `Causal`, `Additive`, `PerQueryAdditive`,
+//!   `SlidingCausal`, `BlockDiagonal`).
+//! - [`AttnSparseMode`] — dense vs structured sparse dispatch (`Dense`, `Veda`, `SolAttn`).
+//! - [`AttnPerturbation`] — guidance perturbations (`None`, `PagPrefix`, `StgBypass`).
+//! - [`AttnScale`] — default `head_dim^(-0.5)`, explicit scalar, or unscaled (`1.0`).
+//! - [`AttnKernelPreference`] — backend kernel selection policy (`Auto`, `FusedOnly`,
+//!   `Materialized`, `MaterializedF32Scores`, `Bf16RoundedEager`, `EagerPreciseF32`,
+//!   `Differentiable`).
+//! - [`AttnPolicy`] — `Copy` policy descriptor combining [`AttentionPlan`], chunking, masking,
+//!   perturbation, sparsity, kernel preference, scale, softcap, and the i32 overflow guard.
+//! - Pure host-side planning helpers: [`effective_scale`], [`effective_scale_f64`],
+//!   [`validate_pag_prefix`], [`i32_safe_query_chunk_rows`], and [`key_prefix_plan`].
+
+pub use crate::attention_budget::{
+    AttentionBudget, AttentionPlan, HeadChunkPlan, CONSTRAINED_ATTN_SCORES_BUDGET,
+    VIDEO_ATTENTION_SCORE_ELEMENTS,
+};
+use crate::error::{Error, Result};
+use crate::runtime::CancelFlag;
+
+/// Which axis a bounded attention call splits when its score budget forces a split.
+///
+/// The axes share a score budget ([`AttentionBudget`]) but carry different numerical and memory
+/// contracts:
+///
+/// - [`QueryRows`](Self::QueryRows) narrows query rows; each chunk attends all `H` heads over the
+///   complete keys/values. Because the GEMM `M` dimension changes, results agree to floating-point
+///   reduction tolerance rather than bit identity.
+/// - [`Heads`](Self::Heads) splits complete heads first and falls back to query rows inside a head
+///   chunk only when a single head still exceeds the budget. While the budget admits at least one
+///   whole head, `M` is untouched and reconstruction is bit-exact on MLX.
+/// - [`HeadsRecomputed`](Self::HeadsRecomputed) splits complete heads under activation
+///   checkpointing so backward recomputes per-chunk attention scores instead of retaining the full
+///   `[B, H, Sq, Sk]` score domain (training axis, SW-7097).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AttnChunkAxis {
+    /// Split query rows. Every chunk sees all `H` heads and the complete k/v.
+    #[default]
+    QueryRows,
+    /// Split complete heads first, falling back to query rows inside a head chunk only when one
+    /// head still exceeds the budget.
+    Heads,
+    /// [`Heads`](Self::Heads) with per-chunk activation checkpointing/recomputation in backward.
+    HeadsRecomputed,
+}
+
+/// Masking semantics for an attention call (tensor-free metadata mirror of backend masks).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AttnMaskMode {
+    /// No mask (fully bidirectional).
+    #[default]
+    None,
+    /// Implicit bottom-right-aligned causal mask (`offset = k_len - q_len`).
+    Causal,
+    /// Broadcast additive mask (e.g., `[B, 1, 1, Sk]`).
+    Additive,
+    /// Per-query additive mask (e.g., `[B, 1 | H, Sq, Sk]`), narrowed along query chunks.
+    PerQueryAdditive,
+    /// Sliding-window causal mask limited to the `window` most recent keys (inclusive of the query
+    /// position itself).
+    SlidingCausal {
+        /// Number of most recent keys visible to each query (`>= 1`).
+        window: usize,
+    },
+    /// Block-diagonal attention partitioned by cumulative sequence lengths (`cu_seqlens`).
+    BlockDiagonal,
+}
+
+/// Dense vs structured sparse attention routing mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AttnSparseMode {
+    /// Standard dense attention.
+    #[default]
+    Dense,
+    /// MiniMax-H3 VEDA structured sparse attention with automatic dense fallback.
+    Veda,
+    /// Candle Sol-Attn sparse block-routed attention.
+    SolAttn,
+}
+
+/// Attention perturbation for guidance branches (PAG / STG).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AttnPerturbation {
+    /// Unperturbed standard attention.
+    #[default]
+    None,
+    /// Perturbed-Attention Guidance (PAG): rows `0..prefix_len` attend normally over full `[K, V]`,
+    /// while target rows `prefix_len..seq` bypass spatial self-attention directly to `V`.
+    PagPrefix {
+        /// Number of leading conditioning rows that keep normal attention.
+        prefix_len: usize,
+    },
+    /// Spatio-Temporal Guidance (STG) identity bypass: output directly returns `V`.
+    StgBypass,
+}
+
+/// Softmax score scaling specification.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum AttnScale {
+    /// Standard `head_dim^(-0.5)` scaling.
+    #[default]
+    Default,
+    /// Caller-supplied explicit scale factor.
+    Explicit(f32),
+    /// Unscaled (`1.0`, e.g., T5 / UMT5 relative-position attention).
+    Unscaled,
+}
+
+/// Backend kernel selection preference.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AttnKernelPreference {
+    /// Backend picks its fastest eligible exact kernel (or active opt-in lossy scope on Candle).
+    #[default]
+    Auto,
+    /// Require or prefer a fused kernel path where supported.
+    FusedOnly,
+    /// Force materialized score computation (skip fused kernels; preserve caller/exact softmax).
+    Materialized,
+    /// Materialized query-chunked path computing scores and softmax in `f32` for half-dtype
+    /// operands before rounding probabilities to value dtype (MiniMax-H3 fallback parity, SW-7091).
+    MaterializedF32Scores,
+    /// MOSS-Image edit parity: `f32` dot/scale/exp with `bf16`-rounded unnormalized exponentials
+    /// and `f32` value numerator / normalization.
+    Bf16RoundedEager,
+    /// Explicit `f32`-precise eager attention (`precise = true` softmax / `f32` accumulation).
+    EagerPreciseF32,
+    /// Autograd/training-compatible differentiable path (never takes non-differentiable fused
+    /// inference kernels).
+    Differentiable,
+}
+
+/// Complete backend-neutral execution policy for one `AttentionOp` invocation.
+///
+/// `Copy` so it threads through transformer and decoder forward chains with zero allocation.
+#[derive(Clone, Copy, Debug)]
+pub struct AttnPolicy<'a> {
+    /// Memory budget and cooperative cancellation plan.
+    pub plan: AttentionPlan<'a>,
+    /// Axis split when `plan.budget` forces chunking.
+    pub chunk_axis: AttnChunkAxis,
+    /// Declarative mask mode (paired with backend tensor mask operand where applicable).
+    pub mask_mode: AttnMaskMode,
+    /// Optional guidance branch perturbation (PAG / STG).
+    pub perturbation: AttnPerturbation,
+    /// Dense vs structured sparse dispatch mode.
+    pub sparse: AttnSparseMode,
+    /// Kernel family / numeric path preference.
+    pub kernel: AttnKernelPreference,
+    /// Score scaling policy.
+    pub scale: AttnScale,
+    /// Optional Gemma-2 style logit soft-cap (`c * tanh(scores / c)`).
+    pub softcap: Option<f32>,
+    /// Whether materialized/eager paths enforce signed 32-bit element indexing bounds.
+    pub i32_guard: bool,
+}
+
+impl AttnPolicy<'static> {
+    /// Default dense, unbounded, auto-kernel policy with `i32` indexing protection enabled.
+    pub const fn dense() -> Self {
+        Self {
+            plan: AttentionPlan::UNBOUNDED,
+            chunk_axis: AttnChunkAxis::QueryRows,
+            mask_mode: AttnMaskMode::None,
+            perturbation: AttnPerturbation::None,
+            sparse: AttnSparseMode::Dense,
+            kernel: AttnKernelPreference::Auto,
+            scale: AttnScale::Default,
+            softcap: None,
+            i32_guard: true,
+        }
+    }
+}
+
+impl<'a> AttnPolicy<'a> {
+    /// Replace the score budget while keeping any attached cancel flag.
+    pub const fn with_budget(mut self, budget: AttentionBudget) -> Self {
+        self.plan.budget = budget;
+        self
+    }
+
+    /// Replace both the budget and cancel flag with `plan`.
+    pub const fn with_plan<'b>(self, plan: AttentionPlan<'b>) -> AttnPolicy<'b> {
+        AttnPolicy {
+            plan,
+            chunk_axis: self.chunk_axis,
+            mask_mode: self.mask_mode,
+            perturbation: self.perturbation,
+            sparse: self.sparse,
+            kernel: self.kernel,
+            scale: self.scale,
+            softcap: self.softcap,
+            i32_guard: self.i32_guard,
+        }
+    }
+
+    /// Attach a cooperative cancel flag checked at chunk boundaries.
+    pub const fn with_cancel<'b>(self, cancel: &'b CancelFlag) -> AttnPolicy<'b> {
+        AttnPolicy {
+            plan: AttentionPlan {
+                budget: self.plan.budget,
+                cancel: Some(cancel),
+            },
+            chunk_axis: self.chunk_axis,
+            mask_mode: self.mask_mode,
+            perturbation: self.perturbation,
+            sparse: self.sparse,
+            kernel: self.kernel,
+            scale: self.scale,
+            softcap: self.softcap,
+            i32_guard: self.i32_guard,
+        }
+    }
+
+    /// Attach an optional cooperative cancel flag.
+    pub const fn with_maybe_cancel<'b>(self, cancel: Option<&'b CancelFlag>) -> AttnPolicy<'b> {
+        AttnPolicy {
+            plan: AttentionPlan {
+                budget: self.plan.budget,
+                cancel,
+            },
+            chunk_axis: self.chunk_axis,
+            mask_mode: self.mask_mode,
+            perturbation: self.perturbation,
+            sparse: self.sparse,
+            kernel: self.kernel,
+            scale: self.scale,
+            softcap: self.softcap,
+            i32_guard: self.i32_guard,
+        }
+    }
+
+    /// Set the bounded chunking axis.
+    pub const fn with_chunk_axis(mut self, chunk_axis: AttnChunkAxis) -> Self {
+        self.chunk_axis = chunk_axis;
+        self
+    }
+
+    /// Set the lazy-backend per-chunk evaluation hint on `self.plan.budget`.
+    pub const fn with_eval_per_chunk(mut self, eval_per_chunk: bool) -> Self {
+        self.plan.budget = AttentionBudget::from_score_elements(
+            self.plan.budget.max_score_elements(),
+            eval_per_chunk,
+        );
+        self
+    }
+
+    /// Set the declarative mask mode.
+    pub const fn with_mask_mode(mut self, mask_mode: AttnMaskMode) -> Self {
+        self.mask_mode = mask_mode;
+        self
+    }
+
+    /// Set the guidance perturbation mode.
+    pub const fn with_perturbation(mut self, perturbation: AttnPerturbation) -> Self {
+        self.perturbation = perturbation;
+        self
+    }
+
+    /// Set the sparse attention mode.
+    pub const fn with_sparse(mut self, sparse: AttnSparseMode) -> Self {
+        self.sparse = sparse;
+        self
+    }
+
+    /// Set the kernel selection preference.
+    pub const fn with_kernel(mut self, kernel: AttnKernelPreference) -> Self {
+        self.kernel = kernel;
+        self
+    }
+
+    /// Set the score scaling policy.
+    pub const fn with_scale(mut self, scale: AttnScale) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    /// Set optional Gemma-2 style score soft-cap (`c * tanh(scores / c)`).
+    pub const fn with_softcap(mut self, softcap: Option<f32>) -> Self {
+        self.softcap = softcap;
+        self
+    }
+
+    /// Enable or disable the signed 32-bit element-index chunking guard.
+    pub const fn with_i32_guard(mut self, i32_guard: bool) -> Self {
+        self.i32_guard = i32_guard;
+        self
+    }
+
+    /// `true` when a cancel flag is attached and has been tripped.
+    pub fn is_cancelled(&self) -> bool {
+        self.plan.is_cancelled()
+    }
+}
+
+impl Default for AttnPolicy<'static> {
+    fn default() -> Self {
+        Self::dense()
+    }
+}
+
+/// Resolve the effective `f32` attention score scale for `head_dim` and `scale`.
+///
+/// - [`AttnScale::Default`] returns `head_dim^(-0.5)` (`1.0 / (head_dim as f32).sqrt()`), or
+///   `1.0` if `head_dim == 0` so degenerate shapes never produce `+inf`.
+/// - [`AttnScale::Explicit`] returns `s` verbatim.
+/// - [`AttnScale::Unscaled`] returns `1.0`.
+#[inline]
+pub fn effective_scale(head_dim: usize, scale: AttnScale) -> f32 {
+    match scale {
+        AttnScale::Default => {
+            if head_dim == 0 {
+                1.0
+            } else {
+                1.0 / (head_dim as f32).sqrt()
+            }
+        }
+        AttnScale::Explicit(s) => s,
+        AttnScale::Unscaled => 1.0,
+    }
+}
+
+/// Resolve the effective `f64` attention score scale for `head_dim` and `scale`.
+#[inline]
+pub fn effective_scale_f64(head_dim: usize, scale: AttnScale) -> f64 {
+    match scale {
+        AttnScale::Default => {
+            if head_dim == 0 {
+                1.0
+            } else {
+                1.0 / (head_dim as f64).sqrt()
+            }
+        }
+        AttnScale::Explicit(s) => s as f64,
+        AttnScale::Unscaled => 1.0,
+    }
+}
+
+/// Pure execution partition for Perturbed-Attention Guidance (PAG) prefix attention (`SW-7175`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PagPrefixPlan {
+    /// `prefix_len == 0`: every token bypasses spatial self-attention directly to `V`.
+    BypassAll,
+    /// `0 < prefix_len < seq_len`: rows `0..prefix_len` attend normally over full `K/V`, and rows
+    /// `prefix_len..seq_len` bypass directly to `V`.
+    Split {
+        prefix_len: usize,
+        suffix_len: usize,
+    },
+    /// `prefix_len == seq_len`: every token attends normally (no target suffix to perturb).
+    AttendAll,
+}
+
+/// Validate a PAG prefix boundary `prefix_len` against total sequence length `seq_len`.
+pub fn validate_pag_prefix(seq_len: usize, prefix_len: usize) -> Result<PagPrefixPlan> {
+    if prefix_len > seq_len {
+        return Err(Error::Msg(format!(
+            "pag_prefix_len {prefix_len} out of range 0..={seq_len}"
+        )));
+    }
+    if prefix_len == 0 {
+        Ok(PagPrefixPlan::BypassAll)
+    } else if prefix_len == seq_len {
+        Ok(PagPrefixPlan::AttendAll)
+    } else {
+        Ok(PagPrefixPlan::Split {
+            prefix_len,
+            suffix_len: seq_len - prefix_len,
+        })
+    }
+}
+
+/// Largest query-row tile length `<= max_rows` whose `[batch, heads, tile_rows, key_len]` score
+/// tensor fits within signed 32-bit element indexing (`i32::MAX`).
+///
+/// Rejects `max_rows == 0`, zero batch/heads/keys, `usize` overflow, or a single query row whose
+/// `batch * heads * key_len` already exceeds `i32::MAX`.
+pub fn i32_safe_query_chunk_rows(
+    batch: usize,
+    heads: usize,
+    key_len: usize,
+    max_rows: usize,
+) -> Result<usize> {
+    if max_rows == 0 {
+        return Err(Error::Msg(
+            "eager attention query chunk size must be positive".into(),
+        ));
+    }
+    let elements_per_query_row = batch
+        .checked_mul(heads)
+        .and_then(|elements| elements.checked_mul(key_len))
+        .ok_or_else(|| Error::Msg("eager attention tile size overflow".into()))?;
+    if elements_per_query_row == 0 {
+        return Err(Error::Msg(
+            "eager attention requires non-empty batch, heads, and keys".into(),
+        ));
+    }
+    let indexable_query_rows = (i32::MAX as usize) / elements_per_query_row;
+    if indexable_query_rows == 0 {
+        return Err(Error::Msg(format!(
+            "eager attention cannot index one query row with batch={batch}, heads={heads}, k_len={key_len}"
+        )));
+    }
+    Ok(max_rows.min(indexable_query_rows))
+}
+
+/// How a key-padding additive mask maps onto unmasked prefix launches (SW-6130).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyPrefixPlan {
+    /// Counts do not describe this call (wrong batch, zero, or over-long prefix): retain the
+    /// additive mask.
+    Masked,
+    /// Every key of every batch row is valid: no mask at all.
+    Unmasked,
+    /// Every batch row shares the same `n < sk` leading valid keys: one unmasked call over
+    /// `k/v[.., ..n, ..]`.
+    SharedPrefix(usize),
+    /// Batch rows have distinct valid key lengths: one unmasked call per batch row over its prefix.
+    PerRow,
+}
+
+/// Pure host-side decision for converting a key-padding mask into unmasked prefix views.
+pub fn key_prefix_plan(valid_keys: &[usize], batch: usize, sk: usize) -> KeyPrefixPlan {
+    if batch == 0 || valid_keys.len() != batch || valid_keys.iter().any(|&n| n == 0 || n > sk) {
+        return KeyPrefixPlan::Masked;
+    }
+    match valid_keys {
+        [first, rest @ ..] if rest.iter().all(|n| n == first) => {
+            if *first == sk {
+                KeyPrefixPlan::Unmasked
+            } else {
+                KeyPrefixPlan::SharedPrefix(*first)
+            }
+        }
+        _ => KeyPrefixPlan::PerRow,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_builders_preserve_and_override_every_field() {
+        let cancel = CancelFlag::new();
+        let default_policy = AttnPolicy::dense();
+        assert!(default_policy.plan.budget.is_unbounded());
+        assert!(!default_policy.is_cancelled());
+        assert_eq!(default_policy.chunk_axis, AttnChunkAxis::QueryRows);
+        assert_eq!(default_policy.mask_mode, AttnMaskMode::None);
+        assert_eq!(default_policy.perturbation, AttnPerturbation::None);
+        assert_eq!(default_policy.sparse, AttnSparseMode::Dense);
+        assert_eq!(default_policy.kernel, AttnKernelPreference::Auto);
+        assert_eq!(default_policy.scale, AttnScale::Default);
+        assert_eq!(default_policy.softcap, None);
+        assert!(default_policy.i32_guard);
+
+        let budget = AttentionBudget::from_score_elements(32 * 1024 * 1024, false);
+        let built = AttnPolicy::dense()
+            .with_budget(budget)
+            .with_eval_per_chunk(true)
+            .with_cancel(&cancel)
+            .with_chunk_axis(AttnChunkAxis::HeadsRecomputed)
+            .with_mask_mode(AttnMaskMode::SlidingCausal { window: 512 })
+            .with_perturbation(AttnPerturbation::PagPrefix { prefix_len: 128 })
+            .with_sparse(AttnSparseMode::Veda)
+            .with_kernel(AttnKernelPreference::MaterializedF32Scores)
+            .with_scale(AttnScale::Explicit(0.125))
+            .with_softcap(Some(50.0))
+            .with_i32_guard(false);
+
+        assert_eq!(built.plan.budget.max_score_elements(), 32 * 1024 * 1024);
+        assert!(built.plan.budget.eval_per_chunk());
+        assert!(!built.is_cancelled());
+        cancel.cancel();
+        assert!(built.is_cancelled());
+        assert_eq!(built.chunk_axis, AttnChunkAxis::HeadsRecomputed);
+        assert_eq!(built.mask_mode, AttnMaskMode::SlidingCausal { window: 512 });
+        assert_eq!(
+            built.perturbation,
+            AttnPerturbation::PagPrefix { prefix_len: 128 }
+        );
+        assert_eq!(built.sparse, AttnSparseMode::Veda);
+        assert_eq!(built.kernel, AttnKernelPreference::MaterializedF32Scores);
+        assert_eq!(built.scale, AttnScale::Explicit(0.125));
+        assert_eq!(built.softcap, Some(50.0));
+        assert!(!built.i32_guard);
+
+        let replanned = built.with_plan(AttentionPlan::budgeted(AttentionBudget::CONSTRAINED));
+        assert_eq!(
+            replanned.plan.budget.max_score_elements(),
+            CONSTRAINED_ATTN_SCORES_BUDGET
+        );
+        assert!(!replanned.is_cancelled());
+        assert_eq!(replanned.softcap, Some(50.0));
+    }
+
+    #[test]
+    fn effective_scale_handles_default_explicit_unscaled_and_zero_head_dim() {
+        assert!((effective_scale(64, AttnScale::Default) - 0.125).abs() < 1e-7);
+        assert!((effective_scale(128, AttnScale::Default) - (1.0 / 128.0f32.sqrt())).abs() < 1e-7);
+        assert_eq!(effective_scale(0, AttnScale::Default), 1.0);
+        assert_eq!(effective_scale(64, AttnScale::Explicit(0.25)), 0.25);
+        assert_eq!(effective_scale(64, AttnScale::Unscaled), 1.0);
+
+        assert!((effective_scale_f64(64, AttnScale::Default) - 0.125).abs() < 1e-12);
+        assert_eq!(effective_scale_f64(0, AttnScale::Default), 1.0);
+        assert_eq!(effective_scale_f64(64, AttnScale::Explicit(0.5)), 0.5);
+        assert_eq!(effective_scale_f64(64, AttnScale::Unscaled), 1.0);
+    }
+
+    #[test]
+    fn validate_pag_prefix_partitions_and_rejects_out_of_range() {
+        assert_eq!(
+            validate_pag_prefix(100, 0).unwrap(),
+            PagPrefixPlan::BypassAll
+        );
+        assert_eq!(
+            validate_pag_prefix(100, 100).unwrap(),
+            PagPrefixPlan::AttendAll
+        );
+        assert_eq!(validate_pag_prefix(0, 0).unwrap(), PagPrefixPlan::BypassAll);
+        assert_eq!(
+            validate_pag_prefix(100, 37).unwrap(),
+            PagPrefixPlan::Split {
+                prefix_len: 37,
+                suffix_len: 63,
+            }
+        );
+        let err = validate_pag_prefix(100, 101).unwrap_err();
+        assert!(err.to_string().contains("pag_prefix_len 101"));
+    }
+
+    #[test]
+    fn i32_safe_query_chunk_rows_bounds_and_validates() {
+        // Fits comfortably within i32::MAX -> preserves caller max_rows.
+        assert_eq!(i32_safe_query_chunk_rows(1, 32, 8192, 256).unwrap(), 256);
+
+        // Large key_len forces shrinking below max_rows so batch * heads * rows * key_len <= i32::MAX.
+        let rows = i32_safe_query_chunk_rows(2, 64, 131_072, 256).unwrap();
+        let expected = (i32::MAX as usize) / (2 * 64 * 131_072);
+        assert_eq!(rows, expected);
+        assert!(rows < 256);
+        assert!((2 * 64 * rows * 131_072) <= i32::MAX as usize);
+
+        // Degenerate / invalid shapes fail closed.
+        assert!(i32_safe_query_chunk_rows(1, 8, 16, 0).is_err());
+        assert!(i32_safe_query_chunk_rows(0, 8, 16, 256).is_err());
+        assert!(i32_safe_query_chunk_rows(1, 0, 16, 256).is_err());
+        assert!(i32_safe_query_chunk_rows(1, 8, 0, 256).is_err());
+        assert!(i32_safe_query_chunk_rows(usize::MAX, 2, 16, 256).is_err());
+        // Even a single query row exceeds i32::MAX.
+        assert!(i32_safe_query_chunk_rows(1, 1, (i32::MAX as usize) + 1, 256).is_err());
+    }
+
+    #[test]
+    fn key_prefix_plan_classifies_all_cases() {
+        assert_eq!(key_prefix_plan(&[16, 16], 2, 16), KeyPrefixPlan::Unmasked);
+        assert_eq!(
+            key_prefix_plan(&[10, 10], 2, 16),
+            KeyPrefixPlan::SharedPrefix(10)
+        );
+        assert_eq!(key_prefix_plan(&[10, 14], 2, 16), KeyPrefixPlan::PerRow);
+        assert_eq!(key_prefix_plan(&[10], 2, 16), KeyPrefixPlan::Masked);
+        assert_eq!(key_prefix_plan(&[0, 10], 2, 16), KeyPrefixPlan::Masked);
+        assert_eq!(key_prefix_plan(&[17, 10], 2, 16), KeyPrefixPlan::Masked);
+        assert_eq!(key_prefix_plan(&[], 0, 16), KeyPrefixPlan::Masked);
+    }
+}

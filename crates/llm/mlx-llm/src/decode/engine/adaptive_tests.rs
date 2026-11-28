@@ -355,7 +355,7 @@ impl Proposer<ScriptedTarget> for MockPrimaryProposer {
     ) -> Result<()> {
         let rows = preceding_hidden.map(|h| h.shape()[1] as usize);
         if let Some(h) = preceding_hidden {
-            eval([h])?;
+            MlxExecPolicy::new().materialize(h)?;
             let vals: Vec<f32> = h.as_slice::<f32>().to_vec();
             for (i, &val) in vals.iter().enumerate() {
                 assert_eq!(

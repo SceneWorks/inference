@@ -181,6 +181,7 @@ fn historical_current_active() -> bool {
 #[cfg(feature = "model-inference-proof")]
 fn historical_current_scope<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
     crate::ensure_reference_math_hook();
+    crate::ensure_training_sdpa_hook();
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -201,6 +202,7 @@ pub(crate) fn with_historical_acceptance_current<T>(f: impl FnOnce() -> T) -> T 
 
 fn scoped<T>(policy: Option<JobTrainingPolicy>, f: impl FnOnce() -> T) -> T {
     crate::ensure_reference_math_hook();
+    crate::ensure_training_sdpa_hook();
     struct Restore(Option<JobTrainingPolicy>);
     impl Drop for Restore {
         fn drop(&mut self) {

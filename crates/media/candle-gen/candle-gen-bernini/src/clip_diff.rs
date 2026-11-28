@@ -141,17 +141,11 @@ fn ln_modulate(
 /// `freqs[k] = exp(-ln(max_period)·k/half)`, `emb = cat(cos(t·freqs), sin(t·freqs))`. `dim` is even
 /// (256), so the odd-pad branch of the reference is unreachable and omitted.
 fn timestep_embedding(t: &Tensor, dim: usize, max_period: f32) -> CResult<Tensor> {
-    let half = dim / 2;
-    let ln = max_period.ln();
-    let freqs: Vec<f32> = (0..half)
-        .map(|k| (-ln * k as f32 / half as f32).exp())
-        .collect();
-    let dev = t.device();
-    let freqs = Tensor::from_vec(freqs, (1, half), dev)?; // [1, half]
-    let n = t.dim(0)?;
-    let t_col = t.to_dtype(DType::F32)?.reshape((n, 1))?;
-    let args = t_col.broadcast_mul(&freqs)?; // [N, half]
-    Ok(Tensor::cat(&[&args.cos()?, &args.sin()?], 1)?)
+    let spec = candle_gen::timestep::SinusoidSpec::diffusers_cos_first()
+        .with_max_period(f64::from(max_period));
+    Ok(candle_gen::timestep::timestep_sincos_with_spec(
+        t, dim, &spec,
+    )?)
 }
 
 struct TimestepEmbedder {

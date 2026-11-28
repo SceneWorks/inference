@@ -680,7 +680,7 @@ pub fn scores_with_weights(
             .thread_group(256.min(video * video), 1, 1)
             .run()?
             .remove(0);
-        mlx_rs::transforms::eval([&s])?;
+        mlx_gen::exec_policy::materialize(&s)?;
         Ok(s.as_slice::<f32>().to_vec())
     })
 }

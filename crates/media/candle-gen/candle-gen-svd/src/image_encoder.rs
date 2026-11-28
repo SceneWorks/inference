@@ -85,12 +85,17 @@ impl Attention {
         let q = split(__model_proof_output!(self.q.forward(x))?)?;
         let k = split(__model_proof_output!(self.k.forward(x))?)?;
         let v = split(__model_proof_output!(self.v.forward(x))?)?;
-        let attn = (q.matmul(&k.transpose(2, 3)?.contiguous()?)? * self.scale)?;
-        let attn = softmax_last_dim(&attn)?;
-        let out =
-            attn.matmul(&v)?
-                .transpose(1, 2)?
-                .reshape((b, n, self.num_heads * self.head_dim))?;
+        let out = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            &q,
+            &k,
+            &v,
+            self.scale,
+            None,
+            softmax_last_dim,
+            candle_gen::ATTN_SCORES_BUDGET,
+        )?
+        .transpose(1, 2)?
+        .reshape((b, n, self.num_heads * self.head_dim))?;
         __model_proof_output!(self.out.forward(&out))
     }
 }

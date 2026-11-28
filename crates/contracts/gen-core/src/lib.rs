@@ -37,6 +37,7 @@ const _: fn() = || {
 };
 
 pub mod approximation;
+pub mod attention;
 pub mod attention_budget;
 pub mod audio_dsp;
 pub mod audio_embed;
@@ -75,6 +76,7 @@ pub mod duration_head;
 pub mod encoder_contract;
 pub mod env_flag;
 pub mod error;
+pub mod exec_policy;
 pub mod execution_domains;
 pub mod export;
 pub mod face;
@@ -118,6 +120,7 @@ pub mod image_embed;
 pub mod imageops;
 pub mod json_constraint;
 pub mod latent;
+pub mod layer_kit;
 pub mod license;
 pub mod load_activity;
 mod macros;
@@ -129,6 +132,7 @@ mod moss_image_assets;
 pub mod moss_image_edit;
 pub use headwise::{HeadwiseProjection, HeadwiseWeights};
 pub mod numeric;
+pub mod op_mode;
 pub mod phase;
 pub mod registry;
 pub mod render;
@@ -329,6 +333,7 @@ pub use memory_strategy::{
     MemoryProfileGates, MemoryProfileScope, MemoryProfileTier, MemoryProfileTierResolver,
     MemoryRejectionRendering, ProviderMemoryProfile,
 };
+pub use op_mode::OpMode;
 pub use registry::{
     candle_memory_contract_surface_specs, candle_nvfp4_memory_contract_surface_specs,
     candle_publisher_memory_contract_surface_specs, mlx_memory_contract_surface_specs,

@@ -401,7 +401,10 @@ impl Wan14b {
             let w = Weights::from_file(self.root.join("vae.safetensors"))?;
             let vae = A14bProviderVae::from_weights(&w)?;
             let y = build_i2v_y(&vae, image, frames, height, width, vae_stride)?;
-            mlx_rs::transforms::eval([&y])?;
+            {
+                use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+                mlx_gen::exec_policy::MlxExecPolicy::new().materialize(&y)?;
+            }
             Some(y)
         } else {
             None

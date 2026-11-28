@@ -57,7 +57,7 @@ pub fn install(dit: &mut Flux3Dit, specs: &[AdapterSpec]) -> Result<()> {
             };
             let down = take(&projection.down)?;
             let up = take(&projection.up)?;
-            mlx_rs::transforms::eval_pending_loads([&down, &up])?;
+            mlx_gen::exec_policy::materialize_pending_loads([&down, &up])?;
             dit.install_lora(&projection.target, down, up, projection.scale)?;
         }
     }

@@ -6,11 +6,12 @@ use std::rc::Rc;
 use std::sync::Mutex;
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear, Adapter};
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::train::lora::{build_lokr_targets, install_training_lokr, LoraParams};
 use mlx_gen::{GenerationRequest, LoadSpec, Quant, Result};
 use mlx_rs::ops::indexing::IndexOp;
 use mlx_rs::ops::{concatenate_axis, matmul};
-use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Dtype};
 use serde_json::{json, Value};
 
@@ -191,31 +192,19 @@ pub(crate) fn install_variant(host: &mut QwenImage21Transformer, spec: &LoadSpec
         assert_eq!(delta.dtype(), Dtype::Bfloat16);
         // Per-target completion releases raw construction graphs, not224graphs
         // retained until one final eval. Pricing still includes11retirement slots.
-        eval([delta])?;
+        MlxExecPolicy::new().materialize(delta)?;
         retirement_boundary();
     }
     Ok(())
 }
 
 pub(crate) fn retirement_boundary() {
-    // Bound through mlx-sys's bindgen declarations of the linked mlx-c `stream.h`, so the
-    // signatures track the pinned workspace revision instead of a hand-copied ABI.
     // This boundary is test-only: alternate-overlay construction and the
     // separate conditioning/velocity diagnostic's explicit phase retirement.
     assert!(mlx_rs::task_local_default_stream().is_none());
-    // SAFETY: the owned handle comes from the matching linked mlx-c library,
-    // is synchronized before being freed once, and is never shared with threads.
-    let (sync, free) = unsafe {
-        let stream = mlx_sys::mlx_default_gpu_stream_new();
-        assert!(
-            !stream.ctx.is_null(),
-            "materialization stream creation failed"
-        );
-        let sync = mlx_sys::mlx_synchronize(stream);
-        (sync, mlx_sys::mlx_stream_free(stream))
-    };
-    assert_eq!(sync, 0, "materialization synchronization failed");
-    assert_eq!(free, 0, "materialization stream release failed");
+    MlxExecPolicy::new()
+        .synchronize()
+        .expect("materialization synchronization failed");
     mlx_rs::memory::clear_cache();
 }
 
@@ -234,7 +223,7 @@ pub(crate) fn f32_values(array: &Array) -> Result<Vec<f32>> {
         return Err("logical contiguous CPU export failed".into());
     }
     let a = unsafe { Array::from_ptr(output) };
-    eval([&a])?;
+    MlxExecPolicy::new().materialize(&a)?;
     Ok(a.as_slice::<f32>().to_vec())
 }
 #[test]

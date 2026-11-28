@@ -81,7 +81,7 @@ cuda = ["candle-checkpoint/cuda", "candle-core/cuda", "candle-nn/cuda", "candle-
 # `attention::sdpa_*` helper dispatches unmasked bf16/f16 CUDA attention to instead of its
 # materialized, query-chunked path (SW-6130). Same crate and rev as `candle-llm/flash-attn`.
 # (sc-9032 removed an earlier no-op alias of this name; this one gates real code.)
-flash-attn = ["cuda", "dep:candle-flash-attn"]
+flash-attn = ["cuda", "dep:candle-flash-attn", "candle-layers/flash-attn"]
 
 [dev-dependencies]
 # Self-removing fixture roots for the training-driver tests (sc-17704).

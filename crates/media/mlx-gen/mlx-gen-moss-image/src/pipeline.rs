@@ -18,7 +18,7 @@ use mlx_rs::{Array, Dtype};
 /// Read logical C-order values, rather than the physical storage of an MLX strided view.
 pub(crate) fn logical_f32_readback(array: &Array) -> Result<Vec<f32>> {
     let contiguous = mlx_gen::array::contiguous(&array.as_dtype(Dtype::Float32)?)?;
-    mlx_rs::transforms::eval([&contiguous])?;
+    mlx_gen::exec_policy::materialize(&contiguous)?;
     Ok(contiguous
         .try_as_slice::<f32>()
         .map_err(|error| Error::Msg(error.to_string()))?
@@ -398,7 +398,7 @@ impl Sampling<'_> {
             );
             let mut run_state = DriverRunState::new();
             let mut on_materialize = |_info: &DriverStepInfo, lat: &Array| {
-                mlx_rs::transforms::eval([lat])
+                mlx_gen::exec_policy::materialize(lat)
                     .map_err(|e| mlx_gen::gen_core::Error::Msg(e.to_string()))
             };
             let mut hooks = StepHooks::new(progress);
@@ -474,7 +474,7 @@ impl Sampling<'_> {
         });
         let mut run_state = DriverRunState::new();
         let mut on_materialize = |_info: &DriverStepInfo, lat: &Array| {
-            mlx_rs::transforms::eval([lat])
+            mlx_gen::exec_policy::materialize(lat)
                 .map_err(|e| mlx_gen::gen_core::Error::Msg(e.to_string()))
         };
         let mut hooks = StepHooks::new(progress);

@@ -284,7 +284,7 @@ fn detection_from_keypoints(
         mlx_rs::stop_gradient(&ratios)?,
         mlx_rs::stop_gradient(&ratio_vis)?,
     );
-    mlx_rs::transforms::eval([&ratios, &ratio_vis, coords, conf])?;
+    mlx_gen::exec_policy::materialize_all([&ratios, &ratio_vis, coords, conf])?;
     // Upstream `encode`: the mean over ALL the ratios in use (10 with the head ratios).
     let mean_vis = ratio_vis.mean(None)?.item::<f32>();
     if mean_vis < MIN_MEAN_RATIO_VISIBILITY {
@@ -419,7 +419,7 @@ impl PerceptualLoss for BodyShapeLoss {
             self.hybrik
                 .forward_crop(clean, HybrikEncoder::encode_crop_for(d.person_box, h, w))?,
         )?;
-        betas.eval()?;
+        mlx_gen::exec_policy::materialize(&betas)?;
         Ok(Some(Box::new(ShapeReference { betas, crop })))
     }
 
@@ -489,13 +489,13 @@ impl PerceptualLoss for NormalLoss {
                 )
             })?;
             let m = mlx_rs::stop_gradient(self.sapiens.mask_to_normal_grid(m)?)?;
-            m.eval()?;
+            mlx_gen::exec_policy::materialize(&m)?;
             Some(m)
         } else {
             None
         };
         let normals = mlx_rs::stop_gradient(self.sapiens.encode_pixels(clean)?)?;
-        normals.eval()?;
+        mlx_gen::exec_policy::materialize(&normals)?;
         Ok(Some(Box::new(NormalReference { normals, mask })))
     }
 

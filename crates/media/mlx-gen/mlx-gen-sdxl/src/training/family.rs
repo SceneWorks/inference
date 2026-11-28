@@ -38,6 +38,8 @@
 use std::path::Path;
 
 use gen_core_train::canvas::canvas_crop;
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::gen_core::BucketSchedule;
 use mlx_gen::train::checkpoint::{self, checkpoint_filename};
 use mlx_gen::train::dataset::{bucket_edges, canvas_source, decode_image};
@@ -60,7 +62,7 @@ use mlx_gen::{
 use mlx_rs::error::{Exception, Result as MlxResult};
 use mlx_rs::memory::get_memory_limit;
 use mlx_rs::ops::{broadcast_to, multiply, subtract};
-use mlx_rs::transforms::{eval, keyed_value_and_grad};
+use mlx_rs::transforms::keyed_value_and_grad;
 use mlx_rs::{random, Array, Dtype};
 
 use crate::pipeline::encode_init_latents;
@@ -580,7 +582,7 @@ fn push_bucket_entries(
     for &edge in edges {
         let (x0, time_ids) = encode_latent(edge)?;
         let mask_weight = mask_weight(x0.shape())?;
-        eval(std::iter::once(&x0).chain(mask_weight.as_ref()))?;
+        MlxExecPolicy::new().materialize_all(std::iter::once(&x0).chain(mask_weight.as_ref()))?;
         cache.push(CachedSample {
             x0,
             cond: cond.clone(),
@@ -832,7 +834,7 @@ pub fn train_family<H: SdxlFamilyHooks>(
         let mask =
             PreparedSubjectMask::load_if_enabled(label, item, cfg.subject_mask_loss.as_ref())?;
         let (cond, pooled) = hooks.encode_prompt(&item.caption)?;
-        eval([&cond, &pooled])?;
+        MlxExecPolicy::new().materialize_all([&cond, &pooled])?;
         // scaled latent [1,h,w,4] per bucket edge, with the family micro-conditioning `time_ids`
         // of its own canvas (B=1 — matches the inference path, so the LoRA trains under the
         // conditioning it is applied under at that size) and its own subject-mask weight
@@ -892,7 +894,7 @@ pub fn train_family<H: SdxlFamilyHooks>(
                 } else {
                     pooled.as_dtype(compute_dtype)?
                 };
-                eval([&cond, &pooled])?;
+                MlxExecPolicy::new().materialize_all([&cond, &pooled])?;
                 caps.push((prompt.clone(), cond, pooled));
             }
             caps

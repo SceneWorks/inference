@@ -1163,7 +1163,7 @@ pub(super) fn request_available_memory(device: &Device) -> CoreResult<u64> {
         {
             // Candle frees asynchronous allocations on this device's stream. Complete those frees
             // before sampling the pool so admission observes the reusable post-load/request state.
-            device.synchronize().map_err(|e| to_core(e.into()))?;
+            sync_device(device).map_err(|e| to_core(e.into()))?;
             device.as_cuda_device().ok().and_then(|d| {
                 let stream = d.cuda_stream();
                 let context = stream.context();

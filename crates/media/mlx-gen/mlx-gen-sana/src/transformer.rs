@@ -39,15 +39,16 @@
 
 use mlx_rs::fast::layer_norm;
 use mlx_rs::ops::{
-    add, clip, concatenate_axis, divide, matmul, multiply, softmax_axis, split_sections, subtract,
-    sum_axes,
+    add, clip, concatenate_axis, divide, matmul, multiply, split_sections, subtract, sum_axes,
 };
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::array::scalar;
-use mlx_gen::attention::{slice_axis, AttentionBudget};
+use mlx_gen::attention::{slice_axis, AttentionBudget, AttentionOp, AttnMask};
 use mlx_gen::block_residency::BlockPlan;
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::nn::{conv2d_general, gelu_tanh, silu, timestep_sincos};
 use mlx_gen::qkv::{FusedQkvProjection, QkvPart};
 use mlx_gen::weights::Weights;
@@ -403,7 +404,7 @@ impl CrossAttn {
         let m = kv.shape()[1];
         let inner = self.to_q.base_shape()[0];
         let hd = inner / self.heads;
-        let scale = scalar(1.0 / (hd as f32).sqrt());
+        let scale = 1.0 / (hd as f32).sqrt();
 
         // qk_norm = "rms_norm_across_heads": RMSNorm over the full cross `inner_dim`, BEFORE the head
         // split (diffusers `attn.norm_q(query)` / `attn.norm_k(key)` on the `[B,*,inner]` projection).
@@ -429,7 +430,7 @@ impl CrossAttn {
 
         // Softmax SDPA in f32 (caption seq is short; full attention).
         let qf = q.as_dtype(F32)?;
-        let kt = k.as_dtype(F32)?.transpose_axes(&[0, 1, 3, 2])?; // [B,H,hd,M]
+        let kf = k.as_dtype(F32)?; // [B,H,M,hd]
         let vf = v.as_dtype(F32)?; // [B,H,M,hd]
                                    // Additive caption padding mask: PAD keys (mask==0) get a large negative bias → ~0 after
                                    // softmax. Broadcast [B,M] → [B,1,1,M] over heads and query positions. Without this, a short
@@ -441,13 +442,9 @@ impl CrossAttn {
                 Ok(multiply(&subtract(scalar(1.0), &mask)?, scalar(-1e9))?) // 0 / -1e9
             })
             .transpose()?;
+        let attn_mask = bias.as_ref().map_or(AttnMask::None, AttnMask::Additive);
         let attend = |q_rows: &Array| -> Result<Array> {
-            let scores = multiply(&matmul(q_rows, &kt)?, &scale)?; // [B,H,n,M]
-            let scores = match &bias {
-                Some(bias) => add(&scores, bias)?,
-                None => scores,
-            };
-            Ok(matmul(&softmax_axis(&scores, -1, None)?, &vf)?) // [B,H,n,hd]
+            AttentionOp::attend_llm_eager(q_rows, &kf, &vf, scale, None, attn_mask)
         };
 
         let block = budget.query_block(b, self.heads, n, m);
@@ -461,7 +458,7 @@ impl CrossAttn {
                 let len = block.min(n - start);
                 let out = attend(&slice_axis(&qf, 2, start, len)?)?;
                 if budget.eval_per_chunk() {
-                    mlx_rs::transforms::eval([&out])?;
+                    MlxExecPolicy::new().materialize(&out)?;
                 }
                 outs.push(out);
                 start += len;
@@ -1223,7 +1220,7 @@ impl SanaTransformer {
                 }
                 Ok(cur)
             },
-            |state| Ok(mlx_rs::transforms::eval([state])?),
+            |state| MlxExecPolicy::new().materialize(state),
         )
     }
 }

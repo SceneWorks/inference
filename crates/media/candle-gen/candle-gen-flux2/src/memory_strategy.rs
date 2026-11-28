@@ -1504,9 +1504,10 @@ impl MemoryRequestScope for Flux2MemoryScope {
 
     fn finish(&mut self, _outcome: MemoryRunOutcome) -> gen_core::Result<()> {
         self.active()?;
-        self.device
-            .synchronize()
-            .map_err(gen_core::Error::backend)?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        )
+        .map_err(gen_core::Error::from)?;
         if let (Some(admission), Some(token)) = (&self.admission, self.token) {
             admission.finish(token)?;
         }
@@ -1518,7 +1519,9 @@ impl MemoryRequestScope for Flux2MemoryScope {
 impl Drop for Flux2MemoryScope {
     fn drop(&mut self) {
         if !self.finished {
-            let _ = self.device.synchronize();
+            let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            );
             if let (Some(admission), Some(token)) = (&self.admission, self.token) {
                 admission.abandon(token);
             }

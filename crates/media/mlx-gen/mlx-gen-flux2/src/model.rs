@@ -16,6 +16,7 @@
 //! e2e test) — component f32 parity + visual correctness is.
 
 use mlx_gen::array::scalar;
+use mlx_gen::exec_policy::{materialize, materialize_all};
 use mlx_gen::image::decoded_to_image;
 use mlx_gen::tokenizer::TextTokenizer;
 use mlx_gen::{
@@ -26,7 +27,6 @@ use mlx_gen::{
 };
 use mlx_gen_pid::{flow_capture_for_request, resolve_pid_decoder_at_sigma, PidDecoder, PidEngine};
 use mlx_rs::ops::{add, concatenate_axis, multiply, pad, subtract};
-use mlx_rs::transforms::eval;
 use mlx_rs::Array;
 use std::path::Path;
 
@@ -698,7 +698,7 @@ impl Flux2 {
             let normed = vae.bn_normalize_nchw(&patchified)?;
             let sh = patchified.shape();
             let packed_ref = pack_latents(&normed)?; // [1, seq_ref, 128]
-            eval([&packed_ref])?;
+            materialize(&packed_ref)?;
             packed.push(packed_ref);
             ids.push(prepare_grid_ids(
                 sh[2] as usize,
@@ -1326,8 +1326,8 @@ impl Flux2 {
                     return Ok(());
                 };
                 match negative {
-                    Some((neg_embeds, _)) => eval([prompt_embeds, neg_embeds])?,
-                    None => eval([prompt_embeds])?,
+                    Some((neg_embeds, _)) => materialize_all([prompt_embeds, neg_embeds])?,
+                    None => materialize(prompt_embeds)?,
                 }
                 Ok(())
             },
@@ -1660,7 +1660,7 @@ impl Flux2 {
         // GiB at 768x512 with two references) to the OS before the VAE decode, so the decode's
         // working set does not stack on the pooled denoise (D run 37041026188: 58.1 GiB at decode,
         // 50.2 GiB during denoise).
-        mlx_rs::transforms::eval([final_latents])?;
+        materialize(final_latents)?;
         mlx_gen::memory_probe::clear_cache();
         on_progress(Progress::Decoding);
         let packed = final_latents.reshape(&[
@@ -1915,7 +1915,7 @@ impl Flux2Render<'_> {
             let v_guided = match g.image_guidance {
                 Some(s) => {
                     if step_pag > 0.0 {
-                        eval([&v_cond])?;
+                        materialize(&v_cond)?;
                     }
                     let v_img0 =
                         self.forward(latents, prompt_embeds, text_ids, ts, false, None, None)?;
@@ -1926,7 +1926,7 @@ impl Flux2Render<'_> {
             let base = match g.negative {
                 Some((neg_embeds, neg_ids)) => {
                     if step_pag > 0.0 {
-                        eval([&v_guided, &v_cond])?;
+                        materialize_all([&v_guided, &v_cond])?;
                     }
                     let vn = self.forward(latents, neg_embeds, neg_ids, ts, true, None, None)?;
                     // noise = neg + guidance·(pos − neg)
@@ -1938,7 +1938,7 @@ impl Flux2Render<'_> {
                 None => v_guided,
             };
             if step_pag > 0.0 {
-                eval([&base, &v_cond])?;
+                materialize_all([&base, &v_cond])?;
                 let v_pert = self.forward(
                     latents,
                     prompt_embeds,

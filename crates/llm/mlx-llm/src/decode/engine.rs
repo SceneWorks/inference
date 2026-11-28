@@ -63,7 +63,8 @@
 
 use std::time::Instant;
 
-use mlx_rs::transforms::{async_eval, eval};
+use mlx_layers::exec_policy::MlxExecPolicy;
+use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 use mlx_rs::{Array, Dtype};
 
 use core_llm::speculative::tree::{greedy_tree_step, sampled_tree_step, walk_tree, TreeStep};
@@ -597,7 +598,7 @@ impl SpeculativeTarget for Qwen35Model {
             want_hidden,
         )?;
         if let Some(hidden) = hidden.as_ref() {
-            eval([hidden, &logits])?;
+            MlxExecPolicy::new().materialize_all([hidden, &logits])?;
         }
         Ok(TargetOutput { logits, hidden })
     }
@@ -1570,7 +1571,7 @@ impl SpeculativeRun {
 /// The token-at-a-time loop ([`NoProposer`]) is **pipelined** when the draws are device-resident
 /// and independent of the host: no constraint, and a sampler that does not read the history
 /// ([`TokenSampler::reads_history`]). Step `t + 1`'s forward and draw are enqueued on step `t`'s
-/// unevaluated token and handed to the device ([`async_eval`]) *before* step `t`'s id is read back,
+/// unevaluated token and handed to the device (`async_eval`) *before* step `t`'s id is read back,
 /// so the device computes the next step while the host commits this one. The look-ahead is never
 /// enqueued past the budget; when step `t` ends the run (a stop token, the caller's stop predicate,
 /// a cancel) the already-enqueued step `t + 1` is discarded unread — never emitted — and counted
@@ -1867,7 +1868,7 @@ where
     // `auto` demotes hands its remaining plain steps to the same loop.
     if can_pipeline && kind == ProposerKind::None && !wants_hidden {
         if let Some(warm) = warm.as_ref() {
-            eval([warm])?;
+            MlxExecPolicy::new().materialize(warm)?;
         }
         drop(warm);
         drop(prompt_hidden);
@@ -1913,7 +1914,7 @@ where
     let mut pending: Vec<&Array> = warm.iter().collect();
     pending.extend(previous_hidden.as_ref());
     if !pending.is_empty() {
-        eval(pending)?;
+        MlxExecPolicy::new().materialize_all(pending)?;
     }
     drop(warm);
     drop(prompt_hidden);
@@ -2196,7 +2197,7 @@ where
                 let out = target.forward(cache, &input, position, scope, keep_primary_hidden)?;
                 drop(input);
                 if let Some(hidden) = out.hidden.as_ref() {
-                    eval([hidden, &out.logits])?;
+                    MlxExecPolicy::new().materialize_all([hidden, &out.logits])?;
                 }
                 verify_ns = elapsed_ns(ver_clock);
                 stats.forwards += 1;
@@ -2254,7 +2255,7 @@ where
                                 keep_primary_hidden,
                             )?;
                             if let Some(hidden) = replayed.hidden.as_ref() {
-                                eval([hidden])?;
+                                MlxExecPolicy::new().materialize(hidden)?;
                             }
                             stats.forwards += 1;
                             stats.replays += 1;
@@ -2598,11 +2599,11 @@ thread_local! {
     static TOKEN_DISPATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Hand a drawn, device-resident token to the device ([`async_eval`]) so it is computed before
+/// Hand a drawn, device-resident token to the device (`async_eval`) so it is computed before
 /// any later step enqueued behind it — the read-back then waits for this token only, never for the
 /// step enqueued after it. Counted ([`token_dispatches`]) so the order is observable.
 fn dispatch_token(id: &Array) -> Result<()> {
-    async_eval([id])?;
+    MlxExecPolicy::new().async_eval([id])?;
     TOKEN_DISPATCHES.with(|n| n.set(n.get() + 1));
     Ok(())
 }
@@ -2611,7 +2612,7 @@ fn dispatch_token(id: &Array) -> Result<()> {
 /// it enqueued finishes inside the request that enqueued it. Counted ([`drained_tokens`]).
 fn drain_token(token: &SampledToken) -> Result<()> {
     if let SampledToken::Device(id) = token {
-        eval([id])?;
+        MlxExecPolicy::new().materialize(id)?;
     }
     #[cfg(test)]
     DRAINED_TOKENS.with(|n| n.set(n.get() + 1));

@@ -1068,7 +1068,7 @@ pub(crate) fn fp32_map(w: &Weights) -> Result<BTreeMap<String, Vec<f32>>> {
         if a.dtype() != Dtype::Float32 {
             return Err(Error::Unsupported(format!("MOSS {key} must be FP32")));
         }
-        mlx_rs::transforms::eval([a])?;
+        mlx_gen::exec_policy::materialize(a)?;
         let v = a
             .try_as_slice::<f32>()
             .map_err(|e| Error::Msg(e.to_string()))?

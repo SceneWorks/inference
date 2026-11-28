@@ -42,6 +42,8 @@
 use std::path::{Path, PathBuf};
 
 use mlx_gen::adapters::AdaptableHost;
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::gen_core::BucketSchedule;
 use mlx_gen::media::Image;
 use mlx_gen::tokenizer::TextTokenizer;
@@ -70,7 +72,7 @@ use mlx_gen::{
 use mlx_rs::error::{Exception, Result as MlxResult};
 use mlx_rs::memory::get_memory_limit;
 use mlx_rs::ops::{add, concatenate_axis, multiply, subtract};
-use mlx_rs::transforms::{eval, keyed_value_and_grad};
+use mlx_rs::transforms::keyed_value_and_grad;
 use mlx_rs::{random, Array, Dtype};
 
 use crate::config::WanModelConfig;
@@ -603,7 +605,7 @@ impl WanMoeTrainer {
                     ctxs.push(e.embed_text(&t5_embed)?); // [1, text_len, dim]
                 }
                 let to_eval: Vec<&Array> = ctxs.iter().collect();
-                eval(to_eval)?;
+                MlxExecPolicy::new().materialize_all(to_eval)?;
                 // [z,1,h,w] normalized channels-first (z16 14B / z48 5B — dispatched by the VAE
                 // kind), one per bucket edge, each with its own subject-mask weight; the per-expert
                 // contexts are shared (refcounted).
@@ -629,7 +631,7 @@ impl WanMoeTrainer {
                         ctxs.push(e.embed_text(&t5_embed)?);
                     }
                     let to_eval: Vec<&Array> = ctxs.iter().collect();
-                    eval(to_eval)?;
+                    MlxExecPolicy::new().materialize_all(to_eval)?;
                     sample_ctxs.push((prompt.clone(), ctxs));
                 }
             }
@@ -1676,7 +1678,7 @@ fn encode_bucket_latents(
         .map(|&edge| {
             let clean = encode(edge)?;
             let weight = mask_weight(clean.shape())?;
-            eval(std::iter::once(&clean).chain(weight.as_ref()))?;
+            MlxExecPolicy::new().materialize_all(std::iter::once(&clean).chain(weight.as_ref()))?;
             Ok((clean, weight))
         })
         .collect()
@@ -1933,6 +1935,7 @@ mod first_step_repro {
     use super::*;
     use mlx_gen::train::lora::build_lora_targets;
     use mlx_rs::memory::{clear_cache, get_active_memory, get_peak_memory, reset_peak_memory};
+    use mlx_rs::transforms::eval;
     use std::path::PathBuf;
 
     const RANK: i32 = 8;
@@ -2386,6 +2389,7 @@ mod subject_mask_tests {
     use super::*;
     use mlx_gen::train::loss::subject_mask_weight;
     use mlx_gen::weights::Weights;
+    use mlx_rs::transforms::eval;
 
     fn tiny_cfg() -> WanModelConfig {
         let mut c = WanModelConfig::wan21_t2v_1_3b();
@@ -2598,6 +2602,7 @@ mod depth_anchoring_tests {
     use mlx_gen::train::taehv::{synthetic_taehv_weights, TaehvDecoder};
     use mlx_gen_depth::anchor::{synthetic_weights, tiny_config, DepthAnchorLoss};
     use mlx_gen_depth::DepthAnythingV2;
+    use mlx_rs::transforms::eval;
 
     fn tiny_cfg() -> WanModelConfig {
         let mut c = WanModelConfig::wan21_t2v_1_3b();

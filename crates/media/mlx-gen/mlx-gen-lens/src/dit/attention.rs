@@ -4,14 +4,11 @@
 //! `_build_joint_attention_mask` which orders image tokens first), split back and projected
 //! (`to_out.0` for image, `to_add_out` for text).
 
-use mlx_rs::error::Result as MlxResult;
-use mlx_rs::fast::scaled_dot_product_attention;
 use mlx_rs::ops::split_sections;
-use mlx_rs::transforms::checkpoint;
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
-use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionPlan};
+use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionOp, AttentionPlan, AttnMask};
 use mlx_gen::qkv::{
     self, AttnPrepSpec, QkNormSpec, QkvSource, RopeDtype, RopeSpec, RopeStyle, RopeTables,
     StreamOrder,
@@ -184,26 +181,11 @@ impl LensJointAttention {
         let o = if self.ckpt_sdpa {
             // sc-5170: checkpoint just the joint SDPA. q/k/v are the threaded inputs (grads to the
             // QKV projections — and their LoRA — flow back through them); the f32 scale and the
-            // additive mask are captured constants (the mask carries no trainable graph). The
-            // backward recomputes the decomposed attention for THIS block alone, so the
-            // `[heads, joint, joint]` probability matrix is a per-block transient, never 48×
-            // retained.
-            let scale = self.scale;
-            let m = mask.cloned();
-            let mut seg = checkpoint(move |inp: &[Array]| -> MlxResult<Vec<Array>> {
-                let o = match m.as_ref() {
-                    Some(mm) => {
-                        scaled_dot_product_attention(&inp[0], &inp[1], &inp[2], scale, mm, None)?
-                    }
-                    None => {
-                        scaled_dot_product_attention(&inp[0], &inp[1], &inp[2], scale, None, None)?
-                    }
-                };
-                Ok(vec![o])
-            });
-            seg(&[q, k, v])?.into_iter().next().ok_or_else(|| {
-                mlx_gen::Error::Msg("lens: checkpoint SDPA produced no output".into())
-            })?
+            // additive mask are non-differentiated constants. The backward recomputes the
+            // decomposed attention for THIS block alone, so the `[heads, joint, joint]`
+            // probability matrix is a per-block transient, never 48× retained.
+            let attn_mask = mask.map_or(AttnMask::None, AttnMask::Additive);
+            AttentionOp::attend_checkpointed(&q, &k, &v, self.scale, attn_mask, true)?
         } else {
             sdpa_budgeted_bhsd(&q, &k, &v, self.scale, mask, attention)?
         };

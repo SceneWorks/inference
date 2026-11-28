@@ -14,7 +14,6 @@ use mlx_rs::fast::{layer_norm, rms_norm};
 use mlx_rs::ops::{add, concatenate_axis, multiply, sigmoid, split};
 use mlx_rs::transforms::compile::{compile, compile_retained};
 use mlx_rs::{Array, Dtype};
-use std::f32::consts::LN_10;
 
 use mlx_gen::adapters::loader::{BflTarget, LoraRowSlice};
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
@@ -70,7 +69,7 @@ fn retained_swiglu(args: (&Array, &Array)) -> std::result::Result<Array, mlx_rs:
 #[doc(hidden)]
 pub fn exercise_retained_compile_inventory(input: &Array) -> Result<()> {
     let output = retained_swiglu((input, input))?;
-    output.eval()?;
+    mlx_gen::exec_policy::materialize(&output)?;
     drop(output);
     Ok(())
 }
@@ -288,15 +287,11 @@ fn gated(x: &Array, gate: &Array, y: &Array) -> Result<Array> {
 /// Sinusoidal timestep embedding (diffusers `_timestep_embedding`, flip_sin_to_cos): `[B]` → `[B,
 /// dim]` = `concat([cos(args), sin(args)])`.
 fn timestep_embedding(t: &Array, dim: usize) -> Result<Array> {
-    let half = dim / 2;
-    let freqs: Vec<f32> = (0..half)
-        .map(|i| (-LN_10 * 4.0 * i as f32 / half as f32).exp())
-        .collect();
-    // ln(10000) = 4·ln(10).
-    let freqs = Array::from_slice(&freqs, &[1, half as i32]);
-    let t = t.reshape(&[t.shape()[0], 1])?.as_dtype(Dtype::Float32)?;
-    let args = multiply(&t, &freqs)?;
-    Ok(concatenate_axis(&[&args.cos()?, &args.sin()?], 1)?)
+    mlx_gen::timestep::timestep_sincos_with_spec(
+        t,
+        dim,
+        &mlx_gen::timestep::SinusoidSpec::diffusers_cos_first(),
+    )
 }
 
 struct FeedForward {
@@ -649,7 +644,7 @@ impl SingleBlock {
 
 /// Per-stream modulation producer: `silu(temb) → linear → split into `sets` × (shift,scale,gate)`.
 struct Modulation {
-    linear: AdaptableLinear,
+    inner: mlx_gen::adaln::Modulation,
     sets: usize,
 }
 
@@ -661,19 +656,21 @@ impl Modulation {
         quant: Option<Flux2Quant>,
     ) -> Result<Self> {
         Ok(Self {
-            linear: lin(w, &format!("{prefix}.linear.weight"), quant)?,
+            inner: mlx_gen::adaln::Modulation::new(
+                lin(w, &format!("{prefix}.linear.weight"), quant)?,
+                3 * sets,
+            ),
             sets,
         })
     }
 
     fn quantize(&mut self, bits: i32) -> Result<()> {
-        self.linear.quantize(bits, None)
+        self.inner.quantize(bits, None)
     }
 
     /// `temb`: `[B, dim]` → `Vec<(shift,scale,gate)>` of length `sets`, each `[B,1,dim]`.
     fn forward(&self, temb: &Array) -> Result<Vec<(Array, Array, Array)>> {
-        let mod_ = self.linear.forward(&silu(temb)?)?.expand_dims(1)?;
-        let chunks = split(&mod_, (3 * self.sets) as i32, -1)?;
+        let chunks = self.inner.forward(temb)?;
         if chunks.len() != 3 * self.sets {
             return Err(Error::Msg(format!(
                 "flux2 modulation: expected {} chunks (3×{} sets), got {}",
@@ -682,15 +679,15 @@ impl Modulation {
                 chunks.len()
             )));
         }
-        Ok((0..self.sets)
-            .map(|i| {
-                (
-                    chunks[3 * i].clone(),
-                    chunks[3 * i + 1].clone(),
-                    chunks[3 * i + 2].clone(),
-                )
-            })
-            .collect())
+        let mut out = Vec::with_capacity(self.sets);
+        for i in 0..self.sets {
+            out.push((
+                chunks[3 * i].expand_dims(1)?,
+                chunks[3 * i + 1].expand_dims(1)?,
+                chunks[3 * i + 2].expand_dims(1)?,
+            ));
+        }
+        Ok(out)
     }
 }
 
@@ -1163,7 +1160,7 @@ impl Flux2Transformer {
                         }
                     }
                     if mem.evaluates_after_block(idx) {
-                        mlx_rs::transforms::eval([&img, &txt])?;
+                        mlx_gen::exec_policy::materialize_all([&img, &txt])?;
                     }
                 }
             }
@@ -1204,7 +1201,7 @@ impl Flux2Transformer {
                         Ok((txt, img))
                     },
                     |(txt, img)| {
-                        mlx_rs::transforms::eval([txt, img])?;
+                        mlx_gen::exec_policy::materialize_all([txt, img])?;
                         source.verify_materialized_window()
                     },
                 )?;
@@ -1227,7 +1224,7 @@ impl Flux2Transformer {
                         perturbs_single(idx, txt_seq),
                     )?;
                     if mem.evaluates_after_block(idx) {
-                        mlx_rs::transforms::eval([&hidden])?;
+                        mlx_gen::exec_policy::materialize(&hidden)?;
                     }
                 }
             }
@@ -1257,7 +1254,7 @@ impl Flux2Transformer {
                         Ok(hidden)
                     },
                     |hidden| {
-                        mlx_rs::transforms::eval([hidden])?;
+                        mlx_gen::exec_policy::materialize(hidden)?;
                         source.verify_materialized_window()
                     },
                 )?;
@@ -1603,7 +1600,7 @@ impl Flux2ControlTransformer {
 impl AdaptableHost for Modulation {
     fn adaptable_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableLinear> {
         match path {
-            ["linear"] => Some(&mut self.linear),
+            ["linear"] => Some(self.inner.linear_mut()),
             _ => None,
         }
     }
@@ -2155,10 +2152,7 @@ mod tests {
 
     #[test]
     fn modulation_and_feed_forward_route_leaf_names() {
-        let mut m = Modulation {
-            linear: dummy_lin(),
-            sets: 1,
-        };
+        let mut m = modulation(1);
         assert!(resolves(&mut m, "linear"));
         assert!(!resolves(&mut m, "weight"));
 
@@ -2179,7 +2173,7 @@ mod tests {
     }
     fn modulation(sets: usize) -> Modulation {
         Modulation {
-            linear: dummy_lin(),
+            inner: mlx_gen::adaln::Modulation::new(dummy_lin(), 3 * sets),
             sets,
         }
     }

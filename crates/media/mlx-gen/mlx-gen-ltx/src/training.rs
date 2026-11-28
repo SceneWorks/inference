@@ -42,6 +42,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
+use mlx_gen::exec_policy::{materialize, materialize_all};
 use mlx_gen::media::Image;
 use mlx_gen::train::canvas::canvas_crop;
 use mlx_gen::train::checkpoint::{self, checkpoint_filename};
@@ -65,7 +66,7 @@ use mlx_gen::{
 use mlx_rs::error::{Exception, Result as MlxResult};
 use mlx_rs::memory::get_memory_limit;
 use mlx_rs::ops::{add, broadcast_to, concatenate_axis, divide, multiply, subtract};
-use mlx_rs::transforms::{eval, keyed_value_and_grad};
+use mlx_rs::transforms::keyed_value_and_grad;
 use mlx_rs::{random, Array, Dtype};
 
 use crate::config::{LtxConfig, LtxVaeConfig, SplitModel};

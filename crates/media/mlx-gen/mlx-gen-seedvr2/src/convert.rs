@@ -11,9 +11,10 @@
 
 use std::collections::HashMap;
 
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
-use mlx_rs::transforms::eval;
 use mlx_rs::Array;
 
 /// Convert the raw VAE checkpoint: transpose every 5-D conv weight to channels-last.
@@ -144,7 +145,7 @@ fn save_weights(w: &Weights, path: &std::path::Path) -> Result<()> {
         .map(|k| (k.to_string(), w.get(k).unwrap().clone()))
         .collect();
     let arrays: Vec<&Array> = map.values().collect();
-    eval(arrays)?;
+    MlxExecPolicy::new().materialize_all(arrays)?;
     Array::save_safetensors(
         map.iter().map(|(k, v)| (k.as_str(), v)),
         None::<&HashMap<String, String>>,

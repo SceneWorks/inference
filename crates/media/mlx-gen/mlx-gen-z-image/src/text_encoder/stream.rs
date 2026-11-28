@@ -261,7 +261,9 @@ pub(crate) fn run_windowed_layers(
             })
         },
         |carry: &EncoderCarry| {
-            mlx_rs::transforms::eval([&carry.prev, &carry.second_to_last])?;
+            use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+            mlx_gen::exec_policy::MlxExecPolicy::new()
+                .materialize_all([&carry.prev, &carry.second_to_last])?;
             stream.ensure_source_unchanged()
         },
     )?;

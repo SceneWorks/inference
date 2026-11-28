@@ -1174,7 +1174,7 @@ fn na3d_with_budgets(
                 let qs = flatten(&slice_axis(&qth, 3, w0, w1)?, nq)?;
                 let ks = flatten(&slice_axis(&kth, 3, kw0, kw0 + kwn)?, nk)?;
                 let vs = flatten(&slice_axis(&vth, 3, kw0, kw0 + kwn)?, nk)?;
-                let kt_s = ks.transpose(1, 2)?.contiguous()?;
+                let mask4 = mask.unsqueeze(0)?;
 
                 // candle materialises the scores, so the head axis is chunked as well as the query
                 // axis — see `NA_SCORE_BUDGET`.
@@ -1184,12 +1184,18 @@ fn na3d_with_budgets(
                 let mut head0 = 0;
                 while head0 < b * nh {
                     let n_heads = chunk.min(b * nh - head0);
-                    let scores = qs
-                        .narrow(0, head0, n_heads)?
-                        .matmul(&kt_s.narrow(0, head0, n_heads)?)?
-                        .broadcast_add(&mask)?;
-                    let probs = softmax_last_dim(&scores)?;
-                    head_parts.push(probs.matmul(&vs.narrow(0, head0, n_heads)?)?);
+                    let out_chunk =
+                        candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+                            &qs.narrow(0, head0, n_heads)?.unsqueeze(0)?,
+                            &ks.narrow(0, head0, n_heads)?.unsqueeze(0)?,
+                            &vs.narrow(0, head0, n_heads)?.unsqueeze(0)?,
+                            1.0,
+                            Some(&mask4),
+                            softmax_last_dim,
+                            candle_gen::ATTN_SCORES_BUDGET,
+                        )?
+                        .squeeze(0)?;
+                    head_parts.push(out_chunk);
                     head0 += n_heads;
                 }
                 let out = if head_parts.len() == 1 {

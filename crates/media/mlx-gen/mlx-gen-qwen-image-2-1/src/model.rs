@@ -12,6 +12,8 @@ use std::path::Path;
 use gen_core_family::qwen_image_2_1::pag::{
     qwen_image_2_1_pag_capability, qwen_image_2_1_turbo_pag_capability,
 };
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::gen_core::{
     ExecutionSurface, GenerationReport, PrefixKvCacheDomain, PrefixKvCacheMode, PrefixKvCacheReport,
 };
@@ -1259,9 +1261,10 @@ pub(crate) fn assemble_reference_branches(
     } else {
         None
     };
+    let policy = MlxExecPolicy::new();
     match &neg {
-        Some(neg) => mlx_rs::transforms::eval([&pos.text, &neg.text])?,
-        None => mlx_rs::transforms::eval([&pos.text])?,
+        Some(neg) => policy.materialize_all([&pos.text, &neg.text])?,
+        None => policy.materialize(&pos.text)?,
     }
     Ok(ReferenceBranches {
         pos,

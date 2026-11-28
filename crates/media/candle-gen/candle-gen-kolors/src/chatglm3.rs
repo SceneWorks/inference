@@ -243,10 +243,15 @@ impl ChatGlmModel {
         let v = repeat_kv(&v, g)?;
 
         let scale = 1.0 / (d as f64).sqrt();
-        let scores = (q.matmul(&k.transpose(2, 3)?.contiguous()?)? * scale)?; // [b, nh, s, s]
-        let scores = scores.broadcast_add(mask)?; // mask [b, 1, s, s] broadcasts over heads
-        let probs = nn::ops::softmax_last_dim(&scores)?;
-        let out = probs.matmul(&v)?; // [b, nh, s, d]
+        let out = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            &q,
+            &k,
+            &v,
+            scale,
+            Some(mask),
+            nn::ops::softmax_last_dim,
+            candle_gen::ATTN_SCORES_BUDGET,
+        )?; // [b, nh, s, d]
         let out = out.transpose(1, 2)?.contiguous()?.reshape((b, s, nh * d))?;
         layer.dense.forward(&out)
     }

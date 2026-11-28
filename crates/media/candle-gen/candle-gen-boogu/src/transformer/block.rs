@@ -9,11 +9,13 @@
 use candle_gen::candle_core::{Result, Tensor, D};
 use candle_gen::candle_nn::ops::softmax_last_dim;
 use candle_gen::modulate::{adaln_scale_only, modulate, AdaLn};
+use candle_gen::qkv::{
+    self, AttnPrepSpec, NormDtype, QkNormSpec, QkvSource, RopeDtype, RopeSpec, RopeStyle,
+    RopeTables, RotationAxes,
+};
 
-use super::rope::apply_interleaved_rope;
 use crate::loader::{linear_detect, rmsnorm, Weights};
 use crate::quant::QLinear;
-use candle_gen::attention::repeat_kv_bshd;
 
 /// diffusers `Attention(eps=1e-5)` — the per-head q/k RMSNorm epsilon.
 const QK_EPS: f64 = 1e-5;
@@ -85,27 +87,34 @@ impl SelfAttention {
 
     /// `x`: `[b, s, hidden]`; `cos`/`sin`: `[1, s, head_dim/2]`. Unmasked (B=1 full sequence).
     pub fn forward(&self, x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
-        let (b, s, _) = x.dims3()?;
-        let (nh, nkv, hd) = (self.heads, self.kv_heads, self.head_dim);
-
-        let q = self.q.forward(x)?.reshape((b, s, nh, hd))?;
-        let k = self.k.forward(x)?.reshape((b, s, nkv, hd))?;
-        let v = self.v.forward(x)?.reshape((b, s, nkv, hd))?;
-
-        let q = rmsnorm(&q, &self.norm_q, QK_EPS)?;
-        let k = rmsnorm(&k, &self.norm_k, QK_EPS)?;
-        let q = apply_interleaved_rope(&q, cos, sin)?;
-        let k = apply_interleaved_rope(&k, cos, sin)?;
-
-        let groups = nh / nkv;
-        let k = repeat_kv_bshd(&k, groups)?;
-        let v = repeat_kv_bshd(&v, groups)?;
-
-        let q = q.transpose(1, 2)?;
-        let k = k.transpose(1, 2)?;
-        let v = v.transpose(1, 2)?;
-        let o = sdpa(&q, &k, &v, self.scale)?;
-        let o = o.transpose(1, 2)?.contiguous()?.reshape((b, s, nh * hd))?;
+        let q = self.q.forward(x)?;
+        let k = self.k.forward(x)?;
+        let v = self.v.forward(x)?;
+        let tables = RopeTables::new(cos, sin);
+        let spec = AttnPrepSpec::new(self.heads, self.head_dim)
+            .with_kv_heads(self.kv_heads)
+            .with_qk_norm(
+                QkNormSpec::per_head(&self.norm_q, &self.norm_k, QK_EPS)
+                    .with_dtype(NormDtype::Native),
+            )
+            .with_rotation_axes(RotationAxes::TokenMajor)
+            .with_rope(RopeSpec {
+                style: RopeStyle::AdjacentPair,
+                q: Some(tables),
+                k: Some(tables),
+                rot_dims: None,
+                dtype: RopeDtype::RestoreInput,
+            });
+        let heads = qkv::prepare(
+            QkvSource::Separate {
+                q: &q,
+                k: &k,
+                v: &v,
+            },
+            &spec,
+        )?;
+        let o = sdpa(&heads.q, &heads.k, &heads.v, self.scale)?;
+        let o = qkv::merge_heads(&o)?;
         self.o.forward(&o)
     }
 }
@@ -169,53 +178,48 @@ impl JointAttention {
         cos: &Tensor,
         sin: &Tensor,
     ) -> Result<Tensor> {
-        let (b, li, _) = img.dims3()?;
+        let li = img.dim(1)?;
         let lt = instruct.dim(1)?;
-        let hd = self.head_dim;
-        let to_heads = |x: &Tensor, proj: &QLinear, n: usize, l: usize| -> Result<Tensor> {
-            proj.forward(x)?.reshape((b, l, n, hd))
-        };
 
         // Concatenate instruct-first along the sequence axis.
         let q = Tensor::cat(
-            &[
-                to_heads(instruct, &self.instruct_q, self.heads, lt)?,
-                to_heads(img, &self.img_q, self.heads, li)?,
-            ],
+            &[self.instruct_q.forward(instruct)?, self.img_q.forward(img)?],
             1,
         )?;
         let k = Tensor::cat(
-            &[
-                to_heads(instruct, &self.instruct_k, self.kv_heads, lt)?,
-                to_heads(img, &self.img_k, self.kv_heads, li)?,
-            ],
+            &[self.instruct_k.forward(instruct)?, self.img_k.forward(img)?],
             1,
         )?;
         let v = Tensor::cat(
-            &[
-                to_heads(instruct, &self.instruct_v, self.kv_heads, lt)?,
-                to_heads(img, &self.img_v, self.kv_heads, li)?,
-            ],
+            &[self.instruct_v.forward(instruct)?, self.img_v.forward(img)?],
             1,
         )?;
 
-        let q = rmsnorm(&q, &self.norm_q, QK_EPS)?;
-        let k = rmsnorm(&k, &self.norm_k, QK_EPS)?;
-        let q = apply_interleaved_rope(&q, cos, sin)?;
-        let k = apply_interleaved_rope(&k, cos, sin)?;
-
-        let groups = self.heads / self.kv_heads;
-        let k = repeat_kv_bshd(&k, groups)?;
-        let v = repeat_kv_bshd(&v, groups)?;
-
-        let q = q.transpose(1, 2)?;
-        let k = k.transpose(1, 2)?;
-        let v = v.transpose(1, 2)?;
-        let o = sdpa(&q, &k, &v, self.scale)?;
-        let o = o
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape((b, lt + li, self.heads * hd))?;
+        let tables = RopeTables::new(cos, sin);
+        let spec = AttnPrepSpec::new(self.heads, self.head_dim)
+            .with_kv_heads(self.kv_heads)
+            .with_qk_norm(
+                QkNormSpec::per_head(&self.norm_q, &self.norm_k, QK_EPS)
+                    .with_dtype(NormDtype::Native),
+            )
+            .with_rotation_axes(RotationAxes::TokenMajor)
+            .with_rope(RopeSpec {
+                style: RopeStyle::AdjacentPair,
+                q: Some(tables),
+                k: Some(tables),
+                rot_dims: None,
+                dtype: RopeDtype::RestoreInput,
+            });
+        let heads = qkv::prepare(
+            QkvSource::Separate {
+                q: &q,
+                k: &k,
+                v: &v,
+            },
+            &spec,
+        )?;
+        let o = sdpa(&heads.q, &heads.k, &heads.v, self.scale)?;
+        let o = qkv::merge_heads(&o)?;
 
         // Split → separate output projections → re-merge → shared output projection. Contiguate the
         // `narrow`ed slices before the Linear matmuls.
@@ -249,7 +253,7 @@ impl SwiGlu {
     }
 
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let gated = (self.w1.forward(x)?.silu()? * self.w3.forward(x)?)?;
+        let gated = candle_gen::mlp::swiglu(&self.w1.forward(x)?, &self.w3.forward(x)?)?;
         self.w2.forward(&gated)
     }
 }

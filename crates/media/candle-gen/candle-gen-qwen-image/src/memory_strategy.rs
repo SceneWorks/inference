@@ -882,9 +882,10 @@ impl MemoryRequestScope for QwenMemoryScope {
 
     fn finish(&mut self, _outcome: MemoryRunOutcome) -> gen_core::Result<()> {
         self.ensure_active()?;
-        self.device
-            .synchronize()
-            .map_err(gen_core::Error::backend)?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        )
+        .map_err(gen_core::Error::from)?;
         self.finished = true;
         Ok(())
     }
@@ -893,7 +894,9 @@ impl MemoryRequestScope for QwenMemoryScope {
 impl Drop for QwenMemoryScope {
     fn drop(&mut self) {
         if !self.finished {
-            let _ = self.device.synchronize();
+            let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            );
             self.finished = true;
         }
     }

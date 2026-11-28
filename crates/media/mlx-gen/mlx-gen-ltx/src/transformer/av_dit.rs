@@ -473,9 +473,7 @@ impl AvDiT {
                     // LOAD-BEARING on MLX: the carried activations are unevaluated graph nodes that
                     // still reference this window's weights, so dropping before forcing evaluation
                     // frees nothing — identical output, zero saving, silently.
-                    |(vx, ax): &(Array, Array)| {
-                        mlx_rs::transforms::eval([vx, ax]).map_err(Error::from)
-                    },
+                    |(vx, ax): &(Array, Array)| mlx_gen::exec_policy::materialize_all([vx, ax]),
                 )?
             }
         };
@@ -594,7 +592,7 @@ impl AvDiT {
                         }
                         Ok(vx)
                     },
-                    |vx: &Array| mlx_rs::transforms::eval([vx]).map_err(Error::from),
+                    |vx: &Array| mlx_gen::exec_policy::materialize(vx),
                 )?
             }
         };
@@ -645,7 +643,7 @@ impl AvDiT {
                         }
                         Ok(ax)
                     },
-                    |ax: &Array| mlx_rs::transforms::eval([ax]).map_err(Error::from),
+                    |ax: &Array| mlx_gen::exec_policy::materialize(ax),
                 )?
             }
         };

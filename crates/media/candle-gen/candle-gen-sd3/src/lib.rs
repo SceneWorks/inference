@@ -159,14 +159,16 @@ fn evict_warm_for_staged<T>(slot: &Mutex<Option<T>>) -> Option<T> {
 }
 
 fn release_warm_after_synchronize<T>(device: &Device, component: T) -> gen_core::Result<()> {
-    match device.synchronize() {
+    match candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+    ) {
         Ok(()) => {
             drop(component);
             Ok(())
         }
         Err(error) => {
             std::mem::forget(component);
-            Err(gen_core::Error::backend(error))
+            Err(gen_core::Error::from(error))
         }
     }
 }

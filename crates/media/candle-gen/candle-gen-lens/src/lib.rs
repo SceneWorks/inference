@@ -31,7 +31,6 @@ const _: fn() = || {
 };
 
 pub mod adapters;
-pub mod dit_train;
 pub mod preview;
 pub mod quant;
 pub mod reasoner;
@@ -834,7 +833,9 @@ impl Pipeline {
             },
         )?;
         drop(text);
-        self.device.synchronize()?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        )?;
         run.end_conditioning().map_err(CandleError::from)?;
 
         let memory = req.memory.unwrap_or_default();
@@ -1748,9 +1749,10 @@ impl gen_core::MemoryRequestScope for LensMemoryScope {
 
     fn finish(&mut self, _outcome: gen_core::MemoryRunOutcome) -> gen_core::Result<()> {
         self.ensure_active()?;
-        self.device
-            .synchronize()
-            .map_err(gen_core::Error::backend)?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        )
+        .map_err(gen_core::Error::from)?;
         self.finished = true;
         Ok(())
     }
@@ -1759,7 +1761,9 @@ impl gen_core::MemoryRequestScope for LensMemoryScope {
 impl Drop for LensMemoryScope {
     fn drop(&mut self) {
         if !self.finished {
-            let _ = self.device.synchronize();
+            let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            );
             self.finished = true;
         }
     }
@@ -2083,10 +2087,9 @@ impl Generator for LensGenerator {
             let had_cached = cached.is_some();
             drop(cached);
             if had_cached {
-                self.pipeline
-                    .device
-                    .synchronize()
-                    .map_err(CandleError::from)?;
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.pipeline.device.clone()),
+                )?;
             }
             self.pipeline.render_sequential_planned(
                 req,

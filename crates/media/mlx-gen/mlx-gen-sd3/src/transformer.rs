@@ -58,14 +58,19 @@
 //! forward feeds `quantized_matmul` f32 inputs.
 
 use mlx_rs::error::{Exception, Result as MlxResult};
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::ops::split;
 use mlx_rs::transforms::checkpoint;
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::LinearFacts;
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear, Adapter};
-use mlx_gen::nn::{conv2d, gelu_tanh, modulate, silu, timestep_sincos};
+use mlx_gen::attention::{AttentionOp, AttnMask};
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+use mlx_gen::mlp::{ActivationKind, FeedForward as SharedFeedForward};
+use mlx_gen::nn::{conv2d, modulate, silu, timestep_sincos};
+use mlx_gen::patchify::{unpatchify_2d, PatchOrder};
 use mlx_gen::qkv::{
     self, AttnPrepSpec, FusedQkvProjection, QkNormSpec, QkvHeads, QkvPart, QkvSource, RotationAxes,
     StreamOrder,
@@ -150,15 +155,7 @@ fn attention(
     let num_heads = q.shape()[1];
     let scale = (head_dim as f32).powf(-0.5);
     let o = if sdpa_checkpoint {
-        let mut seg = checkpoint(move |inp: &[Array]| -> MlxResult<Vec<Array>> {
-            Ok(vec![scaled_dot_product_attention(
-                &inp[0], &inp[1], &inp[2], scale, None, None,
-            )?])
-        });
-        seg(&[q.clone(), k.clone(), v.clone()])?
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::Msg("sd3: SDPA checkpoint produced no output".into()))?
+        AttentionOp::attend_checkpointed(q, k, v, scale, AttnMask::None, true)?
     } else {
         mlx_gen::attention::sdpa_budgeted_bhsd(q, k, v, scale, None, plan)?
     };
@@ -462,43 +459,35 @@ impl AdaptableHost for SelfAttention {
 // ----------------------------------------------------------------------------------------------
 
 #[derive(Clone)]
-struct FeedForward {
-    net0: AdaptableLinear, // net.0.proj  [4·hidden, hidden]
-    net2: AdaptableLinear, // net.2       [hidden, 4·hidden]
-}
+struct FeedForward(SharedFeedForward);
 
 impl FeedForward {
     fn from_weights(w: &Weights, prefix: &str) -> Result<Self> {
-        Ok(Self {
-            net0: lin(w, &format!("{prefix}.net.0.proj"))?,
-            net2: lin(w, &format!("{prefix}.net.2"))?,
-        })
+        Ok(Self(SharedFeedForward::new(
+            lin(w, &format!("{prefix}.net.0.proj"))?,
+            lin(w, &format!("{prefix}.net.2"))?,
+            ActivationKind::GeluTanh,
+        )))
     }
 
     fn quantize(&mut self, bits: i32) -> Result<()> {
-        self.net0.quantize(bits, None)?;
-        self.net2.quantize(bits, None)?;
-        Ok(())
+        self.0.quantize(bits, None)
     }
 
     fn cast_weights(&mut self, dtype: Dtype) -> Result<()> {
-        self.net0.cast_weights(dtype)?;
-        self.net2.cast_weights(dtype)?;
-        Ok(())
+        self.0.cast_weights(dtype)
     }
 
     fn forward(&self, x: &Array) -> Result<Array> {
-        let h = self.net0.forward(x)?;
-        let h = gelu_tanh(&h)?;
-        self.net2.forward(&h)
+        self.0.forward(x)
     }
 }
 
 impl AdaptableHost for FeedForward {
     fn adaptable_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableLinear> {
         match path {
-            ["net", "0", "proj"] => Some(&mut self.net0),
-            ["net", "2"] => Some(&mut self.net2),
+            ["net", "0", "proj"] => Some(self.0.linear1_mut()),
+            ["net", "2"] => Some(self.0.linear2_mut()),
             _ => None,
         }
     }
@@ -1363,7 +1352,7 @@ impl Sd3Transformer {
                 }
                 let block = stream.materialize(&mut weights, index)?;
                 let (i, t) = block.forward(&img, &txt, &temb, plan)?;
-                mlx_rs::transforms::eval([&i, &t])?;
+                MlxExecPolicy::new().materialize_all([&i, &t])?;
                 img = i;
                 txt = t;
                 drop(block);
@@ -1509,15 +1498,14 @@ impl Sd3Transformer {
     /// `[B, ph*pw, patch*patch*out_ch]` → `[B, out_ch, ph*patch, pw*patch]`. Mirrors diffusers
     /// `SD3Transformer2DModel`'s unpatchify (`reshape → einsum nhwpqc→nchpwq → reshape`).
     fn unpatchify(&self, x: &Array, ph: i32, pw: i32) -> Result<Array> {
-        let p = self.arch.patch_size as i32;
-        let c = self.arch.out_channels as i32;
-        let b = x.shape()[0];
-        // [B, ph, pw, p, p, c]
-        let x = x.reshape(&[b, ph, pw, p, p, c])?;
-        // nhwpqc -> nchpwq : axes (0, 5, 1, 3, 2, 4)
-        let x = x.transpose_axes(&[0, 5, 1, 3, 2, 4])?;
-        // [B, c, ph*p, pw*p]
-        Ok(x.reshape(&[b, c, ph * p, pw * p])?)
+        unpatchify_2d(
+            x,
+            ph as usize,
+            pw as usize,
+            self.arch.patch_size,
+            self.arch.out_channels,
+            PatchOrder::ChannelLast,
+        )
     }
 }
 

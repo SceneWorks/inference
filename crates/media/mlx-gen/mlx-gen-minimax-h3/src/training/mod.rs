@@ -552,7 +552,7 @@ impl MiniMaxH3ImageTrainer {
                     let noise = reference_noise(cfg.seed, 0, i, posterior.mean().shape())?;
                     let latent =
                         encoder.reference_latent(&posterior, &noise, (patch[1], patch[2]))?;
-                    mlx_rs::transforms::eval([&latent])?;
+                    mlx_gen::exec_policy::materialize(&latent)?;
                     latents.push(latent);
                 }
                 latents
@@ -572,7 +572,7 @@ impl MiniMaxH3ImageTrainer {
                 let latent_shape = [s[0], s[1], 1, s[2], s[3]];
                 let x0 = patchify_video_latents(&latent.reshape(&latent_shape)?, patch)?
                     .as_dtype(Dtype::Float32)?;
-                mlx_rs::transforms::eval([&x0])?;
+                mlx_gen::exec_policy::materialize(&x0)?;
                 let layout = if reference_latents.is_empty() {
                     ImageLayout::t2i(context.shape()[1], s[2], s[3], patch)?
                 } else {

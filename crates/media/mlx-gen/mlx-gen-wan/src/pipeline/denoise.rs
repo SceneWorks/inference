@@ -44,7 +44,10 @@ pub(super) fn build_cache(
         to_eval.push(k);
         to_eval.push(v);
     }
-    mlx_rs::transforms::eval(to_eval)?;
+    {
+        use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+        mlx_gen::exec_policy::MlxExecPolicy::new().materialize_all(to_eval)?;
+    }
     // Inert (`None`, no work) unless an SC-20686 campaign is armed on this thread.
     let sc20686 = mlx_gen::sc20686::register_cross_kv_set(
         &cross_kv,

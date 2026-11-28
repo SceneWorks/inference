@@ -24,8 +24,8 @@ pub(crate) fn planner_weight_policy(quant: Option<Quant>) -> serde_json::Value {
 use std::cell::RefCell;
 use std::path::PathBuf;
 
+use mlx_gen::exec_policy::materialize_all;
 use mlx_rs::memory::clear_cache;
-use mlx_rs::transforms::eval;
 use mlx_rs::{random, Array};
 
 use gen_core_family::bernini_plan::{
@@ -1149,7 +1149,7 @@ impl BerniniRenderer {
                 || -> std::result::Result<_, mlx_gen::Error> {
                     let context = enc.encode(&tokenizer, &req.prompt)?;
                     let context_null = enc.encode(&tokenizer, &neg)?;
-                    eval([&context, &context_null])?;
+                    materialize_all([&context, &context_null])?;
                     Ok((context, context_null))
                 },
             )?;
@@ -1192,7 +1192,7 @@ impl BerniniRenderer {
             }
             let all: Vec<&Array> = videos.iter().chain(images.iter()).collect();
             if !all.is_empty() {
-                eval(all)?;
+                materialize_all(all)?;
             }
             (videos, images)
         } else {

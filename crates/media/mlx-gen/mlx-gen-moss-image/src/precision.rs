@@ -1,9 +1,8 @@
 //! MOSS FP32 arithmetic must stay FP32 even when MLX enables TF32 on NAX hardware.
-use mlx_gen::attention::slice_axis;
+use mlx_gen::attention::{slice_axis, AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::{CancelFlag, Result};
-use mlx_rs::ops::{concatenate_axis, divide, multiply, softmax_axis, subtract};
-use mlx_rs::transforms::eval;
-use mlx_rs::{Array, Dtype};
+use mlx_rs::ops::concatenate_axis;
+use mlx_rs::Array;
 
 /// Compute x W^T with independent column vectors, so the pinned Metal dispatcher retains N=1
 /// and uses float-accumulating GEMV. W broadcasts as a view; it is not replicated per token.
@@ -30,20 +29,11 @@ pub(crate) fn attention_fp32(
         super::transformer::check(cancel)?;
         let query = slice_axis(q, 2, start, 8.min(rows - start))?;
         let out = if vector_kernel {
-            mlx_rs::fast::scaled_dot_product_attention(&query, k, v, scale, None, None)?
+            AttentionOp::attend_bhsd(&query, k, v, scale, AttnMask::None, AttnPolicy::dense())?
         } else {
-            let scaled = multiply(&query, Array::from_slice(&[scale], &[1]))?;
-            let scores = k
-                .expand_dims(2)?
-                .matmul(&scaled.expand_dims(-1)?)?
-                .squeeze_axes(&[-1])?;
-            let probabilities = softmax_axis(&scores, -1, true)?;
-            v.transpose_axes(&[0, 1, 3, 2])?
-                .expand_dims(2)?
-                .matmul(&probabilities.expand_dims(-1)?)?
-                .squeeze_axes(&[-1])?
+            AttentionOp::attend_gemv_fp32_bhsd(&query, k, v, scale)?
         };
-        eval([&out])?;
+        mlx_gen::exec_policy::materialize(&out)?;
         super::transformer::check(cancel)?;
         outputs.push(out);
     }
@@ -55,6 +45,7 @@ pub(crate) fn attention_fp32(
 /// Eight reuses the existing F32 correctness bound; it is not a measured throughput optimum.
 const EDIT_QUERY_ROWS: usize = 8;
 
+#[cfg(test)]
 fn edit_query_chunks(
     rows: i32,
     cancel: &CancelFlag,
@@ -103,43 +94,7 @@ pub(crate) fn attention_edit_bf16(
     v: &Array,
     cancel: &CancelFlag,
 ) -> Result<Array> {
-    super::transformer::check(cancel)?;
-    let keys = k.as_dtype(Dtype::Float32)?;
-    let values = v.as_dtype(Dtype::Float32)?.transpose_axes(&[0, 1, 3, 2])?;
-    eval([&keys, &values])?;
-    let divisor = Array::from_slice(&[(q.shape()[3] as f32).sqrt()], &[1]);
-    let mut outputs = Vec::new();
-    edit_query_chunks(q.shape()[2], cancel, |start, length| {
-        let output = {
-            let query = slice_axis(q, 2, start, length)?.as_dtype(Dtype::Float32)?;
-            let dot = keys
-                .expand_dims(2)?
-                .matmul(&query.expand_dims(-1)?)?
-                .squeeze_axes(&[-1])?;
-            let scores = divide(&dot, &divisor)?;
-            let centered = subtract(&scores, scores.max_axis(-1, true)?)?;
-            let exponentials = centered.exp()?;
-            let denominator = exponentials.sum_axis(-1, true)?;
-            let rounded = exponentials.as_dtype(Dtype::Bfloat16)?;
-            let operand = rounded.as_dtype(Dtype::Float32)?;
-            let numerator = values
-                .expand_dims(2)?
-                .matmul(&operand.expand_dims(-1)?)?
-                .squeeze_axes(&[-1])?;
-            let normalized = divide(&numerator, &denominator)?;
-            let output = normalized.as_dtype(Dtype::Bfloat16)?;
-            eval([&output])?;
-            // All named tile arrays and their completed lazy graph leave this scope.
-            output
-        };
-        outputs.push(output);
-        Ok(())
-    })?;
-    let refs: Vec<_> = outputs.iter().collect();
-    let output = concatenate_axis(&refs, 2)?;
-    eval([&output])?;
-    super::transformer::check(cancel)?;
-    Ok(output)
+    AttentionOp::attend_bf16_rounded_bhsd(q, k, v, Some(cancel))
 }
 
 #[cfg(test)]

@@ -215,7 +215,7 @@ fn train_changes_output_and_strict_save_reloads_on_fresh_av_model() {
     .unwrap();
     let mut optimizer = TrainOptimizer::from_config("adamw", 1e-2, 0.0).unwrap();
     optimizer.step(&mut params, &grads).unwrap();
-    eval(params.values()).unwrap();
+    materialize_all(params.values()).unwrap();
     install_train_lora(&mut train, &params, &targets, 2.0, 2.0, None).unwrap();
     let (adapted_video, _) = train
         .forward(

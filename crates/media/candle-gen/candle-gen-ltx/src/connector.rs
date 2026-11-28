@@ -129,8 +129,15 @@ impl Connector {
         let kf = k.to_dtype(DType::F32)?.contiguous()?;
         let vf = v.to_dtype(DType::F32)?.contiguous()?;
         let scale = 1.0 / (d as f64).sqrt();
-        let scores = (qf.matmul(&kf.transpose(2, 3)?)? * scale)?;
-        let out = softmax_last_dim(&scores)?.matmul(&vf)?; // (b,h,s,d)
+        let out = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            &qf,
+            &kf,
+            &vf,
+            scale,
+            None,
+            softmax_last_dim,
+            candle_gen::ATTN_SCORES_BUDGET,
+        )?; // (b,h,s,d)
         let out = out
             .transpose(1, 2)?
             .reshape((b, s, h * d))?

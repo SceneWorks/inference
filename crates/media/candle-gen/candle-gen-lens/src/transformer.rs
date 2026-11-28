@@ -18,12 +18,17 @@
 
 use candle_gen::candle_core::{DType, Device, Result, Tensor, TensorId, D};
 use candle_gen::candle_nn::{
-    linear, ops::softmax_last_dim, rms_norm, Linear, Module, RmsNorm, VarBuilder,
+    linear,
+    ops::{softmax, softmax_last_dim},
+    rms_norm, Linear, Module, RmsNorm, VarBuilder,
 };
 use candle_gen::gen_core::attention_budget::{AttentionBudget, AttentionPlan};
 use candle_gen::gen_core::Quant;
-use candle_gen::quant::ComponentFold;
-use candle_gen::quant::PackedWeightSidecars;
+use candle_gen::op_mode::{any_composable, is_composable_mode, with_op_mode, OpMode};
+use candle_gen::quant::{AdaptLinear, ComponentFold, PackedWeightSidecars};
+use candle_gen::train::gradient_checkpoint::Segment;
+use candle_gen::train::lora::AdaptLoraHost;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::quant::QLinear;
@@ -61,11 +66,17 @@ fn streamed_linear_detect(
     Ok(QLinear::from_packed(packed, in_dim, out_dim))
 }
 
-/// Block / QK-norm / norm_out epsilon (the reference builds its norms at eps 1e-6). Shared with the
-/// trainable twin ([`crate::dit_train`]) so the two stay in lockstep.
+/// Block / QK-norm / norm_out epsilon (the reference builds its norms at eps 1e-6).
 pub const EPS: f64 = 1e-6;
 /// The multi-layer text front-end RMSNorm epsilon (the `txt_norm` per-layer norms use eps 1e-5).
 pub const TXT_NORM_EPS: f64 = 1e-5;
+
+/// The Lens LoRA/LoKr target suffixes — the fused dual-stream attention projections, matching the
+/// torch `lens_train_runner` `DEFAULT_LORA_TARGET_MODULES` (sc-2218) and the inference merge surface
+/// ([`crate::adapters`]). `img_qkv` / `txt_qkv` are the **fused** `[3·inner, inner]` projections (a
+/// LoRA on them adapts the whole fused weight — no q/k/v split); `to_out.0` is the first element of
+/// diffusers' `to_out` `ModuleList`, so its path segment literally contains the `.0`.
+pub const LENS_ATTN_TARGETS: [&str; 4] = ["img_qkv", "txt_qkv", "to_out.0", "to_add_out"];
 
 /// The Lens / Lens-Turbo `transformer/config.json` values.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -134,20 +145,38 @@ fn chunk3(m: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
     Ok((shift, scale, gate))
 }
 
-/// AdaLN modulate: returns `(x·(1+scale) + shift, gate)`. Composable (no fused op), so the trainable
-/// twin ([`crate::dit_train`]) reuses it verbatim.
+/// AdaLN modulate: returns `(x·(1+scale) + shift, gate)`. Composable (no fused op).
 pub fn modulate(x: &Tensor, m: &Tensor) -> Result<(Tensor, Tensor)> {
     let (shift, scale, gate) = chunk3(m)?;
     let out = candle_gen::modulate::modulate(x, &scale, &shift)?;
     Ok((out, gate))
 }
 
+/// Affine RMSNorm that switches between the fused `candle_nn::RmsNorm::forward` (inference) and
+/// the differentiable bounded-tape `rms_norm_cast_before_weight` when [`OpMode::Composable`] is
+/// active or either operand is gradient-tracked.
+fn rms_forward(norm: &RmsNorm, x: &Tensor) -> Result<Tensor> {
+    if is_composable_mode() || x.track_op() || norm.weight().track_op() {
+        candle_gen::train::profile::cohort_reuse("lens:shared-differentiable-RMS");
+        __model_proof_output!(candle_gen::train::norm::rms_norm_cast_before_weight(
+            x,
+            norm.weight(),
+            norm.eps(),
+        ))
+    } else {
+        __model_proof_output!(norm.forward(x))
+    }
+}
+
 /// A block's AdaLN over its affine RMSNorm — `norm(x)·(1+scale) + shift`, plus the gate: the
-/// shared fused AdaLN (SW-6129, [`AdaLn::rms`] with the norm weight), bit-identical to the
-/// `RmsNorm::forward` (candle `ops::rms_norm` on a contiguous `x`) + [`modulate`] chain, which a
-/// non-contiguous `x` (`RmsNorm`'s composable branch) still takes. Inference only: the trainable
-/// twin keeps its own composable norm and [`modulate`].
+/// shared fused AdaLN (SW-6129, [`AdaLn::rms`] with the norm weight) on the fused inference path,
+/// bit-identical to `RmsNorm::forward` + [`modulate`], and the differentiable composable
+/// [`rms_forward`] + [`modulate`] chain on BOTH contiguous and non-contiguous inputs under
+/// [`OpMode::Composable`] or when any operand is gradient-tracked.
 fn rms_modulate(norm: &RmsNorm, x: &Tensor, m: &Tensor) -> Result<(Tensor, Tensor)> {
+    if is_composable_mode() || x.track_op() || norm.weight().track_op() || m.track_op() {
+        return modulate(&rms_forward(norm, x)?, m);
+    }
     if !x.is_contiguous() {
         return modulate(&norm.forward(x)?, m);
     }
@@ -159,7 +188,7 @@ fn rms_modulate(norm: &RmsNorm, x: &Tensor, m: &Tensor) -> Result<(Tensor, Tenso
     ))
 }
 
-/// `x + gate·y`. Composable; reused by [`crate::dit_train`].
+/// `x + gate·y`. Composable.
 pub fn gated(x: &Tensor, gate: &Tensor, y: &Tensor) -> Result<Tensor> {
     x.broadcast_add(&y.broadcast_mul(gate)?)
 }
@@ -175,13 +204,9 @@ pub fn gated(x: &Tensor, gate: &Tensor, y: &Tensor) -> Result<Tensor> {
 /// SDPA over `[B,H,S,head_dim]` q/k/v → `[B, S, H·head_dim]`. scale = `head_dim^-0.5`. `mask` is an
 /// optional additive mask broadcast onto the scores; it must broadcast over the query rows (the
 /// [`build_joint_mask`] shape `[B, 1, 1, Sk]`). Delegates to the shared i32-overflow-safe
-/// [`candle_gen::sdpa_budgeted_bhsd`] (sc-9570), which chunks over the query rows once the `[B,H,Sq,Sk]`
-/// scores tensor would exceed [`candle_gen::ATTN_SCORES_BUDGET`] (the candle CUDA i32-index limit) —
-/// broadcasting the `[B,1,1,Sk]` mask identically onto every chunk. The `softmax_last_dim` closure keeps
-/// the exact fused softmax; each query row's softmax is independent, so the chunked result is
-/// *mathematically* equal to the single pass — not bitwise equal, since narrowing the query axis changes
-/// the GEMM `M` and so may change the f32 accumulation order (SC-15943). This crate does the head-merge
-/// transpose/reshape here.
+/// [`candle_gen::sdpa_budgeted_bhsd`] (sc-9570) on the fused inference path and to
+/// `with_materialized_attention` + `training_sdpa_budgeted_bhsd` with f32-upcast composable
+/// `softmax` under [`OpMode::Composable`] or when any operand is gradient-tracked.
 fn attention(
     q: &Tensor,
     k: &Tensor,
@@ -190,46 +215,64 @@ fn attention(
     mask: Option<&JointMask>,
     plan: AttentionPlan<'_>,
 ) -> candle_gen::Result<Tensor> {
-    let (b, _h, s, _d) = q.dims4()?;
+    let _ = q.dims4()?;
     let scale = (head_dim as f64).powf(-0.5);
-    let o = match mask {
-        // A key-padding mask with its host-known valid prefixes: the fused kernel over each row's
-        // valid keys when the router allows it, else exactly the masked call (SW-6130).
-        Some(JointMask {
-            additive,
-            valid_keys: Some(valid),
-        }) => candle_gen::sdpa_planned_bhsd_key_prefix(
-            q,
-            k,
-            v,
-            scale,
-            additive,
-            valid,
-            softmax_last_dim,
-            plan,
-        )?,
-        other => candle_gen::sdpa_planned_bhsd(
-            q,
-            k,
-            v,
-            scale,
-            other.map(|m| &m.additive),
-            softmax_last_dim,
-            plan,
-        )?,
+    let o = if any_composable(&[q, k, v]) {
+        if plan.is_cancelled() {
+            return Err(candle_gen::CandleError::Canceled);
+        }
+        let qd = q.dtype();
+        let budget = plan.budget.max_score_elements().min(usize::MAX as u64) as usize;
+        candle_gen::fused_attention::with_materialized_attention(|| {
+            candle_gen::fused_attention::training_sdpa_budgeted_bhsd(
+                q,
+                k,
+                v,
+                scale,
+                mask.map(|m| &m.additive),
+                |s| softmax(&s.to_dtype(DType::F32)?, D::Minus1)?.to_dtype(qd),
+                budget,
+            )
+        })?
+    } else {
+        match mask {
+            // A key-padding mask with its host-known valid prefixes: the fused kernel over each row's
+            // valid keys when the router allows it, else exactly the masked call (SW-6130).
+            Some(JointMask {
+                additive,
+                valid_keys: Some(valid),
+            }) => candle_gen::sdpa_planned_bhsd_key_prefix(
+                q,
+                k,
+                v,
+                scale,
+                additive,
+                valid,
+                softmax_last_dim,
+                plan,
+            )?,
+            other => candle_gen::sdpa_planned_bhsd(
+                q,
+                k,
+                v,
+                scale,
+                other.map(|m| &m.additive),
+                softmax_last_dim,
+                plan,
+            )?,
+        }
     }; // [B,H,S,head_dim]
-    let (_b, h, _s, d) = o.dims4()?;
-    Ok(o.transpose(1, 2)?.reshape((b, s, h * d))?)
+    Ok(candle_gen::qkv::merge_heads(&o)?)
 }
 
 /// Sinusoidal timestep embedding `[1, dim]` from the raw sigma (diffusers `Timesteps(dim,
 /// flip_sin_to_cos=True, downscale_freq_shift=0, scale=1000)`): arg `= σ·1000·freq`, `[cos | sin]`.
 fn timestep_embedding(t: f32, dim: usize, device: &Device) -> Result<Tensor> {
-    candle_gen::rope::sinusoidal_timestep_embedding(t, dim, 1000.0, device)
+    candle_gen::timestep::sinusoidal_timestep_embedding(t, dim, 1000.0, device)
 }
 
-/// `temb = linear_2(silu(linear_1(proj(t))))`, `[1] → [1, inner]`. Frozen + composable, so the
-/// trainable twin ([`crate::dit_train`]) reuses it (the timestep embed is upstream of every adapter).
+/// `temb = linear_2(silu(linear_1(proj(t))))`, `[1] → [1, inner]`. Frozen + composable
+/// (the timestep embed is upstream of every adapter).
 pub struct TimeEmbed {
     linear_1: Linear,
     linear_2: Linear,
@@ -279,9 +322,8 @@ impl GateMlp {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let gate = self.w1.forward(x)?.silu()?;
-        let up = self.w3.forward(x)?;
-        self.w2.forward(&gate.mul(&up)?)
+        let gated = candle_gen::mlp::swiglu(&self.w1.forward(x)?, &self.w3.forward(x)?)?;
+        self.w2.forward(&gated)
     }
 
     fn quantize(&mut self, quant: Quant) -> Result<()> {
@@ -409,25 +451,28 @@ impl JointAttention {
         let (tq, tk, tv) = self.qkv(&self.txt_qkv, txt)?;
 
         // QK RMSNorm over head_dim (in `[B, seq, heads, head_dim]`).
-        let iq = __model_proof_output!(self.norm_q.forward(&iq))?;
-        let ik = __model_proof_output!(self.norm_k.forward(&ik))?;
-        let tq = __model_proof_output!(self.norm_added_q.forward(&tq))?;
-        let tk = __model_proof_output!(self.norm_added_k.forward(&tk))?;
+        let iq = rms_forward(&self.norm_q, &iq)?;
+        let ik = rms_forward(&self.norm_k, &ik)?;
+        let tq = rms_forward(&self.norm_added_q, &tq)?;
+        let tk = rms_forward(&self.norm_added_k, &tk)?;
 
         // To heads-first `[B, heads, seq, head_dim]`, then interleaved RoPE on q/k.
-        let bhsd = |x: &Tensor| -> Result<Tensor> { x.transpose(1, 2)?.contiguous() };
-        let iq = apply_rope(&bhsd(&iq)?, img_cos, img_sin)?;
-        let ik = apply_rope(&bhsd(&ik)?, img_cos, img_sin)?;
-        let iv = bhsd(&iv)?;
-        let tq = apply_rope(&bhsd(&tq)?, txt_cos, txt_sin)?;
-        let tk = apply_rope(&bhsd(&tk)?, txt_cos, txt_sin)?;
-        let tv = bhsd(&tv)?;
+        let bhsd =
+            |x: &Tensor| -> Result<Tensor> { candle_gen::qkv::transpose_heads(x)?.contiguous() };
+        let img_heads = candle_gen::qkv::QkvHeads {
+            q: apply_rope(&bhsd(&iq)?, img_cos, img_sin)?,
+            k: apply_rope(&bhsd(&ik)?, img_cos, img_sin)?,
+            v: bhsd(&iv)?,
+        };
+        let txt_heads = candle_gen::qkv::QkvHeads {
+            q: apply_rope(&bhsd(&tq)?, txt_cos, txt_sin)?,
+            k: apply_rope(&bhsd(&tk)?, txt_cos, txt_sin)?,
+            v: bhsd(&tv)?,
+        };
 
         // Joint `[img, txt]` (image first) over the sequence axis.
-        let q = Tensor::cat(&[&iq, &tq], 2)?;
-        let k = Tensor::cat(&[&ik, &tk], 2)?;
-        let v = Tensor::cat(&[&iv, &tv], 2)?;
-        let o = attention(&q, &k, &v, hd, mask, attention_plan)?; // [B, joint, H·head_dim]
+        let joint = candle_gen::qkv::StreamOrder::ImageFirst.join(&img_heads, &txt_heads)?;
+        let o = attention(&joint.q, &joint.k, &joint.v, hd, mask, attention_plan)?; // [B, joint, H·head_dim]
 
         // Split back at the image/text boundary (image first).
         let img_o = o.narrow(1, 0, img_seq)?.contiguous()?;
@@ -657,6 +702,28 @@ impl NormOut {
 /// identical across every denoise step (×2 under CFG); rebuilt only when that geometry changes.
 type LensRopeTables = (Tensor, Tensor, Tensor, Tensor);
 
+#[derive(Clone)]
+struct PreparedGeometry {
+    img_cos: Tensor,
+    img_sin: Tensor,
+    txt_cos: Tensor,
+    txt_sin: Tensor,
+}
+
+/// The constant side tensors the per-block stack + head consume, produced once by
+/// [`LensTransformer::forward_pre_main`]. None depend on an adapter `Var` (the front-end is
+/// frozen), so the gradient-checkpointing path captures them as detached constants shared across
+/// every recomputed block.
+pub struct PreCtx {
+    /// `[B, inner]` timestep embedding (drives every block's AdaLN + the head).
+    pub temb: Tensor,
+    img_cos: Tensor,
+    img_sin: Tensor,
+    txt_cos: Tensor,
+    txt_sin: Tensor,
+    mask: Option<Tensor>,
+}
+
 /// The Lens denoising DiT (`LensTransformer2DModel`).
 enum TransformerBlocks {
     Resident(Vec<LensTransformerBlock>),
@@ -685,6 +752,8 @@ pub struct LensTransformer {
     /// Per-row valid text prefix of the last `text_valid` mask seen (keyed by its tensor id), so
     /// the host read happens once per render, not per step (SW-6130).
     text_prefix_cache: std::sync::Mutex<Option<(TensorId, Option<Vec<usize>>)>>,
+    prepared_encoder_ids: Vec<TensorId>,
+    prepared_geometry: HashMap<(usize, usize, usize, usize), PreparedGeometry>,
 }
 
 /// The joint additive key mask, with each row's valid key-prefix length when the mask is a pure
@@ -771,7 +840,79 @@ impl LensTransformer {
             dtype: vb.dtype(),
             rope_cache: GeometryCache::new(1),
             text_prefix_cache: std::sync::Mutex::new(None),
+            prepared_encoder_ids: Vec::new(),
+            prepared_geometry: HashMap::new(),
         })
+    }
+
+    pub fn config(&self) -> &LensDitConfig {
+        &self.cfg
+    }
+
+    /// Replace the run's multi-layer frozen caption features with their initial projection.
+    /// Adapters start in the block stack; evolving text states never enter this cache.
+    pub fn prepare_training_features(&mut self, features: &[Tensor]) -> Result<Vec<Tensor>> {
+        with_op_mode(OpMode::Composable, || {
+            let features = features
+                .iter()
+                .map(|f| f.to_dtype(self.dtype))
+                .collect::<Result<Vec<_>>>()?;
+            let encoder = self.embed_text(&features)?;
+            self.prepared_encoder_ids.push(encoder.id());
+            Ok(vec![encoder])
+        })
+    }
+
+    pub fn prepare_training_geometry(
+        &mut self,
+        txt_len: usize,
+        frame: usize,
+        h: usize,
+        w: usize,
+    ) -> Result<()> {
+        let key = (txt_len, frame, h, w);
+        if !self.prepared_geometry.contains_key(&key) {
+            let (img_cos, img_sin) = self.rope.img_cos_sin(frame, h, w, &self.device)?;
+            let (txt_cos, txt_sin) = self.rope.txt_cos_sin(txt_len, h, w, &self.device)?;
+            self.prepared_geometry.insert(
+                key,
+                PreparedGeometry {
+                    img_cos,
+                    img_sin,
+                    txt_cos,
+                    txt_sin,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn embed_text(&self, text_feats: &[Tensor]) -> Result<Tensor> {
+        // Public boundary: return a typed error rather than aborting the process on a
+        // caller-supplied text-feature count mismatch (sc-9025 / F-041).
+        if text_feats.len() != self.cfg.num_text_layers {
+            candle_gen::candle_core::bail!(
+                "lens transformer forward: expected {} text-feature layers, got {}",
+                self.cfg.num_text_layers,
+                text_feats.len()
+            );
+        }
+        let normed = text_feats
+            .iter()
+            .enumerate()
+            .map(|(i, feat)| rms_forward(&self.txt_norm[i], feat))
+            .collect::<Result<Vec<_>>>()?;
+        let normed_refs: Vec<&Tensor> = normed.iter().collect();
+        __model_proof_output!(self.txt_in.forward(&Tensor::cat(&normed_refs, D::Minus1)?))
+    }
+
+    fn resolve_encoder(&self, text_feats: &[Tensor]) -> Result<Tensor> {
+        if text_feats.len() == 1 && self.prepared_encoder_ids.contains(&text_feats[0].id()) {
+            candle_gen::train::profile::cohort_reuse("lens:frozen-caption-storage-hit");
+            Ok(text_feats[0].clone())
+        } else {
+            self.embed_text(text_feats)
+        }
     }
 
     /// Build (or reuse) the image + text RoPE `(cos, sin)` tables for this render's fixed geometry
@@ -922,6 +1063,109 @@ impl LensTransformer {
         }
     }
 
+    /// The **pre-main** forward: embed the image latents + the multi-layer text front-end into the two
+    /// token streams `(hidden, encoder)` and build the timestep + RoPE constants ([`PreCtx`]). Every
+    /// piece here is frozen and upstream of all adapters, so the gradient-checkpointing path runs it
+    /// **detached** — there are no upstream adapter grads to stitch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_pre_main(
+        &self,
+        hidden_states: &Tensor,
+        text_feats: &[Tensor],
+        text_valid: Option<&Tensor>,
+        timestep: f32,
+        frame: usize,
+        h: usize,
+        w: usize,
+    ) -> Result<(Tensor, Tensor, PreCtx)> {
+        let img_len = hidden_states.dim(1)?;
+        let hidden = __model_proof_output!(self.img_in.forward(hidden_states))?;
+        let encoder = self.resolve_encoder(text_feats)?;
+        let txt_len = encoder.dim(1)?;
+
+        let temb = self
+            .time_embed
+            .forward(timestep, &self.device, self.dtype)?;
+        let PreparedGeometry {
+            img_cos,
+            img_sin,
+            txt_cos,
+            txt_sin,
+        } = match self.prepared_geometry.get(&(txt_len, frame, h, w)) {
+            Some(geometry) => {
+                candle_gen::train::profile::cohort_reuse(
+                    "lens:rope-storage-hit;E3-already-fused-native-QKV",
+                );
+                geometry.clone()
+            }
+            None => {
+                let (img_cos, img_sin, txt_cos, txt_sin) =
+                    self.rope_tables(frame, h, w, txt_len)?;
+                PreparedGeometry {
+                    img_cos,
+                    img_sin,
+                    txt_cos,
+                    txt_sin,
+                }
+            }
+        };
+        let mask = match text_valid {
+            Some(valid) => Some(build_joint_mask(valid, img_len, self.dtype, &self.device)?),
+            None => None,
+        };
+
+        Ok((
+            hidden,
+            encoder,
+            PreCtx {
+                temb,
+                img_cos,
+                img_sin,
+                txt_cos,
+                txt_sin,
+                mask,
+            },
+        ))
+    }
+
+    /// One [`Segment`] per resident transformer block, each mapping `[hidden, encoder] →
+    /// [hidden, encoder]` using `ctx`'s timestep + RoPE constants. Fed to
+    /// [`checkpointed_backward`](candle_gen::train::gradient_checkpoint::checkpointed_backward).
+    pub fn main_block_segments<'a>(&'a self, ctx: &'a PreCtx) -> Result<Vec<Segment<'a>>> {
+        let TransformerBlocks::Resident(blocks) = &self.blocks else {
+            candle_gen::candle_core::bail!(
+                "lens: gradient-checkpointed segments are not supported on streamed transformer blocks"
+            );
+        };
+        Ok(blocks
+            .iter()
+            .map(|blk| -> Segment<'a> {
+                Box::new(move |st: &[Tensor]| {
+                    // state = [hidden, encoder]; block returns (encoder, hidden).
+                    let (e, h) = blk.forward(
+                        &st[0],
+                        &st[1],
+                        &ctx.temb,
+                        &ctx.img_cos,
+                        &ctx.img_sin,
+                        &ctx.txt_cos,
+                        &ctx.txt_sin,
+                        ctx.mask.as_ref(),
+                    )?;
+                    Ok(vec![h, e])
+                })
+            })
+            .collect())
+    }
+
+    /// The **post-main** head: AdaLN-modulated `norm_out` (by `temb`) → `proj_out` → the **raw**
+    /// patch-space velocity `[B, img_len, patch²·out_channels]` (= 128). `hidden` is the last block's
+    /// image-stream output. No sign flip and no unpatchify.
+    pub fn velocity_out(&self, hidden: &Tensor, ctx: &PreCtx) -> Result<Tensor> {
+        let hidden = self.norm_out.forward(hidden, &ctx.temb)?;
+        __model_proof_output!(self.proj_out.forward(&hidden))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn forward_with_memory(
         &self,
@@ -936,19 +1180,9 @@ impl LensTransformer {
         transformer_window: usize,
         cancel: &candle_gen::gen_core::CancelFlag,
     ) -> candle_gen::Result<Tensor> {
-        // Public boundary: return a typed error rather than aborting the process on a
-        // caller-supplied text-feature count mismatch (sc-9025 / F-041).
-        if text_feats.len() != self.cfg.num_text_layers {
-            return Err(candle_gen::CandleError::Candle(
-                candle_gen::candle_core::Error::Msg(format!(
-                    "lens transformer forward: expected {} text-feature layers, got {}",
-                    self.cfg.num_text_layers,
-                    text_feats.len()
-                )),
-            ));
-        }
         let img_len = hidden_states.dim(1)?;
-        let txt_len = text_feats[0].dim(1)?;
+        let mut encoder = self.resolve_encoder(text_feats)?;
+        let txt_len = encoder.dim(1)?;
 
         let mut hidden = self.img_in.forward(hidden_states)?;
         candle_gen::execution::component_runtime(
@@ -957,22 +1191,26 @@ impl LensTransformer {
             hidden.dtype(),
         );
 
-        // Multi-layer text front-end: per-layer RMSNorm (eps 1e-5) → channel-concat → txt_in.
-        let mut normed = Vec::with_capacity(self.cfg.num_text_layers);
-        for (i, feat) in text_feats.iter().enumerate() {
-            normed.push(self.txt_norm[i].forward(feat)?);
-        }
-        let normed_refs: Vec<&Tensor> = normed.iter().collect();
-        let mut encoder = self
-            .txt_in
-            .forward(&Tensor::cat(&normed_refs, D::Minus1)?)?;
-
         let temb = self
             .time_embed
             .forward(timestep, &self.device, self.dtype)?;
         // RoPE tables are step-invariant (fixed grid geometry), so cache them per render and reuse
-        // across every step / CFG pass (sc-8992).
-        let (img_cos, img_sin, txt_cos, txt_sin) = self.rope_tables(frame, h, w, txt_len)?;
+        // across every step / CFG pass (sc-8992); prepared training geometry takes precedence when populated.
+        let (img_cos, img_sin, txt_cos, txt_sin) =
+            match self.prepared_geometry.get(&(txt_len, frame, h, w)) {
+                Some(geometry) => {
+                    candle_gen::train::profile::cohort_reuse(
+                        "lens:rope-storage-hit;E3-already-fused-native-QKV",
+                    );
+                    (
+                        geometry.img_cos.clone(),
+                        geometry.img_sin.clone(),
+                        geometry.txt_cos.clone(),
+                        geometry.txt_sin.clone(),
+                    )
+                }
+                None => self.rope_tables(frame, h, w, txt_len)?,
+            };
 
         let mask = match text_valid {
             Some(valid) => Some(JointMask {
@@ -1056,9 +1294,27 @@ impl LensTransformer {
     }
 }
 
+impl AdaptLoraHost for LensTransformer {
+    fn visit_adapt_lora_mut(
+        &mut self,
+        f: &mut dyn FnMut(&str, &mut AdaptLinear) -> candle_gen::Result<()>,
+    ) -> candle_gen::Result<()> {
+        let TransformerBlocks::Resident(blocks) = &mut self.blocks else {
+            return Err(candle_gen::CandleError::Msg(
+                "lens: trainable adapters are not supported on streamed transformer blocks".into(),
+            ));
+        };
+        for (i, blk) in blocks.iter_mut().enumerate() {
+            blk.attn
+                .visit_adaptable_mut(&format!("transformer_blocks.{i}.attn"), f)?;
+        }
+        Ok(())
+    }
+}
+
 /// Additive joint attention mask `[B, 1, 1, img_len + txt_len]`: image tokens always valid; text
 /// positions follow `text_valid` (1 = valid). Padded positions get a large-negative additive term so
-/// the softmax masks them out (`(valid − 1)·1e9`, valid → 0). Composable; reused by [`crate::dit_train`].
+/// the softmax masks them out (`(valid − 1)·1e9`, valid → 0). Composable.
 pub fn build_joint_mask(
     text_valid: &Tensor,
     img_len: usize,
@@ -1412,5 +1668,585 @@ mod adaln_route_tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::adaln_route_tests::cuda_bf16_adaln_route_is_fused_and_bit_identical");
+    }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    //! Pin the unified [`LensTransformer`] across [`OpMode::Fused`] and [`OpMode::Composable`]
+    //! execution, verify [`AdaptLoraHost`] traversal, gradient reachability to every adapter factor,
+    //! and the M4 two-step AdamW + dense/checkpoint + resume parity contract.
+    use super::*;
+    use crate::testfix::{randn_seeded, randomize_vars};
+    use candle_gen::candle_core::backprop::GradStore;
+    use candle_gen::candle_core::{Device, Var};
+    use candle_gen::candle_nn::{VarBuilder, VarMap};
+    use candle_gen::gen_core::train::TrainingConfig;
+    use candle_gen::train::checkpoint::{load_resume, save_resume};
+    use candle_gen::train::flow_match::{build_batch, weighted_velocity_loss};
+    use candle_gen::train::gradient_checkpoint::checkpointed_backward;
+    use candle_gen::train::lora::{build_adapt_lora_targets, AdaptLoraHost, LoraSet};
+    use candle_gen::train::optim::TrainOptimizer;
+    use rand::{rngs::StdRng, SeedableRng};
+    use std::collections::BTreeMap;
+
+    /// A tiny Lens-shaped config (2 layers, 2 heads × 8, 1 text layer) — exercises every path
+    /// cheaply on CPU while keeping the real arithmetic invariants: `patch² · out = 4·8 = 32 = in`,
+    /// `inner = heads · head_dim`, and `Σ axes_dims_rope = head_dim` (each axis even).
+    fn tiny_cfg() -> LensDitConfig {
+        LensDitConfig {
+            patch_size: 2,
+            in_channels: 32,
+            out_channels: 8,
+            num_layers: 2,
+            num_heads: 2,
+            head_dim: 8,
+            inner_dim: 16,
+            enc_hidden_dim: 12,
+            num_text_layers: 1,
+            timestep_channels: 16,
+            axes_dims_rope: [2, 2, 4],
+            rope_theta: 10_000.0,
+        }
+    }
+
+    fn snapshot_varmap(vm: &VarMap) -> BTreeMap<String, Vec<u32>> {
+        let data = vm.data().lock().unwrap();
+        data.iter()
+            .map(|(name, var)| {
+                let bits = var
+                    .as_tensor()
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap()
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect();
+                (name.clone(), bits)
+            })
+            .collect()
+    }
+
+    fn flat_f32(t: &Tensor) -> Vec<f32> {
+        t.to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    fn snapshot_set(set: &LoraSet) -> Vec<(String, Vec<f32>)> {
+        set.named_vars()
+            .into_iter()
+            .map(|(name, v)| (name, flat_f32(v.as_tensor())))
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_step(
+        dit: &LensTransformer,
+        vars: &[Var],
+        x0: &Tensor,
+        feats: &[Tensor],
+        noise: &Tensor,
+        t: f64,
+        h: usize,
+        w: usize,
+        compute_dtype: DType,
+        use_checkpoint: bool,
+    ) -> (f32, GradStore) {
+        with_op_mode(OpMode::Composable, || {
+            let (x_t_f32, target) = build_batch(x0, noise, t).unwrap();
+            let x_t = x_t_f32.to_dtype(compute_dtype).unwrap();
+            let feats_c: Vec<Tensor> = feats
+                .iter()
+                .map(|f| f.to_dtype(compute_dtype).unwrap())
+                .collect();
+            let timestep = t as f32;
+            if use_checkpoint {
+                let (hidden, encoder, ctx) = dit
+                    .forward_pre_main(&x_t, &feats_c, None, timestep, 1, h, w)
+                    .unwrap();
+                let loss_cell = std::cell::Cell::new(0.0f32);
+                let mut segs = dit.main_block_segments(&ctx).unwrap();
+                let target_owned = target.clone();
+                let ctx_ref = &ctx;
+                let loss_ref = &loss_cell;
+                segs.push(Box::new(move |st: &[Tensor]| {
+                    let v = dit.velocity_out(&st[0], ctx_ref)?;
+                    let loss = weighted_velocity_loss(&v, &target_owned, None, false)
+                        .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+                    loss_ref.set(loss.to_scalar::<f32>()?);
+                    Ok(vec![loss])
+                }));
+                let (_, grads) =
+                    checkpointed_backward(&segs, &[hidden.detach(), encoder.detach()], vars)
+                        .unwrap();
+                (loss_cell.get(), grads)
+            } else {
+                let v = dit
+                    .forward(&x_t, &feats_c, None, timestep, 1, h, w)
+                    .unwrap();
+                let loss = weighted_velocity_loss(&v, &target, None, false).unwrap();
+                let loss_val = loss.to_scalar::<f32>().unwrap();
+                let grads = loss.backward().unwrap();
+                (loss_val, grads)
+            }
+        })
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn vendored_dit_matches_stock_forward() {
+        let dev = Device::Cpu;
+        let mut rng = StdRng::seed_from_u64(0x1e45_d001);
+        let cfg = tiny_cfg();
+        let vm = VarMap::new();
+        let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
+        let model = LensTransformer::new(&cfg, vb).unwrap();
+        // Randomize every shared var so the forward runs on nontrivial weights (a fresh VarMap is
+        // zero-init, which would make the comparison vacuous).
+        randomize_vars(&vm, &mut rng, 0.1, &dev);
+
+        // image latents [1, frame·h·w, in_channels]; frame=1, grid 2×2 → 4 image tokens; 3 text tokens.
+        let (frame, h, w) = (1usize, 2usize, 2usize);
+        let img_len = frame * h * w;
+        let hidden = randn_seeded(&mut rng, 1.0, &[1, img_len, cfg.in_channels], &dev);
+        let feat = randn_seeded(&mut rng, 1.0, &[1, 3, cfg.enc_hidden_dim], &dev);
+        let feats = vec![feat];
+
+        let y_composable = with_op_mode(OpMode::Composable, || {
+            model
+                .forward(&hidden, &feats, None, 0.3, frame, h, w)
+                .unwrap()
+        });
+        let y_fused = model
+            .forward(&hidden, &feats, None, 0.3, frame, h, w)
+            .unwrap();
+
+        assert_eq!(y_composable.dims(), y_fused.dims());
+        let diff = (y_composable - y_fused)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(
+            diff < 1e-5,
+            "composable Lens DiT diverged from fused forward by {diff}"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::parity_tests::vendored_dit_matches_stock_forward");
+    }
+
+    /// The [`AdaptLoraHost`] walk reaches exactly `4 × num_layers` projections — the four
+    /// fused/output attention projections in every block in canonical order.
+    #[test]
+    fn lora_host_visits_every_attention_projection() {
+        let dev = Device::Cpu;
+        let cfg = tiny_cfg();
+        let vm = VarMap::new();
+        let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
+        let mut model = LensTransformer::new(&cfg, vb).unwrap();
+        let mut paths: Vec<String> = Vec::new();
+        model
+            .visit_adapt_lora_mut(&mut |path, _lin| {
+                paths.push(path.to_string());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(paths.len(), 4 * cfg.num_layers);
+        for suffix in LENS_ATTN_TARGETS {
+            assert!(
+                paths
+                    .iter()
+                    .any(|p| p == suffix || p.ends_with(&format!(".{suffix}"))),
+                "no visited projection matched suffix {suffix}"
+            );
+        }
+        assert_eq!(
+            paths[0..4],
+            [
+                "transformer_blocks.0.attn.img_qkv",
+                "transformer_blocks.0.attn.txt_qkv",
+                "transformer_blocks.0.attn.to_out.0",
+                "transformer_blocks.0.attn.to_add_out",
+            ]
+        );
+    }
+
+    /// With LoRA installed on the unified [`LensTransformer`], a `loss.backward()` under
+    /// [`OpMode::Composable`] must deliver a non-zero gradient to **every** adapter factor —
+    /// proving the composable RMSNorm, RoPE, AdaLN, and attention switches let grads flow back to
+    /// `img_qkv` / `txt_qkv` / `to_out.0` / `to_add_out` in every block.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn backward_reaches_every_adapter_factor() {
+        let dev = Device::Cpu;
+        let mut rng = StdRng::seed_from_u64(0x1e45_d002);
+        let cfg = tiny_cfg();
+        let vm = VarMap::new();
+        let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
+        let mut model = LensTransformer::new(&cfg, vb).unwrap();
+        randomize_vars(&vm, &mut rng, 0.1, &dev);
+        let targets: Vec<String> = LENS_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
+        let set = build_adapt_lora_targets(&mut model, &targets, 4, 4.0, 0, &dev).unwrap();
+        assert_eq!(set.vars.len(), 2 * 4 * cfg.num_layers); // (A,B) × 4 projections × layers
+                                                            // Force every factor (incl. the zero-init B) nonzero so the residual is live everywhere.
+        for v in &set.vars {
+            v.set(&randn_seeded(&mut rng, 0.02, v.dims(), &dev))
+                .unwrap();
+        }
+
+        let (frame, h, w) = (1usize, 2usize, 2usize);
+        let img_len = frame * h * w;
+        let hs = randn_seeded(&mut rng, 1.0, &[1, img_len, cfg.in_channels], &dev);
+        let feat = randn_seeded(&mut rng, 1.0, &[1, 3, cfg.enc_hidden_dim], &dev);
+
+        let (_, reference_encoder, reference_ctx) = with_op_mode(OpMode::Composable, || {
+            model
+                .forward_pre_main(&hs, std::slice::from_ref(&feat), None, 0.3, frame, h, w)
+                .unwrap()
+        });
+        let prepared = model.prepare_training_features(&[feat]).unwrap();
+        model.prepare_training_geometry(3, frame, h, w).unwrap();
+        let (_, cached_encoder, cached_ctx) = with_op_mode(OpMode::Composable, || {
+            model
+                .forward_pre_main(&hs, &prepared, None, 0.3, frame, h, w)
+                .unwrap()
+        });
+        assert_eq!(
+            reference_encoder.to_vec3::<f32>().unwrap(),
+            cached_encoder.to_vec3::<f32>().unwrap()
+        );
+        assert_eq!(
+            reference_ctx
+                .img_cos
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap(),
+            cached_ctx
+                .img_cos
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+        );
+        assert_eq!(
+            cached_ctx.img_cos.id(),
+            model.prepared_geometry[&(3, frame, h, w)].img_cos.id()
+        );
+
+        // Run the block stack via the public segments API and form a loss over both final streams.
+        let grads = with_op_mode(OpMode::Composable, || {
+            let (hidden, encoder, ctx) = model
+                .forward_pre_main(&hs, &prepared, None, 0.3, frame, h, w)
+                .unwrap();
+            let mut state = vec![hidden, encoder];
+            for seg in model.main_block_segments(&ctx).unwrap() {
+                state = seg(&state).unwrap();
+            }
+            let loss = (state[0].sqr().unwrap().sum_all().unwrap()
+                + state[1].sqr().unwrap().sum_all().unwrap())
+            .unwrap();
+            loss.backward().unwrap()
+        });
+
+        for (i, var) in set.vars.iter().enumerate() {
+            let g = grads
+                .get(var.as_tensor())
+                .unwrap_or_else(|| panic!("adapter factor {i} received NO gradient"));
+            let mag = g
+                .abs()
+                .unwrap()
+                .max_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap();
+            assert!(mag > 0.0, "adapter factor {i} got an all-zero gradient");
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::parity_tests::backward_reaches_every_adapter_factor");
+    }
+
+    /// M4 unified-graph proof: verifies trainable/frozen parameter surfaces, unchanged frozen base
+    /// weights, `rms_modulate` composable cast-order parity across F32/BF16/F16 (contiguous and
+    /// non-contiguous), dense vs gradient-checkpointed 2-step AdamW update deltas, and
+    /// `save_resume` / `load_resume` parity against uninterrupted 2-step execution.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn m4_unified_graph_two_step_update_and_resume_parity() {
+        let dev = Device::Cpu;
+        let cfg = LensDitConfig {
+            num_text_layers: 2,
+            ..tiny_cfg()
+        };
+        let targets: Vec<String> = LENS_ATTN_TARGETS.iter().map(|s| s.to_string()).collect();
+        let (h, w) = (2usize, 2usize);
+        let img_len = h * w;
+
+        // Verify `rms_modulate` cast order matches `rms_norm_cast_before_weight` across F32/BF16/F16
+        // on both contiguous and non-contiguous inputs under `OpMode::Composable`.
+        for dtype in [DType::F32, DType::BF16, DType::F16] {
+            let mut rng = StdRng::seed_from_u64(0x1e45_bf16);
+            let x_contig = randn_seeded(&mut rng, 1.5, &[2, 5, 16], &dev)
+                .to_dtype(dtype)
+                .unwrap();
+            let x_strided = randn_seeded(&mut rng, 1.5, &[2, 16, 5], &dev)
+                .to_dtype(dtype)
+                .unwrap()
+                .transpose(1, 2)
+                .unwrap();
+            assert!(!x_strided.is_contiguous());
+            let m = randn_seeded(&mut rng, 0.5, &[2, 48], &dev)
+                .to_dtype(dtype)
+                .unwrap();
+            let w = (randn_seeded(&mut rng, 0.25, &[16], &dev) + 1.0)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap();
+            let norm = RmsNorm::new(w, EPS);
+            for (tag, x) in [("contig", &x_contig), ("non_contig", &x_strided)] {
+                let (got, got_gate) =
+                    with_op_mode(OpMode::Composable, || rms_modulate(&norm, x, &m).unwrap());
+                let (want, want_gate) = modulate(
+                    &candle_gen::train::norm::rms_norm_cast_before_weight(
+                        x,
+                        norm.weight(),
+                        norm.eps(),
+                    )
+                    .unwrap(),
+                    &m,
+                )
+                .unwrap();
+                assert_eq!(
+                    max_abs_diff(&flat_f32(&got), &flat_f32(&want)),
+                    0.0,
+                    "rms_modulate {dtype:?} {tag}"
+                );
+                assert_eq!(
+                    max_abs_diff(&flat_f32(&got_gate), &flat_f32(&want_gate)),
+                    0.0,
+                    "rms_modulate gate {dtype:?} {tag}"
+                );
+            }
+        }
+
+        let mut rng = StdRng::seed_from_u64(0x1e45_aa01);
+        let vm = VarMap::new();
+        let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
+        let mut dense = LensTransformer::new(&cfg, vb.clone()).unwrap();
+        let mut ckpt = LensTransformer::new(&cfg, vb.clone()).unwrap();
+        let mut resume_fresh = LensTransformer::new(&cfg, vb).unwrap();
+        randomize_vars(&vm, &mut rng, 0.1, &dev);
+        let base_before = snapshot_varmap(&vm);
+
+        let dense_set = build_adapt_lora_targets(&mut dense, &targets, 4, 8.0, 42, &dev).unwrap();
+        let ckpt_set = build_adapt_lora_targets(&mut ckpt, &targets, 4, 8.0, 42, &dev).unwrap();
+        let resume_set =
+            build_adapt_lora_targets(&mut resume_fresh, &targets, 4, 8.0, 42, &dev).unwrap();
+
+        // Exact trainable parameter surface: 2 (A/B) × 4 targets × 2 layers = 16 vars in canonical order.
+        let named = dense_set.named_vars();
+        assert_eq!(named.len(), 2 * LENS_ATTN_TARGETS.len() * cfg.num_layers);
+        let expected_names: Vec<String> = (0..cfg.num_layers)
+            .flat_map(|i| {
+                LENS_ATTN_TARGETS.iter().flat_map(move |t| {
+                    [
+                        format!("transformer_blocks.{i}.attn.{t}.lora_A.weight"),
+                        format!("transformer_blocks.{i}.attn.{t}.lora_B.weight"),
+                    ]
+                })
+            })
+            .collect();
+        let actual_names: Vec<String> = named.iter().map(|(n, _)| n.clone()).collect();
+        assert_eq!(actual_names, expected_names);
+
+        let x0 = randn_seeded(&mut rng, 1.0, &[1, img_len, cfg.in_channels], &dev);
+        let feats: Vec<Tensor> = (0..cfg.num_text_layers)
+            .map(|_| randn_seeded(&mut rng, 1.0, &[1, 3, cfg.enc_hidden_dim], &dev))
+            .collect();
+        let noise1 = randn_seeded(&mut rng, 1.0, &[1, img_len, cfg.in_channels], &dev);
+        let noise2 = randn_seeded(&mut rng, 1.0, &[1, img_len, cfg.in_channels], &dev);
+
+        // Step 0 (zero-init LoRA) forward parity between Fused and Composable modes.
+        let y_fused0 = dense.forward(&x0, &feats, None, 0.35, 1, h, w).unwrap();
+        let y_comp0 = with_op_mode(OpMode::Composable, || {
+            dense.forward(&x0, &feats, None, 0.35, 1, h, w).unwrap()
+        });
+        assert!(max_abs_diff(&flat_f32(&y_fused0), &flat_f32(&y_comp0)) < 1e-5);
+
+        let mut opt_dense =
+            TrainOptimizer::from_config("adamw", dense_set.vars.clone(), 1e-2, 0.01).unwrap();
+        let mut opt_ckpt =
+            TrainOptimizer::from_config("adamw", ckpt_set.vars.clone(), 1e-2, 0.01).unwrap();
+        let mut opt_resume =
+            TrainOptimizer::from_config("adamw", resume_set.vars.clone(), 1e-2, 0.01).unwrap();
+
+        let init_snap = snapshot_set(&dense_set);
+
+        // Step 1
+        let (l1_d, g1_d) = run_step(
+            &dense,
+            &dense_set.vars,
+            &x0,
+            &feats,
+            &noise1,
+            0.35,
+            h,
+            w,
+            DType::F32,
+            false,
+        );
+        let (l1_c, g1_c) = run_step(
+            &ckpt,
+            &ckpt_set.vars,
+            &x0,
+            &feats,
+            &noise1,
+            0.35,
+            h,
+            w,
+            DType::F32,
+            true,
+        );
+        assert!((l1_d - l1_c).abs() < 1e-5, "step 1 loss: {l1_d} vs {l1_c}");
+
+        opt_dense.step(&g1_d).unwrap();
+        opt_ckpt.step(&g1_c).unwrap();
+
+        // Save resume after step 1 and load into a fresh LensTransformer + fresh TrainOptimizer.
+        let dir = tempfile::tempdir().unwrap();
+        let train_cfg = TrainingConfig {
+            train_dtype: "f32".into(),
+            ..TrainingConfig::default()
+        };
+        let resume_path = save_resume(
+            dir.path(),
+            "m4_lens",
+            1,
+            1,
+            &opt_ckpt,
+            &ckpt_set,
+            &train_cfg,
+            "m4-req-fp",
+        )
+        .unwrap();
+        let meta = load_resume(
+            &resume_path,
+            &mut opt_resume,
+            &resume_set,
+            &train_cfg,
+            "m4-req-fp",
+        )
+        .unwrap();
+        assert_eq!((meta.step, meta.update_idx), (1, 1));
+
+        // Step 2
+        let (l2_d, g2_d) = run_step(
+            &dense,
+            &dense_set.vars,
+            &x0,
+            &feats,
+            &noise2,
+            0.65,
+            h,
+            w,
+            DType::F32,
+            false,
+        );
+        let (l2_c, g2_c) = run_step(
+            &ckpt,
+            &ckpt_set.vars,
+            &x0,
+            &feats,
+            &noise2,
+            0.65,
+            h,
+            w,
+            DType::F32,
+            true,
+        );
+        let (l2_r, g2_r) = run_step(
+            &resume_fresh,
+            &resume_set.vars,
+            &x0,
+            &feats,
+            &noise2,
+            0.65,
+            h,
+            w,
+            DType::F32,
+            true,
+        );
+        assert!((l2_d - l2_c).abs() < 1e-5, "step 2 loss: {l2_d} vs {l2_c}");
+        assert_eq!(
+            l2_c.to_bits(),
+            l2_r.to_bits(),
+            "resumed step 2 loss mismatch"
+        );
+
+        for i in 0..ckpt_set.vars.len() {
+            if let (Some(a), Some(b)) = (
+                g2_c.get(ckpt_set.vars[i].as_tensor()),
+                g2_r.get(resume_set.vars[i].as_tensor()),
+            ) {
+                assert_eq!(
+                    max_abs_diff(&flat_f32(a), &flat_f32(b)),
+                    0.0,
+                    "resumed step 2 grad mismatch for var {i}"
+                );
+            }
+        }
+
+        opt_dense.step(&g2_d).unwrap();
+        opt_ckpt.step(&g2_c).unwrap();
+        opt_resume.step(&g2_r).unwrap();
+
+        let snap_d = snapshot_set(&dense_set);
+        let snap_c = snapshot_set(&ckpt_set);
+        let snap_r = snapshot_set(&resume_set);
+
+        let mut max_dense_vs_ckpt = 0.0f32;
+        let mut max_update_mag = 0.0f32;
+        for i in 0..snap_d.len() {
+            max_dense_vs_ckpt = max_dense_vs_ckpt.max(max_abs_diff(&snap_d[i].1, &snap_c[i].1));
+            assert_eq!(
+                max_abs_diff(&snap_c[i].1, &snap_r[i].1),
+                0.0,
+                "resumed parameter mismatch for {}",
+                snap_c[i].0
+            );
+            max_update_mag = max_update_mag.max(max_abs_diff(&init_snap[i].1, &snap_d[i].1));
+        }
+        assert!(max_update_mag > 1e-4, "adapter parameters did not update");
+        assert!(
+            max_dense_vs_ckpt < 1e-4,
+            "dense vs checkpointed 2-step param delta too large: {max_dense_vs_ckpt}"
+        );
+
+        // Frozen base weights must remain bit-identical across all 2-step updates.
+        let base_after = snapshot_varmap(&vm);
+        assert_eq!(base_before, base_after, "frozen base weights mutated!");
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::parity_tests::m4_unified_graph_two_step_update_and_resume_parity");
     }
 }

@@ -9,6 +9,8 @@
 //! proven against the frozen Python fork (slices 1–3); the e2e bf16 path is gated by
 //! `tests/e2e_real_weights.rs`.
 
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::img2img::resolve_reference;
 use mlx_gen::tokenizer::TextTokenizer;
 use mlx_gen::{
@@ -637,9 +639,10 @@ impl QwenImage {
                     };
                     let encoded = (pos, neg);
                     crate::pipeline::finish_conditioning(req, MODEL_ID, || {
+                        let policy = MlxExecPolicy::new();
                         match &encoded.1 {
-                            Some(neg) => mlx_rs::transforms::eval([&encoded.0, neg])?,
-                            None => mlx_rs::transforms::eval([&encoded.0])?,
+                            Some(neg) => policy.materialize_all([&encoded.0, neg])?,
+                            None => policy.materialize(&encoded.0)?,
                         }
                         Ok(())
                     })?;

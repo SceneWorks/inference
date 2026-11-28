@@ -306,6 +306,12 @@ impl QLinear {
         matches!(self, Self::Adapt(a) if a.is_packed())
     }
 
+    /// Whether this projection holds a dense base linear (not packed/ConvRot/NVFP4/W4A8).
+    #[cfg(test)]
+    pub fn is_dense(&self) -> bool {
+        matches!(self, Self::Adapt(a) if a.dense_base().is_some())
+    }
+
     /// Whether this projection loaded as an INT8-ConvRot int8 layer (sc-9300) — the detect-arm assertion
     /// (a ConvRot checkpoint's quantized surface fired the int8 path, not a silent dense fallback).
     /// Public, not `#[cfg(test)]`: the CUDA integration test `tests/convrot_int8_gpu.rs` links the

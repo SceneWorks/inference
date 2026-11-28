@@ -58,10 +58,11 @@ use gen_core_train::{
     validate_edit_request, validate_full_finetune_request, validate_training_techniques,
 };
 use mlx_gen::adapters::reconstruct_lokr_delta;
+use mlx_gen::exec_policy::{materialize, materialize_all};
 use mlx_gen::gen_core;
 use mlx_gen::{Error, LoadSpec, Modality, Result};
 use mlx_rs::ops::concatenate_axis;
-use mlx_rs::transforms::{eval, keyed_value_and_grad};
+use mlx_rs::transforms::keyed_value_and_grad;
 use mlx_rs::{random, Array, Dtype};
 
 use super::critic::{
@@ -388,7 +389,7 @@ pub fn generator_grads(
     let mut refs: Vec<&Array> = vals.iter().collect();
     refs.extend(grads.values());
     for chunk in refs.chunks(256) {
-        eval(chunk.iter().copied())?;
+        materialize_all(chunk.iter().copied())?;
     }
     let host = |i: usize| super::scalar_f32(&vals[i]).map(f64::from);
     Ok(([host(1)?, host(2)?, host(3)?, host(4)?], grads))
@@ -423,7 +424,7 @@ pub fn critic_grads(
     };
     let mut refs: Vec<&Array> = vals.iter().collect();
     refs.extend(grads.values());
-    eval(refs)?;
+    materialize_all(refs)?;
     Ok((super::scalar_f32(&vals[1])? as f64, grads, sn2))
 }
 
@@ -498,7 +499,7 @@ fn gaussian_lora(
             Some(1.0 / rank as f32),
             Some(&key),
         )?;
-        eval([&a])?;
+        materialize(&a)?;
         params.insert(Rc::from(k.as_str()), a);
     }
     Ok(())
@@ -525,7 +526,7 @@ fn build_frozen(
     let prompt = res.export.empty_prompt()?;
     let shape: Vec<i32> = prompt.shape.iter().map(|&d| d as i32).collect();
     let states = Array::from_slice(&prompt.embeddings, &shape);
-    eval([&states])?;
+    materialize(&states)?;
     let frozen = Frozen {
         lpips,
         critic: Critic {
@@ -669,7 +670,7 @@ impl Run {
                 let mut base = HashMap::with_capacity(source.len());
                 for (k, a) in source {
                     let a = provider_dtype(&k, &a, compute)?;
-                    eval([&a])?;
+                    materialize(&a)?;
                     base.insert(k, a);
                 }
                 let mut params = init_adapter(kind, &targets, plan.seed)?;
@@ -913,7 +914,7 @@ impl Run {
                     Phase::Critic => {
                         let dit = self.model.dit(&self.params)?;
                         let xhat = mlx_rs::stop_gradient(&self.frozen.restore(&dit, &batch.lq)?)?;
-                        eval([&xhat])?;
+                        materialize(&xhat)?;
                         drop(dit);
                         d_win.begin(|| self.sn.clone());
                         let (loss, grads, sn) = critic_grads(
@@ -1108,7 +1109,7 @@ impl Run {
                     })?;
                     let delta = adapter_delta(*kind, t, tensors)?;
                     let merged = w.add(&delta)?;
-                    eval([&merged])?;
+                    materialize(&merged)?;
                     base.insert(key, merged);
                 }
                 base.into_iter().collect()

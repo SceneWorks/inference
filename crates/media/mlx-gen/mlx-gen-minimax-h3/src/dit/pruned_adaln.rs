@@ -252,7 +252,7 @@ impl PrunedReducedLinear {
         let compute_weight = weight.as_dtype(Dtype::Float32)?;
         let compute_bias = bias.as_dtype(Dtype::Float32)?;
         // Force the cast once so evaluations cannot retain or re-execute a cast graph.
-        mlx_rs::transforms::eval([&compute_weight, &compute_bias])?;
+        mlx_gen::exec_policy::materialize_all([&compute_weight, &compute_bias])?;
         Ok(Self {
             weight: compute_weight,
             bias: compute_bias,

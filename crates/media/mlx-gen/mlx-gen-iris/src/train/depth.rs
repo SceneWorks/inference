@@ -55,13 +55,14 @@ use gen_core_train::{
     refuse_reference_control_model_options, refuse_trainer_load_overlays, validate_control_request,
     validate_edit_request, validate_full_finetune_request, validate_training_techniques,
 };
+use mlx_gen::exec_policy::{materialize, materialize_all, materialize_pending_loads};
 use mlx_gen::gen_core;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, LoadSpec, Modality, Result, WeightsSource};
 use mlx_rs::error::Exception;
 use mlx_rs::ops::indexing::IndexOp;
 use mlx_rs::ops::{abs, concatenate_axis, sum_axes, zeros};
-use mlx_rs::transforms::{eval, keyed_value_and_grad};
+use mlx_rs::transforms::keyed_value_and_grad;
 use mlx_rs::{Array, Dtype};
 
 use super::model::{region_hooks, save_safetensors_atomic, TrainModel, Trainable};
@@ -423,7 +424,7 @@ pub fn loss_and_grads(
     let mut refs: Vec<&Array> = vec![&l];
     refs.extend(grads.values());
     for chunk in refs.chunks(256) {
-        eval(chunk.iter().copied())?;
+        materialize_all(chunk.iter().copied())?;
     }
     Ok((super::scalar_f32(&l)?, grads))
 }
@@ -524,9 +525,9 @@ fn load_f32(path: &Path) -> Result<HashMap<String, Array>> {
     let mut out = HashMap::with_capacity(keys.len());
     for k in keys {
         let a = w.remove(&k).expect("listed key");
-        mlx_rs::transforms::eval_pending_loads([&a])?;
+        materialize_pending_loads([&a])?;
         let a = a.as_dtype(Dtype::Float32)?;
-        eval([&a])?;
+        materialize(&a)?;
         out.insert(k, a);
     }
     Ok(out)
@@ -597,7 +598,7 @@ pub fn parent_tensors(
         let rows = w.shape()[0];
         let z = zeros::<f32>(&[rows, cols as i32])?;
         let wide = concatenate_axis(&[&w, &z], 1)?;
-        eval([&wide])?;
+        materialize(&wide)?;
         t.insert(key.to_string(), wide);
     }
     let c = cfg.model.in_channels;
@@ -624,7 +625,7 @@ fn read_prompt(source: &PromptSource, config: &IrisConfig) -> Result<EmptyPrompt
             let window = te.window("")?;
             let c = te.encode_window(&window)?;
             let states = c.states.as_dtype(Dtype::Float32)?;
-            eval([&states])?;
+            materialize(&states)?;
             let shape: Vec<usize> = states.shape().iter().map(|&d| d as usize).collect();
             let prompt = EmptyPrompt {
                 embeddings: states.as_slice::<f32>().to_vec(),
@@ -1062,7 +1063,7 @@ impl Run {
             let row = preview_row(&req.items[i], &self.plan)?;
             let rgb = Array::from_slice(&row.rgb_chw, &[1, 3, h as i32, w as i32]);
             let pred = self.model.predict(self.selected(pv.weights), &rgb)?;
-            eval([&pred])?;
+            materialize(&pred)?;
             let map = DepthMap {
                 width: w as u32,
                 height: h as u32,

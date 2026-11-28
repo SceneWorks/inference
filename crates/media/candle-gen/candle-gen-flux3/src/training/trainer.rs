@@ -157,7 +157,9 @@ fn load_training_dit(
     let vb = VarBuilder::from_tensors(typed, dtype, device);
     let result = Flux3Dit::from_var_builder(&vb, cfg, dtype, device);
     // Hold the owning map until its actual device queue is drained on success/error.
-    let sync = device.synchronize();
+    let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+    );
     drop(vb);
     match result {
         Err(error) => Err(error),
@@ -321,7 +323,9 @@ fn execute(
         ) {
             Ok(teacher) => teacher,
             Err(error) => {
-                let _ = encoder.device().synchronize();
+                let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(encoder.device().clone()),
+                );
                 drop(encoder);
                 return Err(error);
             }
@@ -418,8 +422,12 @@ fn execute(
             }
             Ok(cache)
         })();
-        let encoder_sync = encoder.device().synchronize();
-        let teacher_sync = teacher.device().synchronize();
+        let encoder_sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(encoder.device().clone()),
+        );
+        let teacher_sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(teacher.device().clone()),
+        );
         drop(teacher);
         drop(encoder);
         drop(pixels);
@@ -493,7 +501,9 @@ fn execute(
             req.config.gradient_accumulation,
         )?;
         let result = controller::run(&mut session, req, &plan, on_progress).map_err(Error::from);
-        let sync = device.synchronize();
+        let sync = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+        );
         drop(session);
         match result {
             Err(error) => Err(error),

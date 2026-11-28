@@ -1188,7 +1188,9 @@ fn load_native_dit_at_dtype(
         // streamed form eagerly loads its front/head tensors before deferring only transformer
         // blocks. Finish those host-to-device reads before `read_unchanged` performs its post-check.
         // Individual streamed block windows use the same guarded synchronization when opened.
-        device.synchronize()?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+        )?;
 
         // The handoff (sc-21484): everything this read materialized, measured, and tied to the
         // verified pin — published after the synchronize so the receipt is not a prediction.
@@ -1395,7 +1397,9 @@ pub(crate) fn render_three_stage_with_native(
     let context = candle_gen::gen_core::with_prompt_encoding(on_progress, || {
         encode_turbo_context(&text, req)
     })?;
-    device.synchronize()?;
+    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+    )?;
     drop(text);
     run.end_conditioning()?;
 
@@ -1527,7 +1531,9 @@ pub(crate) fn render_three_stage_with_native(
             },
         )
     })?;
-    device.synchronize()?;
+    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+    )?;
     drop(dit);
     drop(context);
     run.end_denoise_phase(0)?;
@@ -1552,7 +1558,9 @@ pub(crate) fn render_three_stage_with_native(
                 to_image(&decoded)
             })
             .collect::<Result<Vec<_>>>()?;
-        device.synchronize()?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+        )?;
         drop(vae);
         Ok::<_, CandleError>(images)
     })?;
@@ -3825,7 +3833,9 @@ mod tests {
                     .flatten_all()?
                     .to_vec1::<f32>()?;
                 assert!(!first.is_empty());
-                device.synchronize()?;
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+                )?;
                 hook_consumed.store(true, Ordering::SeqCst);
                 hook_first.wait();
                 hook_done.wait();

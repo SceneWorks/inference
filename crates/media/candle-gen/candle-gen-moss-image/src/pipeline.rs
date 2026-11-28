@@ -519,9 +519,10 @@ pub(crate) fn sample_graph(
         });
         let mut run_state = DriverRunState::new();
         let mut on_materialize = |_info: &DriverStepInfo, _lat: &Tensor| {
-            device
-                .synchronize()
-                .map_err(|e| gen_core::Error::Msg(e.to_string()))
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+            )
+            .map_err(|e| gen_core::Error::Msg(e.to_string()))
         };
         let mut hooks = StepHooks::new(on_progress);
         hooks.on_materialize = Some(&mut on_materialize);
@@ -554,9 +555,10 @@ pub(crate) fn sample_graph(
         });
         let mut run_state = DriverRunState::new();
         let mut on_materialize = |_info: &DriverStepInfo, _lat: &Tensor| {
-            device
-                .synchronize()
-                .map_err(|e| gen_core::Error::Msg(e.to_string()))
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+            )
+            .map_err(|e| gen_core::Error::Msg(e.to_string()))
         };
         let mut hooks = StepHooks::new(on_progress);
         hooks.on_materialize = Some(&mut on_materialize);

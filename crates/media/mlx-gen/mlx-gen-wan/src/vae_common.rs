@@ -3,6 +3,8 @@
 //! byte-identical across the two layouts live here; the per-file conv/norm leaves (which carry the
 //! channel axis at different positions) stay with their respective modules.
 
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::tiling::{
     TilePlan, TilingConfig, VaeTiling, MIN_TEMPORAL_TILE_LATENT_FRAMES,
     MIN_TEMPORAL_TILE_LATENT_OVERLAP,
@@ -35,9 +37,8 @@ pub(crate) fn last_t_axis(x: &Array, n: i32, t_axis: i32) -> Result<Array> {
 /// Bound the lazy computation graph + peak memory by forcing materialization here (the reference's
 /// per-chunk / per-tile `mx.eval`). Used by the z48 VAE's chunked encode/decode to keep the wider
 /// feature maps from accumulating into one unbounded graph.
-pub(crate) fn eval(x: &Array) -> Result<()> {
-    mlx_rs::transforms::eval([x])?;
-    Ok(())
+pub(crate) fn materialize(x: &Array) -> Result<()> {
+    MlxExecPolicy::new().materialize(x)
 }
 
 /// What a decoder's up-sampling tail does with the buffers each finished block frees (sc-20686).
@@ -70,7 +71,7 @@ impl DeadStageBuffers {
     /// evaluation and the release are one operation so a release can never run ahead of the graph
     /// whose buffers it is meant to free.
     pub(crate) fn materialize(self, x: &Array) -> Result<()> {
-        eval(x)?;
+        materialize(x)?;
         self.release();
         Ok(())
     }
@@ -81,7 +82,7 @@ impl DeadStageBuffers {
     pub(crate) fn materialize_with_cache(self, x: &Array, cache: &FeatCache) -> Result<()> {
         let mut arrays: Vec<&Array> = cache.slots.iter().flatten().collect();
         arrays.push(x);
-        mlx_rs::transforms::eval(arrays)?;
+        MlxExecPolicy::new().materialize_all(arrays)?;
         self.release();
         Ok(())
     }
@@ -154,7 +155,7 @@ pub(crate) fn tile_decode_accumulate(
         axes,
         cancel,
         decode_tile,
-        |accumulators| Ok(mlx_rs::transforms::eval(accumulators.iter().copied())?),
+        |accumulators| MlxExecPolicy::new().materialize_all(accumulators.iter().copied()),
         || DeadStageBuffers::Release.release(),
     )
 }

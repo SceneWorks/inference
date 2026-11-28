@@ -32,6 +32,7 @@ use mlx_rs::ops::{
 };
 use mlx_rs::{Array, Dtype};
 
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::gen_core::{WAN_Z48_MEAN as VAE22_MEAN, WAN_Z48_STD as VAE22_STD};
 use mlx_gen::nn::{conv2d, conv3d, silu, upsample_nearest};
 use mlx_gen::tiling::{TilingConfig, VaeTiling};
@@ -39,7 +40,7 @@ use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Error, LatentDecoder, Result};
 
 use crate::vae_common::{
-    contiguous, eval, last_t_axis, scalar, slice_axis, tile_decode_accumulate,
+    contiguous, last_t_axis, materialize, scalar, slice_axis, tile_decode_accumulate,
     validate_decoder_tiling, DeadStageBuffers, FeatCache,
 };
 
@@ -657,7 +658,7 @@ impl AttentionBlock {
         let k = parts[1].expand_dims(1)?;
         let v = parts[2].expand_dims(1)?;
         let scale = (c as f32).powf(-0.5);
-        let o = mlx_rs::fast::scaled_dot_product_attention(&q, &k, &v, scale, None, None)?;
+        let o = AttentionOp::attend_bhsd(&q, &k, &v, scale, AttnMask::None, AttnPolicy::dense())?;
         let o = o.reshape(&[bt, h, w, c])?;
         let o = conv2d(&o, &self.proj_w, Some(&self.proj_b), 1, 0)?; // (BT,H,W,C)
         let o = o.reshape(&[b, t, h, w, c])?;
@@ -801,7 +802,7 @@ impl UpsampleBlock {
                     .transpose_axes(&[0, 1, 4, 2, 3, 5])?
                     .reshape(&[b, t * 2, h, w, c])?;
             }
-            eval(&x)?;
+            materialize(&x)?;
         }
         // Per-frame nearest-2× spatial upsample + 3×3 conv (C→C).
         let t = x.shape()[1];
@@ -1104,7 +1105,7 @@ impl Decoder3d {
         x = self.middle.0.forward(&x, DeadStageBuffers::Keep)?;
         x = self.middle.1.forward(&x)?;
         x = self.middle.2.forward(&x, DeadStageBuffers::Keep)?;
-        eval(&x)?;
+        materialize(&x)?;
         Ok(x)
     }
 
@@ -1488,6 +1489,7 @@ impl Wan22Vae {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vae_common::materialize as eval;
 
     #[test]
     fn rms_norm_last_matches_closed_form() {

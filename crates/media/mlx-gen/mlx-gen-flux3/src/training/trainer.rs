@@ -33,11 +33,12 @@ use gen_core_flux3::{
     assemble_window, latent_ids, scaled_image_ids, GenerationResources, AUTOENCODER_COMPONENT,
     DIT_WEIGHTS_FILE, FAMILY, IMAGE_ROPE_SCALE, TEXT_ENCODER_COMPONENT,
 };
+use mlx_gen::exec_policy::{materialize, materialize_all};
 use mlx_gen::gen_core::{
     self, AdapterKind, AdapterSpec, CancelFlag, LoadSpec, Modality, Precision, WeightsSource,
 };
 use mlx_gen::{train::lora::LoraParams, weights::Weights, Error, Result};
-use mlx_rs::{transforms::eval, Array, Dtype};
+use mlx_rs::{Array, Dtype};
 use std::{collections::BTreeMap, path::Path};
 fn invalid(detail: impl std::fmt::Display) -> Error {
     Error::Unsupported(format!("flux3 trainer: {detail}"))
@@ -210,7 +211,7 @@ impl MlxSession {
 }
 fn host_bits(array: &Array) -> Result<Vec<u32>> {
     let flat = array.as_dtype(Dtype::Float32)?.reshape(&[-1])?;
-    eval([&flat])?;
+    materialize(&flat)?;
     Ok(flat.as_slice::<f32>().iter().map(|v| v.to_bits()).collect())
 }
 impl SourceTrainingSession for MlxSession {
@@ -327,7 +328,7 @@ impl SourceTrainingSession for MlxSession {
                 let (loss, grads) =
                     self.graph
                         .loss_and_grads(&self.params, &samples, &target, weight * scale)?;
-                eval([&loss])?;
+                materialize(&loss)?;
                 raw_loss += loss.item::<f32>() / scale / indices.len() as f32;
                 for (name, gradient) in grads {
                     // The functional gradient returns ZEROS for factors this workflow's graph
@@ -340,7 +341,7 @@ impl SourceTrainingSession for MlxSession {
                         Some(previous) => previous.add(&gradient)?,
                         None => gradient,
                     };
-                    eval([&next])?;
+                    materialize(&next)?;
                     self.pending.insert(name, next);
                 }
             }
@@ -380,7 +381,7 @@ impl SourceTrainingSession for MlxSession {
                 total = total.add(gradient.square()?.sum(None)?)?;
             }
             let norm = total.sqrt()?;
-            eval([&norm])?;
+            materialize(&norm)?;
             let coefficient =
                 source_clip_multiplier(norm.item::<f32>(), max_grad_norm).map_err(Error::from)?;
             let grads: LoraParams = if coefficient == 1.0 {
@@ -394,7 +395,7 @@ impl SourceTrainingSession for MlxSession {
             self.optimizer.set_lr_scaled(lr_multiplier)?;
             self.optimizer.step(&mut self.params, &grads)?;
             let arrays = self.params.values().collect::<Vec<_>>();
-            eval(arrays)?;
+            materialize_all(arrays)?;
             check(flag)
         })();
         result.map_err(Into::into)
@@ -775,7 +776,7 @@ fn cache_examples(
         if let Some(t) = &empty_text {
             arrays.push(t);
         }
-        eval(arrays)?;
+        materialize_all(arrays)?;
         examples.push(CachedExample {
             latent,
             text,
@@ -866,7 +867,7 @@ mod tests {
     }
     fn ids(a: &Array) -> Vec<[f32; 4]> {
         let f = a.as_dtype(Dtype::Float32).unwrap().reshape(&[-1]).unwrap();
-        eval([&f]).unwrap();
+        materialize(&f).unwrap();
         f.as_slice::<f32>()
             .chunks_exact(4)
             .map(|v| [v[0], v[1], v[2], v[3]])

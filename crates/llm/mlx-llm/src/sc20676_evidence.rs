@@ -1848,7 +1848,12 @@ fn packed_reference_choices(
         let positions = mlx_rs::ops::indexing::argmax_axis(&logits, -1, None)
             .and_then(|positions| positions.as_dtype(mlx_rs::Dtype::Int32))
             .map_err(|e| e.to_string())?;
-        positions.eval().map_err(|e| e.to_string())?;
+        {
+            use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+            mlx_layers::exec_policy::MlxExecPolicy::new()
+                .materialize(&positions)
+                .map_err(|e| e.to_string())?;
+        }
         choices.extend_from_slice(
             positions
                 .try_as_slice::<i32>()
@@ -2153,7 +2158,12 @@ fn timed_prefill(
 ) -> std::result::Result<(Array, f64), String> {
     let started = Instant::now();
     let logits = prefill().map_err(|e| e.to_string())?;
-    logits.eval().map_err(|e| e.to_string())?;
+    {
+        use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+        mlx_layers::exec_policy::MlxExecPolicy::new()
+            .materialize(&logits)
+            .map_err(|e| e.to_string())?;
+    }
     Ok((logits, started.elapsed().as_secs_f64() * 1000.0))
 }
 

@@ -111,7 +111,7 @@ pub(super) fn run_windowed_blocks(
             }
             Ok(carry)
         },
-        |carry: &DitCarry| Ok(mlx_rs::transforms::eval([&carry.enc, &carry.hidden])?),
+        |carry: &DitCarry| mlx_gen::exec_policy::materialize_all([&carry.enc, &carry.hidden]),
     )?;
     Ok((out.enc, out.hidden))
 }

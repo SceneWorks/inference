@@ -880,7 +880,9 @@ impl Pipeline {
                     if !self.adapters.is_empty() && additive {
                         crate::adapters::install_additive(&mut dit, &self.adapters)?;
                     }
-                    self.device.synchronize()?;
+                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                        &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                    )?;
                     Ok(dit)
                 })
             }
@@ -903,7 +905,9 @@ impl Pipeline {
                 let vae_vb =
                     candle_gen::comfyui_vae::wan_vae_var_builder(path, ENC_DTYPE, &self.device)?;
                 let vae = QwenVae::new(vae_vb)?;
-                self.device.synchronize()?;
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )?;
                 Ok(vae)
             }),
             None => Ok(QwenVae::new(self.component_vb("vae", ENC_DTYPE)?)?),
@@ -1235,7 +1239,11 @@ impl Generator for QwenImageGenerator {
             req.use_pid(),
             on_progress,
             |text| run.encode(|| self.pipe.encode_phase(text, req)),
-            |_| Ok(self.pipe.device.synchronize()?),
+            |_| {
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.pipe.device.clone()),
+                )
+            },
             |heavy, encoded, on_progress| {
                 let result = self.pipe.render_phase_with_run(
                     heavy,

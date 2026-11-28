@@ -585,7 +585,7 @@ impl MiniMaxH3Image {
         let context =
             mlx_gen::gen_core::with_prompt_encoding(on_progress, || te.forward(&input_ids, &mask))?;
         // Force before the encoder is dropped: a lazy context still references every weight.
-        mlx_rs::transforms::eval([&context])?;
+        mlx_gen::exec_policy::materialize(&context)?;
         release((te, w));
         Ok(context)
     }
@@ -626,7 +626,7 @@ impl MiniMaxH3Image {
         let grounded = crate::text_encoder::run_vision(&vision, &refs)?;
         let mut forced: Vec<&Array> = grounded.embeds.iter().collect();
         forced.extend(grounded.deepstack.iter().flatten());
-        mlx_rs::transforms::eval(forced)?;
+        mlx_gen::exec_policy::materialize_all(forced)?;
         release(vision);
         w.remove_prefix(VISION_PREFIX);
 
@@ -654,7 +654,7 @@ impl MiniMaxH3Image {
                 &grounded.grids,
             )
         })?;
-        mlx_rs::transforms::eval([&context])?;
+        mlx_gen::exec_policy::materialize(&context)?;
         release((te, w, grounded));
         if context.shape()[1] != tags.len() as i32 {
             return Err(Error::Msg(format!(
@@ -681,7 +681,7 @@ impl MiniMaxH3Image {
             let posterior = encoder.encode(&reference_vae_pixels(image)?)?;
             let noise = reference_noise(seed, 0, i, posterior.mean().shape())?;
             let latent = encoder.reference_latent(&posterior, &noise, (patch[1], patch[2]))?;
-            mlx_rs::transforms::eval([&latent])?;
+            mlx_gen::exec_policy::materialize(&latent)?;
             latents.push(latent);
         }
         release(encoder);
@@ -985,7 +985,7 @@ impl MiniMaxH3Image {
                 layout.latent_height(),
                 layout.latent_width(),
             ])?;
-            mlx_rs::transforms::eval([&latent])?;
+            mlx_gen::exec_policy::materialize(&latent)?;
             latents.push(latent);
         }
         release((denoiser, reference_latents));

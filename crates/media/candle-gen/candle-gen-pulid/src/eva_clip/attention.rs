@@ -6,7 +6,7 @@
 //! Attention: scale q by `head_dim**-0.5`, softmax in f32 (the reference's explicit path; xformers
 //! absent ⇒ `xattn=False`).
 
-use candle_core::{Tensor, D};
+use candle_core::Tensor;
 use candle_nn::ops::softmax_last_dim;
 use candle_nn::{LayerNorm, Linear, Module};
 
@@ -73,9 +73,15 @@ impl Attention {
         let v = to_heads(&v)?;
 
         // SDPA (softmax in f32; the head dim is small, the tower is f32 anyway).
-        let scores = (q.matmul(&k.transpose(D::Minus1, D::Minus2)?.contiguous()?)? * self.scale)?;
-        let probs = softmax_last_dim(&scores)?;
-        let attn = probs.matmul(&v)?;
+        let attn = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            &q,
+            &k,
+            &v,
+            self.scale,
+            None,
+            softmax_last_dim,
+            candle_gen::ATTN_SCORES_BUDGET,
+        )?;
 
         let out = attn
             .transpose(1, 2)?

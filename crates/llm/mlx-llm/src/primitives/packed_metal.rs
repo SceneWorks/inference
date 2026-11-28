@@ -243,7 +243,10 @@ const NAX_BLOCK_TOKENS: usize = 32;
 pub fn mlx_nax_available() -> Result<bool> {
     nax_available_after(|| {
         let probe = Array::from_slice(&[0.0f32], &[1]).abs_device(mlx_rs::Stream::gpu())?;
-        probe.eval()?;
+        {
+            use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+            mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&probe)?;
+        }
         Ok(())
     })
 }

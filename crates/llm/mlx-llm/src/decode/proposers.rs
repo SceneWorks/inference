@@ -4,9 +4,10 @@
 //! target and any draft decoder). Each implements [`Proposer`]; the loop that verifies, accepts
 //! and rolls back is the one [`engine`](super::engine).
 
+use mlx_layers::exec_policy::MlxExecPolicy;
+use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 use mlx_rs::ops::concatenate_axis;
 use mlx_rs::ops::indexing::TryIndexOp;
-use mlx_rs::transforms::eval;
 use mlx_rs::Array;
 
 use core_llm::speculative::ngram_propose;
@@ -296,7 +297,7 @@ where
             return Ok(());
         };
         let logits = self.feed(&replay)?;
-        eval([&logits])?;
+        MlxExecPolicy::new().materialize(&logits)?;
         Ok(())
     }
 }
@@ -515,7 +516,7 @@ impl MtpProposer<'_> {
                 let row = target_rows(boundary_len - 1, 1)?;
                 let mut pending: Vec<&Array> = seed.iter().collect();
                 pending.push(&row);
-                eval(pending)?;
+                MlxExecPolicy::new().materialize_all(pending)?;
                 self.captured.push(MtpBoundary {
                     cache: cache.clone(),
                     hidden: row,
@@ -601,7 +602,7 @@ impl Proposer<Qwen35Model> for MtpProposer<'_> {
         let cache = self.cache()?;
         let (mut hidden, mut logits) =
             model.mtp_step(&input_ids(&[ctx.cur]), previous, cache, ctx.position)?;
-        eval([&hidden, &logits])?;
+        MlxExecPolicy::new().materialize_all([&hidden, &logits])?;
         let after_cur = cache.clone();
 
         let mut drafts = Vec::with_capacity(ctx.max_drafts);
@@ -623,7 +624,7 @@ impl Proposer<Qwen35Model> for MtpProposer<'_> {
                     cache,
                     ctx.position + 1 + step as i32,
                 )?;
-                eval([&hidden, &logits])?;
+                MlxExecPolicy::new().materialize_all([&hidden, &logits])?;
             }
         }
         self.after_cur = Some(after_cur);
@@ -658,7 +659,7 @@ impl Proposer<Qwen35Model> for MtpProposer<'_> {
                 cache,
                 position + i as i32,
             )?;
-            eval([&hidden, &logits])?;
+            MlxExecPolicy::new().materialize_all([&hidden, &logits])?;
         }
         Ok(())
     }
@@ -688,7 +689,7 @@ impl Proposer<Qwen35Model> for MtpProposer<'_> {
             cache,
             [&positions, &positions, &positions],
         )?;
-        eval([&seed])?;
+        MlxExecPolicy::new().materialize(&seed)?;
         Ok(())
     }
 }

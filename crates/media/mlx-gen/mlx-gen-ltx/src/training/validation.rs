@@ -601,7 +601,7 @@ pub(super) fn render_ltx25_validation_sample(
     let (height, width) = (shape[1] as usize, shape[2] as usize);
     let count = height * width * 3;
     let first = frames.reshape(&[-1])?;
-    eval([&first])?;
+    mlx_gen::exec_policy::materialize(&first)?;
     Ok(Image {
         width: width as u32,
         height: height as u32,

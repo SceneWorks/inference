@@ -230,7 +230,7 @@ impl LensTextEncoder {
             // progress. Without this the loop's checks are graph-time-only (a no-op cancel). Only pay
             // the per-layer sync when a cancel handle is actually threaded.
             if cancel.is_some() {
-                mlx_rs::transforms::eval([&hidden])?;
+                mlx_gen::exec_policy::materialize(&hidden)?;
             }
         }
 

@@ -10,12 +10,15 @@
 //! causal mask only — there is no padding mask, matching the reference (padding positions flow into
 //! the UNet cross-attention).
 
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::ops::add;
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::array::host_i32;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::nn::{gelu_exact, gelu_quick};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
@@ -824,7 +827,12 @@ impl ClipEncoderLayer {
     }
 
     fn materialize_weights(&self) -> Result<()> {
-        mlx_rs::transforms::eval([&self.ln1_w, &self.ln1_b, &self.ln2_w, &self.ln2_b])?;
+        MlxExecPolicy::new().materialize_all([
+            &self.ln1_w,
+            &self.ln1_b,
+            &self.ln2_w,
+            &self.ln2_b,
+        ])?;
         for linear in [
             &self.q,
             &self.k,
@@ -870,7 +878,7 @@ impl ClipEncoderLayer {
         // layer quantum to its wider half (`quantum::clip_layer_bytes`); values are unchanged and
         // off device the graph is the historical one.
         if mlx_gen::ios_quantum::enabled() {
-            x.eval()?;
+            MlxExecPolicy::new().materialize(&x)?;
         }
 
         // MLP (pre-norm, residual).
@@ -891,7 +899,14 @@ impl ClipEncoderLayer {
         let q = to_heads(self.q.forward(x)?)?;
         let k = to_heads(self.k.forward(x)?)?;
         let v = to_heads(self.v.forward(x)?)?;
-        let o = scaled_dot_product_attention(&q, &k, &v, self.scale, mask, None)?;
+        let o = AttentionOp::attend_bhsd(
+            &q,
+            &k,
+            &v,
+            self.scale,
+            AttnMask::Additive(mask),
+            AttnPolicy::dense(),
+        )?;
         let o =
             o.transpose_axes(&[0, 2, 1, 3])?
                 .reshape(&[b, n, self.num_heads * self.head_dim])?;
@@ -1027,7 +1042,7 @@ impl ClipTextEncoder {
     }
 
     pub(crate) fn materialize_weights(&self) -> Result<()> {
-        mlx_rs::transforms::eval([
+        MlxExecPolicy::new().materialize_all([
             &self.token_embedding,
             &self.position_embedding,
             &self.final_ln_w,

@@ -267,45 +267,68 @@ impl VedaRuntime {
             request: self.request.clone(),
             shape: q.dims().to_vec(),
         });
-        if !self.request.full_attention(layer, step) && self.failure.borrow().is_none() {
-            match self.execute(layer, q, k, v, scale as f32, cancel) {
-                Ok((out, pairs, workspace)) => {
-                    let (b, h, n, _) = q.dims4()?;
-                    let mut r = self.report.borrow_mut();
-                    r.sparse_calls += 1;
-                    r.kernel = Some(KERNEL.into());
-                    r.selected_token_pairs += pairs;
-                    r.dense_token_pairs += b as u64 * h as u64 * n as u64 * n as u64;
-                    r.workspace_bytes = r.workspace_bytes.max(workspace);
-                    return Ok(out);
-                }
-                Err(CandleError::Canceled) => return Err(CandleError::Canceled),
-                Err(e) => {
-                    *self.failure.borrow_mut() = Some(format!("Veda execution failed: {e}"));
-                    // Failed before any sparse call (e.g. the first-use self-test): no call
-                    // ever executed under the chosen plan, so none is reported.
-                    let mut r = self.report.borrow_mut();
-                    if r.sparse_calls == 0 {
-                        r.plan = None;
-                        r.plan_grid = None;
-                        r.exact_plan = false;
+        let plan = crate::nn::attention_plan(cancel);
+        let policy = candle_gen::candle_layers::attention::AttnPolicy::dense()
+            .with_plan(plan)
+            .with_sparse(candle_gen::candle_layers::attention::AttnSparseMode::Veda);
+        let mut took_sparse = false;
+        let out = candle_gen::candle_layers::attention::AttentionOp::attend_sparse(
+            q,
+            k,
+            v,
+            scale,
+            None,
+            policy,
+            candle_gen::candle_nn::ops::softmax_last_dim,
+            |q, k, v, scale| {
+                if !self.request.full_attention(layer, step) && self.failure.borrow().is_none() {
+                    match self.execute(layer, q, k, v, scale as f32, cancel) {
+                        Ok((out, pairs, workspace)) => {
+                            let (b, h, n, _) = q.dims4()?;
+                            let mut r = self.report.borrow_mut();
+                            r.sparse_calls += 1;
+                            r.kernel = Some(KERNEL.into());
+                            r.selected_token_pairs += pairs;
+                            r.dense_token_pairs += b as u64 * h as u64 * n as u64 * n as u64;
+                            r.workspace_bytes = r.workspace_bytes.max(workspace);
+                            took_sparse = true;
+                            return Ok(Some(out));
+                        }
+                        Err(CandleError::Canceled) => return Err(CandleError::Canceled),
+                        Err(e) => {
+                            *self.failure.borrow_mut() =
+                                Some(format!("Veda execution failed: {e}"));
+                            // Failed before any sparse call (e.g. the first-use self-test): no call
+                            // ever executed under the chosen plan, so none is reported.
+                            let mut r = self.report.borrow_mut();
+                            if r.sparse_calls == 0 {
+                                r.plan = None;
+                                r.plan_grid = None;
+                                r.exact_plan = false;
+                            }
+                        }
                     }
                 }
-            }
+                if !self.request.full_attention(layer, step) {
+                    if let Some(reason) = self.failure.borrow().as_ref() {
+                        self.report.borrow_mut().fallback_reason =
+                            Some(format!("{reason}; dense attention executed"));
+                    }
+                }
+                // Delegate dense fallback through `crate::nn::sdpa_planned` so SW-7091 half-dtype
+                // f32-score fallback, `force_materialized_attention()`, `differentiable_attention()`,
+                // and `AttentionExecutionReport` accounting remain intact.
+                Ok(Some(crate::nn::sdpa_planned(q, k, v, scale, cancel)?))
+            },
+        )?;
+        if !took_sparse {
+            let (b, h, n, _) = q.dims4()?;
+            let pairs = b as u64 * h as u64 * n as u64 * n as u64;
+            let mut r = self.report.borrow_mut();
+            r.dense_calls += 1;
+            r.selected_token_pairs += pairs;
+            r.dense_token_pairs += pairs;
         }
-        if !self.request.full_attention(layer, step) {
-            if let Some(reason) = self.failure.borrow().as_ref() {
-                self.report.borrow_mut().fallback_reason =
-                    Some(format!("{reason}; dense attention executed"));
-            }
-        }
-        let out = crate::nn::sdpa_planned(q, k, v, scale, cancel)?;
-        let (b, h, n, _) = q.dims4()?;
-        let pairs = b as u64 * h as u64 * n as u64 * n as u64;
-        let mut r = self.report.borrow_mut();
-        r.dense_calls += 1;
-        r.selected_token_pairs += pairs;
-        r.dense_token_pairs += pairs;
         Ok(out)
     }
     fn execute(

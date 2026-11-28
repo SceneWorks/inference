@@ -1054,7 +1054,9 @@ impl<T> SynchronizedPhase<T> {
         }
     }
     pub(crate) fn release(mut self) -> Result<()> {
-        self.device.synchronize()?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        )?;
         drop(self.value.take());
         Ok(())
     }
@@ -1076,7 +1078,9 @@ impl<T> std::ops::DerefMut for SynchronizedPhase<T> {
 impl<T> Drop for SynchronizedPhase<T> {
     fn drop(&mut self) {
         if self.value.is_some() {
-            let _ = self.device.synchronize();
+            let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            );
             drop(self.value.take());
         }
     }

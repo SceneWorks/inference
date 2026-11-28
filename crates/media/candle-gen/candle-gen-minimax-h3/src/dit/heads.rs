@@ -263,26 +263,15 @@ pub fn timestep_sincos(
             "minimax-h3 dit time_proj: timestep {bad} is not finite"
         )));
     }
-    let half = freq_dim / 2;
-    // `exponent / (half_dim - downscale_freq_shift)` with the shift at 0.
-    let denom = half as f64 - TIME_PROJ_DOWNSCALE_FREQ_SHIFT;
-    let inv: Vec<f32> = (0..half)
-        .map(|i| (-TIME_PROJ_MAX_PERIOD.ln() * i as f64 / denom).exp() as f32)
-        .collect();
-
-    let n = timesteps.len();
-    let mut out = Vec::with_capacity(n * freq_dim);
-    for &t in timesteps {
-        let angles: Vec<f32> = inv.iter().map(|f| t * f).collect();
-        if TIME_PROJ_FLIP_SIN_TO_COS {
-            out.extend(angles.iter().map(|a| a.cos()));
-            out.extend(angles.iter().map(|a| a.sin()));
-        } else {
-            out.extend(angles.iter().map(|a| a.sin()));
-            out.extend(angles.iter().map(|a| a.cos()));
-        }
-    }
-    Ok(Tensor::from_vec(out, (n, freq_dim), device)?)
+    let spec = candle_gen::timestep::SinusoidSpec::host_f64_freqs()
+        .with_max_period(TIME_PROJ_MAX_PERIOD)
+        .with_downscale_freq_shift(TIME_PROJ_DOWNSCALE_FREQ_SHIFT)
+        .with_flip_sin_to_cos(TIME_PROJ_FLIP_SIN_TO_COS);
+    Ok(
+        candle_gen::timestep::sinusoidal_timestep_embedding_with_spec(
+            timesteps, freq_dim, &spec, device,
+        )?,
+    )
 }
 
 /// `time_proj` + `time_embedder` — the timestep MLP whose output every AdaLN projection in the
