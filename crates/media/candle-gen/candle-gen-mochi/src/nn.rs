@@ -4,7 +4,7 @@
 //! norm computes in **f32** (upcasting a bf16 input) then casts back, mirroring the reference's f32
 //! norm/attention islands over the bf16 DiT.
 
-use candle_gen::candle_core::{DType, Device, Tensor, D};
+use candle_gen::candle_core::{DType, Device, Tensor};
 use candle_gen::candle_nn::ops::sigmoid;
 use candle_gen::Result;
 
@@ -43,45 +43,43 @@ pub fn linear_b(x: &Tensor, w: &Tensor, b: &Tensor) -> Result<Tensor> {
 /// (`RMSNorm(0, eps, False)` — Mochi's `MochiRMSNormZero.norm` / `MochiModulatedRMSNorm.norm`):
 /// `x / sqrt(mean(x²) + eps)`.
 pub fn rms_weightless(x: &Tensor, eps: f64) -> Result<Tensor> {
-    let xf = x.to_dtype(DType::F32)?;
-    let ms = xf.sqr()?.mean_keepdim(D::Minus1)?;
-    Ok(xf.broadcast_div(&(ms + eps)?.sqrt()?)?)
+    Ok(candle_gen::norm::RmsNorm::unscaled(eps)
+        .with_dtype(candle_gen::norm::NormDtype::EagerF32)
+        .forward(x)?)
 }
 
 /// **Weighted** RMS norm over the last axis in f32 (`MochiRMSNorm(dim_head, eps, True)` — the per-head
 /// `qk_norm`). `weight` is `[head_dim]` (or any shape broadcastable over the leading dims), applied in
 /// f32; the result stays f32.
 pub fn rms_weighted(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
-    let normed = rms_weightless(x, eps)?;
-    Ok(normed.broadcast_mul(&weight.to_dtype(DType::F32)?)?)
+    Ok(candle_gen::norm::rms_norm_with_dtype(
+        x,
+        weight,
+        eps,
+        candle_gen::norm::NormDtype::EagerF32,
+    )?)
 }
 
 /// LayerNorm with **no** affine params (`elementwise_affine=false`) over the last axis:
 /// `(x − mean) / sqrt(var + eps)` (population variance) — the candle twin of MLX
 /// `layer_norm(x, None, None, eps)` used by the DiT's final `AdaLayerNormContinuous`. Computed in f32.
 pub fn layer_norm_no_affine(x: &Tensor, eps: f64) -> Result<Tensor> {
-    let xf = x.to_dtype(DType::F32)?;
-    let mean = xf.mean_keepdim(D::Minus1)?;
-    let xc = xf.broadcast_sub(&mean)?;
-    let var = xc.sqr()?.mean_keepdim(D::Minus1)?;
-    Ok(xc.broadcast_div(&(var + eps)?.sqrt()?)?)
+    Ok(candle_gen::norm::layer_norm_no_affine(
+        &x.to_dtype(DType::F32)?,
+        eps,
+    )?)
 }
 
 /// Sinusoidal timestep embedding (diffusers `Timesteps`, `flip_sin_to_cos=True`,
 /// `downscale_freq_shift=0`) → `[B, dim]` f32: `emb = t · exp(arange · −ln(max_period)/half)`, result
 /// `cat([cos(emb), sin(emb)], -1)`. The candle twin of `mlx_gen::nn::timestep_sincos`. `t` is `[B]`.
-pub fn timestep_sincos(t: &Tensor, dim: usize, max_period: f64, device: &Device) -> Result<Tensor> {
-    let b = t.dim(0)?;
-    let half = dim / 2;
-    let neg_log = -(max_period.ln());
-    let denom = half as f64; // downscale_freq_shift = 0
-    let freqs: Vec<f32> = (0..half)
-        .map(|i| ((i as f64) * neg_log / denom).exp() as f32)
-        .collect();
-    let f = Tensor::from_vec(freqs, (1, half), device)?; // [1, half]
-    let t = t.to_dtype(DType::F32)?.reshape((b, 1))?; // [B, 1]
-    let emb = t.broadcast_mul(&f)?; // [B, half]
-    Tensor::cat(&[&emb.cos()?, &emb.sin()?], 1).map_err(Into::into) // [B, dim]
+pub fn timestep_sincos(
+    t: &Tensor,
+    dim: usize,
+    max_period: f64,
+    _device: &Device,
+) -> Result<Tensor> {
+    candle_gen::timestep::timestep_sincos(t, dim, max_period, 0.0).map_err(Into::into)
 }
 
 /// Scaled-dot-product attention over `[B, H, S, D]` q/k/v with an optional additive mask, routed

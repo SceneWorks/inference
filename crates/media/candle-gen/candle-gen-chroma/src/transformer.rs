@@ -71,7 +71,7 @@ fn ln_modulate(x: &Tensor, scale: &Tensor, shift: &Tensor) -> Result<Tensor> {
 
 /// `x + gate·y`, broadcasting gate `[B,1,D]` over `[B,S,D]`.
 fn gated(x: &Tensor, gate: &Tensor, y: &Tensor) -> Result<Tensor> {
-    x + y.broadcast_mul(gate)?
+    candle_gen::adaln::gated(x, gate, y)
 }
 
 /// The `j`-th modulation row of a `[B,K,inner]` table, as `[B,1,inner]` (broadcastable over seq).
@@ -91,30 +91,22 @@ fn timestep_embedding(
     timesteps: &Tensor,
     dim: usize,
     downscale_freq_shift: f64,
-    device: &Device,
+    _device: &Device,
 ) -> Result<Tensor> {
-    let half = dim / 2;
-    let factor = -MAX_PERIOD.ln() / (half as f64 - downscale_freq_shift);
-    let freqs: Vec<f32> = (0..half)
-        .map(|i| (i as f64 * factor).exp() as f32)
-        .collect();
-    let freqs = Tensor::from_vec(freqs, (1, half), device)?; // [1, half]
     let n = timesteps.elem_count();
-    let t = timesteps.to_dtype(DType::F32)?.reshape((n, 1))?; // [N, 1]
-    let emb = t.broadcast_mul(&freqs)?; // [N, half]
-    Tensor::cat(&[&emb.cos()?, &emb.sin()?], D::Minus1) // [N, dim]
+    let flat = timesteps.reshape((n,))?;
+    candle_gen::timestep::timestep_sincos(&flat, dim, MAX_PERIOD, downscale_freq_shift)
 }
 
 /// Reshape `[B,S,inner]` → `[B,H,S,head_dim]`, applying per-head RMSNorm (over head_dim) when `norm`
 /// is given (q/k), none for v.
 fn to_heads(x: &Tensor, heads: usize, head_dim: usize, norm: Option<&RmsNorm>) -> Result<Tensor> {
-    let (b, s, _) = x.dims3()?;
-    let x = x.reshape((b, s, heads, head_dim))?;
+    let x = candle_gen::qkv::split_heads(x, heads, head_dim)?;
     let x = match norm {
         Some(n) => n.forward(&x)?,
         None => x,
     };
-    x.transpose(1, 2)?.contiguous() // [B,H,S,head_dim]
+    candle_gen::qkv::transpose_heads(&x)?.contiguous() // [B,H,S,head_dim]
 }
 
 /// SDPA over `[B,H,S,head_dim]` q/k/v → `[B, S, H·head_dim]`. scale = `head_dim^-0.5`. No mask (the
@@ -127,7 +119,6 @@ fn to_heads(x: &Tensor, heads: usize, head_dim: usize, norm: Option<&RmsNorm>) -
 /// the f32 accumulation order (SC-15943). Only the large renders trip it. This crate does the head-merge
 /// transpose/reshape here.
 fn attention(q: &Tensor, k: &Tensor, v: &Tensor, head_dim: usize) -> Result<Tensor> {
-    let (b, _h, s, _d) = q.dims4()?;
     let scale = (head_dim as f64).powf(-0.5);
     let o = candle_gen::sdpa_budgeted_bhsd(
         q,
@@ -138,8 +129,7 @@ fn attention(q: &Tensor, k: &Tensor, v: &Tensor, head_dim: usize) -> Result<Tens
         softmax_last_dim,
         candle_gen::ATTN_SCORES_BUDGET,
     )?; // [B,H,S,head_dim]
-    let (_b, h, _s, d) = o.dims4()?;
-    o.transpose(1, 2)?.reshape((b, s, h * d))
+    candle_gen::qkv::merge_heads(&o)
 }
 
 /// gelu-tanh feed-forward `lin2(gelu(lin1(x)))` (diffusers FLUX `FeedForward`, `net.0.proj` /
@@ -160,7 +150,8 @@ impl FeedForward {
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         // candle's `gelu` is the tanh approximation (matches diffusers `gelu-approximate`).
-        self.lin2.forward(&self.lin1.forward(x)?.gelu()?)
+        self.lin2
+            .forward(&candle_gen::mlp::gelu_tanh(&self.lin1.forward(x)?)?)
     }
 
     fn visit_adaptable_mut(
@@ -481,21 +472,38 @@ impl SingleAttn {
     }
 
     fn forward(&self, x: &Tensor, rope: &RopeTable) -> Result<Tensor> {
-        let (h, hd) = (self.heads, self.head_dim);
-        let q = rope.apply(&to_heads(
-            &self.to_q.forward(x)?,
-            h,
-            hd,
-            Some(&self.norm_q),
-        )?)?;
-        let k = rope.apply(&to_heads(
-            &self.to_k.forward(x)?,
-            h,
-            hd,
-            Some(&self.norm_k),
-        )?)?;
-        let v = to_heads(&self.to_v.forward(x)?, h, hd, None)?;
-        attention(&q, &k, &v, hd)
+        let (q, k, v) = (
+            self.to_q.forward(x)?,
+            self.to_k.forward(x)?,
+            self.to_v.forward(x)?,
+        );
+        let tables = candle_gen::qkv::RopeTables::new(&rope.cos, &rope.sin);
+        let spec = candle_gen::qkv::AttnPrepSpec::new(self.heads, self.head_dim)
+            .with_qk_norm(
+                candle_gen::qkv::QkNormSpec::per_head(
+                    self.norm_q.weight(),
+                    self.norm_k.weight(),
+                    QK_RMS_EPS,
+                )
+                .with_dtype(candle_gen::qkv::NormDtype::Native),
+            )
+            .with_rotation_axes(candle_gen::qkv::RotationAxes::HeadMajor)
+            .with_rope(candle_gen::qkv::RopeSpec {
+                style: candle_gen::qkv::RopeStyle::AdjacentPair,
+                q: Some(tables),
+                k: Some(tables),
+                rot_dims: None,
+                dtype: candle_gen::qkv::RopeDtype::RestoreInput,
+            });
+        let heads = candle_gen::qkv::prepare(
+            candle_gen::qkv::QkvSource::Separate {
+                q: &q,
+                k: &k,
+                v: &v,
+            },
+            &spec,
+        )?;
+        attention(&heads.q, &heads.k, &heads.v, self.head_dim)
     }
 
     fn visit_adaptable_mut(

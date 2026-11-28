@@ -162,10 +162,14 @@ impl VisionEncoderLayer {
 
     /// `[B, N, D]` → `[B, heads, N, head_dim]`.
     fn to_heads(&self, a: &Tensor) -> Result<Tensor> {
-        let (b, n, _) = a.dims3()?;
-        Ok(a.reshape((b, n, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?)
+        Ok(
+            candle_gen::qkv::transpose_heads(&candle_gen::qkv::split_heads(
+                a,
+                self.num_heads,
+                self.head_dim,
+            )?)?
+            .contiguous()?,
+        )
     }
 
     /// Bidirectional multi-head self-attention (no mask). Scores/softmax in f32, cast back.

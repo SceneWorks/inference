@@ -172,9 +172,10 @@ impl KolorsGenerator {
             if let Some(warm) = evict_warm_for_staged(&self.components) {
                 release_warm_after_synchronize(&self.device, warm)?;
             } else {
-                self.device
-                    .synchronize()
-                    .map_err(gen_core::Error::backend)?;
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )
+                .map_err(gen_core::Error::from)?;
             }
             pipe.render_staged(req, run.as_mut(), on_progress)?
         } else {
@@ -379,7 +380,10 @@ fn evict_warm_for_staged<T>(slot: &Mutex<Option<T>>) -> Option<T> {
 }
 
 fn release_warm_after_synchronize<T>(device: &Device, component: T) -> gen_core::Result<()> {
-    device.synchronize().map_err(gen_core::Error::backend)?;
+    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+    )
+    .map_err(gen_core::Error::from)?;
     drop(component);
     Ok(())
 }

@@ -115,9 +115,11 @@ impl TimestepEmbedder {
 
     fn forward(&self, sigma: &Tensor, dtype: DType) -> Result<Tensor> {
         let half = 128usize;
-        let mut freqs: Vec<f32> = (0..half)
-            .map(|i| (-10_000f32.ln() * i as f32 / half as f32).exp())
-            .collect();
+        let mut freqs = candle_gen::timestep::sinusoid_inv_freq_f32(
+            2 * half,
+            &candle_gen::timestep::SinusoidSpec::diffusers_cos_first(),
+        )
+        .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
         if dtype == DType::BF16 {
             freqs = Tensor::from_vec(freqs, half, sigma.device())?
                 .to_dtype(DType::BF16)?

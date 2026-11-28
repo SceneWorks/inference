@@ -88,7 +88,9 @@ impl RequestGuard {
 impl Drop for RequestGuard {
     fn drop(&mut self) {
         ACTIVE.with(|active| active.borrow_mut().take());
-        let _ = self.device.synchronize();
+        let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        );
     }
 }
 

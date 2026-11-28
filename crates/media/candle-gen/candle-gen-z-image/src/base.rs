@@ -256,9 +256,9 @@ impl Generator for ZImageBaseGenerator {
                         .into(),
                 ));
             }
-            self.device
-                .synchronize()
-                .map_err(candle_gen::CandleError::from)?;
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            )?;
             drop(candle_gen::lock_recover(&self.components).take());
             drop(candle_gen::lock_recover(&self.vae_encoder).take());
             let (images, actual_steps) =

@@ -1169,7 +1169,9 @@ impl Pipeline {
             None => None,
         };
         if req.use_pid() || clean_init.is_some() {
-            self.device.synchronize()?;
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            )?;
             run.end_conditioning()?;
         }
         let sigma_0 = plan.denoise_sigmas()[0] as f64;
@@ -1812,14 +1814,16 @@ mod tests {
         let plain = &encode[encode.find("} else {").unwrap()..];
         let plain = &plain[..plain.find("Ok::<").unwrap()];
         assert!(
-            plain.contains("run.encode(||") && plain.contains("self.pipe.device().synchronize()?;")
+            plain.contains("run.encode(||")
+                && plain.contains("ExecPolicy::synchronize(")
+                && plain.contains("self.pipe.device().clone()")
         );
         // ...and `render_residency` mints the PiD decoder and encodes any `source_image` clean_init
         // latent, synchronizes, then closes Conditioning before the first denoise phase.
         let render = after(&pipeline, "pub(crate) fn render_residency(");
         let pid = render.find("candle_gen_pid::resolve_pid_decoder(").unwrap();
         let img2img = render.find("self.encode_control_ref_residency(").unwrap();
-        let sync = render.find("self.device.synchronize()?;").unwrap();
+        let sync = render.find("ExecPolicy::synchronize(").unwrap();
         let close = render.find("run.end_conditioning()?;").unwrap();
         let denoise = render.find("run.images_with_denoise_phases(").unwrap();
         assert!(pid < img2img && img2img < sync && sync < close && close < denoise);
@@ -1843,7 +1847,7 @@ mod tests {
                 .find(work)
                 .unwrap_or_else(|| panic!("{file}: {work} outside Conditioning"));
             let sync = closure
-                .find("self.device.synchronize()?;")
+                .find("ExecPolicy::synchronize(")
                 .unwrap_or_else(|| panic!("{file}: Conditioning closes without synchronizing"));
             assert!(work_at < sync, "{file}");
         }

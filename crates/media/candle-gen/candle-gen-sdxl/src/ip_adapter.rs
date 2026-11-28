@@ -156,10 +156,14 @@ impl PerceiverAttention {
 
     /// `[B, N, inner]` → `[B, heads, N, dim_head]`.
     fn to_heads(&self, a: &Tensor) -> Result<Tensor> {
-        let (b, n, _) = a.dims3()?;
-        Ok(a.reshape((b, n, self.heads, self.dim_head))?
-            .transpose(1, 2)?
-            .contiguous()?)
+        Ok(
+            candle_gen::qkv::transpose_heads(&candle_gen::qkv::split_heads(
+                a,
+                self.heads,
+                self.dim_head,
+            )?)?
+            .contiguous()?,
+        )
     }
 
     /// `x`: image features `[B, Nx, dim]`; `latents`: `[B, Nq, dim]`. Returns the `to_out` projection

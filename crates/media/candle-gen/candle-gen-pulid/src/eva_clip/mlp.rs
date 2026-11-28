@@ -31,7 +31,7 @@ impl SwiGlu {
     pub fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
         let x1 = __model_proof_output!(self.w1.forward(x))?;
         let x2 = __model_proof_output!(self.w2.forward(x))?;
-        let hidden = (x1.silu()? * x2)?;
+        let hidden = candle_gen::mlp::swiglu(&x1, &x2)?;
         let hidden = __model_proof_output!(self.ffn_ln.forward(&hidden))?;
         __model_proof_output!(self.w3.forward(&hidden))
     }

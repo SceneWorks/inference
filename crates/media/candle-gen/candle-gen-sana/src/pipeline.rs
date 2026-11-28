@@ -855,7 +855,9 @@ pub(crate) fn generate_base_staged(
         Some(run) => run.encode(encode_prompt)?,
         None => encode_prompt()?,
     };
-    device.synchronize()?;
+    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+    )?;
     drop(text);
     if cancel.is_cancelled() {
         return Err(CandleError::Canceled);
@@ -881,7 +883,9 @@ pub(crate) fn generate_base_staged(
             device,
             cancel,
         )?;
-        device.synchronize()?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+        )?;
         drop(encoder);
         Some(clean)
     } else {
@@ -943,7 +947,9 @@ pub(crate) fn generate_base_staged(
         }
         latents.push(latent);
     }
-    device.synchronize()?;
+    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+    )?;
     drop(transformer);
     drop(conditioning);
 
@@ -961,7 +967,9 @@ pub(crate) fn generate_base_staged(
                 Some(memory),
             )?);
         }
-        device.synchronize()?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+        )?;
         Ok(images)
     };
     let images = match run {
@@ -1494,7 +1502,9 @@ pub(crate) fn generate_sprint_staged(
             Ok(conditioning)
         },
     )?;
-    device.synchronize()?;
+    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+    )?;
     drop(text);
     if cancel.is_cancelled() {
         return Err(CandleError::Canceled);
@@ -1517,7 +1527,9 @@ pub(crate) fn generate_sprint_staged(
             device,
             cancel,
         )?;
-        device.synchronize()?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+        )?;
         drop(encoder);
         Some(clean)
     } else {
@@ -1558,7 +1570,9 @@ pub(crate) fn generate_sprint_staged(
             Some(memory),
         )?);
     }
-    device.synchronize()?;
+    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+    )?;
     drop(transformer);
     drop(conditioning);
 
@@ -1575,7 +1589,9 @@ pub(crate) fn generate_sprint_staged(
             Some(memory),
         )?);
     }
-    device.synchronize()?;
+    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+    )?;
     Ok(images)
 }
 

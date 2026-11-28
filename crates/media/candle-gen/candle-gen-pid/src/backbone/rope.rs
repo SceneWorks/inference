@@ -12,11 +12,13 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use candle_gen::candle_core::{Device, Tensor};
+#[cfg(test)]
 use candle_gen::rope::{RopeLayout, RopeMath, RopeSpec};
 use candle_gen::Result;
 
 /// The PiD backbone's RoPE: complex-interleaved pairs on `[B, H, S, D]`, half tables `[S, D/2]`,
 /// rotated in the activation dtype.
+#[cfg(test)]
 pub const PID_ROPE: RopeSpec = RopeSpec::interleaved(RopeLayout::Bhsd).with_math(RopeMath::Native);
 
 /// A small per-decode cache retains the distinct whole-image/tile geometries a PiD render uses while
@@ -237,6 +239,7 @@ pub fn rope_1d_text(
 /// SW-6129: the shared [`candle_gen::rope::apply_rope`] with [`PID_ROPE`] on each of `q` / `k` — the
 /// fused strided kernel on CUDA, elsewhere the shared reference chain, op for op this function's former
 /// body (`rope_route_tests`).
+#[cfg(test)]
 pub fn apply_rope(q: &Tensor, k: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<(Tensor, Tensor)> {
     Ok((
         candle_gen::rope::apply_rope(q, cos, sin, &PID_ROPE)?,

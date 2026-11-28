@@ -632,7 +632,7 @@ impl Flux2Control {
                     self.generate_inner(req, control_image, on_progress)
                 })
             },
-            || self.pipe.device.synchronize(),
+            || crate::sync_device(&self.pipe.device),
         )
     }
 
@@ -694,7 +694,7 @@ impl Flux2Control {
                     self.generate_inner(req, control_image, on_progress)
                 })
             },
-            || self.pipe.device.synchronize(),
+            || crate::sync_device(&self.pipe.device),
         )
     }
 

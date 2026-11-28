@@ -79,28 +79,18 @@ pub fn rms_weightless(x: &Tensor, eps: f64) -> Result<Tensor> {
 ///
 /// `weight` is `[dim]`. Computed in f32, returned in `x`'s dtype.
 pub fn rms_weighted(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
-    let dtype = x.dtype();
-    let xf = x.to_dtype(DType::F32)?;
-    let ms = xf.sqr()?.mean_keepdim(D::Minus1)?;
-    let normed = xf.broadcast_div(&(ms + eps)?.sqrt()?)?;
-    Ok(normed
-        .broadcast_mul(&weight.to_dtype(DType::F32)?)?
-        .to_dtype(dtype)?)
+    Ok(candle_gen::norm::rms_norm_reference(x, weight, eps)?)
 }
 
 /// LayerNorm **with** affine parameters over the last axis (population variance) — the video
 /// decoder's `norm_out`, which unlike its RMSNorms really does ship a `bias`.
 pub fn layer_norm(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> Result<Tensor> {
-    let dtype = x.dtype();
-    let xf = x.to_dtype(DType::F32)?;
-    let mean = xf.mean_keepdim(D::Minus1)?;
-    let xc = xf.broadcast_sub(&mean)?;
-    let var = xc.sqr()?.mean_keepdim(D::Minus1)?;
-    let normed = xc.broadcast_div(&(var + eps)?.sqrt()?)?;
-    Ok(normed
-        .broadcast_mul(&weight.to_dtype(DType::F32)?)?
-        .broadcast_add(&bias.to_dtype(DType::F32)?)?
-        .to_dtype(dtype)?)
+    Ok(candle_gen::norm::layer_norm(
+        x,
+        Some(weight),
+        Some(bias),
+        eps,
+    )?)
 }
 
 /// Scaled-dot-product attention over `[B, H, S, D]` q/k/v, with no request cancel flag.

@@ -399,22 +399,24 @@ impl Attention {
 
 /// `FeedForward(mult=4, activation="gelu")` — `net.2(gelu_exact(net.0.proj(x)))`, no bias.
 struct FeedForward {
-    proj_in: AdaptLinear,  // mlp.layer1
-    proj_out: AdaptLinear, // mlp.layer2
+    inner: candle_gen::mlp::FeedForward,
 }
 
 impl FeedForward {
     fn new(vb: &VarBuilder, prefix: &str) -> Result<Self> {
+        let proj_in = AdaptLinear::detect(vb, &format!("{prefix}.layer1"))?;
+        let proj_out = AdaptLinear::detect(vb, &format!("{prefix}.layer2"))?;
         Ok(Self {
-            proj_in: AdaptLinear::detect(vb, &format!("{prefix}.layer1"))?,
-            proj_out: AdaptLinear::detect(vb, &format!("{prefix}.layer2"))?,
+            inner: candle_gen::mlp::FeedForward::new(
+                proj_in,
+                proj_out,
+                candle_gen::mlp::ActivationKind::GeluExact,
+            ),
         })
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        // gelu_exact = erf GELU (candle `gelu_erf`), matching `mlx_gen::nn::gelu_exact`.
-        let h = self.proj_in.forward(x)?.gelu_erf()?;
-        Ok(self.proj_out.forward(&h)?)
+        Ok(self.inner.forward(x)?)
     }
 
     /// Visit the FFN's two adaptable projections (`{prefix}.layer1`, `{prefix}.layer2`) for the
@@ -424,8 +426,8 @@ impl FeedForward {
         prefix: &str,
         f: &mut dyn FnMut(&str, &mut AdaptLinear) -> Result<()>,
     ) -> Result<()> {
-        f(&format!("{prefix}.layer1"), &mut self.proj_in)?;
-        f(&format!("{prefix}.layer2"), &mut self.proj_out)?;
+        f(&format!("{prefix}.layer1"), self.inner.linear1_mut())?;
+        f(&format!("{prefix}.layer2"), self.inner.linear2_mut())?;
         Ok(())
     }
 }
@@ -609,16 +611,12 @@ impl CosmosDiT {
 
     /// Patchify a `[B, C, 1, Hl, Wl]` latent (`C=17` after mask concat) to `[B, seq, C·pt·ph·pw]`.
     fn patchify(&self, x: &Tensor) -> Result<Tensor> {
-        let (pt, ph, pw) = self.cfg.patch_size;
-        let (b, c, t, hl, wl) = x.dims5()?;
-        // reshape (B, C, T/pt, pt, Hl/ph, ph, Wl/pw, pw)
-        let x = x.reshape(&[b, c, t / pt, pt, hl / ph, ph, wl / pw, pw])?;
-        // permute (0,2,4,6,1,3,5,7) -> (B, T/pt, Hl/ph, Wl/pw, C, pt, ph, pw)
-        let x = x
-            .permute(&[0usize, 2, 4, 6, 1, 3, 5, 7][..])?
-            .contiguous()?;
-        let seq = (t / pt) * (hl / ph) * (wl / pw);
-        Ok(x.reshape((b, seq, c * pt * ph * pw))?)
+        let (tokens, _) = candle_gen::patchify::patchify_3d(
+            x,
+            self.cfg.patch_size,
+            candle_gen::patchify::PatchOrder::ChannelFirst,
+        )?;
+        Ok(tokens)
     }
 
     /// Inverse of [`patchify`] on `[B, seq, ph·pw·pt·out_ch]` → `[B, out_ch, 1, Hl, Wl]`.

@@ -91,17 +91,7 @@ impl TimestepEmbedder {
 /// GLIDE sinusoidal embedding: `freqs = exp(-ln(max_period)·arange(half)/half)`, then
 /// `cat(cos(t·freqs), sin(t·freqs))`. `dim` is even (256), so no zero-pad branch.
 fn timestep_embedding(t: &Tensor, dim: usize) -> CResult<Tensor> {
-    const MAX_PERIOD: f64 = 10000.0;
-    let half = dim / 2;
-    let log_max = MAX_PERIOD.ln();
-    let freqs: Vec<f32> = (0..half)
-        .map(|i| (-log_max * i as f64 / half as f64).exp() as f32)
-        .collect();
-    let n = t.dim(0)?;
-    let t2 = t.reshape((n, 1))?;
-    let freqs = Tensor::from_vec(freqs, (1, half), t.device())?;
-    let args = t2.matmul(&freqs)?; // [N, half]
-    Tensor::cat(&[&args.cos()?, &args.sin()?], 1)
+    candle_gen::timestep::timestep_sincos(t, dim, 10_000.0, 0.0)
 }
 
 /// The flow-matching time schedule (always the standard branch): `σ = 1−t`,
@@ -128,35 +118,34 @@ pub fn velocity(x_pred: &Tensor, z: &Tensor, t: f32, t_eps: f32) -> CResult<Tens
 /// `images` `[N,3,H,W]` → patches `[N, (H/ps)·(W/ps), ps²·3]` (channel-last patch layout, matching
 /// the reference `patchify(..., channel_first=False)`: `nchpwq → nhwpqc`).
 pub fn patchify(images: &Tensor, patch_size: usize) -> CResult<Tensor> {
-    let (n, _c, h_pix, w_pix) = images.dims4()?;
-    let (h, w) = (h_pix / patch_size, w_pix / patch_size);
-    images
-        .reshape((n, 3, h, patch_size, w, patch_size))?
-        .permute((0, 2, 4, 3, 5, 1))? // nchpwq -> nhwpqc
-        .contiguous()?
-        .reshape((n, h * w, patch_size * patch_size * 3))
+    candle_gen::patchify::patchify_2d(
+        images,
+        patch_size,
+        candle_gen::patchify::PatchOrder::ChannelLast,
+    )
 }
 
 /// Channel-**first** patchify: `nchpwq → nhwcpq` — the layout the gen-path vision embedder expects
 /// (its `patch_embedding` conv weight flattens to `[embed, ch·ps·ps]` in the same `c,ph,pw` order).
 pub fn patchify_channel_first(images: &Tensor, patch_size: usize) -> CResult<Tensor> {
-    let (n, _c, h_pix, w_pix) = images.dims4()?;
-    let (h, w) = (h_pix / patch_size, w_pix / patch_size);
-    images
-        .reshape((n, 3, h, patch_size, w, patch_size))?
-        .permute((0, 2, 4, 1, 3, 5))? // nchpwq -> nhwcpq
-        .contiguous()?
-        .reshape((n, h * w, 3 * patch_size * patch_size))
+    candle_gen::patchify::patchify_2d(
+        images,
+        patch_size,
+        candle_gen::patchify::PatchOrder::ChannelFirst,
+    )
 }
 
 /// Inverse of [`patchify`]: patches `[N,L,ps²·3]` → `[N,3,H,W]` (`nhwpqc → nchpwq`), with `h`/`w`
 /// the token-grid dims.
 pub fn unpatchify(x: &Tensor, patch_size: usize, h: usize, w: usize) -> CResult<Tensor> {
-    let n = x.dim(0)?;
-    x.reshape((n, h, w, patch_size, patch_size, 3))?
-        .permute((0, 5, 1, 3, 2, 4))? // nhwpqc -> nchpwq
-        .contiguous()?
-        .reshape((n, 3, h * patch_size, w * patch_size))
+    candle_gen::patchify::unpatchify_2d(
+        x,
+        h,
+        w,
+        patch_size,
+        3,
+        candle_gen::patchify::PatchOrder::ChannelLast,
+    )
 }
 
 #[cfg(test)]

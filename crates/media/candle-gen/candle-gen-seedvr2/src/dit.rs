@@ -120,14 +120,12 @@ impl TimeEmbedding {
     }
     /// Scalar `timestep` (B=1) → AdaLN feature `(1, emb_dim)`.
     fn forward(&self, timestep: f64, dev: &Device) -> Result<Tensor> {
-        let half = self.sinusoidal_dim / 2;
-        let scale = -(10000f64.ln()) / half as f64;
-        let freqs: Vec<f32> = (0..half).map(|i| (i as f64 * scale).exp() as f32).collect();
-        let freqs = Tensor::from_vec(freqs, (1, half), dev)?;
-        let args = (freqs * timestep)?; // (1, half)
-                                        // Sinusoids are built in f32 for precision; cast to the model dtype before the proj Linears
-                                        // so the GEMM dtypes match (bf16 weights would otherwise reject the f32 activation).
-        let emb = Tensor::cat(&[&args.sin()?, &args.cos()?], 1)?.to_dtype(self.dtype)?; // (1, 256)
+        let spec = candle_gen::timestep::SinusoidSpec::host_f64_freqs().with_cos_first(false);
+        let t = Tensor::new(&[timestep as f32], dev)?;
+        // Sinusoids are built in f32 for precision; cast to the model dtype before the proj Linears
+        // so the GEMM dtypes match (bf16 weights would otherwise reject the f32 activation).
+        let emb = candle_gen::timestep::timestep_sincos_with_spec(&t, self.sinusoidal_dim, &spec)?
+            .to_dtype(self.dtype)?; // (1, 256)
         let emb = nn::silu(&self.proj_in.forward(&emb)?)?;
         let emb = nn::silu(&self.proj_hid.forward(&emb)?)?;
         self.proj_out.forward(&emb)
