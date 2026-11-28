@@ -59,6 +59,19 @@ impl Ltx {
     /// freed (sc-10976), so the 24 GB TE and the DiT never co-reside. LoRA is a forward-time residual
     /// over the (quantized/dense) base; `pass_scales` carries one strength per distilled denoise pass.
     pub(super) fn build_transformer(&self, req: &GenerationRequest) -> Result<AvDiT> {
+        let plan = crate::weight_plan::transformer_plan(self.descriptor.id == MODEL_25_ID);
+        let source = WeightsSource::File(self.transformer_path.clone());
+        let cancel = mlx_gen::CancelFlag::new();
+        let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        let _compiled = mlx_gen::weight_plan::compile_mlx_component_source(
+            &plan,
+            "transformer",
+            &source,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+        )?;
         let transformer_w = Weights::from_file(&self.transformer_path)?;
         let memory = req.memory.unwrap_or_default();
         let execution = if self.descriptor.id == MODEL_25_ID {

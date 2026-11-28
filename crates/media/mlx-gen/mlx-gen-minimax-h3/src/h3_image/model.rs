@@ -185,6 +185,7 @@ pub fn route() -> RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::minimax_h3_image_weight_plan()),
                 ..Default::default()
             },
             output: OutputSurface {

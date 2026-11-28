@@ -69,10 +69,30 @@ pub fn load_text_encoder(root: &Path) -> Result<QwenTextEncoder> {
 }
 
 pub(crate) fn load_text_encoder_from_source(source: &WeightsSource) -> Result<QwenTextEncoder> {
-    let w = weights_from_source(source)?;
-    let encoder = QwenTextEncoder::from_weights(&w, "model", &QwenTextEncoderConfig::qwen_image())?;
-    w.materialize_accessed()?;
-    Ok(encoder)
+    let plan = crate::weight_plan::text_encoder_plan();
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "text_encoder",
+        source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| weights_from_source(source),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let encoder =
+                QwenTextEncoder::from_weights(&w, "model", &QwenTextEncoderConfig::qwen_image())?;
+            w.materialize_accessed()?;
+            Ok(encoder)
+        },
+        |_compiled, encoder| Ok(encoder),
+        |encoder, _receipt| Ok(encoder),
+    )
 }
 
 /// Load the Qwen2.5-VL **vision transformer** (Qwen-Image-Edit) from a snapshot's `text_encoder/`
@@ -87,11 +107,33 @@ pub fn load_vision_encoder(root: &Path) -> Result<VisionTransformer> {
 }
 
 pub(crate) fn load_vision_encoder_from_source(source: &WeightsSource) -> Result<VisionTransformer> {
-    let mut w = weights_from_source(source)?;
-    remap_vision_keys(&mut w)?;
-    let encoder = VisionTransformer::from_weights(&w, "visual", &VisionConfig::qwen_image_edit())?;
-    w.materialize_accessed()?;
-    Ok(encoder)
+    let plan = crate::weight_plan::vision_encoder_plan();
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "vision_encoder",
+        source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| weights_from_source(source),
+        |_compiled, mut w| {
+            remap_vision_keys(&mut w)?;
+            Ok(w)
+        },
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let encoder =
+                VisionTransformer::from_weights(&w, "visual", &VisionConfig::qwen_image_edit())?;
+            w.materialize_accessed()?;
+            Ok(encoder)
+        },
+        |_compiled, encoder| Ok(encoder),
+        |encoder, _receipt| Ok(encoder),
+    )
 }
 
 /// Load the Qwen-Image-**Edit** vision-language conditioning encoder: the Qwen2.5-VL LM (`model.*`,
@@ -215,22 +257,45 @@ pub(crate) fn load_transformer_with(
     config: &QwenTransformerConfig,
     streamed: bool,
 ) -> Result<QwenTransformer> {
-    let mut w = Weights::from_dir(root.join("transformer"))?;
-    remap_transformer_keys(&mut w);
-    let transformer = QwenTransformer::from_weights(&w, "", config)?;
-    if streamed {
-        let resident: Vec<(String, Array)> = w
-            .accessed_entries()
-            .into_iter()
-            .filter(|(key, _)| !key.starts_with("transformer_blocks."))
-            .collect();
-        let mut named: Vec<(&str, &Array)> =
-            resident.iter().map(|(k, a)| (k.as_str(), a)).collect();
-        Weights::materialize_named(&mut named)?;
-    } else {
-        w.materialize_accessed()?;
-    }
-    Ok(transformer)
+    let dir = root.join("transformer");
+    let source = WeightsSource::Dir(dir.clone());
+    let plan = crate::weight_plan::transformer_plan_for_config(config);
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "transformer",
+        &source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_dir(&dir),
+        |_compiled, mut w| {
+            remap_transformer_keys(&mut w);
+            Ok(w)
+        },
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let transformer = QwenTransformer::from_weights(&w, "", config)?;
+            if streamed {
+                let resident: Vec<(String, Array)> = w
+                    .accessed_entries()
+                    .into_iter()
+                    .filter(|(key, _)| !key.starts_with("transformer_blocks."))
+                    .collect();
+                let mut named: Vec<(&str, &Array)> =
+                    resident.iter().map(|(k, a)| (k.as_str(), a)).collect();
+                Weights::materialize_named(&mut named)?;
+            } else {
+                w.materialize_accessed()?;
+            }
+            Ok(transformer)
+        },
+        |_compiled, transformer| Ok(transformer),
+        |transformer, _receipt| Ok(transformer),
+    )
 }
 
 /// Load the alibaba-pai `Qwen-Image-2512-Fun-Controlnet-Union` VACE control branch (sc-8267 — this
@@ -241,27 +306,74 @@ pub(crate) fn load_transformer_with(
 /// the control top-level modules (`control_img_in`, `control_blocks.{i}.{before,after}_proj`) match
 /// 1:1 and pass through unchanged.
 pub fn load_controlnet(control: &WeightsSource) -> Result<QwenFunControlBranch> {
-    let mut w = match control {
-        WeightsSource::File(p) => Weights::from_file(p)?,
-        WeightsSource::Dir(p) => Weights::from_dir(p)?,
-    };
-    remap_transformer_keys(&mut w);
-    let branch =
-        QwenFunControlBranch::from_weights(&w, "", &QwenFunControlConfig::qwen_image_2512_fun())?;
-    // Materialize at load for the same GPU-watchdog reason as [`load_transformer_with`].
-    w.materialize_accessed()?;
-    Ok(branch)
+    let plan = crate::weight_plan::control_plan();
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "control",
+        control,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| match control {
+            WeightsSource::File(p) => Weights::from_file(p),
+            WeightsSource::Dir(p) => Weights::from_dir(p),
+        },
+        |_compiled, mut w| {
+            remap_transformer_keys(&mut w);
+            Ok(w)
+        },
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let branch = QwenFunControlBranch::from_weights(
+                &w,
+                "",
+                &QwenFunControlConfig::qwen_image_2512_fun(),
+            )?;
+            // Materialize at load for the same GPU-watchdog reason as [`load_transformer_with`].
+            w.materialize_accessed()?;
+            Ok(branch)
+        },
+        |_compiled, branch| Ok(branch),
+        |branch, _receipt| Ok(branch),
+    )
 }
 
 /// Load the causal-Conv3d VAE, applying the diffusers→internal key remap (structural renames +
 /// conv-weight transposes + RMSNorm `gamma`→1-D).
 pub fn load_vae(root: &Path) -> Result<QwenVae> {
-    let mut w = Weights::from_dir(root.join("vae"))?;
-    remap_vae_keys(&mut w)?;
-    let vae = QwenVae::from_weights(&w)?;
-    // Materialize at load for the same GPU-watchdog reason as [`load_transformer_with`].
-    w.materialize_accessed()?;
-    Ok(vae)
+    let dir = root.join("vae");
+    let source = WeightsSource::Dir(dir.clone());
+    let plan = crate::weight_plan::vae_plan();
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "vae",
+        &source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_dir(&dir),
+        |_compiled, mut w| {
+            remap_vae_keys(&mut w)?;
+            Ok(w)
+        },
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let vae = QwenVae::from_weights(&w)?;
+            // Materialize at load for the same GPU-watchdog reason as [`load_transformer_with`].
+            w.materialize_accessed()?;
+            Ok(vae)
+        },
+        |_compiled, vae| Ok(vae),
+        |vae, _receipt| Ok(vae),
+    )
 }
 
 /// diffusers transformer checkpoint → internal names (port of `QwenWeightMapping`'s transformer

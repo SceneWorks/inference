@@ -184,6 +184,7 @@ impl FluxVariant {
                     requires_control_overlay: false,
                     requires_ip_adapter_overlay: false,
                     requires_identity_overlay: false,
+                    plan: Some(crate::weight_plan::flux_weight_plan()),
                     ..Default::default()
                 },
                 output: OutputSurface {
