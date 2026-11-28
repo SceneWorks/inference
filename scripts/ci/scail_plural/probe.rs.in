@@ -174,8 +174,12 @@ fn measure_real_weights() -> Result<()> {
             .prepared_file_pins()
             .get(&root.join(name))
             .ok_or("missing prepared member")?;
-        assert_eq!(pin.content_sha256_hex(), sha, "changed {name}");
-        files.push(json!({"name":name,"sha256":pin.content_sha256_hex()}));
+        // The witness binds the measured weights' bytes, so an identity-only seal is refused.
+        let digest = pin
+            .content_sha256_hex()
+            .ok_or("prepared member sealed without a content digest")?;
+        assert_eq!(digest, sha, "changed {name}");
+        files.push(json!({"name":name,"sha256":digest}));
     }
     let pos = text_len(&root, &req.prompt)?;
     let neg = text_len(&root, req.negative_prompt.as_deref().unwrap())?;

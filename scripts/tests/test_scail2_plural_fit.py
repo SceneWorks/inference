@@ -108,7 +108,7 @@ class PluralQualification(unittest.TestCase):
             plan = runner.plan("candle-cuda", selected, "head")
             self.assertEqual(plan, dict(previous, request=selected, cuda_completion="supervisor-owned-windows-job",
                 fixture_module_sha256=hashlib.sha256(runner.source("candle-cuda", c.GPU0).encode()).hexdigest()))
-            self.assertEqual(previous["fixture_module_sha256"], "757a0938be6355b539ffd91474c48c30ebd95d274ebbdca8318d78fb97185f04")
+            self.assertEqual(previous["fixture_module_sha256"], "2231b181ad2f5a5a950c4380ddec75a38de3dc83df6394e9959f9ebe57ca846b")
             self.assertEqual(selected["policy"], dict(request["policy"], cudaDeviceUuid=c.GPU0))
             self.assertEqual(previous["request"]["policy"]["cudaDeviceUuid"], c.GPU)
             self.assertNotEqual(c.digest_json(plan), c.digest_json(previous))
@@ -392,6 +392,31 @@ class PluralQualification(unittest.TestCase):
         with self.assertRaises(ValueError):
             c.archived_artifact({"hub_snapshots": {c.SLOT: c.MLX_Q4.pin()}, "inventory_sha256": c.CANDLE_Q4.inventory,
                                  "files": c.MLX_Q4.files})
+
+    def test_rendered_probe_pins_are_well_formed_rust_for_each_lane(self):
+        # Compiles nothing: the rendered probe's pin loop must be a literal array of exactly the
+        # lane's six (name, 64-hex digest) tuples, in artifact order, compared as unwrapped
+        # strings (ArtifactSeal::content_sha256_hex is Option<String>; an identity-only seal is
+        # refused, never compared against a pin).
+        import re
+
+        loop = re.compile(r"for \(name, sha\) in \[(?P<pins>[^\]]*)\] \{\n(?P<body>.*?)\n    \}\n", re.S)
+        pin = re.compile(r'\("([A-Za-z0-9_.]+)","([0-9a-f]{64})"\)')
+        for backend, artifact in c.ARTIFACTS.items():
+            for card in ((None, c.GPU, c.GPU0, c.ANY_CARD) if backend == "candle-cuda" else (None,)):
+                with self.subTest(backend=backend, card=card):
+                    source = runner.source(backend, card)
+                    self.assertIsNone(re.search(r"@[A-Z_]+@", source))
+                    [match] = loop.finditer(source)
+                    items = match["pins"].split(",\n")
+                    self.assertEqual([pin.fullmatch(item).groups() for item in items],
+                                     [(name, digest) for name, (_, digest) in artifact.files.items()])
+                    body = match["body"]
+                    self.assertIn('.content_sha256_hex()\n            .ok_or("prepared member sealed without a content digest")?;',
+                                  body)
+                    self.assertIn('assert_eq!(digest, sha, "changed {name}");', body)
+                    self.assertIn('json!({"name":name,"sha256":digest})', body)
+                    self.assertNotIn("content_sha256_hex(), sha", body)
 
     def test_one_same_tick_retry_retains_fresh_data_only(self):
         from scripts.ci import wddm_process_memory as w
