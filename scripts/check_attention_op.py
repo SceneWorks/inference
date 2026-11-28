@@ -15,14 +15,14 @@ never false-positive.
 Three classes of regressions are rejected:
 1. `mlx-raw-sdpa`: raw `scaled_dot_product_attention(` or `ScaledDotProductAttentionMask` outside
    `crates/layers/mlx-layers/src/attention.rs`.
-2. `candle-raw-sdpa`: raw `candle_nn::ops::sdpa(` / `ops::sdpa(`, `candle_flash_attn::flash_attn*`,
-   `sol_attention::sol_attention(`, `sage_attention::sage_attention(`, or
-   `decode_attention::decode_attention(` / `candle_quant_kernels::decode_attention(` outside
+2. `candle-raw-sdpa`: raw calls or `use`-imports of `candle_nn::ops::sdpa` / `ops::sdpa`,
+   `candle_flash_attn::flash_attn*`, `sol_attention::sol_attention`,
+   `sage_attention::sage_attention`, or `decode_attention` outside
    `crates/layers/candle-layers/src/attention.rs`.
 3. `manual-sdpa`: hand-rolled `QK^T -> softmax -> @ V` attention (`matmul`/`matmul_device` both
-   before and after a non-callback `softmax_axis(` / `softmax_last_dim(` / `ops::softmax(` call
-   inside the same production function) outside the two canonical `AttentionOp` files and the
-   explicit, staleness-checked allowlist below.
+   before and after a non-callback `softmax_axis(` / `softmax_last_dim(` / `ops::softmax(` /
+   bare `softmax(` call inside the same production function) outside the two canonical
+   `AttentionOp` files and the explicit, staleness-checked allowlist below.
 """
 
 from __future__ import annotations
@@ -78,38 +78,64 @@ MLX_GLOBAL_BANS: tuple[tuple[str, re.Pattern[str]], ...] = (
 MLX_LOCAL_CALL_BAN = re.compile(r"(?<![A-Za-z0-9_])scaled_dot_product_attention\s*\(")
 MLX_RS_REF = re.compile(r"\bmlx_rs\b")
 
-# Candle raw SDPA / Flash / SOL / Sage / Decode-attention tokens.
+# Candle raw SDPA / Flash / SOL / Sage / Decode-attention tokens (calls + `use` imports).
 CANDLE_GLOBAL_BANS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "ops::sdpa(",
         re.compile(r"(?<![A-Za-z0-9_])(?:candle_nn::|nn::)?ops::sdpa\s*\("),
     ),
     (
-        "candle_flash_attn::flash_attn",
-        re.compile(r"\bcandle_flash_attn::flash_attn[A-Za-z0-9_]*\b"),
-    ),
-    (
-        "sol_attention::sol_attention(",
-        re.compile(r"(?<![A-Za-z0-9_])(?:candle_quant_kernels::)?sol_attention::sol_attention\s*\("),
-    ),
-    (
-        "sage_attention::sage_attention(",
+        "use candle_nn::ops::sdpa",
         re.compile(
-            r"(?<![A-Za-z0-9_])(?:candle_quant_kernels::)?sage_attention::sage_attention\s*\("
+            r"\buse\s+(?:candle_nn::|nn::)?ops::(?:sdpa\b|\{[^;]*\bsdpa\b)"
+            r"|\buse\s+(?:candle_nn|nn)::\{[^;]*\bops::(?:sdpa\b|\{[^;]*\bsdpa\b)"
         ),
     ),
     (
-        "decode_attention(",
+        "candle_flash_attn::flash_attn",
+        re.compile(
+            r"\bcandle_flash_attn::flash_attn[A-Za-z0-9_]*\b"
+            r"|\buse\s+candle_flash_attn::\{[^;]*\bflash_attn[A-Za-z0-9_]*\b"
+        ),
+    ),
+    (
+        "sol_attention::sol_attention",
+        re.compile(
+            r"(?<![A-Za-z0-9_])(?:candle_quant_kernels::)?sol_attention::sol_attention\b"
+            r"|\buse\s+(?:candle_quant_kernels::)?sol_attention::\{[^;]*\bsol_attention\b"
+            r"|\buse\s+candle_quant_kernels::\{[^;]*\bsol_attention::"
+            r"(?:sol_attention\b|\{[^;]*\bsol_attention\b)"
+        ),
+    ),
+    (
+        "sage_attention::sage_attention",
+        re.compile(
+            r"(?<![A-Za-z0-9_])(?:candle_quant_kernels::)?sage_attention::sage_attention\b"
+            r"|\buse\s+(?:candle_quant_kernels::)?sage_attention::\{[^;]*\bsage_attention\b"
+            r"|\buse\s+candle_quant_kernels::\{[^;]*\bsage_attention::"
+            r"(?:sage_attention\b|\{[^;]*\bsage_attention\b)"
+        ),
+    ),
+    (
+        "decode_attention",
         re.compile(
             r"(?<![A-Za-z0-9_])(?:candle_quant_kernels::|decode_attention::)decode_attention\s*\("
+            r"|\buse\s+(?:candle_quant_kernels::)?decode_attention::"
+            r"(?:decode_attention\b|\{[^;]*\bdecode_attention\b)"
+            r"|\buse\s+candle_quant_kernels::decode_attention(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?\s*;"
+            r"|\buse\s+candle_quant_kernels::\{[^;]*\bdecode_attention"
+            r"(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?\s*[,}]"
+            r"|\buse\s+candle_quant_kernels::\{[^;]*\bdecode_attention::"
+            r"(?:decode_attention\b|\{[^;]*\bdecode_attention\b)"
         ),
     ),
 )
 
 # Manual SDPA detector ops.
 SOFTMAX_OP = re.compile(
-    r"(?<![A-Za-z0-9_])(?:softmax_axis|softmax_last_dim|(?:(?:candle_nn|nn)::)?ops::softmax)\s*\("
+    r"(?<![A-Za-z0-9_.])(?:softmax_axis|softmax_last_dim|(?:(?:candle_nn|nn)::)?ops::softmax|softmax)\s*\("
 )
+FN_KEYWORD_BEFORE = re.compile(r"\bfn\s+$")
 MATMUL_OP = re.compile(
     r"(?:\.\s*(?:broadcast_)?matmul(?:_device)?\s*\(|(?<![A-Za-z0-9_.])matmul(?:_device)?\s*\()"
 )
@@ -423,6 +449,7 @@ def check(root: Path = ROOT) -> list[str]:
                 m
                 for m in SOFTMAX_OP.finditer(body)
                 if first_mm < m.start() < last_mm
+                and not FN_KEYWORD_BEFORE.search(body[: m.start()])
                 and not any(a <= m.start() < b for a, b in pure_closures)
             ]
             if not manual_hits:

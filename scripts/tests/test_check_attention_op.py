@@ -78,21 +78,86 @@ class AttentionOpGuardTests(unittest.TestCase):
             (
                 "crates/llm/candle-llm/src/models/demo.rs",
                 "fn f(q: &Tensor, k: &Tensor, v: &Tensor) { let _ = candle_quant_kernels::decode_attention(q, k, v, s, spec); }\n",
-                "decode_attention(",
+                "decode_attention",
             ),
             (
                 "crates/media/candle-gen/candle-gen-demo/src/attn.rs",
                 "fn f(q: &Tensor, k: &Tensor, v: &Tensor) { let _ = sol_attention::sol_attention(q, k, v, 0.1, &cfg); }\n",
-                "sol_attention::sol_attention(",
+                "sol_attention::sol_attention",
             ),
             (
                 "crates/media/candle-gen/candle-gen-demo/src/attn.rs",
                 "fn f(q: &Tensor, k: &Tensor, v: &Tensor) { let _ = sage_attention::sage_attention(q, k, v, 0.1, &cfg); }\n",
-                "sage_attention::sage_attention(",
+                "sage_attention::sage_attention",
             ),
         ]
         for rel, src, expected in cases:
             with self.subTest(rel=rel, expected=expected):
+                violations = guard.check(self.tree({rel: src}))
+                self.assertEqual(len(violations), 1, violations)
+                self.assertIn("[candle-raw-sdpa]", violations[0])
+                self.assertIn(expected, violations[0])
+
+    def test_use_imported_candle_raw_sdpa_bypasses_fail(self) -> None:
+        cases = [
+            (
+                "crates/media/candle-gen/candle-gen-demo/src/attn.rs",
+                "use candle_nn::ops::sdpa;\nfn f(q: &Tensor, k: &Tensor, v: &Tensor) { let _ = sdpa(q, k, v, None, false, 1.0, 1.0); }\n",
+                "use candle_nn::ops::sdpa",
+            ),
+            (
+                "crates/media/candle-gen/candle-gen-demo/src/attn.rs",
+                "use candle_nn::ops::{softmax, sdpa};\nfn f(q: &Tensor, k: &Tensor, v: &Tensor) { let _ = sdpa(q, k, v, None, false, 1.0, 1.0); }\n",
+                "use candle_nn::ops::sdpa",
+            ),
+            (
+                "crates/media/candle-gen/candle-gen-demo/src/attn.rs",
+                "use candle_nn::{ops::{sdpa, softmax}};\nfn f() {}\n",
+                "use candle_nn::ops::sdpa",
+            ),
+            (
+                "crates/llm/candle-llm/src/models/demo.rs",
+                "use candle_flash_attn::{flash_attn, flash_attn_varlen};\nfn f() {}\n",
+                "candle_flash_attn::flash_attn",
+            ),
+            (
+                "crates/media/candle-gen/candle-gen-demo/src/attn.rs",
+                "use candle_quant_kernels::sol_attention::sol_attention;\nfn f() {}\n",
+                "sol_attention::sol_attention",
+            ),
+            (
+                "crates/media/candle-gen/candle-gen-demo/src/attn.rs",
+                "use candle_quant_kernels::sol_attention::{SolConfig, sol_attention};\nfn f() {}\n",
+                "sol_attention::sol_attention",
+            ),
+            (
+                "crates/media/candle-gen/candle-gen-demo/src/attn.rs",
+                "use candle_quant_kernels::sage_attention::sage_attention;\nfn f() {}\n",
+                "sage_attention::sage_attention",
+            ),
+            (
+                "crates/media/candle-gen/candle-gen-demo/src/attn.rs",
+                "use candle_quant_kernels::sage_attention::{KCentering, sage_attention};\nfn f() {}\n",
+                "sage_attention::sage_attention",
+            ),
+            (
+                "crates/llm/candle-llm/src/models/demo.rs",
+                "use candle_quant_kernels::decode_attention;\nfn f() {}\n",
+                "decode_attention",
+            ),
+            (
+                "crates/llm/candle-llm/src/models/demo.rs",
+                "use candle_quant_kernels::{decode_attention, decode_attention_workspace_bytes};\nfn f() {}\n",
+                "decode_attention",
+            ),
+            (
+                "crates/llm/candle-llm/src/models/demo.rs",
+                "use candle_quant_kernels::decode_attention::{DecodeAttnSpec, decode_attention};\nfn f() {}\n",
+                "decode_attention",
+            ),
+        ]
+        for rel, src, expected in cases:
+            with self.subTest(rel=rel, src=src.splitlines()[0]):
                 violations = guard.check(self.tree({rel: src}))
                 self.assertEqual(len(violations), 1, violations)
                 self.assertIn("[candle-raw-sdpa]", violations[0])
@@ -113,6 +178,14 @@ class AttentionOpGuardTests(unittest.TestCase):
             probs.matmul(v)
         }
         """
+        candle_bare_softmax_manual = """
+        use candle_nn::ops::softmax;
+        fn attend(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
+            let scores = (q.matmul(&k.t()?)? * scale)?;
+            let probs = softmax(&scores, D::Minus1)?;
+            probs.matmul(v)
+        }
+        """
         closure_manual = """
         fn forward(q: &Array, k: &Array, v: &Array) -> Result<Array> {
             let sdpa = |query: &Array| -> Result<Array> {
@@ -126,6 +199,10 @@ class AttentionOpGuardTests(unittest.TestCase):
         for rel, src in [
             ("crates/media/mlx-gen/mlx-gen-demo/src/attn.rs", mlx_manual),
             ("crates/media/candle-gen/candle-gen-demo/src/attn.rs", candle_manual),
+            (
+                "crates/media/candle-gen/candle-gen-demo/src/bare_softmax.rs",
+                candle_bare_softmax_manual,
+            ),
             ("crates/media/mlx-gen/mlx-gen-demo/src/transformer.rs", closure_manual),
         ]:
             with self.subTest(rel=rel):
@@ -150,6 +227,10 @@ class AttentionOpGuardTests(unittest.TestCase):
         }
         """
         attention_op_caller_with_matmul_and_softmax_callback = """
+        use candle_nn::ops::softmax;
+        use candle_quant_kernels::decode_attention::DecodeAttnSpec;
+        use candle_quant_kernels::decode_attention_workspace_bytes;
+        use candle_quant_kernels::sol_attention::SolConfig;
         fn block_forward(&self, x: &Tensor) -> Result<Tensor> {
             let q = x.matmul(&self.wq)?;
             let out = AttentionOp::attend_bhsd(
@@ -158,7 +239,7 @@ class AttentionOpGuardTests(unittest.TestCase):
                 &self.v,
                 0.125,
                 None,
-                |s| softmax_last_dim(&s.to_dtype(DType::F32)?)?.to_dtype(s.dtype()),
+                |s| softmax(&s.to_dtype(DType::F32)?, D::Minus1)?.to_dtype(s.dtype()),
                 plan,
             )?;
             out.matmul(&self.wo)

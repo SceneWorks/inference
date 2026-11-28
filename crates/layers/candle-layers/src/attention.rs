@@ -1980,13 +1980,24 @@ impl AttentionOp {
                 return Ok(inputs.v.clone());
             }
             AttnPerturbation::PagPrefix { prefix_len } => {
+                let mask = match inputs.mask {
+                    AttnMask::None => None,
+                    AttnMask::Additive(m) => Some(m),
+                    AttnMask::Causal
+                    | AttnMask::SlidingCausal { .. }
+                    | AttnMask::AdditiveSliding { .. } => {
+                        return Err(CandleError::Unsupported(
+                            "AttentionOp::attend: PagPrefix does not support implicit Causal/SlidingCausal/AdditiveSliding masks".into(),
+                        ));
+                    }
+                };
                 return Self::attend_bhsd_pag(
                     inputs.q,
                     inputs.k,
                     inputs.v,
                     scale,
                     prefix_len,
-                    inputs.mask.as_additive(),
+                    mask,
                     softmax_last_dim,
                     policy.plan,
                 );
@@ -1995,24 +2006,26 @@ impl AttentionOp {
         }
 
         if let Some(sinks) = inputs.sinks {
+            let materialized = materialize_mask_bhsd(inputs.q, inputs.k, inputs.mask)?;
             return Self::attend_bhsd_sinks(
                 inputs.q,
                 inputs.k,
                 inputs.v,
                 sinks,
                 scale,
-                inputs.mask.as_additive(),
+                materialized.as_ref(),
             );
         }
 
         if let Some(bias) = inputs.rel_pos_bias {
+            let materialized = materialize_mask_bhsd(inputs.q, inputs.k, inputs.mask)?;
             return Self::attend_bhsd_rel_pos_bias(
                 inputs.q,
                 inputs.k,
                 inputs.v,
                 bias,
                 scale,
-                inputs.mask.as_additive(),
+                materialized.as_ref(),
             );
         }
 
@@ -2029,46 +2042,68 @@ impl AttentionOp {
 
         match policy.kernel {
             AttnKernelPreference::Bf16RoundedEager => {
+                if !matches!(inputs.mask, AttnMask::None) {
+                    return Err(CandleError::Unsupported(
+                        "AttentionOp::attend: Bf16RoundedEager does not support attention masks"
+                            .into(),
+                    ));
+                }
                 Self::attend_bhsd_bf16_rounded(inputs.q, inputs.k, inputs.v)
             }
-            AttnKernelPreference::MaterializedF32Scores => Self::attend_bhsd_f32_scores(
-                inputs.q,
-                inputs.k,
-                inputs.v,
-                scale,
-                policy.plan,
-                Some(FlashRefusal::Materialized),
-            ),
-            AttnKernelPreference::Materialized => Self::attend_bhsd_materialized(
-                inputs.q,
-                inputs.k,
-                inputs.v,
-                scale,
-                inputs.mask.as_additive(),
-                softmax_last_dim,
-                policy.plan,
-            ),
-            AttnKernelPreference::EagerPreciseF32 => Self::attend_bhsd_materialized(
-                inputs.q,
-                inputs.k,
-                inputs.v,
-                scale,
-                inputs.mask.as_additive(),
-                |s| {
-                    let orig = s.dtype();
-                    softmax_last_dim(&s.to_dtype(DType::F32)?)?.to_dtype(orig)
-                },
-                policy.plan,
-            ),
-            AttnKernelPreference::Differentiable => Self::attend_bhsd_materialized(
-                inputs.q,
-                inputs.k,
-                inputs.v,
-                scale,
-                inputs.mask.as_additive(),
-                |s| candle_nn::ops::softmax(s, D::Minus1),
-                policy.plan,
-            ),
+            AttnKernelPreference::MaterializedF32Scores => {
+                if !matches!(inputs.mask, AttnMask::None) {
+                    return Err(CandleError::Unsupported(
+                        "AttentionOp::attend: MaterializedF32Scores does not support attention masks".into(),
+                    ));
+                }
+                Self::attend_bhsd_f32_scores(
+                    inputs.q,
+                    inputs.k,
+                    inputs.v,
+                    scale,
+                    policy.plan,
+                    Some(FlashRefusal::Materialized),
+                )
+            }
+            AttnKernelPreference::Materialized => {
+                let materialized = materialize_mask_bhsd(inputs.q, inputs.k, inputs.mask)?;
+                Self::attend_bhsd_materialized(
+                    inputs.q,
+                    inputs.k,
+                    inputs.v,
+                    scale,
+                    materialized.as_ref(),
+                    softmax_last_dim,
+                    policy.plan,
+                )
+            }
+            AttnKernelPreference::EagerPreciseF32 => {
+                let materialized = materialize_mask_bhsd(inputs.q, inputs.k, inputs.mask)?;
+                Self::attend_bhsd_materialized(
+                    inputs.q,
+                    inputs.k,
+                    inputs.v,
+                    scale,
+                    materialized.as_ref(),
+                    |s| {
+                        let orig = s.dtype();
+                        softmax_last_dim(&s.to_dtype(DType::F32)?)?.to_dtype(orig)
+                    },
+                    policy.plan,
+                )
+            }
+            AttnKernelPreference::Differentiable => {
+                let materialized = materialize_mask_bhsd(inputs.q, inputs.k, inputs.mask)?;
+                Self::attend_bhsd_materialized(
+                    inputs.q,
+                    inputs.k,
+                    inputs.v,
+                    scale,
+                    materialized.as_ref(),
+                    |s| candle_nn::ops::softmax(s, D::Minus1),
+                    policy.plan,
+                )
+            }
             AttnKernelPreference::Auto | AttnKernelPreference::FusedOnly => match inputs.mask {
                 AttnMask::None => Self::attend_bhsd(
                     inputs.q,
@@ -2090,9 +2125,14 @@ impl AttentionOp {
                 ),
                 AttnMask::Causal
                 | AttnMask::SlidingCausal { .. }
-                | AttnMask::AdditiveSliding { .. } => {
-                    Self::attend_llm(inputs.q, inputs.k, inputs.v, scale as f32, None, inputs.mask)
-                }
+                | AttnMask::AdditiveSliding { .. } => Self::attend_llm(
+                    inputs.q,
+                    inputs.k,
+                    inputs.v,
+                    scale as f32,
+                    None,
+                    inputs.mask,
+                ),
             },
         }
     }
@@ -2390,15 +2430,8 @@ impl AttentionOp {
                     }
                     other => other.cloned(),
                 };
-                let out_prefix = Self::attend_bhsd(
-                    &q_prefix,
-                    k,
-                    v,
-                    scale,
-                    prefix_mask.as_ref(),
-                    softmax,
-                    plan,
-                )?;
+                let out_prefix =
+                    Self::attend_bhsd(&q_prefix, k, v, scale, prefix_mask.as_ref(), softmax, plan)?;
                 let v_suffix = v.narrow(2, prefix_len, suffix_len)?;
                 Ok(Tensor::cat(&[&out_prefix, &v_suffix], 2)?)
             }
@@ -2445,7 +2478,10 @@ impl AttentionOp {
             let q4 = q.reshape((1, h, seq, d))?;
             let k4 = k.reshape((1, h, seq, d))?;
             let v4 = v.reshape((1, h, seq, d))?;
-            Ok(Self::attend_bhsd(&q4, &k4, &v4, scale, None, softmax, plan)?.reshape((h, seq, d))?)
+            Ok(
+                Self::attend_bhsd(&q4, &k4, &v4, scale, None, softmax, plan)?
+                    .reshape((h, seq, d))?,
+            )
         }
     }
 
@@ -2944,6 +2980,44 @@ impl AttentionOp {
         spec: DecodeAttnSpec,
     ) -> candle_core::Result<Tensor> {
         candle_quant_kernels::decode_attention(q, k, v, start, spec)
+    }
+}
+
+fn materialize_mask_bhsd(q: &Tensor, k: &Tensor, mask: AttnMask<'_>) -> Result<Option<Tensor>> {
+    match mask {
+        AttnMask::None => Ok(None),
+        AttnMask::Additive(m) => Ok(Some(m.clone())),
+        AttnMask::Causal => {
+            let (_, _, q_len, _) = q.dims4()?;
+            let (_, _, k_len, _) = k.dims4()?;
+            Ok(Some(causal_mask_chunk(
+                0,
+                q_len,
+                q_len,
+                k_len,
+                q.dtype(),
+                q.device(),
+                None,
+            )?))
+        }
+        AttnMask::SlidingCausal { window } => {
+            let (_, _, q_len, _) = q.dims4()?;
+            let (_, _, k_len, _) = k.dims4()?;
+            Ok(Some(sliding_causal_mask(
+                q_len,
+                k_len,
+                window,
+                q.dtype(),
+                q.device(),
+            )?))
+        }
+        AttnMask::AdditiveSliding { additive, window } => {
+            let (_, _, q_len, _) = q.dims4()?;
+            let (_, _, k_len, _) = k.dims4()?;
+            let band =
+                sliding_causal_mask(q_len, k_len, window, additive.dtype(), additive.device())?;
+            Ok(Some(additive.broadcast_add(&band)?))
+        }
     }
 }
 
