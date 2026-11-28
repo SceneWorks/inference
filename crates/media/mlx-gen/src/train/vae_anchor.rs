@@ -29,7 +29,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mlx_rs::fast::scaled_dot_product_attention;
 use mlx_rs::ops::{add, divide, maximum, multiply, pad, sigmoid, sqrt, subtract};
 use mlx_rs::{Array, Dtype};
 
@@ -37,6 +36,7 @@ use super::formula::{formula_array, Role};
 use super::perceptual::{
     reference_as, AuxModelFootprint, LossReference, PerceptualInput, PerceptualLoss,
 };
+use crate::attention::{AttentionOp, AttnMask, AttnPolicy};
 use crate::nn::conv2d;
 use crate::weights::Weights;
 use crate::{Error, Result};
@@ -311,7 +311,14 @@ impl Attention {
             Ok(conv2d(&y, &p.0, Some(&p.1), 1, 0)?.reshape(&[b, 1, h * w, c])?)
         };
         let (q, k, v) = (seq(&self.q)?, seq(&self.k)?, seq(&self.v)?);
-        let o = scaled_dot_product_attention(&q, &k, &v, (c as f32).powf(-0.5), None, None)?;
+        let o = AttentionOp::attend_bhsd(
+            &q,
+            &k,
+            &v,
+            (c as f32).powf(-0.5),
+            AttnMask::None,
+            AttnPolicy::dense(),
+        )?;
         let o = conv2d(&o.reshape(&[b, h, w, c])?, &self.o.0, Some(&self.o.1), 1, 0)?;
         Ok(add(x, &o)?)
     }

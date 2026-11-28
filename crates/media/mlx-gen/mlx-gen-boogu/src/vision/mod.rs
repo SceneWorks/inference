@@ -36,10 +36,11 @@
 pub mod preprocess;
 
 use mlx_rs::fast::layer_norm;
-use mlx_rs::ops::{add, concatenate_axis, matmul, multiply, softmax_axis, split};
+use mlx_rs::ops::{add, concatenate_axis, multiply, split};
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::AdaptableLinear;
+use mlx_gen::attention::{AttentionOp, AttnMask};
 use mlx_gen::nn::{gelu_exact, gelu_tanh};
 use mlx_gen::quant::lin;
 use mlx_gen::weights::Weights;
@@ -170,20 +171,21 @@ impl Block {
             )?;
             Ok(r.reshape(&[seq, nh, hd])?.as_dtype(dtype)?)
         };
-        // [seq, nh, hd] → [nh, seq, hd].
-        let q = rope(&q)?.transpose_axes(&[1, 0, 2])?;
-        let k = rope(&k)?.transpose_axes(&[1, 0, 2])?;
-        let v = v.transpose_axes(&[1, 0, 2])?;
+        // [seq, nh, hd] → [1, nh, seq, hd].
+        let q = rope(&q)?
+            .transpose_axes(&[1, 0, 2])?
+            .reshape(&[1, nh, seq, hd])?;
+        let k = rope(&k)?
+            .transpose_axes(&[1, 0, 2])?
+            .reshape(&[1, nh, seq, hd])?;
+        let v = v.transpose_axes(&[1, 0, 2])?.reshape(&[1, nh, seq, hd])?;
 
         let scale = (hd as f32).powf(-0.5);
-        let scores = multiply(
-            &matmul(&q, &k.transpose_axes(&[0, 2, 1])?)?,
-            Array::from_f32(scale),
-        )?; // [nh, seq, seq]
-        let weights = softmax_axis(&scores, -1, true)?; // f32-accumulated softmax
-        let o = matmul(&weights, &v)? // [nh, seq, hd]
-            .transpose_axes(&[1, 0, 2])?
-            .reshape(&[seq, dim])?;
+        let o =
+            AttentionOp::attend_eager_precise_f32_bhsd(&q, &k, &v, scale, AttnMask::None, None)?
+                .reshape(&[nh, seq, hd])?
+                .transpose_axes(&[1, 0, 2])?
+                .reshape(&[seq, dim])?;
         self.proj.forward(&o)
     }
 

@@ -3,7 +3,7 @@ use crate::adapters::Lokr;
 use crate::precision::{attention_edit_bf16, attention_fp32, linear_fp32};
 use gen_core_moss_image::moss_image::{moss_time_features, MossImageConfig};
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear, Adapter};
-use mlx_gen::attention::slice_axis;
+use mlx_gen::attention::{slice_axis, AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Error, Result};
 use mlx_rs::ops::{add, concatenate_axis, divide, multiply, rsqrt, sigmoid, tanh};
@@ -375,9 +375,7 @@ pub(crate) fn attention(
         } else if v.dtype() == Dtype::Float32 {
             attention_fp32(query, &k, &v, scale, cancel)
         } else {
-            Ok(mlx_rs::fast::scaled_dot_product_attention(
-                query, &k, &v, scale, None, None,
-            )?)
+            AttentionOp::attend_bhsd(query, &k, &v, scale, AttnMask::None, AttnPolicy::dense())
         }
     };
     let out = if let Some(video_len) = perturbed_video_len {

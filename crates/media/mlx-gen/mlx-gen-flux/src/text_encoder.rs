@@ -3,12 +3,13 @@
 
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::array::{host_i32, scalar};
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::gelu_tanh;
 use mlx_gen::quant::{quantize_cached as quantize, DEFAULT_GROUP_SIZE};
 use mlx_gen::weights::{join, Weights};
 use mlx_gen::{Error, Result};
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention, ScaledDotProductAttentionMask};
-use mlx_rs::ops::{add, dequantize, matmul, multiply, power, sigmoid, softmax_axis};
+use mlx_rs::fast::layer_norm;
+use mlx_rs::ops::{add, dequantize, multiply, power, sigmoid};
 use mlx_rs::{Array, Dtype};
 
 pub struct FluxTextEncoders {
@@ -267,13 +268,13 @@ impl ClipAttention {
         // CLIP text attention is purely causal (no key-padding term — pads are attended causally),
         // so use the implicit causal mode instead of materializing an `s·s` additive mask host-side
         // each encode (F-040). q_len == k_len here, so the modes are equivalent.
-        let y = scaled_dot_product_attention(
+        let y = AttentionOp::attend_bhsd(
             &q,
             &k,
             &v,
             (64.0_f32).powf(-0.5),
-            ScaledDotProductAttentionMask::Causal,
-            None,
+            AttnMask::Causal,
+            AttnPolicy::dense(),
         )?;
         let y = y.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, s, 768])?;
         self.out.forward(&y)
@@ -731,14 +732,12 @@ impl T5Attention {
         let q = shape_t5(&self.q.forward(&normed)?, self.heads)?;
         let k = shape_t5(&self.k.forward(&normed)?, self.heads)?;
         let v = shape_t5(&self.v.forward(&normed)?, self.heads)?;
-        let scores = matmul(&q, &k.transpose_axes(&[0, 1, 3, 2])?)?;
         // Chroma key-padding mask (epic 3531): additive, broadcast over query/heads. `None` for FLUX.
-        let biased = match mask {
-            Some(m) => add(&add(&scores, bias)?, m)?,
-            None => add(&scores, bias)?,
-        };
-        let weights = softmax_axis(&biased, -1, false)?;
-        let attn = unshape_t5(&matmul(&weights, &v)?)?;
+        // `t5_rms_norm` always promotes to Float32, so `attend_rel_pos_bias_bhsd` (`precise = true`)
+        // is bit-identical to `softmax_axis(..., false)` here.
+        let attn = unshape_t5(&AttentionOp::attend_rel_pos_bias_bhsd(
+            &q, &k, &v, bias, 1.0, mask,
+        )?)?;
         Ok(add(hidden, &self.o.forward(&attn)?)?)
     }
 

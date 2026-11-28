@@ -21,11 +21,12 @@
 //! Wiring into the DiT rides the [`crate::transformer::DitImageInjector`] seam via
 //! [`FluxIpInjector`] (`double_block_ip`); the plain txt2img path is untouched.
 
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::ops::multiply;
 use mlx_rs::Array;
 
 use mlx_gen::adapters::AdaptableLinear;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 
@@ -157,8 +158,14 @@ impl FluxIpAdapter {
         let k = to_heads(k_proj.forward(tokens)?)?;
         let v = to_heads(v_proj.forward(tokens)?)?;
         // ip_query has no positional rope (the image tokens carry no spatial position).
-        let o =
-            scaled_dot_product_attention(img_q, &k, &v, (HEAD_DIM as f32).powf(-0.5), None, None)?;
+        let o = AttentionOp::attend_bhsd(
+            img_q,
+            &k,
+            &v,
+            (HEAD_DIM as f32).powf(-0.5),
+            AttnMask::None,
+            AttnPolicy::dense(),
+        )?;
         let o = o
             .transpose_axes(&[0, 2, 1, 3])? // [B, img_seq, HEADS, HEAD_DIM]
             .reshape(&[b, -1, HEADS * HEAD_DIM])?; // [B, img_seq, 3072]

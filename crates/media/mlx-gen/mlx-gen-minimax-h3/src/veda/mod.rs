@@ -7,7 +7,10 @@ mod device_gate;
 pub mod metal;
 use crate::denoise::PackedLayout;
 use contract::{Budget, Bundle, Layout, Plan, TileShape, TILE};
-use mlx_gen::attention::{sdpa_bounded_bhsd, slice_axis, BoundedAttention};
+use mlx_gen::attention::{
+    sdpa_bounded_bhsd, slice_axis, AttentionOp, AttnMask, AttnPolicy, AttnSparseMode,
+    BoundedAttention,
+};
 use mlx_gen::gen_core::{VedaBudget, VedaExecutionReport, VedaRequest};
 use mlx_gen::{Error, Result};
 use mlx_rs::{
@@ -314,7 +317,10 @@ impl VedaRuntime {
             }
         }
     }
-    pub fn attention(
+    /// Attempt sparse Veda execution for `(layer, step)`. Returns `Ok(Some(out))` on sparse hit,
+    /// or `Ok(None)` when dense fallback should run (already failed, full-attention layer/step, or
+    /// sparse execution error with latched fallback + dense counters recorded).
+    pub(crate) fn try_sparse(
         &self,
         layer: usize,
         step: usize,
@@ -322,21 +328,14 @@ impl VedaRuntime {
         k: &Array,
         v: &Array,
         bounded: BoundedAttention<'_>,
-    ) -> Result<Array> {
+    ) -> Result<Option<Array>> {
         #[cfg(test)]
         self.calls
             .borrow_mut()
             .push((layer, step, self.request.clone()));
         if *self.failed.borrow() || self.request.full_attention(layer, step) {
             self.record_dense(q);
-            return sdpa_bounded_bhsd(
-                q,
-                k,
-                v,
-                1.0 / (self.bundle.dim as f32).sqrt(),
-                None,
-                bounded,
-            );
+            return Ok(None);
         }
         let result = self.execute(layer, q, k, v, bounded);
         match result {
@@ -345,7 +344,7 @@ impl VedaRuntime {
                 let mut report = self.report.borrow_mut();
                 report.sparse_calls += 1;
                 report.kernel = Some(kernel.into());
-                Ok(out)
+                Ok(Some(out))
             }
             Err(e) => {
                 *self.failed.borrow_mut() = true;
@@ -355,16 +354,33 @@ impl VedaRuntime {
                 ));
                 drop(r);
                 self.record_dense(q);
-                sdpa_bounded_bhsd(
-                    q,
-                    k,
-                    v,
-                    1.0 / (self.bundle.dim as f32).sqrt(),
-                    None,
-                    bounded,
-                )
+                Ok(None)
             }
         }
+    }
+
+    pub fn attention(
+        &self,
+        layer: usize,
+        step: usize,
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        bounded: BoundedAttention<'_>,
+    ) -> Result<Array> {
+        let policy = AttnPolicy::dense()
+            .with_plan(bounded.plan)
+            .with_chunk_axis(bounded.axis)
+            .with_sparse(AttnSparseMode::Veda);
+        AttentionOp::attend_sparse(
+            q,
+            k,
+            v,
+            1.0 / (self.bundle.dim as f32).sqrt(),
+            AttnMask::None,
+            policy,
+            |q, k, v, _scale| self.try_sparse(layer, step, q, k, v, bounded),
+        )
     }
     fn record_dense(&self, q: &Array) {
         let mut r = self.report.borrow_mut();

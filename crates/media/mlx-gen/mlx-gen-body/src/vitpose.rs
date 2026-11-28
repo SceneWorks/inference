@@ -9,7 +9,7 @@
 //! and ReLU → 1 × 1 conv) or the simple one (ReLU → ×4 bilinear → 3 × 3 conv) → COCO heatmaps.
 //! Weight keys are the HF checkpoint's own (`backbone.*`, `head.*`).
 
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::ops::indexing::IndexOp;
 use mlx_rs::ops::{add, concatenate_axis, conv_transpose2d, maximum, multiply};
 use mlx_rs::Array;
@@ -17,6 +17,7 @@ use mlx_rs::Array;
 use gen_core_train::body::{VitPoseConfig, VitPoseWarp, IMAGENET_MEAN, IMAGENET_STD};
 
 use super::{bn_fold, conv_ohwi, normalize, resample_nhwc, w32, AxisMatrix};
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::{conv2d, gelu_exact, linear};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
@@ -149,7 +150,14 @@ impl VitPose {
         let q = to_heads(linear(&h, &l.q.0, &l.q.1)?)?;
         let k = to_heads(linear(&h, &l.k.0, &l.k.1)?)?;
         let v = to_heads(linear(&h, &l.v.0, &l.v.1)?)?;
-        let a = scaled_dot_product_attention(&q, &k, &v, (hd as f32).powf(-0.5), None, None)?;
+        let a = AttentionOp::attend_bhsd(
+            &q,
+            &k,
+            &v,
+            (hd as f32).powf(-0.5),
+            AttnMask::None,
+            AttnPolicy::dense(),
+        )?;
         let a = a
             .transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[b, n, heads * hd])?;

@@ -18,10 +18,11 @@
 //! can quantize them Q4/Q8 at load.
 
 use mlx_rs::fast::rms_norm;
-use mlx_rs::ops::{add, concatenate_axis, matmul, multiply, softmax_axis, split, split_sections};
+use mlx_rs::ops::{add, concatenate_axis, matmul, multiply, split, split_sections};
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::AdaptableLinear;
+use mlx_gen::attention::{AttentionOp, AttnMask};
 use mlx_gen::nn::silu;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
@@ -362,21 +363,21 @@ impl Qwen25VlText {
         let q = Self::apply_mrope(&q, cos, sin)?;
         let k = Self::apply_mrope(&k, cos, sin)?;
 
-        let groups = nh / nkv;
         let q = q.transpose_axes(&[0, 2, 1, 3])?; // [B,H,L,D]
-        let k = mlx_gen::nn::repeat_kv(&k, groups)?.transpose_axes(&[0, 2, 1, 3])?;
-        let v = mlx_gen::nn::repeat_kv(&v, groups)?.transpose_axes(&[0, 2, 1, 3])?;
+        let k = k.transpose_axes(&[0, 2, 1, 3])?; // [B,H_kv,L,D]
+        let v = v.transpose_axes(&[0, 2, 1, 3])?; // [B,H_kv,L,D]
 
         let scale = (hd as f32).powf(-0.5);
-        let scores = multiply(
-            &matmul(&q, &k.transpose_axes(&[0, 1, 3, 2])?)?,
-            Array::from_f32(scale),
-        )?;
-        let scores = add(&scores, mask)?;
-        let weights = softmax_axis(&scores, -1, true)?; // f32 accumulation
-        let out = matmul(&weights, &v)?
-            .transpose_axes(&[0, 2, 1, 3])?
-            .reshape(&[b, s, nh * hd])?;
+        let out = AttentionOp::attend_eager_precise_f32_bhsd(
+            &q,
+            &k,
+            &v,
+            scale,
+            AttnMask::Additive(mask),
+            None,
+        )?
+        .transpose_axes(&[0, 2, 1, 3])?
+        .reshape(&[b, s, nh * hd])?;
         a.o.forward(&out)
     }
 

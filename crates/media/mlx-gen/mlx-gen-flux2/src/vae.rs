@@ -9,12 +9,12 @@
 //! entirely in NHWC, f32 (the VAE is small; f32 dodges the bf16-GEMM bug in the mid attention and
 //! is the quality target).
 
-use mlx_rs::fast::scaled_dot_product_attention;
 use mlx_rs::ops::{add, multiply, pad, sqrt};
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::array::scalar;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::{conv2d, group_norm, linear, silu, upsample_nearest};
 use mlx_gen::vae_tiling::{tiled_conv2d_3x3_nhwc, GlobalGroupNorm};
 use mlx_gen::weights::Weights;
@@ -392,7 +392,7 @@ impl VaeAttention {
         let k = to_seq(project(&self.k, &y)?)?;
         let v = to_seq(project(&self.v, &y)?)?;
         let scale = (c as f32).powf(-0.5);
-        let o = scaled_dot_product_attention(&q, &k, &v, scale, None, None)?;
+        let o = AttentionOp::attend_bhsd(&q, &k, &v, scale, AttnMask::None, AttnPolicy::dense())?;
         let o = project(&self.o, &o.reshape(&[b, h, w_, c])?)?;
         Ok(add(x, &o)?)
     }
