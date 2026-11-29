@@ -66,9 +66,6 @@ def proof(package: str, fqn: str, target: str = "integration") -> str:
 KOLORS = Pin("SceneWorks/kolors-mlx", "aadbd49f53b66a33ef1be09384eac409cbc44061", "bf16",
              files=("model_index.json", "unet/config.json", "vae/config.json", "text_encoder/config.json",
                     "tokenizer/tokenizer.json"))
-LENS = Pin("SceneWorks/Lens", "5c5521d4417a3cae55816929ece69319d1e7712a",
-           files=("model_index.json", "transformer/lens_bf16.safetensors", "text_encoder/config.json",
-                  "tokenizer/tokenizer.json", "vae/config.json"))
 SDXL = Pin("stabilityai/stable-diffusion-xl-base-1.0", "462165984030d82259a11f4367a4eed129e94a7b",
            files=("model_index.json", "unet/config.json", "vae/config.json", "text_encoder/config.json",
                   "text_encoder_2/config.json", "tokenizer/vocab.json", "tokenizer/merges.txt"))
@@ -77,12 +74,6 @@ Z_IMAGE = Pin("Tongyi-MAI/Z-Image-Turbo", "f332072aa78be7aecdf3ee76d5c247082da56
                      "tokenizer/tokenizer.json", "vae/config.json"))
 # The SceneWorks tier root holds only the transformer; its text encoder and VAE are staged from the
 # shared components mirror (the Candle bounded Mage proof's exact pins).
-MAGE_BASE = Pin("SceneWorks/Mage-Flow-Base", "d642341926fcdb450c17c8fbda03759e8f731c9b", "bf16",
-                files=("transformer/config.json", "transformer/diffusion_pytorch_model.safetensors"))
-MAGE_TEXT_ENCODER = Pin("SceneWorks/Mage-Flow-Components-mlx", "c936de2a107ee8d0869137e73943f6414f23adaa",
-                        "bf16/text_encoder", files=("config.json", "tokenizer.json", "model.safetensors"))
-MAGE_VAE = Pin("SceneWorks/Mage-Flow-Components-mlx", "c936de2a107ee8d0869137e73943f6414f23adaa", "bf16/vae",
-               files=("config.json", "diffusion_pytorch_model.safetensors"))
 LTX = Pin("SceneWorks/ltx-2.3-mlx", "254989c3ca7ee691187647f350b112c0c448789d", "q8", files=("config.json",))
 LTX_GEMMA = Pin("SceneWorks/ltx-2.3-mlx", "254989c3ca7ee691187647f350b112c0c448789d", "gemma",
                 files=("config.json", "tokenizer.json"))
@@ -113,11 +104,8 @@ MOSS_SHARED = Pin("OpenMOSS-Team/MOSS-Image-SFT", "fc5de0d56fc910cbca6f6625a70f5
 # Exact registered identities (`package/target/fqn`) -> {environment variable: pinned snapshot}.
 MLX_TRAINING_PROOFS: dict[str, dict[str, Pin]] = {
     proof("mlx-gen-kolors", "trainer_e2e::kolors_trainer_emits_preview_samples"): {"KOLORS_SNAPSHOT": KOLORS},
-    proof("mlx-gen-lens", "trainer_e2e::lens_trainer_emits_preview_samples"): {"LENS_SNAPSHOT": LENS},
     proof("mlx-gen-sdxl", "trainer_e2e::sdxl_trainer_emits_preview_samples"): {"SDXL_SNAPSHOT": SDXL},
     proof("mlx-gen-z-image", "trainer_e2e::z_image_trainer_emits_preview_samples"): {"ZIMAGE_SNAPSHOT": Z_IMAGE},
-    proof("mlx-gen-mage", "trainer_e2e::mage_trainer_emits_preview_samples"): {
-        "MAGE_BASE_SNAPSHOT": MAGE_BASE, "MAGE_TEXT_ENCODER_DIR": MAGE_TEXT_ENCODER, "MAGE_VAE_DIR": MAGE_VAE},
     proof("mlx-gen-ltx", "trainer_e2e::ltx_trainer_emits_preview_samples"): {
         "LTX_BASE_DIR": LTX, "LTX_GEMMA_DIR": LTX_GEMMA},
     proof("mlx-gen-wan", "trainer_e2e::wan_ti2v_5b_trainer_emits_preview_samples"): {
@@ -136,7 +124,7 @@ MLX_TRAINING_PROOFS: dict[str, dict[str, Pin]] = {
 # Repositories reported by a failure inventory beside the pinned ones: plausible alternative homes
 # of the same weights (upstream vs SceneWorks re-host, raw vs MLX-converted), so one failed dispatch
 # shows every candidate the Mac holds.
-INVENTORY_ALSO = ("microsoft/Mage-Flow-Base", "Kwai-Kolors/Kolors-diffusers", "SceneWorks/Lens-Turbo", "stabilityai/stable-diffusion-3.5-medium", "SceneWorks/z-image-turbo-mlx", "SceneWorks/krea-2-turbo-mlx",
+INVENTORY_ALSO = ("Kwai-Kolors/Kolors-diffusers", "stabilityai/stable-diffusion-3.5-medium", "SceneWorks/z-image-turbo-mlx", "SceneWorks/krea-2-turbo-mlx",
                   "Wan-AI/Wan2.2-TI2V-5B-Diffusers", "SceneWorks/qwen-image-2-1-mlx")
 
 

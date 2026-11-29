@@ -95,7 +95,6 @@
 //! | id(s) | why |
 //! | --- | --- |
 //! | `ltx_2_5_distilled` | the product ships the distinct August 11, 2026 LTX-2.x agreement plus Apache-2.0 and the Gemma Prohibited Use Policy; the shared component table only models the older LTX-2.3/Gemma-3 terms and must not be reused |
-//! | the six `mage_flow*` generators | every `microsoft/Mage-Flow*` repository 404s and the Qwen3-VL-4B tower bundled in each `text_encoder/` could not be named, so neither the DiT, the VAE nor the encoder has a row |
 //! | `fancyfeast/llama-joycaption-beta-one-hf-llava` | one snapshot carries the whole captioner, and its only declaration is second-hand (`release/real-weight-models.toml`) |
 //! | `clip_vit_l14`, `clip_vit_l14_text` | both read one `openai/clip-vit-large-patch14` snapshot, whose card declares nothing |
 
@@ -140,22 +139,6 @@ pub const PROVIDER_COMPONENTS: &[ProviderComponents] = &[
     ProviderComponents {
         provider_id: "bernini_renderer",
         components: &["bernini_diffusers", "umt5_xxl", "wan2_2_t2v_a14b"],
-    },
-    // --- boogu ------------------------------------------------------------------------------
-    // Three snapshots, one architecture. The bundled Qwen3-VL-8B condition encoder and the
-    // "FLUX.1 VAE" the README never resolves to dev or schnell are both pinned holes, so only the
-    // DiT repositories are listed.
-    ProviderComponents {
-        provider_id: "boogu_image",
-        components: &["boogu_image_0_1_base"],
-    },
-    ProviderComponents {
-        provider_id: "boogu_image_edit",
-        components: &["boogu_image_0_1_edit"],
-    },
-    ProviderComponents {
-        provider_id: "boogu_image_turbo",
-        components: &["boogu_image_0_1_turbo"],
     },
     // --- chroma -----------------------------------------------------------------------------
     // Each repository's own `vae/` rides its row; the T5-XXL inside its `text_encoder/` is keyed
@@ -334,20 +317,6 @@ pub const PROVIDER_COMPONENTS: &[ProviderComponents] = &[
     ProviderComponents {
         provider_id: "krea_2_turbo_edit",
         components: &["krea_2_turbo", "qwen_image"],
-    },
-    // --- lens -------------------------------------------------------------------------------
-    // `SceneWorks/Lens` assigns three licences across three directories: the `text_encoder/` is
-    // `openai/gpt-oss-20b` and the `vae/` is the FLUX.2-dev codec that repository's own README
-    // attributes. The `transformer/` half has no row — both `microsoft/Lens` and
-    // `microsoft/Lens-Turbo` 404, so its MIT survives only second-hand. Both ids share the encoder
-    // and the VAE.
-    ProviderComponents {
-        provider_id: "lens",
-        components: &["gpt_oss_20b", "flux2_dev"],
-    },
-    ProviderComponents {
-        provider_id: "lens_turbo",
-        components: &["gpt_oss_20b", "flux2_dev"],
     },
     // --- ltx --------------------------------------------------------------------------------
     // One bundled `Lightricks/LTX-2.3` file carries the AV DiT, both VAEs, the vocoder and the
@@ -641,12 +610,6 @@ mod tests {
     };
     use std::collections::BTreeSet;
 
-    /// The reason string shared by the six `microsoft/Mage-Flow*` ids, so the six cannot drift into
-    /// six slightly different explanations of one finding.
-    const MAGE_FLOW_REASON: &str = "every component is a NOT FOUND / UNDETERMINED hole — all six \
-                                    `microsoft/Mage-Flow*` repositories 404 and the Qwen3-VL-4B \
-                                    tower bundled in each `text_encoder/` could not be named";
-
     /// The registered Candle provider ids whose components are **all** pinned holes in the shared
     /// table, with the reason — so they have no [`PROVIDER_COMPONENTS`] row and a consumer reading
     /// this surface gets an empty licence disclosure for them.
@@ -675,12 +638,6 @@ mod tests {
             "ltx_2_5_distilled",
             "DISTINCT TERMS — product license surface is authoritative; shared table has only the older LTX-2.3/Gemma-3 rows",
         ),
-        ("mage_flow", MAGE_FLOW_REASON),
-        ("mage_flow_base", MAGE_FLOW_REASON),
-        ("mage_flow_turbo", MAGE_FLOW_REASON),
-        ("mage_flow_edit", MAGE_FLOW_REASON),
-        ("mage_flow_edit_base", MAGE_FLOW_REASON),
-        ("mage_flow_edit_turbo", MAGE_FLOW_REASON),
         // The captioner id *is* its upstream repository id, and the only declaration anywhere is
         // this repository's own `release/real-weight-models.toml`.
         (
@@ -755,7 +712,7 @@ mod tests {
     /// failing.
     #[test]
     fn mapping_is_sorted_and_every_key_resolves() {
-        assert_eq!(PROVIDER_COMPONENTS.len(), 83);
+        assert_eq!(PROVIDER_COMPONENTS.len(), 78);
         let ids: Vec<&str> = PROVIDER_COMPONENTS.iter().map(|p| p.provider_id).collect();
         let mut sorted = ids.clone();
         sorted.sort_unstable();
@@ -787,8 +744,8 @@ mod tests {
         let registered = registered_ids();
         assert_eq!(
             registered.len(),
-            93,
-            "93 distinct Candle provider ids: 86 generators (including SW-6982 bespoke & Qwen Edit \
+            82,
+            "82 distinct Candle provider ids: 75 generators (including SW-6982 bespoke & Qwen Edit \
              registrations) + 20 trainers (16 also generator ids) + 1 captioner + 2 embedders + \
              1 transform (iris_3b_restore)"
         );
@@ -799,7 +756,7 @@ mod tests {
             .map(|(id, _)| *id)
             .collect();
         assert_eq!(holes.len(), IDS_WITHOUT_A_RESOLVABLE_COMPONENT.len());
-        assert_eq!(holes.len(), 10);
+        assert_eq!(holes.len(), 4);
         assert_eq!(mapped.len() + holes.len(), registered.len());
 
         for id in &registered {
@@ -848,15 +805,6 @@ mod tests {
             (
                 "anima_turbo",
                 &["anima_qwen3_0_6b_text_encoder", "anima_qwen_image_vae"],
-            ),
-            ("boogu_image", &["boogu_qwen3_vl_8b", "boogu_flux1_vae"]),
-            (
-                "boogu_image_edit",
-                &["boogu_qwen3_vl_8b", "boogu_flux1_vae"],
-            ),
-            (
-                "boogu_image_turbo",
-                &["boogu_qwen3_vl_8b", "boogu_flux1_vae"],
             ),
             ("flux1_dev", &["clip_vit_large_patch14"]),
             ("flux1_dev_control", &["clip_vit_large_patch14"]),
@@ -915,13 +863,6 @@ mod tests {
             ("krea_2_turbo", &["krea_qwen3_vl_4b"]),
             ("krea_2_turbo_control", &["krea_qwen3_vl_4b"]),
             ("krea_2_turbo_edit", &["krea_qwen3_vl_4b"]),
-            // Convention on the two Lens ids: each names **its own** deleted upstream plus the
-            // shared `lens_transformer` key, because both load an in-snapshot `transformer/`
-            // (`candle-gen-lens/src/lib.rs` `component_vb("transformer", …)` on either route) whose
-            // MIT survives only second-hand. Listing the shared key on one id and not the other
-            // would make the two disclosures differ for identical evidence.
-            ("lens", &["microsoft_lens", "lens_transformer"]),
-            ("lens_turbo", &["microsoft_lens_turbo", "lens_transformer"]),
             (
                 "pulid_flux",
                 &[
@@ -962,7 +903,7 @@ mod tests {
             ("z_image_turbo_control", &["z_image_qwen3_text_encoder"]),
         ];
 
-        assert_eq!(INCOMPLETE.len(), 50);
+        assert_eq!(INCOMPLETE.len(), 45);
         let mapped: BTreeSet<&str> = PROVIDER_COMPONENTS.iter().map(|p| p.provider_id).collect();
         for (id, missing) in INCOMPLETE {
             assert!(
@@ -1069,6 +1010,11 @@ mod tests {
             .flat_map(|p| p.components.iter().copied())
             .collect();
         let pinned_elsewhere: BTreeSet<&str> = BTreeSet::from([
+            // Historical checkpoint attribution remains available after provider retirement.
+            "boogu_image_0_1_base",
+            "boogu_image_0_1_edit",
+            "boogu_image_0_1_turbo",
+            "gpt_oss_20b",
             // MLX-registered generator ids with no Candle sibling.
             "flux2_klein_9b_kv",
             "krea_realtime_video",
@@ -1123,12 +1069,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("{id} is not mapped"));
             provider_terms(provider, MEDIA_COMPONENT_LICENSES, LICENSE_FAMILIES)
         };
-
-        // `lens` looks like a Microsoft model and its headline transformer has no row at all; the
-        // non-commercial term it names comes from the FLUX.2-dev VAE its `vae/` resolves to.
-        let lens = terms("lens");
-        assert!(lens.contains(&LicenseTerm::NonCommercialWeights));
-        assert!(lens.contains(&LicenseTerm::GatedAccess));
 
         // `ltx_2_3_distilled` reaches a gated checkpoint even though `Lightricks/LTX-2.3` is not
         // gated: the Gemma text encoder it requires is, and gating rides the component row.

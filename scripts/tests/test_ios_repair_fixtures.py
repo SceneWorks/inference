@@ -79,42 +79,6 @@ class SparseFixtureFormat(unittest.TestCase):
                 validate(root / 'even/model.safetensors')
 
 
-class LensSparseGrowth(unittest.TestCase):
-    """Compile the exact writer; inspect bounded headers, never the sparse payload."""
-    def run_writer(self, root, mutation=False):
-        text = (ROOT / 'crates/media/mlx-gen/mlx-gen-lens/src/registry.rs').read_text(encoding='utf-8')
-        start = text.index('    fn write_sparse_footprint_shard(')
-        body = text[start:text.index('    fn fixture_disk_bytes(', start)]
-        if mutation:
-            body = body.replace('file.set_len(total)', 'file.set_len(total + 1)')
-        source = root / 'lens.rs'
-        source.write_text(body + '\nfn main() { let args: Vec<_> = std::env::args().collect(); '
-                          'write_sparse_footprint_shard(std::path::Path::new(&args[1]), args[2].parse().unwrap()); }',
-                          encoding='utf-8')
-        result = subprocess.run(['nice', '-n', '10', str(Path.home() / '.cargo/bin/rustc'),
-                                 '--edition', '2021', '-C', 'debuginfo=0', str(source), '-o', str(root / 'lens')],
-                                capture_output=True, text=True, encoding='utf-8')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        path = root / 'model.safetensors'
-        for size in [1024, 1025, 16385, 32_287_416_586]:
-            result = subprocess.run([str(root / 'lens'), str(path), str(size)], capture_output=True, text=True, encoding='utf-8')
-            self.assertEqual(result.returncode, 0, result.stderr)
-            if mutation:
-                with self.assertRaisesRegex(ValueError, 'unaccounted payload'):
-                    validate(path, dense_witness=False)
-            else:
-                self.assertEqual(path.stat().st_size, size)
-                validate(path, dense_witness=False)
-
-    def test_actual_writer_rewrites_small_odd_page_and_larger_than_calibration_extents(self):
-        with tempfile.TemporaryDirectory() as temp:
-            self.run_writer(Path(temp))
-
-    def test_compiling_unrewritten_growth_mutation_is_rejected(self):
-        with tempfile.TemporaryDirectory() as temp:
-            self.run_writer(Path(temp), mutation=True)
-
-
 def rust_function(text, name):
     start = text.index('fn ' + name + '(')
     opening = text.index('{', start)

@@ -91,14 +91,13 @@ class ComparisonContract(unittest.TestCase):
             lines += [f'COHORT_UPDATE_START attempted_update={i}', f'COHORT_UPDATE_COMMITTED optimizer_updates={i}']
         return value, '\n'.join(lines) + '\n'
 
-    def test_exact_seventeen_plans_and_350_proposed_sourcebook_updates(self):
-        self.assertEqual(len(self.cases), 17)
+    def test_exact_fifteen_plans_and_306_sourcebook_updates(self):
+        self.assertEqual(len(self.cases), 15)
         plans = [comparison.spec(r) for r in self.cases.values()]
-        self.assertEqual(sum(x['max_physical_updates'] for x in plans), 350)
-        self.assertEqual(350 + (16 + 22 + 10 + 8 + 8), 414)
+        self.assertEqual(sum(x['max_physical_updates'] for x in plans), 306)
         self.assertFalse(any('minus-reference-owner' in p['stages'] for p in plans))
         self.assertEqual(comparison.spec(self.cases['iris-depth'])['stages'], ['legacy', 'current'])
-        self.assertNotIn('minus-e3', comparison.spec(self.cases['lens'])['stages'])
+        self.assertNotIn('minus-e3', comparison.spec(self.cases['ltx_2_3'])['stages'])
         self.assertNotIn('plus-streaming', comparison.spec(self.cases['z_image_turbo'])['stages'])
 
     def test_failed_case_recovery_budgets_and_strict_owner_cadences(self):
@@ -137,8 +136,6 @@ class ComparisonContract(unittest.TestCase):
         self.assertTrue(depth['applicability']['streaming_candidate'])
         self.assertEqual(depth['deferred_applicable_stages'],['plus-streaming'])
         with self.assertRaises(ValueError):self.row('iris-depth','plus-streaming')
-        # Proposed maxima describe counts; they do not authorize family exceptions.
-        self.assertEqual(350 + 64,414)
 
     def test_flux_fixed_64_edit_workload_rebinds_plan_and_initial_input_witnesses(self):
         base,request=self.request('flux3')

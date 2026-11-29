@@ -38,10 +38,10 @@ use mlx_gen::gen_core::{
     GenerationOutput, GenerationRequest, Generator, KeyframeRef, LoadSpec, Modality,
     ModelDescriptor, Precision, Progress, Quant, StepSupport, WeightsSource,
 };
+use mlx_gen::qwen3_vl::VisionTower;
 use mlx_gen::runtime::AdapterSpec;
 use mlx_gen::weights::Weights;
 use mlx_gen::{default_seed, Error, Result};
-use mlx_gen_boogu::vision::VisionTower;
 
 use crate::audio_config::{MiniMaxH3AudioVaeConfig, AUDIO_OUTPUT_CHANNELS, AUDIO_SAMPLE_RATE};
 use crate::audio_vae::MiniMaxH3AudioVae;

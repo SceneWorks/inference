@@ -57,11 +57,8 @@ WINDOWS_HUB_LOCK = (
 WINDOWS_SCAIL_HUB_LOCK = (
     ".github/requirements/real-weights-huggingface-hub-windows-x64-py314.txt"
 )
-WINDOWS_MAGE_LOCK = (
-    ".github/requirements/real-weights-mage-verify-windows-x64-py312.txt"
-)
-MACOS_MAGE_LOCK = (
-    "crates/media/mlx-gen/_vendor/mage_flow/requirements-oracles.txt"
+MACOS_H3_IMAGE_REFERENCE_LOCK = (
+    "tests/fixtures/reference-python/requirements-oracles.txt"
 )
 # sc-19387: the dispatch-only YuE CUDA lane, in its own file because `real-weights.yml` is at
 # GitHub's 500 KB workflow-size limit, and the lock that decodes YuE's upstream ICL reference clip.
@@ -105,9 +102,8 @@ APPROVED_REAL_WEIGHT_LOCKS = {
     MACOS_HUB_LOCK,
     WINDOWS_HUB_LOCK,
     WINDOWS_SCAIL_HUB_LOCK,
-    WINDOWS_MAGE_LOCK,
     WINDOWS_SENSENOVA_LOCK,
-    MACOS_MAGE_LOCK,
+    MACOS_H3_IMAGE_REFERENCE_LOCK,
 }
 HUB_LOCK_PACKAGES = {
     "annotated-doc",
@@ -531,12 +527,9 @@ def real_weight_macos_interpreter_errors(workflow: str) -> list[str]:
     # lookbehind drops `actions/setup-python`, `${{ runner.temp }}/python-bin` and `"$python_path"`
     # (paths and variables, not command words); the lookahead drops `python_path=`.
     interpreter = re.compile(r"(?<![\w./$\"'-])(python[0-9.]*)(?![\w-])")
-    # Two mentions in the Mage oracle job are legitimately not `python3.12`, and both are pinned by
-    # construction rather than by PATH luck:
-    #   * `uv python install 3.12.10` — a uv SUBCOMMAND, not an interpreter.
-    #   * the `$RUNNER_TEMP/mage-reference` venv, created by and running the interpreter that step
-    #     installed and prepended to $GITHUB_PATH.
-    exempt = re.compile(r"\buv python\b|mage-reference")
+    # In this check, uv's "python" subcommand is the only bare token that is legitimate.
+    # An absolute virtual-environment interpreter path is already excluded by the lookbehind.
+    uv_subcommand = re.compile(r"\buv python\b")
     for job, lines in workflow_job_bodies(workflow).items():
         runs_on = next((line for line in lines if line.startswith("    runs-on:")), "")
         if "macOS" not in runs_on:
@@ -546,8 +539,7 @@ def real_weight_macos_interpreter_errors(workflow: str) -> list[str]:
             # prose that names bare `python3`. Cutting at `#` can truncate a quoted string, which
             # costs a false negative, the right way round for a gate that blocks a merge.
             command = line.split("#", 1)[0]
-            if exempt.search(command):
-                continue
+            command = uv_subcommand.sub("", command)
             for found in interpreter.finditer(command):
                 name = found.group(1)
                 if name != MACOS_INTERPRETER:
@@ -855,10 +847,8 @@ def real_weight_pip_policy_errors(workflow: str) -> list[str]:
             continue
 
         expected_lock = None
-        if "mage-reference/bin/python" in command:
-            expected_lock = MACOS_MAGE_LOCK
-        elif "mage-oracle-verify" in command:
-            expected_lock = WINDOWS_MAGE_LOCK
+        if "h3-image-reference/bin/python" in command:
+            expected_lock = MACOS_H3_IMAGE_REFERENCE_LOCK
         elif f"{MACOS_INTERPRETER} -m pip" in command:
             expected_lock = MACOS_HUB_LOCK
         elif f"{WINDOWS_INTERPRETER} -m pip" in command:
@@ -922,7 +912,8 @@ def real_weight_pip_policy_errors(workflow: str) -> list[str]:
         # SW-7186 adds SenseNova provisioning on the secondary MLX runner.
         # 54 since SW-7213 downloads missing snapshots in `starvector-terminal-mlx`, `ios-prequant`
         # and the MLX Iris quant proof setup.
-        MACOS_HUB_LOCK: 54,
+        # SW-7301 removes the retired Mage materialization lane.
+        MACOS_HUB_LOCK: 53,
         # 21 since SW-7089 added the dispatch-only `candle-minimax-h3-image` job;
         # 22 since SW-7099 added the dispatch-only `candle-minimax-h3-image-pe` job;
         # 20 since sc-24214 added the dispatch-only `candle-supra2` job;
@@ -949,11 +940,8 @@ def real_weight_pip_policy_errors(workflow: str) -> list[str]:
         WINDOWS_HUB_LOCK: 32,
         # `candle-scail2-shared` is the only lane on the py314 Windows lock.
         WINDOWS_SCAIL_HUB_LOCK: 1,
-        WINDOWS_MAGE_LOCK: 1,
         WINDOWS_SENSENOVA_LOCK: 1,
-        # 2 since SW-7089's MiniMax-H3-Image diffusers reference (now the cached
-        # `minimax-h3-image-reference` job) is produced in the same reviewed Mage reference environment.
-        MACOS_MAGE_LOCK: 2,
+        MACOS_H3_IMAGE_REFERENCE_LOCK: 1,
     }
     actual_lock_counts = {lock: locks_seen.count(lock) for lock in set(locks_seen)}
     if actual_lock_counts != expected_lock_counts:
@@ -1711,10 +1699,11 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         # for the acceptance-only profile; 54 / 33 after SW-7213 made StarVector, iOS prequant,
         # the decode benchmark and the Iris quant proof setup download missing snapshots; 54 / 32
         # since the decode benchmark moved to its own workflow and stages through the pinned-Hub stager.
-        self.assertEqual(workflow.count(MACOS_HUB_LOCK), 54)
+        # SW-7301 removes one macOS Hub install and the separate Mage oracle install.
+        self.assertEqual(workflow.count(MACOS_HUB_LOCK), 53)
         self.assertEqual(workflow.count(WINDOWS_HUB_LOCK), 32)
         self.assertEqual(workflow.count(WINDOWS_SCAIL_HUB_LOCK), 1)
-        self.assertEqual(workflow.count(WINDOWS_MAGE_LOCK), 1)
+        self.assertEqual(workflow.count(MACOS_H3_IMAGE_REFERENCE_LOCK), 1)
         self.assertEqual(workflow.count(WINDOWS_SENSENOVA_LOCK), 1)
         wrong_cuda_index = workflow.replace(WINDOWS_SENSENOVA_UV_INSTALL, WINDOWS_SENSENOVA_UV_INSTALL.replace("cu130", "cu129"))
         self.assertTrue(any("invalid reviewed SenseNova CUDA wheel install" in error
@@ -2019,21 +2008,21 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         for mutation, mutated_workflow in mutations.items():
             with self.subTest(mutation=mutation):
                 self.assertTrue(real_weight_macos_interpreter_errors(mutated_workflow))
-        # The `uv python` / `mage-reference` exemptions are line-scoped, not job-scoped: the Mage
-        # oracle job carries both, and a bare `python3` on one of its OTHER lines must still fail.
-        # Without this, widening an exemption to the job would silently unguard eight steps.
-        mage_regression = workflow.replace(
-            f"PYTHONPATH=\"$RUNNER_TEMP/huggingface-hub\" {MACOS_INTERPRETER} "
-            "scripts/release/ensure_model_snapshot.py --model z-image-turbo",
-            'PYTHONPATH="$RUNNER_TEMP/huggingface-hub" python3 '
-            "scripts/release/ensure_model_snapshot.py --model z-image-turbo",
-            1,
+        # H3 uses a reviewed virtual environment for the oracle, but its snapshot resolver
+        # must still name the reviewed interpreter explicitly.
+        materialize = (
+            f'PYTHONPATH="$RUNNER_TEMP/huggingface-hub" {MACOS_INTERPRETER} '
+            'scripts/release/ensure_model_snapshot.py --model minimax-h3-image '
+            '--snapshot "$MINIMAX_H3_IMAGE_SNAPSHOT" && break'
         )
-        self.assertNotEqual(mage_regression, workflow)
+        h3_regression = workflow.replace(
+            materialize, materialize.replace(MACOS_INTERPRETER, "python3"), 1
+        )
+        self.assertNotEqual(h3_regression, workflow)
         self.assertTrue(
             any(
-                error.startswith("mlx-media:")
-                for error in real_weight_macos_interpreter_errors(mage_regression)
+                error.startswith("minimax-h3-image-reference:")
+                for error in real_weight_macos_interpreter_errors(h3_regression)
             )
         )
 
@@ -2114,12 +2103,6 @@ class CiWorkflowPolicyTests(unittest.TestCase):
             ),
             HUB_LOCK_PACKAGES | {"colorama"},
         )
-        mage = validate_binary_hashed_lock(
-            (REAL_WEIGHT_REQUIREMENTS / Path(WINDOWS_MAGE_LOCK).name).read_text(
-                encoding="utf-8"
-            ),
-            {"numpy", "safetensors"},
-        )
         validate_binary_hashed_lock(
             (REAL_WEIGHT_REQUIREMENTS / Path(WINDOWS_YUE_LOCK).name).read_text(
                 encoding="utf-8"
@@ -2139,6 +2122,13 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn("--platform win_amd64 --python-version 3.14", scail_lock)
         self.assertIn("--implementation cp --abi cp314", scail_lock)
+
+        lock = (WORKFLOW.parents[2] / MACOS_H3_IMAGE_REFERENCE_LOCK).read_text(encoding="utf-8")
+        requirement_lines = [
+            line for line in lock.splitlines() if line and not line.startswith((" ", "#"))
+        ]
+        self.assertGreater(len(requirement_lines), 12)
+        self.assertTrue(all(line.endswith(" \\") for line in requirement_lines))
 
     def test_real_weight_lock_policy_discriminates_mutations(self) -> None:
         lock = (REAL_WEIGHT_REQUIREMENTS / Path(MACOS_HUB_LOCK).name).read_text(
@@ -2555,437 +2545,18 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         self.assertIn("$run.conclusion -cne \"success\"", promotion)
         self.assertIn("prepare_ltx25_quant_campaign.py promotion", promotion)
 
-    def test_mage_media_lane_requires_verified_operator_cpu_oracles(self) -> None:
-        workflow = real_weights_inline_text()
-        mlx_media = "\n".join(workflow_job_bodies(workflow)["mlx-media"])
-        self.assertIn('MAGE_REQUIRE_GOLDENS: "1"', workflow)
-        self.assertIn(
-            'echo "MAGE_GOLDEN_DIR=$RUNNER_TEMP/mage-flow-oracles" >> "$GITHUB_ENV"',
-            workflow,
-        )
-        self.assertIn("scripts/release/provision_mage_oracles.py", workflow)
-        self.assertIn("requirements-oracles.txt", workflow)
-        self.assertIn("--require-hashes", workflow)
-        self.assertIn("uv python install 3.12.10", workflow)
-        self.assertIn('python_path="$(uv python find 3.12.10)"', workflow)
-        self.assertIn(
-            "UV_CACHE_DIR: ${{ runner.temp }}/uv-cache",
-            workflow,
-        )
-        self.assertIn(
-            "UV_PYTHON_INSTALL_DIR: ${{ runner.temp }}/python-install",
-            workflow,
-        )
-        self.assertNotIn("uses: actions/setup-python", mlx_media)
-        self.assertNotIn("3.12.11", workflow)
-        self.assertIn("Run Mage-Flow text-encoder parity", workflow)
-        self.assertIn("Run Mage-VAE all-geometry parity", workflow)
-        self.assertNotIn("Regenerate Candle Mage 1024² Torch acceptance oracles", workflow)
-        self.assertNotIn("MAGE_H=1024 MAGE_W=1024 MAGE_STEPS=20", workflow)
-        self.assertNotIn("tools/dump_mage_flow_golden.py --stage dit", workflow)
-        cache_sha = "5a3ec84eff668545956fd18022155c47e93e2684"
-        self.assertIn(f"uses: actions/cache/restore@{cache_sha}", workflow)
-        self.assertIn(f"uses: actions/cache/save@{cache_sha}", workflow)
-        self.assertNotIn("restore-keys:", workflow)
-        self.assertIn("id: mage-oracle-key", workflow)
-        self.assertIn("id: mage-oracle-cache", workflow)
-        self.assertIn("id: mage-oracle-seed", workflow)
-        self.assertIn(
-            "MAGE_ORACLE_SEED_DIR: ${{ vars.MAGE_ORACLE_SEED_DIR }}",
-            workflow,
-        )
-        seed_import = workflow[
-            workflow.index("\n      - name: Require operator-provisioned Mage oracle seed") :
-            workflow.index("\n      - name: Require an uncached operator seed")
-        ]
-        self.assertIn("mage_flow_e2e_golden.png", seed_import)
-        self.assertIn("mage_flow_edit_golden.png", seed_import)
-        self.assertIn("migrate_mage_edit_variant_manifest:", workflow)
-        self.assertIn(
-            "default: false",
-            workflow[workflow.index("migrate_mage_edit_variant_manifest:") :],
-        )
-        self.assertIn(
-            "Converge and durably certify the exact Mage manifest pair on the active rw-mage seed",
-            workflow,
-        )
-        self.assertIn(
-            "mage_seed_slot: [single]",
-            workflow,
-        )
-        recovery_index = workflow.index(
-            "\n      - name: Recover any interrupted persistent Mage seed promotion"
-        )
-        restore_index = workflow.index("\n      - name: Restore verified Mage oracle cache")
-        seed_index = workflow.index(
-            "\n      - name: Require operator-provisioned Mage oracle seed"
-        )
-        self.assertLess(recovery_index, restore_index)
-        self.assertLess(restore_index, seed_index)
-        restore = workflow[restore_index:seed_index]
-        self.assertIn("id: mage-oracle-cache", restore)
-        self.assertIn("github.event_name != 'workflow_dispatch'", restore)
-        self.assertIn("inputs.profile != 'media'", restore)
-        self.assertIn("inputs.migrate_mage_edit_variant_manifest != true", restore)
-        recovery = workflow[recovery_index:restore_index]
-        self.assertIn("scripts/release/promote_mage_oracle_seed.py", recovery)
-        self.assertIn("--recover-only", recovery)
-        self.assertIn("id: mage-seed-recovery", recovery)
-        self.assertIn('--runner-name "$RUNNER_NAME"', recovery)
-        self.assertIn('--slot "${{ matrix.mage_seed_slot }}"', recovery)
-        self.assertIn('--revision "$GITHUB_SHA"', recovery)
-        self.assertIn('echo "completed=true" >> "$GITHUB_OUTPUT"', recovery)
-        prepare_index = workflow.index("\n      - name: Prepare pinned Mage reference environment")
-        classify_index = workflow.index("\n      - name: Classify the copied Mage manifest pair")
-        migration_index = workflow.index(
-            "\n      - name: Migrate only the copied Mage edit-variant manifest"
-        )
-        verify_index = workflow.index(
-            "\n      - name: Verify restored or operator-provisioned Mage oracle cache"
-        )
-        self.assertLess(prepare_index, classify_index)
-        self.assertLess(classify_index, migration_index)
-        self.assertLess(migration_index, verify_index)
-        preparation = workflow[prepare_index:classify_index]
-        self.assertIn('python -m venv "$RUNNER_TEMP/mage-reference"', preparation)
-        self.assertIn(
-            '"$RUNNER_TEMP/mage-reference/bin/python" -m pip install', preparation
-        )
-        self.assertIn("requirements-oracles.txt", preparation)
-        classification = workflow[classify_index:migration_index]
-        self.assertIn("id: mage-seed-state", classification)
-        self.assertIn("provision_mage_edit_variants.py", classification)
-        self.assertIn("verify_mage_candle_transfer.py", classification)
-        self.assertIn('echo "current=true" >> "$GITHUB_OUTPUT"', classification)
-        self.assertIn('echo "current=false" >> "$GITHUB_OUTPUT"', classification)
-        migration = workflow[migration_index:verify_index]
-        self.assertIn("inputs.profile == 'media'", migration)
-        self.assertIn("inputs.migrate_mage_edit_variant_manifest", migration)
-        self.assertIn(
-            "steps.mage-seed-recovery.outputs.completed != 'true'", migration
-        )
-        self.assertIn("steps.mage-seed-state.outputs.current != 'true'", migration)
-        self.assertIn('golden_root="$(cd "$MAGE_GOLDEN_DIR" && pwd -P)"', migration)
-        self.assertIn('runner_root="$(cd "$RUNNER_TEMP" && pwd -P)"', migration)
-        self.assertIn('seed_root="$(cd "$MAGE_ORACLE_SEED_DIR" && pwd -P)"', migration)
-        self.assertIn('"$golden_root" != "$runner_root/"*', migration)
-        self.assertIn('"$golden_root" == "$seed_root"', migration)
-        self.assertIn(" -ef ", migration)
-        self.assertIn('"$RUNNER_TEMP/mage-reference/bin/python"', migration)
-        self.assertNotIn("python3.12 scripts/release/provision_mage_edit_variants.py", migration)
-        self.assertIn("--migrate-reference-environment-manifest-only", migration)
-        self.assertIn("--migrate-edit-variant-manifest-hash-only", migration)
-        self.assertIn('transfer_links="$(stat -f \'%l\' "$transfer_manifest")"', migration)
-        self.assertIn('"$transfer_links" != "1"', migration)
-        self.assertNotIn("dump_mage_flow_golden.py", migration)
-        precondition_index = workflow.index(
-            "\n      - name: Require an uncached operator seed for durable Mage certification"
-        )
-        self.assertLess(seed_index, precondition_index)
-        self.assertLess(precondition_index, migration_index)
-        precondition = workflow[precondition_index:migration_index]
-        self.assertIn("steps.mage-oracle-cache.outputs.cache-hit", precondition)
-        self.assertIn("steps.mage-oracle-seed.outputs.imported", precondition)
-        seed_import = workflow[seed_index:precondition_index]
-        self.assertIn('echo "edit-sha=$edit_sha"', seed_import)
-        self.assertIn(
-            'echo "transfer-sha=$transfer_sha"', seed_import
-        )
-        self.assertIn('} >> "$GITHUB_OUTPUT"', seed_import)
-        self.assertIn("refusing to run the multi-hour CPU producer", workflow)
-        self.assertNotIn("Regenerate and verify shared CPU Mage oracles", workflow)
-        self.assertIn(
-            'if [[ ! -f "$source" || -L "$source" ]]',
-            workflow,
-        )
-        for fingerprint_input in (
-            ".github/workflows/real-weights.yml",
-            "scripts/ci/real-weights/mlx-media/**",
-            "crates/media/mlx-gen/_vendor/mage_flow/**",
-            "crates/media/mlx-gen/_vendor/mage_flow/assets/dog.jpg",
-            "crates/media/mlx-gen/_vendor/mage_flow/requirements-oracles.txt",
-            "crates/media/mlx-gen/tools/_paths.py",
-            "crates/media/mlx-gen/tools/dump_mage_flow_golden.py",
-            "crates/media/mlx-gen/tools/dump_mage_vae_sizes.py",
-            "scripts/release/mage_reference_environment.py",
-            "scripts/release/provision_mage_oracles.py",
-            "scripts/release/provision_mage_edit_variants.py",
-            "scripts/release/promote_mage_oracle_seed.py",
-            "scripts/release/verify_mage_candle_oracles.py",
-            "scripts/release/verify_mage_candle_transfer.py",
-        ):
-            self.assertIn(fingerprint_input, workflow)
-        for snapshot in (
-            "$MAGE_SNAPSHOT",
-            "$MAGE_EDIT_SNAPSHOT",
-            "$MAGE_EDIT_BASE_SNAPSHOT",
-            "$MAGE_EDIT_TURBO_SNAPSHOT",
-        ):
-            self.assertIn(f'snapshot_revision "{snapshot}"', workflow)
-        self.assertGreaterEqual(
-            workflow.count("steps.mage-oracle-cache.outputs.cache-hit != 'true'"),
-            2,
-        )
-        self.assertIn(
-            "Verify restored or operator-provisioned Mage oracle cache",
-            workflow,
-        )
-        self.assertGreaterEqual(workflow.count("--verify-only"), 2)
-        self.assertIn("--verify-edit-artifact", workflow)
-        self.assertNotIn("--write-manifest", workflow)
-        self.assertIn("mage_candle_oracles_manifest.json", workflow)
-        self.assertGreaterEqual(workflow.count("--edit-snapshot \"$MAGE_EDIT_SNAPSHOT\""), 6)
-        self.assertEqual(workflow.count("--gen \"$MAGE_SNAPSHOT\""), 8)
-        provider_index = workflow.index("\n      - name: Run provider conformance")
-        edit_parity_index = workflow.index(
-            "\n      - name: Run Mage-Flow instruction-edit parity"
-        )
-        promote_index = workflow.index(
-            "\n      - name: Atomically promote the verified Mage manifests"
-        )
-        persistent_verify_index = workflow.index(
-            "\n      - name: Verify the promoted persistent Mage oracle seed"
-        )
-        receipt_index = workflow.index(
-            "\n      - name: Upload persistent Mage seed promotion receipt"
-        )
-        cache_save_index = workflow.index("\n      - name: Save verified Mage oracle cache")
-        edit_upload_index = workflow.index("\n      - name: Upload verified Mage edit oracle")
-        self.assertLess(provider_index, edit_parity_index)
-        self.assertLess(edit_parity_index, promote_index)
-        self.assertLess(promote_index, persistent_verify_index)
-        self.assertLess(persistent_verify_index, receipt_index)
-        self.assertLess(receipt_index, cache_save_index)
-        self.assertLess(cache_save_index, edit_upload_index)
-        promotion = workflow[promote_index:persistent_verify_index]
-        self.assertIn(
-            "steps.mage-seed-recovery.outputs.completed != 'true'", promotion
-        )
-        for argument in (
-            "--source \"$MAGE_GOLDEN_DIR\"",
-            "--seed \"$MAGE_ORACLE_SEED_DIR\"",
-            "steps.mage-oracle-seed.outputs.edit-sha",
-            "steps.mage-oracle-seed.outputs.transfer-sha",
-            "--runner-name \"$RUNNER_NAME\"",
-            "--slot \"${{ matrix.mage_seed_slot }}\"",
-            "--revision \"$GITHUB_SHA\"",
-            "--allow-already-current",
-        ):
-            self.assertIn(argument, promotion)
-        persistent_verify = workflow[persistent_verify_index:receipt_index]
-        self.assertEqual(persistent_verify.count('--output "$MAGE_ORACLE_SEED_DIR"'), 5)
-        self.assertIn(
-            "mage-seed-promotion-${{ matrix.mage_seed_slot }}-${{ github.sha }}",
-            workflow[receipt_index:cache_save_index],
-        )
-        cache_save = workflow[cache_save_index:edit_upload_index]
-        self.assertIn("inputs.migrate_mage_edit_variant_manifest != true", cache_save)
-        self.assertNotIn("matrix.mage_seed_slot != 'secondary'", workflow)
-        promotion_gate_index = workflow.index("\n  mage-seed-promotion-gate:")
-        qwen_index = workflow.index("\n  # sc-17284", promotion_gate_index)
-        promotion_gate = workflow[promotion_gate_index:qwen_index]
-        self.assertIn("needs: mlx-media", promotion_gate)
-        self.assertIn("if: always()", promotion_gate)
-        self.assertIn("needs.mlx-media.result", promotion_gate)
-        self.assertIn("merge-multiple: true", promotion_gate)
-        self.assertIn("--verify-receipts", promotion_gate)
-        self.assertIn("--revision \"$GITHUB_SHA\"", promotion_gate)
-        self.assertIn("Require the exact-run Mage seed certification", promotion_gate)
-        candle_media_index = workflow.index("\n  candle-media:")
-        self.assertIn(
-            "needs: [mlx-media, mage-seed-promotion-gate]",
-            workflow[candle_media_index:],
-        )
-        self.assertLess(
-            workflow.index("Verify restored or operator-provisioned Mage oracle cache"),
-            cache_save_index,
-        )
-        self.assertIn("mage-flow-candle-oracles-${{ github.sha }}", workflow)
-        self.assertIn("mage_edit_oracle_manifest.json", workflow)
-        self.assertIn("mage_candle_transfer_manifest.json", workflow)
-        # End-delimiter only — the first job of the audio lane, which follows the Mage upload
-        # step. sc-16981 split the single `candle-audio` job into per-family
-        # `candle-audio-<family>` jobs, so this bound moved to the first of them. If the audio
-        # lane is reordered or renamed again, this is the anchor to update.
-        upload_block = workflow[
-            workflow.index("Upload Candle Mage acceptance oracles") :
-            workflow.index("\n  candle-audio-kokoro:")
-        ]
-        uploaded = set(
-            re.findall(
-                r"\$\{\{ runner\.temp \}\}/mage-flow-oracles/([^\s]+)",
-                upload_block,
-            )
-        )
-        self.assertEqual(
-            uploaded,
-            {
-                "mage_flow_te_golden.safetensors",
-                "mage_flow_dit_golden.safetensors",
-                "mage_flow_vae_f32_1024.safetensors",
-                "mage_flow_e2e_golden.safetensors",
-                "mage_flow_edit_golden.safetensors",
-                "mage_flow_edit_base_golden.safetensors",
-                "mage_flow_edit_turbo_golden.safetensors",
-                "mage_edit_oracle_manifest.json",
-                "mage_edit_variants_manifest.json",
-                "mage_candle_oracles_manifest.json",
-                "mage_candle_transfer_manifest.json",
-            },
-        )
-        self.assertIn("mage_flow_dit_golden.safetensors", workflow)
-        self.assertIn("mage_flow_e2e_golden.safetensors", workflow)
-        self.assertIn("CANDLE_MAGE_SNAPSHOT: ${{ vars.CANDLE_MAGE_SNAPSHOT }}", workflow)
-        self.assertIn(
-            "cargo test --locked --release -p candle-gen-mage --features cuda "
-            "--test integration real_parity:: -- --ignored --nocapture",
-            workflow,
-        )
-        self.assertIn(
-            "cargo test --locked --release -p candle-gen-mage --features cuda "
-            "--test integration cuda_1024:: -- --ignored --nocapture",
-            workflow,
-        )
-        self.assertIn('set "MAGE_CONFORMANCE_FAILED=0"', workflow)
-        self.assertEqual(
-            workflow.count('|| set "MAGE_CONFORMANCE_FAILED=1"'),
-            5,
-        )
-        self.assertIn("for %%T in (q4 q8 bf16) do (", workflow)
-        self.assertIn(
-            "--test integration "
-            "quant_real_weights::registered_tier_matches_independent_oracle_and_vram_budget "
-            "-- --ignored --nocapture || set \"MAGE_CONFORMANCE_FAILED=1\"",
-            workflow,
-        )
-        self.assertIn(
-            'if not "%MAGE_CONFORMANCE_FAILED%"=="0" exit /b 1',
-            workflow,
-        )
-        transferred_verify = workflow.index(
-            "Verify transferred Candle Mage acceptance oracles"
-        )
-        candle_rust_acceptance = workflow.index(
-            "cargo test --locked --release -p candle-gen-mage --features cuda "
-            "--test integration real_parity::"
-        )
-        self.assertLess(transferred_verify, candle_rust_acceptance)
-        self.assertIn(WINDOWS_MAGE_LOCK, workflow)
-        self.assertNotIn('"numpy==2.4.3" "safetensors==0.8.0"', workflow)
-        self.assertIn("--verify-edit-artifact", workflow[transferred_verify:])
-        self.assertIn(
-            "provision_mage_edit_variants.py", workflow[transferred_verify:]
-        )
-        self.assertIn(
-            "verify_mage_candle_oracles.py", workflow[transferred_verify:]
-        )
-        self.assertIn(
-            "verify_mage_candle_transfer.py", workflow[transferred_verify:]
-        )
-        self.assertNotIn("MAGE_1024_GOLDEN_SHA256", workflow)
-        self.assertIsNotNone(
-            JOB_ENV_RUNNER_TEMP_EXPRESSION.search(
-                "    env:\n      UNSAFE_PATH: ${{ runner.temp }}/shared-cache\n"
-            ),
-            "the policy expression must detect a synthetic job-environment mutation",
-        )
-        self.assertNotRegex(workflow, JOB_ENV_RUNNER_TEMP_EXPRESSION)
-        for assignment in (
-            r"EDIT_SRC=%RUNNER_TEMP%\sdxl-edit-src.ppm",
-            r"EDIT_OUT=%RUNNER_TEMP%\sdxl-edit-out",
-            r"IP_REF=%RUNNER_TEMP%\sdxl-ip-ref.ppm",
-            r"IP_OUT=%RUNNER_TEMP%\sdxl-ip-out",
-            r"MMAUDIO_WAV_OUT=%RUNNER_TEMP%\mmaudio_foley_16k.wav",
-            r"MMAUDIO_WAV_OUT_44K=%RUNNER_TEMP%\mmaudio_foley_44k.wav",
-        ):
-            self.assertIn(assignment, workflow)
-        self.assertNotIn("MAGE_FLOW_TE_GOLDEN: ${{ vars.", workflow)
-        self.assertNotIn("MAGE_REF_PYTHON", workflow)
-
-        ordinary_ci = WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("provision_mage_oracles.py --self-test", ordinary_ci)
-
-        lock = (
-            WORKFLOW.parents[2]
-            / "crates/media/mlx-gen/_vendor/mage_flow/requirements-oracles.txt"
-        ).read_text(encoding="utf-8")
-        requirement_lines = [
-            line for line in lock.splitlines() if line and not line.startswith((" ", "#"))
-        ]
-        self.assertGreater(len(requirement_lines), 12)
-        self.assertTrue(all(line.endswith(" \\") for line in requirement_lines))
-
-    def test_withdrawn_or_gated_media_models_materialize_from_exact_public_mirrors(self) -> None:
+    def test_gated_flux1_dev_materializes_from_exact_public_mirror(self) -> None:
         models = {
             model["key"]: model
             for model in tomllib.loads(MODEL_MANIFEST.read_text(encoding="utf-8"))["models"]
         }
-        expected = {
-            "flux-1-dev": (
-                "black-forest-labs/FLUX.1-dev",
-                "3de623fc3c33e44ffbe2bad470d0f45bccf2eb21",
-                "SceneWorks/flux1-dev-mlx",
-                "323fd12d79f78ad444e882e8d8e871914584f2b9",
-                "bf16",
-            ),
-            "mage-flow": (
-                "microsoft/Mage-Flow",
-                "faca09c18c1c19458e7fbc3f7bce6f7a7d4d01a9",
-                "SceneWorks/Mage-Flow",
-                "5f6455818d8ca80ce780e9c01b9e0de1d8c5f9db",
-                None,
-            ),
-            "mage-flow-edit": (
-                "microsoft/Mage-Flow-Edit",
-                "b01d524f86498b7dabcc4b3572c6d264d786a16e",
-                "SceneWorks/Mage-Flow-Edit",
-                "dbd4a9c07faca94491ad88ab21225d62e054d9cc",
-                None,
-            ),
-            "mage-flow-edit-base": (
-                "microsoft/Mage-Flow-Edit-Base",
-                "8654a7bc0283ab2946385230b5b2eb944e0b76ea",
-                "SceneWorks/Mage-Flow-Edit-Base",
-                "6c119cdac7ce7cf8c1ab4990d9c8ca18641f2c5d",
-                None,
-            ),
-            "mage-flow-edit-turbo": (
-                "microsoft/Mage-Flow-Edit-Turbo",
-                "14427bd7627d3a25436497a5939e1096f6a0d523",
-                "SceneWorks/Mage-Flow-Edit-Turbo",
-                "75c11a2957aca2c78272984375502105b2b235ab",
-                None,
-            ),
-        }
-        mage_download_files = [
-            "model_index.json",
-            "scheduler/*",
-            "text_encoder/*",
-            "transformer/*",
-            "vae/*",
-        ]
-        mage_materialization_files = [
-            "model_index.json",
-            "scheduler/scheduler_config.json",
-            "text_encoder/.gitattributes",
-            "text_encoder/README.md",
-            "text_encoder/chat_template.json",
-            "text_encoder/config.json",
-            "text_encoder/generation_config.json",
-            "text_encoder/merges.txt",
-            "text_encoder/model-00001-of-00002.safetensors",
-            "text_encoder/model-00002-of-00002.safetensors",
-            "text_encoder/model.safetensors.index.json",
-            "text_encoder/preprocessor_config.json",
-            "text_encoder/tokenizer.json",
-            "text_encoder/tokenizer_config.json",
-            "text_encoder/video_preprocessor_config.json",
-            "text_encoder/vocab.json",
-            "transformer/config.json",
-            "transformer/diffusion_pytorch_model.safetensors",
-            "vae/config.json",
-            "vae/diffusion_pytorch_model.safetensors",
-        ]
+        model = models["flux-1-dev"]
+        self.assertEqual(model["repository"], "black-forest-labs/FLUX.1-dev")
+        self.assertEqual(model["revision"], "3de623fc3c33e44ffbe2bad470d0f45bccf2eb21")
+        self.assertEqual(model["materialization_repository"], "SceneWorks/flux1-dev-mlx")
+        self.assertEqual(model["materialization_revision"], "323fd12d79f78ad444e882e8d8e871914584f2b9")
+        self.assertEqual(model["materialization_path_prefix"], "bf16")
+        self.assertNotIn("materialization_requires_auth", model)
         flux_materialization_files = [
             "LICENSE.md",
             "model_index.json",
@@ -3012,50 +2583,17 @@ class CiWorkflowPolicyTests(unittest.TestCase):
             "vae/config.json",
             "vae/diffusion_pytorch_model.safetensors",
         ]
-        for key, (
-            canonical_repo,
-            canonical_rev,
-            mirror_repo,
-            mirror_rev,
-            prefix,
-        ) in expected.items():
-            with self.subTest(key=key):
-                model = models[key]
-                self.assertEqual(model["repository"], canonical_repo)
-                self.assertEqual(model["revision"], canonical_rev)
-                self.assertEqual(model["materialization_repository"], mirror_repo)
-                self.assertEqual(model["materialization_revision"], mirror_rev)
-                self.assertEqual(model.get("materialization_path_prefix"), prefix)
-                self.assertNotIn("materialization_requires_auth", model)
-                if key.startswith("mage-flow"):
-                    self.assertEqual(model["download_files"], mage_download_files)
-                    self.assertEqual(
-                        model["materialization_expected_files"], mage_materialization_files
-                    )
-                    self.assertFalse(
-                        any(
-                            pattern.startswith(("bf16/", "q4/", "q8/"))
-                            for pattern in model["download_files"]
-                        )
-                    )
-                else:
-                    self.assertEqual(
-                        model["materialization_expected_files"], flux_materialization_files
-                    )
+        self.assertEqual(model["materialization_expected_files"], flux_materialization_files)
 
         workflow = real_weights_inline_text()
 
-        # Shape, not population. Two `count("--require-materialization-provenance") == 6` pins used
-        # to stand here: a second lane for an already-covered model turned them RED for no reason,
-        # while a *new* mirrored model whose snapshot call forgot the flag kept them green — the
-        # defect they exist to catch. Derive both sides from their sources of truth instead: the
-        # mirrored set comes from the manifest, and each snapshot invocation is checked on its own.
+        # Derive the mirrored set from the manifest and check provenance per snapshot command.
         mirrored = {
             key for key, model in models.items() if "materialization_repository" in model
         }
         self.assertEqual(
             mirrored,
-            set(expected),
+            {"flux-1-dev"},
             "every mirror-materialized manifest model must be pinned by this test",
         )
 
@@ -3294,21 +2832,21 @@ class CiWorkflowPolicyTests(unittest.TestCase):
             {"alpha", "beta"},
         )
         # An explicit-proof asset setup wires the rows its MANIFEST_KEYS names, only when run.
-        lens = {"key": "lens-base-train-proof", "environment": ["LENS_BASE_SNAPSHOT"]}
+        z_image = {"key": "z-image-turbo-train-proof", "environment": ["Z_IMAGE_SNAPSHOT"]}
         setup = '        run: \'"%REVIEWED_PYTHON%" -I scripts\\ci\\prepare_cohort_training_proof_assets.py\'\n'
-        self.assertEqual(manifest_environment_wiring_errors([lens], setup), [])
-        self.assertIn("lens-base-train-proof", models_bound_by_proof_asset_setups(setup))
+        self.assertEqual(manifest_environment_wiring_errors([z_image], setup), [])
+        self.assertIn("z-image-turbo-train-proof", models_bound_by_proof_asset_setups(setup))
         # The row must name the variable its setup binds it to: a stale or borrowed name is caught.
-        renamed = {"key": "lens-base-train-proof", "environment": ["LENS_SNAPSHOT_RENAMED"]}
+        renamed = {"key": "z-image-turbo-train-proof", "environment": ["Z_IMAGE_SNAPSHOT_RENAMED"]}
         self.assertIn(
-            "declares LENS_SNAPSHOT_RENAMED, but its proof setup binds it as ['LENS_BASE_SNAPSHOT']",
+            "declares Z_IMAGE_SNAPSHOT_RENAMED, but its proof setup binds it as ['Z_IMAGE_SNAPSHOT']",
             "\n".join(manifest_environment_wiring_errors([renamed], setup)),
         )
         for unrun in ("", "      # scripts/ci/prepare_cohort_training_proof_assets.py binds it\n"):
             with self.subTest(unrun=unrun.strip()):
                 self.assertIn(
                     "referenced by no workflow",
-                    "\n".join(manifest_environment_wiring_errors([lens], unrun)),
+                    "\n".join(manifest_environment_wiring_errors([z_image], unrun)),
                 )
         # Materializing weights is not wiring: ensure_model_snapshot.py exports nothing.
         provisioned = "        run: python scripts/release/ensure_model_snapshot.py --model orphan\n"

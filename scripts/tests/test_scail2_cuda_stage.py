@@ -594,7 +594,7 @@ class CudaRenderEnd(unittest.TestCase):
         owner.exited_root_and_empty.return_value = True
         probe.system.gpu_usage_basis = "owned-process-attributed"
         stage.observe(owner, probe, previous, 3, 400, 0)
-        self.assertEqual(stage.record, expected)
+        self.assertEqual(stage.record, dict(expected, failed_reads=[]))
         owner.root_identity.return_value = (CREATED + 1, True)
         with self.assertRaisesRegex(ValueError, "identity"):
             stage.before(owner)

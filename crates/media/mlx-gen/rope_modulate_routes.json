@@ -10,10 +10,6 @@
       "rope": "shared: nn::apply_text_rope (Qwen2.5-VL M-RoPE apply_mrope, SW-6140) + qkv::apply_rope_eager RotateHalf (vision tower, SW-6140); cos/sin (M-RoPE / 2-D vision)",
       "modulate": "shared: nn::modulate_eager strong-f32 1 (clip_diff SimpleMLPAdaLN, SW-6140)"
     },
-    "mlx-gen-boogu": {
-      "rope": "shared: qkv::prepare / qkv::apply_rope AdjacentPair (DiT) + qkv::apply_rope_eager RotateHalf (vision tower, SW-6140); cos/sin (3-axis)",
-      "modulate": "local scale-only one_plus(scale) (Lumina RMSNorm·(1+scale), no shift) - not the modulate affine"
-    },
     "mlx-gen-chroma": {
       "rope": "shared: qkv::prepare + qkv::apply_rope AdjacentPair (concat-then-RoPE); cos/sin (3-axis)",
       "modulate": "shared: nn::modulate (compiled glue, strong-f32 1)"
@@ -46,17 +42,9 @@
       "rope": "shared: qkv::apply_rope_eager AdjacentPair RestoreInput (DiT, SW-6140) + nn::apply_text_rope (Qwen3-VL encoder); cos/sin (3-axis)",
       "modulate": "shared: nn::modulate_eager strong-f32 1 (final layer, SW-6140); blocks use a +1-centred RmsScale (scale-only, qkv::EXEMPTIONS)"
     },
-    "mlx-gen-lens": {
-      "rope": "shared: qkv::prepare AdjacentPair (DiT) + qkv::apply_rope_eager HalvesPaired (gpt-oss text encoder, SW-6140); cos/sin (DiT 3-axis; text encoder YaRN tables scaled by mscale, which fast::rope cannot apply)",
-      "modulate": "shared: nn::modulate_eager one_matches_scale=true (DiT block, SW-6140)"
-    },
     "mlx-gen-ltx": {
       "rope": "shared: qkv::prepare HalvesPaired (DiT); rope::apply_split_rotary_emb = rank-agnostic layout wrapper over nn::rope_rotate (connector); Gemma text encoder calls MLX fast::rope directly (fused, pre-existing: the reference nn.RoPE wraps the same primitive); diff_vae rank-6 per-axis rotation over nn::rope_rotate_eager (SW-6140)",
       "modulate": "shared: DitGlue over the nn::modulate_matching_one_impl body (SW-6140); diff_vae nn::modulate_eager strong-f32 1 (SW-6140)"
-    },
-    "mlx-gen-mage": {
-      "rope": "shared: qkv::prepare / qkv::apply_rope AdjacentPair (DiT) + nn::apply_text_rope (Qwen2.5-VL encoder M-RoPE); cos/sin (multi-axis)",
-      "modulate": "shared: nn::modulate (compiled glue, one_matches_scale=true)"
     },
     "mlx-gen-minimax-h3": {
       "rope": "shared: qkv::apply_rope_eager RotateHalf partial, RopeDtype::Stream (DiT MmRope::apply and VAE Rope3d::apply, SW-6140); cos/sin (3-axis)",

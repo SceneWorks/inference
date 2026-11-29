@@ -1,25 +1,14 @@
-//! Krea 2's **Qwen3-VL-4B vision tower** for image-grounded edit conditioning (epic 10871 / sc-10880).
-//!
-//! Krea's Qwen3-VL condition encoder is text-only for t2i (the vision tower is never assembled). The
-//! image-edit path needs the encoder to *see* the source image(s), so this module builds the
-//! parity-tested [`candle_gen_boogu::vision::VisionTower`] from a **Krea-4B** [`VisionConfig`] over the
-//! `visual.*` weights that already ship inside the Krea `text_encoder/` checkpoint — reuse, not a
-//! re-port (the ViT block code is dim-generic off `VisionConfig`; only the width/depth/projection/
-//! deepstack indices differ from boogu's 8B tower).
-//!
-//! The 4B `vision_config` was extracted from the real `krea/Krea-2-Raw` `text_encoder/config.json`
-//! (sc-10875): hidden 1024, depth 24, num_heads 16, out_hidden 2560 (= the LM hidden width, so the
-//! merged vision embeds splice straight into the token stream), deepstack `[5, 11, 17]`. Patch/merge/
-//! temporal geometry (16 / 2 / 2) and `num_position_embeddings` 2304 are shared with boogu's 8B.
+//! Image-grounded Krea 2 editing uses the shared Qwen3-VL vision tower with
+//! the 4B configuration and the `visual.*` tensors in its selected text encoder.
 
 use std::path::Path;
 
-use candle_gen::candle_core::{DType, Device, Tensor};
+use candle_gen::candle_core::{Device, Tensor};
 use candle_gen::gen_core::WeightsSource;
+pub use candle_gen::qwen3_vl::preprocess::preprocess_image;
+use candle_gen::qwen3_vl::VisionWeights;
+pub use candle_gen::qwen3_vl::{VisionConfig, VisionTower};
 use candle_gen::Result;
-use candle_gen_boogu::loader::Weights as BooguWeights;
-pub use candle_gen_boogu::vision::preprocess::preprocess_image;
-pub use candle_gen_boogu::vision::{VisionConfig, VisionTower};
 
 /// Standard Qwen3-VL vision/image token ids (shared across Qwen3-VL checkpoints; confirmed for Krea in
 /// sc-10875): the `<|image_pad|>` placeholder the merged vision embeds are spliced over.
@@ -29,12 +18,8 @@ pub const VISION_START_ID: u32 = 151652;
 /// `<|vision_end|>` — closes it.
 pub const VISION_END_ID: u32 = 151653;
 
-/// The vision tower runs f32 (parity-grade for this encoder, shared with the boogu port); the DiT casts
-/// the resulting features to bf16.
-pub(crate) const VISION_DTYPE: DType = DType::F32;
-
 /// Krea 2 Raw's Qwen3-VL-**4B** `vision_config` (verbatim from the real `text_encoder/config.json`,
-/// sc-10875). Distinct from boogu's [`VisionConfig::qwen3_vl`] (8B) in exactly four fields: `hidden_size`
+/// sc-10875). Distinct from the reference [`VisionConfig::qwen3_vl`] (8B) in exactly four fields: `hidden_size`
 /// 1024 (vs 1152), `depth` 24 (vs 27), `out_hidden_size` 2560 (vs 4096), `deepstack_visual_indexes`
 /// `[5, 11, 17]` (vs `[8, 16, 24]`). Everything else (heads 16, patch 16, merge 2, temporal 2,
 /// position-embeddings 2304, in-channels 3) matches.
@@ -58,11 +43,8 @@ pub fn krea_vision_config() -> VisionConfig {
     }
 }
 
-/// Build the Krea Qwen3-VL-4B vision tower from a snapshot's `text_encoder/` dir (epic 10871 /
-/// sc-10880). The `visual.*` weights live in the SAME `text_encoder/` checkpoint as the LM (Krea keys
-/// them `visual.*`, not boogu's `model.visual.*`), so the tower loads through a boogu [`BooguWeights`]
-/// over that dir at f32 with prefix `"visual"`. On a packed Krea tier the LM is packed but the vision
-/// tower stays dense bf16 (loaded → f32 here), which boogu's `VisionTower::load` guards for.
+/// Open the vision tower from the validated Krea text-encoder source. Only the
+/// `visual.*` tensors are materialized, at the shared tower's compute precision.
 pub fn load_vision_tower(root: impl AsRef<Path>, device: &Device) -> Result<VisionTower> {
     let root = root.as_ref();
     let selected = crate::ENCODER_CONTRACT
@@ -79,8 +61,8 @@ pub(crate) fn load_vision_tower_from_source(
     device: &Device,
 ) -> Result<VisionTower> {
     let w = match source {
-        WeightsSource::Dir(path) => BooguWeights::from_dir(path, device, VISION_DTYPE)?,
-        WeightsSource::File(path) => BooguWeights::from_file(path, device, VISION_DTYPE)?,
+        WeightsSource::Dir(path) => VisionWeights::from_dir(path, device)?,
+        WeightsSource::File(path) => VisionWeights::from_file(path, device)?,
     };
     Ok(VisionTower::load(&w, krea_vision_config(), "visual")?)
 }
@@ -132,7 +114,7 @@ mod tests {
     }
 
     #[test]
-    fn krea_4b_differs_from_boogu_8b_in_four_fields() {
+    fn krea_4b_differs_from_qwen3_vl_8b_in_four_fields() {
         let k = krea_vision_config();
         let b = VisionConfig::qwen3_vl();
         assert_ne!(k.hidden_size, b.hidden_size);

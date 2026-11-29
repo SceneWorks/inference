@@ -21,7 +21,6 @@ pub use licenses::{
 pub mod providers {
     pub use mlx_gen_anima as anima;
     pub use mlx_gen_bernini as bernini;
-    pub use mlx_gen_boogu as boogu;
     pub use mlx_gen_chroma as chroma;
     pub use mlx_gen_clip as clip;
     pub use mlx_gen_depth as depth;
@@ -36,9 +35,7 @@ pub mod providers {
     pub use mlx_gen_kolors as kolors;
     pub use mlx_gen_krea as krea;
     pub use mlx_gen_krea_realtime as krea_realtime;
-    pub use mlx_gen_lens as lens;
     pub use mlx_gen_ltx as ltx;
-    pub use mlx_gen_mage as mage;
     pub use mlx_gen_minimax_h3 as minimax_h3;
     pub use mlx_gen_mochi as mochi;
     pub use mlx_gen_moss_image as moss_image;
@@ -67,8 +64,6 @@ pub const BESPOKE_UTILITY_CRATES: &[&str] = &["depth", "face", "pid", "sam2", "s
 
 /// Provider crates deliberately compiled but not yet composed into this platform registry.
 ///
-/// Empty after sc-14041 registered the complete Mage-Flow RL provider. Future structure-only
-/// crates must enter this list until their normal `Generator` load/generate path works.
 pub const PENDING_REGISTRATION_CRATES: &[&str] = &[];
 
 /// Explicit shared-optimization capability surface for P6's three benchmark providers.
@@ -94,7 +89,6 @@ pub fn register_providers(registry: ProviderRegistryBuilder) -> ProviderRegistry
     let registry = mlx_gen::logical_weights::register_checkpoint_codecs(registry);
     let registry = mlx_gen_anima::register_providers(registry);
     let registry = mlx_gen_bernini::register_providers(registry);
-    let registry = mlx_gen_boogu::register_providers(registry);
     let registry = mlx_gen_chroma::register_providers(registry);
     let registry = mlx_gen_clip::register_providers(registry);
     let registry = mlx_gen_flux::register_providers(registry);
@@ -107,9 +101,7 @@ pub fn register_providers(registry: ProviderRegistryBuilder) -> ProviderRegistry
     let registry = mlx_gen_kolors::register_providers(registry);
     let registry = mlx_gen_krea::register_providers(registry);
     let registry = mlx_gen_krea_realtime::register_providers(registry);
-    let registry = mlx_gen_lens::register_providers(registry);
     let registry = mlx_gen_ltx::register_providers(registry);
-    let registry = mlx_gen_mage::register_providers(registry);
     let registry = mlx_gen_minimax_h3::register_providers(registry);
     let registry = mlx_gen_minimax_h3::h3_image::register_providers(registry);
     let registry = mlx_gen_mochi::register_providers(registry);
@@ -350,15 +342,13 @@ mod tests {
     fn checkpoint_adapter_catalog_uses_shared_portable_authority_and_real_mlx_bindings() {
         use mlx_gen::gen_core::{
             CheckpointBackend, ImportedModelOperation, ImportedModelRegistration,
-            ImportedModelSource, KREA_2_CHECKPOINT_ADAPTER, MAGE_FLOW_CHECKPOINT_ADAPTER,
-            SDXL_CHECKPOINT_ADAPTER,
+            ImportedModelSource, KREA_2_CHECKPOINT_ADAPTER, SDXL_CHECKPOINT_ADAPTER,
         };
 
         let registry = super::provider_registry().unwrap();
         let expected = [
             &KREA_2_CHECKPOINT_ADAPTER,
             &mlx_gen::gen_core::MOSS_IMAGE_CHECKPOINT_ADAPTER,
-            &MAGE_FLOW_CHECKPOINT_ADAPTER,
             &SDXL_CHECKPOINT_ADAPTER,
         ];
         let adapters: Vec<_> = registry.checkpoint_adapters().collect();
@@ -407,17 +397,6 @@ mod tests {
                 ImportedModelOperation::Edit,
             ]
         );
-        assert_eq!(
-            binding_operations(MAGE_FLOW_CHECKPOINT_ADAPTER.adapter_id),
-            [ImportedModelOperation::Generate]
-        );
-        let mage = adapters
-            .iter()
-            .copied()
-            .find(|adapter| adapter.adapter_id == MAGE_FLOW_CHECKPOINT_ADAPTER.adapter_id)
-            .expect("the real Mage MLX adapter is registered");
-        assert_eq!(mage.family, "mage_flow");
-        assert_eq!(mage.compatibility_projection.family, "mage-flow");
         for adapter in &adapters {
             for operation in adapter.operations {
                 assert!(
@@ -462,14 +441,6 @@ mod tests {
                 provider_id: mlx_gen_krea::KREA_2_RAW_ID,
                 required_components: Some(&[mlx_gen::BASE_SNAPSHOT_COMPONENT]),
                 inherit_adapters: true,
-            },
-            ImportedModelRegistration {
-                family: "mage-flow",
-                source: ImportedModelSource::TransformerDirectory,
-                operation: ImportedModelOperation::Generate,
-                provider_id: "mage_flow_base",
-                required_components: Some(mlx_gen_mage::REQUIRED_COMPONENTS),
-                inherit_adapters: false,
             },
             ImportedModelRegistration {
                 family: "moss-image",
@@ -814,7 +785,7 @@ mod tests {
         }
     }
 
-    const PREVIEW_PROVIDER_IDS: [&str; 39] = [
+    const PREVIEW_PROVIDER_IDS: [&str; 37] = [
         "anima_base",
         "anima_aesthetic",
         "anima_turbo",
@@ -834,8 +805,6 @@ mod tests {
         "krea_2_edit",
         "krea_2_turbo_edit",
         "krea_2_turbo_control",
-        "lens",
-        "lens_turbo",
         "qwen_image",
         "qwen_image_edit",
         "sana_1600m",
@@ -861,10 +830,9 @@ mod tests {
     fn every_registered_generator_advertises_its_exact_latent_space() {
         use mlx_gen::gen_core::{
             LatentSpace, FLUX1_LATENT_SPACE, FLUX2_PACKED_LATENT_SPACE, LTX_VIDEO_LATENT_SPACE,
-            MAGE_LATENT_SPACE, MOCHI_VIDEO_LATENT_SPACE, QWEN_IMAGE_2_1_Z64_LATENT_SPACE,
-            QWEN_KREA_Z16_LATENT_SPACE, SANA_LATENT_SPACE, SD3_LATENT_SPACE, SDXL_LATENT_SPACE,
-            SEEDVR2_VIDEO_LATENT_SPACE, SVD_LATENT_SPACE, WAN_Z16_VIDEO_LATENT_SPACE,
-            WAN_Z48_LATENT_SPACE,
+            MOCHI_VIDEO_LATENT_SPACE, QWEN_IMAGE_2_1_Z64_LATENT_SPACE, QWEN_KREA_Z16_LATENT_SPACE,
+            SANA_LATENT_SPACE, SD3_LATENT_SPACE, SDXL_LATENT_SPACE, SEEDVR2_VIDEO_LATENT_SPACE,
+            SVD_LATENT_SPACE, WAN_Z16_VIDEO_LATENT_SPACE, WAN_Z48_LATENT_SPACE,
         };
 
         fn expected(
@@ -877,10 +845,10 @@ mod tests {
                 "krea_realtime" => Some(&WAN_Z16_VIDEO_LATENT_SPACE),
                 "wan" if descriptor.id == "wan2_2_ti2v_5b" => Some(&WAN_Z48_LATENT_SPACE),
                 "bernini" | "scail2" | "wan" => Some(&WAN_Z16_VIDEO_LATENT_SPACE),
-                "flux" | "boogu" | "chroma" | "z-image" | "pulid" => Some(&FLUX1_LATENT_SPACE),
+                "flux" | "chroma" | "z-image" | "pulid" => Some(&FLUX1_LATENT_SPACE),
                 "sd3" => Some(&SD3_LATENT_SPACE),
                 "sdxl" | "kolors" | "instantid" => Some(&SDXL_LATENT_SPACE),
-                "flux2" | "ideogram" | "lens" => Some(&FLUX2_PACKED_LATENT_SPACE),
+                "flux2" | "ideogram" => Some(&FLUX2_PACKED_LATENT_SPACE),
                 // FLUX 3's packed 16× latent (its own autoencoder with BatchNorm-stat tokens)
                 // has no shared decoder consumer, so nothing is advertised (sc-26234).
                 "flux3" => None,
@@ -888,7 +856,6 @@ mod tests {
                 // before channel-major 2×2 unpacking into the raw 32-channel VAE latents.
                 "moss_image" => Some(&FLUX2_PACKED_LATENT_SPACE),
                 "ltx" => Some(&LTX_VIDEO_LATENT_SPACE),
-                "mage_flow" => Some(&MAGE_LATENT_SPACE),
                 "mochi" => Some(&MOCHI_VIDEO_LATENT_SPACE),
                 "sana" => Some(&SANA_LATENT_SPACE),
                 "seedvr2" => Some(&SEEDVR2_VIDEO_LATENT_SPACE),
@@ -1021,7 +988,6 @@ mod tests {
             ("sensenova_u1_8b", 1_438_814_045),
             ("flux2_klein_9b", 15_107_547_464),
             ("flux1_dev", 15_096_810_046),
-            ("mage_flow", 1_685_774_664),
         ] {
             assert_eq!(
                 registry.activation_memory_bytes_1024(id).unwrap(),
@@ -1044,9 +1010,6 @@ mod tests {
             "sensenova_u1_8b_fast",
             "flux2_klein_9b_edit",
             "flux1_dev_control",
-            "mage_flow_edit",
-            "lens",
-            "lens_turbo",
             "bernini_renderer",
             "bernini",
         ] {
@@ -1087,8 +1050,8 @@ mod tests {
         // 68/65.
         // SW-7090 adds `minimax_h3_image` (StagedResidency and BoundedDecode implemented, rungs 3
         // and 4 `Missing`), with a contract fixture — 68/65 -> 69/66.
-        assert_eq!(registry.memory_strategy_registrations().len(), 69);
-        assert_eq!(registry.memory_contract_fixture_registrations().len(), 66);
+        assert_eq!(registry.memory_strategy_registrations().len(), 61);
+        assert_eq!(registry.memory_contract_fixture_registrations().len(), 58);
         let resident_only: Vec<_> = registry
             .resident_only_memory_contract_registrations()
             .map(|registration| registration.provider_id)
@@ -1138,7 +1101,7 @@ mod tests {
         // shapes — eager, and SW-7094's deferred (rung 4) load — +2.
         assert_eq!(
             surfaces.len(),
-            53 * 12 + 6 + 3 + 2 * 3 + 12 + 4 + 4 + 6 + 6 + 2 + 1 + 2
+            45 * 12 + 6 + 3 + 2 * 3 + 12 + 4 + 4 + 6 + 6 + 2 + 1 + 2
         );
         // The MLX catalog's only composed memory routes are Iris depth (a provider-specific API)
         // and Iris restoration (a transform): real routes with no gen-core generator registration.
@@ -1214,164 +1177,6 @@ mod tests {
                     .unwrap()
                     .support
                     == MemoryStrategySupport::Missing));
-        }
-    }
-
-    /// SC-18610: all six registered Mage-Flow routes publish the complete engine ladder, rung 4
-    /// included, on every shipped tier. Mage is request-scoped — it never reads
-    /// `LoadSpec::offload_policy` — so unlike the FLUX/Krea families its rung 4 is reachable under
-    /// both offload policies and is gated only by the deferred load shape.
-    #[test]
-    fn mage_routes_publish_the_full_rung_four_ladder_on_every_shipped_tier() {
-        use mlx_gen::gen_core::{
-            LoadShape, MemoryContractSurfaceTier, MemoryStrategy, MemoryStrategySupport,
-        };
-
-        let registry = super::provider_registry().unwrap();
-        let surfaces = registry.memory_contract_surfaces().unwrap();
-        for provider_id in mlx_gen_mage::model::MODEL_IDS {
-            let provider: Vec<_> = surfaces
-                .iter()
-                .filter(|surface| surface.contract.provider_id == provider_id)
-                .collect();
-            assert_eq!(provider.len(), 12, "{provider_id}");
-
-            let mut implemented = 0;
-            for surface in provider {
-                let expected = matches!(
-                    surface.resolved_artifact_tier(),
-                    MemoryContractSurfaceTier::Bf16
-                        | MemoryContractSurfaceTier::Q4
-                        | MemoryContractSurfaceTier::Q8
-                ) && surface.selector.load_shape
-                    == LoadShape::DeferredMaterialization;
-                assert_eq!(
-                    surface
-                        .contract
-                        .capability(MemoryStrategy::BoundedTransformerResidency)
-                        .expect("complete Mage ladder")
-                        .support,
-                    if expected {
-                        MemoryStrategySupport::Implemented
-                    } else {
-                        MemoryStrategySupport::Missing
-                    },
-                    "{provider_id}: {}",
-                    surface.selector.id()
-                );
-                for strategy in [
-                    MemoryStrategy::Resident,
-                    MemoryStrategy::StagedResidency,
-                    MemoryStrategy::BoundedDecode,
-                    MemoryStrategy::BoundedAttention,
-                ] {
-                    assert_eq!(
-                        surface.contract.capability(strategy).unwrap().support,
-                        MemoryStrategySupport::Implemented,
-                        "{provider_id}: {} {strategy:?}",
-                        surface.selector.id()
-                    );
-                }
-                implemented += usize::from(expected);
-                assert!(!surface.composed);
-                assert_eq!(surface.contract.asset_facts, Default::default());
-                // sc-22733: a weights-free surface publishes the conformance family for ITS
-                // resolved tier — never the single pre-sc-22733 string, and never a production
-                // `mage-flow-<route>-<tier>-mlx-shared-ladder-v1` cell, which only a loaded
-                // artifact may name.
-                let tier = match surface.resolved_artifact_tier() {
-                    MemoryContractSurfaceTier::Bf16 => None,
-                    MemoryContractSurfaceTier::Q4 => Some(mlx_gen::Quant::Q4),
-                    MemoryContractSurfaceTier::Q8 => Some(mlx_gen::Quant::Q8),
-                    MemoryContractSurfaceTier::Nvfp4 => Some(mlx_gen::Quant::Nvfp4),
-                    MemoryContractSurfaceTier::Fp8Rowwise => Some(mlx_gen::Quant::Fp8Rowwise),
-                };
-                let fingerprint = &surface.contract.calibration.as_ref().unwrap().fingerprint;
-                assert_eq!(
-                    *fingerprint,
-                    mlx_gen_mage::model::weights_free_calibration_fingerprint(provider_id, tier)
-                        .unwrap(),
-                    "{provider_id}: {}",
-                    surface.selector.id()
-                );
-                assert_ne!(
-                    *fingerprint,
-                    mlx_gen_mage::model::production_calibration_fingerprint(provider_id, tier)
-                        .unwrap()
-                );
-            }
-            assert_eq!(
-                implemented, 6,
-                "{provider_id} publishes rung 4 on three tiers under both offload policies"
-            );
-        }
-    }
-
-    /// Every Mage route's declared rung 4 is executable through its own registered behavior: the
-    /// scope opens and resolves into the request controls the pipeline reads. A route that only
-    /// declared the rung would fail here.
-    #[test]
-    fn mage_behavior_inventory_executes_rung_four_for_every_route() {
-        use mlx_gen::gen_core::{
-            LoadShape, MemoryContractSurfaceTier, MemoryMode, MemoryStrategy, OffloadPolicy,
-        };
-
-        let registry = super::provider_registry().unwrap();
-        let surfaces = registry.memory_contract_surfaces().unwrap();
-        for provider_id in mlx_gen_mage::model::MODEL_IDS {
-            let edit = provider_id.contains("_edit");
-            let surface = surfaces
-                .iter()
-                .find(|surface| {
-                    surface.contract.provider_id == provider_id
-                        && surface.resolved_artifact_tier() == MemoryContractSurfaceTier::Q4
-                        && surface.selector.offload_policy == OffloadPolicy::Sequential
-                        && surface.selector.load_shape == LoadShape::DeferredMaterialization
-                })
-                .unwrap_or_else(|| panic!("{provider_id} missing q4 sequential deferred surface"));
-            let behavior = registry
-                .memory_behavior_registrations()
-                .find(|registration| registration.provider_id == provider_id)
-                .unwrap_or_else(|| panic!("{provider_id} missing memory behavior"));
-            let mut fixtures = (behavior.valid_fixtures)(
-                &surface.spec,
-                &surface.contract,
-                MemoryStrategy::BoundedTransformerResidency,
-            )
-            .unwrap();
-            assert_eq!(fixtures.len(), 1, "{provider_id}");
-            let fixture = &mut fixtures[0];
-            assert_eq!(
-                fixture.context.mode,
-                if edit {
-                    MemoryMode::Edit
-                } else {
-                    MemoryMode::TextToImage
-                },
-                "{provider_id}"
-            );
-            assert_eq!(
-                fixture.context.geometry.reference_count,
-                u32::from(edit),
-                "{provider_id}"
-            );
-            assert!(!fixture.context.use_pid, "{provider_id}");
-            assert_eq!(fixture.context.overlay, None, "{provider_id}");
-            assert_eq!(
-                fixture.request.image_reference_count(),
-                u32::from(edit),
-                "{provider_id}"
-            );
-
-            let mut scope =
-                (behavior.begin_request)(&surface.spec, &surface.contract, &fixture.context)
-                    .unwrap()
-                    .unwrap_or_else(|| panic!("{provider_id} rung 4 must open a request scope"));
-            scope.configure_request(&mut fixture.request).unwrap();
-            let memory = fixture.request.memory.expect("configured request memory");
-            assert!(memory.stream_transformer_blocks, "{provider_id}");
-            assert!(memory.stage_residency, "{provider_id}");
-            assert_eq!(memory.transformer_window_size, Some(1), "{provider_id}");
         }
     }
 
@@ -1932,9 +1737,6 @@ mod tests {
                 "anima_turbo",
                 "bernini_renderer",
                 "bernini",
-                "boogu_image",
-                "boogu_image_turbo",
-                "boogu_image_edit",
                 "chroma1_hd",
                 "chroma1_base",
                 "chroma1_flash",
@@ -1960,16 +1762,8 @@ mod tests {
                 "krea_2_turbo_edit",
                 "krea_2_turbo_control",
                 "krea_realtime_14b",
-                "lens_turbo",
-                "lens",
                 "ltx_2_3",
                 "ltx_2_5",
-                "mage_flow",
-                "mage_flow_base",
-                "mage_flow_turbo",
-                "mage_flow_edit",
-                "mage_flow_edit_base",
-                "mage_flow_edit_turbo",
                 "minimax_h3",
                 "minimax_h3_image",
                 "mochi_1",
@@ -2018,10 +1812,8 @@ mod tests {
                 "iris_3b_restore",
                 "kolors",
                 "krea_2_raw",
-                "lens",
                 "ltx_2_3",
                 "ltx_2_5",
-                "mage_flow_base",
                 "minimax_h3_image",
                 "moss_image_base",
                 "moss_image_sft",
@@ -2071,24 +1863,8 @@ mod tests {
         // sc-24213 adds `supra2_img` (its own complete row): 80 / 70.
         // SW-7090 adds `minimax_h3_image` (a generator with its own complete row): 81 / 71.
         // SW-6982 adds `instantid` (a generator with its own component row): 82 / 72.
-        assert_eq!(distinct.len(), 82);
-        assert_eq!(super::MLX_MEDIA_PROVIDER_COMPONENTS.len(), 72);
-    }
-
-    /// Mage-Flow's base, turbo, and RL variants are registered on the shipped MLX platform surface
-    /// (sc-14041). Pin both the registrations and the now-empty pending list so a later composition
-    /// edit cannot silently revert the completed registration.
-    #[test]
-    fn mage_rl_is_on_the_shipped_platform_surface() {
-        assert!(super::PENDING_REGISTRATION_CRATES.is_empty());
-        let shipped: Vec<String> = super::provider_registry()
-            .unwrap()
-            .generators()
-            .map(|r| (r.descriptor)().id.to_string())
-            .collect();
-        assert!(shipped.contains(&"mage_flow".to_string()));
-        assert!(shipped.contains(&"mage_flow_base".to_string()));
-        assert!(shipped.contains(&"mage_flow_turbo".to_string()));
+        assert_eq!(distinct.len(), 71);
+        assert_eq!(super::MLX_MEDIA_PROVIDER_COMPONENTS.len(), 67);
     }
 
     /// Every shipped generator that advertises [`ConditioningKind::Control`] must also say **which**

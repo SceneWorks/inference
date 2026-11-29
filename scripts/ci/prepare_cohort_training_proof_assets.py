@@ -11,8 +11,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.ci.proof_asset_snapshots import Input, manifest_bindings, manifest_keys, materialize  # noqa: E402
 
 BINDINGS = {
-    "candle-gen-lens/trainer_e2e::lens_bounded_acceleration_acceptance": {
-        "LENS_BASE_SNAPSHOT": Input("lens-base-train-proof")},
     "candle-gen-z-image/trainer_e2e::z_image_bounded_acceleration_acceptance": {
         "Z_IMAGE_SNAPSHOT": Input("z-image-turbo-train-proof")},
     "candle-gen-wan/trainer_e2e::wan_t2v_14b_bounded_acceleration_acceptance": {

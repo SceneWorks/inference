@@ -96,14 +96,12 @@ pub mod memory_helpers {
     /// the linked Candle provider crates, never restated as literals).
     pub mod image_strides {
         pub use candle_gen_catalog::providers::anima::RES_MULTIPLE as ANIMA;
-        pub use candle_gen_catalog::providers::boogu::SIZE_MULTIPLE as BOOGU;
         pub use candle_gen_catalog::providers::chroma::SIZE_MULTIPLE as CHROMA;
         pub use candle_gen_catalog::providers::flux::SIZE_MULTIPLE as FLUX;
         pub use candle_gen_catalog::providers::flux2::SIZE_MULTIPLE as FLUX2;
         pub use candle_gen_catalog::providers::ideogram::SIZE_MULTIPLE as IDEOGRAM;
         pub use candle_gen_catalog::providers::kolors::SIZE_MULTIPLE as KOLORS;
         pub use candle_gen_catalog::providers::krea::SIZE_MULTIPLE as KREA;
-        pub use candle_gen_catalog::providers::lens::VAE_SCALE_FACTOR as LENS;
         pub use candle_gen_catalog::providers::ltx::SIZE_MULTIPLE as LTX;
         pub use candle_gen_catalog::providers::qwen_image::SIZE_MULTIPLE as QWEN_IMAGE;
         pub use candle_gen_catalog::providers::sana::RES_MULTIPLE as SANA;
@@ -119,9 +117,6 @@ pub mod memory_helpers {
     }
     pub mod bernini {
         pub use candle_gen_catalog::providers::bernini::{memory_strategy, vae_tiling};
-    }
-    pub mod boogu {
-        pub use candle_gen_catalog::providers::boogu::memory_strategy;
     }
     pub mod flux {
         pub use candle_gen_catalog::providers::flux::memory_strategy;
@@ -145,9 +140,6 @@ pub mod memory_helpers {
         pub use candle_gen_catalog::providers::ltx::{
             memory_strategy, memory_strategy_2_5, vae_tiling, SIZE_MULTIPLE,
         };
-    }
-    pub mod mage {
-        pub use candle_gen_catalog::providers::mage::memory_strategy;
     }
     pub mod minimax_h3 {
         pub use candle_gen_catalog::providers::minimax_h3::{
@@ -234,9 +226,6 @@ pub mod calibration {
             Krea2Control, Krea2ControlPaths, Krea2ControlRequest,
         };
     }
-    pub mod lens {
-        pub use candle_gen_catalog::providers::lens::STATIC_BEHAVIOR_FINGERPRINT;
-    }
     pub mod flux {
         pub use candle_gen_catalog::providers::flux::{
             control_provider, ip_provider, memory_strategy, Flux1ControlPaths, Flux1ControlRequest,
@@ -269,8 +258,8 @@ pub mod calibration {
         };
     }
     pub use crate::memory_helpers::{
-        anima, bernini, boogu, flux3, ltx, mage, minimax_h3, moss_image, qwen_image_2_1, sana,
-        scail2, sd3, sensenova, supra2, wan,
+        anima, bernini, flux3, ltx, minimax_h3, moss_image, qwen_image_2_1, sana, scail2, sd3,
+        sensenova, supra2, wan,
     };
 }
 

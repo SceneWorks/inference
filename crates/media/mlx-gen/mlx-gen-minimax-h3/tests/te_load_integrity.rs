@@ -4,7 +4,7 @@
 //! The first and second forwards exercise fresh-load and already-loaded embedding views;
 //! Set MINIMAX_H3_RESIDENT=1 to exercise the resident lazy-load constructor as well.
 //! This does not claim to evict the operating system's file cache.
-use mlx_gen_boogu::VisionTower;
+use mlx_gen::qwen3_vl::VisionTower;
 use mlx_gen_minimax_h3::text_encoder::{
     self as te, MiniMaxH3TeConfig, MiniMaxH3TextEncoder, MiniMaxH3Tokenizer, LM_PREFIX,
     VISION_PREFIX,
