@@ -120,6 +120,7 @@ pub mod image_embed;
 pub mod imageops;
 pub mod json_constraint;
 pub mod latent;
+pub mod latent_codec;
 pub mod layer_kit;
 pub mod license;
 pub mod load_activity;
@@ -271,6 +272,11 @@ pub use latent::{
     SANA_LATENT_SPACE, SD3_LATENT_SPACE, SDXL_LATENT_SPACE, SEEDVR2_VIDEO_LATENT_SPACE,
     SVD_LATENT_SPACE, WAN_2_1_VAE_DECODER_ID, WAN_Z16_LATENT_SPACE, WAN_Z16_VIDEO_LATENT_SPACE,
     WAN_Z48_LATENT_SPACE, WAN_Z48_MEAN, WAN_Z48_NORMALIZATION, WAN_Z48_STD,
+};
+pub use latent_codec::{
+    DecodeOverrideKind, DecodePlan, EncodePlan, SpatialTilingLaw, TemporalTilingLaw, TilingLaw,
+    TilingQualityClass, FLUX3_BATCHNORM_NORMALIZATION, KL2D_16CH_TILING_LAW, KL2D_FLUX2_TILING_LAW,
+    KL2D_FLUX3_TILING_LAW, KL2D_SDXL_TILING_LAW,
 };
 pub use license::components::MEDIA_COMPONENT_LICENSES;
 pub use license::families::LICENSE_FAMILIES;

@@ -546,6 +546,82 @@ where
     Ok(Tensor::cat(&rows, 2)?)
 }
 
+/// Apply one NCHW asymmetric-pad `(0, 1, 0, 1)` + 3×3 stride-2 pad-0 downsample convolution over
+/// output cores of at most `tile_edge` pixels a side — the Candle twin of
+/// `mlx_gen::vae_tiling::downsample_tiled_nhwc`.
+pub fn downsample_tiled_nchw<C>(
+    x: &Tensor,
+    tile_edge: usize,
+    cancel: Option<&CancelFlag>,
+    conv: C,
+) -> crate::Result<Tensor>
+where
+    C: Fn(&Tensor) -> crate::Result<Tensor>,
+{
+    let (_b, _c, height, width) = x.dims4()?;
+    if height < 2 || width < 2 {
+        return Err(crate::CandleError::Msg(format!(
+            "tiled downsample requires H >= 2 and W >= 2, got {height}x{width}"
+        )));
+    }
+    let out_h = (height - 2) / 2 + 1;
+    let out_w = (width - 2) / 2 + 1;
+    let core = tile_edge.max(1);
+    if out_h <= core && out_w <= core {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(crate::CandleError::Canceled);
+        }
+        let padded = x.pad_with_zeros(2, 0, 1)?.pad_with_zeros(3, 0, 1)?;
+        return conv(&padded);
+    }
+
+    let mut rows = Vec::new();
+    let mut y0 = 0usize;
+    while y0 < out_h {
+        let y1 = (y0 + core).min(out_h);
+        let in_y0 = 2 * y0;
+        let need_h = 2 * (y1 - y0) + 1;
+        let have_h = need_h.min(height - in_y0);
+        let mut cores = Vec::new();
+        let mut x0 = 0usize;
+        while x0 < out_w {
+            if cancel.is_some_and(CancelFlag::is_cancelled) {
+                return Err(crate::CandleError::Canceled);
+            }
+            let x1 = (x0 + core).min(out_w);
+            let in_x0 = 2 * x0;
+            let need_w = 2 * (x1 - x0) + 1;
+            let have_w = need_w.min(width - in_x0);
+
+            let crop = x.narrow(2, in_y0, have_h)?.narrow(3, in_x0, have_w)?;
+            let pad_bottom = need_h.saturating_sub(have_h);
+            let pad_right = need_w.saturating_sub(have_w);
+            let crop = if pad_bottom > 0 {
+                crop.pad_with_zeros(2, 0, pad_bottom)?
+            } else {
+                crop
+            };
+            let crop = if pad_right > 0 {
+                crop.pad_with_zeros(3, 0, pad_right)?
+            } else {
+                crop
+            };
+            let out = conv(&crop)?.contiguous()?;
+            cores.push(out);
+            x0 = x1;
+        }
+        rows.push(Tensor::cat(&cores, 3)?);
+        y0 = y1;
+    }
+
+    if rows.is_empty() {
+        return Err(crate::CandleError::Msg(
+            "tiled downsample produced no tiles".into(),
+        ));
+    }
+    Ok(Tensor::cat(&rows, 2)?)
+}
+
 #[cfg(test)]
 mod global_group_norm_tests {
     use super::*;

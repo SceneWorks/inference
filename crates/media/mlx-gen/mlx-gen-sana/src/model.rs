@@ -128,6 +128,7 @@ pub(crate) fn route_base() -> mlx_gen::gen_core::RouteRecord {
                 pixel_stride: Some(RES_MULTIPLE),
                 token_width: Some(32),
                 supports_diffusion_decoder: false,
+                ..Default::default()
             },
             upsamplers: mlx_gen::gen_core::UpsamplerSurface::default(),
             adapters: mlx_gen::gen_core::AdapterSurface::unsupported(),

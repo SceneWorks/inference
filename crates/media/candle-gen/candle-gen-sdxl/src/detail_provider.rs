@@ -277,7 +277,7 @@ impl SdxlDetail {
             .unsqueeze(0)?
             .contiguous()?
             .to_dtype(DTYPE)?;
-        Ok(self.vae_encoder.encode_mean(&nchw)?)
+        self.vae_encoder.encode_mean(&nchw)
     }
 }
 

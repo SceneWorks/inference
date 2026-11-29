@@ -171,6 +171,7 @@ pub(crate) fn route_image() -> gen_core::RouteRecord {
                 pixel_stride: None,
                 token_width: None,
                 supports_diffusion_decoder: false,
+                ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface::default(),
             adapters: gen_core::AdapterSurface::lora_and_lokr(

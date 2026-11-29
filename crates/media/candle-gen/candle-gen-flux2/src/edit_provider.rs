@@ -1240,15 +1240,23 @@ impl Flux2Edit {
                 )?;
                 pid.decode(&packed)? // [1,3,4H,4W]
             }
-            None if self.memory.tile_vae_decode => vae.decode_packed_tiled(
-                &packed,
-                self.memory
-                    .decode_tile_edge
-                    .unwrap_or(crate::memory_strategy::DECODE_TILE_EDGE),
-                self.memory
-                    .decode_overlap
-                    .unwrap_or(crate::memory_strategy::DECODE_OVERLAP),
-            )?,
+            None if self.memory.tile_vae_decode => {
+                <Flux2Vae as candle_gen::codecs::LatentCodec>::decode_tiled(
+                    vae,
+                    &packed,
+                    &candle_gen::gen_core::tiling::TilingConfig::spatial_only(
+                        self.memory
+                            .decode_tile_edge
+                            .unwrap_or(crate::memory_strategy::DECODE_TILE_EDGE)
+                            as i32,
+                        self.memory
+                            .decode_overlap
+                            .unwrap_or(crate::memory_strategy::DECODE_OVERLAP)
+                            as i32,
+                    ),
+                    Some(&req.cancel),
+                )?
+            }
             None => vae.decode_packed(&packed)?, // [1,3,H,W] in [-1,1]
         };
         let image = to_image(&decoded)?;

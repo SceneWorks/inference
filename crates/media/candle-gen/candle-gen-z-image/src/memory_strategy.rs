@@ -4,6 +4,7 @@
 //! inherits the Turbo contract. The two bespoke control providers are registered separately so the
 //! matrix records their current gaps rather than inferring capability from the plain provider.
 
+use crate::common::VaeConfig;
 use candle_gen::candle_core::Device;
 use candle_gen::gen_core::{
     self, LoadSpec, MemoryNumericTier, MemoryProfileGates, MemoryProfileTier,
@@ -18,7 +19,6 @@ use candle_gen::gen_core::{
     PerComponentBytes,
 };
 use candle_transformers::models::z_image::transformer::Config as DitConfig;
-use candle_transformers::models::z_image::vae::VaeConfig;
 use gen_core::MemoryPhase;
 use gen_core::MemoryRequestScope;
 #[cfg(test)]

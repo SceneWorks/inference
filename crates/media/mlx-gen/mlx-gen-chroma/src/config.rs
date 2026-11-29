@@ -144,7 +144,8 @@ impl ChromaVariant {
                     output_latent_space: Some(&FLUX1_LATENT_SPACE),
                     pixel_stride: Some(crate::SIZE_MULTIPLE),
                     token_width: Some(64),
-                    supports_diffusion_decoder: false,
+                    tiling_law: Some(&mlx_gen::gen_core::KL2D_16CH_TILING_LAW),
+                    ..Default::default()
                 },
                 upsamplers: UpsamplerSurface {
                     components: vec!["pid_decoder"],

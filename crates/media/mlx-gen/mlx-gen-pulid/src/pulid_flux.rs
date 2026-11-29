@@ -100,7 +100,8 @@ pub(crate) fn route_pulid_flux() -> gen_core::RouteRecord {
                 output_latent_space: Some(&mlx_gen::gen_core::FLUX1_LATENT_SPACE),
                 pixel_stride: Some(mlx_gen_flux::SIZE_MULTIPLE),
                 token_width: Some(mlx_gen_flux::PACKED_TOKEN_WIDTH as u32),
-                supports_diffusion_decoder: false,
+                tiling_law: Some(&gen_core::KL2D_16CH_TILING_LAW),
+                ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface::default(),
             adapters: gen_core::AdapterSurface::unsupported(),

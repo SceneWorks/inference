@@ -1,28 +1,20 @@
-//! SD3.5 16-channel VAE wiring (sc-7876, epic 7982).
+//! SD3.5 16-channel VAE wiring (sc-7876 / `SW-6997` / `ENG-10`).
 //!
-//! SD3.5 uses a 16-channel diffusers `AutoencoderKL` with the SAME module structure as Z-Image's
-//! (`block_out_channels = [128, 256, 512, 512]`, /8 spatial, group-norm 32, diffusers weight
-//! naming). Only the scale/shift constants differ:
-//!  - `scaling_factor ≈ 1.5305`, `shift_factor ≈ 0.0609`.
-//!
-//! So C1 **reuses** the candle-transformers `z_image::vae::AutoEncoderKL` — which already takes a
-//! parameterized [`VaeConfig`] with `scaling_factor`/`shift_factor` — rather than re-porting the VAE.
-//! The encode/decode direction is confirmed against diffusers:
-//!  - encode: `latent = (z - shift_factor) * scaling_factor` (`AutoEncoderKL::encode`);
-//!  - decode: `z = latent / scaling_factor + shift_factor` (`AutoEncoderKL::decode`).
-//!
-//! This module just provides the SD3.5 `Sd3VaeConfig` preset + a thin loader so the pipeline (C2)
-//! and any test can construct the VAE with the right constants. We re-export the reused VAE type so
-//! downstream code does not reach into candle-transformers directly.
+//! SD3.5 uses a 16-channel diffusers `AutoencoderKL` (`block_out_channels = [128, 256, 512, 512]`,
+//! /8 spatial, group-norm 32, `scaling_factor = 1.5305`, `shift_factor = 0.0609`), backed by shared
+//! [`candle_gen::codecs::AutoencoderKl2d`] behind [`LatentCodec`] and [`LatentDecoder`].
 
-pub use candle_transformers::models::z_image::vae::{
-    AutoEncoderKL, Encoder as VaeEncoder, VaeConfig,
-};
-
-use candle_gen::candle_core::{DType, Device, Result, Tensor};
+use candle_gen::candle_core::{DType, Device, Error as CoreError, Module, Tensor};
 use candle_gen::candle_nn::VarBuilder;
+use candle_gen::codecs::kl2d::{
+    AutoencoderKl2d, Kl2dAttentionOp, Kl2dAttentionVariant, Kl2dConfig, Kl2dKeyDialect,
+    Kl2dOptionalLayer, NoopKl2dHooks,
+};
+use candle_gen::codecs::{LatentCodec, TilingLaw};
 use candle_gen::gen_core::imageops::resize_lanczos_u8;
-use candle_gen::gen_core::Image;
+use candle_gen::gen_core::tiling::TilingConfig;
+use candle_gen::gen_core::{CancelFlag, Image, LatentSpace};
+use candle_gen::{LatentDecoder, Result};
 
 /// SD3.5 latent channel count (the DiT `in_channels` and the VAE `latent_channels`).
 pub const LATENT_CHANNELS: usize = 16;
@@ -32,21 +24,18 @@ pub const LATENT_CHANNELS: usize = 16;
 pub const SPATIAL_SCALE: u32 = 8;
 
 /// `sd3_vae_config().block_out_channels` — the decoder geometry [`VAE_DECODER`] bounds.
+#[cfg(test)]
 const VAE_BLOCK_OUT_CHANNELS: [usize; 4] = [128, 256, 512, 512];
 
-/// The external `AutoEncoderKL` decoder's shape for the sc-24114 launch-bound guard: past candle's
-/// 32-bit CUDA im2col/softmax indices (a 2048² decode) the decode is tiled, since that decoder's
-/// convs cannot be chunked in-tree ([`candle_gen::bounded_kl_decode`]).
+/// The SD3.5 `AutoEncoderKL` decoder geometry retained for launch-bound unit assertions while
+/// bounded R2 execution lives inside [`AutoEncoderKL`] (`AutoencoderKl2d`).
+#[cfg(test)]
 pub const VAE_DECODER: candle_gen::KlDecoderShape<'static> = candle_gen::KlDecoderShape {
     latent_channels: LATENT_CHANNELS,
     block_out_channels: &VAE_BLOCK_OUT_CHANNELS,
 };
 
-/// The VAE **encoder**'s dtype for the img2img / `Reference` path (sc-11784): f32. Candle's
-/// `AutoEncoderKL::encode` samples the diagonal-gaussian via the *device* RNG (not launch-portable —
-/// breaks the sc-3673 deterministic-seed contract), so the img2img init runs the raw [`VaeEncoder`]
-/// and takes the distribution **mean** deterministically in f32, then casts the latent to the compute
-/// dtype (bf16). Mirrors `candle-gen-z-image`'s `common::ENC_DTYPE`.
+/// The VAE **encoder**'s dtype for the img2img / `Reference` path (sc-11784): f32.
 pub const ENC_DTYPE: DType = DType::F32;
 
 /// SD3.5 `scaling_factor` (diffusers `vae/config.json`).
@@ -54,6 +43,179 @@ pub const SCALING_FACTOR: f64 = 1.5305;
 
 /// SD3.5 `shift_factor` (diffusers `vae/config.json`).
 pub const SHIFT_FACTOR: f64 = 0.0609;
+
+/// Diffusers 16-channel KL-2D VAE configuration (`SD3.5` / `Z-Image` layout).
+#[derive(Clone, Debug)]
+pub struct VaeConfig {
+    pub in_channels: usize,
+    pub out_channels: usize,
+    pub latent_channels: usize,
+    pub block_out_channels: Vec<usize>,
+    pub layers_per_block: usize,
+    pub scaling_factor: f64,
+    pub shift_factor: f64,
+    pub norm_num_groups: usize,
+}
+
+impl Default for VaeConfig {
+    fn default() -> Self {
+        Self::z_image()
+    }
+}
+
+impl VaeConfig {
+    /// Base 16-ch Diffusers KL-2D preset (`Z-Image` / `FLUX.1` factors).
+    pub fn z_image() -> Self {
+        Self {
+            in_channels: 3,
+            out_channels: 3,
+            latent_channels: 16,
+            block_out_channels: vec![128, 256, 512, 512],
+            layers_per_block: 2,
+            scaling_factor: 0.3611,
+            shift_factor: 0.1159,
+            norm_num_groups: 32,
+        }
+    }
+
+    fn to_kl2d_config(&self, load_encoder: bool, load_decoder: bool) -> Kl2dConfig {
+        Kl2dConfig::sd3()
+            .with_key_dialect(Kl2dKeyDialect::Diffusers)
+            .with_attention_op(Kl2dAttentionOp::Linear)
+            .with_attention_variant(Kl2dAttentionVariant::DiffusersFlat)
+            .with_in_channels(self.in_channels)
+            .with_out_channels(self.out_channels)
+            .with_latent_channels(self.latent_channels)
+            .with_block_out_channels(self.block_out_channels.clone())
+            .with_layers_per_block(self.layers_per_block)
+            .with_norm(self.norm_num_groups, 1e-6)
+            .with_factors(self.scaling_factor, self.shift_factor)
+            .with_quant_convs(Kl2dOptionalLayer::Disabled, Kl2dOptionalLayer::Disabled)
+            .with_load_encoder(load_encoder)
+            .with_load_decoder(load_decoder)
+    }
+}
+
+/// SD3.5 16-channel AutoEncoderKL backed by shared [`AutoencoderKl2d`].
+pub struct AutoEncoderKL {
+    codec: AutoencoderKl2d,
+}
+
+impl AutoEncoderKL {
+    pub fn new(cfg: &VaeConfig, vb: VarBuilder<'_>) -> Result<Self> {
+        let codec = AutoencoderKl2d::from_var_builder(&vb, cfg.to_kl2d_config(true, true))?;
+        Ok(Self { codec })
+    }
+
+    /// Borrow the underlying shared [`AutoencoderKl2d`] codec.
+    pub fn codec(&self) -> &AutoencoderKl2d {
+        &self.codec
+    }
+
+    /// Decode normalized latent `[B, 16, H/8, W/8]` -> `[B, 3, H, W]`.
+    pub fn decode(&self, xs: &Tensor) -> Result<Tensor> {
+        self.codec.decode_nchw(xs, &NoopKl2dHooks)
+    }
+
+    /// Bounded R2 decode using `GlobalGroupNorm` + halo-expanded 3×3 convolutions inside [`AutoencoderKl2d`].
+    pub fn decode_tiled(
+        &self,
+        xs: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Tensor> {
+        self.codec
+            .decode_nchw_tiled(xs, tiling, cancel, &NoopKl2dHooks)
+    }
+}
+
+impl LatentCodec for AutoEncoderKL {
+    fn latent_space(&self) -> Option<&LatentSpace> {
+        self.codec.latent_space()
+    }
+
+    fn normalization(&self) -> Option<&candle_gen::codecs::LatentNormalization> {
+        self.codec.normalization()
+    }
+
+    fn tiling_law(&self) -> &TilingLaw {
+        self.codec.tiling_law()
+    }
+
+    fn supports_encode(&self) -> bool {
+        self.codec.supports_encode()
+    }
+
+    fn decode(&self, latents: &Tensor) -> Result<Tensor> {
+        self.decode(latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Tensor> {
+        self.decode_tiled(latents, tiling, cancel)
+    }
+
+    fn encode(&self, image: &Tensor) -> Result<Tensor> {
+        self.codec.encode_mean_nchw(image, &NoopKl2dHooks)
+    }
+
+    fn encode_tiled(
+        &self,
+        image: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Tensor> {
+        LatentCodec::encode_tiled(&self.codec, image, tiling, cancel)
+    }
+}
+
+impl LatentDecoder for AutoEncoderKL {
+    fn input_latent_space(&self) -> Option<&LatentSpace> {
+        self.codec.latent_space()
+    }
+
+    fn decode(&self, latents: &Tensor) -> Result<Tensor> {
+        self.decode(latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Tensor> {
+        self.decode_tiled(latents, tiling, cancel)
+    }
+}
+
+/// Standalone f32 SD3.5 VAE encoder subtree (`encoder.*`), backed by [`AutoencoderKl2d`].
+pub struct VaeEncoder {
+    codec: AutoencoderKl2d,
+}
+
+impl VaeEncoder {
+    pub fn new(cfg: &VaeConfig, vb: VarBuilder<'_>) -> Result<Self> {
+        let codec =
+            AutoencoderKl2d::from_encoder_var_builder(&vb, cfg.to_kl2d_config(true, false))?;
+        Ok(Self { codec })
+    }
+
+    pub fn codec(&self) -> &AutoencoderKl2d {
+        &self.codec
+    }
+}
+
+impl Module for VaeEncoder {
+    fn forward(&self, xs: &Tensor) -> candle_gen::candle_core::Result<Tensor> {
+        self.codec
+            .encode_moments_nchw(xs, &NoopKl2dHooks)
+            .map_err(|e| CoreError::Msg(e.to_string()))
+    }
+}
 
 /// Build the SD3.5 [`VaeConfig`] preset — the Z-Image VAE geometry with SD3.5's scale/shift.
 pub fn sd3_vae_config() -> VaeConfig {
@@ -70,19 +232,13 @@ pub fn load_vae(vb: VarBuilder) -> Result<AutoEncoderKL> {
 }
 
 /// Construct the raw SD3.5 VAE **encoder** (the down path only) from a diffusers `vae/` VarBuilder
-/// (sc-11784). Used by the img2img / `Reference` path to VAE-encode the reference deterministically
-/// (the distribution mean, not a sampled draw — see [`ENC_DTYPE`]). The full decode `AutoEncoderKL`
-/// carries an encoder too, but it is private and its `encode` samples via the device RNG, so — exactly
-/// as `candle-gen-z-image` does — the raw `Encoder` is run here. The `encoder.` prefix matches the
-/// diffusers `AutoencoderKL` weight layout.
+/// (sc-11784).
 pub fn load_vae_encoder(vb: VarBuilder) -> Result<VaeEncoder> {
     VaeEncoder::new(&sd3_vae_config(), vb.pp("encoder"))
 }
 
 /// Preprocess a source [`Image`] into a `[1, 3, H, W]` f32 tensor in `[-1, 1]` (NCHW) at the render
-/// size (sc-11784). LANCZOS-resizes only when the source is off-size (the base img2img resize policy —
-/// the worker pre-fits to the render size, so this is usually a no-op), then maps `[0,255] → [-1,1]`.
-/// Mirrors `candle-gen-z-image`'s `common::preprocess_image` with `ResizeIfNeeded`.
+/// size (sc-11784).
 pub fn preprocess_reference(
     image: &Image,
     width: u32,
@@ -99,13 +255,11 @@ pub fn preprocess_reference(
         )));
     }
     let (rw, rh) = (width as usize, height as usize);
-    // LANCZOS-resize only when off-size (ResizeIfNeeded); already-sized sources pass through verbatim.
     let resized: Vec<f32> = if (ih, iw) == (rh, rw) {
         image.pixels.iter().map(|&p| p as f32).collect()
     } else {
-        resize_lanczos_u8(&image.pixels, ih, iw, rh, rw)? // HWC f32 [0,255]
+        resize_lanczos_u8(&image.pixels, ih, iw, rh, rw)?
     };
-    // [0,255] → [-1,1], HWC → CHW.
     let mut data = vec![0f32; 3 * rh * rw];
     for y in 0..rh {
         for x in 0..rw {
@@ -117,11 +271,8 @@ pub fn preprocess_reference(
     Ok(Tensor::from_vec(data, (1, 3, rh, rw), device)?.to_dtype(ENC_DTYPE)?)
 }
 
-/// Deterministic VAE-encode **mean** of a preprocessed `[1, 3, H, W]` f32 image → the init latent
-/// `(1, 16, H/8, W/8)` at `out_dtype` (sc-11784): run the raw [`VaeEncoder`], take the distribution
-/// mean (the first 16 of the 32 moment channels — NOT a sampled draw, for launch-portable
-/// determinism), and map to latent space as `(mean − shift_factor) · scaling_factor` (the diffusers
-/// `AutoEncoderKL::encode` direction). Mirrors `candle-gen-z-image`'s `common::encode_mean`.
+/// Deterministic VAE-encode **mean** of a preprocessed `[1, 3, H, W]` f32 image → init latent
+/// `(1, 16, H/8, W/8)` at `out_dtype` (sc-11784).
 pub fn encode_mean(
     encoder: &VaeEncoder,
     img: &Tensor,
@@ -159,7 +310,6 @@ mod tests {
         assert_eq!(c.block_out_channels, vec![128, 256, 512, 512]);
         assert!((c.scaling_factor - 1.5305).abs() < 1e-9);
         assert!((c.shift_factor - 0.0609).abs() < 1e-9);
-        // The reused Z-Image VAE preset uses different constants — confirm we actually overrode them.
         assert_ne!(c.scaling_factor, VaeConfig::z_image().scaling_factor);
         assert_ne!(c.shift_factor, VaeConfig::z_image().shift_factor);
     }
@@ -183,10 +333,8 @@ mod tests {
         let vm = VarMap::new();
         let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
         let vae = load_vae(vb).unwrap();
-        // A tiny 16-ch latent /8: a 16x16 image -> 2x2 latent.
         let latent = Tensor::randn(0f32, 1f32, (1, LATENT_CHANNELS, 2, 2), &dev).unwrap();
         let decoded = __model_proof_output!(vae.decode(&latent)).unwrap();
-        // Decode -> [B, 3, H, W] at the upscaled resolution (2*8 = 16).
         assert_eq!(decoded.dims(), &[1, 3, 16, 16]);
 
         #[cfg(feature = "model-inference-proof")]

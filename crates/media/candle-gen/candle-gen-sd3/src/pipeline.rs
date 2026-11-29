@@ -405,7 +405,7 @@ impl Pipeline {
     }
 
     fn load_decoder(&self) -> Result<AutoEncoderKL> {
-        Ok(load_vae(self.component_vb("vae")?)?)
+        load_vae(self.component_vb("vae")?)
     }
 
     /// Training-only staged text-encoder load. Callers cache every caption and drop this before the
@@ -459,7 +459,7 @@ impl Pipeline {
     pub(crate) fn load_vae_encoder(&self) -> Result<VaeEncoder> {
         let files = self.component_files("vae")?;
         let vb = candle_gen::mmap_var_builder(&files, ENC_DTYPE, &self.device)?;
-        Ok(load_vae_encoder(vb)?)
+        load_vae_encoder(vb)
     }
 
     /// VAE-encode `source` (LANCZOS-fit to the render size, normalized to `[-1, 1]` NCHW) to the
@@ -885,9 +885,10 @@ fn denoise_latents(
 /// u8.
 fn decode_image(vae: &AutoEncoderKL, latents: &Tensor) -> Result<Image> {
     // (1, 3, H, W) in [-1, 1]
-    let decoded =
-        candle_gen::bounded_kl_decode(&crate::vae::VAE_DECODER, latents, |l| vae.decode(l))?
-            .to_dtype(DType::F32)?;
+    let tiling = candle_gen::gen_core::tiling::TilingConfig::spatial_only(1024, 0);
+    let decoded = vae
+        .decode_tiled(latents, &tiling, None)?
+        .to_dtype(DType::F32)?;
     let scaled = ((decoded.clamp(-1f32, 1f32)? + 1.0)? * 127.5)?;
     let img = candle_gen::round_rgb8(&scaled)?;
     let img = img.i(0)?.to_device(&Device::Cpu)?;

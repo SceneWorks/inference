@@ -876,6 +876,7 @@ impl SpatialTransformer {
 }
 
 /// Configuration for an attention block.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub struct AttentionBlockConfig {
     pub num_head_channels: Option<usize>,
@@ -884,6 +885,7 @@ pub struct AttentionBlockConfig {
     pub eps: f64,
 }
 
+#[cfg(test)]
 impl Default for AttentionBlockConfig {
     fn default() -> Self {
         Self {
@@ -895,6 +897,7 @@ impl Default for AttentionBlockConfig {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub struct AttentionBlock {
     group_norm: nn::GroupNorm,
@@ -913,6 +916,7 @@ pub struct AttentionBlock {
 // Linear layer may use a different dimension for the weight in the linear, which is
 // incompatible with the current implementation of the nn::linear constructor.
 // This is a workaround to handle the different dimensions.
+#[cfg(test)]
 fn get_qkv_linear(channels: usize, vs: nn::VarBuilder) -> Result<nn::Linear> {
     match vs.get((channels, channels), "weight") {
         Ok(_) => nn::linear(channels, channels, vs),
@@ -926,6 +930,7 @@ fn get_qkv_linear(channels: usize, vs: nn::VarBuilder) -> Result<nn::Linear> {
     }
 }
 
+#[cfg(test)]
 impl AttentionBlock {
     pub fn new(vs: nn::VarBuilder, channels: usize, config: AttentionBlockConfig) -> Result<Self> {
         let num_head_channels = config.num_head_channels.unwrap_or(channels);
@@ -962,6 +967,7 @@ impl AttentionBlock {
     }
 }
 
+#[cfg(test)]
 impl Module for AttentionBlock {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         let _enter = self.span.enter();

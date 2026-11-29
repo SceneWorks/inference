@@ -1,15 +1,38 @@
-//! VAE `DownEncoderBlock`: a run of resnet blocks then an optional stride-2 downsampler. The
-//! encoder mirror of `crate::vae::UpDecoderBlock`. NCHW I/O.
+//! VAE `DownEncoderBlock` — thin NCHW adapter over shared [`mlx_gen::codecs::Kl2dStage`].
 
 use mlx_rs::Array;
 
-use super::{DownSampler, ResnetBlock2D};
+use mlx_gen::codecs::kl2d::{
+    nchw_to_nhwc_tensor, nhwc_to_nchw_tensor, Kl2dConfig, Kl2dKeyDialect, Kl2dStage,
+};
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
 
+use super::down_sampler::DownSamplerRef;
+use super::hooks::ZImageKl2dHooks;
+use super::resnet_block::ResnetBlockRef;
+
+/// Borrowed view over an encoder `Kl2dStage` stored inside `AutoencoderKl2d`.
+#[derive(Clone, Copy)]
+pub struct DownEncoderBlockRef<'a> {
+    inner: &'a Kl2dStage,
+}
+
+impl<'a> DownEncoderBlockRef<'a> {
+    pub(crate) fn new(inner: &'a Kl2dStage) -> Self {
+        Self { inner }
+    }
+
+    pub(crate) fn parts(&self) -> (Vec<ResnetBlockRef<'a>>, Option<DownSamplerRef<'a>>) {
+        (
+            self.inner.resnets.iter().map(ResnetBlockRef::new).collect(),
+            self.inner.downsample.as_ref().map(DownSamplerRef),
+        )
+    }
+}
+
 pub struct DownEncoderBlock {
-    resnets: Vec<ResnetBlock2D>,
-    downsampler: Option<DownSampler>,
+    inner: Kl2dStage,
 }
 
 impl DownEncoderBlock {
@@ -19,68 +42,18 @@ impl DownEncoderBlock {
         num_layers: usize,
         add_downsample: bool,
     ) -> Result<Self> {
-        let resnets = (0..num_layers)
-            .map(|i| {
-                ResnetBlock2D::from_weights_labeled(
-                    w,
-                    &format!("{prefix}.resnets.{i}"),
-                    &crate::quantum::ENCODE_LABELS,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let downsampler = if add_downsample {
-            Some(DownSampler::from_weights(
-                w,
-                &format!("{prefix}.downsamplers.0"),
-            )?)
-        } else {
-            None
-        };
+        let cfg = Kl2dConfig::z_image().with_key_dialect(Kl2dKeyDialect::DiffusersPreTransposed {
+            decoder_prefix: String::new(),
+            encoder_prefix: String::new(),
+        });
         Ok(Self {
-            resnets,
-            downsampler,
+            inner: Kl2dStage::from_weights(w, prefix, num_layers, add_downsample, false, &cfg)?,
         })
     }
 
-    /// Whether the block ends in a stride-2 downsample.
-    pub(crate) fn downsamples(&self) -> bool {
-        self.downsampler.is_some()
-    }
-
-    /// The block's resnets and downsampler (the iOS pricing prices them).
-    pub(crate) fn parts(&self) -> (&[ResnetBlock2D], Option<&DownSampler>) {
-        (&self.resnets, self.downsampler.as_ref())
-    }
-
-    /// The bounded encode's block (sc-26433): each resnet layer-wise tiled at `edge` (whole-image
-    /// GroupNorm statistics, halo-expanded convolution tiles) and the downsample over cores of
-    /// `down_edge` output pixels; one tiled iOS stage per layer, every tile checked.
-    pub(crate) fn forward_tiled(
-        &self,
-        x: &Array,
-        edge: i32,
-        down_edge: i32,
-        cancel: Option<&mlx_gen::CancelFlag>,
-    ) -> Result<Array> {
-        let mut h = x.clone();
-        for resnet in &self.resnets {
-            h = resnet.forward_tiled(&h, edge, cancel)?;
-        }
-        if let Some(ds) = &self.downsampler {
-            h = ds.forward_tiled(&h, down_edge, cancel)?;
-        }
-        Ok(h)
-    }
-
-    /// iOS: each resnet and the downsample is one bounded quantum (pass-throughs off device).
-    pub fn forward(&self, x: &Array) -> Result<Array> {
-        let mut h = x.clone();
-        for resnet in &self.resnets {
-            h = resnet.forward_quantum(&h)?;
-        }
-        if let Some(ds) = &self.downsampler {
-            h = ds.forward_quantum(&h)?;
-        }
-        Ok(h)
+    pub fn forward(&self, x_nchw: &Array) -> Result<Array> {
+        let x = nchw_to_nhwc_tensor(x_nchw)?;
+        let h = self.inner.forward_down(&x, &ZImageKl2dHooks::default())?;
+        nhwc_to_nchw_tensor(&h)
     }
 }

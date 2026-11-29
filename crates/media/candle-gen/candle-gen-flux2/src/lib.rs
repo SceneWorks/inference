@@ -1306,14 +1306,20 @@ impl Pipeline {
                     }
                     None if req.memory.is_some_and(|memory| memory.tile_vae_decode) => {
                         let memory = req.memory.expect("guarded above");
-                        vae.decode_packed_tiled(
+                        <Flux2Vae as candle_gen::codecs::LatentCodec>::decode_tiled(
+                            vae,
                             &packed,
-                            memory
-                                .decode_tile_edge
-                                .unwrap_or(memory_strategy::DECODE_TILE_EDGE),
-                            memory
-                                .decode_overlap
-                                .unwrap_or(memory_strategy::DECODE_OVERLAP),
+                            &candle_gen::gen_core::tiling::TilingConfig::spatial_only(
+                                memory
+                                    .decode_tile_edge
+                                    .unwrap_or(memory_strategy::DECODE_TILE_EDGE)
+                                    as i32,
+                                memory
+                                    .decode_overlap
+                                    .unwrap_or(memory_strategy::DECODE_OVERLAP)
+                                    as i32,
+                            ),
+                            Some(&req.cancel),
                         )?
                     }
                     None => vae.decode_packed(&packed)?,
@@ -2073,7 +2079,8 @@ pub(crate) fn route_base(variant: Flux2Variant) -> gen_core::RouteRecord {
                 output_latent_space: Some(&candle_gen::gen_core::FLUX2_PACKED_LATENT_SPACE),
                 pixel_stride: Some(SIZE_MULTIPLE),
                 token_width: Some(128),
-                supports_diffusion_decoder: false,
+                tiling_law: Some(&candle_gen::gen_core::KL2D_FLUX2_TILING_LAW),
+                ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface {
                 components: vec!["pid_decoder"],

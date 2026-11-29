@@ -194,11 +194,12 @@ pub fn load_sdxl_vae(
     device: &Device,
     dtype: DType,
 ) -> Result<SdxlVaeDecoder> {
-    SdxlVaeDecoder::from_file(
+    SdxlVaeDecoder::from_file_with_scale(
         &resolve_vae_file(vae_fp16_fix),
         device,
         dtype,
         &crate::pipeline::sdxl_vae_config(),
+        VAE_SCALE,
     )
 }
 
@@ -215,7 +216,7 @@ pub fn load_sdxl_vae_encoder(
 ) -> Result<VaeMomentsEncoder> {
     let vae_file = resolve_vae_file(vae_fp16_fix);
     let vs = candle_gen::mmap_var_builder(&[vae_file], dtype, device)?;
-    Ok(VaeMomentsEncoder::new(vs, VAE_SCALE)?)
+    VaeMomentsEncoder::new(vs, VAE_SCALE)
 }
 
 /// Load a stock diffusers SDXL `ControlNetModel` (the InstantID IdentityNet, or the OpenPose CN for

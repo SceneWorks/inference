@@ -454,7 +454,7 @@ impl SdxlEdit {
             .contiguous()?
             .to_dtype(DTYPE)?;
         observe_component_compute("vae_encoder", &self.device, DTYPE);
-        Ok(self.vae_encoder.encode_mean(&nchw)?)
+        self.vae_encoder.encode_mean(&nchw)
     }
 
     /// The edit denoise loop: plain-SDXL `forward_instantid` (IP inert, no controls) + CFG + the

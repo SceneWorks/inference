@@ -139,6 +139,7 @@ pub fn route_for(variant: Variant) -> RouteRecord {
                 pixel_stride: Some(RES_MULTIPLE),
                 token_width: Some(64),
                 supports_diffusion_decoder: false,
+                ..Default::default()
             },
             adapters: AdapterSurface::lora_and_lokr(AdapterInstallPolicy::ForwardResidual),
             residency: ResidencySurface {

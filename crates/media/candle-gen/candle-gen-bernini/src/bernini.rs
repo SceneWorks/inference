@@ -613,6 +613,7 @@ pub(crate) fn route_full() -> gen_core::RouteRecord {
                 pixel_stride: Some(16),
                 token_width: None,
                 supports_diffusion_decoder: false,
+                ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface::default(),
             adapters: gen_core::AdapterSurface::lora_and_lokr(

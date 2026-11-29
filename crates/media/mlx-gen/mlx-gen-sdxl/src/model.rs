@@ -244,7 +244,8 @@ pub(crate) fn route_sdxl() -> mlx_gen::gen_core::RouteRecord {
                 output_latent_space: Some(&mlx_gen::gen_core::SDXL_LATENT_SPACE),
                 pixel_stride: Some(SIZE_MULTIPLE),
                 token_width: Some(4),
-                supports_diffusion_decoder: false,
+                tiling_law: Some(&mlx_gen::gen_core::KL2D_SDXL_TILING_LAW),
+                ..Default::default()
             },
             upsamplers: mlx_gen::gen_core::UpsamplerSurface {
                 components: vec!["pid_decoder"],

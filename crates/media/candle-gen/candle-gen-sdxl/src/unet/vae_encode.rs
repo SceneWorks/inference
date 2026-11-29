@@ -1,155 +1,94 @@
-//! Vendored, **training-only** SDXL VAE moments-encoder (sc-5165).
+//! Frozen SDXL VAE deterministic moments-encoder (`sc-5165` / `SW-6997`), delegating to the
+//! shared [`candle_gen::codecs::AutoencoderKl2d`] implementation.
 //!
-//! The trainer caches each image's clean latent `x0 = mean(VAE.encode(image)) × 0.13025`. candle's
-//! stock `AutoEncoderKL` ([`candle_transformers`]) exposes only `encode() -> DiagonalGaussianDistribution`
-//! whose `mean` field is **private** — the one public accessor, `sample()`, draws candle's device RNG
-//! (non-portable, the very thing sc-3673 banned) and adds the sampling noise we explicitly do **not**
-//! want (the user's deterministic-`.mean` decision). And `encoder`/`quant_conv` are private too, so
-//! there is no public path to the moments. We pin candle (not fork), so the fix is to vendor the
-//! encode path — a byte-faithful copy of candle's `vae::Encoder::{new,forward}` + `quant_conv`, reusing
-//! the VAE building blocks already vendored for the UNet ([`DownEncoderBlock2D`]/[`UNetMidBlock2D`]).
-//!
-//! This is **encode-only and frozen**: no adapter and no gradient checkpointing. The native VAE decoder
-//! reuses these same faithful blocks so both VAE mid-block attention sites share the i32-safe attention
-//! budget. Loaded f32 for a clean latent mean; the latents are cached once then frozen.
+//! Keeps the public [`VaeMomentsEncoder`] API (`new`, `encode_mean`) and implements
+//! [`candle_gen::codecs::LatentCodec`] without duplicating encoder blocks.
 
-use candle_core::{Result, Tensor};
-use candle_gen::{budgeted_conv2d, BudgetedConv2d};
-use candle_nn::{self as nn, Module};
+use candle_gen::candle_core::Tensor;
+use candle_gen::candle_nn as nn;
+use candle_gen::codecs::kl2d::{AutoencoderKl2d, Kl2dConfig, Kl2dOptionalLayer};
+use candle_gen::codecs::{LatentCodec, TilingLaw};
+use candle_gen::gen_core::tiling::TilingConfig;
+use candle_gen::gen_core::{CancelFlag, LatentSpace};
+use candle_gen::Result;
 
-use super::unet_2d_blocks::{
-    DownEncoderBlock2D, DownEncoderBlock2DConfig, UNetMidBlock2D, UNetMidBlock2DConfig,
-};
+use crate::vae_decoder::SdxlKl2dHooks;
 
-/// SDXL VAE config (`stabilityai/stable-diffusion-xl-base-1.0/vae/config.json`, shared by the
-/// fp16-fix VAE): 4 down stages 128/256/512/512, 2 layers each, 4 latent channels, 32 group-norm
-/// groups, with the `quant_conv` head. Matches candle's `AutoEncoderKLConfig` for SDXL.
-const BLOCK_OUT_CHANNELS: [usize; 4] = [128, 256, 512, 512];
-const LAYERS_PER_BLOCK: usize = 2;
-const LATENT_CHANNELS: usize = 4;
-const NORM_NUM_GROUPS: usize = 32;
-const IN_CHANNELS: usize = 3;
-
-/// The frozen VAE encode path that yields the **deterministic latent mean** (scaled). A faithful
-/// replica of candle's private `vae::Encoder` + `quant_conv`, so it loads the stock VAE safetensors
-/// (`encoder.*` / `quant_conv.*` keys) unchanged.
-#[derive(Debug)]
+/// Frozen VAE encode path yielding the deterministic posterior latent mean (scaled):
+/// `mean(AutoencoderKl2d.encode(image)) * scale`.
 pub struct VaeMomentsEncoder {
-    conv_in: BudgetedConv2d,
-    down_blocks: Vec<DownEncoderBlock2D>,
-    mid_block: UNetMidBlock2D,
-    conv_norm_out: nn::GroupNorm,
-    conv_out: BudgetedConv2d,
-    quant_conv: Option<BudgetedConv2d>,
-    scale: f64,
+    codec: AutoencoderKl2d,
 }
 
 impl VaeMomentsEncoder {
-    /// Build from a `VarBuilder` over the SDXL VAE safetensors, at the given residual `scale`
-    /// (`0.13025` for SDXL). `vs` is the root: the encoder reads `vs.pp("encoder")` and the head reads
-    /// `vs.pp("quant_conv")`, exactly as candle's `AutoEncoderKL::new`.
+    /// Build an encode-only [`AutoencoderKl2d`] from a VAE checkpoint `VarBuilder` with `scale`
+    /// (`0.13025` for SDXL/Kolors/InstantID).
     pub fn new(vs: nn::VarBuilder, scale: f64) -> Result<Self> {
-        let conv_cfg = nn::Conv2dConfig {
-            padding: 1,
-            ..Default::default()
-        };
-        let vs_enc = vs.pp("encoder");
-        let conv_in = budgeted_conv2d(
-            IN_CHANNELS,
-            BLOCK_OUT_CHANNELS[0],
-            3,
-            conv_cfg,
-            vs_enc.pp("conv_in"),
-        )?;
-
-        let mut down_blocks = Vec::with_capacity(BLOCK_OUT_CHANNELS.len());
-        let vs_db = vs_enc.pp("down_blocks");
-        for index in 0..BLOCK_OUT_CHANNELS.len() {
-            let out_channels = BLOCK_OUT_CHANNELS[index];
-            let in_channels = if index > 0 {
-                BLOCK_OUT_CHANNELS[index - 1]
-            } else {
-                BLOCK_OUT_CHANNELS[0]
-            };
-            let is_final = index + 1 == BLOCK_OUT_CHANNELS.len();
-            let cfg = DownEncoderBlock2DConfig {
-                num_layers: LAYERS_PER_BLOCK,
-                resnet_eps: 1e-6,
-                resnet_groups: NORM_NUM_GROUPS,
-                add_downsample: !is_final,
-                downsample_padding: 0,
-                ..Default::default()
-            };
-            down_blocks.push(DownEncoderBlock2D::new(
-                vs_db.pp(index.to_string()),
-                in_channels,
-                out_channels,
-                cfg,
-            )?);
-        }
-
-        let last = *BLOCK_OUT_CHANNELS.last().unwrap();
-        let mid_cfg = UNetMidBlock2DConfig {
-            resnet_eps: 1e-6,
-            output_scale_factor: 1.,
-            attn_num_head_channels: None,
-            resnet_groups: Some(NORM_NUM_GROUPS),
-            ..Default::default()
-        };
-        let mid_block = UNetMidBlock2D::new(vs_enc.pp("mid_block"), last, None, mid_cfg)?;
-        let conv_norm_out =
-            nn::group_norm(NORM_NUM_GROUPS, last, 1e-6, vs_enc.pp("conv_norm_out"))?;
-        // `double_z`: the encoder emits 2·latent channels (mean ‖ logvar).
-        let conv_out = budgeted_conv2d(
-            last,
-            2 * LATENT_CHANNELS,
-            3,
-            conv_cfg,
-            vs_enc.pp("conv_out"),
-        )?;
-        let quant_conv = Some(budgeted_conv2d(
-            2 * LATENT_CHANNELS,
-            2 * LATENT_CHANNELS,
-            1,
-            Default::default(),
-            vs.pp("quant_conv"),
-        )?);
-
-        Ok(Self {
-            conv_in,
-            down_blocks,
-            mid_block,
-            conv_norm_out,
-            conv_out,
-            quant_conv,
-            scale,
-        })
+        let cfg = Kl2dConfig::sdxl(scale)
+            .with_load_decoder(false)
+            .with_post_quant_conv(Kl2dOptionalLayer::Disabled);
+        let codec = AutoencoderKl2d::from_var_builder(&vs, cfg)?;
+        Ok(Self { codec })
     }
 
-    /// Encode a VAE-input image `[B, 3, H, W]` (RGB, `[-1, 1]`) to the **scaled deterministic latent
-    /// mean** `[B, 4, H/8, W/8]` = `mean(moments) × scale`. Faithful to candle's `Encoder::forward` +
-    /// `quant_conv`, then the diffusers `DiagonalGaussianDistribution` mean = `moments.chunk(2)[0]`.
-    /// No sampling — deterministic, launch-portable (no device RNG).
+    /// Borrow the underlying shared [`AutoencoderKl2d`] codec.
+    pub fn codec(&self) -> &AutoencoderKl2d {
+        &self.codec
+    }
+
+    /// Encode a VAE-input image `[B, 3, H, W]` (RGB, `[-1, 1]`) to the scaled deterministic latent
+    /// mean `[B, 4, H/8, W/8]`.
     pub fn encode_mean(&self, x: &Tensor) -> Result<Tensor> {
-        let mut xs = x.apply(&self.conv_in)?;
-        for down_block in self.down_blocks.iter() {
-            xs = xs.apply(down_block)?;
-        }
-        let xs = self
-            .mid_block
-            .forward(&xs, None)?
-            .apply(&self.conv_norm_out)?;
-        let xs = nn::ops::silu(&xs)?.apply(&self.conv_out)?;
-        let parameters = match &self.quant_conv {
-            Some(quant_conv) => quant_conv.forward(&xs)?,
-            None => xs,
-        };
-        // [mean ‖ logvar] split on the channel axis; keep the mean half.
-        let mean = parameters
-            .chunk(2, 1)?
-            .into_iter()
-            .next()
-            .expect("chunk(2) yields two halves");
-        mean * self.scale
+        self.codec.encode_mean_nchw(x, &SdxlKl2dHooks)
+    }
+}
+
+impl LatentCodec for VaeMomentsEncoder {
+    fn latent_space(&self) -> Option<&LatentSpace> {
+        self.codec.latent_space()
+    }
+
+    fn normalization(&self) -> Option<&candle_gen::codecs::LatentNormalization> {
+        self.codec.normalization()
+    }
+
+    fn tiling_law(&self) -> &TilingLaw {
+        self.codec.tiling_law()
+    }
+
+    fn supports_encode(&self) -> bool {
+        self.codec.supports_encode()
+    }
+
+    fn decode(&self, latents: &Tensor) -> Result<Tensor> {
+        self.codec.decode_nchw(latents, &SdxlKl2dHooks)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Tensor> {
+        self.codec
+            .decode_nchw_tiled(latents, tiling, cancel, &SdxlKl2dHooks)
+    }
+
+    fn encode(&self, image: &Tensor) -> Result<Tensor> {
+        self.codec.encode_mean_nchw(image, &SdxlKl2dHooks)
+    }
+
+    fn encode_tiled(
+        &self,
+        image: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Tensor> {
+        let tile_px = tiling
+            .spatial
+            .as_ref()
+            .map_or(usize::MAX, |s| s.tile_px.max(1) as usize);
+        self.codec
+            .encode_mean_nchw_tiled(image, tile_px, cancel, &SdxlKl2dHooks)
     }
 }

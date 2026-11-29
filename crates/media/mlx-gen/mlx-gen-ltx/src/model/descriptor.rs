@@ -58,6 +58,7 @@ pub fn route() -> RouteRecord {
                 pixel_stride: Some(SIZE_MULTIPLE),
                 token_width: None,
                 supports_diffusion_decoder: false,
+                ..Default::default()
             },
             upsamplers: UpsamplerSurface {
                 components: vec!["ltx_spatial_upsampler"],

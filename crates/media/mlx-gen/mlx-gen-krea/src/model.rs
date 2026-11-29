@@ -395,6 +395,7 @@ pub fn route_turbo() -> RouteRecord {
                 pixel_stride: Some(RES_MULTIPLE),
                 token_width: Some(64),
                 supports_diffusion_decoder: false,
+                ..Default::default()
             },
             upsamplers: UpsamplerSurface {
                 components: vec!["pid_decoder"],

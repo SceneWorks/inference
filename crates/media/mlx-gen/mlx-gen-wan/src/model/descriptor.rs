@@ -43,6 +43,7 @@ pub(crate) fn route_ti2v() -> gen_core::RouteRecord {
                 pixel_stride: Some(32),
                 token_width: None,
                 supports_diffusion_decoder: false,
+                ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface::default(),
             adapters: gen_core::AdapterSurface::lora_and_lokr(
@@ -138,6 +139,7 @@ pub(crate) fn route_t2v_14b() -> gen_core::RouteRecord {
         pixel_stride: Some(16),
         token_width: None,
         supports_diffusion_decoder: false,
+        ..Default::default()
     };
     route.structure.residency.lifetime_graph = vec![
         gen_core::ResidencyPhaseNode::new(

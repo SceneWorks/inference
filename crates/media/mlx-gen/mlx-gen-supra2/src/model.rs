@@ -73,9 +73,10 @@ pub(crate) fn route_supra2() -> gen_core::RouteRecord {
                 codec_id: Some("sd_vae_ft_mse"),
                 // The SD VAE's 4-channel f8 latent, scaled by 0.18215 — the same space SVD's VAE consumes.
                 output_latent_space: Some(&gen_core::SVD_LATENT_SPACE),
+                tiling_law: Some(&gen_core::KL2D_SDXL_TILING_LAW),
                 pixel_stride: Some(8),
                 token_width: None,
-                supports_diffusion_decoder: false,
+                ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface::default(),
             adapters: gen_core::AdapterSurface::unsupported(),

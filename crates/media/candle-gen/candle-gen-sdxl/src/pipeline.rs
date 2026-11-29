@@ -1086,16 +1086,17 @@ impl Pipeline {
             // numerically unstable. Consume the checkpoint's own VAE truthfully, but keep it at f32;
             // `decode_image` casts the latent at this boundary.
             let vs = ldm.builder(SdxlComponent::Vae, DType::F32, &self.device);
-            SdxlVaeDecoder::new(vs, 3, &sdxl_vae_config())?
+            SdxlVaeDecoder::new_with_scale(vs, 3, &sdxl_vae_config(), VAE_SCALE)?
         } else {
             let source = self.vae_fix.as_ref().ok_or_else(|| {
                 CandleError::Msg("sdxl: snapshot load is missing the fp16-fix VAE component".into())
             })?;
-            SdxlVaeDecoder::from_file(
+            SdxlVaeDecoder::from_file_with_scale(
                 &resolve_vae_file(source),
                 &self.device,
                 self.dtype,
                 &sdxl_vae_config(),
+                VAE_SCALE,
             )?
         };
         // Load the optional PiD super-resolving decoder once (epic 7840 / sc-7853) when the caller
@@ -1312,7 +1313,7 @@ impl Pipeline {
     fn load_vae_encoder(&self) -> Result<crate::unet::VaeMomentsEncoder> {
         if let Some(ldm) = &self.ldm {
             let vs = ldm.builder(SdxlComponent::Vae, DType::F32, &self.device);
-            Ok(crate::unet::VaeMomentsEncoder::new(vs, VAE_SCALE)?)
+            crate::unet::VaeMomentsEncoder::new(vs, VAE_SCALE)
         } else {
             let source = self.vae_fix.as_ref().ok_or_else(|| {
                 CandleError::Msg("sdxl: snapshot load is missing the fp16-fix VAE component".into())

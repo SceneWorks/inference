@@ -97,7 +97,6 @@ pub use controlnet::{ControlNet, ControlNetConfig, ControlResiduals};
 // IP-Adapter provider (sc-5488), which loads the SDXL-family Kolors UNet into this vendored stack.
 pub use controlnet::sdxl_unet_config;
 pub use unet_2d::{BlockConfig, UNet2DConditionModel, UNet2DConditionModelConfig};
-pub(crate) use unet_2d_blocks::{UNetMidBlock2D, UNetMidBlock2DConfig};
 pub use vae_encode::VaeMomentsEncoder;
 
 #[cfg(test)]
