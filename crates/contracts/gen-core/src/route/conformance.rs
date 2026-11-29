@@ -189,11 +189,34 @@ pub fn route_record_conformance_errors(record: &RouteRecord) -> Vec<String> {
             && !s.weight_plan.requires_identity_overlay
         {
             if let Some(plan) = &s.weight_plan.plan {
-                if plan.component(&routing.target_component).is_none() {
-                    errs.push(format!(
-                        "{ctx}: adapters.routing target_component '{}' is not declared in weight_plan.plan '{}'",
-                        routing.target_component, plan.plan_id
-                    ));
+                match plan.component(&routing.target_component) {
+                    None => {
+                        errs.push(format!(
+                            "{ctx}: adapters.routing target_component '{}' is not declared in weight_plan.plan '{}'",
+                            routing.target_component, plan.plan_id
+                        ));
+                    }
+                    Some(component) => {
+                        let empty_kohya = std::collections::BTreeMap::new();
+                        for exp in &component.expectations.required_keys {
+                            let Some(stem) = exp.logical_key.strip_suffix(".weight") else {
+                                continue;
+                            };
+                            let resolved = routing.alias_table.resolve_stem(stem, &empty_kohya);
+                            if resolved.single_module() != Some(stem) {
+                                errs.push(format!(
+                                    "{ctx}: adapters.routing alias_table '{}' is not idempotent on \
+                                     weight_plan '{}' component '{}' canonical stem '{}' \
+                                     (resolved to {:?})",
+                                    routing.alias_table.table_id,
+                                    plan.plan_id,
+                                    routing.target_component,
+                                    stem,
+                                    resolved,
+                                ));
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -458,6 +458,17 @@ fn install_ltx_adapters_with_policy(
     specs: &[AdapterSpec],
     policy: InstallPolicy<'_>,
 ) -> Result<AdditiveReport> {
+    if !specs.is_empty() {
+        let (route_id, surface) = match policy {
+            InstallPolicy::Ltx23 => ("ltx_2_3", crate::route_ltx_2_3().structure.adapters),
+            InstallPolicy::Ltx25 | InstallPolicy::Ltx25Dev(_) => {
+                ("ltx_2_5", crate::route_ltx_2_5().structure.adapters)
+            }
+        };
+        let _plan = candle_gen::train::merge::enforce_adapter_install_policy(
+            &surface, route_id, specs, false,
+        )?;
+    }
     let mut pending: BTreeMap<String, Vec<PendingLora>> = BTreeMap::new();
     let mut pending_lokr: BTreeMap<String, Vec<PendingLokr>> = BTreeMap::new();
     let mut report = AdditiveReport::default();

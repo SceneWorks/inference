@@ -236,6 +236,14 @@ mod tests {
             strip_prefix("diffusion_model.layers.0.attention.qkv"),
             "layers.0.attention.qkv"
         );
+        assert_eq!(
+            strip_prefix("model.diffusion_model.layers.0.attention.qkv"),
+            "layers.0.attention.qkv"
+        );
+        assert_eq!(
+            strip_prefix("model.layers.0.attention.qkv"),
+            "layers.0.attention.qkv"
+        );
         assert_eq!(strip_prefix("transformer.input_proj"), "input_proj");
         assert_eq!(
             strip_prefix("layers.3.feed_forward.w1"),

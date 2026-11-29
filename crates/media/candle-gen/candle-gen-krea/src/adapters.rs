@@ -356,6 +356,29 @@ pub fn merge_adapters(
     if specs.is_empty() {
         return Ok(MergeReport::default());
     }
+    let surface = crate::route_turbo().structure.adapters;
+    let plan =
+        candle_gen::train::merge::enforce_adapter_install_policy(&surface, "krea_2", specs, false)?;
+    if plan.effective_policy == candle_gen::gen_core::AdapterInstallPolicy::ForwardResidual {
+        return Err(CandleError::Unsupported(
+            "krea: dense merge_adapters cannot execute a ForwardResidual plan (runtime \
+             pass_scales require forward-time residual installation)"
+                .into(),
+        ));
+    }
+    if plan.ordered_fold.requires_strict_order {
+        let (_plan, report) = candle_gen::train::merge::merge_adapters_with_policy(
+            map, &surface, "krea_2", specs, false,
+        )?;
+        if report.merged == 0 {
+            return Err(no_target_matched(
+                "krea",
+                "expected canonical Krea DoRA/BoRA/LoRA/LoKr adapter keys",
+                specs.len(),
+            ));
+        }
+        return Ok(report);
+    }
     let table = build_kohya_table(map, &[2]);
     let mut report = MergeReport::default();
     for spec in specs {

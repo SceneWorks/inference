@@ -2018,7 +2018,11 @@ pub fn apply_adapter_row_slice(t: &Array, slice: &AdapterRowSlice) -> Result<Arr
         i32::try_from(start).map_err(|_| Error::Msg(format!("row start {start} exceeds i32")))?;
     let end_i32 = i32::try_from(start + len)
         .map_err(|_| Error::Msg(format!("row end {} exceeds i32", start + len)))?;
-    Ok(t.try_index((start_i32..end_i32, ..))?)
+    if t.shape().len() == 1 {
+        Ok(t.try_index(start_i32..end_i32)?)
+    } else {
+        Ok(t.try_index((start_i32..end_i32, ..))?)
+    }
 }
 
 /// Default DoRA denominator epsilon matching PEFT/LyCORIS numeric stability.
@@ -2046,7 +2050,7 @@ pub fn apply_dora_fold(
     if !scale.is_finite() {
         return Err(Error::Msg(format!("DoRA: non-finite scale ({scale})")));
     }
-    if !eps.is_finite() || eps < 0.0 {
+    if !eps.is_finite() || eps <= 0.0 {
         return Err(Error::Msg(format!("DoRA: invalid eps ({eps})")));
     }
     let ws = base_weight.shape();
@@ -2274,8 +2278,15 @@ pub fn fold_ordered_adapters(base_weight: &Array, ops: &[OrderedFoldOp]) -> Resu
                         "OrderedFoldOp::Dora: non-finite scale ({scale})"
                     )));
                 }
-                let eff = ((*alpha as f64 / rank as f64) * (*scale as f64)) as f32;
-                apply_dora_fold(&current, down, up, magnitude, eff, *eps)?
+                if !eps.is_finite() || *eps <= 0.0 {
+                    return Err(Error::Msg(format!("DoRA: invalid eps ({eps})")));
+                }
+                if *scale == 0.0 {
+                    current
+                } else {
+                    let eff = ((*alpha as f64 / rank as f64) * (*scale as f64)) as f32;
+                    apply_dora_fold(&current, down, up, magnitude, eff, *eps)?
+                }
             }
             OrderedFoldOp::Bora { blocks, scale } => apply_bora_fold(&current, blocks, *scale)?,
             OrderedFoldOp::BoraLowRank {
@@ -2607,5 +2618,40 @@ mod tests {
             .map(|(x, y)| (x - y).abs())
             .fold(0.0f32, f32::max);
         assert!(mixed_diff > 1e-2);
+    }
+
+    #[test]
+    fn dora_rejects_non_positive_or_non_finite_eps_and_is_exact_noop_at_zero_scale() {
+        let w = Array::from_slice(&[1.5f32, -2.5, 0.75, 4.0], &[2, 2]);
+        let down = Array::from_slice(&[0.5f32, -0.25], &[1, 2]);
+        let up = Array::from_slice(&[0.5f32, 0.75], &[2, 1]);
+        // Deliberately pick magnitude != ||W||_row so mutating at scale==0.0 would be immediately caught.
+        let mag = Array::from_slice(&[10.0f32, 20.0], &[2]);
+
+        for bad_eps in [0.0f32, -1e-6, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                apply_dora_fold(&w, &down, &up, &mag, 1.0, bad_eps).is_err(),
+                "apply_dora_fold must reject eps={bad_eps}"
+            );
+        }
+
+        let noop = fold_ordered_adapters(
+            &w,
+            &[OrderedFoldOp::Dora {
+                down,
+                up,
+                magnitude: mag,
+                alpha: 2.0,
+                scale: 0.0,
+                eps: DEFAULT_DORA_EPS,
+            }],
+        )
+        .unwrap();
+        mlx_rs::transforms::eval([&noop]).unwrap();
+        assert_eq!(
+            noop.as_slice::<f32>(),
+            w.as_slice::<f32>(),
+            "OrderedFoldOp::Dora at scale == 0.0 must be an exact no-op"
+        );
     }
 }

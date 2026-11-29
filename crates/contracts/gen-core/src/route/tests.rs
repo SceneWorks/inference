@@ -739,3 +739,61 @@ fn ap18_registry_indexes_descriptors_without_reinvoking_descriptor_fn_on_lookups
         "indexed ProviderRegistry lookups must not re-invoke descriptor() after build()"
     );
 }
+
+#[test]
+fn conformance_rejects_alias_table_not_idempotent_on_weight_plan_canonical_stems() {
+    use crate::adapter_routing::{families, CanonicalAdapterRouting};
+    use crate::weight_plan::{
+        BlockLayout, ComponentPlan, ComponentTier, DtypePolicy, KeyExpectation, KeyRules,
+        QuantPredicate, SourceDialect, WeightExpectation, WeightPlan,
+    };
+
+    let mut route = sample_flux_route();
+    let comp = ComponentPlan {
+        component_id: "transformer".into(),
+        required: true,
+        subdir: Some("transformer".into()),
+        accepted_dialects: vec![SourceDialect::Diffusers],
+        key_rules: KeyRules::identity("scail2-native-test"),
+        layout_rules: Vec::new(),
+        dtype_policy: DtypePolicy::default(),
+        quant_predicate: QuantPredicate::disabled(),
+        tier: ComponentTier::follow_selected(),
+        block_layout: BlockLayout::Monolithic,
+        expectations: WeightExpectation {
+            required_keys: vec![KeyExpectation::required("blocks.0.self_attn.q.weight")],
+            required_prefixes: Vec::new(),
+            min_tensor_count: 1,
+            allow_extra_keys: true,
+            require_all_indexed_blocks: false,
+        },
+    };
+    route.structure.weight_plan.plan = Some(WeightPlan::new("scail2_test_plan", vec![comp]));
+
+    // Mismatched Wan-diffusers table rewrites `blocks.0.self_attn.q` -> `blocks.0.attn1.to_q` => must fail conformance!
+    route.structure.adapters.routing = Some(CanonicalAdapterRouting::new(
+        "scail2-broken",
+        "transformer",
+        families::wan_diffusers_alias_table(),
+        true,
+    ));
+    let errs = route_record_conformance_errors(&route);
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("not idempotent") && e.contains("blocks.0.self_attn.q")),
+        "expected non-idempotent alias_table conformance error, got: {errs:?}"
+    );
+
+    // Correct SCAIL-2 table preserves `blocks.0.self_attn.q` => passes!
+    route.structure.adapters.routing = Some(CanonicalAdapterRouting::new(
+        "scail2-ok",
+        "transformer",
+        families::scail2_alias_table(),
+        true,
+    ));
+    let ok_errs = route_record_conformance_errors(&route);
+    assert!(
+        ok_errs.iter().all(|e| !e.contains("not idempotent")),
+        "expected idempotent alias_table to pass, got: {ok_errs:?}"
+    );
+}

@@ -342,6 +342,14 @@ pub enum AdapterRoutingError {
         default_policy: AdapterInstallPolicy,
         reason: String,
     },
+    /// `DEC-13` structural refusal: a non-commutative adapter (`DoRA` / `BoRA`) was combined with
+    /// runtime/per-phase scales (`ForwardResidual` / `needs_runtime_scales`), which cannot execute
+    /// as an additive per-pass residual.
+    NonCommutativeRuntimeScalesUnsupported {
+        route_id: String,
+        weight_kind: AdapterWeightKind,
+        reason: String,
+    },
     /// Invalid or malformed ordered-fold request.
     InvalidOrderedFold { detail: String },
     /// Invalid declarative alias table or canonical routing definition.
@@ -365,6 +373,15 @@ impl fmt::Display for AdapterRoutingError {
                 "DEC-13: route '{route_id}' is merge-only ({default_policy:?}) and cannot honor \
                  runtime/per-phase adapter scales: {reason}"
             ),
+            Self::NonCommutativeRuntimeScalesUnsupported {
+                route_id,
+                weight_kind,
+                reason,
+            } => write!(
+                f,
+                "DEC-13: route '{route_id}' cannot combine non-commutative {weight_kind:?} \
+                 adapter with runtime/per-phase scales: {reason}"
+            ),
             Self::InvalidOrderedFold { detail } => {
                 write!(f, "invalid ordered adapter fold: {detail}")
             }
@@ -384,7 +401,8 @@ impl From<AdapterRoutingError> for Error {
     fn from(err: AdapterRoutingError) -> Self {
         match err {
             AdapterRoutingError::AdaptersUnsupportedOnRoute { .. }
-            | AdapterRoutingError::RuntimeScalesUnsupportedOnMergeOnlyRoute { .. } => {
+            | AdapterRoutingError::RuntimeScalesUnsupportedOnMergeOnlyRoute { .. }
+            | AdapterRoutingError::NonCommutativeRuntimeScalesUnsupported { .. } => {
                 Error::Unsupported(err.to_string())
             }
             AdapterRoutingError::InvalidOrderedFold { .. }
@@ -1771,6 +1789,17 @@ pub fn resolve_adapter_install_policy(
         let commutativity = entry.weight_kind.commutativity();
         if commutativity == AdapterCommutativity::NonCommutativeOrdered {
             requires_strict_order = true;
+            if needs_runtime_scales {
+                return Err(
+                    AdapterRoutingError::NonCommutativeRuntimeScalesUnsupported {
+                        route_id: request.route_id.clone(),
+                        weight_kind: entry.weight_kind,
+                        reason: "weight-space multiplicative folds (DoRA/BoRA) cannot execute as \
+                                 forward-time additive per-pass residuals"
+                            .into(),
+                    },
+                );
+            }
             if let Some(routing) = &surface.routing {
                 if !routing.supports_ordered_fold {
                     return Err(AdapterRoutingError::InvalidOrderedFold {

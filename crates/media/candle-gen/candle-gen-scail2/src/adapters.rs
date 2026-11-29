@@ -79,7 +79,7 @@ fn strip_lora_prefix(key: &str) -> &str {
     key
 }
 
-/// Map one LoRA key to `(module_path, role)` via `gen_core::adapter_routing::families::standard_dit_alias_table` (`WGT-3`).
+/// Map one LoRA key to `(module_path, role)` via `gen_core::adapter_routing::families::scail2_alias_table` (`WGT-3`).
 fn classify_lora_key(key: &str) -> Option<(String, Role)> {
     use candle_gen::gen_core::adapter_routing::{
         families, split_adapter_key, AdapterFactorRole, AdapterResolution,
@@ -91,7 +91,7 @@ fn classify_lora_key(key: &str) -> Option<(String, Role)> {
         AdapterFactorRole::Alpha => Role::Alpha,
         _ => return None,
     };
-    let table = families::standard_dit_alias_table("scail2-dotted", &[]);
+    let table = families::scail2_alias_table();
     match table.resolve_stem(stem, &BTreeMap::new()) {
         AdapterResolution::Matched(mut targets) if targets.len() == 1 => {
             Some((targets.pop()?.canonical_module, role))
@@ -101,7 +101,7 @@ fn classify_lora_key(key: &str) -> Option<(String, Role)> {
 }
 
 /// Map one (PEFT-stamped) LoKr factor key to `(module_path, factor_name)` via
-/// `gen_core::adapter_routing::families::standard_dit_alias_table` (`WGT-3`).
+/// `gen_core::adapter_routing::families::scail2_alias_table` (`WGT-3`).
 fn classify_lokr_key(key: &str) -> Option<(String, &'static str)> {
     use candle_gen::gen_core::adapter_routing::{
         families, split_adapter_key, AdapterFactorRole, AdapterResolution,
@@ -113,7 +113,7 @@ fn classify_lokr_key(key: &str) -> Option<(String, &'static str)> {
     if factor == "lokr_t2" {
         return None;
     }
-    let table = families::standard_dit_alias_table("scail2-dotted", &[]);
+    let table = families::scail2_alias_table();
     match table.resolve_stem(stem, &BTreeMap::new()) {
         AdapterResolution::Matched(mut targets) if targets.len() == 1 => {
             Some((targets.pop()?.canonical_module, factor))
@@ -719,5 +719,28 @@ mod tests {
         merge_lora_file(&mut map, &af, 1.0, &mut report).unwrap();
         assert_eq!(report.merged, 0);
         assert!(report.skipped_keys >= 1);
+    }
+
+    #[test]
+    fn scail2_canonical_alias_table_and_classifier_preserve_native_self_attn_q() {
+        let route = crate::pipeline::route();
+        let routing = route
+            .structure
+            .adapters
+            .routing
+            .as_ref()
+            .expect("scail2 route declares canonical adapter routing");
+        let empty = BTreeMap::new();
+        assert_eq!(
+            routing
+                .alias_table
+                .resolve_stem("diffusion_model.blocks.0.self_attn.q", &empty)
+                .single_module(),
+            Some("blocks.0.self_attn.q")
+        );
+        assert_eq!(
+            classify_lora_key("diffusion_model.blocks.0.self_attn.q.lora_down.weight"),
+            Some(("blocks.0.self_attn.q".to_string(), Role::Down))
+        );
     }
 }

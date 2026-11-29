@@ -33,8 +33,22 @@ pub(super) fn apply_additive_into(
     expert: MoeExpert,
     normalize: fn(&str) -> String,
 ) -> Result<WanLoraReport> {
+    let selected: Vec<(usize, &AdapterSpec)> =
+        select_expert_adapters(specs, expert, ExpertAdapterOrder::SharedFirst).collect();
+    if !selected.is_empty() {
+        let selected_specs: Vec<AdapterSpec> = selected.iter().map(|(_, s)| (*s).clone()).collect();
+        let surface = crate::model::route_t2v_14b().structure.adapters;
+        let _plan = mlx_gen::adapters::loader::enforce_adapter_install_policy_with_moe(
+            &surface,
+            "wan",
+            &selected_specs,
+            false,
+            Some(expert),
+            Some(ExpertAdapterOrder::SharedFirst),
+        )?;
+    }
     let mut report = WanLoraReport::default();
-    for (index, spec) in select_expert_adapters(specs, expert, ExpertAdapterOrder::SharedFirst) {
+    for (index, spec) in selected {
         apply_recorded(&mut report, index, |r| {
             install_one_additive(host, spec, normalize, r)
         })?;

@@ -1050,19 +1050,20 @@ pub fn chroma_alias_table() -> AdapterAliasTable {
     flux1_bfl_alias_table("chroma-canonical-v1", "net.0.proj", "net.2", 3072)
 }
 
-/// Ideogram 4 canonical diffusers + Kohya alias table.
+/// Ideogram 4 canonical diffusers + Kohya alias table (includes `"model."` after
+/// `"model.diffusion_model."` for ai-toolkit / sd-scripts exports).
 pub fn ideogram_alias_table() -> AdapterAliasTable {
-    standard_dit_alias_table(
+    let mut table = standard_dit_alias_table(
         "ideogram-canonical-v1",
         &["lora_transformer_", "lora_unet_"],
-    )
+    );
+    table.strip_prefixes.push("model.".into());
+    table
 }
 
-/// SCAIL-2 canonical diffusers + Wan-native alias table.
+/// SCAIL-2 canonical native DiT alias table (`blocks.{i}.self_attn.{q,k,v,o}`, `blocks.{i}.ffn.{0,2}`).
 pub fn scail2_alias_table() -> AdapterAliasTable {
-    let mut table = wan_diffusers_alias_table();
-    table.table_id = "scail2-canonical-v1".into();
-    table
+    standard_dit_alias_table("scail2-canonical-v1", &["lora_unet_", "lora_transformer_"])
 }
 
 /// MOSS-Image canonical diffusers + Kohya alias table.

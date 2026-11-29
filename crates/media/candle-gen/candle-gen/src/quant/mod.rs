@@ -20,7 +20,7 @@ pub use adapt::{
 };
 pub use adapters::{
     canonical_alias_table_for_family, install_dotted_adapters, install_dotted_adapters_with_policy,
-    AdditiveAdapterReport,
+    install_dotted_adapters_with_policy_moe, AdditiveAdapterReport,
 };
 pub use candle_layers::quant::*;
 pub use sidecar::PackedWeightSidecars;

@@ -336,6 +336,22 @@ pub fn merge_adapters(
     if specs.is_empty() {
         return Ok(MergeReport::default());
     }
+    let surface = crate::route_for(crate::Variant::Large).structure.adapters;
+    let plan =
+        candle_gen::train::merge::enforce_adapter_install_policy(&surface, "sd3", specs, false)?;
+    if plan.ordered_fold.requires_strict_order {
+        let (_plan, report) = candle_gen::train::merge::merge_adapters_with_policy(
+            map, &surface, "sd3", specs, false,
+        )?;
+        if report.merged == 0 {
+            return Err(no_target_matched(
+                "sd3",
+                "expected canonical SD3.5 DoRA/BoRA/LoRA/LoKr adapter keys",
+                specs.len(),
+            ));
+        }
+        return Ok(report);
+    }
     let table = build_kohya_table(map, &[2]);
     let mut report = MergeReport::default();
     for spec in specs {

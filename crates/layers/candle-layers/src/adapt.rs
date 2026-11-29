@@ -2346,7 +2346,7 @@ pub fn apply_dora_fold(
             "DoRA: non-finite scale ({scale})"
         )));
     }
-    if !eps.is_finite() || eps < 0.0 {
+    if !eps.is_finite() || eps <= 0.0 {
         return Err(CandleError::Msg(format!("DoRA: invalid eps ({eps})")));
     }
     let ws = base_weight.dims();
@@ -2370,10 +2370,14 @@ pub fn apply_dora_fold(
         )));
     }
     let orig_dtype = base_weight.dtype();
+    let dev = base_weight.device();
     let w = base_weight.to_dtype(DType::F32)?;
-    let a = down.to_dtype(DType::F32)?;
-    let b = up.to_dtype(DType::F32)?;
-    let m = magnitude.to_dtype(DType::F32)?.reshape((out_f, 1))?;
+    let a = down.to_dtype(DType::F32)?.to_device(dev)?;
+    let b = up.to_dtype(DType::F32)?.to_device(dev)?;
+    let m = magnitude
+        .to_dtype(DType::F32)?
+        .to_device(dev)?
+        .reshape((out_f, 1))?;
 
     let delta = (b.matmul(&a)? * f64::from(scale))?;
     let w_prime = (w + delta)?;
@@ -2521,8 +2525,9 @@ pub fn fold_ordered_adapters(base_weight: &Tensor, ops: &[OrderedFoldOp]) -> Res
                     current
                 } else {
                     let orig = current.dtype();
+                    let dev = current.device();
                     let w = current.to_dtype(DType::F32)?;
-                    let d = (delta.to_dtype(DType::F32)? * f64::from(*scale))?;
+                    let d = (delta.to_dtype(DType::F32)?.to_device(dev)? * f64::from(*scale))?;
                     (w + d)?.to_dtype(orig)?
                 }
             }
@@ -2543,10 +2548,12 @@ pub fn fold_ordered_adapters(base_weight: &Tensor, ops: &[OrderedFoldOp]) -> Res
                 } else {
                     let eff = (f64::from(*alpha) / f64::from(rank)) * f64::from(*scale);
                     let orig = current.dtype();
+                    let dev = current.device();
                     let w = current.to_dtype(DType::F32)?;
                     let ba = up
                         .to_dtype(DType::F32)?
-                        .matmul(&down.to_dtype(DType::F32)?)?;
+                        .to_device(dev)?
+                        .matmul(&down.to_dtype(DType::F32)?.to_device(dev)?)?;
                     (w + (ba * eff)?)?.to_dtype(orig)?
                 }
             }
@@ -2564,8 +2571,15 @@ pub fn fold_ordered_adapters(base_weight: &Tensor, ops: &[OrderedFoldOp]) -> Res
                         "OrderedFoldOp::Dora: invalid rank/alpha/scale ({rank}, {alpha}, {scale})"
                     )));
                 }
-                let eff = ((f64::from(*alpha) / f64::from(rank)) * f64::from(*scale)) as f32;
-                apply_dora_fold(&current, down, up, magnitude, eff, *eps)?
+                if !eps.is_finite() || *eps <= 0.0 {
+                    return Err(CandleError::Msg(format!("DoRA: invalid eps ({eps})")));
+                }
+                if *scale == 0.0 {
+                    current
+                } else {
+                    let eff = ((f64::from(*alpha) / f64::from(rank)) * f64::from(*scale)) as f32;
+                    apply_dora_fold(&current, down, up, magnitude, eff, *eps)?
+                }
             }
             OrderedFoldOp::Bora { blocks, scale } => apply_bora_fold(&current, blocks, *scale)?,
             OrderedFoldOp::BoraLowRank {
@@ -2866,5 +2880,40 @@ mod tests {
             .map(|(x, y)| (x - y).abs())
             .fold(0.0f32, f32::max);
         assert!(mixed_diff > 1e-2);
+    }
+
+    #[test]
+    fn dora_rejects_non_positive_or_non_finite_eps_and_is_exact_noop_at_zero_scale() {
+        let dev = Device::Cpu;
+        let w = Tensor::from_slice(&[1.5f32, -2.5, 0.75, 4.0], (2, 2), &dev).unwrap();
+        let down = Tensor::from_slice(&[0.5f32, -0.25], (1, 2), &dev).unwrap();
+        let up = Tensor::from_slice(&[0.5f32, 0.75], (2, 1), &dev).unwrap();
+        // Deliberately pick magnitude != ||W||_row so mutating at scale==0.0 would be immediately caught.
+        let mag = Tensor::from_slice(&[10.0f32, 20.0], 2, &dev).unwrap();
+
+        for bad_eps in [0.0f32, -1e-6, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                apply_dora_fold(&w, &down, &up, &mag, 1.0, bad_eps).is_err(),
+                "apply_dora_fold must reject eps={bad_eps}"
+            );
+        }
+
+        let noop = fold_ordered_adapters(
+            &w,
+            &[OrderedFoldOp::Dora {
+                down,
+                up,
+                magnitude: mag,
+                alpha: 2.0,
+                scale: 0.0,
+                eps: DEFAULT_DORA_EPS,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            noop.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            w.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            "OrderedFoldOp::Dora at scale == 0.0 must be an exact no-op"
+        );
     }
 }

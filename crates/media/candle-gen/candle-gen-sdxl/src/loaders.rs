@@ -178,6 +178,12 @@ pub fn load_vendored_unet_with_adapters(
     addition_time_embed_dim: usize,
     projection_input_dim: usize,
 ) -> Result<UNet2DConditionModel> {
+    if !adapters.is_empty() {
+        let surface = crate::route_sdxl().structure.adapters;
+        let _plan = candle_gen::train::merge::enforce_adapter_install_policy(
+            &surface, "sdxl", adapters, false,
+        )?;
+    }
     match crate::pipeline::detect_packed_unet(root)? {
         Some((packed_file, group_size)) => {
             // The vendored UNet threads only the default MLX group 64 through its blocks; a non-64 tier

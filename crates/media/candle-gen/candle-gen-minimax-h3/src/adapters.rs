@@ -1542,6 +1542,20 @@ pub fn apply_minimax_h3_adapters_with(
     specs: &[AdapterSpec],
     absent: AbsentLoraAlpha,
 ) -> Result<MiniMaxH3LoraReport> {
+    if !specs.is_empty() {
+        let (route_id, surface) = match absent {
+            AbsentLoraAlpha::Fixed(_) => {
+                ("minimax_h3", crate::model::route_video().structure.adapters)
+            }
+            AbsentLoraAlpha::Rank => (
+                "minimax_h3_image",
+                crate::image_model::route_image().structure.adapters,
+            ),
+        };
+        let _plan = candle_gen::train::merge::enforce_adapter_install_policy(
+            &surface, route_id, specs, false,
+        )?;
+    }
     let mut report = MiniMaxH3LoraReport::default();
     for spec in specs {
         let before = report.applied;

@@ -32,7 +32,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use candle_gen::candle_core::{DType, Tensor};
 use candle_gen::gen_core::runtime::{select_expert_adapters, ExpertAdapterOrder};
 use candle_gen::gen_core::{AdapterKind, AdapterSpec, MoeExpert};
-use candle_gen::quant::adapters::install_dotted_adapters;
 use candle_gen::train::lora::{
     parse_lokr_metadata, reconstruct_lokr_delta, reconstruct_lora_delta,
 };
@@ -221,6 +220,32 @@ pub fn merge_adapters(
     map: &mut HashMap<String, Tensor>,
     specs: &[AdapterSpec],
 ) -> Result<MergeReport> {
+    if specs.is_empty() {
+        return Ok(MergeReport::default());
+    }
+    let surface = crate::wan14b::route_t2v_14b().structure.adapters;
+    let plan =
+        candle_gen::train::merge::enforce_adapter_install_policy(&surface, "wan", specs, false)?;
+    if plan.effective_policy == candle_gen::gen_core::AdapterInstallPolicy::ForwardResidual {
+        return Err(CandleError::Unsupported(
+            "wan: dense merge_adapters cannot execute a ForwardResidual plan (runtime pass_scales \
+             require forward-time residual installation)"
+                .into(),
+        ));
+    }
+    if plan.ordered_fold.requires_strict_order {
+        let (_plan, report) = candle_gen::train::merge::merge_adapters_with_policy(
+            map, &surface, "wan", specs, false,
+        )?;
+        if report.merged == 0 {
+            return Err(no_target_matched(
+                "wan",
+                "expected canonical Wan DoRA/BoRA/LoRA/LoKr adapter keys",
+                specs.len(),
+            ));
+        }
+        return Ok(report);
+    }
     let table = build_kohya_table(map, &[2]);
     merge_with(specs, |spec, af, report| {
         merge_file(map, &table, spec, af, report)
@@ -561,10 +586,39 @@ pub fn install_additive(
     specs: &[AdapterSpec],
     expert: MoeExpert,
 ) -> Result<AdditiveReport> {
-    let mut ordered =
-        select_expert_adapters(specs, expert, ExpertAdapterOrder::SharedFirst).peekable();
-    if ordered.peek().is_none() {
+    let ordered: Vec<(usize, &AdapterSpec)> =
+        select_expert_adapters(specs, expert, ExpertAdapterOrder::SharedFirst).collect();
+    if ordered.is_empty() {
         return Ok(AdditiveReport::default());
+    }
+    let selected_specs: Vec<AdapterSpec> = ordered.iter().map(|(_, s)| (*s).clone()).collect();
+    let surface = crate::wan14b::route_t2v_14b().structure.adapters;
+    let plan = candle_gen::train::merge::enforce_adapter_install_policy_with_moe(
+        &surface,
+        "wan",
+        &selected_specs,
+        false,
+        Some(expert),
+        Some(ExpertAdapterOrder::SharedFirst),
+    )?;
+    if plan.ordered_fold.requires_strict_order {
+        let device = dit.device().clone();
+        let (_plan, rep) = candle_gen::quant::install_dotted_adapters_with_policy_moe(
+            &surface,
+            "wan",
+            "wan",
+            &selected_specs,
+            false,
+            Some(expert),
+            Some(ExpertAdapterOrder::SharedFirst),
+            &device,
+            |visitor| dit.visit_adaptable_mut(visitor),
+        )?;
+        return Ok(AdditiveReport {
+            applied: rep.applied,
+            skipped_targets: rep.skipped_targets,
+            skipped_keys: rep.skipped_keys,
+        });
     }
     let packed = dit.is_packed();
     let table: BTreeMap<String, String> = dit
@@ -614,9 +668,15 @@ pub fn install_additive(
 
     if !lokr_specs.is_empty() {
         let device = dit.device().clone();
-        let lokr = install_dotted_adapters("wan", &lokr_specs, &device, |visitor| {
-            dit.visit_adaptable_mut(visitor)
-        })?;
+        let (_plan, lokr) = candle_gen::quant::install_dotted_adapters_with_policy(
+            &surface,
+            "wan",
+            "wan",
+            &lokr_specs,
+            false,
+            &device,
+            |visitor| dit.visit_adaptable_mut(visitor),
+        )?;
         report.applied += lokr.applied;
         report.skipped_targets.extend(lokr.skipped_targets);
         report.skipped_keys += lokr.skipped_keys;
@@ -1194,5 +1254,89 @@ mod tests {
             assert_eq!(report.applied, 2, "shared + {expert:?} LoKr must apply");
             assert!(report.skipped_targets.is_empty());
         }
+    }
+
+    #[test]
+    fn production_wan_merge_adapters_refuses_phased_forward_residual_and_executes_ordered_dora() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = Device::Cpu;
+        let lora_path = tmp.path().join("wan_lora.safetensors");
+        candle_gen::candle_core::safetensors::save(
+            &HashMap::from([
+                (
+                    "diffusion_model.blocks.0.self_attn.q.lora_down.weight".to_string(),
+                    Tensor::from_vec(vec![1.0f32, -0.5], (1, 2), &dev).unwrap(),
+                ),
+                (
+                    "diffusion_model.blocks.0.self_attn.q.lora_up.weight".to_string(),
+                    Tensor::from_vec(vec![2.0f32, -1.0], (2, 1), &dev).unwrap(),
+                ),
+            ]),
+            &lora_path,
+        )
+        .unwrap();
+        let dora_path = tmp.path().join("wan_dora.safetensors");
+        candle_gen::candle_core::safetensors::save(
+            &HashMap::from([
+                (
+                    "diffusion_model.blocks.0.self_attn.q.lora_down.weight".to_string(),
+                    Tensor::from_vec(vec![0.5f32, -0.25], (1, 2), &dev).unwrap(),
+                ),
+                (
+                    "diffusion_model.blocks.0.self_attn.q.lora_up.weight".to_string(),
+                    Tensor::from_vec(vec![0.5f32, 0.75], (2, 1), &dev).unwrap(),
+                ),
+                (
+                    "diffusion_model.blocks.0.self_attn.q.lora_magnitude_vector".to_string(),
+                    Tensor::from_vec(vec![3.0f32, 5.0], 2, &dev).unwrap(),
+                ),
+            ]),
+            &dora_path,
+        )
+        .unwrap();
+
+        let key = "blocks.0.attn1.to_q.weight".to_string();
+        let make_base = || {
+            HashMap::from([(
+                key.clone(),
+                Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], (2, 2), &dev).unwrap(),
+            )])
+        };
+
+        // Phased pass_scales switches Wan to ForwardResidual => dense merge_adapters refuses structurally!
+        let phased = AdapterSpec::new(lora_path.clone(), 1.0, AdapterKind::Lora)
+            .with_pass_scales(vec![1.0, 0.5]);
+        let err = merge_adapters(&mut make_base(), &[phased]).unwrap_err();
+        assert!(
+            matches!(err, CandleError::Unsupported(_)),
+            "Wan dense merge_adapters must refuse ForwardResidual plan, got {err:?}"
+        );
+
+        // Ordered [LoRA, DoRA] vs [DoRA, LoRA] dispatches non-commutatively!
+        let s_lora = AdapterSpec::new(lora_path, 1.0, AdapterKind::Lora);
+        let s_dora = AdapterSpec::new(dora_path, 1.0, AdapterKind::Lora);
+        let mut m1 = make_base();
+        assert_eq!(
+            merge_adapters(&mut m1, &[s_lora.clone(), s_dora.clone()])
+                .unwrap()
+                .merged,
+            2
+        );
+        let mut m2 = make_base();
+        assert_eq!(
+            merge_adapters(&mut m2, &[s_dora, s_lora]).unwrap().merged,
+            2
+        );
+        let v1 = m1[&key].flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let v2 = m2[&key].flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let diff = v1
+            .iter()
+            .zip(v2.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff > 0.25,
+            "expected non-commutative ordered fold, diff={diff}"
+        );
     }
 }

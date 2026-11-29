@@ -52,7 +52,8 @@ mod diff;
 pub use diff::*;
 
 use mlx_rs::memory::{get_active_memory, get_memory_limit};
-use mlx_rs::ops::add;
+use mlx_rs::ops::indexing::TryIndexOp;
+use mlx_rs::ops::{add, concatenate_axis};
 use mlx_rs::{Array, Dtype};
 
 use super::{
@@ -64,12 +65,13 @@ use crate::runtime::{AdapterKind, AdapterSpec};
 use crate::weights::Weights;
 use crate::{Error, Result};
 use gen_core::adapter_routing::{
-    classify_adapter_weight_kind, resolve_adapter_install_policy, AdapterAliasRule,
-    AdapterAliasTable, AdapterFactorRole, AdapterInstallPlan, AdapterInstallRequest,
-    AdapterResolution, AdapterWeightKind,
+    classify_adapter_weight_kind, keys_contain_diff_patch, resolve_adapter_install_policy,
+    AdapterAliasRule, AdapterAliasTable, AdapterFactorRole, AdapterInstallPlan,
+    AdapterInstallRequest, AdapterResolution, AdapterRowSlice, AdapterWeightKind,
+    ResolvedAdapterTarget,
 };
 use gen_core::phase::PhaseAdapterScale;
-use gen_core::route::AdapterSurface;
+use gen_core::route::{AdapterInstallPolicy, AdapterSurface};
 
 // The format predicates, factor-suffix tables, rank/alpha parsing, and key-alias resolution are
 // backend-neutral string/metadata logic and live in gen-core (sc-3722); this module supplies the
@@ -761,6 +763,22 @@ pub fn apply_adapters_strict_with_diff_patch_reported(
     Ok(reports)
 }
 
+fn specs_contain_non_commutative(specs: &[AdapterSpec]) -> Result<bool> {
+    for spec in specs {
+        let headers = wmeta::safetensors_path_tensor_headers(&spec.path)?;
+        let meta = wmeta::safetensors_file_metadata(&spec.path)?;
+        let kind = classify_adapter_weight_kind(
+            headers.iter().map(|h| h.name.as_str()),
+            Some(&meta),
+            spec.kind,
+        );
+        if kind.is_non_commutative() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Core of [`apply_adapters_strict`]: `pre_applied` is the count of diff-patch targets a prior pass
 /// already resolved — folded, or deliberately left unwritten at scale 0 (0 for the plain path). It only
 /// relaxes the zero-match guard — a diff-patch-only file whose delta already folded resolves zero
@@ -771,6 +789,20 @@ fn apply_adapters_strict_inner(
     model: &str,
     pre_applied: usize,
 ) -> Result<ApplyReport> {
+    if !specs.is_empty() && specs_contain_non_commutative(specs)? {
+        let surface = AdapterSurface::lora_and_lokr(AdapterInstallPolicy::ForwardResidual)
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                model,
+                "transformer",
+                gen_core::adapter_routing::families::standard_dit_alias_table(
+                    model,
+                    &["lora_unet_", "lora_transformer_"],
+                ),
+                true,
+            ));
+        let (_plan, report) = apply_adapters_with_policy(host, &surface, model, specs, false)?;
+        return Ok(report);
+    }
     let report = apply_adapter_specs_autoprefix(host, specs)?;
     validate_strict_report(specs.len(), model, pre_applied, &report)?;
     Ok(report)
@@ -900,20 +932,386 @@ pub fn bfl_targets_from_alias_table(
     grouped.into_values().collect()
 }
 
+/// Swap the two equal halves along axis 0 of a 1-D or 2-D adapter factor (e.g. ComfyUI MiniMax-H3
+/// `mlp.fc1` `[gate | value]` ↔ `[value | gate]`).
+fn swap_leading_halves(t: &Array) -> Result<Array> {
+    let n = t.shape().first().copied().unwrap_or(0);
+    if n <= 0 || n % 2 != 0 {
+        return Err(Error::Msg(format!(
+            "adapter half_swap requires positive even leading axis, got shape {:?}",
+            t.shape()
+        )));
+    }
+    let half = n / 2;
+    let (first, second) = if t.shape().len() == 1 {
+        (t.try_index(0..half)?, t.try_index(half..n)?)
+    } else {
+        (t.try_index((0..half, ..))?, t.try_index((half..n, ..))?)
+    };
+    Ok(concatenate_axis(&[&second, &first], 0)?)
+}
+
+/// Apply `up_slice`, `down_slice` (including ComfyUI block-diagonal `up` column slice +
+/// `alpha_divisor`), and `half_swap` for one [`ResolvedAdapterTarget`].
+fn slice_and_orient_lora_factors(
+    down: &Array,
+    up: &Array,
+    magnitude: Option<&Array>,
+    alpha: Option<f32>,
+    target: &ResolvedAdapterTarget,
+) -> Result<(Array, Array, Option<Array>, Option<f32>)> {
+    let mut up_out = match &target.up_slice {
+        Some(slice) => apply_adapter_row_slice(up, slice)?,
+        None => up.clone(),
+    };
+    let mut mag_out = match (magnitude, &target.up_slice) {
+        (Some(m), Some(slice)) => Some(apply_adapter_row_slice(m, slice)?),
+        (Some(m), None) => Some(m.clone()),
+        (None, _) => None,
+    };
+
+    let orig_down_rank = usize::try_from(down.shape().first().copied().unwrap_or(0)).unwrap_or(0);
+    let orig_up_rank = usize::try_from(up_out.shape().get(1).copied().unwrap_or(0)).unwrap_or(0);
+    let mut alpha_out = alpha;
+    let down_out = match &target.down_slice {
+        Some(AdapterRowSlice::EqualChunkIfDivisible { count, index }) => {
+            if *count > 0 && orig_down_rank.is_multiple_of(*count) {
+                let sub_rank = orig_down_rank / *count;
+                if orig_up_rank == sub_rank {
+                    // BFL split-down: `down` is `[count*r, in]`, `up` is `[out, r]`.
+                    apply_adapter_row_slice(
+                        down,
+                        &AdapterRowSlice::EqualChunk {
+                            count: *count,
+                            index: *index,
+                        },
+                    )?
+                } else if orig_up_rank == orig_down_rank && target.alpha_divisor == Some(*count) {
+                    // ComfyUI block-diagonal QKV (e.g. MiniMax-H3 `attn.qkv_proj`):
+                    // `down` is `[count*r, in]`, `up` is `[count*out, count*r]`.
+                    let start = i32::try_from(*index * sub_rank)
+                        .map_err(|_| Error::Msg("down_slice rank start exceeds i32".into()))?;
+                    let end = i32::try_from((*index + 1) * sub_rank)
+                        .map_err(|_| Error::Msg("down_slice rank end exceeds i32".into()))?;
+                    up_out = up_out.try_index((.., start..end))?;
+                    alpha_out = alpha_out.map(|a| a / (*count as f32));
+                    apply_adapter_row_slice(
+                        down,
+                        &AdapterRowSlice::EqualChunk {
+                            count: *count,
+                            index: *index,
+                        },
+                    )?
+                } else {
+                    // Shared `down`: keep unsliced and do not divide alpha.
+                    down.clone()
+                }
+            } else {
+                down.clone()
+            }
+        }
+        Some(other) => {
+            if let Some(div) = target.alpha_divisor.filter(|&d| d > 0) {
+                alpha_out = alpha_out.map(|a| a / (div as f32));
+            }
+            apply_adapter_row_slice(down, other)?
+        }
+        None => {
+            if let Some(div) = target.alpha_divisor.filter(|&d| d > 0) {
+                alpha_out = alpha_out.map(|a| a / (div as f32));
+            }
+            down.clone()
+        }
+    };
+
+    if target.half_swap {
+        up_out = swap_leading_halves(&up_out)?;
+        if let Some(m) = mag_out {
+            mag_out = Some(swap_leading_halves(&m)?);
+        }
+    }
+
+    Ok((down_out, up_out, mag_out, alpha_out))
+}
+
+/// Apply a LoRA file resolved through [`CanonicalAdapterRouter`] (honoring `up_slice`,
+/// `down_slice`, `half_swap`, and `alpha_divisor`), either folding directly into dense weights
+/// (`fold_into_dense == true`, preserving strict order for mixed `[LoRA, DoRA/BoRA]` stacks and
+/// `FusedMerge` plans) or installing live forward-time residuals (`fold_into_dense == false`,
+/// honoring `ForwardResidual` plans and runtime `pass_scales`).
+fn apply_lora_canonical(
+    host: &mut impl AdaptableHost,
+    w: &Weights,
+    scale: f32,
+    router: &CanonicalAdapterRouter,
+    fold_into_dense: bool,
+) -> Result<ApplyReport> {
+    struct CanonicalLoraGroup {
+        down: Option<Array>,
+        up: Option<Array>,
+        alpha: Option<f32>,
+        target: ResolvedAdapterTarget,
+    }
+    let mut groups: BTreeMap<String, CanonicalLoraGroup> = BTreeMap::new();
+    let mut claimed: BTreeMap<(String, LoraFactorRole), String> = BTreeMap::new();
+    let mut report = ApplyReport::default();
+
+    for key in w.keys().map(str::to_string).collect::<Vec<_>>() {
+        let Some((role, resolution)) = router.resolve_key(&key) else {
+            continue;
+        };
+        if !matches!(
+            role,
+            AdapterFactorRole::Down | AdapterFactorRole::Up | AdapterFactorRole::Alpha
+        ) {
+            continue;
+        }
+        let targets = match resolution {
+            AdapterResolution::Foreign => continue,
+            AdapterResolution::Unmatched => {
+                report.unmatched_paths.push(key);
+                continue;
+            }
+            AdapterResolution::Matched(t) => t,
+        };
+        let tensor = w.require(&key)?;
+        for target in targets {
+            let path = target.canonical_module.clone();
+            match role {
+                AdapterFactorRole::Down => {
+                    claim_lora_factor(&mut claimed, &path, LoraFactorRole::Down, &key)?;
+                    let entry = groups.entry(path).or_insert_with(|| CanonicalLoraGroup {
+                        down: None,
+                        up: None,
+                        alpha: None,
+                        target: target.clone(),
+                    });
+                    entry.down = Some(tensor.clone());
+                }
+                AdapterFactorRole::Up => {
+                    claim_lora_factor(&mut claimed, &path, LoraFactorRole::Up, &key)?;
+                    let entry = groups.entry(path).or_insert_with(|| CanonicalLoraGroup {
+                        down: None,
+                        up: None,
+                        alpha: None,
+                        target: target.clone(),
+                    });
+                    entry.up = Some(tensor.clone());
+                }
+                AdapterFactorRole::Alpha => {
+                    if let Some(new) = scalar_alpha(tensor)? {
+                        let entry =
+                            groups
+                                .entry(path.clone())
+                                .or_insert_with(|| CanonicalLoraGroup {
+                                    down: None,
+                                    up: None,
+                                    alpha: None,
+                                    target: target.clone(),
+                                });
+                        match entry.alpha {
+                            Some(existing) if existing != new => {
+                                return Err(Error::Msg(format!(
+                                    "LoRA alpha conflict for `{path}`: {existing} vs {new}"
+                                )));
+                            }
+                            _ => entry.alpha = Some(new),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let cfg = wmeta::LoraAdapterMeta::from_metadata(w.metadata(wmeta::LORA_ADAPTER_METADATA_KEY));
+    for (path, parts) in groups {
+        let (Some(raw_down), Some(raw_up)) = (parts.down, parts.up) else {
+            continue;
+        };
+        validate_lora_shapes(&path, raw_down.shape(), raw_up.shape())?;
+        let (cfg_alpha, cfg_rank) = cfg.as_ref().map_or((None, None), |m| m.effective(&path));
+        let raw_alpha = parts.alpha.or(cfg_alpha);
+        let (down, up, _, alpha_opt) =
+            slice_and_orient_lora_factors(&raw_down, &raw_up, None, raw_alpha, &parts.target)?;
+        let segs: Vec<&str> = path.split('.').collect();
+        let Some(linear) = host.adaptable_mut(&segs) else {
+            report.unmatched_paths.push(path);
+            continue;
+        };
+        let factor_rank_i32 = down.shape().first().copied().unwrap_or(0);
+        if fold_into_dense {
+            validate_lora_alpha_rank(&path, factor_rank_i32)?;
+            let rank = cfg_rank.unwrap_or(factor_rank_i32 as f32);
+            let alpha = alpha_opt.unwrap_or(rank);
+            linear.fold_dense_ordered(&[OrderedFoldOp::Lora {
+                down,
+                up,
+                alpha,
+                scale,
+            }])?;
+        } else {
+            let a = down.t();
+            let mut b = up.t();
+            if let Some(alpha) = alpha_opt {
+                validate_lora_alpha_rank(&path, factor_rank_i32)?;
+                let rank = cfg_rank.unwrap_or(factor_rank_i32 as f32);
+                b = b.multiply(Array::from_slice(&[alpha / rank], &[1]))?;
+            }
+            linear.push(Adapter::Lora { a, b, scale });
+        }
+        report.applied += 1;
+    }
+    Ok(report)
+}
+
+/// Fold a PEFT or third-party LyCORIS LoKr file into dense [`AdaptableLinear`] targets via
+/// [`CanonicalAdapterRouter`] in strict ordered-fold mode.
+fn fold_lokr_canonical(
+    host: &mut impl AdaptableHost,
+    w: &Weights,
+    scale: f32,
+    router: &CanonicalAdapterRouter,
+) -> Result<ApplyReport> {
+    let mut report = ApplyReport::default();
+    let peft_stamped = is_lokr(w);
+    let (peft_rank, peft_alpha) = if peft_stamped {
+        wmeta::parse_rank_alpha(w.metadata("rank"), w.metadata("alpha"))
+    } else {
+        (1.0, 1.0)
+    };
+    let groups = parse_lokr_thirdparty(w)?;
+    for (raw_stem, g) in groups {
+        let targets = match router.resolve_stem(&raw_stem) {
+            AdapterResolution::Foreign => continue,
+            AdapterResolution::Unmatched => {
+                report.unmatched_paths.push(raw_stem);
+                continue;
+            }
+            AdapterResolution::Matched(t) => t,
+        };
+        for target in targets {
+            let segs: Vec<&str> = target.canonical_module.split('.').collect();
+            let Some(linear) = host.adaptable_mut(&segs) else {
+                report.unmatched_paths.push(target.canonical_module);
+                continue;
+            };
+            let base_shape = linear.base_shape();
+            let mut delta = if let Some(slice) = &target.up_slice {
+                let raw_delta = if peft_stamped {
+                    let s = peft_alpha / peft_rank;
+                    reconstruct_lokr_delta_scaled(
+                        s,
+                        &[
+                            g.w1.as_ref().map_or(1, |x| x.shape()[0])
+                                * g.w2.as_ref().map_or(1, |x| x.shape()[0]),
+                            base_shape[1],
+                        ],
+                        g.w1.as_ref(),
+                        g.w1_a.as_ref(),
+                        g.w1_b.as_ref(),
+                        g.w2.as_ref(),
+                        g.t2.as_ref(),
+                        g.w2_a.as_ref(),
+                        g.w2_b.as_ref(),
+                        Dtype::Float32,
+                    )?
+                } else {
+                    let out_rows = match (&g.w1, &g.w1_a, &g.w2, &g.w2_a) {
+                        (Some(w1), _, Some(w2), _) => w1.shape()[0] * w2.shape()[0],
+                        (Some(w1), _, _, Some(w2a)) => w1.shape()[0] * w2a.shape()[0],
+                        (_, Some(w1a), Some(w2), _) => w1a.shape()[0] * w2.shape()[0],
+                        (_, Some(w1a), _, Some(w2a)) => w1a.shape()[0] * w2a.shape()[0],
+                        _ => base_shape[0],
+                    };
+                    g.delta(&[out_rows, base_shape[1]], Dtype::Float32)?
+                };
+                apply_adapter_row_slice(&raw_delta, slice)?
+            } else if peft_stamped {
+                reconstruct_lokr_delta(
+                    peft_alpha,
+                    peft_rank,
+                    &base_shape,
+                    g.w1.as_ref(),
+                    g.w1_a.as_ref(),
+                    g.w1_b.as_ref(),
+                    g.w2.as_ref(),
+                    g.w2_a.as_ref(),
+                    g.w2_b.as_ref(),
+                    Dtype::Float32,
+                )?
+            } else {
+                g.delta(&base_shape, Dtype::Float32)?
+            };
+            if target.half_swap {
+                delta = swap_leading_halves(&delta)?;
+            }
+            linear.fold_dense_ordered(&[OrderedFoldOp::AdditiveDelta { delta, scale }])?;
+            report.applied += 1;
+        }
+    }
+    Ok(report)
+}
+
+/// Fold a third-party LyCORIS LoHa file into dense [`AdaptableLinear`] targets via
+/// [`CanonicalAdapterRouter`] in strict ordered-fold mode.
+fn fold_loha_canonical(
+    host: &mut impl AdaptableHost,
+    w: &Weights,
+    scale: f32,
+    router: &CanonicalAdapterRouter,
+) -> Result<ApplyReport> {
+    let mut report = ApplyReport::default();
+    let groups = parse_loha_thirdparty(w)?;
+    for (raw_stem, g) in groups {
+        let targets = match router.resolve_stem(&raw_stem) {
+            AdapterResolution::Foreign => continue,
+            AdapterResolution::Unmatched => {
+                report.unmatched_paths.push(raw_stem);
+                continue;
+            }
+            AdapterResolution::Matched(t) => t,
+        };
+        for target in targets {
+            let segs: Vec<&str> = target.canonical_module.split('.').collect();
+            let Some(linear) = host.adaptable_mut(&segs) else {
+                report.unmatched_paths.push(target.canonical_module);
+                continue;
+            };
+            let base_shape = linear.base_shape();
+            let mut delta = if let Some(slice) = &target.up_slice {
+                let out_rows = g.w1_a.as_ref().map_or(base_shape[0], |a| a.shape()[0]);
+                let raw_delta = g.delta(&[out_rows, base_shape[1]], Dtype::Float32)?;
+                apply_adapter_row_slice(&raw_delta, slice)?
+            } else {
+                g.delta(&base_shape, Dtype::Float32)?
+            };
+            if target.half_swap {
+                delta = swap_leading_halves(&delta)?;
+            }
+            linear.fold_dense_ordered(&[OrderedFoldOp::AdditiveDelta { delta, scale }])?;
+            report.applied += 1;
+        }
+    }
+    Ok(report)
+}
+
 /// Fold a **DoRA** adapter file into dense [`AdaptableLinear`] targets resolved via
 /// [`CanonicalAdapterRouter`] (`WGT-3`). Non-commutative: preserves exact call order.
+/// Plain-LoRA layers inside a mixed DoRA+LoRA checkpoint (carrying `down` + `up` without a
+/// magnitude vector) fall back cleanly to [`OrderedFoldOp::Lora`].
 pub fn apply_dora_weights(
     host: &mut impl AdaptableHost,
     w: &Weights,
     scale: f32,
     router: &CanonicalAdapterRouter,
 ) -> Result<ApplyReport> {
-    #[derive(Default)]
     struct DoraParts {
         down: Option<Array>,
         up: Option<Array>,
         magnitude: Option<Array>,
         alpha: Option<f32>,
+        target: ResolvedAdapterTarget,
     }
     let mut groups: BTreeMap<String, DoraParts> = BTreeMap::new();
     let mut report = ApplyReport::default();
@@ -932,32 +1330,21 @@ pub fn apply_dora_weights(
         };
         let tensor = w.require(&key)?;
         for target in targets {
-            let parts = groups.entry(target.canonical_module).or_default();
+            let path = target.canonical_module.clone();
+            let parts = groups.entry(path).or_insert_with(|| DoraParts {
+                down: None,
+                up: None,
+                magnitude: None,
+                alpha: None,
+                target: target.clone(),
+            });
             match role {
-                AdapterFactorRole::Down => {
-                    parts.down = Some(match &target.down_slice {
-                        Some(slice) => apply_adapter_row_slice(tensor, slice)?,
-                        None => tensor.clone(),
-                    });
-                }
-                AdapterFactorRole::Up => {
-                    parts.up = Some(match &target.up_slice {
-                        Some(slice) => apply_adapter_row_slice(tensor, slice)?,
-                        None => tensor.clone(),
-                    });
-                }
-                AdapterFactorRole::DoraMagnitude => {
-                    parts.magnitude = Some(match &target.up_slice {
-                        Some(slice) => apply_adapter_row_slice(tensor, slice)?,
-                        None => tensor.clone(),
-                    });
-                }
+                AdapterFactorRole::Down => parts.down = Some(tensor.clone()),
+                AdapterFactorRole::Up => parts.up = Some(tensor.clone()),
+                AdapterFactorRole::DoraMagnitude => parts.magnitude = Some(tensor.clone()),
                 AdapterFactorRole::Alpha => {
                     if let Some(a) = scalar_alpha(tensor)? {
-                        parts.alpha = Some(match target.alpha_divisor {
-                            Some(div) if div > 0 => a / div as f32,
-                            _ => a,
-                        });
+                        parts.alpha = Some(a);
                     }
                 }
                 _ => {}
@@ -965,27 +1352,44 @@ pub fn apply_dora_weights(
         }
     }
 
+    let cfg = wmeta::LoraAdapterMeta::from_metadata(w.metadata(wmeta::LORA_ADAPTER_METADATA_KEY));
     for (path, parts) in groups {
-        let (Some(down), Some(up), Some(magnitude)) = (parts.down, parts.up, parts.magnitude)
-        else {
+        let (Some(raw_down), Some(raw_up)) = (parts.down, parts.up) else {
             report.unmatched_paths.push(path);
             continue;
         };
-        let rank = down.shape().first().copied().unwrap_or(0) as f32;
-        let alpha = parts.alpha.unwrap_or(rank);
+        let (cfg_alpha, cfg_rank) = cfg.as_ref().map_or((None, None), |m| m.effective(&path));
+        let (down, up, magnitude, alpha_opt) = slice_and_orient_lora_factors(
+            &raw_down,
+            &raw_up,
+            parts.magnitude.as_ref(),
+            parts.alpha.or(cfg_alpha),
+            &parts.target,
+        )?;
+        let rank = cfg_rank.unwrap_or_else(|| down.shape().first().copied().unwrap_or(0) as f32);
+        let alpha = alpha_opt.unwrap_or(rank);
         let segs: Vec<&str> = path.split('.').collect();
         let Some(linear) = host.adaptable_mut(&segs) else {
             report.unmatched_paths.push(path);
             continue;
         };
-        linear.fold_dense_ordered(&[OrderedFoldOp::Dora {
-            down,
-            up,
-            magnitude,
-            alpha,
-            scale,
-            eps: DEFAULT_DORA_EPS,
-        }])?;
+        let op = match magnitude {
+            Some(magnitude) => OrderedFoldOp::Dora {
+                down,
+                up,
+                magnitude,
+                alpha,
+                scale,
+                eps: DEFAULT_DORA_EPS,
+            },
+            None => OrderedFoldOp::Lora {
+                down,
+                up,
+                alpha,
+                scale,
+            },
+        };
+        linear.fold_dense_ordered(&[op])?;
         report.applied += 1;
     }
     Ok(report)
@@ -1064,17 +1468,34 @@ pub fn apply_bora_weights(
     Ok(report)
 }
 
-/// Inspect headers of `specs`, enforce [`AdapterSurface`] install policy via
-/// [`resolve_adapter_install_policy`] (`WGT-3`, `DEC-13`), and apply adapters in deterministic
-/// [`gen_core::OrderedAdapterFold`] order (routing `DoRA` / `BoRA` through ordered dense folds and
-/// `LoRA` / `LoKr` / `LoHa` / `DiffPatch` through the shared MLX loader).
-pub fn apply_adapters_with_policy(
-    host: &mut impl AdaptableHost,
+/// Inspect adapter headers (without reading tensor payloads) and enforce [`AdapterSurface`]
+/// install policy via [`resolve_adapter_install_policy`] (`WGT-3`, `DEC-13`).
+pub fn enforce_adapter_install_policy(
     surface: &AdapterSurface,
     route_id: &str,
     specs: &[AdapterSpec],
     needs_runtime_scales: bool,
-) -> Result<(AdapterInstallPlan, ApplyReport)> {
+) -> Result<AdapterInstallPlan> {
+    enforce_adapter_install_policy_with_moe(
+        surface,
+        route_id,
+        specs,
+        needs_runtime_scales,
+        None,
+        None,
+    )
+}
+
+/// MoE-aware form of [`enforce_adapter_install_policy`], honoring [`gen_core::MoeExpert`]
+/// filtering and [`gen_core::ExpertAdapterOrder`].
+pub fn enforce_adapter_install_policy_with_moe(
+    surface: &AdapterSurface,
+    route_id: &str,
+    specs: &[AdapterSpec],
+    needs_runtime_scales: bool,
+    moe_expert: Option<gen_core::MoeExpert>,
+    expert_order: Option<gen_core::ExpertAdapterOrder>,
+) -> Result<AdapterInstallPlan> {
     let mut detected_kinds = Vec::with_capacity(specs.len());
     for spec in specs {
         let headers = wmeta::safetensors_path_tensor_headers(&spec.path)?;
@@ -1086,11 +1507,32 @@ pub fn apply_adapters_with_policy(
         );
         detected_kinds.push(kind);
     }
-
-    let request =
+    let mut request =
         AdapterInstallRequest::from_specs(route_id, specs, &detected_kinds, needs_runtime_scales);
-    let plan = resolve_adapter_install_policy(surface, &request)
-        .map_err(|err| Error::from(gen_core::Error::from(err)))?;
+    if let Some(expert) = moe_expert {
+        request = request.with_moe_expert(
+            expert,
+            expert_order.unwrap_or(gen_core::ExpertAdapterOrder::Request),
+        );
+    } else if let Some(order) = expert_order {
+        request.expert_order = Some(order);
+    }
+    resolve_adapter_install_policy(surface, &request)
+        .map_err(|err| Error::from(gen_core::Error::from(err)))
+}
+
+/// Inspect headers of `specs`, enforce [`AdapterSurface`] install policy via
+/// [`resolve_adapter_install_policy`] (`WGT-3`, `DEC-13`), and apply adapters in deterministic
+/// [`gen_core::OrderedAdapterFold`] order (routing `DoRA` / `BoRA` through ordered dense folds and
+/// `LoRA` / `LoKr` / `LoHa` / `DiffPatch` through the shared MLX loader).
+pub fn apply_adapters_with_policy(
+    host: &mut impl AdaptableHost,
+    surface: &AdapterSurface,
+    route_id: &str,
+    specs: &[AdapterSpec],
+    needs_runtime_scales: bool,
+) -> Result<(AdapterInstallPlan, ApplyReport)> {
+    let plan = enforce_adapter_install_policy(surface, route_id, specs, needs_runtime_scales)?;
 
     let mut combined = ApplyReport::default();
     if plan.ordered_fold.steps.is_empty() {
@@ -1118,6 +1560,8 @@ pub fn apply_adapters_with_policy(
         });
     let router = CanonicalAdapterRouter::new(host_surface, alias_table, false);
     let mut tables = HostTables::default();
+    let fold_into_dense = plan.ordered_fold.requires_strict_order
+        || plan.effective_policy == AdapterInstallPolicy::FusedMerge;
 
     for step in &plan.ordered_fold.steps {
         let spec = &specs[step.request_slot];
@@ -1134,8 +1578,50 @@ pub fn apply_adapters_with_policy(
                     diff_patch_unapplied: diff.skipped,
                 }
             }
-            AdapterWeightKind::Lora | AdapterWeightKind::Lokr | AdapterWeightKind::Loha => {
-                apply_loaded_adapter(host, &mut tables, &w, spec, step.scale)?
+            AdapterWeightKind::Lora => {
+                if spec.kind == AdapterKind::Lora && is_lokr(&w) {
+                    return Err(format!(
+                        "adapter {} declared Lora but its metadata says networkType=lokr",
+                        spec.path.display()
+                    )
+                    .into());
+                }
+                if spec.kind == AdapterKind::Lokr {
+                    return Err(format!(
+                        "adapter {} declared Lokr but carries no lokr_* factors or networkType=lokr",
+                        spec.path.display()
+                    )
+                    .into());
+                }
+                let mut rep = apply_lora_canonical(host, &w, step.scale, &router, fold_into_dense)?;
+                if keys_contain_diff_patch(w.keys()) {
+                    let diff = fold_diff_patch_adapters(host, std::slice::from_ref(spec))?;
+                    rep.applied += diff.folded + diff.disabled;
+                    rep.diff_patch_unapplied.extend(diff.skipped);
+                    rep.diff_patch_unapplied.extend(diff.unmatched);
+                }
+                rep
+            }
+            AdapterWeightKind::Lokr => {
+                if spec.kind == AdapterKind::Lora && is_lokr(&w) {
+                    return Err(format!(
+                        "adapter {} declared Lora but its metadata says networkType=lokr",
+                        spec.path.display()
+                    )
+                    .into());
+                }
+                if fold_into_dense {
+                    fold_lokr_canonical(host, &w, step.scale, &router)?
+                } else {
+                    apply_loaded_adapter(host, &mut tables, &w, spec, step.scale)?
+                }
+            }
+            AdapterWeightKind::Loha => {
+                if fold_into_dense {
+                    fold_loha_canonical(host, &w, step.scale, &router)?
+                } else {
+                    apply_loaded_adapter(host, &mut tables, &w, spec, step.scale)?
+                }
             }
         };
         w.materialize_accessed()?;

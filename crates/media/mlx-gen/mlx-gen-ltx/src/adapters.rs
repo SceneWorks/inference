@@ -477,6 +477,12 @@ pub fn apply_ltx_adapters(
     specs: &[AdapterSpec],
     num_passes: usize,
 ) -> Result<LtxLoraReport> {
+    if !specs.is_empty() {
+        let surface = crate::model::route().structure.adapters;
+        let _plan = mlx_gen::adapters::loader::enforce_adapter_install_policy(
+            &surface, "ltx_2_3", specs, false,
+        )?;
+    }
     let mut report = LtxLoraReport::default();
     for spec in specs {
         let applied_before = report.applied;
@@ -531,6 +537,12 @@ pub fn apply_ltx25_adapters(
     specs: &[AdapterSpec],
     num_passes: usize,
 ) -> Result<LtxLoraReport> {
+    if !specs.is_empty() {
+        let surface = crate::model::route_25().structure.adapters;
+        let _plan = mlx_gen::adapters::loader::enforce_adapter_install_policy(
+            &surface, "ltx_2_5", specs, false,
+        )?;
+    }
     let mut report = LtxLoraReport::default();
     for spec in specs {
         if spec.kind != AdapterKind::Lora {

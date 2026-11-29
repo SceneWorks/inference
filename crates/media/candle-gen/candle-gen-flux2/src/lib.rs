@@ -540,9 +540,13 @@ impl Pipeline {
             |cfg, vb| Ok(Flux2PromptEncoder::new(cfg, vb)?),
             |cfg, vb| Ok(Flux2Transformer::new(cfg, vb)?),
         )?;
-        candle_gen::quant::install_dotted_adapters(
+        let surface = route_base(self.variant).structure.adapters;
+        let (_plan, _report) = candle_gen::quant::install_dotted_adapters_with_policy(
+            &surface,
+            self.variant.id(),
             "flux2",
             &self.adapters,
+            false,
             &self.device,
             |visitor| dit.visit_adaptable_mut(visitor),
         )?;
@@ -586,9 +590,13 @@ impl Pipeline {
                 |m, q, d| Ok(m.quantize(q, d)?),
             ),
         }?;
-        candle_gen::quant::install_dotted_adapters(
+        let surface = route_base(self.variant).structure.adapters;
+        let (_plan, _report) = candle_gen::quant::install_dotted_adapters_with_policy(
+            &surface,
+            self.variant.id(),
             "flux2",
             &self.adapters,
+            false,
             &self.device,
             |visitor| dit.visit_adaptable_mut(visitor),
         )?;

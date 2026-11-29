@@ -597,3 +597,96 @@ fn adapter_surface_routing_metadata_does_not_alter_capabilities_wire_schema() {
         serde_json::to_value(&with_routing).unwrap()
     );
 }
+
+#[test]
+fn non_commutative_dora_and_bora_with_runtime_scales_are_structurally_refused_dec13() {
+    let switchable = AdapterSurface::lora_and_lokr(AdapterInstallPolicy::FusedMerge).with_routing(
+        CanonicalAdapterRouting::new("wan-test", "transformer", wan_diffusers_alias_table(), true),
+    );
+    let residual =
+        AdapterSurface::lora_and_lokr(AdapterInstallPolicy::ForwardResidual).with_routing(
+            CanonicalAdapterRouting::new("ltx-test", "transformer", ltx23_mlx_alias_table(), true),
+        );
+    let phased_spec = AdapterSpec::new(PathBuf::from("a.safetensors"), 1.0, AdapterKind::Lora)
+        .with_pass_scales(vec![1.0, 0.5]);
+    let uniform_spec = AdapterSpec::new(PathBuf::from("b.safetensors"), 1.0, AdapterKind::Lora);
+
+    for (label, surface) in [("switchable", &switchable), ("residual", &residual)] {
+        for kind in [AdapterWeightKind::Dora, AdapterWeightKind::Bora] {
+            // 1. Entry with pass_scales
+            let req_phased = AdapterInstallRequest::from_specs(
+                label,
+                std::slice::from_ref(&phased_spec),
+                &[kind],
+                false,
+            );
+            let err = resolve_adapter_install_policy(surface, &req_phased).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    AdapterRoutingError::NonCommutativeRuntimeScalesUnsupported {
+                        weight_kind,
+                        ..
+                    } if weight_kind == kind
+                ),
+                "{label} {kind:?} with pass_scales must fail with DEC-13 NonCommutativeRuntimeScalesUnsupported, got {err:?}"
+            );
+            let core_err: Error = err.into();
+            assert!(matches!(core_err, Error::Unsupported(_)));
+
+            // 2. Explicit feature needs_runtime_scales = true
+            let req_feature = AdapterInstallRequest::from_specs(
+                label,
+                std::slice::from_ref(&uniform_spec),
+                &[kind],
+                true,
+            );
+            let err_feat = resolve_adapter_install_policy(surface, &req_feature).unwrap_err();
+            assert!(
+                matches!(
+                    err_feat,
+                    AdapterRoutingError::NonCommutativeRuntimeScalesUnsupported {
+                        weight_kind,
+                        ..
+                    } if weight_kind == kind
+                ),
+                "{label} {kind:?} with needs_runtime_scales must fail structurally, got {err_feat:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn scail2_and_ideogram_alias_tables_preserve_native_stems_and_strip_model_prefix() {
+    let empty = BTreeMap::new();
+
+    // SCAIL-2 preserves native blocks.{i}.self_attn.{q,k,v,o} and blocks.{i}.ffn.{0,2}
+    let scail2 = scail2_alias_table();
+    assert_eq!(
+        scail2
+            .resolve_stem("diffusion_model.blocks.0.self_attn.q", &empty)
+            .single_module(),
+        Some("blocks.0.self_attn.q")
+    );
+    assert_eq!(
+        scail2
+            .resolve_stem("blocks.3.ffn.0", &empty)
+            .single_module(),
+        Some("blocks.3.ffn.0")
+    );
+
+    // Ideogram strips both model.diffusion_model. and bare model.
+    let ideogram = ideogram_alias_table();
+    assert_eq!(
+        ideogram
+            .resolve_stem("model.layers.0.attention.qkv", &empty)
+            .single_module(),
+        Some("layers.0.attention.qkv")
+    );
+    assert_eq!(
+        ideogram
+            .resolve_stem("model.diffusion_model.layers.0.attention.qkv", &empty)
+            .single_module(),
+        Some("layers.0.attention.qkv")
+    );
+}

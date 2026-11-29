@@ -256,7 +256,24 @@ impl Krea2Transformer {
                 .adapter_proxy_blocks()?;
         }
 
-        let result = if with_diff_patch {
+        let surface = crate::model::route_turbo().structure.adapters;
+        let plan = if specs.is_empty() {
+            None
+        } else {
+            Some(mlx_gen::adapters::loader::enforce_adapter_install_policy(
+                &surface, "krea_2", specs, false,
+            )?)
+        };
+
+        let result = if plan
+            .as_ref()
+            .is_some_and(|p| p.ordered_fold.requires_strict_order)
+        {
+            mlx_gen::adapters::loader::apply_adapters_with_policy(
+                self, &surface, "krea_2", specs, false,
+            )
+            .map(|_| ())
+        } else if with_diff_patch {
             mlx_gen::adapters::loader::apply_adapters_strict_with_diff_patch(self, specs, "krea_2")
                 .map(|_| ())
         } else {
