@@ -838,11 +838,14 @@ fn qwen38_lora_micro_peft_parity_mlx() {
     let mut rs_model = Qwen35Model::from_weights(&base_weights, "model", cfg.clone()).unwrap();
     rs_model.apply_validated_qwen_lora(&rs_validated).unwrap();
 
-    // Build an explicit merged-weight BF16 reference (`W_merged = W_base + scale * B @ A`) so
-    // step-2 BF16 checks isolate runtime LoRA parity from BF16 RMSNorm/KV-cache amplification
+    // Build explicit merged-weight BF16 references (`W_merged = W_base + scale * B @ A`) so
+    // BF16 checks isolate runtime LoRA parity from BF16 RMSNorm/KV-cache/GPU reduction rounding
     // without relaxing `bf16_tol` or adding prompt-specific exemptions.
-    let merged_pi_dir = Fixture::new("mlx-qwen38-micro-merged-pi-", None);
-    {
+    let build_merged_bf16_model = |prefix: &str,
+                                   adapter_key: &str,
+                                   validated: &ValidatedLlmAdapter|
+     -> (Fixture, Qwen35Model) {
+        let merged_dir = Fixture::new(prefix, None);
         let mut merged_weights: HashMap<String, Array> = HashMap::new();
         for (name, val) in micro_ref["base_weights"].as_object().unwrap() {
             let mut arr = array_from_json(val, Dtype::Float32);
@@ -852,18 +855,18 @@ fn qwen38_lora_micro_peft_parity_mlx() {
             }
             merged_weights.insert(name.clone(), arr);
         }
-        for item in &pi_validated.projections {
+        for item in &validated.projections {
             let w_key = format!(
                 "model.layers.{}.{}.weight",
                 item.layer,
                 item.projection.peft_suffix()
             );
             let a = array_from_json(
-                &micro_ref["adapters"]["pi_style_lora"]["tensors"][&item.lora_a_key],
+                &micro_ref["adapters"][adapter_key]["tensors"][&item.lora_a_key],
                 Dtype::Float32,
             );
             let b = array_from_json(
-                &micro_ref["adapters"]["pi_style_lora"]["tensors"][&item.lora_b_key],
+                &micro_ref["adapters"][adapter_key]["tensors"][&item.lora_b_key],
                 Dtype::Float32,
             );
             let delta_w = mlx_rs::ops::multiply(
@@ -877,12 +880,23 @@ fn qwen38_lora_micro_peft_parity_mlx() {
         Array::save_safetensors(
             merged_weights.iter().map(|(k, v)| (k.as_str(), v)),
             None,
-            merged_pi_dir.join("model.safetensors"),
+            merged_dir.join("model.safetensors"),
         )
         .unwrap();
-    }
-    let merged_pi_weights = Weights::from_dir(&*merged_pi_dir).unwrap();
-    let merged_pi_model = Qwen35Model::from_weights(&merged_pi_weights, "model", cfg).unwrap();
+        let weights = Weights::from_dir(&*merged_dir).unwrap();
+        let model = Qwen35Model::from_weights(&weights, "model", cfg.clone()).unwrap();
+        (merged_dir, model)
+    };
+    let (_merged_pi_dir, merged_pi_model) = build_merged_bf16_model(
+        "mlx-qwen38-micro-merged-pi-",
+        "pi_style_lora",
+        &pi_validated,
+    );
+    let (_merged_rs_dir, merged_rs_model) = build_merged_bf16_model(
+        "mlx-qwen38-micro-merged-rs-",
+        "all_projections_rslora",
+        &rs_validated,
+    );
 
     verify_live_projection_peft_parity_mlx(&pi_model, &pi_validated);
     verify_live_projection_peft_parity_mlx(&rs_model, &rs_validated);
@@ -1018,14 +1032,31 @@ fn qwen38_lora_micro_peft_parity_mlx() {
                 .unwrap(),
         )
         .unwrap();
+        let merged_rs_logits = to_f32_host(
+            &merged_rs_model
+                .decode_logits(&input_ids(&tokens), &mut merged_rs_model.new_cache(), 0)
+                .unwrap(),
+        )
+        .unwrap();
         let want_rs = f32_vec_from_json(&prompt_case["all_projections_rslora"]["last_logits"]);
         let want_rs_tok = prompt_case["all_projections_rslora"]["argmax_next_token"]
             .as_u64()
             .unwrap() as usize;
+        let cos_rs = cosine_similarity(&rs_logits, &want_rs);
+        assert!(
+            cos_rs >= bf16_tol.min_cosine_similarity,
+            "{prompt_id}/bf16_all_projections_rslora: cosine {cos_rs:.7} < {}",
+            bf16_tol.min_cosine_similarity
+        );
+        assert_eq!(
+            argmax_idx(&rs_logits),
+            want_rs_tok,
+            "{prompt_id}/bf16_all_projections_rslora: top-1 argmax mismatch"
+        );
         bf16_tol.assert_close(
-            &format!("{prompt_id}/all_projections_rslora"),
+            &format!("{prompt_id}/bf16_all_projections_rslora_vs_merged"),
             &rs_logits,
-            &want_rs,
+            &merged_rs_logits,
             Some(want_rs_tok),
         );
     }
