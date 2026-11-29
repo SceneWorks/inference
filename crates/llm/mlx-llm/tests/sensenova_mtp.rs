@@ -33,6 +33,7 @@ fn sensenova_mtp_correctness_and_benchmark() {
             },
         ),
     );
+    crate::model_inference_device::record_model_inference_device();
     #[cfg(feature = "model-inference-proof")]
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED sensenova_mtp::sensenova_mtp_correctness_and_benchmark"
