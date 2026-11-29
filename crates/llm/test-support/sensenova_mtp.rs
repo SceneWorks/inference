@@ -19,7 +19,13 @@ fn generate(model: &dyn TextLlm, request: &TextLlmRequest) -> (core_llm::TextLlm
     (output, tokens)
 }
 
-pub fn run(load: impl Fn(&LoadSpec) -> Box<dyn TextLlm>, backend: &str) {
+pub type Diagnostic<M> = dyn Fn(&M, &TextLlmRequest, &[u32], &[u32]) -> Value;
+
+pub fn run<M: TextLlm>(
+    load: impl Fn(&LoadSpec) -> M,
+    backend: &str,
+    diagnose: Option<&Diagnostic<M>>,
+) {
     let target = std::env::var("SENSENOVA_MTP_TARGET").expect("pinned target snapshot");
     let head = std::env::var("SENSENOVA_MTP_HEAD").expect("pinned official MTP snapshot");
     let mut spec = LoadSpec::dense(target.clone());
@@ -33,7 +39,7 @@ pub fn run(load: impl Fn(&LoadSpec) -> Box<dyn TextLlm>, backend: &str) {
     let mut proposed = 0;
     let mut accepted = 0;
     let mut rejected = 0;
-    for image in [false, true] {
+    for image in [true, false] {
         let mut message = Message::user(if image {
             "Describe this image in detail, covering visible colors, shapes, texture, composition, lighting and background. Write approximately 200 words and ground every claim in the image."
         } else {
@@ -54,11 +60,34 @@ pub fn run(load: impl Fn(&LoadSpec) -> Box<dyn TextLlm>, backend: &str) {
             speculative: Some(Speculative::Off),
             ..Default::default()
         };
-        let (_, reference) = generate(model.as_ref(), &request);
+        let (_, reference) = generate(&model, &request);
+        if image {
+            let repeated = generate(&model, &request).1;
+            if repeated != reference {
+                if let Some(diagnose) = diagnose {
+                    println!(
+                        "SENSENOVA_PLAIN_DIAGNOSTIC {}",
+                        diagnose(&model, &request, &reference, &repeated)
+                    );
+                }
+            }
+            assert_eq!(
+                repeated, reference,
+                "plain image decoding must be repeatable"
+            );
+        }
         // Exercise differing accepted-prefix and rejected-draft cache recovery depths.
         for depth in [1, 3, 5] {
             request.speculative = Some(Speculative::proposer(SpeculativeProposer::Mtp, depth));
-            let (output, tokens) = generate(model.as_ref(), &request);
+            let (output, tokens) = generate(&model, &request);
+            if tokens != reference {
+                if let Some(diagnose) = diagnose {
+                    println!(
+                        "SENSENOVA_MTP_DIAGNOSTIC {}",
+                        diagnose(&model, &request, &reference, &tokens)
+                    );
+                }
+            }
             assert_eq!(
                 tokens, reference,
                 "MTP must preserve target greedy tokens, image={image}, depth={depth}"
@@ -75,7 +104,7 @@ pub fn run(load: impl Fn(&LoadSpec) -> Box<dyn TextLlm>, backend: &str) {
             Speculative::proposer(SpeculativeProposer::Mtp, 3),
         ] {
             request.speculative = Some(mode);
-            generate(model.as_ref(), &request);
+            generate(&model, &request);
         }
         let mut rows = Vec::new();
         for repeat in 0..3 {
@@ -89,7 +118,7 @@ pub fn run(load: impl Fn(&LoadSpec) -> Box<dyn TextLlm>, backend: &str) {
                 } else {
                     Speculative::Off
                 });
-                let (out, tokens) = generate(model.as_ref(), &request);
+                let (out, tokens) = generate(&model, &request);
                 assert_eq!(tokens, reference);
                 let timing = out.timings.expect("synchronized native timing");
                 let stats = out.mtp;
@@ -118,7 +147,7 @@ pub fn run(load: impl Fn(&LoadSpec) -> Box<dyn TextLlm>, backend: &str) {
         );
         // Auto is the product setting; it may demote a slower proposer, while preserving tokens.
         request.speculative = Some(Speculative::Auto);
-        assert_eq!(generate(model.as_ref(), &request).1, reference);
+        assert_eq!(generate(&model, &request).1, reference);
     }
     assert!(
         proposed > 0 && accepted > 0 && rejected > 0,
@@ -136,9 +165,9 @@ pub fn run(load: impl Fn(&LoadSpec) -> Box<dyn TextLlm>, backend: &str) {
         speculative: Some(Speculative::Off),
         ..Default::default()
     };
-    let (_, reference) = generate(model.as_ref(), &request);
+    let (_, reference) = generate(&model, &request);
     request.speculative = Some(Speculative::proposer(SpeculativeProposer::Mtp, 3));
-    let (out, tokens) = generate(model.as_ref(), &request);
+    let (out, tokens) = generate(&model, &request);
     assert_eq!(tokens, reference);
     assert!(schema.accepts(out.text.trim()));
     assert_eq!(
@@ -159,7 +188,7 @@ pub fn run(load: impl Fn(&LoadSpec) -> Box<dyn TextLlm>, backend: &str) {
             || result.unwrap().finish_reason == Some(FinishReason::Cancelled)
     );
     assert_eq!(
-        generate(model.as_ref(), &request).1,
+        generate(&model, &request).1,
         reference,
         "fresh request after cancellation"
     );

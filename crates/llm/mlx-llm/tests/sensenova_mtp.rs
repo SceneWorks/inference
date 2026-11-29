@@ -6,8 +6,9 @@ mod proof;
 #[ignore = "model inference; explicit model-proof workflow"]
 fn sensenova_mtp_correctness_and_benchmark() {
     proof::run(
-        |spec| Box::new(mlx_llm::LlamaProvider::load(spec).unwrap()),
+        |spec| mlx_llm::LlamaProvider::load(spec).unwrap(),
         "mlx",
+        None,
     );
     #[cfg(feature = "model-inference-proof")]
     println!(
