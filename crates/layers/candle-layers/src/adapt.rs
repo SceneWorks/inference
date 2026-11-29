@@ -2643,7 +2643,11 @@ pub fn apply_bora_fold(base_weight: &Tensor, blocks: &Tensor, scale: f32) -> Res
 }
 
 /// Pure weight-space low-rank **BoRA** fold (`R_i = I + scale * (bora_b[i] @ bora_a[i])`,
-/// `W_new_i = R_i @ W_i`) (`WGT-3`).
+/// `W_new_i = R_i @ W_i = W_i + scale * (bora_b[i] @ (bora_a[i] @ W_i))`) (`WGT-3`).
+///
+/// Validates `bora_a` / `bora_b` against `base_weight`'s `[out_features, in_features]` shape
+/// BEFORE casting or allocating, and evaluates associatively without materializing a quadratic
+/// `[block_size, block_size]` identity matrix.
 pub fn apply_bora_low_rank_fold(
     base_weight: &Tensor,
     bora_a: &Tensor,
@@ -2655,24 +2659,50 @@ pub fn apply_bora_low_rank_fold(
             "BoRA low-rank: non-finite scale ({scale})"
         )));
     }
-    let dev = base_weight.device();
-    let a = bora_a.to_dtype(DType::F32)?.to_device(dev)?;
-    let b = bora_b.to_dtype(DType::F32)?.to_device(dev)?;
-    let (a3, b3) = match (a.dims(), b.dims()) {
-        ([r1, k1], [k2, r2]) if r1 == r2 && k1 == k2 => {
-            (a.reshape((1, *r1, *k1))?, b.reshape((1, *k2, *r2))?)
+    let (out_f, in_f) = base_weight.dims2().map_err(|_| {
+        CandleError::Msg(format!(
+            "BoRA low-rank: expected 2-D base weight, got {:?}",
+            base_weight.dims()
+        ))
+    })?;
+    let (n_blocks, rank, block_size) = match (bora_a.dims(), bora_b.dims()) {
+        ([r1, k1], [k2, r2]) if *r1 > 0 && *k1 > 0 && r1 == r2 && k1 == k2 => (1usize, *r1, *k1),
+        ([n1, r1, k1], [n2, k2, r2])
+            if *n1 > 0 && *r1 > 0 && *k1 > 0 && n1 == n2 && r1 == r2 && k1 == k2 =>
+        {
+            (*n1, *r1, *k1)
         }
-        ([n1, r1, k1], [n2, k2, r2]) if n1 == n2 && r1 == r2 && k1 == k2 => (a, b),
         (as_, bs_) => {
             return Err(CandleError::Msg(format!(
                 "BoRA low-rank: incompatible shapes bora_a {as_:?}, bora_b {bs_:?}"
             )));
         }
     };
-    let block_size = b3.dim(1)?;
-    let eye = Tensor::eye(block_size, DType::F32, dev)?.unsqueeze(0)?;
-    let blocks = eye.broadcast_add(&b3.matmul(&a3)?)?;
-    apply_bora_fold(base_weight, &blocks, scale)
+    if n_blocks.checked_mul(block_size) != Some(out_f) {
+        return Err(CandleError::Msg(format!(
+            "BoRA low-rank: n_blocks ({n_blocks}) * block_size ({block_size}) != out_features ({out_f})"
+        )));
+    }
+    let orig_dtype = base_weight.dtype();
+    if scale == 0.0 {
+        return Ok(base_weight.clone());
+    }
+    let dev = base_weight.device();
+    let w_blocks = base_weight
+        .to_dtype(DType::F32)?
+        .reshape((n_blocks, block_size, in_f))?;
+    let a3 = bora_a
+        .to_dtype(DType::F32)?
+        .to_device(dev)?
+        .reshape((n_blocks, rank, block_size))?;
+    let b3 = bora_b
+        .to_dtype(DType::F32)?
+        .to_device(dev)?
+        .reshape((n_blocks, block_size, rank))?;
+    let aw = a3.matmul(&w_blocks)?;
+    let delta = b3.matmul(&aw)?.affine(scale as f64, 0.0)?;
+    let w_new = w_blocks.add(&delta)?.reshape((out_f, in_f))?;
+    Ok(w_new.to_dtype(orig_dtype)?)
 }
 
 /// One step in a deterministic ordered weight fold (`WGT-3`).
@@ -3197,6 +3227,21 @@ mod tests {
                 half[i]
             );
         }
+    }
+
+    #[test]
+    fn bora_low_rank_rejects_oversized_block_before_allocating() {
+        let dev = Device::Cpu;
+        let w = Tensor::ones((2, 2), DType::F32, &dev).unwrap();
+        let a_huge = Tensor::zeros((1, 65_536), DType::F32, &dev).unwrap();
+        let b_huge = Tensor::zeros((65_536, 1), DType::F32, &dev).unwrap();
+        let err = apply_bora_low_rank_fold(&w, &a_huge, &b_huge, 1.0)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("out_features (2)") && err.contains("65536"),
+            "mismatched oversized BoRA factors must be refused before allocation, got: {err}"
+        );
     }
 
     #[test]
