@@ -4143,7 +4143,7 @@ fn apply_adapters_with_policy_preserves_4d_conv_lora_with_linear_dora_and_scales
             .transpose_axes(&[0, 2, 3, 1])
             .unwrap();
     let expected_conv = mlx_rs::ops::add(
-        &Array::ones::<f32>(&[2, 3, 3, 2]).unwrap(),
+        Array::ones::<f32>(&[2, 3, 3, 2]).unwrap(),
         &expected_conv_delta,
     )
     .unwrap();

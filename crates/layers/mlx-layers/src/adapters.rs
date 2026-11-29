@@ -849,18 +849,30 @@ fn selected_adapter_indices<'a>(
     })
 }
 
-/// A linear base plus a stack of adapters, applied as `base(x) + Σ adapter.residual(x)`.
-/// Quantized-safe: the base weight is never mutated.
-#[derive(Clone)]
-pub struct AdaptableLinear {
-    pub base: LinearBase,
-    adapters: Vec<Adapter>,
+/// Cold optional adapter metadata (phase bindings, per-pass scales, and ordered dense folds)
+/// kept behind `Option<Box<_>>` so bare projections pay one pointer (8 bytes) instead of three
+/// empty `Vec` headers (72 bytes).
+#[derive(Clone, Default)]
+struct AdapterExtras {
     phase_bindings: Vec<PhaseAdapterBinding>,
     /// Optional per-adapter pass-scale schedule (one entry per adapter in `adapters`).
     /// When `Some(scales)` is present for an adapter, its effective base scale at the active
     /// pass (`ScaleContext::pass`, or `active_pass` when `ScaleContext` is `None`) is
     /// `scales[pass.min(scales.len() - 1)]` (`PIPE-14`, `BACK-1`, `BACK-4`, `SW-6956`).
     pass_scales: Vec<Option<Vec<f32>>>,
+    /// Ordered weight-fold operations folded into `base` via [`AdaptableLinear::fold_dense_ordered`] (`WGT-3`),
+    /// retained as small factor tensors so block-streamed loaders can replay them verbatim when
+    /// reopening a pristine checkpoint block. Empty for normal non-DoRA/BoRA loads.
+    ordered_folds: Vec<OrderedFoldOp>,
+}
+
+/// A linear base plus a stack of adapters, applied as `base(x) + Σ adapter.residual(x)`.
+/// Quantized-safe: the base weight is never mutated.
+#[derive(Clone)]
+pub struct AdaptableLinear {
+    pub base: LinearBase,
+    adapters: Vec<Adapter>,
+    extras: Option<Box<AdapterExtras>>,
     /// Active multi-pass index (e.g. distilled stage pass), consultable via `&self` when
     /// callers invoke [`Self::forward`] after [`Self::set_active_pass`] / [`Self::set_lora_pass`].
     active_pass: std::cell::Cell<usize>,
@@ -870,10 +882,6 @@ pub struct AdaptableLinear {
     /// `install_training_lokr`) and every family's gradient-checkpoint recompute go through this
     /// method, so the train/recompute consistency invariant is preserved by construction.
     training_residual: bool,
-    /// Ordered weight-fold operations folded into `base` via [`Self::fold_dense_ordered`] (`WGT-3`),
-    /// retained as small factor tensors so block-streamed loaders can replay them verbatim when
-    /// reopening a pristine checkpoint block. Empty for normal non-DoRA/BoRA loads.
-    ordered_folds: Vec<OrderedFoldOp>,
     /// When true (`push_peft_lora`), cast `x` to each LoRA adapter `A`'s dtype before running the
     /// low-rank residual, matching HuggingFace PEFT `LoraLayer.forward`.
     peft_input_cast: bool,
@@ -885,7 +893,7 @@ impl std::fmt::Debug for AdaptableLinear {
             .field("base_shape", &self.base_shape())
             .field("quantized", &self.is_quantized())
             .field("adapter_count", &self.adapters.len())
-            .field("ordered_fold_count", &self.ordered_folds.len())
+            .field("ordered_fold_count", &self.ordered_folds().len())
             .field("peft_input_cast", &self.peft_input_cast)
             .finish()
     }
@@ -902,13 +910,23 @@ impl AdaptableLinear {
         Self {
             base,
             adapters: Vec::new(),
-            phase_bindings: Vec::new(),
-            pass_scales: Vec::new(),
+            extras: None,
             active_pass: std::cell::Cell::new(0),
             training_residual: false,
-            ordered_folds: Vec::new(),
             peft_input_cast: false,
         }
+    }
+
+    fn extras_mut(&mut self) -> &mut AdapterExtras {
+        self.extras.get_or_insert_with(Box::default)
+    }
+
+    fn phase_bindings(&self) -> &[PhaseAdapterBinding] {
+        self.extras.as_deref().map_or(&[], |e| &e.phase_bindings)
+    }
+
+    fn pass_scales(&self) -> &[Option<Vec<f32>>] {
+        self.extras.as_deref().map_or(&[], |e| &e.pass_scales)
     }
 
     /// Build from a raw `[out, in]` weight (and optional bias) — the common path when
@@ -999,7 +1017,11 @@ impl AdaptableLinear {
     /// Stack a new adapter (LoRA or LoKr) on top of any already installed.
     pub fn push(&mut self, adapter: Adapter) {
         self.adapters.push(adapter);
-        self.pass_scales.push(None);
+        if let Some(extras) = self.extras.as_deref_mut() {
+            if !extras.pass_scales.is_empty() {
+                extras.pass_scales.push(None);
+            }
+        }
     }
 
     /// Stack a PEFT LoRA residual (`a = Aᵀ [in, rank]`, `b = Bᵀ [rank, out]`, `scale`) and cast
@@ -1013,8 +1035,11 @@ impl AdaptableLinear {
     /// During forward, the active pass index (from [`ScaleContext::pass`] or [`Self::active_pass`])
     /// clamps into `pass_scales` to select that pass's effective base scale.
     pub fn push_with_pass_scales(&mut self, adapter: Adapter, pass_scales: Vec<f32>) {
+        let idx = self.adapters.len();
         self.adapters.push(adapter);
-        self.pass_scales.push(Some(pass_scales));
+        let ps = &mut self.extras_mut().pass_scales;
+        ps.resize(idx, None);
+        ps.push(Some(pass_scales));
     }
 
     /// Stack a LoRA residual with per-pass effective scales (`a = Aᵀ [in, rank]`, `b = Bᵀ [rank, out]`).
@@ -1033,9 +1058,14 @@ impl AdaptableLinear {
     /// `apply_adapters`. An empty `Vec` clears the stack back to the bare
     /// frozen base, which is what every non-training caller uses this for.
     pub fn set_adapters(&mut self, adapters: Vec<Adapter>) {
-        self.pass_scales = vec![None; adapters.len()];
         self.adapters = adapters;
-        self.phase_bindings.clear();
+        if let Some(extras) = self.extras.as_deref_mut() {
+            extras.pass_scales.clear();
+            extras.phase_bindings.clear();
+            if extras.ordered_folds.is_empty() {
+                self.extras = None;
+            }
+        }
         self.active_pass.set(0);
         self.training_residual = false;
         self.peft_input_cast = false;
@@ -1044,11 +1074,9 @@ impl AdaptableLinear {
     /// Clear all installed adapters and reset pass state back to the bare frozen base.
     pub fn clear_adapters(&mut self) {
         self.adapters.clear();
-        self.phase_bindings.clear();
-        self.pass_scales.clear();
+        self.extras = None;
         self.active_pass.set(0);
         self.training_residual = false;
-        self.ordered_folds.clear();
         self.peft_input_cast = false;
     }
 
@@ -1070,7 +1098,7 @@ impl AdaptableLinear {
 
     /// Inspect the per-pass scale schedule for adapter at `index`, if one was attached.
     pub fn pass_scales_for(&self, index: usize) -> Option<&[f32]> {
-        self.pass_scales.get(index).and_then(|s| s.as_deref())
+        self.pass_scales().get(index).and_then(|s| s.as_deref())
     }
 
     /// Whether the current adapter stack was installed as a training residual stack.
@@ -1085,8 +1113,9 @@ impl AdaptableLinear {
 
     /// Whether any installed adapter is live (`scale != 0`, or has any non-zero pass scale).
     pub fn has_live_adapters(&self) -> bool {
+        let pass_scales = self.pass_scales();
         self.adapters.iter().enumerate().any(|(idx, a)| {
-            match self.pass_scales.get(idx).and_then(|s| s.as_ref()) {
+            match pass_scales.get(idx).and_then(|s| s.as_ref()) {
                 Some(ps) => ps.iter().any(|&s| s != 0.0),
                 None => !a.is_disabled(),
             }
@@ -1106,9 +1135,14 @@ impl AdaptableLinear {
     /// `install_training_lokr`) and every family's gradient-checkpoint recompute go through this
     /// method, so the train/recompute consistency invariant is preserved by construction.
     pub fn set_training_adapters(&mut self, adapters: Vec<Adapter>) {
-        self.pass_scales = vec![None; adapters.len()];
         self.adapters = adapters;
-        self.phase_bindings.clear();
+        if let Some(extras) = self.extras.as_deref_mut() {
+            extras.pass_scales.clear();
+            extras.phase_bindings.clear();
+            if extras.ordered_folds.is_empty() {
+                self.extras = None;
+            }
+        }
         self.active_pass.set(0);
         self.training_residual = true;
         self.peft_input_cast = false;
@@ -1120,16 +1154,19 @@ impl AdaptableLinear {
 
     /// Ordered dense folds applied to this projection via [`Self::fold_dense_ordered`].
     pub fn ordered_folds(&self) -> &[OrderedFoldOp] {
-        &self.ordered_folds
+        self.extras.as_deref().map_or(&[], |e| &e.ordered_folds)
     }
 
     /// Bind newly appended inference residuals to a loaded slot and exact user scale. The loader
     /// starts with an empty stack and calls this once per distinct key, even on sparse targets.
     pub fn bind_phase_adapters(&mut self, key: PhaseAdapterScale) {
-        let start = self.phase_bindings.last().map_or(0, |(_, range)| range.end);
+        let start = self
+            .phase_bindings()
+            .last()
+            .map_or(0, |(_, range)| range.end);
         let end = self.adapters.len();
         if start < end {
-            self.phase_bindings.push((key, start..end));
+            self.extras_mut().phase_bindings.push((key, start..end));
         }
     }
 
@@ -1138,8 +1175,8 @@ impl AdaptableLinear {
     pub fn snapshot_adapter_stack(&self) -> AdapterStack {
         AdapterStack {
             adapters: self.adapters.clone(),
-            phase_bindings: self.phase_bindings.clone(),
-            ordered_folds: self.ordered_folds.clone(),
+            phase_bindings: self.phase_bindings().to_vec(),
+            ordered_folds: self.ordered_folds().to_vec(),
         }
     }
 
@@ -1155,7 +1192,11 @@ impl AdaptableLinear {
     /// Restore inference residuals on a reopened base, retaining their slot bindings.
     pub fn restore_adapter_stack(&mut self, stack: &AdapterStack) {
         self.set_adapters(stack.adapters.clone());
-        self.phase_bindings.clone_from(&stack.phase_bindings);
+        if !stack.phase_bindings.is_empty() {
+            self.extras_mut()
+                .phase_bindings
+                .clone_from(&stack.phase_bindings);
+        }
     }
 
     /// Replay any ordered dense folds and restore forward-time residuals from `stack`.
@@ -1171,7 +1212,7 @@ impl AdaptableLinear {
         for adapter in &self.adapters {
             adapter.materialize()?;
         }
-        for op in &self.ordered_folds {
+        for op in self.ordered_folds() {
             op.materialize()?;
         }
         Ok(())
@@ -1237,7 +1278,9 @@ impl AdaptableLinear {
             LinearBase::Dense(l) => {
                 let folded = fold_ordered_adapters(&l.weight.value, ops)?;
                 l.weight = Param::new(folded);
-                self.ordered_folds.extend_from_slice(ops);
+                if !ops.is_empty() {
+                    self.extras_mut().ordered_folds.extend_from_slice(ops);
+                }
                 Ok(())
             }
             LinearBase::Quantized(_)
@@ -1695,7 +1738,7 @@ impl AdaptableLinear {
             //     trainer numerics than doing nothing, so it cannot be justified as conservative.
             // No before/after Wan training run was measured (a 14B run is not a CI-scale
             // experiment); this exemption is what makes that measurement unnecessary.
-            let base_scale = match self.pass_scales.get(idx).and_then(|s| s.as_ref()) {
+            let base_scale = match self.pass_scales().get(idx).and_then(|s| s.as_ref()) {
                 Some(ps) => *ps
                     .get(pass.min(ps.len().saturating_sub(1)))
                     .ok_or_else(|| {
@@ -1754,7 +1797,7 @@ impl AdaptableLinear {
             return self.forward(x);
         };
         let mut out = self.base.forward(x)?;
-        for index in selected_adapter_indices(&self.phase_bindings, selection) {
+        for index in selected_adapter_indices(self.phase_bindings(), selection) {
             let adapter = &self.adapters[index];
             out = self.accumulate_residual(x, out, adapter, adapter.default_scale())?;
         }
