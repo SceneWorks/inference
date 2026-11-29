@@ -208,6 +208,27 @@ impl ComponentHeaderInventory {
         prepared_pins: Option<&PreparedFilePins>,
         acquire_seals: bool,
     ) -> Result<Self, WeightPlanError> {
+        Self::inspect_safetensors_dir_cancelable(
+            component_id,
+            dir,
+            prepared_pins,
+            acquire_seals,
+            &CancelFlag::new(),
+            |_| Ok(()),
+        )
+    }
+
+    /// Cancellation-aware, per-file progress counterpart of [`Self::inspect_safetensors_dir`]:
+    /// polls `cancel` and invokes `on_file_checked` after each shard is pinned and header-parsed.
+    pub fn inspect_safetensors_dir_cancelable(
+        component_id: impl Into<String>,
+        dir: &Path,
+        prepared_pins: Option<&PreparedFilePins>,
+        acquire_seals: bool,
+        cancel: &CancelFlag,
+        on_file_checked: impl FnMut(&Path) -> Result<(), WeightPlanError>,
+    ) -> Result<Self, WeightPlanError> {
+        cancel.check_or(|| WeightPlanError::Canceled)?;
         let component_id = component_id.into();
         let shard_names =
             visible_safetensors(dir).map_err(|err| WeightPlanError::HeaderInspection {
@@ -224,6 +245,7 @@ impl ComponentHeaderInventory {
             shard_names.into_iter().map(|name| dir.join(name)).collect();
         let config_path = dir.join("config.json");
         let component_config = if config_path.is_file() {
+            cancel.check_or(|| WeightPlanError::Canceled)?;
             let bytes =
                 std::fs::read(&config_path).map_err(|err| WeightPlanError::HeaderInspection {
                     component_id: component_id.clone(),
@@ -239,12 +261,14 @@ impl ComponentHeaderInventory {
         } else {
             None
         };
-        let mut inventory = Self::inspect_safetensors_paths(
+        let mut inventory = Self::inspect_safetensors_paths_cancelable(
             component_id,
             SourceDialect::Diffusers,
             &lexical_paths,
             prepared_pins,
             acquire_seals,
+            cancel,
+            on_file_checked,
         )?;
         let has_quant_marker = component_config
             .as_ref()
@@ -271,6 +295,26 @@ impl ComponentHeaderInventory {
         prepared_pins: Option<&PreparedFilePins>,
         acquire_seals: bool,
     ) -> Result<Self, WeightPlanError> {
+        Self::inspect_single_file_cancelable(
+            component_id,
+            path,
+            prepared_pins,
+            acquire_seals,
+            &CancelFlag::new(),
+            |_| Ok(()),
+        )
+    }
+
+    /// Cancellation-aware, per-file progress counterpart of [`Self::inspect_single_file`].
+    pub fn inspect_single_file_cancelable(
+        component_id: impl Into<String>,
+        path: &Path,
+        prepared_pins: Option<&PreparedFilePins>,
+        acquire_seals: bool,
+        cancel: &CancelFlag,
+        mut on_file_checked: impl FnMut(&Path) -> Result<(), WeightPlanError>,
+    ) -> Result<Self, WeightPlanError> {
+        cancel.check_or(|| WeightPlanError::Canceled)?;
         let component_id = component_id.into();
         let dialect = SourceDialect::from_lexical_file_path(path).ok_or_else(|| {
             WeightPlanError::HeaderInspection {
@@ -282,22 +326,29 @@ impl ComponentHeaderInventory {
             }
         })?;
         match dialect {
-            SourceDialect::SingleFile => Self::inspect_safetensors_paths(
+            SourceDialect::SingleFile => Self::inspect_safetensors_paths_cancelable(
                 component_id,
                 SourceDialect::SingleFile,
                 &[path.to_path_buf()],
                 prepared_pins,
                 acquire_seals,
+                cancel,
+                on_file_checked,
             ),
             SourceDialect::Gguf | SourceDialect::Pth => {
                 // Verify pin/seal if requested; container header parsing is delegated to format
                 // adapters or passed explicitly via `from_gguf_headers` / `from_headers`.
-                let seals = collect_seals(
+                let mut seals = Vec::new();
+                collect_seal_for_path(
                     &component_id,
-                    &[path.to_path_buf()],
+                    path,
                     prepared_pins,
                     acquire_seals,
+                    &mut seals,
                 )?;
+                seals.sort();
+                seals.dedup();
+                on_file_checked(path)?;
                 Ok(Self {
                     component_id,
                     dialect,
@@ -326,6 +377,30 @@ impl ComponentHeaderInventory {
         prepared_pins: Option<&PreparedFilePins>,
         acquire_seals: bool,
     ) -> Result<Self, WeightPlanError> {
+        Self::inspect_safetensors_paths_cancelable(
+            component_id,
+            dialect,
+            paths,
+            prepared_pins,
+            acquire_seals,
+            &CancelFlag::new(),
+            |_| Ok(()),
+        )
+    }
+
+    /// Cancellation-aware, per-file progress counterpart of [`Self::inspect_safetensors_paths`]:
+    /// polls `cancel`, verifies/pins each shard, parses its header, and invokes `on_file_checked`
+    /// before moving to the next shard.
+    pub fn inspect_safetensors_paths_cancelable(
+        component_id: impl Into<String>,
+        dialect: SourceDialect,
+        paths: &[PathBuf],
+        prepared_pins: Option<&PreparedFilePins>,
+        acquire_seals: bool,
+        cancel: &CancelFlag,
+        mut on_file_checked: impl FnMut(&Path) -> Result<(), WeightPlanError>,
+    ) -> Result<Self, WeightPlanError> {
+        cancel.check_or(|| WeightPlanError::Canceled)?;
         let component_id = component_id.into();
         if paths.is_empty() {
             return Err(WeightPlanError::HeaderInspection {
@@ -333,12 +408,21 @@ impl ComponentHeaderInventory {
                 detail: "no checkpoint paths provided".into(),
             });
         }
-        let artifact_seals = collect_seals(&component_id, paths, prepared_pins, acquire_seals)?;
+        let mut artifact_seals = Vec::new();
         let mut headers = Vec::new();
         let mut seen_names = BTreeSet::new();
         let mut comfy_descriptors = BTreeMap::new();
         let mut quantization_metadata = None;
         for path in paths {
+            cancel.check_or(|| WeightPlanError::Canceled)?;
+            collect_seal_for_path(
+                &component_id,
+                path,
+                prepared_pins,
+                acquire_seals,
+                &mut artifact_seals,
+            )?;
+            cancel.check_or(|| WeightPlanError::Canceled)?;
             let file_headers = safetensors_path_tensor_headers(path).map_err(|err| {
                 WeightPlanError::HeaderInspection {
                     component_id: component_id.clone(),
@@ -388,7 +472,10 @@ impl ComponentHeaderInventory {
                         }
                     })?;
             }
+            on_file_checked(path)?;
         }
+        artifact_seals.sort();
+        artifact_seals.dedup();
         Ok(Self {
             component_id,
             dialect,
@@ -403,54 +490,49 @@ impl ComponentHeaderInventory {
     }
 }
 
-fn collect_seals(
+fn collect_seal_for_path(
     component_id: &str,
-    paths: &[PathBuf],
+    path: &Path,
     prepared_pins: Option<&PreparedFilePins>,
     acquire_seals: bool,
-) -> Result<Vec<String>, WeightPlanError> {
-    let mut seals = Vec::new();
-    for path in paths {
-        let abs = std::path::absolute(path).map_err(|err| WeightPlanError::ArtifactSealDrift {
-            component_id: component_id.to_owned(),
-            detail: format!("resolve lexical path {}: {err}", path.display()),
-        })?;
-        if let Some(pins) = prepared_pins {
-            if let Some(pin) = pins.get(&abs) {
-                pin.ensure_unchanged()
-                    .map_err(|err| WeightPlanError::ArtifactSealDrift {
-                        component_id: component_id.to_owned(),
-                        detail: format!("prepared pin drifted for {}: {err}", path.display()),
-                    })?;
-                if let Some(digest) = pin.content_sha256() {
-                    seals.push(hex_digest(digest));
-                }
-                continue;
-            }
-            if pins.is_prepared() {
-                return Err(WeightPlanError::ArtifactSealDrift {
+    seals: &mut Vec<String>,
+) -> Result<(), WeightPlanError> {
+    let abs = std::path::absolute(path).map_err(|err| WeightPlanError::ArtifactSealDrift {
+        component_id: component_id.to_owned(),
+        detail: format!("resolve lexical path {}: {err}", path.display()),
+    })?;
+    if let Some(pins) = prepared_pins {
+        if let Some(pin) = pins.get(&abs) {
+            pin.ensure_unchanged()
+                .map_err(|err| WeightPlanError::ArtifactSealDrift {
                     component_id: component_id.to_owned(),
-                    detail: format!(
-                        "prepared file pins missing checkpoint path {}",
-                        path.display()
-                    ),
-                });
-            }
-        }
-        if acquire_seals {
-            let seal =
-                ArtifactSeal::pin(path).map_err(|err| WeightPlanError::ArtifactSealDrift {
-                    component_id: component_id.to_owned(),
-                    detail: format!("pin {}: {err}", path.display()),
+                    detail: format!("prepared pin drifted for {}: {err}", path.display()),
                 })?;
-            if let Some(digest) = seal.content_sha256() {
+            if let Some(digest) = pin.content_sha256() {
                 seals.push(hex_digest(digest));
             }
+            return Ok(());
+        }
+        if pins.is_prepared() {
+            return Err(WeightPlanError::ArtifactSealDrift {
+                component_id: component_id.to_owned(),
+                detail: format!(
+                    "prepared file pins missing checkpoint path {}",
+                    path.display()
+                ),
+            });
         }
     }
-    seals.sort();
-    seals.dedup();
-    Ok(seals)
+    if acquire_seals {
+        let seal = ArtifactSeal::pin(path).map_err(|err| WeightPlanError::ArtifactSealDrift {
+            component_id: component_id.to_owned(),
+            detail: format!("pin {}: {err}", path.display()),
+        })?;
+        if let Some(digest) = seal.content_sha256() {
+            seals.push(hex_digest(digest));
+        }
+    }
+    Ok(())
 }
 
 fn hex_digest(bytes: &[u8; 32]) -> String {

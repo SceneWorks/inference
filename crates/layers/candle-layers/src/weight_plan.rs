@@ -9,8 +9,12 @@ use std::path::Path;
 use candle_core::Tensor;
 use gen_core::runtime::{CancelFlag, PreparedFilePins, Quant, WeightsSource};
 use gen_core::weight_plan::{
-    compile_component_source, execute_weight_lifecycle, CompiledWeightPlan, LayoutTransform,
-    WeightLifecycleHooks, WeightPlan, WeightPlanBackend, WeightPlanReceipt,
+    compile_component_source, execute_weight_lifecycle, execute_weight_lifecycle_tracked,
+    CompiledWeightPlan, LayoutTransform, WeightLifecycleHooks, WeightPlan, WeightPlanBackend,
+    WeightPlanReceipt,
+};
+pub use gen_core::weight_plan::{
+    BatchCancelGuard, CancellableSlot, LoadProgressTracker, SlotSwapGuard,
 };
 
 use crate::{CandleError, Result};
@@ -93,6 +97,45 @@ pub fn execute_candle_weight_lifecycle<T, D, L, Q, R, B, A>(
     finalize: impl FnOnce(A, WeightPlanReceipt) -> Result<T>,
 ) -> Result<T> {
     execute_weight_lifecycle(
+        WeightPlanBackend::Candle,
+        plan,
+        component_id,
+        source,
+        selected_tier,
+        prepared_pins,
+        cancel,
+        hooks,
+        decode,
+        layout,
+        quantize,
+        residency,
+        bind,
+        adapters,
+        finalize,
+    )
+}
+
+/// Complete tracked 10-stage Candle weight lifecycle driver (`WGT-2`, `WGT-5`): hands each
+/// post-plan stage its [`LoadProgressTracker`] so decode/layout/quantize loops report exact
+/// monotonic byte progress and poll [`CancelFlag`] cooperatively at batch/tensor boundaries.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_candle_weight_lifecycle_tracked<T, D, L, Q, R, B, A>(
+    plan: &WeightPlan,
+    component_id: &str,
+    source: &WeightsSource,
+    selected_tier: Option<Quant>,
+    prepared_pins: Option<&PreparedFilePins>,
+    cancel: &CancelFlag,
+    hooks: &mut dyn WeightLifecycleHooks,
+    decode: impl FnOnce(&CompiledWeightPlan, &LoadProgressTracker) -> Result<D>,
+    layout: impl FnOnce(&CompiledWeightPlan, D, &LoadProgressTracker) -> Result<L>,
+    quantize: impl FnOnce(&CompiledWeightPlan, L, &LoadProgressTracker) -> Result<Q>,
+    residency: impl FnOnce(&CompiledWeightPlan, Q, &LoadProgressTracker) -> Result<R>,
+    bind: impl FnOnce(&CompiledWeightPlan, R, &LoadProgressTracker) -> Result<B>,
+    adapters: impl FnOnce(&CompiledWeightPlan, B, &LoadProgressTracker) -> Result<A>,
+    finalize: impl FnOnce(A, WeightPlanReceipt, &LoadProgressTracker) -> Result<T>,
+) -> Result<T> {
+    execute_weight_lifecycle_tracked(
         WeightPlanBackend::Candle,
         plan,
         component_id,
@@ -277,5 +320,141 @@ mod tests {
                 WeightLifecycleStage::Plan,
             ]
         );
+    }
+
+    #[test]
+    fn candle_tracked_lifecycle_reports_truthful_progress_and_recovers_after_mid_decode_cancel() {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let bytes_per_tensor = 64 * 2 * 20;
+        write_fixture(
+            &dir.path().join("model.safetensors"),
+            &[
+                (
+                    "layers.0.proj.weight",
+                    safetensors::Dtype::U8,
+                    vec![64, 2, 20],
+                    vec![0u8; bytes_per_tensor],
+                ),
+                (
+                    "layers.1.proj.weight",
+                    safetensors::Dtype::U8,
+                    vec![64, 2, 20],
+                    vec![0u8; bytes_per_tensor],
+                ),
+            ],
+        );
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"quantization":{"bits":4,"storage":"ggml"}}"#,
+        )
+        .unwrap();
+
+        let plan = WeightPlan::new(
+            "candle_tracked_cancel_test",
+            vec![ComponentPlan {
+                component_id: "transformer".into(),
+                required: true,
+                subdir: Some("transformer".into()),
+                accepted_dialects: vec![SourceDialect::SplitTier],
+                key_rules: KeyRules::identity("dit-candle-v1"),
+                layout_rules: Vec::new(),
+                dtype_policy: DtypePolicy::default(),
+                quant_predicate: QuantPredicate::disabled(),
+                tier: ComponentTier::follow_selected(),
+                block_layout: BlockLayout::Monolithic,
+                expectations: WeightExpectation {
+                    required_keys: vec![
+                        KeyExpectation::required("layers.0.proj.weight"),
+                        KeyExpectation::required("layers.1.proj.weight"),
+                    ],
+                    ..Default::default()
+                },
+            }],
+        );
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let _observer =
+            gen_core::LoadActivityObserver::new(move |ev| sink.lock().unwrap().push(ev));
+
+        // First request cancels mid-Decode after tensor 0; partial state cleanup runs and activity clears.
+        let cancel = CancelFlag::new();
+        let cleaned = std::cell::Cell::new(false);
+        let mut hooks_cancel = RecordingLifecycleHooks::new();
+        let err = execute_candle_weight_lifecycle_tracked(
+            &plan,
+            "transformer",
+            &WeightsSource::Dir(dir.path().to_path_buf()),
+            Some(Quant::Q4),
+            None,
+            &cancel,
+            &mut hooks_cancel,
+            |compiled, tracker| {
+                let mut guard = BatchCancelGuard::with_tracker(&cancel, tracker)
+                    .with_cleanup(|| cleaned.set(true));
+                for (idx, tensor) in compiled
+                    .component("transformer")
+                    .unwrap()
+                    .tensors
+                    .iter()
+                    .enumerate()
+                {
+                    if idx == 1 {
+                        cancel.cancel();
+                    }
+                    guard.checkpoint_batch_or(tensor.source_bytes, || CandleError::Canceled)?;
+                }
+                guard.commit();
+                Ok(())
+            },
+            |_, (), _| Ok(()),
+            |_, (), _| Ok(()),
+            |_, (), _| Ok(()),
+            |_, (), _| Ok(()),
+            |_, (), _| Ok(()),
+            |(), receipt, _| Ok(receipt),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, CandleError::Canceled),
+            "expected CandleError::Canceled, got {err}"
+        );
+        assert!(cleaned.get(), "partial decode cleanup must run on cancel");
+        assert_eq!(events.lock().unwrap().last(), Some(&None));
+
+        // Second request with a fresh CancelFlag completes cleanly with monotonic progress.
+        let fresh = CancelFlag::new();
+        let mut hooks_ok = RecordingLifecycleHooks::new();
+        let receipt = execute_candle_weight_lifecycle_tracked(
+            &plan,
+            "transformer",
+            &WeightsSource::Dir(dir.path().to_path_buf()),
+            Some(Quant::Q4),
+            None,
+            &fresh,
+            &mut hooks_ok,
+            |compiled, tracker| {
+                let mut guard = BatchCancelGuard::with_tracker(&fresh, tracker);
+                for tensor in &compiled.component("transformer").unwrap().tensors {
+                    guard.checkpoint_batch_or(tensor.source_bytes, || CandleError::Canceled)?;
+                }
+                guard.commit();
+                Ok(())
+            },
+            |_, (), _| Ok(()),
+            |_, (), _| Ok(()),
+            |_, (), _| Ok(()),
+            |_, (), _| Ok(()),
+            |_, (), _| Ok(()),
+            |(), receipt, _| Ok(receipt),
+        )
+        .unwrap();
+        assert_eq!(
+            hooks_ok.entered_stages(),
+            WeightLifecycleStage::ALL.to_vec()
+        );
+        assert_eq!(receipt.total_source_bytes, (bytes_per_tensor * 2) as u64);
+        assert_eq!(events.lock().unwrap().last(), Some(&None));
     }
 }

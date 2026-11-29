@@ -652,8 +652,12 @@ impl BerniniRenderer {
         )
     }
 
-    fn components(&self) -> CResult<Arc<RendererComponents>> {
+    fn components(
+        &self,
+        cancel: &candle_gen::gen_core::CancelFlag,
+    ) -> CResult<Arc<RendererComponents>> {
         candle_gen::cached(&self.components, || {
+            cancel.check_or(|| CandleError::Canceled)?;
             if let (Some(contract), Some(tier)) = (&self.memory_strategy, self.memory_tier) {
                 crate::memory_strategy::validate_loaded_contract(
                     MODEL_ID,
@@ -663,8 +667,13 @@ impl BerniniRenderer {
                 )
                 .map_err(|error| CandleError::Msg(error.to_string()))?;
             }
-            let components =
-                RendererComponents::load(&self.root, &self.device, MODEL_ID, &self.adapters)?;
+            let components = RendererComponents::load_cancelable(
+                &self.root,
+                &self.device,
+                MODEL_ID,
+                &self.adapters,
+                cancel,
+            )?;
             if let (Some(contract), Some(tier)) = (&self.memory_strategy, self.memory_tier) {
                 crate::memory_strategy::validate_loaded_contract(
                     MODEL_ID,
@@ -1014,7 +1023,7 @@ impl Generator for BerniniRenderer {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
         self.validate(req)?;
-        let comps = self.components()?;
+        let comps = self.components(&req.cancel)?;
         Ok(self.render(req, &comps, on_progress)?)
     }
 
