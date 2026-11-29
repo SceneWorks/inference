@@ -450,7 +450,9 @@ pub(super) fn snapshot_tensor_headers(dir: &Path) -> CoreResult<SnapshotTensors>
 fn snapshot_shards(dir: &Path) -> CoreResult<Vec<std::path::PathBuf>> {
     let io_error =
         |error: std::io::Error| CoreError::Load(format!("checkpoint admission: {error}"));
-    let mut shards: Vec<_> = if read_json(dir, "config.json")
+    let mut shards: Vec<_> = if dir.is_file() {
+        vec![dir.to_owned()]
+    } else if read_json(dir, "config.json")
         .as_ref()
         .is_some_and(|v| v["model_type"] == "sensenova_loop")
     {
@@ -999,7 +1001,8 @@ pub(super) fn load_memory_budget() -> CoreResult<Option<u64>> {
 pub(super) fn companion_head_bytes(dir: &Path, device: Option<&Device>) -> CoreResult<u64> {
     let payload = core_llm::companion_head_payload_bytes(dir)?;
     let overflow = || CoreError::Load("companion MTP head admission overflow".into());
-    let mut tensors = snapshot_tensor_headers(dir)?;
+    let source = core_llm::companion_head_weight_source(dir);
+    let mut tensors = snapshot_tensor_headers(&source)?;
     let mut retained = payload;
     let config = read_json(dir, "config.json");
     let geometry = config
@@ -1008,7 +1011,7 @@ pub(super) fn companion_head_bytes(dir: &Path, device: Option<&Device>) -> CoreR
         .map(|c| c.companion_mtp_geometry().matrices());
     if let Some(device) = device {
         if let Some((source, resident)) =
-            price_source_rows(dir, device, &mut tensors, |key, shape| {
+            price_source_rows(&source, device, &mut tensors, |key, shape| {
                 if shape.len() != 2 {
                     return SourceUse::Coefficients;
                 }

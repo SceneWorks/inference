@@ -2401,9 +2401,6 @@ impl LlamaProvider {
                 "mtp_head: {}",
                 core_llm::COMPANION_MTP_ALREADY_NATIVE
             )),
-            (Decoder::Qwen35(model), None) if model.config().sensenova_loop.is_some() => Err(
-                "mtp_head: the frozen SenseNova-Loop inference wrapper does not attach MTP".into(),
-            ),
             (Decoder::Qwen35(model), None) => {
                 Qwen35Mtp::from_companion_dir(head, model).map_err(|e| format!("mtp_head: {e}"))
             }
@@ -2541,7 +2538,8 @@ impl LlamaProvider {
         } else {
             let decoder = PricedDecoder::from_config(config.as_ref());
             moe_tables = decoder.moe_indexed_table_bytes();
-            hidden_steps |= matches!(&decoder, PricedDecoder::Qwen35(cfg, _) if cfg.sensenova_loop.is_none() && cfg.mtp_num_hidden_layers > 0);
+            hidden_steps |=
+                matches!(&decoder, PricedDecoder::Qwen35(cfg, _) if cfg.mtp_num_hidden_layers > 0);
             // A ModelOpt NVFP4 snapshot's own format is NVFP4 (SW-7099), as `load_dir` loads it.
             let modelopt = config
                 .as_ref()

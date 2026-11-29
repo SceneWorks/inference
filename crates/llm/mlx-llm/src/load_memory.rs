@@ -522,6 +522,9 @@ pub(crate) fn safetensors_headers(dir: &Path) -> Result<Vec<Value>> {
 }
 
 fn safetensors_shards(dir: &Path) -> Result<Vec<std::path::PathBuf>> {
+    if dir.is_file() {
+        return Ok(vec![dir.to_owned()]);
+    }
     let mut shards = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(|e| Error::Load(e.to_string()))? {
         let path = entry.map_err(|e| Error::Load(e.to_string()))?.path();
@@ -619,7 +622,9 @@ fn safetensors_dir_extra(dir: &Path) -> Result<u64> {
 /// per-request attention cache is priced by request admission on the `mtp` route.
 pub(crate) fn companion_head_bytes(dir: &Path) -> Result<u64> {
     core_llm::companion_head_payload_bytes(dir)?
-        .checked_add(safetensors_dir_extra(dir)?)
+        .checked_add(safetensors_dir_extra(
+            &core_llm::companion_head_weight_source(dir),
+        )?)
         .ok_or_else(overflow)
 }
 

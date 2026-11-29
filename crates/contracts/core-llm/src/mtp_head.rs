@@ -112,7 +112,7 @@ pub fn companion_head_payload_bytes(dir: &Path) -> Result<u64> {
             dir.display()
         )));
     }
-    let payload = crate::checkpoint_payload_bytes(dir)?;
+    let payload = crate::checkpoint_payload_bytes(&companion_head_weight_source(dir))?;
     if payload == 0 {
         return Err(Error::Load(format!(
             "companion MTP head `{}` holds no .safetensors",
@@ -120,6 +120,23 @@ pub fn companion_head_payload_bytes(dir: &Path) -> Result<u64> {
         )));
     }
     Ok(payload)
+}
+
+/// The weight source a companion load reads and prices. SenseNova publishes its predictor
+/// beside the target shards, outside the target-only index. Never load or price those shards
+/// as part of the optional predictor. Other companion formats retain their directory layout.
+pub fn companion_head_weight_source(dir: &Path) -> std::path::PathBuf {
+    let config = std::fs::read(dir.join("config.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    if config
+        .as_ref()
+        .is_some_and(|v| v["model_type"] == "sensenova_loop")
+    {
+        dir.join("mtp.safetensors")
+    } else {
+        dir.to_owned()
+    }
 }
 
 /// Admit a companion head of `head_bytes` (the backend's pricing of `head`) on top of what the
@@ -160,9 +177,9 @@ pub fn read_companion_mtp_config(dir: &Path) -> Result<serde_json::Value> {
     let value: serde_json::Value = serde_json::from_str(&text)
         .map_err(|e| Error::Load(format!("parse {}: {e}", path.display())))?;
     let model_type = value.get("model_type").and_then(|v| v.as_str());
-    if model_type != Some(COMPANION_MTP_MODEL_TYPE) {
+    if model_type != Some(COMPANION_MTP_MODEL_TYPE) && model_type != Some("sensenova_loop") {
         return Err(Error::Load(format!(
-            "companion MTP head `model_type` must be `{COMPANION_MTP_MODEL_TYPE}`, got {}",
+            "companion MTP head `model_type` must be `{COMPANION_MTP_MODEL_TYPE}`, got {} (SenseNova companion snapshots may use `sensenova_loop`)",
             model_type.unwrap_or("none")
         )));
     }
@@ -383,6 +400,25 @@ pub fn check_companion_unused(mut unused: Vec<String>) -> std::result::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sensenova_companion_prices_only_its_head_beside_target_shards() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type":"sensenova_loop"}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("model-00001.safetensors"), [0; 100]).unwrap();
+        assert!(companion_head_payload_bytes(dir.path()).is_err());
+        std::fs::write(dir.path().join("mtp.safetensors"), [0; 17]).unwrap();
+        assert_eq!(companion_head_payload_bytes(dir.path()).unwrap(), 17);
+        assert_eq!(
+            companion_head_weight_source(dir.path()),
+            dir.path().join("mtp.safetensors")
+        );
+        assert!(read_companion_mtp_config(dir.path()).is_ok());
+    }
 
     fn target() -> CompanionMtpGeometry {
         CompanionMtpGeometry {

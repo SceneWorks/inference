@@ -1054,7 +1054,7 @@ pub struct LoadSpec {
     /// embedding and LM head. `None` loads the target alone. An accelerator, never a requirement
     /// (E2): a head the backend cannot attach (mismatched geometry by the shared
     /// [`CompanionMtpGeometry`](crate::CompanionMtpGeometry) check, unreadable, over the admission
-    /// budget, a target outside the Qwen3.5/3.8 family) leaves the target loaded without it, and the
+    /// budget, a target outside the Qwen3.5/3.8 family including SenseNova-Loop) leaves the target loaded without it, and the
     /// general text providers (MLX and Candle `LlamaProvider`) name the reason in
     /// [`LoadReport::fallbacks`](crate::LoadReport::fallbacks); a head attached is advertised as the
     /// `mtp` proposer. Task-specific providers (captioners, SVG generators) ignore it. Distinct from
