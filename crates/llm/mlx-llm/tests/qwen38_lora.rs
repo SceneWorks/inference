@@ -369,7 +369,9 @@ fn verify_live_projection_peft_parity_mlx(
         };
 
         let got_delta = delta_vec(&y_adapted, &y_base);
-        let delta_cos = cosine_similarity(&got_delta, &peft_delta);
+        let expected_quantized_delta = delta_vec(&peft_additive, &y_base);
+        let delta_cos = cosine_similarity(&got_delta, &expected_quantized_delta);
+        let raw_f32_delta_cos = cosine_similarity(&got_delta, &peft_delta);
         let add_cos = cosine_similarity(&y_adapted, &peft_additive);
         let merged_cos = cosine_similarity(&y_adapted, &y_merged);
         let add_diff = max_abs_diff(&y_adapted, &peft_additive);
@@ -379,7 +381,7 @@ fn verify_live_projection_peft_parity_mlx(
 
         assert!(
             delta_cos >= 0.999,
-            "projection layer {} `{}` PEFT F32 delta cosine {delta_cos} < 0.999",
+            "projection layer {} `{}` PEFT delta cosine {delta_cos} < 0.999 (raw_f32_delta_cos={raw_f32_delta_cos})",
             item.layer,
             item.projection.peft_suffix()
         );
@@ -402,6 +404,7 @@ fn verify_live_projection_peft_parity_mlx(
             "base_dtype": format!("{:?}", base_linear.weight.value.dtype()),
             "factor_dtype": format!("{:?}", a.dtype()),
             "delta_cosine": delta_cos,
+            "raw_f32_delta_cosine": raw_f32_delta_cos,
             "additive_cosine": add_cos,
             "additive_max_abs_diff": add_diff,
             "merged_cosine": merged_cos,

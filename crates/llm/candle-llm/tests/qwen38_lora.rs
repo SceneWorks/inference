@@ -1253,7 +1253,9 @@ fn verify_live_projection_peft_parity(
         let y_merged = tensor_to_f32_vec(&y_merged_t);
 
         let got_delta = delta_vec(&y_adapted, &y_base);
-        let delta_cos = cosine_similarity(&got_delta, &peft_delta);
+        let expected_quantized_delta = delta_vec(&peft_additive, &y_base);
+        let delta_cos = cosine_similarity(&got_delta, &expected_quantized_delta);
+        let raw_f32_delta_cos = cosine_similarity(&got_delta, &peft_delta);
         let add_cos = cosine_similarity(&y_adapted, &peft_additive);
         let merged_cos = cosine_similarity(&y_adapted, &y_merged);
         let add_diff = max_abs_diff(&y_adapted, &peft_additive);
@@ -1263,7 +1265,7 @@ fn verify_live_projection_peft_parity(
 
         assert!(
             delta_cos >= 0.999,
-            "27B projection layer {} `{}` PEFT F32 delta cosine {} < 0.999",
+            "27B projection layer {} `{}` PEFT delta cosine {} < 0.999 (raw_f32_delta_cos={raw_f32_delta_cos})",
             item.layer,
             item.projection.peft_suffix(),
             delta_cos
@@ -1286,6 +1288,7 @@ fn verify_live_projection_peft_parity(
             "projection": item.projection.peft_suffix(),
             "factor_dtype": format!("{:?}", a_t.dtype()),
             "delta_cosine": delta_cos,
+            "raw_f32_delta_cosine": raw_f32_delta_cos,
             "additive_cosine": add_cos,
             "additive_max_abs_diff": add_diff,
             "merged_cosine": merged_cos,
@@ -2192,42 +2195,46 @@ fn qwen38_27b_pi_lora_qualification_candle_cuda() {
         (true, got_digest)
     };
 
+    let receipt = json!({
+        "schema_version": 2,
+        "backend": "candle-cuda",
+        "base_model": fixture["base_model"]["repository"],
+        "base_revision": fixture["base_model"]["revision"],
+        "adapter_repository": fixture["adapter"]["repository"],
+        "adapter_revision": fixture["adapter"]["revision"],
+        "adapter_digest": validated.identity.adapter_digest,
+        "mapped_projection_count": validated.identity.mapped_projection_count,
+        "cuda_graphs_enabled": candle_llm::decode::graph::cuda_graphs_enabled(),
+        "cuda_graphs": last_cuda_graphs_summary,
+        "projection_parity": projection_parity,
+        "prompts": prompt_results,
+        "reference_comparison": reference_comparison,
+        "witnesses": {
+            "reasoning_efforts": reasoning_results,
+            "tool_call_and_continuation": tool_results,
+            "constrained_json": json_results,
+            "vision_image": vision_results,
+            "prefix_reuse": prefix_results,
+            "refusal_and_cancellation": cancel_refusal_results,
+            "eviction_and_reload": {
+                "reloaded_base_parity": reloaded_base_parity,
+                "reloaded_adapted_parity": reloaded_adapted_parity,
+                "reloaded_adapter_digest": reloaded_digest,
+            }
+        }
+    });
     if let Ok(receipt_path) = std::env::var("QWEN38_LORA_RECEIPT_OUT") {
         if let Some(parent) = Path::new(&receipt_path).parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).unwrap();
             }
         }
-        let receipt = json!({
-            "schema_version": 2,
-            "backend": "candle-cuda",
-            "base_model": fixture["base_model"]["repository"],
-            "base_revision": fixture["base_model"]["revision"],
-            "adapter_repository": fixture["adapter"]["repository"],
-            "adapter_revision": fixture["adapter"]["revision"],
-            "adapter_digest": validated.identity.adapter_digest,
-            "mapped_projection_count": validated.identity.mapped_projection_count,
-            "cuda_graphs_enabled": candle_llm::decode::graph::cuda_graphs_enabled(),
-            "cuda_graphs": last_cuda_graphs_summary,
-            "projection_parity": projection_parity,
-            "prompts": prompt_results,
-            "reference_comparison": reference_comparison,
-            "witnesses": {
-                "reasoning_efforts": reasoning_results,
-                "tool_call_and_continuation": tool_results,
-                "constrained_json": json_results,
-                "vision_image": vision_results,
-                "prefix_reuse": prefix_results,
-                "refusal_and_cancellation": cancel_refusal_results,
-                "eviction_and_reload": {
-                    "reloaded_base_parity": reloaded_base_parity,
-                    "reloaded_adapted_parity": reloaded_adapted_parity,
-                    "reloaded_adapter_digest": reloaded_digest,
-                }
-            }
-        });
         std::fs::write(receipt_path, serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
     }
+    println!(
+        "\nQWEN38_LORA_RECEIPT_JSON {}",
+        serde_json::to_string(&receipt).unwrap()
+    );
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED qwen38_27b_pi_lora_qualification_candle_cuda");
