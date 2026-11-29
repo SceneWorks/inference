@@ -1786,7 +1786,7 @@ fn compile_safetensors_like(
                 &plan.component_id,
                 header,
                 &by_name,
-                &w4a8_delegation,
+                w4a8_delegation,
                 &comfy_descriptors,
                 config_affine_bits,
                 config_affine_group_size,

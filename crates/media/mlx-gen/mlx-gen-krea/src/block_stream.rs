@@ -47,7 +47,23 @@ struct BlockAdapters {
 }
 
 impl BlockAdapters {
-    fn install(&self, block: &mut SingleStreamBlock) -> Result<()> {
+    fn install_ordered_folds(&self, block: &mut SingleStreamBlock) -> Result<()> {
+        for (path, adapters) in &self.per_path {
+            if adapters.ordered_folds().is_empty() {
+                continue;
+            }
+            let segments: Vec<&str> = path.split('.').collect();
+            let target = block.adaptable_mut(&segments).ok_or_else(|| {
+                Error::Msg(format!(
+                    "krea block stream: ordered-fold target `{path}` is absent from a materialized block"
+                ))
+            })?;
+            target.try_restore_ordered_folds(adapters)?;
+        }
+        Ok(())
+    }
+
+    fn install_residuals(&self, block: &mut SingleStreamBlock) -> Result<()> {
         for (path, adapters) in &self.per_path {
             let segments: Vec<&str> = path.split('.').collect();
             let target = block.adaptable_mut(&segments).ok_or_else(|| {
@@ -174,7 +190,8 @@ impl KreaBlockStream {
             let mut blocks = blocks.clone();
             for (index, block) in blocks.iter_mut().enumerate() {
                 if let Some(adapters) = self.adapters.get(index) {
-                    adapters.install(block)?;
+                    adapters.install_ordered_folds(block)?;
+                    adapters.install_residuals(block)?;
                 }
             }
             return Ok(blocks);
@@ -183,11 +200,14 @@ impl KreaBlockStream {
         (0..self.n_blocks())
             .map(|index| {
                 let mut block = self.assemble_block(&view, index)?;
+                if let Some(adapters) = self.adapters.get(index) {
+                    adapters.install_ordered_folds(&mut block)?;
+                }
                 if let Some(bits) = self.quant_bits {
                     block.quantize(bits)?;
                 }
                 if let Some(adapters) = self.adapters.get(index) {
-                    adapters.install(&mut block)?;
+                    adapters.install_residuals(&mut block)?;
                 }
                 Ok(block)
             })
@@ -242,7 +262,8 @@ impl KreaBlockStream {
                 ))
             })?;
             if let Some(adapters) = self.adapters.get(index) {
-                adapters.install(&mut block)?;
+                adapters.install_ordered_folds(&mut block)?;
+                adapters.install_residuals(&mut block)?;
             }
             if let Some(counter) = &self.test_materializations {
                 counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -272,11 +293,14 @@ impl KreaBlockStream {
         // `Array` handles are refcounted. Removing the exact read set prevents the view from retaining
         // a second handle after the materialized window is dropped.
         view.remove_accessed();
+        if let Some(adapters) = self.adapters.get(index) {
+            adapters.install_ordered_folds(&mut block)?;
+        }
         if let Some(bits) = self.quant_bits {
             block.quantize(bits)?;
         }
         if let Some(adapters) = self.adapters.get(index) {
-            adapters.install(&mut block)?;
+            adapters.install_residuals(&mut block)?;
         }
         BLOCK_MATERIALIZATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(block)

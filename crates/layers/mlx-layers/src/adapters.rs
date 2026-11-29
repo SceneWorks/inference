@@ -818,11 +818,21 @@ impl LinearBase {
 
 type PhaseAdapterBinding = (PhaseAdapterScale, std::ops::Range<usize>);
 
-/// Frozen inference residuals and their optional phase bindings for a re-opened projection.
+/// Frozen inference residuals, optional phase bindings, and ordered dense folds (`WGT-3`) for a
+/// re-opened projection in a block-streamed model.
 #[derive(Clone)]
 pub struct AdapterStack {
     adapters: Vec<Adapter>,
     phase_bindings: Vec<PhaseAdapterBinding>,
+    ordered_folds: Vec<OrderedFoldOp>,
+}
+
+impl AdapterStack {
+    /// Ordered weight folds (including non-commutative `DoRA` / `BoRA` stacks) recorded when this
+    /// projection was adapted, to be replayed before quantization on reopened streamed blocks.
+    pub fn ordered_folds(&self) -> &[OrderedFoldOp] {
+        &self.ordered_folds
+    }
 }
 
 fn selected_adapter_indices<'a>(
@@ -858,6 +868,10 @@ pub struct AdaptableLinear {
     /// [`set_training_adapters`](Self::set_training_adapters)), which opts OUT of both sc-15265
     /// rules in `apply_adapters` — see that method's doc for why.
     training_residual: bool,
+    /// Ordered weight-fold operations folded into `base` via [`Self::fold_dense_ordered`] (`WGT-3`),
+    /// retained as small factor tensors so block-streamed loaders can replay them verbatim when
+    /// reopening a pristine checkpoint block. Empty for normal non-DoRA/BoRA loads.
+    ordered_folds: Vec<OrderedFoldOp>,
 }
 
 impl From<Array> for AdaptableLinear {
@@ -875,6 +889,7 @@ impl AdaptableLinear {
             pass_scales: Vec::new(),
             active_pass: std::cell::Cell::new(0),
             training_residual: false,
+            ordered_folds: Vec::new(),
         }
     }
 
@@ -1007,6 +1022,7 @@ impl AdaptableLinear {
         self.pass_scales.clear();
         self.active_pass.set(0);
         self.training_residual = false;
+        self.ordered_folds.clear();
     }
 
     /// Select the active multi-pass index (e.g. distilled stage pass) when no explicit
@@ -1074,6 +1090,11 @@ impl AdaptableLinear {
         &self.adapters
     }
 
+    /// Ordered dense folds applied to this projection via [`Self::fold_dense_ordered`].
+    pub fn ordered_folds(&self) -> &[OrderedFoldOp] {
+        &self.ordered_folds
+    }
+
     /// Bind newly appended inference residuals to a loaded slot and exact user scale. The loader
     /// starts with an empty stack and calls this once per distinct key, even on sparse targets.
     pub fn bind_phase_adapters(&mut self, key: PhaseAdapterScale) {
@@ -1084,12 +1105,23 @@ impl AdaptableLinear {
         }
     }
 
-    /// Capture immutable inference residuals without retaining base weights for windowed execution.
+    /// Capture immutable inference residuals and any ordered dense folds without retaining base
+    /// weights for windowed execution.
     pub fn snapshot_adapter_stack(&self) -> AdapterStack {
         AdapterStack {
             adapters: self.adapters.clone(),
             phase_bindings: self.phase_bindings.clone(),
+            ordered_folds: self.ordered_folds.clone(),
         }
+    }
+
+    /// Replay any ordered dense folds captured in `stack` onto a pristine reopened dense base
+    /// (must run before any load-time quantization).
+    pub fn try_restore_ordered_folds(&mut self, stack: &AdapterStack) -> Result<()> {
+        if !stack.ordered_folds.is_empty() {
+            self.fold_dense_ordered(&stack.ordered_folds)?;
+        }
+        Ok(())
     }
 
     /// Restore inference residuals on a reopened base, retaining their slot bindings.
@@ -1098,10 +1130,21 @@ impl AdaptableLinear {
         self.phase_bindings.clone_from(&stack.phase_bindings);
     }
 
-    /// Evaluate every adapter residual attached to this Linear without touching its base weight.
+    /// Replay any ordered dense folds and restore forward-time residuals from `stack`.
+    pub fn try_restore_adapter_stack(&mut self, stack: &AdapterStack) -> Result<()> {
+        self.try_restore_ordered_folds(stack)?;
+        self.restore_adapter_stack(stack);
+        Ok(())
+    }
+
+    /// Evaluate every adapter residual and ordered fold payload attached to this Linear without
+    /// touching its base weight.
     pub fn materialize_adapters(&self) -> Result<()> {
         for adapter in &self.adapters {
             adapter.materialize()?;
+        }
+        for op in &self.ordered_folds {
+            op.materialize()?;
         }
         Ok(())
     }
@@ -1166,6 +1209,7 @@ impl AdaptableLinear {
             LinearBase::Dense(l) => {
                 let folded = fold_ordered_adapters(&l.weight.value, ops)?;
                 l.weight = Param::new(folded);
+                self.ordered_folds.extend_from_slice(ops);
                 Ok(())
             }
             LinearBase::Quantized(_)
@@ -1864,7 +1908,7 @@ impl LinearFacts {
             is_quantized: lin.is_quantized(),
             source_packed: lin.fp8_base().is_some() || lin.convrot_base().is_some(),
             has_live_adapters: lin.has_live_adapters(),
-            adapter_count: lin.adapters().len(),
+            adapter_count: lin.adapters().len() + lin.ordered_folds().len(),
             bias_shape: lin.bias().map(|b| b.shape().to_vec()),
         }
     }
@@ -2237,6 +2281,26 @@ pub enum OrderedFoldOp {
         bora_b: Array,
         scale: f32,
     },
+}
+
+impl OrderedFoldOp {
+    /// Evaluate the small adapter arrays owned by this fold operation so streamed replay never
+    /// retains lazy source-file handles after load.
+    pub fn materialize(&self) -> Result<()> {
+        match self {
+            Self::AdditiveDelta { delta, .. } => mlx_rs::transforms::eval([delta])?,
+            Self::Lora { down, up, .. } => mlx_rs::transforms::eval([down, up])?,
+            Self::Dora {
+                down,
+                up,
+                magnitude,
+                ..
+            } => mlx_rs::transforms::eval([down, up, magnitude])?,
+            Self::Bora { blocks, .. } => mlx_rs::transforms::eval([blocks])?,
+            Self::BoraLowRank { bora_a, bora_b, .. } => mlx_rs::transforms::eval([bora_a, bora_b])?,
+        }
+        Ok(())
+    }
 }
 
 /// Apply an ordered sequence of adapter folds strictly in slice order (`0..ops.len()`), preserving
