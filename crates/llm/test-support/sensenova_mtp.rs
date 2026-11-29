@@ -5,7 +5,7 @@ use core_llm::{
 };
 use serde_json::{json, Value};
 
-fn generate(model: &dyn TextLlm, request: &TextLlmRequest) -> (core_llm::TextLlmOutput, Vec<i32>) {
+fn generate(model: &dyn TextLlm, request: &TextLlmRequest) -> (core_llm::TextLlmOutput, Vec<u32>) {
     let mut tokens = Vec::new();
     let output = model
         .generate(request, &mut |event| {
@@ -93,11 +93,22 @@ pub fn run(load: impl Fn(&LoadSpec) -> Box<dyn TextLlm>, backend: &str) {
                 assert_eq!(tokens, reference);
                 let timing = out.timings.expect("synchronized native timing");
                 let stats = out.mtp;
+                let decode = out.decode.as_ref().map(|d| {
+                    json!({
+                        "path":d.path,"proposer":d.proposer.label(),"sampler":d.sampler,
+                        "graph_path":d.graph_path,"graph_replayed":d.cuda_graphs.replayed,
+                        "graph_captured":d.cuda_graphs.captured,"graph_eager":d.cuda_graphs.eager,
+                        "graph_fallback":d.cuda_graphs.fallback_reason,"fallbacks":d.fallbacks,
+                        "target_forwards":d.target_forwards,"verify_steps":d.verify_steps,
+                        "replay_forwards":d.replay_forwards,"proposed":d.proposed_tokens,
+                        "accepted":d.accepted_tokens,"demoted_at":d.speculative_demoted_at
+                    })
+                });
                 rows.push(json!({"repeat":repeat,"mtp":enabled,"tokens":out.usage.generated_tokens,
                     "prefill_seconds":timing.prefill.as_secs_f64(),"decode_seconds":timing.decode.as_secs_f64(),
                     "tokens_per_second":out.usage.generated_tokens as f64/timing.decode.as_secs_f64(),
                     "proposed":stats.map(|s|s.proposed_tokens),"accepted":stats.map(|s|s.accepted_tokens),
-                    "target_forwards":stats.map(|s|s.target_forwards),"decode":out.decode}));
+                    "target_forwards":stats.map(|s|s.target_forwards),"decode":decode}));
             }
         }
         println!(
