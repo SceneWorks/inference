@@ -1167,13 +1167,49 @@ pub(super) fn request_available_memory(device: &Device) -> CoreResult<u64> {
             device.as_cuda_device().ok().and_then(|d| {
                 let stream = d.cuda_stream();
                 let context = stream.context();
+                // Graph allocations use a separate allocator from the ordinary async pool.
+                // Recover idle graph reservations after the synchronization above, including
+                // captures abandoned on an earlier error/demotion path. Crediting the ordinary
+                // pool alone can otherwise refuse a fresh chat while its VRAM is reclaimable.
+                use candle_core::cuda_backend::cudarc::driver::sys;
+                context.bind_to_thread().ok()?;
+                let mut graph_reserved = 0_u64;
+                // SAFETY: the live context is bound, the device belongs to it and the out
+                // pointer is a u64 as required by the graph-memory attribute.
+                let graph_status = unsafe {
+                    sys::cuDeviceGetGraphMemAttribute(
+                        context.cu_device(),
+                        sys::CUgraphMem_attribute::CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT,
+                        (&mut graph_reserved as *mut u64).cast(),
+                    )
+                };
+                // SAFETY: all work on this stream was synchronized above; CUDA releases only
+                // unused graph memory, preserving allocations used by any other live launch.
+                let trim_status = unsafe { sys::cuDeviceGraphMemTrim(context.cu_device()) };
+                if trim_status != sys::CUresult::CUDA_SUCCESS {
+                    tracing::warn!(
+                        ?trim_status,
+                        "Could not reclaim unused CUDA graph memory before admission"
+                    );
+                }
                 let (free, total) = context.mem_get_info().ok()?;
                 let pool_usage = if context.has_async_alloc() {
                     Some(cuda_pool_usage(context)?)
                 } else {
                     None
                 };
-                cuda_usable_memory_bytes(free as u64, total as u64, pool_usage)
+                let usable = cuda_usable_memory_bytes(free as u64, total as u64, pool_usage);
+                tracing::debug!(
+                    event = "llm_cuda_memory_admission",
+                    driver_free_bytes = free,
+                    device_total_bytes = total,
+                    async_pool_reserved_bytes = pool_usage.map(|(reserved, _)| reserved),
+                    async_pool_used_bytes = pool_usage.map(|(_, used)| used),
+                    graph_reserved_before_trim_bytes =
+                        (graph_status == sys::CUresult::CUDA_SUCCESS).then_some(graph_reserved),
+                    usable_bytes = usable,
+                );
+                usable
             })
         }
         #[cfg(not(feature = "cuda"))]
