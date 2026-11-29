@@ -34,15 +34,16 @@ pub fn run(load: impl Fn(&LoadSpec) -> Box<dyn TextLlm>, backend: &str) {
     let mut accepted = 0;
     let mut rejected = 0;
     for image in [false, true] {
-        let mut message = Message::user("Write the integers from 1 through 100, in order, one integer per line. Include every integer and no introduction.");
+        let mut message = Message::user(if image {
+            "Describe this image in detail, covering visible colors, shapes, texture, composition, lighting and background. Write approximately 200 words and ground every claim in the image."
+        } else {
+            "Write the integers from 1 through 100, in order, one integer per line. Include every integer and no introduction."
+        });
         if image {
             message.content.insert(
                 0,
                 Content::Image(ImageRef::new(224, 224, [205, 35, 35].repeat(224 * 224)).unwrap()),
             );
-            message.content.push(Content::text(
-                "The image is a red square. After the list, describe its color.",
-            ));
         }
         let mut request = TextLlmRequest {
             messages: vec![message],
