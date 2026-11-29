@@ -43,11 +43,12 @@ const PINNED_PI_DIGEST: &str =
 const PINNED_PI_MAPPED_PROJECTIONS: usize = 256;
 const PINNED_PI_TENSOR_COUNT: usize = 512;
 
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
-        .canonicalize()
-        .expect("resolve repository root")
+fn fixture_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../release/qwen38-lora-fixture.json")
+}
+
+fn micro_reference_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../release/qwen38-lora-micro-reference.json")
 }
 
 fn read_json_file(path: &Path) -> Value {
@@ -577,9 +578,8 @@ fn execution_adapter_digest(identity: &ExecutionIdentity) -> Option<&str> {
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn qwen38_lora_micro_peft_parity_mlx() {
-    let root = repo_root();
-    let fixture_json = read_json_file(&root.join("release/qwen38-lora-fixture.json"));
-    let micro_ref = read_json_file(&root.join("release/qwen38-lora-micro-reference.json"));
+    let fixture_json = read_json_file(&fixture_path());
+    let micro_ref = read_json_file(&micro_reference_path());
 
     let f32_tol = ToleranceSpec::from_json(&fixture_json["reference"]["tolerances"]["micro_f32"]);
     let bf16_tol = ToleranceSpec::from_json(&fixture_json["reference"]["tolerances"]["micro_bf16"]);
@@ -2072,8 +2072,7 @@ fn qwen38_27b_pi_lora_qualification_mlx() {
         }
     };
 
-    let root = repo_root();
-    let fixture_json = read_json_file(&root.join("release/qwen38-lora-fixture.json"));
+    let fixture_json = read_json_file(&fixture_path());
     let real_tol = &fixture_json["reference"]["tolerances"]["real_27b_bf16"];
     let max_new_tokens = fixture_json["reference"]["decoding"]["max_new_tokens"]
         .as_u64()

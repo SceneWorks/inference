@@ -2593,6 +2593,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
     fn f32_lora_preserving_precision_over_bf16_external_base_matches_peft_f32() {
         let dev = Device::Cpu;
         let x_bf16 = Tensor::from_vec(vec![1.0f32, -0.75, 0.5, 0.25], (1, 4), &dev)
@@ -2741,6 +2742,10 @@ mod tests {
                 .unwrap()
                 .to_vec2::<f32>()
                 .unwrap()
+        );
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED adapt::tests::f32_lora_preserving_precision_over_bf16_external_base_matches_peft_f32"
         );
     }
 }
