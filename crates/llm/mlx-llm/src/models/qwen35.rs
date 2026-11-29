@@ -3315,17 +3315,22 @@ impl Qwen35Model {
         }
         let value =
             core_llm::read_companion_mtp_config(dir).map_err(|e| Error::Config(e.to_string()))?;
-        if self.cfg.sensenova_loop.is_some() {
-            return Err(Error::Unsupported(
-                "SenseNova Loop release does not support a companion MTP head".into(),
+        let head_cfg = Qwen35Config::from_json(&value)?;
+        if head_cfg.sensenova_loop.is_some() != self.cfg.sensenova_loop.is_some() {
+            return Err(Error::Config(
+                "companion MTP head and target model families differ".into(),
             ));
         }
-        let head_cfg = Qwen35Config::from_json(&value)?;
         let head_geometry = head_cfg.companion_mtp_geometry();
         head_geometry
             .check_against(&self.cfg.companion_mtp_geometry())
             .map_err(Error::Config)?;
-        let w = Weights::from_dir(dir)?;
+        let source = core_llm::companion_head_weight_source(dir);
+        let w = if source.is_file() {
+            Weights::from_shards(vec![source])?
+        } else {
+            Weights::from_dir(&source)?
+        };
         let prefix = core_llm::companion_mtp_prefix(|key| w.contains(key))
             .map_err(|e| Error::Config(e.to_string()))?;
         let stored = head_cfg.quantization;

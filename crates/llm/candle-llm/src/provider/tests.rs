@@ -7157,3 +7157,31 @@ fn qwen35_apply_lora_rejects_duplicate_and_prism_targets() {
         "{prism_err}"
     );
 }
+
+#[test]
+fn sensenova_companion_headers_exclude_neighboring_target_shards() {
+    use candle_core::Device;
+    let dir = tempfile::tempdir().unwrap();
+    // A malformed neighboring target is intentional: companion admission must never open it.
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"model_type":"sensenova_loop"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("model-00001.safetensors"),
+        b"target not part of companion",
+    )
+    .unwrap();
+    let mut weights = HashMap::new();
+    weights.insert(
+        "mtp.fc.weight".to_owned(),
+        Tensor::zeros((2, 4), candle_core::DType::F32, &Device::Cpu).unwrap(),
+    );
+    candle_core::safetensors::save(&weights, dir.path().join("mtp.safetensors")).unwrap();
+    let payload = core_llm::companion_head_payload_bytes(dir.path()).unwrap();
+    assert_eq!(
+        super::companion_head_bytes(dir.path(), Some(&Device::Cpu)).unwrap(),
+        payload + 8 * 4
+    );
+}

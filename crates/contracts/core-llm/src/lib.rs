@@ -141,9 +141,10 @@ pub use kv_compression::{
 pub use message::{AudioRef, Content, ImageRef, Message, Role, VideoRef};
 pub use mtp_head::{
     admit_companion_head, check_companion_unused, companion_head_fallback,
-    companion_head_payload_bytes, companion_mtp_prefix, native_mtp_plan, read_companion_mtp_config,
-    CompanionMtpGeometry, NativeMtp, COMPANION_MTP_ALREADY_NATIVE, COMPANION_MTP_DROPPED,
-    COMPANION_MTP_FAMILY_REFUSAL, COMPANION_MTP_MODEL_TYPE, COMPANION_MTP_MOE_REFUSAL,
+    companion_head_payload_bytes, companion_head_weight_source, companion_mtp_prefix,
+    native_mtp_plan, read_companion_mtp_config, CompanionMtpGeometry, NativeMtp,
+    COMPANION_MTP_ALREADY_NATIVE, COMPANION_MTP_DROPPED, COMPANION_MTP_FAMILY_REFUSAL,
+    COMPANION_MTP_MODEL_TYPE, COMPANION_MTP_MOE_REFUSAL,
 };
 pub use output::{
     Channel, FinishReason, GenerationTimings, MtpStats, StreamEvent, TextLlmOutput, Usage,

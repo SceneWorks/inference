@@ -47,6 +47,30 @@ class InputReceipts(unittest.TestCase):
         roles.start(); grades.start()
         self.addCleanup(roles.stop); self.addCleanup(grades.stop)
 
+    def test_sensenova_mtp_requires_distinct_target_and_single_file_head_collections(self):
+        registry = json.loads((ROOT / 'scripts/ci/model-inference-proofs.json').read_text(encoding='utf-8'))
+        cases = [case for case in registry if case['fqn'] in (
+            'sensenova_mtp_correctness_and_benchmark',
+            'sensenova_mtp::sensenova_mtp_correctness_and_benchmark')]
+        self.assertEqual(len(cases), 2)
+        for case in cases:
+            requirement, = case['input_contract']['requirements']
+            reader, = requirement['readers']
+            target = event([item('/MOCK-ONLY/target/shard0.safetensors'), item('/MOCK-ONLY/target/shard1.safetensors')],
+                           scope=case['fqn'], reader=reader)
+            head = event(item('/MOCK-ONLY/head/mtp.safetensors'), scope=case['fqn'], reader=reader)
+            with self.subTest(backend=case['backend']):
+                assessed = inputs.assess_inputs(case, target + head)
+                self.assertEqual(assessed['input_grade'], 'successful-reader-binding')
+                self.assertEqual(len(assessed['actual_inputs']), 2)
+                # A target receipt cannot be reused to stand in for an unconsumed head.
+                for missing in (target, head, target + target, head + head):
+                    with self.assertRaises(ValueError):
+                        inputs.assess_inputs(case, missing)
+                partial = event(item('/MOCK-ONLY/head/mtp.safetensors'), scope=case['fqn'], reader=reader, complete=False)
+                with self.assertRaises(ValueError):
+                    inputs.assess_inputs(case, target + partial)
+
     def test_ltx25_prepared_configuration_receipt_binds_validator_without_aux_losses(self):
         registry = json.loads((ROOT / 'scripts/ci/model-inference-proofs.json').read_text(encoding='utf-8'))
         case = next(case for case in registry if case['package'] == 'candle-gen-ltx'

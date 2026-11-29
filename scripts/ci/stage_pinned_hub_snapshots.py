@@ -10,8 +10,8 @@ pin this setup:
 2. stats each file at `<hub>/models--org--name/snapshots/<revision>/<file>` — it never lists a
    directory (a Hub listing blocked forever on nax-macos-2) — and fetches only the absent ones,
    after refusing when their bytes plus a reserve exceed the free space; an existing file is
-   never replaced. Several runner listeners share one host's hub, so each absent file is fetched
-   under a host-wide per-file lock (`<hub>/.locks/<repo>/model-proof-staging/...`, released by
+   never replaced. Runner listeners and hosts may share the same hub, so each absent file is fetched
+   under a shared-cache per-file lock (`<hub>/.locks/<repo>/model-proof-staging/...`, released by
    the OS when a job dies) and re-checked once the lock is held: a job that waited finds the
    file the other job staged instead of downloading it again;
 3. authenticates every file of the subfolder against the Hub's LFS SHA-256 / Git blob digests
@@ -194,7 +194,7 @@ def native_lock_handle(home: Path, path: Path):
 
 @contextmanager
 def staging_lock(hub: Path, repository: str, revision: str, file: str, *, native_home=None):
-    """Hold the host-wide lock for one pinned file. The lock file is never deleted, because a
+    """Hold the shared-cache lock for one pinned file. The lock file is never deleted, because a
     waiter could otherwise lock a different inode; the OS releases the lock if a job dies."""
     if native_home is None:
         hub = hub.resolve(strict=True)
@@ -324,6 +324,15 @@ def hub_root(env: dict[str, str], plan: dict | None = None) -> Path:
     return Path(os.path.realpath(root))
 
 
+def snapshot_versions(snapshot: Path, files) -> tuple:
+    """Cheap file-version identity for reusing authentication within this staging batch only."""
+    versions = []
+    for file in sorted(files):
+        info = (snapshot / file).stat()
+        versions.append((file, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    return tuple(versions)
+
+
 def stage(snapshots: dict[str, dict], hub: Path, *, manifest=pinned_manifest, fetch=None,
           verify=verify_pinned_hub_files, free_bytes=None, native_home=None) -> dict:
     """Fetch every absent pinned file, then authenticate every pinned file; return the receipt."""
@@ -332,9 +341,13 @@ def stage(snapshots: dict[str, dict], hub: Path, *, manifest=pinned_manifest, fe
     hub = hub.resolve(strict=True)
     free_bytes = free_bytes or (lambda path: shutil.disk_usage(path).free)
     plans = []
+    inventories = {}
     for name, pin in sorted(snapshots.items()):
         repository, revision, subfolder = pin["repository"], pin["revision"], pin["subfolder"]
-        _, _, inventory = manifest(repository, revision)
+        key = (repository, revision)
+        if key not in inventories:
+            inventories[key] = manifest(repository, revision)[2]
+        inventory = inventories[key]
         files = pinned_files(inventory, subfolder)
         if native_home is not None:
             from scripts.ci.scail_plural import contract as plural
@@ -353,12 +366,17 @@ def stage(snapshots: dict[str, dict], hub: Path, *, manifest=pinned_manifest, fe
                 _guard_lock(staging_lock_path(hub, repository, revision, file), hub)
                 absent[file] = identity
         plans.append((name, pin, base, files, absent))
-    needed = sum(identity["bytes"] for *_, absent in plans for identity in absent.values())
+    # Aliased environment slots may point at the same immutable snapshot. Charge its
+    # missing bytes once, just as the per-file placement lock downloads them once.
+    missing = {(pin["repository"], pin["revision"], file): identity["bytes"]
+               for _, pin, _, _, absent in plans for file, identity in absent.items()}
+    needed = sum(missing.values())
     free = free_bytes(hub)
     if needed + DISK_RESERVE_BYTES > free:
         raise ValueError(f"staging needs {needed / GIB:.1f} GiB plus a {DISK_RESERVE_BYTES / GIB:.0f} GiB reserve "
                          f"but {hub} has {free / GIB:.1f} GiB free")
     receipt: dict[str, dict] = {}
+    authenticated = {}
     for name, pin, base, files, absent in plans:
         fetched, placed_by_another_job = [], []
         for file in sorted(absent):
@@ -394,7 +412,20 @@ def stage(snapshots: dict[str, dict], hub: Path, *, manifest=pinned_manifest, fe
             # Another listener may have published members since the initial preflight.
             with native_directory(native_home, base / pin["subfolder"]) as fd:
                 check_native_leaves(fd, (Path(file).name for file in files))
-        verified = verify(pin["repository"], pin["revision"], base, tuple(sorted(files)))
+        members = tuple(sorted(files))
+        key = (pin["repository"], pin["revision"], pin["subfolder"], members)
+        before = snapshot_versions(base, files)
+        prior = authenticated.get(key)
+        if prior is not None and prior[0] == before:
+            verified = prior[1]
+            print(f"reusing this batch's authenticated snapshot for {name}: "
+                  f"{pin['repository']}@{pin['revision']}/{pin['subfolder']}", flush=True)
+        else:
+            verified = verify(pin["repository"], pin["revision"], base, members)
+            after = snapshot_versions(base, files)
+            if before != after:
+                raise ValueError("snapshot changed during content verification")
+            authenticated[key] = (after, verified)
         path = base / pin["subfolder"] if pin["subfolder"] else base
         receipt[name] = {**pin, "path": str(path), "status": verified["status"], "fetched": fetched,
                          "kept_existing": sorted(set(files) - set(fetched)),

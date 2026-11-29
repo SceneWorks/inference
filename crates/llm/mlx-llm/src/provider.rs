@@ -62,6 +62,9 @@ use crate::prism::PrismMlxPack;
 use mlx_rs::ops::concatenate_axis;
 use mlx_rs::{Array, Dtype};
 
+#[cfg(feature = "model-inference-proof")]
+mod sensenova_proof;
+
 /// The registry id of this provider.
 pub const PROVIDER_ID: &str = "mlx-llama";
 

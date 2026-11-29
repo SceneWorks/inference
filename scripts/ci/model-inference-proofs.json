@@ -304838,5 +304838,141 @@
         }
       ]
     }
+  },
+  {
+    "package": "candle-llm",
+    "target": "sensenova_mtp",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "sensenova_mtp",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "fqn": "sensenova_mtp_correctness_and_benchmark",
+    "source": "crates/llm/candle-llm/tests/sensenova_mtp.rs",
+    "execution_role": "direct",
+    "required_cuda_physical_index": 1,
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Pinned SenseNova target tier and official BF16 MTP head; greedy text/vision on/off with exact text and oracle-bounded BF16 image parity, accepted/rejected draft recovery, JSON, cancellation and synchronized warmed timings",
+    "configuration_source": "crates/llm/candle-llm/tests/sensenova_mtp.rs::sensenova_mtp_correctness_and_benchmark",
+    "output_contract": "One successful exact model test, end-only body marker, actual device witness and source-required tier/feature assertions.",
+    "required_environment": [
+      "SENSENOVA_MTP_TARGET",
+      "SENSENOVA_MTP_HEAD"
+    ],
+    "external_asset_environment": [
+      "SENSENOVA_MTP_TARGET",
+      "SENSENOVA_MTP_HEAD"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/candle-llm/tests/sensenova_mtp.rs::sensenova_mtp_correctness_and_benchmark",
+      "requirements": [
+        {
+          "slot": "target-and-head",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::primitives::Weights::from_dir"
+          ],
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "hub_snapshots": [
+      {
+        "environment": "SENSENOVA_MTP_TARGET",
+        "choices": [
+          "sensenova/SenseNova-Loop-9B@3e1ba6e8ac98090f9f7c03a55f26269eb3850fb6",
+          "SceneWorks/sensenova-loop-9b-candle@6404d86b5d728a4c09a85f33b7f6cecdd1a97226/q4",
+          "SceneWorks/sensenova-loop-9b-candle@6404d86b5d728a4c09a85f33b7f6cecdd1a97226/q8"
+        ]
+      },
+      {
+        "environment": "SENSENOVA_MTP_HEAD",
+        "pin": "sensenova/SenseNova-Loop-9B@3e1ba6e8ac98090f9f7c03a55f26269eb3850fb6"
+      }
+    ],
+    "cargo_profile": "release"
+  },
+  {
+    "package": "mlx-llm",
+    "target": "integration",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "fqn": "sensenova_mtp::sensenova_mtp_correctness_and_benchmark",
+    "source": "crates/llm/mlx-llm/tests/sensenova_mtp.rs",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Pinned SenseNova target tier and official BF16 MTP head; greedy text/vision on/off with exact text and oracle-bounded BF16 image parity, accepted/rejected draft recovery, JSON, cancellation and synchronized warmed timings",
+    "configuration_source": "crates/llm/mlx-llm/tests/sensenova_mtp.rs::sensenova_mtp_correctness_and_benchmark",
+    "output_contract": "One successful exact model test, end-only body marker, actual device witness and source-required tier/feature assertions.",
+    "required_environment": [
+      "SENSENOVA_MTP_TARGET",
+      "SENSENOVA_MTP_HEAD"
+    ],
+    "external_asset_environment": [
+      "SENSENOVA_MTP_TARGET",
+      "SENSENOVA_MTP_HEAD"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/mlx-llm/tests/sensenova_mtp.rs::sensenova_mtp_correctness_and_benchmark",
+      "requirements": [
+        {
+          "slot": "target-and-head",
+          "role": "model-weights",
+          "readers": [
+            "mlx-llm::primitives::Weights::from_dir"
+          ],
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "hub_snapshots": [
+      {
+        "environment": "SENSENOVA_MTP_TARGET",
+        "choices": [
+          "sensenova/SenseNova-Loop-9B@3e1ba6e8ac98090f9f7c03a55f26269eb3850fb6",
+          "SceneWorks/sensenova-loop-9b-mlx@bd3d7dfbf55eb82e9d8443a6e689c5adb161672a/q4",
+          "SceneWorks/sensenova-loop-9b-mlx@bd3d7dfbf55eb82e9d8443a6e689c5adb161672a/q8"
+        ]
+      },
+      {
+        "environment": "SENSENOVA_MTP_HEAD",
+        "pin": "sensenova/SenseNova-Loop-9B@3e1ba6e8ac98090f9f7c03a55f26269eb3850fb6"
+      }
+    ],
+    "cargo_profile": "release"
   }
 ]
