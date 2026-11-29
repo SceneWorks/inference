@@ -49,7 +49,8 @@ RUNNERS = {
 # Mac carries the label is an operator setting, and no route checks the runner's name.
 NAX_ROUTES = {
     'nax': {'labels': ['self-hosted', 'macOS', 'ARM64', 'rw-llm']},
-    'nax-primary': {'labels': ['self-hosted', 'macOS', 'ARM64', 'rw-starvector']},
+    # rw-starvector is now shared by both Macs; signing is the primary's unique role.
+    'nax-primary': {'labels': ['self-hosted', 'macOS', 'ARM64', 'rw-starvector', 'signing']},
 }
 POLICY_BACKENDS = {'mlx': 'darwin-mlx', 'candle-metal': 'darwin-mlx',
                    'candle-cpu': 'linux-cpu', 'candle-cuda': 'windows-cuda'}
