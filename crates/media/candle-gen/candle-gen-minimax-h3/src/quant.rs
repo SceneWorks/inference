@@ -42,7 +42,7 @@
 //! * Text encoder (sc-20267) — the seven Qwen3 decoder projections behind `text_encoder`'s single
 //!   `Proj` loader, plus the token table through [`embed`].
 //! * Qwen3-VL **vision tower** — served, but **not through this module** (sc-20267). It is consumed
-//!   from `candle_gen_boogu::vision::VisionTower`, which carries its own `Weights`-fed detect over
+//!   from `candle_gen::qwen3_vl::VisionTower`, which carries its own `Weights`-fed detect over
 //!   boogu's `QLinear` seam: same `{base}.scales` auto-detect, at the group size the tier's
 //!   `config.json` marker declares. It used to *refuse* a packed tower outright, which is what made a
 //!   packed text-encoder tier unloadable on this lane; that refusal is gone from the four projections

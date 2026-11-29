@@ -3,8 +3,8 @@
 > Package: `sceneworks-gen-core-family` · library: `gen_core_family`
 
 Small tensor-free **single-family host policy**, each module used by one model family's MLX and
-Candle providers: schedulers (Ideogram, Krea multiphase/schedule), resolution and geometry (Lens,
-SeedVR2 video, SDXL LDM), keypoint and face-alignment math (InstantID, face/FX programs), the
+Candle providers: schedulers (Ideogram, Krea multiphase/schedule), resolution and geometry
+(SeedVR2 video, SDXL LDM), keypoint and face-alignment math (InstantID, face/FX programs), the
 Qwen-Image 2.1 config/reference/scheduler, and the SD3 text-encoder artifact resolution and
 seeded-output mapping.
 

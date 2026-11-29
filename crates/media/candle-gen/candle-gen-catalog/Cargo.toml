@@ -9,7 +9,6 @@ license = "Apache-2.0"
 candle-gen = { path = "../candle-gen" }
 candle-gen-anima = { path = "../candle-gen-anima" }
 candle-gen-bernini = { path = "../candle-gen-bernini" }
-candle-gen-boogu = { path = "../candle-gen-boogu" }
 candle-gen-chroma = { path = "../candle-gen-chroma" }
 candle-gen-clip = { path = "../candle-gen-clip" }
 candle-gen-flux = { path = "../candle-gen-flux" }
@@ -23,9 +22,7 @@ candle-gen-iris = { path = "../candle-gen-iris" }
 candle-gen-joycaption = { path = "../candle-gen-joycaption" }
 candle-gen-kolors = { path = "../candle-gen-kolors" }
 candle-gen-krea = { path = "../candle-gen-krea" }
-candle-gen-lens = { path = "../candle-gen-lens" }
 candle-gen-ltx = { path = "../candle-gen-ltx" }
-candle-gen-mage = { path = "../candle-gen-mage" }
 candle-gen-minimax-h3 = { path = "../candle-gen-minimax-h3" }
 candle-gen-mochi = { path = "../candle-gen-mochi" }
 candle-gen-moss-image = { path = "../candle-gen-moss-image" }
@@ -56,7 +53,6 @@ metal = [
     "candle-gen/metal",
     "candle-gen-anima/metal",
     "candle-gen-bernini/metal",
-    "candle-gen-boogu/metal",
     "candle-gen-chroma/metal",
     "candle-gen-clip/metal",
     "candle-gen-flux/metal",
@@ -70,7 +66,6 @@ metal = [
     "candle-gen-joycaption/metal",
     "candle-gen-kolors/metal",
     "candle-gen-krea/metal",
-    "candle-gen-lens/metal",
     "candle-gen-ltx/metal",
     "candle-gen-minimax-h3/metal",
     "candle-gen-mochi/metal",
@@ -95,7 +90,6 @@ cuda = [
     "candle-gen/cuda",
     "candle-gen-anima/cuda",
     "candle-gen-bernini/cuda",
-    "candle-gen-boogu/cuda",
     "candle-gen-chroma/cuda",
     "candle-gen-clip/cuda",
     "candle-gen-flux/cuda",
@@ -109,9 +103,7 @@ cuda = [
     "candle-gen-joycaption/cuda",
     "candle-gen-kolors/cuda",
     "candle-gen-krea/cuda",
-    "candle-gen-lens/cuda",
     "candle-gen-ltx/cuda",
-    "candle-gen-mage/cuda",
     "candle-gen-minimax-h3/cuda",
     "candle-gen-mochi/cuda",
     "candle-gen-moss-image/cuda",

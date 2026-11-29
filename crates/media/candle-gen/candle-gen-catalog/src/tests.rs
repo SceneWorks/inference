@@ -486,10 +486,9 @@ fn modelled_video_provider_ids_have_typed_vae_assignments() {
 fn every_registered_generator_advertises_its_exact_latent_space() {
     use candle_gen::gen_core::{
         LatentSpace, FLUX1_LATENT_SPACE, FLUX2_PACKED_LATENT_SPACE, LTX_VIDEO_LATENT_SPACE,
-        MAGE_LATENT_SPACE, MOCHI_VIDEO_LATENT_SPACE, QWEN_IMAGE_2_1_Z64_LATENT_SPACE,
-        QWEN_KREA_Z16_LATENT_SPACE, SANA_LATENT_SPACE, SD3_LATENT_SPACE, SDXL_LATENT_SPACE,
-        SEEDVR2_VIDEO_LATENT_SPACE, SVD_LATENT_SPACE, WAN_Z16_VIDEO_LATENT_SPACE,
-        WAN_Z48_LATENT_SPACE,
+        MOCHI_VIDEO_LATENT_SPACE, QWEN_IMAGE_2_1_Z64_LATENT_SPACE, QWEN_KREA_Z16_LATENT_SPACE,
+        SANA_LATENT_SPACE, SD3_LATENT_SPACE, SDXL_LATENT_SPACE, SEEDVR2_VIDEO_LATENT_SPACE,
+        SVD_LATENT_SPACE, WAN_Z16_VIDEO_LATENT_SPACE, WAN_Z48_LATENT_SPACE,
     };
 
     fn expected(
@@ -501,15 +500,14 @@ fn every_registered_generator_advertises_its_exact_latent_space() {
             "qwen-image-2-1" => Some(&QWEN_IMAGE_2_1_Z64_LATENT_SPACE),
             "wan" if descriptor.id == "wan2_2_ti2v_5b" => Some(&WAN_Z48_LATENT_SPACE),
             "bernini" | "scail2" | "wan" => Some(&WAN_Z16_VIDEO_LATENT_SPACE),
-            "flux" | "boogu" | "chroma" | "z-image" | "pulid" => Some(&FLUX1_LATENT_SPACE),
+            "flux" | "chroma" | "z-image" | "pulid" => Some(&FLUX1_LATENT_SPACE),
             "stable-diffusion-3" => Some(&SD3_LATENT_SPACE),
             "sdxl" | "kolors" | "instantid" => Some(&SDXL_LATENT_SPACE),
-            "flux2" | "ideogram" | "lens" => Some(&FLUX2_PACKED_LATENT_SPACE),
+            "flux2" | "ideogram" => Some(&FLUX2_PACKED_LATENT_SPACE),
             // FLUX 3's packed 16× latent (its own autoencoder with BatchNorm-stat tokens)
             // has no shared decoder consumer, so nothing is advertised (sc-26235).
             "flux3" => None,
             "ltx" => Some(&LTX_VIDEO_LATENT_SPACE),
-            "mage_flow" => Some(&MAGE_LATENT_SPACE),
             "mochi" => Some(&MOCHI_VIDEO_LATENT_SPACE),
             "moss_image" => Some(&FLUX2_PACKED_LATENT_SPACE),
             "sana" => Some(&SANA_LATENT_SPACE),
@@ -606,14 +604,6 @@ const MATERIALIZED_ROOT_PROVIDERS: &[&str] = &[
     "flux2_dev",
     "flux2_klein_9b",
     "krea_2_turbo_control",
-    "lens",
-    "lens_turbo",
-    "mage_flow",
-    "mage_flow_base",
-    "mage_flow_edit",
-    "mage_flow_edit_base",
-    "mage_flow_edit_turbo",
-    "mage_flow_turbo",
     "minimax_h3",
     "z_image",
     "z_image_control",
@@ -984,9 +974,9 @@ fn krea_raw_and_edit_publish_exact_request_scoped_candle_surfaces() {
 }
 
 #[test]
-fn z_image_and_lens_publish_exact_typed_candle_rung_four_surfaces() {
+fn z_image_publishes_exact_typed_candle_rung_four_surfaces() {
     use candle_gen::gen_core::{
-        LoadShape, MemoryContractSurfaceTier, MemoryStrategy, MemoryStrategySupport, OffloadPolicy,
+        LoadShape, MemoryContractSurfaceTier, MemoryStrategy, MemoryStrategySupport,
     };
 
     let registry = super::memory_contract_surface_registry().unwrap();
@@ -1016,16 +1006,6 @@ fn z_image_and_lens_publish_exact_typed_candle_rung_four_surfaces() {
             false,
             "z-image-cuda-base-control-host-decode-streamed-device-format-blocks-v2",
         ),
-        // sc-22732: the Lens weights-free surfaces publish a per-cell static behavior identity
-        // instead of leaking the measured q4 Lens-Turbo production string onto all 24 of them,
-        // so these two entries are the route-exact PREFIX of that namespace.
-        ("lens", 2, false, "lens-candle-registry-behavior-v1-lens-"),
-        (
-            "lens_turbo",
-            2,
-            false,
-            "lens-candle-registry-behavior-v1-lens-turbo-",
-        ),
     ] {
         let provider_surfaces: Vec<_> = surfaces
             .iter()
@@ -1034,20 +1014,12 @@ fn z_image_and_lens_publish_exact_typed_candle_rung_four_surfaces() {
         assert_eq!(provider_surfaces.len(), 12, "{provider_id}");
         let mut implemented = 0;
         for surface in provider_surfaces {
-            let expected = if provider_id.starts_with("lens") {
-                matches!(
-                    surface.resolved_artifact_tier(),
-                    MemoryContractSurfaceTier::Q4 | MemoryContractSurfaceTier::Q8
-                ) && surface.selector.offload_policy == OffloadPolicy::Sequential
-                    && surface.selector.load_shape == LoadShape::DeferredMaterialization
-            } else {
-                matches!(
-                    surface.resolved_artifact_tier(),
-                    MemoryContractSurfaceTier::Bf16
-                        | MemoryContractSurfaceTier::Q4
-                        | MemoryContractSurfaceTier::Q8
-                ) && surface.selector.load_shape == LoadShape::DeferredMaterialization
-            };
+            let expected = matches!(
+                surface.resolved_artifact_tier(),
+                MemoryContractSurfaceTier::Bf16
+                    | MemoryContractSurfaceTier::Q4
+                    | MemoryContractSurfaceTier::Q8
+            ) && surface.selector.load_shape == LoadShape::DeferredMaterialization;
             let rung = surface
                 .contract
                 .capability(MemoryStrategy::BoundedTransformerResidency)
@@ -1066,31 +1038,7 @@ fn z_image_and_lens_publish_exact_typed_candle_rung_four_surfaces() {
             implemented += usize::from(expected);
             assert_eq!(surface.composed, composed, "{provider_id}");
             let published = &surface.contract.calibration.as_ref().unwrap().fingerprint;
-            if provider_id.starts_with("lens") {
-                assert!(
-                    published.starts_with(fingerprint),
-                    "{provider_id}:{} published {published}",
-                    surface.selector.id()
-                );
-                // `…-v1-lens-` is itself a prefix of `…-v1-lens-turbo-`, so the check above
-                // cannot tell the base route's identity from the turbo route's. Pin the
-                // discrimination explicitly rather than leaving it to prefix arithmetic.
-                assert_eq!(
-                    published.starts_with("lens-candle-registry-behavior-v1-lens-turbo-"),
-                    provider_id == "lens_turbo",
-                    "{provider_id}:{} published {published}",
-                    surface.selector.id()
-                );
-                // The weights-free namespace must never be the measured production string.
-                assert_ne!(
-                    published.as_str(),
-                    "lens-candle-cuda-shared-ladder-device-format-blocks-v1",
-                    "{provider_id}:{} leaks the measured production identity",
-                    surface.selector.id()
-                );
-            } else {
-                assert_eq!(published, fingerprint, "{provider_id}");
-            }
+            assert_eq!(published, fingerprint, "{provider_id}");
             assert_eq!(
                 surface.contract.asset_facts,
                 candle_gen::gen_core::MemoryAssetFacts::default(),
@@ -1204,9 +1152,6 @@ fn complete_catalog_has_stable_conforming_surface() {
             "anima_turbo",
             "bernini_renderer",
             "bernini",
-            "boogu_image",
-            "boogu_image_turbo",
-            "boogu_image_edit",
             "chroma1_hd",
             "chroma1_base",
             "chroma1_flash",
@@ -1234,16 +1179,8 @@ fn complete_catalog_has_stable_conforming_surface() {
             "krea_2_edit",
             "krea_2_turbo_edit",
             "krea_2_turbo_control",
-            "lens_turbo",
-            "lens",
             "ltx_2_3_distilled",
             "ltx_2_5_distilled",
-            "mage_flow",
-            "mage_flow_base",
-            "mage_flow_turbo",
-            "mage_flow_edit",
-            "mage_flow_edit_base",
-            "mage_flow_edit_turbo",
             "minimax_h3",
             "minimax_h3_image",
             "mochi_1",
@@ -1298,10 +1235,8 @@ fn complete_catalog_has_stable_conforming_surface() {
             "kolors",
             "krea_2_raw",
             "krea_2_control",
-            "lens",
             "ltx_2_3",
             "ltx_2_5_distilled",
-            "mage_flow_base",
             "minimax_h3_image",
             "moss_image_base",
             "moss_image_sft",
@@ -1352,8 +1287,8 @@ fn complete_catalog_has_stable_conforming_surface() {
         .chain(&text_embedders)
         .chain(&transforms)
         .collect();
-    assert_eq!(distinct.len(), 93);
-    assert_eq!(super::provider_components().len(), 83);
+    assert_eq!(distinct.len(), 82);
+    assert_eq!(super::provider_components().len(), 78);
 }
 
 /// The manifest emitter runs on **this** catalog's three slices, and its output is
@@ -1393,34 +1328,6 @@ fn component_licenses_manifest_json_is_well_formed_and_stable() {
         generated,
         "the emitter must be deterministic — a merged release artifact compares bytes"
     );
-}
-
-#[test]
-fn mage_is_shipped_with_truthful_quant_surface() {
-    let registry = super::provider_registry().expect("catalog");
-    for id in [
-        "mage_flow",
-        "mage_flow_base",
-        "mage_flow_turbo",
-        "mage_flow_edit",
-        "mage_flow_edit_base",
-        "mage_flow_edit_turbo",
-    ] {
-        let descriptor = registry
-            .generators()
-            .map(|registration| (registration.descriptor)())
-            .find(|descriptor| descriptor.id == id)
-            .unwrap_or_else(|| panic!("{id} missing from Candle catalog"));
-        assert_eq!(descriptor.backend, "candle");
-        assert!(!descriptor.capabilities.mac_only);
-        assert_eq!(
-            descriptor.capabilities.supported_quants,
-            &[
-                super::media::gen_core::Quant::Q4,
-                super::media::gen_core::Quant::Q8
-            ]
-        );
-    }
 }
 
 /// Pin the NVFP4 tier's catalog surface (epic 11037, sc-11042 Option A): the FP4 tier is exposed
@@ -1579,7 +1486,6 @@ fn catalog_attention_routing_covers_every_provider() {
         // 64 / 120-wide heads are zero-padded to the kernels' widths: both kernels.
         ("sdxl", Some((true, true))),
         ("instantid", Some((true, true))),
-        ("boogu_image", Some((true, true))),
         // Real kernel gaps only: a mask on every call, 256-wide heads, no self-attention.
         ("mochi_1", Some((false, false))),
         ("sensenova_u1_8b", Some((false, false))),
@@ -1689,8 +1595,6 @@ fn lossy_attention_admission_is_typed() {
             "svd_xt",
             "sdxl",
             "instantid",
-            "boogu_image",
-            "lens",
             "kolors",
         ] {
             admit(id, &both).unwrap();
@@ -2272,9 +2176,7 @@ fn cuda_feature_forwarding_covers_every_cuda_gated_catalog_registration() {
         "candle-gen-flux",
         "candle-gen-flux2",
         "candle-gen-krea",
-        "candle-gen-lens",
         "candle-gen-ltx",
-        "candle-gen-mage",
         "candle-gen-minimax-h3",
         "candle-gen-pulid",
         "candle-gen-qwen-image",
@@ -2324,14 +2226,6 @@ fn cuda_feature_forwarding_covers_every_cuda_gated_catalog_registration() {
         "krea_2_edit",
         "krea_2_turbo_edit",
         "krea_2_turbo_control",
-        "lens",
-        "lens_turbo",
-        "mage_flow",
-        "mage_flow_base",
-        "mage_flow_turbo",
-        "mage_flow_edit",
-        "mage_flow_edit_base",
-        "mage_flow_edit_turbo",
         "qwen_image",
         "qwen_image_edit",
         "z_image",

@@ -11,10 +11,6 @@ autotests = false
 
 [dependencies]
 mlx-gen = { path = ".." }
-# The Qwen3-VL vision tower is genuinely shared, not forked: H3's `vision_config` is identical to
-# boogu's in every field but `out_hidden_size` (5120 vs 4096), so the parity-critical tower is
-# consumed rather than duplicated — the same call boogu, krea, mage and bernini already make.
-mlx-gen-boogu = { path = "../mlx-gen-boogu" }
 # Opt-in H3 terminal telemetry (host RSS sampling), moved out of gen-core with its FFI (sc-27316).
 sceneworks-gen-core-telemetry = { workspace = true }
 sceneworks-gen-core-h3 = { workspace = true }
@@ -68,4 +64,4 @@ name = "integration"
 path = "tests/main.rs"
 
 [features]
-model-inference-proof = ["mlx-gen/model-inference-proof", "mlx-gen-boogu/model-inference-proof", "sceneworks-gen-core-h3/model-inference-proof", "sceneworks-gen-core-train/model-inference-proof"]
+model-inference-proof = ["mlx-gen/model-inference-proof", "sceneworks-gen-core-h3/model-inference-proof", "sceneworks-gen-core-train/model-inference-proof"]
