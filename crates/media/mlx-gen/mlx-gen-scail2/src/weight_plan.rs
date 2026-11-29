@@ -125,4 +125,30 @@ mod tests {
         plan.validate_definition().unwrap();
         mlx_gen::gen_core::verify_route_conformance(&route).unwrap();
     }
+
+    #[test]
+    fn scail2_route_alias_table_preserves_native_self_attn_q() {
+        let route = crate::pipeline::route_scail2();
+        let routing = route
+            .structure
+            .adapters
+            .routing
+            .as_ref()
+            .expect("scail2 mlx route declares canonical adapter routing");
+        let empty = std::collections::BTreeMap::new();
+        assert_eq!(
+            routing
+                .alias_table
+                .resolve_stem("diffusion_model.blocks.0.self_attn.q", &empty)
+                .single_module(),
+            Some("blocks.0.self_attn.q")
+        );
+        assert_eq!(
+            routing
+                .alias_table
+                .resolve_stem("diffusion_model.blocks.0.ffn.0", &empty)
+                .single_module(),
+            Some("blocks.0.ffn.0")
+        );
+    }
 }

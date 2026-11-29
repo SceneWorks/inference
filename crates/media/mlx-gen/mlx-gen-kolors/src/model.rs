@@ -441,6 +441,15 @@ impl KolorsHeavy {
     /// merge ([`apply_sdxl_adapters_with`]) at **Complete** coverage. Must run **before**
     /// [`quantize_unet`](Self::quantize_unet) so the f32 delta lands in the dense base.
     pub fn apply_lora(&mut self, adapters: &[AdapterSpec]) -> Result<SdxlLoraReport> {
+        if !adapters.is_empty() {
+            let surface = crate::registry::route().structure.adapters;
+            let _plan = mlx_gen::adapters::loader::enforce_adapter_install_policy(
+                &surface,
+                crate::MODEL_ID,
+                adapters,
+                false,
+            )?;
+        }
         apply_sdxl_adapters_with(&mut self.unet, adapters, LoraCoverage::Complete)
     }
 

@@ -14,7 +14,14 @@ pub mod sidecar;
 pub mod stored_ggml;
 pub mod w4a8_int8;
 
-pub use adapters::{install_dotted_adapters, AdditiveAdapterReport};
+pub use adapt::{
+    apply_adapter_row_slice, apply_bora_fold, apply_bora_low_rank_fold, apply_dora_fold,
+    fold_ordered_adapters, OrderedFoldOp, DEFAULT_DORA_EPS,
+};
+pub use adapters::{
+    canonical_alias_table_for_family, install_dotted_adapters, install_dotted_adapters_with_policy,
+    install_dotted_adapters_with_policy_moe, AdditiveAdapterReport,
+};
 pub use candle_layers::quant::*;
 pub use sidecar::PackedWeightSidecars;
 

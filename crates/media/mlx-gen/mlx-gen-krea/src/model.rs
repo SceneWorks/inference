@@ -400,7 +400,13 @@ pub fn route_turbo() -> RouteRecord {
                 components: vec!["pid_decoder"],
                 max_temporal_upsample_rounds: 0,
             },
-            adapters: AdapterSurface::lora_and_lokr(AdapterInstallPolicy::ForwardResidual),
+            adapters: AdapterSurface::lora_and_lokr(AdapterInstallPolicy::ForwardResidual)
+                .with_routing(mlx_gen::gen_core::CanonicalAdapterRouting::new(
+                    "krea-mlx",
+                    "transformer",
+                    mlx_gen::gen_core::adapter_routing::families::krea_alias_table(),
+                    true,
+                )),
             residency: ResidencySurface {
                 lifetime_graph: vec![
                     ResidencyPhaseNode::new(

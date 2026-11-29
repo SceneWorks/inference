@@ -2088,7 +2088,13 @@ pub(crate) fn route_ltx_2_3() -> gen_core::RouteRecord {
             },
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::ForwardResidual,
-            ),
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "ltx23-candle",
+                "transformer",
+                gen_core::adapter_routing::families::ltx_candle_alias_table(),
+                true,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(
@@ -2169,11 +2175,14 @@ pub(crate) fn route_ltx_2_5_for_variant(
         Some(TEXT_MAX_LENGTH as u32),
     )];
     route.structure.text_encoders.supports_prompt_enhancement = false;
-    route.structure.adapters = gen_core::AdapterSurface {
-        supports_lora: true,
-        supports_lokr: false,
-        install_policy: gen_core::AdapterInstallPolicy::ForwardResidual,
-    };
+    route.structure.adapters =
+        gen_core::AdapterSurface::lora_only(gen_core::AdapterInstallPolicy::ForwardResidual)
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "ltx25-candle",
+                "transformer",
+                gen_core::adapter_routing::families::ltx_candle_alias_table(),
+                true,
+            ));
     route.structure.video = gen_core::VideoSurface {
         supports_auto_duration: true,
         supports_generated_keyframes: true,

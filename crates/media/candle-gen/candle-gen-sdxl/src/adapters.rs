@@ -67,74 +67,51 @@ use candle_gen::train::merge::{
 pub use candle_gen::train::merge::MergeReport;
 use candle_gen::{CandleError, Result};
 
-/// PEFT key prefix the candle SDXL trainer (and `peft.save_pretrained()`) write. Optional on read —
-/// a bare dotted path resolves the same way.
-const PEFT_PREFIX: &str = "base_model.model.unet.";
-/// kohya / diffusers community LoRA key prefix (the flattened-module form).
-const KOHYA_PREFIX: &str = "lora_unet_";
-
-/// LoKr per-module factor suffixes, longest-first so `.lokr_w1_a` wins over `.lokr_w1`.
-const LOKR_SUFFIXES: [&str; 6] = [
-    ".lokr_w1_a",
-    ".lokr_w1_b",
-    ".lokr_w1",
-    ".lokr_w2_a",
-    ".lokr_w2_b",
-    ".lokr_w2",
-];
-
-/// Map one LoRA key to `(diffusers_dotted_path, role)`, or `None` if outside the UNet merge surface.
-/// kohya (`lora_unet_<flat>…`) resolves the flattened stem via `table` — directly for a diffusers-named
-/// stem, or via an original-SD/A1111 → diffusers translation (sc-6051); PEFT (`base_model.model.unet.`)
-/// and bare dotted paths resolve directly.
+/// Map one LoRA key to `(diffusers_dotted_path, role)` via
+/// `gen_core::adapter_routing::families::sdxl_alias_table` (`WGT-3`).
 fn classify_lora_key(key: &str, table: &BTreeMap<String, String>) -> Option<(String, Role)> {
-    if let Some(rem) = key.strip_prefix(KOHYA_PREFIX) {
-        for (suf, role) in [
-            (".lora_down.weight", Role::Down),
-            (".lora_up.weight", Role::Up),
-            (".alpha", Role::Alpha),
-        ] {
-            if let Some(stem) = rem.strip_suffix(suf) {
-                return wmeta::resolve_kohya_stem(stem, table).map(|d| (d, role));
-            }
+    use candle_gen::gen_core::adapter_routing::{
+        families, split_adapter_key, AdapterFactorRole, AdapterResolution,
+    };
+    let (stem, factor_role) = split_adapter_key(key)?;
+    let role = match factor_role {
+        AdapterFactorRole::Down => Role::Down,
+        AdapterFactorRole::Up => Role::Up,
+        AdapterFactorRole::Alpha => Role::Alpha,
+        _ => return None,
+    };
+    let alias_table = families::sdxl_alias_table();
+    match alias_table.resolve_stem(stem, table) {
+        AdapterResolution::Matched(mut targets) if targets.len() == 1 => {
+            Some((targets.pop()?.canonical_module, role))
         }
-        return None;
+        _ => None,
     }
-    // PEFT (explicit prefix) or a bare dotted path — strip the optional prefix, resolve directly.
-    let rem = key.strip_prefix(PEFT_PREFIX).unwrap_or(key);
-    for (suf, role) in [
-        (".lora_A.default.weight", Role::Down),
-        (".lora_B.default.weight", Role::Up),
-        (".lora_A.weight", Role::Down),
-        (".lora_B.weight", Role::Up),
-        (".alpha", Role::Alpha),
-    ] {
-        if let Some(path) = rem.strip_suffix(suf) {
-            return Some((path.to_string(), role));
-        }
-    }
-    None
 }
 
-/// Map one LoKr factor key to `(diffusers_dotted_path, factor_name)`, or `None` if out of surface.
+/// Map one LoKr factor key to `(diffusers_dotted_path, factor_name)` via
+/// `gen_core::adapter_routing::families::sdxl_alias_table` (`WGT-3`).
 fn classify_lokr_key(
     key: &str,
     table: &BTreeMap<String, String>,
 ) -> Option<(String, &'static str)> {
-    for suf in LOKR_SUFFIXES {
-        if let Some(stem) = key.strip_suffix(suf) {
-            let factor = &suf[1..]; // drop the leading '.'
-            return if let Some(flat) = stem.strip_prefix(KOHYA_PREFIX) {
-                wmeta::resolve_kohya_stem(flat, table).map(|d| (d, factor))
-            } else {
-                Some((
-                    stem.strip_prefix(PEFT_PREFIX).unwrap_or(stem).to_string(),
-                    factor,
-                ))
-            };
-        }
+    use candle_gen::gen_core::adapter_routing::{
+        families, split_adapter_key, AdapterFactorRole, AdapterResolution,
+    };
+    let (stem, factor_role) = split_adapter_key(key)?;
+    let AdapterFactorRole::LokrFactor(factor) = factor_role else {
+        return None;
+    };
+    if factor == "lokr_t2" {
+        return None;
     }
-    None
+    let alias_table = families::sdxl_alias_table();
+    match alias_table.resolve_stem(stem, table) {
+        AdapterResolution::Matched(mut targets) if targets.len() == 1 => {
+            Some((targets.pop()?.canonical_module, factor))
+        }
+        _ => None,
+    }
 }
 
 /// Merge one LoRA file into `base` at `scale`: classify every key (PEFT + kohya), fold complete
@@ -374,6 +351,22 @@ pub fn merge_adapters(
 ) -> Result<MergeReport> {
     if specs.is_empty() {
         return Ok(MergeReport::default());
+    }
+    let surface = crate::route_sdxl().structure.adapters;
+    let plan =
+        candle_gen::train::merge::enforce_adapter_install_policy(&surface, "sdxl", specs, false)?;
+    if plan.ordered_fold.requires_strict_order {
+        let (_plan, report) = candle_gen::train::merge::merge_adapters_with_policy(
+            map, &surface, "sdxl", specs, false,
+        )?;
+        if report.merged == 0 {
+            return Err(no_target_matched(
+                "sdxl",
+                "expected canonical SDXL DoRA/BoRA/LoRA/LoKr adapter keys",
+                specs.len(),
+            ));
+        }
+        return Ok(report);
     }
     // Both 2-D Linear (attention/proj/ff) and 4-D conv (resnet convs, samplers, conv_in/out) stems
     // join the table (sc-5225), so a kohya conv key resolves and reaches the conv-LoRA merge.
@@ -2250,5 +2243,96 @@ mod tests {
                 "error must name the offending key `alpha`, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn production_merge_adapters_enforces_sdxl_merge_only_dec13_and_ordered_dora_bora() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = Device::Cpu;
+        let lora_path = tmp.path().join("sdxl_lora.safetensors");
+        candle_core::safetensors::save(
+            &HashMap::from([
+                (
+                    "base_model.model.unet.down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q.lora_A.weight".to_string(),
+                    Tensor::from_vec(vec![1.0f32, -0.5], (1, 2), &dev).unwrap(),
+                ),
+                (
+                    "base_model.model.unet.down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q.lora_B.weight".to_string(),
+                    Tensor::from_vec(vec![2.0f32, -1.0], (2, 1), &dev).unwrap(),
+                ),
+            ]),
+            &lora_path,
+        )
+        .unwrap();
+
+        let dora_path = tmp.path().join("sdxl_dora.safetensors");
+        candle_core::safetensors::save(
+            &HashMap::from([
+                (
+                    "base_model.model.unet.down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q.lora_down.weight".to_string(),
+                    Tensor::from_vec(vec![0.5f32, -0.25], (1, 2), &dev).unwrap(),
+                ),
+                (
+                    "base_model.model.unet.down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q.lora_up.weight".to_string(),
+                    Tensor::from_vec(vec![0.5f32, 0.75], (2, 1), &dev).unwrap(),
+                ),
+                (
+                    "base_model.model.unet.down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q.lora_magnitude_vector".to_string(),
+                    Tensor::from_vec(vec![3.0f32, 5.0], 2, &dev).unwrap(),
+                ),
+            ]),
+            &dora_path,
+        )
+        .unwrap();
+
+        let key = "down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q.weight".to_string();
+        let make_base = || {
+            HashMap::from([(
+                key.clone(),
+                Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], (2, 2), &dev).unwrap(),
+            )])
+        };
+
+        // 1. SDXL is merge-only (`supports_residual_switch == false`) => phased pass_scales refused with DEC-13 Unsupported!
+        let phased = AdapterSpec::new(lora_path.clone(), 1.0, AdapterKind::Lora)
+            .with_pass_scales(vec![1.0, 0.5]);
+        let mut map_refused = make_base();
+        let err = merge_adapters(&mut map_refused, &[phased]).unwrap_err();
+        assert!(
+            matches!(err, CandleError::Unsupported(_)) && err.to_string().contains("DEC-13"),
+            "SDXL merge_adapters must structurally refuse pass_scales (DEC-13), got {err:?}"
+        );
+
+        // 2. Production SDXL `merge_adapters` dispatches ordered [LoRA, DoRA] vs [DoRA, LoRA] non-commutatively!
+        let s_lora = AdapterSpec::new(lora_path, 1.0, AdapterKind::Lora);
+        let s_dora = AdapterSpec::new(dora_path, 1.0, AdapterKind::Lora);
+
+        let mut map_ld = make_base();
+        let rep_ld = merge_adapters(&mut map_ld, &[s_lora.clone(), s_dora.clone()]).unwrap();
+        assert_eq!(rep_ld.merged, 2);
+
+        let mut map_dl = make_base();
+        let rep_dl = merge_adapters(&mut map_dl, &[s_dora, s_lora]).unwrap();
+        assert_eq!(rep_dl.merged, 2);
+
+        let v_ld = map_ld[&key]
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let v_dl = map_dl[&key]
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let diff = v_ld
+            .iter()
+            .zip(v_dl.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff > 0.25,
+            "production SDXL merge_adapters must preserve [LoRA, DoRA] vs [DoRA, LoRA] order, diff={diff}"
+        );
     }
 }

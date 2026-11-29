@@ -122,11 +122,13 @@ pub fn route() -> RouteRecord {
                 token_width: None,
                 supports_diffusion_decoder: false,
             },
-            adapters: AdapterSurface {
-                supports_lora: true,
-                supports_lokr: false,
-                install_policy: AdapterInstallPolicy::ForwardResidual,
-            },
+            adapters: AdapterSurface::lora_only(AdapterInstallPolicy::ForwardResidual)
+                .with_routing(mlx_gen::gen_core::CanonicalAdapterRouting::new(
+                    "flux3-mlx",
+                    "transformer",
+                    mlx_gen::gen_core::adapter_routing::families::flux3_alias_table(),
+                    true,
+                )),
             residency: ResidencySurface {
                 lifetime_graph: vec![
                     ResidencyPhaseNode::new(

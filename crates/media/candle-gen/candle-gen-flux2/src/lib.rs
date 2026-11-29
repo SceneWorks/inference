@@ -540,9 +540,13 @@ impl Pipeline {
             |cfg, vb| Ok(Flux2PromptEncoder::new(cfg, vb)?),
             |cfg, vb| Ok(Flux2Transformer::new(cfg, vb)?),
         )?;
-        candle_gen::quant::install_dotted_adapters(
+        let surface = route_base(self.variant).structure.adapters;
+        let (_plan, _report) = candle_gen::quant::install_dotted_adapters_with_policy(
+            &surface,
+            self.variant.id(),
             "flux2",
             &self.adapters,
+            false,
             &self.device,
             |visitor| dit.visit_adaptable_mut(visitor),
         )?;
@@ -586,9 +590,13 @@ impl Pipeline {
                 |m, q, d| Ok(m.quantize(q, d)?),
             ),
         }?;
-        candle_gen::quant::install_dotted_adapters(
+        let surface = route_base(self.variant).structure.adapters;
+        let (_plan, _report) = candle_gen::quant::install_dotted_adapters_with_policy(
+            &surface,
+            self.variant.id(),
             "flux2",
             &self.adapters,
+            false,
             &self.device,
             |visitor| dit.visit_adaptable_mut(visitor),
         )?;
@@ -2135,7 +2143,13 @@ pub(crate) fn route_base(variant: Flux2Variant) -> gen_core::RouteRecord {
             },
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::ForwardResidual,
-            ),
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "flux2-candle",
+                "transformer",
+                gen_core::adapter_routing::families::flux2_canonical_alias_table(),
+                true,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(

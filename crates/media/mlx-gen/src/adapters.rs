@@ -5,11 +5,14 @@ pub mod facts;
 pub mod loader;
 
 pub use mlx_layers::adapters::{
-    build_lokr_factors, conv_lora_delta, install_adapter, lokr_structured_layout, prefixed_paths,
-    quantized_matmul_with_bias, read_scalar_alpha, reconstruct_loha_delta, reconstruct_lokr_delta,
-    reconstruct_lokr_delta_scaled, validate_lokr_metadata_scale, AdaptableConv2d, AdaptableHost,
-    AdaptableLinear, Adapter, AdapterStack, BflTarget, DiffPatchPart, Linear, LinearBase,
-    LinearFacts, LokrFactors, LoraRowSlice, ScaleContext, DEFAULT_LYCORIS_DTYPE,
+    apply_adapter_row_slice, apply_bora_fold, apply_bora_low_rank_fold, apply_dora_fold,
+    build_lokr_factors, conv_lora_delta, fold_ordered_adapters, install_adapter,
+    lokr_structured_layout, prefixed_paths, quantized_matmul_with_bias, read_scalar_alpha,
+    reconstruct_loha_delta, reconstruct_lokr_delta, reconstruct_lokr_delta_scaled,
+    validate_lokr_metadata_scale, AdaptableConv2d, AdaptableHost, AdaptableLinear, Adapter,
+    AdapterStack, BflTarget, CanonicalAdapterRouter, CanonicalAdapterSurface, DiffPatchPart,
+    Linear, LinearBase, LinearFacts, LokrFactors, LoraRowSlice, OrderedFoldOp, ScaleContext,
+    DEFAULT_DORA_EPS, DEFAULT_LYCORIS_DTYPE,
 };
 
 #[cfg(test)]

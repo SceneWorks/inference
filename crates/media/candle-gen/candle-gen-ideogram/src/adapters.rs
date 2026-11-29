@@ -33,9 +33,6 @@ const PAIRS: &[(&str, &str)] = &[
     (".lora_A", ".lora_B"),
 ];
 
-/// Namespace prefixes stripped to recover the DiT module path.
-const PREFIXES: &[&str] = &["diffusion_model.", "transformer.", "model."];
-
 /// A resolved LoRA residual pending attachment to a projection: `a = downᵀ` `[in, rank]`,
 /// `b = upᵀ` `[rank, out]`, `scale = eff` (`= user_scale · (alpha/rank)` — the same effective factor the
 /// dense fold bakes into its delta). Read on the CPU; moved to the DiT device at push.
@@ -131,7 +128,7 @@ pub(crate) fn install_turbo_lora_additive_for_visitor(
         let Some((base_full, up_name)) = down_pair(name, &present) else {
             continue;
         };
-        let module = strip_prefix(&base_full).to_string();
+        let module = strip_prefix(&base_full);
         let down = lora.load(name, &Device::Cpu)?.to_dtype(DType::F32)?; // [r, in]
         let up = lora.load(&up_name, &Device::Cpu)?.to_dtype(DType::F32)?; // [out, r]
         if down.rank() != 2 || up.rank() != 2 {
@@ -203,14 +200,15 @@ fn down_pair(name: &str, present: &HashSet<&str>) -> Option<(String, String)> {
     None
 }
 
-/// Strip a known namespace prefix to recover the DiT module path.
-fn strip_prefix(base: &str) -> &str {
-    for p in PREFIXES {
-        if let Some(rest) = base.strip_prefix(p) {
-            return rest;
-        }
-    }
-    base
+/// Strip a known namespace prefix via the data-driven Ideogram alias table (`SW-6994`).
+fn strip_prefix(base: &str) -> String {
+    let table = candle_gen::gen_core::adapter_routing::families::ideogram_alias_table();
+    let empty = BTreeMap::new();
+    table
+        .resolve_stem(base, &empty)
+        .single_module()
+        .map(str::to_string)
+        .unwrap_or_else(|| base.to_string())
 }
 
 /// Read an optional `{base}.alpha` scalar.
@@ -236,6 +234,14 @@ mod tests {
     fn strip_prefix_recovers_module_path() {
         assert_eq!(
             strip_prefix("diffusion_model.layers.0.attention.qkv"),
+            "layers.0.attention.qkv"
+        );
+        assert_eq!(
+            strip_prefix("model.diffusion_model.layers.0.attention.qkv"),
+            "layers.0.attention.qkv"
+        );
+        assert_eq!(
+            strip_prefix("model.layers.0.attention.qkv"),
             "layers.0.attention.qkv"
         );
         assert_eq!(strip_prefix("transformer.input_proj"), "input_proj");

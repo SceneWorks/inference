@@ -140,51 +140,57 @@ fn strip_path_prefix(path: &str) -> &str {
         .unwrap_or(path)
 }
 
-/// Map published diffusers/PEFT LTX module names onto Candle's provider namespace.
-///
-/// `cond_safe` uses the rootless `diffusion_model.` namespace while Candle's dense and split-tier
-/// builders are rooted at `model.diffusion_model.`. The two layouts describe the same AudioVideo
-/// tree; normalize the wrapper before routing rather than treating the 1,660 non-video projections
-/// as unknown. Keep the Lightricks projection spelling (`to_out.0`, `ff.net.0.proj`, `ff.net.2`) —
-/// the tier's `to_out`/`ff.proj_*` spellings are already translated by its VarBuilder remapper and
-/// must never leak into adapter matching.
+/// Map published diffusers/PEFT LTX module names onto Candle's canonical namespace via
+/// `gen_core::adapter_routing::families::ltx_candle_alias_table` (`WGT-3`).
 fn normalize_ltx_adapter_path(path: &str) -> String {
-    strip_path_prefix(path).to_string()
+    use candle_gen::gen_core::adapter_routing::{families, AdapterResolution};
+    let table = families::ltx_candle_alias_table();
+    match table.resolve_stem(path, &BTreeMap::new()) {
+        AdapterResolution::Matched(mut targets) if targets.len() == 1 => {
+            targets.pop().unwrap().canonical_module
+        }
+        _ => strip_path_prefix(path).to_string(),
+    }
 }
 
 fn classify_lora_key(key: &str) -> Option<(String, Role)> {
-    let key = strip_path_prefix(key);
-    for (suffix, role) in [
-        (".lora_A.default.weight", Role::Down),
-        (".lora_B.default.weight", Role::Up),
-        (".lora_A.weight", Role::Down),
-        (".lora_B.weight", Role::Up),
-        (".lora_down.weight", Role::Down),
-        (".lora_up.weight", Role::Up),
-        (".alpha", Role::Alpha),
-    ] {
-        if let Some(path) = key.strip_suffix(suffix) {
-            return Some((normalize_ltx_adapter_path(path), role));
+    use candle_gen::gen_core::adapter_routing::{
+        families, split_adapter_key, AdapterFactorRole, AdapterResolution,
+    };
+    let (stem, factor_role) = split_adapter_key(key)?;
+    let role = match factor_role {
+        AdapterFactorRole::Down => Role::Down,
+        AdapterFactorRole::Up => Role::Up,
+        AdapterFactorRole::Alpha => Role::Alpha,
+        _ => return None,
+    };
+    let table = families::ltx_candle_alias_table();
+    match table.resolve_stem(stem, &BTreeMap::new()) {
+        AdapterResolution::Matched(mut targets) if targets.len() == 1 => {
+            Some((targets.pop()?.canonical_module, role))
         }
+        _ => None,
     }
-    None
 }
 
 fn classify_lokr_key(key: &str) -> Option<(String, &'static str)> {
-    let key = strip_path_prefix(key);
-    for suffix in [
-        "lokr_w1_a",
-        "lokr_w1_b",
-        "lokr_w2_a",
-        "lokr_w2_b",
-        "lokr_w1",
-        "lokr_w2",
-    ] {
-        if let Some(path) = key.strip_suffix(&format!(".{suffix}")) {
-            return Some((normalize_ltx_adapter_path(path), suffix));
-        }
+    use candle_gen::gen_core::adapter_routing::{
+        families, split_adapter_key, AdapterFactorRole, AdapterResolution,
+    };
+    let (stem, factor_role) = split_adapter_key(key)?;
+    let AdapterFactorRole::LokrFactor(factor) = factor_role else {
+        return None;
+    };
+    if factor == "lokr_t2" {
+        return None;
     }
-    None
+    let table = families::ltx_candle_alias_table();
+    match table.resolve_stem(stem, &BTreeMap::new()) {
+        AdapterResolution::Matched(mut targets) if targets.len() == 1 => {
+            Some((targets.pop()?.canonical_module, factor))
+        }
+        _ => None,
+    }
 }
 
 /// User strengths for the distilled LTX stages. A scalar remains uniform for third-party adapters;
@@ -452,6 +458,17 @@ fn install_ltx_adapters_with_policy(
     specs: &[AdapterSpec],
     policy: InstallPolicy<'_>,
 ) -> Result<AdditiveReport> {
+    if !specs.is_empty() {
+        let (route_id, surface) = match policy {
+            InstallPolicy::Ltx23 => ("ltx_2_3", crate::route_ltx_2_3().structure.adapters),
+            InstallPolicy::Ltx25 | InstallPolicy::Ltx25Dev(_) => {
+                ("ltx_2_5", crate::route_ltx_2_5().structure.adapters)
+            }
+        };
+        let _plan = candle_gen::train::merge::enforce_adapter_install_policy(
+            &surface, route_id, specs, false,
+        )?;
+    }
     let mut pending: BTreeMap<String, Vec<PendingLora>> = BTreeMap::new();
     let mut pending_lokr: BTreeMap<String, Vec<PendingLokr>> = BTreeMap::new();
     let mut report = AdditiveReport::default();

@@ -1082,11 +1082,15 @@ pub fn route_for(variant: Variant) -> gen_core::RouteRecord {
                 codec_id: Some(codec_id),
                 ..Default::default()
             },
-            adapters: gen_core::AdapterSurface {
-                supports_lora: true,
-                supports_lokr: false,
-                install_policy: gen_core::AdapterInstallPolicy::FusedMerge,
-            },
+            adapters: gen_core::AdapterSurface::lora_only(
+                gen_core::AdapterInstallPolicy::FusedMerge,
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "stable-audio-3-candle",
+                "transformer",
+                gen_core::adapter_routing::families::stable_audio_3_alias_table(),
+                false,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(

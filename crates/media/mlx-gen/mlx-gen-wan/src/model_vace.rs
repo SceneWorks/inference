@@ -348,9 +348,9 @@ pub(crate) fn route_vace() -> mlx_gen::gen_core::RouteRecord {
                 supports_diffusion_decoder: false,
             },
             upsamplers: mlx_gen::gen_core::UpsamplerSurface::default(),
-            adapters: mlx_gen::gen_core::AdapterSurface::lora_and_lokr(
-                mlx_gen::gen_core::AdapterInstallPolicy::FusedMerge,
-            ),
+            adapters:
+                // Canonical routing metadata (`REG-1`, `WGT-3`; keeps sc-20686 line anchors intact).
+                crate::adapters::vace_adapter_surface(),
             residency: mlx_gen::gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     mlx_gen::gen_core::ResidencyPhaseNode::new(

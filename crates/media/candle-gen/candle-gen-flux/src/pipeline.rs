@@ -343,9 +343,13 @@ impl Pipeline {
         let dit_vb =
             crate::flux1_load::dit_vb(&self.root, self.variant, self.dtype, &self.device, "flux")?;
         let mut transformer = FluxDit::new(&flux_config(self.variant), dit_vb)?;
-        candle_gen::quant::install_dotted_adapters(
+        let route = crate::route_base(self.variant);
+        let (_plan, _report) = candle_gen::quant::install_dotted_adapters_with_policy(
+            &route.structure.adapters,
+            route.route_id,
             "flux1 BFL",
             &self.adapters,
+            false,
             &self.device,
             |visitor| transformer.visit_adaptable_mut(visitor),
         )?;
@@ -383,9 +387,13 @@ impl Pipeline {
         let dit_vb = self.component_vb("transformer")?;
         let mut transformer =
             FluxDit::new_diffusers(&flux_config(self.variant), num_double, num_single, dit_vb)?;
-        candle_gen::quant::install_dotted_adapters(
+        let route = crate::route_base(self.variant);
+        let (_plan, _report) = candle_gen::quant::install_dotted_adapters_with_policy(
+            &route.structure.adapters,
+            route.route_id,
             "flux1 diffusers",
             &self.adapters,
+            false,
             &self.device,
             |visitor| transformer.visit_adaptable_mut(visitor),
         )?;
@@ -999,9 +1007,13 @@ impl Pipeline {
                 num_single,
                 self.component_vb("transformer")?,
             )?;
-            candle_gen::quant::install_dotted_adapters(
+            let route = crate::route_base(self.variant);
+            let (_plan, _report) = candle_gen::quant::install_dotted_adapters_with_policy(
+                &route.structure.adapters,
+                route.route_id,
                 "flux1 diffusers",
                 &self.adapters,
+                false,
                 &self.device,
                 |visitor| dit.visit_adaptable_mut(visitor),
             )?;
@@ -1020,9 +1032,13 @@ impl Pipeline {
             } else {
                 FluxDit::new(&config, dit_vb)?
             };
-            candle_gen::quant::install_dotted_adapters(
+            let route = crate::route_base(self.variant);
+            let (_plan, _report) = candle_gen::quant::install_dotted_adapters_with_policy(
+                &route.structure.adapters,
+                route.route_id,
                 "flux1 BFL",
                 &self.adapters,
+                false,
                 &self.device,
                 |visitor| dit.visit_adaptable_mut(visitor),
             )?;

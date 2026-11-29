@@ -64,16 +64,6 @@ use candle_gen::train::merge::{
 pub use candle_gen::train::merge::MergeReport;
 use candle_gen::{CandleError, Result};
 
-/// LoKr per-module factor suffixes, longest-first so `.lokr_w1_a` wins over `.lokr_w1`.
-const LOKR_SUFFIXES: [&str; 6] = [
-    ".lokr_w1_a",
-    ".lokr_w1_b",
-    ".lokr_w1",
-    ".lokr_w2_a",
-    ".lokr_w2_b",
-    ".lokr_w2",
-];
-
 /// Strip a leading Qwen LoRA namespace prefix (`transformer.` / `diffusion_model.`), if present —
 /// leaving the bare diffusers module path that resolves directly against the base transformer keys.
 /// A bare key (the lightx2v Lightning convention) and a LoKr factor key (always bare) pass through.
@@ -86,38 +76,47 @@ fn strip_lora_prefix(key: &str) -> &str {
     key
 }
 
-/// Map one LoRA key to `(module_path, role)`, or `None` if outside the merge surface. Strips the
-/// optional namespace prefix, then matches both the PEFT (`lora_A`/`lora_B`, optional `.default.`
-/// infix) and the diffusers/kohya (`lora_down`/`lora_up`) factor namings, plus the per-module
-/// `.alpha` (which is often bare even when the factors are prefixed).
+/// Map one LoRA key to `(module_path, role)` via `gen_core::adapter_routing::families::qwen_image_alias_table` (`WGT-3`).
 fn classify_lora_key(key: &str) -> Option<(String, Role)> {
-    let rem = strip_lora_prefix(key);
-    for (suf, role) in [
-        (".lora_A.default.weight", Role::Down),
-        (".lora_B.default.weight", Role::Up),
-        (".lora_A.weight", Role::Down),
-        (".lora_B.weight", Role::Up),
-        (".lora_down.weight", Role::Down),
-        (".lora_up.weight", Role::Up),
-        (".alpha", Role::Alpha),
-    ] {
-        if let Some(path) = rem.strip_suffix(suf) {
-            return Some((path.to_string(), role));
+    use candle_gen::gen_core::adapter_routing::{
+        families, split_adapter_key, AdapterFactorRole, AdapterResolution,
+    };
+    let (stem, factor_role) = split_adapter_key(key)?;
+    let role = match factor_role {
+        AdapterFactorRole::Down => Role::Down,
+        AdapterFactorRole::Up => Role::Up,
+        AdapterFactorRole::Alpha => Role::Alpha,
+        _ => return None,
+    };
+    let table = families::qwen_image_alias_table();
+    match table.resolve_stem(stem, &BTreeMap::new()) {
+        AdapterResolution::Matched(mut targets) if targets.len() == 1 => {
+            Some((targets.pop()?.canonical_module, role))
         }
+        _ => None,
     }
-    None
 }
 
-/// Map one (PEFT-stamped) LoKr factor key to `(module_path, factor_name)`, or `None` if out of
-/// surface. Strips the optional namespace prefix; the factor name keeps its leading `.` dropped.
+/// Map one (PEFT-stamped) LoKr factor key to `(module_path, factor_name)` via
+/// `gen_core::adapter_routing::families::qwen_image_alias_table` (`WGT-3`).
 fn classify_lokr_key(key: &str) -> Option<(String, &'static str)> {
-    for suf in LOKR_SUFFIXES {
-        if let Some(stem) = key.strip_suffix(suf) {
-            let factor = &suf[1..]; // drop the leading '.'
-            return Some((strip_lora_prefix(stem).to_string(), factor));
-        }
+    use candle_gen::gen_core::adapter_routing::{
+        families, split_adapter_key, AdapterFactorRole, AdapterResolution,
+    };
+    let (stem, factor_role) = split_adapter_key(key)?;
+    let AdapterFactorRole::LokrFactor(factor) = factor_role else {
+        return None;
+    };
+    if factor == "lokr_t2" {
+        return None;
     }
-    None
+    let table = families::qwen_image_alias_table();
+    match table.resolve_stem(stem, &BTreeMap::new()) {
+        AdapterResolution::Matched(mut targets) if targets.len() == 1 => {
+            Some((targets.pop()?.canonical_module, factor))
+        }
+        _ => None,
+    }
 }
 
 /// Merge one LoRA file into `base` at `scale`: classify every key, fold complete `(down, up)` pairs

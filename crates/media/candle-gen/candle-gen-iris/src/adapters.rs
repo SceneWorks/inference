@@ -222,20 +222,15 @@ enum Role {
 }
 
 fn classify_lora_key(key: &str) -> Option<(&str, Role)> {
-    for (suffix, role) in [
-        (".lora_A.default.weight", Role::Down),
-        (".lora_B.default.weight", Role::Up),
-        (".lora_A.weight", Role::Down),
-        (".lora_B.weight", Role::Up),
-        (".lora_down.weight", Role::Down),
-        (".lora_up.weight", Role::Up),
-        (".alpha", Role::Alpha),
-    ] {
-        if let Some(stem) = key.strip_suffix(suffix) {
-            return Some((stem, role));
-        }
-    }
-    None
+    use candle_gen::gen_core::adapter_routing::{split_adapter_key, AdapterFactorRole};
+    let (stem, factor_role) = split_adapter_key(key)?;
+    let role = match factor_role {
+        AdapterFactorRole::Down => Role::Down,
+        AdapterFactorRole::Up => Role::Up,
+        AdapterFactorRole::Alpha => Role::Alpha,
+        _ => return None,
+    };
+    Some((stem, role))
 }
 
 /// Accumulates one file's residuals, failing on anything it cannot place.

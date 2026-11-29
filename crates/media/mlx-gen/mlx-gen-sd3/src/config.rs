@@ -260,7 +260,13 @@ impl Sd3Variant {
                 upsamplers: mlx_gen::gen_core::UpsamplerSurface::default(),
                 adapters: mlx_gen::gen_core::AdapterSurface::lora_and_lokr(
                     mlx_gen::gen_core::AdapterInstallPolicy::ForwardResidual,
-                ),
+                )
+                .with_routing(mlx_gen::gen_core::CanonicalAdapterRouting::new(
+                    "sd3-mlx",
+                    "transformer",
+                    mlx_gen::gen_core::adapter_routing::families::sd3_alias_table(),
+                    true,
+                )),
                 residency: mlx_gen::gen_core::ResidencySurface {
                     lifetime_graph: vec![
                         mlx_gen::gen_core::ResidencyPhaseNode::new(

@@ -256,8 +256,29 @@ pub(super) fn merge_adapters_into(
     expert: MoeExpert,
     normalize: fn(&str) -> String,
 ) -> Result<WanLoraReport> {
+    let selected: Vec<(usize, &AdapterSpec)> =
+        select_expert_adapters(specs, expert, ExpertAdapterOrder::SharedFirst).collect();
+    if !selected.is_empty() {
+        let selected_specs: Vec<AdapterSpec> = selected.iter().map(|(_, s)| (*s).clone()).collect();
+        let surface = crate::model::route_t2v_14b().structure.adapters;
+        let plan = mlx_gen::adapters::loader::enforce_adapter_install_policy_with_moe(
+            &surface,
+            "wan",
+            &selected_specs,
+            false,
+            Some(expert),
+            Some(ExpertAdapterOrder::SharedFirst),
+        )?;
+        if plan.effective_policy == mlx_gen::gen_core::AdapterInstallPolicy::ForwardResidual {
+            return Err(mlx_gen::Error::Unsupported(
+                "wan: dense merge_adapters_into cannot execute a ForwardResidual plan (runtime \
+                 pass_scales require forward-time residual installation)"
+                    .into(),
+            ));
+        }
+    }
     let mut report = WanLoraReport::default();
-    for (index, spec) in select_expert_adapters(specs, expert, ExpertAdapterOrder::SharedFirst) {
+    for (index, spec) in selected {
         apply_recorded(&mut report, index, |r| merge_one(w, spec, normalize, r))?;
     }
     let mode = match report.native_residuals {
