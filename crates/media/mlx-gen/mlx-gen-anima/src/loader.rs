@@ -182,12 +182,33 @@ pub fn load_text_phase(
     _variant: Variant,
 ) -> Result<(AnimaQwen3, AnimaTokenizers)> {
     let root = resolve_split_files(source)?;
+    let te_path = root.join(TEXT_ENCODER_FILE);
     // iOS: header-only pre-load floor, checked BEFORE the tower is constructed (no-op elsewhere).
-    mlx_gen::ios_quantum::before_load(TEXT_LOAD_QUANTUM, &[root.join(TEXT_ENCODER_FILE)])?;
-    let te_weights = Weights::from_file(root.join(TEXT_ENCODER_FILE))?;
-    let text_encoder = AnimaQwen3::from_weights(&te_weights, "model", &model_configs().2)?;
-    // Materialize at load (sc-24245; see `load_heavy_phase_with_stream`).
-    te_weights.materialize_accessed()?;
+    mlx_gen::ios_quantum::before_load(TEXT_LOAD_QUANTUM, std::slice::from_ref(&te_path))?;
+    let te_source = WeightsSource::File(te_path.clone());
+    let plan = crate::weight_plan::text_encoder_plan();
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    let text_encoder = mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "text_encoder",
+        &te_source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_file(&te_path),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let text_encoder = AnimaQwen3::from_weights(&w, "model", &model_configs().2)?;
+            w.materialize_accessed()?;
+            Ok(text_encoder)
+        },
+        |_compiled, encoder| Ok(encoder),
+        |encoder, _receipt| Ok(encoder),
+    )?;
     let tokenizers = AnimaTokenizers::load()?;
     Ok((text_encoder, tokenizers))
 }
@@ -258,39 +279,54 @@ pub fn load_heavy_phase_with_stream(
 
     // The DiT file carries both the Cosmos DiT and the bundled conditioner. The root prefix is
     // `net` (base) or `model.diffusion_model` (turbo/aesthetic) — detect it.
-    let dit_weights = Weights::from_file(&dit_path)?;
-    let prefix = detect_dit_prefix(&dit_weights)?;
-    let (dit_config, conditioner_config, _) = model_configs();
-    let dit = CosmosDiT::from_weights(&dit_weights, &prefix, dit_config)?;
-    let dit = if streamable {
-        dit.with_block_stream(WeightsSource::File(dit_path), &prefix)
-    } else {
-        dit
-    };
-    let conditioner = AnimaTextConditioner::from_weights(
-        &dit_weights,
-        &format!("{prefix}.llm_adapter"),
-        conditioner_config,
+    let dit_source = WeightsSource::File(dit_path.clone());
+    let plan = crate::weight_plan::dit_plan();
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    let (dit, conditioner) = mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "transformer",
+        &dit_source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_file(&dit_path),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, dit_weights| {
+            let prefix = detect_dit_prefix(&dit_weights)?;
+            let (dit_config, conditioner_config, _) = model_configs();
+            let dit = CosmosDiT::from_weights(&dit_weights, &prefix, dit_config)?;
+            let dit = if streamable {
+                dit.with_block_stream(WeightsSource::File(dit_path.clone()), &prefix)
+            } else {
+                dit
+            };
+            let conditioner = AnimaTextConditioner::from_weights(
+                &dit_weights,
+                &format!("{prefix}.llm_adapter"),
+                conditioner_config,
+            )?;
+            if streamable {
+                let blocks = format!("{prefix}.blocks.");
+                let resident: Vec<(String, mlx_rs::Array)> = dit_weights
+                    .accessed_entries()
+                    .into_iter()
+                    .filter(|(key, _)| !key.starts_with(&blocks))
+                    .collect();
+                let mut named: Vec<(&str, &mlx_rs::Array)> =
+                    resident.iter().map(|(k, a)| (k.as_str(), a)).collect();
+                Weights::materialize_named(&mut named)?;
+            } else {
+                dit_weights.materialize_accessed()?;
+            }
+            Ok((dit, conditioner))
+        },
+        |_compiled, pair| Ok(pair),
+        |pair, _receipt| Ok(pair),
     )?;
-    // Materialize at load (sc-24245): MLX runs a safetensors `Load` on its CPU stream; left lazy, the
-    // first forward's Metal command buffers wait on the disk read — past the GPU watchdog on a cold
-    // page cache (see `mlx_gen_qwen_image::loader::load_transformer_with`). A streamable load always
-    // runs a block window (`model.rs` arms it only when `window_size.is_some()`), so the
-    // `{prefix}.blocks.*` bodies stay lazy for the stream to read per window; the conditioner
-    // (`{prefix}.llm_adapter.*`) and the DiT's non-block tensors are read here.
-    if streamable {
-        let blocks = format!("{prefix}.blocks.");
-        let resident: Vec<(String, mlx_rs::Array)> = dit_weights
-            .accessed_entries()
-            .into_iter()
-            .filter(|(key, _)| !key.starts_with(&blocks))
-            .collect();
-        let mut named: Vec<(&str, &mlx_rs::Array)> =
-            resident.iter().map(|(k, a)| (k.as_str(), a)).collect();
-        Weights::materialize_named(&mut named)?;
-    } else {
-        dit_weights.materialize_accessed()?;
-    }
 
     check_vae_load(&root)?;
     let vae = load_vae(root.join(VAE_FILE))?;

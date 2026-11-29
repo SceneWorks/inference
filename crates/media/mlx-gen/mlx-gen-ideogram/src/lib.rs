@@ -33,6 +33,7 @@ pub mod pipeline;
 pub mod scheduler;
 pub mod text_encoder;
 pub mod transformer;
+pub mod weight_plan;
 
 /// Packed (pre-quantized) weight loading — internal; the [`convert`] consume side.
 mod quant;

@@ -667,4 +667,38 @@ mod tests {
             "iOS descriptor conformance sweep failed"
         );
     }
+
+    /// SW-6993 (`WGT-1`, `REG-1`, `XL-3`): every registered iOS MLX route attaches a valid
+    /// declarative [`WeightPlan`] without pulling video/training/CUDA into the iOS feature graph.
+    #[test]
+    fn sw6993_every_ios_route_carries_valid_declarative_weight_plan() {
+        let registry = super::provider_registry().expect("iOS media catalog builds");
+        let routes = registry.route_records();
+        assert!(!routes.is_empty(), "iOS catalog registered no routes");
+        for route in routes {
+            let plan = route
+                .structure
+                .weight_plan
+                .plan
+                .as_ref()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "SW-6993: iOS route `{}` (family `{}`) is missing declarative WeightPlan",
+                        route.route_id, route.family
+                    )
+                });
+            plan.validate_definition().unwrap_or_else(|err| {
+                panic!(
+                    "SW-6993: iOS route `{}` WeightPlan `{}` failed validation: {err}",
+                    route.route_id, plan.plan_id
+                )
+            });
+            assert!(
+                !plan.components.is_empty(),
+                "SW-6993: iOS route `{}` WeightPlan `{}` has no components",
+                route.route_id,
+                plan.plan_id
+            );
+        }
+    }
 }

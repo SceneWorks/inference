@@ -22,6 +22,7 @@ pub mod scheduler;
 pub mod transformer;
 pub mod unet;
 pub mod vae;
+pub mod weight_plan;
 
 pub use config::{ImageEncoderConfig, SchedulerConfig, UnetConfig, VaeConfig};
 pub use image_encoder::SvdImageEncoder;

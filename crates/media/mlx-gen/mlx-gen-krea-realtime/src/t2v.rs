@@ -765,7 +765,19 @@ fn encode_prompt(
 ) -> Result<Array> {
     let tokenizer = load_tokenizer(root.join("tokenizer.json"), cfg.wan.text_len)?;
     materialize_and_release_phase(|| {
-        let mut w = Weights::from_file(root.join("t5_encoder.safetensors"))?;
+        let t5_path = root.join("t5_encoder.safetensors");
+        let cancel = CancelFlag::new();
+        let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        let _compiled_plan = mlx_gen::weight_plan::compile_mlx_component_source(
+            &crate::weight_plan::krea_realtime_text_encoder_plan(),
+            "text_encoder",
+            &mlx_gen::WeightsSource::File(t5_path.clone()),
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+        )?;
+        let mut w = Weights::from_file(t5_path)?;
         let enc = match te_quant {
             Some(q) => Umt5Encoder::from_weights_quantized(&mut w, &cfg.wan, q)?,
             None => Umt5Encoder::from_weights(&w, &cfg.wan)?,
@@ -798,9 +810,29 @@ pub fn materialize_and_release_phase(phase: impl FnOnce() -> Result<Array>) -> R
 fn open_transformer_weights(root: &Path) -> Result<Weights> {
     let dit_file = root.join(crate::convert::DIT_FILE);
     let transformer_dir = root.join("transformer");
+    let cancel = CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
     if dit_file.exists() {
+        let _compiled_plan = mlx_gen::weight_plan::compile_mlx_component_source(
+            &crate::weight_plan::krea_realtime_transformer_plan(),
+            "transformer",
+            &mlx_gen::WeightsSource::File(dit_file.clone()),
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+        )?;
         Weights::from_file(dit_file)
     } else if transformer_dir.is_dir() {
+        let _compiled_plan = mlx_gen::weight_plan::compile_mlx_component_source(
+            &crate::weight_plan::krea_realtime_transformer_plan(),
+            "transformer",
+            &mlx_gen::WeightsSource::Dir(transformer_dir.clone()),
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+        )?;
         Weights::from_dir(transformer_dir)
     } else {
         Err(Error::Msg(format!(
@@ -1076,8 +1108,26 @@ fn stage_components(
     crate::memory_strategy::calibration_fault(memory, MemoryPhase::Conditioning)?;
     on_progress(Progress::Loading(mlx_gen::LoadPhase::Renderer));
     let (transformer, adapter_reports) = load_transformer(root, cfg, adapters, quant)?;
-    let w = Weights::from_file(root.join("vae.safetensors"))?;
-    let vae = ProviderVae::from_weights(&w)?;
+    let vae_path = root.join("vae.safetensors");
+    let vae_plan = crate::weight_plan::krea_realtime_vae_plan();
+    let cancel = CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    let vae = mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &vae_plan,
+        "vae",
+        &mlx_gen::WeightsSource::File(vae_path.clone()),
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_file(&vae_path),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| ProviderVae::from_weights(&w),
+        |_compiled, vae| Ok(vae),
+        |vae, _receipt| Ok(vae),
+    )?;
     Ok((context, transformer, vae, adapter_reports))
 }
 

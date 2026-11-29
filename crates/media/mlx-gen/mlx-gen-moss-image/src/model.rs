@@ -216,6 +216,10 @@ fn route_for(variant: MossImageVariant) -> gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::moss_image_weight_plan(
+                    variant.provider_id(),
+                    is_base,
+                )),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {

@@ -68,39 +68,109 @@ pub(crate) fn load_t5_tokenizer_from_file(
 // load-time `quantize`, so the GPU quantize never waits on an unread `Load` either.
 
 pub fn load_clip_encoder(root: &Path) -> Result<ClipTextEncoder> {
-    load_clip_encoder_from(Weights::from_dir(root.join("text_encoder"))?)
+    load_clip_encoder_source(&WeightsSource::Dir(root.join("text_encoder")))
 }
 
 pub(crate) fn load_clip_encoder_from_file(path: &Path) -> Result<ClipTextEncoder> {
-    load_clip_encoder_from(Weights::from_file(path)?)
+    load_clip_encoder_source(&WeightsSource::File(path.to_path_buf()))
 }
 
-fn load_clip_encoder_from(w: Weights) -> Result<ClipTextEncoder> {
-    let encoder = ClipTextEncoder::from_weights(&w, "")?;
-    w.materialize_accessed()?;
-    Ok(encoder)
+fn load_clip_encoder_source(source: &WeightsSource) -> Result<ClipTextEncoder> {
+    let plan = crate::weight_plan::clip_plan();
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "text_encoder",
+        source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| match source {
+            WeightsSource::Dir(p) => Weights::from_dir(p),
+            WeightsSource::File(p) => Weights::from_file(p),
+        },
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let encoder = ClipTextEncoder::from_weights(&w, "")?;
+            w.materialize_accessed()?;
+            Ok(encoder)
+        },
+        |_compiled, encoder| Ok(encoder),
+        |encoder, _receipt| Ok(encoder),
+    )
 }
 
 pub fn load_t5_encoder(root: &Path) -> Result<T5TextEncoder> {
-    load_t5_encoder_from(Weights::from_dir(root.join("text_encoder_2"))?)
+    load_t5_encoder_source(&WeightsSource::Dir(root.join("text_encoder_2")))
 }
 
 pub(crate) fn load_t5_encoder_from_file(path: &Path) -> Result<T5TextEncoder> {
-    load_t5_encoder_from(Weights::from_file(path)?)
+    load_t5_encoder_source(&WeightsSource::File(path.to_path_buf()))
 }
 
-fn load_t5_encoder_from(w: Weights) -> Result<T5TextEncoder> {
-    let encoder = T5TextEncoder::from_weights(&w, "")?;
-    w.materialize_accessed()?;
-    Ok(encoder)
+fn load_t5_encoder_source(source: &WeightsSource) -> Result<T5TextEncoder> {
+    let plan = crate::weight_plan::t5_plan();
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "text_encoder_2",
+        source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| match source {
+            WeightsSource::Dir(p) => Weights::from_dir(p),
+            WeightsSource::File(p) => Weights::from_file(p),
+        },
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let encoder = T5TextEncoder::from_weights(&w, "")?;
+            w.materialize_accessed()?;
+            Ok(encoder)
+        },
+        |_compiled, encoder| Ok(encoder),
+        |encoder, _receipt| Ok(encoder),
+    )
 }
 
 pub fn load_transformer(root: &Path, variant: FluxVariant) -> Result<FluxTransformer> {
-    let w = Weights::from_dir(root.join("transformer"))?;
-    let transformer =
-        FluxTransformer::from_weights(&w, "", &FluxTransformerConfig::for_variant(variant))?;
-    w.materialize_accessed()?;
-    Ok(transformer)
+    let dir = root.join("transformer");
+    let source = WeightsSource::Dir(dir.clone());
+    let plan = crate::weight_plan::transformer_plan();
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "transformer",
+        &source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_dir(&dir),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let transformer = FluxTransformer::from_weights(
+                &w,
+                "",
+                &FluxTransformerConfig::for_variant(variant),
+            )?;
+            w.materialize_accessed()?;
+            Ok(transformer)
+        },
+        |_compiled, transformer| Ok(transformer),
+        |transformer, _receipt| Ok(transformer),
+    )
 }
 
 /// Load the FLUX.1 transformer from an already-admitted exact single-file source. Deferred block
@@ -114,21 +184,44 @@ pub(crate) fn load_transformer_from_file(
     path: &Path,
     variant: FluxVariant,
 ) -> Result<FluxTransformer> {
-    let w = Weights::from_file(path)?;
-    let transformer =
-        FluxTransformer::from_weights(&w, "", &FluxTransformerConfig::for_variant(variant))?;
-    let resident: Vec<(String, mlx_rs::Array)> = w
-        .accessed_entries()
-        .into_iter()
-        .filter(|(key, _)| {
-            !key.starts_with("transformer_blocks.")
-                && !key.starts_with("single_transformer_blocks.")
-        })
-        .collect();
-    let mut named: Vec<(&str, &mlx_rs::Array)> =
-        resident.iter().map(|(k, a)| (k.as_str(), a)).collect();
-    Weights::materialize_named(&mut named)?;
-    Ok(transformer)
+    let source = WeightsSource::File(path.to_path_buf());
+    let plan = crate::weight_plan::transformer_plan();
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "transformer",
+        &source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_file(path),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let transformer = FluxTransformer::from_weights(
+                &w,
+                "",
+                &FluxTransformerConfig::for_variant(variant),
+            )?;
+            let resident: Vec<(String, mlx_rs::Array)> = w
+                .accessed_entries()
+                .into_iter()
+                .filter(|(key, _)| {
+                    !key.starts_with("transformer_blocks.")
+                        && !key.starts_with("single_transformer_blocks.")
+                })
+                .collect();
+            let mut named: Vec<(&str, &mlx_rs::Array)> =
+                resident.iter().map(|(k, a)| (k.as_str(), a)).collect();
+            Weights::materialize_named(&mut named)?;
+            Ok(transformer)
+        },
+        |_compiled, transformer| Ok(transformer),
+        |transformer, _receipt| Ok(transformer),
+    )
 }
 
 /// Load the FLUX.1-dev base transformer + the Shakker Fun-Controlnet-Union control branch and assemble
@@ -142,16 +235,36 @@ pub fn load_control_transformer_dev(
     control: &WeightsSource,
 ) -> Result<FluxControlTransformer> {
     let base = load_transformer(root, FluxVariant::Dev)?;
-    let control_weights = match control {
-        WeightsSource::File(p) => Weights::from_file(p)?,
-        WeightsSource::Dir(p) => Weights::from_dir(p)?,
-    };
-    let branch = FluxControlNet::from_weights(
-        &control_weights,
-        "",
-        &FluxControlNetConfig::shakker_union_pro_2_0(),
+    let plan = crate::weight_plan::control_plan();
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    let branch = mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "control",
+        control,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| match control {
+            WeightsSource::File(p) => Weights::from_file(p),
+            WeightsSource::Dir(p) => Weights::from_dir(p),
+        },
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let branch = FluxControlNet::from_weights(
+                &w,
+                "",
+                &FluxControlNetConfig::shakker_union_pro_2_0(),
+            )?;
+            w.materialize_accessed()?;
+            Ok(branch)
+        },
+        |_compiled, branch| Ok(branch),
+        |branch, _receipt| Ok(branch),
     )?;
-    control_weights.materialize_accessed()?;
     Ok(FluxControlTransformer::new(base, branch))
 }
 
@@ -195,18 +308,43 @@ pub fn load_vae_from_weights(mut w: Weights) -> Result<Vae> {
 }
 
 pub fn load_vae(root: &Path) -> Result<Vae> {
-    load_vae_from_weights(Weights::from_dir(root.join("vae"))?)
+    load_vae_component_source(&WeightsSource::Dir(root.join("vae")))
 }
 
 pub(crate) fn load_vae_from_file(path: &Path) -> Result<Vae> {
-    load_vae_from_weights(Weights::from_file(path)?)
+    load_vae_component_source(&WeightsSource::File(path.to_path_buf()))
 }
 
 pub fn load_vae_from_source(source: &WeightsSource) -> Result<Vae> {
     match source {
         WeightsSource::Dir(root) => load_vae(root),
-        WeightsSource::File(path) => load_vae_from_weights(Weights::from_file(path)?),
+        WeightsSource::File(path) => load_vae_from_file(path),
     }
+}
+
+fn load_vae_component_source(source: &WeightsSource) -> Result<Vae> {
+    let plan = crate::weight_plan::vae_plan();
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "vae",
+        source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| match source {
+            WeightsSource::Dir(dir) => Weights::from_dir(dir),
+            WeightsSource::File(path) => Weights::from_file(path),
+        },
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| load_vae_from_weights(w),
+        |_compiled, vae| Ok(vae),
+        |vae, _receipt| Ok(vae),
+    )
 }
 
 // F-086: the diffusers→NHWC decoder/encoder key remaps were line-for-line duplicated in the Boogu

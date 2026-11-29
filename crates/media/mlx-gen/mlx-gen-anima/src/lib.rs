@@ -49,6 +49,7 @@ pub mod tokenizer;
 pub mod training;
 pub mod transformer;
 pub mod vae;
+pub mod weight_plan;
 
 pub use adapters::{apply_anima_adapters, AnimaAdapterHost};
 pub use conditioner::AnimaTextConditioner;

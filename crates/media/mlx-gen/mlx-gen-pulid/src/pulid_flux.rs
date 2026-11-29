@@ -138,6 +138,7 @@ pub(crate) fn route_pulid_flux() -> gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: true,
+                plan: Some(crate::weight_plan::pulid_weight_plan(MODEL_ID)),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {
@@ -186,6 +187,8 @@ pub(crate) fn route_pulid_flux() -> gen_core::RouteRecord {
 pub(crate) fn route_flux1_dev_pulid() -> gen_core::RouteRecord {
     let mut route = route_pulid_flux();
     route.route_id = "flux1_dev_pulid";
+    route.structure.weight_plan.plan =
+        Some(crate::weight_plan::pulid_weight_plan("flux1_dev_pulid"));
     route.bindings = gen_core::RouteBindings::feature_route(Some("flux1_dev"), descriptor)
         .with_render_plan(compile_plan);
     route
@@ -790,14 +793,36 @@ fn spec_path(src: &WeightsSource, what: &str) -> Result<PathBuf> {
 /// Load EVA weights (f32) from a converted safetensors (tools/convert_eva_clip.py output). Keys are
 /// bare mlx-names (no prefix).
 fn load_eva(path: &Path) -> Result<EvaVisionTransformer> {
-    let mut w = Weights::from_file(path)?;
-    w.cast_all(Dtype::Float32)?;
-    let eva = EvaVisionTransformer::from_weights(&w, "", EvaConfig::default())?;
-    // Materialize at load (after the f32 cast): left lazy, the first identity encode's command
-    // buffers wait on the safetensors reads — past the GPU watchdog on a cold page cache (sc-24245;
-    // see `mlx_gen_qwen_image::loader::load_transformer_with`).
-    w.materialize_accessed()?;
-    Ok(eva)
+    let plan = crate::weight_plan::pulid_eva_plan();
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "eva_clip",
+        &WeightsSource::File(path.to_path_buf()),
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| {
+            let mut w = Weights::from_file(path)?;
+            w.cast_all(Dtype::Float32)?;
+            Ok(w)
+        },
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let eva = EvaVisionTransformer::from_weights(&w, "", EvaConfig::default())?;
+            // Materialize at load (after the f32 cast): left lazy, the first identity encode's command
+            // buffers wait on the safetensors reads — past the GPU watchdog on a cold page cache (sc-24245;
+            // see `mlx_gen_qwen_image::loader::load_transformer_with`).
+            w.materialize_accessed()?;
+            Ok(eva)
+        },
+        |_compiled, eva| Ok(eva),
+        |eva, _receipt| Ok(eva),
+    )
 }
 
 /// Registered loader for the `pulid_flux` target. Every identity sub-model path is **required** and
@@ -858,11 +883,32 @@ pub fn load_pulid_flux(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
     )?;
 
     // PuLID encoder + CA weights, cast f32 (conditioning path).
-    let mut pulid = Weights::from_file(encoder_path)?;
-    pulid.cast_all(Dtype::Float32)?;
-    // Materialize at load, as `load_eva` does (sc-24245). The whole map is the IDFormer + the CA
-    // modules, all read per generate, so it is materialized entire.
-    pulid.materialize()?;
+    let pulid_plan = crate::weight_plan::pulid_encoder_plan();
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    let pulid = mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &pulid_plan,
+        "pulid_encoder",
+        &WeightsSource::File(encoder_path.clone()),
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| {
+            let mut pulid = Weights::from_file(&encoder_path)?;
+            pulid.cast_all(Dtype::Float32)?;
+            // Materialize at load, as `load_eva` does (sc-24245). The whole map is the IDFormer + the CA
+            // modules, all read per generate, so it is materialized entire.
+            pulid.materialize()?;
+            Ok(pulid)
+        },
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |w, _receipt| Ok(w),
+    )?;
     identity_inventory.ensure_unchanged()?;
 
     // EVA-CLIP tower (f32).

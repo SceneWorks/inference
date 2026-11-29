@@ -65,6 +65,7 @@ pub mod text_encoder;
 pub mod training;
 pub mod transformer;
 pub mod vae;
+pub mod weight_plan;
 
 pub use block_stream::{
     block_stream_diagnostics, reset_block_stream_diagnostics, BlockStreamDiagnostics,

@@ -56,10 +56,29 @@ pub fn load_t5_encoder_streamed(root: &Path, streamed: bool) -> Result<T5TextEnc
     // Chroma diffusers layout: T5 is `text_encoder/` (FLUX puts it in `text_encoder_2/`).
     let component = root.join("text_encoder");
     let group_size = packed_group_size(&component, "T5")?;
-    let w = Weights::from_dir(component)?;
-    let encoder = T5TextEncoder::from_weights_with_group_size(&w, "", group_size)?;
-    materialize_resident(&w, streamed.then_some(&["encoder.block."][..]))?;
-    Ok(encoder)
+    let plan = crate::weight_plan::chroma_text_encoder_plan();
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "text_encoder",
+        &mlx_gen::WeightsSource::Dir(component.clone()),
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_dir(&component),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let encoder = T5TextEncoder::from_weights_with_group_size(&w, "", group_size)?;
+            materialize_resident(&w, streamed.then_some(&["encoder.block."][..]))?;
+            Ok(encoder)
+        },
+        |_compiled, encoder| Ok(encoder),
+        |encoder, _receipt| Ok(encoder),
+    )
 }
 
 /// Materialize every tensor the build accessed, or — for a streamed load — every accessed tensor
@@ -132,11 +151,31 @@ pub fn load_transformer_streamed(
     cfg: ChromaTransformerConfig,
     streamed: bool,
 ) -> Result<ChromaTransformer> {
-    let w = Weights::from_dir(root.join("transformer"))?;
-    let transformer = ChromaTransformer::from_weights_ref(&w, cfg)?;
-    materialize_resident(
-        &w,
-        streamed.then_some(&["transformer_blocks.", "single_transformer_blocks."][..]),
-    )?;
-    Ok(transformer)
+    let component = root.join("transformer");
+    let plan = crate::weight_plan::chroma_transformer_plan();
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "transformer",
+        &mlx_gen::WeightsSource::Dir(component.clone()),
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_dir(&component),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let transformer = ChromaTransformer::from_weights_ref(&w, cfg)?;
+            materialize_resident(
+                &w,
+                streamed.then_some(&["transformer_blocks.", "single_transformer_blocks."][..]),
+            )?;
+            Ok(transformer)
+        },
+        |_compiled, transformer| Ok(transformer),
+        |transformer, _receipt| Ok(transformer),
+    )
 }

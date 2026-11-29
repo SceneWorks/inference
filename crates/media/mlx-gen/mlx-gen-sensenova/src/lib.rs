@@ -50,6 +50,7 @@ pub mod runtime;
 pub mod t2i;
 pub mod text;
 pub mod vision;
+pub mod weight_plan;
 
 pub use config::{NeoChatConfig, NeoLlmConfig, NeoVisionConfig};
 pub use convert::{prequantize_fast_turnkey, prequantize_turnkey};

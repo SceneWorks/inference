@@ -23,6 +23,7 @@ pub mod text_encoder;
 pub mod tokenizer;
 pub mod transformer;
 pub mod vae;
+pub mod weight_plan;
 
 pub use config::{MochiConfig, MochiSplitModel, MochiVaeConfig};
 pub use convert::{

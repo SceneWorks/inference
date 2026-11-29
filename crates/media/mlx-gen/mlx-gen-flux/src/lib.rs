@@ -21,6 +21,7 @@ pub mod pipeline;
 pub mod preview;
 pub mod text_encoder;
 pub mod transformer;
+pub mod weight_plan;
 
 pub use adapters::apply_flux_adapters;
 pub use config::{

@@ -160,6 +160,7 @@ pub(crate) fn route_base() -> mlx_gen::gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::sana_weight_plan()),
                 ..Default::default()
             },
             output: mlx_gen::gen_core::OutputSurface {

@@ -290,6 +290,10 @@ impl Sd3Variant {
                     requires_control_overlay: false,
                     requires_ip_adapter_overlay: false,
                     requires_identity_overlay: false,
+                    plan: Some(crate::weight_plan::sd3_weight_plan(
+                        self.id(),
+                        self.arch().num_layers,
+                    )),
                     ..Default::default()
                 },
                 output: mlx_gen::gen_core::OutputSurface {

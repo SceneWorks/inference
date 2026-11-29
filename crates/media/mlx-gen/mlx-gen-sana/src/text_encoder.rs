@@ -70,10 +70,35 @@ impl SanaTextEncoder {
     /// `<dir>/tokenizer.json`) and build the SANA text encoder.
     pub fn from_snapshot(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref();
-        let w = mlx_gen::weights::Weights::from_file(dir.join("gemma-2-2b-it.safetensors"))?;
-        let gemma = Gemma2::from_weights(&w, "model.", &Gemma2Config::gemma_2_2b())?;
-        // Materialize at load (sc-24245; see `crate::model::load_heavy`).
-        w.materialize_accessed()?;
+        let file = dir.join("gemma-2-2b-it.safetensors");
+        let source = mlx_gen::WeightsSource::File(file.clone());
+        let plan = mlx_gen::gen_core::weight_plan::WeightPlan::new(
+            "sana_text_encoder_mlx",
+            vec![crate::weight_plan::sana_text_encoder_component_plan()],
+        );
+        let cancel = mlx_gen::CancelFlag::new();
+        let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        let gemma = mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+            &plan,
+            "text_encoder",
+            &source,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| mlx_gen::weights::Weights::from_file(&file),
+            |_compiled, w| Ok(w),
+            |_compiled, w| Ok(w),
+            |_compiled, w| Ok(w),
+            |_compiled, w| {
+                let gemma = Gemma2::from_weights(&w, "model.", &Gemma2Config::gemma_2_2b())?;
+                // Materialize at load (sc-24245; see `crate::model::load_heavy`).
+                w.materialize_accessed()?;
+                Ok(gemma)
+            },
+            |_compiled, gemma| Ok(gemma),
+            |gemma, _receipt| Ok(gemma),
+        )?;
         Self::new(gemma, dir.join("tokenizer.json"))
     }
 
