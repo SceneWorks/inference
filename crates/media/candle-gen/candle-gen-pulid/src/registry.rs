@@ -96,6 +96,7 @@ pub(crate) fn route_pulid_flux() -> RouteRecord {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[],
                 requires_identity_overlay: true,
+                plan: Some(crate::weight_plan::pulid_weight_plan()),
                 ..Default::default()
             },
             ..Default::default()

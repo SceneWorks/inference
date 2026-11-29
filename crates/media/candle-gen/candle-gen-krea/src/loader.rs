@@ -225,46 +225,75 @@ impl Weights {
         external_cache_root: Option<&Path>,
         cancel: Option<&candle_gen::gen_core::CancelFlag>,
     ) -> Result<Self> {
-        let files = candle_gen::sorted_safetensors(dir, "krea")
-            .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
-        let packed = read_packed_config(dir)?;
-        let (st, sidecars) = match packed {
-            Some(cfg) => {
-                let (st, sidecars) = match (external_cache_root, cancel) {
-                    (Some(root), None) => {
-                        PackedWeightSidecars::open_and_prepare_with_external_cache_root(
-                            &files, dir, cfg, device, root,
-                        )
+        let plan = crate::weight_plan::component_load_plan();
+        let source = candle_gen::gen_core::WeightsSource::Dir(dir.to_path_buf());
+        let default_cancel = candle_gen::gen_core::CancelFlag::default();
+        let active_cancel = cancel.unwrap_or(&default_cancel);
+        let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        let (weights, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &plan,
+            "transformer",
+            &source,
+            None,
+            None,
+            active_cancel,
+            &mut hooks,
+            |_compiled| -> candle_gen::Result<_> {
+                let files = candle_gen::sorted_safetensors(dir, "krea")?;
+                let packed = read_packed_config(dir)?;
+                let (st, sidecars) = match packed {
+                    Some(cfg) => {
+                        let (st, sidecars) = match (external_cache_root, cancel) {
+                            (Some(root), None) => {
+                                PackedWeightSidecars::open_and_prepare_with_external_cache_root(
+                                    &files, dir, cfg, device, root,
+                                )
+                            }
+                            (None, Some(cancel)) => {
+                                PackedWeightSidecars::open_and_prepare_cancelable(
+                                    &files, dir, cfg, device, cancel,
+                                )
+                            }
+                            (None, None) => {
+                                PackedWeightSidecars::open_and_prepare(&files, dir, cfg, device)
+                            }
+                            (Some(_), Some(_)) => {
+                                unreachable!("no public API combines these policies")
+                            }
+                        }?;
+                        (st, Some(sidecars))
                     }
-                    (None, Some(cancel)) => PackedWeightSidecars::open_and_prepare_cancelable(
-                        &files, dir, cfg, device, cancel,
-                    ),
-                    (None, None) => {
-                        PackedWeightSidecars::open_and_prepare(&files, dir, cfg, device)
-                    }
-                    (Some(_), Some(_)) => unreachable!("no public API combines these policies"),
-                }?;
-                (st, Some(sidecars))
-            }
-            None => (candle_gen::mmap_safetensors_multi(&files)?, None),
-        };
-        let (st, logical) = LogicalWeightReader::from_snapshot(st, &files, device)?;
-        Ok(Self {
-            st,
-            pinned_source: None,
-            device: device.clone(),
-            dtype,
-            overlay: HashMap::new(),
-            packed,
-            sidecars,
-            native_keys: false,
-            native_prefix: String::new(),
-            convrot: false,
-            plain_int8: false,
-            native_nvfp4: false,
-            logical,
-            w4a8: None,
-        })
+                    None => (candle_gen::mmap_safetensors_multi(&files)?, None),
+                };
+                let (st, logical) = LogicalWeightReader::from_snapshot(st, &files, device)?;
+                Ok((st, packed, sidecars, logical))
+            },
+            |_compiled, state| Ok(state),
+            |_compiled, state| Ok(state),
+            |_compiled, state| Ok(state),
+            |_compiled, (st, packed, sidecars, logical)| {
+                Ok(Self {
+                    st,
+                    pinned_source: None,
+                    device: device.clone(),
+                    dtype,
+                    overlay: HashMap::new(),
+                    packed,
+                    sidecars,
+                    native_keys: false,
+                    native_prefix: String::new(),
+                    convrot: false,
+                    plain_int8: false,
+                    native_nvfp4: false,
+                    logical,
+                    w4a8: None,
+                })
+            },
+            |_compiled, weights| Ok(weights),
+            |weights, receipt| Ok((weights, receipt)),
+        )
+        .map_err(|e| Error::Msg(e.to_string()))?;
+        Ok(weights)
     }
 
     /// Open a diffusers-keyed component file, including its encoded projections. Native-mmdit
@@ -272,28 +301,50 @@ impl Weights {
     pub fn from_file(path: &Path, device: &Device, dtype: DType) -> Result<Self> {
         let pinned_source = candle_gen::gen_core::PinnedWeightsFile::pin(path)
             .map_err(|error| Error::Msg(error.to_string()))?;
-        let st = candle_gen::mmap_safetensors(pinned_source.loader_path())?;
-        let (st, logical) = LogicalWeightReader::from_snapshot(
-            st,
-            &[pinned_source.loader_path().to_owned()],
-            device,
-        )?;
-        Ok(Self {
-            st,
-            pinned_source: Some(pinned_source),
-            device: device.clone(),
-            dtype,
-            overlay: HashMap::new(),
-            packed: None,
-            sidecars: None,
-            native_keys: false,
-            native_prefix: String::new(),
-            convrot: false,
-            plain_int8: false,
-            native_nvfp4: false,
-            logical,
-            w4a8: None,
-        })
+        let loader_path = pinned_source.loader_path().to_path_buf();
+        let plan = crate::weight_plan::component_load_plan();
+        let source = candle_gen::gen_core::WeightsSource::File(loader_path.clone());
+        let cancel = candle_gen::gen_core::CancelFlag::default();
+        let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        let (weights, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &plan,
+            "transformer",
+            &source,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| -> candle_gen::Result<_> {
+                let st = candle_gen::mmap_safetensors(&loader_path)?;
+                let (st, logical) = LogicalWeightReader::from_snapshot(st, &[loader_path], device)?;
+                Ok((st, logical))
+            },
+            |_compiled, state| Ok(state),
+            |_compiled, state| Ok(state),
+            |_compiled, state| Ok(state),
+            |_compiled, (st, logical)| {
+                Ok(Self {
+                    st,
+                    pinned_source: Some(pinned_source),
+                    device: device.clone(),
+                    dtype,
+                    overlay: HashMap::new(),
+                    packed: None,
+                    sidecars: None,
+                    native_keys: false,
+                    native_prefix: String::new(),
+                    convrot: false,
+                    plain_int8: false,
+                    native_nvfp4: false,
+                    logical,
+                    w4a8: None,
+                })
+            },
+            |_compiled, weights| Ok(weights),
+            |weights, receipt| Ok((weights, receipt)),
+        )
+        .map_err(|e| Error::Msg(e.to_string()))?;
+        Ok(weights)
     }
 
     /// mmap a **single-file INT8-ConvRot checkpoint** (sc-9300) — the ComfyUI-exported, native-mmdit-keyed
@@ -2686,23 +2737,29 @@ mod tests {
         map.insert("attn.to_q.scales".into(), s);
         map.insert("attn.to_q.biases".into(), b);
         let tmp = tempfile::tempdir().unwrap();
-        // Through the packed seam: preparation refuses the both-forms projection.
+        // Through the packed seam: header-only WeightPlan compilation refuses the both-forms
+        // projection before sidecar preparation or mmap.
         let packed = tmp.path().join("packed");
         write_component(&packed, map.clone(), true);
         let err = Weights::from_dir(&packed, &dev, DType::F32)
             .err()
             .expect("both forms refused at open")
             .to_string();
-        assert!(err.contains("never both"), "{err}");
-        // Without a packed marker the detect itself refuses.
+        assert!(
+            err.contains("never both") || err.contains("malformed packed surface"),
+            "{err}"
+        );
+        // Without a packed marker: header-only WeightPlan compilation also refuses before mmap.
         let dense = tmp.path().join("dense");
         write_component(&dense, map, false);
-        let w = Weights::from_dir(&dense, &dev, DType::F32)?;
-        let err = linear_detect(&w, "attn.to_q", false)
+        let err = Weights::from_dir(&dense, &dev, DType::F32)
             .err()
-            .expect("both forms refused")
+            .expect("both forms refused at open even without packed marker")
             .to_string();
-        assert!(err.contains("never both"), "{err}");
+        assert!(
+            err.contains("never both") || err.contains("malformed packed surface"),
+            "{err}"
+        );
         Ok(())
     }
 

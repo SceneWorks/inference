@@ -60,6 +60,7 @@ mod runtime;
 mod t2i;
 mod text;
 mod vision;
+pub mod weight_plan;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -197,6 +198,7 @@ pub(crate) fn route_for(id: &'static str) -> gen_core::RouteRecord {
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[Quant::Q4, Quant::Q8],
+                plan: Some(weight_plan::sensenova_weight_plan(id)),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {
@@ -655,9 +657,24 @@ fn backbone_files(root: &Path) -> Result<Vec<PathBuf>> {
 fn backbone_vb(root: &Path, device: &Device) -> Result<VarBuilder<'static>> {
     let files = backbone_files(root)?;
     let dtype = crate::quant::store_dtype_for(checkpoint_dtype(&files));
-    // Shared audited unsafe-mmap surface (sc-8999 / F-019). The distill-LoRA exclusion filter above
-    // is a genuine per-site variation, so the read_dir/sort stays local; only the mmap is shared.
-    candle_gen::mmap_var_builder(&files, dtype, device)
+    let source = WeightsSource::Dir(root.to_path_buf());
+    let (_receipt, vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+        &crate::weight_plan::sensenova_weight_plan("sensenova_backbone_candle"),
+        "backbone",
+        &source,
+        None,
+        None,
+        &CancelFlag::new(),
+        &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+        |_compiled| candle_gen::mmap_var_builder(&files, dtype, device),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |v, receipt| Ok((receipt, v)),
+    )?;
+    Ok(vb)
 }
 
 /// The dtype the checkpoint stores its weights in, probed from one small always-dense tensor.

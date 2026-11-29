@@ -2302,3 +2302,51 @@ fn cuda_feature_forwarding_covers_every_cuda_gated_catalog_registration() {
         "candle-gen-catalog's metal feature must forward candle-gen-minimax-h3/metal"
     );
 }
+
+/// Every active Candle `RouteRecord` in both `provider_registry()` and
+/// `cuda_descriptor_provider_registry()` attaches a declarative [`WeightPlan`] (`SW-6993`,
+/// `REG-1`, `WGT-1`) that validates cleanly and passes `route_record_conformance_errors`.
+#[test]
+fn candle_catalog_routes_attach_valid_declarative_weight_plans() {
+    let owned_by_sw_6995 = ["bernini", "bernini_renderer"];
+    for (label, registry) in [
+        ("provider_registry", super::provider_registry().unwrap()),
+        (
+            "cuda_descriptor_provider_registry",
+            super::cuda_descriptor_provider_registry().unwrap(),
+        ),
+    ] {
+        let conformance_errors = registry.route_conformance_errors();
+        assert!(
+            conformance_errors.is_empty(),
+            "{label} route_record_conformance_errors not empty: {conformance_errors:#?}"
+        );
+        let mut missing = Vec::new();
+        for route in registry.route_records() {
+            if owned_by_sw_6995.contains(&route.route_id) {
+                continue;
+            }
+            match route.structure.weight_plan.plan.as_ref() {
+                Some(plan) => {
+                    plan.validate_definition().unwrap_or_else(|e| {
+                        panic!(
+                            "{label} route `{}` weight plan invalid: {e}",
+                            route.route_id
+                        )
+                    });
+                    candle_gen::gen_core::verify_route_conformance(route).unwrap_or_else(|e| {
+                        panic!(
+                            "{label} route `{}` failed route conformance: {e}",
+                            route.route_id
+                        )
+                    });
+                }
+                None => missing.push(route.route_id),
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "{label} has Candle routes without declarative WeightPlan: {missing:?}"
+        );
+    }
+}

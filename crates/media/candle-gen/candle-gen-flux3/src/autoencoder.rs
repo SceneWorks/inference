@@ -528,9 +528,31 @@ impl Flux3AutoEncoder {
                 path.display()
             )));
         }
-        let vb = candle_gen::mmap_var_builder(&[path.to_path_buf()], DType::F32, device)
-            .map_err(|e| Error::Msg(format!("flux3: loading {}: {e}", path.display())))?;
-        Self::from_var_builder(&vb, device)
+        let plan = crate::weight_plan::autoencoder_load_plan();
+        let source = candle_gen::gen_core::WeightsSource::File(path.to_path_buf());
+        let cancel = candle_gen::gen_core::CancelFlag::default();
+        let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        let (ae, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &plan,
+            "autoencoder",
+            &source,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| candle_gen::mmap_var_builder(&[path.to_path_buf()], DType::F32, device),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| {
+                Self::from_var_builder(&vb, device)
+                    .map_err(|e| candle_gen::CandleError::Msg(e.to_string()))
+            },
+            |_compiled, ae| Ok(ae),
+            |ae, receipt| Ok((ae, receipt)),
+        )
+        .map_err(|e| Error::Msg(format!("flux3: loading {}: {e}", path.display())))?;
+        Ok(ae)
     }
 
     /// [`Self::load`] over an already-mapped checkpoint.

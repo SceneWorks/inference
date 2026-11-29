@@ -93,23 +93,46 @@ impl SourceWeights {
         dtype: candle_gen::candle_core::DType,
         targets: impl Fn(&str) -> Vec<String>,
     ) -> CResult<Self> {
-        let source = candle_gen::Weights::from_file(path, device, dtype)?;
-        let mut physical = HashMap::new();
-        for key in source.keys().filter(|k| !source.is_checkpoint_companion(k)) {
-            for target in targets(key) {
-                if physical.insert(target.clone(), key.clone()).is_some() {
-                    return Err(CandleError::Msg(format!(
-                        "duplicate converted SeedVR2 key {target}"
-                    )));
+        let plan = crate::weight_plan::single_file_load_plan();
+        let src = candle_gen::gen_core::WeightsSource::File(path.to_path_buf());
+        let cancel = candle_gen::gen_core::CancelFlag::default();
+        let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        let (out, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &plan,
+            "transformer",
+            &src,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| candle_gen::Weights::from_file(path, device, dtype),
+            |_compiled, source| {
+                let mut physical = HashMap::new();
+                for key in source.keys().filter(|k| !source.is_checkpoint_companion(k)) {
+                    for target in targets(key) {
+                        if physical.insert(target.clone(), key.clone()).is_some() {
+                            return Err(CandleError::Msg(format!(
+                                "duplicate converted SeedVR2 key {target}"
+                            )));
+                        }
+                    }
                 }
-            }
-        }
-        Ok(Self {
-            source,
-            physical,
-            dtype,
-            layers: Default::default(),
-        })
+                Ok((source, physical))
+            },
+            |_compiled, state| Ok(state),
+            |_compiled, state| Ok(state),
+            |_compiled, (source, physical)| {
+                Ok(Self {
+                    source,
+                    physical,
+                    dtype,
+                    layers: Default::default(),
+                })
+            },
+            |_compiled, out| Ok(out),
+            |out, receipt| Ok((out, receipt)),
+        )?;
+        Ok(out)
     }
     fn key(&self, key: &str) -> CResult<&str> {
         self.physical

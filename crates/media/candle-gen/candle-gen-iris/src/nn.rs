@@ -175,8 +175,29 @@ impl Checkpoint {
             .filter_map(|(k, shape)| k.strip_prefix(prefix).map(|k| (k.to_owned(), shape)))
             .collect();
         let files = [file.to_owned()];
-        let mapped = candle_gen::mmap_safetensors(file)?;
-        let vb = candle_gen::loader::MappedWeights::new(mapped, &files, device)?;
+        let source = candle_gen::gen_core::WeightsSource::File(file.to_path_buf());
+        let plan = crate::weight_plan::iris_backbone_only_weight_plan("iris_3b_backbone_candle");
+        let (_receipt, vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &plan,
+            "transformer",
+            &source,
+            None,
+            None,
+            &candle_gen::gen_core::CancelFlag::new(),
+            &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+            |_compiled| {
+                let mapped = candle_gen::mmap_safetensors(file)?;
+                Ok(candle_gen::loader::MappedWeights::new(
+                    mapped, &files, device,
+                )?)
+            },
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |v, receipt| Ok((receipt, v)),
+        )?;
         let mut keys: BTreeSet<_> = shapes.keys().cloned().collect();
         if let candle_gen::loader::MappedWeights::Checkpoint(src) = &vb {
             for c in &src.reader().plan().companions {

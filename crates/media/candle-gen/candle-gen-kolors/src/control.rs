@@ -366,7 +366,26 @@ impl KolorsControl {
 
         // Kolors ControlNet (a diffusers SDXL-family `ControlNetModel`) + its OWN `encoder_hid_proj`.
         let cn_file = resolve_controlnet_file(&paths.controlnet)?;
-        let cn_vb = candle_gen::mmap_var_builder(&[cn_file], DTYPE, device)?;
+        let cn_plan = crate::weight_plan::controlnet_load_plan();
+        let cn_src = candle_gen::gen_core::WeightsSource::File(cn_file.clone());
+        let cancel = candle_gen::gen_core::CancelFlag::default();
+        let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        let (cn_vb, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &cn_plan,
+            "controlnet",
+            &cn_src,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| candle_gen::mmap_var_builder(&[cn_file], DTYPE, device),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |vb, receipt| Ok((vb, receipt)),
+        )?;
         let cn_encoder_hid_proj = nn::linear(
             CONTEXT_DIM,
             CROSS_ATTENTION_DIM,

@@ -46,6 +46,7 @@ pub mod loader;
 pub mod memory_strategy;
 pub mod nn;
 pub mod pipeline;
+pub mod weight_plan;
 // Per-step latent previews (epic 16948, sc-16953). Anima carries no fit of its own: it reuses the
 // `candle-gen-qwen-image` QwenVae constants unchanged, because its VAE tensors are bit-identical to
 // the file that fit was measured against. This module owns only the 5-D Cosmos → `[1, C, h, w]`
@@ -197,6 +198,10 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::anima_weight_plan(&format!(
+                    "{}_candle",
+                    variant.id()
+                ))),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {

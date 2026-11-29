@@ -496,17 +496,50 @@ impl SanaPipeline {
     /// the fp32 (non-`fp16`) safetensors and tolerates both single-file and sharded checkpoints, so the
     /// raw diffusers tree loads without a curated allow-list.
     pub fn from_diffusers_snapshot(root: &Path, device: &Device) -> Result<Self> {
-        let trunk_files = resolve_component_files(&root.join("transformer"))?;
-        let trunk_w = Weights::from_files(&trunk_files, device, DType::F32)?;
+        let trunk_dir = root.join("transformer");
+        let trunk_files = resolve_component_files(&trunk_dir)?;
+        let trunk_source = candle_gen::gen_core::WeightsSource::Dir(trunk_dir.clone());
+        let (_trunk_receipt, trunk_w) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &crate::weight_plan::transformer_load_plan(),
+            "transformer",
+            &trunk_source,
+            None,
+            None,
+            &CancelFlag::new(),
+            &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+            |_compiled| Weights::from_files(&trunk_files, device, DType::F32),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |v, receipt| Ok((receipt, v)),
+        )?;
         let trunk = SanaTransformer::from_weights(
             &trunk_w,
-            SanaTransformerConfig::sana_1600m()
-                .with_stored_widths_from(&root.join("transformer"))?,
+            SanaTransformerConfig::sana_1600m().with_stored_widths_from(&trunk_dir)?,
         )?;
 
         let dcfg = DcAeConfig::sana_f32c32();
-        let vae_files = resolve_component_files(&root.join("vae"))?;
-        let vae_w = Weights::from_files(&vae_files, device, DType::F32)?;
+        let vae_dir = root.join("vae");
+        let vae_files = resolve_component_files(&vae_dir)?;
+        let vae_source = candle_gen::gen_core::WeightsSource::Dir(vae_dir);
+        let (_vae_receipt, vae_w) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &crate::weight_plan::vae_load_plan(),
+            "vae",
+            &vae_source,
+            None,
+            None,
+            &CancelFlag::new(),
+            &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+            |_compiled| Weights::from_files(&vae_files, device, DType::F32),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |v, receipt| Ok((receipt, v)),
+        )?;
         let encoder = DcAeEncoder::from_weights(&vae_w, &dcfg)?;
         let decoder = DcAeDecoder::from_weights(&vae_w, dcfg.clone())?;
 
@@ -1259,16 +1292,50 @@ impl SanaSprintPipeline {
     /// the transformer loads the Sprint config (so the guidance embedder + qk-norm weights are
     /// required). Everything runs f32.
     pub fn from_diffusers_snapshot(root: &Path, device: &Device) -> Result<Self> {
-        let trunk_cfg = SanaTransformerConfig::sana_sprint_1600m()
-            .with_stored_widths_from(&root.join("transformer"))?;
+        let trunk_dir = root.join("transformer");
+        let trunk_cfg =
+            SanaTransformerConfig::sana_sprint_1600m().with_stored_widths_from(&trunk_dir)?;
         let guidance_embeds_scale = trunk_cfg.guidance_embeds_scale;
-        let trunk_files = resolve_component_files(&root.join("transformer"))?;
-        let trunk_w = Weights::from_files(&trunk_files, device, DType::F32)?;
+        let trunk_files = resolve_component_files(&trunk_dir)?;
+        let trunk_source = candle_gen::gen_core::WeightsSource::Dir(trunk_dir);
+        let (_trunk_receipt, trunk_w) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &crate::weight_plan::transformer_load_plan(),
+            "transformer",
+            &trunk_source,
+            None,
+            None,
+            &CancelFlag::new(),
+            &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+            |_compiled| Weights::from_files(&trunk_files, device, DType::F32),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |v, receipt| Ok((receipt, v)),
+        )?;
         let trunk = SanaTransformer::from_weights(&trunk_w, trunk_cfg)?;
 
         let dcfg = DcAeConfig::sana_f32c32();
-        let vae_files = resolve_component_files(&root.join("vae"))?;
-        let vae_w = Weights::from_files(&vae_files, device, DType::F32)?;
+        let vae_dir = root.join("vae");
+        let vae_files = resolve_component_files(&vae_dir)?;
+        let vae_source = candle_gen::gen_core::WeightsSource::Dir(vae_dir);
+        let (_vae_receipt, vae_w) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &crate::weight_plan::vae_load_plan(),
+            "vae",
+            &vae_source,
+            None,
+            None,
+            &CancelFlag::new(),
+            &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+            |_compiled| Weights::from_files(&vae_files, device, DType::F32),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |v, receipt| Ok((receipt, v)),
+        )?;
         let encoder = DcAeEncoder::from_weights(&vae_w, &dcfg)?;
         let decoder = DcAeDecoder::from_weights(&vae_w, dcfg.clone())?;
 

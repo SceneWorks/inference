@@ -78,6 +78,7 @@ pub mod vae;
 pub mod vision;
 pub mod vision_language;
 pub mod vl_tokenizer;
+pub mod weight_plan;
 
 pub const TOKENIZER_CONTRACT: gen_core::EncoderTokenizerContract =
     gen_core::EncoderTokenizerContract {
@@ -459,12 +460,34 @@ impl Pipeline {
 
     fn load_text_encoder(&self) -> CResult<QwenTextEncoder> {
         self.text_encoder_source.read_unchanged(|source| {
-            let files = match source {
-                WeightsSource::Dir(path) => candle_gen::sorted_safetensors(path, "qwen-image")?,
-                WeightsSource::File(path) => vec![path.clone()],
-            };
-            let vb = candle_gen::mmap_var_builder(&files, ENC_DTYPE, &self.device)?;
-            Ok(QwenTextEncoder::new(&self.te_cfg, vb)?)
+            let plan = crate::weight_plan::text_encoder_load_plan();
+            let cancel = gen_core::CancelFlag::default();
+            let mut hooks = gen_core::weight_plan::NoopLifecycleHooks;
+            let (te, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+                &plan,
+                "text_encoder",
+                source,
+                None,
+                None,
+                &cancel,
+                &mut hooks,
+                |_compiled| {
+                    let files = match source {
+                        WeightsSource::Dir(path) => {
+                            candle_gen::sorted_safetensors(path, "qwen-image")?
+                        }
+                        WeightsSource::File(path) => vec![path.clone()],
+                    };
+                    candle_gen::mmap_var_builder(&files, ENC_DTYPE, &self.device)
+                },
+                |_compiled, vb| Ok(vb),
+                |_compiled, vb| Ok(vb),
+                |_compiled, vb| Ok(vb),
+                |_compiled, vb| Ok(QwenTextEncoder::new(&self.te_cfg, vb)?),
+                |_compiled, te| Ok(te),
+                |te, receipt| Ok((te, receipt)),
+            )?;
+            Ok(te)
         })
     }
 
@@ -900,17 +923,57 @@ impl Pipeline {
     /// Load ONLY the VAE for the sequential path (sc-10867). Small relative to the DiT, so it stays
     /// co-resident with the DiT through decode (splitting them further buys ~nothing).
     fn load_vae_seq(&self) -> CResult<QwenVae> {
+        let plan = crate::weight_plan::vae_load_plan();
+        let cancel = gen_core::CancelFlag::default();
+        let mut hooks = gen_core::weight_plan::NoopLifecycleHooks;
         match &self.comfyui_vae {
             Some(vae_file) => vae_file.read_unchanged(|path| {
-                let vae_vb =
-                    candle_gen::comfyui_vae::wan_vae_var_builder(path, ENC_DTYPE, &self.device)?;
-                let vae = QwenVae::new(vae_vb)?;
-                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                let source = WeightsSource::File(path.to_path_buf());
+                let (vae, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+                    &plan,
+                    "vae",
+                    &source,
+                    None,
+                    None,
+                    &cancel,
+                    &mut hooks,
+                    |_compiled| {
+                        candle_gen::comfyui_vae::wan_vae_var_builder(path, ENC_DTYPE, &self.device)
+                    },
+                    |_compiled, vb| Ok(vb),
+                    |_compiled, vb| Ok(vb),
+                    |_compiled, vb| Ok(vb),
+                    |_compiled, vae_vb| Ok(QwenVae::new(vae_vb)?),
+                    |_compiled, vae| {
+                        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                        )?;
+                        Ok(vae)
+                    },
+                    |vae, receipt| Ok((vae, receipt)),
                 )?;
                 Ok(vae)
             }),
-            None => Ok(QwenVae::new(self.component_vb("vae", ENC_DTYPE)?)?),
+            None => {
+                let source = WeightsSource::Dir(self.root.join("vae"));
+                let (vae, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+                    &plan,
+                    "vae",
+                    &source,
+                    None,
+                    None,
+                    &cancel,
+                    &mut hooks,
+                    |_compiled| self.component_vb("vae", ENC_DTYPE),
+                    |_compiled, vb| Ok(vb),
+                    |_compiled, vb| Ok(vb),
+                    |_compiled, vb| Ok(vb),
+                    |_compiled, vb| Ok(QwenVae::new(vb)?),
+                    |_compiled, vae| Ok(vae),
+                    |vae, receipt| Ok((vae, receipt)),
+                )?;
+                Ok(vae)
+            }
         }
     }
 
@@ -1517,6 +1580,7 @@ pub(crate) fn route_control() -> gen_core::RouteRecord {
     route.structure.conditioning.pass0_requirement =
         gen_core::Pass0ConditioningRequirement::RequiresControl;
     route.structure.weight_plan.requires_control_overlay = true;
+    route.structure.weight_plan.plan = Some(crate::weight_plan::qwen_image_control_weight_plan());
     route.bindings =
         gen_core::RouteBindings::generator(control_descriptor, route_wrappers::load_control)
             .with_feature_route(Some(MODEL_ID), control_descriptor)
@@ -1720,6 +1784,7 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::qwen_image_weight_plan()),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {

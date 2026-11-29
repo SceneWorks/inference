@@ -31,6 +31,7 @@ const _: fn() = || {
 };
 
 pub mod prompt;
+pub mod weight_plan;
 
 use candle_gen::gen_core::core_llm::{
     self, Content, ImageRef, LoadSpec as CoreLoadSpec, Message, ModelRequirements, Role, Sampling,
@@ -85,24 +86,47 @@ pub fn load_joycaption(spec: &LoadSpec) -> Result<JoyCaptioner> {
         ));
     }
 
-    // Model-first resolution: the `candle-llava` vision provider's weightless `can_load` claims the
-    // LLaVA snapshot; `with_vision()` disambiguates it from any text-only provider.
-    let provider = candle_llm::text_registry()
-        .map_err(map_core_err)?
-        .load_for_model_with(
-            &CoreLoadSpec {
-                source: root.to_string_lossy().into_owned(),
-                projector_source: None,
-                quantize: None,
-                cuda_graphs: None,
-                mtp_head_source: None,
-                prefix_cache_bytes: None,
-                draft_source: None,
-                draft_quantize: None,
-            },
-            &ModelRequirements::default().with_vision(),
-        )
-        .map_err(map_core_err)?;
+    let llava_source = WeightsSource::Dir(root.clone());
+    let (_receipt, provider) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+        &crate::weight_plan::joycaption_weight_plan(),
+        "llava",
+        &llava_source,
+        None,
+        None,
+        &candle_gen::gen_core::CancelFlag::new(),
+        &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+        |_compiled| {
+            // Model-first resolution: the `candle-llava` vision provider's weightless `can_load`
+            // claims the LLaVA snapshot; `with_vision()` disambiguates it from any text-only
+            // provider.
+            candle_llm::text_registry()
+                .map_err(map_core_err)
+                .and_then(|reg| {
+                    reg.load_for_model_with(
+                        &CoreLoadSpec {
+                            source: root.to_string_lossy().into_owned(),
+                            projector_source: None,
+                            quantize: None,
+                            cuda_graphs: None,
+                            mtp_head_source: None,
+                            prefix_cache_bytes: None,
+                            draft_source: None,
+                            draft_quantize: None,
+                        },
+                        &ModelRequirements::default().with_vision(),
+                    )
+                    .map_err(map_core_err)
+                })
+                .map_err(|e| candle_gen::CandleError::Msg(e.to_string()))
+        },
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |v, receipt| Ok((receipt, v)),
+    )
+    .map_err(|e| Error::Msg(e.to_string()))?;
 
     Ok(JoyCaptioner {
         descriptor: descriptor(),
