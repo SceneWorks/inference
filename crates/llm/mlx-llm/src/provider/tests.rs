@@ -1071,6 +1071,7 @@ fn qwen35_provider(model: Qwen35Model) -> LlamaProvider {
         draft: None,
         block_draft: None,
         load_report: core_llm::LoadReport::default(),
+        adapter_identity: None,
     }
 }
 
@@ -1107,6 +1108,7 @@ fn qwen35_moe_provider() -> LlamaProvider {
         draft: None,
         block_draft: None,
         load_report: core_llm::LoadReport::default(),
+        adapter_identity: None,
     }
 }
 
@@ -7714,4 +7716,172 @@ fn prefix_checkpoint_clear_prefix_cache_and_widest_kv_boundary_pricing() {
     };
     assert_eq!(provider.boundary_snapshot_bytes(unprot, false), Some(0));
     assert!(provider.boundary_snapshot_bytes(prot, false).unwrap() > 0);
+}
+
+#[test]
+fn lora_adapter_descriptors_preallocation_admission_and_capabilities() {
+    use std::collections::HashMap;
+
+    use core_llm::adapter::{LlmAdapterSpec, QwenLoraProjection};
+    use core_llm::{Quantize, TextLlm};
+
+    assert!(provider_descriptor().capabilities.supports_lora_adapter);
+    assert!(
+        !crate::joycaption::descriptor()
+            .capabilities
+            .supports_lora_adapter
+    );
+    assert!(
+        !crate::starvector_1b::descriptor()
+            .capabilities
+            .supports_lora_adapter
+    );
+    assert!(
+        !crate::starvector_8b::descriptor()
+            .capabilities
+            .supports_lora_adapter
+    );
+
+    let reg = crate::text_registry().expect("mlx text registry");
+
+    let qwen_dir = crate::test_fixture::Fixture::new("mlx-prov-lora-qwen-", None);
+    let (tensors, config) = crate::snapshot::tests::tiny_qwen35(false);
+    let weights: HashMap<String, Array> = tensors.into_iter().collect();
+    crate::test_fixture::write_snapshot(&qwen_dir, &config, &weights, 8);
+    // Add a Qwen3.8-style tokenizer_config template advertising tools, thinking, reasoning_effort,
+    // and preserve_thinking so we verify adapted loading preserves every template capability.
+    std::fs::write(
+        qwen_dir.join("tokenizer_config.json"),
+        serde_json::json!({
+            "chat_template": "{% for m in messages %}{{ m.content }}{% endfor %}{% if tools %}<tool_call></tool_call>{% endif %}{% if enable_thinking %}<think>{% endif %}{% if reasoning_effort %}{{ reasoning_effort }}{% endif %}{% if preserve_thinking %}p{% endif %}"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let adapter_dir = crate::test_fixture::Fixture::new("mlx-prov-lora-adapt-", None);
+    crate::test_fixture::write_seeded_qwen_peft_adapter(
+        &adapter_dir,
+        &config,
+        &crate::test_fixture::SeededQwenAdapterOptions {
+            targets: &QwenLoraProjection::ALL,
+            rank: 2,
+            lora_alpha: 4.0,
+            use_rslora: true,
+            dtype: Dtype::Float32,
+            seed: 0x7291A,
+        },
+    );
+    let adapter_spec = LlmAdapterSpec::from_source(adapter_dir.to_string_lossy());
+    let base_spec = LoadSpec::dense(qwen_dir.to_string_lossy());
+    let adapted_spec = base_spec.clone().with_adapter_spec(adapter_spec.clone());
+
+    let joy_err = reg
+        .load_textllm("mlx-joycaption", &adapted_spec)
+        .err()
+        .expect("joycaption must refuse adapters at registry gate");
+    assert!(
+        matches!(joy_err, CoreError::Unsupported(ref m) if m.contains("supports_lora_adapter=false")),
+        "unexpected error: {joy_err:?}"
+    );
+
+    // Pre-allocation rejections: quantized, non-Qwen, Prism, SenseNova, bad adapter, wrong digest.
+    let mut quant_adapted = adapted_spec.clone();
+    quant_adapted.quantize = Some(Quantize::Q4);
+    assert!(matches!(
+        LlamaProvider::load(&quant_adapted),
+        Err(CoreError::Unsupported(_))
+    ));
+    let prism_dir = crate::test_fixture::Fixture::new("mlx-prov-lora-prism-", None);
+    crate::synthetic::write_prism_snapshot(&prism_dir, 7);
+    assert!(matches!(
+        LlamaProvider::load(
+            &LoadSpec::dense(prism_dir.to_string_lossy()).with_adapter_spec(adapter_spec.clone())
+        ),
+        Err(CoreError::Unsupported(_))
+    ));
+    let llama_dir = tiny_snapshot(
+        serde_json::json!({"architectures": ["LlamaForCausalLM"], "model_type": "llama"}),
+        64,
+        false,
+    );
+    assert!(matches!(
+        LlamaProvider::load(
+            &LoadSpec::dense(llama_dir.path().to_string_lossy())
+                .with_adapter_spec(adapter_spec.clone())
+        ),
+        Err(CoreError::Unsupported(_))
+    ));
+    let bad_digest_spec =
+        base_spec
+            .clone()
+            .with_adapter_spec(adapter_spec.clone().with_expected_digest(
+                "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            ));
+    assert!(LlamaProvider::load(&bad_digest_spec).is_err());
+
+    let base_bytes = crate::load_memory::required_bytes(&base_spec).unwrap();
+    let adapted_bytes = crate::load_memory::required_bytes(&adapted_spec).unwrap();
+    assert!(adapted_bytes > base_bytes);
+
+    // Budget sufficient for base only refuses adapted load BEFORE weight materialization.
+    let over_budget_err =
+        with_load_budget(adapted_bytes - 1, || LlamaProvider::load(&adapted_spec))
+            .err()
+            .expect("over-budget adapted load must refuse");
+    assert!(
+        matches!(over_budget_err, CoreError::InvalidRequest(ref m) if m.contains("load admission")),
+        "unexpected over-budget error: {over_budget_err:?}"
+    );
+
+    // Base loads cleanly within base_bytes, reports no adapter.
+    let base_provider =
+        with_load_budget(base_bytes, || LlamaProvider::load(&base_spec)).expect("base loads");
+    assert!(base_provider.adapter_identity().is_none());
+    assert!(base_provider.load_report().unwrap().adapter.is_none());
+    assert!(base_provider.prefix.borrow().active_adapter().is_none());
+    assert!(
+        base_provider
+            .descriptor()
+            .capabilities
+            .supports_lora_adapter
+    );
+
+    // Adapted loads cleanly within adapted_bytes, populates AdapterIdentity, preserves capabilities,
+    // and binds PrefixCache active_adapter to adapter_digest.
+    let validated = core_llm::adapter::validate_qwen_adapter_load(&adapted_spec)
+        .unwrap()
+        .unwrap();
+    let adapted_provider = with_load_budget(adapted_bytes, || LlamaProvider::load(&adapted_spec))
+        .expect("adapted loads");
+    assert!(!adapted_provider.is_quantized());
+    assert_eq!(
+        adapted_provider.adapter_identity(),
+        Some(&validated.identity)
+    );
+    assert_eq!(
+        adapted_provider.load_report().unwrap().adapter.as_ref(),
+        Some(&validated.identity)
+    );
+    assert_eq!(
+        adapted_provider.prefix.borrow().active_adapter(),
+        Some(validated.identity.adapter_digest.as_str())
+    );
+    let base_caps = &base_provider.descriptor().capabilities;
+    let adapted_caps = &adapted_provider.descriptor().capabilities;
+    assert!(adapted_caps.supports_lora_adapter);
+    assert!(adapted_caps.supports_tools && base_caps.supports_tools);
+    assert!(adapted_caps.supports_thinking && base_caps.supports_thinking);
+    assert!(adapted_caps.supports_reasoning_effort && base_caps.supports_reasoning_effort);
+    assert!(adapted_caps.supports_preserve_thinking && base_caps.supports_preserve_thinking);
+    assert_eq!(
+        adapted_caps.supported_constraints,
+        base_caps.supported_constraints
+    );
+    assert_eq!(adapted_caps.speculative, base_caps.speculative);
+    assert_eq!(adapted_caps.tree_verify, base_caps.tree_verify);
+    assert_eq!(
+        adapted_caps.prefix_checkpoints,
+        base_caps.prefix_checkpoints
+    );
 }

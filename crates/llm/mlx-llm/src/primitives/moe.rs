@@ -250,6 +250,9 @@ impl SwitchLinear {
             Projection::Prism(_) => Err(Error::Unsupported(
                 "Prism packed MoE experts have no gathered matmul".into(),
             )),
+            Projection::Adapted(_) => Err(Error::Unsupported(
+                "adapted MoE experts have no gathered matmul".into(),
+            )),
         }
     }
 

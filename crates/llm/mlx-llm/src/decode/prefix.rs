@@ -273,6 +273,22 @@ impl PrefixCache {
         }
     }
 
+    /// Builder setting the active adapter isolation key (`None` for base, `Some(digest)` for an adapter).
+    pub fn with_active_adapter(mut self, adapter_key: Option<String>) -> Self {
+        self.store.set_active_adapter(adapter_key);
+        self
+    }
+
+    /// Switch the active adapter isolation key without discarding entries held for other adapters.
+    pub fn set_active_adapter(&mut self, adapter_key: Option<String>) {
+        self.store.set_active_adapter(adapter_key);
+    }
+
+    /// Active adapter isolation key (`None` for base execution).
+    pub fn active_adapter(&self) -> Option<&str> {
+        self.store.active_adapter()
+    }
+
     /// Cumulative reuse accounting since construction.
     pub fn stats(&self) -> PrefixStats {
         self.store.stats()
@@ -317,6 +333,11 @@ impl PrefixCache {
         self.store.contains_exact(tokens)
     }
 
+    /// Adapter-isolated [`Self::contains_exact`].
+    pub fn contains_exact_for_adapter(&self, adapter_key: Option<&str>, tokens: &[i32]) -> bool {
+        self.store.contains_exact_for_adapter(adapter_key, tokens)
+    }
+
     /// Read-only inspection returning the index and reused token count of the best matching
     /// entry right now without updating lookup statistics or recency (SW-F356).
     pub fn peek_match<C: PrefixSnapshot>(
@@ -328,11 +349,36 @@ impl PrefixCache {
             .peek_match(prompt, |e| e.serves(mtp).then(|| e.positions()))
     }
 
+    /// Adapter-isolated [`Self::peek_match`].
+    pub fn peek_match_for_adapter<C: PrefixSnapshot>(
+        &self,
+        adapter_key: Option<&str>,
+        prompt: &[i32],
+        mtp: bool,
+    ) -> Option<(usize, usize)> {
+        self.store.peek_match_for_adapter(adapter_key, prompt, |e| {
+            e.serves(mtp).then(|| e.positions())
+        })
+    }
+
     /// Read-only inspection returning how many leading prompt tokens would be reused right now
     /// without updating lookup statistics or recency (SW-F356).
     pub fn peek_reused<C: PrefixSnapshot>(&self, prompt: &[i32], mtp: bool) -> usize {
         self.store
             .peek_reused(prompt, |e| e.serves(mtp).then(|| e.positions()))
+    }
+
+    /// Adapter-isolated [`Self::peek_reused`].
+    pub fn peek_reused_for_adapter<C: PrefixSnapshot>(
+        &self,
+        adapter_key: Option<&str>,
+        prompt: &[i32],
+        mtp: bool,
+    ) -> usize {
+        self.store
+            .peek_reused_for_adapter(adapter_key, prompt, |e| {
+                e.serves(mtp).then(|| e.positions())
+            })
     }
 
     /// Promote an existing exact entry `tokens` to protected `kind` in-place when permitted.
@@ -421,10 +467,23 @@ impl PrefixCache {
         prompt: &[i32],
         mtp: bool,
     ) -> Result<PrefixRestoreOutcome<C>> {
+        let active = self.store.active_adapter().map(str::to_owned);
+        self.restore_with_diagnostic_for_adapter(active.as_deref(), prompt, mtp)
+    }
+
+    /// Adapter-isolated [`Self::restore_with_diagnostic`].
+    pub fn restore_with_diagnostic_for_adapter<C: PrefixSnapshot>(
+        &mut self,
+        adapter_key: Option<&str>,
+        prompt: &[i32],
+        mtp: bool,
+    ) -> Result<PrefixRestoreOutcome<C>> {
         let started = Instant::now();
-        let lookup = self
-            .store
-            .lookup_with_proposer_diagnostic(prompt, |e| e.serves(mtp).then(|| e.positions()));
+        let lookup =
+            self.store
+                .lookup_with_proposer_diagnostic_for_adapter(adapter_key, prompt, |e| {
+                    e.serves(mtp).then(|| e.positions())
+                });
         let proposer_skipped_longer = lookup.proposer_skipped_longer;
         let Some(hit) = lookup.hit else {
             return Ok(PrefixRestoreOutcome {
@@ -456,6 +515,18 @@ impl PrefixCache {
         })
     }
 
+    /// Adapter-isolated [`Self::restore`].
+    pub fn restore_for_adapter<C: PrefixSnapshot>(
+        &mut self,
+        adapter_key: Option<&str>,
+        prompt: &[i32],
+        mtp: bool,
+    ) -> Result<Option<Restored<C>>> {
+        Ok(self
+            .restore_with_diagnostic_for_adapter(adapter_key, prompt, mtp)?
+            .restored)
+    }
+
     /// Restore the longest prefix of `prompt` this cache can serve into a fresh `C`, or `None` (a
     /// miss). `mtp`: the request runs the MTP head, so only entries carrying its state qualify.
     /// The reuse is clamped to the positions the stored state really holds — defence in depth
@@ -483,12 +554,27 @@ impl PrefixCache {
         boundary: Option<Boundary<C>>,
         mtp: Option<MtpBoundary>,
     ) {
+        let active = self.store.active_adapter().map(str::to_owned);
+        self.store_for_adapter(active.as_deref(), prompt, generated, cache, boundary, mtp);
+    }
+
+    /// Adapter-isolated [`Self::store`].
+    pub fn store_for_adapter<C: PrefixSnapshot>(
+        &mut self,
+        adapter_key: Option<&str>,
+        prompt: &[i32],
+        generated: &[i32],
+        cache: C,
+        boundary: Option<Boundary<C>>,
+        mtp: Option<MtpBoundary>,
+    ) {
         match C::REUSE {
             PrefixReuse::AnyPrefix => {
                 let mut tokens = prompt.to_vec();
                 tokens.extend_from_slice(generated);
                 tokens.truncate(cache.positions());
-                self.insert_with_meta(
+                self.insert_with_meta_for_adapter(
+                    adapter_key,
                     tokens,
                     cache.into_entry(None),
                     PrefixKind::Conversation,
@@ -504,7 +590,8 @@ impl PrefixCache {
                 }) = boundary
                 {
                     let mtp = mtp.filter(|m| m.len() == len);
-                    self.insert_with_meta(
+                    self.insert_with_meta_for_adapter(
+                        adapter_key,
                         prompt[..len].to_vec(),
                         cache.into_entry(mtp),
                         kind,
@@ -548,6 +635,32 @@ impl PrefixCache {
         mtp_captured: &[MtpBoundary],
         promote_reused: Option<PlannedBoundary>,
     ) -> Result<PrefixStoreOutcome> {
+        let active = self.store.active_adapter().map(str::to_owned);
+        self.store_run_with_checkpoints_for_adapter(
+            active.as_deref(),
+            prompt,
+            run,
+            cache,
+            planned,
+            boundaries,
+            mtp_captured,
+            promote_reused,
+        )
+    }
+
+    /// Adapter-isolated [`Self::store_run_with_checkpoints`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_run_with_checkpoints_for_adapter<C: PrefixSnapshot>(
+        &mut self,
+        adapter_key: Option<&str>,
+        prompt: &[i32],
+        run: &SpeculativeRun,
+        cache: C,
+        planned: &[PlannedBoundary],
+        boundaries: Vec<Boundary<C>>,
+        mtp_captured: &[MtpBoundary],
+        promote_reused: Option<PlannedBoundary>,
+    ) -> Result<PrefixStoreOutcome> {
         if run.output.finish_reason == crate::decode::FinishReason::Cancelled {
             return Ok(PrefixStoreOutcome {
                 fallbacks: vec![PREFIX_CANCELLED_NOT_STORED.to_string()],
@@ -579,13 +692,19 @@ impl PrefixCache {
                     if !promoted {
                         if let Some(promo) = promote_reused {
                             if promo.kind.priority() <= pb.kind.priority() {
-                                self.try_promote_reused(prompt, promo, &mut outcome);
+                                self.try_promote_reused_for_adapter(
+                                    adapter_key,
+                                    prompt,
+                                    promo,
+                                    &mut outcome,
+                                );
                                 promoted = true;
                             }
                         }
                     }
                     if let Ok(slice) = cache.at_boundary(pb.position) {
-                        any_evicted |= self.record_checkpoint_entry(
+                        any_evicted |= self.record_checkpoint_entry_for_adapter(
+                            adapter_key,
                             prompt[..pb.position].to_vec(),
                             slice.into_entry(None),
                             pb.kind,
@@ -596,7 +715,12 @@ impl PrefixCache {
                 }
                 if !promoted {
                     if let Some(promo) = promote_reused {
-                        self.try_promote_reused(prompt, promo, &mut outcome);
+                        self.try_promote_reused_for_adapter(
+                            adapter_key,
+                            prompt,
+                            promo,
+                            &mut outcome,
+                        );
                     }
                 }
                 let store_conversation = planned.is_empty()
@@ -606,7 +730,8 @@ impl PrefixCache {
                     tokens.extend_from_slice(&run.output.tokens);
                     tokens.truncate(cache.positions());
                     if !tokens.is_empty() {
-                        any_evicted |= self.record_checkpoint_entry(
+                        any_evicted |= self.record_checkpoint_entry_for_adapter(
+                            adapter_key,
                             tokens,
                             cache.into_entry(None),
                             PrefixKind::Conversation,
@@ -641,13 +766,19 @@ impl PrefixCache {
                     if !promoted {
                         if let Some(promo) = promote_reused {
                             if promo.kind.priority() <= kind.priority() {
-                                self.try_promote_reused(prompt, promo, &mut outcome);
+                                self.try_promote_reused_for_adapter(
+                                    adapter_key,
+                                    prompt,
+                                    promo,
+                                    &mut outcome,
+                                );
                                 promoted = true;
                             }
                         }
                     }
                     let mtp = mtp_captured.iter().find(|m| m.len() == len).cloned();
-                    any_evicted |= self.record_checkpoint_entry(
+                    any_evicted |= self.record_checkpoint_entry_for_adapter(
+                        adapter_key,
                         prompt[..len].to_vec(),
                         cache.into_entry(mtp),
                         kind,
@@ -657,7 +788,12 @@ impl PrefixCache {
                 }
                 if !promoted {
                     if let Some(promo) = promote_reused {
-                        self.try_promote_reused(prompt, promo, &mut outcome);
+                        self.try_promote_reused_for_adapter(
+                            adapter_key,
+                            prompt,
+                            promo,
+                            &mut outcome,
+                        );
                     }
                 }
                 for Boundary {
@@ -668,7 +804,8 @@ impl PrefixCache {
                 } in unprot_bounds
                 {
                     let mtp = mtp_captured.iter().find(|m| m.len() == len).cloned();
-                    any_evicted |= self.record_checkpoint_entry(
+                    any_evicted |= self.record_checkpoint_entry_for_adapter(
+                        adapter_key,
                         prompt[..len].to_vec(),
                         cache.into_entry(mtp),
                         kind,
@@ -685,8 +822,9 @@ impl PrefixCache {
         Ok(outcome)
     }
 
-    fn record_checkpoint_entry(
+    fn record_checkpoint_entry_for_adapter(
         &mut self,
+        adapter_key: Option<&str>,
         tokens: Vec<i32>,
         entry: PrefixEntry,
         kind: PrefixKind,
@@ -694,7 +832,7 @@ impl PrefixCache {
         outcome: &mut PrefixStoreOutcome,
     ) -> bool {
         let bytes = entry.bytes();
-        let out = self.insert_entry(tokens, entry, kind, protected);
+        let out = self.insert_entry_for_adapter(adapter_key, tokens, entry, kind, protected);
         if out.stored {
             outcome.checkpoints_captured = outcome.checkpoints_captured.saturating_add(1);
             outcome.captured_bytes = outcome.captured_bytes.saturating_add(bytes);
@@ -725,19 +863,21 @@ impl PrefixCache {
         out.evicted > 0
     }
 
-    fn try_promote_reused(
+    fn try_promote_reused_for_adapter(
         &mut self,
+        adapter_key: Option<&str>,
         prompt: &[i32],
         pb: PlannedBoundary,
         outcome: &mut PrefixStoreOutcome,
     ) {
         if pb.position > 0 && pb.position <= prompt.len() {
             let key = &prompt[..pb.position];
-            if !self.promote_protected_counting_evictions(
+            if !self.store.promote_protected_counting_evictions_for_adapter(
+                adapter_key,
                 key,
                 pb.kind,
                 &mut outcome.evicted_entries,
-            ) && self.store.contains_exact(key)
+            ) && self.store.contains_exact_for_adapter(adapter_key, key)
                 && !outcome
                     .fallbacks
                     .iter()
@@ -750,8 +890,20 @@ impl PrefixCache {
         }
     }
 
-    fn insert_entry(
+    #[cfg(test)]
+    fn try_promote_reused(
         &mut self,
+        prompt: &[i32],
+        pb: PlannedBoundary,
+        outcome: &mut PrefixStoreOutcome,
+    ) {
+        let active = self.store.active_adapter().map(str::to_owned);
+        self.try_promote_reused_for_adapter(active.as_deref(), prompt, pb, outcome);
+    }
+
+    fn insert_entry_for_adapter(
+        &mut self,
+        adapter_key: Option<&str>,
         tokens: Vec<i32>,
         entry: PrefixEntry,
         kind: PrefixKind,
@@ -762,12 +914,20 @@ impl PrefixCache {
             PrefixEntry::Kv(_) => PrefixReuse::AnyPrefix,
             PrefixEntry::Hybrid { .. } => PrefixReuse::WholeEntry,
         };
-        self.store
-            .insert_with_meta(tokens, reuse, bytes, entry, kind, protected)
+        self.store.insert_with_meta_for_adapter(
+            adapter_key,
+            tokens,
+            reuse,
+            bytes,
+            entry,
+            kind,
+            protected,
+        )
     }
 
-    fn insert_with_meta(
+    fn insert_with_meta_for_adapter(
         &mut self,
+        adapter_key: Option<&str>,
         tokens: Vec<i32>,
         entry: PrefixEntry,
         kind: PrefixKind,
@@ -778,14 +938,25 @@ impl PrefixCache {
         // same size and returns its cache to the system only near the device working-set limit,
         // so a retired full-context KV would otherwise stay resident beside the live entry and the
         // next request's cache (sc-20671).
-        if self.insert_entry(tokens, entry, kind, protected).evicted > 0 {
+        if self
+            .insert_entry_for_adapter(adapter_key, tokens, entry, kind, protected)
+            .evicted
+            > 0
+        {
             mlx_rs::memory::clear_cache();
         }
     }
 
     #[cfg(test)]
     fn insert(&mut self, tokens: Vec<i32>, entry: PrefixEntry) {
-        self.insert_with_meta(tokens, entry, PrefixKind::Conversation, false);
+        let active = self.store.active_adapter().map(str::to_owned);
+        self.insert_with_meta_for_adapter(
+            active.as_deref(),
+            tokens,
+            entry,
+            PrefixKind::Conversation,
+            false,
+        );
     }
 }
 
@@ -2407,6 +2578,138 @@ mod tests {
             &cancel,
         );
         assert!(matches!(err, Err(Error::Canceled)));
+    }
+
+    #[test]
+    fn prefix_cache_isolates_base_and_adapters_across_eviction_reload_and_cancel() {
+        let base_key: Option<&str> = None;
+        let adapter_a =
+            Some("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let adapter_b =
+            Some("sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        let adapter_c =
+            Some("sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc");
+        let prompt = [10, 11, 12, 13];
+        let ext = [10, 11, 12, 13, 14];
+
+        // Causal ContiguousKvCache isolation + LRU eviction & reload under tight budget.
+        let unit = kv(4).bytes();
+        let mut pc = PrefixCache::with_budget(unit * 2 + unit / 2);
+        pc.store_for_adapter(base_key, &prompt, &[], kv(4), None, None);
+        pc.store_for_adapter(adapter_a, &prompt, &[], kv(4), None, None);
+        assert!(pc.contains_exact_for_adapter(base_key, &prompt));
+        assert!(pc.contains_exact_for_adapter(adapter_a, &prompt));
+        assert!(!pc.contains_exact_for_adapter(adapter_b, &prompt));
+        assert_eq!(
+            pc.peek_match_for_adapter::<ContiguousKvCache>(adapter_b, &ext, false),
+            None
+        );
+
+        // Storing adapter_b overflows 2.5*unit and evicts LRU (base_key), keeping adapter_a & adapter_b.
+        pc.store_for_adapter(adapter_b, &prompt, &[], kv(4), None, None);
+        assert!(!pc.contains_exact_for_adapter(base_key, &prompt));
+        assert!(pc.contains_exact_for_adapter(adapter_a, &prompt));
+        assert!(pc.contains_exact_for_adapter(adapter_b, &prompt));
+        assert_eq!(
+            pc.restore_for_adapter::<ContiguousKvCache>(base_key, &ext, false)
+                .unwrap()
+                .map(|r| r.reused),
+            None
+        );
+        assert_eq!(
+            pc.restore_for_adapter::<ContiguousKvCache>(adapter_b, &ext, false)
+                .unwrap()
+                .map(|r| r.reused),
+            Some(4)
+        );
+        // Reloading base_key evicts adapter_a (now LRU) while base_key & adapter_b stay separate.
+        pc.store_for_adapter(base_key, &prompt, &[], kv(4), None, None);
+        assert!(pc.contains_exact_for_adapter(base_key, &prompt));
+        assert!(!pc.contains_exact_for_adapter(adapter_a, &prompt));
+        assert!(pc.contains_exact_for_adapter(adapter_b, &prompt));
+
+        // Active adapter scoping and hybrid WholeEntry Qwen35Cache boundaries + cancellation safety.
+        let hybrid_unit = Qwen35Cache::dummy_attn_only_for_test(4).bytes();
+        let mut hybrid = PrefixCache::with_budget(hybrid_unit * 8)
+            .with_active_adapter(adapter_a.map(str::to_string));
+        assert_eq!(hybrid.active_adapter(), adapter_a);
+        let finished = SpeculativeRun::unmeasured(
+            GenerationOutput {
+                tokens: vec![21],
+                finish_reason: crate::decode::FinishReason::StopToken,
+            },
+            4,
+        );
+        hybrid
+            .store_run_with_checkpoints(
+                &prompt,
+                &finished,
+                Qwen35Cache::dummy_attn_only_for_test(4),
+                &[],
+                vec![Boundary::new(
+                    4,
+                    Qwen35Cache::dummy_attn_only_for_test(4),
+                    PrefixKind::Conversation,
+                    false,
+                )],
+                &[],
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            hybrid
+                .restore::<Qwen35Cache>(&ext, false)
+                .unwrap()
+                .map(|r| r.reused),
+            Some(4)
+        );
+        hybrid.set_active_adapter(adapter_c.map(str::to_string));
+        assert_eq!(
+            hybrid
+                .restore::<Qwen35Cache>(&ext, false)
+                .unwrap()
+                .map(|r| r.reused),
+            None
+        );
+        hybrid.set_active_adapter(None);
+        assert_eq!(
+            hybrid
+                .restore::<Qwen35Cache>(&ext, false)
+                .unwrap()
+                .map(|r| r.reused),
+            None
+        );
+
+        let cancelled = SpeculativeRun::unmeasured(
+            GenerationOutput {
+                tokens: vec![22],
+                finish_reason: crate::decode::FinishReason::Cancelled,
+            },
+            4,
+        );
+        let before = hybrid.resident_bytes();
+        let cancel_out = hybrid
+            .store_run_with_checkpoints_for_adapter(
+                adapter_b,
+                &prompt,
+                &cancelled,
+                Qwen35Cache::dummy_attn_only_for_test(4),
+                &[],
+                vec![Boundary::new(
+                    4,
+                    Qwen35Cache::dummy_attn_only_for_test(4),
+                    PrefixKind::Conversation,
+                    false,
+                )],
+                &[],
+                None,
+            )
+            .unwrap();
+        assert_eq!(hybrid.resident_bytes(), before);
+        assert!(!hybrid.contains_exact_for_adapter(adapter_b, &prompt));
+        assert!(cancel_out
+            .fallbacks
+            .contains(&PREFIX_CANCELLED_NOT_STORED.to_string()));
     }
 }
 
