@@ -24,10 +24,11 @@
 //! normalisation, and in/out projections (the full layer) build on this in the layer story (sc-7628).
 //! GQA is handled by repeating each of the `Hk` key/query heads to the `Hv` value heads.
 
+use mlx_layers::exec_policy::MlxExecPolicy;
+use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 use mlx_rs::fast::MetalKernel;
 use mlx_rs::nn::{silu, softplus};
 use mlx_rs::ops::{add, broadcast_to, concatenate_axis, exp, multiply, subtract, sum_axis};
-use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Dtype, Stream};
 
 use crate::error::{Error, Result};
@@ -802,7 +803,7 @@ pub fn gated_delta_chunked(
         if seg_start < n_chunks {
             // Materialize this segment's outputs and the carried state so its [C, C] transients
             // free before the next segment is built.
-            eval(ys.iter().chain(std::iter::once(&state)))?;
+            MlxExecPolicy::new().materialize_all(ys.iter().chain(std::iter::once(&state)))?;
         }
     }
     let refs: Vec<&Array> = ys.iter().collect();
@@ -946,7 +947,8 @@ fn ops_recurrence(
         if (ti + 1) % EVAL_CHUNK == 0 {
             // Force this chunk's outputs + the carried state (which transitively pins every step's
             // index/intermediate arrays) so they free before the next chunk.
-            eval(ys[flushed..].iter().chain(std::iter::once(&state)))?;
+            MlxExecPolicy::new()
+                .materialize_all(ys[flushed..].iter().chain(std::iter::once(&state)))?;
             flushed = ys.len();
         }
     }
@@ -3169,7 +3171,7 @@ mod tests {
         assert_eq!(y.shape(), &[1, t, 1, 1]);
         assert_eq!(state.shape(), &[1, 1, 1, 1]);
         // Force a final materialization so a deferred allocator failure can't hide behind laziness.
-        eval([&y, &state]).unwrap();
+        MlxExecPolicy::new().materialize_all([&y, &state]).unwrap();
         let (y_fast, state_fast) = gated_delta_recurrence(&q, &k, &v, &g, &beta, None).unwrap();
         assert!(errors(&y_fast, &y).0 < 1e-5 && errors(&state_fast, &state).0 < 1e-5);
     }

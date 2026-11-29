@@ -8,10 +8,12 @@ use candle_gen::candle_nn::ops::softmax_last_dim;
 
 use super::rmsnorm;
 use candle_gen::modulate::{adaln_scale_only, AdaLn};
+#[cfg(test)]
 use candle_gen::rope::{RopeLayout, RopeMath, RopeSpec};
 
 /// Ideogram's DiT RoPE: HF half-split pairs on `[B, H, L, hd]`, per-batch full-width `[B, L, hd]`
 /// MRoPE tables, rotated in the activation dtype (the tables cast down).
+#[cfg(test)]
 pub(crate) const IDEOGRAM_ROPE: RopeSpec =
     RopeSpec::split_half(RopeLayout::Bhsd).with_math(RopeMath::Native);
 use crate::loader::{linear_detect, Weights};
@@ -52,45 +54,41 @@ impl Ideogram4Attention {
         mask: Option<&Tensor>,
         attention_budget: usize,
     ) -> Result<Tensor> {
-        let (b, s, _) = x.dims3()?;
-        let (nh, hd) = (self.num_heads, self.head_dim);
+        let qkv = self.qkv.forward(x)?;
+        let tables = candle_gen::qkv::RopeTables::new(cos, sin);
+        let spec = candle_gen::qkv::AttnPrepSpec::new(self.num_heads, self.head_dim)
+            .with_qk_norm(
+                candle_gen::qkv::QkNormSpec::per_head(&self.norm_q, &self.norm_k, ATTN_QK_EPS)
+                    .with_dtype(candle_gen::qkv::NormDtype::Native),
+            )
+            .with_rotation_axes(candle_gen::qkv::RotationAxes::HeadMajor)
+            .with_rope(candle_gen::qkv::RopeSpec {
+                style: candle_gen::qkv::RopeStyle::RotateHalf,
+                q: Some(tables),
+                k: Some(tables),
+                rot_dims: None,
+                dtype: candle_gen::qkv::RopeDtype::Stream,
+            });
+        let heads = candle_gen::qkv::prepare(candle_gen::qkv::QkvSource::Packed(&qkv), &spec)?;
 
-        // qkv → [B, L, 3, H, hd] → q,k,v [B, L, H, hd]
-        let qkv = self.qkv.forward(x)?.reshape((b, s, 3, nh, hd))?;
-        let q = qkv.narrow(2, 0, 1)?.contiguous()?.reshape((b, s, nh, hd))?;
-        let k = qkv.narrow(2, 1, 1)?.contiguous()?.reshape((b, s, nh, hd))?;
-        let v = qkv.narrow(2, 2, 1)?.contiguous()?.reshape((b, s, nh, hd))?;
-
-        // Per-head q/k RMSNorm over the head dim, before transpose + RoPE.
-        let q = rmsnorm(&q, &self.norm_q, ATTN_QK_EPS)?;
-        let k = rmsnorm(&k, &self.norm_k, ATTN_QK_EPS)?;
-
-        // [B,L,H,hd] → [B,H,L,hd]
-        let q = q.transpose(1, 2)?.contiguous()?;
-        let k = k.transpose(1, 2)?.contiguous()?;
-        let v = v.transpose(1, 2)?.contiguous()?;
-
-        let q = apply_rope(&q, cos, sin)?;
-        let k = apply_rope(&k, cos, sin)?;
-
-        let scale = (hd as f64).powf(-0.5);
+        let scale = (self.head_dim as f64).powf(-0.5);
         // Uniform-segment renders pass `None` (mask is all-zeros): skip the broadcast-add entirely
         // (sc-8992). `softmax(scores + 0) == softmax(scores)`, so this is byte-identical. The additive
         // mask is `[B,1,L,L]` (per-query) — cast to the scores dtype up front so the budgeted helper's
         // per-chunk narrow over dim-2 slices the matching query rows.
         // i32-overflow guard (sc-9116): the image-token scores `[B,H,L,L]` reach `~24·16384² ≈ 6.4e9 >
         // i32::MAX` at a 2048² render, so chunk over the query rows (byte-identical for common sizes).
-        let mask = mask.map(|m| m.to_dtype(q.dtype())).transpose()?;
+        let mask = mask.map(|m| m.to_dtype(heads.q.dtype())).transpose()?;
         let o = candle_gen::sdpa_budgeted_bhsd(
-            &q,
-            &k,
-            &v,
+            &heads.q,
+            &heads.k,
+            &heads.v,
             scale,
             mask.as_ref(),
             softmax_last_dim,
             attention_budget,
         )?; // [B,H,L,hd]
-        let o = o.transpose(1, 2)?.contiguous()?.reshape((b, s, nh * hd))?;
+        let o = candle_gen::qkv::merge_heads(&o)?;
         self.o.forward(&o)
     }
 
@@ -111,6 +109,7 @@ impl Ideogram4Attention {
 ///
 /// SW-6129: the shared [`candle_gen::rope::apply_rope`] with [`IDEOGRAM_ROPE`] — fused on CUDA, and
 /// elsewhere the shared reference chain, op for op this function's former body (`rope_route_tests`).
+#[cfg(test)]
 fn apply_rope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
     candle_gen::rope::apply_rope(x, cos, sin, &IDEOGRAM_ROPE)
 }
@@ -132,7 +131,7 @@ impl Ideogram4Mlp {
     }
 
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let gated = (self.w1.forward(x)?.silu()? * self.w3.forward(x)?)?;
+        let gated = candle_gen::mlp::swiglu(&self.w1.forward(x)?, &self.w3.forward(x)?)?;
         self.w2.forward(&gated)
     }
 

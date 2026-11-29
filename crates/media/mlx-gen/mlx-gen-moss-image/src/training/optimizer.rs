@@ -97,7 +97,7 @@ impl MossOptimizer {
             *v = next_v;
             params.insert(key, value);
         }
-        eval(params.values())?;
+        mlx_gen::exec_policy::materialize_all(params.values())?;
         apply_weight_noise(params, cfg.weight_noise_sigma, seed, update)?;
         self.adam_updates = Some(next);
         Ok(())

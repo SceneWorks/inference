@@ -57,6 +57,10 @@ pub struct Scail2Config {
     /// The hosted MLX-affine DiT tier, when `config.json` declares one.  Only the block
     /// attention/FFN projections are packed; the surrounding SCAIL2 tensors remain dense.
     pub packed_quant: Option<Quant>,
+    /// The stored-GGML width declaration (`quantization.bits` plus its `overrides`, SW-7285) when
+    /// `config.json` declares a Candle-native tier: the one rule its stored DiT blocks are admitted
+    /// by.
+    pub stored_widths: Option<candle_gen::quant::stored_ggml::StoredGgmlWidths>,
 }
 
 impl Default for Scail2Config {
@@ -86,6 +90,7 @@ impl Scail2Config {
             replace_h_shift: 120,
             pose_w_shift: 120,
             packed_quant: None,
+            stored_widths: None,
         }
     }
 
@@ -119,6 +124,9 @@ ArtifactInput,
             set_usize(&v, "num_layers", &mut cfg.num_layers);
             set_usize(&v, "mask_dim", &mut cfg.mask_dim);
             cfg.packed_quant = packed_quantization(&v)?;
+            cfg.stored_widths =
+                candle_gen::quant::stored_ggml::StoredGgmlWidths::from_config(&v)
+                    .map_err(|e| CandleError::Msg(format!("scail2: config.json: {e}")))?;
         }
         Ok(cfg)
     }

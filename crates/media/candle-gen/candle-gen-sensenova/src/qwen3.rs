@@ -585,7 +585,9 @@ impl Qwen3Backbone {
                                 attention,
                             )?;
                         }
-                        self.device.synchronize()?;
+                        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                        )?;
                         drop(materialized);
                     }
                     stream

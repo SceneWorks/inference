@@ -19,12 +19,13 @@ use gen_core_iris::train::{
 };
 use gen_core_iris::ModelConfig;
 use mlx_gen::adapters::{reconstruct_lokr_delta, AdaptableLinear, Adapter};
+use mlx_gen::exec_policy::{materialize, materialize_all};
 use mlx_gen::train::lora::factorization;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 use mlx_rs::error::Exception;
 use mlx_rs::ops::{maximum, mean_axes};
-use mlx_rs::transforms::{eval, keyed_value_and_grad};
+use mlx_rs::transforms::keyed_value_and_grad;
 use mlx_rs::{random, Array, Dtype};
 
 use super::optim::Params;
@@ -307,7 +308,7 @@ pub fn loss_and_grads(
     let mut refs: Vec<&Array> = vec![&loss];
     refs.extend(grads.values());
     for chunk in refs.chunks(256) {
-        eval(chunk.iter().copied())?;
+        materialize_all(chunk.iter().copied())?;
     }
     Ok((super::scalar_f32(&loss)?, grads))
 }
@@ -334,7 +335,7 @@ pub fn random_init(cfg: &ModelConfig, seed: u64, adaln_zero_init: bool) -> Resul
                 random::uniform::<_, f32>(-(bound as f32), bound as f32, &dims[..], Some(&rng))?
             }
         };
-        eval([&a])?;
+        materialize(&a)?;
         out.insert(Rc::from(key.as_str()), a);
     }
     Ok(out)
@@ -387,7 +388,7 @@ pub fn init_adapter(kind: AdapterKind, targets: &[AdapterTarget], seed: u64) -> 
         }
     }
     let refs: Vec<&Array> = out.values().collect();
-    eval(refs)?;
+    materialize_all(refs)?;
     Ok(out)
 }
 
@@ -862,7 +863,7 @@ pub fn loss_and_grads_ext(
     refs.extend(rl.iter());
     refs.extend(grads.values());
     for chunk in refs.chunks(256) {
-        eval(chunk.iter().copied())?;
+        materialize_all(chunk.iter().copied())?;
     }
     let rl = rl.as_ref().map(super::scalar_f32).transpose()?;
     Ok((super::scalar_f32(&flow)?, rl, grads))
@@ -877,7 +878,7 @@ pub fn init_projector(plan: &RepaPlan, seed: u64) -> Result<Params> {
         let dims: Vec<i32> = shape.iter().map(|&d| d as i32).collect();
         let k = random::key(mix_seed(&[seed, fnv(&key)]))?;
         let a = random::uniform::<_, f32>(-bound, bound, &dims[..], Some(&k))?;
-        eval([&a])?;
+        materialize(&a)?;
         out.insert(Rc::from(key.as_str()), a);
     }
     Ok(out)

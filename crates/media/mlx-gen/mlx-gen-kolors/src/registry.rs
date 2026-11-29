@@ -10,7 +10,7 @@
 //! **Registration mechanism:** the named constant below is composed by the family registry, which
 //! is in turn composed by the MLX platform catalog.
 
-use mlx_rs::transforms::eval;
+use mlx_gen::exec_policy::materialize_all;
 use mlx_rs::{random, Array, Dtype};
 
 use std::path::Path;
@@ -645,7 +645,7 @@ impl KolorsGenerator {
                     arrays.push(&n.0);
                     arrays.push(&n.1);
                 }
-                eval(arrays)?;
+                materialize_all(arrays)?;
                 Ok(())
             },
             |heavy_owned: &KolorsHeavyOwned, (pos, neg), on_progress: &mut dyn FnMut(Progress)| {
@@ -779,7 +779,7 @@ impl KolorsGenerator {
                     arrays.push(&n.0);
                     arrays.push(&n.1);
                 }
-                eval(arrays)?;
+                materialize_all(arrays)?;
                 Ok(())
             },
             // ── Phase B: the IP-token/VAE-init/PiD-plan setup + the per-image denoise/decode count

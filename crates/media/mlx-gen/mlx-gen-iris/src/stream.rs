@@ -33,10 +33,10 @@ use std::path::{Path, PathBuf};
 use mlx_gen::gen_core::checkpoint_codec::{LogicalWeightPlan, ResidencyMode, TensorCodecSpec};
 use mlx_llm::mlx_layers::source;
 
+use mlx_gen::exec_policy::{materialize_all, materialize_pending_loads};
 use mlx_gen::gen_core::weightsmeta::{Dtype as Stored, SafetensorsTensorHeader};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Quant, Result};
-use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Dtype};
 
 /// Window sizes (blocks per window) rung 4 publishes. One: the window holds a single block, the
@@ -514,7 +514,7 @@ pub(crate) fn materialize(
             continue;
         }
         let array = out.remove(&built_key).expect("selected dense tensor");
-        mlx_rs::transforms::eval_pending_loads([&array])?;
+        materialize_pending_loads([&array])?;
         let packed = array.dtype() == Dtype::Uint32
             || built_key.ends_with(".scales")
             || built_key.ends_with(".biases");
@@ -526,7 +526,7 @@ pub(crate) fn materialize(
             Some(target) if target != array.dtype() => array.as_dtype(target)?,
             _ => array,
         };
-        eval([&array])?;
+        mlx_gen::exec_policy::materialize(&array)?;
         out.insert(built_key, array);
     }
     Ok(out)
@@ -534,8 +534,8 @@ pub(crate) fn materialize(
 
 /// Drain the lazy file read using the same CPU-first policy as dense tensors, without casting.
 pub(crate) fn read_native_tensor(array: &mlx_rs::Array) -> Result<()> {
-    mlx_rs::transforms::eval_pending_loads([array])?;
-    eval([array])?;
+    materialize_pending_loads([array])?;
+    mlx_gen::exec_policy::materialize(array)?;
     Ok(())
 }
 
@@ -1312,7 +1312,7 @@ pub(crate) fn refuse_stream_requantization(
 /// materialized at the read boundary and never inside a forward's command stream.
 pub(crate) fn eval_all(arrays: &[&Array]) -> Result<()> {
     for group in arrays.chunks(64) {
-        eval(group.iter().copied())?;
+        materialize_all(group.iter().copied())?;
     }
     Ok(())
 }

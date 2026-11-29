@@ -73,19 +73,9 @@ pub fn timestep_sincos(
     dim: usize,
     max_period: f64,
     dtype: DType,
-    device: &Device,
+    _device: &Device,
 ) -> Result<Tensor> {
-    let b = sigma.dim(0)?;
-    let half = dim / 2;
-    let neg_log = -(max_period.ln());
-    let denom = half as f64; // downscale_freq_shift = 0
-    let freqs: Vec<f32> = (0..half)
-        .map(|i| ((i as f64) * neg_log / denom).exp() as f32)
-        .collect();
-    let f = Tensor::from_vec(freqs, (1, half), device)?; // [1, half]
-    let t = sigma.to_dtype(DType::F32)?.reshape((b, 1))?; // [B, 1]
-    let emb = t.broadcast_mul(&f)?; // [B, half]
-    let out = Tensor::cat(&[&emb.cos()?, &emb.sin()?], 1)?; // [B, dim]
+    let out = candle_gen::timestep::timestep_sincos(sigma, dim, max_period, 0.0)?;
     Ok(out.to_dtype(dtype)?)
 }
 

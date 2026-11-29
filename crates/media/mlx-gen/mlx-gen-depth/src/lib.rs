@@ -150,7 +150,7 @@ impl DepthAnythingV2 {
         }
         let input = preprocess::rgb8_to_input_sized(rgb, width, height, self.cfg.image_size)?;
         let depth = self.forward(&input)?; // [image_size, image_size]
-        depth.eval()?;
+        mlx_gen::exec_policy::materialize(&depth)?;
         let (dh, dw) = (depth.shape()[0] as usize, depth.shape()[1] as usize);
         let depth_vals: Vec<f32> = depth.as_slice::<f32>().to_vec();
         // Normalize at native resolution, then resize the control image back to input dims.

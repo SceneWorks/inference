@@ -260,9 +260,11 @@ impl ZImageControl {
                 let Some((cap, neg_cap)) = encoded else {
                     return Ok(());
                 };
+                use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+                let policy = mlx_gen::exec_policy::MlxExecPolicy::new();
                 match neg_cap {
-                    Some(neg) => mlx_rs::transforms::eval([cap, neg])?,
-                    None => mlx_rs::transforms::eval([cap])?,
+                    Some(neg) => policy.materialize_all([cap, neg])?,
+                    None => policy.materialize(cap)?,
                 }
                 Ok(())
             },
@@ -344,7 +346,10 @@ impl ZImageControl {
                 Ok((latents, actual_steps))
             },
             // Materialize the latents so the control DiT is no longer held via the lazy graph, then shed.
-            |(latents, _steps)| Ok(mlx_rs::transforms::eval(latents.iter())?),
+            |(latents, _steps)| {
+                use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+                mlx_gen::exec_policy::MlxExecPolicy::new().materialize_all(latents.iter())
+            },
             // ── Phase C (decode): light (VAE) view + latents → images (no PiD on control). Tiled under
             // `Sequential`.
             |view, (latents, actual_steps), on_progress| {

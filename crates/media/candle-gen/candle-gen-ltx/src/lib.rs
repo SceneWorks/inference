@@ -61,7 +61,6 @@ pub mod conv3d;
 pub mod dev_sampler;
 pub mod dfr;
 pub mod diff_vae;
-pub mod dit_train;
 pub mod drivers;
 pub mod duration_head;
 pub mod gemma;
@@ -2198,7 +2197,8 @@ pub(crate) fn route_ltx_2_5_for_variant(
         }
     }
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
-    let mut bindings = gen_core::RouteBindings::generator(descriptor_25, load_25);
+    let mut bindings = gen_core::RouteBindings::generator(descriptor_25, load_25)
+        .with_footprint(memory_strategy_2_5::component_footprint);
     #[cfg(feature = "cuda")]
     {
         bindings = bindings

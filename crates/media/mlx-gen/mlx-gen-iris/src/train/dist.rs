@@ -28,10 +28,10 @@ use gen_core_dist::TcpCollective;
 use gen_core_iris::train::dist::{
     reduce_in_rank_order, Collective, DistError, DistPlan, Partition, Precision, ReduceOp, World,
 };
+use mlx_gen::exec_policy::materialize;
 use mlx_gen::gen_core;
 use mlx_gen::gen_core::CancelFlag;
 use mlx_gen::{Error, Result};
-use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Dtype};
 
 use super::optim::Params;
@@ -43,7 +43,7 @@ pub fn to_host(a: &Array) -> Result<Vec<f32>> {
         return Ok(Vec::new());
     }
     let f = a.as_dtype(Dtype::Float32)?;
-    eval([&f])?;
+    materialize(&f)?;
     Ok(f.as_slice::<f32>().to_vec())
 }
 
@@ -108,7 +108,7 @@ fn run_collective(
             return Err(format!("status {status}"));
         }
         let out = Array::from_ptr(res);
-        let r = eval([&out]).map_err(|e| e.to_string());
+        let r = materialize(&out).map_err(|e| e.to_string());
         mlx_sys::mlx_stream_free(stream);
         r?;
         Ok(out.as_slice::<f32>().to_vec())

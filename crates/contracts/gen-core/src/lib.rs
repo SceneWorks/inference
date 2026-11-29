@@ -37,6 +37,7 @@ const _: fn() = || {
 };
 
 pub mod approximation;
+pub mod attention;
 pub mod attention_budget;
 pub mod audio_dsp;
 pub mod audio_embed;
@@ -75,6 +76,7 @@ pub mod duration_head;
 pub mod encoder_contract;
 pub mod env_flag;
 pub mod error;
+pub mod exec_policy;
 pub mod execution_domains;
 pub mod export;
 pub mod face;
@@ -118,6 +120,7 @@ pub mod image_embed;
 pub mod imageops;
 pub mod json_constraint;
 pub mod latent;
+pub mod layer_kit;
 pub mod license;
 pub mod load_activity;
 mod macros;
@@ -129,6 +132,7 @@ mod moss_image_assets;
 pub mod moss_image_edit;
 pub use headwise::{HeadwiseProjection, HeadwiseWeights};
 pub mod numeric;
+pub mod op_mode;
 pub mod phase;
 pub mod registry;
 pub mod render;
@@ -149,6 +153,7 @@ pub use load_activity::{
 };
 pub mod safetensors_shards;
 pub mod sampling;
+pub mod stored_ggml;
 pub mod text_embed;
 pub mod tier_integrity;
 pub mod tiling;
@@ -260,13 +265,12 @@ pub use latent::{
     latent_spaces_compatible, normalization_vectors_hash, DecoderOption, LatentNormalization,
     LatentNormalizationStats, LatentPatchLayout, LatentSpace, LatentTemporalLaw,
     SpatialCompression, DECODER_OPTIONS, FLUX1_LATENT_SPACE, FLUX2_PACKED_LATENT_SPACE,
-    LENS_LATENT_SPACE, LTX_VIDEO_LATENT_SPACE, MAGE_LATENT_SPACE, MOCHI_VIDEO_LATENT_SPACE,
-    QWEN_IMAGE_2_1_Z64_LATENT_SPACE, QWEN_IMAGE_2_1_Z64_MEAN, QWEN_IMAGE_2_1_Z64_NORMALIZATION,
-    QWEN_IMAGE_2_1_Z64_STD, QWEN_KREA_Z16_LATENT_SPACE, QWEN_WAN_Z16_MEAN,
-    QWEN_WAN_Z16_NORMALIZATION, QWEN_WAN_Z16_STD, SANA_LATENT_SPACE, SD3_LATENT_SPACE,
-    SDXL_LATENT_SPACE, SEEDVR2_VIDEO_LATENT_SPACE, SVD_LATENT_SPACE, WAN_2_1_VAE_DECODER_ID,
-    WAN_Z16_LATENT_SPACE, WAN_Z16_VIDEO_LATENT_SPACE, WAN_Z48_LATENT_SPACE, WAN_Z48_MEAN,
-    WAN_Z48_NORMALIZATION, WAN_Z48_STD,
+    LTX_VIDEO_LATENT_SPACE, MOCHI_VIDEO_LATENT_SPACE, QWEN_IMAGE_2_1_Z64_LATENT_SPACE,
+    QWEN_IMAGE_2_1_Z64_MEAN, QWEN_IMAGE_2_1_Z64_NORMALIZATION, QWEN_IMAGE_2_1_Z64_STD,
+    QWEN_KREA_Z16_LATENT_SPACE, QWEN_WAN_Z16_MEAN, QWEN_WAN_Z16_NORMALIZATION, QWEN_WAN_Z16_STD,
+    SANA_LATENT_SPACE, SD3_LATENT_SPACE, SDXL_LATENT_SPACE, SEEDVR2_VIDEO_LATENT_SPACE,
+    SVD_LATENT_SPACE, WAN_2_1_VAE_DECODER_ID, WAN_Z16_LATENT_SPACE, WAN_Z16_VIDEO_LATENT_SPACE,
+    WAN_Z48_LATENT_SPACE, WAN_Z48_MEAN, WAN_Z48_NORMALIZATION, WAN_Z48_STD,
 };
 pub use license::components::MEDIA_COMPONENT_LICENSES;
 pub use license::families::LICENSE_FAMILIES;
@@ -328,6 +332,7 @@ pub use memory_strategy::{
     MemoryProfileGates, MemoryProfileScope, MemoryProfileTier, MemoryProfileTierResolver,
     MemoryRejectionRendering, ProviderMemoryProfile,
 };
+pub use op_mode::OpMode;
 pub use registry::{
     candle_memory_contract_surface_specs, candle_nvfp4_memory_contract_surface_specs,
     candle_publisher_memory_contract_surface_specs, mlx_memory_contract_surface_specs,
@@ -347,9 +352,9 @@ pub use registry::{
     PerComponentBytes, ProviderRegistry, ProviderRegistryBuilder, ReferenceWorkspaceRegistration,
     ResidentOnlyMemoryContractRegistration, TextEmbedderRegistration, TrainerRegistration,
     TranscriberRegistration, TransformRegistration, VoiceEmbedderRegistration, CHECKPOINT_ADAPTERS,
-    FLUX2_CHECKPOINT_ADAPTER, KREA_2_CHECKPOINT_ADAPTER, MAGE_FLOW_CHECKPOINT_ADAPTER,
-    MOSS_IMAGE_CHECKPOINT_ADAPTER, QWEN_IMAGE_CHECKPOINT_ADAPTER, SDXL_CHECKPOINT_ADAPTER,
-    WAN_CHECKPOINT_ADAPTER, Z_IMAGE_CHECKPOINT_ADAPTER,
+    FLUX2_CHECKPOINT_ADAPTER, KREA_2_CHECKPOINT_ADAPTER, MOSS_IMAGE_CHECKPOINT_ADAPTER,
+    QWEN_IMAGE_CHECKPOINT_ADAPTER, SDXL_CHECKPOINT_ADAPTER, WAN_CHECKPOINT_ADAPTER,
+    Z_IMAGE_CHECKPOINT_ADAPTER,
 };
 pub use residency::{Residency, ResidencyRuntime, StagedHeavy};
 pub use route::{
@@ -436,6 +441,9 @@ pub use source_inventory::SourceInventory;
 
 // One snapshot-inventory walker + receipt hashing helpers shared by the Candle providers (sc-27253).
 pub mod snapshot_inventory;
+
+// Exact primary (MLX) + Candle-twin snapshot identities a provider binds a tier root to (SW-7285).
+pub mod snapshot_source;
 
 mod ios_build_identity;
 #[doc(hidden)]

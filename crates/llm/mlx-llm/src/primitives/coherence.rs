@@ -71,7 +71,10 @@ pub fn retries() -> u64 {
 /// not a multiple of four bytes widen a byte view to `u32` before summing so the checksum keeps
 /// its full width; a wrapping `u8` sum would pass an all-zero read one time in 256.
 pub fn byte_checksum(a: &Array, stream: StreamOrDevice) -> Result<u64> {
-    a.eval()?;
+    {
+        use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+        mlx_layers::exec_policy::MlxExecPolicy::new().materialize(a)?;
+    }
     // A zero-element tensor has no bytes for either view to disagree on, and Metal has no
     // `init_reduce_sum` kernel for `uint32`, so an empty GPU reduction would *error* rather than
     // return 0 — turning a load that was fine into a refusal.

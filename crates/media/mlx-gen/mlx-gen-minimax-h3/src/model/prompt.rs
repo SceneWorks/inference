@@ -63,7 +63,7 @@ impl MiniMaxH3 {
         // Force it BEFORE the encoder is dropped: under lazy evaluation the context is a graph node
         // holding every weight it was computed from, so dropping first would free nothing and the
         // first denoise step would re-materialize 66.7 GB.
-        mlx_rs::transforms::eval([&context])?;
+        mlx_gen::exec_policy::materialize(&context)?;
         release((te, w));
         Ok(context)
     }
@@ -104,7 +104,7 @@ impl MiniMaxH3 {
         // maps `model.visual.*` frees nothing and the splice below would re-materialize it.
         let mut forced: Vec<&mlx_rs::Array> = grounded.embeds.iter().collect();
         forced.extend(grounded.deepstack.iter().flatten());
-        mlx_rs::transforms::eval(forced)?;
+        mlx_gen::exec_policy::materialize_all(forced)?;
         release(vision);
         w.remove_prefix(VISION_PREFIX);
 
@@ -130,7 +130,7 @@ impl MiniMaxH3 {
                 &grounded.grids,
             )
         })?;
-        mlx_rs::transforms::eval([&context])?;
+        mlx_gen::exec_policy::materialize(&context)?;
         release((te, w, grounded));
 
         // The tags describe the presentation row for row; a mismatch would mis-tag every row after
@@ -231,7 +231,7 @@ impl MiniMaxH3 {
         let grounded = crate::text_encoder::run_vision_sources(&vision, &sources)?;
         let mut forced: Vec<&mlx_rs::Array> = grounded.embeds.iter().collect();
         forced.extend(grounded.deepstack.iter().flatten());
-        mlx_rs::transforms::eval(forced)?;
+        mlx_gen::exec_policy::materialize_all(forced)?;
         release(vision);
         w.remove_prefix(VISION_PREFIX);
 
@@ -281,7 +281,7 @@ impl MiniMaxH3 {
                 &grounded.grids,
             )
         })?;
-        mlx_rs::transforms::eval([&context])?;
+        mlx_gen::exec_policy::materialize(&context)?;
         release((te, w, grounded));
 
         if context.shape()[1] != tags.len() as i32 {

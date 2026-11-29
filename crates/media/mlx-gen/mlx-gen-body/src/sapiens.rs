@@ -9,7 +9,7 @@
 //! resamples the normals to a square map and L2-normalizes them. Weight keys are the Sapiens
 //! checkpoint's own (`backbone.*` with mmcv FFN naming, `decode_head.*`).
 
-use mlx_rs::fast::{layer_norm, scaled_dot_product_attention};
+use mlx_rs::fast::layer_norm;
 use mlx_rs::ops::indexing::IndexOp;
 use mlx_rs::ops::{add, conv_transpose2d, divide, multiply, subtract};
 use mlx_rs::Array;
@@ -17,6 +17,7 @@ use mlx_rs::Array;
 use gen_core_train::body::{Letterbox, SapiensConfig, IMAGENET_MEAN, IMAGENET_STD};
 
 use super::{conv_ohwi, normalize, resample_nhwc, w32, AxisMatrix};
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::{conv2d, gelu_exact, linear, silu};
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
@@ -145,7 +146,14 @@ impl SapiensNormal {
                 .reshape(&[b, n, 3, heads, hd])?
                 .transpose_axes(&[2, 0, 3, 1, 4])?;
             let (q, k, v) = (qkv.index(0), qkv.index(1), qkv.index(2));
-            let a = scaled_dot_product_attention(&q, &k, &v, (hd as f32).powf(-0.5), None, None)?;
+            let a = AttentionOp::attend_bhsd(
+                &q,
+                &k,
+                &v,
+                (hd as f32).powf(-0.5),
+                AttnMask::None,
+                AttnPolicy::dense(),
+            )?;
             let a = a.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, n, e])?;
             t = add(&t, &linear(&a, &l.proj.0, &l.proj.1)?)?;
             let h = layer_norm(&t, Some(&l.ln2.0), Some(&l.ln2.1), eps)?;

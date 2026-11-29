@@ -27,12 +27,12 @@ use gen_core_flux3::{
     PAD_TOKEN,
 };
 use gen_core_tokenizer::{ChatTemplate, TextTokenizer, TokenizerConfig};
+use mlx_gen::exec_policy::materialize;
 use mlx_gen::gen_core;
 use mlx_gen::{Error, Result};
 use mlx_llm::primitives::attention::AttnMask;
 use mlx_llm::{CausalLm, ModelConfig};
 use mlx_rs::ops::concatenate_axis;
-use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Dtype};
 
 /// One prompt's conditioning, as `TextEncoder.encode` returns it.
@@ -281,7 +281,7 @@ impl Flux3TextEncoder {
         // One command buffer per layer: the returned handles are a single lazy graph.
         let deepest = *self.layers.last().unwrap_or(&0);
         for state in states.iter().take(deepest + 1) {
-            eval([state])?;
+            materialize(state)?;
         }
         let picked: Vec<Array> = self
             .layers
@@ -296,7 +296,7 @@ impl Flux3TextEncoder {
         let refs: Vec<&Array> = picked.iter().collect();
         // `stack(dim=1).permute(0, 2, 1, 3).reshape(L, -1)`: layer-major within each token row.
         let tokens = concatenate_axis(&refs, 1)?.as_dtype(self.output_dtype)?;
-        eval([&tokens])?;
+        materialize(&tokens)?;
         Ok(TextConditioning {
             tokens,
             ids: text_ids(window.length()),

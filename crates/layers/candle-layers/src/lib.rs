@@ -12,19 +12,31 @@ pub use ::gen_core;
 mod model_proof;
 
 pub mod act_probe;
+pub mod adaln;
 pub mod adapt;
+pub mod attention;
 pub mod convrot;
 pub mod convrot_int8;
+pub mod cuda_arch;
 #[cfg(feature = "cuda")]
 pub mod eight_bit_linear;
+pub mod exec_policy;
 pub mod fused;
 pub mod llm_projection;
+pub mod mlp;
+pub mod norm;
 pub mod nvfp4_kitchen;
 pub mod nvfp4_path;
+pub mod op_mode;
+pub mod patchify;
 pub mod prism;
+pub mod qkv;
 pub mod quant;
 pub mod repack;
+pub mod rope;
+pub mod stored_ggml;
 pub mod switch;
+pub mod timestep;
 pub mod w4a8_int8;
 
 pub use adapt::{AdaptLinear, Adapter, Base, Linear, LokrFactors, ScaleContext};
@@ -38,6 +50,10 @@ pub use llm_projection::{
     from_ggml_block_tensor, to_ggml_block_tensor, KvProjection, Projection, ProjectionCensus,
     ProjectionFormat, ProjectionKind, ProjectionTally, Q8RowEmbedding, QuantSpec, QuantizedLinear,
     WeightCensus,
+};
+pub use op_mode::{
+    any_composable, current_op_mode, is_composable_mode, should_use_composable, with_op_mode,
+    OpMode, OpModeGuard,
 };
 pub use prism::{GdnRowMap, PrismPackedWeight, PrismRegistry};
 pub use quant::{

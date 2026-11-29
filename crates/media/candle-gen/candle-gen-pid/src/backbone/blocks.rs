@@ -10,11 +10,14 @@ use candle_gen::candle_core::{DType, Tensor, D};
 use candle_gen::candle_nn::ops::softmax_last_dim;
 use candle_gen::candle_nn::{Linear, Module};
 use candle_gen::modulate::{adaln, AdaLn};
+use candle_gen::qkv::{
+    self, AttnPrepSpec, NormDtype, QkNormSpec, QkvSource, RopeDtype, RopeSpec, RopeStyle,
+    RopeTables, RotationAxes, StreamOrder,
+};
 use candle_gen::{Result, Weights};
 
 use super::layers::{FeedForward, Mlp, RMS_EPS};
-use super::rope::apply_rope;
-use crate::nn::{linear, rms};
+use crate::nn::linear;
 
 /// `rms(x, weight) · (scale + 1) + shift` — [`crate::nn::rms`] (candle `ops::rms_norm` on an f32
 /// copy with the f32 weight, cast back) then `norm · (scale + 1) + shift` (mirrors
@@ -38,31 +41,12 @@ fn rank3(t: &Tensor) -> Result<Tensor> {
 
 /// `x + gate · y` (mirrors `mlx_gen::nn::gated`). `gate` broadcasts over the token axis.
 fn gated(x: &Tensor, gate: &Tensor, y: &Tensor) -> Result<Tensor> {
-    Ok(x.broadcast_add(&y.broadcast_mul(gate)?)?)
-}
-
-/// `[B,S,3·H·Dh]` → q,k,v each `[B,S,H,Dh]` via `reshape(B,S,3,H,Dh)` then slice the `3` axis.
-fn split_qkv(qkv: &Tensor, heads: usize, head_dim: usize) -> Result<(Tensor, Tensor, Tensor)> {
-    let (b, s, _) = qkv.dims3()?;
-    let q5 = qkv.reshape((b, s, 3, heads, head_dim))?;
-    let take = |i: usize| -> Result<Tensor> {
-        Ok(q5
-            .narrow(2, i, 1)?
-            .contiguous()?
-            .reshape((b, s, heads, head_dim))?)
-    };
-    Ok((take(0)?, take(1)?, take(2)?))
+    Ok(candle_gen::adaln::gated(x, gate, y)?)
 }
 
 /// `[B,H,S,Dh]` → `[B,S,H·Dh]`.
 fn merge_heads(x: &Tensor) -> Result<Tensor> {
-    let (b, h, s, d) = x.dims4()?;
-    Ok(x.transpose(1, 2)?.contiguous()?.reshape((b, s, h * d))?)
-}
-
-/// `[B,S,H,Dh]` → `[B,H,S,Dh]`.
-fn to_bhsd(x: &Tensor) -> Result<Tensor> {
-    Ok(x.transpose(1, 2)?.contiguous()?)
+    Ok(qkv::merge_heads(x)?)
 }
 
 fn sdpa(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64) -> Result<Tensor> {
@@ -101,17 +85,24 @@ impl RotaryAttention {
 
     /// `x`: `[B, N, dim]`; `cos`/`sin`: `[N, head_dim/2]`.
     pub fn forward(&self, x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
-        let (q, k, v) = split_qkv(
-            &__model_proof_output!(self.qkv.forward(x))?,
-            self.heads,
-            self.head_dim,
-        )?;
-        let q = rms(&q, &self.q_norm, RMS_EPS)?;
-        let k = rms(&k, &self.k_norm, RMS_EPS)?;
-        let (q, k, v) = (to_bhsd(&q)?, to_bhsd(&k)?, to_bhsd(&v)?);
-        let (q, k) = apply_rope(&q, &k, cos, sin)?;
+        let qkv = __model_proof_output!(self.qkv.forward(x))?;
+        let tables = RopeTables::new(cos, sin);
+        let spec = AttnPrepSpec::new(self.heads, self.head_dim)
+            .with_qk_norm(
+                QkNormSpec::per_head(&self.q_norm, &self.k_norm, f64::from(RMS_EPS))
+                    .with_dtype(NormDtype::F32RoundTrip),
+            )
+            .with_rotation_axes(RotationAxes::HeadMajor)
+            .with_rope(RopeSpec {
+                style: RopeStyle::AdjacentPair,
+                q: Some(tables),
+                k: Some(tables),
+                rot_dims: None,
+                dtype: RopeDtype::Stream,
+            });
+        let heads = qkv::prepare(QkvSource::Packed(&qkv), &spec)?;
         let scale = (self.head_dim as f64).powf(-0.5);
-        let o = sdpa(&q, &k, &v, scale)?;
+        let o = sdpa(&heads.q, &heads.k, &heads.v, scale)?;
         Ok(__model_proof_output!(self.proj.forward(&merge_heads(&o)?))?)
     }
 }
@@ -160,32 +151,44 @@ impl MMDiTJointAttention {
         let ny = y.dim(1)?;
         let nx = x.dim(1)?;
 
-        let (qx, kx, vx) = split_qkv(
-            &__model_proof_output!(self.qkv_x.forward(x))?,
-            self.heads,
-            self.head_dim,
-        )?;
-        let qx = rms(&qx, &self.q_norm_x, RMS_EPS)?;
-        let kx = rms(&kx, &self.k_norm_x, RMS_EPS)?;
-        let (qy, ky, vy) = split_qkv(
-            &__model_proof_output!(self.qkv_y.forward(y))?,
-            self.heads,
-            self.head_dim,
-        )?;
-        let qy = rms(&qy, &self.q_norm_y, RMS_EPS)?;
-        let ky = rms(&ky, &self.k_norm_y, RMS_EPS)?;
+        let qkv_x = __model_proof_output!(self.qkv_x.forward(x))?;
+        let img_tables = RopeTables::new(cos_img, sin_img);
+        let img_spec = AttnPrepSpec::new(self.heads, self.head_dim)
+            .with_qk_norm(
+                QkNormSpec::per_head(&self.q_norm_x, &self.k_norm_x, f64::from(RMS_EPS))
+                    .with_dtype(NormDtype::F32RoundTrip),
+            )
+            .with_rotation_axes(RotationAxes::HeadMajor)
+            .with_rope(RopeSpec {
+                style: RopeStyle::AdjacentPair,
+                q: Some(img_tables),
+                k: Some(img_tables),
+                rot_dims: None,
+                dtype: RopeDtype::Stream,
+            });
+        let img = qkv::prepare(QkvSource::Packed(&qkv_x), &img_spec)?;
 
-        let (qx, kx, vx) = (to_bhsd(&qx)?, to_bhsd(&kx)?, to_bhsd(&vx)?);
-        let (qy, ky, vy) = (to_bhsd(&qy)?, to_bhsd(&ky)?, to_bhsd(&vy)?);
-        let (qx, kx) = apply_rope(&qx, &kx, cos_img, sin_img)?;
-        let (qy, ky) = apply_rope(&qy, &ky, cos_txt, sin_txt)?;
+        let qkv_y = __model_proof_output!(self.qkv_y.forward(y))?;
+        let txt_tables = RopeTables::new(cos_txt, sin_txt);
+        let txt_spec = AttnPrepSpec::new(self.heads, self.head_dim)
+            .with_qk_norm(
+                QkNormSpec::per_head(&self.q_norm_y, &self.k_norm_y, f64::from(RMS_EPS))
+                    .with_dtype(NormDtype::F32RoundTrip),
+            )
+            .with_rotation_axes(RotationAxes::HeadMajor)
+            .with_rope(RopeSpec {
+                style: RopeStyle::AdjacentPair,
+                q: Some(txt_tables),
+                k: Some(txt_tables),
+                rot_dims: None,
+                dtype: RopeDtype::Stream,
+            });
+        let txt = qkv::prepare(QkvSource::Packed(&qkv_y), &txt_spec)?;
 
         // joint sequence [txt, img] along the token axis (axis 2 of [B,H,S,Dh])
-        let q = Tensor::cat(&[&qy, &qx], 2)?;
-        let k = Tensor::cat(&[&ky, &kx], 2)?;
-        let v = Tensor::cat(&[&vy, &vx], 2)?;
+        let joint = StreamOrder::TextFirst.join(&img, &txt)?;
         let scale = (self.head_dim as f64).powf(-0.5);
-        let out = sdpa(&q, &k, &v, scale)?;
+        let out = sdpa(&joint.q, &joint.k, &joint.v, scale)?;
 
         let out_y = merge_heads(&out.narrow(2, 0, ny)?.contiguous()?)?;
         let out_x = merge_heads(&out.narrow(2, ny, nx)?.contiguous()?)?;
@@ -345,6 +348,7 @@ impl PiTBlock {
 #[cfg(test)]
 mod adaln_route_tests {
     use super::*;
+    use crate::nn::rms;
     use candle_gen::candle_core::Device;
 
     fn values(dims: &[usize], seed: u64, amp: f32, bias: f32, dev: &Device) -> Tensor {

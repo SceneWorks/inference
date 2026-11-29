@@ -162,10 +162,14 @@ impl VisionEncoderLayer {
 
     /// `[B, N, D]` → `[B, heads, N, head_dim]`.
     fn to_heads(&self, a: &Tensor) -> Result<Tensor> {
-        let (b, n, _) = a.dims3()?;
-        Ok(a.reshape((b, n, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?)
+        Ok(
+            candle_gen::qkv::transpose_heads(&candle_gen::qkv::split_heads(
+                a,
+                self.num_heads,
+                self.head_dim,
+            )?)?
+            .contiguous()?,
+        )
     }
 
     /// Bidirectional multi-head self-attention (no mask). Scores/softmax in f32, cast back.
@@ -181,9 +185,16 @@ impl VisionEncoderLayer {
         let v = self
             .to_heads(&__model_proof_output!(self.v.forward(x))?)?
             .to_dtype(DType::F32)?;
-        let scores = (q.matmul(&k.transpose(D::Minus1, D::Minus2)?.contiguous()?)? * self.scale)?;
-        let probs = softmax(&scores, D::Minus1)?;
-        let o = probs.matmul(&v.contiguous()?)?.to_dtype(in_dtype)?;
+        let o = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            &q,
+            &k,
+            &v,
+            self.scale,
+            None,
+            |s| softmax(s, D::Minus1),
+            candle_gen::ATTN_SCORES_BUDGET,
+        )?
+        .to_dtype(in_dtype)?;
         let o = o
             .transpose(1, 2)?
             .contiguous()?

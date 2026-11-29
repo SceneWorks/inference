@@ -193,14 +193,20 @@ impl Block {
         let v = v.permute((1, 0, 2))?.contiguous()?;
 
         let scale = (hd as f64).powf(-0.5);
-        let scores = (q.matmul(&k.transpose(1, 2)?.contiguous()?)? * scale)?;
-        let scores = scores.broadcast_add(mask)?; // [nh, seq, seq] + [1, seq, seq]
-        let weights = softmax_last_dim(&scores)?;
-        let out = weights
-            .matmul(&v)? // [nh, seq, hd]
-            .permute((1, 0, 2))?
-            .contiguous()?
-            .reshape((seq, dim))?;
+        // [nh, seq, hd] + mask [1, seq, seq] -> unsqueeze batch dim 1 for AttentionOp.
+        let out = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            &q.unsqueeze(0)?,
+            &k.unsqueeze(0)?,
+            &v.unsqueeze(0)?,
+            scale,
+            Some(&mask.unsqueeze(0)?),
+            softmax_last_dim,
+            candle_gen::ATTN_SCORES_BUDGET,
+        )?
+        .squeeze(0)? // [nh, seq, hd]
+        .permute((1, 0, 2))?
+        .contiguous()?
+        .reshape((seq, dim))?;
         Ok(__model_proof_output!(self.proj.forward(&out))?)
     }
 

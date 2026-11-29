@@ -12,6 +12,8 @@ use mlx_rs::{random, Array, Dtype};
 
 use mlx_gen::array::scalar;
 use mlx_gen::attention::{AttentionBudget, AttentionPlan};
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 // The img2img leaves (start-step / init-image preprocess / noise-interp blend) are shared in core;
 // re-export so the crate's public surface and internal callers are unchanged.
 use mlx_gen::gen_core::PagResolved;
@@ -757,9 +759,9 @@ pub(crate) fn denoise_with_progress_windowed_pag_and_run(
                 // Materialize `cond`/`guided` before building the 60-block perturbed graph so MLX
                 // never holds two 60-block lazy graphs simultaneously.
                 if neg_embeds.is_some() {
-                    mlx_rs::transforms::eval([&pos, &guided])?;
+                    MlxExecPolicy::new().materialize_all([&pos, &guided])?;
                 } else {
-                    mlx_rs::transforms::eval([&pos])?;
+                    MlxExecPolicy::new().materialize(&pos)?;
                 }
                 let perturbed = transformer.forward_windowed_pag(
                     latents,
@@ -1030,9 +1032,9 @@ pub(crate) fn denoise_control_with_progress_windowed_pag_and_run(
                 pag_perturb_block_flags(pag, num_blocks, step_idx, total_steps)
             {
                 if neg_embeds.is_some() {
-                    mlx_rs::transforms::eval([&pos, &guided])?;
+                    MlxExecPolicy::new().materialize_all([&pos, &guided])?;
                 } else {
-                    mlx_rs::transforms::eval([&pos])?;
+                    MlxExecPolicy::new().materialize(&pos)?;
                 }
                 let perturbed = transformer.forward_control_windowed_pag(
                     latents,
@@ -1310,9 +1312,9 @@ pub(crate) fn denoise_edit_with_progress_windowed_pag_and_run(
                 pag_perturb_block_flags(pag, num_blocks, step_idx, total_steps)
             {
                 if neg_embeds.is_some() {
-                    mlx_rs::transforms::eval([&pos, &guided])?;
+                    MlxExecPolicy::new().materialize_all([&pos, &guided])?;
                 } else {
-                    mlx_rs::transforms::eval([&pos])?;
+                    MlxExecPolicy::new().materialize(&pos)?;
                 }
                 let perturbed = slice_seq(
                     &transformer.forward_windowed_pag(

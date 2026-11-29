@@ -946,14 +946,6 @@ mod tests {
             "krea_2_edit",
             "krea_2_turbo_edit",
             "krea_2_turbo_control",
-            "lens",
-            "lens_turbo",
-            "mage_flow",
-            "mage_flow_base",
-            "mage_flow_turbo",
-            "mage_flow_edit",
-            "mage_flow_edit_base",
-            "mage_flow_edit_turbo",
             "qwen_image",
             "z_image",
             "z_image_turbo",
@@ -973,13 +965,7 @@ mod tests {
             );
         }
         // Conditioned-only routes must not advertise false text_to_image / text_to_video modes.
-        for route_id in [
-            "krea_2_turbo_control",
-            "krea_2_edit",
-            "boogu_image_edit",
-            "mage_flow_edit",
-            "seedvr2",
-        ] {
+        for route_id in ["krea_2_turbo_control", "krea_2_edit", "seedvr2"] {
             assert!(
                 !cuda_export.routes[route_id]
                     .modes

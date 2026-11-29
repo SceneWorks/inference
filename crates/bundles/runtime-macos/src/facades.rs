@@ -48,9 +48,6 @@ pub mod converters {
     pub mod bernini {
         pub use mlx_gen_catalog::providers::bernini::convert;
     }
-    pub mod boogu {
-        pub use mlx_gen_catalog::providers::boogu::convert;
-    }
     pub mod chroma {
         pub use mlx_gen_catalog::providers::chroma::convert;
     }
@@ -80,19 +77,10 @@ pub mod converters {
     pub mod krea_realtime {
         pub use mlx_gen_catalog::providers::krea_realtime::convert;
     }
-    pub mod lens {
-        pub use mlx_gen_catalog::providers::lens::convert;
-    }
     pub mod ltx {
         pub use mlx_gen_catalog::providers::ltx::{
             convert, convert_and_assemble, convert_vae_components, pipeline, training,
             LtxConvertOpts,
-        };
-    }
-    pub mod mage {
-        pub use mlx_gen_catalog::providers::mage::{
-            convert, descriptor_for, load_finetuned, memory, model, training, MageVariant,
-            COMPONENT_TEXT_ENCODER,
         };
     }
     pub mod minimax_h3 {
@@ -135,14 +123,12 @@ pub mod memory_helpers {
     /// the linked MLX provider crates, never restated as literals).
     pub mod image_strides {
         pub use mlx_gen_catalog::providers::anima::RES_MULTIPLE as ANIMA;
-        pub use mlx_gen_catalog::providers::boogu::RES_MULTIPLE as BOOGU;
         pub use mlx_gen_catalog::providers::chroma::SIZE_MULTIPLE as CHROMA;
         pub use mlx_gen_catalog::providers::flux::SIZE_MULTIPLE as FLUX;
         pub use mlx_gen_catalog::providers::flux2::SIZE_MULTIPLE as FLUX2;
         pub use mlx_gen_catalog::providers::ideogram::RES_MULTIPLE as IDEOGRAM;
         pub use mlx_gen_catalog::providers::kolors::SIZE_MULTIPLE as KOLORS;
         pub use mlx_gen_catalog::providers::krea::RES_MULTIPLE as KREA;
-        pub use mlx_gen_catalog::providers::lens::VAE_SCALE_FACTOR as LENS;
         pub use mlx_gen_catalog::providers::ltx::SIZE_MULTIPLE as LTX;
         pub use mlx_gen_catalog::providers::qwen_image::SIZE_MULTIPLE as QWEN_IMAGE;
         pub use mlx_gen_catalog::providers::sana::RES_MULTIPLE as SANA;
@@ -189,16 +175,10 @@ pub mod memory_helpers {
     pub mod krea_realtime {
         pub use mlx_gen_catalog::providers::krea_realtime::{memory_strategy, vae_tiling};
     }
-    pub mod lens {
-        pub use mlx_gen_catalog::providers::lens::memory_strategy;
-    }
     pub mod ltx {
         pub use mlx_gen_catalog::providers::ltx::{
             memory_strategy, memory_strategy_2_5, vae_tiling, SIZE_MULTIPLE,
         };
-    }
-    pub mod mage {
-        pub use mlx_gen_catalog::providers::mage::memory;
     }
     pub mod minimax_h3 {
         pub use mlx_gen_catalog::providers::minimax_h3::{
@@ -282,9 +262,8 @@ pub mod calibration {
         };
     }
     pub use crate::memory_helpers::{
-        anima, bernini, chroma, flux, flux3, ideogram, kolors, krea, krea_realtime, lens, ltx,
-        mage, minimax_h3, moss_image, qwen_image_2_1, sana, scail2, sd3, sdxl, supra2, svd, wan,
-        z_image,
+        anima, bernini, chroma, flux, flux3, ideogram, kolors, krea, krea_realtime, ltx,
+        minimax_h3, moss_image, qwen_image_2_1, sana, scail2, sd3, sdxl, supra2, svd, wan, z_image,
     };
 }
 

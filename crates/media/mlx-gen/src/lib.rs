@@ -24,7 +24,7 @@ pub use gen_core::{
     impl_generator, register_captioner, register_generators, register_image_embedder,
     register_text_embedder, register_trainer,
 };
-pub use mlx_layers::{Linear, MlxWeightSource, ScaleContext};
+pub use mlx_layers::{Linear, MlxWeightSource, OpMode, OpModeGuard, ScaleContext};
 
 #[inline]
 pub(crate) fn ensure_exact_epilogue_hooks() {
@@ -45,10 +45,45 @@ pub(crate) fn ensure_exact_epilogue_hooks() {
             );
         },
     );
+    mlx_layers::register_compile_diagnostic_hooks(
+        || crate::capability::enabled(crate::capability::PipelineCapability::RetainedCompilation),
+        |site, disp| {
+            let mapped = match disp {
+                mlx_layers::CompileDisposition::OneShot => {
+                    crate::diagnostics::CompileDisposition::OneShot
+                }
+                mlx_layers::CompileDisposition::RetainedMiss => {
+                    crate::diagnostics::CompileDisposition::RetainedMiss
+                }
+                mlx_layers::CompileDisposition::RetainedHit => {
+                    crate::diagnostics::CompileDisposition::RetainedHit
+                }
+            };
+            crate::diagnostics::record_compile(site, mapped);
+        },
+        crate::diagnostics::record_fallback,
+        |toggle, disp| {
+            let mapped = match disp {
+                mlx_layers::ToggleDisposition::Applied => {
+                    crate::diagnostics::ToggleDisposition::Applied
+                }
+                mlx_layers::ToggleDisposition::Fallback => {
+                    crate::diagnostics::ToggleDisposition::Fallback
+                }
+                mlx_layers::ToggleDisposition::Unavailable => {
+                    crate::diagnostics::ToggleDisposition::Unavailable
+                }
+            };
+            crate::diagnostics::record_toggle(toggle, mapped);
+        },
+    );
 }
 
 // Local MLX modules (tensor ops, weights, quant, samplers' tensor application, error w/ mlx variants).
-pub use mlx_layers::{fp8::METAL_FP8_HEADER, source::metal_available, NativeProjection};
+pub use mlx_layers::{
+    adaln, exec_policy, fp8::METAL_FP8_HEADER, mlp, norm, op_mode, patchify, rope,
+    source::metal_available, timestep, NativeProjection,
+};
 
 pub mod adapters;
 // Narrowing helpers for the provider-declared architecture axes (epic SC-22657): shared so a
@@ -82,6 +117,7 @@ pub mod nn;
 pub mod preview;
 pub mod pth;
 pub mod quant;
+pub mod qwen3_vl;
 // The parameterized QK-norm + RoPE + layout primitive and the adapter/quant-aware fused QKV
 // projection (SC-18319, epic 18304 P4). Shared so the ~10 expressible families stop open-coding the
 // same attention prologue; the ~11 structural exemptions are enumerated in `qkv::EXEMPTIONS`.

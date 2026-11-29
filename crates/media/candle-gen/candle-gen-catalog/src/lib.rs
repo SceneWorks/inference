@@ -16,7 +16,6 @@ pub mod licenses;
 pub mod providers {
     pub use candle_gen_anima as anima;
     pub use candle_gen_bernini as bernini;
-    pub use candle_gen_boogu as boogu;
     pub use candle_gen_chroma as chroma;
     pub use candle_gen_clip as clip;
     pub use candle_gen_depth as depth;
@@ -30,9 +29,7 @@ pub mod providers {
     pub use candle_gen_joycaption as joycaption;
     pub use candle_gen_kolors as kolors;
     pub use candle_gen_krea as krea;
-    pub use candle_gen_lens as lens;
     pub use candle_gen_ltx as ltx;
-    pub use candle_gen_mage as mage;
     pub use candle_gen_minimax_h3 as minimax_h3;
     pub use candle_gen_mochi as mochi;
     pub use candle_gen_moss_image as moss_image;
@@ -162,9 +159,6 @@ pub const SHARED_ATTENTION_ROUTING: &[(&str, SharedAttentionRouting)] = {
         ("bernini_renderer", ALL),
         ("bernini", ALL),
         // 120-wide heads: zero-padded to 128 for both kernels.
-        ("boogu_image", ALL),
-        ("boogu_image_turbo", ALL),
-        ("boogu_image_edit", ALL),
         // Chroma, FLUX.2, FLUX.3, LTX, SCAIL2 and SVD attend at f32: run at bf16 by the dispatch.
         ("chroma1_hd", ALL),
         ("chroma1_base", ALL),
@@ -200,18 +194,8 @@ pub const SHARED_ATTENTION_ROUTING: &[(&str, SharedAttentionRouting)] = {
         ("krea_2_edit", ALL),
         ("krea_2_turbo_edit", ALL),
         ("krea_2_turbo_control", ALL),
-        // 64-wide heads: zero-padded to 128 for Sol-Attn (INT8 has a 64 template).
-        ("lens_turbo", ALL),
-        ("lens", ALL),
         ("ltx_2_3_distilled", ALL),
         ("ltx_2_5_distilled", ALL),
-        // Mage's DiT attention goes through `training_sdpa_bhsd` (the shared planned helper).
-        ("mage_flow", ALL),
-        ("mage_flow_base", ALL),
-        ("mage_flow_turbo", ALL),
-        ("mage_flow_edit", ALL),
-        ("mage_flow_edit_base", ALL),
-        ("mage_flow_edit_turbo", ALL),
         ("minimax_h3", ALL),
         ("minimax_h3_image", ALL),
         (
@@ -372,7 +356,6 @@ fn register_providers_with_flux3_mode(
     let registry = registry.register_checkpoint_codec(candle_gen::gen_core::GGUF_CONTAINER_CODEC);
     let registry = candle_gen_anima::register_providers(registry);
     let registry = candle_gen_bernini::register_providers(registry);
-    let registry = candle_gen_boogu::register_providers(registry);
     let registry = candle_gen_chroma::register_providers(registry);
     let registry = candle_gen_clip::register_providers(registry);
     let registry = candle_gen_flux::register_providers(registry);
@@ -388,9 +371,7 @@ fn register_providers_with_flux3_mode(
     let registry = candle_gen_joycaption::register_providers(registry);
     let registry = candle_gen_kolors::register_providers(registry);
     let registry = candle_gen_krea::register_providers(registry);
-    let registry = candle_gen_lens::register_providers(registry);
     let registry = candle_gen_ltx::register_providers(registry);
-    let registry = candle_gen_mage::register_providers(registry);
     // sc-17156: the generator and the memory-strategy registration land TOGETHER.
     // `ProviderRegistryBuilder::build` rejects a memory-strategy registration whose `provider_id`
     // has no matching generator, so this line was absent while the crate shipped only the contract.
@@ -434,9 +415,7 @@ pub fn register_cuda_descriptor_providers(
         let registry = candle_gen_flux::register_memory_contract_surfaces(registry);
         let registry = candle_gen_flux2::register_memory_contract_surfaces(registry);
         let registry = candle_gen_krea::register_memory_contract_surfaces(registry);
-        let registry = candle_gen_lens::register_memory_contract_surfaces(registry);
         let registry = candle_gen_ltx::register_memory_contract_surfaces(registry);
-        let registry = candle_gen_mage::register_memory_contract_surfaces(registry);
         let registry = candle_gen_minimax_h3::register_memory_contract_surfaces(registry);
         let registry = candle_gen_pulid::register_memory_contract_surfaces(registry);
         let registry = candle_gen_qwen_image::register_memory_contract_surfaces(registry);
@@ -476,11 +455,7 @@ pub fn memory_contract_surface_registry() -> candle_gen::gen_core::Result<Provid
     #[cfg(not(feature = "cuda"))]
     let registry = candle_gen_krea::register_memory_contract_surfaces(registry);
     #[cfg(not(feature = "cuda"))]
-    let registry = candle_gen_lens::register_memory_contract_surfaces(registry);
-    #[cfg(not(feature = "cuda"))]
     let registry = candle_gen_ltx::register_memory_contract_surfaces(registry);
-    #[cfg(not(feature = "cuda"))]
-    let registry = candle_gen_mage::register_memory_contract_surfaces(registry);
     #[cfg(not(feature = "cuda"))]
     let registry = candle_gen_minimax_h3::register_memory_contract_surfaces(registry);
     #[cfg(not(feature = "cuda"))]

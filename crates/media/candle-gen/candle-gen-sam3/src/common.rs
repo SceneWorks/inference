@@ -159,13 +159,32 @@ pub(crate) fn sdpa_masked(
     scale: f64,
     mask: Option<&Tensor>,
 ) -> Result<Tensor> {
-    let kt = k.transpose(D::Minus2, D::Minus1)?.contiguous()?;
-    let mut attn = (q.contiguous()?.matmul(&kt)? * scale)?; // [b, nh, seq_q, seq_k]
-    if let Some(m) = mask {
-        attn = attn.broadcast_add(m)?;
+    let sm = |s: &Tensor| softmax(s, D::Minus1);
+    if q.track_op() || k.track_op() || v.track_op() {
+        Ok(
+            candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted_materialized(
+                q,
+                k,
+                v,
+                scale,
+                mask,
+                sm,
+                candle_gen::ATTN_SCORES_BUDGET,
+            )?,
+        )
+    } else {
+        Ok(
+            candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+                q,
+                k,
+                v,
+                scale,
+                mask,
+                sm,
+                candle_gen::ATTN_SCORES_BUDGET,
+            )?,
+        )
     }
-    let attn = softmax(&attn, D::Minus1)?;
-    Ok(attn.matmul(&v.contiguous()?)?)
 }
 
 /// `conv2d` on an NHWC activation with a torch-native OIHW kernel (loaded as-is). Transposes

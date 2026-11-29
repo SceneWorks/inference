@@ -498,7 +498,11 @@ impl SanaPipeline {
     pub fn from_diffusers_snapshot(root: &Path, device: &Device) -> Result<Self> {
         let trunk_files = resolve_component_files(&root.join("transformer"))?;
         let trunk_w = Weights::from_files(&trunk_files, device, DType::F32)?;
-        let trunk = SanaTransformer::from_weights(&trunk_w, SanaTransformerConfig::sana_1600m())?;
+        let trunk = SanaTransformer::from_weights(
+            &trunk_w,
+            SanaTransformerConfig::sana_1600m()
+                .with_stored_widths_from(&root.join("transformer"))?,
+        )?;
 
         let dcfg = DcAeConfig::sana_f32c32();
         let vae_files = resolve_component_files(&root.join("vae"))?;
@@ -800,6 +804,7 @@ fn load_staged_transformer(
     memory: candle_gen::gen_core::GenerationMemory,
 ) -> Result<SanaTransformer> {
     let files = resolve_component_files(&root.join("transformer"))?;
+    let cfg = cfg.with_stored_widths_from(&root.join("transformer"))?;
     if memory.stream_transformer_blocks {
         let window = memory.transformer_window_size.unwrap_or(1) as usize;
         SanaTransformer::from_files_windowed(&files, cfg, window, device)
@@ -855,7 +860,9 @@ pub(crate) fn generate_base_staged(
         Some(run) => run.encode(encode_prompt)?,
         None => encode_prompt()?,
     };
-    device.synchronize()?;
+    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+    )?;
     drop(text);
     if cancel.is_cancelled() {
         return Err(CandleError::Canceled);
@@ -881,7 +888,9 @@ pub(crate) fn generate_base_staged(
             device,
             cancel,
         )?;
-        device.synchronize()?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+        )?;
         drop(encoder);
         Some(clean)
     } else {
@@ -943,7 +952,9 @@ pub(crate) fn generate_base_staged(
         }
         latents.push(latent);
     }
-    device.synchronize()?;
+    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+    )?;
     drop(transformer);
     drop(conditioning);
 
@@ -961,7 +972,9 @@ pub(crate) fn generate_base_staged(
                 Some(memory),
             )?);
         }
-        device.synchronize()?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+        )?;
         Ok(images)
     };
     let images = match run {
@@ -1246,7 +1259,8 @@ impl SanaSprintPipeline {
     /// the transformer loads the Sprint config (so the guidance embedder + qk-norm weights are
     /// required). Everything runs f32.
     pub fn from_diffusers_snapshot(root: &Path, device: &Device) -> Result<Self> {
-        let trunk_cfg = SanaTransformerConfig::sana_sprint_1600m();
+        let trunk_cfg = SanaTransformerConfig::sana_sprint_1600m()
+            .with_stored_widths_from(&root.join("transformer"))?;
         let guidance_embeds_scale = trunk_cfg.guidance_embeds_scale;
         let trunk_files = resolve_component_files(&root.join("transformer"))?;
         let trunk_w = Weights::from_files(&trunk_files, device, DType::F32)?;
@@ -1494,7 +1508,9 @@ pub(crate) fn generate_sprint_staged(
             Ok(conditioning)
         },
     )?;
-    device.synchronize()?;
+    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+    )?;
     drop(text);
     if cancel.is_cancelled() {
         return Err(CandleError::Canceled);
@@ -1517,7 +1533,9 @@ pub(crate) fn generate_sprint_staged(
             device,
             cancel,
         )?;
-        device.synchronize()?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+        )?;
         drop(encoder);
         Some(clean)
     } else {
@@ -1558,7 +1576,9 @@ pub(crate) fn generate_sprint_staged(
             Some(memory),
         )?);
     }
-    device.synchronize()?;
+    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+    )?;
     drop(transformer);
     drop(conditioning);
 
@@ -1575,7 +1595,9 @@ pub(crate) fn generate_sprint_staged(
             Some(memory),
         )?);
     }
-    device.synchronize()?;
+    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+        &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+    )?;
     Ok(images)
 }
 

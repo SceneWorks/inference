@@ -1,7 +1,7 @@
 //! A bounded real-weight **depth full fine-tune** on MLX (sc-25687): the pinned `depth/` export
 //! (~3B parameters) trained for a few AdamW steps (bf16 mixed precision, f32 masters, batch 1, a
 //! small square size) on one aligned example — a center crop of the repository photo
-//! (`crates/media/mlx-gen/_vendor/mage_flow/assets/dog.jpg`) with a synthetic depth ramp (near at
+//! (`tests/fixtures/iris/dog.jpg`) with a synthetic depth ramp (near at
 //! the bottom, far at the top) — then the exported `depth/` directory is loaded by the standalone
 //! `iris_3b_depth` estimator unchanged and its prediction must have moved **toward** the target
 //! (the mean |prediction − normalized target| drops below the release export's). `#[ignore]`d: it
@@ -55,7 +55,8 @@ fn write_npy(path: &Path, h: usize, w: usize, f: impl Fn(usize, usize) -> f32) {
 
 /// The photo's center square resized to `size`, and a depth ramp 1 m (bottom) → 10 m (top).
 fn example(dir: &Path, size: usize) -> (TrainingItem, Image) {
-    let photo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../_vendor/mage_flow/assets/dog.jpg");
+    let photo =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../tests/fixtures/iris/dog.jpg");
     let rgb = mlx_gen::gen_core::__model_input_reader!(
         image::open(photo),
         "crates/media/mlx-gen/mlx-gen-iris/tests/depth_train_real_weights.rs::example/image::open",

@@ -1,197 +1,51 @@
-//! Rotary position embeddings.
-//!
-//! Modelled byte-for-byte on the working mlx-gen RoPE (prompt-refine / JoyCaption `Llama3Rope`,
-//! sensenova/flux2 `apply_rope`). Rotation supports both the GPT-NeoX / HF **rotate-half**
-//! (split-the-head-in-half) convention and the GPT-J **interleaved** (adjacent even/odd pairs)
-//! convention, over the full head dim or a leading **partial** slice. The Llama-3 / YaRN /
-//! proportional frequency schedules are computed explicitly (not via `mlx_rs::fast::rope`'s `base`),
-//! and the rotation stays the HF `x·cos + rotate_half(x)·sin` over `(cos, sin)` tables rounded to the
-//! compute dtype, so outputs remain bit-comparable to the reference engines the generating stacks are
-//! validated against. (`fast::rope` rotates in f32 with `metal::fast::cos/sin` and one rounding —
-//! different bits, and inexpressible for M-RoPE's per-channel positions.)
-//!
-//! **Device-resident tables (sc-24442).** The inverse-frequency schedule is lifted to the device
-//! once, when the [`Rope`] is built, laid out in its rotation convention; every table
-//! ([`Rope::cos_sin`], [`Rope::cos_sin_at`], both M-RoPE forms) is then `positions ⊗ freq_row` →
-//! `cos`/`sin` on the device. A forward step uploads nothing but its positions (or, for contiguous
-//! positions, not even those — they are an on-device `arange`). The products are the same IEEE f32
-//! multiplications the host used to do, so every table is **bit-identical** to the former host
-//! construction (`device_tables_are_bit_identical_to_host_construction`).
-//!
-//! The family covered: **standard** RoPE (also Qwen3 — same rotation, config theta), **Llama-3
-//! scaled** RoPE (NTK-by-parts wavelength smoothing), **partial + interleaved** RoPE (GLM-4, the
-//! DeepSeek MLA rope sub-vector; story 7399), and **YaRN-scaled** RoPE (DeepSeek-V2; story 7398).
-//! [`Rope::cos_sin_at`] takes explicit positions, which is what a 3-axis multimodal RoPE is built
-//! from: [`Rope::mrope_cos_sin`] composes three of those into the Qwen2-VL / Qwen2.5-VL M-RoPE
-//! tables (and serves the sensenova Qwen3 MRoPE consolidation).
+//! Rotary position embeddings — delegated to [`mlx_layers::rope`] (`SW-6987` / `BACK-4`).
 
-use mlx_rs::ops::indexing::IndexOp;
-use mlx_rs::ops::{add, concatenate_axis, cos, multiply, sin, split, split_sections};
 use mlx_rs::{Array, Dtype};
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 
-/// A rotary embedding: the inverse-frequency schedule (host copy + its device-resident row), the
-/// head dimension it rotates, and the pairing convention.
+/// A rotary embedding backed by [`mlx_layers::rope::LlmRope`].
 #[derive(Clone, Debug)]
-pub struct Rope {
-    /// `inv_freq[i]`, length `dim / 2`.
-    inv_freq: Vec<f32>,
-    /// `inv_freq` laid out per channel in the rotation convention — NeoX `cat(inv_freq, inv_freq)`,
-    /// interleaved each frequency twice — as a device-resident f32 `[dim]` row, built once. Every
-    /// table is `positions ⊗ freq_row`.
-    freq_row: Array,
-    attention_factor: f32,
-    /// The number of (last-axis) dimensions RoPE rotates — `head_dim` for full rotary, less for a
-    /// partial schedule (GLM-4, DeepSeek MLA). Equals `inv_freq.len() * 2`.
-    dim: i32,
-    /// Pairing convention: `false` ⇒ NeoX half-split (the default); `true` ⇒ GPT-J interleaved
-    /// (adjacent even/odd dims form a pair) — GLM-4 and the DeepSeek MLA rope sub-vector.
-    interleaved: bool,
-}
+pub struct Rope(mlx_layers::rope::LlmRope);
 
 impl Rope {
-    /// Explicit HF TRAINING buffer policy: round the F32 inverse frequencies to
-    /// selected storage precision, then widen for F32 phase/trig. Rebuild BOTH
-    /// the host vector and derived device row; ordinary constructors are unchanged.
-    /// This converts frozen configuration constants, never autograd inputs.
     pub fn with_training_frequency_storage(&self, dtype: Dtype) -> Result<Self> {
-        if !matches!(dtype, Dtype::Float32 | Dtype::Float16 | Dtype::Bfloat16) {
-            return Err(Error::Unsupported(
-                "training RoPE frequency storage requires F32/F16/BF16".into(),
-            ));
-        }
-        if dtype == Dtype::Float32 {
-            return Ok(self.clone());
-        }
-        let values = Array::from_slice(&self.inv_freq, &[self.inv_freq.len() as i32])
-            .as_dtype_device(dtype, mlx_rs::StreamOrDevice::cpu())?
-            .as_dtype_device(Dtype::Float32, mlx_rs::StreamOrDevice::cpu())?;
-        mlx_rs::transforms::eval([&values])?;
-        Ok(Self::new(
-            values.as_slice::<f32>().to_vec(),
-            self.dim,
-            self.interleaved,
-        ))
-    }
-
-    /// The one constructor: lift the schedule to its device row.
-    fn new(inv_freq: Vec<f32>, dim: i32, interleaved: bool) -> Self {
-        let row: Vec<f32> = if interleaved {
-            inv_freq.iter().flat_map(|&f| [f, f]).collect()
-        } else {
-            inv_freq.iter().chain(&inv_freq).copied().collect()
-        };
-        let freq_row = Array::from_slice(&row, &[row.len() as i32]);
-        Self {
-            inv_freq,
-            freq_row,
-            attention_factor: 1.,
-            dim,
-            interleaved,
-        }
+        Ok(Self(self.0.with_training_frequency_storage(dtype)?))
     }
 
     pub(crate) fn scaled_neox(frequencies: Vec<f32>, attention_factor: f32) -> Self {
-        let dim = frequencies.len() as i32 * 2;
-        Self {
+        Self(mlx_layers::rope::LlmRope::scaled_neox(
+            frequencies,
             attention_factor,
-            ..Self::new(frequencies, dim, false)
-        }
+        ))
     }
 
-    fn angle_tables(&self, emb: &Array, dtype: Dtype) -> Result<(Array, Array)> {
-        let narrow = |value: Array| -> Result<Array> {
-            let value = if self.attention_factor == 1. {
-                value
-            } else {
-                multiply(value, Array::from_f32(self.attention_factor))?
-            };
-            Ok(value.as_dtype(dtype)?)
-        };
-        Ok((narrow(cos(emb)?)?, narrow(sin(emb)?)?))
-    }
-
-    /// Standard RoPE: `inv_freq[i] = theta^(-2i / head_dim)`.
-    ///
-    /// This also covers **Qwen3** (Qwen3 uses standard RoPE — its distinctive per-head q/k norm
-    /// lives in attention, not here) by passing the model's `rope_theta` (e.g. `1_000_000`).
     pub fn standard(head_dim: i32, theta: f32) -> Self {
-        let half = (head_dim / 2) as usize;
-        let inv_freq = (0..half)
-            .map(|i| 1.0 / theta.powf((2 * i) as f32 / head_dim as f32))
-            .collect();
-        Self::new(inv_freq, head_dim, false)
+        Self(mlx_layers::rope::LlmRope::standard(head_dim, theta))
     }
 
-    /// Partial RoPE over the first `rotary_dim` dimensions (`inv_freq[i] = theta^(-2i / rotary_dim)`),
-    /// leaving the remaining `head_dim − rotary_dim` dims unrotated. `interleaved` selects the GPT-J
-    /// pairing (GLM-4) instead of NeoX half-split. With `rotary_dim == head_dim` and `interleaved ==
-    /// false` this is exactly [`Rope::standard`].
     pub fn partial(rotary_dim: i32, theta: f32, interleaved: bool) -> Self {
-        let half = (rotary_dim / 2) as usize;
-        let inv_freq = (0..half)
-            .map(|i| 1.0 / theta.powf((2 * i) as f32 / rotary_dim as f32))
-            .collect();
-        Self::new(inv_freq, rotary_dim, interleaved)
+        Self(mlx_layers::rope::LlmRope::partial(
+            rotary_dim,
+            theta,
+            interleaved,
+        ))
     }
 
-    /// **Proportional** RoPE (`rope_type: "proportional"`, new in Gemma 4's `full_attention`
-    /// layers), over the **full** `head_dim`.
-    ///
-    /// The leading `rope_angles = floor(partial_rotary_factor · head_dim / 2)` frequency channels
-    /// carry the ordinary `theta^(-2i / head_dim)` — note the exponent denominator is the **full**
-    /// `head_dim`, not the rotated span — and the remaining `head_dim/2 − rope_angles` channels are
-    /// **exactly zero**, so their cos/sin are `1`/`0` and the rotation is an identity there.
-    ///
-    /// This is *not* [`Rope::partial`] with a narrower dim. Both leave part of the head unrotated,
-    /// but they disagree on two things that change every rotated value:
-    ///
-    /// * **The pairing.** `partial` rotates a leading slice, pairing channel `i` with `i + rd/2`
-    ///   *inside* that slice; proportional keeps the NeoX pairing across the whole head, `i` with
-    ///   `i + head_dim/2`. A rotated channel's partner is a different channel under the two.
-    /// * **The frequencies.** `partial` re-bases the exponent on the rotated span (`2i/rd`);
-    ///   proportional keeps `2i/head_dim`, so the same channel index gets a *higher* frequency.
-    ///
-    /// `factor` is the reference's trailing `inv_freq /= factor` (its `rope_parameters.factor`), a
-    /// linear frequency divisor; every shipped Gemma 4 config carries `1.0`, which is a no-op.
-    ///
-    /// With `partial_rotary_factor >= 1.0` and `factor == 1.0` this is exactly [`Rope::standard`].
     pub fn proportional(
         head_dim: i32,
         theta: f32,
         partial_rotary_factor: f32,
         factor: f32,
     ) -> Self {
-        let half = (head_dim / 2).max(0) as usize;
-        // `int(partial_rotary_factor * head_dim // 2)` in the reference.
-        let rope_angles = ((partial_rotary_factor * head_dim as f32) / 2.0)
-            .floor()
-            .clamp(0.0, half as f32) as usize;
-        let inv_freq = (0..half)
-            .map(|i| {
-                if i < rope_angles {
-                    // `inv_freq /= factor` is applied to the rotated channels; the zero tail stays
-                    // zero either way (0 / factor == 0), matching the reference's whole-vector divide.
-                    1.0 / theta.powf((2 * i) as f32 / head_dim as f32) / factor
-                } else {
-                    0.0
-                }
-            })
-            .collect();
-        Self::new(inv_freq, head_dim, false)
+        Self(mlx_layers::rope::LlmRope::proportional(
+            head_dim,
+            theta,
+            partial_rotary_factor,
+            factor,
+        ))
     }
 
-    /// YaRN-scaled RoPE (DeepSeek-V2's `rope_scaling` "yarn" schedule), over `rope_dim` dimensions.
-    ///
-    /// Each inverse frequency is a wavelength-ramped blend of the **extrapolated** frequency (the
-    /// plain `theta^(-2i/rope_dim)`, kept for short-wavelength / high-frequency dims) and the
-    /// **interpolated** frequency (divided by `factor`, for long-wavelength / low-frequency dims).
-    /// The ramp boundaries are the dimensions whose rotation count crosses `beta_fast` / `beta_slow`
-    /// over the `original_context`. Always interleaved (the DeepSeek pairing). The cos/sin magnitude
-    /// scale (`mscale`) is `1.0` in the symmetric `mscale == mscale_all_dim` case the released models
-    /// use, and is therefore not applied here; the attention-softmax `mscale²` lives in the attention
-    /// scale ([`crate::config::ModelConfig::attn_scale`]).
     pub fn yarn(
         rope_dim: i32,
         theta: f32,
@@ -200,39 +54,16 @@ impl Rope {
         beta_slow: f32,
         original_context: f32,
     ) -> Self {
-        let dim = rope_dim as f32;
-        let half = (rope_dim / 2) as usize;
-        // The (fractional) dimension index whose wavelength completes `num_rotations` cycles over the
-        // original context — the YaRN correction-range endpoints.
-        let correction_dim = |num_rotations: f32| -> f32 {
-            (dim * (original_context / (num_rotations * 2.0 * std::f32::consts::PI)).ln())
-                / (2.0 * theta.ln())
-        };
-        let low = correction_dim(beta_fast).floor().max(0.0);
-        let high = correction_dim(beta_slow).ceil().min(dim - 1.0);
-        // Guard a degenerate (zero-width) ramp, matching the reference's `min == max` nudge.
-        let span = if (high - low).abs() < 1e-3 {
-            1e-3
-        } else {
-            high - low
-        };
-        let inv_freq = (0..half)
-            .map(|i| {
-                let freq_extra = 1.0 / theta.powf((2 * i) as f32 / dim);
-                let freq_inter = freq_extra / factor;
-                // ramp 0 → extrapolate (high freq), 1 → interpolate (low freq).
-                let ramp = ((i as f32 - low) / span).clamp(0.0, 1.0);
-                freq_inter * ramp + freq_extra * (1.0 - ramp)
-            })
-            .collect();
-        Self::new(inv_freq, rope_dim, true)
+        Self(mlx_layers::rope::LlmRope::yarn(
+            rope_dim,
+            theta,
+            factor,
+            beta_fast,
+            beta_slow,
+            original_context,
+        ))
     }
 
-    /// Llama-3 scaled RoPE (the `rope_scaling` "llama3" NTK-by-parts schedule).
-    ///
-    /// Low-frequency components (long wavelength) are divided by `factor`; high-frequency
-    /// components pass through unchanged; the band between is smoothly interpolated. With
-    /// `factor == 1.0` this collapses to [`Rope::standard`].
     pub fn llama3(
         head_dim: i32,
         theta: f32,
@@ -241,255 +72,72 @@ impl Rope {
         high_freq_factor: f32,
         original_context: f32,
     ) -> Self {
-        let half = (head_dim / 2) as usize;
-        let low_freq_wavelen = original_context / low_freq_factor;
-        let high_freq_wavelen = original_context / high_freq_factor;
-        let inv_freq = (0..half)
-            .map(|i| {
-                let inv = 1.0 / theta.powf((2 * i) as f32 / head_dim as f32);
-                let wavelen = 2.0 * std::f32::consts::PI / inv;
-                if wavelen > low_freq_wavelen {
-                    inv / factor
-                } else if wavelen < high_freq_wavelen {
-                    inv
-                } else {
-                    let smooth = (original_context / wavelen - low_freq_factor)
-                        / (high_freq_factor - low_freq_factor);
-                    (1.0 - smooth) * inv / factor + smooth * inv
-                }
-            })
-            .collect();
-        Self::new(inv_freq, head_dim, false)
+        Self(mlx_layers::rope::LlmRope::llama3(
+            head_dim,
+            theta,
+            factor,
+            low_freq_factor,
+            high_freq_factor,
+            original_context,
+        ))
     }
 
-    /// The head dimension this RoPE rotates.
     pub fn dim(&self) -> i32 {
-        self.dim
+        self.0.dim()
     }
 
-    /// Whether this RoPE uses the interleaved (GPT-J) pairing.
     pub fn interleaved(&self) -> bool {
-        self.interleaved
+        self.0.interleaved()
     }
 
-    /// Inverse frequencies (length `dim / 2`).
     pub fn inv_freq(&self) -> &[f32] {
-        &self.inv_freq
+        self.0.inv_freq()
     }
 
-    /// Build `(cos, sin)` tables for `seq_len` contiguous positions starting at `offset`. Each is
-    /// `[1, seq_len, dim]` in `dtype` (pass `Dtype::Bfloat16` to match the bf16 decoders, or
-    /// `Dtype::Float32` for the f32 vision path). The positions are an on-device `arange` — nothing
-    /// is uploaded.
+    #[cfg(test)]
+    pub(crate) fn freq_row(&self) -> &Array {
+        self.0.freq_row()
+    }
+
     pub fn cos_sin(&self, seq_len: i32, offset: i32, dtype: Dtype) -> Result<(Array, Array)> {
-        let positions = Array::arange::<i32, i32>(offset, offset + seq_len, None)?;
-        self.tables(&positions, dtype)
+        Ok(self.0.cos_sin(seq_len, offset, dtype)?)
     }
 
-    /// Build `(cos, sin)` tables for an explicit list of positions — the building block for packed
-    /// / paged batches and for multi-axis (3D) RoPE, which is three of these concatenated.
     pub fn cos_sin_at(&self, positions: &[i32], dtype: Dtype) -> Result<(Array, Array)> {
-        let positions = Array::from_slice(positions, &[positions.len() as i32]);
-        self.tables(&positions, dtype)
+        Ok(self.0.cos_sin_at(positions, dtype)?)
     }
 
-    /// `(cos, sin)` of `positions ⊗ freq_row`, `[1, n, dim]` in `dtype`, all on the device. The
-    /// angle table (`emb`) is laid out to match the rotation convention: NeoX `cat(freqs, freqs)`
-    /// (`apply_rope` pairs dim `i` with `i + dim/2`), interleaved each freq twice (`apply_rope`
-    /// pairs dim `2i` with `2i+1`).
-    fn tables(&self, positions: &Array, dtype: Dtype) -> Result<(Array, Array)> {
-        let n = positions.shape()[0];
-        let pos = positions.as_dtype(Dtype::Float32)?.reshape(&[1, n, 1])?;
-        let emb = multiply(&pos, &self.freq_row.reshape(&[1, 1, self.dim])?)?;
-        self.angle_tables(&emb, dtype)
-    }
-
-    /// Build the 3-axis multimodal-RoPE `(cos, sin)` tables — Qwen2-VL / Qwen2.5-VL **M-RoPE**.
-    ///
-    /// `position_ids` holds the three position rows (temporal / height / width), each of length `L`
-    /// (the sequence length); a text-only sequence sets all three rows equal. `sections` is the
-    /// (un-doubled) `mrope_section` `[t, h, w]`, which must sum to `dim / 2`. The doubled sections
-    /// `[t, h, w, t, h, w]` carve the `dim` channels so that each NeoX rotate-half pair `(c, c + dim/2)`
-    /// draws its frequency from a single axis.
-    ///
-    /// Each axis gets its own [`Rope::cos_sin_at`] table (built in f32), the six channel chunks are
-    /// stitched taking chunk `i` from axis `i % 3` (`apply_multimodal_rotary_pos_emb`), and the result
-    /// is cast to `dtype`. Each returned table is `[1, L, dim]`. With all three rows equal this is
-    /// bit-identical to a plain 1D [`Rope::cos_sin_at`] over that row.
-    ///
-    /// Requires the NeoX (half-split) convention: the doubled-section layout assumes the
-    /// `cat(freqs, freqs)` channel order. The rotation is plain [`apply_rope`] (M-RoPE == RoPE once
-    /// the tables are assembled). All released M-RoPE models are NeoX.
     pub fn mrope_cos_sin(
         &self,
         position_ids: [&[i32]; 3],
         sections: [usize; 3],
         dtype: Dtype,
     ) -> Result<(Array, Array)> {
-        if self.interleaved {
-            return Err(Error::Unsupported(
-                "mrope_cos_sin requires the NeoX (half-split) convention".into(),
-            ));
-        }
-        let half = self.inv_freq.len();
-        let sum: usize = sections.iter().sum();
-        if sum != half {
-            return Err(Error::Msg(format!(
-                "mrope sections {sections:?} sum to {sum}, expected dim/2 = {half}"
-            )));
-        }
-        let l = position_ids[0].len();
-        if position_ids.iter().any(|row| row.len() != l) {
-            return Err(Error::Msg(format!(
-                "mrope position_ids rows must share one length, got {:?}",
-                position_ids.map(<[i32]>::len)
-            )));
-        }
-
-        // Doubled-section cut points: e.g. [16,24,24,16,24,24] → exclusive cuts [16,40,64,80,104],
-        // splitting the `dim` channels into the six chunks (the last width is implied by the end).
-        let doubled = [
-            sections[0],
-            sections[1],
-            sections[2],
-            sections[0],
-            sections[1],
-            sections[2],
-        ];
-        let mut cuts = Vec::with_capacity(5);
-        let mut acc = 0i32;
-        for &d in doubled.iter().take(5) {
-            acc += d as i32;
-            cuts.push(acc);
-        }
-
-        // One rotary table per axis (over its own position row), each split into the six chunks.
-        let mut cos_pieces: Vec<Vec<Array>> = Vec::with_capacity(3);
-        let mut sin_pieces: Vec<Vec<Array>> = Vec::with_capacity(3);
-        for row in position_ids {
-            let (cos_t, sin_t) = self.cos_sin_at(row, Dtype::Float32)?;
-            cos_pieces.push(split_sections(&cos_t, &cuts, 2)?);
-            sin_pieces.push(split_sections(&sin_t, &cuts, 2)?);
-        }
-
-        // Stitch: channel chunk `i` is taken from axis `i % 3`, then cast to the request dtype.
-        let cos_sel: Vec<&Array> = (0..6).map(|i| &cos_pieces[i % 3][i]).collect();
-        let sin_sel: Vec<&Array> = (0..6).map(|i| &sin_pieces[i % 3][i]).collect();
-        let cos_t = concatenate_axis(&cos_sel, 2)?.as_dtype(dtype)?;
-        let sin_t = concatenate_axis(&sin_sel, 2)?.as_dtype(dtype)?;
-        Ok((cos_t, sin_t))
+        Ok(self.0.mrope_cos_sin(position_ids, sections, dtype)?)
     }
 
-    /// Build the **interleaved** 3-axis multimodal-RoPE `(cos, sin)` tables — Qwen3.6's
-    /// `mrope_interleaved` (`Qwen3_5TextRotaryEmbedding` + `apply_interleaved_mrope`).
-    ///
-    /// Unlike the Qwen2.5-VL chunked layout ([`Rope::mrope_cos_sin`], where each axis owns a
-    /// contiguous block `[TTT…HHH…WWW]`), Qwen3.6 **interleaves** the axes across the `dim/2`
-    /// frequency channels — round-robin `T,H,W,T,H,W,…` truncated by `sections`: channel `c` draws its
-    /// position from axis `T` by default, from `H` for `c ∈ {1,4,7,…} ∩ [0, sections[1]·3)`, and from
-    /// `W` for `c ∈ {2,5,8,…} ∩ [0, sections[2]·3)` (`sections` sums to `dim/2`). The frequency stays
-    /// `inv_freq[c]`; only which position row feeds it changes. `emb = cat(freqs, freqs)` (NeoX), then
-    /// cos/sin — so [`apply_rope`] (half-split) rotates it.
-    ///
-    /// `position_ids` holds the temporal / height / width rows, each length `L`. With all three rows
-    /// equal (text-only) the axis choice is irrelevant and this is **bit-identical** to a plain 1D
-    /// [`Rope::cos_sin_at`] over that row — the invariant that keeps the text path unchanged.
     pub fn mrope_interleaved_cos_sin(
         &self,
         position_ids: [&[i32]; 3],
         sections: [usize; 3],
         dtype: Dtype,
     ) -> Result<(Array, Array)> {
-        if self.interleaved {
-            return Err(Error::Unsupported(
-                "mrope_interleaved_cos_sin requires the NeoX (half-split) convention".into(),
-            ));
-        }
-        let half = self.inv_freq.len(); // dim/2
-        let sum: usize = sections.iter().sum();
-        if sum != half {
-            return Err(Error::Msg(format!(
-                "mrope sections {sections:?} sum to {sum}, expected dim/2 = {half}"
-            )));
-        }
-        let l = position_ids[0].len();
-        if position_ids.iter().any(|row| row.len() != l) {
-            return Err(Error::Msg(format!(
-                "mrope position_ids rows must share one length, got {:?}",
-                position_ids.map(<[i32]>::len)
-            )));
-        }
-
-        // Per-channel axis assignment: T (0) by default; H (1) / W (2) on their interleaved indices.
-        let mut axis_of = vec![0i32; half];
-        for (axis, offset) in [(1usize, 1usize), (2usize, 2usize)] {
-            let length = (sections[axis] * 3).min(half);
-            let mut c = offset;
-            while c < length {
-                axis_of[c] = axis as i32;
-                c += 3;
-            }
-        }
-
-        // On the device: `pos[p, c] = position_ids[axis_of[c]][p]`, `freqs = pos · inv_freq` (the
-        // NeoX row's first half), emb row = cat(freqs, freqs). Only the positions and the
-        // `half`-long channel→axis map are uploaded.
-        let l = l as i32;
-        let rows: Vec<i32> = position_ids
-            .iter()
-            .flat_map(|r| r.iter().copied())
-            .collect();
-        let rows = Array::from_slice(&rows, &[3, l]).as_dtype(Dtype::Float32)?;
-        let axis_of = Array::from_slice(&axis_of, &[half as i32]);
-        let pos = rows.take_axis(&axis_of, 0)?.transpose_axes(&[1, 0])?; // [L, half]
-        let inv = self.freq_row.index(..half as i32);
-        let freqs = multiply(&pos, &inv)?;
-        let emb = concatenate_axis(&[&freqs, &freqs], 1)?.reshape(&[1, l, self.dim])?;
-        self.angle_tables(&emb, dtype)
+        Ok(self
+            .0
+            .mrope_interleaved_cos_sin(position_ids, sections, dtype)?)
     }
 }
 
-/// Apply rotary embeddings to `x`.
-///
-/// `x` is `[batch, seq, heads, head_dim]` (RoPE is applied before the transpose into
-/// `[batch, heads, seq, head_dim]`); `cos`/`sin` are `[*, seq, rotary_dim]` and broadcast over heads.
-/// Only the first `rotary_dim = cos.last_dim` dims are rotated (the rest pass through — partial RoPE,
-/// GLM-4 / DeepSeek MLA); `interleaved` selects the GPT-J even/odd pairing instead of NeoX half-split.
+/// Apply rotary embeddings to `[batch, seq, heads, head_dim]` (delegated to
+/// [`mlx_layers::rope::apply_rope_llm`]).
 pub fn apply_rope(x: &Array, cos: &Array, sin: &Array, interleaved: bool) -> Result<Array> {
-    let head_dim = x.shape()[3];
-    let rd = *cos.shape().last().unwrap(); // rotary_dim
-    let cos = cos.expand_dims(2)?; // [*, seq, 1, rotary_dim]
-    let sin = sin.expand_dims(2)?;
-
-    // Split off the rotated prefix from the (optional) passed-through tail.
-    let (x_rot, x_pass) = if rd < head_dim {
-        let parts = split_sections(x, &[rd], 3)?;
-        (parts[0].clone(), Some(parts[1].clone()))
-    } else {
-        (x.clone(), None)
-    };
-
-    let rotated = if interleaved {
-        // Pairs (x[2i], x[2i+1]); rotate_half = interleave(-x_odd, x_even).
-        let sh = x_rot.shape();
-        let (b, s, h) = (sh[0], sh[1], sh[2]);
-        let pairs = x_rot.reshape(&[b, s, h, rd / 2, 2])?;
-        let halves = split(&pairs, 2, 4)?; // even = [..,0], odd = [..,1]
-        let rot =
-            concatenate_axis(&[&halves[1].negative()?, &halves[0]], 4)?.reshape(&[b, s, h, rd])?;
-        add(&multiply(&x_rot, &cos)?, &multiply(&rot, &sin)?)?
-    } else {
-        // NeoX half-split: pairs (x[i], x[i + rd/2]); rotate_half = cat(-x2, x1).
-        let halves = split(&x_rot, 2, 3)?;
-        let rot = concatenate_axis(&[&halves[1].negative()?, &halves[0]], 3)?;
-        add(&multiply(&x_rot, &cos)?, &multiply(&rot, &sin)?)?
-    };
-
-    match x_pass {
-        Some(tail) => Ok(concatenate_axis(&[&rotated, &tail], 3)?),
-        None => Ok(rotated),
-    }
+    Ok(mlx_layers::rope::apply_rope_llm(x, cos, sin, interleaved)?)
 }
+
+#[cfg(test)]
+use crate::error::Error;
+#[cfg(test)]
+use mlx_rs::ops::{cos, sin};
 
 #[cfg(test)]
 #[path = "rope/training_precision_tests.rs"]

@@ -14,7 +14,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_MEMBER_COUNT = 137
+EXPECTED_MEMBER_COUNT = 131
 INTERNAL_PACKAGES = {
     "sceneworks-gen-cv",
     "candle-audio",
@@ -438,8 +438,8 @@ CROSS_BACKEND_GEOMETRY_EXEMPTIONS: dict[tuple[str, str], str] = {
         "satisfy the mlx handshake — the same reasoning as flux2's CALIBRATION_FINGERPRINT above."
     ),
     ("qwen-image-2-1", "MEMORY_CALIBRATION_FINGERPRINT"): (
-        "a calibration identity, per-backend by construction — the same reason as lens's entry "
-        "below. Neither value names a measured campaign yet: sc-24112 publishes a DERIVED memory "
+        "a calibration identity, per-backend by construction. Neither value names a measured "
+        "campaign yet: sc-24112 publishes a derived memory "
         "model on both backends, and the two derivations are genuinely different quantities (each "
         "prices its components at the width ITS loader materializes them at). Letting the two "
         "share one fingerprint would let a record built against one backend satisfy the other's "
@@ -537,16 +537,6 @@ CROSS_BACKEND_GEOMETRY_EXEMPTIONS: dict[tuple[str, str], str] = {
         "same projections over the same padded widths). `_const_numbers` resolves same-crate names "
         "only, so the two compare unequal by spelling whatever the value does."
     ),
-    ("lens", "MEMORY_CALIBRATION_FINGERPRINT"): (
-        "a calibration identity, per-backend by construction — the candle value names the CUDA "
-        "campaign and the mlx value names the Metal one."
-    ),
-    ("lens", "STATIC_BEHAVIOR_FINGERPRINT"): (
-        "the registry-conformance namespace, per-backend by construction (sc-22732) — the same "
-        "reasoning as this family's MEMORY_CALIBRATION_FINGERPRINT directly above. candle-gen-lens "
-        "gained one in sc-22732; before that it published its production identity on all 24 "
-        "weights-free surfaces, which is the defect the split fixes."
-    ),
     ("ltx", "MODEL_ID"): (
         "the two backends ship different checkpoints of the family and register different ids: "
         "candle the single-stage `ltx_2_3_distilled`, mlx the two-stage `ltx_2_3`. Both doc "
@@ -579,16 +569,6 @@ CROSS_BACKEND_GEOMETRY_EXEMPTIONS: dict[tuple[str, str], str] = {
         "the behavior registration is structurally identical but resolves its provider id through "
         "each backend's distinct MODEL_ID; its differing identity is deliberate rather than a "
         "cross-backend geometry disagreement."
-    ),
-    ("mage", "ATTENTION_CHUNK_SIZE"): (
-        "candle takes the shared `gen_core::attention_budget::CONSTRAINED_ATTN_SCORES_BUDGET` "
-        "(64 Mi score elements); mlx pins 16 Mi, a quarter of it, under the SC-15509 Apple/Metal "
-        "calibration paragraph immediately above it. A measured Metal operating point."
-    ),
-    ("mage", "MODEL_ID"): (
-        "different kinds of id that collide on the name: candle's is the generator id "
-        "(`config.rs`), mlx's is the *trainer* id in `training.rs`, which by the "
-        "`TrainerDescriptor::id` convention is the Base checkpoint's `mage_flow_base`."
     ),
     ("qwen-image", "DEFAULT_STEPS"): (
         "candle 30, mlx 4, and both carry a long doc comment arguing its own value. mlx keeps the "
@@ -3273,7 +3253,6 @@ BESPOKE_MEMORY_SKELETONS: dict[tuple[str, str], str] = {
     ("mlx-gen-krea-realtime", "safety_check"): (
         "re-derives the expected contract from the LoadSpec and binds sealed artifact and request receipts"
     ),
-    ("mlx-gen-lens", "architecture_facts"): _MLX_PRESET_ARCHITECTURE,
     ("mlx-gen-ltx", "architecture_facts"): _MLX_PRESET_ARCHITECTURE,
     ("mlx-gen-ltx", "registered_begin_request"): (
         "gate binds the context to the loaded route's overlay receipt derived from the LoadSpec"
@@ -3283,13 +3262,6 @@ BESPOKE_MEMORY_SKELETONS: dict[tuple[str, str], str] = {
     ),
     ("mlx-gen-ltx", "safety_check"): (
         "gate binds the context to the loaded route's overlay receipt derived from the LoadSpec"
-    ),
-    ("mlx-gen-mage", "architecture_facts"): _MLX_PRESET_ARCHITECTURE,
-    ("mlx-gen-mage", "registered_begin_request"): (
-        "admission is Mage's own request_context_error plus a resident fit gate, not the shared pipeline"
-    ),
-    ("mlx-gen-mage", "registered_valid_fixture"): (
-        "fixture tier carries component precision floors and overrides peak and budget from the generation-peak table"
     ),
     ("mlx-gen-minimax-h3", "architecture_facts"): _MLX_PRESET_ARCHITECTURE,
     ("mlx-gen-qwen-image", "architecture_facts"): _MLX_PRESET_ARCHITECTURE,
@@ -4279,6 +4251,29 @@ def main() -> int:
         projection_violations = check_all(ROOT)
         if projection_violations:
             fail("registered provider checkpoint/projection adoption drift:\n  " + "\n  ".join(projection_violations))
+        from check_attention_op import check as check_attention_op_violations
+        attention_violations = check_attention_op_violations(ROOT)
+        if attention_violations:
+            fail(
+                "AttentionOp structural guard violation (BACK-2 / DEC-6):\n  "
+                + "\n  ".join(attention_violations)
+            )
+        from check_exec_policy import check as check_exec_policy_violations
+        exec_policy_violations = check_exec_policy_violations(ROOT)
+        if exec_policy_violations:
+            fail(
+                "ExecPolicy structural guard violation (BACK-3 / DEC-6):\n  "
+                + "\n  ".join(exec_policy_violations)
+            )
+        from check_no_duplicate_trainer_graphs import (
+            check as check_duplicate_trainer_graph_violations,
+        )
+        duplicate_trainer_violations = check_duplicate_trainer_graph_violations(ROOT)
+        if duplicate_trainer_violations:
+            fail(
+                "duplicate trainer graph structural guard violation (WGT-4 / DEC-6):\n  "
+                + "\n  ".join(duplicate_trainer_violations)
+            )
         check_memory_profile_ratchet(ROOT)
         check_cross_backend_geometry(metadata, ROOT)
     except (AssertionError, json.JSONDecodeError) as error:
@@ -4295,6 +4290,9 @@ def main() -> int:
         "no unguarded test temp roots, "
         "no raw candle-gen mmap sites outside the loader seam, "
         "registered providers use shared checkpoint/projection paths, "
+        "all attention routes through AttentionOp, "
+        "all eval/sync routes through ExecPolicy, "
+        "no duplicate trainer graph files, "
         "no new bespoke provider memory-strategy skeletons, "
         "no cross-backend geometry drift)"
     )

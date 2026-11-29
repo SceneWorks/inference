@@ -545,9 +545,9 @@ def automatic_jobs(workflow: dict, event: str, extra_context: dict | None = None
 # rather than treating arbitrary Node programs or JavaScript actions as ordinary CI commands.
 REVIEWED_STORAGE_CLEANUP = {
     '.github/actions/cleanup-runner-storage/action.yml': '38d80621d810fb9ec426f585045182316bf44a801069310da97eca06e87d8eb3',
-    '.github/actions/cleanup-runner-storage/index.mjs': '0fd73ef24c05a96b16559955633f2b619bf58ca8796121dfa9a868d1eac028c9',
-    '.github/actions/cleanup-runner-storage/storage.ps1': '8b45b76fc66dc0966c4f65dfa443caa66a06a12a1588a61c7d945227a9a3794e',
-    'scripts/runner-storage-cleanup.test.mjs': 'c6412777106959b25a08f38e9803b6031aae74f52dbd82b73d123f15185061aa',
+    '.github/actions/cleanup-runner-storage/index.mjs': 'd8200f580bf41c4faf67e04c91c92ab27846b39d96869bbe7e0d134a4d3ace57',
+    '.github/actions/cleanup-runner-storage/storage.ps1': '39c6aaa0a6371caa45c6e2b22ae66e5caadfb28cc1d61ea9dd5492652da626c4',
+    'scripts/runner-storage-cleanup.test.mjs': '4b9b1488bc348ac251f6f261ae635a4fab0be4fbacde066cf23fb352ab922275',
 }
 
 # These exact sources package and fetch a static CUDA archive. The fetcher's CLI can

@@ -23,7 +23,7 @@
 //! of the other rows, so running the attention over blocks of query rows leaves each query's complete
 //! key/value domain intact while bounding the per-call attention scratch to `chunk_rows × Sk` scores
 //! instead of `Sq × Sk`. Precision, schedule, seed, conditioning, and the output contract are
-//! untouched: the same [`scaled_dot_product_attention`] is called with the same `scale`, the same
+//! untouched: the same `scaled_dot_product_attention` is called with the same `scale`, the same
 //! dtypes, and the same k/v.
 //!
 //! ## What this bounds on MLX — measured (SC-15615)
@@ -78,23 +78,25 @@
 //! [`AttentionBudget::UNBOUNDED`], whose fast path is a single unchunked call), so this is structural
 //! rather than a runtime guard.
 
-use mlx_rs::fast::{scaled_dot_product_attention, ScaledDotProductAttentionMask};
-use mlx_rs::ops::concatenate_axis;
 use mlx_rs::Array;
 
-use crate::{Error, Result};
+use crate::Result;
 
 /// The rung-3 **planner**, re-exported from its shared home so MLX provider code, the SC-15615
 /// evidence and `mlx-gen-z-image`'s published `attention_chunk_sizes` all keep their current import
 /// paths. The arithmetic lives in [`gen_core::attention_budget`] (SC-15793) alongside the rung-2
-/// (`gen_core::tiling`) and rung-4 (`gen_core::block_window`) planners; only the kernel below is MLX's.
-pub use gen_core::attention_budget::{
-    AttentionBudget, AttentionPlan, CONSTRAINED_ATTN_SCORES_BUDGET,
+/// (`gen_core::tiling`) and rung-4 (`gen_core::block_window`) planners; the backend operation lives
+/// in [`mlx_layers::attention::AttentionOp`] (`SW-6986`).
+pub use gen_core::attention::{
+    AttentionBudget, AttentionPlan, AttnChunkAxis as AttentionChunkAxis, AttnKernelPreference,
+    AttnMaskMode, AttnPerturbation, AttnPolicy, AttnScale, AttnSparseMode,
+    CONSTRAINED_ATTN_SCORES_BUDGET,
 };
+pub use mlx_layers::attention::{AttentionOp, AttnInputs, AttnMask};
 
 /// Bounded scaled-dot-product attention over the 4-D DiT shape `q, k, v: [B, H, Sq, D]` (the key
 /// length `Sk` may differ from `Sq`), returning `[B, H, Sq, D]` — a drop-in around an existing
-/// [`scaled_dot_product_attention`] call.
+/// [`AttentionOp::attend_bhsd`] call.
 ///
 /// When `budget` leaves the whole call within bounds (always, for
 /// [`AttentionBudget::UNBOUNDED`]) this is exactly the caller's original single call. Otherwise the
@@ -112,141 +114,11 @@ pub fn sdpa_budgeted_bhsd(
     mask: Option<&Array>,
     plan: AttentionPlan<'_>,
 ) -> Result<Array> {
-    let qs = q.shape();
-    if qs.len() != 4 {
-        return Err(Error::Msg(format!(
-            "sdpa_budgeted_bhsd expects q as [B, H, Sq, D], got {qs:?}"
-        )));
-    }
-    // `k`/`v` are indexed on the same axes as `q`, so they must have the same rank; a 3-D `k` would
-    // otherwise silently read the head axis as the key length and produce a wrong (not failed) chunk
-    // plan.
-    for (name, a) in [("k", k), ("v", v)] {
-        if a.shape().len() != 4 {
-            return Err(Error::Msg(format!(
-                "sdpa_budgeted_bhsd expects {name} as [B, H, Sk, D], got {:?}",
-                a.shape()
-            )));
-        }
-    }
-    if let Some(m) = mask {
-        // The narrowing below indexes `len() - 2`, so a rank-1 mask would underflow.
-        if m.shape().len() < 2 {
-            return Err(Error::Msg(format!(
-                "sdpa_budgeted_bhsd expects a mask with a query and a key axis, got {:?}",
-                m.shape()
-            )));
-        }
-    }
-    let (b, h, sq) = (qs[0], qs[1], qs[2]);
-    let sk = k.shape()[2];
-
-    let block = plan.budget.query_block(b, h, sq, sk);
-    if block >= sq {
-        record_chunk_count(1);
-        return Ok(scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            scale,
-            mask.map(ScaledDotProductAttentionMask::Array),
-            None,
-        )?);
-    }
-
-    let mut outs: Vec<Array> = Vec::with_capacity(sq.div_euclid(block) as usize + 1);
-    let mut start = 0;
-    while start < sq {
-        // Between-chunk cancellation: a bounded call is the only place inside a DiT forward with a
-        // boundary to check at. Checked BEFORE the chunk so a cancel that arrived during the previous
-        // chunk stops the next launch; the partial `outs` drop here and the caller's request scope
-        // does the synchronize-and-release.
-        if plan.is_cancelled() {
-            return Err(Error::Canceled);
-        }
-        let len = block.min(sq - start);
-        let q_chunk = slice_axis(q, 2, start, len)?;
-        // Narrow only a per-query mask; a broadcast `[.., 1, Sk]` mask is shared by every chunk.
-        let chunk_mask = match mask {
-            Some(m) if m.shape()[m.shape().len() - 2] == sq => {
-                Some(slice_axis(m, (m.shape().len() - 2) as i32, start, len)?)
-            }
-            other => other.cloned(),
-        };
-        let out = scaled_dot_product_attention(
-            &q_chunk,
-            k,
-            v,
-            scale,
-            chunk_mask
-                .as_ref()
-                .map(ScaledDotProductAttentionMask::Array),
-            None,
-        )?;
-        if plan.budget.eval_per_chunk() {
-            mlx_rs::transforms::eval([&out])?;
-        }
-        outs.push(out);
-        start += len;
-    }
-    record_chunk_count(outs.len());
-    let refs: Vec<&Array> = outs.iter().collect();
-    Ok(concatenate_axis(&refs, 2)?)
-}
-
-/// Which axis a bounded call splits, when the budget forces a split at all.
-///
-/// The two axes **share a score budget but not a numerical contract**, which is
-/// [`gen_core::attention_budget`]'s own wording and the reason this is an explicit choice rather
-/// than an internal heuristic:
-///
-/// | axis | what a chunk is | the query GEMM's `M` | agreement with the unbounded call |
-/// |---|---|---|---|
-/// | [`QueryRows`](Self::QueryRows) | `block` query rows, all `H` heads, complete k/v | **changes** | numerical |
-/// | [`Heads`](Self::Heads) | `heads_per_chunk` complete heads, all `Sq` rows | unchanged | **exact**, while the budget admits one whole head — see below |
-///
-/// # The head axis is bit-exact — but only while it does not fall back (sc-18661)
-///
-/// `mlx_gen_sdxl::memory_strategy::ATTENTION_SUPPORT` predicted that "a head-axis implementation
-/// would be bit-exact by construction". Measured, that holds: heads are fully independent, there is
-/// no accumulator and no running max to split, `M` is untouched, and MLX dispatches the same Metal
-/// specialization. Exactly `0` relative max-abs at every shape sc-18661 measured — the production
-/// MiniMax-H3 DiT (bf16, `H = 56`, `D = 128`, `Sq` 7 586 and 20 022), a synthetic `f32` `H = 5`
-/// sweep across four heads-per-chunk boundaries, and the committed H3 DiT fixture (`f32`, `H = 4`,
-/// `D = 24`).
-///
-/// **The trap is the budget.** [`Heads`](Self::Heads) falls back to query rows *inside* a head chunk
-/// when one head still exceeds the budget — the order the shared planner prescribes — and such a
-/// call silently inherits the query axis's weaker numerical contract while still reporting itself as
-/// the head axis. The condition is exact and worth stating: the head axis keeps bit identity iff the
-/// budget admits one whole head, `max_score_elements >= B · Sq · Sk`. Below that it is the query axis
-/// wearing a different name. Measured on the H3 fixture at `Sq = 29`: `0` at a one-head budget,
-/// `5.9e-4` at half of one — the *same* number the query-row arm reports there.
-///
-/// Callers that need the distinction should read it off the plan rather than assume it:
-/// `AttentionBudget::head_chunks(..).chunks_heads()` with a query block equal to `Sq` is the
-/// bit-exact configuration, and `mlx_gen_minimax_h3::dit::layers::planned_attention_chunks` is a
-/// worked example of surfacing both counts.
-///
-/// Until sc-18661 only the query-row axis existed on MLX. MiniMax-H3 is the family that forced the
-/// point — 56 heads against Z-Image's 30, so the head axis alone buys a 56x reduction in the score
-/// domain.
-///
-/// Neither axis is a default: [`BoundedAttention::UNBOUNDED`] is, and a family selects an axis only
-/// on its own measurement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AttentionChunkAxis {
-    /// Split query rows. Every chunk sees all `H` heads and the complete k/v.
-    QueryRows,
-    /// Split complete heads first, and fall back to query rows **inside** a head chunk only when one
-    /// head still exceeds the budget — the order [`AttentionBudget::head_chunks`] prescribes.
-    Heads,
-    /// [`Heads`](Self::Heads), with each chunk's attention under an MLX `checkpoint`: a VJP saves
-    /// only the chunk's q/k/v and recomputes its scores in the backward, so neither the forward
-    /// nor the backward of a chunked call ever holds the whole `[B, H, Sq, Sk]` score domain — the
-    /// training axis (SW-7097). Every call, chunked or not, runs MLX's unfused SDPA graph
-    /// explicitly, traced or untraced, so the forward is the function the backward differentiates.
-    HeadsRecomputed,
+    let attn_mask = mask.map_or(AttnMask::None, AttnMask::Additive);
+    let policy = AttnPolicy::dense()
+        .with_plan(plan)
+        .with_chunk_axis(AttentionChunkAxis::QueryRows);
+    AttentionOp::attend_bhsd(q, k, v, scale, attn_mask, policy)
 }
 
 /// A [`AttentionPlan`] plus the axis its chunks are cut on — everything a bounded MLX attention call
@@ -310,13 +182,11 @@ pub fn sdpa_bounded_bhsd(
     mask: Option<&Array>,
     bounded: BoundedAttention<'_>,
 ) -> Result<Array> {
-    match bounded.axis {
-        AttentionChunkAxis::QueryRows => sdpa_budgeted_bhsd(q, k, v, scale, mask, bounded.plan),
-        AttentionChunkAxis::Heads => sdpa_head_budgeted_bhsd(q, k, v, scale, mask, bounded.plan),
-        AttentionChunkAxis::HeadsRecomputed => {
-            head_budgeted_bhsd(q, k, v, scale, mask, bounded.plan, true)
-        }
-    }
+    let attn_mask = mask.map_or(AttnMask::None, AttnMask::Additive);
+    let policy = AttnPolicy::dense()
+        .with_plan(bounded.plan)
+        .with_chunk_axis(bounded.axis);
+    AttentionOp::attend_bhsd(q, k, v, scale, attn_mask, policy)
 }
 
 /// Bounded SDPA that splits **complete heads** — the bit-exact axis (sc-18661).
@@ -347,220 +217,22 @@ pub fn sdpa_head_budgeted_bhsd(
     mask: Option<&Array>,
     plan: AttentionPlan<'_>,
 ) -> Result<Array> {
-    head_budgeted_bhsd(q, k, v, scale, mask, plan, false)
-}
-
-/// [`sdpa_head_budgeted_bhsd`]; with `recompute`, each head chunk runs under `checkpoint`
-/// ([`AttentionChunkAxis::HeadsRecomputed`]).
-fn head_budgeted_bhsd(
-    q: &Array,
-    k: &Array,
-    v: &Array,
-    scale: f32,
-    mask: Option<&Array>,
-    plan: AttentionPlan<'_>,
-    recompute: bool,
-) -> Result<Array> {
-    let qs = q.shape();
-    if qs.len() != 4 {
-        return Err(Error::Msg(format!(
-            "sdpa_head_budgeted_bhsd expects q as [B, H, Sq, D], got {qs:?}"
-        )));
-    }
-    for (name, a) in [("k", k), ("v", v)] {
-        if a.shape().len() != 4 {
-            return Err(Error::Msg(format!(
-                "sdpa_head_budgeted_bhsd expects {name} as [B, H, Sk, D], got {:?}",
-                a.shape()
-            )));
-        }
-    }
-    let (b, h, sq) = (qs[0], qs[1], qs[2]);
-    let sk = k.shape()[2];
-    // `k`/`v` carry the same head axis as `q`; a k/v with a different `H` would make the head slices
-    // below pair a query head with the wrong key head — wrong output, not a failure.
-    for (name, a) in [("k", k), ("v", v)] {
-        if a.shape()[1] != h {
-            return Err(Error::Msg(format!(
-                "sdpa_head_budgeted_bhsd expects {name} to carry q's {h} heads, got {:?}",
-                a.shape()
-            )));
-        }
-    }
-
-    let heads = plan.budget.head_chunks(
-        b.max(0) as u64,
-        h.max(0) as u64,
-        sq.max(0) as u64,
-        sk.max(0) as u64,
-    );
-    if !heads.chunks_heads() {
-        // In budget, unbounded, or a single head: there is nothing for this axis to split, and the
-        // query-row kernel owns the remaining decision (which for an in-budget call is the
-        // byte-identical single fused call).
-        record_head_chunk_count(1);
-        if recompute {
-            return sdpa_unfused_bhsd(q, k, v, scale, mask);
-        }
-        return sdpa_budgeted_bhsd(q, k, v, scale, mask, plan);
-    }
-    let per_chunk = (heads.heads_per_chunk().max(1) as i32).min(h);
-
-    // A mask with a real head axis must be narrowed with the heads; a broadcast one is shared.
-    let mask_head_axis = mask.and_then(|m| {
-        let ms = m.shape();
-        // The head axis is the second-from-last-two, i.e. `len() - 3`; ranks below 3 have none.
-        (ms.len() >= 3 && ms[ms.len() - 3] == h).then_some((ms.len() - 3) as i32)
-    });
-
-    let mut outs: Vec<Array> = Vec::with_capacity(h.div_euclid(per_chunk) as usize + 1);
-    let mut start = 0;
-    while start < h {
-        if plan.is_cancelled() {
-            return Err(Error::Canceled);
-        }
-        let len = per_chunk.min(h - start);
-        let q_chunk = slice_axis(q, 1, start, len)?;
-        let k_chunk = slice_axis(k, 1, start, len)?;
-        let v_chunk = slice_axis(v, 1, start, len)?;
-        let chunk_mask = match (mask, mask_head_axis) {
-            (Some(m), Some(axis)) => Some(slice_axis(m, axis, start, len)?),
-            (other, _) => other.cloned(),
-        };
-        // The inner call re-plans the query axis against the NARROWED head count, so it only chunks
-        // query rows when a single head still exceeds the budget — the order the shared planner
-        // prescribes, and the reason this axis stays bit-exact whenever it can.
-        let out = if recompute {
-            let mut chunk = mlx_rs::transforms::checkpoint(
-                move |xs: &[Array]| -> mlx_rs::error::Result<Vec<Array>> {
-                    let mask = xs.get(3);
-                    Ok(vec![sdpa_unfused_bhsd(&xs[0], &xs[1], &xs[2], scale, mask)
-                        .map_err(|e| {
-                            mlx_rs::error::Exception::custom(e.to_string())
-                        })?])
-                },
-            );
-            let mut inputs = vec![q_chunk, k_chunk, v_chunk];
-            inputs.extend(chunk_mask);
-            chunk(&inputs)?.remove(0)
-        } else {
-            sdpa_budgeted_bhsd(
-                &q_chunk,
-                &k_chunk,
-                &v_chunk,
-                scale,
-                chunk_mask.as_ref(),
-                plan,
-            )?
-        };
-        if !recompute && plan.budget.eval_per_chunk() {
-            mlx_rs::transforms::eval([&out])?;
-        }
-        outs.push(out);
-        start += len;
-    }
-    record_head_chunk_count(outs.len());
-    let refs: Vec<&Array> = outs.iter().collect();
-    Ok(concatenate_axis(&refs, 1)?)
-}
-
-/// MLX's own unfused SDPA, op for op (`mlx/fast.cpp` v0.32.0 `:717-787`, no mask/sinks/GQA
-/// repeat beyond an additive or boolean mask): `softmax(q·scale · kᵀ, precise) · v`.
-///
-/// The training axis ([`AttentionChunkAxis::HeadsRecomputed`], SW-7097) runs this in the forward
-/// AND the backward. `scaled_dot_product_attention` picks its fused Metal kernel outside a
-/// gradient trace and this unfused graph inside one (`backend/metal/scaled_dot_product_attention.cpp`
-/// `:601-605`), so a trainer whose forward runs untraced (a streamed backward that keeps the
-/// forward's block inputs and recomputes each block under `vjp`) would otherwise differentiate a
-/// different function from the one its forward evaluated.
-fn sdpa_unfused_bhsd(
-    q: &Array,
-    k: &Array,
-    v: &Array,
-    scale: f32,
-    mask: Option<&Array>,
-) -> Result<Array> {
-    let q = mlx_rs::ops::multiply(Array::from_f32(scale).as_dtype(q.dtype())?, q)?;
-    let mut scores = mlx_rs::ops::matmul(&q, k.swap_axes(-1, -2)?)?;
-    if let Some(m) = mask {
-        scores = if m.dtype() == mlx_rs::Dtype::Bool {
-            let min = Array::from_f32(f32::MIN).as_dtype(scores.dtype())?;
-            mlx_rs::ops::r#where(m, &scores, &min)?
-        } else {
-            mlx_rs::ops::add(&scores, m)?
-        };
-    }
-    let probs = mlx_rs::ops::softmax_axis(&scores, -1, true)?;
-    Ok(mlx_rs::ops::matmul(&probs, v)?)
+    let attn_mask = mask.map_or(AttnMask::None, AttnMask::Additive);
+    let policy = AttnPolicy::dense()
+        .with_plan(plan)
+        .with_chunk_axis(AttentionChunkAxis::Heads);
+    AttentionOp::attend_bhsd(q, k, v, scale, attn_mask, policy)
 }
 
 /// Debug/test observation of how many chunks the last [`sdpa_budgeted_bhsd`] call actually ran.
-///
-/// Without this, every equivalence test in this module — and every one in `mlx-gen-z-image` — passes
-/// with the chunking deleted, because they all assert *chunked == unbounded*, which is trivially true
-/// when the chunking never engages. This lets a test assert that the lever it is exercising is
-/// actually pulled. Compiled out entirely in release; `RUST_TEST_THREADS=1` is forced repo-wide, so a
-/// process-global counter is safe.
 #[cfg(any(test, debug_assertions))]
-mod chunk_probe {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    pub(super) static LAST_CHUNK_COUNT: AtomicUsize = AtomicUsize::new(0);
-    pub(super) static LAST_HEAD_CHUNK_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-    /// Chunks run by the most recent [`super::sdpa_budgeted_bhsd`] call (`1` = the unchunked path).
-    ///
-    /// Under [`super::sdpa_head_budgeted_bhsd`] this reports the **last head chunk's** query-axis
-    /// decision, which is the one that says whether the head axis alone was enough to fit the budget.
-    pub fn last_chunk_count() -> usize {
-        LAST_CHUNK_COUNT.load(Ordering::Relaxed)
-    }
-
-    /// Head chunks run by the most recent [`super::sdpa_head_budgeted_bhsd`] call (`1` = the head
-    /// axis did not split).
-    pub fn last_head_chunk_count() -> usize {
-        LAST_HEAD_CHUNK_COUNT.load(Ordering::Relaxed)
-    }
-
-    /// Reset before a call so a stale value cannot satisfy an assertion.
-    pub fn reset() {
-        LAST_CHUNK_COUNT.store(0, Ordering::Relaxed);
-        LAST_HEAD_CHUNK_COUNT.store(0, Ordering::Relaxed);
-    }
-}
-
-#[cfg(any(test, debug_assertions))]
-pub use chunk_probe::{last_chunk_count, last_head_chunk_count, reset as reset_chunk_count};
-
-#[cfg(any(test, debug_assertions))]
-fn record_chunk_count(n: usize) {
-    chunk_probe::LAST_CHUNK_COUNT.store(n, std::sync::atomic::Ordering::Relaxed);
-}
-
-#[cfg(not(any(test, debug_assertions)))]
-#[inline(always)]
-fn record_chunk_count(_n: usize) {}
-
-#[cfg(any(test, debug_assertions))]
-fn record_head_chunk_count(n: usize) {
-    chunk_probe::LAST_HEAD_CHUNK_COUNT.store(n, std::sync::atomic::Ordering::Relaxed);
-}
-
-#[cfg(not(any(test, debug_assertions)))]
-#[inline(always)]
-fn record_head_chunk_count(_n: usize) {}
+pub use mlx_layers::attention::chunk_probe::{
+    last_chunk_count, last_head_chunk_count, reset as reset_chunk_count,
+};
 
 /// Contiguous `[.., start..start+len, ..]` slice along `axis`, via boundary splits (no host index
 /// vector and no gather, unlike `take_axis`).
-///
-/// `pub` because it is genuinely shared: it is numerics-neutral plumbing every query-row chunker
-/// needs, and a provider whose attention kernel cannot be this one (SANA's `attn2` materializes its
-/// scores, so routing it through the fused kernel above would change resident-path numerics) still
-/// needs to slice its query axis the same way. Forking THAT would be a fork with no arithmetic
-/// reason behind it.
-pub fn slice_axis(a: &Array, axis: i32, start: i32, len: i32) -> Result<Array> {
-    Ok(a.split_axis(&[start, start + len], axis)?.swap_remove(1))
-}
+pub use mlx_layers::slice_axis;
 
 /// Block-diagonal ("windowed") SDPA over `[heads, seq, head_dim]` q/k/v, the vision-tower form keyed
 /// by cumulative window lengths `cu` (`[0, …, seq]`, as `cu_seqlens`). `cu.len() > 2` runs one SDPA
@@ -570,41 +242,13 @@ pub fn slice_axis(a: &Array, axis: i32, start: i32, len: i32) -> Result<Array> {
 /// The exact op sequence the Qwen2.5-VL (qwen-image) and Pixtral (flux2) vision attentions each
 /// open-coded (sc-27431); unmasked, so callers keep their own projections around it.
 pub fn windowed_sdpa(q: &Array, k: &Array, v: &Array, cu: &[i32], scale: f32) -> Result<Array> {
-    let sh = q.shape();
-    if sh.len() != 3 {
-        return Err(Error::Msg(format!(
-            "windowed_sdpa: expected [heads, seq, head_dim] q, got shape {sh:?}"
-        )));
-    }
-    let (h, seq, hd) = (sh[0], sh[1], sh[2]);
-    if cu.len() > 2 {
-        let mut outs = Vec::with_capacity(cu.len() - 1);
-        for i in 0..cu.len() - 1 {
-            let (off, len) = (cu[i], cu[i + 1] - cu[i]);
-            let idx = Array::from_slice(&(off..off + len).collect::<Vec<i32>>(), &[len]);
-            let qc = q.take_axis(&idx, 1)?.reshape(&[1, h, len, hd])?;
-            let kc = k.take_axis(&idx, 1)?.reshape(&[1, h, len, hd])?;
-            let vc = v.take_axis(&idx, 1)?.reshape(&[1, h, len, hd])?;
-            let o = scaled_dot_product_attention(&qc, &kc, &vc, scale, None, None)?;
-            outs.push(o.reshape(&[h, len, hd])?);
-        }
-        let refs: Vec<&Array> = outs.iter().collect();
-        Ok(concatenate_axis(&refs, 1)?) // [h, seq, hd]
-    } else {
-        let q4 = q.reshape(&[1, h, seq, hd])?;
-        let k4 = k.reshape(&[1, h, seq, hd])?;
-        let v4 = v.reshape(&[1, h, seq, hd])?;
-        Ok(
-            scaled_dot_product_attention(&q4, &k4, &v4, scale, None, None)?
-                .reshape(&[h, seq, hd])?,
-        )
-    }
+    AttentionOp::attend_windowed_cu_seqlens(q, k, v, cu, scale)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CancelFlag;
+    use crate::{CancelFlag, Error};
     use mlx_rs::Dtype;
 
     fn flat(a: &Array) -> Vec<f32> {

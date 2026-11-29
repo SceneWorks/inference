@@ -103,7 +103,7 @@ fn to_rgb_u8_frames(px: &Array) -> Result<(Vec<Vec<u8>>, usize, usize)> {
     let flat = mlx_rs::ops::clip(&multiply(px, Array::from_f32(255.0))?, (0.0f32, 255.0f32))?
         .round(None)?
         .reshape(&[-1])?;
-    flat.eval()?;
+    mlx_gen::exec_policy::materialize(&flat)?;
     let v = flat
         .try_as_slice::<f32>()
         .map_err(|e| Error::Msg(format!("face loss: pixel readback: {e}")))?;
@@ -285,7 +285,7 @@ impl IdentityScorer {
             let x = Array::from_slice(&px, &[1, edge as i32, edge as i32, 3]);
             let x = subtract(&multiply(&x, Array::from_f32(2.0))?, Array::from_f32(1.0))?;
             let e = l2_normalize(&arcface.forward(&x)?)?.reshape(&[-1])?;
-            e.eval()?;
+            mlx_gen::exec_policy::materialize(&e)?;
             sum = Some(match sum {
                 Some(s) => add(&s, &e)?,
                 None => e,
@@ -295,7 +295,7 @@ impl IdentityScorer {
             sum.expect("IDENTITY_NOISE_SAMPLES > 0"),
             Array::from_f32(IDENTITY_NOISE_SAMPLES as f32),
         )?;
-        noise_mean.eval()?;
+        mlx_gen::exec_policy::materialize(&noise_mean)?;
         Ok(Self {
             arcface,
             noise_mean,
@@ -332,7 +332,7 @@ impl IdentityScorer {
     /// loss does; the landmark gate, sharing the scorer, does not — it would double count).
     fn reference_frame(&self, px: &Array, crop: CropBox, register: bool) -> Result<IdentityFrame> {
         let embedding = mlx_rs::stop_gradient(&self.embed(px, crop)?)?;
-        embedding.eval()?;
+        mlx_gen::exec_policy::materialize(&embedding)?;
         if register && self.mode == IdentityReferenceMode::DatasetAverage {
             let mut m = self.mean.borrow_mut();
             if m.frozen.is_some() {
@@ -359,7 +359,7 @@ impl IdentityScorer {
                 Error::Msg("identity loss: dataset average of zero references".into())
             })?;
             let mean = l2_normalize(&divide(sum, Array::from_f32(m.count as f32))?)?;
-            mean.eval()?;
+            mlx_gen::exec_policy::materialize(&mean)?;
             m.frozen = Some(mean);
         }
         Ok(m.frozen.clone().expect("frozen above"))
@@ -580,7 +580,7 @@ impl PerceptualLoss for FaceLandmarkLoss {
                 Some(crop) => {
                     let px = frame(clean, f);
                     let landmarks = mlx_rs::stop_gradient(&self.landmarks(&px, crop)?)?;
-                    landmarks.eval()?;
+                    mlx_gen::exec_policy::materialize(&landmarks)?;
                     let identity = match &self.gate {
                         Some(s) => Some(s.reference_frame(&px, crop, false)?),
                         None => None,

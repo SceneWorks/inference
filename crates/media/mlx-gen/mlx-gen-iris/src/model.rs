@@ -9,6 +9,7 @@ use gen_core_iris::{
     validate_generation_request, GenerationParams, GenerationResources, IrisConfig, IrisTask,
     FAMILY, GENERATION_MODEL_ID, SAMPLERS,
 };
+use mlx_gen::exec_policy::{materialize, materialize_all, materialize_pending_loads};
 use mlx_gen::gen_core::{
     AdapterInstallPolicy, AdapterSurface, ConditioningSurface, FamilyDriverSpec,
     LatentCodecDeclaration, ModelBinding, OutputSurface, Pass0ConditioningRequirement,
@@ -23,7 +24,6 @@ use mlx_gen::{
     GenerationRequest, Generator, LoadSpec, Modality, ModelDescriptor, Precision, Progress, Quant,
     Residency, Result, SizeFloor,
 };
-use mlx_rs::transforms::eval;
 use mlx_rs::Dtype;
 
 use crate::dit::IrisDiT;
@@ -431,7 +431,7 @@ pub fn load_backbone_quantized(
     // Every derived parameter is evaluated before any forward can read it.
     let arrays = dit.arrays();
     for group in arrays.chunks(64) {
-        eval(group.iter().copied())?;
+        materialize_all(group.iter().copied())?;
     }
     drop(weights);
     Ok((dit, reports))
@@ -446,13 +446,13 @@ pub(crate) fn read_backbone_tensor(
     array: mlx_rs::Array,
     compute: Dtype,
 ) -> Result<mlx_rs::Array> {
-    mlx_rs::transforms::eval_pending_loads([&array])?;
+    materialize_pending_loads([&array])?;
     let array = if array.ndim() >= 2 && key != "y_pos_embedding" && !is_packed_part(key, &array) {
         array.as_dtype(compute)?
     } else {
         array
     };
-    eval([&array])?;
+    materialize(&array)?;
     Ok(array)
 }
 
@@ -517,7 +517,7 @@ pub fn load_backbone_streamed(
         stream,
     )?;
     for group in dit.arrays().chunks(64) {
-        eval(group.iter().copied())?;
+        materialize_all(group.iter().copied())?;
     }
     drop(weights);
     Ok(dit)

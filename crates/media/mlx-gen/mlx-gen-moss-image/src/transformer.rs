@@ -3,11 +3,10 @@ use crate::adapters::Lokr;
 use crate::precision::{attention_edit_bf16, attention_fp32, linear_fp32};
 use gen_core_moss_image::moss_image::{moss_time_features, MossImageConfig};
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear, Adapter};
-use mlx_gen::attention::slice_axis;
+use mlx_gen::attention::{slice_axis, AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Error, Result};
 use mlx_rs::ops::{add, concatenate_axis, divide, multiply, rsqrt, sigmoid, tanh};
-use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Dtype};
 
 #[derive(Clone)]
@@ -254,7 +253,7 @@ impl Projection {
         let alpha = w
             .require(&format!("{prefix}.alpha"))?
             .as_dtype(Dtype::Float32)?;
-        eval([&alpha])?;
+        mlx_gen::exec_policy::materialize(&alpha)?;
         let values = alpha
             .try_as_slice::<f32>()
             .map_err(|e| Error::Msg(e.to_string()))?;
@@ -359,25 +358,11 @@ pub(crate) fn attention(
             edit_attention(query, &k, &v, g, cancel)
         } else if training || cpu_bf16 {
             // Explicit differentiable SDPA: no evaluation of traced adapter activations.
-            let q = query.as_dtype(Dtype::Float32)?;
-            let k = k.as_dtype(Dtype::Float32)?;
-            let v = v.as_dtype(Dtype::Float32)?;
-            let scores = k
-                .expand_dims(2)?
-                .matmul(&self::scale(&q, scale)?.expand_dims(-1)?)?
-                .squeeze_axes(&[-1])?;
-            let p = mlx_rs::ops::softmax_axis(&scores, -1, true)?;
-            Ok(v.transpose_axes(&[0, 1, 3, 2])?
-                .expand_dims(2)?
-                .matmul(&p.expand_dims(-1)?)?
-                .squeeze_axes(&[-1])?
-                .as_dtype(value_dtype)?)
+            AttentionOp::attend_gemv_fp32_bhsd(query, &k, &v, scale)
         } else if v.dtype() == Dtype::Float32 {
             attention_fp32(query, &k, &v, scale, cancel)
         } else {
-            Ok(mlx_rs::fast::scaled_dot_product_attention(
-                query, &k, &v, scale, None, None,
-            )?)
+            AttentionOp::attend_bhsd(query, &k, &v, scale, AttnMask::None, AttnPolicy::dense())
         }
     };
     let out = if let Some(video_len) = perturbed_video_len {
@@ -881,7 +866,7 @@ impl Transformer {
         let mut owned_weight_bytes = 0u64;
         for array in self.owned_arrays() {
             check(cancel)?;
-            eval([array])?;
+            mlx_gen::exec_policy::materialize(array)?;
             owned_weight_bytes = owned_weight_bytes.saturating_add(array.nbytes() as u64);
         }
         check(cancel)?;
@@ -1019,7 +1004,7 @@ impl Transformer {
                 check(cancel)?;
                 text = block.forward(&text, &text_rope, g, cancel, self.training)?;
                 if !self.training {
-                    eval([&text])?;
+                    mlx_gen::exec_policy::materialize(&text)?;
                 }
                 check(cancel)?;
             }
@@ -1042,7 +1027,7 @@ impl Transformer {
                         )?
                     };
                     if !self.training {
-                        eval([&x])?;
+                        mlx_gen::exec_policy::materialize(&x)?;
                     }
                 }
             }
@@ -1061,7 +1046,7 @@ impl Transformer {
                 .reshape(&[1, h, w, g.channels])?
                 .transpose_axes(&[0, 3, 1, 2])?;
             if !self.training {
-                eval([&out])?;
+                mlx_gen::exec_policy::materialize(&out)?;
             }
             outputs.push(out);
         }
@@ -1218,7 +1203,7 @@ impl Block {
         let (q, k, v) = self.edit_qkv(x, rope, modulation, g)?;
         let output = edit_attention(&q, &k, &v, g, cancel)?;
         let next = self.edit_finish(x, &output, modulation, g)?;
-        eval([&next, &k, &v])?;
+        mlx_gen::exec_policy::materialize_all([&next, &k, &v])?;
         check(cancel)?;
         Ok((next, (k, v)))
     }
@@ -1240,7 +1225,7 @@ impl Block {
         let (q, k, v) = self.edit_qkv(x, rope, modulation, g)?;
         let output = edit_body_attention(&q, &k, &v, reference, text, perturb_video, g, cancel)?;
         let next = self.edit_finish(x, &output, modulation, g)?;
-        eval([&next])?;
+        mlx_gen::exec_policy::materialize(&next)?;
         check(cancel)?;
         Ok(next)
     }
@@ -1256,7 +1241,7 @@ fn edit_situ(hidden: &Array, gate: &Array) -> Result<Array> {
         let widened = x.as_dtype(Dtype::Float32)?;
         let result = operation(widened)?;
         let rounded = result.as_dtype(dtype)?;
-        eval([&rounded])?;
+        mlx_gen::exec_policy::materialize(&rounded)?;
         Ok(rounded)
     };
     let divide_then_tanh = |x: &Array, divisor: f32| -> Result<Array> {
@@ -1267,7 +1252,7 @@ fn edit_situ(hidden: &Array, gate: &Array) -> Result<Array> {
         let gate_tanh = divide_then_tanh(gate, 4.0)?;
         let sigmoid = unary(gate, &|a| Ok(sigmoid(a)?))?;
         let gated = multiply(scale(&gate_tanh, 4.0)?, sigmoid)?;
-        eval([&gated])?;
+        mlx_gen::exec_policy::materialize(&gated)?;
         gated
     };
     Ok(multiply(
@@ -1527,7 +1512,7 @@ impl Transformer {
         for block in &self.text_blocks {
             check(cancel)?;
             text = block.forward(&text, &text_rope, g, cancel, false)?;
-            eval([&text])?;
+            mlx_gen::exec_policy::materialize(&text)?;
         }
         let mut body = concatenate_axis(&[&text, &video], 1)?;
 
@@ -1586,7 +1571,7 @@ impl Transformer {
             .reshape(&[1, h, w, g.channels])?
             .transpose_axes(&[0, 3, 1, 2])?;
 
-        eval([&output])?;
+        mlx_gen::exec_policy::materialize(&output)?;
         check(cancel)?;
         Ok(output)
     }

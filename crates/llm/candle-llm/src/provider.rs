@@ -59,6 +59,17 @@ use crate::primitives::{KvCache, StepKvCache, Weights};
 /// The registry id of this provider.
 pub const PROVIDER_ID: &str = "candle-llama";
 
+/// Synchronize `device` via [`candle_layers::exec_policy::CandleExecPolicy`], preserving the exact
+/// `candle_core::Error` classification.
+fn sync_device(device: &Device) -> candle_core::Result<()> {
+    use candle_layers::exec_policy::CandleExecPolicy;
+    use candle_layers::gen_core::exec_policy::ExecPolicy;
+    ExecPolicy::synchronize(&CandleExecPolicy::new(device.clone())).map_err(|err| match err {
+        candle_layers::CandleError::Candle(ce) => ce,
+        other => candle_core::Error::Msg(other.to_string()),
+    })
+}
+
 // The prefix-cache reasons are the shared ones (sc-24437, E8): both backends name a bypass or a
 // snapshot that was not kept in the same words.
 use core_llm::{PREFIX_COPY_FAILED, PREFIX_PAGED_NOT_SNAPSHOTTED};
@@ -1877,9 +1888,7 @@ impl LlamaProvider {
         let device = select_device().map_err(to_core)?;
         let fence_device = device.clone();
         let mut failed_load_fence = LoadFailureFence::new(move || {
-            fence_device
-                .synchronize()
-                .map_err(|error| to_core(error.into()))
+            sync_device(&fence_device).map_err(|error| to_core(error.into()))
         });
         // NVFP4 (sc-24135): the capability floor is settled first — before the accelerator gate,
         // admission or any weight read — so a CPU or sub-sm_120 device answers an NVFP4 request with

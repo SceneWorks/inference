@@ -123,7 +123,7 @@ impl ClipImageEmbedder {
         let pixel_values = preprocess_clip_image(image)?;
         let embeds = self.image_embeds(&pixel_values)?; // [1, 768]
         let flat = embeds.reshape(&[-1])?; // [768]
-        flat.eval()?;
+        mlx_gen::exec_policy::materialize(&flat)?;
         Ok(flat.as_slice::<f32>().to_vec())
     }
 }
@@ -178,7 +178,7 @@ impl ClipTextEmbedder {
     fn embed_text_internal(&self, text: &str) -> Result<Vec<f32>> {
         let embeds = self.text_embeds(text)?; // [1, 768]
         let flat = embeds.reshape(&[-1])?;
-        flat.eval()?;
+        mlx_gen::exec_policy::materialize(&flat)?;
         Ok(flat.as_slice::<f32>().to_vec())
     }
 }

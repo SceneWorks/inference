@@ -9,6 +9,8 @@ use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::array::scalar;
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::weights::Weights;
 
 use crate::silu_glue;
@@ -94,7 +96,7 @@ impl SinusoidalPositionalEncoding {
     }
 
     pub(crate) fn materialize_weights(&self) -> Result<()> {
-        mlx_rs::transforms::eval([&self.sigmas])?;
+        MlxExecPolicy::new().materialize(&self.sigmas)?;
         Ok(())
     }
 

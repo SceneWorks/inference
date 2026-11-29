@@ -482,7 +482,9 @@ impl SdxlGenerator {
         candle_gen::residency::check_cancel(&req.cancel)?;
         if staged {
             clear_resident_caches(&self.components, &self.text_models, || {
-                Ok(self.device.synchronize()?)
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )
             })?;
         }
         let pipe = Pipeline::load(
@@ -565,7 +567,11 @@ impl SdxlGenerator {
                             state.2,
                         )
                     },
-                    || Ok(self.device.synchronize()?),
+                    || {
+                        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                        )
+                    },
                 )?;
                 if let Some(ref run) = state.3 {
                     run.finish_rendering();

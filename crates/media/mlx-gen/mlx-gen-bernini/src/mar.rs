@@ -518,7 +518,7 @@ impl<F: BerniniMarForward> FamilyDriver<Array> for BerniniMarPlannerDriver<F> {
             }
 
             target = hooks.post_step(&info, target)?;
-            mlx_rs::transforms::eval([&target])
+            mlx_gen::exec_policy::materialize(&target)
                 .map_err(|e| mlx_gen::gen_core::Error::Msg(e.to_string()))?;
             hooks.materialize(&info, &target)?;
             if let Some(history) = state.history_mut::<BerniniMarHistory>() {

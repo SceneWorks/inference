@@ -703,7 +703,7 @@ impl MiniMaxH3Dit {
             // LOAD-BEARING: MLX is lazy, so the carried activation still references this window's
             // weights until it is forced. Measured elsewhere at 8.0 MiB with the guard against
             // 238.4 MiB without, with correct output either way — silent, not loud.
-            |hidden: &Array| mlx_rs::transforms::eval([hidden]).map_err(Into::into),
+            |hidden: &Array| mlx_gen::exec_policy::materialize(hidden),
         )
     }
 }
@@ -956,7 +956,7 @@ impl JointDit {
                 let coords = pruned.coords(schedule.distinct_timesteps())?;
                 let norm_out = pruned.final_projection().modulation(&coords)?;
                 // Force it before the first step; the same lazy-eval discipline as the full path.
-                mlx_rs::transforms::eval([&norm_out.shift, &norm_out.scale])?;
+                mlx_gen::exec_policy::materialize_all([&norm_out.shift, &norm_out.scale])?;
                 let cache = pruned.precompute(schedule, dit.num_layers())?;
                 (
                     Modulation::Cached(Box::new(cache)),
@@ -1009,7 +1009,7 @@ impl JointDit {
                         // Force it, for the same reason the AdaLN precompute forces its own tables:
                         // an unevaluated node would defer this work into the first step's timing and
                         // hold `temb` alive for the whole run.
-                        mlx_rs::transforms::eval([&norm_out.shift, &norm_out.scale])?;
+                        mlx_gen::exec_policy::materialize_all([&norm_out.shift, &norm_out.scale])?;
                         (
                             Modulation::Cached(Box::new(cache)),
                             Some(norm_out),
@@ -1122,7 +1122,7 @@ impl JointDit {
         let (cache, norm_out) = if let Some(pruned) = dit.pruned.as_ref() {
             let coords = pruned.coords(schedule.distinct_timesteps())?;
             let norm_out = pruned.final_projection().modulation(&coords)?;
-            mlx_rs::transforms::eval([&norm_out.shift, &norm_out.scale])?;
+            mlx_gen::exec_policy::materialize_all([&norm_out.shift, &norm_out.scale])?;
             let cache = pruned.precompute(schedule, dit.num_layers())?;
             (cache, norm_out)
         } else {
@@ -1131,7 +1131,7 @@ impl JointDit {
                 &stream, &plan, &cancel, schedule, &temb,
             )?;
             let norm_out = dit.projections.norm_out.modulation(&temb)?;
-            mlx_rs::transforms::eval([&norm_out.shift, &norm_out.scale])?;
+            mlx_gen::exec_policy::materialize_all([&norm_out.shift, &norm_out.scale])?;
             (cache, norm_out)
         };
 

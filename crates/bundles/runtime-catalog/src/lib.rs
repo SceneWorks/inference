@@ -1224,8 +1224,8 @@ mod tests {
     #[test]
     fn trainer_capability_snapshot_tracks_every_training_mode() {
         let descriptor = gen_core::TrainerDescriptor {
-            id: "mage_flow_base",
-            family: "mage_flow",
+            id: "fixture_trainer",
+            family: "fixture",
             backend: "mlx",
             modality: gen_core::Modality::Image,
             supports_lora: true,

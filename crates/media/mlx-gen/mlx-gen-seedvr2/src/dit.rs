@@ -18,14 +18,18 @@
 
 use std::cell::RefCell;
 
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::nn::{gelu_tanh, quantized_matmul_with_bias, silu};
+use mlx_gen::patchify::{patchify_3d, unpatchify_3d, PatchOrder};
+use mlx_gen::timestep::{timestep_sincos_with_spec, SinusoidSpec};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
-use mlx_rs::fast::{rms_norm, scaled_dot_product_attention};
+use mlx_rs::fast::rms_norm;
 use mlx_rs::ops::{
     add, broadcast_to, concatenate_axis, cos, matmul, multiply, quantize as quantize_affine, sin,
 };
-use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Dtype};
 
 use crate::config::DitConfig;
@@ -109,7 +113,7 @@ impl Linear {
                 return Ok(());
             }
             let (wq, scales, biases) = quantize_affine(&w.as_dtype(Dtype::Bfloat16)?, group, bits)?;
-            eval([&wq, &scales, &biases])?;
+            MlxExecPolicy::new().materialize_all([&wq, &scales, &biases])?;
             self.w = LinearWeight::Quant {
                 wq,
                 scales,
@@ -152,26 +156,14 @@ impl TimeEmbedding {
         })
     }
     fn forward(&self, timestep: &Array) -> Result<Array> {
-        // timestep: scalar or (B,). sinusoidal embedding.
+        // timestep: scalar or (B,). sinusoidal embedding ([sin, cos], host f64 inv_freq).
         let ts = if timestep.ndim() == 0 {
             timestep.reshape(&[1])?
         } else {
             timestep.clone()
         };
-        let half = self.sinusoidal_dim / 2;
-        let scale = -(10000f64.ln()) / half as f64;
-        let freqs = Array::from_slice(
-            &(0..half)
-                .map(|i| (i as f64 * scale).exp() as f32)
-                .collect::<Vec<f32>>(),
-            &[half],
-        );
-        // args = ts[:,None] * freqs -> (B, half)
-        let args = multiply(
-            &ts.reshape(&[-1, 1])?.as_dtype(Dtype::Float32)?,
-            &freqs.reshape(&[1, half])?,
-        )?;
-        let emb = concatenate_axis(&[&sin(&args)?, &cos(&args)?], -1)?; // (B, 256)
+        let spec = SinusoidSpec::host_f64_freqs().with_cos_first(false);
+        let emb = timestep_sincos_with_spec(&ts, self.sinusoidal_dim as usize, &spec)?; // (B, 256)
         let emb = silu(&self.proj_in.forward(&emb)?)?;
         let emb = silu(&self.proj_hid.forward(&emb)?)?;
         self.proj_out.forward(&emb)
@@ -204,16 +196,13 @@ impl PatchIn {
     }
     /// `(B,C,T,H,W)` → tokens `(B, Tp*Hp*Wp, dim)` + `(Tp,Hp,Wp)`.
     fn forward(&self, vid: &Array) -> Result<(Array, (i32, i32, i32))> {
-        let sh = vid.shape();
-        let (b, c, t, h, wd) = (sh[0], sh[1], sh[2], sh[3], sh[4]);
-        let (tp, hp, wp) = (t / self.pt, h / self.ph, wd / self.pw);
-        let x = vid
-            .reshape(&[b, c, tp, self.pt, hp, self.ph, wp, self.pw])?
-            .transpose_axes(&[0, 2, 4, 6, 3, 5, 7, 1])?
-            .reshape(&[b, tp, hp, wp, self.pt * self.ph * self.pw * c])?;
-        let x = self.proj.forward(&x)?;
-        let dim = *x.shape().last().unwrap();
-        Ok((x.reshape(&[b, -1, dim])?, (tp, hp, wp)))
+        let (tokens, (tp, hp, wp)) = patchify_3d(
+            vid,
+            (self.pt as usize, self.ph as usize, self.pw as usize),
+            PatchOrder::ChannelLast,
+        )?;
+        let x = self.proj.forward(&tokens)?;
+        Ok((x, (tp as i32, hp as i32, wp as i32)))
     }
     fn quantize(&mut self, bits: i32, group: i32) -> Result<()> {
         self.proj.quantize(bits, group) // in=patch·channels=132 → left dense by the predicate
@@ -238,11 +227,14 @@ impl PatchOut {
     fn forward(&self, vid: &Array, shape: (i32, i32, i32)) -> Result<Array> {
         let (tp, hp, wp) = shape;
         let x = self.proj.forward(vid)?;
-        let b = x.shape()[0];
         let cc = *x.shape().last().unwrap() / (self.pt * self.ph * self.pw);
-        Ok(x.reshape(&[b, tp, hp, wp, self.pt, self.ph, self.pw, cc])?
-            .transpose_axes(&[0, 7, 1, 4, 2, 5, 3, 6])?
-            .reshape(&[b, cc, tp * self.pt, hp * self.ph, wp * self.pw])?)
+        unpatchify_3d(
+            &x,
+            (tp as usize, hp as usize, wp as usize),
+            cc as usize,
+            (self.pt as usize, self.ph as usize, self.pw as usize),
+            PatchOrder::ChannelLast,
+        )
     }
     fn quantize(&mut self, bits: i32, group: i32) -> Result<()> {
         self.proj.quantize(bits, group)
@@ -770,13 +762,13 @@ impl MMAttention {
                 Ok(x.reshape(&[1, vlen + lt, h, hd])?
                     .transpose_axes(&[0, 2, 1, 3])?)
             };
-            let o = scaled_dot_product_attention(
+            let o = AttentionOp::attend_bhsd(
                 &to_bhsd(&q)?,
                 &to_bhsd(&k)?,
                 &to_bhsd(&v)?,
                 self.scale,
-                None,
-                None,
+                AttnMask::None,
+                AttnPolicy::dense(),
             )?;
             let o = o
                 .transpose_axes(&[0, 2, 1, 3])?

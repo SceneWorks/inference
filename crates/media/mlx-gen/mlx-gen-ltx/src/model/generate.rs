@@ -416,7 +416,7 @@ impl Ltx {
         // sc-10976: force the denoise output to materialize, then drop the DiT + free the allocator
         // cache so the VAE + audio decode run in the freed footprint (the AvDiT is the denoise peak and
         // nothing downstream needs it). Mirrors Wan's scope-block release before the VAE decode.
-        mlx_rs::transforms::eval([&video_latents, &audio_latents])?;
+        mlx_gen::exec_policy::materialize_all([&video_latents, &audio_latents])?;
         finish_calibration_phase(req, mlx_gen::gen_core::MemoryPhase::Denoise, || Ok(()))?;
         drop(transformer);
         mlx_rs::memory::clear_cache();

@@ -25,6 +25,8 @@
 
 use std::path::{Path, PathBuf};
 
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::weights::Weights;
 use mlx_gen::{
     AdapterApplyReport, AdapterSpec, ConditioningKind, Error, GenerationOutput, GenerationRequest,
@@ -204,7 +206,7 @@ fn vace_prep(
         let video_latents = prepare_video_latents(&vae, &control_video, Some(&mask), &references)?;
         let mask_latents = prepare_masks(&mask, VAE_T, VAE_S, base.patch_size.1, num_ref)?;
         let c = build_vace_control(&video_latents, &mask_latents)?;
-        mlx_rs::transforms::eval([&c])?;
+        MlxExecPolicy::new().materialize(&c)?;
         c
     };
     // Control latent dims: [96, T_lat(+num_ref), h, w] → the noisy latent matches its frame/space.

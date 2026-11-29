@@ -61,12 +61,12 @@ use mlx_rs::Array;
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::media::Image;
 use mlx_gen::nn::TokenEmbedding;
-use mlx_gen::weights::Weights;
-use mlx_gen::{Error, Result};
-use mlx_gen_boogu::{
-    vision::preprocess::{preprocess_frames, preprocess_image},
+use mlx_gen::qwen3_vl::{
+    preprocess::{preprocess_frames, preprocess_image},
     VisionConfig, VisionTower,
 };
+use mlx_gen::weights::Weights;
+use mlx_gen::{Error, Result};
 
 /// Weight-key prefix of the text tower inside `text_encoder/`. The published checkpoint nests the
 /// Qwen3-VL submodules under `model.` (`model.language_model.*`, `model.visual.*`, plus a top-level
@@ -278,7 +278,7 @@ impl MiniMaxH3TeConfig {
 /// H3's Qwen3-VL-32B **vision tower** config, read from the shipped `text_encoder/config.json`
 /// `vision_config`.
 ///
-/// Identical to [`VisionConfig::qwen3_vl`] (boogu's 8B tower) in every field except
+/// Identical to [`VisionConfig::qwen3_vl`] (the reference 8B tower) in every field except
 /// `out_hidden_size`, which must equal the LM width so merged image embeds splice straight into the
 /// token stream: **5120** here vs boogu's 4096. Feeds the shared [`VisionTower`] so the
 /// parity-critical tower is not duplicated a fifth time.
@@ -620,24 +620,30 @@ mod tests {
     /// H3's vision tower differs from boogu's ONLY in `out_hidden_size`, and that field must track
     /// the LM width or the merged embeds cannot splice into the token stream.
     #[test]
-    fn vision_config_matches_boogu_except_the_lm_width() {
+    fn vision_config_matches_reference_except_the_lm_width() {
         let h3 = minimax_h3_vision_config();
-        let boogu = VisionConfig::qwen3_vl();
+        let reference = VisionConfig::qwen3_vl();
         assert_eq!(
             h3.out_hidden_size,
             MiniMaxH3TeConfig::qwen3_vl_32b().hidden_size
         );
         assert_eq!(h3.out_hidden_size, 5120);
-        assert_ne!(h3.out_hidden_size, boogu.out_hidden_size);
+        assert_ne!(h3.out_hidden_size, reference.out_hidden_size);
         // Everything else is the shared tower.
-        assert_eq!(h3.hidden_size, boogu.hidden_size);
-        assert_eq!(h3.depth, boogu.depth);
-        assert_eq!(h3.num_heads, boogu.num_heads);
-        assert_eq!(h3.intermediate_size, boogu.intermediate_size);
-        assert_eq!(h3.patch_size, boogu.patch_size);
-        assert_eq!(h3.spatial_merge_size, boogu.spatial_merge_size);
-        assert_eq!(h3.temporal_patch_size, boogu.temporal_patch_size);
-        assert_eq!(h3.num_position_embeddings, boogu.num_position_embeddings);
-        assert_eq!(h3.deepstack_visual_indexes, boogu.deepstack_visual_indexes);
+        assert_eq!(h3.hidden_size, reference.hidden_size);
+        assert_eq!(h3.depth, reference.depth);
+        assert_eq!(h3.num_heads, reference.num_heads);
+        assert_eq!(h3.intermediate_size, reference.intermediate_size);
+        assert_eq!(h3.patch_size, reference.patch_size);
+        assert_eq!(h3.spatial_merge_size, reference.spatial_merge_size);
+        assert_eq!(h3.temporal_patch_size, reference.temporal_patch_size);
+        assert_eq!(
+            h3.num_position_embeddings,
+            reference.num_position_embeddings
+        );
+        assert_eq!(
+            h3.deepstack_visual_indexes,
+            reference.deepstack_visual_indexes
+        );
     }
 }

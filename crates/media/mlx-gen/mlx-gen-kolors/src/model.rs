@@ -273,7 +273,7 @@ pub(crate) fn render_sample(
             &CancelFlag::default(),
             &mut |_| {},
         )?;
-        latents.eval()?;
+        mlx_gen::exec_policy::materialize(&latents)?;
         Ok(latents)
     })?;
     // Training preview — native VAE decode only (no PiD overlay in the trainer's render path).
@@ -1712,7 +1712,7 @@ impl Kolors {
                 &CancelFlag::new(),
                 &mut |_p| {},
             )?;
-            latents.eval()?;
+            mlx_gen::exec_policy::materialize(&latents)?;
             Ok(latents)
         })?;
         self.decode(&latents)
@@ -1764,7 +1764,7 @@ impl Kolors {
                 &CancelFlag::new(),
                 &mut |_p| {},
             )?;
-            latents.eval()?;
+            mlx_gen::exec_policy::materialize(&latents)?;
             Ok(latents)
         })?;
         self.decode(&latents)
@@ -1813,7 +1813,7 @@ impl Kolors {
                 &CancelFlag::new(),
                 &mut |_p| {},
             )?;
-            latents.eval()?;
+            mlx_gen::exec_policy::materialize(&latents)?;
             Ok(latents)
         })?;
         self.decode(&latents)
@@ -1876,7 +1876,7 @@ impl Kolors {
                 &CancelFlag::new(),
                 &mut |_p| {},
             )?;
-            latents.eval()?;
+            mlx_gen::exec_policy::materialize(&latents)?;
             Ok(latents)
         })?;
         self.decode(&latents)
@@ -1925,7 +1925,7 @@ impl Kolors {
                 &CancelFlag::new(),
                 &mut |_p| {},
             )?;
-            latents.eval()?;
+            mlx_gen::exec_policy::materialize(&latents)?;
             Ok(latents)
         })?;
         self.decode(&latents)

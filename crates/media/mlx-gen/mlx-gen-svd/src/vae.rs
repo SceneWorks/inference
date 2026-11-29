@@ -14,11 +14,11 @@
 //! Validated vs diffusers `encode().latent_dist.mode()` + chunked `decode(z, num_frames)` in f32
 //! (`tools/dump_svd_vae_golden.py` / `tests/vae_parity.rs`).
 
-use mlx_rs::fast::scaled_dot_product_attention;
 use mlx_rs::ops::{add, multiply, pad, sigmoid, subtract};
 use mlx_rs::Array;
 
 use mlx_gen::array::scalar;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::{conv2d, conv3d, group_norm, linear, silu, upsample_nearest};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
@@ -235,7 +235,7 @@ impl VaeAttention {
         let k = to_seq(&self.k)?;
         let v = to_seq(&self.v)?;
         let scale = (c as f32).powf(-0.5);
-        let o = scaled_dot_product_attention(&q, &k, &v, scale, None, None)?;
+        let o = AttentionOp::attend_bhsd(&q, &k, &v, scale, AttnMask::None, AttnPolicy::dense())?;
         let o = linear(&o.reshape(&[b, h, w_, c])?, &self.out.0, &self.out.1)?;
         Ok(add(x, &o)?)
     }

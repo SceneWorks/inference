@@ -304,7 +304,11 @@ impl Weights {
     /// MLX is lazy, so an unevaluated graph over a dropped tensor keeps the buffer alive anyway.
     pub fn materialize_accessed(&self) -> Result<()> {
         let accessed = self.accessed.borrow();
-        mlx_rs::transforms::eval(accessed.iter().filter_map(|key| self.tensors.get(key)))?;
+        {
+            use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+            mlx_layers::exec_policy::MlxExecPolicy::new()
+                .materialize_all(accessed.iter().filter_map(|key| self.tensors.get(key)))?;
+        }
         for key in accessed.iter() {
             if let Some(array) = self.tensors.get(key) {
                 self.source_reads.materialized(key, array)?;
@@ -358,7 +362,11 @@ impl Weights {
     pub const VERIFY_BATCH_BYTES: usize = 512 * 1024 * 1024;
 
     fn verify_batch(batch: &[(&str, &Array)]) -> Result<()> {
-        mlx_rs::transforms::eval(batch.iter().map(|(_, a)| *a))?;
+        {
+            use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+            mlx_layers::exec_policy::MlxExecPolicy::new()
+                .materialize_all(batch.iter().map(|(_, a)| *a))?;
+        }
         crate::primitives::coherence::verify_gpu_view(batch.iter().copied())
     }
 
@@ -438,7 +446,11 @@ impl Weights {
                     .saturating_add(MATERIALIZE_PACE_SLACK_BYTES),
             );
             report.paced = report.paced.saturating_add(waited);
-            mlx_rs::transforms::eval_pending_loads(group.iter())?;
+            {
+                use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+                mlx_layers::exec_policy::MlxExecPolicy::new()
+                    .materialize_pending_loads(group.iter())?;
+            }
             let (read, rest): (Vec<String>, Vec<String>) = pending
                 .into_iter()
                 .partition(|key| is_available(&self.tensors[key]));
@@ -446,7 +458,10 @@ impl Weights {
             crate::primitives::coherence::verify_gpu_view(
                 read.iter().map(|key| (key.as_str(), &self.tensors[key])),
             )?;
-            mlx_rs::transforms::eval(group.iter())?;
+            {
+                use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+                mlx_layers::exec_policy::MlxExecPolicy::new().materialize_all(group.iter())?;
+            }
             built = group
                 .iter()
                 .fold(built, |b, a| b.saturating_add(a.nbytes() as u64));
@@ -560,8 +575,10 @@ pub(crate) fn is_available(a: &Array) -> bool {
 /// so a forward never builds one — and never reads a source — inside its command stream
 /// (sc-24446, sc-24245).
 pub(crate) fn eval_groups(groups: &[Vec<Array>]) -> Result<()> {
+    use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+    let policy = mlx_layers::exec_policy::MlxExecPolicy::new();
     for group in groups.iter().filter(|g| !g.is_empty()) {
-        mlx_rs::transforms::eval(group.iter())?;
+        policy.materialize_all(group.iter())?;
         mlx_rs::memory::clear_cache();
     }
     Ok(())

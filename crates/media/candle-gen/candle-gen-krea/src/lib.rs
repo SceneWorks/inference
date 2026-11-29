@@ -63,9 +63,8 @@ pub mod vae;
 pub mod vision;
 pub mod w4a8_tier;
 
-// The candle Krea LoRA/LoKr trainer (sc-7577) + its vendored composable-op trainable DiT. Private
-// (reached through the explicit family registry by id, like the SDXL/Z-Image trainers).
-mod train_dit;
+// The candle Krea LoRA/LoKr trainer (sc-7577), running directly on the unified `Krea2Transformer`.
+// Private (reached through the explicit family registry by id, like the SDXL/Z-Image trainers).
 mod training;
 
 // The pose-ControlNet control branch (sc-8460 spike / sc-8462, epic 8459): a trainable N-block side
@@ -117,10 +116,7 @@ pub use pipeline::Components;
 pub use schedule::{krea_sigmas, turbo_sigmas, TURBO_MU, TURBO_STEPS};
 pub use text_encoder::{KreaTeConfig, KreaTextEncoder};
 pub use tokenizer::KreaTokenizer;
-// The composable trainable DiT, exposed for the sc-8460 control-branch spike binaries (the branch
-// injects into its block stack; its forward is the spike's inference surface).
-pub use train_dit::{KreaTrainDit, KREA_ATTN_CHUNK_BUDGET};
-pub use transformer::Krea2Transformer;
+pub use transformer::{Krea2Transformer, KREA_ATTN_CHUNK_BUDGET};
 pub use vae::{load_vae, QwenVae, QwenVaeEncoder};
 
 use std::path::PathBuf;
@@ -658,9 +654,10 @@ impl gen_core::MemoryRequestScope for KreaMemoryScope {
 
     fn finish(&mut self, _outcome: gen_core::MemoryRunOutcome) -> gen_core::Result<()> {
         self.ensure_active()?;
-        self.device
-            .synchronize()
-            .map_err(gen_core::Error::backend)?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        )
+        .map_err(gen_core::Error::from)?;
         self.finished = true;
         Ok(())
     }
@@ -669,7 +666,9 @@ impl gen_core::MemoryRequestScope for KreaMemoryScope {
 impl Drop for KreaMemoryScope {
     fn drop(&mut self) {
         if !self.finished {
-            let _ = self.device.synchronize();
+            let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            );
             self.finished = true;
         }
     }
@@ -1369,7 +1368,11 @@ impl KreaGenerator {
             },
             // Fence text work before the staged loader frees it. The Turbo scope stays open
             // through the heavy/VAE handoff and closes once the DiT context and reference are ready.
-            |_| Ok(self.device.synchronize()?),
+            |_| {
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                )
+            },
             |heavy, encoded, on_progress| match (heavy, encoded) {
                 // Both physical residencies evaluate the exact DiT already selected by the
                 // loader. Only the borrowed request phase selection changes across evaluations.
@@ -2563,7 +2566,7 @@ const DIT_WIDTH: u64 = 2;
 const VAE_WIDTH: u64 = 4;
 
 /// Bytes per element of the Edit-only Qwen3-VL vision tower's load dtype (SC-22667 review):
-/// `vision::load_vision_tower_from_source` opens it at [`vision::VISION_DTYPE`] = `DType::F32`
+/// `vision::load_vision_tower_from_source` opens it at [`candle_gen::qwen3_vl::VISION_DTYPE`] = `DType::F32`
 /// unconditionally — **not** at the TE store width, which is 2 whenever the snapshot ships bf16. A
 /// test pins this constant to that dtype.
 const VISION_WIDTH: u64 = 4;
@@ -3031,7 +3034,7 @@ fn loaded_asset_facts(
     ));
     if is_edit_route(provider_id) {
         // `pipeline::vision()` materializes the tower lazily on the Edit routes only — and at
-        // `vision::VISION_DTYPE` (f32), never at the TE's probed store width.
+        // `candle_gen::qwen3_vl::VISION_DTYPE` (f32), never at the TE's probed store width.
         let vision = encoder_source
             .materialized_vision_tensor_headers(&VISION_ENCODER_CONTRACT, &ENCODER_CONTRACT)
             .unwrap_or_default();
@@ -5472,7 +5475,7 @@ mod tests {
     ///   subtree separated from the `post_quant_conv` / `decoder.*` decode path, and charged on the
     ///   routes whose heavy loaders materialize it (`vae_encoder_materialized` — every route, see
     ///   its doc for the four loader sites);
-    /// * the Edit-only Qwen3-VL vision tower is priced at `vision::VISION_DTYPE` (f32), not at the
+    /// * the Edit-only Qwen3-VL vision tower is priced at `candle_gen::qwen3_vl::VISION_DTYPE` (f32), not at the
     ///   TE's probed store width: the Edit delta over Turbo is exactly 4 bytes per stored element.
     ///
     /// Mutations that fail this: charging the vision headers at `te_width` (the Edit delta halves
@@ -5483,7 +5486,7 @@ mod tests {
     fn the_vision_tower_is_priced_f32_and_the_autoencoder_by_name() {
         assert_eq!(
             VISION_WIDTH,
-            crate::vision::VISION_DTYPE.size_in_bytes() as u64,
+            candle_gen::qwen3_vl::VISION_DTYPE.size_in_bytes() as u64,
             "VISION_WIDTH must be the vision loader's own dtype"
         );
 

@@ -709,7 +709,10 @@ pub fn routed_offsets(ids: &Array, experts: usize) -> Result<Vec<i32>> {
             .run()?
             .remove(0))
     })?;
-    offsets.eval()?;
+    {
+        use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+        mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&offsets)?;
+    }
     let offsets = offsets.as_slice::<i32>().to_vec();
     if offsets.first() != Some(&0) || offsets.last() != Some(&pairs) {
         return Err(Error::Config("routed expert ID outside bank".into()));

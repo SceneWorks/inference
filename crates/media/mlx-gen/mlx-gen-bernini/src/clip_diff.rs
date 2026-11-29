@@ -11,12 +11,13 @@
 //! → `y = t+c` → N adaLN-zero `ResBlock`s → `FinalLayer`. f32 islands: LayerNorm reductions (via
 //! `mlx_rs::fast::layer_norm`).
 
-use mlx_rs::fast::layer_norm;
 use mlx_rs::ops::{add, concatenate_axis, multiply, split, subtract};
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::nn::silu;
+use mlx_gen::norm::{layer_norm, layer_norm_no_affine};
+use mlx_gen::timestep::{timestep_sincos_with_spec, SinusoidSpec};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 
@@ -127,20 +128,11 @@ fn modulate(x: &Array, shift: &Array, scale: &Array) -> Result<Array> {
 /// GLIDE sinusoidal timestep embedding `[N, dim]` (f32): `half = dim/2`,
 /// `freqs[k] = exp(-ln(max_period)·k/half)`, `emb = cat(cos(t·freqs), sin(t·freqs))`.
 ///
-/// Deliberately NOT [`mlx_gen::nn::timestep_sincos`]: the frequencies are built on the host, and the
-/// shared helper's on-device exponent differs by ~1e-7 (enough to flip bf16 ULPs that this crate's
-/// single-host parity goldens pin), so migrating would perturb pinned numerics (sc-27334).
+/// Uses [`SinusoidFreqEval::HostF32`] (default of [`SinusoidSpec::diffusers_cos_first`]) to build
+/// frequencies on the host bit-exactly, preserving single-host parity goldens (sc-27334).
 fn timestep_embedding(t: &Array, dim: usize, max_period: f32) -> Result<Array> {
-    let half = dim / 2;
-    let ln = max_period.ln();
-    let freqs: Vec<f32> = (0..half)
-        .map(|k| (-ln * k as f32 / half as f32).exp())
-        .collect();
-    let freqs = Array::from_slice(&freqs, &[1, half as i32]);
-    let n = t.shape()[0];
-    let t_col = t.as_dtype(Dtype::Float32)?.reshape(&[n, 1])?;
-    let args = multiply(&t_col, &freqs)?; // [N, half]
-    concatenate_axis(&[&args.cos()?, &args.sin()?], 1).map_err(Error::from)
+    let spec = SinusoidSpec::diffusers_cos_first().with_max_period(f64::from(max_period));
+    timestep_sincos_with_spec(t, dim, &spec)
 }
 
 struct TimestepEmbedder {
@@ -219,7 +211,7 @@ impl FinalLayer {
     fn forward(&self, x: &Array, c: &Array) -> Result<Array> {
         let mods = self.adaln.forward(&silu(c)?)?;
         let parts = split(&mods, 2, -1)?; // shift, scale
-        let h = layer_norm(x, None, None, LN_EPS)?; // norm_final: elementwise_affine=False
+        let h = layer_norm_no_affine(x, LN_EPS)?; // norm_final: elementwise_affine=False
         let h = modulate(&h, &parts[0], &parts[1])?;
         self.linear.forward(&h)
     }

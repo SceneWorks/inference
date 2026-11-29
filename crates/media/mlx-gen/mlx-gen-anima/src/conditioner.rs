@@ -8,13 +8,12 @@
 //! `out_proj.*`, `norm.weight`) — identical to the diffusers `AnimaTextConditioner` state dict, which
 //! the Anima convert script loads with `strict=True` (no rename).
 
-use mlx_rs::error::Result as MlxResult;
-use mlx_rs::fast::{rms_norm, scaled_dot_product_attention};
+use mlx_rs::fast::rms_norm;
 use mlx_rs::ops::{add, concatenate_axis, multiply, zeros_dtype};
-use mlx_rs::transforms::checkpoint;
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear, LinearFacts};
+use mlx_gen::attention::{AttentionOp, AttnMask};
 use mlx_gen::nn::{gelu_exact, TextRope, TokenEmbedding};
 use mlx_gen::qkv::{self, AttnPrepSpec, QkNormSpec, QkvPart, RopeSpec, RopeStyle, RopeTables};
 
@@ -136,21 +135,17 @@ impl Attention {
         let projected = self.qkv.project(hidden, kv_src)?;
         let heads = qkv::prepare(projected.source(), &spec)?;
         let (q, k, v) = (heads.q, heads.k, heads.v);
-        let o = if self.ckpt_sdpa {
-            // sc-10576: checkpoint the SDPA (q/k/v threaded, scale captured) — recompute the seq²
-            // attention in the backward instead of retaining it. Numerically identical.
-            let scale = self.scale;
-            let mut seg = checkpoint(move |inp: &[Array]| -> MlxResult<Vec<Array>> {
-                Ok(vec![scaled_dot_product_attention(
-                    &inp[0], &inp[1], &inp[2], scale, None, None,
-                )?])
-            });
-            seg(&[q, k, v])?.into_iter().next().ok_or_else(|| {
-                mlx_gen::Error::Msg("anima conditioner: checkpoint SDPA produced no output".into())
-            })?
-        } else {
-            scaled_dot_product_attention(&q, &k, &v, self.scale, None, None)?
-        };
+        // sc-10576: when `ckpt_sdpa` is set, checkpoint the SDPA (q/k/v threaded, scale captured)
+        // — recompute the seq² attention in the backward instead of retaining it. Numerically
+        // identical.
+        let o = AttentionOp::attend_checkpointed(
+            &q,
+            &k,
+            &v,
+            self.scale,
+            AttnMask::None,
+            self.ckpt_sdpa,
+        )?;
         self.o_proj.forward(&qkv::merge_heads(&o)?)
     }
 }

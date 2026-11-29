@@ -110,18 +110,63 @@ fn validate_packed_tier(
     cfg: &SanaTransformerConfig,
 ) -> candle_gen::Result<Option<usize>> {
     let bases = packed_linear_bases(cfg);
+    use candle_gen::quant::stored_ggml::{stored_ggml_bits, stored_ggml_storage};
+    // A Candle-native GGML tier (SW-7285) stores a projection as ONE `{base}.weight` of GGML blocks
+    // (`U8 [out, in / 32, block_bytes]`) — the packed equivalent of the affine triple.
     let is_packed = bases.iter().any(|(base, _)| {
-        w.contains(&format!("{base}.scales")) || w.is_affine_codes(&format!("{base}.weight"))
+        w.contains(&format!("{base}.scales"))
+            || w.is_affine_codes(&format!("{base}.weight"))
+            || stored_ggml_storage(w, base).is_some()
     });
     if !is_packed {
         return Ok(None);
     }
+    // A stored-GGML trunk whose marker declares its widths (`cfg.stored_widths`, SW-7285) is
+    // judged by that declaration through the shared rule — every stored block admitted, each
+    // override's count matched — and is its declared tier; without one every projection agrees.
+    let declared = cfg.stored_widths.as_ref();
+    if let Some(widths) = declared {
+        candle_gen::quant::stored_ggml::admit_weights(widths, w, "SANA packed tier")?;
+    }
 
     let mut bits = None;
+    let mut merge_bits = |base: &str, this_bits: usize| -> candle_gen::Result<()> {
+        match bits {
+            Some(expected) if expected != this_bits => Err(candle_gen::CandleError::Msg(format!(
+                "SANA packed tier mixes Q{expected} and Q{this_bits} projections ({base}); select \
+                 one coherent Q4 or Q8 tier"
+            ))),
+            _ => {
+                bits = Some(this_bits);
+                Ok(())
+            }
+        }
+    };
     for (base, has_bias) in bases {
         let weight_key = format!("{base}.weight");
         let scales_key = format!("{base}.scales");
         let biases_key = format!("{base}.biases");
+        if let Some((dtype, ..)) = stored_ggml_storage(w, &base) {
+            if w.contains(&scales_key) || w.contains(&biases_key) {
+                return Err(candle_gen::CandleError::Msg(format!(
+                    "SANA packed tier stores {base} as GGML blocks and also carries affine parts — \
+                     a tier stores a projection one way, never both"
+                )));
+            }
+            if has_bias && !w.contains(&format!("{base}.bias")) {
+                return Err(candle_gen::CandleError::Msg(format!(
+                    "SANA packed tier is incomplete: missing {base}.bias for its biased projection"
+                )));
+            }
+            let block_bits = stored_ggml_bits(dtype).ok_or_else(|| {
+                candle_gen::CandleError::Msg(format!(
+                    "SANA packed tier stores {base} as unsupported {dtype:?} blocks"
+                ))
+            })?;
+            // Admitted above against the declaration, whose tier it then is.
+            merge_bits(&base, declared.map_or(block_bits, |widths| widths.bits()))?;
+            continue;
+        }
         for key in [&weight_key, &scales_key, &biases_key] {
             if !w.contains(key) {
                 return Err(candle_gen::CandleError::Msg(format!(
@@ -158,15 +203,7 @@ fn validate_packed_tier(
                 "SANA packed tier has unsupported Q{this_bits} affine layout for {base}; expected Q4 or Q8 group-{MLX_PACKED_GROUP}"
             )));
         }
-        if let Some(expected) = bits {
-            if expected != this_bits {
-                return Err(candle_gen::CandleError::Msg(format!(
-                    "SANA packed tier mixes Q{expected} and Q{this_bits} projections; select one coherent Q4 or Q8 tier"
-                )));
-            }
-        } else {
-            bits = Some(this_bits);
-        }
+        merge_bits(&base, this_bits)?;
     }
     Ok(bits)
 }
@@ -242,11 +279,7 @@ fn layer_norm_affine_free(x: &Tensor, eps: f64) -> Result<Tensor> {
 /// `RMSNorm(elementwise_affine=True, bias=False)` over the last axis, f32 reduction (diffusers
 /// `caption_norm`, and — Sprint — the `rms_norm_across_heads` qk-norm). `weight` is `[C]`.
 fn rms_norm_last(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
-    let dt = x.dtype();
-    let xf = x.to_dtype(DType::F32)?;
-    let var = xf.sqr()?.mean_keepdim(D::Minus1)?;
-    let normed = xf.broadcast_div(&(var + eps)?.sqrt()?)?.to_dtype(dt)?;
-    normed.broadcast_mul(weight)
+    candle_gen::norm::rms_norm_unscaled(x, eps)?.broadcast_mul(weight)
 }
 
 // adaLN-single affine `norm · (1 + scale) + shift` (diffusers `hidden * (1 + scale) + shift`).
@@ -276,18 +309,10 @@ fn timestep_sincos(
     max_period: f64,
     downscale_freq_shift: f64,
 ) -> Result<Tensor> {
-    let half = dim / 2;
-    let neg_log = -(max_period.ln()) as f32;
-    let denom = (half as f64 - downscale_freq_shift) as f32;
-    let freqs: Vec<f32> = (0..half)
-        .map(|i| ((i as f32) * neg_log / denom).exp())
-        .collect();
-    let dev = t.device();
-    let f = Tensor::from_vec(freqs, (1, half), dev)?; // [1, half]
-    let b = t.dim(0)?;
-    let t = t.to_dtype(DType::F32)?.reshape((b, 1))?; // [B, 1]
-    let emb = t.broadcast_mul(&f)?; // [B, half]
-    Tensor::cat(&[&emb.cos()?, &emb.sin()?], 1) // [B, dim]  — cos first
+    let spec = candle_gen::timestep::SinusoidSpec::diffusers_cos_first()
+        .with_max_period(max_period)
+        .with_downscale_freq_shift(downscale_freq_shift);
+    candle_gen::timestep::timestep_sincos_with_spec(t, dim, &spec)
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -482,11 +507,6 @@ impl CrossAttn {
         let k = split(&k, m)?; // [B,H,M,hd]
         let v = split(&v, m)?; // [B,H,M,hd]
 
-        let kt = k.transpose(D::Minus1, D::Minus2)?.contiguous()?;
-        let rows = score_budget
-            .map(|budget| (budget / b.max(1) / self.heads.max(1) / m.max(1)).max(1))
-            .unwrap_or(n)
-            .min(n);
         let bias = kv_mask
             .map(|mask| -> Result<Tensor> {
                 let (mask_b, mask_m) = mask.dims2()?;
@@ -501,24 +521,16 @@ impl CrossAttn {
                     .affine(1e9, -1e9)
             })
             .transpose()?;
-        let attend = |query: &Tensor| -> Result<Tensor> {
-            let scores = query.matmul(&kt)?.affine(scale, 0.0)?;
-            let scores = match &bias {
-                Some(bias) => scores.broadcast_add(bias)?,
-                None => scores,
-            };
-            softmax_last_dim(&scores)?.matmul(&v)
-        };
-        let ctx = if rows == n {
-            attend(&q)?
-        } else {
-            let mut chunks = Vec::with_capacity(n.div_ceil(rows));
-            for first in (0..n).step_by(rows) {
-                let count = rows.min(n - first);
-                chunks.push(attend(&q.narrow(2, first, count)?)?);
-            }
-            Tensor::cat(&chunks, 2)?
-        };
+        let budget = score_budget.unwrap_or(candle_gen::ATTN_SCORES_BUDGET);
+        let ctx = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            &q,
+            &k,
+            &v,
+            scale,
+            bias.as_ref(),
+            softmax_last_dim,
+            budget,
+        )?;
 
         let ctx = ctx.permute((0, 2, 1, 3))?.reshape((b, n, inner))?;
         self.to_out.forward(&ctx)
@@ -1043,7 +1055,13 @@ impl SanaTransformer {
                         attention_budget,
                     )?;
                 }
-                source.device.synchronize()?;
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(source.device.clone()),
+                )
+                .map_err(|err| match err {
+                    candle_gen::CandleError::Candle(ce) => ce,
+                    other => candle_gen::candle_core::Error::Msg(other.to_string()),
+                })?;
             }
         } else {
             for block in &self.blocks {
@@ -1280,6 +1298,7 @@ mod tests {
             guidance_embeds: false,
             guidance_embeds_scale: 0.1,
             qk_norm: false,
+            stored_widths: None,
         }
     }
 
@@ -1506,6 +1525,96 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// SW-7285: a Candle-native GGML SANA trunk (every converter target stored as GGML blocks, no
+    /// affine parts) is the packed tier of its block width — never mistaken for a dense checkpoint —
+    /// and a both-forms projection is refused. Validation only; no trunk is built.
+    #[test]
+    fn stored_ggml_trunk_validates_as_the_packed_tier_of_its_block_width() {
+        let dev = Device::Cpu;
+        let cfg = nvfp4_eligible_cfg();
+        for bits in [4usize, 8] {
+            let mut map = synthetic_trunk_map(&cfg, &dev);
+            for (base, _) in packed_linear_bases(&cfg) {
+                let weight = map.remove(&format!("{base}.weight")).unwrap();
+                let (wq, s, b) =
+                    candle_gen::quant::pack_mlx_affine(&weight, bits, MLX_PACKED_GROUP).unwrap();
+                let qt = candle_gen::quant::repack_packed_weight_uncached(
+                    &wq,
+                    &s,
+                    &b,
+                    MLX_PACKED_GROUP,
+                    &dev,
+                )
+                .unwrap();
+                map.insert(
+                    format!("{base}.weight"),
+                    candle_gen::candle_layers::llm_projection::to_ggml_block_tensor(&qt).unwrap(),
+                );
+            }
+            assert_eq!(
+                validate_packed_tier(&Weights::from_map(map.clone()), &cfg).unwrap(),
+                Some(bits)
+            );
+            let (base, _) = packed_linear_bases(&cfg).into_iter().next().unwrap();
+            map.insert(
+                format!("{base}.scales"),
+                Tensor::zeros((1, 1), DType::F32, &dev).unwrap(),
+            );
+            let error = validate_packed_tier(&Weights::from_map(map), &cfg)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("never both"), "{error}");
+        }
+
+        // SW-7285 review: one Q8_0 projection a q4 marker declares as a `--keep-q8` override is
+        // the q4 tier; undeclared (a mixed trunk) or miscounted it is refused.
+        let mut map = synthetic_trunk_map(&cfg, &dev);
+        let bases = packed_linear_bases(&cfg);
+        let kept = bases[0].0.clone();
+        for (i, (base, _)) in bases.iter().enumerate() {
+            let weight = map.remove(&format!("{base}.weight")).unwrap();
+            let bits = if i == 0 { 8 } else { 4 };
+            let (wq, s, b) =
+                candle_gen::quant::pack_mlx_affine(&weight, bits, MLX_PACKED_GROUP).unwrap();
+            let qt = candle_gen::quant::repack_packed_weight_uncached(
+                &wq,
+                &s,
+                &b,
+                MLX_PACKED_GROUP,
+                &dev,
+            )
+            .unwrap();
+            map.insert(
+                format!("{base}.weight"),
+                candle_gen::candle_layers::llm_projection::to_ggml_block_tensor(&qt).unwrap(),
+            );
+        }
+        let w = Weights::from_map(map);
+        assert!(
+            validate_packed_tier(&w, &cfg).is_err(),
+            "undeclared mixed widths"
+        );
+        let declared = |count: usize| SanaTransformerConfig {
+            stored_widths: Some(
+                candle_gen::quant::stored_ggml::StoredGgmlWidths::new(
+                    4,
+                    vec![
+                        candle_gen::gen_core::stored_ggml::StoredGgmlOverride::parse(
+                            &format!("^{}$", kept.replace('.', r"\.")),
+                            8,
+                            count,
+                        )
+                        .unwrap(),
+                    ],
+                )
+                .unwrap(),
+            ),
+            ..cfg.clone()
+        };
+        assert_eq!(validate_packed_tier(&w, &declared(1)).unwrap(), Some(4));
+        assert!(validate_packed_tier(&w, &declared(2)).is_err());
     }
 
     #[test]

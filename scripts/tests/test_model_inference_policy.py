@@ -413,7 +413,7 @@ class WorkflowExecutionGraph(unittest.TestCase):
         selection = events['workflow_dispatch']['inputs']
         self.assertEqual(selection['profile']['default'], '')
         self.assertNotIn('confirm_all', selection)
-        self.assertEqual(len(selection), 25)
+        self.assertEqual(len(selection), 24)
         self.assertIn('all', selection['profile']['options'])
         self.assertIn('validate-selection', real['jobs'])
         kv = yaml.safe_load((ROOT / '.github/workflows/kv-poc-campaign.yml').read_text(encoding="utf-8"))
@@ -590,7 +590,7 @@ class WorkflowExecutionGraph(unittest.TestCase):
         import yaml
         workflow = yaml.safe_load((ROOT / '.github/workflows/real-weights.yml').read_text(encoding="utf-8"))
         inputs = workflow.get('on', workflow.get(True))['workflow_dispatch']['inputs']
-        self.assertEqual(len(inputs), 25)
+        self.assertEqual(len(inputs), 24)
         self.assertEqual(inputs['ios_pricing_compile_binding']['default'], '{"source_sha":"","manifest_sha256":"","host":"second-mac"}')
         validator = workflow['jobs']['validate-selection']['steps'][-1]
         self.assertEqual(validator['env']['MODEL_SELECTION_BINDING'], "${{ inputs.profile == 'all' && inputs.ios_pricing_compile_binding || '' }}")

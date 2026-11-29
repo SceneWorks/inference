@@ -27,26 +27,7 @@ pub(super) fn edit_situ(hidden: &Tensor, gate: &Tensor) -> Result<Tensor> {
     Ok(gated.mul(&(divide(hidden, 25.)?.tanh()? * 25.)?)?)
 }
 fn attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
-    // K is already rotated. Pack heads before the cuBLAS-supported transpose, including F32.
-    let q = q.to_dtype(DType::F32)?.contiguous()?;
-    let k = k.to_dtype(DType::F32)?.contiguous()?.transpose(2, 3)?;
-    let scores = (q.matmul(&k)? / (q.dim(3)? as f64).sqrt())?;
-    let values = v.to_dtype(DType::F32)?.contiguous()?;
-    let output = if v.dtype() == DType::BF16 {
-        // The frozen source's BF16 SDPA uses a rounded, unnormalized exponential operand.
-        // Accumulate both the value numerator and normalization in F32; rounding normalized
-        // probabilities instead changes the source operation boundaries.
-        let exponentials = scores.broadcast_sub(&scores.max_keepdim(3)?)?.exp()?;
-        let denominator = exponentials.sum_keepdim(3)?;
-        exponentials
-            .to_dtype(DType::BF16)?
-            .to_dtype(DType::F32)?
-            .matmul(&values)?
-            .broadcast_div(&denominator)?
-    } else {
-        candle_nn::ops::softmax_last_dim(&scores)?.matmul(&values)?
-    };
-    Ok(output.to_dtype(v.dtype())?)
+    candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_bf16_rounded(q, k, v)
 }
 pub(super) fn text_attention(
     q: &Tensor,
@@ -164,7 +145,9 @@ impl Block {
         check_cancel(cancel)?;
         let (q, k, v) = self.edit_qkv(x, rope, m)?;
         let next = self.edit_finish(x, &attention(&q, &k, &v)?, m)?;
-        x.device().synchronize()?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(x.device().clone()),
+        )?;
         check_cancel(cancel)?;
         Ok((next, (k, v)))
     }
@@ -183,7 +166,9 @@ impl Block {
         let (q, k, v) = self.edit_qkv(x, rope, m)?;
         let attended = edit_body_attention(&q, &k, &v, reference, text, perturb_video)?;
         let next = self.edit_finish(x, &attended, m)?;
-        x.device().synchronize()?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(x.device().clone()),
+        )?;
         check_cancel(cancel)?;
         Ok(next)
     }
@@ -415,7 +400,9 @@ impl Transformer {
         for block in &self.text_blocks {
             check_cancel(cancel)?;
             text = block.forward_with_edit_precision(&text, &text_rope, true)?;
-            self.device().synchronize()?;
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device().clone()),
+            )?;
             check_cancel(cancel)?;
         }
         let mut body = Tensor::cat(&[text, video], 1)?;
@@ -464,7 +451,9 @@ impl Transformer {
             .forward(&output.to_dtype(self.final_linear.dtype())?)?
             .transpose(1, 2)?
             .reshape((1, c, h, w))?;
-        self.device().synchronize()?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device().clone()),
+        )?;
         check_cancel(cancel)?;
         __model_proof_output!(Ok(output))
     }

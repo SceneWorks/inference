@@ -1,6 +1,6 @@
 //! Real-weight depth check on the build's device (`cuda:0` under `--features cuda`) against the
 //! pinned `speridlabs/iris-3b` `depth/` export, on a real photograph that ships in this repository
-//! (`crates/media/mlx-gen/_vendor/mage_flow/assets/dog.jpg`) at upstream's default `max_side`
+//! (`tests/fixtures/iris/dog.jpg`) at upstream's default `max_side`
 //! (1024), compared with the committed upstream FP32 reference
 //! (`mlx-gen-iris/tests/fixtures/iris_depth_real_reference.safetensors`, produced by
 //! `crates/media/mlx-gen/tools/dump_iris_depth_realweight.py`). `#[ignore]`d: it needs the 12 GB
@@ -28,8 +28,8 @@ fn env_dir(name: &str) -> PathBuf {
 }
 
 fn decode_photo() -> Image {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../mlx-gen/_vendor/mage_flow/assets/dog.jpg");
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../tests/fixtures/iris/dog.jpg");
     let rgb = candle_gen::gen_core::__model_input_reader!(
         image::open(path),
         "crates/media/candle-gen/candle-gen-iris/tests/depth_real_weights.rs::decode_photo/image::open",

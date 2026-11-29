@@ -393,7 +393,11 @@ impl PackedPagePool {
                 value_zeros: owned(&layer.value_zeros)?,
             });
         }
-        mlx_rs::transforms::eval(trimmed.iter().flat_map(PageArrays::all))?;
+        {
+            use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+            mlx_layers::exec_policy::MlxExecPolicy::new()
+                .materialize_all(trimmed.iter().flat_map(PageArrays::all))?;
+        }
         self.arrays = trimmed;
         self.capacity_pages = target;
         Ok(())
@@ -454,7 +458,11 @@ impl PackedPagePool {
                 value_zeros: gather(&layer.value_zeros)?,
             });
         }
-        mlx_rs::transforms::eval(compacted.iter().flat_map(PageArrays::all))?;
+        {
+            use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+            mlx_layers::exec_policy::MlxExecPolicy::new()
+                .materialize_all(compacted.iter().flat_map(PageArrays::all))?;
+        }
         self.arrays = compacted;
         self.capacity_pages = target;
         for (&from, &to) in &moves {
@@ -1205,7 +1213,8 @@ impl PagedPackedKvCache {
         self.dispatch_attempts += 1;
         let output = handle.dispatch_paged(&args).and_then(|output| {
             if !warmed {
-                output.eval()?;
+                use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+                mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&output)?;
             }
             Ok(output)
         });
@@ -1284,7 +1293,11 @@ impl PagedPackedKvCache {
             if let Some(table) = self.page_table.as_ref() {
                 arrays.push(table);
             }
-            if let Err(error) = mlx_rs::transforms::eval(arrays) {
+            let eval_result = {
+                use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+                mlx_layers::exec_policy::MlxExecPolicy::new().materialize_all(arrays)
+            };
+            if let Err(error) = eval_result {
                 drop(pool);
                 self.pending = Some(pending);
                 return Err(error.into());
@@ -2698,7 +2711,10 @@ fn parse_dtype(label: &str) -> Result<Dtype> {
 /// The bytes of `array`'s elements in row-major order.
 fn host_bytes(array: &Array) -> Result<Vec<u8>> {
     let bytes = crate::primitives::nn::contiguous(array)?.view_dtype(Dtype::Uint8)?;
-    bytes.eval()?;
+    {
+        use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+        mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&bytes)?;
+    }
     Ok(bytes.as_slice::<u8>().to_vec())
 }
 

@@ -5,6 +5,7 @@ use mlx_gen::train::perceptual::{AuxLoss, AuxLossSchedule};
 use mlx_gen::train::taehv::{synthetic_taehv_weights, TaehvDecoder};
 use mlx_gen_depth::anchor::{synthetic_weights, tiny_config, DepthAnchorLoss};
 use mlx_gen_depth::DepthAnythingV2;
+use mlx_rs::transforms::eval;
 
 struct DeviceGuard(mlx_rs::Device);
 impl Drop for DeviceGuard {

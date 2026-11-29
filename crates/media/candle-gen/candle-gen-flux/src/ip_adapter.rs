@@ -17,7 +17,7 @@
 
 use std::cell::RefCell;
 
-use candle_core::{Result, Tensor, D};
+use candle_core::{Result, Tensor};
 use candle_nn::ops::softmax_last_dim;
 use candle_nn::{LayerNorm, Linear, Module};
 
@@ -222,11 +222,16 @@ impl<'a> FluxIpInjector<'a> {
         // head_dim]` K/V on every subsequent step — bit-identical to recomputing it each step.
         let (k, v) = self.block_kv(block_idx, heads, head_dim)?;
         // Decoupled cross-attention (no RoPE, no mask): scale = 1/√head_dim, matching the FLUX heads.
-        let q = img_q.contiguous()?;
         let scale = 1.0 / (head_dim as f64).sqrt();
-        let scores = (q.matmul(&k.transpose(D::Minus1, D::Minus2)?.contiguous()?)? * scale)?;
-        let probs = softmax_last_dim(&scores)?;
-        let o = probs.matmul(&v)?;
+        let o = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            img_q,
+            &k,
+            &v,
+            scale,
+            None,
+            softmax_last_dim,
+            candle_gen::ATTN_SCORES_BUDGET,
+        )?;
         // `[B, heads, img_seq, head_dim]` → `[B, img_seq, hidden]`. `transpose` makes the layout
         // non-contiguous; `contiguous` before `reshape` matches the SDXL vision-encoder pattern (GPU
         // layout strictness — sc-5488).

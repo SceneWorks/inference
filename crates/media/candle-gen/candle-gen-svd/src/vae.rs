@@ -336,9 +336,14 @@ impl VaeAttention {
         let v = __model_proof_output!(self.v.forward(&seq))?;
         let scale = (c as f64).powf(-0.5);
         // Single head: scores [B, HW, HW] → softmax → out [B, HW, C].
-        let scores = (q.matmul(&k.transpose(1, 2)?.contiguous()?)? * scale)?;
-        let probs = softmax_last_dim(&scores)?;
-        let o = probs.matmul(&v)?; // [B, HW, C]
+        let o = candle_gen::candle_layers::attention::AttentionOp::attend_flat_budgeted(
+            &q,
+            &k,
+            &v,
+            scale,
+            softmax_last_dim,
+            candle_gen::ATTN_SCORES_BUDGET,
+        )?; // [B, HW, C]
         let o = __model_proof_output!(self.out.forward(&o))?;
         // [B, HW, C] → [B, C, H, W]
         let o = o.transpose(1, 2)?.reshape((b, c, h, w))?;

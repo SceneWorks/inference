@@ -78,7 +78,7 @@ use mlx_gen::{
 use mlx_rs::error::{Exception, Result as MlxResult};
 use mlx_rs::memory::get_memory_limit;
 use mlx_rs::ops::{multiply, subtract};
-use mlx_rs::transforms::{eval, keyed_value_and_grad};
+use mlx_rs::transforms::keyed_value_and_grad;
 use mlx_rs::{random, Array, Dtype};
 
 use crate::adapters::AnimaAdapterHost;
@@ -568,7 +568,7 @@ impl AnimaTrainer {
                 cfg.subject_mask_loss.as_ref(),
             )?;
             let (source, t5_ids) = self.encode_conditioner_inputs(&item.caption)?;
-            eval([&source, &t5_ids])?;
+            mlx_gen::exec_policy::materialize_all([&source, &t5_ids])?;
             for (x0, mask_weight) in encode_buckets(&canvases, mask.as_ref(), |canvas| {
                 let (w, h) = canvas.size();
                 let nchw = mlx_gen_qwen_image::preprocess_init_image(&img, w, h)?; // [1,3,h,w]
@@ -597,7 +597,7 @@ impl AnimaTrainer {
             let mut v = Vec::with_capacity(cfg.sample_prompts.len().min(SAMPLE_PROMPT_CAP));
             for prompt in cfg.sample_prompts.iter().take(SAMPLE_PROMPT_CAP) {
                 let (source, t5_ids) = self.encode_conditioner_inputs(prompt)?;
-                eval([&source, &t5_ids])?;
+                mlx_gen::exec_policy::materialize_all([&source, &t5_ids])?;
                 v.push((prompt.clone(), source, t5_ids));
             }
             v
@@ -608,7 +608,7 @@ impl AnimaTrainer {
         let uncond_inputs: Option<(Array, Array)> =
             if !sample_inputs.is_empty() && self.variant.uses_cfg() {
                 let (s, ids) = self.encode_conditioner_inputs("")?;
-                eval([&s, &ids])?;
+                mlx_gen::exec_policy::materialize_all([&s, &ids])?;
                 Some((s, ids))
             } else {
                 None
@@ -1488,7 +1488,7 @@ fn encode_buckets(
                 |_, _| canvas.crop,
                 x0.shape(),
             )?;
-            eval([&x0])?;
+            mlx_gen::exec_policy::materialize(&x0)?;
             Ok((x0, mask_weight))
         })
         .collect()
@@ -1500,6 +1500,7 @@ mod tests {
     use mlx_gen::testing::max_abs_diff;
     use mlx_gen::train::lora::build_lora_targets;
     use mlx_gen::{TrainingItem, TrainingRequest};
+    use mlx_rs::transforms::eval;
     use std::path::PathBuf;
 
     /// sc-24828 × sc-2127: with mask loss on and two buckets, each entry's weight map has THAT
@@ -2951,6 +2952,7 @@ mod depth_anchoring_tests {
     use mlx_gen::train::taehv::{synthetic_taehv_weights, TaehvDecoder};
     use mlx_gen_depth::anchor::{synthetic_weights, tiny_config, DepthAnchorLoss};
     use mlx_gen_depth::DepthAnythingV2;
+    use mlx_rs::transforms::eval;
 
     fn schedule() -> AuxLossSchedule {
         AuxLossSchedule {

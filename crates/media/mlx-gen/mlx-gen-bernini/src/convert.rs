@@ -32,10 +32,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use mlx_gen::exec_policy::materialize_all;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 use mlx_rs::ops::quantize;
-use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Dtype};
 
 /// Knob sidecar file the planner loader / module stories (sc-5132 / sc-5139 / sc-5140) read.
@@ -150,7 +150,7 @@ fn cast_map(map: &mut HashMap<String, Array>, dtype: Dtype) -> Result<()> {
 /// Materialize + write a key→Array map to `path`.
 fn save_map(path: PathBuf, map: &HashMap<String, Array>) -> Result<()> {
     let arrays: Vec<&Array> = map.values().collect();
-    eval(arrays)?;
+    materialize_all(arrays)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }

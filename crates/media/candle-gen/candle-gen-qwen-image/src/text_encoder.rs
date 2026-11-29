@@ -59,13 +59,17 @@ impl Attention {
         let k = repeat_kv(&k, nh / nkv)?;
         let v = repeat_kv(&v, nh / nkv)?;
         let scale = (hd as f64).powf(-0.5);
-        let scores = (q.contiguous()?.matmul(&k.transpose(2, 3)?.contiguous()?)? * scale)?;
-        let scores = scores.broadcast_add(mask)?;
-        let probs = softmax_last_dim(&scores)?;
-        let o = probs
-            .matmul(&v)?
-            .transpose(1, 2)?
-            .reshape((b, s, nh * hd))?;
+        let o = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            &q,
+            &k,
+            &v,
+            scale,
+            Some(mask),
+            softmax_last_dim,
+            candle_gen::ATTN_SCORES_BUDGET,
+        )?
+        .transpose(1, 2)?
+        .reshape((b, s, nh * hd))?;
         __model_proof_output!(self.o_proj.forward(&o))
     }
 }

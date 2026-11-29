@@ -275,8 +275,12 @@ impl Generator for Ideogram4Generator {
         candle_gen::execution::policy("ideogram/lib/memory", format!("{memory:?}").into());
         let images = if memory.stage_residency {
             if let Some(warm) = candle_gen::lock_recover(&self.components).take() {
-                synchronized_release(warm, || self.device.synchronize())
-                    .map_err(gen_core::Error::backend)?;
+                synchronized_release(warm, || {
+                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                        &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                    )
+                })
+                .map_err(gen_core::Error::from)?;
             }
             pipeline::render_staged(
                 &self.root,

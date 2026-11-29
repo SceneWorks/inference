@@ -609,7 +609,7 @@ fn sampled_tree_acceptance_preserves_the_target_distribution() {
     let base = cache.offset();
     let inputs = TreeInputs::new(&tree, anchor, base, base, target.tree_mask_dtype()).unwrap();
     let out = target.forward_tree(&mut cache, &inputs, false).unwrap();
-    eval([&out.logits]).unwrap();
+    MlxExecPolicy::new().materialize(&out.logits).unwrap();
     let mut sampler = MlxSampler::new(config.sampling, 0x6914);
     let p0 = dense(
         &sampler

@@ -12,10 +12,10 @@ use std::sync::Mutex;
 
 use gen_core_iris as iris;
 use gen_core_iris::ModelConfig;
+use mlx_gen::exec_policy::{materialize, materialize_all};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 use mlx_rs::nn::{gelu, sigmoid, silu};
-use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Dtype};
 
 use crate::retention::{Attention, Kind, LinearShape, NormInput, Retention};
@@ -42,8 +42,10 @@ impl SwiGlu {
         })
     }
     fn forward(&self, x: &Array) -> Result<Array> {
-        let gate = silu(self.w1.forward(x)?)?;
-        self.w2.forward(&gate.multiply(&self.w3.forward(x)?)?)
+        self.w2.forward(&mlx_gen::mlp::swiglu(
+            &self.w1.forward(x)?,
+            &self.w3.forward(x)?,
+        )?)
     }
     fn arrays(&self) -> Vec<&Array> {
         [&self.w1, &self.w2, &self.w3]
@@ -2378,19 +2380,15 @@ impl IrisDiT {
     /// `TimestepEmbedder`: sinusoid bank (period `timestep_max_period`, 256 frequencies, cos‖sin)
     /// → Linear → SiLU → Linear. `t` is model time `[B]` f32 → `[B, 1, D]`.
     ///
-    /// Deliberately NOT [`mlx_gen::nn::timestep_sincos`]: the frequencies are built on the host, and the
-    /// shared helper's on-device exponent differs by ~1e-7 (enough to flip bf16 ULPs that this crate's
-    /// single-host parity goldens pin), so migrating would perturb pinned numerics (sc-27334).
+    /// Uses [`SinusoidFreqEval::HostF32`] (default of [`SinusoidSpec::diffusers_cos_first`]) so the
+    /// frequencies are built on the host bit-exactly, preserving single-host parity goldens
+    /// (sc-27334).
     fn timestep_embedding(&self, t: &Array) -> Result<Array> {
-        let freqs = iris::timestep_freqs(self.cfg.timestep_max_period);
-        let n = freqs.len();
         let b = t.shape()[0];
-        let freqs = Array::from_slice(&freqs, &[1, n as i32]);
-        let phase = t
-            .as_dtype(Dtype::Float32)?
-            .reshape(&[b, 1])?
-            .multiply(&freqs)?;
-        let emb = cat(&[&phase.cos()?, &phase.sin()?], -1)?;
+        let spec = mlx_gen::timestep::SinusoidSpec::diffusers_cos_first()
+            .with_max_period(self.cfg.timestep_max_period);
+        let emb =
+            mlx_gen::timestep::timestep_sincos_with_spec(t, iris::TIMESTEP_FREQUENCY_DIM, &spec)?;
         let h = self.t_mlp2.forward(&silu(self.t_mlp0.forward(&emb)?)?)?;
         Ok(h.reshape(&[b, 1, -1])?)
     }
@@ -2446,7 +2444,7 @@ impl IrisDiT {
                     Self::text_layer_body_with(blk, self.compute, &y, plan)
                 })
             },
-            |y| Ok(eval([y])?),
+            materialize,
         )?;
         // layer_pool: Linear(L → 1) over the layer axis, then the refiner's input projection.
         let y = mlx_gen::ios_quantum::run(
@@ -2486,7 +2484,7 @@ impl IrisDiT {
                     Self::text_refiner_body_with(blk, self.compute, &y, &key_mask, plan)
                 })
             },
-            |y| Ok(eval([y])?),
+            materialize,
         )?;
         mlx_gen::ios_quantum::run(quanta::TEXT_OUTPUT, self.text_output_scratch(b, t), || {
             self.text_output_body(&y)
@@ -3024,7 +3022,7 @@ impl IrisDiT {
                 mlx_gen::ios_quantum::finish(quanta::TRUNK_BLOCK, &[&s, &y])?;
                 Ok((s, y))
             },
-            |(s, y)| Ok(eval([s, y])?),
+            |(s, y)| materialize_all([s, y]),
         )?;
 
         mlx_gen::ios_quantum::before(quanta::PIXEL_EMBED, self.pixel_embed_scratch(b, h, w))?;
@@ -3102,13 +3100,13 @@ impl IrisDiT {
                         }
                     })?;
                     if by_row {
-                        eval([&next])?;
+                        materialize(&next)?;
                     }
                     *part = next;
                 }
                 Ok(parts)
             },
-            |parts| Ok(eval(parts.iter())?),
+            |parts| materialize_all(parts.iter()),
         )?;
         if !by_row {
             mlx_gen::ios_quantum::diagnostic_metadata(
@@ -3134,7 +3132,7 @@ impl IrisDiT {
                 self.output_scratch(1, n_patches),
                 || self.output_body(part, 1, h, w),
             )?;
-            eval([&out])?;
+            materialize(&out)?;
             outs.push(out);
         }
         drop(parts);

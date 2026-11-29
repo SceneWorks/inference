@@ -26,29 +26,29 @@
             {
               "path": "crates/media/candle-gen/candle-gen-flux2/src/transformer.rs",
               "symbol": "to_k.forward",
-              "line": 408
+              "line": 405
             },
             {
               "path": "crates/media/candle-gen/candle-gen-flux2/src/transformer.rs",
               "symbol": "to_v.forward",
-              "line": 409
+              "line": 406
             },
             {
               "path": "crates/media/candle-gen/candle-gen-flux2/src/transformer.rs",
               "symbol": "add_k.forward",
-              "line": 419
+              "line": 416
             },
             {
               "path": "crates/media/candle-gen/candle-gen-flux2/src/transformer.rs",
               "symbol": "add_v.forward",
-              "line": 424
+              "line": 421
             }
           ],
           "reference_slice": [
             {
               "path": "crates/media/candle-gen/candle-gen-flux2/src/transformer.rs",
               "symbol": "record_flux_kv_created",
-              "line": 410
+              "line": 407
             },
             {
               "path": "crates/media/candle-gen/candle-gen-flux2/src/sc20686_observer.rs",
@@ -65,14 +65,14 @@
             {
               "path": "crates/media/candle-gen/candle-gen-flux2/src/transformer.rs",
               "symbol": "attention",
-              "line": 440
+              "line": 437
             }
           ],
           "release": [
             {
               "path": "crates/media/candle-gen/candle-gen-flux2/src/sc20686_observer.rs",
               "symbol": "drop",
-              "line": 959
+              "line": 960
             }
           ],
           "current_kernel": "DoubleAttention dense joint attention over exact to_k/to_v/add_k/add_v projections; full joint duration is non-attributable context",
@@ -98,28 +98,28 @@
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/lib.rs",
               "symbol": "sc20686_observer::activate_requested",
-              "line": 1206
+              "line": 1211
             }
           ],
           "creation": [
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "register_cache",
-              "line": 396
+              "line": 452
             }
           ],
           "reads": [
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "record_cache_read",
-              "line": 462
+              "line": 519
             }
           ],
           "release": [
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "drop",
-              "line": 183
+              "line": 205
             }
           ],
           "current_kernel": "sdpa_budgeted_bhsd dense cross-attention",
@@ -141,28 +141,28 @@
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/wan14b.rs",
               "symbol": "sc20686_observer::activate_requested",
-              "line": 1290
+              "line": 1298
             }
           ],
           "creation": [
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "register_cache",
-              "line": 396
+              "line": 452
             }
           ],
           "reads": [
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "record_cache_read",
-              "line": 462
+              "line": 519
             }
           ],
           "release": [
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "drop",
-              "line": 183
+              "line": 205
             }
           ],
           "current_kernel": "sdpa_budgeted_bhsd dense cross-attention",
@@ -184,28 +184,28 @@
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/wan14b.rs",
               "symbol": "sc20686_observer::activate_requested",
-              "line": 1290
+              "line": 1298
             }
           ],
           "creation": [
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "register_cache",
-              "line": 396
+              "line": 452
             }
           ],
           "reads": [
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "record_cache_read",
-              "line": 462
+              "line": 519
             }
           ],
           "release": [
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "drop",
-              "line": 183
+              "line": 205
             }
           ],
           "current_kernel": "sdpa_budgeted_bhsd dense cross-attention",
@@ -234,21 +234,21 @@
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "register_cache",
-              "line": 396
+              "line": 452
             }
           ],
           "reads": [
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "record_cache_read",
-              "line": 462
+              "line": 519
             }
           ],
           "release": [
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "drop",
-              "line": 183
+              "line": 205
             }
           ],
           "current_kernel": "sdpa_budgeted_bhsd dense cross-attention",
@@ -270,28 +270,28 @@
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/model_vace_fun.rs",
               "symbol": "sc20686_observer::activate_requested",
-              "line": 608
+              "line": 612
             }
           ],
           "creation": [
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "register_cache",
-              "line": 396
+              "line": 452
             }
           ],
           "reads": [
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "record_cache_read",
-              "line": 462
+              "line": 519
             }
           ],
           "release": [
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "drop",
-              "line": 183
+              "line": 205
             }
           ],
           "current_kernel": "sdpa_budgeted_bhsd dense cross-attention",
@@ -325,14 +325,14 @@
             {
               "path": "crates/media/mlx-gen/mlx-gen-flux2/src/transformer.rs",
               "symbol": "sc20686::record_recomputed_kv",
-              "line": 158
+              "line": 157
             }
           ],
           "reference_slice": [
             {
               "path": "crates/media/mlx-gen/mlx-gen-flux2/src/transformer.rs",
               "symbol": "sc20686::bound_skv",
-              "line": 161
+              "line": 160
             },
             {
               "path": "crates/media/mlx-gen/mlx-gen-flux2/src/model.rs",
@@ -344,7 +344,7 @@
             {
               "path": "crates/media/mlx-gen/mlx-gen-flux2/src/transformer.rs",
               "symbol": "sc20686_joint_read",
-              "line": 437
+              "line": 432
             }
           ],
           "release": [
@@ -434,14 +434,14 @@
             {
               "path": "crates/media/mlx-gen/mlx-gen-wan/src/pipeline/denoise.rs",
               "symbol": "sc20686::register_cross_kv_set",
-              "line": 49
+              "line": 52
             }
           ],
           "reads": [
             {
               "path": "crates/media/mlx-gen/mlx-gen-wan/src/transformer.rs",
               "symbol": "sc20686::cross_kv_cache_id",
-              "line": 733
+              "line": 723
             }
           ],
           "release": [
@@ -483,14 +483,14 @@
             {
               "path": "crates/media/mlx-gen/mlx-gen-wan/src/pipeline/denoise.rs",
               "symbol": "sc20686::register_cross_kv_set",
-              "line": 49
+              "line": 52
             }
           ],
           "reads": [
             {
               "path": "crates/media/mlx-gen/mlx-gen-wan/src/transformer.rs",
               "symbol": "sc20686::cross_kv_cache_id",
-              "line": 733
+              "line": 723
             }
           ],
           "release": [
@@ -541,14 +541,14 @@
             {
               "path": "crates/media/mlx-gen/mlx-gen-wan/src/pipeline/denoise.rs",
               "symbol": "sc20686::register_cross_kv_set",
-              "line": 49
+              "line": 52
             }
           ],
           "reads": [
             {
               "path": "crates/media/mlx-gen/mlx-gen-wan/src/transformer.rs",
               "symbol": "sc20686::cross_kv_cache_id",
-              "line": 733
+              "line": 723
             }
           ],
           "release": [
@@ -599,14 +599,14 @@
             {
               "path": "crates/media/mlx-gen/mlx-gen-wan/src/vace.rs",
               "symbol": "sc20686::record_recomputed_kv",
-              "line": 209
+              "line": 214
             }
           ],
           "reads": [
             {
               "path": "crates/media/mlx-gen/mlx-gen-wan/src/vace.rs",
               "symbol": "sc20686::begin_read",
-              "line": 215
+              "line": 220
             }
           ],
           "release": [
@@ -635,7 +635,7 @@
             {
               "path": "crates/media/mlx-gen/mlx-gen-wan/src/model_vace.rs",
               "symbol": "sc20686::observe_generation",
-              "line": 577
+              "line": 579
             }
           ],
           "product_residency": "resident",
@@ -648,14 +648,14 @@
             {
               "path": "crates/media/mlx-gen/mlx-gen-wan/src/vace.rs",
               "symbol": "sc20686::record_recomputed_kv",
-              "line": 209
+              "line": 214
             }
           ],
           "reads": [
             {
               "path": "crates/media/mlx-gen/mlx-gen-wan/src/vace.rs",
               "symbol": "sc20686::begin_read",
-              "line": 215
+              "line": 220
             }
           ],
           "release": [
@@ -684,7 +684,7 @@
             {
               "path": "crates/media/mlx-gen/mlx-gen-wan/src/model_vace.rs",
               "symbol": "sc20686::observe_generation",
-              "line": 1113
+              "line": 1115
             }
           ],
           "product_residency": "sequential",

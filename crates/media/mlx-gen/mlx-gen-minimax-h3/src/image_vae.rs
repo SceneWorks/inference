@@ -236,7 +236,7 @@ impl MiniMaxH3ImageVae {
                 let tile = slice_axis(z, 2, y0, y0 + rows.lengths[i] / ratio)?;
                 let tile = slice_axis(&tile, 3, x0, x0 + cols.lengths[j] / ratio)?;
                 let decoded = self.decode_untiled(&tile)?;
-                mlx_rs::transforms::eval([&decoded])?;
+                mlx_gen::exec_policy::materialize(&decoded)?;
                 stitch.push(decoded)?;
             }
         }

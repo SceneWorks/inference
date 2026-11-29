@@ -69,11 +69,12 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use mlx_rs::fast::{rms_norm, scaled_dot_product_attention};
+use mlx_rs::fast::rms_norm;
 use mlx_rs::ops::{add, concatenate_axis, divide, matmul, multiply, subtract};
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::array::slice_range;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::{linear, quantized_matmul_with_bias, silu, timestep_sincos};
 use mlx_gen::weights::{to_dtype, Weights};
 use mlx_gen::{Error, Result};
@@ -777,7 +778,7 @@ impl SwiGlu {
         while start < tokens {
             let end = (start + SWIGLU_TILE_TOKENS).min(tokens);
             let part = self.tile(&slice_range(&flat, 0, start, end)?)?;
-            part.eval()?;
+            mlx_gen::exec_policy::materialize(&part)?;
             parts.push(part);
             start = end;
         }
@@ -997,13 +998,13 @@ pub fn na3d(q: &Array, k: &Array, v: &Array, kernel: [i32; 3]) -> Result<Array> 
                     .reshape(&[b, nk, nh, hd])?
                     .transpose_axes(&[0, 2, 1, 3])?;
 
-                let out = scaled_dot_product_attention(
+                let out = AttentionOp::attend_bhsd(
                     &contiguous(&qs)?,
                     &contiguous(&ks)?,
                     &contiguous(&vs)?,
                     1.0,
-                    &mask,
-                    None,
+                    AttnMask::Additive(&mask),
+                    AttnPolicy::dense(),
                 )?;
                 let out = out
                     .transpose_axes(&[0, 2, 1, 3])?
@@ -1012,7 +1013,7 @@ pub fn na3d(q: &Array, k: &Array, v: &Array, kernel: [i32; 3]) -> Result<Array> 
                 // Evaluate per tile: forcing one lazy graph over every tile of a production-sized
                 // stage-5 volume is the shape that fails as
                 // `kIOGPUCommandBufferCallbackErrorSubmissionsIgnored` (sc-18760).
-                out.eval()?;
+                mlx_gen::exec_policy::materialize(&out)?;
                 w_parts.push(out);
                 w0 = w1;
             }
@@ -1747,7 +1748,7 @@ impl NaDiffusionDecoder {
         for block in &self.det_stages[stage] {
             x = block.forward(&x)?;
             // Stage by stage rather than one lazy graph over the whole decoder (sc-18760).
-            x.eval()?;
+            mlx_gen::exec_policy::materialize(&x)?;
         }
         self.upsamples[stage].forward(&x, drop_leading_frame)
     }
@@ -1826,9 +1827,9 @@ impl NaDiffusionDecoder {
         self.check_latent(latent)?;
         let (padded, _, _) = self.prepare_latent(&to_dtype(latent, Dtype::Float32)?)?;
         let feature = self.stages_1_to_3(&padded)?;
-        feature.eval()?;
+        mlx_gen::exec_policy::materialize(&feature)?;
         let context = self.stage_4(&feature, true, true)?;
-        context.eval()?;
+        mlx_gen::exec_policy::materialize(&context)?;
         Ok((feature, context))
     }
 
@@ -1861,7 +1862,7 @@ impl NaDiffusionDecoder {
         let mut x = self.conv_in_x_t.forward(&patched)?;
         for block in &self.diff_blocks {
             x = block.forward(context, &x, &modulation)?;
-            x.eval()?;
+            mlx_gen::exec_policy::materialize(&x)?;
         }
         let x = self
             .conv_out
@@ -1903,7 +1904,7 @@ impl NaDiffusionDecoder {
         pad_trailing: bool,
     ) -> Result<Array> {
         let context = self.stage_4(feature, is_origin, pad_trailing)?;
-        context.eval()?;
+        mlx_gen::exec_policy::materialize(&context)?;
         let schedule = self.timesteps();
         mlx_gen::video_execution::sampling(
             "ltx_diffusion_decoder",
@@ -1917,7 +1918,7 @@ impl NaDiffusionDecoder {
         for i in 0..schedule.len() - 1 {
             let out = self.diff_step(&context, &x_t, schedule[i])?;
             x_t = self.euler_step(&x_t, &out, schedule[i], schedule[i + 1])?;
-            x_t.eval()?;
+            mlx_gen::exec_policy::materialize(&x_t)?;
         }
         let last = *schedule.last().expect("schedule holds >= 1 step");
         let out = self.diff_step(&context, &x_t, last)?;
@@ -2013,7 +2014,7 @@ impl NaDiffusionDecoder {
         let latent_f32 = to_dtype(latent, Dtype::Float32)?;
         let (padded, h_pad, w_pad) = self.prepare_latent(&latent_f32)?;
         let feature = self.stages_1_to_3(&padded)?;
-        feature.eval()?;
+        mlx_gen::exec_policy::materialize(&feature)?;
         let pixels =
             self.decode_one_tile(&feature, &to_dtype(noise, Dtype::Float32)?, true, true)?;
         let scale = self.cfg.pixel_scale();
@@ -2054,7 +2055,7 @@ impl NaDiffusionDecoder {
         let canvas = self.cfg.stage5_pixel_shape(stage4, true, true);
 
         let feature = self.stages_1_to_3(&padded)?;
-        feature.eval()?;
+        mlx_gen::exec_policy::materialize(&feature)?;
         let noise_f32 = to_dtype(noise, Dtype::Float32)?;
 
         let last = self.upsamples.len() - 1;
@@ -2174,7 +2175,7 @@ impl NaDiffusionDecoder {
                         Some(acc) => add(&acc, &placed)?,
                     });
                     if let Some(acc) = accumulator.as_ref() {
-                        acc.eval()?;
+                        mlx_gen::exec_policy::materialize(acc)?;
                     }
 
                     for (axis, (interval, mask_1d)) in [(*t_px, &mt), (*h_px, &mh), (*w_px, &mw)]

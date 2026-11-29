@@ -47,6 +47,8 @@ use std::ops::Range;
 
 use mlx_gen::attention::AttentionBudget;
 use mlx_gen::block_residency::BlockPlan;
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::weights::Weights;
 use mlx_gen::{AdapterSpec, CancelFlag, Error, Result, WeightsSource};
 
@@ -179,7 +181,7 @@ impl WanBlockStream {
                 // weights; forcing them here is what lets the window's drop free anything at all.
                 let arrays: Vec<&mlx_rs::Array> = acc.iter().flat_map(|(k, v)| [k, v]).collect();
                 if !arrays.is_empty() {
-                    mlx_rs::transforms::eval(arrays)?;
+                    MlxExecPolicy::new().materialize_all(arrays)?;
                 }
                 Ok(())
             },

@@ -72,11 +72,11 @@ use gen_core_train::{
     refuse_reference_control_model_options, refuse_trainer_load_overlays, validate_control_request,
     validate_edit_request, validate_full_finetune_request, validate_training_techniques,
 };
+use mlx_gen::exec_policy::materialize;
 use mlx_gen::gen_core;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, LoadSpec, Result, WeightsSource};
 use mlx_rs::ops::concatenate_axis;
-use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Dtype};
 use serde_json::{json, Value as JsonValue};
 
@@ -403,7 +403,7 @@ impl TextSource {
             states: c.states.as_dtype(Dtype::Bfloat16)?,
             mask: c.mask,
         };
-        eval([&e.states])?;
+        materialize(&e.states)?;
         Ok(e)
     }
 
@@ -482,7 +482,7 @@ fn load_source(path: &Path, adapter_compute: Option<Dtype>) -> Result<HashMap<St
             Some(c) => provider_dtype(&k, &a, c)?,
             None => a.as_dtype(Dtype::Float32)?,
         };
-        eval([&a])?;
+        materialize(&a)?;
         out.insert(k, a);
     }
     Ok(out)
@@ -756,7 +756,7 @@ fn adapter_model(
     let mut base = HashMap::with_capacity(src.len());
     for (k, a) in src {
         let a = provider_dtype(&k, &a, compute)?;
-        eval([&a])?;
+        materialize(&a)?;
         base.insert(k, a);
     }
     let params = init_adapter(kind, &targets, seed)?;
@@ -1511,7 +1511,7 @@ impl Run {
         if plan.variant == gen_core_iris::train::repa::RepaVariant::Irepa {
             t = spatial_normalize(&t, plan.spatial_norm_gamma)?;
         }
-        eval([&t])?;
+        materialize(&t)?;
         Ok(Some(RepaTargets {
             teacher: t,
             student_grid,

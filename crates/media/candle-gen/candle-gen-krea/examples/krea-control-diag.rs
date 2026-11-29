@@ -25,7 +25,7 @@ use candle_gen_krea::loader::Weights;
 // The crate's single canonical prompt-token cap (sc-11205 / F-120) — no longer a per-example const.
 use candle_gen_krea::pipeline::MAX_TEXT_TOKENS;
 use candle_gen_krea::{
-    turbo_sigmas, Krea2Config, KreaTeConfig, KreaTextEncoder, KreaTokenizer, KreaTrainDit,
+    turbo_sigmas, Krea2Config, Krea2Transformer, KreaTeConfig, KreaTextEncoder, KreaTokenizer,
 };
 use candle_gen_qwen_image::vae::QwenVaeEncoder;
 
@@ -96,7 +96,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Frozen base DiT + two instances of the SAME checkpoint: train-mode and frozen (infer-mode).
     let cfg = Krea2Config::from_snapshot(&snapshot)?;
     let dit_w = Weights::from_dir(&snapshot.join("transformer"), &device, DType::BF16)?;
-    let dit = KreaTrainDit::load(&dit_w, &cfg)?;
+    let dit = Krea2Transformer::load_dense(&dit_w, &cfg)?;
     drop(dit_w);
     let clamp = (residual_clamp > 0.0).then_some(residual_clamp);
     let mut b_train = ControlBranch::from_checkpoint(&ckpt, &cfg, &device)?;

@@ -56,7 +56,10 @@ pub fn requires_additive(
     label: &str,
     specs: &[AdapterSpec],
 ) -> Result<bool> {
-    let affine = vb.contains_tensor("proj_out.scales");
+    // A Candle-native GGML tier (SW-7285) packs `proj_out` as stored GGML blocks — the same packed,
+    // immutable base the affine triple loads into, so adapters ride additively over it too.
+    let affine = vb.contains_tensor("proj_out.scales")
+        || candle_gen::quant::stored_ggml::stored_ggml_vb(vb, "proj_out")?.is_some();
     if affine || specs.is_empty() {
         return Ok(affine);
     }
@@ -980,8 +983,8 @@ mod tests {
     use candle_gen::candle_nn::{VarBuilder, VarMap};
     use candle_gen::testkit::tensor_max_abs_diff;
 
-    /// A tiny Wan-shaped config (z16, 2 layers, 1 head, head_dim 128) — the dit_train test shape,
-    /// exercising every vendored DiT path cheaply on CPU.
+    /// A tiny Wan-shaped config (z16, 2 layers, 1 head, head_dim 128) — the `transformer::parity_tests`
+    /// shape, exercising every DiT path cheaply on CPU.
     fn tiny_cfg() -> TransformerConfig {
         TransformerConfig {
             in_channels: 16,

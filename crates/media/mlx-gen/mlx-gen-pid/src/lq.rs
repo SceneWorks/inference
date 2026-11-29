@@ -13,7 +13,8 @@ use mlx_rs::ops::{add, concatenate_axis, exp, multiply, pad, sigmoid, subtract, 
 use mlx_rs::Array;
 
 use mlx_gen::adapters::AdaptableLinear;
-use mlx_gen::nn::{conv2d, group_norm, silu, upsample_nearest};
+use mlx_gen::nn::{conv2d, silu, upsample_nearest};
+use mlx_gen::norm::GroupNorm as SharedGroupNorm;
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
 
@@ -84,21 +85,20 @@ impl Conv2d {
 }
 
 /// Per-activation GroupNorm (NHWC).
-struct GroupNorm {
-    weight: Array,
-    bias: Array,
-}
+struct GroupNorm(SharedGroupNorm);
 
 impl GroupNorm {
     fn from_weights(w: &Weights, prefix: &str) -> Result<Self> {
-        Ok(Self {
-            weight: w.require(&format!("{prefix}.weight"))?.clone(),
-            bias: w.require(&format!("{prefix}.bias"))?.clone(),
-        })
+        Ok(Self(SharedGroupNorm::new(
+            w.require(&format!("{prefix}.weight"))?.clone(),
+            w.require(&format!("{prefix}.bias"))?.clone(),
+            GN_GROUPS,
+            GN_EPS,
+        )))
     }
 
     fn forward(&self, x: &Array) -> Result<Array> {
-        group_norm(x, &self.weight, &self.bias, GN_GROUPS, GN_EPS)
+        self.0.forward(x)
     }
 }
 

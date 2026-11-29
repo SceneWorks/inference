@@ -755,12 +755,12 @@ impl Qwen35Attention {
         let v = v.transpose(1, 2)?.contiguous()?;
 
         let decode = |q: &Tensor, k_all: &Tensor, v_all: &Tensor, start: &Tensor| {
-            candle_quant_kernels::decode_attention(
+            candle_layers::attention::AttentionOp::attend_decode_cuda(
                 q,
                 &k_all.contiguous()?,
                 &v_all.contiguous()?,
                 start,
-                candle_quant_kernels::DecodeAttnSpec {
+                candle_layers::attention::DecodeAttnSpec {
                     scale: self.scale,
                     softcap: None,
                     window: None,
@@ -820,12 +820,12 @@ impl Qwen35Attention {
             (KvSlot::Indexed(fixed, positions), _) => {
                 let start = positions.start()?;
                 let (k_all, v_all) = fixed.update_at(0, &k, &v, &start)?;
-                candle_quant_kernels::decode_attention(
+                candle_layers::attention::AttentionOp::attend_decode_cuda(
                     &q,
                     &k_all,
                     &v_all,
                     &start,
-                    candle_quant_kernels::DecodeAttnSpec {
+                    candle_layers::attention::DecodeAttnSpec {
                         scale: self.scale,
                         softcap: None,
                         window: None,

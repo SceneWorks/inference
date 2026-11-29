@@ -84,109 +84,26 @@
 //! path performs the original single kernel launch and never consults the flag. Raw-budget overloads
 //! attach no flag, preserving the old behavior for correctness guards and training code.
 
-use candle_core::{Result, Tensor, D};
+use candle_core::{Result, Tensor};
+use candle_layers::attention::AttentionOp;
 
 /// The rung-3 **planner**, re-exported from its shared home ([`gen_core::attention_budget`], SC-15793)
 /// so candle provider code names the same budget type — and, where it applies, the same declared value
-/// — as the MLX lane. Only the kernels below are candle's.
-///
-/// [`CONSTRAINED_ATTN_SCORES_BUDGET`] is the **Z-Image** operating point (64 Mi), measured
-/// independently on both backends. It is not a contract-wide constant: candle's Krea lane measured and
-/// publishes 128 Mi (`candle_gen_krea::pipeline::CONSTRAINED_ATTN_SCORES_BUDGET`), and the
-/// i32-overflow guard below runs the same planner at 1e9. What is shared is the planner, not the number.
-pub use gen_core::attention_budget::{
-    AttentionBudget, AttentionPlan, CONSTRAINED_ATTN_SCORES_BUDGET,
+/// — as the MLX lane. The backend operation lives in [`candle_layers::attention::AttentionOp`]
+/// (`SW-6986`).
+pub use candle_layers::attention::{
+    attention_budget_from_usize, key_prefix_plan, repeat_kv, repeat_kv_bshd, AttentionBudget,
+    AttentionPlan, AttnInputs, AttnMask, AttnPolicy, KeyPrefixPlan, ATTN_SCORES_BUDGET,
+    CONSTRAINED_ATTN_SCORES_BUDGET,
 };
 
-/// Repeat each kv head `groups` times consecutively along the head axis of a `[B, Hkv, S, D]` tensor
-/// (`→ [B, Hkv·groups, S, D]`), so query head `i` reads kv head `i / groups` — the GQA key/value
-/// broadcast (torch `repeat_interleave` / SDPA `enable_gqa`). `groups == 1` returns `x` unchanged. Pure
-/// data movement: the shared home of the per-provider copies (sc-27283).
-pub fn repeat_kv(x: &Tensor, groups: usize) -> Result<Tensor> {
-    if groups == 1 {
-        return Ok(x.clone());
-    }
-    let (b, hkv, s, d) = x.dims4()?;
-    x.unsqueeze(2)?
-        .expand((b, hkv, groups, s, d))?
-        .contiguous()?
-        .reshape((b, hkv * groups, s, d))
-}
-
-/// [`repeat_kv`] for the sequence-major `[B, S, Hkv, D]` layout (`→ [B, S, Hkv·groups, D]`).
-pub fn repeat_kv_bshd(x: &Tensor, groups: usize) -> Result<Tensor> {
-    if groups == 1 {
-        return Ok(x.clone());
-    }
-    let (b, s, hkv, d) = x.dims4()?;
-    x.unsqueeze(3)?
-        .expand((b, s, hkv, groups, d))?
-        .contiguous()?
-        .reshape((b, s, hkv * groups, d))
-}
-
-/// Max elements in a single attention scores tensor before the query rows are chunked. candle CUDA
-/// kernels index elements with **i32**, so a scores/probs tensor exceeding `i32::MAX` (~2.147e9)
-/// silently corrupts its tail. 1.0e9 keeps each chunk well under the limit while leaving every render
-/// size whose single-pass scores are already `≤ 1e9` a single un-chunked pass (byte-identical to the
-/// pre-guard path). Matches the per-crate F-003 budget so the two never diverge.
-///
-/// This is the **same planner** as the memory rung's [`CONSTRAINED_ATTN_SCORES_BUDGET`] at a different
-/// setting — a correctness guard rather than a memory operating point, which is why it is much larger.
-pub const ATTN_SCORES_BUDGET: usize =
-    gen_core::attention_budget::VIDEO_ATTENTION_SCORE_ELEMENTS as usize;
-
-/// The largest query-block length whose `[…, block, Sk]` scores element count stays within `budget`.
-/// Returns the whole `sq` (single un-chunked pass) when the full scores tensor already fits — so the
-/// common sizes are the unchanged single matmul+softmax+matmul. `rows_per_query` is the product of all
-/// the leading (non-query, non-key) dims times `sk` — i.e. the element count contributed by ONE query
-/// row (`B·H·Sk` for the 4-D shape, `N·Sk` for the flat shape).
-///
-/// **Pure delegation to [`AttentionBudget::query_block_rows`] (SC-15796).** This must not apply
-/// arithmetic of its own: candle and MLX would then plan different boundaries from the same declared
-/// budget, which is the exact divergence the shared planner exists to prevent.
-/// `the_delegation_reproduces_the_sc9116_guard_arithmetic` pins that the delegation is boundary-for-
-/// boundary what this crate computed before the hoist, and
-/// `candle_chunk_boundaries_match_the_shared_cross_backend_table` pins it against the shared table.
 #[cfg(test)]
 fn query_block(rows_per_query: usize, sq: usize, budget: usize) -> usize {
-    // `usize::MAX` is this crate's un-chunked sentinel (the trainers and every unbounded call site pass
-    // it). Map it to the planner's own `u64::MAX` sentinel explicitly rather than via `as`, which would
-    // widen to 2^32-1 — a real budget — on a 32-bit target.
-    // The result is bounded above by `sq`, which came from a `usize`, so the narrowing is exact.
     attention_budget_from_usize(budget).query_block_rows(rows_per_query as u64, sq as u64) as usize
 }
 
-/// Convert a legacy Candle `usize` score budget into the shared planner type without narrowing the
-/// unbounded sentinel on 32-bit targets.
-pub fn attention_budget_from_usize(budget: usize) -> AttentionBudget {
-    let budget = if budget == usize::MAX {
-        u64::MAX
-    } else {
-        u64::try_from(budget).unwrap_or(u64::MAX)
-    };
-    AttentionBudget::from_score_elements(budget, false)
-}
-
 /// i32-overflow-safe SDPA over the 4-D shape `q,k,v: [B, H, Sq, D]` (k/v key length `Sk` may differ
-/// from `Sq`), returning the attention output `[B, H, Sq, D]` (the caller does its own
-/// transpose/head-merge, so this is a drop-in around an existing `matmul → softmax → matmul`).
-///
-/// `scale` multiplies the scores (`head_dim^-0.5` at the call sites). `mask`, if given, is an additive
-/// bias broadcast onto the scores AFTER scaling; it must broadcast over the query rows (e.g. `[B,1,1,Sk]`
-/// or `[B,1,Sq,Sk]` with a per-row layout that narrows consistently — the common `[B,1,1,Sk]` and the
-/// full `[B,1,Sq,Sk]` both do). `softmax` is applied to each scores block over its last dim; pass the
-/// exact closure the call site used (`softmax_last_dim`, composable `softmax(_, D::Minus1)`, or an
-/// f32-upcast wrapper) so the numerics are unchanged.
-///
-/// When `budget` is large enough for the full `[B,H,Sq,Sk]` scores tensor this is a single pass,
-/// byte-identical to the un-guarded `(q·kᵀ·scale) → softmax → ·v`. Otherwise it chunks over the query
-/// rows; since each query row's softmax is over all keys and independent of the others, the chunked
-/// result is *mathematically* equivalent — but **not** bitwise equal to the single pass. Narrowing the
-/// query axis changes the GEMM `M` dimension, so candle's CPU `gemm` and cuBLAS may accumulate in a
-/// different order at a different `M`; the two agree to a tolerance (~1 ULP in practice, `1e-5` in this
-/// crate's tests) rather than exactly. SC-15943 is the defect a sibling crate hit by asserting `== 0.0`
-/// on that difference. Do not build an exact-equality assertion on this path.
+/// from `Sq`), returning `[B, H, Sq, D]`. Delegates through [`AttentionOp::attend_bhsd_budgeted`].
 #[track_caller]
 pub fn sdpa_budgeted_bhsd(
     q: &Tensor,
@@ -197,18 +114,11 @@ pub fn sdpa_budgeted_bhsd(
     softmax: impl Fn(&Tensor) -> Result<Tensor>,
     budget: usize,
 ) -> Result<Tensor> {
-    use crate::fused_attention::AttentionSite;
-    if let Some(kernel) =
-        crate::fused_attention::take_fused(AttentionSite::BudgetedBhsd, q, k, v, mask)
-    {
-        return crate::fused_attention::fused_bhsd(kernel, q, k, v, scale);
-    }
-    budgeted_bhsd(q, k, v, scale, mask, softmax, budget)
+    AttentionOp::attend_bhsd_budgeted(q, k, v, scale, mask, softmax, budget)
 }
 
 /// [`sdpa_budgeted_bhsd`] that never takes the fused kernel: the materialized, query-chunked path
-/// with the caller's exact `softmax`. For a non-standard softmax closure, a parity / reference
-/// oracle, and training-only code (see the module docs).
+/// with the caller's exact `softmax`.
 pub fn sdpa_budgeted_bhsd_materialized(
     q: &Tensor,
     k: &Tensor,
@@ -218,36 +128,11 @@ pub fn sdpa_budgeted_bhsd_materialized(
     softmax: impl Fn(&Tensor) -> Result<Tensor>,
     budget: usize,
 ) -> Result<Tensor> {
-    crate::fused_attention::record_materialized_call();
-    budgeted_bhsd(q, k, v, scale, mask, softmax, budget)
-}
-
-fn budgeted_bhsd(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    scale: f64,
-    mask: Option<&Tensor>,
-    softmax: impl Fn(&Tensor) -> Result<Tensor>,
-    budget: usize,
-) -> Result<Tensor> {
-    sdpa_bhsd_impl(
-        q,
-        k,
-        v,
-        scale,
-        mask,
-        softmax,
-        attention_budget_from_usize(budget),
-        || Ok::<(), candle_core::Error>(()),
-    )
+    AttentionOp::attend_bhsd_budgeted_materialized(q, k, v, scale, mask, softmax, budget)
 }
 
 /// Request-scoped variant of [`sdpa_budgeted_bhsd`]. A bounded plan checks its cancel flag before
-/// every chunk launch and returns [`crate::CandleError::Canceled`] when tripped. An unbounded plan is
-/// exactly the historical one-call fast path and does not inspect the flag. When the call takes the
-/// fused kernel (see the module docs) the flag is checked once, before the single launch, whatever
-/// the plan's budget.
+/// every chunk launch and returns [`crate::CandleError::Canceled`] when tripped.
 #[track_caller]
 pub fn sdpa_planned_bhsd(
     q: &Tensor,
@@ -259,16 +144,7 @@ pub fn sdpa_planned_bhsd(
     plan: AttentionPlan<'_>,
 ) -> crate::Result<Tensor> {
     crate::execution::policy("attention_budget", format!("{:?}", plan.budget).into());
-    use crate::fused_attention::AttentionSite;
-    if let Some(kernel) =
-        crate::fused_attention::take_fused(AttentionSite::PlannedBhsd, q, k, v, mask)
-    {
-        if plan.is_cancelled() {
-            return Err(crate::CandleError::Canceled);
-        }
-        return Ok(crate::fused_attention::fused_bhsd(kernel, q, k, v, scale)?);
-    }
-    planned_bhsd(q, k, v, scale, mask, softmax, plan)
+    AttentionOp::attend_bhsd(q, k, v, scale, mask, softmax, plan)
 }
 
 /// [`sdpa_planned_bhsd`] that never takes the fused kernel (see
@@ -283,126 +159,11 @@ pub fn sdpa_planned_bhsd_materialized(
     plan: AttentionPlan<'_>,
 ) -> crate::Result<Tensor> {
     crate::execution::policy("attention_budget", format!("{:?}", plan.budget).into());
-    crate::fused_attention::record_materialized_call();
-    planned_bhsd(q, k, v, scale, mask, softmax, plan)
-}
-
-fn planned_bhsd(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    scale: f64,
-    mask: Option<&Tensor>,
-    softmax: impl Fn(&Tensor) -> Result<Tensor>,
-    plan: AttentionPlan<'_>,
-) -> crate::Result<Tensor> {
-    sdpa_bhsd_impl(q, k, v, scale, mask, softmax, plan.budget, || {
-        if plan.is_cancelled() {
-            Err(crate::CandleError::Canceled)
-        } else {
-            Ok(())
-        }
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sdpa_bhsd_impl<E>(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    scale: f64,
-    mask: Option<&Tensor>,
-    softmax: impl Fn(&Tensor) -> Result<Tensor>,
-    budget: AttentionBudget,
-    mut before_chunk: impl FnMut() -> std::result::Result<(), E>,
-) -> std::result::Result<Tensor, E>
-where
-    E: From<candle_core::Error>,
-{
-    let (b, h, sq, _d) = q.dims4()?;
-    let sk = k.dim(2)?;
-    let q = q.contiguous()?;
-    let k_t = k.transpose(2, 3)?.contiguous()?;
-    let v = v.contiguous()?;
-
-    let block = budget.query_block_rows((b * h * sk) as u64, sq as u64) as usize;
-    if block >= sq {
-        record_chunk_count(1);
-        let mut scores = (q.matmul(&k_t)? * scale)?;
-        if let Some(m) = mask {
-            scores = scores.broadcast_add(m)?;
-        }
-        let probs = softmax(&scores)?;
-        return Ok(probs.matmul(&v)?);
-    }
-
-    let mut blocks = Vec::new();
-    let mut start = 0;
-    while start < sq {
-        before_chunk()?;
-        let len = block.min(sq - start);
-        let mut scores = (q.narrow(2, start, len)?.matmul(&k_t)? * scale)?;
-        if let Some(m) = mask {
-            // A `[B,1,1,Sk]` mask broadcasts identically onto every query chunk; a per-query
-            // `[B,1,Sq,Sk]` mask must be narrowed to the same rows so each chunk sees its own slice.
-            let m = if m.dim(2)? == sq {
-                m.narrow(2, start, len)?
-            } else {
-                m.clone()
-            };
-            scores = scores.broadcast_add(&m)?;
-        }
-        let probs = softmax(&scores)?;
-        blocks.push(probs.matmul(&v)?); // [B,H,len,D]
-        start += len;
-    }
-    record_chunk_count(blocks.len());
-    Ok(Tensor::cat(&blocks, 2)?) // [B,H,Sq,D]
-}
-
-/// How [`sdpa_planned_bhsd_key_prefix`] serves one call, from the per-row valid key counts alone (a
-/// pure function of host data, unit-tested without tensors).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyPrefixPlan {
-    /// The counts do not describe this call (wrong batch, a zero or an over-long prefix): keep the
-    /// caller's additive mask on the flash-eligible helper, which then refuses as `Masked`.
-    Masked,
-    /// Every key of every row is valid: no mask at all.
-    Unmasked,
-    /// Every row has the same `n < Sk` valid leading keys: one unmasked call over `k/v[.., ..n, ..]`.
-    SharedPrefix(usize),
-    /// Rows differ: one unmasked call per batch row over its own key prefix.
-    PerRow,
-}
-
-/// The pure decision behind [`sdpa_planned_bhsd_key_prefix`].
-pub fn key_prefix_plan(valid_keys: &[usize], batch: usize, sk: usize) -> KeyPrefixPlan {
-    if batch == 0 || valid_keys.len() != batch || valid_keys.iter().any(|&n| n == 0 || n > sk) {
-        return KeyPrefixPlan::Masked;
-    }
-    match valid_keys {
-        [first, rest @ ..] if rest.iter().all(|n| n == first) => {
-            if *first == sk {
-                KeyPrefixPlan::Unmasked
-            } else {
-                KeyPrefixPlan::SharedPrefix(*first)
-            }
-        }
-        _ => KeyPrefixPlan::PerRow,
-    }
+    AttentionOp::attend_bhsd_materialized(q, k, v, scale, mask, softmax, plan)
 }
 
 /// [`sdpa_planned_bhsd`] for a **key-padding** additive mask whose row `b` leaves exactly the first
 /// `valid_keys[b]` keys valid (`0`) and masks every later key with a large negative term (SW-6130).
-///
-/// Such a mask is the same attention as an unmasked call over each row's valid key prefix: a masked
-/// key's softmax weight is exactly zero (the f32 `exp` underflows), for padded and valid query rows
-/// alike. So when the shared router would send the *unmasked* call to the fused kernel, this runs the
-/// kernel over the narrowed (view, no copy) keys — once, or once per batch row when the prefixes
-/// differ — and otherwise calls [`sdpa_planned_bhsd`] with `mask`, byte-identical to before.
-///
-/// `valid_keys` is host data the caller derives once per forward (or request) from the same source
-/// as `mask`; this helper never reads a tensor back. The cancel flag is checked once before launch.
 #[allow(clippy::too_many_arguments)]
 pub fn sdpa_planned_bhsd_key_prefix(
     q: &Tensor,
@@ -414,65 +175,11 @@ pub fn sdpa_planned_bhsd_key_prefix(
     softmax: impl Fn(&Tensor) -> Result<Tensor>,
     plan: AttentionPlan<'_>,
 ) -> crate::Result<Tensor> {
-    use crate::fused_attention::{fused_bhsd, record_route, route_ready, FusedKernel};
-    let (batch, _, _, _) = q.dims4()?;
-    let sk = k.dim(2)?;
-    let prefix = key_prefix_plan(valid_keys, batch, sk);
-    match prefix {
-        KeyPrefixPlan::Masked => {
-            return sdpa_planned_bhsd(q, k, v, scale, Some(mask), softmax, plan)
-        }
-        KeyPrefixPlan::Unmasked => return sdpa_planned_bhsd(q, k, v, scale, None, softmax, plan),
-        KeyPrefixPlan::SharedPrefix(_) | KeyPrefixPlan::PerRow => {}
-    }
-    let (route, refusals, requested) = route_ready(q, k, v, None);
-    // Sol-Attn (SW-6137) routes one token sequence (`Sq == Sk`); the key-prefix launches below
-    // narrow the keys, so a Sol-Attn-scope call takes the masked call instead (counted there as a
-    // Sol-Attn `masked` refusal).
-    let Some(kernel) =
-        FusedKernel::of(route, &requested).filter(|k| !matches!(k, FusedKernel::Sol(_)))
-    else {
-        return sdpa_planned_bhsd(q, k, v, scale, Some(mask), softmax, plan);
-    };
     crate::execution::policy("attention_budget", format!("{:?}", plan.budget).into());
-    record_route(route, refusals, (q, k, v));
-    if plan.is_cancelled() {
-        return Err(crate::CandleError::Canceled);
-    }
-    if let KeyPrefixPlan::SharedPrefix(n) = prefix {
-        return Ok(fused_bhsd(
-            kernel,
-            q,
-            &k.narrow(2, 0, n)?,
-            &v.narrow(2, 0, n)?,
-            scale,
-        )?);
-    }
-    let rows = valid_keys
-        .iter()
-        .enumerate()
-        .map(|(row, &n)| {
-            fused_bhsd(
-                kernel,
-                &q.narrow(0, row, 1)?,
-                &k.narrow(0, row, 1)?.narrow(2, 0, n)?,
-                &v.narrow(0, row, 1)?.narrow(2, 0, n)?,
-                scale,
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Tensor::cat(&rows, 0)?)
+    AttentionOp::attend_bhsd_key_prefix(q, k, v, scale, mask, valid_keys, softmax, plan)
 }
 
-/// i32-overflow-safe SDPA over the 3-D shape `q,k,v: [N, Sq, D]`, returning `[N, Sq, D]`. `N` folds the
-/// leading dims — `B·H` for SDXL's head-into-batch attention, or `B` for a single-head VAE spatial
-/// self-attention where `Sq = H·W`. `scale`/`softmax` behave as in [`sdpa_budgeted_bhsd`]; there is no
-/// mask parameter (none of the flat-shape call sites use one). A drop-in around an existing
-/// `q.matmul(kᵀ)·scale → softmax → ·v` on the 3-D tensors.
-///
-/// Flash-eligible like [`sdpa_budgeted_bhsd`]: the `N` independent rows are routed as the free
-/// `[B = N, H = 1, S, D]` view (no copy), so the same rule applies — including the head-dim
-/// ceiling, which keeps a 512-channel single-head VAE attention on the materialized path.
+/// i32-overflow-safe SDPA over the 3-D shape `q,k,v: [N, Sq, D]`, returning `[N, Sq, D]`.
 #[track_caller]
 pub fn sdpa_budgeted_flat(
     q: &Tensor,
@@ -482,12 +189,7 @@ pub fn sdpa_budgeted_flat(
     softmax: impl Fn(&Tensor) -> Result<Tensor>,
     budget: usize,
 ) -> Result<Tensor> {
-    if let Some((kernel, q4, k4, v4)) =
-        flat_flash_operands(crate::fused_attention::AttentionSite::BudgetedFlat, q, k, v)?
-    {
-        return crate::fused_attention::fused_bhsd(kernel, &q4, &k4, &v4, scale)?.squeeze(1);
-    }
-    budgeted_flat(q, k, v, scale, softmax, budget)
+    AttentionOp::attend_flat_budgeted(q, k, v, scale, softmax, budget)
 }
 
 /// [`sdpa_budgeted_flat`] that never takes the fused kernel (see
@@ -500,55 +202,11 @@ pub fn sdpa_budgeted_flat_materialized(
     softmax: impl Fn(&Tensor) -> Result<Tensor>,
     budget: usize,
 ) -> Result<Tensor> {
-    crate::fused_attention::record_materialized_call();
-    budgeted_flat(q, k, v, scale, softmax, budget)
-}
-
-fn budgeted_flat(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    scale: f64,
-    softmax: impl Fn(&Tensor) -> Result<Tensor>,
-    budget: usize,
-) -> Result<Tensor> {
-    sdpa_flat_impl(
-        q,
-        k,
-        v,
-        scale,
-        softmax,
-        attention_budget_from_usize(budget),
-        || Ok::<(), candle_core::Error>(()),
-    )
-}
-
-/// Route a flat call (counting it) as the `[N, 1, S, D]` views of its operands, returning those
-/// views when it takes the fused kernel. `None` = run the materialized path. A non-rank-3 operand is
-/// not this helper's shape: it is counted as a shape refusal and the materialized path raises its
-/// own error.
-#[track_caller]
-fn flat_flash_operands(
-    site: crate::fused_attention::AttentionSite,
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-) -> Result<Option<(crate::fused_attention::FusedKernel, Tensor, Tensor, Tensor)>> {
-    use crate::fused_attention::{flat_as_bhsd, take_fused};
-    if q.rank() != 3 || k.rank() != 3 || v.rank() != 3 {
-        crate::fused_attention::record_attention_path(
-            crate::fused_attention::AttentionKernel::Budgeted(
-                crate::fused_attention::FlashRefusal::Shape,
-            ),
-        );
-        return Ok(None);
-    }
-    let (q4, k4, v4) = (flat_as_bhsd(q)?, flat_as_bhsd(k)?, flat_as_bhsd(v)?);
-    Ok(take_fused(site, &q4, &k4, &v4, None).map(|kernel| (kernel, q4, k4, v4)))
+    AttentionOp::attend_flat_budgeted_materialized(q, k, v, scale, softmax, budget)
 }
 
 /// Request-scoped variant of [`sdpa_budgeted_flat`], with the same typed between-chunk cancellation
-/// contract as [`sdpa_planned_bhsd`] (including the single pre-launch check on the fused path).
+/// contract as [`sdpa_planned_bhsd`].
 #[track_caller]
 pub fn sdpa_planned_flat(
     q: &Tensor,
@@ -558,15 +216,7 @@ pub fn sdpa_planned_flat(
     softmax: impl Fn(&Tensor) -> Result<Tensor>,
     plan: AttentionPlan<'_>,
 ) -> crate::Result<Tensor> {
-    if let Some((kernel, q4, k4, v4)) =
-        flat_flash_operands(crate::fused_attention::AttentionSite::PlannedFlat, q, k, v)?
-    {
-        if plan.is_cancelled() {
-            return Err(crate::CandleError::Canceled);
-        }
-        return Ok(crate::fused_attention::fused_bhsd(kernel, &q4, &k4, &v4, scale)?.squeeze(1)?);
-    }
-    planned_flat(q, k, v, scale, softmax, plan)
+    AttentionOp::attend_flat(q, k, v, scale, softmax, plan)
 }
 
 /// [`sdpa_planned_flat`] that never takes the fused kernel (see
@@ -579,111 +229,15 @@ pub fn sdpa_planned_flat_materialized(
     softmax: impl Fn(&Tensor) -> Result<Tensor>,
     plan: AttentionPlan<'_>,
 ) -> crate::Result<Tensor> {
-    crate::fused_attention::record_materialized_call();
-    planned_flat(q, k, v, scale, softmax, plan)
-}
-
-fn planned_flat(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    scale: f64,
-    softmax: impl Fn(&Tensor) -> Result<Tensor>,
-    plan: AttentionPlan<'_>,
-) -> crate::Result<Tensor> {
-    sdpa_flat_impl(q, k, v, scale, softmax, plan.budget, || {
-        if plan.is_cancelled() {
-            Err(crate::CandleError::Canceled)
-        } else {
-            Ok(())
-        }
-    })
-}
-
-fn sdpa_flat_impl<E>(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    scale: f64,
-    softmax: impl Fn(&Tensor) -> Result<Tensor>,
-    budget: AttentionBudget,
-    mut before_chunk: impl FnMut() -> std::result::Result<(), E>,
-) -> std::result::Result<Tensor, E>
-where
-    E: From<candle_core::Error>,
-{
-    let (n, sq, _d) = q.dims3()?;
-    let sk = k.dim(1)?;
-    let q = q.contiguous()?;
-    let k_t = k.transpose(D::Minus1, D::Minus2)?.contiguous()?;
-    let v = v.contiguous()?;
-
-    let block = budget.query_block_rows((n * sk) as u64, sq as u64) as usize;
-    if block >= sq {
-        record_chunk_count(1);
-        let scores = (q.matmul(&k_t)? * scale)?;
-        let probs = softmax(&scores)?;
-        return Ok(probs.matmul(&v)?);
-    }
-
-    let mut blocks = Vec::new();
-    let mut start = 0;
-    while start < sq {
-        before_chunk()?;
-        let len = block.min(sq - start);
-        let scores = (q.narrow(1, start, len)?.matmul(&k_t)? * scale)?;
-        let probs = softmax(&scores)?;
-        blocks.push(probs.matmul(&v)?); // [N,len,D]
-        start += len;
-    }
-    record_chunk_count(blocks.len());
-    Ok(Tensor::cat(&blocks, 1)?) // [N,Sq,D]
+    AttentionOp::attend_flat_materialized(q, k, v, scale, softmax, plan)
 }
 
 /// Test-only observation of how many chunks the last `sdpa_budgeted_*` call actually ran.
-///
-/// Without this, every equivalence test below is a false green: they all assert *chunked == single
-/// pass*, which is trivially true when the chunking never engages, so the whole suite would keep
-/// passing with the lever deleted — or with the kernel sizing its chunks from arithmetic of its own
-/// rather than from the shared planner. Compiled out entirely in release; `RUST_TEST_THREADS=1` is
-/// forced repo-wide (`.cargo/config.toml`), so a process-global counter is safe. Mirrors
-/// `mlx_gen::attention`'s probe so the two backends' conformance tests read the same way.
 #[cfg(any(test, feature = "testkit"))]
-pub mod chunk_probe {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    pub(super) static LAST_CHUNK_COUNT: AtomicUsize = AtomicUsize::new(0);
-    pub(super) static MAX_CHUNK_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-    /// Chunks run by the most recent `sdpa_budgeted_*` call (`1` = the un-chunked fast path).
-    pub fn last_chunk_count() -> usize {
-        LAST_CHUNK_COUNT.load(Ordering::Relaxed)
-    }
-
-    /// Largest chunk count observed since the most recent [`reset`].
-    pub fn max_chunk_count() -> usize {
-        MAX_CHUNK_COUNT.load(Ordering::Relaxed)
-    }
-
-    /// Reset before a call so a stale value cannot satisfy an assertion.
-    pub fn reset() {
-        LAST_CHUNK_COUNT.store(0, Ordering::Relaxed);
-        MAX_CHUNK_COUNT.store(0, Ordering::Relaxed);
-    }
-}
+pub use candle_layers::attention::chunk_probe;
 
 #[cfg(test)]
 use chunk_probe::{last_chunk_count, reset as reset_chunk_count};
-
-#[cfg(any(test, feature = "testkit"))]
-fn record_chunk_count(n: usize) {
-    chunk_probe::LAST_CHUNK_COUNT.store(n, std::sync::atomic::Ordering::Relaxed);
-    chunk_probe::MAX_CHUNK_COUNT.fetch_max(n, std::sync::atomic::Ordering::Relaxed);
-}
-
-#[cfg(not(any(test, feature = "testkit")))]
-#[inline(always)]
-fn record_chunk_count(_n: usize) {}
 
 #[cfg(test)]
 mod tests {

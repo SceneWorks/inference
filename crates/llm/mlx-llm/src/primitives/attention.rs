@@ -6,65 +6,25 @@
 //! exposing the two masking modes the references need: implicit bottom-right [`AttnMask::Causal`]
 //! (decode) and an explicit [`AttnMask::Additive`] mask (the block-causal / bidirectional paths).
 
-use mlx_rs::fast::{scaled_dot_product_attention, ScaledDotProductAttentionMask};
-use mlx_rs::ops::indexing::TryIndexOp;
-use mlx_rs::ops::{
-    add, broadcast_to, concatenate_axis, matmul, multiply, softmax_axis, subtract, which,
+use mlx_layers::attention::AttentionOp;
+use mlx_rs::Array;
+#[cfg(test)]
+use mlx_rs::Dtype;
+
+use crate::error::Result;
+
+#[cfg(any(test, feature = "campaign"))]
+pub(crate) use mlx_layers::attention::SDPA_PREFILL_BLOCK_QLEN;
+#[cfg(test)]
+use mlx_layers::attention::{
+    causal_mask, gqa_factor, pre_sc24442_route, prefill_tiles, sliding_mask_tile,
+    sliding_tile_keys, unfused_tile_rows, vector_kernel_serves, MASK_NEG,
+    SDPA_UNFUSED_TILE_BUDGET_BYTES, SDPA_VECTOR_MAX_QUERY_HEAD_ROWS,
 };
-use mlx_rs::{Array, Dtype};
-
-use crate::error::{Error, Result};
-use crate::primitives::nn::soft_cap;
-
-/// Disallowed-attention fill for the eager additive mask: a large finite negative (matching the
-/// reference slices — avoids `-inf` propagating through the softmax).
-const MASK_NEG: f32 = -1e30;
-
-/// Max query rows MLX serves with its single-pass *vector* SDPA kernel, and the floor of every
-/// chunked prefill tile ([`prefill_tiles`]).
-///
-/// `q_len > 8` shapes MLX's fused **full** kernel does not serve (head dims other than 64/80/128,
-/// mismatched q/v) are chunked so no call materializes an unbounded `[heads, q_len, k_len]` score
-/// tensor: to `≤ 8` rows where the vector kernel serves them, to an unfused tile budget otherwise
-/// (the tile [`prefill_attention_tile_bytes`] prices for admission).
-///
-/// History: sc-7430 believed the full kernel returned O(1)-wrong results above 8 rows and chunked
-/// every multi-head power-of-2 prefill here (sc-7455). sc-20676 bisected it against an independent
-/// f64 host reference: the kernel is correct; the full kernel writes its output as a transposed
-/// view (strides `[L·H·D, D, H·D, 1]`) and the tripwire read that buffer with `as_slice`, which
-/// ignores strides. Production consumers transpose/reshape (stride-aware) and were never affected.
-pub(crate) const SDPA_MAX_FUSED_QLEN: i32 = 8;
-
-/// The largest `q_len` MLX's fused single-pass **vector** SDPA kernel serves (MLX 0.32
-/// `ScaledDotProductAttention::use_fallback`) — [`SDPA_MAX_FUSED_QLEN`] under the name the
-/// speculative depth bound (sc-24438) reads it by.
-pub(crate) const MLX_SDPA_VECTOR_MAX_QLEN: i32 = SDPA_MAX_FUSED_QLEN;
-
-/// MLX 0.32 serves `q_len ≤ 8` with its vector kernel only while `q_len · gqa_factor ≤ 32`
-/// (`ScaledDotProductAttention::use_fallback`); past that it falls back to unfused attention.
-const SDPA_VECTOR_MAX_QUERY_HEAD_ROWS: i32 = 32;
-
-/// Maximum query rows left in one unevaluated attention graph on the row-chunk prefill path, and
-/// the prompt length above which the resident decoder stack evaluates per layer. Shorter prefills
-/// keep their lazy path.
-pub(crate) const SDPA_EVAL_GROUP_QLEN: i32 = 256;
-
-/// Query rows per fused-full-kernel call in a long prefill ([`sdpa_tiled_prefill`]), sc-20676.
-///
-/// Measured on an M5 Max (bf16, Hq=24, Hkv=8, D=128, causal self-prefill, one layer, 3 runs):
-/// versus one unchunked fused call, 2048-row blocks with an eval per block cost +1.6 ms at 8k
-/// (8.8 → 10.4 ms) and +4–27% at 32k (run-to-run noise is ±50% there); the per-block eval adds
-/// ≤ 6% at 2048 rows but 13–67% at 512/1024. The old 8-row path took 208 ms / 2667 ms at 8k / 32k;
-/// this path 12–20 ms / 149–153 ms. Blocking bounds one Metal dispatch to one block against its
-/// causal prefix (30–40 ms at 32k keys, ~4× that at 130k) instead of a single quadratic
-/// multi-second dispatch at long context — the GPU-watchdog exposure — and matches mlx-lm's
-/// default 2048-token prefill step.
-///
-/// Precision: in f32 on NAX hardware (M5 / macOS ≥ 26.2) the full kernel runs under MLX's default
-/// TF32 (`MLX_ENABLE_TF32=1`), the same policy every f32 matmul in the graph already uses: f32
-/// prefill at head dims 64/80/128 matches an f64 reference to rel ≤ 1.1e-3 (≤ 3.3e-6 with TF32
-/// off or without NAX), where the old 8-row vector-kernel path was ~2e-7. bf16/f16 are unchanged.
-pub(crate) const SDPA_PREFILL_BLOCK_QLEN: i32 = 2048;
+pub(crate) use mlx_layers::attention::{
+    prefill_attention_tile_bytes, sdpa_route, vector_verify_rows, MLX_SDPA_VECTOR_MAX_QLEN,
+    SDPA_EVAL_GROUP_QLEN, SDPA_MAX_FUSED_QLEN,
+};
 
 /// How attention should be masked.
 #[derive(Debug, Clone, Copy)]
@@ -90,37 +50,32 @@ pub enum AttnMask<'a> {
     },
 }
 
+impl<'a> AttnMask<'a> {
+    #[inline]
+    fn to_layers(self) -> mlx_layers::attention::AttnMask<'a> {
+        match self {
+            AttnMask::None => mlx_layers::attention::AttnMask::None,
+            AttnMask::Causal => mlx_layers::attention::AttnMask::Causal,
+            AttnMask::Additive(a) => mlx_layers::attention::AttnMask::Additive(a),
+            AttnMask::SlidingCausal { window } => {
+                mlx_layers::attention::AttnMask::SlidingCausal { window }
+            }
+        }
+    }
+}
+
 /// Expand grouped-query KV heads to the full query head count.
 ///
 /// `x` is `[batch, n_kv_heads, seq, head_dim]`; the result is `[batch, n_kv_heads * groups, seq,
 /// head_dim]` where `groups = n_query_heads / n_kv_heads`. `groups == 1` (MHA) is a no-op clone.
-/// (sc-20676 removed a >256-token gather workaround for "broadcast-reshape corruption" that did not
-/// reproduce with a stride-aware readback in f32/bf16 over contiguous, transposed and sliced inputs;
-/// `repeat_kv_long_sequence_preserves_finite_values` still guards it on every backend build.)
 pub fn repeat_kv(x: &Array, groups: i32) -> Result<Array> {
-    if groups == 1 {
-        return Ok(x.clone());
-    }
-    let sh = x.shape();
-    let (b, hkv, s, hd) = (sh[0], sh[1], sh[2], sh[3]);
-    let expanded = x.expand_dims(2)?; // [b, hkv, 1, s, hd]
-    let broad = broadcast_to(&expanded, &[b, hkv, groups, s, hd])?;
-    Ok(broad.reshape(&[b, hkv * groups, s, hd])?)
+    Ok(mlx_layers::attention::repeat_kv(x, groups)?)
 }
 
 /// Scaled-dot-product attention over `[batch, heads, seq, head_dim]` tensors.
 ///
-/// `scale` is the usual `head_dim^(-0.5)`. Grouped-query attention is handled **natively** by MLX —
-/// pass K/V with `n_kv_heads` (fewer than the query heads) and the fused kernel derives
-/// `gqa_factor = q_heads / kv_heads`, reading K/V by head stride with no head-count materialization.
-/// (Pre-expanding with [`repeat_kv`] is equivalent but allocates a `groups`× larger K/V — avoid it
-/// on the hot path; see sc-7307.)
-///
-/// `q_len > 8` prefill on a shape MLX's fused full kernel serves (head dims 64/80/128) runs in
-/// 2048-row fused blocks; every other shape is chunked to ≤ 8 rows (`prefill_tiles`,
-/// `sdpa_tiled_prefill`, sc-20676). Decode and every other shape go straight to the fused op. The
-/// fused full kernel's output is a transposed view of `[b, q_len, heads, hd]` storage: read it
-/// through a stride-aware op (`transpose`/`reshape`), never a raw `as_slice`.
+/// Delegates through [`mlx_layers::attention::AttentionOp::attend_llm_with_hooks`] (`SW-6986`),
+/// preserving native GQA and kernel-aware prefill tiling (`sc-20676` / `sc-24442`).
 pub fn sdpa(
     queries: &Array,
     keys: &Array,
@@ -128,174 +83,26 @@ pub fn sdpa(
     scale: f32,
     mask: AttnMask<'_>,
 ) -> Result<Array> {
-    let q_len = queries.shape()[2];
     let route = sdpa_route(queries, keys, values);
     #[cfg(test)]
     let route = route_override::apply(queries, route);
-    match route {
-        Some((rows, eval_rows)) => {
-            sdpa_tiled_prefill(queries, keys, values, scale, mask, rows, eval_rows)
-        }
-        None => sdpa_tile(queries, keys, values, scale, mask, 0, q_len),
-    }
+    #[cfg(test)]
+    let on_fused: Option<mlx_layers::attention::FusedCallHook<'_>> = Some(&kernel_tally::note);
+    #[cfg(not(test))]
+    let on_fused: Option<mlx_layers::attention::FusedCallHook<'_>> = None;
+    Ok(AttentionOp::attend_llm_with_hooks(
+        queries,
+        keys,
+        values,
+        scale,
+        mask.to_layers(),
+        route,
+        on_fused,
+    )?)
 }
 
-/// The `(rows, eval_rows)` tiling [`sdpa`] runs a call with ([`prefill_tiles`]), or `None` for one
-/// call. The MLX defaults-table row ([`core_llm::defaults::MLX`] `sdpa_kernel_routing`, sc-24442)
-/// can turn the kernel-aware routing off, back to [`pre_sc24442_route`].
+#[cfg(test)]
 type SdpaRoute = Option<(i32, i32)>;
-
-fn sdpa_route(queries: &Array, keys: &Array, values: &Array) -> SdpaRoute {
-    if !core_llm::defaults::MLX.sdpa_kernel_routing {
-        return pre_sc24442_route(queries);
-    }
-    let (heads, q_len, head_dim) = (queries.shape()[1], queries.shape()[2], queries.shape()[3]);
-    let (kv_heads, k_len, v_head_dim) = (keys.shape()[1], keys.shape()[2], values.shape()[3]);
-    prefill_tiles(q_len, heads, kv_heads, head_dim, v_head_dim, k_len)
-}
-
-/// The route `sdpa` took before sc-24442 / sc-20676: `q_len > 8` × multi-head × power-of-2
-/// `head_dim >= 64` calls in 8-row tiles left as one lazy graph (the sc-7455 mitigation), every
-/// other shape as one fused call.
-fn pre_sc24442_route(queries: &Array) -> SdpaRoute {
-    let (heads, q_len, head_dim) = (queries.shape()[1], queries.shape()[2], queries.shape()[3]);
-    (q_len > 8 && heads >= 2 && head_dim >= 64 && (head_dim as u32).is_power_of_two())
-        .then_some((8, i32::MAX))
-}
-
-/// `gqa_factor = q_heads / kv_heads` as MLX derives it.
-fn gqa_factor(hq: i32, hkv: i32) -> i32 {
-    (hq / hkv.max(1)).max(1)
-}
-
-/// The most query rows [`sdpa`] hands MLX as **one** decode-kernel call for a `[b, hq, q_len, qd]`
-/// × `[b, hkv, k_len, qd]` × `[…, vd]` attention with `q_len <= k_len` — the widest speculative
-/// verify (`1 + depth` rows) that costs one fused call per attention layer, like the plain
-/// `q_len = 1` step it must agree with (sc-24438).
-///
-/// Where the vector kernel serves the head geometry it is `min(8, 32 / gqa)` — the rows
-/// [`prefill_tiles`] tiles a wider call into, so a GQA group wider than 4 narrows it (gqa 6 → 5,
-/// gqa 8 → 4, gqa 16 → 2). Where it does not (a head dim only the full kernel or MLX's fallback
-/// serves, or a GQA group wider than 32), a call of up to [`SDPA_MAX_FUSED_QLEN`] (8) rows is one
-/// call, so the bound is 8. Always `>= 1`.
-pub(crate) fn vector_verify_rows(hq: i32, hkv: i32, qd: i32, vd: i32) -> i32 {
-    let gqa = gqa_factor(hq, hkv);
-    if vector_kernel_serves(qd, vd, gqa) {
-        MLX_SDPA_VECTOR_MAX_QLEN.min(SDPA_VECTOR_MAX_QUERY_HEAD_ROWS / gqa)
-    } else {
-        SDPA_MAX_FUSED_QLEN
-    }
-}
-
-/// Whether MLX 0.32's fused **full** (steel / NAX) kernel serves `q_len > 8` at these head dims
-/// (`sdpa_full_supported_head_dim`). sc-20676 verified it against an f64 host reference in
-/// bf16/f16/f32 (`fused_full_kernel_matches_host_across_dtypes`).
-fn fused_full_kernel_serves(q_head_dim: i32, v_head_dim: i32) -> bool {
-    q_head_dim == v_head_dim && matches!(q_head_dim, 64 | 80 | 128)
-}
-
-/// Whether MLX 0.32's *vector* kernel serves `≤ 8`-row chunks of this shape
-/// (`sdpa_vector_supported_head_dim` and `q_len · gqa ≤ 32` with at least one row).
-fn vector_kernel_serves(q_head_dim: i32, v_head_dim: i32, gqa: i32) -> bool {
-    let head_dim = (q_head_dim == v_head_dim && matches!(q_head_dim, 64 | 96 | 128 | 256))
-        || (q_head_dim == 192 && v_head_dim == 128);
-    head_dim && gqa <= SDPA_VECTOR_MAX_QUERY_HEAD_ROWS
-}
-
-/// Budget for one unfused attention tile's transient (scores, softmax and mask copies, all heads):
-/// shapes neither fused kernel serves run MLX's unfused fallback, which materializes
-/// `[heads, rows, k_len]` per copy. 256 MiB keeps a SigLIP/Qwen-VL tower (16 heads, head dim 72)
-/// at one call up to ~1.3k tokens and bounds a long prompt to a few-hundred-MiB tile.
-const SDPA_UNFUSED_TILE_BUDGET_BYTES: u64 = 256 << 20;
-/// Score-set copies an unfused tile holds at once (scores, softmax, mask), at F32 width.
-const SDPA_UNFUSED_TILE_COPIES: u64 = 3;
-const SDPA_UNFUSED_SCORE_BYTES: u64 = 4;
-
-/// Rows per unfused tile: as many as fit [`SDPA_UNFUSED_TILE_BUDGET_BYTES`] against `k_len` keys,
-/// never fewer than [`SDPA_MAX_FUSED_QLEN`].
-fn unfused_tile_rows(heads: i32, k_len: i32) -> i32 {
-    let per_row = (heads.max(1) as u64)
-        * (k_len.max(1) as u64)
-        * SDPA_UNFUSED_SCORE_BYTES
-        * SDPA_UNFUSED_TILE_COPIES;
-    let rows = SDPA_UNFUSED_TILE_BUDGET_BYTES / per_row;
-    rows.clamp(SDPA_MAX_FUSED_QLEN as u64, i32::MAX as u64) as i32
-}
-
-/// The `(rows, eval_rows)` tiling [`sdpa`] prefills with, or `None` for one call.
-///
-/// - `q_len <= 8`: `None` — one fused call (MLX's vector kernel, correct for any cache length) —
-///   unless the vector kernel serves the head dim but `q_len · gqa > 32`: then `min(8, 32 / gqa)`
-///   row chunks, so a speculative verify stays on the vector kernel (sc-24442).
-/// - A shape the fused full kernel serves ([`fused_full_kernel_serves`]):
-///   [`SDPA_PREFILL_BLOCK_QLEN`]-row blocks, each evaluated once the prompt spans more than one.
-/// - A shape the vector kernel serves ([`vector_kernel_serves`]): `min(8, 32 / gqa)`-row chunks,
-///   evaluated per [`SDPA_EVAL_GROUP_QLEN`] rows.
-/// - Anything else runs MLX's unfused fallback: one call when the whole prompt fits the unfused
-///   tile budget ([`unfused_tile_rows`]), otherwise budget-sized chunks, each evaluated.
-fn prefill_tiles(
-    q_len: i32,
-    heads: i32,
-    kv_heads: i32,
-    q_head_dim: i32,
-    v_head_dim: i32,
-    k_len: i32,
-) -> Option<(i32, i32)> {
-    let gqa = gqa_factor(heads, kv_heads);
-    if q_len <= SDPA_MAX_FUSED_QLEN {
-        // A short call (a speculative verify, sc-24438) the vector kernel serves at this head dim
-        // but not at this many rows of this GQA group: vector-kernel row chunks, not MLX's
-        // unfused fallback (sc-24442).
-        let rows = (SDPA_VECTOR_MAX_QUERY_HEAD_ROWS / gqa).clamp(1, SDPA_MAX_FUSED_QLEN);
-        let vector_tiles = vector_kernel_serves(q_head_dim, v_head_dim, gqa) && q_len > rows;
-        return vector_tiles.then_some((rows, SDPA_EVAL_GROUP_QLEN));
-    }
-    if fused_full_kernel_serves(q_head_dim, v_head_dim) {
-        return Some((SDPA_PREFILL_BLOCK_QLEN, SDPA_PREFILL_BLOCK_QLEN));
-    }
-    if vector_kernel_serves(q_head_dim, v_head_dim, gqa) {
-        let rows = (SDPA_VECTOR_MAX_QUERY_HEAD_ROWS / gqa).clamp(1, SDPA_MAX_FUSED_QLEN);
-        return Some((rows, SDPA_EVAL_GROUP_QLEN));
-    }
-    let rows = unfused_tile_rows(heads, k_len);
-    (rows < q_len).then_some((rows, rows))
-}
-
-/// Upper bound on the attention transient one [`sdpa`] prefill tile materializes for a
-/// `prompt`-token single-sequence request (keys = prompt), derived from [`prefill_tiles`]:
-///
-/// - full-kernel shapes: the kernel keeps scores on chip; the only per-tile allocation that scales
-///   with the prompt is an explicit mask's query slice (`rows × k_len`, `rows ≤ 2048`) — priced
-///   whether or not the request passes a mask;
-/// - every other shape (and `prompt ≤ 8`): a score, mask and softmax set per query head for the
-///   tile's rows (`rows × k_len × heads × 3`), MLX's unfused fallback where the vector kernel
-///   does not serve the head dim.
-///
-/// `score_element_bytes` is the priced scalar width of scores/masks (F32 for MLX's fallback).
-pub(crate) fn prefill_attention_tile_bytes(
-    prompt: u64,
-    query_heads: u64,
-    kv_heads: u64,
-    head_dim: u64,
-    score_element_bytes: u64,
-) -> Option<u64> {
-    let narrow = |v: u64| i32::try_from(v).ok();
-    let (heads, kv, hd) = (narrow(query_heads)?, narrow(kv_heads)?, narrow(head_dim)?);
-    let q_len = i32::try_from(prompt).unwrap_or(i32::MAX);
-    match prefill_tiles(q_len, heads, kv, hd, hd, q_len) {
-        Some((rows, _)) if fused_full_kernel_serves(hd, hd) => prompt
-            .checked_mul(prompt.min(rows as u64))?
-            .checked_mul(score_element_bytes),
-        tiles => {
-            let rows = tiles.map_or(prompt, |(rows, _)| prompt.min(rows as u64));
-            prompt
-                .checked_mul(rows)?
-                .checked_mul(query_heads)?
-                .checked_mul(score_element_bytes)?
-                .checked_mul(3)
-        }
-    }
-}
 
 /// Test-only routing override: replay the **pre-sc-24442** `sdpa` routing so a test can compare a
 /// whole decoder's greedy output under the old and new dispatch in one process (no golden files).
@@ -394,7 +201,6 @@ pub(crate) mod route_override {
                 .map(|(i, _)| i as i32)
                 .unwrap()
         };
-        // `replay`: feed these tokens instead of the run's own greedy picks.
         let run = |replay: Option<&[i32]>| {
             let mut cache = new_cache();
             let (mut ids, mut offset) = (prompt.to_vec(), 0);
@@ -413,9 +219,6 @@ pub(crate) mod route_override {
             }
             logits
         };
-        // Both halves run on the same explicit (task-local) GPU stream, so nothing ambient — a
-        // process-global default device another test switched, an enclosing stream scope — can put
-        // them on different devices and read the device difference as routing drift.
         let stream = mlx_rs::Stream::gpu();
         let on_stream =
             |f: &dyn Fn() -> Vec<Vec<f32>>| mlx_rs::with_new_default_stream(stream.clone(), f);
@@ -538,158 +341,7 @@ pub(crate) mod kernel_tally {
     }
 }
 
-/// The raw fused MLX kernel, one call.
-fn sdpa_fused(
-    queries: &Array,
-    keys: &Array,
-    values: &Array,
-    scale: f32,
-    mask: AttnMask<'_>,
-) -> Result<Array> {
-    let m: Option<ScaledDotProductAttentionMask> = match mask {
-        AttnMask::None => None,
-        AttnMask::Causal => Some(ScaledDotProductAttentionMask::Causal),
-        AttnMask::Additive(a) => Some(ScaledDotProductAttentionMask::Array(a)),
-        // `sdpa_tile` turns the window into a per-tile additive mask before dispatching.
-        AttnMask::SlidingCausal { .. } => return Err(sliding_mask_not_materialized()),
-    };
-    #[cfg(test)]
-    kernel_tally::note(queries, keys, values);
-    Ok(scaled_dot_product_attention(
-        queries, keys, values, scale, m, None,
-    )?)
-}
-
-/// The internal invariant [`sdpa_tile`] upholds: it converts [`AttnMask::SlidingCausal`] into a
-/// per-tile additive mask before dispatching, so the fused call never sees the variant. Reaching
-/// it with one is a bug in this module, not bad input.
-fn sliding_mask_not_materialized() -> Error {
-    Error::Msg(
-        "sliding-window masks must be materialized by `sdpa` before dispatch (internal invariant)"
-            .into(),
-    )
-}
-
-/// A contiguous `[start, end)` index vector for [`Array::take_axis`].
-fn range_index(start: i32, end: i32) -> Array {
-    Array::from_slice(&(start..end).collect::<Vec<i32>>(), &[end - start])
-}
-
-/// Attention for query rows `[c0, c1)` against exactly the keys they may see — one fused call
-/// (MLX's vector, full, or unfused kernel, as the shape dictates). `[0, q_len)` is the whole
-/// prompt and passes the arrays through unsliced.
-///
-/// - **Causal**: rows `[c0, c1)` (with `offset = k_len − q_len`) attend keys `0..(offset+c1)`;
-///   slice K/V to that prefix and use the implicit causal mask, which then bottom-right-aligns the
-///   tile correctly (`offset' = (offset+c1) − (c1−c0) = offset+c0`). The prefix is a strided
-///   **slice view**, not a `take_axis` gather — no eager copy of the growing prefix (sc-7469).
-/// - **SlidingCausal**: row `r` sits at `offset + r` and sees keys `(offset+r−window, offset+r]`;
-///   slice K/V to the tile's union of those windows and build that tile's additive mask on device
-///   ([`sliding_mask_tile`]) — never the full `[q_len, k_len]` mask.
-/// - **None**: every query attends all keys — pass the full K/V.
-/// - **Additive**: the mask already encodes visibility, so pass full K/V and slice the mask's query
-///   axis to `[c0, c1)` (when that axis isn't broadcast).
-fn sdpa_tile(
-    queries: &Array,
-    keys: &Array,
-    values: &Array,
-    scale: f32,
-    mask: AttnMask<'_>,
-    c0: i32,
-    c1: i32,
-) -> Result<Array> {
-    let (q_len, k_len) = (queries.shape()[2], keys.shape()[2]);
-    let offset = k_len - q_len; // cached prefix before the new queries
-    let whole = c0 == 0 && c1 == q_len;
-    let q_tile = if whole {
-        queries.clone()
-    } else {
-        queries.try_index((.., .., c0..c1, ..))? // [·, ·, c1−c0, hd] view
-    };
-    let key_range = |start: i32, end: i32| -> Result<(Array, Array)> {
-        if start == 0 && end == k_len {
-            return Ok((keys.clone(), values.clone()));
-        }
-        Ok((
-            keys.try_index((.., .., start..end, ..))?,
-            values.try_index((.., .., start..end, ..))?,
-        ))
-    };
-    match mask {
-        AttnMask::None => sdpa_fused(&q_tile, keys, values, scale, AttnMask::None),
-        AttnMask::Causal => {
-            let (k, v) = key_range(0, offset + c1)?;
-            sdpa_fused(&q_tile, &k, &v, scale, AttnMask::Causal)
-        }
-        AttnMask::SlidingCausal { window } => {
-            if window <= 0 {
-                return Err(Error::Msg(format!(
-                    "sliding-window attention: window must be positive, got {window}"
-                )));
-            }
-            let (first, start, end) = sliding_tile_keys(offset, c0, c1, window);
-            let (k, v) = key_range(start, end)?;
-            let m = sliding_mask_tile(first, c1 - c0, start, end - start, window, queries.dtype())?;
-            sdpa_fused(&q_tile, &k, &v, scale, AttnMask::Additive(&m))
-        }
-        AttnMask::Additive(a) => {
-            let q_axis = a.ndim() as i32 - 2;
-            if !whole && a.shape()[q_axis as usize] == q_len {
-                let a_tile = a.take_axis(range_index(c0, c1), q_axis)?;
-                sdpa_fused(&q_tile, keys, values, scale, AttnMask::Additive(&a_tile))
-            } else {
-                sdpa_fused(&q_tile, keys, values, scale, AttnMask::Additive(a))
-            }
-        }
-    }
-}
-
-/// For sliding-window rows `[c0, c1)` after `offset` cached keys: `(first, start, end)` — the first
-/// row's absolute position and the key range `[start, end)` the tile's rows can see (the union of
-/// their windows, at most `window + rows − 1` keys).
-fn sliding_tile_keys(offset: i32, c0: i32, c1: i32, window: i32) -> (i32, i32, i32) {
-    let first = offset + c0;
-    (first, (first - window + 1).max(0), offset + c1)
-}
-
-/// The additive sliding-window mask `[1, 1, rows, keys]` for queries at absolute positions
-/// `first..first+rows` over keys at `key0..key0+keys`: `0` where `0 ≤ pos − j < window`, a large
-/// negative elsewhere. Built on device from two position vectors, in `dtype` (the fused kernel
-/// needs a mask that promotes to the output type; f16 saturates the negative to `-inf`, as the
-/// f32→f16 cast of [`sliding_causal_mask`] always did).
-fn sliding_mask_tile(
-    first: i32,
-    rows: i32,
-    key0: i32,
-    keys: i32,
-    window: i32,
-    dtype: Dtype,
-) -> Result<Array> {
-    let q_pos = Array::from_slice(&(first..first + rows).collect::<Vec<i32>>(), &[rows, 1]);
-    let k_pos = Array::from_slice(&(key0..key0 + keys).collect::<Vec<i32>>(), &[1, keys]);
-    let causal = k_pos.le(&q_pos)?;
-    let recent = k_pos.gt(&subtract(&q_pos, Array::from_int(window))?)?;
-    let keep = causal.logical_and(&recent)?;
-    let zero = Array::from_f32(0.0).as_dtype(dtype)?;
-    let blocked = Array::from_f32(MASK_NEG).as_dtype(dtype)?;
-    Ok(which(&keep, &zero, &blocked)?.reshape(&[1, 1, rows, keys])?)
-}
-
-/// Tiled prefill: split the queries into `rows`-row tiles, attend each tile against exactly the
-/// keys it should, and concatenate. Mathematically identical to one attention call (gated against a
-/// host reference by the `*_matches_host_*` tests). [`sdpa`] runs it with
-/// the rows [`prefill_tiles`] picks for the shape.
-///
-/// Each tile is one [`sdpa_tile`] call (which slices keys and masks per tile).
-///
-/// For at most `eval_rows` query rows the outputs stay one lazy graph. Longer prefills evaluate a
-/// group as soon as it spans `eval_rows` rows (at most `eval_rows + rows − 1`; `rows` need not
-/// divide `eval_rows`) before constructing the next group, so at most one group's
-/// attention is left unevaluated and earlier tile handles can be released. The
-/// group result remains live because the next layer needs every query position. The old per-8-row
-/// `eval` cost roughly 95% of a 512-token, 30-layer prefill (sc-7469). This bounds graph lifetime,
-/// not MLX allocator or process peak bytes. A single tile returns the fused op's output unchanged
-/// (MLX's `concatenate` of one array is that array); more tiles return a fresh row-major array.
+#[cfg(test)]
 fn sdpa_tiled_prefill(
     queries: &Array,
     keys: &Array,
@@ -699,34 +351,15 @@ fn sdpa_tiled_prefill(
     rows: i32,
     eval_rows: i32,
 ) -> Result<Array> {
-    let q_len = queries.shape()[2];
-    let checkpoint = q_len > eval_rows;
-    let mut outs: Vec<Array> =
-        Vec::with_capacity(((q_len.min(eval_rows) + rows - 1) / rows) as usize);
-    let mut groups = Vec::new();
-    let (mut c0, mut group_start) = (0, 0);
-    while c0 < q_len {
-        let c1 = (c0 + rows).min(q_len);
-        let out = sdpa_tile(queries, keys, values, scale, mask, c0, c1)?;
-        outs.push(out);
-        if checkpoint && (c1 - group_start >= eval_rows || c1 == q_len) {
-            let refs: Vec<&Array> = outs.iter().collect();
-            let group = concatenate_axis(&refs, 2)?;
-            // Evaluate before dropping the tile handles. Otherwise the final concat retains the
-            // full prefill's lazy attention graph despite each fused call covering one tile.
-            group.eval()?;
-            groups.push(group);
-            outs.clear();
-            group_start = c1;
-        }
-        c0 = c1;
-    }
-    let refs: Vec<&Array> = if checkpoint {
-        groups.iter().collect()
-    } else {
-        outs.iter().collect()
-    };
-    Ok(concatenate_axis(&refs, 2)?)
+    Ok(AttentionOp::attend_llm_with_hooks(
+        queries,
+        keys,
+        values,
+        scale,
+        mask.to_layers(),
+        Some((rows, eval_rows)),
+        Some(&kernel_tally::note),
+    )?)
 }
 
 /// Convenience: causal attention (the decode default).
@@ -736,13 +369,6 @@ pub fn sdpa_causal(queries: &Array, keys: &Array, values: &Array, scale: f32) ->
 
 /// Scaled-dot-product attention with optional Gemma-2 score soft-cap, dispatching to the fused MLX
 /// kernel when it can serve the case and an explicit eager path otherwise.
-///
-/// The fused [`sdpa`] cannot express two things the breadth architectures need: Gemma-2's
-/// attention-score soft-cap (`c·tanh(scores/c)` before the softmax), and DeepSeek-V2 MLA's mismatched
-/// query/key head dim (192) vs value head dim (128). When `softcap` is `None` **and** q/v share a
-/// head dim, this is exactly the fused native-GQA hot path (unchanged — `softcap.is_none()` callers
-/// pay nothing). Otherwise it runs the f32-precise eager `softmax(scale·QKᵀ [+softcap] +mask)·V`, with
-/// K/V GQA-expanded inside (see [`repeat_kv`]).
 pub fn sdpa_capped(
     queries: &Array,
     keys: &Array,
@@ -756,14 +382,17 @@ pub fn sdpa_capped(
     if softcap.is_none() && q_hd == v_hd {
         return sdpa(queries, keys, values, scale, mask);
     }
-    sdpa_eager(queries, keys, values, scale, softcap, mask)
+    Ok(AttentionOp::attend_llm_eager(
+        queries,
+        keys,
+        values,
+        scale,
+        softcap,
+        mask.to_layers(),
+    )?)
 }
 
-/// The eager `softmax(scale · QKᵀ [+ softcap] + mask) · V` path — the portable fallback
-/// [`sdpa_capped`] runs when the fused kernel can't serve the case. Computed in f32 (the scores,
-/// soft-cap, and softmax all upcast), then cast back to the queries' dtype, so bf16 decoders stay
-/// numerically stable through the score soft-cap. K/V are GQA-expanded here (`groups = q_heads /
-/// kv_heads`); the value head dim may differ from the query/key head dim (MLA).
+#[cfg(test)]
 fn sdpa_eager(
     queries: &Array,
     keys: &Array,
@@ -772,84 +401,28 @@ fn sdpa_eager(
     softcap: Option<f32>,
     mask: AttnMask<'_>,
 ) -> Result<Array> {
-    let out_dtype = queries.dtype();
-    let groups = queries.shape()[1] / keys.shape()[1];
-    let q = queries.as_dtype(Dtype::Float32)?;
-    let k = repeat_kv(&keys.as_dtype(Dtype::Float32)?, groups)?;
-    let v = repeat_kv(&values.as_dtype(Dtype::Float32)?, groups)?;
-    let q_len = q.shape()[2];
-    let k_len = k.shape()[2];
-
-    // scores = (q @ kᵀ) * scale → [b, heads, q_len, k_len], one 4-D batched matmul. (A former 3-D
-    // fold worked around "wrong 4-D matmul results" that sc-20676 could not reproduce with a
-    // stride-aware readback — the same `as_slice` misread as sc-7430.)
-    let kt = k.transpose_axes(&[0, 1, 3, 2])?;
-    let scores = matmul(&q, &kt)?;
-    let mut scores = multiply(&scores, Array::from_f32(scale))?;
-    if let Some(c) = softcap {
-        scores = soft_cap(&scores, c)?;
-    }
-    let scores = match mask {
-        AttnMask::None => scores,
-        AttnMask::Causal => add(&scores, &causal_mask(q_len, k_len)?)?,
-        AttnMask::Additive(a) => add(&scores, &a.as_dtype(Dtype::Float32)?)?,
-        AttnMask::SlidingCausal { window } => {
-            add(&scores, &sliding_causal_mask(q_len, k_len, window)?)?
-        }
-    };
-    let last_axis = scores.ndim() as i32 - 1;
-    let weights = softmax_axis(&scores, last_axis, None)?;
-    let out = matmul(&weights, &v)?; // [b, heads, q_len, v_head_dim]
-    Ok(out.as_dtype(out_dtype)?)
-}
-
-/// The additive causal mask `[1, 1, q_len, k_len]` (`0` keep / [`MASK_NEG`] block) for keys that
-/// include `offset = k_len - q_len` cached positions before the new queries — bottom-right aligned, so
-/// query row `r` attends keys `0..=offset+r` (matching the fused kernel's implicit causal convention).
-fn causal_mask(q_len: i32, k_len: i32) -> Result<Array> {
-    let offset = k_len - q_len;
-    let mut data = vec![0f32; (q_len * k_len) as usize];
-    for r in 0..q_len {
-        for j in 0..k_len {
-            if j > offset + r {
-                data[(r * k_len + j) as usize] = MASK_NEG;
-            }
-        }
-    }
-    Ok(Array::from_slice(&data, &[1, 1, q_len, k_len]))
+    Ok(AttentionOp::attend_llm_eager(
+        queries,
+        keys,
+        values,
+        scale,
+        softcap,
+        mask.to_layers(),
+    )?)
 }
 
 /// The additive **sliding-window** causal mask `[1, 1, q_len, k_len]` (`0` keep / a large finite
 /// negative to block) — Gemma 4's `sliding_attention` layers.
-///
-/// Queries are bottom-right aligned over the keys (`offset = k_len − q_len` cached positions come
-/// first), so query row `r` sits at absolute position `offset + r` and may attend key `j` iff
-/// `0 <= (offset + r) − j < window`: causal, *and* no further back than `window − 1` positions. A
-/// `window >= k_len` degenerates to the plain causal mask; a `window <= 0` is rejected rather than
-/// silently producing an all-blocked row (whose softmax is a uniform distribution over garbage).
 pub fn sliding_causal_mask(q_len: i32, k_len: i32, window: i32) -> Result<Array> {
-    if window <= 0 {
-        return Err(Error::Msg(format!(
-            "sliding_causal_mask: window must be positive, got {window}"
-        )));
-    }
-    let offset = k_len - q_len;
-    let mut data = vec![0f32; (q_len * k_len) as usize];
-    for r in 0..q_len {
-        let pos = offset + r;
-        for j in 0..k_len {
-            let delta = pos - j;
-            if !(0..window).contains(&delta) {
-                data[(r * k_len + j) as usize] = MASK_NEG;
-            }
-        }
-    }
-    Ok(Array::from_slice(&data, &[1, 1, q_len, k_len]))
+    Ok(mlx_layers::attention::sliding_causal_mask(
+        q_len, k_len, window,
+    )?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mlx_rs::fast::{scaled_dot_product_attention, ScaledDotProductAttentionMask};
 
     #[test]
     fn repeat_kv_noop_for_one_group() {

@@ -25,11 +25,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use mlx_rs::error::{Exception, Result as MlxResult};
-use mlx_rs::ops::{concatenate_axis, cos, divide, exp, multiply, sin, split, sum};
+use mlx_rs::ops::{concatenate_axis, split, sum};
 use mlx_rs::transforms::checkpoint;
 use mlx_rs::{Array, Dtype};
 
-use mlx_gen::array::scalar;
 use mlx_gen::nn::gelu_tanh;
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
@@ -1045,7 +1044,7 @@ impl Krea2Transformer {
                 )
             },
             |(positive, negative): &(Array, Array)| {
-                Ok(mlx_rs::transforms::eval([positive, negative])?)
+                mlx_gen::exec_policy::materialize_all([positive, negative])
             },
         )
     }
@@ -1076,7 +1075,7 @@ impl Krea2Transformer {
             }
             // Materialize the conditional pass before constructing the 28-block perturbed graph
             // so two full-trunk lazy MLX graphs are never retained simultaneously in GPU memory.
-            mlx_rs::transforms::eval([&states.0])?;
+            mlx_gen::exec_policy::materialize(&states.0)?;
             for (index, block) in self.blocks.iter().enumerate() {
                 states.1 = block.forward_with_phase(
                     &states.1,
@@ -1128,7 +1127,9 @@ impl Krea2Transformer {
                 }
                 Ok(states)
             },
-            |(cond, perturbed): &(Array, Array)| Ok(mlx_rs::transforms::eval([cond, perturbed])?),
+            |(cond, perturbed): &(Array, Array)| {
+                mlx_gen::exec_policy::materialize_all([cond, perturbed])
+            },
         )
     }
 
@@ -1159,13 +1160,13 @@ impl Krea2Transformer {
             }
             // Materialize each 28-block pass before constructing the next so multiple full-trunk
             // lazy MLX graphs are never retained simultaneously in GPU memory.
-            mlx_rs::transforms::eval([&states.0])?;
+            mlx_gen::exec_policy::materialize(&states.0)?;
             for block in &self.blocks {
                 states.1 = block.forward_with_phase(
                     &states.1, negative.0, negative.1, negative.2, attention, None, adapters,
                 )?;
             }
-            mlx_rs::transforms::eval([&states.1])?;
+            mlx_gen::exec_policy::materialize(&states.1)?;
             for (index, block) in self.blocks.iter().enumerate() {
                 states.2 = block.forward_with_phase(
                     &states.2,
@@ -1221,7 +1222,7 @@ impl Krea2Transformer {
                 Ok(states)
             },
             |(cond, uncond, perturbed): &(Array, Array, Array)| {
-                Ok(mlx_rs::transforms::eval([cond, uncond, perturbed])?)
+                mlx_gen::exec_policy::materialize_all([cond, uncond, perturbed])
             },
         )
     }
@@ -1275,7 +1276,7 @@ impl Krea2Transformer {
                 }
                 Ok(current)
             },
-            |state: &Array| Ok(mlx_rs::transforms::eval([state])?),
+            mlx_gen::exec_policy::materialize,
         )
     }
 
@@ -1328,7 +1329,7 @@ impl Krea2Transformer {
                 }
                 Ok(current)
             },
-            |state: &Array| Ok(mlx_rs::transforms::eval([state])?),
+            mlx_gen::exec_policy::materialize,
         )
     }
 
@@ -1610,7 +1611,7 @@ impl Krea2Transformer {
             block.materialize_weights()?;
         }
         self.final_norm.materialize_weights()?;
-        mlx_rs::transforms::eval([&self.final_sstable])?;
+        mlx_gen::exec_policy::materialize(&self.final_sstable)?;
         Ok(())
     }
 
@@ -1902,38 +1903,34 @@ pub(crate) use mlx_gen::nn::repeat_kv;
 /// `concat([cos, sin], −1)` (cos-first). `timestep`: `[b]` → `[b, 1, dim]` (a per-sample vector that
 /// broadcasts over the sequence). Built in f32 (the reference upcasts).
 fn temb(timestep: &Array, dim: i32) -> Result<Array> {
-    let half = dim / 2;
-    let arange: Vec<f32> = (0..half).map(|i| i as f32).collect();
-    let arange = Array::from_slice(&arange, &[half]);
-    let neg_ln = -(10000f64.ln()) as f32;
-    let exponent = divide(&multiply(&arange, scalar(neg_ln))?, scalar(half as f32))?;
-    let freqs = exp(&exponent)?; // [half]
-
-    let t = timestep.as_dtype(Dtype::Float32)?;
-    let b = t.shape()[0];
-    let scaled = multiply(&t.reshape(&[b, 1, 1])?, scalar(1000.0))?; // [b, 1, 1]
-    let args = multiply(&scaled, &freqs)?; // [b, 1, half]
-    Ok(concatenate_axis(&[&cos(&args)?, &sin(&args)?], -1)?) // [b, 1, dim]
+    let spec = mlx_gen::timestep::SinusoidSpec::flux_device().with_scale(1000.0);
+    Ok(
+        mlx_gen::timestep::timestep_sincos_with_spec(timestep, dim as usize, &spec)?
+            .expand_dims(1)?,
+    )
 }
 
 /// Reference `rearrange("b c (h ph) (w pw) -> b (h w) (c ph pw)")`: `[b, C, H, W] →
 /// [b, (H/p)(W/p), C·p·p]` with **channel-major** patch flattening (NOT boogu's `(ph pw c)`).
 fn patchify(latent: &Array, p: i32) -> Result<Array> {
-    let sh = latent.shape();
-    let (b, c, h, w) = (sh[0], sh[1], sh[2], sh[3]);
-    let (ht, wt) = (h / p, w / p);
-    let x = latent.reshape(&[b, c, ht, p, wt, p])?; // b, c, ht, ph, wt, pw
-    let x = x.transpose_axes(&[0, 2, 4, 1, 3, 5])?; // b, ht, wt, c, ph, pw
-    Ok(x.reshape(&[b, ht * wt, c * p * p])?)
+    mlx_gen::patchify::patchify_2d(
+        latent,
+        p as usize,
+        mlx_gen::patchify::PatchOrder::ChannelFirst,
+    )
 }
 
 /// Inverse of [`patchify`] (`"b (h w) (c ph pw) -> b c (h ph) (w pw)"`): `[b, (h)(w), C·p·p] →
 /// [b, C, h·p, w·p]`.
 fn unpatchify(tokens: &Array, ht: i32, wt: i32, p: i32, c: i32) -> Result<Array> {
-    let b = tokens.shape()[0];
-    let x = tokens.reshape(&[b, ht, wt, c, p, p])?; // b, ht, wt, c, ph, pw
-    let x = x.transpose_axes(&[0, 3, 1, 4, 2, 5])?; // b, c, ht, ph, wt, pw
-    Ok(x.reshape(&[b, c, ht * p, wt * p])?)
+    mlx_gen::patchify::unpatchify_2d(
+        tokens,
+        ht as usize,
+        wt as usize,
+        p as usize,
+        c as usize,
+        mlx_gen::patchify::PatchOrder::ChannelFirst,
+    )
 }
 
 #[cfg(test)]

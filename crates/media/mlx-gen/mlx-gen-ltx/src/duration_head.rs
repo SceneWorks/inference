@@ -32,12 +32,12 @@
 //! throughout sidesteps that class of bug entirely rather than reasoning about whether this head's
 //! particular shape (4 heads, head_dim 64, no mask) happens to trigger it.
 
-use mlx_rs::fast::scaled_dot_product_attention;
 use mlx_rs::nn::gelu_approximate;
 use mlx_rs::ops::{add, concatenate_axis, exp, tile};
 use mlx_rs::{Array, Dtype};
 
 use gen_core_ltx::duration_head::hparams;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::nn::linear;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
@@ -162,7 +162,8 @@ impl DurationHead {
             .reshape(&[b, t, nh, head_dim])?
             .transpose_axes(&[0, 2, 1, 3])?;
         let scale = 1.0 / (head_dim as f32).sqrt();
-        let attn = scaled_dot_product_attention(&q, &k, &v, scale, None, None)?; // (b, nh, nq, head_dim)
+        let attn =
+            AttentionOp::attend_bhsd(&q, &k, &v, scale, AttnMask::None, AttnPolicy::dense())?; // (b, nh, nq, head_dim)
         let attn = attn.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, nq, hd])?;
         let pooled = linear(&attn, &self.out_proj_w, &self.out_proj_b)?;
 

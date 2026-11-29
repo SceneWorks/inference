@@ -55,7 +55,7 @@ carries an explicit remap in its `from_weights`. Today the Z-Image block keys al
     but its dense forward is `matmul + add` rather than the fused `addmm` and its quantized form
     keeps the bias un-cast, so moving it onto `AdaptableLinear` changes the bf16 numerics its
     goldens pin. It shares the alignment predicate (`quant::is_quant_aligned`, sc-27320).
-  - `mlx-gen-lens` (`src/dit/mod.rs` `Linear`) and `mlx-gen-minimax-h3` (`src/blocks.rs`
+  - `mlx-gen-minimax-h3` (`src/blocks.rs`
     `Linear`): dense-only, never quantized or adapted.
   - `mlx-gen-ltx` (`src/transformer/linear.rs` `Linear`): now unified onto [`AdaptableLinear`]
     on the shared `mlx-layers` spine with per-pass adapter scale scheduling (`SW-6956`).

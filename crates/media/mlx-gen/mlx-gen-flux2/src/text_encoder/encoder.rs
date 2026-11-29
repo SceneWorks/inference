@@ -332,7 +332,7 @@ impl Qwen3TextEncoder {
             return Err(Error::Canceled);
         }
         let logits = self.decode_logits_from_embeds(prompt_embeds, &mut cache, 0)?;
-        logits.eval()?;
+        mlx_gen::exec_policy::materialize(&logits)?;
         if sampling.max_new_tokens > 0 && cancel.is_cancelled() {
             return Err(Error::Canceled);
         }

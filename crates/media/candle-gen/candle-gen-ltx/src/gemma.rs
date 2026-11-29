@@ -180,10 +180,15 @@ impl GemmaEncoder {
         let kf = k.to_dtype(DType::F32)?.contiguous()?;
         let vf = v.to_dtype(DType::F32)?.contiguous()?;
         let scale = self.cfg.query_pre_attn_scalar.powf(-0.5);
-        let scores = (qf.matmul(&kf.transpose(2, 3)?)? * scale)?;
-        let scores = scores.broadcast_add(mask)?;
-        let probs = softmax_last_dim(&scores)?;
-        let out = probs.matmul(&vf)?; // (b,h,l,d) f32
+        let out = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            &qf,
+            &kf,
+            &vf,
+            scale,
+            Some(mask),
+            softmax_last_dim,
+            candle_gen::ATTN_SCORES_BUDGET,
+        )?; // (b,h,l,d) f32
         let out = out
             .transpose(1, 2)?
             .reshape((b, l, h * d))?

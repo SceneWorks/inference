@@ -1,4 +1,4 @@
-//! The published checkpoint-adapter registrations (Krea 2, SDXL, Mage, Z-Image, Qwen-Image, FLUX.2, Wan).
+//! The published checkpoint-adapter registrations (Krea 2, SDXL, Z-Image, Qwen-Image, FLUX.2, Wan).
 
 use super::*;
 
@@ -179,60 +179,6 @@ pub const SDXL_CHECKPOINT_ADAPTER: CheckpointAdapterRegistration = CheckpointAda
         },
     ],
 };
-
-/// Portable Mage-Flow fine-tune directory adapter metadata.
-pub const MAGE_FLOW_CHECKPOINT_ADAPTER: CheckpointAdapterRegistration =
-    CheckpointAdapterRegistration {
-        adapter_id: "mage-flow-diffusers-v1",
-        loader_reuse: None,
-        family: "mage_flow",
-        compatibility_projection: ImportedModelCompatibilityProjectionRegistration {
-            family: "mage-flow",
-        },
-        signatures: &[CheckpointSignatureRegistration {
-            id: "mage-flow-diffusers-v1",
-            dialect: "diffusers",
-            required_tensor_names: &["transformer_blocks.0.attn.to_q.weight"],
-        }],
-        dialects: &[CheckpointDialectRegistration {
-            id: "diffusers",
-            source: ImportedModelSource::TransformerDirectory,
-        }],
-        component_topology: &[
-            CheckpointComponentRegistration {
-                role: "transformer",
-                min_count: 1,
-                max_count: 1,
-            },
-            CheckpointComponentRegistration {
-                role: "base-snapshot",
-                min_count: 1,
-                max_count: 1,
-            },
-        ],
-        base_compatibility: &[CheckpointBaseCompatibilityRegistration {
-            component_role: "base-snapshot",
-            compatible_families: &["mage_flow"],
-        }],
-        canonical_mappings: &[CheckpointCanonicalMappingRegistration {
-            dialect: "diffusers",
-            mapping_id: "identity-v1",
-            // Loader-native: the Mage-Flow diffusers-directory loader reads the snapshot directly.
-            plan_driven_backends: &[],
-        }],
-        config_recovery: &[CheckpointConfigRecoveryRegistration {
-            field: "architecture",
-            recovery_id: "mage-config-json-v1",
-        }],
-        eligible_backends: &[CheckpointBackend::Mlx],
-        backend_bindings: &[],
-        operations: &[ImportedModelOperation::Generate],
-        capabilities: &[CheckpointAdapterCapabilityRegistration {
-            operation: ImportedModelOperation::Generate,
-            inherit_provider_capabilities: true,
-            supports_adapter_inheritance: false,
-        }],
-    };
 
 /// Portable Z-Image ComfyUI adapter metadata.
 pub const Z_IMAGE_CHECKPOINT_ADAPTER: CheckpointAdapterRegistration =
@@ -624,7 +570,6 @@ pub const MOSS_IMAGE_CHECKPOINT_ADAPTER: CheckpointAdapterRegistration =
 pub const CHECKPOINT_ADAPTERS: &[CheckpointAdapterRegistration] = &[
     KREA_2_CHECKPOINT_ADAPTER,
     SDXL_CHECKPOINT_ADAPTER,
-    MAGE_FLOW_CHECKPOINT_ADAPTER,
     Z_IMAGE_CHECKPOINT_ADAPTER,
     QWEN_IMAGE_CHECKPOINT_ADAPTER,
     FLUX2_CHECKPOINT_ADAPTER,

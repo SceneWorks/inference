@@ -123,8 +123,8 @@ fn real_lpips_and_critic_trunk_match_the_reference() {
 
 /// Three crops of the repository photo (the trainer re-crops each to 256² and degrades it).
 fn dataset(out: &Path) -> Vec<TrainingItem> {
-    let photo = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../mlx-gen/_vendor/mage_flow/assets/dog.jpg");
+    let photo =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../tests/fixtures/iris/dog.jpg");
     let rgb = candle_gen::gen_core::__model_input_reader!(
         image::open(photo),
         "crates/media/candle-gen/candle-gen-iris/tests/restoration_train_real_weights.rs::dataset/image::open",
@@ -162,12 +162,12 @@ fn restore_case() -> (Image, image::RgbImage) {
     let photo = candle_gen::gen_core::__model_input_reader!(
         image::open(
         Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../mlx-gen/_vendor/mage_flow/assets/dog.jpg"),
+            .join("../../../../tests/fixtures/iris/dog.jpg"),
     ),
         "crates/media/candle-gen/candle-gen-iris/tests/restoration_train_real_weights.rs::restore_case/image::open",
         Reference,
         Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../mlx-gen/_vendor/mage_flow/assets/dog.jpg"),
+            .join("../../../../tests/fixtures/iris/dog.jpg"),
         |__model_input_path| image::open(__model_input_path)
     )
     .unwrap();

@@ -20,12 +20,19 @@ class BespokeTrainingAssets(unittest.TestCase):
             self.assertEqual(assets.owned_runtime_root(identity, env), work / 'model-proofs' / '123-2' / identity.split('::')[-1])
             for patch in ({'GITHUB_RUN_ATTEMPT':'3'}, {'GITHUB_JOB':'other'}, {'HF_HOME':'D:/models'}, {'HF_HUB_CACHE':'D:/models/hub'}, {'DEV_HOST_JOB_ROOT':str(root)}):
                 with self.subTest(patch=patch), self.assertRaises(ValueError): assets.owned_runtime_root(identity, {**env, **patch})
+            # dev-host 0.2.0 and later put job folders in hosts/<host>/t.
+            hosted = root / 'hosts' / 'HOST' / 't' / '2345abcd'; hosted.mkdir(parents=True)
+            (hosted / '.actions-owner.json').write_text(json.dumps(owner), encoding='utf-8')
+            self.assertEqual(assets.owned_runtime_root(identity, {**env, 'DEV_HOST_JOB_ROOT': str(hosted)}), hosted / 'model-proofs' / '123-2' / identity.split('::')[-1])
+            for stray in (root / 'hosts' / 't' / '3456abcd', root / 'other' / 'HOST' / 't' / '4567abcd'):
+                stray.mkdir(parents=True); (stray / '.actions-owner.json').write_text(json.dumps(owner), encoding='utf-8')
+                with self.subTest(stray=stray), self.assertRaises(ValueError): assets.owned_runtime_root(identity, {**env, 'DEV_HOST_JOB_ROOT': str(stray)})
     def row(self, identity):
         package, target, fqn = identity.split("/", 2)
         return {"package":package,"target":target,"target_kind":"test","fqn":fqn,
                 "selected_configuration":{"name":"fixed_cuda"}}
-    def test_only_eight_exact_fixed_cuda_bindings(self):
-        self.assertEqual(len(assets.BESPOKE_TRAINING_PROOFS), 8)
+    def test_only_seven_exact_fixed_cuda_bindings(self):
+        self.assertEqual(len(assets.BESPOKE_TRAINING_PROOFS), 7)
         for identity, expected in assets.BESPOKE_TRAINING_PROOFS.items():
             row = self.row(identity)
             self.assertEqual(assets.exact_bindings([row], "candle-cuda"), expected)

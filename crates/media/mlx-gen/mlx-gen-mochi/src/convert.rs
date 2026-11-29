@@ -34,7 +34,6 @@ use std::path::{Path, PathBuf};
 
 use mlx_gen::{Error, Result};
 use mlx_rs::ops::quantize;
-use mlx_rs::transforms::eval;
 use mlx_rs::{Array, Dtype};
 
 use crate::transformer::load_transformer_weights;
@@ -160,7 +159,7 @@ pub fn quantize_transformer_map(
 fn save_component(dir: &Path, name: &str, weights: &HashMap<String, Array>) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let arrays: Vec<&Array> = weights.values().collect();
-    eval(arrays)?;
+    mlx_gen::exec_policy::materialize_all(arrays)?;
     Array::save_safetensors(
         weights.iter().map(|(k, v)| (k.as_str(), v)),
         None::<&HashMap<String, String>>,

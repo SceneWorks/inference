@@ -44,22 +44,26 @@ def source(backend, cuda_uuid=None):
         .replace("@RECORD_CUDA_DEVICE@", '    let mut result = result;\n    result["cuda_device"] = cuda_device;\n' if gpu0 else "")
         .replace("@BACKEND@", shim)
         .replace("@CARRIERS@", json.dumps(c.CARRIERS, separators=(",", ":")))
-        .replace("@PINS@", ",\n".join(f'("{n}","{d}")' for n, (_, d) in c.FILES.items()))
+        .replace("@PINS@", ",\n".join(f'("{n}","{d}")' for n, (_, d) in c.ARTIFACTS[backend].files.items()))
     ) + ((directory / "cuda_identity.rs.in").read_text(encoding="utf-8") if gpu0 else "")
 
 
 def plan(backend, request, head):
     identity = proof.repository_identity(head)
+    artifact = c.ARTIFACTS[backend]
     devices = (*c.CUDA_INDICES, None) if backend == "candle-cuda" else (None,)
-    continuation = (backend == "candle-cuda" and c.digest_json(request) == c.digest_json(
-        {"selection": c.SELECTION, "policy": c.policy(backend, cuda_uuid=c.GPU0), "continuation": c.CONTINUATION}))
-    if not continuation and not any(
+    retry = backend == "candle-cuda" and c.digest_json(request) == c.digest_json({
+        "selection": c.SELECTION, "policy": c.policy(backend, cuda_uuid=c.GPU), "retry": c.CANDLE_SIX_RETRY,
+    })
+    if not retry and not any(
         c.digest_json(request) == c.digest_json({"selection": c.SELECTION, "policy": c.policy(backend, cuda_uuid=uuid)})
         for uuid in devices
     ):
         raise ValueError(
             "plural campaign requires its complete fixed count set and exact guard policy"
         )
+    device = request["policy"].get("cudaDeviceUuid", c.ANY_CARD if backend == "candle-cuda" else None)
+    owned_job = backend == "candle-cuda" and (retry or device in (c.GPU0, c.ANY_CARD))
     return {
         "protocol": c.PROTOCOL,
         "head": identity["revision"],
@@ -67,19 +71,16 @@ def plan(backend, request, head):
         "request": request,
         "backend": backend,
         "runner": tier1.LANES[backend],
-        "counts": [2, 3, 4, 5] if continuation else c.COUNTS[backend],
-        **({"recovered_six": c.RECOVERED_SIX} if continuation else {}),
-        **({"cuda_completion": "supervisor-owned-windows-job"}
-           if not continuation and backend == "candle-cuda"
-           and request["policy"].get("cudaDeviceUuid", c.ANY_CARD) in (c.GPU0, c.ANY_CARD) else {}),
+        "counts": [6] if retry else c.COUNTS[backend],
+        **({"retry_of": c.CANDLE_SIX_RETRY_OF} if retry else {}),
+        **({"cuda_completion": "supervisor-owned-windows-job"} if owned_job else {}),
         **({"cuda_card_selection": CARD_SELECTION_RULE}
            if backend == "candle-cuda" and "cudaDeviceUuid" not in request["policy"] else {}),
         "asset_setup": "hub-snapshots",
-        "hub_snapshots": {c.SLOT: {"repository": c.REPO, "revision": c.REV, "subfolder": "q4"}},
-        "fixture_module_sha256": hashlib.sha256(source(backend, request["policy"].get(
-            "cudaDeviceUuid", c.ANY_CARD if backend == "candle-cuda" else None)).encode()).hexdigest(),
-        "inventory_sha256": c.INVENTORY,
-        "files": c.FILES,
+        "hub_snapshots": {c.SLOT: artifact.pin()},
+        "fixture_module_sha256": hashlib.sha256(source(backend, c.ANY_CARD if owned_job else device).encode()).hexdigest(),
+        "inventory_sha256": artifact.inventory,
+        "files": artifact.files,
         "case": row(backend),
     }
 
@@ -121,6 +122,9 @@ class Observer:
     def gpu_free_and_tree_bytes(self, owner):
         before = self.render_end.before(owner)
         attempted_before = self.base.unknown_pid_polls
+        dedicated = self.base.dedicated.record["samples"]
+        shared = self.shared.record["samples"]
+        dedicated_before, shared_before = len(dedicated), len(shared)
         try:
             free, used = self.base.gpu_free_and_tree_bytes(owner)
         except SupervisionError as error:
@@ -130,6 +134,12 @@ class Observer:
                 self.shared.poll(owner, cuda_active=True)
             if self.base.unknown_pid_polls != attempted_before:
                 self.render_end.reject(owner, self.base, before, len(self.card_samples), error)
+            elif error.reason == "probe-failure":
+                self.render_end.failed_read(
+                    len(self.card_samples),
+                    dedicated[dedicated_before:],
+                    shared[shared_before:],
+                )
             raise
         self.shared.poll(owner, cuda_active=bool(self.base.dedicated.record["samples"]))
         at_ns = time.monotonic_ns()
@@ -178,7 +188,7 @@ def build(work, contract, policy):
     with lib.open("a", encoding="utf8") as f:
         f.write("\n#[cfg(test)]\nmod plural_fit;\n")
     native = lib.with_name("plural_fit.rs")
-    native.write_bytes(source(backend, c.ANY_CARD if "cuda_card_selection" in contract
+    native.write_bytes(source(backend, c.ANY_CARD if "cuda_completion" in contract
                               else policy.cuda_device_uuid).encode())
     if tier1.sha(native) != contract["fixture_module_sha256"]:
         raise ValueError("wrong native fixture")
@@ -208,7 +218,7 @@ def build(work, contract, policy):
 
 
 def measured_outcome(native, guard, pool, adapter, hw, backend, count, approved, head, *, completed_job=None, fresh_cuda=False,
-                     card_free=False):
+                     card_free=False, artifact=None):
     if fresh_cuda and (completed_job is None or completed_job[1] != "owned-job-completion"):
         raise ValueError("fresh GPU 0 qualification requires the supervised Windows Job")
     if completed_job is not None:
@@ -227,7 +237,8 @@ def measured_outcome(native, guard, pool, adapter, hw, backend, count, approved,
         elif not (basis == "archived-supervisor-return" and count == 6 and head == c.RECOVERED_SIX["inference_revision"]):
             raise ValueError("unexpected completed Job evidence source")
     try:
-        candidate = c.measured_row(native, guard, pool, adapter, hw, backend, count, approved, head, completed_job=completed_job, fresh_cuda=fresh_cuda)
+        candidate = c.measured_row(native, guard, pool, adapter, hw, backend, count, approved, head, completed_job=completed_job,
+                                   fresh_cuda=fresh_cuda, artifact=artifact)
     except c.IncompleteWddmSamples:
         return {"accepted": False, "telemetry_failure": "incomplete_wddm_samples"}
     return {"accepted": True, "candidate_row_pending_physical_review": candidate}
@@ -283,7 +294,7 @@ def select_card(backend, work, **selector):
     return payload["cudaDeviceUuid"], record
 
 
-def run_count(binary, root, out, build_env, snapshot, count, expected_device, approved, adapter, claim, require_job,
+def run_count(binary, root, out, build_env, snapshot, count, expected_device, approved, adapter, claim, fresh_cuda,
               deadline):
     """Render one count in a fresh supervised child under its held claim."""
     backend = "mlx" if approved.backend == "darwin-mlx" else "candle-cuda"
@@ -301,7 +312,7 @@ def run_count(binary, root, out, build_env, snapshot, count, expected_device, ap
         last_child_start=deadline - 2430,
         arguments=["--exact", c.FQN, "--ignored", "--nocapture", "--test-threads=1"],
         capture_cuda_basis=backend == "candle-cuda", dedicated_adapter=adapter,
-        observer=Observer, completion_claim=claim if require_job else None,
+        observer=Observer, completion_claim=claim if fresh_cuda else None,
         admission_estimate=c.admission_estimate(backend),
     )
     native = json.loads(evidence.owned_file(out, "native.json", c.MIB).read_bytes())
@@ -322,7 +333,6 @@ def execute(args, contract):
     work.mkdir()
     phases = [f"count-{n}" for n in contract["counts"]]
     fresh_cuda = "cuda_completion" in contract
-    require_job = fresh_cuda or contract["request"].get("continuation") == c.CONTINUATION
     receipt = {
         "contract": contract,
         "request": contract["request"],
@@ -345,7 +355,7 @@ def execute(args, contract):
     def bind(payload):
         """The policy, hardware, adapter and native identity of the card the campaign runs on."""
         bound = tier1.read_policy(work, "policy.json", payload)
-        found = receipt["hardware"] = paired.hardware(backend, bound, pci_bus=bound.cuda_device_uuid == c.GPU0 or card_free)
+        found = receipt["hardware"] = paired.hardware(backend, bound, pci_bus=bound.cuda_device_uuid == c.GPU0 or fresh_cuda)
         dedicated = receipt["adapter"] = tier1.cuda_adapter(bound) if backend == "candle-cuda" else None
         # The runs-on labels choose the Mac; RUNNER_NAME is recorded provenance only.
         if backend == "mlx" and found["chip"] != "Apple M5 Max":
@@ -353,7 +363,7 @@ def execute(args, contract):
         if backend == "candle-cuda":
             c.validate_cuda_hardware(found, bound.cuda_device_uuid)
         identity = (c.cuda_identity(found, dedicated, bound.cuda_device_uuid)
-                    if bound.cuda_device_uuid == c.GPU0 or card_free else None)
+                    if bound.cuda_device_uuid == c.GPU0 or fresh_cuda else None)
         return bound, found, dedicated, identity
 
     try:
@@ -362,7 +372,7 @@ def execute(args, contract):
             "snapshots"
         ][c.SLOT]
         snapshot = Path(os.environ[c.SLOT])
-        c.validate_stage(stage, snapshot)
+        c.validate_stage(stage, snapshot, backend)
         receipt["stage"] = stage
         # The build never touches a GPU; a card-free campaign builds before choosing its card so
         # the selection and the first claim share one admission window.
@@ -405,19 +415,19 @@ def execute(args, contract):
                 claim_policy=claim_policy, rebind=rebind, record=receipt, estimate=CARD_ESTIMATE,
                 constraints=(lambda payload: c.cuda_constraints(payload["cudaDeviceUuid"]))
                 if backend == "candle-cuda" else None,
-                original_deadline_monotonic=deadline, require_owned_completion=require_job,
+                original_deadline_monotonic=deadline, require_owned_completion=fresh_cuda,
             ) as claim:
                 approved, hw, adapter = bound["approved"], bound["hw"], bound["adapter"]
                 record["claim"] = claim
                 native, stdout, guard, pool = run_count(
                     binary, root, work / name, build_env, snapshot, count, bound["expected_device"],
-                    approved, adapter, claim, require_job, deadline)
+                    approved, adapter, claim, fresh_cuda, deadline)
                 record["native"] = native
                 record["body"] = proof.verify_execution(contract["case"], stdout)
             require_release(claim, backend, hw, approved, fresh=fresh_cuda, card_free=card_free)
             record.update(measured_outcome(
                 native, guard, pool, adapter, hw, backend, count, approved, contract["head"],
-                completed_job=(claim, "owned-job-completion") if require_job else None, fresh_cuda=fresh_cuda,
+                completed_job=(claim, "owned-job-completion") if fresh_cuda else None, fresh_cuda=fresh_cuda,
                 card_free=card_free,
             ))
         receipt["accepted"] = all(record["accepted"] for record in receipt["counts"].values())
@@ -510,7 +520,6 @@ def verify(args, contract):
     with TemporaryDirectory() as d:
         approved = tier1.read_policy(Path(d), "policy.json", executed)
     fresh_cuda = "cuda_completion" in contract
-    require_job = fresh_cuda or contract["request"].get("continuation") == c.CONTINUATION
     for count in attempted:
         record = records[str(count)]
         if type(record["accepted"]) is not bool:
@@ -537,7 +546,7 @@ def verify(args, contract):
         actual = measured_outcome(
             record["native"], guard, pool, receipt["adapter"], receipt["hardware"],
             backend, count, approved, contract["head"], completed_job=(record["claim"], "owned-job-completion")
-            if require_job else None, fresh_cuda=fresh_cuda, card_free="cuda_card_selection" in contract,
+            if fresh_cuda else None, fresh_cuda=fresh_cuda, card_free="cuda_card_selection" in contract,
         )
         stored = {key: record[key] for key in (
             "accepted", "telemetry_failure", "candidate_row_pending_physical_review"

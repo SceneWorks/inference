@@ -995,7 +995,9 @@ impl Flux1DevControl {
                 &req.cancel,
             )?;
             // Finish the queued encoder and control-latent kernels inside Conditioning.
-            self.device.synchronize()?;
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            )?;
             Ok::<_, CandleError>((t5, clip, heavy, control_latent))
         })?;
 

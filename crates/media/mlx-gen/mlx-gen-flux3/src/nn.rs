@@ -14,9 +14,10 @@
 //! * every other elementwise op follows ordinary type promotion, exactly as torch does.
 
 use mlx_gen::adapters::AdaptableLinear;
+use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
-use mlx_rs::fast::{layer_norm, rms_norm, scaled_dot_product_attention};
+use mlx_rs::fast::rms_norm;
 use mlx_rs::ops::concatenate_axis;
 use mlx_rs::{Array, Dtype};
 
@@ -177,12 +178,7 @@ impl Linear {
 /// `F.layer_norm(x, (dim,), eps)` without affine parameters, computed and returned in **f32**
 /// (autocast's policy for `layer_norm`).
 pub fn layer_norm_f32(x: &Array) -> Result<Array> {
-    Ok(layer_norm(
-        &x.as_dtype(Dtype::Float32)?,
-        None,
-        None,
-        LN_EPS,
-    )?)
+    mlx_gen::norm::layer_norm_no_affine(&x.as_dtype(Dtype::Float32)?, LN_EPS)
 }
 
 /// `layernorm_modulation(x, scale, shift) = (1 + scale) · layer_norm(x) + shift`. The `1` is
@@ -248,7 +244,7 @@ pub fn packed_attention(
             };
             (slice(&q)?, slice(&k)?, slice(&v)?)
         };
-        let o = scaled_dot_product_attention(&q, &k, &v, scale, None, None)?;
+        let o = AttentionOp::attend_bhsd(&q, &k, &v, scale, AttnMask::None, AttnPolicy::dense())?;
         Ok(o.transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[end - start, h * d])?)
     };
@@ -312,10 +308,16 @@ pub fn packed_attention_pag(
             let q_suffix = slice(&q, img_end, end)?;
             let k_sample = slice(&k, start, end)?;
             let v_sample = slice(&v, start, end)?;
-            let out_suffix =
-                scaled_dot_product_attention(&q_suffix, &k_sample, &v_sample, scale, None, None)?
-                    .transpose_axes(&[0, 2, 1, 3])?
-                    .reshape(&[end - img_end, h * d])?;
+            let out_suffix = AttentionOp::attend_bhsd(
+                &q_suffix,
+                &k_sample,
+                &v_sample,
+                scale,
+                AttnMask::None,
+                AttnPolicy::dense(),
+            )?
+            .transpose_axes(&[0, 2, 1, 3])?
+            .reshape(&[end - img_end, h * d])?;
             chunks.push(concatenate_axis(&[&out_img, &out_suffix], 0)?);
         } else {
             chunks.push(out_img);

@@ -894,7 +894,9 @@ impl PulidFlux {
                 on_progress,
             )?;
             let pid_decoder = self.pid_decoder_for(req)?;
-            self.device.synchronize()?;
+            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+            )?;
             Ok::<_, CandleError>((pulid_ca, t5_emb, clip_emb, pid_decoder))
         })?;
         let heavy = self.backbone.load_heavy(&req.cancel)?;
@@ -1110,7 +1112,7 @@ mod tests {
             .find("encode_text_with_memory_and_progress(")
             .unwrap();
         let pid = closure.find("self.pid_decoder_for(req)?").unwrap();
-        let sync = closure.find("self.device.synchronize()?;").unwrap();
+        let sync = closure.find("ExecPolicy::synchronize(").unwrap();
         assert!(identity < sync && text < sync && pid < sync);
         let between = &render
             [render.find(end).unwrap()..render.find("run.images_with_denoise_phases(").unwrap()];

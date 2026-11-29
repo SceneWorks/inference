@@ -7,7 +7,10 @@ mod device_gate;
 pub mod metal;
 use crate::denoise::PackedLayout;
 use contract::{Budget, Bundle, Layout, Plan, TileShape, TILE};
-use mlx_gen::attention::{sdpa_bounded_bhsd, slice_axis, BoundedAttention};
+use mlx_gen::attention::{
+    sdpa_bounded_bhsd, slice_axis, AttentionOp, AttnMask, AttnPolicy, AttnSparseMode,
+    BoundedAttention,
+};
 use mlx_gen::gen_core::{VedaBudget, VedaExecutionReport, VedaRequest};
 use mlx_gen::{Error, Result};
 use mlx_rs::{
@@ -314,7 +317,10 @@ impl VedaRuntime {
             }
         }
     }
-    pub fn attention(
+    /// Attempt sparse Veda execution for `(layer, step)`. Returns `Ok(Some(out))` on sparse hit,
+    /// or `Ok(None)` when dense fallback should run (already failed, full-attention layer/step, or
+    /// sparse execution error with latched fallback + dense counters recorded).
+    pub(crate) fn try_sparse(
         &self,
         layer: usize,
         step: usize,
@@ -322,21 +328,14 @@ impl VedaRuntime {
         k: &Array,
         v: &Array,
         bounded: BoundedAttention<'_>,
-    ) -> Result<Array> {
+    ) -> Result<Option<Array>> {
         #[cfg(test)]
         self.calls
             .borrow_mut()
             .push((layer, step, self.request.clone()));
         if *self.failed.borrow() || self.request.full_attention(layer, step) {
             self.record_dense(q);
-            return sdpa_bounded_bhsd(
-                q,
-                k,
-                v,
-                1.0 / (self.bundle.dim as f32).sqrt(),
-                None,
-                bounded,
-            );
+            return Ok(None);
         }
         let result = self.execute(layer, q, k, v, bounded);
         match result {
@@ -345,7 +344,7 @@ impl VedaRuntime {
                 let mut report = self.report.borrow_mut();
                 report.sparse_calls += 1;
                 report.kernel = Some(kernel.into());
-                Ok(out)
+                Ok(Some(out))
             }
             Err(e) => {
                 *self.failed.borrow_mut() = true;
@@ -355,16 +354,33 @@ impl VedaRuntime {
                 ));
                 drop(r);
                 self.record_dense(q);
-                sdpa_bounded_bhsd(
-                    q,
-                    k,
-                    v,
-                    1.0 / (self.bundle.dim as f32).sqrt(),
-                    None,
-                    bounded,
-                )
+                Ok(None)
             }
         }
+    }
+
+    pub fn attention(
+        &self,
+        layer: usize,
+        step: usize,
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        bounded: BoundedAttention<'_>,
+    ) -> Result<Array> {
+        let policy = AttnPolicy::dense()
+            .with_plan(bounded.plan)
+            .with_chunk_axis(bounded.axis)
+            .with_sparse(AttnSparseMode::Veda);
+        AttentionOp::attend_sparse(
+            q,
+            k,
+            v,
+            1.0 / (self.bundle.dim as f32).sqrt(),
+            AttnMask::None,
+            policy,
+            |q, k, v, _scale| self.try_sparse(layer, step, q, k, v, bounded),
+        )
     }
     fn record_dense(&self, q: &Array) {
         let mut r = self.report.borrow_mut();
@@ -396,7 +412,7 @@ impl VedaRuntime {
                     None,
                 )
             };
-            mlx_rs::transforms::eval(std::iter::once(&values).chain(scales.iter()))?;
+            mlx_gen::exec_policy::materialize_all(std::iter::once(&values).chain(scales.iter()))?;
             Ok(metal::HeadwiseWeights { values, scales })
         };
         let pair = (upload(true)?, upload(false)?);
@@ -602,7 +618,7 @@ impl VedaRuntime {
                         }
                     });
                     // Materialize each shape's output before the next shape's scorer graph (E8).
-                    mlx_rs::transforms::eval([acc.as_ref().unwrap()])?;
+                    mlx_gen::exec_policy::materialize(acc.as_ref().unwrap())?;
                     #[cfg(test)]
                     {
                         at.set(lap("attend", at.get()));
@@ -624,7 +640,7 @@ impl VedaRuntime {
                         bytes,
                         &bound.chunks[shape],
                     )?;
-                    mlx_rs::transforms::eval([&out])?;
+                    mlx_gen::exec_policy::materialize(&out)?;
                     pieces.push(out);
                     head_order.extend(group);
                 }
@@ -641,7 +657,7 @@ impl VedaRuntime {
             }
         };
         let out = out.reshape(&[1, heads as i32, seq as i32, dim as i32])?;
-        mlx_rs::transforms::eval([&out])?;
+        mlx_gen::exec_policy::materialize(&out)?;
         ensure_finite(&out)?;
         let mut report = self.report.borrow_mut();
         report.selected_token_pairs += pairs;
@@ -800,7 +816,7 @@ fn host_scores(
         let a = tile(a, heads, layout, bundle.dim)?
             .as_dtype(Dtype::Float32)?
             .reshape(&[-1])?;
-        mlx_rs::transforms::eval([&a])?;
+        mlx_gen::exec_policy::materialize(&a)?;
         Ok(contract::pool_video_tiles(
             a.as_slice::<f32>(),
             layout,
@@ -901,7 +917,7 @@ fn gather_attention(
             BoundedAttention::UNBOUNDED,
         )?
         .reshape(&[h as i32, (rows * TILE) as i32, dim as i32])?;
-        mlx_rs::transforms::eval([&out])?;
+        mlx_gen::exec_policy::materialize(&out)?;
         outputs.push(out);
     }
     // Globals never join sparse video query batches.
@@ -928,14 +944,14 @@ fn gather_attention(
                 BoundedAttention::UNBOUNDED,
             )?
             .reshape(&[h as i32, (rows * TILE) as i32, dim as i32])?;
-            mlx_rs::transforms::eval([&out])?;
+            mlx_gen::exec_policy::materialize(&out)?;
             outputs.push(out);
         }
     }
     let refs: Vec<&Array> = outputs.iter().collect();
     let tiled = concatenate_axis(&refs, 1)?;
     let out = tiled.take_axis(Array::from_slice(&l.inverse, &[l.seq as i32]), 1)?;
-    mlx_rs::transforms::eval([&out])?;
+    mlx_gen::exec_policy::materialize(&out)?;
     let scratch = reservation.attention_bytes + (l.perm.len() * dim * h) as u64 * bytes * 2;
     Ok((out, scratch))
 }
@@ -1020,7 +1036,7 @@ pub fn device_self_test() -> Result<()> {
     // MLX attention kernel with the sparse path under test.
     let host = |a: &Array| -> Result<Vec<f32>> {
         let a = a.as_dtype(Dtype::Float32)?.reshape(&[-1])?;
-        mlx_rs::transforms::eval([&a])?;
+        mlx_gen::exec_policy::materialize(&a)?;
         Ok(a.as_slice::<f32>().to_vec())
     };
     let reference = host_masked_attention(

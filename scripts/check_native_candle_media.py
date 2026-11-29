@@ -10,7 +10,6 @@ from native_projection_llm_audio import _production
 ROUTES = {
     "anima": ("loader:mmap_var_builder(", "vae:remap_file_var_builder(", "nn:Linear::from_var_builder("),
     "bernini": ("components:component_vb(", "nn:Linear::from_var_builder(", "vision:native_linear_weight_flattened("),
-    "boogu": ("pipeline:Weights::from_dir(", "loader:st.linear("),
     "chroma": ("pipeline:load_sorted_mmap(", "quant:Self::linear_detect_gs("),
     "clip": ("lib:mmap_var_builder(", "lib:w.linear("),
     "depth": ("common:candle_gen::Weights::from_files(", "common:w.0.native_linear("),
@@ -24,9 +23,7 @@ ROUTES = {
     "joycaption": ("lib:candle_llm::text_registry(", "lib:.load_for_model_with("),
     "kolors": ("pipeline:mmap_var_builder(", "chatglm3:QLinear::linear_detect_gs("),
     "krea": ("loader:LogicalWeightReader", "loader:.native_projection(", "control_provider:Weights::from_file("),
-    "lens": ("text_encoder:mmap_var_builder(", "quant:AdaptLinear as QLinear"),
     "ltx": ("tier:mmap_var_builder_with_geometry(", "quant:.native_linear_weight("),
-    "mage": ("transformer:Weights::from_dir(", "transformer:linear(weights, base, bias)"),
     "minimax_h3": ("dit/model:Weights::from_files_native_int8(", "quant:w.native_linear_shaped(", "dit/heads:w.native_linear_shaped("),
     "mochi": ("transformer:mmap_var_builder(", "nn:linear_b("),
     "moss_image": ("loader:from_authenticated_buffers(", "transformer:w.linear("),
@@ -46,7 +43,7 @@ ROUTES = {
     "wan": ("text_encode:mmap_var_builder(", "quant:AdaptLinear as QLinear"),
     "z_image": (
         "comfyui:remap_file_var_builder(",
-        "dit:Execution::Inference => AdaptLinear::linear_detect(",
+        "dit:OpMode::Fused => AdaptLinear::linear_detect(",
         "text_encoder:Self::Dense => QLinear::linear_no_bias(",
         "text_encoder:Self::DetectPacked => QLinear::linear_detect(",
     ),

@@ -164,7 +164,7 @@ impl KreaTextEncoder {
     /// features at those positions for the first `deepstack.len()` layers, and (c) uses interleaved
     /// MRoPE (the image block carries its 2-D merged grid position; text stays sequential). Returns the
     /// same stacked `[b, s - prefix_tokens, num_select, hidden]` the DiT `TextFusionTransformer` consumes.
-    /// `image_embeds` / `deepstack` come from [`mlx_gen_boogu::VisionTower::forward`]; `grid_thw` is that
+    /// `image_embeds` / `deepstack` come from [`mlx_gen::qwen3_vl::VisionTower::forward`]; `grid_thw` is that
     /// image's `[t, h, w]` patch grid.
     ///
     /// NB `prefix_tokens` is the text-to-image template's system-prefix length; the edit template's

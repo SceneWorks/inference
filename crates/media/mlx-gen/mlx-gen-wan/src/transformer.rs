@@ -26,14 +26,17 @@
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear, Adapter, DiffPatchPart};
 use mlx_gen::array::scalar;
-use mlx_gen::attention::{AttentionBudget, AttentionPlan};
+use mlx_gen::attention::{AttentionBudget, AttentionOp, AttentionPlan, AttnMask, AttnPolicy};
+use mlx_gen::exec_policy::MlxExecPolicy;
+use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::nn::silu;
+use mlx_gen::timestep::{timestep_sincos_with_spec, SinusoidSpec};
 use mlx_gen::train::lora::LoraParams;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 use mlx_rs::error::{Exception, Result as MlxResult};
-use mlx_rs::fast::{layer_norm, rms_norm, scaled_dot_product_attention};
-use mlx_rs::ops::{add, broadcast_to, concatenate_axis, cos, multiply, sin, split};
+use mlx_rs::fast::{layer_norm, rms_norm};
+use mlx_rs::ops::{add, broadcast_to, concatenate_axis, multiply, split};
 use mlx_rs::transforms::checkpoint;
 use mlx_rs::{Array, Dtype};
 
@@ -534,21 +537,19 @@ impl SelfAttention {
         };
 
         let out = match packed_attention {
-            Some((backend, layer)) => match backend.attend(layer, &q, &k, &v, mask, self.scale)? {
-                Some(out) => out,
-                None => match mask {
-                    Some(m) => {
-                        scaled_dot_product_attention(&q, &k_read, &v_read, self.scale, m, None)?
-                    }
-                    None => {
-                        scaled_dot_product_attention(&q, &k_read, &v_read, self.scale, None, None)?
-                    }
-                },
-            },
-            None => match mask {
-                Some(m) => scaled_dot_product_attention(&q, &k_read, &v_read, self.scale, m, None)?,
-                None => scaled_dot_product_attention(&q, &k_read, &v_read, self.scale, None, None)?,
-            },
+            Some((backend, layer)) => backend.attend(layer, &q, &k, &v, mask, self.scale)?,
+            None => None,
+        };
+        let out = match out {
+            Some(out) => out,
+            None => AttentionOp::attend_bhsd(
+                &q,
+                &k_read,
+                &v_read,
+                self.scale,
+                mask.map_or(AttnMask::None, AttnMask::Additive),
+                AttnPolicy::dense(),
+            )?,
         };
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, s, n * d])?;
         Ok((self.o.forward(&out)?, k, v))
@@ -578,30 +579,19 @@ fn sdpa_maybe_checkpoint(
     budget: AttentionBudget,
 ) -> Result<Array> {
     if !ckpt {
-        if budget.is_unbounded() {
-            return Ok(scaled_dot_product_attention(q, k, v, scale, None, None)?);
-        }
         // Ladder rung 3 (sc-15528). On MLX the saving is NOT a bounded score tensor — `fast::sdpa` is
         // a fused Metal kernel that already streams them — it is the per-chunk `eval` cutting the lazy
         // graph. See `mlx_gen::attention`'s module docs, and do not carry the Candle figure across.
-        return mlx_gen::attention::sdpa_budgeted_bhsd(
+        return AttentionOp::attend_bhsd(
             q,
             k,
             v,
             scale,
-            None,
-            AttentionPlan::budgeted(budget),
+            AttnMask::None,
+            AttnPolicy::dense().with_plan(AttentionPlan::budgeted(budget)),
         );
     }
-    let mut seg = checkpoint(move |inp: &[Array]| -> MlxResult<Vec<Array>> {
-        Ok(vec![scaled_dot_product_attention(
-            &inp[0], &inp[1], &inp[2], scale, None, None,
-        )?])
-    });
-    seg(&[q.clone(), k.clone(), v.clone()])?
-        .into_iter()
-        .next()
-        .ok_or_else(|| Error::Msg("wan: checkpoint SDPA produced no output".into()))
+    AttentionOp::attend_checkpointed(q, k, v, scale, AttnMask::None, true)
 }
 
 /// SC-20686 operation name of one Wan cross-attention read over its cached text K/V (Metal lane).
@@ -1037,7 +1027,6 @@ pub struct WanTransformer {
     head_modulation: Array, // [1, 2, dim]
     head: AdaptableLinear,
     rope: RopeTable,
-    inv_freq: Array, // [freq_dim/2] f32, for the sinusoidal time embedding
     cfg: WanModelConfig,
 }
 
@@ -1178,10 +1167,6 @@ impl WanTransformer {
     /// [`from_weights`](Self::from_weights) and [`from_weights_deferred`](Self::from_weights_deferred)
     /// share, so the two shapes cannot drift on the embeddings, the head or the RoPE table.
     fn from_weights_without_blocks(w: &Weights, cfg: &WanModelConfig) -> Result<Self> {
-        let half = cfg.freq_dim / 2;
-        let inv: Vec<f32> = (0..half)
-            .map(|j| (10000.0_f64.powf(-(j as f64) / half as f64)) as f32)
-            .collect();
         // The patch/text/time embeddings, time_projection, and head are NOT in the reference's
         // `_quantize_predicate` (precision-sensitive) → always dense, even in a pre-quantized snapshot
         // (they carry no `.scales`), so `None`. Only the per-block attn/FFN Linears consume packed
@@ -1198,7 +1183,6 @@ impl WanTransformer {
             head_modulation: f32(w.require("head.modulation")?)?,
             head: load_linear(w, "head.head", None)?,
             rope: RopeTable::new(cfg.dim / cfg.num_heads),
-            inv_freq: Array::from_slice(&inv, &[half as i32]),
             cfg: cfg.clone(),
         })
     }
@@ -1228,7 +1212,7 @@ impl WanTransformer {
             block.push_quant_arrays(&mut arrays);
         }
         if !arrays.is_empty() {
-            mlx_rs::transforms::eval(arrays)?;
+            MlxExecPolicy::new().materialize_all(arrays)?;
         }
         Ok(())
     }
@@ -1337,7 +1321,7 @@ impl WanTransformer {
                 // LOAD-BEARING: MLX is lazy, so the carried activation is an unevaluated graph node
                 // still referencing the window's weights. Dropping before forcing evaluation frees
                 // NOTHING — silently, with correct output either way.
-                mlx_rs::transforms::eval([x])?;
+                MlxExecPolicy::new().materialize(x)?;
                 Ok(())
             },
         )?;
@@ -1480,9 +1464,9 @@ impl WanTransformer {
 
     /// Sinusoidal time embedding `e` `[1, dim]` (f32) + the 6-vector modulation `e0` `[1,1,6,dim]`.
     fn time_embed(&self, t: f32) -> Result<(Array, Array)> {
-        let pos = Array::from_slice(&[t], &[1, 1]); // [1, 1]
-        let sinusoid = multiply(&pos, &self.inv_freq)?; // [1, half] f32
-        let sin_emb = concatenate_axis(&[&cos(&sinusoid)?, &sin(&sinusoid)?], 1)?; // [1, freq_dim]
+        let pos = Array::from_slice(&[t], &[1]);
+        let sin_emb =
+            timestep_sincos_with_spec(&pos, self.cfg.freq_dim, &SinusoidSpec::host_f64_freqs())?; // [1, freq_dim]
         let e = self
             .time_embedding_1
             .forward(&silu(&self.time_embedding_0.forward(&sin_emb)?)?)?; // [1, dim] f32
@@ -1499,9 +1483,10 @@ impl WanTransformer {
     /// branch (`sinusoidal_embedding_1d` over the `[1,L]` positions, then the same time MLP/projection).
     fn time_embed_tokens(&self, t_tokens: &Array) -> Result<(Array, Array)> {
         let l = t_tokens.shape()[1];
-        let pos = t_tokens.reshape(&[1, l, 1])?; // [1, L, 1]
-        let sinusoid = multiply(&pos, &self.inv_freq)?; // [1, L, half] f32
-        let sin_emb = concatenate_axis(&[&cos(&sinusoid)?, &sin(&sinusoid)?], 2)?; // [1, L, freq_dim]
+        let pos = t_tokens.reshape(&[l])?; // [L]
+        let sin_emb =
+            timestep_sincos_with_spec(&pos, self.cfg.freq_dim, &SinusoidSpec::host_f64_freqs())?
+                .reshape(&[1, l, self.cfg.freq_dim as i32])?; // [1, L, freq_dim]
         let e = self
             .time_embedding_1
             .forward(&silu(&self.time_embedding_0.forward(&sin_emb)?)?)?; // [1, L, dim] f32

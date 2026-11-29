@@ -359,9 +359,11 @@ impl ZImage {
                 let Some((cap, neg_cap)) = encoded else {
                     return Ok(());
                 };
+                use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+                let policy = mlx_gen::exec_policy::MlxExecPolicy::new();
                 match neg_cap {
-                    Some(neg) => mlx_rs::transforms::eval([cap, neg])?,
-                    None => mlx_rs::transforms::eval([cap])?,
+                    Some(neg) => policy.materialize_all([cap, neg])?,
+                    None => policy.materialize(cap)?,
                 }
                 Ok(())
             },
@@ -426,7 +428,10 @@ impl ZImage {
                 Ok((latents, pid_decoder, actual_steps))
             },
             // Materialize the latents so the DiT is no longer held via the lazy graph, then it is shed.
-            |mid| Ok(mlx_rs::transforms::eval(mid.0.iter())?),
+            |mid| {
+                use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+                mlx_gen::exec_policy::MlxExecPolicy::new().materialize_all(mid.0.iter())
+            },
             // ── Phase C (decode): light (VAE) view + latents → images. Tiled under `Sequential`.
             |view, (latents, pid_decoder, actual_steps), on_progress| {
                 let report = run.decode_phase(|| -> Result<_> {

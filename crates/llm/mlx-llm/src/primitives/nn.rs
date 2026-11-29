@@ -47,45 +47,31 @@ pub fn linear(x: &Array, weight: &Array, bias: Option<&Array>) -> Result<Array> 
     }
 }
 
-/// RMSNorm via MLX's fused kernel: `x / rms(x) * weight`.
+/// RMSNorm via MLX's fused kernel: `x / rms(x) * weight` (delegated to [`mlx_layers::norm::rms_norm`]).
 pub fn rms_norm(x: &Array, weight: &Array, eps: f32) -> Result<Array> {
-    let x_shape = x.shape();
-    let weight_shape = weight.shape();
-    let x_width = x_shape.last().copied().unwrap_or_default();
-    if weight_shape.len() != 1 || weight_shape[0] != x_width {
-        return Err(crate::error::Error::Msg(format!(
-            "rms_norm width mismatch: activation shape {x_shape:?}, weight shape {weight_shape:?}"
-        )));
-    }
-    Ok(mlx_rs::fast::rms_norm(x, weight, eps)?)
+    Ok(mlx_layers::norm::rms_norm(x, weight, eps)?)
 }
 
-/// **Scale-free** RMSNorm: `x / rms(x)`, with no learned weight — Gemma 4's value norm
-/// (`Gemma4UnifiedRMSNorm(..., with_scale=False)`), which normalizes the value heads without a
-/// parameter of its own.
-///
-/// Implemented as [`rms_norm`] against an all-ones weight so it goes through the identical fused
-/// reduction as the scaled norms in the same block (same kernel, same accumulation order) rather
-/// than a separately-rounded hand-rolled mean.
+/// **Scale-free** RMSNorm: `x / rms(x)`, with no learned weight (delegated to
+/// [`mlx_layers::norm::rms_norm_unscaled`]).
 pub fn rms_norm_unscaled(x: &Array, eps: f32) -> Result<Array> {
-    let width = *x.shape().last().unwrap_or(&1);
-    let ones = mlx_rs::ops::ones_dtype(&[width], x.dtype())?;
-    rms_norm(x, &ones, eps)
+    Ok(mlx_layers::norm::rms_norm_unscaled(x, eps)?)
 }
 
-/// LayerNorm via MLX's fused kernel (optional affine weight/bias).
+/// LayerNorm via MLX's fused kernel (optional affine weight/bias; delegated to
+/// [`mlx_layers::norm::layer_norm`]).
 pub fn layer_norm(
     x: &Array,
     weight: Option<&Array>,
     bias: Option<&Array>,
     eps: f32,
 ) -> Result<Array> {
-    Ok(mlx_rs::fast::layer_norm(x, weight, bias, eps)?)
+    Ok(mlx_layers::norm::layer_norm(x, weight, bias, eps)?)
 }
 
-/// SiLU / swish activation.
+/// SiLU / swish activation (delegated to [`mlx_layers::mlp::silu`]).
 pub fn silu(x: &Array) -> Result<Array> {
-    Ok(mlx_rs::nn::silu(x)?)
+    Ok(mlx_layers::mlp::silu(x)?)
 }
 
 /// Exact (erf) GELU — the LLaVA projector variant.
@@ -99,22 +85,14 @@ pub fn gelu(x: &Array) -> Result<Array> {
 /// [`ActivationRole`]: crate::primitives::activation::ActivationRole
 pub use crate::primitives::activation::gelu_tanh;
 
-/// Logit soft-cap `cap · tanh(x / cap)` (Gemma-2 caps attention scores and final logits). A no-op as
-/// `cap → ∞`; it squashes extremes toward `±cap` while staying ~linear near 0. Dtype-preserving (the
-/// scalars are cast to `x`'s dtype), so the caller controls precision — pass f32 where it matters.
+/// Logit soft-cap `cap · tanh(x / cap)` (delegated to [`mlx_layers::mlp::soft_cap`]).
 pub fn soft_cap(x: &Array, cap: f32) -> Result<Array> {
-    use mlx_rs::ops::{multiply, tanh};
-    let inv = Array::from_f32(1.0 / cap).as_dtype(x.dtype())?;
-    let c = Array::from_f32(cap).as_dtype(x.dtype())?;
-    let capped = tanh(&multiply(x, &inv)?)?;
-    Ok(multiply(&capped, &c)?)
+    Ok(mlx_layers::mlp::soft_cap(x, cap)?)
 }
 
 /// SwiGLU MLP block: `down( silu(gate(x)) * up(x) )`. All weights `[out, in]`, bias-free.
 pub fn swiglu(x: &Array, gate_w: &Array, up_w: &Array, down_w: &Array) -> Result<Array> {
-    let gate = silu(&linear(x, gate_w, None)?)?;
-    let up = linear(x, up_w, None)?;
-    let gated = mlx_rs::ops::multiply(&gate, &up)?;
+    let gated = mlx_layers::mlp::swiglu(&linear(x, gate_w, None)?, &linear(x, up_w, None)?)?;
     linear(&gated, down_w, None)
 }
 

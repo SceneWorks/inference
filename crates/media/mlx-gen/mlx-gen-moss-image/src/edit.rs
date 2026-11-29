@@ -334,7 +334,7 @@ pub(crate) fn encode_references(
 fn reference_latent(vae: &Flux2Vae, image: &Array, cancel: &CancelFlag) -> Result<Array> {
     check(cancel)?;
     let mean = vae.encode_mean_precise(image)?;
-    mlx_rs::transforms::eval([&mean])?;
+    mlx_gen::exec_policy::materialize(&mean)?;
     check(cancel)?;
     let s = mean.shape();
     let packed = mean
@@ -343,7 +343,7 @@ fn reference_latent(vae: &Flux2Vae, image: &Array, cancel: &CancelFlag) -> Resul
         .transpose_axes(&[0, 1, 3, 5, 2, 4])?
         .reshape(&[1, 4 * s[3], s[1] / 2, s[2] / 2])?;
     let latent = vae.bn_normalize_nchw(&packed)?;
-    mlx_rs::transforms::eval([&latent])?;
+    mlx_gen::exec_policy::materialize(&latent)?;
     check(cancel)?;
     Ok(latent)
 }
@@ -575,7 +575,7 @@ impl EditSampling<'_> {
                     pag_scale,
                     next_sigma - sigma,
                 )?;
-                mlx_rs::transforms::eval([&next])?;
+                mlx_gen::exec_policy::materialize(&next)?;
                 #[cfg(test)]
                 SAMPLING_TRACE.with(|trace| {
                     if let Some(trace) = trace.borrow_mut().as_mut() {
