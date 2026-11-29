@@ -1044,6 +1044,7 @@ fn apply_lora_canonical(
     host: &mut impl AdaptableHost,
     w: &Weights,
     scale: f32,
+    pass_scales: Option<&[f32]>,
     router: &CanonicalAdapterRouter,
     fold_into_dense: bool,
 ) -> Result<ApplyReport> {
@@ -1165,7 +1166,11 @@ fn apply_lora_canonical(
                         let a = down2.t();
                         let mut b = up2.t();
                         b = b.multiply(Array::from_slice(&[alpha / rank], &[1]))?;
-                        linear.push(Adapter::Lora { a, b, scale });
+                        if let Some(ps) = pass_scales.filter(|ps| !ps.is_empty()) {
+                            linear.push_lora_per_pass(a, b, ps.to_vec());
+                        } else {
+                            linear.push(Adapter::Lora { a, b, scale });
+                        }
                     }
                     report.applied += 1;
                     continue;
@@ -1206,7 +1211,11 @@ fn apply_lora_canonical(
                 let rank = cfg_rank.unwrap_or(factor_rank_i32 as f32);
                 b = b.multiply(Array::from_slice(&[alpha / rank], &[1]))?;
             }
-            linear.push(Adapter::Lora { a, b, scale });
+            if let Some(ps) = pass_scales.filter(|ps| !ps.is_empty()) {
+                linear.push_lora_per_pass(a, b, ps.to_vec());
+            } else {
+                linear.push(Adapter::Lora { a, b, scale });
+            }
         }
         report.applied += 1;
     }
@@ -1661,7 +1670,15 @@ pub fn apply_adapters_with_policy(
                     )
                     .into());
                 }
-                let mut rep = apply_lora_canonical(host, &w, step.scale, &router, fold_into_dense)?;
+                let pass_scales = spec.pass_scales.as_deref().filter(|ps| !ps.is_empty());
+                let mut rep = apply_lora_canonical(
+                    host,
+                    &w,
+                    step.scale,
+                    pass_scales,
+                    &router,
+                    fold_into_dense,
+                )?;
                 if keys_contain_diff_patch(w.keys()) {
                     let diff = fold_diff_patch_adapters(host, std::slice::from_ref(spec))?;
                     rep.applied += diff.folded + diff.disabled;

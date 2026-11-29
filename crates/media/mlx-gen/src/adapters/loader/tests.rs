@@ -3737,9 +3737,36 @@ fn apply_adapters_with_policy_executes_ordered_dora_bora_and_enforces_dec13() {
         "SwitchedToResidualForRuntimeScales must install live residuals on the host"
     );
     assert_eq!(
+        h_switch.q.pass_scales_for(0),
+        Some(&[1.0f32, 0.5][..]),
+        "canonical residual install must preserve per-pass scales on AdaptableLinear"
+    );
+    assert_eq!(
         h_switch.weight_vals(),
         orig_w,
         "ForwardResidual must leave base dense weights unmutated"
+    );
+    let x = Array::from_slice(&[1.0f32, 1.0], &[1, 2]);
+    h_switch.q.set_active_pass(0);
+    let y_pass0 = h_switch.q.forward(&x).unwrap();
+    h_switch.q.set_active_pass(1);
+    let y_pass1 = h_switch.q.forward(&x).unwrap();
+    mlx_rs::transforms::eval([&y_pass0, &y_pass1]).unwrap();
+    let v0 = y_pass0.as_slice::<f32>().to_vec();
+    let v1 = y_pass1.as_slice::<f32>().to_vec();
+    assert_ne!(
+        v0, v1,
+        "distinct active passes must evaluate distinct per-pass LoRA strengths: pass0={v0:?}, pass1={v1:?}"
+    );
+    // Base W=[[1,2],[3,4]] * [1,1] = [3,7]; LoRA down=[1,-0.5], up=[2,-1] -> delta*x = [1,-0.5].
+    // Pass 0 scale=1.0 -> [4,6.5]; pass 1 scale=0.5 -> [3.5,6.75].
+    assert!(
+        (v0[0] - 4.0).abs() < 1e-4 && (v0[1] - 6.5).abs() < 1e-4,
+        "pass0={v0:?}"
+    );
+    assert!(
+        (v1[0] - 3.5).abs() < 1e-4 && (v1[1] - 6.75).abs() < 1e-4,
+        "pass1={v1:?}"
     );
 
     // 4. Discriminating mixed [LoRA_1, DoRA_2] vs [DoRA_2, LoRA_1] test: actual folded weights

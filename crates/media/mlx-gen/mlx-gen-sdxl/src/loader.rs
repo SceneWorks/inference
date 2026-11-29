@@ -278,17 +278,12 @@ pub(crate) fn resolve_weight_file(
     }
 }
 
-fn lifecycle_source_for_file(root: &Path, subdir: &str, file: &Path) -> mlx_gen::WeightsSource {
-    let dir = root.join(subdir);
-    let is_split_tier = mlx_gen::quant::packed_quant_bits(root, subdir)
-        .ok()
-        .flatten()
-        .is_some();
-    if is_split_tier {
-        mlx_gen::WeightsSource::Dir(dir)
-    } else {
-        mlx_gen::WeightsSource::File(file.to_path_buf())
-    }
+fn lifecycle_source_for_file(_root: &Path, _subdir: &str, file: &Path) -> mlx_gen::WeightsSource {
+    // Keep preflight scoped to the exact file chosen by `resolve_weight_file`: sibling `config.json`
+    // metadata is already loaded by `ComponentHeaderInventory::inspect_single_file_cancelable` when
+    // packed headers are present, so co-located variants (e.g. `model.safetensors` +
+    // `model.fp16.safetensors`) do not collide as duplicate physical tensors.
+    mlx_gen::WeightsSource::File(file.to_path_buf())
 }
 
 /// Load one CLIP text encoder from a component subdir (`text_encoder` or `text_encoder_2`) at a
@@ -962,5 +957,63 @@ mod quant_tier_tests {
             "requesting Q4 over a packed Q8 turnkey must error, got: {err}"
         );
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn preflight_selected_file_ignores_colocated_weight_variant_under_quant_marker() {
+        use mlx_gen::gen_core::weight_plan::{NoopLifecycleHooks, PlannedDtype};
+        use mlx_rs::Array;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let te_dir = tmp.path().join("text_encoder");
+        std::fs::create_dir_all(&te_dir).unwrap();
+        std::fs::write(
+            te_dir.join("config.json"),
+            br#"{"quantization": {"bits": 4, "group_size": 64}}"#,
+        )
+        .unwrap();
+
+        // Co-locate BOTH `model.safetensors` and `model.fp16.safetensors` with identical CLIP keys.
+        let tok = Array::zeros::<f32>(&[4, 4]).unwrap();
+        let ln = Array::zeros::<f32>(&[4]).unwrap();
+        for fname in ["model.safetensors", "model.fp16.safetensors"] {
+            Array::save_safetensors(
+                vec![
+                    ("text_model.embeddings.token_embedding.weight", &tok),
+                    ("text_model.final_layer_norm.weight", &ln),
+                ],
+                None,
+                te_dir.join(fname),
+            )
+            .unwrap();
+        }
+
+        let selected =
+            super::resolve_weight_file(tmp.path(), "text_encoder", "model", mlx_rs::Dtype::Float16)
+                .unwrap();
+        assert_eq!(selected, te_dir.join("model.fp16.safetensors"));
+        let source = super::lifecycle_source_for_file(tmp.path(), "text_encoder", &selected);
+        let plan = crate::weight_plan::clip_plan("text_encoder", PlannedDtype::F16);
+        let cancel = mlx_gen::CancelFlag::new();
+        let mut hooks = NoopLifecycleHooks;
+        let receipt = mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+            &plan,
+            "text_encoder",
+            &source,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| Ok(()),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |(), receipt| Ok(receipt),
+        )
+        .expect("preflight must scope to the selected file and ignore co-located variants");
+        assert_eq!(receipt.components.len(), 1);
+        assert_eq!(receipt.components[0].tensor_count, 2);
     }
 }

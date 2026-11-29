@@ -2505,4 +2505,61 @@ mod tests {
             "exact stack order must be preserved on shared linear target, order_diff={order_diff}"
         );
     }
+
+    #[test]
+    fn ordered_sdxl_stack_rejects_unmatched_lora_after_matching_dora() {
+        let dev = Device::Cpu;
+        let tmp = tempfile::tempdir().unwrap();
+        let lin_key = "down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q.weight";
+        let mut base = HashMap::new();
+        base.insert(
+            lin_key.to_string(),
+            Tensor::ones((2, 2), DType::F32, &dev).unwrap(),
+        );
+
+        let dora_path = tmp.path().join("matching_dora.safetensors");
+        let mut dora_tensors = HashMap::new();
+        dora_tensors.insert(
+            "base_model.model.unet.down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q.lora_down.weight"
+                .to_string(),
+            Tensor::zeros((1, 2), DType::F32, &dev).unwrap(),
+        );
+        dora_tensors.insert(
+            "base_model.model.unet.down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q.lora_up.weight"
+                .to_string(),
+            Tensor::zeros((2, 1), DType::F32, &dev).unwrap(),
+        );
+        dora_tensors.insert(
+            "base_model.model.unet.down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q.lora_magnitude_vector"
+                .to_string(),
+            Tensor::from_slice(&[2.0f32, 2.0], 2, &dev).unwrap(),
+        );
+        candle_core::safetensors::save(&dora_tensors, &dora_path).unwrap();
+
+        let unmatched_path = tmp.path().join("unmatched_lora.safetensors");
+        let mut unmatched_tensors = HashMap::new();
+        unmatched_tensors.insert(
+            "base_model.model.unet.nonexistent.module.to_q.lora_down.weight".to_string(),
+            Tensor::ones((1, 2), DType::F32, &dev).unwrap(),
+        );
+        unmatched_tensors.insert(
+            "base_model.model.unet.nonexistent.module.to_q.lora_up.weight".to_string(),
+            Tensor::ones((2, 1), DType::F32, &dev).unwrap(),
+        );
+        candle_core::safetensors::save(&unmatched_tensors, &unmatched_path).unwrap();
+
+        let err = merge_adapters(
+            &mut base,
+            &[
+                AdapterSpec::new(dora_path, 1.0, AdapterKind::Lora),
+                AdapterSpec::new(unmatched_path, 1.0, AdapterKind::Lora),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("adapter #2") && err.contains("matched no target modules"),
+            "ordered SDXL stack must reject an unmatched second adapter even when DoRA matched, got: {err}"
+        );
+    }
 }

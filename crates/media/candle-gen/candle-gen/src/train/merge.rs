@@ -1247,6 +1247,7 @@ pub fn merge_adapters_with_policy(
 
     for step in &plan.ordered_fold.steps {
         let spec = &specs[step.request_slot];
+        let before = report.merged;
         let af = read_adapter(&spec.path)?;
         match step.weight_kind {
             AdapterWeightKind::Dora => {
@@ -1340,6 +1341,13 @@ pub fn merge_adapters_with_policy(
             AdapterWeightKind::DiffPatch => {
                 merge_diff_patch_canonical(base, &af, step.scale, &router, &mut report)?;
             }
+        }
+        if report.merged == before {
+            return Err(CandleError::Msg(format!(
+                "{route_id}: adapter #{} `{}` matched no target modules in ordered fold",
+                step.request_slot + 1,
+                spec.path.display(),
+            )));
         }
     }
     Ok((plan, report))

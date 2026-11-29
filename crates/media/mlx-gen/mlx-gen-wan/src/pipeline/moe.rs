@@ -468,12 +468,45 @@ pub fn staged_expert_swap<E, St>(
     )
 }
 
+fn run_swap_step_with_cleanup<T>(
+    work: impl FnOnce() -> Result<T>,
+    evict: &mut impl FnMut() -> Result<()>,
+) -> Result<T> {
+    let mut original_err = None;
+    let outcome = mlx_gen::gen_core::run_with_cleanup_policy(
+        || match work() {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                let classified = match &err {
+                    Error::ProviderPoisoned(m) => {
+                        mlx_gen::gen_core::Error::ProviderPoisoned(m.clone())
+                    }
+                    Error::ProcessPoisoned(m) => {
+                        mlx_gen::gen_core::Error::ProcessPoisoned(m.clone())
+                    }
+                    _ => mlx_gen::gen_core::Error::Msg(String::new()),
+                };
+                original_err = Some(err);
+                Err(classified)
+            }
+        },
+        || {
+            let _ = evict();
+        },
+    );
+    match outcome {
+        Ok(v) => Ok(v),
+        Err(_) => Err(original_err.expect("run_swap_step_with_cleanup error preserved")),
+    }
+}
+
 /// Cancellation-aware counterpart of `staged_expert_swap` (`WGT-5`, `PIPE-15`).
 ///
 /// Polls `cancel` before and after each expert load and guarantees via
-/// [`mlx_gen::gen_core::weight_plan::SlotSwapGuard`] that any loaded expert is dropped AND
-/// `evict()` runs on cancellation or error before returning, preserving the never-co-resident
-/// invariant and leaving the pipeline clean for the next request.
+/// [`mlx_gen::gen_core::run_with_cleanup_policy`] that any loaded expert is dropped AND `evict()`
+/// runs on cancellation or request-local errors (while suppressing GPU cleanup on
+/// `ProviderPoisoned` / `ProcessPoisoned`), preserving the never-co-resident invariant and leaving
+/// the pipeline clean for the next request.
 #[allow(clippy::too_many_arguments)]
 pub fn staged_expert_swap_cancelable<E, St>(
     k: usize,
@@ -488,13 +521,7 @@ pub fn staged_expert_swap_cancelable<E, St>(
 ) -> Result<()> {
     cancel.check_or(|| Error::Canceled)?;
     if k > 0 {
-        let high = match load_high(state) {
-            Ok(expert) => expert,
-            Err(err) => {
-                let _ = evict();
-                return Err(err);
-            }
-        };
+        let high = run_swap_step_with_cleanup(|| load_high(state), &mut evict)?;
         if cancel.is_cancelled() {
             drop(high);
             let _ = evict();
@@ -504,21 +531,12 @@ pub fn staged_expert_swap_cancelable<E, St>(
         // Evict-then-load: drop the high expert (its arrays return to MLX's buffer cache) BEFORE the
         // low expert is ever loaded, then flush the cache to the OS — the never-co-resident invariant.
         drop(high);
-        if let Err(err) = use_res {
-            let _ = evict();
-            return Err(err);
-        }
+        run_swap_step_with_cleanup(|| use_res, &mut evict)?;
         evict()?;
     }
     cancel.check_or(|| Error::Canceled)?;
     if k < steps {
-        let low = match load_low(state) {
-            Ok(expert) => expert,
-            Err(err) => {
-                let _ = evict();
-                return Err(err);
-            }
-        };
+        let low = run_swap_step_with_cleanup(|| load_low(state), &mut evict)?;
         if cancel.is_cancelled() {
             drop(low);
             let _ = evict();
@@ -526,10 +544,7 @@ pub fn staged_expert_swap_cancelable<E, St>(
         }
         let use_res = use_low(&low, state);
         drop(low);
-        if let Err(err) = use_res {
-            let _ = evict();
-            return Err(err);
-        }
+        run_swap_step_with_cleanup(|| use_res, &mut evict)?;
         evict()?;
     }
     Ok(())
@@ -861,5 +876,138 @@ mod swap_cancel_tests {
             vec!["load-high", "drop-high"],
             "ProcessPoisoned must not invoke MLX clear_cache"
         );
+    }
+
+    #[test]
+    fn staged_expert_swap_suppresses_evict_on_poisoned_faults() {
+        for make_poison in [
+            || Error::ProviderPoisoned("wedged provider".into()),
+            || Error::ProcessPoisoned("wedged device".into()),
+        ] {
+            // 1. load_high returns poisoned -> no evict.
+            let live = Cell::new(0usize);
+            let peak = Cell::new(0usize);
+            let log = RefCell::new(Vec::<&'static str>::new());
+            let mut st = ();
+            let err = staged_expert_swap_cancelable::<SwapWitness<'_>, ()>(
+                2,
+                4,
+                &CancelFlag::new(),
+                &mut st,
+                |_| Err(make_poison()),
+                |_, _| unreachable!(),
+                |_| unreachable!(),
+                |_, _| unreachable!(),
+                || {
+                    log.borrow_mut().push("evict");
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                Error::ProviderPoisoned(_) | Error::ProcessPoisoned(_)
+            ));
+            assert_eq!(live.get(), 0);
+            assert!(log.borrow().is_empty(), "load_high poison must not evict");
+
+            // 2. use_high returns poisoned -> high drops, no evict.
+            let err = staged_expert_swap_cancelable(
+                2,
+                4,
+                &CancelFlag::new(),
+                &mut st,
+                |_| {
+                    Ok(SwapWitness::new(
+                        &live,
+                        &peak,
+                        &log,
+                        "load-high",
+                        "drop-high",
+                    ))
+                },
+                |_, _| Err(make_poison()),
+                |_| unreachable!(),
+                |_, _| unreachable!(),
+                || {
+                    log.borrow_mut().push("evict");
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                Error::ProviderPoisoned(_) | Error::ProcessPoisoned(_)
+            ));
+            assert_eq!(live.get(), 0);
+            assert_eq!(*log.borrow(), vec!["load-high", "drop-high"]);
+
+            // 3. load_low returns poisoned -> high evicted normally, low poison does NOT evict.
+            log.borrow_mut().clear();
+            let err = staged_expert_swap_cancelable(
+                2,
+                4,
+                &CancelFlag::new(),
+                &mut st,
+                |_| {
+                    Ok(SwapWitness::new(
+                        &live,
+                        &peak,
+                        &log,
+                        "load-high",
+                        "drop-high",
+                    ))
+                },
+                |_, _| Ok(()),
+                |_| Err(make_poison()),
+                |_, _| unreachable!(),
+                || {
+                    log.borrow_mut().push("evict");
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                Error::ProviderPoisoned(_) | Error::ProcessPoisoned(_)
+            ));
+            assert_eq!(live.get(), 0);
+            assert_eq!(*log.borrow(), vec!["load-high", "drop-high", "evict"]);
+
+            // 4. use_low returns poisoned -> low drops, no second evict.
+            log.borrow_mut().clear();
+            let err = staged_expert_swap_cancelable(
+                2,
+                4,
+                &CancelFlag::new(),
+                &mut st,
+                |_| {
+                    Ok(SwapWitness::new(
+                        &live,
+                        &peak,
+                        &log,
+                        "load-high",
+                        "drop-high",
+                    ))
+                },
+                |_, _| Ok(()),
+                |_| Ok(SwapWitness::new(&live, &peak, &log, "load-low", "drop-low")),
+                |_, _| Err(make_poison()),
+                || {
+                    log.borrow_mut().push("evict");
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                Error::ProviderPoisoned(_) | Error::ProcessPoisoned(_)
+            ));
+            assert_eq!(live.get(), 0);
+            assert_eq!(
+                *log.borrow(),
+                vec!["load-high", "drop-high", "evict", "load-low", "drop-low"]
+            );
+        }
     }
 }

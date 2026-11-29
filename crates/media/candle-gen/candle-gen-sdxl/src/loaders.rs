@@ -178,14 +178,54 @@ pub fn load_vendored_unet_with_adapters(
     addition_time_embed_dim: usize,
     projection_input_dim: usize,
 ) -> Result<UNet2DConditionModel> {
-    if !adapters.is_empty() {
+    load_vendored_unet_with_adapters_with_builder(
+        root,
+        device,
+        dtype,
+        adapters,
+        |vs| new_conditioned_unet(vs, addition_time_embed_dim, projection_input_dim),
+        |unet, specs, table, dev| crate::adapters::install_additive(unet, specs, table, dev),
+        crate::adapters::install_additive_conv,
+    )
+}
+
+fn load_vendored_unet_with_adapters_with_builder<T>(
+    root: &Path,
+    device: &Device,
+    dtype: DType,
+    adapters: &[AdapterSpec],
+    build_unet: impl FnOnce(VarBuilder<'_>) -> Result<T>,
+    install_linear: impl FnOnce(
+        &mut T,
+        &[AdapterSpec],
+        &std::collections::BTreeMap<String, String>,
+        &Device,
+    ) -> Result<crate::adapters::AdditiveReport>,
+    install_conv: impl FnOnce(
+        &mut T,
+        &[AdapterSpec],
+        &std::collections::BTreeMap<String, String>,
+        &Device,
+    ) -> Result<crate::adapters::AdditiveReport>,
+) -> Result<T> {
+    let requires_strict_order = if !adapters.is_empty() {
         let surface = crate::route_sdxl().structure.adapters;
-        let _plan = candle_gen::train::merge::enforce_adapter_install_policy(
+        let plan = candle_gen::train::merge::enforce_adapter_install_policy(
             &surface, "sdxl", adapters, false,
         )?;
-    }
+        plan.ordered_fold.requires_strict_order
+    } else {
+        false
+    };
     match crate::pipeline::detect_packed_unet(root)? {
         Some((packed_file, group_size)) => {
+            if requires_strict_order {
+                return Err(CandleError::Msg(
+                    "sdxl: packed/quantized UNet cannot execute ordered dense adapter fold \
+                     (DoRA/BoRA); use a dense checkpoint or additive LoRA/LoKr"
+                        .into(),
+                ));
+            }
             // The vendored UNet threads only the default MLX group 64 through its blocks; a non-64 tier
             // would pack/read at mismatched grids. Refuse it loudly rather than mis-apply.
             crate::adapters::assert_group_size_supported(group_size)?;
@@ -194,8 +234,8 @@ pub fn load_vendored_unet_with_adapters(
             // Conv LoRA folds into the dense convs; the packed Linears stay packed for the additive push.
             let conv = crate::adapters::fold_conv_adapters(&mut raw, adapters, &table)?;
             let vs = VarBuilder::from_tensors(raw, dtype, device);
-            let mut unet = new_conditioned_unet(vs, addition_time_embed_dim, projection_input_dim)?;
-            let add = crate::adapters::install_additive(&mut unet, adapters, &table, device)?;
+            let mut unet = build_unet(vs)?;
+            let add = install_linear(&mut unet, adapters, &table, device)?;
             crate::adapters::guard_each_adapter_matched(
                 adapters,
                 &[&conv.applied_by_spec, &add.applied_by_spec],
@@ -203,20 +243,29 @@ pub fn load_vendored_unet_with_adapters(
             Ok(unet)
         }
         None => {
-            // sc-11682: keep the bf16 base a pristine mmap (evictable — epic 10765) and apply the
-            // adapter additively (Linear + conv residuals) instead of folding into a host `from_tensors`
-            // map. The `add_embedding` head shares the same mmap VarBuilder.
             let dense = root.join("unet/diffusion_pytorch_model.safetensors");
             let unet_file = if dense.is_file() {
                 dense
             } else {
                 snapshot_file(root, "unet/diffusion_pytorch_model.fp16.safetensors")?
             };
+            if requires_strict_order {
+                // Non-commutative DoRA/BoRA stacks fold into the dense base weights in exact
+                // declared order through the shared ordered merger (preserving magnitude-only DoRA
+                // updates and per-slot match enforcement).
+                let mut raw = candle_core::safetensors::load(&unet_file, &Device::Cpu)?;
+                crate::adapters::merge_adapters(&mut raw, adapters)?;
+                let vs = VarBuilder::from_tensors(raw, dtype, device);
+                return build_unet(vs);
+            }
+            // sc-11682: keep the bf16 base a pristine mmap (evictable — epic 10765) and apply the
+            // adapter additively (Linear + conv residuals) instead of folding into a host `from_tensors`
+            // map. The `add_embedding` head shares the same mmap VarBuilder.
             let table = crate::adapters::build_sdxl_kohya_table_from_file(&unet_file)?;
             let vs = candle_gen::mmap_var_builder(&[unet_file], dtype, device)?;
-            let mut unet = new_conditioned_unet(vs, addition_time_embed_dim, projection_input_dim)?;
-            let lin = crate::adapters::install_additive(&mut unet, adapters, &table, device)?;
-            let conv = crate::adapters::install_additive_conv(&mut unet, adapters, &table, device)?;
+            let mut unet = build_unet(vs)?;
+            let lin = install_linear(&mut unet, adapters, &table, device)?;
+            let conv = install_conv(&mut unet, adapters, &table, device)?;
             crate::adapters::guard_each_adapter_matched(
                 adapters,
                 &[&lin.applied_by_spec, &conv.applied_by_spec],
@@ -437,6 +486,95 @@ mod tests {
         assert!(
             err.contains("fp16"),
             "a dense snapshot with no weights ⇒ the missing-.fp16 diagnosis (got: {err})"
+        );
+    }
+
+    #[test]
+    fn vendored_unet_loader_executes_magnitude_only_dora_and_rejects_packed_dora() {
+        use candle_core::Tensor;
+        use candle_gen::gen_core::AdapterKind;
+        use std::collections::HashMap;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let unet_dir = tmp.path().join("unet");
+        std::fs::create_dir_all(&unet_dir).unwrap();
+        let dev = Device::Cpu;
+        let q_key = "down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q.weight";
+
+        // Dense UNet snapshot with a single projection tensor (all ones).
+        std::fs::write(
+            unet_dir.join("config.json"),
+            br#"{"cross_attention_dim": 2048, "sample_size": 128}"#,
+        )
+        .unwrap();
+        let mut unet_tensors = HashMap::new();
+        unet_tensors.insert(
+            q_key.to_string(),
+            Tensor::ones((2, 2), DType::F32, &dev).unwrap(),
+        );
+        candle_core::safetensors::save(
+            &unet_tensors,
+            unet_dir.join("diffusion_pytorch_model.safetensors"),
+        )
+        .unwrap();
+
+        // Magnitude-only DoRA (`down=0`, `up=0`, `mag=[2.0, 2.0]`): an additive LoRA path would
+        // silently ignore the magnitude vector and leave the weight at 1.0.
+        let dora_path = tmp.path().join("mag_only_dora.safetensors");
+        let mut dora_tensors = HashMap::new();
+        dora_tensors.insert(
+            "base_model.model.unet.down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q.lora_down.weight"
+                .to_string(),
+            Tensor::zeros((1, 2), DType::F32, &dev).unwrap(),
+        );
+        dora_tensors.insert(
+            "base_model.model.unet.down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q.lora_up.weight"
+                .to_string(),
+            Tensor::zeros((2, 1), DType::F32, &dev).unwrap(),
+        );
+        dora_tensors.insert(
+            "base_model.model.unet.down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q.lora_magnitude_vector"
+                .to_string(),
+            Tensor::from_slice(&[2.0f32, 2.0], 2, &dev).unwrap(),
+        );
+        candle_core::safetensors::save(&dora_tensors, &dora_path).unwrap();
+        let specs = [AdapterSpec::new(dora_path, 1.0, AdapterKind::Lora)];
+
+        // Dense vendored loader must execute the ordered fold plan and never fall back to additive.
+        let loaded = load_vendored_unet_with_adapters_with_builder(
+            tmp.path(),
+            &dev,
+            DType::F32,
+            &specs,
+            |vs| Ok(vs.get((2, 2), q_key)?),
+            |_, _, _, _| panic!("ordered DoRA must fold on dense UNet, not call install_additive"),
+            |_, _, _, _| {
+                panic!("ordered DoRA must fold on dense UNet, not call install_additive_conv")
+            },
+        )
+        .expect("dense vendored UNet loader must execute magnitude-only DoRA");
+        let vals = loaded.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let expected = 2.0f32 / (2.0f32.sqrt() + 1e-6_f32);
+        for v in vals {
+            assert!(
+                (v - expected).abs() < 1e-5,
+                "magnitude-only DoRA weight must equal {expected}, got {v}"
+            );
+        }
+
+        // Packed UNet snapshot must explicitly reject ordered DoRA folds rather than silently
+        // dropping the magnitude vector via `install_additive`.
+        std::fs::write(
+            unet_dir.join("config.json"),
+            br#"{"quantization": {"bits": 4, "group_size": 64}, "cross_attention_dim": 2048}"#,
+        )
+        .unwrap();
+        let packed_err = load_instantid_unet_with_adapters(tmp.path(), &dev, DType::F32, &specs)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            packed_err.contains("packed/quantized UNet cannot execute ordered dense adapter fold"),
+            "packed UNet must explicitly refuse DoRA/BoRA ordered folds, got: {packed_err}"
         );
     }
 }
