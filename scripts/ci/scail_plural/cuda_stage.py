@@ -176,6 +176,7 @@ class RenderEnd:
             "pool_ticks": 0,
             "pool_growth": [],
             "rejected_growth": [],
+            "failed_reads": [],
         }
 
     def before(self, owner):
@@ -206,6 +207,14 @@ class RenderEnd:
                 pool=getattr(error, "pool", None),
             )
         )
+
+    def failed_read(self, next_card_index, dedicated, shared):
+        # The base CUDA read failed before attribution. Both PDH gauges still
+        # ran, and a watchdog retry can complete the same scheduled read.
+        self.record["failed_reads"].append(dict(
+            next_card_index=next_card_index, at_ns=time.monotonic_ns(),
+            dedicated=dedicated, shared=shared,
+        ))
 
     def observe(self, owner, probe, before, card_index, at_ns, used):
         raw = self.record
@@ -453,9 +462,16 @@ def render_scope(guard, native_pool, cuda_uuid, growth_count, *, completed_job=N
         from scripts.ci.scail_plural.completed_job import (
             UnverifiedOrderedZero, bounded_terminal_gap, ordered_owned_zero)
         claim, _ = completed_job
+        # The archive explicitly selected the last live shape. A new producer
+        # can independently prove it because it accounts for non-attributed
+        # retry reads as well as the verified pool substitutions.
+        live_until_zero = last_rejection_live or (
+            tied and "failed_reads" in end
+            and final["after"] == zero["before"] == "live" and zero["after"] == "exited_empty"
+        )
         try:
             scope.update(ordered_owned_zero(guard, end, card, claim, last_used,
-                                            last_rejection_live=last_rejection_live,
+                                            last_rejection_live=live_until_zero,
                                             fresh=fresh_cuda and not archived_owned_zero))
         except UnverifiedOrderedZero:
             if archived_owned_zero:

@@ -52,13 +52,18 @@ def plan(backend, request, head):
     identity = proof.repository_identity(head)
     artifact = c.ARTIFACTS[backend]
     devices = (*c.CUDA_INDICES, None) if backend == "candle-cuda" else (None,)
-    if not any(
+    retry = backend == "candle-cuda" and c.digest_json(request) == c.digest_json({
+        "selection": c.SELECTION, "policy": c.policy(backend, cuda_uuid=c.GPU), "retry": c.CANDLE_SIX_RETRY,
+    })
+    if not retry and not any(
         c.digest_json(request) == c.digest_json({"selection": c.SELECTION, "policy": c.policy(backend, cuda_uuid=uuid)})
         for uuid in devices
     ):
         raise ValueError(
             "plural campaign requires its complete fixed count set and exact guard policy"
         )
+    device = request["policy"].get("cudaDeviceUuid", c.ANY_CARD if backend == "candle-cuda" else None)
+    owned_job = backend == "candle-cuda" and (retry or device in (c.GPU0, c.ANY_CARD))
     return {
         "protocol": c.PROTOCOL,
         "head": identity["revision"],
@@ -66,16 +71,14 @@ def plan(backend, request, head):
         "request": request,
         "backend": backend,
         "runner": tier1.LANES[backend],
-        "counts": c.COUNTS[backend],
-        **({"cuda_completion": "supervisor-owned-windows-job"}
-           if backend == "candle-cuda"
-           and request["policy"].get("cudaDeviceUuid", c.ANY_CARD) in (c.GPU0, c.ANY_CARD) else {}),
+        "counts": [6] if retry else c.COUNTS[backend],
+        **({"retry_of": c.CANDLE_SIX_RETRY_OF} if retry else {}),
+        **({"cuda_completion": "supervisor-owned-windows-job"} if owned_job else {}),
         **({"cuda_card_selection": CARD_SELECTION_RULE}
            if backend == "candle-cuda" and "cudaDeviceUuid" not in request["policy"] else {}),
         "asset_setup": "hub-snapshots",
         "hub_snapshots": {c.SLOT: artifact.pin()},
-        "fixture_module_sha256": hashlib.sha256(source(backend, request["policy"].get(
-            "cudaDeviceUuid", c.ANY_CARD if backend == "candle-cuda" else None)).encode()).hexdigest(),
+        "fixture_module_sha256": hashlib.sha256(source(backend, c.ANY_CARD if owned_job else device).encode()).hexdigest(),
         "inventory_sha256": artifact.inventory,
         "files": artifact.files,
         "case": row(backend),
@@ -119,6 +122,9 @@ class Observer:
     def gpu_free_and_tree_bytes(self, owner):
         before = self.render_end.before(owner)
         attempted_before = self.base.unknown_pid_polls
+        dedicated = self.base.dedicated.record["samples"]
+        shared = self.shared.record["samples"]
+        dedicated_before, shared_before = len(dedicated), len(shared)
         try:
             free, used = self.base.gpu_free_and_tree_bytes(owner)
         except SupervisionError as error:
@@ -128,6 +134,12 @@ class Observer:
                 self.shared.poll(owner, cuda_active=True)
             if self.base.unknown_pid_polls != attempted_before:
                 self.render_end.reject(owner, self.base, before, len(self.card_samples), error)
+            elif error.reason == "probe-failure":
+                self.render_end.failed_read(
+                    len(self.card_samples),
+                    dedicated[dedicated_before:],
+                    shared[shared_before:],
+                )
             raise
         self.shared.poll(owner, cuda_active=bool(self.base.dedicated.record["samples"]))
         at_ns = time.monotonic_ns()
@@ -176,7 +188,7 @@ def build(work, contract, policy):
     with lib.open("a", encoding="utf8") as f:
         f.write("\n#[cfg(test)]\nmod plural_fit;\n")
     native = lib.with_name("plural_fit.rs")
-    native.write_bytes(source(backend, c.ANY_CARD if "cuda_card_selection" in contract
+    native.write_bytes(source(backend, c.ANY_CARD if "cuda_completion" in contract
                               else policy.cuda_device_uuid).encode())
     if tier1.sha(native) != contract["fixture_module_sha256"]:
         raise ValueError("wrong native fixture")
@@ -343,7 +355,7 @@ def execute(args, contract):
     def bind(payload):
         """The policy, hardware, adapter and native identity of the card the campaign runs on."""
         bound = tier1.read_policy(work, "policy.json", payload)
-        found = receipt["hardware"] = paired.hardware(backend, bound, pci_bus=bound.cuda_device_uuid == c.GPU0 or card_free)
+        found = receipt["hardware"] = paired.hardware(backend, bound, pci_bus=bound.cuda_device_uuid == c.GPU0 or fresh_cuda)
         dedicated = receipt["adapter"] = tier1.cuda_adapter(bound) if backend == "candle-cuda" else None
         # The runs-on labels choose the Mac; RUNNER_NAME is recorded provenance only.
         if backend == "mlx" and found["chip"] != "Apple M5 Max":
@@ -351,7 +363,7 @@ def execute(args, contract):
         if backend == "candle-cuda":
             c.validate_cuda_hardware(found, bound.cuda_device_uuid)
         identity = (c.cuda_identity(found, dedicated, bound.cuda_device_uuid)
-                    if bound.cuda_device_uuid == c.GPU0 or card_free else None)
+                    if bound.cuda_device_uuid == c.GPU0 or fresh_cuda else None)
         return bound, found, dedicated, identity
 
     try:

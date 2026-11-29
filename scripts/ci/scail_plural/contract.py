@@ -22,6 +22,17 @@ RECOVERED_SIX = {
     "archive_sha256": "83985597d8d0cf2399b2311c1f1d737058cc1c1530b1a53fce6c79faee123969",
     "receipt_sha256": "750313a3cdb89dd4a0e4e49b31935949301b309fe9410f2bf0ce47cb4628575f",
 }
+# The original Candle campaign accepted 2–5 and produced RGB for six, but
+# its six-reference measurement was rejected for missing WDDM telemetry.
+CANDLE_SIX_RETRY = "candle-twin-six"
+CANDLE_SIX_RETRY_OF = {
+    "run_id": "46197060356", "run_attempt": "1", "artifact_id": "15286332977",
+    "inference_revision": "d7f6cbabb41cccb1718d898dc7620248d168dffc",
+    "plan_sha256": "62a1f9c693af7e4b2fe8e9d33f67ab16984fb2f1d13e4d6a4919e596dd00558c",
+    "archive_sha256": "00cd66b88d1b79532ad28949c4d8ad61eb8392489cc863215fc22337e8a758f2",
+    "receipt_sha256": "8ad25202a879d59fd8144589b808c150652fb0d4c3c54905d9b12a4c1c05db57",
+}
+
 GPU = "GPU-e4b79931-7be6-f216-460a-f5405cfafffe"
 GPU0 = "GPU-b1a31911-c7b4-2901-3d8b-9a62e228bfc0"
 GPU0_PCI = "00000000:21:00.0"

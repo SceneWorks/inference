@@ -205,6 +205,21 @@ class UnverifiedOrderedZero(ValueError):
     """The missed gauge cannot be located inside the final post-output attempt."""
 
 
+def paired_failed_reads(end, card, dedicated, shared):
+    """Account for additional pairs collected on failed reads before the output seal."""
+    previous = 0
+    for offset, failed in enumerate(end["failed_reads"]):
+        index, at = failed["next_card_index"], failed["at_ns"]
+        if not (type(index) is int and 0 <= index < end["pool"]["card_index"]
+                and type(at) is int and max(previous, card[index - 1][0] if index else 0) < at < card[index][0]
+                and len(failed["dedicated"]) == len(failed["shared"]) == 1
+                and failed["dedicated"] == dedicated[index + offset:index + offset + 1]
+                and failed["shared"] == shared[index + offset:index + offset + 1]):
+            raise UnverifiedOrderedZero("unpaired or unlocated WDDM observation on a failed CUDA read")
+        previous = at
+    return len(end["failed_reads"])
+
+
 def ordered_owned_zero(guard, end, card, claim, last_used, *, last_rejection_live=False, fresh=False):
     """Locate the two absent gauges within one rejected read, before the actual owned zero."""
     from scripts.ci.flux1_pair.cuda_probe import RejectedPoolSample
@@ -286,7 +301,8 @@ def ordered_owned_zero(guard, end, card, claim, last_used, *, last_rejection_liv
         # Each completed card read and rejected substitution polled both gauges.
         # The last live attempt yielded the recorded gap; the following Job exit
         # yielded the real owned card zero and no PDH observation.
-        live_polls = zero["card_index"] + len(events)
+        extra = paired_failed_reads(end, card, ded_samples, shared_samples) if fresh else 0
+        live_polls = zero["card_index"] + len(events) + extra
         if not (
             len(events) == 3
             and all(e["before"] == e["after"] == "live" and e["child_growth_bytes"] > 0

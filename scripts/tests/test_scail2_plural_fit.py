@@ -149,6 +149,29 @@ class PluralQualification(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "wrong Windows GPU"):
                     runner.require_release(claim, "candle-cuda", crossed, approved)
 
+    def test_retry_captures_only_six_on_the_original_candle_card_and_fixture(self):
+        backend = "candle-cuda"
+        full_request = {"selection": c.SELECTION, "policy": c.policy(backend)}
+        retry_request = dict(full_request, retry=c.CANDLE_SIX_RETRY,
+                             policy=c.policy(backend, cuda_uuid=c.GPU))
+        with patch.object(runner.proof, "repository_identity", return_value={"tree": "tree", "revision": "head"}):
+            full = runner.plan(backend, full_request, "head")
+            retry = runner.plan(backend, retry_request, "head")
+            self.assertEqual(retry["counts"], [6])
+            self.assertEqual(retry["retry_of"], c.CANDLE_SIX_RETRY_OF)
+            self.assertNotIn("cuda_card_selection", retry)
+            for key in ("cuda_completion", "fixture_module_sha256", "hub_snapshots",
+                        "inventory_sha256", "files", "case"):
+                self.assertEqual(retry[key], full[key])
+            for bad in (
+                dict(retry_request, counts=[5]), dict(retry_request, retry="arbitrary-run"),
+                dict(retry_request, policy=c.policy(backend)),
+                dict(retry_request, policy=c.policy(backend, cuda_uuid=c.GPU0)),
+                dict(retry_request, policy=dict(retry_request["policy"], pollMillis=500)),
+            ):
+                with self.assertRaisesRegex(ValueError, "complete fixed count set"):
+                    runner.plan(backend, bad, "head")
+
     def test_mlx_guard_accepts_the_tightened_policy_and_refuses_the_previous_cap(self):
         policy = c.policy("mlx")
         self.assertEqual(policy["childFootprintCapBytes"], 80 * c.GIB)
@@ -607,12 +630,23 @@ class PluralQualification(unittest.TestCase):
         observer = runner.Observer.__new__(runner.Observer)
         observer.base = base
         observer.render_end = runner.RenderEnd()
+        observer.card_samples = []
         observer.shared = MagicMock()
+        base.dedicated.record = {"samples": []}
+        observer.shared.record = {"samples": []}
         owner = object()
-        base.gpu_free_and_tree_bytes.side_effect = runner.SupervisionError("probe-failure", "NVIDIA timeout")
+
+        def fail_with_dedicated_read(_owner):
+            base.dedicated.record["samples"].append([10, 4])
+            raise runner.SupervisionError("probe-failure", "NVIDIA timeout")
+
+        base.gpu_free_and_tree_bytes.side_effect = fail_with_dedicated_read
+        observer.shared.poll.side_effect = lambda *args, **kwargs: observer.shared.record["samples"].append([11, 0])
         with self.assertRaisesRegex(runner.SupervisionError, "NVIDIA timeout"):
             observer.gpu_free_and_tree_bytes(owner)
         observer.shared.poll.assert_called_once_with(owner, cuda_active=True)
+        failed, = observer.render_end.record["failed_reads"]
+        self.assertEqual((failed["next_card_index"], failed["dedicated"], failed["shared"]), (0, [[10, 4]], [[11, 0]]))
 
     def test_physical_measurements_require_owned_gpu_pool_proc_and_shared_counters(self):
         from scripts.ci import wddm_process_memory as w

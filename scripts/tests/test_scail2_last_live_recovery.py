@@ -21,7 +21,7 @@ def scope(guard, pool, claim, archive):
 
 
 class LastLiveRecovery(unittest.TestCase):
-    def test_archive_only_and_every_live_observation_paired(self):
+    def last_live_fixture(self):
         guard, pool, claim = fixture()
         raw = guard["fit_observation"]
         end = raw["cuda_render_end"]
@@ -33,11 +33,43 @@ class LastLiveRecovery(unittest.TestCase):
         shared = raw["wddm_shared"]["samples"]
         dedicated[:0] = [[20, 5], [40, 5], [60, 4]]
         shared[:0] = [[21, 0], [41, 0], [61, 0]]
+        return guard, pool, claim
+
+    def test_archive_only_and_every_live_observation_paired(self):
+        guard, pool, claim = self.last_live_fixture()
+        shared = guard["fit_observation"]["wddm_shared"]["samples"]
         self.assertIsNone(scope(guard, pool, claim, False))
         self.assertEqual(scope(guard, pool, claim, True)["terminal_rejected_read_ns"], 325)
         shared.pop(1)
         with self.assertRaises(ValueError):
             scope(guard, pool, claim, True)
+
+    def test_fresh_last_live_attempt_requires_accounted_pairs_and_bounded_card_read(self):
+        guard, pool, claim = self.last_live_fixture()
+        raw = guard["fit_observation"]
+        end = raw["cuda_render_end"]
+        end["failed_reads"] = [dict(next_card_index=0, at_ns=1, dedicated=[[1, 3]], shared=[[2, 0]])]
+        dedicated = guard["cuda_attribution"]["wddm_dedicated"]["samples"]
+        shared = raw["wddm_shared"]["samples"]
+        dedicated.insert(0, [1, 3])
+        shared.insert(0, [2, 0])
+        self.assertEqual(scope(guard, pool, claim, False)["terminal_rejected_read_ns"], 325)
+        for problem in ("unaccounted", "misplaced", "unpaired", "unbounded", "pre-output-gap"):
+            with self.subTest(problem=problem):
+                bad = copy.deepcopy(guard)
+                bad_raw = bad["fit_observation"]
+                bad_end = bad_raw["cuda_render_end"]
+                if problem == "unaccounted":
+                    bad_end["failed_reads"].clear()
+                elif problem == "misplaced":
+                    bad_end["failed_reads"][0]["next_card_index"] = end["pool"]["card_index"]
+                elif problem == "unpaired":
+                    bad_end["failed_reads"][0]["shared"].clear()
+                elif problem == "unbounded":
+                    bad_end["rejected_growth"][-1]["global_used_upper_bytes"] = 51
+                else:
+                    bad_raw["wddm_retry"]["shared"]["events"][0]["start_ns"] = end["pool"]["at_ns"] - 1
+                self.assertIsNone(scope(bad, pool, claim, False))
 
     @unittest.skipUnless(os.environ.get("SCAIL_LAST_LIVE_ARCHIVE"), "requires the immutable five-count ZIP")
     def test_original_archive_and_raw_mutations(self):
