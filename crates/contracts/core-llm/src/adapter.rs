@@ -27,9 +27,10 @@ pub const QWEN38_PI_BASE_MODEL_ID: &str = "Qwen/Qwen3.8-27B";
 /// Immutable HuggingFace repository revision for the pinned Qwen3.8-27B dense base.
 pub const QWEN38_PI_BASE_REVISION: &str = "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0";
 
-/// SHA-256 of `docs/reference/qwen38/config.json` from the pinned Qwen3.8-27B snapshot.
+/// SHA-256 of `config.json` in the pinned HuggingFace `Qwen/Qwen3.8-27B` snapshot
+/// (`1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0`, exact upstream bytes without trailing newline).
 pub const QWEN38_PI_BASE_CONFIG_SHA256: &str =
-    "9a719fad1e0b19b2379bf7cb293fe5984ce52608b80d737fd49bfb91f8887209";
+    "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab";
 
 /// Independent Apache-2.0 Pi compatibility adapter repository.
 pub const QWEN38_PI_ADAPTER_REPOSITORY: &str = "harness-hub/Qwen3.8-27B-pi-adapted";
@@ -2156,7 +2157,7 @@ mod tests {
         std::fs::create_dir_all(&adapter_dir).unwrap();
 
         let base_cfg_path = base_dir.join("config.json");
-        std::fs::write(&base_cfg_path, QWEN38_CONFIG_TEXT).unwrap();
+        std::fs::write(&base_cfg_path, QWEN38_CONFIG_TEXT.trim_end_matches('\n')).unwrap();
         let base_sha = stream_sha256_hex(&base_cfg_path).unwrap();
         assert_eq!(base_sha, QWEN38_PI_BASE_CONFIG_SHA256);
 
@@ -2796,10 +2797,19 @@ mod tests {
 
         let base_cfg_sha = {
             let mut hasher = Sha256::new();
-            hasher.update(QWEN38_CONFIG_TEXT.as_bytes());
+            hasher.update(QWEN38_CONFIG_TEXT.trim_end_matches('\n').as_bytes());
             format!("{:x}", hasher.finalize())
         };
         assert_eq!(base_cfg_sha, QWEN38_PI_BASE_CONFIG_SHA256);
+        let ref_cfg_sha = {
+            let mut hasher = Sha256::new();
+            hasher.update(QWEN38_CONFIG_TEXT.as_bytes());
+            format!("{:x}", hasher.finalize())
+        };
+        assert_eq!(
+            fixture["base_model"]["reference_config_sha256"],
+            ref_cfg_sha
+        );
 
         let peft_fixture_cfg =
             PeftLoraConfig::from_json_value(&fixture["adapter"]["peft_config"]).unwrap();

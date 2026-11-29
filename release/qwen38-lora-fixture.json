@@ -11,7 +11,8 @@
     "license": "Apache-2.0",
     "gated": false,
     "reference_config_path": "docs/reference/qwen38/config.json",
-    "config_sha256": "9a719fad1e0b19b2379bf7cb293fe5984ce52608b80d737fd49bfb91f8887209",
+    "reference_config_sha256": "9a719fad1e0b19b2379bf7cb293fe5984ce52608b80d737fd49bfb91f8887209",
+    "config_sha256": "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab",
     "quantized_load_supported": false,
     "geometry": {
       "architectures": [

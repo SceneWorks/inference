@@ -25,8 +25,10 @@ class Qwen38LoraFixtureTests(unittest.TestCase):
         self.assertEqual(fixture["kind"], "qwen38-lora-compatibility-fixture")
 
         config_bytes = (ROOT / fixture["base_model"]["reference_config_path"]).read_bytes()
-        config_sha = hashlib.sha256(config_bytes).hexdigest()
-        self.assertEqual(config_sha, fixture["base_model"]["config_sha256"])
+        ref_config_sha = hashlib.sha256(config_bytes).hexdigest()
+        self.assertEqual(ref_config_sha, fixture["base_model"]["reference_config_sha256"])
+        upstream_config_sha = hashlib.sha256(config_bytes.rstrip(b"\n")).hexdigest()
+        self.assertEqual(upstream_config_sha, fixture["base_model"]["config_sha256"])
 
         cfg_sha_adp = fixture["adapter"]["files"]["adapter_config.json"]["sha256"]
         wts_sha_adp = fixture["adapter"]["files"]["adapter_model.safetensors"]["sha256"]
