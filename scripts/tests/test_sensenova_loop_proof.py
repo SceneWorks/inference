@@ -91,7 +91,7 @@ class SenseNovaProvisioningTests(unittest.TestCase):
                 parsed = request(json.dumps({**value, "runner": route}), "mlx")
                 self.assertIn(label, NAX_ROUTES[parsed["runner"]]["labels"])
                 env = {"GITHUB_EVENT_NAME": "workflow_dispatch", "RUNNER_OS": "macOS"}
-                # Runner labels enforce the route; the host check verifies platform, not names.
+                # The labels choose the Mac; either interchangeable Mac satisfies either route.
                 for name in ("nax-macos", "nax-macos-2"):
                     require_host("mlx", {**env, "RUNNER_NAME": name}, route)
                 with self.assertRaisesRegex(ValueError, "wrong proof host platform"):
