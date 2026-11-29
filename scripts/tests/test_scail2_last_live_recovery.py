@@ -54,7 +54,8 @@ class LastLiveRecovery(unittest.TestCase):
         dedicated.insert(0, [1, 3])
         shared.insert(0, [2, 0])
         self.assertEqual(scope(guard, pool, claim, False)["terminal_rejected_read_ns"], 325)
-        for problem in ("unaccounted", "misplaced", "unpaired", "unbounded", "pre-output-gap"):
+        for problem in ("unaccounted", "misplaced", "duplicate", "bad-pair-timestamp",
+                        "bad-card-timestamp", "unpaired", "unbounded", "pre-output-gap"):
             with self.subTest(problem=problem):
                 bad = copy.deepcopy(guard)
                 bad_raw = bad["fit_observation"]
@@ -63,6 +64,15 @@ class LastLiveRecovery(unittest.TestCase):
                     bad_end["failed_reads"].clear()
                 elif problem == "misplaced":
                     bad_end["failed_reads"][0]["next_card_index"] = end["pool"]["card_index"]
+                elif problem == "duplicate":
+                    bad_end["failed_reads"].append(dict(bad_end["failed_reads"][0], at_ns=2))
+                    bad["cuda_attribution"]["wddm_dedicated"]["samples"].insert(1, [3, 3])
+                    bad_raw["wddm_shared"]["samples"].insert(1, [4, 0])
+                    bad_end["failed_reads"][-1].update(dedicated=[[3, 3]], shared=[[4, 0]])
+                elif problem == "bad-pair-timestamp":
+                    bad_end["failed_reads"][0]["dedicated"][0][0] += 1
+                elif problem == "bad-card-timestamp":
+                    bad_end["failed_reads"][0]["at_ns"] = 1_000
                 elif problem == "unpaired":
                     bad_end["failed_reads"][0]["shared"].clear()
                 elif problem == "unbounded":

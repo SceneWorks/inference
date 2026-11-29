@@ -207,16 +207,16 @@ class UnverifiedOrderedZero(ValueError):
 
 def paired_failed_reads(end, card, dedicated, shared):
     """Account for additional pairs collected on failed reads before the output seal."""
-    previous = 0
+    previous_index = -1
     for offset, failed in enumerate(end["failed_reads"]):
         index, at = failed["next_card_index"], failed["at_ns"]
-        if not (type(index) is int and 0 <= index < end["pool"]["card_index"]
-                and type(at) is int and max(previous, card[index - 1][0] if index else 0) < at < card[index][0]
+        if not (type(index) is int and previous_index < index < end["pool"]["card_index"]
+                and type(at) is int and (card[index - 1][0] if index else 0) < at < card[index][0]
                 and len(failed["dedicated"]) == len(failed["shared"]) == 1
                 and failed["dedicated"] == dedicated[index + offset:index + offset + 1]
                 and failed["shared"] == shared[index + offset:index + offset + 1]):
             raise UnverifiedOrderedZero("unpaired or unlocated WDDM observation on a failed CUDA read")
-        previous = at
+        previous_index = index
     return len(end["failed_reads"])
 
 
