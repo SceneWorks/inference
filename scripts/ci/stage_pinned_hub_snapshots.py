@@ -305,10 +305,12 @@ def hub_root(env: dict[str, str], plan: dict | None = None) -> Path:
             raise ValueError("SCAIL-2 MLX qualification requires the self-hosted macOS proof route")
         home = runner_account_home()
         hub = home / "Library/Caches/SceneWorks/model-proof/huggingface/hub"
-        tier = snapshot_dir(hub, plural.REPO, plural.REV) / "q4"
+        # The native home cache serves only the MLX lane, which measures the MLX q4 artifact.
+        artifact = plural.ARTIFACTS["mlx"]
+        tier = snapshot_dir(hub, artifact.repository, artifact.revision) / "q4"
         with native_directory(home, tier) as fd:
-            check_native_leaves(fd, plural.FILES)
-        locks = [staging_lock_path(hub, plural.REPO, plural.REV, "q4/" + name) for name in plural.FILES]
+            check_native_leaves(fd, artifact.files)
+        locks = [staging_lock_path(hub, artifact.repository, artifact.revision, "q4/" + name) for name in artifact.files]
         with native_directory(home, locks[0].parent) as fd:
             check_native_leaves(fd, (path.name for path in locks))
         # Probe the actual target directory before contacting the Hub or fetching a large file.
@@ -337,8 +339,9 @@ def stage(snapshots: dict[str, dict], hub: Path, *, manifest=pinned_manifest, fe
         if native_home is not None:
             from scripts.ci.scail_plural import contract as plural
 
-            if ((name, repository, revision, subfolder) != (plural.SLOT, plural.REPO, plural.REV, "q4")
-                    or files != {"q4/" + member: size for member, (size, _) in plural.FILES.items()}):
+            artifact = plural.ARTIFACTS["mlx"]  # native_home is the MLX lane's cache (uses_native_hub)
+            if ((name, repository, revision, subfolder) != (plural.SLOT, artifact.repository, artifact.revision, "q4")
+                    or files != {"q4/" + member: size for member, (size, _) in artifact.files.items()}):
                 raise ValueError("SCAIL-2 native staging requires the exact six pinned q4 files")
         base = snapshot_dir(hub, repository, revision)
         absent = {}

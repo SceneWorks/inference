@@ -32,6 +32,8 @@ def derive_certificates(dest, policy, pin, counts, missing, schema, *, fresh_cud
         and c.digest_json(receipt["stage"]) == "8c64b413630a83219be5d9dc340da0614774a3a7ac98d1241de216b3c9827e0f"
     ):
         raise ValueError("unexpected CUDA continuation, stage or original count verdicts")
+    # The archive measured the artifact its sealed plan names (the pre-SW-7285 MLX q4 tier).
+    artifact = c.archived_artifact(contract)
     certificates = {}
     for count in missing:
         record = receipt["counts"][str(count)]
@@ -43,10 +45,11 @@ def derive_certificates(dest, policy, pin, counts, missing, schema, *, fresh_cud
         args = (record["native"], guard, pool, receipt["adapter"], receipt["hardware"],
                 "candle-cuda", count, policy, contract["head"])
         completed = (record["claim"], "owned-job-completion")
-        original = runner.measured_outcome(*args, completed_job=completed, fresh_cuda=fresh_cuda)
+        original = runner.measured_outcome(*args, completed_job=completed, fresh_cuda=fresh_cuda, artifact=artifact)
         if original != {"accepted": False, "telemetry_failure": "incomplete_wddm_samples"}:
             raise ValueError("original missing-poll verdict did not reproduce")
-        candidate = c.measured_row(*args, completed_job=completed, archived_owned_zero=True, fresh_cuda=fresh_cuda)
+        candidate = c.measured_row(*args, completed_job=completed, archived_owned_zero=True, fresh_cuda=fresh_cuda,
+                                   artifact=artifact)
         if "terminal_rejected_read_ns" not in candidate.get("cuda_render_scope", {}):
             raise ValueError("no verified ordering between the final rejected reading and the owned zero")
         certificates[str(count)] = dict(schema=schema, capture=pin,

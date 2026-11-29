@@ -607,7 +607,7 @@ class ScailPluralCache(unittest.TestCase):
 
         self.plan = {"asset_setup": "hub-snapshots", "protocol": plural.PROTOCOL, "backend": "mlx",
                      "request": {"selection": plural.SELECTION}, "hub_snapshots": {
-                         plural.SLOT: {"repository": plural.REPO, "revision": plural.REV, "subfolder": "q4"}}}
+                         plural.SLOT: plural.ARTIFACTS["mlx"].pin()}}
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.home = Path(directory.name).resolve()
@@ -674,7 +674,7 @@ class ScailPluralCache(unittest.TestCase):
         from scripts.ci.scail_plural import contract as plural
 
         manifest = {"q4/" + name: {"size": size, "lfs": {"size": size, "sha256": digest}}
-                    for name, (size, digest) in plural.FILES.items()}
+                    for name, (size, digest) in plural.ARTIFACTS["mlx"].files.items()}
         with patch.object(staging, "runner_account_home", return_value=self.home):
             staging.hub_root(self.env, self.plan)
         downloads = []

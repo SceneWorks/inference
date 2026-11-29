@@ -173,15 +173,18 @@ fn checked_sum(label: &str, values: impl IntoIterator<Item = u64>) -> gen_core::
     gen_core::checked_byte_total(LTX_2_5_DISTILLED_MODEL_ID, label, values)
 }
 
-fn exact_load_receipt(
+struct SplitWeightBytes {
+    text_encoder: u64,
+    conditioning_aux: u64,
+    transformer: u64,
+    decoder: u64,
+}
+
+fn split_weight_bytes(
     spec: &LoadSpec,
     bundle: &gen_core_ltx::ltx_checkpoint::LtxBundle,
-) -> gen_core::Result<MemoryAssetFacts> {
-    let video_component = if uses_diffusion_decoder(spec) {
-        LtxComponent::DiffusionVideoVae
-    } else {
-        LtxComponent::ConvVideoVae
-    };
+) -> gen_core::Result<SplitWeightBytes> {
+    let video_component = crate::ltx25_video_component(uses_diffusion_decoder(spec));
     let component_path = |component| bundle.require(component).map(|resolved| resolved.path());
     let root = match &spec.weights {
         WeightsSource::Dir(root) => root.as_path(),
@@ -196,14 +199,14 @@ fn exact_load_receipt(
         .transpose()?
         .unwrap_or(0);
 
-    let conditioning_bytes = checked_sum(
-        "conditioning component",
+    let text_encoder = required_component_bytes(
+        component_path(LtxComponent::TextEncoder)?,
+        2,
+        "Gemma-4 text encoder",
+    )?;
+    let conditioning_aux = checked_sum(
+        "conditioning auxiliary components",
         [
-            required_component_bytes(
-                component_path(LtxComponent::TextEncoder)?,
-                2,
-                "Gemma-4 text encoder",
-            )?,
             optional_component_bytes(&connector_path, 2, "audio/video connector")?,
             separate_encoder,
             required_component_bytes(
@@ -267,6 +270,43 @@ fn exact_load_receipt(
             vocoder_bytes,
         ],
     )?;
+    Ok(SplitWeightBytes {
+        text_encoder,
+        conditioning_aux,
+        transformer: transformer_bytes,
+        decoder: decoder_bytes,
+    })
+}
+
+/// Provider-owned base weight floor for the worker's pre-load admission. Resolve the same bundle
+/// and price the same materialized widths as the loaded contract. The worker charges adapters
+/// separately, so the footprint partitions only the base weights.
+pub(crate) fn component_footprint(
+    spec: &LoadSpec,
+) -> gen_core::Result<gen_core::PerComponentBytes> {
+    let bundle = crate::bundle::resolve_split_bundle(spec)?;
+    let weights = split_weight_bytes(spec, &bundle)?;
+    Ok(gen_core::PerComponentBytes {
+        text_encoder: weights.text_encoder,
+        dit: checked_sum(
+            "transformer and auxiliary components",
+            [weights.transformer, weights.conditioning_aux],
+        )?,
+        vae: weights.decoder,
+    })
+}
+
+fn exact_load_receipt(
+    spec: &LoadSpec,
+    bundle: &gen_core_ltx::ltx_checkpoint::LtxBundle,
+) -> gen_core::Result<MemoryAssetFacts> {
+    let weights = split_weight_bytes(spec, bundle)?;
+    let conditioning_bytes = checked_sum(
+        "conditioning component",
+        [weights.text_encoder, weights.conditioning_aux],
+    )?;
+    let transformer_bytes = weights.transformer;
+    let decoder_bytes = weights.decoder;
     // The installer retains both LoRA factors in F32, including the shipped BF16 Dev adapter.
     let overlay_bytes = spec.adapters.iter().try_fold(0_u64, |total, adapter| {
         total
@@ -1325,6 +1365,51 @@ mod tests {
             ),
             MemorySafetyDecision::Reject { .. }
         ));
+    }
+
+    #[test]
+    fn split_routes_expose_the_same_base_weights_for_preload_admission() {
+        let root = tempfile::tempdir().unwrap();
+        for diffusion_vae in [false, true] {
+            let selected = root
+                .path()
+                .join(if diffusion_vae { "diffusion" } else { "conv" });
+            let mut load = physical_spec(&selected, diffusion_vae, true);
+            write_tier_manifest(&selected, "q4", true, 4);
+            let vocoder = selected.join("vocoder.safetensors");
+            write_safetensors(&vocoder, &[], 47);
+            let adapter = selected.join("adapter.safetensors");
+            write_safetensors(&adapter, &[], 41);
+            load.adapters
+                .push(AdapterSpec::new(adapter, 1.0, AdapterKind::Lora));
+
+            let bundle = crate::bundle::resolve_split_bundle(&load).unwrap();
+            let facts = exact_load_receipt(&load, &bundle).unwrap();
+            let mut route = crate::route_ltx_2_5();
+            route.bindings.memory = Default::default();
+            let registry = gen_core::ProviderRegistryBuilder::new()
+                .register_route(route)
+                .build()
+                .unwrap();
+            let footprint = registry
+                .footprint(LTX_2_5_DISTILLED_MODEL_ID, &load)
+                .unwrap()
+                .expect("the LTX-2.5 route must publish a preload footprint");
+            assert_eq!(footprint.text_encoder, 26);
+            assert_eq!(footprint.vae, 68 + 76 + 188);
+            assert_eq!(
+                footprint.text_encoder + footprint.dit + footprint.vae,
+                facts.base_bytes,
+                "the preload footprint must account for the complete base with no adapter bytes"
+            );
+            assert_eq!(facts.overlay_bytes, 164);
+            std::fs::remove_file(vocoder).unwrap();
+            assert!(registry
+                .footprint(LTX_2_5_DISTILLED_MODEL_ID, &load)
+                .unwrap_err()
+                .to_string()
+                .contains("vocoder"));
+        }
     }
 
     /// Feature-end review (SC-22667, E1). A converted 2.5 tier splits the vocoder out into its own
