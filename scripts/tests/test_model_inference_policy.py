@@ -745,6 +745,15 @@ class ExactProofProtocol(unittest.TestCase):
         self.assertEqual(args[-4:], ['--exact', '--ignored', '--nocapture', '--test-threads=1'])
         self.assertIn('--no-default-features', proof.command(row(no_default_features=True), True))
 
+    def test_registered_release_profile_applies_to_discovery_and_body(self):
+        for discover in (False, True):
+            self.assertNotIn('--release', proof.command(row(), discover))
+            self.assertIn('--release', proof.command(row(cargo_profile='release'), discover))
+            self.assertEqual(proof.cargo_profile(row(cargo_profile='release')), 'release')
+            for invalid in ('', 'dev', '--profile=custom', None, False, []):
+                with self.subTest(profile=invalid), self.assertRaises(ValueError):
+                    proof.command(row(cargo_profile=invalid), discover)
+
     def test_selector_and_request_are_not_commands_or_hidden_resources(self):
         cases = (row(),)
         self.assertEqual(proof.select(cases, 'mlx-gen-test/tests::model_case', 'mlx'), cases)

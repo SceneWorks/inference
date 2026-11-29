@@ -304905,7 +304905,8 @@
         "environment": "SENSENOVA_MTP_HEAD",
         "pin": "sensenova/SenseNova-Loop-9B@3e1ba6e8ac98090f9f7c03a55f26269eb3850fb6"
       }
-    ]
+    ],
+    "cargo_profile": "release"
   },
   {
     "package": "mlx-llm",
@@ -304971,6 +304972,7 @@
         "environment": "SENSENOVA_MTP_HEAD",
         "pin": "sensenova/SenseNova-Loop-9B@3e1ba6e8ac98090f9f7c03a55f26269eb3850fb6"
       }
-    ]
+    ],
+    "cargo_profile": "release"
   }
 ]

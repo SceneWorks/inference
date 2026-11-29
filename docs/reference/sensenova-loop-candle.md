@@ -105,7 +105,13 @@ The explicit `sensenova_mtp_correctness_and_benchmark` proof compares identical
 greedy text and image requests with MTP off and at depths 1, 3 and 5, checks JSON
 and cancellation reentry, and prints `SENSENOVA_MTP_BENCH` rows from three warmed,
 alternating on/off pairs at depth 3. It requires accepted and rejected proposals.
-The registry binds the target tier and official head to immutable Hub snapshots;
+The registry selects an optimized `release` build and binds the target tier and
+official head to immutable Hub snapshots;
 the workflow records the exact source SHA, actual compute device, native timings,
 acceptance, target forwards and CUDA graph/fallback reports. Timing rows are
 measurements, not a required speedup threshold.
+
+The shared CUDA proof supervisor reports non-isolated device admission. Paired
+throughput rows are diagnostics on that recorded shared device, with no claim of
+an isolated card or a guaranteed production speedup. Preserve the claim receipt,
+source revision and native build profile with any timing comparison.
