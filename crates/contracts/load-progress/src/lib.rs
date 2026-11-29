@@ -358,6 +358,50 @@ impl LoadActivityFile {
     pub fn add_bytes(&self, bytes: u64) {
         self.change(|v| v.bytes_read = v.bytes_read.saturating_add(bytes));
     }
+    /// Update the known byte total for this file scope without resetting `bytes_read`.
+    pub fn set_total_bytes(&self, total_bytes: Option<u64>) {
+        self.change(|v| {
+            v.total_bytes = total_bytes;
+            if let Some(total) = total_bytes {
+                v.bytes_read = v.bytes_read.min(total);
+            }
+        });
+    }
+    /// Monotonically advance `bytes_read` to at least `bytes_read` (clamped to `total_bytes` when
+    /// known). Never regresses backwards and skips redundant emissions when unchanged.
+    pub fn advance_to(&self, bytes_read: u64) {
+        let should_emit = {
+            let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            match state.as_ref() {
+                Some(activity) => {
+                    let target = activity
+                        .total_bytes
+                        .map_or(bytes_read, |total| bytes_read.min(total));
+                    target > activity.bytes_read
+                }
+                None => false,
+            }
+        };
+        if should_emit {
+            self.change(|v| {
+                let target = v
+                    .total_bytes
+                    .map_or(bytes_read, |total| bytes_read.min(total));
+                v.bytes_read = v.bytes_read.max(target);
+            });
+        }
+    }
+    /// Monotonically advance `bytes_read` by `delta` (clamped to `total_bytes` when known).
+    pub fn advance_by(&self, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        self.change(|v| {
+            let next = v.bytes_read.saturating_add(delta);
+            let clamped = v.total_bytes.map_or(next, |total| next.min(total));
+            v.bytes_read = v.bytes_read.max(clamped);
+        });
+    }
     pub fn checked(&self, completed: usize, total: Option<usize>) {
         self.change(|v| {
             v.files_checked = completed;
@@ -564,6 +608,25 @@ mod tests {
         assert!(events.lock().unwrap().last().unwrap().is_some());
         b.finish();
         assert_eq!(events.lock().unwrap().last(), Some(&None));
+    }
+
+    #[test]
+    fn advance_helpers_are_monotonic_and_clamped_to_total() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let out = events.clone();
+        let _observer = LoadActivityObserver::new(move |v| out.lock().unwrap().push(v));
+        let file = LoadActivityScope::file(LoadActivityPhase::Loading, "transformer/a", Some(100));
+        file.advance_by(40);
+        file.advance_to(20); // backward attempt ignored
+        file.advance_to(40); // duplicate ignored
+        file.advance_by(0); // zero ignored
+        file.advance_to(150); // clamped to 100
+        file.finish();
+        let events = events.lock().unwrap();
+        let counts: Vec<_> = events.iter().flatten().map(|v| v.bytes_read).collect();
+        assert_eq!(counts, vec![0, 40, 100]);
+        assert!(counts.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(events.last(), Some(&None));
     }
 }
 

@@ -725,8 +725,12 @@ impl Bernini {
     /// The cached shared renderer components — loaded once, then cloned (`Arc`) on every subsequent
     /// generate. The load lock serializes racing first-callers so two concurrent generates don't
     /// both mmap + upload ~50 GB (F-097).
-    fn components(&self) -> CResult<Arc<RendererComponents>> {
+    fn components(
+        &self,
+        cancel: &candle_gen::gen_core::CancelFlag,
+    ) -> CResult<Arc<RendererComponents>> {
         candle_gen::cached(&self.components, || {
+            cancel.check_or(|| CandleError::Canceled)?;
             if let (Some(contract), Some(tier)) = (&self.memory_strategy, self.memory_tier) {
                 crate::memory_strategy::validate_loaded_contract(
                     MODEL_ID,
@@ -736,8 +740,13 @@ impl Bernini {
                 )
                 .map_err(|error| CandleError::Msg(error.to_string()))?;
             }
-            let components =
-                RendererComponents::load(&self.root, &self.device, MODEL_ID, &self.adapters)?;
+            let components = RendererComponents::load_cancelable(
+                &self.root,
+                &self.device,
+                MODEL_ID,
+                &self.adapters,
+                cancel,
+            )?;
             if let (Some(contract), Some(tier)) = (&self.memory_strategy, self.memory_tier) {
                 crate::memory_strategy::validate_loaded_contract(
                     MODEL_ID,
@@ -874,7 +883,7 @@ impl Bernini {
 
         // The heavy renderer components (UMT5 + both experts + z16 VAE + tokenizer) are loaded once and
         // cached across generates (F-097); only the planner is reloaded per request (below).
-        let comps = self.components()?;
+        let comps = self.components(&req.cancel)?;
 
         // --- Geometry + knobs ---
         let frames = render_plan.frames;
