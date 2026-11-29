@@ -293,23 +293,20 @@ class CompletedJob(unittest.TestCase):
                 # The older GPU 0 continuation replays its stored receipts unchanged.
                 self.assertEqual(scope(guard, pool, claim)["terminal_rejected_attempts"], 4)
 
-    def test_only_exact_gpu0_continuation_adds_the_archived_pointer(self):
+    def test_candle_twin_refuses_the_archived_mlx_continuation(self):
         with patch.object(runner.proof, "repository_identity", return_value={"revision": "r", "tree": "t"}):
             full = dict(selection=contract.SELECTION, policy=contract.policy("candle-cuda", cuda_uuid=contract.GPU0))
-            first = runner.plan("candle-cuda", full, "r")
+            plan = runner.plan("candle-cuda", full, "r")
+            self.assertEqual(plan["counts"], [6, 2, 3, 4, 5])
+            self.assertNotIn("recovered_six", plan)
+            self.assertEqual(plan["cuda_completion"], "supervisor-owned-windows-job")
+            self.assertEqual(plan["hub_snapshots"], {contract.SLOT: contract.CANDLE_Q4.pin()})
             subset = dict(full, continuation=contract.CONTINUATION)
-            follow = runner.plan("candle-cuda", subset, "r")
-            self.assertEqual(first["counts"], [6, 2, 3, 4, 5])
-            self.assertNotIn("recovered_six", first)
-            self.assertEqual(first["cuda_completion"], "supervisor-owned-windows-job")
-            self.assertNotIn("cuda_completion", follow)
-            self.assertEqual(follow["counts"], [2, 3, 4, 5])
-            self.assertEqual(follow["recovered_six"], contract.RECOVERED_SIX)
-            self.assertEqual(follow["fixture_module_sha256"], first["fixture_module_sha256"])
-            for backend, request in (("mlx", subset), ("candle-cuda", dict(subset, counts=[2])),
+            for backend, request in (("candle-cuda", subset), ("mlx", subset),
+                                     ("candle-cuda", dict(subset, counts=[2])),
                                      ("candle-cuda", dict(subset, policy=contract.policy("candle-cuda"))),
                                      ("candle-cuda", dict(subset, policy=dict(full["policy"], deadlineSeconds=1)))):
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, "complete fixed count set"):
                     runner.plan(backend, request, "r")
 
     @unittest.skipUnless(os.environ.get("SCAIL_COMPLETED_JOB_ARCHIVE"), "original Actions archive not present")
