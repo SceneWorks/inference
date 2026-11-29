@@ -6966,6 +6966,12 @@ fn lora_load_admission_accounts_host_and_device_bytes_and_refuses_tight_budget()
     let adapted_cuda = super::LlamaProvider::load_memory_estimate(&adapted_spec, true).unwrap();
     assert!(adapted_cuda.source_bytes > base_cuda.source_bytes);
     assert!(adapted_cuda.cast_copy_bytes > base_cuda.cast_copy_bytes);
+    // `rs_dir` stores F32 factors, so CUDA keeps them in F32 (4 B/elem) instead of halving to BF16.
+    assert_eq!(
+        adapted_cuda.cast_copy_bytes - base_cuda.cast_copy_bytes,
+        adapted_cuda.source_bytes - base_cuda.source_bytes,
+        "F32 adapter factors must be priced at 4 bytes/elem on CUDA (preserving F32 precision)"
+    );
     assert!(adapted_cuda.device_required_bytes.unwrap() > base_cuda.device_required_bytes.unwrap());
 
     // Base fits exact host budget, whereas the adapted load is refused cleanly before allocating.

@@ -2793,6 +2793,43 @@ impl Qwen35Mtp {
     }
 }
 
+macro_rules! qwen_projection_slot {
+    ($layer:expr, $layer_idx:expr, $projection:expr $(, $mut_kw:tt)?) => {
+        match (&$($mut_kw)? $layer.mixer, &$($mut_kw)? $layer.ffn, $projection) {
+            (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnQProj) => Ok(&$($mut_kw)? a.q_proj),
+            (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnKProj) => Ok(&$($mut_kw)? a.k_proj),
+            (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnVProj) => Ok(&$($mut_kw)? a.v_proj),
+            (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnOProj) => Ok(&$($mut_kw)? a.o_proj),
+            (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjQkv) => {
+                Ok(&$($mut_kw)? d.in_proj_qkv)
+            }
+            (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjZ) => {
+                Ok(&$($mut_kw)? d.in_proj_z)
+            }
+            (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjA) => {
+                Ok(&$($mut_kw)? d.in_proj_a)
+            }
+            (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjB) => {
+                Ok(&$($mut_kw)? d.in_proj_b)
+            }
+            (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnOutProj) => {
+                Ok(&$($mut_kw)? d.out_proj)
+            }
+            (_, Ffn::Dense(m), QwenLoraProjection::MlpGateProj) => Ok(&$($mut_kw)? m.gate),
+            (_, Ffn::Dense(m), QwenLoraProjection::MlpUpProj) => Ok(&$($mut_kw)? m.up),
+            (_, Ffn::Dense(m), QwenLoraProjection::MlpDownProj) => Ok(&$($mut_kw)? m.down),
+            (_, Ffn::Moe(_), _) => Err(Error::Unsupported(
+                "LoRA adapter cannot target sparse MoE layers".into(),
+            )),
+            (Mixer::Attn(_), _, proj) | (Mixer::Delta(_), _, proj) => Err(Error::Config(format!(
+                "LoRA adapter layer {} mixer type does not match projection `{}`",
+                $layer_idx,
+                proj.peft_suffix()
+            ))),
+        }
+    };
+}
+
 impl Qwen35Model {
     /// The parsed config.
     pub fn config(&self) -> &Qwen35Config {
@@ -2916,10 +2953,21 @@ impl Qwen35Model {
         self.dtype
     }
 
+    /// Look up one projection slot inside this decoder (`layer`, `projection`) without mutating
+    /// base or adapter state, for inspection or per-projection verification.
+    pub fn lora_projection(
+        &self,
+        layer_idx: usize,
+        projection: QwenLoraProjection,
+    ) -> Option<&Projection> {
+        let layer = self.layers.get(layer_idx)?;
+        qwen_projection_slot!(layer, layer_idx, projection).ok()
+    }
+
     /// Apply every validated PEFT LoRA projection in `validated` onto this dense Qwen3.5/3.8
     /// decoder via the shared [`Projection::with_lora`] / [`AdaptLinear`](crate::candle_layers::AdaptLinear)
-    /// seam without mutating base weights, pre-transposing and pre-casting factors to `self.dtype`
-    /// contiguously on `&self.device`.
+    /// seam without mutating base weights, pre-transposing factors contiguously on `&self.device`
+    /// in their native compute precision (never downcasting `F32` factors to `BF16`).
     pub fn apply_qwen_lora_adapter(
         &mut self,
         validated: &ValidatedLlmAdapter,
@@ -2956,34 +3004,7 @@ impl Qwen35Model {
                 ))
             })?;
             let proj_slot: &mut Projection =
-                match (&mut layer.mixer, &mut layer.ffn, item.projection) {
-                    (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnQProj) => &mut a.q_proj,
-                    (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnKProj) => &mut a.k_proj,
-                    (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnVProj) => &mut a.v_proj,
-                    (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnOProj) => &mut a.o_proj,
-                    (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjQkv) => {
-                        &mut d.in_proj_qkv
-                    }
-                    (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjZ) => &mut d.in_proj_z,
-                    (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjA) => &mut d.in_proj_a,
-                    (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjB) => &mut d.in_proj_b,
-                    (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnOutProj) => &mut d.out_proj,
-                    (_, Ffn::Dense(m), QwenLoraProjection::MlpGateProj) => &mut m.gate,
-                    (_, Ffn::Dense(m), QwenLoraProjection::MlpUpProj) => &mut m.up,
-                    (_, Ffn::Dense(m), QwenLoraProjection::MlpDownProj) => &mut m.down,
-                    (_, Ffn::Moe(_), _) => {
-                        return Err(Error::Unsupported(
-                            "LoRA adapter cannot target sparse MoE layers".into(),
-                        ));
-                    }
-                    (Mixer::Attn(_), _, proj) | (Mixer::Delta(_), _, proj) => {
-                        return Err(Error::Config(format!(
-                            "LoRA adapter layer {} mixer type does not match projection `{}`",
-                            item.layer,
-                            proj.peft_suffix()
-                        )));
-                    }
-                };
+                qwen_projection_slot!(layer, item.layer, item.projection, mut)?;
             if matches!(proj_slot, Projection::Adapted(_)) {
                 return Err(Error::Config(format!(
                     "LoRA adapter targets layer {} `{}` more than once",
@@ -3026,15 +3047,20 @@ impl Qwen35Model {
                     rank,
                 )));
             }
+            let factor_dtype = crate::candle_layers::adapt::effective_lora_dtype(
+                self.dtype,
+                raw_a.dtype(),
+                raw_b.dtype(),
+            );
             let a_t = raw_a
                 .t()?
                 .to_device(&self.device)?
-                .to_dtype(self.dtype)?
+                .to_dtype(factor_dtype)?
                 .contiguous()?;
             let b_t = raw_b
                 .t()?
                 .to_device(&self.device)?
-                .to_dtype(self.dtype)?
+                .to_dtype(factor_dtype)?
                 .contiguous()?;
             *proj_slot = proj_slot.with_lora(a_t, b_t, item.scale, self.dtype)?;
             applied_count += 1;

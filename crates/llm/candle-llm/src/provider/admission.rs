@@ -1289,11 +1289,15 @@ pub(super) fn adapter_load_memory_bytes(
             ))
         })?
         .len();
-    let dtype_bytes = if cuda { 2u64 } else { 4u64 };
     let adapter_resident = validated
         .projections
         .iter()
         .try_fold(0u64, |acc, p| {
+            let dtype_bytes = if cuda {
+                p.dtype.byte_size()
+            } else {
+                p.dtype.byte_size().max(4)
+            };
             let elems = (p.rank as u64)
                 .checked_mul((p.in_features as u64).checked_add(p.out_features as u64)?)?;
             acc.checked_add(elems.checked_mul(dtype_bytes)?)

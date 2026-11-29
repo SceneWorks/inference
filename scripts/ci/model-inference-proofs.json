@@ -323891,14 +323891,15 @@
     "backend": null,
     "expected_devices": [],
     "cargo_features": [],
-    "fixture_identity": "product-pinned Hub snapshots staged into the runner Hub cache and bound by path: base Qwen/Qwen3.8-27B@1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0 (BONSAI_QWEN38_SNAPSHOT) and Pi compatibility LoRA harness-hub/Qwen3.8-27B-pi-adapted@e2cfb6e6300c344aa9d5dca5201fd0a90ec114d7 (PI_QWEN38_27B_ADAPTER_SNAPSHOT); verifies contract validation, capabilities, base-vs-adapter divergence, CUDA graph replay, memory refusal, and cancellation",
+    "fixture_identity": "product-pinned Hub snapshots staged into the runner Hub cache and bound by path: base Qwen/Qwen3.8-27B@1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0 (BONSAI_QWEN38_SNAPSHOT) and Pi compatibility LoRA harness-hub/Qwen3.8-27B-pi-adapted@e2cfb6e6300c344aa9d5dca5201fd0a90ec114d7 (PI_QWEN38_27B_ADAPTER_SNAPSHOT); verifies contract validation, F32 PEFT parity/merged-weight check, capabilities, reasoning efforts, tool calling, constrained JSON, vision conditioning, prefix reuse, eviction/reload parity, CUDA graph replay, memory refusal, and cancellation",
     "configuration_source": "crates/llm/candle-llm/tests/qwen38_lora.rs::qwen38_27b_pi_lora_qualification_candle_cuda",
     "required_environment": [
       "BONSAI_QWEN38_SNAPSHOT",
       "PI_QWEN38_27B_ADAPTER_SNAPSHOT"
     ],
     "optional_environment": [
-      "QWEN38_LORA_RECEIPT_OUT"
+      "QWEN38_LORA_RECEIPT_OUT",
+      "QWEN38_LORA_REFERENCE_JSON"
     ],
     "device_witness": "Source-owned successful learned Tensor boundary on Candle CUDA with real Qwen3.8-27B and Pi compatibility LoRA weights",
     "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
@@ -323922,9 +323923,9 @@
         "expected_devices": [
           "candle-cuda"
         ],
-        "scope": "Entire selected source test body including base Qwen3.8-27B load/prompts, Pi LoRA load/prompts, capabilities preservation, divergence assertion, CUDA graph capture/replay check, memory refusal, and cancellation.",
+        "scope": "Entire selected source test body including base Qwen3.8-27B load/prompts, Pi LoRA load/prompts, F32 PEFT parity/merged-weight checks, optional frozen reference comparison, capabilities preservation, divergence assertion, reasoning efforts, tool calling, constrained JSON, vision conditioning, prefix reuse, eviction/reload parity, CUDA graph capture/replay check, memory refusal, and cancellation.",
         "required_work": [
-          "Entire selected source test body including base Qwen3.8-27B load/prompts, Pi LoRA load/prompts, capabilities preservation, divergence assertion, CUDA graph capture/replay check, memory refusal, and cancellation."
+          "Entire selected source test body including base Qwen3.8-27B load/prompts, Pi LoRA load/prompts, F32 PEFT parity/merged-weight checks, optional frozen reference comparison, capabilities preservation, divergence assertion, reasoning efforts, tool calling, constrained JSON, vision conditioning, prefix reuse, eviction/reload parity, CUDA graph capture/replay check, memory refusal, and cancellation."
         ]
       }
     },

@@ -1459,7 +1459,8 @@ impl Projection {
 
     /// Attach a forward-time LoRA residual (`a_t` `[in, rank]`, `b_t` `[rank, out]`, `scale`) to
     /// a dense projection via the shared [`AdaptLinear`] seam without mutating or duplicating the
-    /// frozen base weight, pre-preparing the residual views for `compute_dtype`.
+    /// frozen base weight, pre-preparing higher-precision factor views without downcasting `F32`
+    /// factors to `BF16`/`F16`.
     pub fn with_lora(
         &self,
         a_t: Tensor,
@@ -1508,7 +1509,7 @@ impl Projection {
                 "LoRA adapter requires a dense base projection".into(),
             ));
         }
-        adapt.push_lora_checked(a_t, b_t, scale)?;
+        adapt.push_lora_preserving_precision(a_t, b_t, scale)?;
         adapt.prepare_lora(compute_dtype)?;
         Ok(Projection::Adapted(Box::new(adapt)))
     }
@@ -1938,5 +1939,23 @@ mod tests {
             q.with_lora(qa, qb, 1.0, DType::F32),
             Err(Error::Unsupported(_))
         ));
+
+        // F32 LoRA factors installed against a BF16 compute regime must keep F32 precision
+        // without allocating an extra BF16 downcast copy inside PreparedLora.
+        let bf16_base = Projection::Dense(Linear::new(
+            Tensor::zeros((8, 4), DType::BF16, &dev).unwrap(),
+            None,
+        ));
+        let a_f32 = Tensor::zeros((4, 2), DType::F32, &dev).unwrap();
+        let b_f32 = Tensor::zeros((2, 8), DType::F32, &dev).unwrap();
+        let bf16_adapted = bf16_base.with_lora(a_f32, b_f32, 2.0, DType::BF16).unwrap();
+        assert_eq!(bf16_adapted.resident_bytes(), Some(8 * 4 * 2 + 32 + 64));
+        assert_eq!(
+            bf16_adapted
+                .adapt_linear()
+                .unwrap()
+                .frozen_adapter_preparation_count(),
+            1
+        );
     }
 }

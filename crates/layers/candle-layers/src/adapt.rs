@@ -78,6 +78,53 @@ fn is_reference_math() -> bool {
         .is_some_and(|h| (h.is_reference_math)())
 }
 
+/// Precision ordering used when choosing LoRA compute dtype (`F64 > F32 > F16/BF16`).
+const fn dtype_precision_rank(dt: DType) -> u8 {
+    match dt {
+        DType::F64 => 3,
+        DType::F32 => 2,
+        DType::BF16 | DType::F16 => 1,
+        _ => 0,
+    }
+}
+
+/// Resolve the LoRA computation dtype across activation `x_dtype` and factor `(a_dtype, b_dtype)`
+/// without downcasting higher-precision (`F32`/`F64`) LoRA factors into lower-precision (`BF16`/`F16`)
+/// activation dtypes, matching HuggingFace PEFT's `lora_B(lora_A(x.to(lora_A.dtype))) * scaling`.
+pub fn effective_lora_dtype(x_dtype: DType, a_dtype: DType, b_dtype: DType) -> DType {
+    if x_dtype == DType::F64 || a_dtype == DType::F64 || b_dtype == DType::F64 {
+        return DType::F64;
+    }
+    if x_dtype == DType::F32 || a_dtype == DType::F32 || b_dtype == DType::F32 {
+        return DType::F32;
+    }
+    if a_dtype == b_dtype && matches!(a_dtype, DType::BF16 | DType::F16) {
+        return a_dtype;
+    }
+    if dtype_precision_rank(a_dtype) > 0 && dtype_precision_rank(b_dtype) > 0 {
+        return DType::F32;
+    }
+    x_dtype
+}
+
+fn cast_and_contiguous(t: &Tensor, dtype: DType) -> candle_core::Result<Tensor> {
+    if t.dtype() == dtype && t.is_contiguous() {
+        return Ok(t.clone());
+    }
+    let src;
+    let src_ref = if t.is_contiguous() {
+        t
+    } else {
+        src = t.contiguous()?;
+        &src
+    };
+    if src_ref.dtype() == dtype {
+        Ok(src_ref.clone())
+    } else {
+        src_ref.to_dtype(dtype)
+    }
+}
+
 /// Apply a two-dimensional factor without materializing one copy per leading batch.
 pub fn apply_factor(x: &Tensor, w: &Tensor) -> candle_core::Result<Tensor> {
     if on_apply_factor_reference_math() || w.rank() != 2 || x.rank() <= 2 {
@@ -100,22 +147,48 @@ pub fn apply_factor(x: &Tensor, w: &Tensor) -> candle_core::Result<Tensor> {
         .reshape(output)
 }
 
-/// Scale the rank-sized intermediate only in f32. Half precision keeps the reference
-/// output-scale rounding/underflow behavior; live factors are always supplied by the caller.
+/// Scale the rank-sized intermediate only when both input and factors run natively in f32.
+/// Higher-precision factors promote `x` to the factor compute dtype (`effective_lora_dtype`),
+/// compute the LoRA matmuls and scale there, and leave output casting to the residual add seam.
 pub fn scaled_lora(
     x: &Tensor,
     down: &Tensor,
     up: &Tensor,
     scale: f64,
 ) -> candle_core::Result<Tensor> {
-    let rank = apply_factor(x, down)?;
+    let compute_dtype = effective_lora_dtype(x.dtype(), down.dtype(), up.dtype());
+    let (x_buf, down_buf, up_buf);
+    let x_work = if x.dtype() == compute_dtype {
+        x
+    } else {
+        x_buf = cast_and_contiguous(x, compute_dtype)?;
+        &x_buf
+    };
+    let down_work = if down.dtype() == compute_dtype {
+        down
+    } else {
+        down_buf = cast_and_contiguous(down, compute_dtype)?;
+        &down_buf
+    };
+    let up_work = if up.dtype() == compute_dtype {
+        up
+    } else {
+        up_buf = cast_and_contiguous(up, compute_dtype)?;
+        &up_buf
+    };
+    let rank = apply_factor(x_work, down_work)?;
+    let up = up_work;
     if is_reference_math() {
         return apply_factor(&rank, up)? * scale;
     }
     if scale == 1.0 {
         // The common alpha == rank convention needs no scaling kernel at any dtype.
         apply_factor(&rank, up)
-    } else if x.dtype() == DType::F32 && down.dim(1)? < up.dim(1)? && scale.is_finite() {
+    } else if x.dtype() == DType::F32
+        && compute_dtype == DType::F32
+        && down_work.dim(1)? < up_work.dim(1)?
+        && scale.is_finite()
+    {
         apply_factor(&(rank * scale)?, up)
     } else {
         apply_factor(&rank, up)? * scale
@@ -473,24 +546,53 @@ fn leaf(t: &Tensor, frozen: bool) -> Tensor {
 #[derive(Clone, Default)]
 pub struct PreparedLora {
     pub by_dtype: Arc<Mutex<Vec<(DType, Tensor, Tensor)>>>,
+    preserve_precision: bool,
 }
 
 impl PreparedLora {
+    /// Construct a cache that preserves higher-precision (`F32`/`F64`) source factor dtypes
+    /// instead of downcasting them to lower-precision (`BF16`/`F16`) activation dtypes.
+    pub fn preserving_precision() -> Self {
+        Self {
+            by_dtype: Arc::new(Mutex::new(Vec::new())),
+            preserve_precision: true,
+        }
+    }
+
+    /// Return whether higher-precision source factor dtypes are preserved across activation dtypes.
+    pub fn preserves_precision(&self) -> bool {
+        self.preserve_precision
+    }
+
     pub fn factors(
         &self,
         a: &Tensor,
         b: &Tensor,
         dtype: DType,
     ) -> candle_core::Result<(Tensor, Tensor)> {
+        let target_dtype = if self.preserve_precision {
+            effective_lora_dtype(dtype, a.dtype(), b.dtype())
+        } else {
+            dtype
+        };
         let mut prepared = self.by_dtype.lock().map_err(|_| {
             candle_core::Error::Msg("frozen LoRA preparation cache lock poisoned".into())
         })?;
-        if let Some((_, a, b)) = prepared.iter().find(|(cached, _, _)| *cached == dtype) {
+        if let Some((_, a, b)) = prepared
+            .iter()
+            .find(|(cached, _, _)| *cached == target_dtype)
+        {
             return Ok((a.clone(), b.clone()));
         }
-        let a = a.to_dtype(dtype)?;
-        let b = b.to_dtype(dtype)?;
-        prepared.push((dtype, a.clone(), b.clone()));
+        let (a, b) = if self.preserve_precision {
+            (
+                cast_and_contiguous(a, target_dtype)?,
+                cast_and_contiguous(b, target_dtype)?,
+            )
+        } else {
+            (a.to_dtype(target_dtype)?, b.to_dtype(target_dtype)?)
+        };
+        prepared.push((target_dtype, a.clone(), b.clone()));
         Ok((a, b))
     }
 
@@ -499,13 +601,28 @@ impl PreparedLora {
     }
 
     /// Bytes of the cached copies that own storage. A copy at the factors' own dtype is an `Arc`
-    /// clone of them (`Tensor::to_dtype` short-circuits), so it holds nothing new.
+    /// clone of them (`Tensor::to_dtype` / contiguous identity short-circuits), so it holds nothing new.
     pub fn owned_bytes(&self, source: DType) -> usize {
+        self.owned_bytes_for(source, source)
+    }
+
+    fn owned_bytes_for(&self, a_source: DType, b_source: DType) -> usize {
         self.by_dtype.lock().map_or(0, |prepared| {
             prepared
                 .iter()
-                .filter(|(dtype, _, _)| *dtype != source)
-                .map(|(_, a, b)| tensor_bytes(a) + tensor_bytes(b))
+                .map(|(dtype, a, b)| {
+                    let a_owned = if *dtype != a_source {
+                        tensor_bytes(a)
+                    } else {
+                        0
+                    };
+                    let b_owned = if *dtype != b_source {
+                        tensor_bytes(b)
+                    } else {
+                        0
+                    };
+                    a_owned + b_owned
+                })
                 .sum()
         })
     }
@@ -1075,7 +1192,13 @@ impl AdaptLinear {
         // must neither clear the host source's cache nor publish device tensors back into it.
         for adapter in &mut copy.adapters {
             match adapter {
-                Adapter::Lora { prepared, .. } => *prepared = PreparedLora::default(),
+                Adapter::Lora { prepared, .. } => {
+                    *prepared = if prepared.preserves_precision() {
+                        PreparedLora::preserving_precision()
+                    } else {
+                        PreparedLora::default()
+                    };
+                }
                 Adapter::LokrStructured { factors } => factors.prepared = Arc::default(),
                 Adapter::MatrixDelta(_)
                 | Adapter::TrainableLora { .. }
@@ -1620,7 +1743,9 @@ impl AdaptLinear {
             .iter()
             .map(|adapter| match adapter {
                 Adapter::Lora { a, b, prepared, .. } => {
-                    tensor_bytes(a) + tensor_bytes(b) + prepared.owned_bytes(a.dtype())
+                    tensor_bytes(a)
+                        + tensor_bytes(b)
+                        + prepared.owned_bytes_for(a.dtype(), b.dtype())
                 }
                 Adapter::LokrStructured { factors } => factors.device_bytes(),
                 Adapter::MatrixDelta(delta) => delta.nbytes(),
@@ -1672,16 +1797,7 @@ impl AdaptLinear {
         Ok(())
     }
 
-    /// [`Self::push_lora`] with **admission validation** (sc-21483): the factor pair must match the
-    /// base projection's contraction and output width, carry a float dtype, and already live on the
-    /// base's device. A mismatch is a typed error *here* — at load/admission, before the first
-    /// sampler step — rather than a shape panic inside the first forward, and the base is never
-    /// re-quantized or dequantized to make a mismatched factor fit.
-    ///
-    /// This is the entry point a host with **no fallback** must use. A dense base could in principle
-    /// fold a delta and a packed base could be dequantized, but an NVFP4 base can do neither: its
-    /// only correct answer to a factor it cannot host is to refuse.
-    pub fn push_lora_checked(&mut self, a: Tensor, b: Tensor, scale: f64) -> Result<()> {
+    fn validate_lora_factors(&self, a: &Tensor, b: &Tensor, scale: f64) -> Result<()> {
         let (out_f, in_f) = self.base_shape();
         let (a_dims, b_dims) = (a.dims().to_vec(), b.dims().to_vec());
         if a_dims.len() != 2 || b_dims.len() != 2 {
@@ -1703,15 +1819,51 @@ impl AdaptLinear {
                 self.admission_subject()
             )));
         }
-        self.check_factor_admissible("LoRA `a`", &a)?;
-        self.check_factor_admissible("LoRA `b`", &b)?;
+        self.check_factor_admissible("LoRA `a`", a)?;
+        self.check_factor_admissible("LoRA `b`", b)?;
+        Ok(())
+    }
+
+    fn push_lora_with_prepared(
+        &mut self,
+        a: Tensor,
+        b: Tensor,
+        scale: f64,
+        prepared: PreparedLora,
+    ) -> Result<()> {
+        self.validate_lora_factors(&a, &b, scale)?;
         self.adapters.push(Adapter::Lora {
             a,
             b,
             scale,
-            prepared: PreparedLora::default(),
+            prepared,
         });
         Ok(())
+    }
+
+    /// [`Self::push_lora`] with **admission validation** (sc-21483): the factor pair must match the
+    /// base projection's contraction and output width, carry a float dtype, and already live on the
+    /// base's device. A mismatch is a typed error *here* — at load/admission, before the first
+    /// sampler step — rather than a shape panic inside the first forward, and the base is never
+    /// re-quantized or dequantized to make a mismatched factor fit.
+    ///
+    /// This is the entry point a host with **no fallback** must use. A dense base could in principle
+    /// fold a delta and a packed base could be dequantized, but an NVFP4 base can do neither: its
+    /// only correct answer to a factor it cannot host is to refuse.
+    pub fn push_lora_checked(&mut self, a: Tensor, b: Tensor, scale: f64) -> Result<()> {
+        self.push_lora_with_prepared(a, b, scale, PreparedLora::default())
+    }
+
+    /// [`Self::push_lora_checked`] that preserves higher-precision source factor dtypes (`F32`
+    /// adapters over `BF16`/`F16` bases/activations) through `prepare_lora` and `forward` instead of
+    /// downcasting them, matching HuggingFace PEFT `lora_B(lora_A(x.to(lora_A.dtype))) * scaling`.
+    pub fn push_lora_preserving_precision(
+        &mut self,
+        a: Tensor,
+        b: Tensor,
+        scale: f64,
+    ) -> Result<()> {
+        self.push_lora_with_prepared(a, b, scale, PreparedLora::preserving_precision())
     }
 
     /// Pre-populate cached compute-dtype LoRA factor views so subsequent forwards and CUDA graph
@@ -2415,5 +2567,157 @@ mod tests {
             .unwrap();
         assert!(pos[0] > 0.0);
         assert_eq!(neg[0], -pos[0]);
+    }
+
+    #[test]
+    fn f32_lora_preserving_precision_over_bf16_external_base_matches_peft_f32() {
+        let dev = Device::Cpu;
+        let x_bf16 = Tensor::from_vec(vec![1.0f32, -0.75, 0.5, 0.25], (1, 4), &dev)
+            .unwrap()
+            .to_dtype(DType::BF16)
+            .unwrap();
+        // Choose F32 base output + F32 LoRA factors with fine F32 mantissa bits that BF16 loses
+        // when downcasting `lora_A`/`lora_B` before matmul (`1.003` -> BF16 `1.0`!).
+        let a_f32 = Tensor::from_vec(
+            vec![
+                1.0035f32, 0.0029, -0.5019, 0.0031, 0.2517, -0.0027, 0.1259, 0.0019,
+            ],
+            (4, 2),
+            &dev,
+        )
+        .unwrap();
+        let b_f32 =
+            Tensor::from_vec(vec![0.0023f32, 1.0037, -1.0031, 0.0027], (2, 2), &dev).unwrap();
+        let scale = 2.0f64;
+
+        let y_base_bf16 = Tensor::from_vec(vec![0.01f32, -0.02], (1, 2), &dev)
+            .unwrap()
+            .to_dtype(DType::BF16)
+            .unwrap();
+
+        let mut ext = AdaptLinear::for_external_base(4, 2, DType::BF16, &dev).unwrap();
+        ext.push_lora_preserving_precision(a_f32.clone(), b_f32.clone(), scale)
+            .unwrap();
+        ext.prepare_lora(DType::BF16).unwrap();
+
+        // Zero wasted BF16 copy inside PreparedLora; cached strictly under F32.
+        assert_eq!(ext.frozen_adapter_preparation_count(), 1);
+        assert_eq!(ext.frozen_adapter_bytes(), (4 * 2 + 2 * 2) * 4);
+        match &ext.adapters[0] {
+            Adapter::Lora { prepared, .. } => {
+                let guard = prepared.by_dtype.lock().unwrap();
+                assert_eq!(guard.len(), 1);
+                assert_eq!(guard[0].0, DType::F32);
+                assert_eq!(guard[0].1.dtype(), DType::F32);
+                assert_eq!(guard[0].2.dtype(), DType::F32);
+            }
+            _ => panic!("expected Adapter::Lora"),
+        }
+
+        let got_bf16 = ext.apply_residuals(&x_bf16, y_base_bf16.clone()).unwrap();
+        assert_eq!(got_bf16.dtype(), DType::BF16);
+
+        // PEFT exact residual formula: `(x.to(F32) @ A_f32 @ B_f32) * scale`, cast once at add.
+        let x_as_f32 = x_bf16.to_dtype(DType::F32).unwrap();
+        let peft_delta_f32 = x_as_f32
+            .matmul(&a_f32)
+            .unwrap()
+            .matmul(&b_f32)
+            .unwrap()
+            .affine(scale, 0.0)
+            .unwrap();
+        let want_bf16 = (&y_base_bf16 + &peft_delta_f32.to_dtype(DType::BF16).unwrap()).unwrap();
+        assert_eq!(
+            got_bf16
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec2::<f32>()
+                .unwrap(),
+            want_bf16
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec2::<f32>()
+                .unwrap()
+        );
+
+        // Verify F32 factor precision actually preserves fine values that BF16 downcast would drop.
+        let a_downcast = a_f32
+            .to_dtype(DType::BF16)
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap();
+        let b_downcast = b_f32
+            .to_dtype(DType::BF16)
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap();
+        let downcast_delta_f32 = x_as_f32
+            .matmul(&a_downcast)
+            .unwrap()
+            .matmul(&b_downcast)
+            .unwrap()
+            .affine(scale, 0.0)
+            .unwrap();
+        let got_delta_f32 = (got_bf16.to_dtype(DType::F32).unwrap()
+            - y_base_bf16.to_dtype(DType::F32).unwrap())
+        .unwrap()
+        .to_vec2::<f32>()
+        .unwrap();
+        let peft_vec = peft_delta_f32.to_vec2::<f32>().unwrap();
+        let downcast_vec = downcast_delta_f32.to_vec2::<f32>().unwrap();
+        let err_preserved = (got_delta_f32[0][1] - peft_vec[0][1]).abs();
+        let err_downcast = (downcast_vec[0][1] - peft_vec[0][1]).abs();
+        assert!(
+            err_preserved < err_downcast,
+            "F32 factor path ({err_preserved}) must beat BF16 downcast ({err_downcast})"
+        );
+
+        // Calling forward_upcast on F16 dense base + F32 LoRA computes residual in F32 too.
+        let dense_w = Tensor::zeros((2, 4), DType::F16, &dev).unwrap();
+        let mut dense = AdaptLinear::from_dense(CandleNnLinear::new(dense_w, None), 4, 2);
+        dense
+            .push_lora_preserving_precision(a_f32, b_f32, scale)
+            .unwrap();
+        dense.prepare_lora(DType::F16).unwrap();
+        let x_f16 = Tensor::from_vec(vec![1.0f32, -0.75, 0.5, 0.25], (1, 4), &dev)
+            .unwrap()
+            .to_dtype(DType::F16)
+            .unwrap();
+        let out_f16 = dense.forward(&x_f16).unwrap();
+        assert_eq!(out_f16.dtype(), DType::F16);
+        let want_f16 = x_f16
+            .to_dtype(DType::F32)
+            .unwrap()
+            .matmul(
+                &Tensor::from_vec(
+                    vec![
+                        1.0035f32, 0.0029, -0.5019, 0.0031, 0.2517, -0.0027, 0.1259, 0.0019,
+                    ],
+                    (4, 2),
+                    &dev,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .matmul(
+                &Tensor::from_vec(vec![0.0023f32, 1.0037, -1.0031, 0.0027], (2, 2), &dev).unwrap(),
+            )
+            .unwrap()
+            .affine(scale, 0.0)
+            .unwrap()
+            .to_dtype(DType::F16)
+            .unwrap();
+        assert_eq!(
+            out_f16
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec2::<f32>()
+                .unwrap(),
+            want_f16
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_vec2::<f32>()
+                .unwrap()
+        );
     }
 }

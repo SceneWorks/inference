@@ -1600,6 +1600,51 @@ fn ensure_supported_device(source: &Path, device: &Device) -> CoreResult<()> {
 }
 
 impl LlamaProvider {
+    /// Inspect the loaded dense/hybrid Qwen3.5/3.8 decoder when this provider hosts one.
+    pub fn qwen35_model(&self) -> Option<&Qwen35Model> {
+        match &self.model {
+            Decoder::Qwen35(m) => Some(m),
+            Decoder::Causal(_) => None,
+        }
+    }
+
+    /// Render `req`, run a single uncached prefill step on the active decoder, and return
+    /// `(prompt_ids, step0_logits_f32)` for the next token.
+    pub fn step0_logits(&self, req: &TextLlmRequest) -> CoreResult<(Vec<i32>, Vec<f32>)> {
+        fn prefill_logits<M: StepModel>(
+            provider: &LlamaProvider,
+            model: &M,
+            prompt_ids: &[i32],
+            max_new_tokens: u32,
+        ) -> CoreResult<Tensor> {
+            let mut cache = model
+                .new_cache_for(prompt_ids.len(), 0)
+                .map_err(|e| provider.request_error(e, prompt_ids.len(), max_new_tokens))?;
+            Ok(model
+                .forward_step(
+                    &mut cache,
+                    crate::decode::StepRequest::last(prompt_ids).as_prefill(),
+                )
+                .map_err(to_core)?
+                .logits)
+        }
+
+        self.validate(req)?;
+        let (_, prompt_ids) = self.render_request(req, &req.messages)?;
+        let logits = match &self.model {
+            Decoder::Qwen35(target) => {
+                prefill_logits(self, target, &prompt_ids, req.max_new_tokens)?
+            }
+            Decoder::Causal(model) => prefill_logits(self, model, &prompt_ids, req.max_new_tokens)?,
+        };
+        let logits_f32 = logits
+            .flatten_all()
+            .and_then(|t| t.to_dtype(DType::F32))
+            .and_then(|t| t.to_vec1::<f32>())
+            .map_err(|e| to_core(e.into()))?;
+        Ok((prompt_ids, logits_f32))
+    }
+
     /// The measured decode record of the most recent `generate` call on this provider, or `None`
     /// before the first. Says which path ran (`Reference`, `Mtp { drafts }`, …) and its counters;
     /// the MTP subset also reaches callers as `TextLlmOutput::mtp`.
