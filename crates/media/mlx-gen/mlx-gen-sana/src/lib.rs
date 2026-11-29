@@ -69,6 +69,7 @@ pub mod scm;
 pub(crate) mod test_metal_guard;
 pub mod text_encoder;
 pub mod transformer;
+pub mod weight_plan;
 
 pub use config::{BlockType, DcAeConfig, SanaTransformerConfig};
 pub use dc_ae::{DcAeDecoder, DcAeEncoder};

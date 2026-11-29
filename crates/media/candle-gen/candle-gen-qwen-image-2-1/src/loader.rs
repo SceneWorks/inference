@@ -247,7 +247,23 @@ pub fn load_text_encoder_from_at(
     dtype: DType,
 ) -> Result<QwenImage21TextEncoder> {
     let cfg = TextEncoderConfig::from_json_file(&dir.join("config.json"))?;
-    let vb = candle_gen::loader::load_sorted_mmap(dir, dtype, device, LABEL)?;
+    let source = candle_gen::gen_core::WeightsSource::Dir(dir.to_path_buf());
+    let (_receipt, vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+        &crate::weight_plan::text_encoder_load_plan(),
+        "text_encoder",
+        &source,
+        None,
+        None,
+        &candle_gen::gen_core::CancelFlag::new(),
+        &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+        |_compiled| candle_gen::loader::load_sorted_mmap(dir, dtype, device, LABEL),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |v, receipt| Ok((receipt, v)),
+    )?;
     let encoder = QwenImage21TextEncoder::new(&cfg, vb, TEXT_ENCODER_PREFIX)?;
     let Some(vision) = vision else {
         return Ok(encoder);
@@ -272,12 +288,30 @@ pub fn load_text_encoder(root: &Path, device: &Device) -> Result<QwenImage21Text
 /// The DiT from `<root>/transformer/`.
 pub fn load_transformer(root: &Path, device: &Device) -> Result<QwenImage21Transformer> {
     let cfg = TransformerConfig::from_json_file(&root.join("transformer").join("config.json"))?;
-    let vb = candle_gen::loader::component_vb(
-        root,
+    let source = candle_gen::gen_core::WeightsSource::Dir(root.join("transformer"));
+    let (_receipt, vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+        &crate::weight_plan::transformer_load_plan(),
         "transformer",
-        compute_dtype_on(device),
-        device,
-        LABEL,
+        &source,
+        None,
+        None,
+        &candle_gen::gen_core::CancelFlag::new(),
+        &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+        |_compiled| {
+            candle_gen::loader::component_vb(
+                root,
+                "transformer",
+                compute_dtype_on(device),
+                device,
+                LABEL,
+            )
+        },
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |v, receipt| Ok((receipt, v)),
     )?;
     QwenImage21Transformer::new(&cfg, vb)
 }
@@ -290,8 +324,25 @@ pub fn load_transformer(root: &Path, device: &Device) -> Result<QwenImage21Trans
 /// u32 code stream silently reinterpreted as bf16.
 pub fn load_vae(root: &Path, device: &Device) -> Result<QwenImage21Vae> {
     let cfg = VaeConfig::from_json_file(&root.join("vae").join("config.json"))?;
-    let vb =
-        candle_gen::loader::component_vb(root, "vae", compute_dtype_on(device), device, LABEL)?;
+    let source = candle_gen::gen_core::WeightsSource::Dir(root.join("vae"));
+    let (_receipt, vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+        &crate::weight_plan::vae_load_plan(),
+        "vae",
+        &source,
+        None,
+        None,
+        &candle_gen::gen_core::CancelFlag::new(),
+        &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+        |_compiled| {
+            candle_gen::loader::component_vb(root, "vae", compute_dtype_on(device), device, LABEL)
+        },
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |v, receipt| Ok((receipt, v)),
+    )?;
     for base in ["decoder.conv_in", "decoder.conv_out", "conv2"] {
         crate::quant::guard_dense(&vb, base)?;
     }

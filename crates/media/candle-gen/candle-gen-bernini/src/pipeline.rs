@@ -127,7 +127,13 @@ pub(crate) fn route_renderer() -> gen_core::RouteRecord {
             // User LoRA/LoKr stacks apply to both dense bf16 and packed q4/q8 renderer tiers.
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::ForwardResidual,
-            ),
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "bernini-renderer-candle",
+                "transformer",
+                gen_core::adapter_routing::families::bernini_alias_table(),
+                true,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(
@@ -156,6 +162,7 @@ pub(crate) fn route_renderer() -> gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::bernini_renderer_weight_plan()),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {
@@ -652,8 +659,12 @@ impl BerniniRenderer {
         )
     }
 
-    fn components(&self) -> CResult<Arc<RendererComponents>> {
+    fn components(
+        &self,
+        cancel: &candle_gen::gen_core::CancelFlag,
+    ) -> CResult<Arc<RendererComponents>> {
         candle_gen::cached(&self.components, || {
+            cancel.check_or(|| CandleError::Canceled)?;
             if let (Some(contract), Some(tier)) = (&self.memory_strategy, self.memory_tier) {
                 crate::memory_strategy::validate_loaded_contract(
                     MODEL_ID,
@@ -663,8 +674,13 @@ impl BerniniRenderer {
                 )
                 .map_err(|error| CandleError::Msg(error.to_string()))?;
             }
-            let components =
-                RendererComponents::load(&self.root, &self.device, MODEL_ID, &self.adapters)?;
+            let components = RendererComponents::load_cancelable(
+                &self.root,
+                &self.device,
+                MODEL_ID,
+                &self.adapters,
+                cancel,
+            )?;
             if let (Some(contract), Some(tier)) = (&self.memory_strategy, self.memory_tier) {
                 crate::memory_strategy::validate_loaded_contract(
                     MODEL_ID,
@@ -1014,7 +1030,7 @@ impl Generator for BerniniRenderer {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
         self.validate(req)?;
-        let comps = self.components()?;
+        let comps = self.components(&req.cancel)?;
         Ok(self.render(req, &comps, on_progress)?)
     }
 

@@ -45,7 +45,7 @@ use crate::model::{is_wan_curated, moe_denoise_resident_bytes};
 use crate::pipeline::{
     align_dim, auto_tiling_budgeted_z16, crossing_index, decode_to_frames, frames_to_images,
     latent_shape, preflight_denoise_memory_guard, preprocess_i2v_image, reject_off_grid,
-    reject_over_area, resolve_sampler_knobs, seq_len, staged_expert_swap,
+    reject_over_area, resolve_sampler_knobs, seq_len, staged_expert_swap_cancelable,
 };
 use crate::scheduler::{compute_sigmas, integer_timesteps, SolverKind};
 use crate::text_encoder::encode_text_staged_for_tier_with_progress;
@@ -348,9 +348,9 @@ pub(crate) fn route_vace() -> mlx_gen::gen_core::RouteRecord {
                 supports_diffusion_decoder: false,
             },
             upsamplers: mlx_gen::gen_core::UpsamplerSurface::default(),
-            adapters: mlx_gen::gen_core::AdapterSurface::lora_and_lokr(
-                mlx_gen::gen_core::AdapterInstallPolicy::FusedMerge,
-            ),
+            adapters:
+                // Canonical routing metadata (`REG-1`, `WGT-3`; keeps sc-20686 line anchors intact).
+                crate::adapters::vace_adapter_surface(),
             residency: mlx_gen::gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     mlx_gen::gen_core::ResidencyPhaseNode::new(
@@ -918,12 +918,25 @@ impl WanVaceFun {
         Ok(report.applied)
     }
 
-    /// Load, adapt, build, and quantize one VACE-Fun expert without materializing its sibling.
-    fn build_expert_staged(&self, expert: MoeExpert) -> Result<(WanVaceTransformer, usize)> {
-        let mut weights = load_vace_fun_expert_weights(&self.root, expert)?;
+    /// Load, adapt, build, and quantize one VACE-Fun expert without materializing its sibling,
+    /// polling `cancel` across load/adapter/build/quantize boundaries and flushing MLX buffers on
+    /// cancellation (`WGT-5`, `PIPE-15`).
+    fn build_expert_staged(
+        &self,
+        expert: MoeExpert,
+        cancel: &mlx_gen::CancelFlag,
+    ) -> Result<(WanVaceTransformer, usize)> {
+        let guard = mlx_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(|| {
+            mlx_rs::memory::clear_cache();
+        });
+        cancel.check_or(|| Error::Canceled)?;
+        let mut weights = load_vace_fun_expert_weights_cancelable(&self.root, expert, cancel)?;
+        cancel.check_or(|| Error::Canceled)?;
         let applied = self.merge_expert_adapters(&mut weights, expert)?;
+        cancel.check_or(|| Error::Canceled)?;
         let mut transformer =
             WanVaceTransformer::from_weights(&weights, &self.config, Dtype::Bfloat16)?;
+        cancel.check_or(|| Error::Canceled)?;
         mlx_gen::video_execution::policy(
             "vace_staged_expert_weights",
             execution_weight_policy(self.quantize),
@@ -935,7 +948,9 @@ impl WanVaceFun {
             drop(weights);
             transformer.quantize(q.bits(), None)?;
             mlx_gen::memory_probe::clear_cache();
+            cancel.check_or(|| Error::Canceled)?;
         }
+        guard.commit();
         Ok((transformer, applied))
     }
 
@@ -1028,26 +1043,23 @@ impl WanVaceFun {
             latents: &mut latents,
             on_progress,
         };
-        staged_expert_swap(
+        staged_expert_swap_cancelable(
             k,
             steps,
+            cancel,
             &mut state,
             |state| {
-                if cancel.is_cancelled() {
-                    return Err(Error::Canceled);
-                }
+                cancel.check_or(|| Error::Canceled)?;
                 (state.on_progress)(Progress::Loading(LoadPhase::Renderer));
-                let (transformer, applied) = self.build_expert_staged(MoeExpert::High)?;
+                let (transformer, applied) = self.build_expert_staged(MoeExpert::High, cancel)?;
                 high_applied.set(applied);
                 Ok(transformer)
             },
             |transformer, state| denoise_expert(transformer, guidance_high, 0..k, 0, state),
             |state| {
-                if cancel.is_cancelled() {
-                    return Err(Error::Canceled);
-                }
+                cancel.check_or(|| Error::Canceled)?;
                 (state.on_progress)(Progress::Loading(LoadPhase::Renderer));
-                let (transformer, applied) = self.build_expert_staged(MoeExpert::Low)?;
+                let (transformer, applied) = self.build_expert_staged(MoeExpert::Low, cancel)?;
                 low_applied.set(applied);
                 if !self.adapters.is_empty() && high_applied.get() + low_applied.get() == 0 {
                     return Err(Error::Msg(format!(
@@ -1295,11 +1307,19 @@ impl WanVaceFun {
         } else {
             // High-noise expert = `transformer/`; low-noise = `transformer_2/` (diffusers naming, the
             // same high/low split the base A14B converter uses, model.rs:806).
-            let mut high_w = load_vace_fun_expert_weights(&self.root, MoeExpert::High)?;
-            let mut low_w = load_vace_fun_expert_weights(&self.root, MoeExpert::Low)?;
+            let guard = mlx_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(|| {
+                mlx_rs::memory::clear_cache();
+            });
+            let mut high_w =
+                load_vace_fun_expert_weights_cancelable(&self.root, MoeExpert::High, &req.cancel)?;
+            req.cancel.check_or(|| Error::Canceled)?;
+            let mut low_w =
+                load_vace_fun_expert_weights_cancelable(&self.root, MoeExpert::Low, &req.cancel)?;
+            req.cancel.check_or(|| Error::Canceled)?;
             // LoRA/LoKr per expert (sc-6604) on the dense bf16 weights — BEFORE quantize (fork order).
             let applied = self.merge_expert_adapters(&mut high_w, MoeExpert::High)?
                 + self.merge_expert_adapters(&mut low_w, MoeExpert::Low)?;
+            req.cancel.check_or(|| Error::Canceled)?;
             if !self.adapters.is_empty() && applied == 0 {
                 return Err(Error::Msg(format!(
                     "{}: {} adapter file(s) matched no module across either expert — check the format \
@@ -1311,16 +1331,21 @@ impl WanVaceFun {
             }
             let mut high_dit =
                 WanVaceTransformer::from_weights(&high_w, &self.config, Dtype::Bfloat16)?;
+            req.cancel.check_or(|| Error::Canceled)?;
             let mut low_dit =
                 WanVaceTransformer::from_weights(&low_w, &self.config, Dtype::Bfloat16)?;
+            req.cancel.check_or(|| Error::Canceled)?;
             mlx_gen::video_execution::policy(
                 "vace_weights",
                 execution_weight_policy(self.quantize),
             );
             if let Some(q) = self.quantize {
                 high_dit.quantize(q.bits(), None)?;
+                req.cancel.check_or(|| Error::Canceled)?;
                 low_dit.quantize(q.bits(), None)?;
+                req.cancel.check_or(|| Error::Canceled)?;
             }
+            guard.commit();
             let boundary_timestep = base.boundary * base.num_train_timesteps as f32;
             let total = prep.steps as u32;
             let mut on_step = |i: usize| {
@@ -1358,20 +1383,44 @@ impl WanVaceFun {
 /// consolidated file (`high_noise_model.safetensors` / `low_noise_model.safetensors`, the names the
 /// base-A14B converter writes — model.rs:806), else the raw diffusers shard dir (`transformer/` for
 /// high, `transformer_2/` for low). Errors loudly when neither is present (no silent fallback).
-fn load_vace_fun_expert_weights(root: &std::path::Path, expert: MoeExpert) -> Result<Weights> {
+fn load_vace_fun_expert_weights_cancelable(
+    root: &std::path::Path,
+    expert: MoeExpert,
+    cancel: &mlx_gen::CancelFlag,
+) -> Result<Weights> {
+    cancel.check_or(|| Error::Canceled)?;
     let path = vace_fun_expert_weights_path(root, expert);
-    if path.is_file() {
-        return Weights::from_file(path);
+    let component_id = match expert {
+        MoeExpert::High => "high_noise_model",
+        MoeExpert::Low => "low_noise_model",
+    };
+    let source = if path.is_file() {
+        mlx_gen::WeightsSource::File(path.clone())
+    } else if path.is_dir() {
+        mlx_gen::WeightsSource::Dir(path.clone())
+    } else {
+        let (label, single, dir) = vace_fun_expert_names(expert);
+        return Err(Error::Msg(format!(
+            "wan2_2_vace_fun_14b: no {label}-noise expert weights at {} (expected {single} or a {dir}/ \
+             dir)",
+            root.display()
+        )));
+    };
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    crate::weight_plan::compile_component_weight_plan(
+        &crate::weight_plan::wan_vace_expert_preflight_plan(component_id, 40),
+        component_id,
+        &source,
+        None,
+        None,
+        cancel,
+        &mut hooks,
+    )?;
+    cancel.check_or(|| Error::Canceled)?;
+    match source {
+        mlx_gen::WeightsSource::File(file) => Weights::from_file_cancelable(file, cancel),
+        mlx_gen::WeightsSource::Dir(dir) => Weights::from_dir_cancelable(dir, cancel),
     }
-    if path.is_dir() {
-        return Weights::from_dir(path);
-    }
-    let (label, single, dir) = vace_fun_expert_names(expert);
-    Err(Error::Msg(format!(
-        "wan2_2_vace_fun_14b: no {label}-noise expert weights at {} (expected {single} or a {dir}/ \
-         dir)",
-        root.display()
-    )))
 }
 
 /// The `(label, consolidated-file, shard-dir)` names for one VACE-Fun expert (the base-A14B
@@ -1596,6 +1645,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::pipeline::staged_expert_swap;
 
     /// SC-20686: VACE residency is priced at the precisions the loader holds — a mixed checkpoint's
     /// F32 projections at the bf16 compute width, the reference's f32 set at 4 bytes — not the
@@ -2065,5 +2115,74 @@ mod tests {
         assert!(v(64, 72).is_err());
         // On-grid 64×64 still validates.
         assert!(v(64, 64).is_ok());
+    }
+
+    /// Tier 0 refusal-before-payload test (`SW-6993`, `WGT-1`, `WGT-5`): MLX VACE-Fun expert
+    /// loader runs declarative `WeightPlan` header preflight before loading tensor payloads,
+    /// failing closed on missing VACE keys and dialect mismatches while honoring `CancelFlag`.
+    #[test]
+    fn vace_fun_expert_preflight_refuses_missing_keys_and_dialect_mismatch_while_honoring_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_file = dir.path().join("high_noise_model.safetensors");
+        let w = Array::zeros::<f32>(&[64, 64]).unwrap(); // 16 KiB payload
+        Array::save_safetensors(vec![("patch_embedding.weight", &w)], None, &bad_file).unwrap();
+
+        let saw_loading = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let max_bytes_read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let observed_loading = saw_loading.clone();
+        let observed_bytes = max_bytes_read.clone();
+        let _observer = mlx_gen::gen_core::LoadActivityObserver::new(move |ev| {
+            if let Some(activity) = ev {
+                if activity.phase == mlx_gen::gen_core::LoadActivityPhase::Loading {
+                    observed_loading.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                observed_bytes.fetch_max(activity.bytes_read, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let cancel = mlx_gen::CancelFlag::new();
+        let err = load_vace_fun_expert_weights_cancelable(dir.path(), MoeExpert::High, &cancel)
+            .err()
+            .expect("missing VACE keys must fail closed before payload load");
+        assert!(
+            err.to_string().contains("vace_patch_embedding.weight"),
+            "expected missing VACE key refusal, got {err}"
+        );
+        assert!(
+            !saw_loading.load(std::sync::atomic::Ordering::SeqCst),
+            "header preflight refusal must occur before entering LoadActivityPhase::Loading"
+        );
+        assert!(
+            max_bytes_read.load(std::sync::atomic::Ordering::SeqCst) < 1024,
+            "header preflight refusal must only read the safetensors header, not the 16 KiB payload"
+        );
+
+        // Dialect mismatch (.gguf) fails closed before any payload load.
+        let wrong_dialect = dir.path().join("expert.gguf");
+        std::fs::write(&wrong_dialect, b"GGUF\x03\x00\x00\x00").unwrap();
+        let mut hooks = mlx_gen::gen_core::weight_plan::RecordingLifecycleHooks::new();
+        let err_dialect = crate::weight_plan::compile_component_weight_plan(
+            &crate::weight_plan::wan_vace_expert_preflight_plan("high_noise_model", 40),
+            "high_noise_model",
+            &mlx_gen::WeightsSource::File(wrong_dialect),
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+        )
+        .unwrap_err();
+        assert!(
+            err_dialect.to_string().contains("dialect") || err_dialect.to_string().contains("gguf"),
+            "expected dialect refusal, got {err_dialect}"
+        );
+
+        // Pre-set CancelFlag aborts with Error::Canceled before header inspection.
+        let cancelled = mlx_gen::CancelFlag::new();
+        cancelled.cancel();
+        let err_cancel =
+            load_vace_fun_expert_weights_cancelable(dir.path(), MoeExpert::High, &cancelled)
+                .err()
+                .expect("cancelled VACE-Fun expert load must abort");
+        assert!(matches!(err_cancel, Error::Canceled), "got {err_cancel}");
     }
 }

@@ -32,24 +32,23 @@
 //! Sequential also releases completed phases. A rung-4 request on an eager load is rejected before
 //! execution, preventing a false-green calibration over already-materialized blocks.
 
-use mlx_gen::adapters::{AdaptableHost, Adapter};
+#[cfg(test)]
+use mlx_gen::adapters::Adapter;
+use mlx_gen::adapters::{AdaptableHost, AdapterStack};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result, WeightsSource};
 
 use crate::transformer_block::{ZImageBlockConfig, ZImageTransformerBlock};
 
-/// The adapters installed on ONE block, addressed by the block-local dotted path
-/// (`"attention.to_q"`, `"feed_forward.w1"`, `"adaLN_modulation.0"`, …).
+/// The adapters and ordered dense folds installed on ONE block, addressed by the block-local
+/// dotted path (`"attention.to_q"`, `"feed_forward.w1"`, `"adaLN_modulation.0"`, …).
 ///
 /// Captured from the resident blocks after [`crate::adapters::apply_z_image_adapters`] has run, and
-/// re-installed verbatim on each materialized block. Z-Image installs every adapter as a *forward-time
-/// residual* (`apply_adapters_strict` only ever `push`es an [`Adapter`]; it never folds a delta into a
-/// base the way the diff-patch path does), so replaying the captured list reproduces the resident
-/// block exactly rather than approximating it. [`Adapter`] holds refcounted `Array` factors, so the
-/// capture is a handle copy — a rank-16 LoRA's factors, not a `[out, in]` delta.
+/// re-installed verbatim on each materialized block (ordered folds before quantization, forward-time
+/// residuals after).
 #[derive(Clone, Default)]
 pub(crate) struct BlockAdapters {
-    per_path: Vec<(String, Vec<Adapter>)>,
+    per_path: Vec<(String, AdapterStack)>,
 }
 
 impl BlockAdapters {
@@ -58,8 +57,26 @@ impl BlockAdapters {
         self.per_path.is_empty()
     }
 
-    /// Re-install the captured adapters on a freshly materialized block.
-    fn install(&self, block: &mut ZImageTransformerBlock) -> Result<()> {
+    /// Replay captured ordered folds on a freshly materialized dense block before quantization.
+    fn install_ordered_folds(&self, block: &mut ZImageTransformerBlock) -> Result<()> {
+        for (path, adapters) in &self.per_path {
+            if adapters.ordered_folds().is_empty() {
+                continue;
+            }
+            let segs: Vec<&str> = path.split('.').collect();
+            let target = block.adaptable_mut(&segs).ok_or_else(|| {
+                Error::Msg(format!(
+                    "z-image block stream: ordered-fold target `{path}` is absent from a materialized \
+                     block — the streamed block tree does not match the resident one"
+                ))
+            })?;
+            target.try_restore_ordered_folds(adapters)?;
+        }
+        Ok(())
+    }
+
+    /// Re-install the captured forward-time residuals on a freshly materialized block.
+    fn install_residuals(&self, block: &mut ZImageTransformerBlock) -> Result<()> {
         for (path, adapters) in &self.per_path {
             let segs: Vec<&str> = path.split('.').collect();
             let target = block.adaptable_mut(&segs).ok_or_else(|| {
@@ -68,7 +85,7 @@ impl BlockAdapters {
                      block — the streamed block tree does not match the resident one"
                 ))
             })?;
-            target.set_adapters(adapters.clone());
+            target.restore_adapter_stack(adapters);
         }
         Ok(())
     }
@@ -164,8 +181,7 @@ impl ZImageBlockStream {
                         let adapters = block
                             .adaptable_mut(&segs)
                             .expect("resolved through the probe above")
-                            .adapters()
-                            .to_vec();
+                            .snapshot_adapter_stack();
                         per_path.push((path.clone(), adapters));
                     }
                 }
@@ -223,11 +239,14 @@ impl ZImageBlockStream {
     ) -> Result<(ZImageTransformerBlock, u64)> {
         let prefix = self.check(index, false)?;
         let (mut block, extra) = base_block_counted(view, &prefix, self.cfg, self.quant_bits)?;
+        if let Some(adapters) = self.adapters.get(index) {
+            adapters.install_ordered_folds(&mut block)?;
+        }
         if let Some(bits) = self.quant_bits {
             block.quantize(bits)?;
         }
         if let Some(adapters) = self.adapters.get(index) {
-            adapters.install(&mut block)?;
+            adapters.install_residuals(&mut block)?;
         }
         Ok((block, extra))
     }

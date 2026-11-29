@@ -64,15 +64,6 @@ pub use additive::*;
 pub use keys::*;
 pub use merge::*;
 
-/// LoRA key namespace prefixes stripped (longest-first), matching the reference
-/// `_normalize_wan_lora_key`. SceneWorks' trained Wan LoRAs use `diffusion_model.`.
-const PREFIXES: [&str; 4] = [
-    "model.diffusion_model.",
-    "diffusion_model.",
-    "base_model.model.",
-    "model.",
-];
-
 /// Outcome of merging one expert's adapters: how many module weights were folded, how many specs
 /// applied to this expert, and any LoRA module paths that resolved to no weight (surfaced, never
 /// silently dropped).

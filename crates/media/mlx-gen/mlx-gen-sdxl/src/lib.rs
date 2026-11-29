@@ -61,6 +61,7 @@ pub mod training;
 pub mod unet;
 pub mod vae;
 pub mod vision_encoder;
+pub mod weight_plan;
 
 /// Weights-free numerics on MLX's **CPU** device (sc-26268): the low-memory parity tests run the
 /// same op graphs as production on tiny synthetic weights, need no accelerator, and must not depend

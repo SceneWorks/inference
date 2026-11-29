@@ -256,7 +256,24 @@ impl Krea2Transformer {
                 .adapter_proxy_blocks()?;
         }
 
-        let result = if with_diff_patch {
+        let surface = crate::model::route_turbo().structure.adapters;
+        let plan = if specs.is_empty() {
+            None
+        } else {
+            Some(mlx_gen::adapters::loader::enforce_adapter_install_policy(
+                &surface, "krea_2", specs, false,
+            )?)
+        };
+
+        let result = if plan
+            .as_ref()
+            .is_some_and(|p| p.ordered_fold.requires_strict_order)
+        {
+            mlx_gen::adapters::loader::apply_adapters_with_policy(
+                self, &surface, "krea_2", specs, false,
+            )
+            .map(|_| ())
+        } else if with_diff_patch {
             mlx_gen::adapters::loader::apply_adapters_strict_with_diff_patch(self, specs, "krea_2")
                 .map(|_| ())
         } else {
@@ -2119,6 +2136,172 @@ mod tests {
             .unwrap()
             .adapters()
             .is_empty());
+    }
+
+    #[test]
+    fn deferred_block_stream_preserves_ordered_lora_dora_fold_and_matches_resident() {
+        let write_f32_st = |path: &std::path::Path, tensors: &[(&str, &[usize], &[f32])]| {
+            let mut header = serde_json::Map::new();
+            let mut payload = Vec::new();
+            for (name, shape, data) in tensors {
+                let start = payload.len();
+                for &v in *data {
+                    payload.extend_from_slice(&v.to_le_bytes());
+                }
+                let end = payload.len();
+                header.insert(
+                    (*name).to_owned(),
+                    serde_json::json!({
+                        "dtype": "F32",
+                        "shape": shape,
+                        "data_offsets": [start, end],
+                    }),
+                );
+            }
+            let hb = serde_json::to_vec(&header).unwrap();
+            let mut out = Vec::with_capacity(8 + hb.len() + payload.len());
+            out.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+            out.extend_from_slice(&hb);
+            out.extend_from_slice(&payload);
+            std::fs::write(path, out).unwrap();
+        };
+
+        let (weights, cfg) = executable_test_weights();
+        let pristine = Krea2Transformer::from_weights(&weights, &cfg).unwrap();
+        let mut resident_ld = Krea2Transformer::from_weights(&weights, &cfg).unwrap();
+        let mut resident_dl = Krea2Transformer::from_weights(&weights, &cfg).unwrap();
+        let materializations = Arc::new(AtomicUsize::new(0));
+        let mut deferred_ld = Krea2Transformer::from_weights_deferred(&weights, &cfg).unwrap();
+        deferred_ld.block_stream = Some(crate::block_stream::KreaBlockStream::for_test(
+            cfg.clone(),
+            pristine.blocks.clone(),
+            Arc::clone(&materializations),
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let lora_path = dir.path().join("block-lora.safetensors");
+        let dora_path = dir.path().join("block-dora.safetensors");
+        // Non-uniform low-rank factors + non-unit DoRA magnitude so [LoRA, DoRA] != [DoRA, LoRA].
+        let lora_a: Vec<f32> = (0..16).map(|i| (i as f32 + 1.0) * 0.05).collect();
+        let lora_b: Vec<f32> = (0..16)
+            .map(|i| if i % 2 == 0 { 0.2 } else { -0.15 })
+            .collect();
+        write_f32_st(
+            &lora_path,
+            &[
+                (
+                    "transformer.transformer_blocks.0.attn.to_q.lora_A.weight",
+                    &[2, 8],
+                    &lora_a,
+                ),
+                (
+                    "transformer.transformer_blocks.0.attn.to_q.lora_B.weight",
+                    &[8, 2],
+                    &lora_b,
+                ),
+            ],
+        );
+        let dora_a: Vec<f32> = (0..16).map(|i| ((i % 5) as f32 - 2.0) * 0.04).collect();
+        let dora_b: Vec<f32> = (0..16).map(|i| ((i % 3) as f32 + 0.5) * 0.08).collect();
+        let dora_mag: Vec<f32> = (0..8).map(|i| 1.5 + i as f32 * 0.25).collect();
+        write_f32_st(
+            &dora_path,
+            &[
+                (
+                    "transformer.transformer_blocks.0.attn.to_q.lora_A.weight",
+                    &[2, 8],
+                    &dora_a,
+                ),
+                (
+                    "transformer.transformer_blocks.0.attn.to_q.lora_B.weight",
+                    &[8, 2],
+                    &dora_b,
+                ),
+                (
+                    "transformer.transformer_blocks.0.attn.to_q.lora_magnitude_vector",
+                    &[8],
+                    &dora_mag,
+                ),
+            ],
+        );
+
+        let stack_ld = [
+            mlx_gen::AdapterSpec::new(lora_path.clone(), 0.75, mlx_gen::AdapterKind::Lora),
+            mlx_gen::AdapterSpec::new(dora_path.clone(), 0.6, mlx_gen::AdapterKind::Lora),
+        ];
+        let stack_dl = [
+            mlx_gen::AdapterSpec::new(dora_path, 0.6, mlx_gen::AdapterKind::Lora),
+            mlx_gen::AdapterSpec::new(lora_path, 0.75, mlx_gen::AdapterKind::Lora),
+        ];
+
+        resident_ld.apply_adapters_strict(&stack_ld, false).unwrap();
+        resident_dl.apply_adapters_strict(&stack_dl, false).unwrap();
+        deferred_ld.apply_adapters_strict(&stack_ld, false).unwrap();
+
+        assert_eq!(
+            deferred_ld.resident_block_count(),
+            0,
+            "deferred proxies must be cleared after capturing ordered folds"
+        );
+        assert_eq!(materializations.load(Ordering::Relaxed), 0);
+
+        let weight_vec = |block: &mut crate::transformer::block::SingleStreamBlock| -> Vec<f32> {
+            let (w, _) = block
+                .adaptable_mut(&["attn", "to_q"])
+                .unwrap()
+                .dense_weight()
+                .unwrap();
+            let w_f32 = w.as_dtype(mlx_rs::Dtype::Float32).unwrap();
+            mlx_rs::transforms::eval([&w_f32]).unwrap();
+            w_f32.as_slice::<f32>().to_vec()
+        };
+
+        let stream = deferred_ld.block_stream.as_ref().unwrap();
+        let mut empty = Weights::empty();
+        // Reopen block 0 twice across separate windows to prove replay is repeatable.
+        let mut streamed_b0_win1 = stream.materialize(&mut empty, 0).unwrap();
+        let mut streamed_b0_win2 = stream.materialize(&mut empty, 0).unwrap();
+        let mut streamed_b1 = stream.materialize(&mut empty, 1).unwrap();
+        assert_eq!(materializations.load(Ordering::Relaxed), 3);
+
+        let mut pristine_b0 = pristine.blocks[0].clone();
+        let mut pristine_b1 = pristine.blocks[1].clone();
+        let got_win1 = weight_vec(&mut streamed_b0_win1);
+        let got_win2 = weight_vec(&mut streamed_b0_win2);
+        let exp_ld = weight_vec(&mut resident_ld.blocks[0]);
+        let exp_dl = weight_vec(&mut resident_dl.blocks[0]);
+        let base_b0 = weight_vec(&mut pristine_b0);
+        let got_b1 = weight_vec(&mut streamed_b1);
+        let base_b1 = weight_vec(&mut pristine_b1);
+
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        assert!(
+            max_diff(&got_win1, &exp_ld) < 1e-5,
+            "streamed window 1 [LoRA, DoRA] must match resident bit-for-bit, max_diff={}",
+            max_diff(&got_win1, &exp_ld)
+        );
+        assert!(
+            max_diff(&got_win2, &exp_ld) < 1e-5,
+            "streamed window 2 [LoRA, DoRA] must replay identically, max_diff={}",
+            max_diff(&got_win2, &exp_ld)
+        );
+        assert!(
+            max_diff(&got_win1, &base_b0) > 1e-2,
+            "reopened streamed block 0 must not revert to pristine base weight"
+        );
+        assert!(
+            max_diff(&exp_ld, &exp_dl) > 1e-3,
+            "reversed [DoRA, LoRA] must diverge from [LoRA, DoRA] to prove order sensitivity"
+        );
+        assert!(
+            max_diff(&got_b1, &base_b1) < 1e-6,
+            "untargeted block 1 must remain identical to pristine base"
+        );
     }
 
     #[test]

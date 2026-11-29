@@ -84,7 +84,13 @@ pub fn route() -> RouteRecord {
                 token_width: None,
                 supports_diffusion_decoder: false,
             },
-            adapters: AdapterSurface::lora_and_lokr(AdapterInstallPolicy::ForwardResidual),
+            adapters: AdapterSurface::lora_and_lokr(AdapterInstallPolicy::ForwardResidual)
+                .with_routing(mlx_gen::gen_core::CanonicalAdapterRouting::new(
+                    "krea-realtime-mlx",
+                    "transformer",
+                    mlx_gen::gen_core::adapter_routing::families::wan_mlx_native_alias_table(),
+                    true,
+                )),
             residency: ResidencySurface {
                 lifetime_graph: vec![
                     ResidencyPhaseNode::new(ResidencyPhaseKind::PromptEncode, ["umt5_xxl"], true),
@@ -108,6 +114,7 @@ pub fn route() -> RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::krea_realtime_weight_plan()),
                 ..Default::default()
             },
             output: OutputSurface {

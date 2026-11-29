@@ -96,7 +96,8 @@ pub enum MoeExpert {
 
 /// The adapter application order declared by an expert route. Keep this independent of the
 /// adapter format: reordering a fold can change its result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ExpertAdapterOrder {
     /// Keep the original request order, with shared and expert-specific adapters interleaved.
     Request,

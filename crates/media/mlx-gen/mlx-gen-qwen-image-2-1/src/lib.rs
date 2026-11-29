@@ -80,6 +80,7 @@ pub mod training;
 mod training_memory;
 pub mod transformer;
 pub mod vae;
+pub mod weight_plan;
 
 /// Hugging Face repository the production snapshot layout is frozen from.
 pub const UPSTREAM_HF_REPO: &str = "Qwen/Qwen-Image-2.1";

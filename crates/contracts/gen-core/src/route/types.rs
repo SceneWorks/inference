@@ -426,7 +426,7 @@ pub struct UpsamplerSurface {
 }
 
 /// How runtime LoRA/LoKr adapters are installed onto a route's denoiser (`REG-1`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AdapterInstallPolicy {
     /// No runtime adapter installation supported; non-empty `LoadSpec::adapters` is refused.
@@ -446,6 +446,12 @@ pub struct AdapterSurface {
     pub supports_lora: bool,
     pub supports_lokr: bool,
     pub install_policy: AdapterInstallPolicy,
+    /// Optional canonical adapter routing metadata (canonical target component, data-driven
+    /// [`crate::adapter_routing::AdapterAliasTable`], and residual-switch capability; `WGT-3`,
+    /// `REG-1`). Skipped during `sga.capabilities/2` serialization so wire contracts remain
+    /// unchanged.
+    #[serde(skip)]
+    pub routing: Option<crate::adapter_routing::CanonicalAdapterRouting>,
 }
 
 impl AdapterSurface {
@@ -454,6 +460,16 @@ impl AdapterSurface {
             supports_lora: true,
             supports_lokr: true,
             install_policy,
+            routing: None,
+        }
+    }
+
+    pub const fn lora_only(install_policy: AdapterInstallPolicy) -> Self {
+        Self {
+            supports_lora: true,
+            supports_lokr: false,
+            install_policy,
+            routing: None,
         }
     }
 
@@ -462,6 +478,30 @@ impl AdapterSurface {
             supports_lora: false,
             supports_lokr: false,
             install_policy: AdapterInstallPolicy::Unsupported,
+            routing: None,
+        }
+    }
+
+    /// Attach canonical adapter routing metadata (`WGT-3`, `REG-1`).
+    pub fn with_routing(
+        mut self,
+        routing: crate::adapter_routing::CanonicalAdapterRouting,
+    ) -> Self {
+        self.routing = Some(routing);
+        self
+    }
+
+    /// Whether this route can honor runtime/per-phase adapter scales (either already
+    /// [`AdapterInstallPolicy::ForwardResidual`] or explicitly declaring
+    /// `routing.supports_residual_switch == true`).
+    pub fn supports_residual_switch(&self) -> bool {
+        match self.install_policy {
+            AdapterInstallPolicy::ForwardResidual => true,
+            AdapterInstallPolicy::FusedMerge | AdapterInstallPolicy::BaseDenoiserOnly => self
+                .routing
+                .as_ref()
+                .is_some_and(|r| r.supports_residual_switch),
+            AdapterInstallPolicy::Unsupported => false,
         }
     }
 }
@@ -551,6 +591,11 @@ pub struct WeightPlanDeclaration {
     /// Whether this route honors autoregressive load-time mode/compute policies (e.g. YuE2 AR mode
     /// and compute policy). Replaces model-id string gating in registry load admission (`REG-4`).
     pub supports_ar_load_controls: bool,
+    /// Optional declarative [`crate::weight_plan::WeightPlan`] carrying component dialects, key
+    /// rules, layout/dtype/quant policies, and expectations (`WGT-1`, `REG-1`). Skipped during
+    /// `sga.capabilities/2` serialization so existing wire contracts remain unchanged.
+    #[serde(skip)]
+    pub plan: Option<crate::weight_plan::WeightPlan>,
 }
 
 /// How intermediate denoise previews are produced by a route.

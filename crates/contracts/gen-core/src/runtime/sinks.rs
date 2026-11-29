@@ -2,8 +2,14 @@
 
 use super::*;
 
-/// Cooperative cancellation handle threaded into a request; a model checks it between steps
-/// and bails early. Cloneable — the caller keeps a handle to cancel an in-flight job.
+/// Cooperative cancellation handle threaded into a request; models, weight loaders, and
+/// model-slot swap drivers poll it cooperatively at lifecycle stages, component/slot swap
+/// boundaries, batch/tensor decode boundaries, and denoise step boundaries (`WGT-5`, `PIPE-15`).
+///
+/// Cancellation is strictly **request-local**: cancelling one request releases partial staged
+/// resources and leaves pipelines, workers, and reusable model slots unpoisoned so a subsequent
+/// request with a fresh [`CancelFlag`] can run immediately. Cloneable — the caller keeps a handle
+/// to cancel an in-flight job.
 #[derive(Clone, Default)]
 pub struct CancelFlag(Arc<AtomicBool>);
 
@@ -12,7 +18,7 @@ impl CancelFlag {
         Self::default()
     }
 
-    /// Request cancellation of the in-flight generation.
+    /// Request cancellation of the in-flight generation or weight load.
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Relaxed);
     }
@@ -22,6 +28,26 @@ impl CancelFlag {
         self.0.load(Ordering::Relaxed)
     }
 
+    /// Return `Err(crate::Error::Canceled)` when cancellation has been requested, or `Ok(())`.
+    #[inline]
+    pub fn check(&self) -> crate::Result<()> {
+        if self.is_cancelled() {
+            Err(crate::Error::Canceled)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Return `Err(err())` when cancellation has been requested, or `Ok(())`.
+    #[inline]
+    pub fn check_or<E>(&self, err: impl FnOnce() -> E) -> std::result::Result<(), E> {
+        if self.is_cancelled() {
+            Err(err())
+        } else {
+            Ok(())
+        }
+    }
+
     /// Adopt a caller-owned cancellation token, so a consumer's existing
     /// `Arc<AtomicBool>` **is** the flag the engine polls rather than something a bridge has to
     /// mirror into.
@@ -29,20 +55,18 @@ impl CancelFlag {
     /// Without this, a consumer that already has a cancellation token (a job queue, a request
     /// scope) can only forward cancellation from inside the progress callback, which means a
     /// cancel is not observed until the next progress event. Sharing the atomic removes that
-    /// hop. Cancellation stays cooperative and unchanged: whoever sets the flag, the engine
-    /// still only observes it where it checks.
-    ///
-    /// **Where the engine checks is the real bound, and it is coarser than this handle.** Polling
-    /// happens at denoise step boundaries; component loading does not poll at all, so a cancel
-    /// raised during a multi-second weight load is not observed until the load finishes. Sharing
-    /// the token does not change that, and a consumer that needs to abandon a load must do it
-    /// above this seam.
+    /// hop. Cancellation stays cooperative: the engine polls at every stage of the 10-stage
+    /// weight lifecycle ([`crate::weight_plan::WeightLifecycleDriver`]), at component and
+    /// model-slot swap boundaries ([`crate::weight_plan::SlotSwapGuard`] /
+    /// [`crate::weight_plan::CancellableSlot`]), at batch/tensor decode boundaries
+    /// ([`crate::weight_plan::BatchCancelGuard`] / [`crate::weight_plan::LoadProgressTracker`]),
+    /// and at denoise step boundaries.
     pub fn from_arc(flag: Arc<AtomicBool>) -> Self {
         Self(flag)
     }
 
     /// The underlying token, so a consumer can observe (or set) the same atomic the engine polls.
-    /// The inverse of [`from_arc`](Self::from_arc); see its note on where the engine checks.
+    /// The inverse of [`from_arc`](Self::from_arc).
     pub fn as_arc(&self) -> &Arc<AtomicBool> {
         &self.0
     }

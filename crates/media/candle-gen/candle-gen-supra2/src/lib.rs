@@ -29,6 +29,7 @@ pub mod dit;
 pub mod memory_strategy;
 pub mod model;
 pub mod sampling;
+pub mod weight_plan;
 
 pub use dit::SupraDit;
 pub use model::{

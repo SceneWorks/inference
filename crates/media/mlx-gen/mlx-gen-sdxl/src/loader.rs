@@ -278,6 +278,14 @@ pub(crate) fn resolve_weight_file(
     }
 }
 
+fn lifecycle_source_for_file(_root: &Path, _subdir: &str, file: &Path) -> mlx_gen::WeightsSource {
+    // Keep preflight scoped to the exact file chosen by `resolve_weight_file`: sibling `config.json`
+    // metadata is already loaded by `ComponentHeaderInventory::inspect_single_file_cancelable` when
+    // packed headers are present, so co-located variants (e.g. `model.safetensors` +
+    // `model.fp16.safetensors`) do not collide as duplicate physical tensors.
+    mlx_gen::WeightsSource::File(file.to_path_buf())
+}
+
 /// Load one CLIP text encoder from a component subdir (`text_encoder` or `text_encoder_2`) at a
 /// given compute dtype. Reads the best-matching `model{,.fp16}.safetensors` and casts every tensor to
 /// `dtype` — the vendored reference loads the f32 master and applies `v.astype(dtype)`, so f16 here
@@ -301,17 +309,40 @@ pub(crate) fn load_clip_dtype(
         }
     };
     before_cast_for_load(label, std::slice::from_ref(&file), dtype)?;
-    let mut w = Weights::from_file(&file)?;
-    let sources = hold_cast_sources(&w);
-    // Packs keep their on-disk dtypes; every dense leaf follows `dtype` (sc-26268).
-    cast_for_load(&mut w, dtype)?;
-    let encoder = ClipTextEncoder::from_weights(&w, "text_model", cfg)?;
-    // Materialize at load (after the cast, before any `quantize`): left lazy, the first forward's
-    // command buffers wait on the safetensors reads — past the GPU watchdog on a cold page cache
-    // (sc-24245; see `mlx_gen_qwen_image::loader::load_transformer_with`).
-    w.materialize_accessed()?;
-    drop(sources);
-    Ok(encoder)
+    let source = lifecycle_source_for_file(root, subdir, &file);
+    let plan =
+        crate::weight_plan::clip_plan(subdir, crate::weight_plan::planned_dtype_from_mlx(dtype));
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        subdir,
+        &source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_file(&file),
+        |_compiled, mut w| {
+            let sources = hold_cast_sources(&w);
+            // Packs keep their on-disk dtypes; every dense leaf follows `dtype` (sc-26268).
+            cast_for_load(&mut w, dtype)?;
+            Ok((w, sources))
+        },
+        |_compiled, pair| Ok(pair),
+        |_compiled, pair| Ok(pair),
+        |_compiled, (w, sources)| {
+            let encoder = ClipTextEncoder::from_weights(&w, "text_model", cfg)?;
+            // Materialize at load (after the cast, before any `quantize`): left lazy, the first
+            // forward's command buffers wait on the safetensors reads — past the GPU watchdog on a
+            // cold page cache (sc-24245).
+            w.materialize_accessed()?;
+            drop(sources);
+            Ok(encoder)
+        },
+        |_compiled, encoder| Ok(encoder),
+        |encoder, _receipt| Ok(encoder),
+    )
 }
 
 pub(crate) fn load_clip_from_weights(
@@ -417,25 +448,47 @@ pub fn load_unet_with_config_streamed(
         )?;
         mlx_gen::ios_quantum::before(crate::quantum::UNET_LOAD, floor)?;
     }
-    let mut w = Weights::from_file(&file)?;
-    let sources = hold_cast_sources(&w);
-    // Packs keep their on-disk dtypes; every dense leaf follows `dtype` (sc-26268).
-    cast_for_load(&mut w, dtype)?;
-    let unet = UNet2DConditionModel::from_weights(&w, cfg)?;
-    if streamed {
-        let resident: Vec<(String, mlx_rs::Array)> = w
-            .accessed_entries()
-            .into_iter()
-            .filter(|(key, _)| !is_streamed_block_tensor(key))
-            .collect();
-        let mut named: Vec<(&str, &mlx_rs::Array)> =
-            resident.iter().map(|(k, a)| (k.as_str(), a)).collect();
-        Weights::materialize_named(&mut named)?;
-    } else {
-        w.materialize_accessed()?;
-    }
-    drop(sources);
-    Ok(unet)
+    let source = lifecycle_source_for_file(root, "unet", &file);
+    let plan = crate::weight_plan::unet_plan(crate::weight_plan::planned_dtype_from_mlx(dtype));
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "unet",
+        &source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_file(&file),
+        |_compiled, mut w| {
+            let sources = hold_cast_sources(&w);
+            // Packs keep their on-disk dtypes; every dense leaf follows `dtype` (sc-26268).
+            cast_for_load(&mut w, dtype)?;
+            Ok((w, sources))
+        },
+        |_compiled, pair| Ok(pair),
+        |_compiled, pair| Ok(pair),
+        |_compiled, (w, sources)| {
+            let unet = UNet2DConditionModel::from_weights(&w, cfg)?;
+            if streamed {
+                let resident: Vec<(String, mlx_rs::Array)> = w
+                    .accessed_entries()
+                    .into_iter()
+                    .filter(|(key, _)| !is_streamed_block_tensor(key))
+                    .collect();
+                let mut named: Vec<(&str, &mlx_rs::Array)> =
+                    resident.iter().map(|(k, a)| (k.as_str(), a)).collect();
+                Weights::materialize_named(&mut named)?;
+            } else {
+                w.materialize_accessed()?;
+            }
+            drop(sources);
+            Ok(unet)
+        },
+        |_compiled, unet| Ok(unet),
+        |unet, _receipt| Ok(unet),
+    )
 }
 
 /// f32 U-Net — the tight-stage-gate path (validated against the `float16=False` golden).
@@ -483,18 +536,40 @@ pub(crate) fn load_controlnet_with(
         mlx_gen::WeightsSource::File(p) | mlx_gen::WeightsSource::Dir(p) => p.clone(),
     };
     before_cast_for_load(crate::quantum::CONTROLNET_LOAD, &[source_path], dtype)?;
-    let mut w = match src {
-        mlx_gen::WeightsSource::File(p) => Weights::from_file(p)?,
-        mlx_gen::WeightsSource::Dir(p) => Weights::from_dir(p)?,
-    };
-    let sources = hold_cast_sources(&w);
-    // F-082 / sc-26268: packs keep their stored dtypes; every dense leaf follows `dtype`.
-    cast_for_load(&mut w, dtype)?;
-    let control = crate::unet::ControlNet::from_weights(&w, cfg)?;
-    // Materialize at load, before any `quantize` (sc-24245; see [`load_unet_with_config_streamed`]).
-    w.materialize_accessed()?;
-    drop(sources);
-    Ok(control)
+    let plan =
+        crate::weight_plan::controlnet_plan(crate::weight_plan::planned_dtype_from_mlx(dtype));
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "controlnet",
+        src,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| match src {
+            mlx_gen::WeightsSource::File(p) => Weights::from_file(p),
+            mlx_gen::WeightsSource::Dir(p) => Weights::from_dir(p),
+        },
+        |_compiled, mut w| {
+            let sources = hold_cast_sources(&w);
+            // F-082 / sc-26268: packs keep their stored dtypes; every dense leaf follows `dtype`.
+            cast_for_load(&mut w, dtype)?;
+            Ok((w, sources))
+        },
+        |_compiled, pair| Ok(pair),
+        |_compiled, pair| Ok(pair),
+        |_compiled, (w, sources)| {
+            let control = crate::unet::ControlNet::from_weights(&w, cfg)?;
+            // Materialize at load, before any `quantize` (sc-24245).
+            w.materialize_accessed()?;
+            drop(sources);
+            Ok(control)
+        },
+        |_compiled, control| Ok(control),
+        |control, _receipt| Ok(control),
+    )
 }
 
 /// The ViT-H image encoder inside an `h94/IP-Adapter`-layout snapshot, relative to its root.
@@ -608,14 +683,36 @@ pub fn load_vae(root: &Path) -> Result<Autoencoder> {
         std::slice::from_ref(&file),
         Dtype::Float32,
     )?;
-    let mut w = Weights::from_file(&file)?;
-    let sources = hold_cast_sources(&w);
-    w.cast_all(Dtype::Float32)?;
-    let vae = Autoencoder::from_weights(&w, &VaeConfig::sdxl_base())?;
-    // Materialize at load (sc-24245; see [`load_unet_with_config_streamed`]).
-    w.materialize_accessed()?;
-    drop(sources);
-    Ok(vae)
+    let source = lifecycle_source_for_file(root, "vae", &file);
+    let plan = crate::weight_plan::vae_plan(mlx_gen::gen_core::weight_plan::PlannedDtype::F32);
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "vae",
+        &source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_file(&file),
+        |_compiled, mut w| {
+            let sources = hold_cast_sources(&w);
+            w.cast_all(Dtype::Float32)?;
+            Ok((w, sources))
+        },
+        |_compiled, pair| Ok(pair),
+        |_compiled, pair| Ok(pair),
+        |_compiled, (w, sources)| {
+            let vae = Autoencoder::from_weights(&w, &VaeConfig::sdxl_base())?;
+            // Materialize at load (sc-24245; see [`load_unet_with_config_streamed`]).
+            w.materialize_accessed()?;
+            drop(sources);
+            Ok(vae)
+        },
+        |_compiled, vae| Ok(vae),
+        |vae, _receipt| Ok(vae),
+    )
 }
 
 /// The **exact** VAE weight file [`load_vae`] would read out of `root`.
@@ -686,14 +783,38 @@ pub(crate) fn load_vae_fp16_fix_with(
         std::slice::from_ref(&file),
         VAE_FP16_FIX_DTYPE,
     )?;
-    let mut w = Weights::from_file(file)?;
-    let sources = hold_cast_sources(&w);
-    w.cast_all(VAE_FP16_FIX_DTYPE)?;
-    let vae = Autoencoder::from_weights(&w, cfg)?;
-    // Materialize at load (sc-24245; see [`load_unet_with_config_streamed`]).
-    w.materialize_accessed()?;
-    drop(sources);
-    Ok(vae)
+    let plan = crate::weight_plan::vae_plan(crate::weight_plan::planned_dtype_from_mlx(
+        VAE_FP16_FIX_DTYPE,
+    ));
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    let file_source = mlx_gen::WeightsSource::File(file.clone());
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "vae",
+        &file_source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_file(&file),
+        |_compiled, mut w| {
+            let sources = hold_cast_sources(&w);
+            w.cast_all(VAE_FP16_FIX_DTYPE)?;
+            Ok((w, sources))
+        },
+        |_compiled, pair| Ok(pair),
+        |_compiled, pair| Ok(pair),
+        |_compiled, (w, sources)| {
+            let vae = Autoencoder::from_weights(&w, cfg)?;
+            // Materialize at load (sc-24245; see [`load_unet_with_config_streamed`]).
+            w.materialize_accessed()?;
+            drop(sources);
+            Ok(vae)
+        },
+        |_compiled, vae| Ok(vae),
+        |vae, _receipt| Ok(vae),
+    )
 }
 
 /// The VAE a load runs: the staged fp16-fix component at f16 when the spec carries one, else the
@@ -836,5 +957,63 @@ mod quant_tier_tests {
             "requesting Q4 over a packed Q8 turnkey must error, got: {err}"
         );
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn preflight_selected_file_ignores_colocated_weight_variant_under_quant_marker() {
+        use mlx_gen::gen_core::weight_plan::{NoopLifecycleHooks, PlannedDtype};
+        use mlx_rs::Array;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let te_dir = tmp.path().join("text_encoder");
+        std::fs::create_dir_all(&te_dir).unwrap();
+        std::fs::write(
+            te_dir.join("config.json"),
+            br#"{"quantization": {"bits": 4, "group_size": 64}}"#,
+        )
+        .unwrap();
+
+        // Co-locate BOTH `model.safetensors` and `model.fp16.safetensors` with identical CLIP keys.
+        let tok = Array::zeros::<f32>(&[4, 4]).unwrap();
+        let ln = Array::zeros::<f32>(&[4]).unwrap();
+        for fname in ["model.safetensors", "model.fp16.safetensors"] {
+            Array::save_safetensors(
+                vec![
+                    ("text_model.embeddings.token_embedding.weight", &tok),
+                    ("text_model.final_layer_norm.weight", &ln),
+                ],
+                None,
+                te_dir.join(fname),
+            )
+            .unwrap();
+        }
+
+        let selected =
+            super::resolve_weight_file(tmp.path(), "text_encoder", "model", mlx_rs::Dtype::Float16)
+                .unwrap();
+        assert_eq!(selected, te_dir.join("model.fp16.safetensors"));
+        let source = super::lifecycle_source_for_file(tmp.path(), "text_encoder", &selected);
+        let plan = crate::weight_plan::clip_plan("text_encoder", PlannedDtype::F16);
+        let cancel = mlx_gen::CancelFlag::new();
+        let mut hooks = NoopLifecycleHooks;
+        let receipt = mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+            &plan,
+            "text_encoder",
+            &source,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| Ok(()),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |(), receipt| Ok(receipt),
+        )
+        .expect("preflight must scope to the selected file and ignore co-located variants");
+        assert_eq!(receipt.components.len(), 1);
+        assert_eq!(receipt.components[0].tensor_count, 2);
     }
 }

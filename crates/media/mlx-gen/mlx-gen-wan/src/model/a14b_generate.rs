@@ -398,7 +398,7 @@ impl Wan14b {
                     self.descriptor.id
                 ))
             })?;
-            let w = Weights::from_file(self.root.join("vae.safetensors"))?;
+            let w = Weights::from_file_cancelable(self.root.join("vae.safetensors"), &req.cancel)?;
             let vae = A14bProviderVae::from_weights(&w)?;
             let y = build_i2v_y(&vae, image, frames, height, width, vae_stride)?;
             {
@@ -463,7 +463,7 @@ impl Wan14b {
                     } else {
                         MoeExpert::Low
                     };
-                    let (dit, report) = self.build_expert_staged(which)?;
+                    let (dit, report) = self.build_expert_staged_cancelable(which, &req.cancel)?;
                     if req.cancel.is_cancelled() {
                         return Err(Error::Canceled);
                     }
@@ -502,38 +502,7 @@ impl Wan14b {
                 on_progress,
             )?
         } else {
-            let mut low_w = Weights::from_file(self.root.join("low_noise_model.safetensors"))?;
-            let mut high_w = Weights::from_file(self.root.join("high_noise_model.safetensors"))?;
-            // Adapter routing (sc-2683 / sc-2393 / sc-10045), two mutually-exclusive paths:
-            //   • DENSE bf16 snapshot → FOLD LoRA/LoKr into each expert's dense weights BEFORE
-            //     building (the fork order: fold, then `spec.quantize` may quantize the merged weight).
-            //   • PRE-QUANTIZED (packed Q4/Q8) snapshot → build both experts packed first, then install
-            //     LoRA as forward-time residuals per expert (bases stay packed; LoKr/LoHa rejected up
-            //     front, deferred to sc-10050/sc-10051). Removes the old `model.rs:614` hard error.
-            // Q4/Q8 (sc-2682) is transformer-only (attn q/k/v/o + ffn.fc1/fc2; T5 above + VAE below stay
-            // f32 — the reference's quant scope), two routes:
-            //   • pre-quantized snapshot (config.json `quantization` block) → `from_weights` already
-            //     built the experts quantized from the on-disk packed weights (`self.quant` is None,
-            //     resolved in load), so they load at the reduced ~Q4/Q8 size — the low-peak path;
-            //   • dense bf16 snapshot + `spec.quantize` → quantize each expert in-memory after the fold.
-            // Either way both experts are quantized independently.
-            let prequantized = self.config.quantization.is_some();
-            mlx_gen::video_execution::policy(
-                "wan_weight_tier",
-                serde_json::json!({"stored":format!("{:?}",self.config.quantization),"applied":format!("{:?}",self.quant)}),
-            );
-            if !prequantized {
-                self.merge_adapters(&mut low_w, &mut high_w)?;
-            }
-            let mut low_dit = WanTransformer::from_weights(&low_w, cfg)?;
-            let mut high_dit = WanTransformer::from_weights(&high_w, cfg)?;
-            if let Some(q) = self.quant {
-                low_dit.quantize(q.bits(), None)?;
-                high_dit.quantize(q.bits(), None)?;
-            }
-            if prequantized {
-                self.install_adapters_additive(&mut low_dit, &mut high_dit)?;
-            }
+            let (low_dit, high_dit) = self.build_resident_experts_cancelable(&req.cancel)?;
 
             // Each expert has its own text_embedding weights, so contexts are embedded per expert.
             let low = Expert {
@@ -606,7 +575,7 @@ impl Wan14b {
         let out_width = lat[3] * A14bProviderVae::VAE_TILING.spatial_scale;
         let tiling = a14b_decode_tiling(req, out_width, out_height, out_frames)?;
         let frames_u8 = {
-            let w = Weights::from_file(self.root.join("vae.safetensors"))?;
+            let w = Weights::from_file_cancelable(self.root.join("vae.safetensors"), &req.cancel)?;
             let vae = A14bProviderVae::from_weights(&w)?;
             decode_to_frames(&vae, &latents, tiling.as_ref(), Some(&req.cancel))?
         };

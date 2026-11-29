@@ -106,97 +106,49 @@ fn strip_peft_prefix(key: &str) -> &str {
     key
 }
 
-/// Rewrite a native Krea-2 / ai-toolkit (ostris) module path to the diffusers names the base DiT keys
-/// use (sc-8185). ai-toolkit keys its LoRAs to the **raw checkpoint layout** — `blocks`/`txtfusion`
-/// containers, `attn.{wq,wk,wv,wo,gate}`, an `mlp` FFN — whereas SceneWorks' converter/trainer (and the
-/// base DiT tensor keys this merge folds into) use `transformer_blocks`/`text_fusion`,
-/// `attn.{to_q,to_k,to_v,to_out.0,to_gate}`, `ff`. It also renames the seven **global/head/embed**
-/// projections the turbo LoRA (epic 13879) keys in native dialect — `first`, `tmlp.{0,2}`, `tproj.1`,
-/// `txtmlp.{1,3}`, `last.linear` — to `img_in`, `time_embed.linear_{1,2}`, `time_mod_proj`,
-/// `txt_in.linear_{1,2}`, `final_layer.linear` (sc-14163; previously only the block dialect was aliased,
-/// so those seven targets resolved to nothing and their essential low-rank + `.diff_b` deltas were lost).
-/// A path already in diffusers form is returned unchanged (none of the rewrites match it), so this is a
-/// no-op for our own LoRAs. The correspondence mirrors mlx-gen-krea's `native_remap` map (module-path
-/// level) and the MLX host's `adaptable_mut` aliases — keep the two in lockstep.
+/// Rewrite a native Krea-2 / ai-toolkit module path to canonical diffusers names via
+/// `gen_core::adapter_routing::families::krea_alias_table` (`WGT-3`).
 fn normalize_native_krea_path(path: &str) -> String {
-    // Global/head/embed projections are whole-path (top-level, no block index) native names, matched
-    // exactly before the container/leaf rewrites below. None of them start with `blocks.`/`txtfusion.`
-    // or contain `.attn.`/`.mlp.`, so the fall-through rewrites would leave them unchanged anyway; this
-    // explicit map is what actually routes them to their diffusers counterpart.
-    if let Some(diffusers) = match path {
-        "first" => Some("img_in"),
-        "tmlp.0" => Some("time_embed.linear_1"),
-        "tmlp.2" => Some("time_embed.linear_2"),
-        "tproj.1" => Some("time_mod_proj"),
-        "txtmlp.1" => Some("txt_in.linear_1"),
-        "txtmlp.3" => Some("txt_in.linear_2"),
-        "last.linear" => Some("final_layer.linear"),
-        _ => None,
-    } {
-        return diffusers.to_string();
+    use candle_gen::gen_core::adapter_routing::{families, AdapterResolution};
+    let table = families::krea_alias_table();
+    match table.resolve_stem(path, &BTreeMap::new()) {
+        AdapterResolution::Matched(mut targets) if targets.len() == 1 => {
+            targets.pop().unwrap().canonical_module
+        }
+        _ => path.to_string(),
     }
-
-    // Container (leading segment): native `blocks`/`txtfusion` → diffusers `transformer_blocks`/
-    // `text_fusion`. `transformer_blocks.`/`text_fusion.` don't start with `blocks.`/`txtfusion.`, so
-    // an already-diffusers path is untouched.
-    let mut p = if let Some(rest) = path.strip_prefix("blocks.") {
-        format!("transformer_blocks.{rest}")
-    } else if let Some(rest) = path.strip_prefix("txtfusion.") {
-        format!("text_fusion.{rest}")
-    } else {
-        path.to_string()
-    };
-    // FFN container, then the attention leaf names.
-    p = p.replace(".mlp.", ".ff.");
-    p = p
-        .replace(".attn.wq", ".attn.to_q")
-        .replace(".attn.wk", ".attn.to_k")
-        .replace(".attn.wv", ".attn.to_v")
-        .replace(".attn.wo", ".attn.to_out.0")
-        .replace(".attn.gate", ".attn.to_gate");
-    p
 }
 
-/// Map one LoRA key to `(dit_dotted_path, role)`, or `None` if outside the DiT merge surface. kohya
-/// (`lora_transformer_<flat>…`) resolves the flattened stem via `table`; PEFT/bare resolve directly
-/// after the optional prefix strip.
+/// Map one LoRA key to `(dit_dotted_path, role)` via `gen_core::adapter_routing::families::krea_alias_table` (`WGT-3`).
 fn classify_lora_key(key: &str, table: &BTreeMap<String, String>) -> Option<(String, Role)> {
-    if let Some(rem) = key.strip_prefix(KOHYA_PREFIX) {
-        for (suf, role) in [
-            (".lora_down.weight", Role::Down),
-            (".lora_up.weight", Role::Up),
-            (".alpha", Role::Alpha),
-        ] {
-            if let Some(stem) = rem.strip_suffix(suf) {
-                return table.get(stem).map(|d| (d.clone(), role));
-            }
+    use candle_gen::gen_core::adapter_routing::{
+        families, split_adapter_key, AdapterFactorRole, AdapterResolution,
+    };
+    let (stem, factor_role) = split_adapter_key(key)?;
+    let role = match factor_role {
+        AdapterFactorRole::Down => Role::Down,
+        AdapterFactorRole::Up => Role::Up,
+        AdapterFactorRole::Alpha => Role::Alpha,
+        _ => return None,
+    };
+    let alias_table = families::krea_alias_table();
+    match alias_table.resolve_stem(stem, table) {
+        AdapterResolution::Matched(mut targets) if targets.len() == 1 => {
+            Some((targets.pop()?.canonical_module, role))
         }
-        return None;
+        _ => None,
     }
-    let rem = strip_peft_prefix(key);
-    for (suf, role) in [
-        (".lora_A.default.weight", Role::Down),
-        (".lora_B.default.weight", Role::Up),
-        (".lora_A.weight", Role::Down),
-        (".lora_B.weight", Role::Up),
-        (".alpha", Role::Alpha),
-    ] {
-        if let Some(path) = rem.strip_suffix(suf) {
-            return Some((normalize_native_krea_path(path), role));
-        }
-    }
-    None
 }
 
-/// Resolve a LoKr module *stem* (the key with its `.lokr_*` / `.alpha` suffix already removed) to a
-/// DiT dotted path: a kohya `lora_transformer_<flat>` stem via `table`, else PEFT/bare/native resolved
-/// through the prefix strip + ai-toolkit rename. Shared by the factor and `.alpha` classifiers so a
-/// per-target `.alpha` groups under the same path as its factors.
+/// Resolve a LoKr module stem via `gen_core::adapter_routing::families::krea_alias_table` (`WGT-3`).
 fn resolve_lokr_module(stem: &str, table: &BTreeMap<String, String>) -> Option<String> {
-    if let Some(flat) = stem.strip_prefix(KOHYA_PREFIX) {
-        table.get(flat).cloned()
-    } else {
-        Some(normalize_native_krea_path(strip_peft_prefix(stem)))
+    use candle_gen::gen_core::adapter_routing::{families, AdapterResolution};
+    let alias_table = families::krea_alias_table();
+    match alias_table.resolve_stem(stem, table) {
+        AdapterResolution::Matched(mut targets) if targets.len() == 1 => {
+            Some(targets.pop()?.canonical_module)
+        }
+        _ => None,
     }
 }
 
@@ -404,6 +356,29 @@ pub fn merge_adapters(
     if specs.is_empty() {
         return Ok(MergeReport::default());
     }
+    let surface = crate::route_turbo().structure.adapters;
+    let plan =
+        candle_gen::train::merge::enforce_adapter_install_policy(&surface, "krea_2", specs, false)?;
+    if plan.effective_policy == candle_gen::gen_core::AdapterInstallPolicy::ForwardResidual {
+        return Err(CandleError::Unsupported(
+            "krea: dense merge_adapters cannot execute a ForwardResidual plan (runtime \
+             pass_scales require forward-time residual installation)"
+                .into(),
+        ));
+    }
+    if plan.ordered_fold.requires_strict_order {
+        let (_plan, report) = candle_gen::train::merge::merge_adapters_with_policy(
+            map, &surface, "krea_2", specs, false,
+        )?;
+        if report.merged == 0 {
+            return Err(no_target_matched(
+                "krea",
+                "expected canonical Krea DoRA/BoRA/LoRA/LoKr adapter keys",
+                specs.len(),
+            ));
+        }
+        return Ok(report);
+    }
     let table = build_kohya_table(map, &[2]);
     let mut report = MergeReport::default();
     for spec in specs {
@@ -464,7 +439,7 @@ pub fn merge_adapters(
 /// delta into — per block, the attention projections (`attn.<to_q|to_k|to_v|to_gate|to_out.0>`) and
 /// the SwiGLU FFN (`ff.<gate|up|down>`), across the single-stream `transformer_blocks` **and** the
 /// `text_fusion` `layerwise_blocks` / `refiner_blocks`. This is the full 256-Linear surface MLX's Krea
-/// [`AdaptableHost`] exposes (sc-8776); the candle `krea_2_raw` trainer's own default is a subset
+/// `AdaptableHost` exposes (sc-8776); the candle `krea_2_raw` trainer's own default is a subset
 /// ([`crate::transformer::KREA_ATTN_TARGETS`], the 112 attention matrices), but an ai-toolkit LoKr adapts `to_gate` + the
 /// FFN too, so preloading only the attention subset would silently skip half its targets. Preloading
 /// exactly this surface (rather than the whole 12B model — norms, embedders, modulation stay out)

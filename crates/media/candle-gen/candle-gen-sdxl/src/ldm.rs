@@ -12,6 +12,7 @@ use gen_core_family::sdxl_ldm::{remap_sdxl_ldm_key, SdxlComponent, TensorRemap};
 pub struct LdmComponents {
     weights: VarBuilder<'static>,
     pub(crate) kohya_targets: BTreeMap<String, String>,
+    weight_plan_receipt: candle_gen::gen_core::weight_plan::WeightPlanReceipt,
 }
 
 fn component_prefix(component: SdxlComponent) -> &'static str {
@@ -35,9 +36,17 @@ impl LdmComponents {
             .set_dtype(dtype)
             .set_device(device.clone())
     }
+
+    /// Deterministic pre-GPU [`candle_gen::gen_core::weight_plan::WeightPlanReceipt`] emitted
+    /// during header-only compilation before mmap/remapping (`SW-6993`, `WGT-1`).
+    pub fn weight_plan_receipt(&self) -> &candle_gen::gen_core::weight_plan::WeightPlanReceipt {
+        &self.weight_plan_receipt
+    }
 }
 
 pub fn split_ldm_checkpoint(path: &Path, device: &Device) -> Result<LdmComponents> {
+    let cancel = candle_gen::gen_core::CancelFlag::default();
+    let compiled = crate::weight_plan::compile_sdxl_fused_ldm_preflight(path, None, None, &cancel)?;
     let mut found = Vec::new();
     let mut kohya_targets = BTreeMap::new();
     let weights = remap_file_var_builder(path, DType::F32, device, |key, shape| {
@@ -118,6 +127,7 @@ pub fn split_ldm_checkpoint(path: &Path, device: &Device) -> Result<LdmComponent
     Ok(LdmComponents {
         weights,
         kohya_targets,
+        weight_plan_receipt: compiled.receipt,
     })
 }
 

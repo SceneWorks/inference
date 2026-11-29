@@ -38,6 +38,7 @@ pub mod model;
 pub mod openpose;
 mod registry;
 pub mod restore;
+pub mod weight_plan;
 
 /// Phase 5 real-weight GPU validation (sc-5491) — env-driven, `#[ignore]`d integration test.
 #[cfg(test)]

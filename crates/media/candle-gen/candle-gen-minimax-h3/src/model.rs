@@ -572,7 +572,13 @@ pub(crate) fn route_video() -> gen_core::RouteRecord {
             upsamplers: gen_core::UpsamplerSurface::default(),
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::ForwardResidual,
-            ),
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "minimax-h3-candle",
+                "transformer",
+                gen_core::adapter_routing::families::minimax_h3_alias_table(),
+                true,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(
@@ -602,6 +608,7 @@ pub(crate) fn route_video() -> gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::minimax_h3_video_weight_plan()),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {

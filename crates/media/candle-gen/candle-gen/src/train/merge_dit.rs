@@ -50,53 +50,51 @@ pub fn strip_peft_prefix(key: &str) -> &str {
     key
 }
 
-/// Map one LoRA key to `(dit_dotted_path, role)`, or `None` if outside the DiT merge surface. kohya
-/// (`lora_transformer_<flat>…`) resolves the flattened stem via `table`; PEFT/bare resolve directly
-/// after the optional prefix strip.
+/// Map one LoRA key to `(dit_dotted_path, role)`, or `None` if outside the DiT merge surface.
+/// Backed by `gen_core::adapter_routing::families::standard_dit_alias_table` (`WGT-3`).
 pub fn classify_lora_key(key: &str, table: &BTreeMap<String, String>) -> Option<(String, Role)> {
-    if let Some(rem) = key.strip_prefix(KOHYA_PREFIX) {
-        for (suf, role) in [
-            (".lora_down.weight", Role::Down),
-            (".lora_up.weight", Role::Up),
-            (".alpha", Role::Alpha),
-        ] {
-            if let Some(stem) = rem.strip_suffix(suf) {
-                return table.get(stem).map(|d| (d.clone(), role));
-            }
+    use gen_core::adapter_routing::{
+        families, split_adapter_key, AdapterFactorRole, AdapterResolution,
+    };
+    let (stem, factor_role) = split_adapter_key(key)?;
+    let role = match factor_role {
+        AdapterFactorRole::Down => Role::Down,
+        AdapterFactorRole::Up => Role::Up,
+        AdapterFactorRole::Alpha => Role::Alpha,
+        _ => return None,
+    };
+    let alias_table = families::standard_dit_alias_table("merge-dit", &[KOHYA_PREFIX]);
+    match alias_table.resolve_stem(stem, table) {
+        AdapterResolution::Matched(mut targets) if targets.len() == 1 => {
+            Some((targets.pop()?.canonical_module, role))
         }
-        return None;
+        _ => None,
     }
-    let rem = strip_peft_prefix(key);
-    for (suf, role) in [
-        (".lora_A.default.weight", Role::Down),
-        (".lora_B.default.weight", Role::Up),
-        (".lora_A.weight", Role::Down),
-        (".lora_B.weight", Role::Up),
-        (".alpha", Role::Alpha),
-    ] {
-        if let Some(path) = rem.strip_suffix(suf) {
-            return Some((path.to_string(), role));
-        }
-    }
-    None
 }
 
 /// Map one LoKr factor key to `(dit_dotted_path, factor_name)`, or `None` if out of surface.
+/// Backed by `gen_core::adapter_routing::families::standard_dit_alias_table` (`WGT-3`).
 pub fn classify_lokr_key(
     key: &str,
     table: &BTreeMap<String, String>,
 ) -> Option<(String, &'static str)> {
-    for suf in LOKR_SUFFIXES {
-        if let Some(stem) = key.strip_suffix(suf) {
-            let factor = &suf[1..]; // drop the leading '.'
-            return if let Some(flat) = stem.strip_prefix(KOHYA_PREFIX) {
-                table.get(flat).map(|d| (d.clone(), factor))
-            } else {
-                Some((strip_peft_prefix(stem).to_string(), factor))
-            };
-        }
+    use gen_core::adapter_routing::{
+        families, split_adapter_key, AdapterFactorRole, AdapterResolution,
+    };
+    let (stem, factor_role) = split_adapter_key(key)?;
+    let AdapterFactorRole::LokrFactor(factor) = factor_role else {
+        return None;
+    };
+    if factor == "lokr_t2" {
+        return None;
     }
-    None
+    let alias_table = families::standard_dit_alias_table("merge-dit", &[KOHYA_PREFIX]);
+    match alias_table.resolve_stem(stem, table) {
+        AdapterResolution::Matched(mut targets) if targets.len() == 1 => {
+            Some((targets.pop()?.canonical_module, factor))
+        }
+        _ => None,
+    }
 }
 
 /// Merge one LoRA file into `base` at `scale`: classify every key, fold complete `(down, up)` pairs

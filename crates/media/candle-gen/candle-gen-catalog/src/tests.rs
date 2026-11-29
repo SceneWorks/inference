@@ -2302,3 +2302,184 @@ fn cuda_feature_forwarding_covers_every_cuda_gated_catalog_registration() {
         "candle-gen-catalog's metal feature must forward candle-gen-minimax-h3/metal"
     );
 }
+
+/// 100% of active Candle `RouteRecord`s in both `provider_registry()` and
+/// `cuda_descriptor_provider_registry()` attach a declarative [`WeightPlan`] (`SW-6993`,
+/// `REG-1`, `WGT-1`) that validates cleanly and passes `route_record_conformance_errors`.
+#[test]
+fn candle_catalog_routes_attach_valid_declarative_weight_plans() {
+    for (label, registry) in [
+        ("provider_registry", super::provider_registry().unwrap()),
+        (
+            "cuda_descriptor_provider_registry",
+            super::cuda_descriptor_provider_registry().unwrap(),
+        ),
+    ] {
+        let conformance_errors = registry.route_conformance_errors();
+        assert!(
+            conformance_errors.is_empty(),
+            "{label} route_record_conformance_errors not empty: {conformance_errors:#?}"
+        );
+        let mut missing = Vec::new();
+        for route in registry.route_records() {
+            match route.structure.weight_plan.plan.as_ref() {
+                Some(plan) => {
+                    plan.validate_definition().unwrap_or_else(|e| {
+                        panic!(
+                            "{label} route `{}` weight plan invalid: {e}",
+                            route.route_id
+                        )
+                    });
+                    candle_gen::gen_core::verify_route_conformance(route).unwrap_or_else(|e| {
+                        panic!(
+                            "{label} route `{}` failed route conformance: {e}",
+                            route.route_id
+                        )
+                    });
+                }
+                None => missing.push(route.route_id),
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "{label} has Candle routes without declarative WeightPlan: {missing:?}"
+        );
+    }
+}
+
+/// SW-6994 (`WGT-3`, `REG-1`, AC1): 100% of adapter-capable Candle routes attach valid
+/// [`CanonicalAdapterRouting`] metadata, preserve dense `FusedMerge` defaults (AP13 class (a)),
+/// switch residual-capable routes to `ForwardResidual` ONLY on explicit runtime-scale requests,
+/// and structurally refuse runtime scales on merge-only routes with typed `DEC-13` errors.
+#[test]
+fn sw6994_candle_catalog_adapter_routing_conformance_and_policy_enforcement() {
+    use candle_gen::gen_core::{
+        resolve_adapter_install_policy, AdapterInstallPolicy, AdapterInstallRequest, AdapterKind,
+        AdapterRoutingError, AdapterSpec, AdapterWeightKind, InstallPolicySwitch,
+    };
+
+    let default_specs = [AdapterSpec::new(
+        "style.safetensors".into(),
+        1.0,
+        AdapterKind::Lora,
+    )];
+    let phase_specs = [
+        AdapterSpec::new("phase.safetensors".into(), 1.0, AdapterKind::Lora)
+            .with_pass_scales(vec![1.0, 0.5]),
+    ];
+    for (label, registry) in [
+        ("provider_registry", super::provider_registry().unwrap()),
+        (
+            "cuda_descriptor_provider_registry",
+            super::cuda_descriptor_provider_registry().unwrap(),
+        ),
+    ] {
+        let mut missing_routing = Vec::new();
+        let mut merge_only_checked = 0usize;
+        let mut residual_switch_checked = 0usize;
+        for route in registry.route_records() {
+            let adapters = &route.structure.adapters;
+            let supports_adapters = adapters.supports_lora || adapters.supports_lokr;
+            if !supports_adapters {
+                assert!(
+                    adapters.routing.is_none(),
+                    "{label}: non-adapter Candle route `{}` must not declare adapter routing",
+                    route.route_id
+                );
+                continue;
+            }
+            let Some(routing) = adapters.routing.as_ref() else {
+                missing_routing.push(route.route_id);
+                continue;
+            };
+            routing.validate().unwrap_or_else(|err| {
+                panic!(
+                    "{label}: Candle route `{}` routing `{}` invalid: {err}",
+                    route.route_id, routing.routing_id
+                )
+            });
+
+            let default_req = AdapterInstallRequest::from_specs(
+                route.route_id,
+                &default_specs,
+                &[AdapterWeightKind::Lora],
+                false,
+            );
+            let default_plan = resolve_adapter_install_policy(adapters, &default_req)
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "{label}: Candle route `{}` default policy failed: {err}",
+                        route.route_id
+                    )
+                });
+            assert_eq!(default_plan.effective_policy, adapters.install_policy);
+            assert_eq!(
+                default_plan.policy_switch,
+                InstallPolicySwitch::PreservedRouteDefault
+            );
+
+            let phase_req = AdapterInstallRequest::from_specs(
+                route.route_id,
+                &phase_specs,
+                &[AdapterWeightKind::Lora],
+                true,
+            );
+            match (adapters.install_policy, routing.supports_residual_switch) {
+                (AdapterInstallPolicy::FusedMerge, false) => {
+                    let err = resolve_adapter_install_policy(adapters, &phase_req).unwrap_err();
+                    assert!(
+                        matches!(
+                            err,
+                            AdapterRoutingError::RuntimeScalesUnsupportedOnMergeOnlyRoute { .. }
+                        ),
+                        "{label}: merge-only route `{}` must refuse runtime scales structurally, got {err:?}",
+                        route.route_id
+                    );
+                    merge_only_checked += 1;
+                }
+                (AdapterInstallPolicy::FusedMerge, true) => {
+                    let plan = resolve_adapter_install_policy(adapters, &phase_req)
+                        .unwrap_or_else(|err| {
+                            panic!(
+                                "{label}: residual-capable route `{}` must switch on runtime scales: {err}",
+                                route.route_id
+                            )
+                        });
+                    assert_eq!(plan.effective_policy, AdapterInstallPolicy::ForwardResidual);
+                    assert_eq!(
+                        plan.policy_switch,
+                        InstallPolicySwitch::SwitchedToResidualForRuntimeScales
+                    );
+                    residual_switch_checked += 1;
+                }
+                (AdapterInstallPolicy::ForwardResidual, _) => {
+                    let plan = resolve_adapter_install_policy(adapters, &phase_req)
+                        .unwrap_or_else(|err| {
+                            panic!(
+                                "{label}: ForwardResidual route `{}` must allow runtime scales: {err}",
+                                route.route_id
+                            )
+                        });
+                    assert_eq!(plan.effective_policy, AdapterInstallPolicy::ForwardResidual);
+                    assert_eq!(
+                        plan.policy_switch,
+                        InstallPolicySwitch::PreservedRouteDefault
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            missing_routing.is_empty(),
+            "{label}: Candle routes missing CanonicalAdapterRouting: {missing_routing:?}"
+        );
+        assert!(
+            merge_only_checked >= 2,
+            "{label}: expected merge-only routes (sdxl/sd3/kolors) to be verified, got {merge_only_checked}"
+        );
+        assert!(
+            residual_switch_checked >= 3,
+            "{label}: expected residual-switchable FusedMerge routes to be verified, got {residual_switch_checked}"
+        );
+    }
+}

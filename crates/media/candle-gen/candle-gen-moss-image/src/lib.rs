@@ -21,6 +21,7 @@ mod text_encoder;
 pub mod training;
 mod training_memory;
 mod transformer;
+pub mod weight_plan;
 
 /// The exact canvas grid of the frozen packed-latent model.
 pub const SIZE_MULTIPLE: u32 = 16;
@@ -880,7 +881,13 @@ pub(crate) fn route(v: MossImageVariant) -> gen_core::RouteRecord {
             },
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::ForwardResidual,
-            ),
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "moss-image-candle",
+                "transformer",
+                gen_core::adapter_routing::families::moss_image_alias_table(),
+                true,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(
@@ -909,6 +916,10 @@ pub(crate) fn route(v: MossImageVariant) -> gen_core::RouteRecord {
                 } else {
                     &[]
                 },
+                plan: Some(crate::weight_plan::moss_image_weight_plan(&format!(
+                    "{}_candle",
+                    v.provider_id()
+                ))),
                 ..Default::default()
             },
             supported_family_extensions: vec![gen_core::FamilyExtensionKind::MossImage],

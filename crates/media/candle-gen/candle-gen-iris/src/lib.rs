@@ -83,6 +83,7 @@ pub mod solver;
 pub mod tape;
 pub mod text_encoder;
 pub mod train;
+pub mod weight_plan;
 
 pub use dit::{IrisDiT, TextBatch};
 pub use gen_core_iris::{
@@ -122,6 +123,9 @@ fn route_depth_composed() -> candle_gen::gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::iris_backbone_only_weight_plan(
+                    "iris_3b_depth_candle",
+                )),
                 ..Default::default()
             },
             ..Default::default()
@@ -164,6 +168,9 @@ fn route_restore_composed() -> candle_gen::gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::iris_backbone_only_weight_plan(
+                    "iris_3b_restore_candle",
+                )),
                 ..Default::default()
             },
             ..Default::default()

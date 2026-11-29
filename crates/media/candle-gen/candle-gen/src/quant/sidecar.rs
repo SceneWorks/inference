@@ -623,6 +623,17 @@ impl PackedWeightSidecars {
         }
 
         let prepared = projections.clone();
+        let total_payload_bytes: u64 = projections
+            .iter()
+            .fold(0u64, |sum, p| sum.saturating_add(p.payload_bytes as u64));
+        let build_cancel = cancel.cloned().unwrap_or_default();
+        let build_tracker = crate::gen_core::weight_plan::LoadProgressTracker::from_current_context(
+            crate::gen_core::LoadActivityContext::capture().component(component_dir),
+            component_dir,
+            crate::gen_core::LoadActivityPhase::Loading,
+            (total_payload_bytes > 0).then_some(total_payload_bytes),
+            build_cancel,
+        );
         let mut entries = HashMap::with_capacity(projections.len());
         let mut created = 0usize;
         let mut reused = 0usize;
@@ -671,6 +682,9 @@ impl PackedWeightSidecars {
                 created += 1;
             }
             sidecar_bytes = sidecar_bytes.saturating_add(projection.payload_bytes as u64);
+            build_tracker.record_bytes_or(projection.payload_bytes as u64, || {
+                Error::Msg("device-format sidecar preparation cancelled".to_owned())
+            })?;
             entries.insert(
                 projection.entry_base,
                 SidecarEntry {
@@ -682,6 +696,7 @@ impl PackedWeightSidecars {
                 },
             );
         }
+        build_tracker.finish();
 
         let cache = Self {
             entries,
@@ -712,20 +727,36 @@ impl PackedWeightSidecars {
     /// No source tensor or conversion parameter is accepted here by design: a caller cannot
     /// accidentally put the MLX-affine repack back into a block-window loop.
     pub fn load(&self, base: &str, device: &Device) -> Result<QTensor> {
-        self.load_with_upload(base, &mut |payload| payload.upload(device))
+        self.load_with_upload(base, None, &mut |payload| payload.upload(device))
+    }
+
+    /// Cancellation-aware counterpart of [`Self::load`]: checks `cancel` before reading, during
+    /// any on-demand corrupt-sidecar repair rebuild, and before device upload (`WGT-5`).
+    pub fn load_cancelable(
+        &self,
+        base: &str,
+        device: &Device,
+        cancel: &CancelFlag,
+    ) -> Result<QTensor> {
+        self.load_with_upload(base, Some(cancel), &mut |payload| payload.upload(device))
     }
 
     fn load_with_upload(
         &self,
         base: &str,
+        cancel: Option<&CancelFlag>,
         upload: &mut dyn FnMut(RuntimeSidecarPayload) -> Result<QTensor>,
     ) -> Result<QTensor> {
+        check_cancel(cancel)?;
         if let Some(cache) = self.replacement.get() {
-            return cache.load_with_upload(base, upload);
+            return cache.load_with_upload(base, cancel, upload);
         }
         match self.read_runtime(base) {
             // Native upload failures are device errors, not evidence of an unreadable cache.
-            Ok(payload) => upload(payload),
+            Ok(payload) => {
+                check_cancel(cancel)?;
+                upload(payload)
+            }
             Err(error) => {
                 let Some(rebuild) = &self.rebuild else {
                     return Err(error);
@@ -733,6 +764,7 @@ impl PackedWeightSidecars {
                 if !self.entries.contains_key(base) {
                     return Err(error);
                 }
+                check_cancel(cancel)?;
                 // Bypass every trusted index during repair. The existing preparation path
                 // selects a writable adjacent/external cache and serializes recovery there.
                 let source = crate::loader::mmap_safetensors_multi(&rebuild.paths)?;
@@ -741,13 +773,15 @@ impl PackedWeightSidecars {
                     &rebuild.component,
                     rebuild.packed,
                     &rebuild.device,
-                    None,
+                    cancel,
                     rebuild.prefix.as_deref(),
                     rebuild.external.as_deref(),
                     false,
                 )?;
+                check_cancel(cancel)?;
                 let payload = cache.read_runtime(base)?;
                 let _ = self.replacement.set(Box::new(cache));
+                check_cancel(cancel)?;
                 upload(payload)
             }
         }
@@ -793,6 +827,17 @@ impl PackedWeightSidecars {
     /// Rank-2 callers continue to use [`Self::load`].
     pub fn load_slice(&self, base: &str, index: usize, device: &Device) -> Result<QTensor> {
         self.load(&sidecar_entry_key(base, Some(index)), device)
+    }
+
+    /// Cancellation-aware counterpart of [`Self::load_slice`].
+    pub fn load_slice_cancelable(
+        &self,
+        base: &str,
+        index: usize,
+        device: &Device,
+        cancel: &CancelFlag,
+    ) -> Result<QTensor> {
+        self.load_cancelable(&sidecar_entry_key(base, Some(index)), device, cancel)
     }
 
     pub fn contains(&self, base: &str) -> bool {
@@ -2709,7 +2754,7 @@ mod tests {
         )?;
         drop(source);
         fs::remove_file(file)?;
-        let failure = cache.load_with_upload("layers.0.proj", &mut |_| {
+        let failure = cache.load_with_upload("layers.0.proj", None, &mut |_| {
             Err(Error::Msg("simulated device OOM".into()))
         });
         assert!(failure
@@ -3269,6 +3314,110 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("never both"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn mid_build_sidecar_cancel_leaves_cache_clean_and_subsequent_prepare_recovers() -> Result<()> {
+        let dir = TestDir::new("mid-build-cancel");
+        let dense0 = Tensor::arange(0f32, (8 * 64) as f32, &Device::Cpu)?.reshape((8, 64))?;
+        let dense1 = Tensor::arange(0f32, (8 * 64) as f32, &Device::Cpu)?
+            .reshape((8, 64))?
+            .affine(0.5, 1.0)?;
+        let (w0, s0, b0) = pack_mlx_affine(&dense0, 4, 64)?;
+        let (w1, s1, b1) = pack_mlx_affine(&dense1, 4, 64)?;
+        let path = dir.path().join("model.safetensors");
+        safetensors::save(
+            &HashMap::from([
+                ("layers.0.proj.weight".to_string(), w0),
+                ("layers.0.proj.scales".to_string(), s0),
+                ("layers.0.proj.biases".to_string(), b0),
+                ("layers.1.proj.weight".to_string(), w1),
+                ("layers.1.proj.scales".to_string(), s1),
+                ("layers.1.proj.biases".to_string(), b1),
+            ]),
+            &path,
+        )?;
+
+        let source = open(&path)?;
+        let dir_abs = std::path::absolute(dir.path()).unwrap_or_else(|_| dir.path().to_path_buf());
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let cancel = CancelFlag::new();
+        let trigger = cancel.clone();
+        let _observer = crate::gen_core::LoadActivityObserver::new(move |ev| {
+            if ev.as_ref().is_some_and(|a| {
+                a.phase == crate::gen_core::LoadActivityPhase::Loading
+                    && a.file == dir_abs
+                    && a.bytes_read > 0
+            }) {
+                trigger.cancel();
+            }
+            crate::lock_recover(&sink).push(ev);
+        });
+
+        let err = PackedWeightSidecars::prepare_cancelable(
+            &source,
+            dir.path(),
+            PackedConfig {
+                bits: 4,
+                group_size: 64,
+            },
+            &Device::Cpu,
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("cancelled"),
+            "expected sidecar cancellation error, got {err}"
+        );
+        assert_eq!(
+            crate::lock_recover(&events).last(),
+            Some(&None),
+            "cancelled sidecar build must clear LoadActivity"
+        );
+
+        // No stale temporary files or premature runtime index left behind.
+        let cache_dir = dir.path().join(CACHE_DIR);
+        for entry in fs::read_dir(&cache_dir)?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".tmp-"),
+                "stale temp file survived cancel: {name}"
+            );
+            assert!(
+                !name.starts_with("runtime-index-v1-"),
+                "partial build must not publish runtime index: {name}"
+            );
+        }
+
+        // Subsequent request with fresh CancelFlag completes cleanly (reusing projection 0, building 1).
+        let fresh = CancelFlag::new();
+        let prepared = PackedWeightSidecars::prepare_cancelable(
+            &source,
+            dir.path(),
+            PackedConfig {
+                bits: 4,
+                group_size: 64,
+            },
+            &Device::Cpu,
+            &fresh,
+        )?;
+        assert_eq!(prepared.reused_count(), 1);
+        assert_eq!(prepared.created_count(), 1);
+        assert!(prepared
+            .load_cancelable("layers.0.proj", &Device::Cpu, &fresh)
+            .is_ok());
+        assert!(prepared
+            .load_cancelable("layers.1.proj", &Device::Cpu, &fresh)
+            .is_ok());
+
+        // Pre-cancelled load_cancelable refuses cleanly.
+        let cancel_load = CancelFlag::new();
+        cancel_load.cancel();
+        assert!(prepared
+            .load_cancelable("layers.0.proj", &Device::Cpu, &cancel_load)
+            .is_err());
         Ok(())
     }
 }

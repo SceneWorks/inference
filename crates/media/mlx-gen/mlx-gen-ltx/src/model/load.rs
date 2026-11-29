@@ -205,14 +205,83 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
     };
 
     // The small components (each ≪ the TE / DiT) stay resident. The VAE *decoder* + audio VAE + vocoder
-    // load here; the VAE *encoder* is still lazy on first I2V encode (F-048).
-    let vae_w = Weights::from_file(root.join("vae_decoder.safetensors"))?;
-    let audio_vae_w = Weights::from_file(root.join("audio_vae.safetensors"))?;
-    let vocoder_w = Weights::from_file(root.join("vocoder.safetensors"))?;
-    // Resident components cross the GPU-view guard here (sc-22414, `mlx_gen::coherence`).
-    vae_w.materialize()?;
-    audio_vae_w.materialize()?;
-    vocoder_w.materialize()?;
+    // load here through the 10-stage weight lifecycle; the VAE *encoder* is still lazy on first I2V encode.
+    let cancel = mlx_gen::CancelFlag::new();
+    let vae_path = root.join("vae_decoder.safetensors");
+    let audio_vae_path = root.join("audio_vae.safetensors");
+    let vocoder_path = root.join("vocoder.safetensors");
+    let vae_w = {
+        let plan = crate::weight_plan::video_vae_plan();
+        let source = WeightsSource::File(vae_path.clone());
+        let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+            &plan,
+            "vae",
+            &source,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| Weights::from_file(&vae_path),
+            |_compiled, w| Ok(w),
+            |_compiled, w| Ok(w),
+            |_compiled, w| Ok(w),
+            |_compiled, w| {
+                w.materialize()?;
+                Ok(w)
+            },
+            |_compiled, w| Ok(w),
+            |w, _receipt| Ok(w),
+        )?
+    };
+    let audio_vae_w = {
+        let plan = crate::weight_plan::audio_vae_plan();
+        let source = WeightsSource::File(audio_vae_path.clone());
+        let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+            &plan,
+            "audio_vae",
+            &source,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| Weights::from_file(&audio_vae_path),
+            |_compiled, w| Ok(w),
+            |_compiled, w| Ok(w),
+            |_compiled, w| Ok(w),
+            |_compiled, w| {
+                w.materialize()?;
+                Ok(w)
+            },
+            |_compiled, w| Ok(w),
+            |w, _receipt| Ok(w),
+        )?
+    };
+    let vocoder_w = {
+        let plan = crate::weight_plan::vocoder_plan();
+        let source = WeightsSource::File(vocoder_path.clone());
+        let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+            &plan,
+            "vocoder",
+            &source,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| Weights::from_file(&vocoder_path),
+            |_compiled, w| Ok(w),
+            |_compiled, w| Ok(w),
+            |_compiled, w| Ok(w),
+            |_compiled, w| {
+                w.materialize()?;
+                Ok(w)
+            },
+            |_compiled, w| Ok(w),
+            |w, _receipt| Ok(w),
+        )?
+    };
 
     // Loaded through the path constructor, so a stamped checkpoint's declared config is
     // cross-checked against the structure the weights imply instead of the rank silently winning.

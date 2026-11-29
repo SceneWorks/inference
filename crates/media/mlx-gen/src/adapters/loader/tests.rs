@@ -3578,3 +3578,626 @@ fn strict_with_diff_patch_reports_every_unapplied_delta_on_the_report() {
         "a fully-applied file must report nothing unapplied: {clean_report:?}"
     );
 }
+
+#[test]
+fn apply_adapters_with_policy_executes_ordered_dora_bora_and_enforces_dec13() {
+    use gen_core::{
+        adapter_routing::families, AdapterInstallPolicy, CanonicalAdapterRouting,
+        InstallPolicySwitch,
+    };
+
+    struct DenseHost {
+        q: AdaptableLinear,
+    }
+    impl DenseHost {
+        fn new() -> Self {
+            Self {
+                q: AdaptableLinear::dense(
+                    Array::from_slice(&[1.0f32, 2.0, 3.0, 4.0], &[2, 2]),
+                    None,
+                ),
+            }
+        }
+        fn weight_vals(&self) -> Vec<f32> {
+            let super::super::LinearBase::Dense(l) = &self.q.base else {
+                panic!("expected dense base");
+            };
+            mlx_rs::transforms::eval([&l.weight.value]).unwrap();
+            l.weight.value.as_slice::<f32>().to_vec()
+        }
+    }
+    impl AdaptableHost for DenseHost {
+        fn adaptable_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableLinear> {
+            match path {
+                ["blocks", "0", "attn1", "to_q"] => Some(&mut self.q),
+                _ => None,
+            }
+        }
+        fn adaptable_paths(&self) -> Vec<String> {
+            vec!["blocks.0.attn1.to_q".into()]
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    // DoRA fixture using Wan native alias (`diffusion_model.blocks.0.self_attn.q`)!
+    let dora_path = save_one(
+        &tmp,
+        "dora_native.safetensors",
+        vec![
+            (
+                "diffusion_model.blocks.0.self_attn.q.lora_down.weight",
+                &Array::from_slice(&[0.5f32, -0.25], &[1, 2]),
+            ),
+            (
+                "diffusion_model.blocks.0.self_attn.q.lora_up.weight",
+                &Array::from_slice(&[0.5f32, 0.75], &[2, 1]),
+            ),
+            (
+                "diffusion_model.blocks.0.self_attn.q.lora_magnitude_vector",
+                &Array::from_slice(&[3.0f32, 5.0], &[2]),
+            ),
+        ],
+    );
+    // BoRA fixture using Kohya flattened key (`lora_unet_blocks_0_attn1_to_q`)!
+    let bora_path = save_one(
+        &tmp,
+        "bora_kohya.safetensors",
+        vec![(
+            "lora_unet_blocks_0_attn1_to_q.bora_block.weight",
+            &Array::from_slice(&[0.0f32, -1.0, 1.0, 0.0], &[1, 2, 2]),
+        )],
+    );
+
+    // Plain LoRA fixture using Wan native alias (`diffusion_model.blocks.0.self_attn.q`)!
+    let lora_path = save_one(
+        &tmp,
+        "lora_native.safetensors",
+        vec![
+            (
+                "diffusion_model.blocks.0.self_attn.q.lora_down.weight",
+                &Array::from_slice(&[1.0f32, -0.5], &[1, 2]),
+            ),
+            (
+                "diffusion_model.blocks.0.self_attn.q.lora_up.weight",
+                &Array::from_slice(&[2.0f32, -1.0], &[2, 1]),
+            ),
+        ],
+    );
+
+    let routing = CanonicalAdapterRouting::new(
+        "wan-test",
+        "transformer",
+        families::wan_diffusers_alias_table(),
+        false,
+    );
+    let merge_only = AdapterSurface::lora_and_lokr(AdapterInstallPolicy::FusedMerge)
+        .with_routing(routing.clone());
+
+    // 1. Merge-only route refuses per-phase pass_scales structurally (DEC-13).
+    let phased_lora = AdapterSpec::new(lora_path.clone(), 1.0, AdapterKind::Lora)
+        .with_pass_scales(vec![1.0, 0.5]);
+    let mut h_refused = DenseHost::new();
+    let err = apply_adapters_with_policy(
+        &mut h_refused,
+        &merge_only,
+        "wan2_2_ti2v_5b",
+        std::slice::from_ref(&phased_lora),
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Unsupported(_)),
+        "expected DEC-13 Unsupported on merge-only route, got {err:?}"
+    );
+
+    // 2. Phased DoRA is refused structurally (DEC-13) EVEN on a residual-capable switchable route!
+    let mut switch_routing = routing.clone();
+    switch_routing.supports_residual_switch = true;
+    let switchable = AdapterSurface::lora_and_lokr(AdapterInstallPolicy::FusedMerge)
+        .with_routing(switch_routing);
+    let phased_dora = AdapterSpec::new(dora_path.clone(), 1.0, AdapterKind::Lora)
+        .with_pass_scales(vec![1.0, 0.5]);
+    let mut h_phased_dora = DenseHost::new();
+    let err_dora = apply_adapters_with_policy(
+        &mut h_phased_dora,
+        &switchable,
+        "wan2_2_ti2v_5b",
+        &[phased_dora],
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_dora, Error::Unsupported(_)),
+        "phased DoRA must be structurally refused (DEC-13), got {err_dora:?}"
+    );
+
+    // 3. Phased LoRA on a switchable route switches to ForwardResidual AND installs live residuals!
+    let mut h_switch = DenseHost::new();
+    let orig_w = h_switch.weight_vals();
+    let (plan_sw, rep_sw) = apply_adapters_with_policy(
+        &mut h_switch,
+        &switchable,
+        "wan2_2_ti2v_5b",
+        &[phased_lora],
+        false,
+    )
+    .unwrap();
+    assert_eq!(rep_sw.applied, 1);
+    assert_eq!(
+        plan_sw.effective_policy,
+        AdapterInstallPolicy::ForwardResidual
+    );
+    assert_eq!(
+        plan_sw.policy_switch,
+        InstallPolicySwitch::SwitchedToResidualForRuntimeScales
+    );
+    assert_eq!(
+        h_switch.q.adapters().len(),
+        1,
+        "SwitchedToResidualForRuntimeScales must install live residuals on the host"
+    );
+    assert_eq!(
+        h_switch.q.pass_scales_for(0),
+        Some(&[1.0f32, 0.5][..]),
+        "canonical residual install must preserve per-pass scales on AdaptableLinear"
+    );
+    assert!(
+        h_switch.q.has_live_adapters(),
+        "per-pass LoRA schedule [1.0, 0.5] must be reported as live"
+    );
+    assert_eq!(
+        h_switch.weight_vals(),
+        orig_w,
+        "ForwardResidual must leave base dense weights unmutated"
+    );
+    let super::super::Adapter::Lora { a, b, scale } = &h_switch.q.adapters()[0] else {
+        panic!("expected Adapter::Lora on switchable host");
+    };
+    assert_eq!(*scale, 1.0);
+    assert_eq!(a.shape(), &[2, 1]);
+    assert_eq!(b.shape(), &[1, 2]);
+
+    // 4. Discriminating mixed [LoRA_1, DoRA_2] vs [DoRA_2, LoRA_1] test: actual folded weights
+    // must match exact step order with ZERO post-fold residuals pushed out of order!
+    let s_lora = AdapterSpec::new(lora_path, 1.0, AdapterKind::Lora);
+    let s_dora = AdapterSpec::new(dora_path.clone(), 1.0, AdapterKind::Lora);
+
+    let mut h_ld = DenseHost::new();
+    let (plan_ld, rep_ld) = apply_adapters_with_policy(
+        &mut h_ld,
+        &switchable,
+        "wan2_2_ti2v_5b",
+        &[s_lora.clone(), s_dora.clone()],
+        false,
+    )
+    .unwrap();
+    assert_eq!(rep_ld.applied, 2);
+    assert!(plan_ld.ordered_fold.requires_strict_order);
+    assert!(
+        h_ld.q.adapters().is_empty(),
+        "strict ordered fold must fold LoRA into dense weights before DoRA, never pushing post-fold residuals"
+    );
+
+    let mut h_dl = DenseHost::new();
+    let (plan_dl, rep_dl) = apply_adapters_with_policy(
+        &mut h_dl,
+        &switchable,
+        "wan2_2_ti2v_5b",
+        &[s_dora.clone(), s_lora],
+        false,
+    )
+    .unwrap();
+    assert_eq!(rep_dl.applied, 2);
+    assert!(plan_dl.ordered_fold.requires_strict_order);
+    assert!(h_dl.q.adapters().is_empty());
+
+    // Verify exact step-order math against `mlx_layers::adapters::fold_ordered_adapters`.
+    let base_w = Array::from_slice(&[1.0f32, 2.0, 3.0, 4.0], &[2, 2]);
+    let op_lora = super::super::OrderedFoldOp::Lora {
+        down: Array::from_slice(&[1.0f32, -0.5], &[1, 2]),
+        up: Array::from_slice(&[2.0f32, -1.0], &[2, 1]),
+        alpha: 1.0,
+        scale: 1.0,
+    };
+    let op_dora = super::super::OrderedFoldOp::Dora {
+        down: Array::from_slice(&[0.5f32, -0.25], &[1, 2]),
+        up: Array::from_slice(&[0.5f32, 0.75], &[2, 1]),
+        magnitude: Array::from_slice(&[3.0f32, 5.0], &[2]),
+        alpha: 1.0,
+        scale: 1.0,
+        eps: super::super::DEFAULT_DORA_EPS,
+    };
+    let ref_ld =
+        super::super::fold_ordered_adapters(&base_w, &[op_lora.clone(), op_dora.clone()]).unwrap();
+    let ref_dl = super::super::fold_ordered_adapters(&base_w, &[op_dora, op_lora]).unwrap();
+    mlx_rs::transforms::eval([&ref_ld, &ref_dl]).unwrap();
+
+    for (got, exp) in h_ld
+        .weight_vals()
+        .iter()
+        .zip(ref_ld.as_slice::<f32>().iter())
+    {
+        assert!(
+            (got - exp).abs() < 1e-4,
+            "[LoRA, DoRA] weight mismatch: got {got}, expected {exp}"
+        );
+    }
+    for (got, exp) in h_dl
+        .weight_vals()
+        .iter()
+        .zip(ref_dl.as_slice::<f32>().iter())
+    {
+        assert!(
+            (got - exp).abs() < 1e-4,
+            "[DoRA, LoRA] weight mismatch: got {got}, expected {exp}"
+        );
+    }
+    let ld_dl_diff = h_ld
+        .weight_vals()
+        .iter()
+        .zip(h_dl.weight_vals().iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        ld_dl_diff > 0.25,
+        "[LoRA, DoRA] vs [DoRA, LoRA] must diverge on MLX host, diff={ld_dl_diff}"
+    );
+
+    // 5. Ordered DoRA + BoRA fold: deterministic and non-commutative ([DoRA, BoRA] != [BoRA, DoRA])!
+    let s_bora = AdapterSpec::new(bora_path, 1.0, AdapterKind::Lora);
+
+    let mut h_ab = DenseHost::new();
+    let (plan_ab, rep_ab) = apply_adapters_with_policy(
+        &mut h_ab,
+        &merge_only,
+        "wan2_2_ti2v_5b",
+        &[s_dora.clone(), s_bora.clone()],
+        false,
+    )
+    .unwrap();
+    assert_eq!(rep_ab.applied, 2);
+    assert!(plan_ab.ordered_fold.requires_strict_order);
+    assert_eq!(
+        plan_ab.policy_switch,
+        InstallPolicySwitch::PreservedRouteDefault
+    );
+
+    let mut h_ba = DenseHost::new();
+    let (plan_ba, rep_ba) = apply_adapters_with_policy(
+        &mut h_ba,
+        &merge_only,
+        "wan2_2_ti2v_5b",
+        &[s_bora, s_dora],
+        false,
+    )
+    .unwrap();
+    assert_eq!(rep_ba.applied, 2);
+    assert!(plan_ba.ordered_fold.requires_strict_order);
+
+    let max_diff = h_ab
+        .weight_vals()
+        .iter()
+        .zip(h_ba.weight_vals().iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff > 0.5,
+        "ordered DoRA+BoRA fold must be non-commutative on MLX host, max_diff={max_diff}"
+    );
+}
+
+#[test]
+fn mlx_shared_loader_honors_comfyui_minimax_h3_alpha_divisor_half_swap_and_mixed_dora_lora() {
+    use gen_core::adapter_routing::{families, CanonicalAdapterRouting};
+    use gen_core::route::{AdapterInstallPolicy, AdapterSurface};
+
+    struct H3MiniHost {
+        q: AdaptableLinear,
+        k: AdaptableLinear,
+        v: AdaptableLinear,
+        fc1: AdaptableLinear,
+    }
+    impl H3MiniHost {
+        fn new() -> Self {
+            let eye2 = Array::from_slice(&[1.0f32, 0.0, 0.0, 1.0], &[2, 2]);
+            let fc1_w = Array::from_slice(&[1.0f32, 0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 2.0], &[4, 2]);
+            Self {
+                q: AdaptableLinear::dense(eye2.clone(), None),
+                k: AdaptableLinear::dense(eye2.clone(), None),
+                v: AdaptableLinear::dense(eye2, None),
+                fc1: AdaptableLinear::dense(fc1_w, None),
+            }
+        }
+        fn vals(lin: &AdaptableLinear) -> Vec<f32> {
+            let super::super::LinearBase::Dense(l) = &lin.base else {
+                panic!("dense");
+            };
+            mlx_rs::transforms::eval([&l.weight.value]).unwrap();
+            l.weight.value.as_slice::<f32>().to_vec()
+        }
+    }
+    impl AdaptableHost for H3MiniHost {
+        fn adaptable_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableLinear> {
+            match path {
+                ["transformer_blocks", "0", "attn", "to_q"] => Some(&mut self.q),
+                ["transformer_blocks", "0", "attn", "to_k"] => Some(&mut self.k),
+                ["transformer_blocks", "0", "attn", "to_v"] => Some(&mut self.v),
+                ["transformer_blocks", "0", "ff", "net", "0", "proj"] => Some(&mut self.fc1),
+                _ => None,
+            }
+        }
+        fn adaptable_paths(&self) -> Vec<String> {
+            vec![
+                "transformer_blocks.0.attn.to_q".into(),
+                "transformer_blocks.0.attn.to_k".into(),
+                "transformer_blocks.0.attn.to_v".into(),
+                "transformer_blocks.0.ff.net.0.proj".into(),
+            ]
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    // 1. ComfyUI MiniMax-H3 block-diagonal `attn.qkv_proj` (alpha_divisor=3) + `mlp.fc1` (half_swap=true).
+    // Fused rank = 3 (1 per projection), out = 2 per projection (6 total), in = 2.
+    // Block-diagonal up: [6, 3] where col 0 -> rows 0..2 (q), col 1 -> rows 2..4 (k), col 2 -> rows 4..6 (v).
+    let qkv_down = Array::from_slice(&[1.0f32, 0.0, 0.0, 1.0, 1.0, 1.0], &[3, 2]);
+    let qkv_up = Array::from_slice(
+        &[
+            2.0f32, 0.0, 0.0, // q row 0
+            0.0, 0.0, 0.0, // q row 1
+            0.0, 3.0, 0.0, // k row 0
+            0.0, 0.0, 0.0, // k row 1
+            0.0, 0.0, 4.0, // v row 0
+            0.0, 0.0, 0.0, // v row 1
+        ],
+        &[6, 3],
+    );
+    // alpha = 6.0 for fused rank 3 => alpha/rank = 2.0. After alpha_divisor=3 => 2.0 / 1 = 2.0!
+    // Without alpha_divisor=3, it would fold at 6.0 / 1 = 6.0 (3x too strong)!
+    let qkv_alpha = Array::from_slice(&[6.0f32], &[1]);
+
+    // mlp.fc1 [gate_rows 0..2 = (10, 20); value_rows 2..4 = (30, 40)] with down=[1, 0].
+    // After half_swap -> target ff.net.0.proj gets [value(30, 40) | gate(10, 20)]!
+    let fc1_down = Array::from_slice(&[1.0f32, 0.0], &[1, 2]);
+    let fc1_up = Array::from_slice(&[10.0f32, 20.0, 30.0, 40.0], &[4, 1]);
+
+    let comfy_path = save_one(
+        &tmp,
+        "h3_comfy.safetensors",
+        vec![
+            (
+                "diffusion_model.blocks.0.attn.qkv_proj.lora_down.weight",
+                &qkv_down,
+            ),
+            (
+                "diffusion_model.blocks.0.attn.qkv_proj.lora_up.weight",
+                &qkv_up,
+            ),
+            ("diffusion_model.blocks.0.attn.qkv_proj.alpha", &qkv_alpha),
+            (
+                "diffusion_model.blocks.0.mlp.fc1.lora_down.weight",
+                &fc1_down,
+            ),
+            ("diffusion_model.blocks.0.mlp.fc1.lora_up.weight", &fc1_up),
+        ],
+    );
+
+    let surface = AdapterSurface::lora_and_lokr(AdapterInstallPolicy::FusedMerge).with_routing(
+        CanonicalAdapterRouting::new(
+            "minimax-h3-test",
+            "transformer",
+            families::minimax_h3_alias_table(),
+            true,
+        ),
+    );
+    let mut host = H3MiniHost::new();
+    let (_plan, rep) = apply_adapters_with_policy(
+        &mut host,
+        &surface,
+        "minimax_h3",
+        &[AdapterSpec::new(comfy_path, 1.0, AdapterKind::Lora)],
+        false,
+    )
+    .unwrap();
+    assert_eq!(rep.applied, 4);
+
+    // q delta = (6/3 / 1) * [[2], [0]] @ [[1, 0]] = [[4, 0], [0, 0]] => base eye2 + delta = [5, 0, 0, 1]
+    assert_eq!(H3MiniHost::vals(&host.q), vec![5.0, 0.0, 0.0, 1.0]);
+    // k delta = 2.0 * [[3], [0]] @ [[0, 1]] = [[0, 6], [0, 0]] => [1, 6, 0, 1]
+    assert_eq!(H3MiniHost::vals(&host.k), vec![1.0, 6.0, 0.0, 1.0]);
+    // v delta = 2.0 * [[4], [0]] @ [[1, 1]] = [[8, 8], [0, 0]] => [9, 8, 0, 1]
+    assert_eq!(H3MiniHost::vals(&host.v), vec![9.0, 8.0, 0.0, 1.0]);
+    // fc1 half-swapped delta col0 = [30, 40, 10, 20] => base [1,0; 0,1; 2,0; 0,2] + delta = [31,0; 40,1; 12,0; 20,2]
+    assert_eq!(
+        H3MiniHost::vals(&host.fc1),
+        vec![31.0, 0.0, 40.0, 1.0, 12.0, 0.0, 20.0, 2.0]
+    );
+
+    // 2. Mixed DoRA + plain-LoRA checkpoint (to_q has DoRA magnitude, to_k has plain LoRA only,
+    // mlp.fc1 has DoRA with half_swap on BOTH up and magnitude!).
+    let mixed_path = save_one(
+        &tmp,
+        "mixed_dora_lora.safetensors",
+        vec![
+            (
+                "transformer_blocks.0.attn.to_q.lora_down.weight",
+                &Array::from_slice(&[1.0f32, 0.0], &[1, 2]),
+            ),
+            (
+                "transformer_blocks.0.attn.to_q.lora_up.weight",
+                &Array::from_slice(&[1.0f32, 0.0], &[2, 1]),
+            ),
+            (
+                "transformer_blocks.0.attn.to_q.lora_magnitude_vector",
+                &Array::from_slice(&[4.0f32, 2.0], &[2]),
+            ),
+            // Plain LoRA layer (no magnitude vector) inside the same DoRA checkpoint!
+            (
+                "transformer_blocks.0.attn.to_k.lora_down.weight",
+                &Array::from_slice(&[0.0f32, 1.0], &[1, 2]),
+            ),
+            (
+                "transformer_blocks.0.attn.to_k.lora_up.weight",
+                &Array::from_slice(&[5.0f32, 0.0], &[2, 1]),
+            ),
+        ],
+    );
+    let mut mixed_host = H3MiniHost::new();
+    let (_plan_m, rep_m) = apply_adapters_with_policy(
+        &mut mixed_host,
+        &surface,
+        "minimax_h3",
+        &[AdapterSpec::new(mixed_path, 1.0, AdapterKind::Lora)],
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        rep_m.applied, 2,
+        "both DoRA target and plain-LoRA target must apply in mixed DoRA+LoRA checkpoint"
+    );
+    // to_k must receive the plain-LoRA delta ([[0, 5], [0, 0]]) instead of being dropped!
+    assert_eq!(H3MiniHost::vals(&mixed_host.k), vec![1.0, 5.0, 0.0, 1.0]);
+    // to_q received DoRA rescaling to magnitudes [4.0, 2.0]
+    let q_vals = H3MiniHost::vals(&mixed_host.q);
+    assert!((q_vals[0] - 4.0).abs() < 1e-3, "got {:?}", q_vals);
+    assert!((q_vals[3] - 2.0).abs() < 1e-3, "got {:?}", q_vals);
+}
+
+#[test]
+fn apply_adapters_with_policy_preserves_4d_conv_lora_with_linear_dora_and_scales_magnitude_only_dora(
+) {
+    use gen_core::adapter_routing::families;
+    use gen_core::route::{AdapterInstallPolicy, AdapterSurface};
+    use gen_core::CanonicalAdapterRouting;
+    use mlx_layers::adapters::{AdaptableConv2d, DEFAULT_DORA_EPS};
+
+    struct ConvAndLinearHost {
+        conv: AdaptableConv2d,
+        linear: AdaptableLinear,
+    }
+    impl ConvAndLinearHost {
+        fn new() -> Self {
+            Self {
+                // MLX stores conv weights NHWC: [out=2, kH=3, kW=3, in=2]
+                conv: AdaptableConv2d::new(Array::ones::<f32>(&[2, 3, 3, 2]).unwrap(), None),
+                linear: AdaptableLinear::dense(Array::from_slice(&[1.0f32], &[1, 1]), None),
+            }
+        }
+    }
+    impl AdaptableHost for ConvAndLinearHost {
+        fn adaptable_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableLinear> {
+            match path {
+                ["down_blocks", "1", "attn", "to_q"] => Some(&mut self.linear),
+                _ => None,
+            }
+        }
+        fn adaptable_conv_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableConv2d> {
+            match path {
+                ["down_blocks", "0", "resnets", "0", "conv1"] => Some(&mut self.conv),
+                _ => None,
+            }
+        }
+        fn adaptable_paths(&self) -> Vec<String> {
+            vec![
+                "down_blocks.0.resnets.0.conv1".into(),
+                "down_blocks.1.attn.to_q".into(),
+            ]
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let conv_down = Array::from_slice(
+        &(0..18).map(|i| (i as f32 + 1.0) * 0.1).collect::<Vec<_>>(),
+        &[1, 2, 3, 3],
+    );
+    let conv_up = Array::from_slice(&[0.5f32, -0.25], &[2, 1, 1, 1]);
+    let conv_path = save_one(
+        &tmp,
+        "conv_lora.safetensors",
+        vec![
+            (
+                "lora_unet_down_blocks_0_resnets_0_conv1.lora_down.weight",
+                &conv_down,
+            ),
+            (
+                "lora_unet_down_blocks_0_resnets_0_conv1.lora_up.weight",
+                &conv_up,
+            ),
+        ],
+    );
+
+    let dora_down = Array::from_slice(&[0.0f32], &[1, 1]);
+    let dora_up = Array::from_slice(&[0.0f32], &[1, 1]);
+    let dora_mag = Array::from_slice(&[2.0f32], &[1]);
+    let dora_path = save_one(
+        &tmp,
+        "mag_only_dora.safetensors",
+        vec![
+            (
+                "base_model.model.unet.down_blocks.1.attn.to_q.lora_down.weight",
+                &dora_down,
+            ),
+            (
+                "base_model.model.unet.down_blocks.1.attn.to_q.lora_up.weight",
+                &dora_up,
+            ),
+            (
+                "base_model.model.unet.down_blocks.1.attn.to_q.lora_magnitude_vector",
+                &dora_mag,
+            ),
+        ],
+    );
+
+    let surface = AdapterSurface::lora_and_lokr(AdapterInstallPolicy::FusedMerge).with_routing(
+        CanonicalAdapterRouting::new("sdxl", "unet", families::sdxl_alias_table(), false),
+    );
+    let w_dora = 2.0f32 / (1.0 + DEFAULT_DORA_EPS);
+    let expected_conv_delta =
+        mlx_layers::adapters::conv_lora_delta(&conv_down, &conv_up, 1.0, 1.0, 0.5)
+            .unwrap()
+            .transpose_axes(&[0, 2, 3, 1])
+            .unwrap();
+    let expected_conv = mlx_rs::ops::add(
+        Array::ones::<f32>(&[2, 3, 3, 2]).unwrap(),
+        &expected_conv_delta,
+    )
+    .unwrap();
+    mlx_rs::transforms::eval([&expected_conv]).unwrap();
+    let expected_conv_vals = expected_conv.as_slice::<f32>().to_vec();
+
+    for (strength, expected_lin) in [
+        (0.0f32, 1.0f32),
+        (0.001f32, 1.0 + 0.001 * (w_dora - 1.0)),
+        (0.5f32, 1.0 + 0.5 * (w_dora - 1.0)),
+        (1.0f32, w_dora),
+    ] {
+        let mut host = ConvAndLinearHost::new();
+        let (plan, rep) = apply_adapters_with_policy(
+            &mut host,
+            &surface,
+            "sdxl",
+            &[
+                AdapterSpec::new(conv_path.clone(), 0.5, AdapterKind::Lora),
+                AdapterSpec::new(dora_path.clone(), strength, AdapterKind::Lora),
+            ],
+            false,
+        )
+        .expect("ordered [4-D conv LoRA, magnitude-only DoRA] must succeed");
+        assert!(plan.ordered_fold.requires_strict_order);
+        assert_eq!(rep.applied, 2);
+        assert!(rep.unmatched_paths.is_empty());
+
+        let got_conv = host.conv.weight().clone();
+        let (got_lin_ref, _) = host.linear.dense_weight().unwrap();
+        let got_lin = got_lin_ref.clone();
+        mlx_rs::transforms::eval([&got_conv, &got_lin]).unwrap();
+        for (g, e) in got_conv.as_slice::<f32>().iter().zip(&expected_conv_vals) {
+            assert!((g - e).abs() < 1e-5, "conv mismatch: got {g}, expected {e}");
+        }
+        let lin_val = got_lin.as_slice::<f32>()[0];
+        assert!(
+            (lin_val - expected_lin).abs() < 1e-5,
+            "magnitude-only DoRA at strength={strength}: got {lin_val}, expected {expected_lin}"
+        );
+    }
+}

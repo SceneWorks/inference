@@ -1190,6 +1190,7 @@ mod tests {
             ("quant.rs", include_str!("quant.rs")),
             ("text_encoder.rs", include_str!("text_encoder.rs")),
             ("training_adapter.rs", include_str!("training_adapter.rs")),
+            ("weight_plan.rs", include_str!("weight_plan.rs")),
         ] {
             assert!(
                 call_sites(file, &format!("{DRIVER}("), source).is_empty(),
@@ -1246,6 +1247,7 @@ mod tests {
                 "training.rs",
                 "training_adapter.rs",
                 "turbo_img2img_validate.rs", // #[cfg(test)] mod — not shipped code
+                "weight_plan.rs",
             ],
             "a module joined or left src/ — add it to the route inventory or to the negative pin"
         );

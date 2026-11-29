@@ -17,6 +17,7 @@ pub(crate) fn route_control() -> gen_core::RouteRecord {
         gen_core::Pass0ConditioningRequirement::RequiresControl;
     route.structure.conditioning.modules = vec!["krea2_pose_control"];
     route.structure.weight_plan.supported_quants = &[Quant::Q4, Quant::Q8];
+    route.structure.weight_plan.plan = Some(crate::weight_plan::krea_control_weight_plan());
     route.structure.denoiser =
         gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new("krea2_dit"));
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]

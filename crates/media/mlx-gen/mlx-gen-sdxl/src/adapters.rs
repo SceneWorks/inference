@@ -1734,6 +1734,9 @@ fn apply_sdxl_adapters_with_impl(
     if specs.is_empty() {
         return Ok(SdxlLoraReport::default());
     }
+    let surface = crate::model::route_sdxl().structure.adapters;
+    let _plan =
+        mlx_gen::adapters::loader::enforce_adapter_install_policy(&surface, "sdxl", specs, false)?;
     // LoKr is always merged against the vendored-equivalent surface; LoRA uses the coverage table.
     // The complete LoRA table also carries the conv-layer stems (sc-2919) so kohya conv keys
     // (`lora_unet_..._conv1`, `..._downsamplers_0_conv`, `conv_in`, …) resolve to a dotted path and

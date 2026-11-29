@@ -140,7 +140,13 @@ pub fn route_for(variant: Variant) -> RouteRecord {
                 token_width: Some(64),
                 supports_diffusion_decoder: false,
             },
-            adapters: AdapterSurface::lora_and_lokr(AdapterInstallPolicy::ForwardResidual),
+            adapters: AdapterSurface::lora_and_lokr(AdapterInstallPolicy::ForwardResidual)
+                .with_routing(mlx_gen::gen_core::CanonicalAdapterRouting::new(
+                    "anima-mlx",
+                    "transformer",
+                    mlx_gen::gen_core::adapter_routing::families::anima_alias_table(),
+                    true,
+                )),
             residency: ResidencySurface {
                 lifetime_graph: vec![
                     ResidencyPhaseNode::new(ResidencyPhaseKind::PromptEncode, ["qwen3_0_6b"], true),
@@ -162,6 +168,7 @@ pub fn route_for(variant: Variant) -> RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::anima_weight_plan()),
                 ..Default::default()
             },
             output: OutputSurface {

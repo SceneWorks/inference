@@ -339,6 +339,14 @@ impl Weights {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         Self::from_file_with_projection_layout(path, |_| false)
     }
+    /// Cancellation-aware counterpart of [`Self::from_file`]. Checks `cancel` before opening
+    /// and after reading headers/tensors, releasing acquired arrays on cancellation (`WGT-5`).
+    pub fn from_file_cancelable(
+        path: impl AsRef<Path>,
+        cancel: &gen_core::CancelFlag,
+    ) -> Result<Self> {
+        Self::from_file_with_layout_cancelable(path, |_| false, |_, _| Dtype::Bfloat16, cancel)
+    }
     pub fn from_file_with_projection_layout(
         path: impl AsRef<Path>,
         expert_key: impl Fn(&str) -> bool,
@@ -350,7 +358,22 @@ impl Weights {
         expert_key: impl Fn(&str) -> bool,
         dense_dtype: impl Fn(&str, &HashMap<String, Array>) -> Dtype,
     ) -> Result<Self> {
+        Self::from_file_with_layout_cancelable(
+            path,
+            expert_key,
+            dense_dtype,
+            &gen_core::CancelFlag::new(),
+        )
+    }
+    pub fn from_file_with_layout_cancelable(
+        path: impl AsRef<Path>,
+        expert_key: impl Fn(&str) -> bool,
+        dense_dtype: impl Fn(&str, &HashMap<String, Array>) -> Dtype,
+        cancel: &gen_core::CancelFlag,
+    ) -> Result<Self> {
+        cancel.check_or(|| Error::Canceled)?;
         let (mut tensors, metadata) = Self::read_file(path.as_ref())?;
+        cancel.check_or(|| Error::Canceled)?;
         let declarations: Vec<_> = metadata
             .get("_quantization_metadata")
             .cloned()
@@ -363,6 +386,7 @@ impl Weights {
             expert_key,
             dense_dtype,
         )?;
+        cancel.check_or(|| Error::Canceled)?;
         Ok(Self {
             source_reads,
             tensors,
@@ -400,16 +424,30 @@ path,
         paths: &[PathBuf],
         include: impl Fn(&Path, &str) -> bool,
     ) -> Result<Self> {
+        Self::from_selected_files_cancelable(paths, &gen_core::CancelFlag::new(), include)
+    }
+
+    /// Cancellation-aware counterpart of [`Self::from_selected_files`]: polls `cancel` at every
+    /// shard and tensor boundary, releasing partially loaded tensors on cancellation (`WGT-5`).
+    pub fn from_selected_files_cancelable(
+        paths: &[PathBuf],
+        cancel: &gen_core::CancelFlag,
+        include: impl Fn(&Path, &str) -> bool,
+    ) -> Result<Self> {
+        let mut guard = gen_core::weight_plan::BatchCancelGuard::new(cancel);
+        guard.checkpoint_or(|| Error::Canceled)?;
         mlx_llm::load_progress::register_files(paths);
         let mut tensors = HashMap::new();
         let mut metadata = HashMap::new();
         let mut tables = Vec::new();
         let mut excluded = std::collections::HashSet::new();
         for path in paths {
+            guard.checkpoint_or(|| Error::Canceled)?;
             let (shard, meta) = Self::read_file(path)?;
             tables.extend(meta.get("_quantization_metadata").cloned());
             metadata.extend(meta);
             for (key, a) in shard {
+                guard.checkpoint_or(|| Error::Canceled)?;
                 if !include(path, &key) {
                     excluded.insert(key.clone());
                 }
@@ -421,6 +459,7 @@ path,
                 }
             }
         }
+        guard.checkpoint_or(|| Error::Canceled)?;
         let selected_weights: std::collections::HashSet<_> = tensors
             .keys()
             .filter(|key| key.ends_with(".weight") && !excluded.contains(*key))
@@ -433,6 +472,7 @@ path,
         });
         let mut weights = Self::from_source_map(tensors, paths, &tables)?;
         weights.metadata = metadata;
+        guard.commit();
         Ok(weights)
     }
 
@@ -450,13 +490,21 @@ path,
     /// Evaluation is batched at [`Self::MATERIALIZE_BATCH_BYTES`] in sorted-key order so a cold
     /// multi-gigabyte checkpoint never becomes one submission.
     pub fn materialize(&self) -> Result<()> {
+        self.materialize_cancelable(&gen_core::CancelFlag::new())
+    }
+
+    /// Cancellation-aware counterpart of [`Self::materialize`]: polls `cancel` at every
+    /// [`Self::MATERIALIZE_BATCH_BYTES`] batch boundary so multi-gigabyte materializations abort
+    /// promptly without submitting remaining batches (`WGT-5`).
+    pub fn materialize_cancelable(&self, cancel: &gen_core::CancelFlag) -> Result<()> {
         let mut named: Vec<(&str, &Array)> = self
             .tensors
             .iter()
             .map(|(key, array)| (key.as_str(), array))
             .collect();
-        Self::materialize_and_verify(&mut named)?;
+        Self::materialize_and_verify_cancelable(&mut named, cancel)?;
         for (key, array) in named {
+            cancel.check_or(|| Error::Canceled)?;
             self.source_reads.materialized(key, array)?;
         }
         Ok(())
@@ -467,20 +515,34 @@ path,
     pub const MATERIALIZE_BATCH_BYTES: usize = 512 * 1024 * 1024;
 
     fn materialize_and_verify(named: &mut [(&str, &Array)]) -> Result<()> {
+        Self::materialize_and_verify_cancelable(named, &gen_core::CancelFlag::new())
+    }
+
+    fn materialize_and_verify_cancelable(
+        named: &mut [(&str, &Array)],
+        cancel: &gen_core::CancelFlag,
+    ) -> Result<()> {
+        let mut guard = gen_core::weight_plan::BatchCancelGuard::new(cancel);
+        guard.checkpoint_or(|| Error::Canceled)?;
         named.sort_unstable_by_key(|(key, _)| *key);
         let mut start = 0;
         let mut bytes = 0usize;
         for end in 0..named.len() {
             bytes = bytes.saturating_add(named[end].1.nbytes());
             if bytes >= Self::MATERIALIZE_BATCH_BYTES {
+                guard.checkpoint_or(|| Error::Canceled)?;
                 Self::materialize_batch(&named[start..=end])?;
+                guard.checkpoint_batch_or(bytes as u64, || Error::Canceled)?;
                 start = end + 1;
                 bytes = 0;
             }
         }
         if start < named.len() {
+            guard.checkpoint_or(|| Error::Canceled)?;
             Self::materialize_batch(&named[start..])?;
+            guard.checkpoint_batch_or(bytes as u64, || Error::Canceled)?;
         }
+        guard.commit();
         Ok(())
     }
 
@@ -514,13 +576,19 @@ path,
     /// Like [`Self::materialize`], this verifies the GPU's view of each window's fresh buffers
     /// against the CPU's before the window's blocks consume them (sc-22414).
     pub fn materialize_accessed(&self) -> Result<()> {
+        self.materialize_accessed_cancelable(&gen_core::CancelFlag::new())
+    }
+
+    /// Cancellation-aware counterpart of [`Self::materialize_accessed`].
+    pub fn materialize_accessed_cancelable(&self, cancel: &gen_core::CancelFlag) -> Result<()> {
         let accessed = self.accessed.borrow();
         let mut named: Vec<(&str, &Array)> = accessed
             .iter()
             .filter_map(|key| self.tensors.get(key).map(|array| (key.as_str(), array)))
             .collect();
-        Self::materialize_and_verify(&mut named)?;
+        Self::materialize_and_verify_cancelable(&mut named, cancel)?;
         for (key, array) in named {
+            cancel.check_or(|| Error::Canceled)?;
             self.source_reads.materialized(key, array)?;
         }
         Ok(())
@@ -532,6 +600,14 @@ path,
     /// after the AdaLN eviction, so the check never raises the phase peak).
     pub fn materialize_named<'a>(named: &mut [(&'a str, &'a Array)]) -> Result<()> {
         Self::materialize_and_verify(named)
+    }
+
+    /// Cancellation-aware counterpart of [`Self::materialize_named`].
+    pub fn materialize_named_cancelable<'a>(
+        named: &mut [(&'a str, &'a Array)],
+        cancel: &gen_core::CancelFlag,
+    ) -> Result<()> {
+        Self::materialize_and_verify_cancelable(named, cancel)
     }
 
     /// Handle copies of every tensor read through [`Self::get`] / [`Self::require`] so far that is
@@ -560,6 +636,14 @@ path,
         Self::from_file_with_fp8_filter(path, |_| true)
     }
 
+    /// Cancellation-aware counterpart of [`Self::from_file_with_fp8`].
+    pub fn from_file_with_fp8_cancelable(
+        path: impl AsRef<Path>,
+        cancel: &gen_core::CancelFlag,
+    ) -> Result<Self> {
+        Self::from_file_with_fp8_filter_cancelable(path, cancel, |_| true)
+    }
+
     /// Load only the selected tensors from an fp8-capable safetensors file.
     ///
     /// Filtering happens on tensor names before any MLX array is created. Component-staged loaders
@@ -567,8 +651,21 @@ path,
     /// transformer or VAE.
     pub fn from_file_with_fp8_filter(
         path: impl AsRef<Path>,
+        include: impl FnMut(&str) -> bool,
+    ) -> Result<Self> {
+        Self::from_file_with_fp8_filter_cancelable(path, &gen_core::CancelFlag::new(), include)
+    }
+
+    /// Cancellation-aware counterpart of [`Self::from_file_with_fp8_filter`]: polls `cancel`
+    /// before mmap, after header parsing, and at every tensor decode boundary via
+    /// [`gen_core::weight_plan::BatchCancelGuard`], clearing `LoadActivity` and releasing partial
+    /// arrays on cancellation (`WGT-2`, `WGT-5`).
+    pub fn from_file_with_fp8_filter_cancelable(
+        path: impl AsRef<Path>,
+        cancel: &gen_core::CancelFlag,
         mut include: impl FnMut(&str) -> bool,
     ) -> Result<Self> {
+        cancel.check_or(|| Error::Canceled)?;
         #[cfg(feature = "model-inference-proof")]
         let __input_path = path.as_ref();
         let file = gen_core::__model_input_choose!(
@@ -592,6 +689,8 @@ path,
         let header_len =
             u64::from_le_bytes(bytes[..8].try_into().expect("validated length prefix"));
         progress.add_bytes(8 + header_len);
+        let mut guard = gen_core::weight_plan::BatchCancelGuard::new(cancel);
+        guard.checkpoint_or(|| Error::Canceled)?;
         let mut tensors = HashMap::new();
         let selected: std::collections::HashSet<_> = safe
             .names()
@@ -600,6 +699,7 @@ path,
             .map(|k| k.to_string())
             .collect();
         for (name, view) in safe.tensors() {
+            guard.checkpoint_or(|| Error::Canceled)?;
             let companion = gen_core::checkpoint_codec::projection_companion_base(&name)
                 .is_some_and(|base| selected.contains(&format!("{base}.weight")));
             if !selected.contains(&name) && !companion {
@@ -671,8 +771,10 @@ path,
                 }
             };
             progress.add_bytes(view.data().len() as u64);
+            guard.checkpoint_batch_or(view.data().len() as u64, || Error::Canceled)?;
             tensors.insert(name.to_owned(), value);
         }
+        guard.commit();
         #[cfg(feature = "model-inference-proof")]
         gen_core::model_input_proof::record_reader_paths(
             "mlx-gen::Weights::from_file_with_fp8_filter",
@@ -708,6 +810,13 @@ path,
     pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self> {
         Self::from_dir_with_projection_layout(dir, |_| false)
     }
+    /// Cancellation-aware counterpart of [`Self::from_dir`].
+    pub fn from_dir_cancelable(
+        dir: impl AsRef<Path>,
+        cancel: &gen_core::CancelFlag,
+    ) -> Result<Self> {
+        Self::from_dir_with_layout_cancelable(dir, |_| false, |_, _| Dtype::Bfloat16, cancel)
+    }
     pub fn from_dir_with_projection_layout(
         dir: impl AsRef<Path>,
         expert_key: impl Fn(&str) -> bool,
@@ -719,6 +828,20 @@ path,
         expert_key: impl Fn(&str) -> bool,
         dense_dtype: impl Fn(&str, &HashMap<String, Array>) -> Dtype,
     ) -> Result<Self> {
+        Self::from_dir_with_layout_cancelable(
+            dir,
+            expert_key,
+            dense_dtype,
+            &gen_core::CancelFlag::new(),
+        )
+    }
+    fn from_dir_with_layout_cancelable(
+        dir: impl AsRef<Path>,
+        expert_key: impl Fn(&str) -> bool,
+        dense_dtype: impl Fn(&str, &HashMap<String, Array>) -> Dtype,
+        cancel: &gen_core::CancelFlag,
+    ) -> Result<Self> {
+        cancel.check_or(|| Error::Canceled)?;
         let dir = dir.as_ref();
         let mut files: Vec<_> = std::fs::read_dir(dir)?
             .filter_map(|e| e.ok().map(|e| e.path()))
@@ -729,25 +852,50 @@ path,
         if files.is_empty() {
             return Err(format!("no .safetensors files in {}", dir.display()).into());
         }
-        Self::from_paths_with_projection_layout(&files, dir, expert_key, dense_dtype)
+        Self::from_paths_with_projection_layout_cancelable(
+            &files,
+            dir,
+            expert_key,
+            dense_dtype,
+            cancel,
+        )
     }
 
     /// Load a previously selected shard set with the same disjoint-key and metadata behavior as
     /// [`Self::from_dir`]. The caller chooses and validates the complete path list before loading.
     pub fn from_paths(files: &[PathBuf], source_dir: &Path) -> Result<Self> {
-        Self::from_paths_with_projection_layout(
+        Self::from_paths_with_projection_layout_cancelable(
             files,
             source_dir,
             |_| false,
             |_, _| Dtype::Bfloat16,
+            &gen_core::CancelFlag::new(),
         )
     }
-    fn from_paths_with_projection_layout(
+    /// Cancellation-aware counterpart of [`Self::from_paths`]: checks `cancel` at every shard and
+    /// tensor merge boundary, dropping partial tensors on cancellation (`WGT-5`).
+    pub fn from_paths_cancelable(
+        files: &[PathBuf],
+        source_dir: &Path,
+        cancel: &gen_core::CancelFlag,
+    ) -> Result<Self> {
+        Self::from_paths_with_projection_layout_cancelable(
+            files,
+            source_dir,
+            |_| false,
+            |_, _| Dtype::Bfloat16,
+            cancel,
+        )
+    }
+    fn from_paths_with_projection_layout_cancelable(
         files: &[PathBuf],
         source_dir: &Path,
         expert_key: impl Fn(&str) -> bool,
         dense_dtype: impl Fn(&str, &HashMap<String, Array>) -> Dtype,
+        cancel: &gen_core::CancelFlag,
     ) -> Result<Self> {
+        let mut guard = gen_core::weight_plan::BatchCancelGuard::new(cancel);
+        guard.checkpoint_or(|| Error::Canceled)?;
         if files.is_empty() {
             return Err(format!("no .safetensors files in {}", source_dir.display()).into());
         }
@@ -756,6 +904,7 @@ path,
         let mut metadata = HashMap::new();
         let mut declarations = Vec::new();
         for f in files {
+            guard.checkpoint_or(|| Error::Canceled)?;
             // Name the offending file: the underlying mlx-c error carries only its own C++ source
             // location, so a corrupt/foreign file in a shard dir was previously undiagnosable.
             let (t, m) = gen_core::__model_input_reader!(
@@ -771,6 +920,7 @@ f,
             // win, loading a partially-wrong tensor set. Surface it instead (F-032). Metadata is
             // descriptive (per-shard `__metadata__`), so a later-wins merge there is benign.
             for (k, v) in t {
+                guard.checkpoint_or(|| Error::Canceled)?;
                 if tensors.insert(k.clone(), v).is_some() {
                     return Err(format!(
                         "duplicate tensor key `{k}` across shards in {} (non-disjoint shard set)",
@@ -782,6 +932,7 @@ f,
             declarations.extend(m.get("_quantization_metadata").cloned());
             metadata.extend(m);
         }
+        guard.checkpoint_or(|| Error::Canceled)?;
         #[cfg(feature = "model-inference-proof")]
         gen_core::model_input_proof::record_model_weight_paths(
             "mlx-gen::Weights::from_paths",
@@ -794,6 +945,8 @@ f,
             expert_key,
             dense_dtype,
         )?;
+        guard.checkpoint_or(|| Error::Canceled)?;
+        guard.commit();
         Ok(Self {
             source_reads,
             tensors,
@@ -1812,5 +1965,83 @@ mod tests {
         assert!(is_available(derived));
         let expected = Array::from_slice(&[1.0f32, 4.0, 2.0, 5.0, 3.0, 6.0], &[3, 2]);
         assert_eq!(derived.as_dtype(Dtype::Float32).unwrap(), expected);
+    }
+
+    #[test]
+    fn fp8_filter_and_sharded_loads_cancel_at_tensor_and_shard_boundaries_and_recover() {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let shard1 = dir.path().join("model-00001-of-00002.safetensors");
+        let shard2 = dir.path().join("model-00002-of-00002.safetensors");
+        let a = Array::from_slice(&[1.0f32, 2.0, 3.0, 4.0], &[2, 2]);
+        let b = Array::from_slice(&[5.0f32, 6.0, 7.0, 8.0], &[2, 2]);
+        Array::save_safetensors(vec![("a.weight", &a), ("b.weight", &b)], None, &shard1).unwrap();
+        Array::save_safetensors(vec![("c.weight", &a)], None, &shard2).unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let _observer =
+            gen_core::LoadActivityObserver::new(move |ev| sink.lock().unwrap().push(ev));
+
+        // 1. Mid-tensor-decode cancellation in `from_file_with_fp8_filter_cancelable`:
+        // cancel fires as soon as the first tensor's bytes are reported -> second tensor is not loaded.
+        let cancel_fp8 = gen_core::CancelFlag::new();
+        let mut seen_keys = 0usize;
+        let err = Weights::from_file_with_fp8_filter_cancelable(&shard1, &cancel_fp8, |_| {
+            seen_keys += 1;
+            if seen_keys == 2 {
+                cancel_fp8.cancel();
+            }
+            true
+        })
+        .err()
+        .expect("cancelled fp8 load must fail");
+        assert!(
+            matches!(err, Error::Canceled),
+            "expected Canceled, got {err}"
+        );
+        assert_eq!(
+            events.lock().unwrap().last(),
+            Some(&None),
+            "cancelled fp8 load must clear LoadActivity"
+        );
+
+        // Subsequent request with a fresh CancelFlag succeeds cleanly!
+        let fresh = gen_core::CancelFlag::new();
+        let loaded = Weights::from_file_with_fp8_filter_cancelable(&shard1, &fresh, |_| true)
+            .expect("subsequent fp8 load must succeed");
+        assert_eq!(loaded.len(), 2);
+
+        // 2. Mid-shard cancellation in `from_selected_files_cancelable`:
+        let cancel_shard = gen_core::CancelFlag::new();
+        let err_shard = Weights::from_selected_files_cancelable(
+            &[shard1.clone(), shard2.clone()],
+            &cancel_shard,
+            |path, _| {
+                if path == shard1 {
+                    cancel_shard.cancel();
+                }
+                true
+            },
+        )
+        .err()
+        .expect("cancelled sharded load must fail");
+        assert!(matches!(err_shard, Error::Canceled));
+
+        // Subsequent sharded load + cancelable materialize succeed cleanly.
+        let loaded_dir =
+            Weights::from_dir_cancelable(dir.path(), &fresh).expect("subsequent dir load succeeds");
+        assert_eq!(loaded_dir.len(), 3);
+
+        // Pre-cancelled materialize refuses before submitting batches; fresh materialize succeeds.
+        let cancel_mat = gen_core::CancelFlag::new();
+        cancel_mat.cancel();
+        assert!(matches!(
+            loaded_dir.materialize_cancelable(&cancel_mat),
+            Err(Error::Canceled)
+        ));
+        loaded_dir
+            .materialize_cancelable(&fresh)
+            .expect("subsequent materialize succeeds");
     }
 }

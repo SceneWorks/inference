@@ -155,7 +155,7 @@ pub fn route_record_conformance_errors(record: &RouteRecord) -> Vec<String> {
         }
     }
 
-    // 4. Adapter surface & install policy consistency.
+    // 4. Adapter surface & install policy consistency (`REG-1`, `WGT-3`).
     let has_adapter_surface = s.adapters.supports_lora || s.adapters.supports_lokr;
     if has_adapter_surface && s.adapters.install_policy == AdapterInstallPolicy::Unsupported {
         errs.push(format!(
@@ -167,6 +167,59 @@ pub fn route_record_conformance_errors(record: &RouteRecord) -> Vec<String> {
             "{ctx}: declares adapter install_policy {:?} while neither LoRA nor LoKr is supported",
             s.adapters.install_policy
         ));
+    }
+    if let Some(routing) = &s.adapters.routing {
+        if !has_adapter_surface {
+            errs.push(format!(
+                "{ctx}: declares adapters.routing '{}' while neither LoRA nor LoKr is supported",
+                routing.routing_id
+            ));
+        }
+        if let Err(err) = routing.validate() {
+            errs.push(format!("{ctx}: adapters.routing invalid: {err}"));
+        }
+        if s.adapters.install_policy == AdapterInstallPolicy::Unsupported
+            && routing.supports_residual_switch
+        {
+            errs.push(format!(
+                "{ctx}: adapters.routing declares supports_residual_switch on an Unsupported route"
+            ));
+        }
+        if s.adapters.install_policy != AdapterInstallPolicy::BaseDenoiserOnly
+            && !s.weight_plan.requires_identity_overlay
+        {
+            if let Some(plan) = &s.weight_plan.plan {
+                match plan.component(&routing.target_component) {
+                    None => {
+                        errs.push(format!(
+                            "{ctx}: adapters.routing target_component '{}' is not declared in weight_plan.plan '{}'",
+                            routing.target_component, plan.plan_id
+                        ));
+                    }
+                    Some(component) => {
+                        let empty_kohya = std::collections::BTreeMap::new();
+                        for exp in &component.expectations.required_keys {
+                            let Some(stem) = exp.logical_key.strip_suffix(".weight") else {
+                                continue;
+                            };
+                            let resolved = routing.alias_table.resolve_stem(stem, &empty_kohya);
+                            if resolved.single_module() != Some(stem) {
+                                errs.push(format!(
+                                    "{ctx}: adapters.routing alias_table '{}' is not idempotent on \
+                                     weight_plan '{}' component '{}' canonical stem '{}' \
+                                     (resolved to {:?})",
+                                    routing.alias_table.table_id,
+                                    plan.plan_id,
+                                    routing.target_component,
+                                    stem,
+                                    resolved,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // 5. Preview policy consistency.
@@ -448,6 +501,13 @@ pub fn route_record_conformance_errors(record: &RouteRecord) -> Vec<String> {
             errs.push(format!(
                 "{ctx}: activation_memory anchor is zero — omit unmeasured routes"
             ));
+        }
+    }
+
+    // 11. Declarative WeightPlan conformance (`WGT-1`, `REG-1`).
+    if let Some(plan) = &s.weight_plan.plan {
+        if let Err(err) = plan.validate_definition() {
+            errs.push(format!("{ctx}: weight_plan.plan invalid: {err}"));
         }
     }
 

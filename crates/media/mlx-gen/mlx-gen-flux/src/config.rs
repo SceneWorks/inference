@@ -158,7 +158,13 @@ impl FluxVariant {
                     components: vec!["pid_decoder"],
                     max_temporal_upsample_rounds: 0,
                 },
-                adapters: AdapterSurface::lora_and_lokr(AdapterInstallPolicy::ForwardResidual),
+                adapters: AdapterSurface::lora_and_lokr(AdapterInstallPolicy::ForwardResidual)
+                    .with_routing(mlx_gen::gen_core::CanonicalAdapterRouting::new(
+                        "flux1-mlx",
+                        "transformer",
+                        mlx_gen::gen_core::adapter_routing::families::flux1_mlx_alias_table(),
+                        true,
+                    )),
                 residency: ResidencySurface {
                     lifetime_graph: vec![
                         ResidencyPhaseNode::new(
@@ -184,6 +190,7 @@ impl FluxVariant {
                     requires_control_overlay: false,
                     requires_ip_adapter_overlay: false,
                     requires_identity_overlay: false,
+                    plan: Some(crate::weight_plan::flux_weight_plan()),
                     ..Default::default()
                 },
                 output: OutputSurface {

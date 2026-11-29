@@ -131,20 +131,64 @@ pub const T5_PAD_ID: i32 = 0;
 
 /// Load CLIP-L (`text_encoder`) at f32 — the SD3 CLIP-L config (768-wide, with a 768 text projection).
 fn load_clip_l(file: &Path) -> Result<ClipTextEncoder> {
-    let mut w = Weights::from_file(file)?;
-    w.cast_all(Dtype::Float32)?;
-    let encoder = ClipTextEncoder::from_weights(&w, "text_model", &sd3_clip_l_config())?;
-    w.materialize_accessed()?;
-    Ok(encoder)
+    let plan = crate::weight_plan::sd3_clip_plan("text_encoder");
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "text_encoder",
+        &mlx_gen::WeightsSource::File(file.to_path_buf()),
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| {
+            let mut w = Weights::from_file(file)?;
+            w.cast_all(Dtype::Float32)?;
+            Ok(w)
+        },
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let encoder = ClipTextEncoder::from_weights(&w, "text_model", &sd3_clip_l_config())?;
+            w.materialize_accessed()?;
+            Ok(encoder)
+        },
+        |_compiled, encoder| Ok(encoder),
+        |encoder, _receipt| Ok(encoder),
+    )
 }
 
 /// Load CLIP-G / OpenCLIP-bigG (`text_encoder_2`) at f32 — 1280-wide with the 1280 pooled projection.
 fn load_clip_g(file: &Path) -> Result<ClipTextEncoder> {
-    let mut w = Weights::from_file(file)?;
-    w.cast_all(Dtype::Float32)?;
-    let encoder = ClipTextEncoder::from_weights(&w, "text_model", &sd3_clip_g_config())?;
-    w.materialize_accessed()?;
-    Ok(encoder)
+    let plan = crate::weight_plan::sd3_clip_plan("text_encoder_2");
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "text_encoder_2",
+        &mlx_gen::WeightsSource::File(file.to_path_buf()),
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| {
+            let mut w = Weights::from_file(file)?;
+            w.cast_all(Dtype::Float32)?;
+            Ok(w)
+        },
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let encoder = ClipTextEncoder::from_weights(&w, "text_model", &sd3_clip_g_config())?;
+            w.materialize_accessed()?;
+            Ok(encoder)
+        },
+        |_compiled, encoder| Ok(encoder),
+        |encoder, _receipt| Ok(encoder),
+    )
 }
 
 /// Load the three text encoders. CLIP-L + CLIP-G via the SDXL encoder at the `text_model` prefix; the
@@ -155,6 +199,7 @@ pub fn load_text_encoders(root: &Path) -> Result<Sd3TextEncoders> {
         .map_err(|error| Error::Msg(error.to_string()))?;
     let clip_l = load_clip_l(&artifacts.clip_l)?;
     let clip_g = load_clip_g(&artifacts.clip_g)?;
+    let _t5_receipt = crate::weight_plan::preflight_t5_shards(&artifacts.t5_shards)?;
     let t5_w = Weights::from_paths(&artifacts.t5_shards, &root.join("text_encoder_3"))?;
     let t5 = mlx_gen_flux::T5TextEncoder::from_weights(&t5_w, "")?;
     t5_w.materialize_accessed()?;
@@ -195,21 +240,41 @@ pub(crate) fn load_transformer_with(
     arch: &Sd3Arch,
     streamed: bool,
 ) -> Result<Sd3Transformer> {
-    let w = Weights::from_dir(root.join("transformer"))?;
-    let transformer = Sd3Transformer::from_weights(&w, arch)?;
-    if streamed {
-        let resident: Vec<(String, mlx_rs::Array)> = w
-            .accessed_entries()
-            .into_iter()
-            .filter(|(key, _)| !key.starts_with("transformer_blocks."))
-            .collect();
-        let mut named: Vec<(&str, &mlx_rs::Array)> =
-            resident.iter().map(|(k, a)| (k.as_str(), a)).collect();
-        Weights::materialize_named(&mut named)?;
-    } else {
-        w.materialize_accessed()?;
-    }
-    Ok(transformer)
+    let dir = root.join("transformer");
+    let plan = crate::weight_plan::sd3_transformer_plan(arch.num_layers);
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "transformer",
+        &mlx_gen::WeightsSource::Dir(dir.clone()),
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_dir(&dir),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let transformer = Sd3Transformer::from_weights(&w, arch)?;
+            if streamed {
+                let resident: Vec<(String, mlx_rs::Array)> = w
+                    .accessed_entries()
+                    .into_iter()
+                    .filter(|(key, _)| !key.starts_with("transformer_blocks."))
+                    .collect();
+                let mut named: Vec<(&str, &mlx_rs::Array)> =
+                    resident.iter().map(|(k, a)| (k.as_str(), a)).collect();
+                Weights::materialize_named(&mut named)?;
+            } else {
+                w.materialize_accessed()?;
+            }
+            Ok(transformer)
+        },
+        |_compiled, transformer| Ok(transformer),
+        |transformer, _receipt| Ok(transformer),
+    )
 }
 
 /// Load the 16-channel VAE (decoder + encoder) from `vae/` via the E4 reuse path.

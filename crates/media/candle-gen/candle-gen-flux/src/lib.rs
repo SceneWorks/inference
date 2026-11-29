@@ -65,6 +65,7 @@ pub mod packed_te {
 mod quant;
 #[cfg(test)]
 mod text_encoder_tests;
+pub mod weight_plan;
 
 // XLabs FLUX IP-Adapter (sc-5872, epic 5480) — reference-image (identity) conditioning. The FLUX DiT
 // exposes the per-double-block decoupled cross-attention seam. `ip_adapter` is the XLabs projector
@@ -703,7 +704,13 @@ pub(crate) fn route_base(variant: Variant) -> gen_core::RouteRecord {
             },
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::ForwardResidual,
-            ),
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "flux1-candle",
+                "transformer",
+                gen_core::adapter_routing::families::flux1_canonical_alias_table(),
+                true,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(
@@ -733,6 +740,10 @@ pub(crate) fn route_base(variant: Variant) -> gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::flux1_weight_plan(match variant {
+                    Variant::Schnell => "flux1_schnell_candle",
+                    Variant::Dev => "flux1_dev_candle",
+                })),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {

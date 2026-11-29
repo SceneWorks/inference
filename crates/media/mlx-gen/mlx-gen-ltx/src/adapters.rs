@@ -42,10 +42,6 @@ use mlx_gen::{Error, Result};
 
 use crate::transformer::LtxAdaptable;
 
-/// LoRA key namespace prefixes stripped (longest-first), matching the reference
-/// `_normalize_ltx_lora_key`. SceneWorks' trained LTX LoRAs use `diffusion_model.`.
-const PREFIXES: [&str; 3] = ["model.diffusion_model.", "diffusion_model.", "model."];
-
 /// Outcome of applying the LTX adapter specs: residuals installed and the LoRA module paths that
 /// resolved to no target (surfaced, never silently dropped — audio/av_ca/a2v and, on the 2.3
 /// compatibility route, PixArt-spelled adaLN embedder leaves).
@@ -69,49 +65,30 @@ struct LoraParts {
     alpha: Option<f32>,
 }
 
-/// Normalize a LoRA module path to the LTX checkpoint's naming (the reference
-/// `_normalize_ltx_lora_key`): strip a known prefix, then the diffusers→checkpoint renames
-/// `to_out.0`→`to_out`, `ff.net.0.proj`→`ff.proj_in`, `ff.net.2`→`ff.proj_out` (+ audio analogues,
-/// which the video-only port then resolves to no module). The leading `.` in each pattern keeps
-/// `.ff.net.*` from matching inside `audio_ff.net.*`, exactly as the reference relies on.
+/// Normalize a LoRA module path to the LTX-2.3 checkpoint's naming via
+/// `gen_core::adapter_routing::families::ltx23_mlx_alias_table` (`WGT-3`).
 pub(crate) fn normalize_ltx_key(key: &str) -> String {
-    let stripped = PREFIXES
-        .iter()
-        .find_map(|p| key.strip_prefix(p))
-        .unwrap_or(key);
-    let mut t = stripped.to_string();
-    if let Some(head) = t.strip_suffix(".to_out.0") {
-        t = format!("{head}.to_out");
+    use mlx_gen::gen_core::adapter_routing::{families, AdapterResolution};
+    let table = families::ltx23_mlx_alias_table();
+    match table.resolve_stem(key, &BTreeMap::new()) {
+        AdapterResolution::Matched(mut targets) if targets.len() == 1 => {
+            targets.pop().unwrap().canonical_module
+        }
+        _ => key.to_string(),
     }
-    t = t.replace(".to_out.0.", ".to_out.");
-    t = t.replace(".ff.net.0.proj.", ".ff.proj_in.");
-    t = t.replace(".ff.net.0.proj", ".ff.proj_in");
-    t = t.replace(".ff.net.2.", ".ff.proj_out.");
-    t = t.replace(".ff.net.2", ".ff.proj_out");
-    t = t.replace(".audio_ff.net.0.proj.", ".audio_ff.proj_in.");
-    t = t.replace(".audio_ff.net.0.proj", ".audio_ff.proj_in");
-    t = t.replace(".audio_ff.net.2.", ".audio_ff.proj_out.");
-    t = t.replace(".audio_ff.net.2", ".audio_ff.proj_out");
-    t
 }
 
-/// Normalize the published LTX-2.5 LoRA namespace onto the converted MLX checkpoint namespace.
-///
-/// The public base checkpoint is converted from diffusers' `linear_1/linear_2` spelling to the
-/// provider's `linear1/linear2` spelling by `convert.rs`. The official distilled LoRA deliberately
-/// remains in diffusers spelling, including all eight video/audio/cross-stream timestep embedders.
-/// Keep this alias scoped to the strict 2.5 route: LTX-2.3 compatibility preserves the reference's
-/// historical skip/report behavior for third-party PixArt-spelled targets.
+/// Normalize the published LTX-2.5 LoRA namespace onto the converted MLX checkpoint namespace via
+/// `gen_core::adapter_routing::families::ltx25_mlx_alias_table` (`WGT-3`).
 fn normalize_ltx25_key(key: &str) -> String {
-    normalize_ltx_key(key)
-        .replace(
-            ".emb.timestep_embedder.linear_1",
-            ".emb.timestep_embedder.linear1",
-        )
-        .replace(
-            ".emb.timestep_embedder.linear_2",
-            ".emb.timestep_embedder.linear2",
-        )
+    use mlx_gen::gen_core::adapter_routing::{families, AdapterResolution};
+    let table = families::ltx25_mlx_alias_table();
+    match table.resolve_stem(key, &BTreeMap::new()) {
+        AdapterResolution::Matched(mut targets) if targets.len() == 1 => {
+            targets.pop().unwrap().canonical_module
+        }
+        _ => key.to_string(),
+    }
 }
 
 /// Suffix → role, longest-first. PEFT `lora_A/B`, kohya `lora_down/up`, the peft-export `.default`
@@ -500,6 +477,12 @@ pub fn apply_ltx_adapters(
     specs: &[AdapterSpec],
     num_passes: usize,
 ) -> Result<LtxLoraReport> {
+    if !specs.is_empty() {
+        let surface = crate::model::route().structure.adapters;
+        let _plan = mlx_gen::adapters::loader::enforce_adapter_install_policy(
+            &surface, "ltx_2_3", specs, false,
+        )?;
+    }
     let mut report = LtxLoraReport::default();
     for spec in specs {
         let applied_before = report.applied;
@@ -554,6 +537,12 @@ pub fn apply_ltx25_adapters(
     specs: &[AdapterSpec],
     num_passes: usize,
 ) -> Result<LtxLoraReport> {
+    if !specs.is_empty() {
+        let surface = crate::model::route_25().structure.adapters;
+        let _plan = mlx_gen::adapters::loader::enforce_adapter_install_policy(
+            &surface, "ltx_2_5", specs, false,
+        )?;
+    }
     let mut report = LtxLoraReport::default();
     for spec in specs {
         if spec.kind != AdapterKind::Lora {

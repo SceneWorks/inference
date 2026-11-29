@@ -30,7 +30,26 @@ const GEN: &str = "_mot_gen";
 /// directory loader reconstructs the full tensor set without parsing the index. Validate the result
 /// with [`check_coverage`] before building modules.
 pub fn load_raw(root: impl AsRef<Path>) -> Result<Weights> {
-    Weights::from_dir(root)
+    let root = root.as_ref();
+    let plan = crate::weight_plan::sensenova_weight_plan(crate::MODEL_ID);
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "sensenova_mot",
+        &mlx_gen::WeightsSource::Dir(root.to_path_buf()),
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_dir(root),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |w, _receipt| Ok(w),
+    )
 }
 
 /// Load the explicit base shard set without importing the already-resolved distill companion.
@@ -45,6 +64,7 @@ pub(crate) fn load_raw_with_companion(root: &Path, companion: Option<&Path>) -> 
             root.display()
         ))
     })?;
+    let _plan_receipt = crate::weight_plan::preflight_sensenova_shards(&files)?;
     Weights::from_paths(&files, root)
 }
 

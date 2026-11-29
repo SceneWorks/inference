@@ -4274,6 +4274,13 @@ def main() -> int:
                 "duplicate trainer graph structural guard violation (WGT-4 / DEC-6):\n  "
                 + "\n  ".join(duplicate_trainer_violations)
             )
+        from check_weight_plan import check as check_weight_plan_violations
+        weight_plan_violations = check_weight_plan_violations(ROOT)
+        if weight_plan_violations:
+            fail(
+                "WeightPlan structural guard violation (WGT-1 / REG-1 / DEC-6):\n  "
+                + "\n  ".join(weight_plan_violations)
+            )
         check_memory_profile_ratchet(ROOT)
         check_cross_backend_geometry(metadata, ROOT)
     except (AssertionError, json.JSONDecodeError) as error:
@@ -4293,6 +4300,7 @@ def main() -> int:
         "all attention routes through AttentionOp, "
         "all eval/sync routes through ExecPolicy, "
         "no duplicate trainer graph files, "
+        "all active providers declare WeightPlan with no unmigrated remap files, "
         "no new bespoke provider memory-strategy skeletons, "
         "no cross-backend geometry drift)"
     )

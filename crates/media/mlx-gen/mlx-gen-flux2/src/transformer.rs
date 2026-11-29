@@ -15,7 +15,7 @@ use mlx_rs::ops::{add, concatenate_axis, multiply, sigmoid, split};
 use mlx_rs::transforms::compile::{compile, compile_retained};
 use mlx_rs::{Array, Dtype};
 
-use mlx_gen::adapters::loader::{BflTarget, LoraRowSlice};
+use mlx_gen::adapters::loader::BflTarget;
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
 use mlx_gen::array::scalar;
 use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionPlan};
@@ -1768,159 +1768,18 @@ impl AdaptableHost for Flux2Transformer {
     /// in the fork, so they're omitted; their diffusers-named forms stay peft-reachable. The 4-way
     /// qkv-mlp split (`_split_qkv_mlp_up`) is FLUX.1's (separate `proj_mlp`) and lands with sc-2657.
     fn bfl_targets(&self) -> Vec<BflTarget> {
-        let mut out = Vec::new();
-
-        // Globals: `base_model.model.` BFL renames only (the diffusers-named globals — bare /
-        // `transformer.` / `diffusion_model.` — are already covered by the peft loader).
-        for (bfl, tgt) in [
-            ("img_in", "x_embedder"),
-            ("txt_in", "context_embedder"),
-            ("time_in.in_layer", "time_guidance_embed.linear_1"),
-            ("time_in.out_layer", "time_guidance_embed.linear_2"),
-            (
-                "double_stream_modulation_img.lin",
-                "double_stream_modulation_img.linear",
-            ),
-            (
-                "double_stream_modulation_txt.lin",
-                "double_stream_modulation_txt.linear",
-            ),
-            (
-                "single_stream_modulation.lin",
-                "single_stream_modulation.linear",
-            ),
-            ("final_layer.linear", "proj_out"),
-        ] {
-            let (up, down, alpha) = bfl_global_keys(bfl);
-            out.push(rename_target(tgt, up, down, alpha));
-        }
-
-        // Double blocks.
-        for i in 0..self.double_blocks.len() {
-            // Fused qkv → split: img → to_{q,k,v}; txt → add_{q,k,v}_proj.
-            for (stream, dst) in [
-                ("img", ["to_q", "to_k", "to_v"]),
-                ("txt", ["add_q_proj", "add_k_proj", "add_v_proj"]),
-            ] {
-                let flat = format!("double_blocks_{i}_{stream}_attn_qkv");
-                let dotted = format!("double_blocks.{i}.{stream}_attn.qkv");
-                let (up, down, alpha) = bfl_block_keys(&flat, &dotted);
-                for idx in 0..3i32 {
-                    out.push(BflTarget {
-                        target_path: format!("transformer_blocks.{i}.attn.{}", dst[idx as usize]),
-                        up_keys: up.clone(),
-                        down_keys: down.clone(),
-                        alpha_keys: alpha.clone(),
-                        up_slice: Some(LoraRowSlice::Chunk { n: 3, index: idx }),
-                        down_slice: Some(LoraRowSlice::ChunkIfDivisible { n: 3, index: idx }),
-                    });
-                }
-            }
-            // attn output proj (rename, no split): img.proj → to_out; txt.proj → to_add_out.
-            for (stream, tgt) in [("img", "to_out"), ("txt", "to_add_out")] {
-                let flat = format!("double_blocks_{i}_{stream}_attn_proj");
-                let dotted = format!("double_blocks.{i}.{stream}_attn.proj");
-                let (up, down, alpha) = bfl_block_keys(&flat, &dotted);
-                out.push(rename_target(
-                    &format!("transformer_blocks.{i}.attn.{tgt}"),
-                    up,
-                    down,
-                    alpha,
-                ));
-            }
-            // MLP (rename): img_mlp.{0,2} → ff.linear_{in,out}; txt_mlp.{0,2} → ff_context.linear_{in,out}.
-            for (stream, ff) in [("img", "ff"), ("txt", "ff_context")] {
-                for (n, lin) in [("0", "linear_in"), ("2", "linear_out")] {
-                    let flat = format!("double_blocks_{i}_{stream}_mlp_{n}");
-                    let dotted = format!("double_blocks.{i}.{stream}_mlp.{n}");
-                    let (up, down, alpha) = bfl_block_keys(&flat, &dotted);
-                    out.push(rename_target(
-                        &format!("transformer_blocks.{i}.{ff}.{lin}"),
-                        up,
-                        down,
-                        alpha,
-                    ));
-                }
-            }
-        }
-
-        // Single blocks (rename, FUSED — no split): linear1 → attn.to_qkv_mlp_proj; linear2 → attn.to_out.
-        for i in 0..self.single_blocks.len() {
-            for (which, tgt) in [("linear1", "to_qkv_mlp_proj"), ("linear2", "to_out")] {
-                let flat = format!("single_blocks_{i}_{which}");
-                let dotted = format!("single_blocks.{i}.{which}");
-                let (up, down, alpha) = bfl_block_keys(&flat, &dotted);
-                out.push(rename_target(
-                    &format!("single_transformer_blocks.{i}.attn.{tgt}"),
-                    up,
-                    down,
-                    alpha,
-                ));
-            }
-        }
-
-        out
+        let table = mlx_gen::gen_core::adapter_routing::families::flux2_mlx_alias_table();
+        mlx_gen::adapters::loader::bfl_targets_from_alias_table(
+            &table,
+            &[
+                ("double_blocks", self.double_blocks.len()),
+                ("single_blocks", self.single_blocks.len()),
+            ],
+            &["diffusion_model.", "base_model.model."],
+            &["base_model.model."],
+            true,
+        )
     }
-}
-
-/// A non-split BFL target (a plain module rename): the source factors are copied through, no slice.
-fn rename_target(
-    target_path: &str,
-    up_keys: Vec<String>,
-    down_keys: Vec<String>,
-    alpha_keys: Vec<String>,
-) -> BflTarget {
-    BflTarget {
-        target_path: target_path.to_string(),
-        up_keys,
-        down_keys,
-        alpha_keys,
-        up_slice: None,
-        down_slice: None,
-    }
-}
-
-/// Every BFL source-key spelling for one *block* linear, across the three prefix conventions: kohya
-/// `lora_unet_<flat>` (flattened module path) and the dotted `diffusion_model.<dotted>` /
-/// `base_model.model.<dotted>` (both BFL-named for block layers), partitioned into (up, down, alpha)
-/// — `lora_up`≡`lora_B`, `lora_down`≡`lora_A`. Mirrors the fork's BFL `possible_*_patterns`.
-fn bfl_block_keys(flat: &str, dotted: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let up = vec![
-        format!("lora_unet_{flat}.lora_up.weight"),
-        format!("diffusion_model.{dotted}.lora_B.weight"),
-        format!("diffusion_model.{dotted}.lora_up.weight"),
-        format!("base_model.model.{dotted}.lora_B.weight"),
-        format!("base_model.model.{dotted}.lora_up.weight"),
-    ];
-    let down = vec![
-        format!("lora_unet_{flat}.lora_down.weight"),
-        format!("diffusion_model.{dotted}.lora_A.weight"),
-        format!("diffusion_model.{dotted}.lora_down.weight"),
-        format!("base_model.model.{dotted}.lora_A.weight"),
-        format!("base_model.model.{dotted}.lora_down.weight"),
-    ];
-    let alpha = vec![
-        format!("lora_unet_{flat}.alpha"),
-        format!("diffusion_model.{dotted}.alpha"),
-        format!("base_model.model.{dotted}.alpha"),
-    ];
-    (up, down, alpha)
-}
-
-/// BFL source-key spellings for a *global* linear: only the `base_model.model.<bfl_name>` form adds
-/// new coverage (the diffusers-named globals are peft-reachable), so the fork carries no `lora_unet_`
-/// or `diffusion_model.` BFL-named global pattern. (up, down, alpha).
-fn bfl_global_keys(bfl: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let up = vec![
-        format!("base_model.model.{bfl}.lora_B.weight"),
-        format!("base_model.model.{bfl}.lora_up.weight"),
-    ];
-    let down = vec![
-        format!("base_model.model.{bfl}.lora_A.weight"),
-        format!("base_model.model.{bfl}.lora_down.weight"),
-    ];
-    let alpha = vec![format!("base_model.model.{bfl}.alpha")];
-    (up, down, alpha)
 }
 
 /// Configuration glue so callers can keep the transformer's dims in one place.
@@ -1929,6 +1788,7 @@ pub type Flux2TransformerConfig = Flux2Config;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mlx_gen::adapters::loader::LoraRowSlice;
     use mlx_gen::adapters::{install_adapter, Adapter};
 
     #[test]

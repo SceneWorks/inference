@@ -523,6 +523,10 @@ pub(crate) struct GgufDit {
     /// The receipt of the read that produced this DiT: mapping id, tensor count, and the
     /// **measured** container residency (see [`GgufDit::receipt`]).
     receipt: LogicalWeightReceipt,
+    /// Deterministic pre-GPU declarative [`candle_gen::gen_core::weight_plan::WeightPlanReceipt`]
+    /// emitted during Stage 3 (`Plan`) before any `QTensor` payload was read (`SW-6993`, `WGT-1`).
+    #[allow(dead_code)]
+    weight_plan_receipt: Option<candle_gen::gen_core::weight_plan::WeightPlanReceipt>,
 }
 
 impl GgufDit {
@@ -557,34 +561,139 @@ impl GgufDit {
         mapping: &dyn LogicalKeyMapping,
         codecs: &CheckpointCodecRegistry,
     ) -> CResult<Self> {
-        let mut file = std::fs::File::open(path).map_err(|e| GgufPlanError::Container {
-            path: path.display().to_string(),
-            defect: format!("open: {e}"),
-        })?;
-        let content = gguf_file::Content::read_with_path(&mut file, path).map_err(|e| {
-            GgufPlanError::Container {
-                path: path.display().to_string(),
-                defect: format!("parse: {e}"),
-            }
-        })?;
-        let GgufDitPlan { plan, .. } = compile_gguf_dit_plan(path, &content, mapping, codecs)?;
+        use candle_gen::gen_core::load_activity::LoadActivityContext;
+        use candle_gen::gen_core::runtime::CancelFlag;
+        use candle_gen::gen_core::weight_plan::{
+            NoopLifecycleHooks, WeightLifecycleDriver, WeightLifecycleStage,
+        };
 
-        let mut tensors: HashMap<String, Arc<QTensor>> = HashMap::with_capacity(plan.tensors.len());
-        // Measured, not predicted: the receipt's resident bytes come from the materialized
-        // QTensors' own storage, so a plan that mis-priced the container cannot hide behind it.
-        let mut resident_bytes: u64 = 0;
-        for tensor in &plan.tensors {
-            let qt = content
-                .tensor(&mut file, &tensor.physical_key, device)
-                .map_err(|e| {
-                    CError::msg(format!(
-                        "wan gguf: read tensor {:?}: {e}",
-                        tensor.physical_key
-                    ))
-                })?;
-            resident_bytes = resident_bytes.saturating_add(qt.storage_size_in_bytes() as u64);
-            tensors.insert(tensor.logical_key.clone(), Arc::new(qt));
-        }
+        let cancel = CancelFlag::default();
+        let mut hooks = NoopLifecycleHooks;
+        let mut driver = WeightLifecycleDriver::new(
+            "transformer",
+            path,
+            &cancel,
+            LoadActivityContext::capture(),
+            &mut hooks,
+        );
+
+        let unwrap_stage =
+            |e: candle_gen::gen_core::weight_plan::WeightLifecycleError<CError>| match e {
+                candle_gen::gen_core::weight_plan::WeightLifecycleError::StageFailed {
+                    source,
+                    ..
+                } => source,
+                other => CError::msg(other.to_string()),
+            };
+
+        let mut file = driver
+            .run_stage(
+                WeightLifecycleStage::Stage,
+                Some("open_gguf_container"),
+                || {
+                    std::fs::File::open(path).map_err(|e| {
+                        CError::from(GgufPlanError::Container {
+                            path: path.display().to_string(),
+                            defect: format!("open: {e}"),
+                        })
+                    })
+                },
+            )
+            .map_err(unwrap_stage)?;
+
+        let content = driver
+            .run_stage(
+                WeightLifecycleStage::PinSeal,
+                Some("parse_gguf_header"),
+                || {
+                    gguf_file::Content::read_with_path(&mut file, path).map_err(|e| {
+                        CError::from(GgufPlanError::Container {
+                            path: path.display().to_string(),
+                            defect: format!("parse: {e}"),
+                        })
+                    })
+                },
+            )
+            .map_err(unwrap_stage)?;
+
+        let (GgufDitPlan { plan, .. }, weight_plan_receipt) = driver
+            .run_stage(
+                WeightLifecycleStage::Plan,
+                Some("compile_wan_gguf_weight_plan"),
+                || -> CResult<_> {
+                    let dit_plan = compile_gguf_dit_plan(path, &content, mapping, codecs)?;
+                    let wp_receipt =
+                        if mapping.mapping_id() == WanNativeToDiffusersMapping::MAPPING_ID {
+                            Some(
+                                crate::weight_plan::compile_gguf_weight_plan(
+                                    path, &content, None, None, &cancel,
+                                )
+                                .map_err(|e| CError::msg(e.to_string()))?
+                                .receipt,
+                            )
+                        } else {
+                            None
+                        };
+                    Ok((dit_plan, wp_receipt))
+                },
+            )
+            .map_err(unwrap_stage)?;
+
+        let (tensors, resident_bytes) = driver
+            .run_stage(
+                WeightLifecycleStage::Decode,
+                Some("read_gguf_qtensors"),
+                || -> CResult<_> {
+                    let mut tensors: HashMap<String, Arc<QTensor>> =
+                        HashMap::with_capacity(plan.tensors.len());
+                    // Measured, not predicted: the receipt's resident bytes come from the
+                    // materialized QTensors' own storage, so a plan that mis-priced the container
+                    // cannot hide behind it.
+                    let mut resident_bytes: u64 = 0;
+                    for tensor in &plan.tensors {
+                        let qt = content
+                            .tensor(&mut file, &tensor.physical_key, device)
+                            .map_err(|e| {
+                                CError::msg(format!(
+                                    "wan gguf: read tensor {:?}: {e}",
+                                    tensor.physical_key
+                                ))
+                            })?;
+                        resident_bytes =
+                            resident_bytes.saturating_add(qt.storage_size_in_bytes() as u64);
+                        tensors.insert(tensor.logical_key.clone(), Arc::new(qt));
+                    }
+                    Ok((tensors, resident_bytes))
+                },
+            )
+            .map_err(unwrap_stage)?;
+
+        let tensors = driver
+            .run_stage(WeightLifecycleStage::Layout, None, || -> CResult<_> {
+                Ok(tensors)
+            })
+            .map_err(unwrap_stage)?;
+        let tensors = driver
+            .run_stage(WeightLifecycleStage::Quantize, None, || -> CResult<_> {
+                Ok(tensors)
+            })
+            .map_err(unwrap_stage)?;
+        let tensors = driver
+            .run_stage(WeightLifecycleStage::Residency, None, || -> CResult<_> {
+                Ok(tensors)
+            })
+            .map_err(unwrap_stage)?;
+        let tensors = driver
+            .run_stage(WeightLifecycleStage::Bind, None, || -> CResult<_> {
+                Ok(tensors)
+            })
+            .map_err(unwrap_stage)?;
+        let tensors = driver
+            .run_stage(WeightLifecycleStage::Adapters, None, || -> CResult<_> {
+                Ok(tensors)
+            })
+            .map_err(unwrap_stage)?;
+
         let receipt = LogicalWeightReceipt {
             mapping_id: plan.mapping_id,
             tensor_count: plan.tensor_count(),
@@ -601,13 +710,35 @@ impl GgufDit {
                 resident_bytes,
             }],
         };
-        Ok(Self {
-            tensors,
-            device: device.clone(),
-            dtype,
-            plan,
-            receipt,
-        })
+
+        let plan_digest = weight_plan_receipt
+            .as_ref()
+            .map(|r| r.plan_digest_sha256.clone());
+        driver
+            .run_stage(
+                WeightLifecycleStage::Receipt,
+                plan_digest.as_deref(),
+                || -> CResult<_> {
+                    Ok(Self {
+                        tensors,
+                        device: device.clone(),
+                        dtype,
+                        plan,
+                        receipt,
+                        weight_plan_receipt,
+                    })
+                },
+            )
+            .map_err(unwrap_stage)
+    }
+
+    /// Deterministic pre-GPU [`candle_gen::gen_core::weight_plan::WeightPlanReceipt`] emitted
+    /// during header-only compilation, when opened through the canonical native-Wan mapping.
+    #[allow(dead_code)]
+    pub(crate) fn weight_plan_receipt(
+        &self,
+    ) -> Option<&candle_gen::gen_core::weight_plan::WeightPlanReceipt> {
+        self.weight_plan_receipt.as_ref()
     }
 
     /// The receipt of the read that produced this DiT. `resident_bytes` is measured from the

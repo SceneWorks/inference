@@ -63,6 +63,7 @@ pub mod model_vace_fun;
 pub mod pipeline;
 pub mod quant;
 pub mod rope;
+pub mod weight_plan;
 // SC-20686 campaign observer (sc-27296): the real recorder only under the `campaign-observer`
 // feature (and in this crate's unit tests); production builds get the inert hook stub.
 #[cfg(any(test, feature = "campaign-observer"))]
@@ -446,26 +447,77 @@ impl Pipeline {
     /// [`render_sequential`](Self::render_sequential) stage, so the two paths can never diverge in how
     /// the TE is built (sc-12757).
     fn load_te(&self) -> CResult<Umt5Encoder> {
-        Ok(Umt5Encoder::new(
-            &self.te_cfg,
-            self.component_vb("text_encoder", ENC_DTYPE)?,
-        )?)
+        let plan = crate::weight_plan::text_encoder_load_plan();
+        let source = WeightsSource::Dir(self.root.join("text_encoder"));
+        let cancel = gen_core::CancelFlag::default();
+        let mut hooks = gen_core::weight_plan::NoopLifecycleHooks;
+        let (te, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &plan,
+            "text_encoder",
+            &source,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| self.component_vb("text_encoder", ENC_DTYPE),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(Umt5Encoder::new(&self.te_cfg, vb)?),
+            |_compiled, te| Ok(te),
+            |te, receipt| Ok((te, receipt)),
+        )?;
+        Ok(te)
     }
 
     /// Build the z48 vae22 VAE (f32) — the decode-stage component. Shared by the resident and staged
     /// paths so the residency change stays a residency change only (sc-12757).
     fn load_vae(&self) -> CResult<Ti2vProviderVae> {
-        Ok(Ti2vProviderVae::new(
-            &self.vae_cfg,
-            self.component_vb("vae", VAE_DTYPE)?,
-        )?)
+        let plan = crate::weight_plan::vae_load_plan();
+        let source = WeightsSource::Dir(self.root.join("vae"));
+        let cancel = gen_core::CancelFlag::default();
+        let mut hooks = gen_core::weight_plan::NoopLifecycleHooks;
+        let (vae, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &plan,
+            "vae",
+            &source,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| self.component_vb("vae", VAE_DTYPE),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(Ti2vProviderVae::new(&self.vae_cfg, vb)?),
+            |_compiled, vae| Ok(vae),
+            |vae, receipt| Ok((vae, receipt)),
+        )?;
+        Ok(vae)
     }
 
     fn load_vae_with_encoder(&self) -> CResult<Ti2vProviderVae> {
-        Ok(Ti2vProviderVae::new_with_encoder(
-            &self.vae_cfg,
-            self.component_vb("vae", VAE_DTYPE)?,
-        )?)
+        let plan = crate::weight_plan::vae_load_plan();
+        let source = WeightsSource::Dir(self.root.join("vae"));
+        let cancel = gen_core::CancelFlag::default();
+        let mut hooks = gen_core::weight_plan::NoopLifecycleHooks;
+        let (vae, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &plan,
+            "vae",
+            &source,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| self.component_vb("vae", VAE_DTYPE),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(Ti2vProviderVae::new_with_encoder(&self.vae_cfg, vb)?),
+            |_compiled, vae| Ok(vae),
+            |vae, receipt| Ok((vae, receipt)),
+        )?;
+        Ok(vae)
     }
 
     /// Build the TI2V-5B DiT, applying [`Self::adapters`] by tier (sc-10095): a **dense** tier folds the
@@ -497,40 +549,61 @@ impl Pipeline {
                 &self.facts,
             )?);
         }
-        let vb = self.component_vb("transformer", DIT_DTYPE)?;
-        // Packed-tier marker: the sc-10025 seam packs every DiT Linear (incl. `proj_out`).
-        let packed = adapters::requires_additive(
-            &vb,
-            &self.root.join("transformer"),
-            "wan",
-            &self.adapters,
+        let plan = crate::weight_plan::transformer_load_plan(self.dit_cfg.num_layers);
+        let source = WeightsSource::Dir(self.root.join("transformer"));
+        let cancel = gen_core::CancelFlag::default();
+        let mut hooks = gen_core::weight_plan::NoopLifecycleHooks;
+        let (dit, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &plan,
+            "transformer",
+            &source,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| {
+                let vb = self.component_vb("transformer", DIT_DTYPE)?;
+                let packed = adapters::requires_additive(
+                    &vb,
+                    &self.root.join("transformer"),
+                    "wan",
+                    &self.adapters,
+                )?;
+                Ok((vb, packed))
+            },
+            |_compiled, state| Ok(state),
+            |_compiled, state| Ok(state),
+            |_compiled, state| Ok(state),
+            |_compiled, (vb, packed)| {
+                if packed || self.adapters.is_empty() {
+                    Ok((WanTransformer::new(&self.dit_cfg, vb)?, packed))
+                } else {
+                    drop(vb);
+                    let mut map =
+                        text_encode::load_component_map(&self.root, "transformer", "wan")?;
+                    adapters::merge_adapters(&mut map, &self.adapters)?;
+                    let vb = VarBuilder::from_tensors(map, DIT_DTYPE, &self.device);
+                    Ok((WanTransformer::new(&self.dit_cfg, vb)?, false))
+                }
+            },
+            |_compiled, (mut dit, packed)| {
+                if packed && !self.adapters.is_empty() {
+                    let report =
+                        adapters::install_additive(&mut dit, &self.adapters, MoeExpert::High)?;
+                    if report.applied == 0 {
+                        return Err(CandleError::Msg(format!(
+                            "wan: {} LoRA adapter file(s) matched no projection on the packed TI2V-5B DiT — \
+                             check the key format (expected PEFT `<path>.lora_A/B.weight` or kohya \
+                             `lora_unet_<flat>` targeting the DiT attention/FFN Linears)",
+                            self.adapters.len()
+                        )));
+                    }
+                }
+                Ok(dit)
+            },
+            |dit, receipt| Ok((dit, receipt)),
         )?;
-        if packed {
-            let mut dit = WanTransformer::new(&self.dit_cfg, vb)?;
-            if self.adapters.is_empty() {
-                return Ok(dit);
-            }
-            let report = adapters::install_additive(&mut dit, &self.adapters, MoeExpert::High)?;
-            if report.applied == 0 {
-                return Err(CandleError::Msg(format!(
-                    "wan: {} LoRA adapter file(s) matched no projection on the packed TI2V-5B DiT — \
-                     check the key format (expected PEFT `<path>.lora_A/B.weight` or kohya \
-                     `lora_unet_<flat>` targeting the DiT attention/FFN Linears)",
-                    self.adapters.len()
-                )));
-            }
-            return Ok(dit);
-        }
-        if self.adapters.is_empty() {
-            return Ok(WanTransformer::new(&self.dit_cfg, vb)?);
-        }
-        // Dense tier + adapters: fold the delta into the dense weights before build (`merge_adapters`
-        // hard-errors on its own zero-match).
-        drop(vb);
-        let mut map = text_encode::load_component_map(&self.root, "transformer", "wan")?;
-        adapters::merge_adapters(&mut map, &self.adapters)?;
-        let vb = VarBuilder::from_tensors(map, DIT_DTYPE, &self.device);
-        Ok(WanTransformer::new(&self.dit_cfg, vb)?)
+        Ok(dit)
     }
 
     /// Tokenize + UMT5-encode `prompt` → `[1, 512, 4096]` (bf16, zero-padded to `max_length`). Shared
@@ -1578,7 +1651,13 @@ pub(crate) fn route_ti2v() -> gen_core::RouteRecord {
             },
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::ForwardResidual,
-            ),
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "wan-ti2v-candle",
+                "transformer",
+                gen_core::adapter_routing::families::wan_diffusers_alias_table(),
+                true,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(
@@ -1603,6 +1682,7 @@ pub(crate) fn route_ti2v() -> gen_core::RouteRecord {
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[Quant::Q4, Quant::Q8],
+                plan: Some(crate::weight_plan::wan_ti2v_5b_weight_plan()),
                 ..Default::default()
             },
             ..Default::default()
@@ -1721,10 +1801,18 @@ pub fn register_providers(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     #[cfg_attr(not(any(feature = "cuda", test)), allow(unused_mut))]
     let mut ti2v = route_ti2v();
-    #[cfg_attr(not(any(feature = "cuda", test)), allow(unused_mut))]
     let mut t2v_14b = wan14b::route_t2v_14b();
-    #[cfg_attr(not(any(feature = "cuda", test)), allow(unused_mut))]
+    t2v_14b.structure.weight_plan.plan = Some(crate::weight_plan::wan_14b_moe_weight_plan(
+        "wan2_2_t2v_14b_candle",
+    ));
     let mut i2v_14b = wan14b::route_i2v_14b();
+    i2v_14b.structure.weight_plan.plan = Some(crate::weight_plan::wan_14b_moe_weight_plan(
+        "wan2_2_i2v_14b_candle",
+    ));
+    let mut vace = model_vace::route();
+    vace.structure.weight_plan.plan = Some(crate::weight_plan::wan_vace_weight_plan());
+    let mut vace_fun = model_vace_fun::route();
+    vace_fun.structure.weight_plan.plan = Some(crate::weight_plan::wan_vace_fun_weight_plan());
     #[cfg(any(feature = "cuda", test))]
     {
         ti2v.bindings = ti2v
@@ -1747,8 +1835,8 @@ pub fn register_providers(
         .register_route(ti2v)
         .register_route(t2v_14b)
         .register_route(i2v_14b)
-        .register_route(model_vace::route())
-        .register_route(model_vace_fun::route())
+        .register_route(vace)
+        .register_route(vace_fun)
         // The Wan 2.2 ComfyUI expert pair (epic 20398, sc-20644). Registering it is what makes
         // `ProviderRegistry::checkpoint_adapters` — and therefore SceneWorks'
         // `inference_runtime::checkpoint_adapter("wan-video")` — actually resolve; the portable

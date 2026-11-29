@@ -177,21 +177,39 @@ struct BerniniPlanner {
 }
 
 impl BerniniPlanner {
-    fn load(root: &Path, quant: Option<Quant>) -> Result<Self> {
+    fn load(root: &Path, quant: Option<Quant>, cancel: &mlx_gen::CancelFlag) -> Result<Self> {
         let cfg_path = root.join("qwen2_5_vl_config.json");
         let qcfg = QwenVlTextConfig::from_config_json(&cfg_path)?;
         let vcfg = VisionConfig::from_config_json(&cfg_path)?;
 
-        let qw = Weights::from_file(root.join("qwen2_5_vl.safetensors"))?;
+        let preflight = |component_id: &str, file: &str| -> Result<PathBuf> {
+            let path = root.join(file);
+            let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+            crate::weight_plan::compile_component_weight_plan(
+                &crate::weight_plan::component_preflight_plan(component_id),
+                component_id,
+                &WeightsSource::File(path.clone()),
+                quant,
+                None,
+                cancel,
+                &mut hooks,
+            )?;
+            Ok(path)
+        };
+
+        let qw_path = preflight("mllm", "qwen2_5_vl.safetensors")?;
+        let qw = Weights::from_file(qw_path)?;
         let mut backbone = Qwen25VlText::from_weights(&qw, qcfg, "model")?;
         let vision = VisionTower::from_weights(&qw, vcfg, "visual")?;
 
-        let cw = Weights::from_file(root.join("connector.safetensors"))?;
+        let cw_path = preflight("connector", "connector.safetensors")?;
+        let cw = Weights::from_file(cw_path)?;
         // Kept dense (see the quant policy below) — small + the clip_diff runs the MAR flow loop.
         let connector = MlpConnector::from_weights(&cw, "")?;
 
         let knobs = PlannerKnobs::from_dir(root)?;
-        let vw = Weights::from_file(root.join("vit_decoder.safetensors"))?;
+        let vw_path = preflight("vit_decoder", "vit_decoder.safetensors")?;
+        let vw = Weights::from_file(vw_path)?;
         let clip_diff = DiffLossFm::from_weights(
             &vw,
             "net",
@@ -200,7 +218,8 @@ impl BerniniPlanner {
             knobs.clip_diff_shift,
         )?;
 
-        let mw = Weights::from_file(root.join("mask_tokens.safetensors"))?;
+        let mw_path = preflight("mask_tokens", "mask_tokens.safetensors")?;
+        let mw = Weights::from_file(mw_path)?;
         // `self.mask_tokens[:, :1]` — a single mask token, broadcast over the n_query target slots.
         let mask_token = mw
             .require("mask_tokens")?
@@ -563,6 +582,7 @@ pub fn route_full() -> RouteRecord {
         ),
         ResidencyPhaseNode::new(ResidencyPhaseKind::Decode, ["wan_z16_vae"], false),
     ];
+    route.structure.weight_plan.plan = Some(crate::weight_plan::bernini_full_weight_plan());
     route.bindings = RouteBindings::generator(descriptor, |spec| load(spec).map_err(Into::into))
         .with_footprint(crate::pipeline::component_footprint)
         .with_memory_registration(crate::memory_strategy::FULL_MEMORY_REGISTRATION)
@@ -853,7 +873,7 @@ impl Bernini {
         // TWO conditioning components (planner, then UMT5) around a `clear_cache`, which the
         // two-phase order (one text component, then the heavy one) cannot express.
         on_progress(Progress::Loading(LoadPhase::TextEncoder));
-        let planner = BerniniPlanner::load(&self.root, self.quant)?;
+        let planner = BerniniPlanner::load(&self.root, self.quant, &req.cancel)?;
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
@@ -936,7 +956,18 @@ impl Bernini {
         let mut videos: Vec<SourceVisual> = Vec::new();
         let mut images: Vec<SourceVisual> = Vec::new();
         let (videos_pix, images_pix) = collect_conditioning(req);
-        let vae_w = Weights::from_file(self.root.join("vae.safetensors"))?;
+        let vae_path = self.root.join("vae.safetensors");
+        let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        crate::weight_plan::compile_component_weight_plan(
+            &crate::weight_plan::component_preflight_plan("vae"),
+            "vae",
+            &WeightsSource::File(vae_path.clone()),
+            self.quant,
+            None,
+            &req.cancel,
+            &mut hooks,
+        )?;
+        let vae_w = Weights::from_file(vae_path)?;
         let vae = ProviderVae::from_weights(&vae_w)?;
         for (vi, clip) in videos_pix.iter().enumerate() {
             let rgb: Vec<RgbImage> = clip.iter().map(to_rgb).collect::<Result<_>>()?;
@@ -980,7 +1011,18 @@ impl Bernini {
         neg: &str,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<(Array, Array)> {
-        let w = Weights::from_file(self.root.join("t5_encoder.safetensors"))?;
+        let t5_path = self.root.join("t5_encoder.safetensors");
+        let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        crate::weight_plan::compile_component_weight_plan(
+            &crate::weight_plan::component_preflight_plan("text_encoder"),
+            "text_encoder",
+            &WeightsSource::File(t5_path.clone()),
+            self.quant,
+            None,
+            &req.cancel,
+            &mut hooks,
+        )?;
+        let w = Weights::from_file(t5_path)?;
         let enc = Umt5Encoder::from_weights(&w, &self.config)?;
         // `encode` returns `[T, 4096]` (no batch); the planner streams are `[1, S, 4096]`, so add
         // the batch axis for the `concat_with_zero_init` sequence-axis concat.
@@ -1046,19 +1088,29 @@ impl Bernini {
         // renderer `Progress::Step` — which fires only once BOTH ~28 GB experts are resident
         // (sc-22738).
         on_progress(Progress::Loading(LoadPhase::Renderer));
-        let (low_dit, low_stream) =
-            self.load_expert("low_noise_model.safetensors", window.is_some(), attn_budget)?;
-        if req.cancel.is_cancelled() {
-            return Err(Error::Canceled);
-        }
-        let (high_dit, high_stream) = self.load_expert(
-            "high_noise_model.safetensors",
-            window.is_some(),
-            attn_budget,
-        )?;
-        if req.cancel.is_cancelled() {
-            return Err(Error::Canceled);
-        }
+        let _denoise_cleanup =
+            mlx_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(clear_cache);
+        let ((low_dit, low_stream), (high_dit, high_stream)) =
+            crate::pipeline::stage_dual_experts_cancelable(
+                &req.cancel,
+                || {
+                    self.load_expert(
+                        "low_noise_model.safetensors",
+                        window.is_some(),
+                        attn_budget,
+                        &req.cancel,
+                    )
+                },
+                || {
+                    self.load_expert(
+                        "high_noise_model.safetensors",
+                        window.is_some(),
+                        attn_budget,
+                        &req.cancel,
+                    )
+                },
+                clear_cache,
+            )?;
         let streams4 = [
             &renderer_streams[0],
             &renderer_streams[1],
@@ -1069,10 +1121,12 @@ impl Bernini {
             Trunk::for_load(&low_dit, low_stream.as_ref(), plan.as_ref(), &req.cancel),
             streams4,
         )?;
+        req.cancel.check_or(|| Error::Canceled)?;
         let high = BVitExpert::build(
             Trunk::for_load(&high_dit, high_stream.as_ref(), plan.as_ref(), &req.cancel),
             streams4,
         )?;
+        req.cancel.check_or(|| Error::Canceled)?;
         let pf = PackedForward::new(
             cfg.dim / cfg.num_heads,
             cfg.out_dim,
@@ -1144,16 +1198,37 @@ impl Bernini {
         name: &str,
         windowed: bool,
         attn_budget: mlx_gen::attention::AttentionBudget,
+        cancel: &mlx_gen::CancelFlag,
     ) -> Result<(WanTransformer, Option<WanBlockStream>)> {
+        let guard = mlx_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(clear_cache);
+        cancel.check_or(|| Error::Canceled)?;
         let cfg = &self.config;
+        let component_id = if name.starts_with("low_") {
+            "low_noise_model"
+        } else {
+            "high_noise_model"
+        };
         let path = self.root.join(name);
-        let w = Weights::from_file(&path)?;
+        let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        crate::weight_plan::compile_component_weight_plan(
+            &crate::weight_plan::expert_preflight_plan(component_id, cfg.num_layers),
+            component_id,
+            &WeightsSource::File(path.clone()),
+            self.quant,
+            None,
+            cancel,
+            &mut hooks,
+        )?;
+        cancel.check_or(|| Error::Canceled)?;
+        let w = Weights::from_file_cancelable(&path, cancel)?;
+        cancel.check_or(|| Error::Canceled)?;
         mlx_gen::video_execution::policy(
             "bernini_expert_weights",
             crate::pipeline::expert_weight_policy(cfg, self.quant),
         );
-        if windowed {
+        let loaded = if windowed {
             let dit = WanTransformer::from_weights_deferred(&w, cfg)?;
+            cancel.check_or(|| Error::Canceled)?;
             // No adapters can reach here (`supports_lora: false`), and the stream refuses an
             // adapted load anyway -- Wan MERGES deltas at load, so a streamed block re-read from
             // the snapshot would silently carry none of them.
@@ -1165,15 +1240,20 @@ impl Bernini {
                 stream.set_quant_bits(q.bits());
             }
             stream.set_attention_budget(attn_budget);
-            Ok((dit, Some(stream)))
+            (dit, Some(stream))
         } else {
             let mut dit = WanTransformer::from_weights(&w, cfg)?;
+            drop(w);
+            cancel.check_or(|| Error::Canceled)?;
             if let Some(q) = self.quant {
                 dit.quantize(q.bits(), None)?;
+                cancel.check_or(|| Error::Canceled)?;
             }
             dit.set_attention_budget(attn_budget);
-            Ok((dit, None))
-        }
+            (dit, None)
+        };
+        guard.commit();
+        Ok(loaded)
     }
 
     /// Stage 4: the z16 VAE decode → one image, or a video.
@@ -1197,7 +1277,18 @@ impl Bernini {
             None => TilingConfig::auto(out_height, out_width, out_frames),
         };
         let frames_u8 = {
-            let w = Weights::from_file(self.root.join("vae.safetensors"))?;
+            let vae_path = self.root.join("vae.safetensors");
+            let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+            crate::weight_plan::compile_component_weight_plan(
+                &crate::weight_plan::component_preflight_plan("vae"),
+                "vae",
+                &WeightsSource::File(vae_path.clone()),
+                self.quant,
+                None,
+                &req.cancel,
+                &mut hooks,
+            )?;
+            let w = Weights::from_file(vae_path)?;
             let vae = ProviderVae::from_weights(&w)?;
             decode_to_frames(&vae, latents, tiling.as_ref(), Some(&req.cancel))?
         };

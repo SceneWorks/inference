@@ -210,12 +210,13 @@ impl Pipeline {
     /// Build one expert from an in-place ComfyUI file (sc-10671): load its native tensor map on CPU,
     /// remap keys + dequant the scaled-fp8 weights ([`crate::comfyui`]) into the diffusers schema, then
     /// build via `VarBuilder::from_tensors` (the in-memory path the packed/adapter loads already use).
-    fn build_expert_comfyui(&self, file: &Path) -> CResult<WanTransformer> {
-        let vb = crate::comfyui::scaled_builder(
+    fn build_expert_comfyui(&self, file: &Path, cancel: &CancelFlag) -> CResult<WanTransformer> {
+        let vb = crate::comfyui::scaled_builder_cancelable(
             file,
             DIT_DTYPE,
             &self.device,
             crate::comfyui::remap_wan_key,
+            cancel,
         )?;
         Ok(WanTransformer::new(&self.dit_cfg, vb)?)
     }
@@ -269,12 +270,36 @@ impl Pipeline {
     /// Returns the expert plus `Some(applied)` on the packed path (the count of attached residuals, for
     /// the caller's cross-expert zero-match guard) or `None` on the dense/no-adapter paths (which
     /// self-guard). With no adapter for this expert the fast mmap build is used unchanged.
-    fn build_expert(
+    /// Cancellation-aware expert builder: polls `cancel` across component mapping, adapter
+    /// fold/install, and transformer construction, synchronizing the device via
+    /// [`candle_gen::gen_core::weight_plan::SlotSwapGuard`] if cancelled mid-load so partial
+    /// tensors release cleanly (`WGT-5`, `PIPE-15`).
+    fn build_expert_cancelable(
         &self,
         sub: &str,
         expert: MoeExpert,
+        cancel: &CancelFlag,
     ) -> CResult<(WanTransformer, Option<usize>)> {
+        let device = self.device.clone();
+        let guard = candle_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(move || {
+            let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(device),
+            );
+        });
+        check_cancel(cancel)?;
+        let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        crate::weight_plan::compile_component_weight_plan(
+            &crate::weight_plan::wan_14b_expert_load_plan(sub, self.dit_cfg.num_layers),
+            sub,
+            &WeightsSource::Dir(self.root.join(sub)),
+            None,
+            None,
+            cancel,
+            &mut hooks,
+        )?;
+        check_cancel(cancel)?;
         let vb = self.component_vb(sub, DIT_DTYPE)?;
+        check_cancel(cancel)?;
         let specs: Vec<AdapterSpec> =
             select_expert_adapters(&self.adapters, expert, ExpertAdapterOrder::Request)
                 .map(|(_, spec)| spec.clone())
@@ -283,22 +308,35 @@ impl Pipeline {
         // `proj_out.scales` sibling is present iff this is a pre-quantized q4/q8 tier.
         let packed =
             crate::adapters::requires_additive(&vb, &self.root.join(sub), "wan-14b", &specs)?;
+        check_cancel(cancel)?;
         if packed {
             let mut dit = WanTransformer::new(&self.dit_cfg, vb)?;
+            check_cancel(cancel)?;
             // Additive install on the packed base — no dense weight materialized (sc-10094/10095).
             let report = crate::adapters::install_additive(&mut dit, &self.adapters, expert)?;
+            check_cancel(cancel)?;
+            guard.commit();
             return Ok((dit, Some(report.applied)));
         }
         if specs.is_empty() {
-            return Ok((WanTransformer::new(&self.dit_cfg, vb)?, None));
+            let dit = WanTransformer::new(&self.dit_cfg, vb)?;
+            check_cancel(cancel)?;
+            guard.commit();
+            return Ok((dit, None));
         }
         // Dense tier + adapters: fold the delta into the dense weights before building (the legacy
         // merge-not-residual fast path). `merge_adapters` hard-errors on its own zero-match.
         drop(vb);
+        check_cancel(cancel)?;
         let mut map = crate::text_encode::load_component_map(&self.root, sub, "wan-14b")?;
+        check_cancel(cancel)?;
         crate::adapters::merge_adapters(&mut map, &specs)?;
+        check_cancel(cancel)?;
         let vb = VarBuilder::from_tensors(map, DIT_DTYPE, &self.device);
-        Ok((WanTransformer::new(&self.dit_cfg, vb)?, None))
+        let dit = WanTransformer::new(&self.dit_cfg, vb)?;
+        check_cancel(cancel)?;
+        guard.commit();
+        Ok((dit, None))
     }
 
     /// Build the UMT5 text encoder (bf16, sc-12778) — the ~11 GB phase-A component (was ~21 GB f32).
@@ -321,22 +359,38 @@ impl Pipeline {
     /// packed-tier applied-residual count (`Some` iff packed, for the cross-expert zero-match guard;
     /// `None` on the dense/comfyui paths, which self-guard). Shared by the resident and staged paths so
     /// the two never diverge in how an expert is built (sc-12733).
-    fn load_expert_staged(&self, expert: MoeExpert) -> CResult<(WanTransformer, Option<usize>)> {
+    /// Cancellation-aware staged expert loader.
+    fn load_expert_staged_cancelable(
+        &self,
+        expert: MoeExpert,
+        cancel: &CancelFlag,
+    ) -> CResult<(WanTransformer, Option<usize>)> {
+        check_cancel(cancel)?;
         match &self.comfyui {
             Some(experts) => {
+                let device = self.device.clone();
+                let guard =
+                    candle_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(move || {
+                        let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                            &candle_gen::exec_policy::CandleExecPolicy::new(device),
+                        );
+                    });
                 let file = match expert {
                     MoeExpert::High => &experts.high_file,
                     MoeExpert::Low => &experts.low_file,
                 };
                 // The ComfyUI base lane folds no adapters, so `None` (zero-match guard inert).
-                Ok((self.build_expert_comfyui(file)?, None))
+                let dit = self.build_expert_comfyui(file, cancel)?;
+                check_cancel(cancel)?;
+                guard.commit();
+                Ok((dit, None))
             }
             None => {
                 let sub = match expert {
                     MoeExpert::High => "transformer",
                     MoeExpert::Low => "transformer_2",
                 };
-                self.build_expert(sub, expert)
+                self.build_expert_cancelable(sub, expert, cancel)
             }
         }
     }
@@ -387,14 +441,27 @@ impl Pipeline {
         Ok(())
     }
 
-    fn load_components(&self) -> CResult<Components> {
+    fn load_components(&self, cancel: &CancelFlag) -> CResult<Components> {
+        let device = self.device.clone();
+        let guard = candle_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(move || {
+            let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(device),
+            );
+        });
+        check_cancel(cancel)?;
         let te = self.load_te()?;
+        check_cancel(cancel)?;
         // transformer/ = high-noise expert, transformer_2/ = low-noise expert (diffusers WanPipeline).
-        let (high, high_applied) = self.load_expert_staged(MoeExpert::High)?;
-        let (low, low_applied) = self.load_expert_staged(MoeExpert::Low)?;
+        let (high, high_applied) = self.load_expert_staged_cancelable(MoeExpert::High, cancel)?;
+        check_cancel(cancel)?;
+        let (low, low_applied) = self.load_expert_staged_cancelable(MoeExpert::Low, cancel)?;
+        check_cancel(cancel)?;
         self.adapter_zero_match_guard(high_applied, low_applied)?;
         let vae = self.load_vae()?;
+        check_cancel(cancel)?;
         let tok = crate::text_encode::build_umt5_tokenizer(&self.root, &self.te_cfg, "wan-14b")?;
+        check_cancel(cancel)?;
+        guard.commit();
         Ok(Components {
             te: Arc::new(te),
             high: Arc::new(high),
@@ -878,15 +945,17 @@ impl Pipeline {
             // Reborrow so `on_progress` is usable again for Stage 3 after `swap_state` dies.
             on_progress: &mut *on_progress,
         };
-        staged_expert_swap(
+        staged_expert_swap_cancelable(
             k,
             knobs.steps,
+            cancel,
             &mut swap_state,
             // load high
             |st| {
                 check_cancel(cancel)?;
                 (st.on_progress)(Progress::Loading(LoadPhase::Renderer));
-                let (mut high, applied) = self.load_expert_staged(MoeExpert::High)?;
+                let (mut high, applied) =
+                    self.load_expert_staged_cancelable(MoeExpert::High, cancel)?;
                 // sc-12768: bound the async denoise pipeline (per-block stream drain) so it can't race
                 // the churned cudarc pool this staged path reuses — the full-res illegal-memory access.
                 high.set_bounded_offload(true);
@@ -895,6 +964,7 @@ impl Pipeline {
             },
             // use high over `0..k`
             |high, st| {
+                check_cancel(cancel)?;
                 let high_pos = high.embed_text(&pos)?;
                 let high_neg = match &neg {
                     Some(neg) if cfg_active(knobs.g_high) => Some(high.embed_text(neg)?),
@@ -921,7 +991,8 @@ impl Pipeline {
             |st| {
                 check_cancel(cancel)?;
                 (st.on_progress)(Progress::Loading(LoadPhase::Renderer));
-                let (mut low, low_applied) = self.load_expert_staged(MoeExpert::Low)?;
+                let (mut low, low_applied) =
+                    self.load_expert_staged_cancelable(MoeExpert::Low, cancel)?;
                 // sc-12768: same per-block stream drain as the high expert — this is the expert whose
                 // full-res forward faulted at the swap boundary without it.
                 low.set_bounded_offload(true);
@@ -931,6 +1002,7 @@ impl Pipeline {
             },
             // use low over `k..steps`
             |low, st| {
+                check_cancel(cancel)?;
                 let low_pos = low.embed_text(&pos)?;
                 let low_neg = match &neg {
                     Some(neg) if cfg_active(knobs.g_low) => Some(low.embed_text(neg)?),
@@ -1026,6 +1098,7 @@ struct SwapState<'a> {
 /// `candle_gen::residency`'s `run_sequential` is pinned. The load closures receive `&mut St` so they can
 /// emit their [`Progress::Loading`] before the (heavy) load; the use closures receive `&mut St` to
 /// advance the shared scheduler/latents.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn staged_expert_swap<E, St>(
     k: usize,
@@ -1035,14 +1108,66 @@ pub(crate) fn staged_expert_swap<E, St>(
     use_high: impl FnOnce(&E, &mut St) -> CResult<()>,
     load_low: impl FnOnce(&mut St) -> CResult<E>,
     use_low: impl FnOnce(&E, &mut St) -> CResult<()>,
+    sync: impl FnMut() -> CResult<()>,
+) -> CResult<()> {
+    staged_expert_swap_cancelable(
+        k,
+        steps,
+        &CancelFlag::new(),
+        state,
+        load_high,
+        use_high,
+        load_low,
+        use_low,
+        sync,
+    )
+}
+
+/// Cancellation-aware counterpart of [`staged_expert_swap`] (`WGT-5`, `PIPE-15`).
+///
+/// Preserves the never-co-resident drop-high-before-load-low invariant and the sc-12195 / sc-12768
+/// pre- and post-drop `sync` ordering while checking `cancel` before and after each expert load.
+/// If cancellation or an error occurs mid-swap or mid-load, any acquired expert drops FIRST and
+/// `sync()` drains the device pool before returning so the next request runs cleanly.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn staged_expert_swap_cancelable<E, St>(
+    k: usize,
+    steps: usize,
+    cancel: &CancelFlag,
+    state: &mut St,
+    load_high: impl FnOnce(&mut St) -> CResult<E>,
+    use_high: impl FnOnce(&E, &mut St) -> CResult<()>,
+    load_low: impl FnOnce(&mut St) -> CResult<E>,
+    use_low: impl FnOnce(&E, &mut St) -> CResult<()>,
     mut sync: impl FnMut() -> CResult<()>,
 ) -> CResult<()> {
+    check_cancel(cancel)?;
     if k > 0 {
-        let high = load_high(state)?;
-        use_high(&high, state)?;
-        // Drain before `high` frees at the brace below and `low` reuses the pool.
+        let high = match load_high(state) {
+            Ok(expert) => expert,
+            Err(err) => {
+                let _ = sync();
+                return Err(err);
+            }
+        };
+        if cancel.is_cancelled() {
+            let _ = sync();
+            drop(high);
+            let _ = sync();
+            crate::sc20686_observer::observe_cancelled();
+            return Err(CandleError::Canceled);
+        }
+        let use_res = use_high(&high, state);
+        if let Err(err) = use_res {
+            let _ = sync();
+            drop(high);
+            let _ = sync();
+            return Err(err);
+        }
+        // Drain before `high` frees at the drop below and `low` reuses the pool.
         sync()?;
-    } // `high` drops HERE — freed before `low` is ever loaded (the never-co-resident invariant).
+        drop(high); // `high` drops HERE — freed before `low` is ever loaded (the never-co-resident invariant).
+    }
     if k < steps {
         // sc-12768: drain AGAIN now that `high` has dropped its weights back into candle's in-process
         // cudarc caching pool, BEFORE `low` loads and reuses those pages. The free→realloc across the
@@ -1052,10 +1177,31 @@ pub(crate) fn staged_expert_swap<E, St>(
         if k > 0 {
             sync()?;
         }
-        let low = load_low(state)?;
-        use_low(&low, state)?;
+        check_cancel(cancel)?;
+        let low = match load_low(state) {
+            Ok(expert) => expert,
+            Err(err) => {
+                let _ = sync();
+                return Err(err);
+            }
+        };
+        if cancel.is_cancelled() {
+            let _ = sync();
+            drop(low);
+            let _ = sync();
+            crate::sc20686_observer::observe_cancelled();
+            return Err(CandleError::Canceled);
+        }
+        let use_res = use_low(&low, state);
+        if let Err(err) = use_res {
+            let _ = sync();
+            drop(low);
+            let _ = sync();
+            return Err(err);
+        }
         sync()?;
-    } // `low` drops here.
+        drop(low);
+    }
     Ok(())
 }
 
@@ -1204,11 +1350,12 @@ pub(crate) fn validate_engine_options(
 }
 
 impl Wan14bGenerator {
-    fn components(&self, pipe: &Pipeline) -> gen_core::Result<Components> {
+    fn components(&self, pipe: &Pipeline, cancel: &CancelFlag) -> gen_core::Result<Components> {
         // `cached` recovers a poisoned lock (sc-9015) internally; `?` bridges the candle-side
-        // `load_components` error into `gen_core::Error`.
+        // `load_components` error into `gen_core::Error`. On cancellation mid-load, `cached`
+        // leaves `self.components` as `None` so a subsequent request loads cleanly (`PIPE-15`).
         Ok(candle_gen::cached(&self.components, || {
-            pipe.load_components()
+            pipe.load_components(cancel)
         })?)
     }
 }
@@ -1347,7 +1494,7 @@ impl Generator for Wan14bGenerator {
                     drop(components);
                     pipe.render_sequential(req, on_progress)?
                 } else {
-                    let components = self.components(&pipe)?;
+                    let components = self.components(&pipe, &req.cancel)?;
                     pipe.render(req, &components, on_progress)?
                 })
             },
@@ -1450,6 +1597,15 @@ fn route_for(variant: Variant) -> gen_core::RouteRecord {
             },
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::FusedMerge,
+            )
+            .with_routing(
+                gen_core::CanonicalAdapterRouting::new(
+                    "wan-a14b-candle",
+                    "transformer",
+                    gen_core::adapter_routing::families::wan_diffusers_alias_table(),
+                    true,
+                )
+                .with_expert_order(gen_core::ExpertAdapterOrder::SharedFirst),
             ),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
@@ -2587,5 +2743,208 @@ mod tests {
             "high must have dropped before the low load was even attempted"
         );
         assert_eq!(tracker.peak.get(), 1);
+    }
+
+    /// Tier 0 WGT-5 / PIPE-15 acceptance (Candle Wan 14B): cancellation mid-swap (during `load_low`
+    /// or immediately after `load_low` returns) drops partial/loaded expert state, drains the
+    /// device pool via `sync`, preserves peak concurrency == 1, and lets a subsequent request with
+    /// a fresh `CancelFlag` run cleanly end-to-end.
+    #[test]
+    fn candle_staged_expert_swap_cancels_mid_swap_releases_state_and_subsequent_request_recovers() {
+        let tracker = LiveTracker::new();
+        let mut st = ();
+
+        // Request 1: cancel arrives mid-load of the replacement low expert.
+        let cancel1 = CancelFlag::new();
+        let err = staged_expert_swap_cancelable(
+            3,
+            8,
+            &cancel1,
+            &mut st,
+            |_| Ok(ExpertWitness::new(&tracker, "load-high", "drop-high")),
+            |_, _| {
+                tracker.note("use-high");
+                Ok(())
+            },
+            |_| {
+                let _partial = ExpertWitness::new(&tracker, "partial-low", "drop-partial-low");
+                cancel1.cancel();
+                Err::<ExpertWitness<'_>, _>(CandleError::Canceled)
+            },
+            |_, _| panic!("use_low must not run after cancelled load_low"),
+            || {
+                tracker.note("sync");
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, CandleError::Canceled));
+        assert_eq!(tracker.live.get(), 0, "all partial expert state must drop");
+        assert_eq!(tracker.peak.get(), 1, "experts must never be co-resident");
+        assert_eq!(
+            *tracker.log.borrow(),
+            vec![
+                "load-high",
+                "use-high",
+                "sync",
+                "drop-high",
+                "sync",
+                "partial-low",
+                "drop-partial-low",
+                "sync",
+            ]
+        );
+
+        // Request 2: cancel arrives right after load_low returns -> low drops and sync drains.
+        tracker.log.borrow_mut().clear();
+        let cancel2 = CancelFlag::new();
+        let err2 = staged_expert_swap_cancelable(
+            3,
+            8,
+            &cancel2,
+            &mut st,
+            |_| Ok(ExpertWitness::new(&tracker, "load-high", "drop-high")),
+            |_, _| Ok(()),
+            |_| {
+                let w = ExpertWitness::new(&tracker, "load-low", "drop-low");
+                cancel2.cancel();
+                Ok(w)
+            },
+            |_, _| panic!("use_low must not run after post-load cancel"),
+            || {
+                tracker.note("sync");
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err2, CandleError::Canceled));
+        assert_eq!(tracker.live.get(), 0);
+        assert_eq!(tracker.peak.get(), 1);
+        assert_eq!(tracker.log.borrow().last(), Some(&"sync"));
+
+        // Request 3: subsequent request with a fresh CancelFlag runs cleanly end-to-end.
+        tracker.log.borrow_mut().clear();
+        let fresh = CancelFlag::new();
+        staged_expert_swap_cancelable(
+            3,
+            8,
+            &fresh,
+            &mut st,
+            |_| Ok(ExpertWitness::new(&tracker, "load-high", "drop-high")),
+            |_, _| {
+                tracker.note("use-high");
+                Ok(())
+            },
+            |_| Ok(ExpertWitness::new(&tracker, "load-low", "drop-low")),
+            |_, _| {
+                tracker.note("use-low");
+                Ok(())
+            },
+            || {
+                tracker.note("sync");
+                Ok(())
+            },
+        )
+        .expect("subsequent request after cancelled swap must succeed");
+        assert_eq!(tracker.live.get(), 0);
+        assert_eq!(tracker.peak.get(), 1);
+        assert_eq!(
+            *tracker.log.borrow(),
+            vec![
+                "load-high",
+                "use-high",
+                "sync",
+                "drop-high",
+                "sync",
+                "load-low",
+                "use-low",
+                "sync",
+                "drop-low",
+            ]
+        );
+    }
+
+    /// Tier 0 refusal-before-payload test (`SW-6993`, `WGT-1`, `WGT-5`): Candle Wan 14B expert
+    /// load paths run header-only `WeightPlan` preflight before `component_vb` mmaps any tensor
+    /// payload, failing closed on missing keys and dialect mismatches while honoring `CancelFlag`.
+    #[test]
+    fn wan14b_expert_preflight_refuses_missing_keys_and_dialect_mismatch_while_honoring_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let high_dir = dir.path().join("transformer");
+        std::fs::create_dir_all(&high_dir).unwrap();
+        let mut tensors = std::collections::HashMap::new();
+        tensors.insert(
+            "unrelated.weight".to_owned(),
+            Tensor::zeros((64, 64), DType::BF16, &Device::Cpu).unwrap(), // 8 KiB payload
+        );
+        candle_gen::candle_core::safetensors::save(
+            &tensors,
+            high_dir.join("diffusion_pytorch_model.safetensors"),
+        )
+        .unwrap();
+
+        let pipe = Pipeline::load(dir.path(), &Device::Cpu, Variant::T2v, Vec::new());
+
+        let saw_loading = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let max_bytes_read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let observed_loading = saw_loading.clone();
+        let observed_bytes = max_bytes_read.clone();
+        let _observer = gen_core::LoadActivityObserver::new(move |ev| {
+            if let Some(activity) = ev {
+                if activity.phase == gen_core::LoadActivityPhase::Loading {
+                    observed_loading.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                observed_bytes.fetch_max(activity.bytes_read, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let cancel = CancelFlag::new();
+        let err = pipe
+            .load_expert_staged_cancelable(MoeExpert::High, &cancel)
+            .err()
+            .expect("missing required keys must refuse at header preflight");
+        assert!(
+            err.to_string().contains("patch_embedding.weight"),
+            "expected missing key refusal, got {err}"
+        );
+        assert!(
+            !saw_loading.load(std::sync::atomic::Ordering::SeqCst),
+            "preflight refusal must occur before entering LoadActivityPhase::Loading"
+        );
+        assert!(
+            max_bytes_read.load(std::sync::atomic::Ordering::SeqCst) < 1024,
+            "preflight refusal must only read the safetensors header, not the 8 KiB payload"
+        );
+
+        // Dialect mismatch (.gguf single file passed to snapshot expert plan) fails closed.
+        let wrong_file = dir.path().join("expert.gguf");
+        std::fs::write(&wrong_file, b"GGUF\x03\x00\x00\x00").unwrap();
+        let mut hooks = gen_core::weight_plan::RecordingLifecycleHooks::new();
+        let err_dialect = crate::weight_plan::compile_component_weight_plan(
+            &crate::weight_plan::wan_14b_expert_load_plan("transformer", 40),
+            "transformer",
+            &WeightsSource::File(wrong_file),
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+        )
+        .unwrap_err();
+        assert!(
+            err_dialect.to_string().contains("dialect") || err_dialect.to_string().contains("gguf"),
+            "expected dialect refusal, got {err_dialect}"
+        );
+
+        // Pre-set CancelFlag aborts immediately with CandleError::Canceled.
+        let cancelled = CancelFlag::new();
+        cancelled.cancel();
+        let err_cancel = pipe
+            .load_expert_staged_cancelable(MoeExpert::High, &cancelled)
+            .err()
+            .expect("cancelled Wan 14B expert load must abort");
+        assert!(
+            matches!(err_cancel, CandleError::Canceled),
+            "expected Canceled, got {err_cancel}"
+        );
     }
 }

@@ -660,11 +660,31 @@ pub(crate) fn load_vae_decoder_with_config(
     root: &Path,
     cfg: &MochiVaeConfig,
 ) -> Result<MochiVaeDecoder> {
-    let w = Weights::from_dir(root.join("vae"))?;
-    let vae = MochiVaeDecoder::from_weights(&w, cfg)?;
-    // Materialize at load, for the same GPU-watchdog reason as `load_t5_encoder` (sc-24245).
-    w.materialize_accessed()?;
-    Ok(vae)
+    let dir = root.join("vae");
+    let plan = crate::weight_plan::mochi_vae_plan();
+    let cancel = CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "vae",
+        &mlx_gen::WeightsSource::Dir(dir.clone()),
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_dir(&dir),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let vae = MochiVaeDecoder::from_weights(&w, cfg)?;
+            // Materialize at load, for the same GPU-watchdog reason as `load_t5_encoder` (sc-24245).
+            w.materialize_accessed()?;
+            Ok(vae)
+        },
+        |_compiled, vae| Ok(vae),
+        |vae, _receipt| Ok(vae),
+    )
 }
 
 /// A scalar `Array` at `dtype` (small helper for the de-normalization divide).
