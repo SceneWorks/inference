@@ -172,7 +172,13 @@ pub(crate) fn route() -> candle_gen::gen_core::RouteRecord {
             },
             adapters: candle_gen::gen_core::AdapterSurface::lora_and_lokr(
                 candle_gen::gen_core::AdapterInstallPolicy::FusedMerge,
-            ),
+            )
+            .with_routing(candle_gen::gen_core::CanonicalAdapterRouting::new(
+                "scail2-candle",
+                "transformer",
+                candle_gen::gen_core::adapter_routing::families::scail2_alias_table(),
+                true,
+            )),
             residency: candle_gen::gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     candle_gen::gen_core::ResidencyPhaseNode::new(

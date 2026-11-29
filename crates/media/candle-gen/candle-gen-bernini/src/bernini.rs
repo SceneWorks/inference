@@ -643,7 +643,13 @@ pub(crate) fn route_full() -> gen_core::RouteRecord {
             upsamplers: gen_core::UpsamplerSurface::default(),
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::ForwardResidual,
-            ),
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "bernini-candle",
+                "transformer",
+                gen_core::adapter_routing::families::bernini_alias_table(),
+                true,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(

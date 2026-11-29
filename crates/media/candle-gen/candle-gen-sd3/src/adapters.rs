@@ -61,26 +61,6 @@ use candle_gen::{CandleError, Result};
 
 use crate::transformer::Sd3Transformer;
 
-/// kohya / sd-scripts **`lora_sd3`** prefix — the MMDiT-native flattening (`lora_unet_<native flat>`).
-/// The leading `lora_unet_` is sd-scripts' historical UNet tag; for SD3 the flattened stem after it is
-/// the original MMDiT module path ([`map_native_stem`]).
-const KOHYA_NATIVE_PREFIX: &str = "lora_unet_";
-
-/// kohya / community flattened-module prefix in **diffusers** naming (the DiT analog of SDXL's
-/// `lora_unet_`, as used by Z-Image/Krea). The `_`-flattened stem is resolved against the base DiT key
-/// table (diffusers names contain `_`, so the flattening is ambiguous without it).
-const KOHYA_DIFFUSERS_PREFIX: &str = "lora_transformer_";
-
-/// PEFT key prefixes tolerated on read, longest-first. The candle trainers write **bare** dotted paths
-/// (no prefix), but community adapters and `peft.save_pretrained()` wrap the DiT under one of these;
-/// stripping them yields the same dotted module path. A key matching none is taken as-is (bare).
-const PEFT_PREFIXES: [&str; 4] = [
-    "base_model.model.transformer.",
-    "base_model.model.",
-    "diffusion_model.",
-    "transformer.",
-];
-
 /// LoKr per-module factor suffixes, longest-first so `.lokr_w1_a` wins over `.lokr_w1`.
 const LOKR_SUFFIXES: [&str; 6] = [
     ".lokr_w1_a",
@@ -118,125 +98,46 @@ impl Target {
     }
 }
 
-/// Strip the longest matching PEFT prefix, or return the key unchanged (bare dotted path).
-fn strip_peft_prefix(key: &str) -> &str {
-    for p in PEFT_PREFIXES {
-        if let Some(rem) = key.strip_prefix(p) {
-            return rem;
-        }
-    }
-    key
-}
-
 /// Number of factor tensors collected in a [`LoraTriple`] — used to surface the right skipped-key count
 /// for a module that doesn't resolve to a target (so the report never undercounts a silent drop).
 fn triple_key_count(tr: &LoraTriple) -> usize {
     tr.down.is_some() as usize + tr.up.is_some() as usize + tr.alpha.is_some() as usize
 }
 
-/// Map one MMDiT-native (`lora_sd3`) module stem — the flattened path **after** `lora_unet_` — to the
-/// diffusers port target(s), or `None` if it's outside the known surface. A fused `attn_qkv` expands to
-/// three row-slice targets (`q | k | v`); everything else is a single full-weight target.
-///
-/// This is the SD3.5-specific heart of the merge: the native names (`joint_blocks_<i>_x_block_…`,
-/// `final_layer_…`, `<x|t|y>_embedder_…`) don't appear in the diffusers base-key table, so they can't be
-/// resolved by flattening — they're translated here.
-fn map_native_stem(stem: &str) -> Option<Vec<Target>> {
-    // Per-block modules: joint_blocks_<i>_{x_block|context_block}_<leaf>.
-    if let Some(after) = stem.strip_prefix("joint_blocks_") {
-        let sep = after.find('_')?;
-        let i: usize = after[..sep].parse().ok()?;
-        let leaf = &after[sep + 1..];
-        // The image stream uses `to_*`/`ff`/`norm1`; the text stream uses `add_*_proj`/`to_add_out`/
-        // `ff_context`/`norm1_context`.
-        if let Some(m) = leaf.strip_prefix("x_block_") {
-            return map_block_leaf(i, m, false);
-        }
-        if let Some(m) = leaf.strip_prefix("context_block_") {
-            return map_block_leaf(i, m, true);
-        }
-        return None;
-    }
-    // Top-level modules.
-    let one = |p: &str| Some(vec![Target::single(p)]);
-    match stem {
-        // `final_layer`: the AdaLayerNormContinuous output head + linear projection.
-        "final_layer_linear" => one("proj_out"),
-        "final_layer_adaLN_modulation_1" => one("norm_out.linear"),
-        // The context (T5/CLIP) projection into the joint width.
-        "context_embedder" => one("context_embedder"),
-        // The patchify conv (4-D) — included for completeness; a 2-D LoRA on it is shape-skipped.
-        "x_embedder_proj" => one("pos_embed.proj"),
-        // CombinedTimestepTextProjEmbeddings: timestep MLP = t_embedder, pooled-text MLP = y_embedder.
-        "t_embedder_mlp_0" => one("time_text_embed.timestep_embedder.linear_1"),
-        "t_embedder_mlp_2" => one("time_text_embed.timestep_embedder.linear_2"),
-        "y_embedder_mlp_0" => one("time_text_embed.text_embedder.linear_1"),
-        "y_embedder_mlp_2" => one("time_text_embed.text_embedder.linear_2"),
-        _ => None,
-    }
-}
-
-/// Map a per-block native leaf (the part after `x_block_` / `context_block_`) to its diffusers
-/// target(s) for joint block `i`. `context` selects the text-stream names.
-fn map_block_leaf(i: usize, leaf: &str, context: bool) -> Option<Vec<Target>> {
-    let attn = format!("transformer_blocks.{i}.attn");
-    match (leaf, context) {
-        // Fused QKV → three row-slices (q | k | v). Image stream = to_q/to_k/to_v; text = add_*_proj.
-        ("attn_qkv", false) => Some(vec![
-            Target::chunk(format!("{attn}.to_q"), 0, 3),
-            Target::chunk(format!("{attn}.to_k"), 1, 3),
-            Target::chunk(format!("{attn}.to_v"), 2, 3),
-        ]),
-        ("attn_qkv", true) => Some(vec![
-            Target::chunk(format!("{attn}.add_q_proj"), 0, 3),
-            Target::chunk(format!("{attn}.add_k_proj"), 1, 3),
-            Target::chunk(format!("{attn}.add_v_proj"), 2, 3),
-        ]),
-        // Attention output projection.
-        ("attn_proj", false) => Some(vec![Target::single(format!("{attn}.to_out.0"))]),
-        ("attn_proj", true) => Some(vec![Target::single(format!("{attn}.to_add_out"))]),
-        // Feed-forward (diffusers nests in/out at net.0.proj / net.2).
-        ("mlp_fc1", false) => Some(vec![Target::single(format!(
-            "transformer_blocks.{i}.ff.net.0.proj"
-        ))]),
-        ("mlp_fc2", false) => Some(vec![Target::single(format!(
-            "transformer_blocks.{i}.ff.net.2"
-        ))]),
-        ("mlp_fc1", true) => Some(vec![Target::single(format!(
-            "transformer_blocks.{i}.ff_context.net.0.proj"
-        ))]),
-        ("mlp_fc2", true) => Some(vec![Target::single(format!(
-            "transformer_blocks.{i}.ff_context.net.2"
-        ))]),
-        // AdaLN-Zero modulation linear.
-        ("adaLN_modulation_1", false) => Some(vec![Target::single(format!(
-            "transformer_blocks.{i}.norm1.linear"
-        ))]),
-        ("adaLN_modulation_1", true) => Some(vec![Target::single(format!(
-            "transformer_blocks.{i}.norm1_context.linear"
-        ))]),
-        _ => None,
-    }
-}
-
-/// Resolve a LoRA module stem (the key with its `.lora_*`/`.alpha`/`.lokr_*` role suffix removed) to its
-/// diffusers target(s). Tries, in order: kohya-native (`lora_unet_…`, the [`map_native_stem`] explicit
-/// map with fused-QKV expansion); kohya-diffusers (`lora_transformer_<flat>`, resolved against the base
-/// key table); then PEFT/bare diffusers dotted (1:1, existence checked at merge). `None` ⇒ out of surface.
+/// Resolve a LoRA/LoKr module stem to canonical diffusers target(s) via
+/// `gen_core::adapter_routing::families::sd3_alias_table` (`WGT-3`), replacing bespoke
+/// `map_native_stem` / `map_block_leaf` string parsing.
 fn resolve_targets(stem: &str, table: &BTreeMap<String, String>) -> Option<Vec<Target>> {
-    if let Some(native) = stem.strip_prefix(KOHYA_NATIVE_PREFIX) {
-        return map_native_stem(native);
-    }
-    if let Some(flat) = stem.strip_prefix(KOHYA_DIFFUSERS_PREFIX) {
-        return table.get(flat).map(|d| vec![Target::single(d.clone())]);
-    }
-    // PEFT / bare dotted. Only a dotted path (or an exact base-key match) is a plausible DiT module; a
-    // flat token like `lora_te1_…` (text-encoder) is rejected here so it's surfaced as skipped.
-    let path = strip_peft_prefix(stem);
-    if path.contains('.') || table.values().any(|v| v == path) {
-        Some(vec![Target::single(path.to_string())])
-    } else {
-        None
+    use candle_gen::gen_core::adapter_routing::{families, AdapterResolution, AdapterRowSlice};
+    let alias_table = families::sd3_alias_table();
+    match alias_table.resolve_stem(stem, table) {
+        AdapterResolution::Matched(targets) => {
+            // Reject a bare non-dotted token (e.g. `lora_te1_...` or stray flat word) that did not
+            // match an exact base target in `table`, matching the prior surface guard.
+            if targets.len() == 1
+                && targets[0].up_slice.is_none()
+                && !targets[0].canonical_module.contains('.')
+                && !table.values().any(|v| v == &targets[0].canonical_module)
+                && !matches!(
+                    targets[0].canonical_module.as_str(),
+                    "proj_out" | "context_embedder"
+                )
+            {
+                return None;
+            }
+            Some(
+                targets
+                    .into_iter()
+                    .map(|t| match t.up_slice {
+                        Some(AdapterRowSlice::EqualChunk { count, index }) => {
+                            Target::chunk(t.canonical_module, index, count)
+                        }
+                        _ => Target::single(t.canonical_module),
+                    })
+                    .collect(),
+            )
+        }
+        AdapterResolution::Foreign | AdapterResolution::Unmatched => None,
     }
 }
 
@@ -935,6 +836,10 @@ mod tests {
         )
         .expect_err("a valid first file must not hide a later dense zero-match");
         assert!(error.to_string().contains(&missing.display().to_string()));
+    }
+
+    fn map_native_stem(stem: &str) -> Option<Vec<Target>> {
+        resolve_targets(&format!("lora_unet_{stem}"), &BTreeMap::new())
     }
 
     /// The native `lora_sd3` names map to the diffusers port paths — including the fused `attn_qkv`

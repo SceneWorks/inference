@@ -147,11 +147,15 @@ pub(crate) fn route_distilled_for_target(cuda_target: bool) -> gen_core::RouteRe
             upsamplers: gen_core::UpsamplerSurface::default(),
             // Compatible LoRA stacks are admitted by exact base/revision, rank/alpha and target
             // mapping (S6).
-            adapters: gen_core::AdapterSurface {
-                supports_lora: true,
-                supports_lokr: false,
-                install_policy: gen_core::AdapterInstallPolicy::ForwardResidual,
-            },
+            adapters: gen_core::AdapterSurface::lora_only(
+                gen_core::AdapterInstallPolicy::ForwardResidual,
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "flux3-candle",
+                "transformer",
+                gen_core::adapter_routing::families::flux3_alias_table(),
+                true,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(

@@ -55,9 +55,18 @@ use std::path::Path;
 use candle_core::{safetensors as cst, DType, Device, Tensor};
 use candle_nn::var_builder::TensorInfo;
 
+use crate::gen_core::adapter_routing::{
+    classify_adapter_weight_kind, resolve_adapter_install_policy, AdapterFactorRole,
+    AdapterInstallPlan, AdapterInstallRequest, AdapterResolution, AdapterWeightKind,
+    CanonicalAdapterRouter, CanonicalAdapterSurface,
+};
+use crate::gen_core::route::AdapterSurface;
 use crate::gen_core::weightsmeta as wmeta;
-use crate::quant::LokrFactors;
-use crate::train::lora::{reconstruct_loha_delta, reconstruct_lokr_delta};
+use crate::gen_core::AdapterSpec;
+use crate::quant::{
+    apply_adapter_row_slice, fold_ordered_adapters, LokrFactors, OrderedFoldOp, DEFAULT_DORA_EPS,
+};
+use crate::train::lora::{reconstruct_loha_delta, reconstruct_lokr_delta, reconstruct_lora_delta};
 use crate::{CandleError, Result};
 
 /// Outcome of merging adapter specs into a base tensor map: how many base weights were updated, and
@@ -704,6 +713,323 @@ pub fn merge_source_thirdparty(
     merge_into(base, &base_key, &delta, report)
 }
 
+// ---- Canonical install policy & deterministic ordered fold (DoRA / BoRA) (`WGT-3`, `DEC-13`) ----
+
+/// Inspect adapter headers (without reading tensor payloads) and enforce [`AdapterSurface`] install
+/// policy via [`resolve_adapter_install_policy`]. Merge-only routes refuse runtime scales
+/// structurally with [`CandleError::Unsupported`] (`DEC-13`); residual-capable routes return an
+/// [`AdapterInstallPlan`] declaring [`gen_core::InstallPolicySwitch::SwitchedToResidualForRuntimeScales`].
+pub fn enforce_adapter_install_policy(
+    surface: &AdapterSurface,
+    route_id: &str,
+    specs: &[AdapterSpec],
+    needs_runtime_scales: bool,
+) -> Result<AdapterInstallPlan> {
+    let mut detected_kinds = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let headers = wmeta::safetensors_path_tensor_headers(&spec.path)
+            .map_err(|e| CandleError::Msg(e.to_string()))?;
+        let meta = wmeta::safetensors_file_metadata(&spec.path)
+            .map_err(|e| CandleError::Msg(e.to_string()))?;
+        detected_kinds.push(classify_adapter_weight_kind(
+            headers.iter().map(|h| h.name.as_str()),
+            Some(&meta),
+            spec.kind,
+        ));
+    }
+    let request =
+        AdapterInstallRequest::from_specs(route_id, specs, &detected_kinds, needs_runtime_scales);
+    resolve_adapter_install_policy(surface, &request).map_err(|err| match err {
+        gen_core::AdapterRoutingError::AdaptersUnsupportedOnRoute { .. }
+        | gen_core::AdapterRoutingError::RuntimeScalesUnsupportedOnMergeOnlyRoute { .. } => {
+            CandleError::Unsupported(err.to_string())
+        }
+        other => CandleError::Msg(other.to_string()),
+    })
+}
+
+/// Apply an ordered sequence of [`OrderedFoldOp`]s (including non-commutative `DoRA` / `BoRA`)
+/// onto a dense base weight map entry in place (`WGT-3`).
+pub fn fold_ordered_into(
+    base: &mut HashMap<String, Tensor>,
+    key: &str,
+    ops: &[OrderedFoldOp],
+    report: &mut MergeReport,
+) -> Result<()> {
+    let Some(weight) = base.get_mut(key) else {
+        report.skipped_keys += 1;
+        return Ok(());
+    };
+    if weight.rank() != 2 {
+        report.skipped_keys += 1;
+        return Ok(());
+    }
+    *weight = fold_ordered_adapters(weight, ops)?;
+    report.merged += 1;
+    Ok(())
+}
+
+/// Fold one **DoRA** [`AdapterFile`] into a dense base map via [`CanonicalAdapterRouter`],
+/// preserving deterministic execution order (`WGT-3`).
+pub fn merge_dora_file(
+    base: &mut HashMap<String, Tensor>,
+    af: &AdapterFile,
+    scale: f32,
+    router: &CanonicalAdapterRouter,
+    report: &mut MergeReport,
+) -> Result<()> {
+    #[derive(Default)]
+    struct DoraParts {
+        down: Option<Tensor>,
+        up: Option<Tensor>,
+        magnitude: Option<Tensor>,
+        alpha: Option<f32>,
+    }
+    let mut groups: BTreeMap<String, DoraParts> = BTreeMap::new();
+    for (key, tensor) in &af.tensors {
+        let Some((role, resolution)) = router.resolve_key(key) else {
+            report.skipped_keys += 1;
+            continue;
+        };
+        let targets = match resolution {
+            AdapterResolution::Foreign | AdapterResolution::Unmatched => {
+                report.skipped_keys += 1;
+                continue;
+            }
+            AdapterResolution::Matched(t) => t,
+        };
+        for target in targets {
+            let parts = groups.entry(target.canonical_module).or_default();
+            match role {
+                AdapterFactorRole::Down => {
+                    parts.down = Some(match &target.down_slice {
+                        Some(slice) => apply_adapter_row_slice(tensor, slice)?,
+                        None => tensor.clone(),
+                    });
+                }
+                AdapterFactorRole::Up => {
+                    parts.up = Some(match &target.up_slice {
+                        Some(slice) => apply_adapter_row_slice(tensor, slice)?,
+                        None => tensor.clone(),
+                    });
+                }
+                AdapterFactorRole::DoraMagnitude => {
+                    parts.magnitude = Some(match &target.up_slice {
+                        Some(slice) => apply_adapter_row_slice(tensor, slice)?,
+                        None => tensor.clone(),
+                    });
+                }
+                AdapterFactorRole::Alpha => {
+                    let a = read_scalar(key, "alpha", tensor)?;
+                    parts.alpha = Some(match target.alpha_divisor {
+                        Some(div) if div > 0 => a / div as f32,
+                        _ => a,
+                    });
+                }
+                _ => report.skipped_keys += 1,
+            }
+        }
+    }
+    for (module, parts) in groups {
+        let (Some(down), Some(up), Some(magnitude)) = (parts.down, parts.up, parts.magnitude)
+        else {
+            report.skipped_keys += 1;
+            continue;
+        };
+        let rank = down.dims().first().copied().unwrap_or(0) as f32;
+        let alpha = parts.alpha.unwrap_or(rank);
+        let base_key = format!("{module}.weight");
+        fold_ordered_into(
+            base,
+            &base_key,
+            &[OrderedFoldOp::Dora {
+                down,
+                up,
+                magnitude,
+                alpha,
+                scale,
+                eps: DEFAULT_DORA_EPS,
+            }],
+            report,
+        )?;
+    }
+    Ok(())
+}
+
+/// Fold one **BoRA** [`AdapterFile`] into a dense base map via [`CanonicalAdapterRouter`],
+/// preserving deterministic execution order (`WGT-3`).
+pub fn merge_bora_file(
+    base: &mut HashMap<String, Tensor>,
+    af: &AdapterFile,
+    scale: f32,
+    router: &CanonicalAdapterRouter,
+    report: &mut MergeReport,
+) -> Result<()> {
+    #[derive(Default)]
+    struct BoraParts {
+        blocks: Option<Tensor>,
+        bora_a: Option<Tensor>,
+        bora_b: Option<Tensor>,
+        local_scale: Option<f32>,
+    }
+    let mut groups: BTreeMap<String, BoraParts> = BTreeMap::new();
+    for (key, tensor) in &af.tensors {
+        let Some((role, resolution)) = router.resolve_key(key) else {
+            report.skipped_keys += 1;
+            continue;
+        };
+        let targets = match resolution {
+            AdapterResolution::Foreign | AdapterResolution::Unmatched => {
+                report.skipped_keys += 1;
+                continue;
+            }
+            AdapterResolution::Matched(t) => t,
+        };
+        for target in targets {
+            let parts = groups.entry(target.canonical_module).or_default();
+            match role {
+                AdapterFactorRole::BoraBlock => parts.blocks = Some(tensor.clone()),
+                AdapterFactorRole::BoraA => parts.bora_a = Some(tensor.clone()),
+                AdapterFactorRole::BoraB => parts.bora_b = Some(tensor.clone()),
+                AdapterFactorRole::BoraScale => {
+                    parts.local_scale = Some(read_scalar(key, "bora_scale", tensor)?);
+                }
+                _ => report.skipped_keys += 1,
+            }
+        }
+    }
+    for (module, parts) in groups {
+        let eff_scale = scale * parts.local_scale.unwrap_or(1.0);
+        let op = match (parts.blocks, parts.bora_a, parts.bora_b) {
+            (Some(blocks), _, _) => OrderedFoldOp::Bora {
+                blocks,
+                scale: eff_scale,
+            },
+            (None, Some(bora_a), Some(bora_b)) => OrderedFoldOp::BoraLowRank {
+                bora_a,
+                bora_b,
+                scale: eff_scale,
+            },
+            _ => {
+                report.skipped_keys += 1;
+                continue;
+            }
+        };
+        let base_key = format!("{module}.weight");
+        fold_ordered_into(base, &base_key, &[op], report)?;
+    }
+    Ok(())
+}
+
+/// Policy-enforcing dense merge (`WGT-3`, `DEC-13`): inspects headers, resolves [`AdapterInstallPlan`]
+/// (refusing runtime scales on merge-only routes structurally), and executes LoRA, DoRA, and BoRA
+/// files in deterministic [`gen_core::OrderedAdapterFold`] order through [`CanonicalAdapterRouter`].
+pub fn merge_adapters_with_policy(
+    base: &mut HashMap<String, Tensor>,
+    surface: &AdapterSurface,
+    route_id: &str,
+    specs: &[AdapterSpec],
+    needs_runtime_scales: bool,
+) -> Result<(AdapterInstallPlan, MergeReport)> {
+    let plan = enforce_adapter_install_policy(surface, route_id, specs, needs_runtime_scales)?;
+    let mut report = MergeReport::default();
+    if plan.ordered_fold.steps.is_empty() {
+        return Ok((plan, report));
+    }
+
+    let logical_keys: Vec<&str> = base.keys().map(String::as_str).collect();
+    let canonical_surface = CanonicalAdapterSurface::from_logical_keys(
+        route_id,
+        surface
+            .routing
+            .as_ref()
+            .map_or("transformer", |r| r.target_component.as_str()),
+        logical_keys,
+        false,
+    );
+    let alias_table = surface
+        .routing
+        .as_ref()
+        .map(|r| r.alias_table.clone())
+        .unwrap_or_else(|| {
+            gen_core::adapter_routing::families::standard_dit_alias_table(
+                route_id,
+                &["lora_unet_", "lora_transformer_"],
+            )
+        });
+    let router = CanonicalAdapterRouter::new(canonical_surface, alias_table, true);
+
+    for step in &plan.ordered_fold.steps {
+        let spec = &specs[step.request_slot];
+        let af = read_adapter(&spec.path)?;
+        match step.weight_kind {
+            AdapterWeightKind::Dora => {
+                merge_dora_file(base, &af, step.scale, &router, &mut report)?;
+            }
+            AdapterWeightKind::Bora => {
+                merge_bora_file(base, &af, step.scale, &router, &mut report)?;
+            }
+            AdapterWeightKind::Lora => {
+                let mut triples: BTreeMap<
+                    String,
+                    (
+                        LoraTriple,
+                        Option<gen_core::AdapterRowSlice>,
+                        Option<gen_core::AdapterRowSlice>,
+                    ),
+                > = BTreeMap::new();
+                for (key, tensor) in &af.tensors {
+                    let Some((role, resolution)) = router.resolve_key(key) else {
+                        report.skipped_keys += 1;
+                        continue;
+                    };
+                    let AdapterResolution::Matched(targets) = resolution else {
+                        report.skipped_keys += 1;
+                        continue;
+                    };
+                    for target in targets {
+                        let entry = triples.entry(target.canonical_module).or_insert_with(|| {
+                            (LoraTriple::default(), target.up_slice, target.down_slice)
+                        });
+                        match role {
+                            AdapterFactorRole::Down => entry.0.down = Some(tensor.clone()),
+                            AdapterFactorRole::Up => entry.0.up = Some(tensor.clone()),
+                            AdapterFactorRole::Alpha => {
+                                entry.0.alpha = Some(read_scalar(key, "alpha", tensor)?);
+                            }
+                            _ => report.skipped_keys += 1,
+                        }
+                    }
+                }
+                for (module, (triple, up_slice, down_slice)) in triples {
+                    let (Some(down), Some(up)) = (triple.down, triple.up) else {
+                        report.skipped_keys += 1;
+                        continue;
+                    };
+                    let down = match &down_slice {
+                        Some(slice) => apply_adapter_row_slice(&down, slice)?,
+                        None => down,
+                    };
+                    let up = match &up_slice {
+                        Some(slice) => apply_adapter_row_slice(&up, slice)?,
+                        None => up,
+                    };
+                    let rank = down.dims()[0] as f32;
+                    let alpha = triple.alpha.unwrap_or(rank);
+                    let delta = reconstruct_lora_delta(&down, &up, alpha, rank, step.scale)?;
+                    merge_into(base, &format!("{module}.weight"), &delta, &mut report)?;
+                }
+            }
+            other => {
+                return Err(CandleError::Unsupported(format!(
+                    "{route_id}: merge_adapters_with_policy does not directly merge {other:?} in this path"
+                )));
+            }
+        }
+    }
+    Ok((plan, report))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1220,5 +1546,132 @@ mod tests {
 
         // (c) A non-existent path.
         assert!(has_diff_patch_keys(&dir.join("nope.safetensors")).is_err());
+    }
+
+    #[test]
+    fn merge_adapters_with_policy_executes_ordered_dora_bora_and_enforces_dec13() -> Result<()> {
+        use gen_core::{
+            adapter_routing::families, AdapterInstallPolicy, AdapterKind, CanonicalAdapterRouting,
+            InstallPolicySwitch,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = Device::Cpu;
+        let dora_path = tmp.path().join("dora_native.safetensors");
+        let dora_tensors = HashMap::from([
+            (
+                "diffusion_model.blocks.0.self_attn.q.lora_down.weight".to_string(),
+                t2(&[0.5, -0.25], 1, 2),
+            ),
+            (
+                "diffusion_model.blocks.0.self_attn.q.lora_up.weight".to_string(),
+                t2(&[0.5, 0.75], 2, 1),
+            ),
+            (
+                "diffusion_model.blocks.0.self_attn.q.lora_magnitude_vector".to_string(),
+                Tensor::from_vec(vec![3.0f32, 5.0], 2, &dev)?,
+            ),
+        ]);
+        cst::save(&dora_tensors, &dora_path)?;
+
+        let bora_path = tmp.path().join("bora_kohya.safetensors");
+        let bora_tensors = HashMap::from([(
+            "lora_unet_blocks_0_attn1_to_q.bora_block.weight".to_string(),
+            Tensor::from_vec(vec![0.0f32, -1.0, 1.0, 0.0], (1, 2, 2), &dev)?,
+        )]);
+        cst::save(&bora_tensors, &bora_path)?;
+
+        let make_base = || {
+            HashMap::from([(
+                "blocks.0.attn1.to_q.weight".to_string(),
+                t2(&[1.0, 2.0, 3.0, 4.0], 2, 2),
+            )])
+        };
+
+        let routing = CanonicalAdapterRouting::new(
+            "wan-candle",
+            "transformer",
+            families::wan_diffusers_alias_table(),
+            false,
+        );
+        let merge_only = AdapterSurface::lora_and_lokr(AdapterInstallPolicy::FusedMerge)
+            .with_routing(routing.clone());
+
+        // 1. Merge-only refuses per-phase pass_scales with DEC-13 Unsupported.
+        let phased = AdapterSpec::new(dora_path.clone(), 1.0, AdapterKind::Lora)
+            .with_pass_scales(vec![1.0, 0.5]);
+        let mut base_refused = make_base();
+        let err = merge_adapters_with_policy(
+            &mut base_refused,
+            &merge_only,
+            "wan2_2_ti2v_5b",
+            std::slice::from_ref(&phased),
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CandleError::Unsupported(_)), "got {err:?}");
+
+        // 2. Residual-capable route records explicit switch to ForwardResidual.
+        let mut sw_routing = routing;
+        sw_routing.supports_residual_switch = true;
+        let switchable = AdapterSurface::lora_and_lokr(AdapterInstallPolicy::FusedMerge)
+            .with_routing(sw_routing);
+        let plan_sw =
+            enforce_adapter_install_policy(&switchable, "wan2_2_ti2v_5b", &[phased], false)?;
+        assert_eq!(
+            plan_sw.effective_policy,
+            AdapterInstallPolicy::ForwardResidual
+        );
+        assert_eq!(
+            plan_sw.policy_switch,
+            InstallPolicySwitch::SwitchedToResidualForRuntimeScales
+        );
+
+        // 3. Ordered DoRA + BoRA dense fold: deterministic & non-commutative.
+        let s_dora = AdapterSpec::new(dora_path, 1.0, AdapterKind::Lora);
+        let s_bora = AdapterSpec::new(bora_path, 1.0, AdapterKind::Lora);
+
+        let mut base_ab = make_base();
+        let (plan_ab, rep_ab) = merge_adapters_with_policy(
+            &mut base_ab,
+            &merge_only,
+            "wan2_2_ti2v_5b",
+            &[s_dora.clone(), s_bora.clone()],
+            false,
+        )?;
+        assert_eq!(rep_ab.merged, 2);
+        assert!(plan_ab.ordered_fold.requires_strict_order);
+        assert_eq!(
+            plan_ab.policy_switch,
+            InstallPolicySwitch::PreservedRouteDefault
+        );
+
+        let mut base_ba = make_base();
+        let (plan_ba, rep_ba) = merge_adapters_with_policy(
+            &mut base_ba,
+            &merge_only,
+            "wan2_2_ti2v_5b",
+            &[s_bora, s_dora],
+            false,
+        )?;
+        assert_eq!(rep_ba.merged, 2);
+        assert!(plan_ba.ordered_fold.requires_strict_order);
+
+        let v_ab = base_ab["blocks.0.attn1.to_q.weight"]
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let v_ba = base_ba["blocks.0.attn1.to_q.weight"]
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let max_diff = v_ab
+            .iter()
+            .zip(v_ba.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff > 0.5,
+            "ordered DoRA+BoRA fold must be non-commutative on Candle, max_diff={max_diff}"
+        );
+        Ok(())
     }
 }

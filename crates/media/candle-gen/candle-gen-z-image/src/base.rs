@@ -404,7 +404,13 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
             },
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::FusedMerge,
-            ),
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "z-image-base-candle",
+                "transformer",
+                gen_core::adapter_routing::families::z_image_alias_table(),
+                true,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(

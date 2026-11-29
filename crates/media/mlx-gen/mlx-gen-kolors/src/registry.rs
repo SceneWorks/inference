@@ -128,7 +128,14 @@ pub fn route() -> RouteRecord {
                 components: vec!["pid_decoder"],
                 max_temporal_upsample_rounds: 0,
             },
-            adapters: AdapterSurface::lora_and_lokr(AdapterInstallPolicy::FusedMerge),
+            adapters: AdapterSurface::lora_and_lokr(AdapterInstallPolicy::FusedMerge).with_routing(
+                mlx_gen::gen_core::CanonicalAdapterRouting::new(
+                    "kolors-mlx",
+                    "unet",
+                    mlx_gen::gen_core::adapter_routing::families::sdxl_alias_table(),
+                    false,
+                ),
+            ),
             residency: ResidencySurface {
                 lifetime_graph: vec![
                     ResidencyPhaseNode::new(

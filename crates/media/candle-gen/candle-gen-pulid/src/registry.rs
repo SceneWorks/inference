@@ -67,7 +67,13 @@ pub(crate) fn route_pulid_flux() -> RouteRecord {
             },
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::ForwardResidual,
-            ),
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "pulid-candle",
+                "transformer",
+                gen_core::adapter_routing::families::flux1_canonical_alias_table(),
+                true,
+            )),
             output: gen_core::OutputSurface {
                 preview: gen_core::PreviewSupport::LatentProjection,
                 ..Default::default()

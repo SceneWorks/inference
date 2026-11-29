@@ -63,7 +63,13 @@ pub fn route() -> RouteRecord {
                 components: vec!["ltx_spatial_upsampler"],
                 max_temporal_upsample_rounds: 0,
             },
-            adapters: AdapterSurface::lora_and_lokr(AdapterInstallPolicy::ForwardResidual),
+            adapters: AdapterSurface::lora_and_lokr(AdapterInstallPolicy::ForwardResidual)
+                .with_routing(mlx_gen::gen_core::CanonicalAdapterRouting::new(
+                    "ltx23-mlx",
+                    "transformer",
+                    mlx_gen::gen_core::adapter_routing::families::ltx23_mlx_alias_table(),
+                    true,
+                )),
             residency: ResidencySurface {
                 lifetime_graph: vec![
                     ResidencyPhaseNode::new(
@@ -158,11 +164,13 @@ pub fn route_25() -> RouteRecord {
     out.structure.upsamplers.components = vec!["ltx_spatial_upsampler", "ltx_temporal_upsampler"];
     out.structure.upsamplers.max_temporal_upsample_rounds =
         gen_core_ltx::ltx_dfr::MAX_TEMPORAL_UPSAMPLE_ROUNDS;
-    out.structure.adapters = AdapterSurface {
-        supports_lora: true,
-        supports_lokr: false,
-        install_policy: AdapterInstallPolicy::ForwardResidual,
-    };
+    out.structure.adapters = AdapterSurface::lora_only(AdapterInstallPolicy::ForwardResidual)
+        .with_routing(mlx_gen::gen_core::CanonicalAdapterRouting::new(
+            "ltx25-mlx",
+            "transformer",
+            mlx_gen::gen_core::adapter_routing::families::ltx25_mlx_alias_table(),
+            true,
+        ));
     out.structure.residency.lifetime_graph[0].components =
         vec!["gemma4_text_encoder", "ltx_connector"];
     out.structure.video = VideoSurface {

@@ -56,13 +56,20 @@ use mlx_rs::ops::add;
 use mlx_rs::{Array, Dtype};
 
 use super::{
-    build_lokr_factors, reconstruct_loha_delta, reconstruct_lokr_delta,
-    reconstruct_lokr_delta_scaled, AdaptableHost, Adapter, DiffPatchPart, LokrFactors,
+    apply_adapter_row_slice, build_lokr_factors, reconstruct_loha_delta, reconstruct_lokr_delta,
+    reconstruct_lokr_delta_scaled, AdaptableHost, Adapter, CanonicalAdapterRouter,
+    CanonicalAdapterSurface, DiffPatchPart, LokrFactors, OrderedFoldOp, DEFAULT_DORA_EPS,
 };
 use crate::runtime::{AdapterKind, AdapterSpec};
 use crate::weights::Weights;
 use crate::{Error, Result};
+use gen_core::adapter_routing::{
+    classify_adapter_weight_kind, resolve_adapter_install_policy, AdapterAliasRule,
+    AdapterAliasTable, AdapterFactorRole, AdapterInstallPlan, AdapterInstallRequest,
+    AdapterResolution, AdapterWeightKind,
+};
 use gen_core::phase::PhaseAdapterScale;
+use gen_core::route::AdapterSurface;
 
 // The format predicates, factor-suffix tables, rank/alpha parsing, and key-alias resolution are
 // backend-neutral string/metadata logic and live in gen-core (sc-3722); this module supplies the
@@ -795,6 +802,352 @@ fn validate_strict_report(
         .into());
     }
     Ok(())
+}
+
+/// Expand pure-data [`AdapterAliasTable`] BFL/ComfyUI rules into concrete [`BflTarget`] entries
+/// for a host with known block counts (`WGT-3`), replacing hand-written per-block BFL target loops
+/// in family crates such as FLUX.1 and FLUX.2.
+pub fn bfl_targets_from_alias_table(
+    table: &AdapterAliasTable,
+    block_counts: &[(&str, usize)],
+    dotted_block_prefixes: &[&str],
+    dotted_global_prefixes: &[&str],
+    include_peft_ab_spellings: bool,
+) -> Vec<BflTarget> {
+    let mut grouped: BTreeMap<String, BflTarget> = BTreeMap::new();
+    let push_spellings = |target: &mut BflTarget, stem: &str, is_kohya: bool| {
+        let push_unique = |vec: &mut Vec<String>, key: String| {
+            if !vec.contains(&key) {
+                vec.push(key);
+            }
+        };
+        push_unique(&mut target.up_keys, format!("{stem}.lora_up.weight"));
+        push_unique(&mut target.down_keys, format!("{stem}.lora_down.weight"));
+        if include_peft_ab_spellings && !is_kohya {
+            push_unique(&mut target.up_keys, format!("{stem}.lora_B.weight"));
+            push_unique(&mut target.down_keys, format!("{stem}.lora_A.weight"));
+        }
+        push_unique(&mut target.alpha_keys, format!("{stem}.alpha"));
+    };
+
+    for rule in &table.rules {
+        match rule {
+            AdapterAliasRule::ReplaceExact { from, to } => {
+                if from.starts_with("lora_unet_") {
+                    continue;
+                }
+                for &prefix in dotted_global_prefixes {
+                    let entry = grouped.entry(to.clone()).or_insert_with(|| BflTarget {
+                        target_path: to.clone(),
+                        up_keys: Vec::new(),
+                        down_keys: Vec::new(),
+                        alpha_keys: Vec::new(),
+                        up_slice: None,
+                        down_slice: None,
+                    });
+                    push_spellings(entry, &format!("{prefix}{from}"), false);
+                }
+            }
+            AdapterAliasRule::IndexedBlockAlias {
+                source_template,
+                outputs,
+            } => {
+                let is_kohya = source_template.starts_with("lora_unet_");
+                let Some((_, count)) = block_counts
+                    .iter()
+                    .find(|(prefix, _)| source_template.contains(prefix))
+                else {
+                    continue;
+                };
+                for idx in 0..*count {
+                    let idx_str = idx.to_string();
+                    let raw_stem = source_template.replace("{i}", &idx_str);
+                    for out in outputs {
+                        let target_path = out.target_module.replace("{i}", &idx_str);
+                        let up_slice = out
+                            .up_slice
+                            .as_ref()
+                            .and_then(|s| super::LoraRowSlice::from_canonical(s).ok());
+                        let down_slice = out
+                            .down_slice
+                            .as_ref()
+                            .and_then(|s| super::LoraRowSlice::from_canonical(s).ok());
+                        let entry =
+                            grouped
+                                .entry(target_path.clone())
+                                .or_insert_with(|| BflTarget {
+                                    target_path,
+                                    up_keys: Vec::new(),
+                                    down_keys: Vec::new(),
+                                    alpha_keys: Vec::new(),
+                                    up_slice,
+                                    down_slice,
+                                });
+                        if is_kohya {
+                            push_spellings(entry, &raw_stem, true);
+                        } else {
+                            for &prefix in dotted_block_prefixes {
+                                push_spellings(entry, &format!("{prefix}{raw_stem}"), false);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    grouped.into_values().collect()
+}
+
+/// Fold a **DoRA** adapter file into dense [`AdaptableLinear`] targets resolved via
+/// [`CanonicalAdapterRouter`] (`WGT-3`). Non-commutative: preserves exact call order.
+pub fn apply_dora_weights(
+    host: &mut impl AdaptableHost,
+    w: &Weights,
+    scale: f32,
+    router: &CanonicalAdapterRouter,
+) -> Result<ApplyReport> {
+    #[derive(Default)]
+    struct DoraParts {
+        down: Option<Array>,
+        up: Option<Array>,
+        magnitude: Option<Array>,
+        alpha: Option<f32>,
+    }
+    let mut groups: BTreeMap<String, DoraParts> = BTreeMap::new();
+    let mut report = ApplyReport::default();
+
+    for key in w.keys().map(str::to_string).collect::<Vec<_>>() {
+        let Some((role, resolution)) = router.resolve_key(&key) else {
+            continue;
+        };
+        let targets = match resolution {
+            AdapterResolution::Foreign => continue,
+            AdapterResolution::Unmatched => {
+                report.unmatched_paths.push(key);
+                continue;
+            }
+            AdapterResolution::Matched(t) => t,
+        };
+        let tensor = w.require(&key)?;
+        for target in targets {
+            let parts = groups.entry(target.canonical_module).or_default();
+            match role {
+                AdapterFactorRole::Down => {
+                    parts.down = Some(match &target.down_slice {
+                        Some(slice) => apply_adapter_row_slice(tensor, slice)?,
+                        None => tensor.clone(),
+                    });
+                }
+                AdapterFactorRole::Up => {
+                    parts.up = Some(match &target.up_slice {
+                        Some(slice) => apply_adapter_row_slice(tensor, slice)?,
+                        None => tensor.clone(),
+                    });
+                }
+                AdapterFactorRole::DoraMagnitude => {
+                    parts.magnitude = Some(match &target.up_slice {
+                        Some(slice) => apply_adapter_row_slice(tensor, slice)?,
+                        None => tensor.clone(),
+                    });
+                }
+                AdapterFactorRole::Alpha => {
+                    if let Some(a) = scalar_alpha(tensor)? {
+                        parts.alpha = Some(match target.alpha_divisor {
+                            Some(div) if div > 0 => a / div as f32,
+                            _ => a,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for (path, parts) in groups {
+        let (Some(down), Some(up), Some(magnitude)) = (parts.down, parts.up, parts.magnitude)
+        else {
+            report.unmatched_paths.push(path);
+            continue;
+        };
+        let rank = down.shape().first().copied().unwrap_or(0) as f32;
+        let alpha = parts.alpha.unwrap_or(rank);
+        let segs: Vec<&str> = path.split('.').collect();
+        let Some(linear) = host.adaptable_mut(&segs) else {
+            report.unmatched_paths.push(path);
+            continue;
+        };
+        linear.fold_dense_ordered(&[OrderedFoldOp::Dora {
+            down,
+            up,
+            magnitude,
+            alpha,
+            scale,
+            eps: DEFAULT_DORA_EPS,
+        }])?;
+        report.applied += 1;
+    }
+    Ok(report)
+}
+
+/// Fold a **BoRA** adapter file into dense [`AdaptableLinear`] targets resolved via
+/// [`CanonicalAdapterRouter`] (`WGT-3`). Non-commutative: preserves exact call order.
+pub fn apply_bora_weights(
+    host: &mut impl AdaptableHost,
+    w: &Weights,
+    scale: f32,
+    router: &CanonicalAdapterRouter,
+) -> Result<ApplyReport> {
+    #[derive(Default)]
+    struct BoraParts {
+        blocks: Option<Array>,
+        bora_a: Option<Array>,
+        bora_b: Option<Array>,
+        local_scale: Option<f32>,
+    }
+    let mut groups: BTreeMap<String, BoraParts> = BTreeMap::new();
+    let mut report = ApplyReport::default();
+
+    for key in w.keys().map(str::to_string).collect::<Vec<_>>() {
+        let Some((role, resolution)) = router.resolve_key(&key) else {
+            continue;
+        };
+        let targets = match resolution {
+            AdapterResolution::Foreign => continue,
+            AdapterResolution::Unmatched => {
+                report.unmatched_paths.push(key);
+                continue;
+            }
+            AdapterResolution::Matched(t) => t,
+        };
+        let tensor = w.require(&key)?;
+        for target in targets {
+            let parts = groups.entry(target.canonical_module).or_default();
+            match role {
+                AdapterFactorRole::BoraBlock => parts.blocks = Some(tensor.clone()),
+                AdapterFactorRole::BoraA => parts.bora_a = Some(tensor.clone()),
+                AdapterFactorRole::BoraB => parts.bora_b = Some(tensor.clone()),
+                AdapterFactorRole::BoraScale => {
+                    parts.local_scale = scalar_alpha(tensor)?;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for (path, parts) in groups {
+        let eff_scale = scale * parts.local_scale.unwrap_or(1.0);
+        let op = match (parts.blocks, parts.bora_a, parts.bora_b) {
+            (Some(blocks), _, _) => OrderedFoldOp::Bora {
+                blocks,
+                scale: eff_scale,
+            },
+            (None, Some(bora_a), Some(bora_b)) => OrderedFoldOp::BoraLowRank {
+                bora_a,
+                bora_b,
+                scale: eff_scale,
+            },
+            _ => {
+                report.unmatched_paths.push(path);
+                continue;
+            }
+        };
+        let segs: Vec<&str> = path.split('.').collect();
+        let Some(linear) = host.adaptable_mut(&segs) else {
+            report.unmatched_paths.push(path);
+            continue;
+        };
+        linear.fold_dense_ordered(&[op])?;
+        report.applied += 1;
+    }
+    Ok(report)
+}
+
+/// Inspect headers of `specs`, enforce [`AdapterSurface`] install policy via
+/// [`resolve_adapter_install_policy`] (`WGT-3`, `DEC-13`), and apply adapters in deterministic
+/// [`gen_core::OrderedAdapterFold`] order (routing `DoRA` / `BoRA` through ordered dense folds and
+/// `LoRA` / `LoKr` / `LoHa` / `DiffPatch` through the shared MLX loader).
+pub fn apply_adapters_with_policy(
+    host: &mut impl AdaptableHost,
+    surface: &AdapterSurface,
+    route_id: &str,
+    specs: &[AdapterSpec],
+    needs_runtime_scales: bool,
+) -> Result<(AdapterInstallPlan, ApplyReport)> {
+    let mut detected_kinds = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let headers = wmeta::safetensors_path_tensor_headers(&spec.path)?;
+        let meta = wmeta::safetensors_file_metadata(&spec.path)?;
+        let kind = classify_adapter_weight_kind(
+            headers.iter().map(|h| h.name.as_str()),
+            Some(&meta),
+            spec.kind,
+        );
+        detected_kinds.push(kind);
+    }
+
+    let request =
+        AdapterInstallRequest::from_specs(route_id, specs, &detected_kinds, needs_runtime_scales);
+    let plan = resolve_adapter_install_policy(surface, &request)
+        .map_err(|err| Error::from(gen_core::Error::from(err)))?;
+
+    let mut combined = ApplyReport::default();
+    if plan.ordered_fold.steps.is_empty() {
+        return Ok((plan, combined));
+    }
+
+    let host_surface = CanonicalAdapterSurface::from_module_paths(
+        route_id,
+        surface
+            .routing
+            .as_ref()
+            .map_or("transformer", |r| r.target_component.as_str()),
+        host.adaptable_paths(),
+        false,
+    );
+    let alias_table = surface
+        .routing
+        .as_ref()
+        .map(|r| r.alias_table.clone())
+        .unwrap_or_else(|| {
+            gen_core::adapter_routing::families::standard_dit_alias_table(
+                route_id,
+                &["lora_unet_", "lora_transformer_"],
+            )
+        });
+    let router = CanonicalAdapterRouter::new(host_surface, alias_table, false);
+    let mut tables = HostTables::default();
+
+    for step in &plan.ordered_fold.steps {
+        let spec = &specs[step.request_slot];
+        crate::ios_quantum::before_load(ADAPTER_LOAD_QUANTUM, std::slice::from_ref(&spec.path))?;
+        let w = Weights::from_file(&spec.path)?;
+        let report = match step.weight_kind {
+            AdapterWeightKind::Dora => apply_dora_weights(host, &w, step.scale, &router)?,
+            AdapterWeightKind::Bora => apply_bora_weights(host, &w, step.scale, &router)?,
+            AdapterWeightKind::DiffPatch => {
+                let diff = fold_diff_patch_adapters(host, std::slice::from_ref(spec))?;
+                ApplyReport {
+                    applied: diff.folded + diff.disabled,
+                    unmatched_paths: diff.unmatched,
+                    diff_patch_unapplied: diff.skipped,
+                }
+            }
+            AdapterWeightKind::Lora | AdapterWeightKind::Lokr | AdapterWeightKind::Loha => {
+                apply_loaded_adapter(host, &mut tables, &w, spec, step.scale)?
+            }
+        };
+        w.materialize_accessed()?;
+        combined.applied += report.applied;
+        combined.unmatched_paths.extend(report.unmatched_paths);
+        combined
+            .diff_patch_unapplied
+            .extend(report.diff_patch_unapplied);
+    }
+
+    validate_strict_report(specs.len(), route_id, 0, &combined)?;
+    Ok((plan, combined))
 }
 
 #[cfg(test)]

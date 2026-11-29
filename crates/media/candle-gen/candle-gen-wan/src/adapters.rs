@@ -73,132 +73,50 @@ pub fn requires_additive(
     )
 }
 
-/// LoRA-key namespace prefixes a Wan adapter may carry, longest-first so the more specific peft form
-/// wins. The candle trainer writes bare keys (matched by the trailing `""`).
-const LORA_PREFIXES: [&str; 5] = [
-    "base_model.model.diffusion_model.",
-    "base_model.model.",
-    "diffusion_model.",
-    "transformer.",
-    "",
-];
-/// kohya / sd-scripts community LoRA key prefix (the flattened-module form).
-const KOHYA_PREFIX: &str = "lora_unet_";
-
-/// LoKr per-module factor suffixes, longest-first so `.lokr_w1_a` wins over `.lokr_w1`.
-const LOKR_SUFFIXES: [&str; 6] = [
-    ".lokr_w1_a",
-    ".lokr_w1_b",
-    ".lokr_w1",
-    ".lokr_w2_a",
-    ".lokr_w2_b",
-    ".lokr_w2",
-];
-
-/// Strip the longest matching [`LORA_PREFIXES`] namespace from a dotted key (or return it unchanged for
-/// a bare key).
-fn strip_lora_prefix(key: &str) -> &str {
-    for p in LORA_PREFIXES {
-        if let Some(rem) = key.strip_prefix(p) {
-            return rem;
-        }
-    }
-    key
-}
-
-/// Translate a **native-Wan** LoRA module path into the crate's **diffusers** key namespace (sc-10026).
-/// Community / distill Wan LoRAs — notably the mandatory lightx2v **Lightning** distill — are keyed on
-/// the native `WanModel` submodule names (`self_attn`/`cross_attn`, bare `q`/`k`/`v`/`o`, the FFN
-/// `Sequential` indices `ffn.0`/`ffn.2`), but the candle [`WanTransformer`](crate::transformer) is a port
-/// of the diffusers `WanTransformer3DModel` (`attn1`/`attn2`, `to_q`/`to_k`/`to_v`/`to_out.0`,
-/// `ffn.net.0.proj`/`ffn.net.2`). Without this rename a native-keyed LoRA resolves to a path no
-/// projection carries → the additive install matches nothing (the mlx Wan path needs no translation — it
-/// *is* native-keyed). A path already in the diffusers namespace passes through unchanged: none of the
-/// native tokens (`self_attn`/`cross_attn`/trailing bare `q/k/v/o`/`ffn.0`/`ffn.2`) appear in a diffusers
-/// key (its attention leaf is `to_q`…`to_out.0`, never a bare `q`).
-fn translate_wan_native_key(path: &str) -> String {
-    let mut p = path
-        .replace(".self_attn.", ".attn1.")
-        .replace(".cross_attn.", ".attn2.");
-    // Native FFN `Sequential` indices → the diffusers `FeedForward` submodule names.
-    if let Some(base) = p.strip_suffix(".ffn.0") {
-        p = format!("{base}.ffn.net.0.proj");
-    } else if let Some(base) = p.strip_suffix(".ffn.2") {
-        p = format!("{base}.ffn.net.2");
-    }
-    // Native bare attention projection names → diffusers `to_*`, matching only the trailing segment. A
-    // diffusers key's attention leaf is `to_q`/`to_k`/`to_v` or `to_out`.`0` — none ends in a bare
-    // `.q`/`.k`/`.v`/`.o`, so this can never double-map an already-diffusers key.
-    for (native, diff) in [
-        (".q", ".to_q"),
-        (".k", ".to_k"),
-        (".v", ".to_v"),
-        (".o", ".to_out.0"),
-    ] {
-        if let Some(base) = p.strip_suffix(native) {
-            p = format!("{base}{diff}");
-            break;
-        }
-    }
-    p
-}
-
-/// Map one LoRA key to `(diffusers_dotted_path, role)`, or `None` if outside the DiT merge surface.
-/// kohya (`lora_unet_<flat>…`) resolves the flattened stem via `table`; the dotted forms (bare or
-/// namespaced) resolve directly, with a native-Wan → diffusers submodule rename
-/// ([`translate_wan_native_key`]) so the lightx2v Lightning distill (native-keyed) lands on the
-/// diffusers projections.
+/// Map one LoRA key to `(diffusers_dotted_path, role)` via `gen_core::adapter_routing::families::wan_diffusers_alias_table` (`WGT-3`).
 fn classify_lora_key(key: &str, table: &BTreeMap<String, String>) -> Option<(String, Role)> {
-    // A bundled text-encoder adapter (`lora_te*` / `…text_encoder.…`) is never a DiT target — reject it
-    // up front so the permissive dotted branch below (which accepts a bare path) can't mis-route it.
-    if key.starts_with("lora_te") || key.contains("text_encoder") {
-        return None;
-    }
-    if let Some(rem) = key.strip_prefix(KOHYA_PREFIX) {
-        for (suf, role) in [
-            (".lora_down.weight", Role::Down),
-            (".lora_up.weight", Role::Up),
-            (".alpha", Role::Alpha),
-        ] {
-            if let Some(stem) = rem.strip_suffix(suf) {
-                return table.get(stem).map(|d| (d.clone(), role));
-            }
+    use candle_gen::gen_core::adapter_routing::{
+        families, split_adapter_key, AdapterFactorRole, AdapterResolution,
+    };
+    let (stem, factor_role) = split_adapter_key(key)?;
+    let role = match factor_role {
+        AdapterFactorRole::Down => Role::Down,
+        AdapterFactorRole::Up => Role::Up,
+        AdapterFactorRole::Alpha => Role::Alpha,
+        _ => return None,
+    };
+    let alias_table = families::wan_diffusers_alias_table();
+    match alias_table.resolve_stem(stem, table) {
+        AdapterResolution::Matched(mut targets) if targets.len() == 1 => {
+            Some((targets.pop()?.canonical_module, role))
         }
-        return None;
+        _ => None,
     }
-    let rem = strip_lora_prefix(key);
-    for (suf, role) in [
-        (".lora_A.default.weight", Role::Down),
-        (".lora_B.default.weight", Role::Up),
-        (".lora_A.weight", Role::Down),
-        (".lora_B.weight", Role::Up),
-        (".lora_down.weight", Role::Down),
-        (".lora_up.weight", Role::Up),
-        (".alpha", Role::Alpha),
-    ] {
-        if let Some(path) = rem.strip_suffix(suf) {
-            return Some((translate_wan_native_key(path), role));
-        }
-    }
-    None
 }
 
-/// Map one LoKr factor key to `(diffusers_dotted_path, factor_name)`, or `None` if out of surface.
+/// Map one LoKr factor key to `(diffusers_dotted_path, factor_name)` via
+/// `gen_core::adapter_routing::families::wan_diffusers_alias_table` (`WGT-3`).
 fn classify_lokr_key(
     key: &str,
     table: &BTreeMap<String, String>,
 ) -> Option<(String, &'static str)> {
-    for suf in LOKR_SUFFIXES {
-        if let Some(stem) = key.strip_suffix(suf) {
-            let factor = &suf[1..];
-            return if let Some(flat) = stem.strip_prefix(KOHYA_PREFIX) {
-                table.get(flat).map(|d| (d.clone(), factor))
-            } else {
-                Some((translate_wan_native_key(strip_lora_prefix(stem)), factor))
-            };
-        }
+    use candle_gen::gen_core::adapter_routing::{
+        families, split_adapter_key, AdapterFactorRole, AdapterResolution,
+    };
+    let (stem, factor_role) = split_adapter_key(key)?;
+    let AdapterFactorRole::LokrFactor(factor) = factor_role else {
+        return None;
+    };
+    if factor == "lokr_t2" {
+        return None;
     }
-    None
+    let alias_table = families::wan_diffusers_alias_table();
+    match alias_table.resolve_stem(stem, table) {
+        AdapterResolution::Matched(mut targets) if targets.len() == 1 => {
+            Some((targets.pop()?.canonical_module, factor))
+        }
+        _ => None,
+    }
 }
 
 /// Merge one LoRA file into `base` at `scale`: classify every key, fold complete `(down, up)` pairs

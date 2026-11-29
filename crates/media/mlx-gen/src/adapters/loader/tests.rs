@@ -3578,3 +3578,165 @@ fn strict_with_diff_patch_reports_every_unapplied_delta_on_the_report() {
         "a fully-applied file must report nothing unapplied: {clean_report:?}"
     );
 }
+
+#[test]
+fn apply_adapters_with_policy_executes_ordered_dora_bora_and_enforces_dec13() {
+    use gen_core::{
+        adapter_routing::families, AdapterInstallPolicy, CanonicalAdapterRouting,
+        InstallPolicySwitch,
+    };
+
+    struct DenseHost {
+        q: AdaptableLinear,
+    }
+    impl DenseHost {
+        fn new() -> Self {
+            Self {
+                q: AdaptableLinear::dense(
+                    Array::from_slice(&[1.0f32, 2.0, 3.0, 4.0], &[2, 2]),
+                    None,
+                ),
+            }
+        }
+        fn weight_vals(&self) -> Vec<f32> {
+            let super::super::LinearBase::Dense(l) = &self.q.base else {
+                panic!("expected dense base");
+            };
+            mlx_rs::transforms::eval([&l.weight.value]).unwrap();
+            l.weight.value.as_slice::<f32>().to_vec()
+        }
+    }
+    impl AdaptableHost for DenseHost {
+        fn adaptable_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableLinear> {
+            match path {
+                ["blocks", "0", "attn1", "to_q"] => Some(&mut self.q),
+                _ => None,
+            }
+        }
+        fn adaptable_paths(&self) -> Vec<String> {
+            vec!["blocks.0.attn1.to_q".into()]
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    // DoRA fixture using Wan native alias (`diffusion_model.blocks.0.self_attn.q`)!
+    let dora_path = save_one(
+        &tmp,
+        "dora_native.safetensors",
+        vec![
+            (
+                "diffusion_model.blocks.0.self_attn.q.lora_down.weight",
+                &Array::from_slice(&[0.5f32, -0.25], &[1, 2]),
+            ),
+            (
+                "diffusion_model.blocks.0.self_attn.q.lora_up.weight",
+                &Array::from_slice(&[0.5f32, 0.75], &[2, 1]),
+            ),
+            (
+                "diffusion_model.blocks.0.self_attn.q.lora_magnitude_vector",
+                &Array::from_slice(&[3.0f32, 5.0], &[2]),
+            ),
+        ],
+    );
+    // BoRA fixture using Kohya flattened key (`lora_unet_blocks_0_attn1_to_q`)!
+    let bora_path = save_one(
+        &tmp,
+        "bora_kohya.safetensors",
+        vec![(
+            "lora_unet_blocks_0_attn1_to_q.bora_block.weight",
+            &Array::from_slice(&[0.0f32, -1.0, 1.0, 0.0], &[1, 2, 2]),
+        )],
+    );
+
+    let routing = CanonicalAdapterRouting::new(
+        "wan-test",
+        "transformer",
+        families::wan_diffusers_alias_table(),
+        false,
+    );
+    let merge_only = AdapterSurface::lora_and_lokr(AdapterInstallPolicy::FusedMerge)
+        .with_routing(routing.clone());
+
+    // 1. Merge-only route refuses per-phase pass_scales structurally (DEC-13).
+    let phased = AdapterSpec::new(dora_path.clone(), 1.0, AdapterKind::Lora)
+        .with_pass_scales(vec![1.0, 0.5]);
+    let mut h_refused = DenseHost::new();
+    let err = apply_adapters_with_policy(
+        &mut h_refused,
+        &merge_only,
+        "wan2_2_ti2v_5b",
+        std::slice::from_ref(&phased),
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Unsupported(_)),
+        "expected DEC-13 Unsupported, got {err:?}"
+    );
+
+    // 2. Residual-capable route records explicit switch when pass_scales is active.
+    let mut switch_routing = routing.clone();
+    switch_routing.supports_residual_switch = true;
+    let switchable = AdapterSurface::lora_and_lokr(AdapterInstallPolicy::FusedMerge)
+        .with_routing(switch_routing);
+    let mut h_switch = DenseHost::new();
+    let (plan_sw, _) = apply_adapters_with_policy(
+        &mut h_switch,
+        &switchable,
+        "wan2_2_ti2v_5b",
+        &[phased],
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        plan_sw.effective_policy,
+        AdapterInstallPolicy::ForwardResidual
+    );
+    assert_eq!(
+        plan_sw.policy_switch,
+        InstallPolicySwitch::SwitchedToResidualForRuntimeScales
+    );
+
+    // 3. Ordered DoRA + BoRA fold: deterministic and non-commutative ([DoRA, BoRA] != [BoRA, DoRA])!
+    let s_dora = AdapterSpec::new(dora_path, 1.0, AdapterKind::Lora);
+    let s_bora = AdapterSpec::new(bora_path, 1.0, AdapterKind::Lora);
+
+    let mut h_ab = DenseHost::new();
+    let (plan_ab, rep_ab) = apply_adapters_with_policy(
+        &mut h_ab,
+        &merge_only,
+        "wan2_2_ti2v_5b",
+        &[s_dora.clone(), s_bora.clone()],
+        false,
+    )
+    .unwrap();
+    assert_eq!(rep_ab.applied, 2);
+    assert!(plan_ab.ordered_fold.requires_strict_order);
+    assert_eq!(
+        plan_ab.policy_switch,
+        InstallPolicySwitch::PreservedRouteDefault
+    );
+
+    let mut h_ba = DenseHost::new();
+    let (plan_ba, rep_ba) = apply_adapters_with_policy(
+        &mut h_ba,
+        &merge_only,
+        "wan2_2_ti2v_5b",
+        &[s_bora, s_dora],
+        false,
+    )
+    .unwrap();
+    assert_eq!(rep_ba.applied, 2);
+    assert!(plan_ba.ordered_fold.requires_strict_order);
+
+    let max_diff = h_ab
+        .weight_vals()
+        .iter()
+        .zip(h_ba.weight_vals().iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff > 0.5,
+        "ordered DoRA+BoRA fold must be non-commutative on MLX host, max_diff={max_diff}"
+    );
+}

@@ -701,4 +701,65 @@ mod tests {
             );
         }
     }
+
+    /// SW-6994 (`WGT-3`, `REG-1`, `XL-3`): every adapter-capable iOS route attaches valid
+    /// [`CanonicalAdapterRouting`] metadata and enforces the route install policy without
+    /// pulling video/training/CUDA into the iOS feature graph.
+    #[test]
+    fn sw6994_every_adapter_capable_ios_route_carries_valid_canonical_adapter_routing() {
+        use mlx_gen::gen_core::{
+            resolve_adapter_install_policy, AdapterInstallRequest, AdapterKind, AdapterSpec,
+            AdapterWeightKind, InstallPolicySwitch,
+        };
+
+        let registry = super::provider_registry().expect("iOS media catalog builds");
+        let default_specs = [AdapterSpec::new(
+            "style.safetensors".into(),
+            1.0,
+            AdapterKind::Lora,
+        )];
+        let mut adapter_routes = 0usize;
+        for route in registry.route_records() {
+            let adapters = &route.structure.adapters;
+            if adapters.supports_lora || adapters.supports_lokr {
+                let routing = adapters.routing.as_ref().unwrap_or_else(|| {
+                    panic!(
+                        "SW-6994: adapter-capable iOS route `{}` is missing canonical adapter routing",
+                        route.route_id
+                    )
+                });
+                routing.validate().unwrap_or_else(|err| {
+                    panic!(
+                        "SW-6994: iOS route `{}` routing `{}` invalid: {err}",
+                        route.route_id, routing.routing_id
+                    )
+                });
+                let plan = resolve_adapter_install_policy(
+                    adapters,
+                    &AdapterInstallRequest::from_specs(
+                        route.route_id,
+                        &default_specs,
+                        &[AdapterWeightKind::Lora],
+                        false,
+                    ),
+                )
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "SW-6994: iOS route `{}` policy resolution failed: {err}",
+                        route.route_id
+                    )
+                });
+                assert_eq!(plan.effective_policy, adapters.install_policy);
+                assert_eq!(
+                    plan.policy_switch,
+                    InstallPolicySwitch::PreservedRouteDefault
+                );
+                adapter_routes += 1;
+            }
+        }
+        assert!(
+            adapter_routes >= 4,
+            "expected at least 4 adapter-capable iOS routes, found {adapter_routes}"
+        );
+    }
 }

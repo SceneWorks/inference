@@ -155,7 +155,7 @@ pub fn route_record_conformance_errors(record: &RouteRecord) -> Vec<String> {
         }
     }
 
-    // 4. Adapter surface & install policy consistency.
+    // 4. Adapter surface & install policy consistency (`REG-1`, `WGT-3`).
     let has_adapter_surface = s.adapters.supports_lora || s.adapters.supports_lokr;
     if has_adapter_surface && s.adapters.install_policy == AdapterInstallPolicy::Unsupported {
         errs.push(format!(
@@ -167,6 +167,36 @@ pub fn route_record_conformance_errors(record: &RouteRecord) -> Vec<String> {
             "{ctx}: declares adapter install_policy {:?} while neither LoRA nor LoKr is supported",
             s.adapters.install_policy
         ));
+    }
+    if let Some(routing) = &s.adapters.routing {
+        if !has_adapter_surface {
+            errs.push(format!(
+                "{ctx}: declares adapters.routing '{}' while neither LoRA nor LoKr is supported",
+                routing.routing_id
+            ));
+        }
+        if let Err(err) = routing.validate() {
+            errs.push(format!("{ctx}: adapters.routing invalid: {err}"));
+        }
+        if s.adapters.install_policy == AdapterInstallPolicy::Unsupported
+            && routing.supports_residual_switch
+        {
+            errs.push(format!(
+                "{ctx}: adapters.routing declares supports_residual_switch on an Unsupported route"
+            ));
+        }
+        if s.adapters.install_policy != AdapterInstallPolicy::BaseDenoiserOnly
+            && !s.weight_plan.requires_identity_overlay
+        {
+            if let Some(plan) = &s.weight_plan.plan {
+                if plan.component(&routing.target_component).is_none() {
+                    errs.push(format!(
+                        "{ctx}: adapters.routing target_component '{}' is not declared in weight_plan.plan '{}'",
+                        routing.target_component, plan.plan_id
+                    ));
+                }
+            }
+        }
     }
 
     // 5. Preview policy consistency.

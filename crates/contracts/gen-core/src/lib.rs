@@ -36,6 +36,7 @@ const _: fn() = || {
     let _: std::result::Result<(), ()> = __observe_input_success!(Ok(()), |_| {});
 };
 
+pub mod adapter_routing;
 pub mod approximation;
 pub mod attention;
 pub mod attention_budget;
@@ -167,6 +168,15 @@ pub mod w4a8_int8;
 pub mod weight_plan;
 pub mod weightsmeta;
 
+pub use adapter_routing::{
+    classify_adapter_weight_kind, classify_adapter_weight_kinds, keys_contain_bora,
+    keys_contain_diff_patch, keys_contain_dora, resolve_adapter_install_policy, split_adapter_key,
+    AdapterAliasRule, AdapterAliasTable, AdapterCommutativity, AdapterFactorRole,
+    AdapterInstallEntry, AdapterInstallPlan, AdapterInstallRequest, AdapterResolution,
+    AdapterRoutingError, AdapterRowSlice, AdapterWeightKind, CanonicalAdapterRouter,
+    CanonicalAdapterRouting, CanonicalAdapterSurface, CanonicalAdapterTarget, FusedAdapterOutput,
+    InstallPolicySwitch, OrderedAdapterFold, OrderedAdapterStep, ResolvedAdapterTarget,
+};
 pub use approximation::{
     ApproximationPlan, ApproximationRequest, ApproximationSurface, CacheReuseInterval,
     CacheWarmupSteps, CharacterizationBinding, CharacterizationFamily, CharacterizationRef,
@@ -373,14 +383,15 @@ pub use route::{
 };
 pub use runtime::{
     with_prompt_encoding, AdapterApplyReport, AdapterKind, AdapterSpec, ArtifactDigestAttestation,
-    ArtifactIdentityAttestation, ArtifactSeal, CancelFlag, FileStatFingerprint, HdrFrameSink,
-    HdrOutputFrame, IdentityWeights, LoadPhase, LoadShape, LoadShapeDeclarationResult, LoadSpec,
-    MoeExpert, OffloadPolicy, PidWeights, PinnedWeightsFile, Precision, PreparedFilePins,
-    PreviewFrame, PreviewSink, ProducedFileIdentity, Progress, PromptEnhancementOutcome,
-    PromptEnhancementReport, PromptEnhancementSink, Quant, ResolvedFileIdentity, SingleFlight,
-    SingleFlightGuard, WeightsSource, Yue2ArMode, Yue2ComputePolicy, BASE_SNAPSHOT_COMPONENT,
-    COMFYUI_TEXT_ENCODER_COMPONENT, COMFYUI_VAE_COMPONENT, KREA_CONVROT_DIT_COMPONENT,
-    LTX_SPATIAL_UPSCALER_COMPONENT, VAE_COMPONENT,
+    ArtifactIdentityAttestation, ArtifactSeal, CancelFlag, ExpertAdapterOrder, FileStatFingerprint,
+    HdrFrameSink, HdrOutputFrame, IdentityWeights, LoadPhase, LoadShape,
+    LoadShapeDeclarationResult, LoadSpec, MoeExpert, OffloadPolicy, PidWeights, PinnedWeightsFile,
+    Precision, PreparedFilePins, PreviewFrame, PreviewSink, ProducedFileIdentity, Progress,
+    PromptEnhancementOutcome, PromptEnhancementReport, PromptEnhancementSink, Quant,
+    ResolvedFileIdentity, SingleFlight, SingleFlightGuard, WeightsSource, Yue2ArMode,
+    Yue2ComputePolicy, BASE_SNAPSHOT_COMPONENT, COMFYUI_TEXT_ENCODER_COMPONENT,
+    COMFYUI_VAE_COMPONENT, KREA_CONVROT_DIT_COMPONENT, LTX_SPATIAL_UPSCALER_COMPONENT,
+    VAE_COMPONENT,
 };
 pub use text_embed::{TextEmbedder, TextEmbedderDescriptor};
 pub use tier_integrity::{control_branch_tier, is_above_selected_tier};

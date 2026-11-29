@@ -547,11 +547,7 @@ fn tier0_conformance_rejects_negative_fixtures_for_all_behavioural_declarations(
 
     // 8. Adapter surface vs install_policy mismatch.
     let mut bad_adapters = det.clone();
-    bad_adapters.structure.adapters = AdapterSurface {
-        supports_lora: true,
-        supports_lokr: false,
-        install_policy: AdapterInstallPolicy::Unsupported,
-    };
+    bad_adapters.structure.adapters = AdapterSurface::lora_only(AdapterInstallPolicy::Unsupported);
     assert!(verify_route_conformance(&bad_adapters).is_err());
 
     // 9. Pass0 RequiresControl without ConditioningKind::Control.

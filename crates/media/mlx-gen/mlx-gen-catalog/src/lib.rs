@@ -2102,4 +2102,127 @@ mod tests {
             "MLX catalog route-record conformance sweep failed"
         );
     }
+
+    /// SW-6994 (`WGT-3`, `REG-1`, AC1): every adapter-capable MLX route declares valid
+    /// [`CanonicalAdapterRouting`] metadata, preserves `sga.capabilities/2` wire schema, and
+    /// resolves real PEFT/Kohya/BFL/native alias fixtures through its data-driven alias table.
+    #[test]
+    fn sw6994_every_adapter_capable_mlx_route_carries_valid_canonical_adapter_routing() {
+        use mlx_gen::gen_core::{
+            resolve_adapter_install_policy, AdapterInstallPolicy, AdapterInstallRequest,
+            AdapterKind, AdapterSpec, AdapterWeightKind, InstallPolicySwitch,
+        };
+
+        let registry = super::provider_registry().expect("MLX catalog builds");
+        let default_specs = [AdapterSpec::new(
+            "style.safetensors".into(),
+            1.0,
+            AdapterKind::Lora,
+        )];
+        let phase_specs = [
+            AdapterSpec::new("phase.safetensors".into(), 1.0, AdapterKind::Lora)
+                .with_pass_scales(vec![1.0, 0.5]),
+        ];
+        let mut adapter_routes = 0usize;
+        for route in registry.route_records() {
+            let adapters = &route.structure.adapters;
+            let supports_adapters = adapters.supports_lora || adapters.supports_lokr;
+            if supports_adapters {
+                let routing = adapters.routing.as_ref().unwrap_or_else(|| {
+                    panic!(
+                        "SW-6994: adapter-capable MLX route `{}` (family `{}`) is missing canonical adapter routing",
+                        route.route_id, route.family
+                    )
+                });
+                routing.validate().unwrap_or_else(|err| {
+                    panic!(
+                        "SW-6994: MLX route `{}` routing `{}` invalid: {err}",
+                        route.route_id, routing.routing_id
+                    )
+                });
+                let default_req = AdapterInstallRequest::from_specs(
+                    route.route_id,
+                    &default_specs,
+                    &[AdapterWeightKind::Lora],
+                    false,
+                );
+                let default_plan = resolve_adapter_install_policy(adapters, &default_req)
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "SW-6994: MLX route `{}` default policy resolution failed: {err}",
+                            route.route_id
+                        )
+                    });
+                assert_eq!(default_plan.effective_policy, adapters.install_policy);
+                assert_eq!(
+                    default_plan.policy_switch,
+                    InstallPolicySwitch::PreservedRouteDefault
+                );
+                if adapters.install_policy == AdapterInstallPolicy::ForwardResidual {
+                    let phase_req = AdapterInstallRequest::from_specs(
+                        route.route_id,
+                        &phase_specs,
+                        &[AdapterWeightKind::Lora],
+                        true,
+                    );
+                    let phase_plan = resolve_adapter_install_policy(adapters, &phase_req)
+                        .unwrap_or_else(|err| {
+                            panic!(
+                                "SW-6994: ForwardResidual MLX route `{}` must accept runtime scales: {err}",
+                                route.route_id
+                            )
+                        });
+                    assert_eq!(
+                        phase_plan.effective_policy,
+                        AdapterInstallPolicy::ForwardResidual
+                    );
+                }
+                adapter_routes += 1;
+            } else {
+                assert!(
+                    adapters.routing.is_none(),
+                    "SW-6994: non-adapter MLX route `{}` must not declare adapter routing",
+                    route.route_id
+                );
+            }
+        }
+        assert!(
+            adapter_routes >= 25,
+            "expected at least 25 adapter-capable MLX routes, found {adapter_routes}"
+        );
+
+        // Spot-check real alias resolution through registered routes' data-driven alias tables.
+        let empty_kohya = std::collections::BTreeMap::new();
+        let flux1 = registry.route_record("flux1_dev").expect("flux1_dev route");
+        let flux1_res = flux1
+            .structure
+            .adapters
+            .routing
+            .as_ref()
+            .unwrap()
+            .alias_table
+            .resolve_stem("double_blocks.0.img_attn.qkv", &empty_kohya);
+        let flux1_qkv = flux1_res.targets().expect("flux1 fused qkv targets");
+        assert_eq!(flux1_qkv.len(), 3);
+        assert_eq!(
+            flux1_qkv[0].canonical_module,
+            "transformer_blocks.0.attn.to_q"
+        );
+
+        let krea = registry
+            .route_record("krea_2_turbo")
+            .expect("krea_2_turbo route");
+        let krea_q = krea
+            .structure
+            .adapters
+            .routing
+            .as_ref()
+            .unwrap()
+            .alias_table
+            .resolve_stem("diffusion_model.blocks.0.attn.wq", &empty_kohya);
+        assert_eq!(
+            krea_q.single_module(),
+            Some("transformer_blocks.0.attn.to_q")
+        );
+    }
 }

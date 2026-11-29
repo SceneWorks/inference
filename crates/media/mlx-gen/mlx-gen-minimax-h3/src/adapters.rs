@@ -488,18 +488,26 @@ pub fn adapter_target_paths(cfg: &MiniMaxH3DitConfig) -> Vec<String> {
     v
 }
 
-/// Strip a known namespace prefix. The turbo files need no renaming beyond this: their module paths
-/// are already the checkpoint's own.
+/// Strip a known namespace prefix and apply top-level native→diffusers aliases via
+/// `gen_core::adapter_routing::families::minimax_h3_alias_table` (`WGT-3`).
 pub fn normalize_minimax_h3_key(key: &str) -> String {
+    use mlx_gen::gen_core::adapter_routing::{families, AdapterResolution};
     let stem = PREFIXES
         .iter()
         .find_map(|p| key.strip_prefix(p))
         .unwrap_or(key);
-    NATIVE_TOP_LEVEL
-        .iter()
-        .find_map(|(native, diffusers)| (stem == *native).then_some(*diffusers))
-        .unwrap_or(stem)
-        .to_string()
+    // Keep ComfyUI block stems intact for the dedicated ComfyUI tensor splitter; apply the shared
+    // pure-data top-level aliases via `minimax_h3_alias_table`.
+    if stem.starts_with("blocks.") || stem.starts_with("token_refiner.refiner_blocks.") {
+        return stem.to_string();
+    }
+    let table = families::minimax_h3_alias_table();
+    match table.resolve_stem(stem, &BTreeMap::new()) {
+        AdapterResolution::Matched(mut targets) if targets.len() == 1 => {
+            targets.pop().unwrap().canonical_module
+        }
+        _ => stem.to_string(),
+    }
 }
 
 /// The native (`transformer/`, ComfyUI) names of the top-level linears and their diffusers names

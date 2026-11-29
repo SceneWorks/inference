@@ -2,7 +2,7 @@
 //! dual-stream joint blocks, single-stream blocks, FLUX RoPE, time/text/guidance embedding, and
 //! output AdaLayerNorm.
 
-use mlx_gen::adapters::loader::{BflTarget, LoraRowSlice};
+use mlx_gen::adapters::loader::BflTarget;
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
 use mlx_gen::array::scalar;
 use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionPlan};
@@ -1903,134 +1903,24 @@ impl AdaptableHost for FluxTransformer {
     /// (`*_mod_lin`/`modulation_lin` → `norm1.linear`/`norm1_context.linear`/`norm.linear`). Byte-faithful
     /// to the fork `LoraTransforms` (guarded by tests). Full surface = 19×14 + 38×6 = 494 targets.
     fn bfl_targets(&self) -> Vec<BflTarget> {
-        let mut out = Vec::new();
-        // FLUX.1 single-block `linear1` = q/k/v (each `DIM`) + mlp (`4·DIM`) fused along dim 0.
-        let single_dims = vec![DIM, DIM, DIM, 4 * DIM];
-
-        // Joint (double) blocks.
-        for i in 0..self.blocks.len() {
-            // Fused qkv → 3-way split: img → to_{q,k,v}; txt → add_{q,k,v}_proj.
-            for (stream, dst) in [
-                ("img", ["to_q", "to_k", "to_v"]),
-                ("txt", ["add_q_proj", "add_k_proj", "add_v_proj"]),
-            ] {
-                let flat = format!("double_blocks_{i}_{stream}_attn_qkv");
-                for idx in 0..3i32 {
-                    out.push(bfl_split(
-                        &format!("transformer_blocks.{i}.attn.{}", dst[idx as usize]),
-                        &flat,
-                        LoraRowSlice::Chunk { n: 3, index: idx },
-                        LoraRowSlice::ChunkIfDivisible { n: 3, index: idx },
-                    ));
-                }
-            }
-            // attn output proj (rename): img.proj → to_out.0; txt.proj → to_add_out.
-            out.push(bfl_rename(
-                &format!("transformer_blocks.{i}.attn.to_out.0"),
-                &format!("double_blocks_{i}_img_attn_proj"),
-            ));
-            out.push(bfl_rename(
-                &format!("transformer_blocks.{i}.attn.to_add_out"),
-                &format!("double_blocks_{i}_txt_attn_proj"),
-            ));
-            // MLP (rename): img_mlp.{0,2} → ff.linear{1,2}; txt_mlp.{0,2} → ff_context.linear{1,2}.
-            for (stream, ff) in [("img", "ff"), ("txt", "ff_context")] {
-                out.push(bfl_rename(
-                    &format!("transformer_blocks.{i}.{ff}.linear1"),
-                    &format!("double_blocks_{i}_{stream}_mlp_0"),
-                ));
-                out.push(bfl_rename(
-                    &format!("transformer_blocks.{i}.{ff}.linear2"),
-                    &format!("double_blocks_{i}_{stream}_mlp_2"),
-                ));
-            }
-            // adaLN modulation (rename): img_mod_lin → norm1.linear; txt_mod_lin → norm1_context.linear.
-            out.push(bfl_rename(
-                &format!("transformer_blocks.{i}.norm1.linear"),
-                &format!("double_blocks_{i}_img_mod_lin"),
-            ));
-            out.push(bfl_rename(
-                &format!("transformer_blocks.{i}.norm1_context.linear"),
-                &format!("double_blocks_{i}_txt_mod_lin"),
-            ));
-        }
-
-        // Single blocks.
-        for i in 0..self.single_blocks.len() {
-            // Fused linear1 → 4-way split: attn.to_{q,k,v} + proj_mlp.
-            let flat = format!("single_blocks_{i}_linear1");
-            let dst = ["attn.to_q", "attn.to_k", "attn.to_v", "proj_mlp"];
-            for idx in 0..4i32 {
-                out.push(bfl_split(
-                    &format!("single_transformer_blocks.{i}.{}", dst[idx as usize]),
-                    &flat,
-                    LoraRowSlice::Dims {
-                        dims: single_dims.clone(),
-                        index: idx,
-                    },
-                    LoraRowSlice::ChunkIfDivisible { n: 4, index: idx },
-                ));
-            }
-            // linear2 → proj_out (rename); modulation_lin → norm.linear (rename).
-            out.push(bfl_rename(
-                &format!("single_transformer_blocks.{i}.proj_out"),
-                &format!("single_blocks_{i}_linear2"),
-            ));
-            out.push(bfl_rename(
-                &format!("single_transformer_blocks.{i}.norm.linear"),
-                &format!("single_blocks_{i}_modulation_lin"),
-            ));
-        }
-
-        out
-    }
-}
-
-/// Every BFL/ComfyUI source-key spelling for one FLUX.1 block linear. Unlike FLUX.2, the fork's
-/// `FluxLoRAMapping` BFL patterns use ONLY the kohya `lora_unet_<flat>` spelling, so each role has a
-/// single key. Returns `(up, down, alpha)` — `lora_up`≡`lora_B`, `lora_down`≡`lora_A`.
-fn bfl_keys(flat: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
-    (
-        vec![format!("lora_unet_{flat}.lora_up.weight")],
-        vec![format!("lora_unet_{flat}.lora_down.weight")],
-        vec![format!("lora_unet_{flat}.alpha")],
-    )
-}
-
-/// A plain BFL rename (no row-slice): the source factors map straight to `target_path`.
-fn bfl_rename(target_path: &str, flat: &str) -> BflTarget {
-    let (up_keys, down_keys, alpha_keys) = bfl_keys(flat);
-    BflTarget {
-        target_path: target_path.to_string(),
-        up_keys,
-        down_keys,
-        alpha_keys,
-        up_slice: None,
-        down_slice: None,
-    }
-}
-
-/// A BFL fused→split target: the source up/down factors are row-sliced into `target_path`.
-fn bfl_split(
-    target_path: &str,
-    flat: &str,
-    up_slice: LoraRowSlice,
-    down_slice: LoraRowSlice,
-) -> BflTarget {
-    let (up_keys, down_keys, alpha_keys) = bfl_keys(flat);
-    BflTarget {
-        target_path: target_path.to_string(),
-        up_keys,
-        down_keys,
-        alpha_keys,
-        up_slice: Some(up_slice),
-        down_slice: Some(down_slice),
+        let table = mlx_gen::gen_core::adapter_routing::families::flux1_mlx_alias_table();
+        mlx_gen::adapters::loader::bfl_targets_from_alias_table(
+            &table,
+            &[
+                ("double_blocks", self.blocks.len()),
+                ("single_blocks", self.single_blocks.len()),
+            ],
+            &[],
+            &[],
+            false,
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mlx_gen::adapters::loader::LoraRowSlice;
     use mlx_gen::adapters::{install_adapter, Adapter};
     use mlx_gen::runtime::{AdapterKind, AdapterSpec};
     use mlx_gen::testing::max_abs_diff;

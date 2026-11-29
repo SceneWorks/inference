@@ -89,7 +89,13 @@ pub(crate) fn route_generation() -> gen_core::RouteRecord {
             // LoRA / LoKr (and LyCORIS-layout LoHa) as forward-time residuals on the projections.
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::ForwardResidual,
-            ),
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "iris-candle",
+                "transformer",
+                gen_core::adapter_routing::families::iris_alias_table(),
+                true,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(

@@ -127,7 +127,13 @@ pub(crate) fn route_renderer() -> gen_core::RouteRecord {
             // User LoRA/LoKr stacks apply to both dense bf16 and packed q4/q8 renderer tiers.
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::ForwardResidual,
-            ),
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "bernini-renderer-candle",
+                "transformer",
+                gen_core::adapter_routing::families::bernini_alias_table(),
+                true,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(

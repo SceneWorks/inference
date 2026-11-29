@@ -5,23 +5,20 @@
 use std::collections::{BTreeMap, HashSet};
 
 use candle_core::{DType, Device, Result, Tensor};
+use gen_core::adapter_routing::{
+    classify_adapter_weight_kind, families, resolve_adapter_install_policy, split_adapter_key,
+    AdapterAliasTable, AdapterFactorRole, AdapterInstallPlan, AdapterInstallRequest,
+    AdapterResolution, AdapterRowSlice,
+};
+use gen_core::route::AdapterSurface;
 use gen_core::weightsmeta as wmeta;
 use gen_core::{AdapterKind, AdapterSpec};
 
 use crate::train::lora::{parse_lokr_metadata, LoraAdapterMeta};
-use crate::train::merge::{read_adapter, read_scalar, AdapterFile, LoraTriple, Role};
+use crate::train::merge::{read_adapter, read_scalar, AdapterFile, LoraTriple};
 use crate::{CandleError, Result as CResult};
 
 use super::{AdaptLinear, LokrFactors};
-
-const LOKR_SUFFIXES: [&str; 6] = [
-    ".lokr_w1_a",
-    ".lokr_w1_b",
-    ".lokr_w1",
-    ".lokr_w2_a",
-    ".lokr_w2_b",
-    ".lokr_w2",
-];
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct AdditiveAdapterReport {
@@ -31,13 +28,17 @@ pub struct AdditiveAdapterReport {
 }
 
 struct PendingLora {
+    source_key: String,
     a: Tensor,
     b: Tensor,
     scale: f64,
     source: usize,
+    up_slice: Option<AdapterRowSlice>,
+    down_slice: Option<AdapterRowSlice>,
 }
 
 struct PendingLokr {
+    source_key: String,
     w1: Option<Tensor>,
     w1_a: Option<Tensor>,
     w1_b: Option<Tensor>,
@@ -46,295 +47,38 @@ struct PendingLokr {
     w2_b: Option<Tensor>,
     scale: f64,
     source: usize,
+    up_slice: Option<AdapterRowSlice>,
 }
 
-#[derive(Clone, Copy)]
-enum UpSlice {
-    Chunk { count: usize, index: usize },
-    Range { start: usize, len: usize },
-}
-
-#[derive(Clone)]
-struct LoraCandidate {
-    key: String,
-    up_slice: Option<UpSlice>,
-    down_chunks: Option<(usize, usize)>,
-}
-
-fn direct_candidate(key: impl Into<String>) -> LoraCandidate {
-    LoraCandidate {
-        key: key.into(),
-        up_slice: None,
-        down_chunks: None,
-    }
-}
-
-fn split_candidate(
-    key: impl Into<String>,
-    up_slice: UpSlice,
-    count: usize,
-    index: usize,
-) -> LoraCandidate {
-    LoraCandidate {
-        key: key.into(),
-        up_slice: Some(up_slice),
-        down_chunks: Some((count, index)),
-    }
-}
-
-fn block_parts<'a>(path: &'a str, root: &str) -> Option<(usize, &'a str)> {
-    let rest = path.strip_prefix(root)?.strip_prefix('.')?;
-    let (index, suffix) = rest.split_once('.')?;
-    Some((index.parse().ok()?, suffix))
-}
-
-/// Family aliases whose source checkpoint keeps BFL/ComfyUI fused projections while the host uses
-/// diffusers split projections. This mirrors the MLX adapter router for FLUX.1/2.
-fn bfl_candidates(family: &str, path: &str, out_features: usize) -> Vec<LoraCandidate> {
-    let mut out = Vec::new();
+/// Select the pure-data canonical [`AdapterAliasTable`] for `family` from `gen_core` (`WGT-3`),
+/// replacing bespoke hand-written `bfl_candidates` / `wan_candidates` routines.
+pub fn canonical_alias_table_for_family(family: &str) -> AdapterAliasTable {
     if family.starts_with("flux2") {
-        for (source, target) in [
-            ("img_in", "x_embedder"),
-            ("txt_in", "context_embedder"),
-            (
-                "time_in.in_layer",
-                "time_guidance_embed.timestep_embedder.linear_1",
-            ),
-            (
-                "time_in.out_layer",
-                "time_guidance_embed.timestep_embedder.linear_2",
-            ),
-            (
-                "double_stream_modulation_img.lin",
-                "double_stream_modulation_img.linear",
-            ),
-            (
-                "double_stream_modulation_txt.lin",
-                "double_stream_modulation_txt.linear",
-            ),
-            (
-                "single_stream_modulation.lin",
-                "single_stream_modulation.linear",
-            ),
-            ("final_layer.linear", "proj_out"),
-        ] {
-            if path == target {
-                out.push(direct_candidate(source));
-            }
-        }
-        if let Some((index, suffix)) = block_parts(path, "transformer_blocks") {
-            let mapping = [
-                ("attn.to_out.0", "img_attn.proj"),
-                ("attn.to_add_out", "txt_attn.proj"),
-                ("ff.linear_in", "img_mlp.0"),
-                ("ff.linear_out", "img_mlp.2"),
-                ("ff_context.linear_in", "txt_mlp.0"),
-                ("ff_context.linear_out", "txt_mlp.2"),
-            ];
-            for (target, source) in mapping {
-                if suffix == target {
-                    out.push(direct_candidate(format!("double_blocks.{index}.{source}")));
-                    out.push(direct_candidate(format!(
-                        "lora_unet_double_blocks_{index}_{}",
-                        source.replace('.', "_")
-                    )));
-                }
-            }
-            for (stream, targets) in [
-                ("img", ["attn.to_q", "attn.to_k", "attn.to_v"]),
-                (
-                    "txt",
-                    ["attn.add_q_proj", "attn.add_k_proj", "attn.add_v_proj"],
-                ),
-            ] {
-                for (part, target) in targets.into_iter().enumerate() {
-                    if suffix == target {
-                        let dotted = format!("double_blocks.{index}.{stream}_attn.qkv");
-                        out.push(split_candidate(
-                            dotted,
-                            UpSlice::Chunk {
-                                count: 3,
-                                index: part,
-                            },
-                            3,
-                            part,
-                        ));
-                        out.push(split_candidate(
-                            format!("lora_unet_double_blocks_{index}_{stream}_attn_qkv"),
-                            UpSlice::Chunk {
-                                count: 3,
-                                index: part,
-                            },
-                            3,
-                            part,
-                        ));
-                    }
-                }
-            }
-        }
-        if let Some((index, suffix)) = block_parts(path, "single_transformer_blocks") {
-            for (target, source) in [
-                ("attn.to_qkv_mlp_proj", "linear1"),
-                ("attn.to_out", "linear2"),
-            ] {
-                if suffix == target {
-                    out.push(direct_candidate(format!("single_blocks.{index}.{source}")));
-                    out.push(direct_candidate(format!(
-                        "lora_unet_single_blocks_{index}_{source}"
-                    )));
-                }
-            }
-        }
-    } else if family.starts_with("flux") {
-        if let Some((index, suffix)) = block_parts(path, "transformer_blocks") {
-            let mapping = [
-                ("attn.to_out.0", "img_attn_proj"),
-                ("attn.to_add_out", "txt_attn_proj"),
-                ("ff.net.0.proj", "img_mlp_0"),
-                ("ff.net.2", "img_mlp_2"),
-                ("ff_context.net.0.proj", "txt_mlp_0"),
-                ("ff_context.net.2", "txt_mlp_2"),
-                ("norm1.linear", "img_mod_lin"),
-                ("norm1_context.linear", "txt_mod_lin"),
-            ];
-            for (target, source) in mapping {
-                if suffix == target {
-                    out.push(direct_candidate(format!(
-                        "lora_unet_double_blocks_{index}_{source}"
-                    )));
-                }
-            }
-            for (stream, targets) in [
-                ("img", ["attn.to_q", "attn.to_k", "attn.to_v"]),
-                (
-                    "txt",
-                    ["attn.add_q_proj", "attn.add_k_proj", "attn.add_v_proj"],
-                ),
-            ] {
-                for (part, target) in targets.into_iter().enumerate() {
-                    if suffix == target {
-                        out.push(split_candidate(
-                            format!("lora_unet_double_blocks_{index}_{stream}_attn_qkv"),
-                            UpSlice::Chunk {
-                                count: 3,
-                                index: part,
-                            },
-                            3,
-                            part,
-                        ));
-                    }
-                }
-            }
-        }
-        if let Some((index, suffix)) = block_parts(path, "single_transformer_blocks") {
-            match suffix {
-                "attn.to_q" | "attn.to_k" | "attn.to_v" | "proj_mlp" => {
-                    let (part, start) = match suffix {
-                        "attn.to_q" => (0, 0),
-                        "attn.to_k" => (1, out_features),
-                        "attn.to_v" => (2, 2 * out_features),
-                        _ => (3, 3 * (out_features / 4)),
-                    };
-                    out.push(split_candidate(
-                        format!("lora_unet_single_blocks_{index}_linear1"),
-                        UpSlice::Range {
-                            start,
-                            len: out_features,
-                        },
-                        4,
-                        part,
-                    ));
-                }
-                "proj_out" => out.push(direct_candidate(format!(
-                    "lora_unet_single_blocks_{index}_linear2"
-                ))),
-                "norm.linear" => out.push(direct_candidate(format!(
-                    "lora_unet_single_blocks_{index}_modulation_lin"
-                ))),
-                _ => {}
-            }
-        }
-    }
-    out
-}
-
-/// Wan community adapters commonly use the native model namespace while the Candle host exposes
-/// diffusers names. Dense Wan merges translate source keys before lookup; additive dense/packed
-/// installs instead walk the host, so offer the equivalent native spelling as a candidate.
-fn wan_candidates(family: &str, path: &str) -> Vec<LoraCandidate> {
-    if !family.starts_with("wan") {
-        return Vec::new();
-    }
-    let mut native = path
-        .replace(".attn1.", ".self_attn.")
-        .replace(".attn2.", ".cross_attn.");
-    if let Some(base) = native.strip_suffix(".ffn.net.0.proj") {
-        native = format!("{base}.ffn.0");
-    } else if let Some(base) = native.strip_suffix(".ffn.net.2") {
-        native = format!("{base}.ffn.2");
+        families::flux2_canonical_alias_table()
+    } else if family.starts_with("flux3") {
+        families::flux3_alias_table()
+    } else if family.starts_with("flux") || family.starts_with("chroma") {
+        families::flux1_canonical_alias_table()
+    } else if family.starts_with("wan") || family.starts_with("bernini") {
+        families::wan_diffusers_alias_table()
+    } else if family.starts_with("krea") {
+        families::krea_alias_table()
+    } else if family.starts_with("sd3") {
+        families::sd3_alias_table()
+    } else if family.starts_with("sdxl") || family.starts_with("kolors") {
+        families::sdxl_alias_table()
+    } else if family.starts_with("ltx") {
+        families::ltx_candle_alias_table()
+    } else if family.starts_with("minimax") || family.starts_with("h3") {
+        families::minimax_h3_alias_table()
     } else {
-        for (diffusers, wan) in [
-            (".to_q", ".q"),
-            (".to_k", ".k"),
-            (".to_v", ".v"),
-            (".to_out.0", ".o"),
-        ] {
-            if let Some(base) = native.strip_suffix(diffusers) {
-                native = format!("{base}{wan}");
-                break;
-            }
-        }
+        families::standard_dit_alias_table(family, &["lora_unet_", "lora_transformer_"])
     }
-    (native != path)
-        .then(|| direct_candidate(native))
-        .into_iter()
-        .collect()
-}
-
-/// Strip a raw PEFT `PeftModel.save_pretrained` wrapper (`base_model.model.`, sc-24158), then a
-/// leading [`wmeta::COMMON_LORA_PREFIXES`] namespace. No visitor path begins with `base_model`, so
-/// the wrapper strip only ever turns an unmatched key into its matching dotted path.
-fn strip_prefix(key: &str) -> &str {
-    let key = key.strip_prefix("base_model.model.").unwrap_or(key);
-    for prefix in wmeta::COMMON_LORA_PREFIXES {
-        if let Some(rest) = key.strip_prefix(prefix) {
-            return rest;
-        }
-    }
-    key
-}
-
-fn classify_lora_key(key: &str) -> Option<(String, Role)> {
-    let key = strip_prefix(key);
-    for (suffix, role) in [
-        (".lora_A.default.weight", Role::Down),
-        (".lora_B.default.weight", Role::Up),
-        (".lora_A.weight", Role::Down),
-        (".lora_B.weight", Role::Up),
-        (".lora_down.weight", Role::Down),
-        (".lora_up.weight", Role::Up),
-        (".lora_down", Role::Down),
-        (".lora_up", Role::Up),
-        (".alpha", Role::Alpha),
-    ] {
-        if let Some(path) = key.strip_suffix(suffix) {
-            return Some((path.to_string(), role));
-        }
-    }
-    None
-}
-
-fn classify_lokr_key(key: &str) -> Option<(String, &'static str)> {
-    for suffix in LOKR_SUFFIXES {
-        if let Some(path) = key.strip_suffix(suffix) {
-            return Some((strip_prefix(path).to_string(), &suffix[1..]));
-        }
-    }
-    None
 }
 
 fn resolve_lora(
     file: &AdapterFile,
+    alias_table: &AdapterAliasTable,
     scale: f32,
     source: usize,
     pending: &mut BTreeMap<String, Vec<PendingLora>>,
@@ -342,19 +86,23 @@ fn resolve_lora(
 ) -> CResult<()> {
     let mut triples: BTreeMap<String, LoraTriple> = BTreeMap::new();
     for (key, tensor) in &file.tensors {
-        match classify_lora_key(key) {
-            Some((path, Role::Down)) => {
-                triples.entry(path).or_default().down = Some(tensor.clone())
+        match split_adapter_key(key) {
+            Some((stem, AdapterFactorRole::Down)) => {
+                triples.entry(stem.to_string()).or_default().down = Some(tensor.clone())
             }
-            Some((path, Role::Up)) => triples.entry(path).or_default().up = Some(tensor.clone()),
-            Some((path, Role::Alpha)) => {
-                triples.entry(path).or_default().alpha = Some(read_scalar(key, "alpha", tensor)?)
+            Some((stem, AdapterFactorRole::Up)) => {
+                triples.entry(stem.to_string()).or_default().up = Some(tensor.clone())
             }
-            None => *skipped += 1,
+            Some((stem, AdapterFactorRole::Alpha)) => {
+                triples.entry(stem.to_string()).or_default().alpha =
+                    Some(read_scalar(key, "alpha", tensor)?)
+            }
+            _ => *skipped += 1,
         }
     }
     let metadata = LoraAdapterMeta::from_file_metadata(&file.meta);
-    for (path, triple) in triples {
+    let empty_kohya = BTreeMap::new();
+    for (raw_stem, triple) in triples {
         let (Some(down), Some(up)) = (triple.down, triple.up) else {
             *skipped += 1;
             continue;
@@ -363,29 +111,55 @@ fn resolve_lora(
             *skipped += 1;
             continue;
         }
-        let (meta_alpha, meta_rank) = metadata
-            .as_ref()
-            .map_or((None, None), |m| m.effective(&path));
-        let rank = meta_rank.unwrap_or(down.dim(0)? as f32) as f64;
+        let rank = down.dim(0)? as f64;
         if rank == 0.0 {
             *skipped += 1;
             continue;
         }
-        let alpha = triple.alpha.or(meta_alpha).unwrap_or(rank as f32) as f64;
-        let a = down.to_dtype(DType::F32)?.t()?.contiguous()?;
-        let b = (up.to_dtype(DType::F32)?.t()?.contiguous()? * (alpha / rank))?;
-        pending.entry(path).or_default().push(PendingLora {
-            a,
-            b,
-            scale: scale as f64,
-            source,
-        });
+        let destinations: Vec<(String, Option<AdapterRowSlice>, Option<AdapterRowSlice>)> =
+            match alias_table.resolve_stem(&raw_stem, &empty_kohya) {
+                AdapterResolution::Foreign => {
+                    *skipped += 1;
+                    continue;
+                }
+                AdapterResolution::Matched(targets) => targets
+                    .into_iter()
+                    .map(|t| (t.canonical_module, t.up_slice, t.down_slice))
+                    .collect(),
+                // Unresolved kohya flattened stem (`lora_unet_<flat>` / `lora_transformer_<flat>`):
+                // retain under the raw flattened stem so the host visitor can match it against the
+                // concrete visited canonical module names.
+                AdapterResolution::Unmatched => vec![(raw_stem.clone(), None, None)],
+            };
+        for (target_path, up_slice, down_slice) in destinations {
+            let (meta_alpha, meta_rank) = metadata
+                .as_ref()
+                .map_or((None, None), |m| m.effective(&target_path));
+            let eff_rank = meta_rank.map(f64::from).unwrap_or(rank);
+            if eff_rank == 0.0 {
+                *skipped += 1;
+                continue;
+            }
+            let alpha = triple.alpha.or(meta_alpha).unwrap_or(eff_rank as f32) as f64;
+            let a = down.to_dtype(DType::F32)?.t()?.contiguous()?;
+            let b = (up.to_dtype(DType::F32)?.t()?.contiguous()? * (alpha / eff_rank))?;
+            pending.entry(target_path).or_default().push(PendingLora {
+                source_key: raw_stem.clone(),
+                a,
+                b,
+                scale: scale as f64,
+                source,
+                up_slice,
+                down_slice,
+            });
+        }
     }
     Ok(())
 }
 
 fn resolve_lokr(
     file: &AdapterFile,
+    alias_table: &AdapterAliasTable,
     scale: f32,
     source: usize,
     pending: &mut BTreeMap<String, Vec<PendingLokr>>,
@@ -403,27 +177,44 @@ fn resolve_lokr(
     }
     let mut grouped: BTreeMap<String, BTreeMap<&'static str, Tensor>> = BTreeMap::new();
     for (key, tensor) in &file.tensors {
-        match classify_lokr_key(key) {
-            Some((path, factor)) => {
+        match split_adapter_key(key) {
+            Some((stem, AdapterFactorRole::LokrFactor(factor))) if factor != "lokr_t2" => {
                 grouped
-                    .entry(path)
+                    .entry(stem.to_string())
                     .or_default()
                     .insert(factor, tensor.clone());
             }
-            None => *skipped += 1,
+            _ => *skipped += 1,
         }
     }
-    for (path, factors) in grouped {
-        pending.entry(path).or_default().push(PendingLokr {
-            w1: factors.get("lokr_w1").cloned(),
-            w1_a: factors.get("lokr_w1_a").cloned(),
-            w1_b: factors.get("lokr_w1_b").cloned(),
-            w2: factors.get("lokr_w2").cloned(),
-            w2_a: factors.get("lokr_w2_a").cloned(),
-            w2_b: factors.get("lokr_w2_b").cloned(),
-            scale: full_scale,
-            source,
-        });
+    let empty_kohya = BTreeMap::new();
+    for (raw_stem, factors) in grouped {
+        let destinations: Vec<(String, Option<AdapterRowSlice>)> =
+            match alias_table.resolve_stem(&raw_stem, &empty_kohya) {
+                AdapterResolution::Foreign => {
+                    *skipped += 1;
+                    continue;
+                }
+                AdapterResolution::Matched(targets) => targets
+                    .into_iter()
+                    .map(|t| (t.canonical_module, t.up_slice))
+                    .collect(),
+                AdapterResolution::Unmatched => vec![(raw_stem.clone(), None)],
+            };
+        for (target_path, up_slice) in destinations {
+            pending.entry(target_path).or_default().push(PendingLokr {
+                source_key: raw_stem.clone(),
+                w1: factors.get("lokr_w1").cloned(),
+                w1_a: factors.get("lokr_w1_a").cloned(),
+                w1_b: factors.get("lokr_w1_b").cloned(),
+                w2: factors.get("lokr_w2").cloned(),
+                w2_a: factors.get("lokr_w2_a").cloned(),
+                w2_b: factors.get("lokr_w2_b").cloned(),
+                scale: full_scale,
+                source,
+                up_slice,
+            });
+        }
     }
     Ok(())
 }
@@ -434,6 +225,61 @@ fn resolve_lokr(
 /// additive representation.
 pub fn install_dotted_adapters(
     family: &str,
+    specs: &[AdapterSpec],
+    device: &Device,
+    visit: impl FnOnce(&mut dyn FnMut(&str, &mut AdaptLinear) -> Result<()>) -> Result<()>,
+) -> CResult<AdditiveAdapterReport> {
+    let alias_table = canonical_alias_table_for_family(family);
+    install_dotted_adapters_with_alias_table(family, &alias_table, specs, device, visit)
+}
+
+/// Policy-enforcing entry point (`WGT-3`, `DEC-13`): inspects adapter headers, runs
+/// [`resolve_adapter_install_policy`] against `surface`, enforces merge-only refusals or records
+/// explicit `SwitchedToResidualForRuntimeScales`, and installs via the route's canonical
+/// [`AdapterAliasTable`].
+pub fn install_dotted_adapters_with_policy(
+    surface: &AdapterSurface,
+    route_id: &str,
+    family: &str,
+    specs: &[AdapterSpec],
+    needs_runtime_scales: bool,
+    device: &Device,
+    visit: impl FnOnce(&mut dyn FnMut(&str, &mut AdaptLinear) -> Result<()>) -> Result<()>,
+) -> CResult<(AdapterInstallPlan, AdditiveAdapterReport)> {
+    let mut detected_kinds = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let headers = wmeta::safetensors_path_tensor_headers(&spec.path)
+            .map_err(|e| CandleError::Msg(e.to_string()))?;
+        let meta = wmeta::safetensors_file_metadata(&spec.path)
+            .map_err(|e| CandleError::Msg(e.to_string()))?;
+        detected_kinds.push(classify_adapter_weight_kind(
+            headers.iter().map(|h| h.name.as_str()),
+            Some(&meta),
+            spec.kind,
+        ));
+    }
+    let request =
+        AdapterInstallRequest::from_specs(route_id, specs, &detected_kinds, needs_runtime_scales);
+    let plan = resolve_adapter_install_policy(surface, &request).map_err(|err| match err {
+        gen_core::AdapterRoutingError::AdaptersUnsupportedOnRoute { .. }
+        | gen_core::AdapterRoutingError::RuntimeScalesUnsupportedOnMergeOnlyRoute { .. } => {
+            CandleError::Unsupported(err.to_string())
+        }
+        other => CandleError::Msg(other.to_string()),
+    })?;
+    let alias_table = surface
+        .routing
+        .as_ref()
+        .map(|r| r.alias_table.clone())
+        .unwrap_or_else(|| canonical_alias_table_for_family(family));
+    let report =
+        install_dotted_adapters_with_alias_table(family, &alias_table, specs, device, visit)?;
+    Ok((plan, report))
+}
+
+fn install_dotted_adapters_with_alias_table(
+    family: &str,
+    alias_table: &AdapterAliasTable,
     specs: &[AdapterSpec],
     device: &Device,
     visit: impl FnOnce(&mut dyn FnMut(&str, &mut AdaptLinear) -> Result<()>) -> Result<()>,
@@ -485,6 +331,7 @@ pub fn install_dotted_adapters(
             }
             (AdapterKind::Lokr, true) => resolve_lokr(
                 &file,
+                alias_table,
                 spec.scale,
                 source,
                 &mut lokrs,
@@ -492,6 +339,7 @@ pub fn install_dotted_adapters(
             )?,
             (AdapterKind::Lora, false) => resolve_lora(
                 &file,
+                alias_table,
                 spec.scale,
                 source,
                 &mut loras,
@@ -504,60 +352,44 @@ pub fn install_dotted_adapters(
     let mut applied_sources = HashSet::new();
     let mut visitor = |path: &str, linear: &mut AdaptLinear| -> Result<()> {
         let (out_features, in_features) = linear.base_shape();
-        let kohya = format!("lora_unet_{}", path.replace('.', "_"));
-        let mut candidates = vec![direct_candidate(path), direct_candidate(kohya.clone())];
-        candidates.extend(bfl_candidates(family, path, out_features));
-        candidates.extend(wan_candidates(family, path));
-        for candidate in candidates {
-            let Some(items) = loras.get(&candidate.key) else {
+        let flat = path.replace('.', "_");
+        let lookup_keys = [
+            path.to_string(),
+            format!("lora_unet_{flat}"),
+            format!("lora_transformer_{flat}"),
+        ];
+        for key in &lookup_keys {
+            let Some(items) = loras.get(key) else {
                 continue;
             };
-            matched.insert(candidate.key.clone());
+            matched.insert(key.clone());
             for item in items {
                 let mut a = item.a.clone();
                 let mut b = item.b.clone();
-                if let Some(slice) = candidate.up_slice {
-                    let (start, len) = match slice {
-                        UpSlice::Chunk { count, index } => {
-                            if b.dim(1)? % count != 0 {
-                                return Err(candle_core::Error::Msg(format!(
-                                    "{family}: fused adapter target `{}` has {} output rows, not divisible by {count}",
-                                    candidate.key,
-                                    b.dim(1)?
-                                )));
-                            }
-                            let len = b.dim(1)? / count;
-                            (index * len, len)
-                        }
-                        UpSlice::Range { start, len } => (start, len),
-                    };
-                    if start + len > b.dim(1)? {
-                        return Err(candle_core::Error::Msg(format!(
-                            "{family}: fused adapter target `{}` is too short for output slice {start}..{}",
-                            candidate.key,
-                            start + len
-                        )));
+                if let Some(slice) = &item.up_slice {
+                    if let Some((start, len)) = slice.resolve_bounds(b.dim(1)?).map_err(|e| {
+                        candle_core::Error::Msg(format!("{family}: `{}`: {e}", item.source_key))
+                    })? {
+                        b = b.narrow(1, start, len)?;
                     }
-                    b = b.narrow(1, start, len)?;
                 }
-                if let Some((count, index)) = candidate.down_chunks {
+                if let Some(AdapterRowSlice::EqualChunkIfDivisible { count, index }) =
+                    &item.down_slice
+                {
                     let rank = a.dim(1)?;
-                    if rank % count == 0 && b.dim(0)? == rank / count {
-                        let len = rank / count;
-                        a = a.narrow(1, index * len, len)?;
+                    if *count > 0 && rank % *count == 0 && b.dim(0)? == rank / *count {
+                        let len = rank / *count;
+                        a = a.narrow(1, *index * len, len)?;
                     }
                 }
                 if a.dims()[0] != in_features || b.dims()[1] != out_features {
-                    // sc-11045 fix round (MAJOR 7): on an NVFP4 host a mis-shaped factor is a
-                    // typed refusal, never a silent skip — there is no fallback regime that could
-                    // have rendered it, so "skipped" would mean "silently un-adapted".
                     if linear.is_nvfp4() {
                         return Err(candle_core::Error::Msg(format!(
                             "{family}: LoRA factors for `{}` reconstruct [in={}, out={}], which \
                              does not compose against the NVFP4 base [out={out_features}, \
                              in={in_features}]; an NVFP4 base refuses a mismatched factor rather \
                              than skipping it",
-                            candidate.key,
+                            item.source_key,
                             a.dims()[0],
                             b.dims()[1],
                         )));
@@ -565,9 +397,6 @@ pub fn install_dotted_adapters(
                     report.skipped_keys += 1;
                     continue;
                 }
-                // Routed through the checked push on an NVFP4 host (`push_lora` delegates to
-                // `push_lora_checked` there, sc-21483/sc-11045), so dtype/device admission is
-                // typed at install.
                 linear
                     .push_lora(a.to_device(device)?, b.to_device(device)?, item.scale)
                     .map_err(|error| candle_core::Error::Msg(error.to_string()))?;
@@ -575,33 +404,54 @@ pub fn install_dotted_adapters(
                 applied_sources.insert(item.source);
             }
         }
-        let mut lokr_candidates = vec![direct_candidate(path), direct_candidate(kohya.as_str())];
-        lokr_candidates.extend(bfl_candidates(family, path, out_features));
-        lokr_candidates.extend(wan_candidates(family, path));
-        for candidate in lokr_candidates {
-            let Some(items) = lokrs.get(&candidate.key) else {
+        for key in &lookup_keys {
+            let Some(items) = lokrs.get(key) else {
                 continue;
             };
-            matched.insert(candidate.key.clone());
+            matched.insert(key.clone());
             for item in items {
-                let built = match candidate.up_slice {
-                    Some(UpSlice::Chunk { count: _, index }) => LokrFactors::build_sliced(
-                        item.scale,
-                        in_features,
-                        (index * out_features, out_features),
-                        item.w1.as_ref(),
-                        item.w1_a.as_ref(),
-                        item.w1_b.as_ref(),
-                        item.w2.as_ref(),
-                        None,
-                        item.w2_a.as_ref(),
-                        item.w2_b.as_ref(),
-                    ),
-                    Some(UpSlice::Range { start, len }) => {
+                let built = match &item.up_slice {
+                    Some(AdapterRowSlice::EqualChunk { count: _, index }) => {
+                        LokrFactors::build_sliced(
+                            item.scale,
+                            in_features,
+                            (*index * out_features, out_features),
+                            item.w1.as_ref(),
+                            item.w1_a.as_ref(),
+                            item.w1_b.as_ref(),
+                            item.w2.as_ref(),
+                            None,
+                            item.w2_a.as_ref(),
+                            item.w2_b.as_ref(),
+                        )
+                    }
+                    Some(AdapterRowSlice::Range { row_start, row_len }) => {
+                        if *row_len != out_features {
+                            return Err(candle_core::Error::Msg(format!(
+                                "{family}: fused LoKr target `{}` output slice has length {row_len}, expected host width {out_features}",
+                                item.source_key
+                            )));
+                        }
+                        LokrFactors::build_sliced(
+                            item.scale,
+                            in_features,
+                            (*row_start, *row_len),
+                            item.w1.as_ref(),
+                            item.w1_a.as_ref(),
+                            item.w1_b.as_ref(),
+                            item.w2.as_ref(),
+                            None,
+                            item.w2_a.as_ref(),
+                            item.w2_b.as_ref(),
+                        )
+                    }
+                    Some(AdapterRowSlice::Dims { dims, index }) => {
+                        let start: usize = dims[..*index].iter().sum();
+                        let len = dims[*index];
                         if len != out_features {
                             return Err(candle_core::Error::Msg(format!(
                                 "{family}: fused LoKr target `{}` output slice has length {len}, expected host width {out_features}",
-                                candidate.key
+                                item.source_key
                             )));
                         }
                         LokrFactors::build_sliced(
@@ -617,29 +467,28 @@ pub fn install_dotted_adapters(
                             item.w2_b.as_ref(),
                         )
                     }
-                    None => LokrFactors::build(
-                        item.scale,
-                        (out_features, in_features),
-                        item.w1.as_ref(),
-                        item.w1_a.as_ref(),
-                        item.w1_b.as_ref(),
-                        item.w2.as_ref(),
-                        None,
-                        item.w2_a.as_ref(),
-                        item.w2_b.as_ref(),
-                    ),
+                    Some(AdapterRowSlice::EqualChunkIfDivisible { .. }) | None => {
+                        LokrFactors::build(
+                            item.scale,
+                            (out_features, in_features),
+                            item.w1.as_ref(),
+                            item.w1_a.as_ref(),
+                            item.w1_b.as_ref(),
+                            item.w2.as_ref(),
+                            None,
+                            item.w2_a.as_ref(),
+                            item.w2_b.as_ref(),
+                        )
+                    }
                 };
                 let Some(factors) =
                     built.map_err(|error| candle_core::Error::Msg(error.to_string()))?
                 else {
                     return Err(candle_core::Error::Msg(format!(
                         "{family}: LoKr target `{}` has no packed-safe structured form",
-                        candidate.key
+                        item.source_key
                     )));
                 };
-                // Routed through the checked push on an NVFP4 host (`push_lokr_structured`
-                // delegates to the checked form there, sc-21483/sc-11045): a factor set that does
-                // not reconstruct the base shape is a typed refusal at install.
                 linear
                     .push_lokr_structured(
                         factors
@@ -712,26 +561,35 @@ mod tests {
 
     #[test]
     fn dotted_classification_strips_namespaces_and_preserves_stack_targets() {
+        let table = canonical_alias_table_for_family("fixture");
+        let empty = BTreeMap::new();
+        let resolve = |k: &str| {
+            let (role, res) = table.resolve_key(k, &empty)?;
+            Some((res.single_module()?.to_string(), role))
+        };
         assert_eq!(
-            classify_lora_key("transformer.layers.0.attn.q.lora_A.weight"),
-            Some(("layers.0.attn.q".into(), Role::Down))
+            resolve("transformer.layers.0.attn.q.lora_A.weight"),
+            Some(("layers.0.attn.q".into(), AdapterFactorRole::Down))
         );
         assert_eq!(
-            classify_lora_key("diffusion_model.layers.0.attn.q.lora_up.weight"),
-            Some(("layers.0.attn.q".into(), Role::Up))
+            resolve("diffusion_model.layers.0.attn.q.lora_up.weight"),
+            Some(("layers.0.attn.q".into(), AdapterFactorRole::Up))
         );
         assert_eq!(
-            classify_lokr_key("transformer.layers.0.attn.q.lokr_w2_b"),
-            Some(("layers.0.attn.q".into(), "lokr_w2_b"))
+            resolve("transformer.layers.0.attn.q.lokr_w2_b"),
+            Some((
+                "layers.0.attn.q".into(),
+                AdapterFactorRole::LokrFactor("lokr_w2_b")
+            ))
         );
         // sc-24158: a raw PEFT `save_pretrained` wrapper, alone or over a namespace.
         assert_eq!(
-            classify_lora_key("base_model.model.layers.0.attn.q.lora_A.weight"),
-            Some(("layers.0.attn.q".into(), Role::Down))
+            resolve("base_model.model.layers.0.attn.q.lora_A.weight"),
+            Some(("layers.0.attn.q".into(), AdapterFactorRole::Down))
         );
         assert_eq!(
-            classify_lora_key("base_model.model.transformer.layers.0.attn.q.lora_B.weight"),
-            Some(("layers.0.attn.q".into(), Role::Up))
+            resolve("base_model.model.transformer.layers.0.attn.q.lora_B.weight"),
+            Some(("layers.0.attn.q".into(), AdapterFactorRole::Up))
         );
     }
 
@@ -1225,5 +1083,74 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("scale must be finite"));
+    }
+
+    #[test]
+    fn policy_enforces_merge_only_refusal_and_records_residual_switch_on_wan_native_alias() {
+        use gen_core::{AdapterInstallPolicy, CanonicalAdapterRouting, InstallPolicySwitch};
+        let temp = tempfile::tempdir().unwrap();
+        let adapter = temp.path().join("wan-native.safetensors");
+        write_lora(&adapter, "diffusion_model.blocks.0.self_attn.q", 2, 2);
+
+        let phased = AdapterSpec::new(adapter.clone(), 1.0, AdapterKind::Lora)
+            .with_pass_scales(vec![1.0, 0.5]);
+        let device = Device::Cpu;
+        let make = || {
+            AdaptLinear::from_dense(
+                Linear::new(Tensor::zeros((2, 2), DType::F32, &device).unwrap(), None),
+                2,
+                2,
+            )
+        };
+
+        // 1. Merge-only surface structurally refuses runtime pass_scales (DEC-13).
+        let merge_only = AdapterSurface::lora_and_lokr(AdapterInstallPolicy::FusedMerge)
+            .with_routing(CanonicalAdapterRouting::new(
+                "wan-merge-only",
+                "transformer",
+                families::wan_diffusers_alias_table(),
+                false,
+            ));
+        let mut q = make();
+        let err = install_dotted_adapters_with_policy(
+            &merge_only,
+            "wan2_2_ti2v_5b",
+            "wan",
+            std::slice::from_ref(&phased),
+            false,
+            &device,
+            |visitor| visitor("blocks.0.attn1.to_q", &mut q),
+        )
+        .unwrap_err();
+        assert!(matches!(err, CandleError::Unsupported(_)), "got {err:?}");
+        assert!(!q.is_adapted());
+
+        // 2. Residual-capable surface switches to ForwardResidual and records switch in plan.
+        let switchable = AdapterSurface::lora_and_lokr(AdapterInstallPolicy::FusedMerge)
+            .with_routing(CanonicalAdapterRouting::new(
+                "wan-switchable",
+                "transformer",
+                families::wan_diffusers_alias_table(),
+                true,
+            ));
+        let mut q2 = make();
+        let (plan, report) = install_dotted_adapters_with_policy(
+            &switchable,
+            "wan2_2_ti2v_5b",
+            "wan",
+            std::slice::from_ref(&phased),
+            false,
+            &device,
+            |visitor| visitor("blocks.0.attn1.to_q", &mut q2),
+        )
+        .unwrap();
+        assert_eq!(plan.declared_policy, AdapterInstallPolicy::FusedMerge);
+        assert_eq!(plan.effective_policy, AdapterInstallPolicy::ForwardResidual);
+        assert_eq!(
+            plan.policy_switch,
+            InstallPolicySwitch::SwitchedToResidualForRuntimeScales
+        );
+        assert_eq!(report.applied, 1);
+        assert!(q2.is_adapted());
     }
 }
