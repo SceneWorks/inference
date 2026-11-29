@@ -2303,12 +2303,11 @@ fn cuda_feature_forwarding_covers_every_cuda_gated_catalog_registration() {
     );
 }
 
-/// Every active Candle `RouteRecord` in both `provider_registry()` and
-/// `cuda_descriptor_provider_registry()` attaches a declarative [`WeightPlan`] (`SW-6993`,
+/// 100% of active Candle `RouteRecord`s in both `provider_registry()` and
+/// `cuda_descriptor_provider_registry()` attach a declarative [`WeightPlan`] (`SW-6993`,
 /// `REG-1`, `WGT-1`) that validates cleanly and passes `route_record_conformance_errors`.
 #[test]
 fn candle_catalog_routes_attach_valid_declarative_weight_plans() {
-    let owned_by_sw_6995 = ["bernini", "bernini_renderer"];
     for (label, registry) in [
         ("provider_registry", super::provider_registry().unwrap()),
         (
@@ -2323,9 +2322,6 @@ fn candle_catalog_routes_attach_valid_declarative_weight_plans() {
         );
         let mut missing = Vec::new();
         for route in registry.route_records() {
-            if owned_by_sw_6995.contains(&route.route_id) {
-                continue;
-            }
             match route.structure.weight_plan.plan.as_ref() {
                 Some(plan) => {
                     plan.validate_definition().unwrap_or_else(|e| {

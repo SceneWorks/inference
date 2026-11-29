@@ -470,6 +470,45 @@ pub fn transformer_load_plan(num_blocks: usize) -> WeightPlan {
     )
 }
 
+/// Single-component header preflight [`WeightPlan`] for one Candle Wan 2.2 A14B MoE expert
+/// (`transformer` or `transformer_2`). Fails closed on missing required keys or dialect mismatch
+/// before `component_vb` mmaps any tensor payload.
+pub fn wan_14b_expert_load_plan(component_id: &str, num_blocks: usize) -> WeightPlan {
+    let mut comp =
+        wan_transformer_component_plan(component_id, Some(component_id), num_blocks, false, false);
+    comp.accepted_dialects = vec![
+        SourceDialect::Diffusers,
+        SourceDialect::SplitTier,
+        SourceDialect::ShardedSafetensors,
+    ];
+    WeightPlan::new(format!("wan_14b_{component_id}_candle"), vec![comp])
+}
+
+/// Single-component header preflight [`WeightPlan`] for one Candle Wan 2.2 VACE-Fun 14B expert
+/// (`transformer` or `transformer_2`, diffusers shard directory or hosted split-tier single file).
+pub fn wan_vace_fun_expert_load_plan(component_id: &str, num_blocks: usize) -> WeightPlan {
+    let mut comp =
+        wan_transformer_component_plan(component_id, Some(component_id), num_blocks, false, false);
+    comp.accepted_dialects = vec![
+        SourceDialect::Diffusers,
+        SourceDialect::SplitTier,
+        SourceDialect::ShardedSafetensors,
+        SourceDialect::SingleFile,
+    ];
+    comp.expectations = WeightExpectation {
+        required_keys: vec![
+            KeyExpectation::required("patch_embedding.weight"),
+            KeyExpectation::required("vace_patch_embedding.weight"),
+            KeyExpectation::required("proj_out.weight"),
+        ],
+        required_prefixes: vec!["blocks.0.".into(), "vace_blocks.0.".into()],
+        min_tensor_count: 5,
+        allow_extra_keys: true,
+        require_all_indexed_blocks: false,
+    };
+    WeightPlan::new(format!("wan_vace_fun_{component_id}_candle"), vec![comp])
+}
+
 /// Single-component [`WeightPlan`] for loading the Wan F32 VAE.
 pub fn vae_load_plan() -> WeightPlan {
     WeightPlan::new("wan_vae_candle", vec![wan_vae_component_plan()])

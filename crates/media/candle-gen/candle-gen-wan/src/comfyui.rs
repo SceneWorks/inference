@@ -79,6 +79,25 @@ pub(crate) fn scaled_builder(
     dev: &candle_gen::candle_core::Device,
     rename: impl Fn(&str) -> String,
 ) -> Result<candle_gen::candle_nn::VarBuilder<'static>> {
+    scaled_builder_cancelable(
+        file,
+        dtype,
+        dev,
+        rename,
+        &candle_gen::gen_core::CancelFlag::default(),
+    )
+}
+
+/// Cancellation-aware counterpart of [`scaled_builder`]: runs the declarative 10-stage
+/// [`WeightPlan`] lifecycle with the caller's [`CancelFlag`] so ComfyUI single-file expert loads
+/// honor cooperative cancellation during Stages 1–3 header preflight before mmap.
+pub(crate) fn scaled_builder_cancelable(
+    file: &std::path::Path,
+    dtype: DType,
+    dev: &candle_gen::candle_core::Device,
+    rename: impl Fn(&str) -> String,
+    cancel: &candle_gen::gen_core::CancelFlag,
+) -> Result<candle_gen::candle_nn::VarBuilder<'static>> {
     let remap_native = rename("head.head.weight") == "proj_out.weight";
     let component_id = if remap_native {
         "transformer"
@@ -87,7 +106,6 @@ pub(crate) fn scaled_builder(
     };
     let plan = crate::weight_plan::comfyui_single_file_plan(component_id, remap_native);
     let source = candle_gen::gen_core::WeightsSource::File(file.to_path_buf());
-    let cancel = candle_gen::gen_core::CancelFlag::default();
     let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
     let (builder, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
         &plan,
@@ -95,7 +113,7 @@ pub(crate) fn scaled_builder(
         &source,
         None,
         None,
-        &cancel,
+        cancel,
         &mut hooks,
         |_compiled| {
             let (builder, encoded) = candle_gen::loader::remap_file_var_builder_with_source(

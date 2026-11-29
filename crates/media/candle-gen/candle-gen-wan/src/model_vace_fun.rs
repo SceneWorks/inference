@@ -217,6 +217,21 @@ impl Pipeline {
             MoeExpert::High => "transformer",
             MoeExpert::Low => "transformer_2",
         };
+        let (source, selected_tier) = match &self.tier {
+            Some(tier) => (tier.expert_source(sub)?, Some(tier.bits())),
+            None => (WeightsSource::Dir(self.root.join(sub)), None),
+        };
+        let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        crate::weight_plan::compile_component_weight_plan(
+            &crate::weight_plan::wan_vace_fun_expert_load_plan(sub, self.vace_cfg.base.num_layers),
+            sub,
+            &source,
+            selected_tier,
+            None,
+            cancel,
+            &mut hooks,
+        )?;
+        cancel.check_or(|| CandleError::Canceled)?;
         let adapters = selected_adapters(&self.adapters, expert);
         let vb = self.component_vb(sub, DIT_DTYPE)?;
         cancel.check_or(|| CandleError::Canceled)?;
@@ -1411,5 +1426,90 @@ mod tests {
                 .expect("load-time control overlay must fail"),
             gen_core::Error::Unsupported(_)
         ));
+    }
+
+    /// Tier 0 refusal-before-payload test (`SW-6993`, `WGT-1`, `WGT-5`): Candle VACE-Fun expert
+    /// load runs declarative `WeightPlan` header preflight before `component_vb` mmaps any tensor
+    /// payload, failing closed on missing VACE keys and dialect mismatches while honoring
+    /// `CancelFlag`.
+    #[test]
+    fn vace_fun_expert_preflight_refuses_missing_keys_and_dialect_mismatch_while_honoring_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let high_dir = dir.path().join("transformer");
+        std::fs::create_dir_all(&high_dir).unwrap();
+        let mut tensors = std::collections::HashMap::new();
+        tensors.insert(
+            "patch_embedding.weight".to_owned(),
+            Tensor::zeros((64, 64), DType::BF16, &Device::Cpu).unwrap(), // 8 KiB payload
+        );
+        candle_gen::candle_core::safetensors::save(
+            &tensors,
+            high_dir.join("diffusion_pytorch_model.safetensors"),
+        )
+        .unwrap();
+
+        let pipe = Pipeline::new(dir.path(), &Device::Cpu, Vec::new(), None);
+
+        let saw_loading = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let max_bytes_read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let observed_loading = saw_loading.clone();
+        let observed_bytes = max_bytes_read.clone();
+        let _observer = gen_core::LoadActivityObserver::new(move |ev| {
+            if let Some(activity) = ev {
+                if activity.phase == gen_core::LoadActivityPhase::Loading {
+                    observed_loading.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                observed_bytes.fetch_max(activity.bytes_read, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let cancel = candle_gen::gen_core::runtime::CancelFlag::new();
+        let err = pipe
+            .build_expert(MoeExpert::High, &cancel)
+            .err()
+            .expect("missing VACE keys must fail closed before payload load");
+        assert!(
+            err.to_string().contains("vace_patch_embedding.weight"),
+            "expected missing VACE key refusal, got {err}"
+        );
+        assert!(
+            !saw_loading.load(std::sync::atomic::Ordering::SeqCst),
+            "preflight refusal must happen before entering LoadActivityPhase::Loading"
+        );
+        assert!(
+            max_bytes_read.load(std::sync::atomic::Ordering::SeqCst) < 1024,
+            "preflight refusal must only read the safetensors header, not the 8 KiB payload"
+        );
+
+        // Dialect mismatch (.gguf) fails closed before any payload load.
+        let wrong_file = dir.path().join("expert.gguf");
+        std::fs::write(&wrong_file, b"GGUF\x03\x00\x00\x00").unwrap();
+        let mut hooks = gen_core::weight_plan::RecordingLifecycleHooks::new();
+        let err_dialect = crate::weight_plan::compile_component_weight_plan(
+            &crate::weight_plan::wan_vace_fun_expert_load_plan("transformer", 40),
+            "transformer",
+            &WeightsSource::File(wrong_file),
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+        )
+        .unwrap_err();
+        assert!(
+            err_dialect.to_string().contains("dialect") || err_dialect.to_string().contains("gguf"),
+            "expected dialect refusal, got {err_dialect}"
+        );
+
+        // Pre-set CancelFlag aborts immediately with CandleError::Canceled.
+        let cancelled = candle_gen::gen_core::runtime::CancelFlag::new();
+        cancelled.cancel();
+        let err_cancel = pipe
+            .build_expert(MoeExpert::High, &cancelled)
+            .err()
+            .expect("cancelled VACE-Fun expert load must abort");
+        assert!(
+            matches!(err_cancel, CandleError::Canceled),
+            "expected Canceled, got {err_cancel}"
+        );
     }
 }

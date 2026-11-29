@@ -201,21 +201,48 @@ impl BerniniPlanner {
     ///
     /// Loaded dense bf16 (planner quantization is a follow-up; the renderer experts carry the dominant
     /// footprint and quantize separately via the packed-detect tier).
-    fn load(root: &Path, device: &Device) -> CResult<Self> {
+    fn load(
+        root: &Path,
+        device: &Device,
+        cancel: &candle_gen::gen_core::CancelFlag,
+    ) -> CResult<Self> {
         let cfg_path = root.join(PLANNER_QWEN_CONFIG_FILE);
         let qcfg = QwenVlTextConfig::from_config_json(&cfg_path)?;
         let vcfg = VisionConfig::from_config_json(&cfg_path)?;
 
+        let preflight = |component_id: &str, source: WeightsSource| -> CResult<()> {
+            let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+            crate::weight_plan::compile_component_weight_plan(
+                &crate::weight_plan::component_load_plan(component_id),
+                component_id,
+                &source,
+                None,
+                None,
+                cancel,
+                &mut hooks,
+            )?;
+            Ok(())
+        };
+
+        preflight("mllm", WeightsSource::Dir(root.join(PLANNER_MLLM_DIR)))?;
         let mllm_vb =
             candle_gen::component_vb(root, PLANNER_MLLM_DIR, PLANNER_DTYPE, device, MODEL_ID)?;
         let backbone = Qwen25VlText::new(qcfg, mllm_vb.pp(PLANNER_MLLM_BACKBONE_PP))?;
         let vision = VisionTower::new(vcfg, mllm_vb.pp(PLANNER_MLLM_VISION_PP))?;
 
+        preflight(
+            "connector",
+            WeightsSource::Dir(root.join(PLANNER_CONNECTOR_DIR)),
+        )?;
         let conn_vb =
             candle_gen::component_vb(root, PLANNER_CONNECTOR_DIR, PLANNER_DTYPE, device, MODEL_ID)?;
         let connector = MlpConnector::new(conn_vb)?;
 
         let knobs = PlannerKnobs::from_dir(root)?;
+        preflight(
+            "vit_decoder",
+            WeightsSource::Dir(root.join(PLANNER_VIT_DECODER_DIR)),
+        )?;
         let vd_vb = candle_gen::component_vb(
             root,
             PLANNER_VIT_DECODER_DIR,
@@ -231,10 +258,9 @@ impl BerniniPlanner {
         )?;
 
         // `self.mask_tokens[:, :1]` — a single mask token, broadcast over the n_query target slots.
-        let mask_map = candle_gen::candle_core::safetensors::load(
-            root.join(PLANNER_MASK_TOKENS_FILE),
-            device,
-        )?;
+        let mask_path = root.join(PLANNER_MASK_TOKENS_FILE);
+        preflight("mask_tokens", WeightsSource::File(mask_path.clone()))?;
+        let mask_map = candle_gen::candle_core::safetensors::load(mask_path, device)?;
         let mask_token = mask_map
             .get(PLANNER_MASK_TOKENS_KEY)
             .ok_or_else(|| {
@@ -651,6 +677,7 @@ pub(crate) fn route_full() -> gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::bernini_full_weight_plan()),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {
@@ -922,7 +949,7 @@ impl Bernini {
             s_wotxt_wvit,
             s_wotxt_wovit,
         ) = {
-            let mut planner = BerniniPlanner::load(&self.root, dev)?;
+            let mut planner = BerniniPlanner::load(&self.root, dev, &req.cancel)?;
 
             // Preprocess the conditioning: videos first, then images (conversation / source_id order).
             let mut videos: Vec<SourceVisual> = Vec::new();

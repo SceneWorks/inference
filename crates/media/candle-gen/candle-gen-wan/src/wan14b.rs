@@ -210,12 +210,13 @@ impl Pipeline {
     /// Build one expert from an in-place ComfyUI file (sc-10671): load its native tensor map on CPU,
     /// remap keys + dequant the scaled-fp8 weights ([`crate::comfyui`]) into the diffusers schema, then
     /// build via `VarBuilder::from_tensors` (the in-memory path the packed/adapter loads already use).
-    fn build_expert_comfyui(&self, file: &Path) -> CResult<WanTransformer> {
-        let vb = crate::comfyui::scaled_builder(
+    fn build_expert_comfyui(&self, file: &Path, cancel: &CancelFlag) -> CResult<WanTransformer> {
+        let vb = crate::comfyui::scaled_builder_cancelable(
             file,
             DIT_DTYPE,
             &self.device,
             crate::comfyui::remap_wan_key,
+            cancel,
         )?;
         Ok(WanTransformer::new(&self.dit_cfg, vb)?)
     }
@@ -285,6 +286,17 @@ impl Pipeline {
                 &candle_gen::exec_policy::CandleExecPolicy::new(device),
             );
         });
+        check_cancel(cancel)?;
+        let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        crate::weight_plan::compile_component_weight_plan(
+            &crate::weight_plan::wan_14b_expert_load_plan(sub, self.dit_cfg.num_layers),
+            sub,
+            &WeightsSource::Dir(self.root.join(sub)),
+            None,
+            None,
+            cancel,
+            &mut hooks,
+        )?;
         check_cancel(cancel)?;
         let vb = self.component_vb(sub, DIT_DTYPE)?;
         check_cancel(cancel)?;
@@ -368,7 +380,7 @@ impl Pipeline {
                     MoeExpert::Low => &experts.low_file,
                 };
                 // The ComfyUI base lane folds no adapters, so `None` (zero-match guard inert).
-                let dit = self.build_expert_comfyui(file)?;
+                let dit = self.build_expert_comfyui(file, cancel)?;
                 check_cancel(cancel)?;
                 guard.commit();
                 Ok((dit, None))
@@ -2840,6 +2852,90 @@ mod tests {
                 "sync",
                 "drop-low",
             ]
+        );
+    }
+
+    /// Tier 0 refusal-before-payload test (`SW-6993`, `WGT-1`, `WGT-5`): Candle Wan 14B expert
+    /// load paths run header-only `WeightPlan` preflight before `component_vb` mmaps any tensor
+    /// payload, failing closed on missing keys and dialect mismatches while honoring `CancelFlag`.
+    #[test]
+    fn wan14b_expert_preflight_refuses_missing_keys_and_dialect_mismatch_while_honoring_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let high_dir = dir.path().join("transformer");
+        std::fs::create_dir_all(&high_dir).unwrap();
+        let mut tensors = std::collections::HashMap::new();
+        tensors.insert(
+            "unrelated.weight".to_owned(),
+            Tensor::zeros((64, 64), DType::BF16, &Device::Cpu).unwrap(), // 8 KiB payload
+        );
+        candle_gen::candle_core::safetensors::save(
+            &tensors,
+            high_dir.join("diffusion_pytorch_model.safetensors"),
+        )
+        .unwrap();
+
+        let pipe = Pipeline::load(dir.path(), &Device::Cpu, Variant::T2v, Vec::new());
+
+        let saw_loading = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let max_bytes_read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let observed_loading = saw_loading.clone();
+        let observed_bytes = max_bytes_read.clone();
+        let _observer = gen_core::LoadActivityObserver::new(move |ev| {
+            if let Some(activity) = ev {
+                if activity.phase == gen_core::LoadActivityPhase::Loading {
+                    observed_loading.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                observed_bytes.fetch_max(activity.bytes_read, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let cancel = CancelFlag::new();
+        let err = pipe
+            .load_expert_staged_cancelable(MoeExpert::High, &cancel)
+            .err()
+            .expect("missing required keys must refuse at header preflight");
+        assert!(
+            err.to_string().contains("patch_embedding.weight"),
+            "expected missing key refusal, got {err}"
+        );
+        assert!(
+            !saw_loading.load(std::sync::atomic::Ordering::SeqCst),
+            "preflight refusal must occur before entering LoadActivityPhase::Loading"
+        );
+        assert!(
+            max_bytes_read.load(std::sync::atomic::Ordering::SeqCst) < 1024,
+            "preflight refusal must only read the safetensors header, not the 8 KiB payload"
+        );
+
+        // Dialect mismatch (.gguf single file passed to snapshot expert plan) fails closed.
+        let wrong_file = dir.path().join("expert.gguf");
+        std::fs::write(&wrong_file, b"GGUF\x03\x00\x00\x00").unwrap();
+        let mut hooks = gen_core::weight_plan::RecordingLifecycleHooks::new();
+        let err_dialect = crate::weight_plan::compile_component_weight_plan(
+            &crate::weight_plan::wan_14b_expert_load_plan("transformer", 40),
+            "transformer",
+            &WeightsSource::File(wrong_file),
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+        )
+        .unwrap_err();
+        assert!(
+            err_dialect.to_string().contains("dialect") || err_dialect.to_string().contains("gguf"),
+            "expected dialect refusal, got {err_dialect}"
+        );
+
+        // Pre-set CancelFlag aborts immediately with CandleError::Canceled.
+        let cancelled = CancelFlag::new();
+        cancelled.cancel();
+        let err_cancel = pipe
+            .load_expert_staged_cancelable(MoeExpert::High, &cancelled)
+            .err()
+            .expect("cancelled Wan 14B expert load must abort");
+        assert!(
+            matches!(err_cancel, CandleError::Canceled),
+            "expected Canceled, got {err_cancel}"
         );
     }
 }

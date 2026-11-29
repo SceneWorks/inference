@@ -13,10 +13,13 @@
 //!   `wan_vace` / `wan2_2_vace_fun_14b`.
 
 use mlx_gen::gen_core::weight_plan::{
-    AlignmentFallback, BlockLayout, ComponentPlan, ComponentTier, DtypeIsland, DtypePolicy,
-    KeyMatcher, KeyRules, LayoutRule, LayoutTransform, PlannedDtype, PlannedQuantTier,
-    QuantPredicate, SourceDialect, WeightExpectation, WeightPlan, WeightPlanBackend,
+    AlignmentFallback, BlockLayout, CompiledWeightPlan, ComponentPlan, ComponentTier, DtypeIsland,
+    DtypePolicy, KeyExpectation, KeyMatcher, KeyRules, LayoutRule, LayoutTransform, PlannedDtype,
+    PlannedQuantTier, QuantPredicate, SourceDialect, WeightExpectation, WeightLifecycleHooks,
+    WeightPlan, WeightPlanBackend,
 };
+use mlx_gen::gen_core::{CancelFlag, PreparedFilePins, Quant, WeightsSource};
+use mlx_gen::Result;
 
 fn wan_dit_component_plan(component_id: &str, blocks: usize, mapping_id: &str) -> ComponentPlan {
     ComponentPlan {
@@ -218,6 +221,81 @@ pub fn wan_vace_weight_plan(plan_id: &str) -> WeightPlan {
             wan_text_encoder_component_plan(),
             wan_vae_component_plan("wan21-vae-z16-mlx-v1"),
         ],
+    )
+}
+
+/// Single-component header preflight [`WeightPlan`] for one MLX Wan 2.2 A14B MoE expert
+/// (`high_noise_model` or `low_noise_model`). Fails closed on missing required root/block keys or
+/// non-safetensors dialect mismatch before `Weights::from_file_cancelable` opens tensor payloads.
+pub fn wan_a14b_expert_preflight_plan(component_id: &str, blocks: usize) -> WeightPlan {
+    let mapping_id = if component_id == "low_noise_model" {
+        "wan22-14b-low-dit-mlx-v1"
+    } else {
+        "wan22-14b-high-dit-mlx-v1"
+    };
+    let mut comp = wan_dit_component_plan(component_id, blocks.max(1), mapping_id);
+    comp.accepted_dialects = vec![
+        SourceDialect::SingleFile,
+        SourceDialect::SplitTier,
+        SourceDialect::Diffusers,
+        SourceDialect::ShardedSafetensors,
+    ];
+    comp.expectations = WeightExpectation {
+        required_keys: vec![
+            KeyExpectation::required("patch_embedding_proj.weight"),
+            KeyExpectation::required("head.head.weight"),
+        ],
+        required_prefixes: vec!["blocks.0.".into()],
+        min_tensor_count: 3,
+        allow_extra_keys: true,
+        require_all_indexed_blocks: false,
+    };
+    WeightPlan::new(format!("wan_a14b_{component_id}_mlx"), vec![comp])
+}
+
+/// Single-component header preflight [`WeightPlan`] for one MLX Wan VACE / VACE-Fun expert
+/// (`high_noise_model`, `low_noise_model`, or `transformer`). Fails closed on missing VACE
+/// root/branch keys or dialect mismatch before tensor payloads are read.
+pub fn wan_vace_expert_preflight_plan(component_id: &str, blocks: usize) -> WeightPlan {
+    let mut comp = wan_dit_component_plan(component_id, blocks.max(1), "wan-vace-dit-mlx-v1");
+    comp.accepted_dialects = vec![
+        SourceDialect::SingleFile,
+        SourceDialect::SplitTier,
+        SourceDialect::Diffusers,
+        SourceDialect::ShardedSafetensors,
+    ];
+    comp.expectations = WeightExpectation {
+        required_keys: vec![
+            KeyExpectation::required("patch_embedding.weight"),
+            KeyExpectation::required("vace_patch_embedding.weight"),
+            KeyExpectation::required("proj_out.weight"),
+        ],
+        required_prefixes: vec!["blocks.0.".into(), "vace_blocks.0.".into()],
+        min_tensor_count: 5,
+        allow_extra_keys: true,
+        require_all_indexed_blocks: false,
+    };
+    WeightPlan::new(format!("wan_vace_{component_id}_mlx"), vec![comp])
+}
+
+/// Compile an MLX Wan component source purely from headers (Stages 1–3) before payload movement.
+pub fn compile_component_weight_plan(
+    plan: &WeightPlan,
+    component_id: &str,
+    source: &WeightsSource,
+    selected_tier: Option<Quant>,
+    prepared_pins: Option<&PreparedFilePins>,
+    cancel: &CancelFlag,
+    hooks: &mut dyn WeightLifecycleHooks,
+) -> Result<CompiledWeightPlan> {
+    mlx_gen::weight_plan::compile_mlx_component_source(
+        plan,
+        component_id,
+        source,
+        selected_tier,
+        prepared_pins,
+        cancel,
+        hooks,
     )
 }
 

@@ -1390,18 +1390,37 @@ fn load_vace_fun_expert_weights_cancelable(
 ) -> Result<Weights> {
     cancel.check_or(|| Error::Canceled)?;
     let path = vace_fun_expert_weights_path(root, expert);
-    if path.is_file() {
-        return Weights::from_file_cancelable(path, cancel);
+    let component_id = match expert {
+        MoeExpert::High => "high_noise_model",
+        MoeExpert::Low => "low_noise_model",
+    };
+    let source = if path.is_file() {
+        mlx_gen::WeightsSource::File(path.clone())
+    } else if path.is_dir() {
+        mlx_gen::WeightsSource::Dir(path.clone())
+    } else {
+        let (label, single, dir) = vace_fun_expert_names(expert);
+        return Err(Error::Msg(format!(
+            "wan2_2_vace_fun_14b: no {label}-noise expert weights at {} (expected {single} or a {dir}/ \
+             dir)",
+            root.display()
+        )));
+    };
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    crate::weight_plan::compile_component_weight_plan(
+        &crate::weight_plan::wan_vace_expert_preflight_plan(component_id, 40),
+        component_id,
+        &source,
+        None,
+        None,
+        cancel,
+        &mut hooks,
+    )?;
+    cancel.check_or(|| Error::Canceled)?;
+    match source {
+        mlx_gen::WeightsSource::File(file) => Weights::from_file_cancelable(file, cancel),
+        mlx_gen::WeightsSource::Dir(dir) => Weights::from_dir_cancelable(dir, cancel),
     }
-    if path.is_dir() {
-        return Weights::from_dir_cancelable(path, cancel);
-    }
-    let (label, single, dir) = vace_fun_expert_names(expert);
-    Err(Error::Msg(format!(
-        "wan2_2_vace_fun_14b: no {label}-noise expert weights at {} (expected {single} or a {dir}/ \
-         dir)",
-        root.display()
-    )))
 }
 
 /// The `(label, consolidated-file, shard-dir)` names for one VACE-Fun expert (the base-A14B
@@ -2096,5 +2115,74 @@ mod tests {
         assert!(v(64, 72).is_err());
         // On-grid 64×64 still validates.
         assert!(v(64, 64).is_ok());
+    }
+
+    /// Tier 0 refusal-before-payload test (`SW-6993`, `WGT-1`, `WGT-5`): MLX VACE-Fun expert
+    /// loader runs declarative `WeightPlan` header preflight before loading tensor payloads,
+    /// failing closed on missing VACE keys and dialect mismatches while honoring `CancelFlag`.
+    #[test]
+    fn vace_fun_expert_preflight_refuses_missing_keys_and_dialect_mismatch_while_honoring_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_file = dir.path().join("high_noise_model.safetensors");
+        let w = Array::zeros::<f32>(&[64, 64]).unwrap(); // 16 KiB payload
+        Array::save_safetensors(vec![("patch_embedding.weight", &w)], None, &bad_file).unwrap();
+
+        let saw_loading = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let max_bytes_read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let observed_loading = saw_loading.clone();
+        let observed_bytes = max_bytes_read.clone();
+        let _observer = mlx_gen::gen_core::LoadActivityObserver::new(move |ev| {
+            if let Some(activity) = ev {
+                if activity.phase == mlx_gen::gen_core::LoadActivityPhase::Loading {
+                    observed_loading.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                observed_bytes.fetch_max(activity.bytes_read, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let cancel = mlx_gen::CancelFlag::new();
+        let err = load_vace_fun_expert_weights_cancelable(dir.path(), MoeExpert::High, &cancel)
+            .err()
+            .expect("missing VACE keys must fail closed before payload load");
+        assert!(
+            err.to_string().contains("vace_patch_embedding.weight"),
+            "expected missing VACE key refusal, got {err}"
+        );
+        assert!(
+            !saw_loading.load(std::sync::atomic::Ordering::SeqCst),
+            "header preflight refusal must occur before entering LoadActivityPhase::Loading"
+        );
+        assert!(
+            max_bytes_read.load(std::sync::atomic::Ordering::SeqCst) < 1024,
+            "header preflight refusal must only read the safetensors header, not the 16 KiB payload"
+        );
+
+        // Dialect mismatch (.gguf) fails closed before any payload load.
+        let wrong_dialect = dir.path().join("expert.gguf");
+        std::fs::write(&wrong_dialect, b"GGUF\x03\x00\x00\x00").unwrap();
+        let mut hooks = mlx_gen::gen_core::weight_plan::RecordingLifecycleHooks::new();
+        let err_dialect = crate::weight_plan::compile_component_weight_plan(
+            &crate::weight_plan::wan_vace_expert_preflight_plan("high_noise_model", 40),
+            "high_noise_model",
+            &mlx_gen::WeightsSource::File(wrong_dialect),
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+        )
+        .unwrap_err();
+        assert!(
+            err_dialect.to_string().contains("dialect") || err_dialect.to_string().contains("gguf"),
+            "expected dialect refusal, got {err_dialect}"
+        );
+
+        // Pre-set CancelFlag aborts with Error::Canceled before header inspection.
+        let cancelled = mlx_gen::CancelFlag::new();
+        cancelled.cancel();
+        let err_cancel =
+            load_vace_fun_expert_weights_cancelable(dir.path(), MoeExpert::High, &cancelled)
+                .err()
+                .expect("cancelled VACE-Fun expert load must abort");
+        assert!(matches!(err_cancel, Error::Canceled), "got {err_cancel}");
     }
 }
