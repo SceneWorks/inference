@@ -1742,21 +1742,22 @@ def prepare_build(row: dict, env: dict[str, str]) -> dict:
     if not any(device.startswith('mlx-') for device in device_set(row)) and row.get('backend') != 'mlx':
         return {'prebuilt': 'not applicable'}
     deployment = mlx_build_deployment(row)
+    build_type = 'Release' if cargo_profile(row) == 'release' else 'Debug'
     env['MACOSX_DEPLOYMENT_TARGET'] = deployment
     env.pop('PMETAL_MLX_PREBUILT_DIR', None)
     env.pop('PMETAL_METALLIB_PATH', None)
     result = subprocess.run([str(ROOT / 'scripts/fetch-prebuilt-mlx.sh'), '--deployment-target', deployment,
-                             '--build-type', 'Debug'], cwd=ROOT, env=env, capture_output=True,
+                             '--build-type', build_type], cwd=ROOT, env=env, capture_output=True,
                             text=True, encoding='utf-8')
     if result.returncode not in (0, 1):
         raise ValueError('native prebuilt integrity/preparation failed: ' + result.stderr[-2000:])
     if result.returncode == 1:
-        return {'prebuilt': 'source fallback', 'deployment_target': deployment, 'diagnostic': redact(result.stderr[-2000:], env)}
+        return {'prebuilt': 'source fallback', 'deployment_target': deployment, 'build_type': build_type, 'diagnostic': redact(result.stderr[-2000:], env)}
     values = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
     if set(values) != {'PMETAL_MLX_PREBUILT_DIR', 'PMETAL_METALLIB_PATH'}:
         raise ValueError('native helper did not provide both verified prebuilt paths')
     env.update(values)
-    return {'prebuilt': 'verified existing archive', 'deployment_target': deployment,
+    return {'prebuilt': 'verified existing archive', 'deployment_target': deployment, 'build_type': build_type,
             'metallib_path': values['PMETAL_METALLIB_PATH']}
 
 

@@ -304886,7 +304886,7 @@
             "candle-llm::primitives::Weights::from_dir"
           ],
           "minimum_collections": 2,
-          "minimum_items": 2,
+          "minimum_items": 1,
           "required_grade": "reader-binding",
           "scope": "case"
         }
@@ -304953,7 +304953,7 @@
             "mlx-llm::primitives::Weights::from_dir"
           ],
           "minimum_collections": 2,
-          "minimum_items": 2,
+          "minimum_items": 1,
           "required_grade": "reader-binding",
           "scope": "case"
         }

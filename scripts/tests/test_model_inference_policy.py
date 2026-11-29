@@ -754,6 +754,23 @@ class ExactProofProtocol(unittest.TestCase):
                 with self.subTest(profile=invalid), self.assertRaises(ValueError):
                     proof.command(row(cargo_profile=invalid), discover)
 
+    def test_native_prebuilt_matches_the_selected_cargo_profile(self):
+        for profile, expected in ((None, 'Debug'), ('debug', 'Debug'), ('release', 'Release')):
+            case = row(backend='mlx', expected_devices=['mlx-metal'])
+            if profile is not None:
+                case['cargo_profile'] = profile
+            env = {'PMETAL_MLX_PREBUILT_DIR': '/stale/Debug', 'PMETAL_METALLIB_PATH': '/stale/Debug/default.metallib'}
+            completed = proof.subprocess.CompletedProcess([], 0,
+                stdout='PMETAL_MLX_PREBUILT_DIR=/verified/native\nPMETAL_METALLIB_PATH=/verified/native/default.metallib\n', stderr='')
+            with self.subTest(profile=profile), patch.object(proof.subprocess, 'run', return_value=completed) as run:
+                preparation = proof.prepare_build(case, env)
+                args = run.call_args.args[0]
+                self.assertEqual(args[args.index('--build-type') + 1], expected)
+                self.assertEqual(preparation['build_type'], expected)
+                self.assertEqual(env['PMETAL_MLX_PREBUILT_DIR'], '/verified/native')
+                self.assertEqual(env['PMETAL_METALLIB_PATH'], '/verified/native/default.metallib')
+                self.assertEqual(env['MACOSX_DEPLOYMENT_TARGET'], '15.0')
+
     def test_selector_and_request_are_not_commands_or_hidden_resources(self):
         cases = (row(),)
         self.assertEqual(proof.select(cases, 'mlx-gen-test/tests::model_case', 'mlx'), cases)
