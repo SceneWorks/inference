@@ -2785,6 +2785,9 @@ impl LlamaProvider {
                 Qwen35Model::from_weights_format(&weights, prefix, qcfg, format.as_ref())
                     .map_err(to_core)?
             };
+            if is_prism || format.is_some() || m.is_quantized() {
+                descriptor.capabilities.supports_lora_adapter = false;
+            }
             // The configured native head (E2, the rule MLX loads by): built when complete; a
             // declared head the snapshot does not carry, or a variant this runtime does not
             // run, loads the target plain with the reason named; a partial `mtp.*` set still
@@ -2997,6 +3000,7 @@ impl LlamaProvider {
             let qcfg = Qwen35Config::from_json(&ck.config_json).map_err(to_core)?;
             let language_hidden_size = qcfg.hidden_size as usize;
             let mut descriptor = descriptor_for_qwen35(&qcfg, device);
+            descriptor.capabilities.supports_lora_adapter = false;
             descriptor.capabilities.model_sampling_defaults = Some(bonsai_sampling_defaults());
             let model = Qwen35Model::from_prism_weights(
                 &ck.weights,

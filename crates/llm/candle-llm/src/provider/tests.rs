@@ -6848,7 +6848,8 @@ fn lora_descriptor_flag_and_rejection_before_allocation() {
         "{affine_err:?}"
     );
 
-    // Descriptor check on loaded base LlamaProvider verifies supports_lora_adapter survives descriptor rebuilds.
+    // Descriptor check on loaded base LlamaProvider verifies supports_lora_adapter survives descriptor rebuilds
+    // for dense Qwen3.5 and clears to false for quantized, non-Qwen3.5, and MoE descriptors.
     let base_provider = super::LlamaProvider::load(&LoadSpec::dense(
         root.path().join("base").display().to_string(),
     ))
@@ -6856,6 +6857,35 @@ fn lora_descriptor_flag_and_rejection_before_allocation() {
     assert!(
         base_provider
             .descriptor()
+            .capabilities
+            .supports_lora_adapter
+    );
+    let q8_dir = q8_capable_qwen35_snapshot(false);
+    let mut q8_spec = LoadSpec::dense(q8_dir.path().display().to_string());
+    q8_spec.quantize = Some(core_llm::Quantize::Q8);
+    let q8_provider = super::LlamaProvider::load(&q8_spec).unwrap();
+    assert!(!q8_provider.descriptor().capabilities.supports_lora_adapter);
+    let llama_cfg =
+        crate::config::ModelConfig::from_dir(&llama_dir).expect("synthetic llama config");
+    assert!(
+        !super::descriptor::descriptor_for(&llama_cfg, &candle_core::Device::Cpu)
+            .capabilities
+            .supports_lora_adapter
+    );
+    let qwen_base_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.path().join("base/config.json")).unwrap(),
+    )
+    .unwrap();
+    let mut moe_cfg = crate::models::qwen35::Qwen35Config::from_json(&qwen_base_json)
+        .expect("micro qwen35 config");
+    moe_cfg.moe = Some(crate::models::qwen35::MoeParams {
+        num_experts: 2,
+        experts_per_tok: 1,
+        moe_intermediate_size: 8,
+        shared_expert_intermediate_size: 8,
+    });
+    assert!(
+        !super::descriptor::descriptor_for_qwen35(&moe_cfg, &candle_core::Device::Cpu)
             .capabilities
             .supports_lora_adapter
     );

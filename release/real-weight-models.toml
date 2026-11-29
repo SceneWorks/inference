@@ -4201,5 +4201,5 @@ license = "Apache-2.0"
 size_class = "small"
 profiles = ["qwen38-lora"]
 environment = ["PI_QWEN38_27B_ADAPTER_SNAPSHOT"]
-unwired_reason = "SW-7290 freezes the immutable Pi LoRA compatibility fixture for E2 MLX and E3 Candle CUDA lanes; CI workflow wiring lands with E2/E3/E4"
+unwired_reason = "SW-F382 Pi LoRA compatibility fixture is dispatched via scripts/ci/model-inference-proofs.json on manual model-inference-proofs.yml workflow_dispatch (E2 MLX and E3 Candle CUDA); no static scheduled CI workflow references PI_QWEN38_27B_ADAPTER_SNAPSHOT"
 expected_files = ["adapter_config.json", "adapter_model.safetensors"]

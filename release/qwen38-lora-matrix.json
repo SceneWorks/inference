@@ -1,0 +1,434 @@
+{
+  "schema_version": 1,
+  "kind": "qwen38-lora-serving-matrix",
+  "feature": "SW-F382",
+  "story": "SW-7293",
+  "downstream_consumer": "DevWorks/DW-478",
+  "release": {
+    "target_tag": "runtime-2026.11.3",
+    "candidate_tag": "runtime-2026.11.3-rc.0",
+    "composition_profile": "llm-only",
+    "default_features": false,
+    "bundles": {
+      "macos_mlx": {
+        "crate": "runtime-macos",
+        "default_features": false,
+        "platform": "macos",
+        "backend": "mlx",
+        "provider_id": "mlx-llama",
+        "target_triples": [
+          "aarch64-apple-darwin"
+        ]
+      },
+      "windows_linux_cuda": {
+        "crate": "runtime-cuda",
+        "default_features": false,
+        "platform": "cuda",
+        "backend": "candle",
+        "provider_id": "candle-llama",
+        "target_triples": [
+          "x86_64-pc-windows-msvc",
+          "x86_64-unknown-linux-gnu"
+        ]
+      }
+    },
+    "fixture_path": "release/qwen38-lora-fixture.json",
+    "micro_reference_path": "release/qwen38-lora-micro-reference.json",
+    "license_manifest_path": "release/model-weight-licenses-qwen38-lora.json",
+    "consumer_guide_path": "docs/guide/qwen38-lora-serving.md"
+  },
+  "base_model": {
+    "manifest_key": "bonsai-qwen38-parent",
+    "repository": "Qwen/Qwen3.8-27B",
+    "revision": "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0",
+    "license": "Apache-2.0",
+    "gated": false,
+    "profile": "dense",
+    "dtype": "bfloat16",
+    "quantized_load_supported": false,
+    "config_sha256": "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab",
+    "reference_config_path": "docs/reference/qwen38/config.json",
+    "reference_config_sha256": "9a719fad1e0b19b2379bf7cb293fe5984ce52608b80d737fd49bfb91f8887209"
+  },
+  "compatibility_adapter": {
+    "manifest_key": "pi-qwen38-27b-adapter",
+    "repository": "harness-hub/Qwen3.8-27B-pi-adapted",
+    "revision": "e2cfb6e6300c344aa9d5dca5201fd0a90ec114d7",
+    "license": "Apache-2.0",
+    "gated": false,
+    "adapter_digest": "sha256:949cb0b283e1810ff0b3f50a9f1e50d1b96ce414ea1eb94df9f973cc330d5dea",
+    "files": {
+      "adapter_config.json": {
+        "size": 1171,
+        "sha256": "bf046ce17e9cfb0651b1f64f0d1cf9d312c140aaaf03c2e8a3a35e846cd307db",
+        "git_oid": "cb1814360d6ee9549e6b34b532c5ad5c8856a237"
+      },
+      "adapter_model.safetensors": {
+        "size": 637610624,
+        "sha256": "869b2a089882c0dac4683993f11081bd70edc30b32c64a988c688d6ac26b792a",
+        "git_oid": "988cccaafb9eac38ff8df3e1b241e27d4dbf6216"
+      }
+    },
+    "peft_type": "LORA",
+    "rank": 32,
+    "lora_alpha": 64.0,
+    "default_scale": 2.0,
+    "use_rslora": false,
+    "stored_dtype": "F32",
+    "tensor_count": 512,
+    "mapped_projection_count": 256,
+    "fixture_target_modules": [
+      "k_proj",
+      "o_proj",
+      "gate_proj",
+      "v_proj",
+      "up_proj",
+      "down_proj",
+      "q_proj"
+    ],
+    "supported_projection_targets": [
+      "mlp.gate_proj",
+      "mlp.up_proj",
+      "mlp.down_proj",
+      "self_attn.q_proj",
+      "self_attn.k_proj",
+      "self_attn.v_proj",
+      "self_attn.o_proj",
+      "linear_attn.in_proj_qkv",
+      "linear_attn.in_proj_z",
+      "linear_attn.in_proj_a",
+      "linear_attn.in_proj_b",
+      "linear_attn.out_proj"
+    ]
+  },
+  "rights_separation": {
+    "official_base_license": "Apache-2.0",
+    "compatibility_fixture_license": "Apache-2.0",
+    "devworks_pilot_status": "external_pending_dw476",
+    "embedded_weights_allowed": false,
+    "distribution_note": "Public Apache-2.0 Pi compatibility fixture and official Qwen/Qwen3.8-27B base remain legally and physically distinct from external DevWorks pilot training outputs."
+  },
+  "combinations": [
+    {
+      "id": "mlx-qwen38-27b-dense-bf16-lora-f32",
+      "status": "qualified",
+      "serving_eligible": true,
+      "bundle": "runtime-macos",
+      "bundle_default_features": false,
+      "platform": "macos",
+      "backend": "mlx",
+      "device": "mlx-metal",
+      "provider_id": "mlx-llama",
+      "base_profile": "dense",
+      "quantized": false,
+      "base_dtype": "bf16",
+      "adapter_dtype": "f32",
+      "adapter_compute_precision": "f32_factor_preserved",
+      "base_model_revision": "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0",
+      "base_config_sha256": "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab",
+      "adapter_revision": "e2cfb6e6300c344aa9d5dca5201fd0a90ec114d7",
+      "adapter_digest": "sha256:949cb0b283e1810ff0b3f50a9f1e50d1b96ce414ea1eb94df9f973cc330d5dea",
+      "capabilities": {
+        "supports_lora_adapter": true,
+        "supports_streaming": true,
+        "supports_tools": true,
+        "supports_reasoning": true,
+        "supports_structured_output": true,
+        "supports_vision": true,
+        "supports_prefix_cache": true,
+        "supports_cancellation": true,
+        "adapter_isolated_prefix_cache": true,
+        "cuda_graphs": false
+      },
+      "dw_f22_witnesses": {
+        "mapped_projection_count": 256,
+        "factor_dtype": "Float32",
+        "projection_parity_min_delta_cosine": 0.9999999999999999,
+        "projection_parity_min_additive_cosine": 1.0,
+        "projection_parity_min_merged_cosine": 0.999996220622226,
+        "projection_parity_max_merged_abs_diff": 0.0078125,
+        "reasoning_efforts": [
+          {
+            "effort": "XHigh",
+            "thinking_tokens": 29,
+            "content_tokens": 3
+          },
+          {
+            "effort": "Medium",
+            "thinking_tokens": 32,
+            "content_tokens": 3
+          },
+          {
+            "effort": "Low",
+            "thinking_tokens": 32,
+            "content_tokens": 3
+          }
+        ],
+        "tool_call_and_continuation": {
+          "tool_name": "get_weather",
+          "tool_arguments": {
+            "location": "Paris"
+          },
+          "continuation_tokens": 16,
+          "verified": true
+        },
+        "structured_output": {
+          "constraint_json": true,
+          "constraint_json_schema": true
+        },
+        "vision_image": {
+          "width": 256,
+          "height": 256,
+          "answer": "Red",
+          "verified": true
+        },
+        "prefix_reuse": {
+          "turn1_prefix_hit_tokens": 0,
+          "turn2_prefix_hit_tokens": 70,
+          "turn2_prefix_cache_path": "hit",
+          "prefix_cache_resident_bytes": 870383616
+        },
+        "resource_and_interruption": {
+          "load_admission_refusal_verified": true,
+          "load_estimate_base_bytes": 56215874808,
+          "load_estimate_adapted_bytes": 57507720440,
+          "load_estimate_adapter_delta_bytes": 1291845632,
+          "request_refusal_verified": true,
+          "post_refusal_recovery_parity": true,
+          "pre_cancel_verified": true,
+          "mid_stream_tokens_before_cancel": 1,
+          "mid_stream_finish_reason": "Cancelled",
+          "post_cancel_recovery_parity": true,
+          "prefix_cache_preserved_bytes": 870383616
+        },
+        "eviction_and_reload": {
+          "reloaded_base_parity": true,
+          "reloaded_adapted_parity": true,
+          "reloaded_adapter_digest": "sha256:949cb0b283e1810ff0b3f50a9f1e50d1b96ce414ea1eb94df9f973cc330d5dea"
+        }
+      },
+      "evidence": {
+        "micro_peft_parity": {
+          "workflow": "model-inference-proofs.yml",
+          "run_id": 46259532119,
+          "url": "https://github.com/SceneWorks/inference/actions/runs/46259532119",
+          "source_sha": "aca1e49cf6b70a846133a6a7857a67a872469b19",
+          "package": "mlx-llm",
+          "target": "integration",
+          "fqn": "qwen38_lora::qwen38_lora_micro_peft_parity_mlx",
+          "device": "mlx-metal",
+          "accepted": true,
+          "duration_seconds": 136.5
+        },
+        "real_27b_qualification": {
+          "workflow": "model-inference-proofs.yml",
+          "run_id": 46259534181,
+          "url": "https://github.com/SceneWorks/inference/actions/runs/46259534181",
+          "source_sha": "aca1e49cf6b70a846133a6a7857a67a872469b19",
+          "package": "mlx-llm",
+          "target": "integration",
+          "fqn": "qwen38_lora::qwen38_27b_pi_lora_qualification_mlx",
+          "device": "mlx-metal",
+          "accepted": true,
+          "duration_seconds": 1084.0
+        }
+      }
+    },
+    {
+      "id": "candle-cuda-qwen38-27b-dense-bf16-lora-f32",
+      "status": "qualified",
+      "serving_eligible": true,
+      "bundle": "runtime-cuda",
+      "bundle_default_features": false,
+      "platform": "cuda",
+      "backend": "candle",
+      "device": "candle-cuda",
+      "provider_id": "candle-llama",
+      "base_profile": "dense",
+      "quantized": false,
+      "base_dtype": "bf16",
+      "adapter_dtype": "f32",
+      "adapter_compute_precision": "f32_factor_preserved",
+      "base_model_revision": "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0",
+      "base_config_sha256": "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab",
+      "adapter_revision": "e2cfb6e6300c344aa9d5dca5201fd0a90ec114d7",
+      "adapter_digest": "sha256:949cb0b283e1810ff0b3f50a9f1e50d1b96ce414ea1eb94df9f973cc330d5dea",
+      "capabilities": {
+        "supports_lora_adapter": true,
+        "supports_streaming": true,
+        "supports_tools": true,
+        "supports_reasoning": true,
+        "supports_structured_output": true,
+        "supports_vision": true,
+        "supports_prefix_cache": true,
+        "supports_cancellation": true,
+        "adapter_isolated_prefix_cache": true,
+        "cuda_graphs": true
+      },
+      "dw_f22_witnesses": {
+        "mapped_projection_count": 256,
+        "factor_dtype": "F32",
+        "cuda_graphs": {
+          "enabled": true,
+          "graph_path": "captured",
+          "captured": 1,
+          "replayed": 1,
+          "fallback_reason": "shape"
+        },
+        "projection_parity_min_delta_cosine": 0.9999999999999999,
+        "projection_parity_min_additive_cosine": 0.9999999999999999,
+        "projection_parity_min_merged_cosine": 0.9999945867982627,
+        "projection_parity_max_merged_abs_diff": 0.0078125,
+        "reasoning_efforts": [
+          {
+            "effort": "XHigh",
+            "thinking_tokens": 29,
+            "content_tokens": 3
+          },
+          {
+            "effort": "Medium",
+            "thinking_tokens": 32,
+            "content_tokens": 3
+          },
+          {
+            "effort": "Low",
+            "thinking_tokens": 32,
+            "content_tokens": 3
+          }
+        ],
+        "tool_call_and_continuation": {
+          "tool_name": "get_weather",
+          "tool_arguments": {
+            "location": "Paris"
+          },
+          "continuation_tokens": 16,
+          "verified": true
+        },
+        "structured_output": {
+          "constraint_json": true,
+          "constraint_json_schema": true
+        },
+        "vision_image": {
+          "width": 256,
+          "height": 256,
+          "answer": "Red",
+          "verified": true
+        },
+        "prefix_reuse": {
+          "turn1_prefix_hit_tokens": 0,
+          "turn2_prefix_hit_tokens": 70,
+          "prefix_cache_resident_bytes": 981008384
+        },
+        "resource_and_interruption": {
+          "load_admission_refusal_verified": true,
+          "load_estimate_base_device_bytes": 69520867334,
+          "load_estimate_adapted_device_bytes": 70955319302,
+          "load_estimate_cast_copy_delta_bytes": 637534208,
+          "request_refusal_verified": true,
+          "post_refusal_recovery_parity": true,
+          "pre_cancel_verified": true,
+          "mid_stream_tokens_before_cancel": 1,
+          "mid_stream_finish_reason": "Cancelled",
+          "post_cancel_recovery_parity": true
+        },
+        "eviction_and_reload": {
+          "reloaded_base_parity": true,
+          "reloaded_adapted_parity": true,
+          "reloaded_adapter_digest": "sha256:949cb0b283e1810ff0b3f50a9f1e50d1b96ce414ea1eb94df9f973cc330d5dea"
+        }
+      },
+      "evidence": {
+        "micro_peft_parity": {
+          "workflow": "model-inference-proofs.yml",
+          "run_id": 46250685216,
+          "url": "https://github.com/SceneWorks/inference/actions/runs/46250685216",
+          "source_sha": "994a7d96f4e608ef727a633e9998358af1085fcf",
+          "package": "candle-llm",
+          "target": "qwen38_lora",
+          "fqn": "qwen38_lora_micro_peft_parity_candle",
+          "device": "candle-cuda",
+          "accepted": true,
+          "duration_seconds": 344.8,
+          "note": "Post-994a7d96f commits updated only QWEN38_PI_BASE_CONFIG_SHA256, Candle/MLX 27B test assertions, and unsupported-model loaded descriptor flags; Candle PEFT LoRA projection math and micro parity kernels are unchanged."
+        },
+        "real_27b_qualification": {
+          "workflow": "model-inference-proofs.yml",
+          "run_id": 46256385566,
+          "url": "https://github.com/SceneWorks/inference/actions/runs/46256385566",
+          "source_sha": "598c1b8ffb36bc2505325db3823b10901b839c32",
+          "package": "candle-llm",
+          "target": "qwen38_lora",
+          "fqn": "qwen38_27b_pi_lora_qualification_candle_cuda",
+          "device": "candle-cuda",
+          "accepted": true,
+          "duration_seconds": 431.8,
+          "note": "Post-598c1b8ff commits modified only unsupported-model loaded descriptor flags (non-Qwen3.5/Prism/MoE/Loop/quantized) and release/docs metadata; dense Qwen3.8 Candle CUDA execution, LoRA projection math, admission pricing, and CUDA graphs are unchanged."
+        }
+      }
+    },
+    {
+      "id": "qwen38-27b-quantized-lora",
+      "status": "unsupported",
+      "serving_eligible": false,
+      "base_profile": "quantized",
+      "quantized": true,
+      "backends": [
+        "mlx",
+        "candle"
+      ],
+      "refusal_error": "Error::Unsupported",
+      "reason": "Quantized Qwen3.8 base profiles (pre-quantized MLX, packed/GGUF, runtime Quantize::{Q4,Q8,Nvfp4}, and Bonsai 1-bit/2-bit checkpoints) are fail-closed refused for LoRA adapter loading until separately qualified; dense Qwen/Qwen3.8-27B BF16 is the sole qualified SW-F382 profile."
+    },
+    {
+      "id": "candle-cpu-qwen38-27b-dense-lora",
+      "status": "unqualified",
+      "serving_eligible": false,
+      "bundle": "runtime-cpu",
+      "bundle_default_features": false,
+      "platform": "cpu",
+      "backend": "candle",
+      "device": "candle-cpu",
+      "provider_id": "candle-llama",
+      "base_profile": "dense",
+      "quantized": false,
+      "reason": "Approved Qwen3.8 serving scope excludes Candle CPU 27B inference; micro PEFT parity executes on CPU in routine tests, but 27B LoRA serving is qualified only on Apple Silicon MLX Metal and NVIDIA Candle CUDA."
+    }
+  ],
+  "cross_backend_parity": {
+    "compared_combinations": [
+      "mlx-qwen38-27b-dense-bf16-lora-f32",
+      "candle-cuda-qwen38-27b-dense-bf16-lora-f32"
+    ],
+    "prompts": [
+      {
+        "id": "pi_tool_smoke",
+        "mlx_step0_argmax": 40,
+        "cuda_step0_argmax": 40,
+        "shared_topk_count": 31,
+        "topk_k": 32,
+        "shared_topk_cosine": 0.999968540634,
+        "adapted_text_equal": true,
+        "emitted_token_prefix_match_count": 14,
+        "emitted_token_prefix_compared": 15
+      },
+      {
+        "id": "math_deterministic",
+        "mlx_step0_argmax": 18,
+        "cuda_step0_argmax": 18,
+        "shared_topk_count": 30,
+        "topk_k": 32,
+        "shared_topk_cosine": 0.999942634051,
+        "adapted_text_equal": true,
+        "emitted_token_prefix_match_count": 3,
+        "emitted_token_prefix_compared": 3
+      }
+    ],
+    "witness_parity": {
+      "reasoning_efforts_identical": true,
+      "tool_call_and_continuation_identical": true,
+      "structured_output_identical": true,
+      "vision_answer_identical": true,
+      "prefix_reuse_hit_tokens_identical": true
+    }
+  }
+}
