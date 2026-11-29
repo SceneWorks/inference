@@ -21,7 +21,7 @@ mod sensenova;
 use core_llm::sensenova_loop::SenseNovaLoop;
 use sensenova::RoutedBlock;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mlx_layers::exec_policy::MlxExecPolicy;
 use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
@@ -158,7 +158,6 @@ impl PrecisionProfile {
 /// f32 (matching the reference GPU kernel) for stability.
 const BF16_COMPUTE: Dtype = Dtype::Bfloat16;
 
-#[cfg(test)]
 thread_local! {
     /// A test's compute-dtype override ([`with_compute_dtype`]).
     static COMPUTE_OVERRIDE: std::cell::Cell<Option<Dtype>> = const { std::cell::Cell::new(None) };
@@ -168,7 +167,6 @@ thread_local! {
 /// [`with_compute_dtype`] runs it in.
 #[inline]
 fn compute() -> Dtype {
-    #[cfg(test)]
     if let Some(dtype) = COMPUTE_OVERRIDE.with(std::cell::Cell::get) {
         return dtype;
     }
@@ -177,8 +175,8 @@ fn compute() -> Dtype {
 
 /// Run `f` — a load and its forwards — with the hybrid decoder computing in `dtype` on this
 /// thread (test seam: the f32 twin of a bf16 parity fixture, sc-24446 merge review).
-#[cfg(test)]
-pub(crate) fn with_compute_dtype<R>(dtype: Dtype, f: impl FnOnce() -> R) -> R {
+#[doc(hidden)]
+pub fn with_compute_dtype<R>(dtype: Dtype, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<Dtype>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -858,6 +856,145 @@ struct DecoderLayer {
 }
 
 impl DecoderLayer {
+    fn projection(&self, proj: core_llm::adapter::QwenLoraProjection) -> Result<&Projection> {
+        use core_llm::adapter::QwenLoraProjection as P;
+        match proj {
+            P::SelfAttnQProj | P::SelfAttnKProj | P::SelfAttnVProj | P::SelfAttnOProj => {
+                let Mixer::Attn(attn) = &self.mixer else {
+                    return Err(Error::Config(format!(
+                        "adapter projection `{}` requires a full-attention layer",
+                        proj.peft_suffix()
+                    )));
+                };
+                Ok(match proj {
+                    P::SelfAttnQProj => &attn.q_proj,
+                    P::SelfAttnKProj => &attn.k_proj,
+                    P::SelfAttnVProj => &attn.v_proj,
+                    P::SelfAttnOProj => &attn.o_proj,
+                    _ => unreachable!(),
+                })
+            }
+            P::LinearAttnInProjQkv
+            | P::LinearAttnInProjZ
+            | P::LinearAttnInProjA
+            | P::LinearAttnInProjB
+            | P::LinearAttnOutProj => {
+                let Mixer::Delta(delta) = &self.mixer else {
+                    return Err(Error::Config(format!(
+                        "adapter projection `{}` requires a linear-attention layer",
+                        proj.peft_suffix()
+                    )));
+                };
+                Ok(match proj {
+                    P::LinearAttnInProjQkv => &delta.in_proj_qkv,
+                    P::LinearAttnInProjZ => &delta.in_proj_z,
+                    P::LinearAttnInProjA => &delta.in_proj_a,
+                    P::LinearAttnInProjB => &delta.in_proj_b,
+                    P::LinearAttnOutProj => &delta.out_proj,
+                    _ => unreachable!(),
+                })
+            }
+            P::MlpGateProj | P::MlpUpProj | P::MlpDownProj => {
+                let Ffn::Dense(mlp) = &self.ffn else {
+                    return Err(Error::Config(format!(
+                        "adapter projection `{}` requires a dense MLP layer",
+                        proj.peft_suffix()
+                    )));
+                };
+                Ok(match proj {
+                    P::MlpGateProj => &mlp.gate,
+                    P::MlpUpProj => &mlp.up,
+                    P::MlpDownProj => &mlp.down,
+                    _ => unreachable!(),
+                })
+            }
+        }
+    }
+
+    fn projection_mut(
+        &mut self,
+        proj: core_llm::adapter::QwenLoraProjection,
+    ) -> Result<&mut Projection> {
+        use core_llm::adapter::QwenLoraProjection as P;
+        match proj {
+            P::SelfAttnQProj | P::SelfAttnKProj | P::SelfAttnVProj | P::SelfAttnOProj => {
+                let Mixer::Attn(attn) = &mut self.mixer else {
+                    return Err(Error::Config(format!(
+                        "adapter projection `{}` requires a full-attention layer",
+                        proj.peft_suffix()
+                    )));
+                };
+                Ok(match proj {
+                    P::SelfAttnQProj => &mut attn.q_proj,
+                    P::SelfAttnKProj => &mut attn.k_proj,
+                    P::SelfAttnVProj => &mut attn.v_proj,
+                    P::SelfAttnOProj => &mut attn.o_proj,
+                    _ => unreachable!(),
+                })
+            }
+            P::LinearAttnInProjQkv
+            | P::LinearAttnInProjZ
+            | P::LinearAttnInProjA
+            | P::LinearAttnInProjB
+            | P::LinearAttnOutProj => {
+                let Mixer::Delta(delta) = &mut self.mixer else {
+                    return Err(Error::Config(format!(
+                        "adapter projection `{}` requires a linear-attention layer",
+                        proj.peft_suffix()
+                    )));
+                };
+                Ok(match proj {
+                    P::LinearAttnInProjQkv => &mut delta.in_proj_qkv,
+                    P::LinearAttnInProjZ => &mut delta.in_proj_z,
+                    P::LinearAttnInProjA => &mut delta.in_proj_a,
+                    P::LinearAttnInProjB => &mut delta.in_proj_b,
+                    P::LinearAttnOutProj => &mut delta.out_proj,
+                    _ => unreachable!(),
+                })
+            }
+            P::MlpGateProj | P::MlpUpProj | P::MlpDownProj => {
+                let Ffn::Dense(mlp) = &mut self.ffn else {
+                    return Err(Error::Config(format!(
+                        "adapter projection `{}` requires a dense MLP layer",
+                        proj.peft_suffix()
+                    )));
+                };
+                Ok(match proj {
+                    P::MlpGateProj => &mut mlp.gate,
+                    P::MlpUpProj => &mut mlp.up,
+                    P::MlpDownProj => &mut mlp.down,
+                    _ => unreachable!(),
+                })
+            }
+        }
+    }
+
+    fn push_adapter_arrays(&self, out: &mut Vec<Array>) {
+        match &self.mixer {
+            Mixer::Delta(d) => {
+                for p in [
+                    &d.in_proj_qkv,
+                    &d.in_proj_z,
+                    &d.in_proj_a,
+                    &d.in_proj_b,
+                    &d.out_proj,
+                ] {
+                    p.push_adapter_arrays(out);
+                }
+            }
+            Mixer::Attn(a) => {
+                for p in [&a.q_proj, &a.k_proj, &a.v_proj, &a.o_proj] {
+                    p.push_adapter_arrays(out);
+                }
+            }
+        }
+        if let Ffn::Dense(m) = &self.ffn {
+            for p in [&m.gate, &m.up, &m.down] {
+                p.push_adapter_arrays(out);
+            }
+        }
+    }
+
     /// Every array the layer holds, for load-time materialization (sc-24446).
     fn arrays(&self) -> Vec<Array> {
         let mut out = vec![self.input_ln.clone(), self.post_ln.clone()];
@@ -1551,6 +1688,173 @@ impl MtpPredictor {
 }
 
 impl Qwen35Model {
+    pub(crate) fn apply_qwen_lora_adapter(
+        &mut self,
+        validated: &core_llm::adapter::ValidatedLlmAdapter,
+        weights: &Weights,
+    ) -> Result<Vec<Vec<Array>>> {
+        if self.is_quantized() || self.resident_quant.is_some() {
+            return Err(Error::Unsupported(
+                "LoRA adapter requires a dense unquantized Qwen3.5/Qwen3.8 decoder".into(),
+            ));
+        }
+        if self.is_prism() {
+            return Err(Error::Unsupported(
+                "LoRA adapter cannot be applied to a Prism 2-bit Qwen3.5 decoder".into(),
+            ));
+        }
+        if self.cfg.moe.is_some() {
+            return Err(Error::Unsupported(
+                "LoRA adapter targets dense Qwen3.5/Qwen3.8 layers, not sparse MoE layers".into(),
+            ));
+        }
+        if self.cfg.sensenova_loop.is_some() {
+            return Err(Error::Unsupported(
+                "SenseNova Loop decoders do not support LoRA adapters".into(),
+            ));
+        }
+        let geom = &validated.geometry;
+        if geom.num_hidden_layers != self.layers.len()
+            || geom.hidden_size != self.cfg.hidden_size as usize
+            || geom.intermediate_size != self.cfg.intermediate_size as usize
+            || geom.num_attention_heads != self.cfg.num_heads as usize
+            || geom.num_key_value_heads != self.cfg.num_kv_heads as usize
+            || geom.head_dim != self.cfg.head_dim as usize
+            || geom.linear_num_key_heads != self.cfg.linear_num_key_heads as usize
+            || geom.linear_num_value_heads != self.cfg.linear_num_value_heads as usize
+            || geom.linear_key_head_dim != self.cfg.linear_key_head_dim as usize
+            || geom.linear_value_head_dim != self.cfg.linear_value_head_dim as usize
+        {
+            return Err(Error::Config(
+                "validated LoRA geometry does not match loaded Qwen3.5/Qwen3.8 decoder".into(),
+            ));
+        }
+
+        let mut seen = BTreeSet::new();
+        let mut applied_count = 0usize;
+        for item in &validated.projections {
+            if !seen.insert((item.layer, item.projection)) {
+                return Err(Error::Config(format!(
+                    "duplicate adapter target layer {} `{}`",
+                    item.layer,
+                    item.projection.peft_suffix()
+                )));
+            }
+            if item.layer >= self.layers.len() {
+                return Err(Error::Config(format!(
+                    "adapter layer {} out of range for {}-layer decoder",
+                    item.layer,
+                    self.layers.len()
+                )));
+            }
+            let layer_kind = if self.cfg.is_linear(item.layer) {
+                core_llm::adapter::QwenLayerKind::LinearAttention
+            } else {
+                core_llm::adapter::QwenLayerKind::FullAttention
+            };
+            if !item.projection.applies_to(layer_kind) {
+                return Err(Error::Config(format!(
+                    "adapter target `{}` mismatches layer {} kind ({layer_kind:?})",
+                    item.projection.peft_suffix(),
+                    item.layer
+                )));
+            }
+
+            let rank = i32::try_from(item.rank)
+                .map_err(|_| Error::Config("LoRA rank overflows i32".into()))?;
+            let in_features = i32::try_from(item.in_features)
+                .map_err(|_| Error::Config("LoRA in_features overflows i32".into()))?;
+            let out_features = i32::try_from(item.out_features)
+                .map_err(|_| Error::Config("LoRA out_features overflows i32".into()))?;
+            let expected_dtype = match item.dtype {
+                core_llm::adapter::SafetensorsDType::F32 => Dtype::Float32,
+                core_llm::adapter::SafetensorsDType::BF16 => Dtype::Bfloat16,
+                core_llm::adapter::SafetensorsDType::F16 => Dtype::Float16,
+            };
+            let lora_a = weights.require(&item.lora_a_key)?;
+            let lora_b = weights.require(&item.lora_b_key)?;
+            if lora_a.dtype() != expected_dtype || lora_b.dtype() != expected_dtype {
+                return Err(Error::Config(format!(
+                    "adapter tensor dtype mismatch on layer {} `{}`: expected {:?}, got A={:?} B={:?}",
+                    item.layer,
+                    item.projection.peft_suffix(),
+                    expected_dtype,
+                    lora_a.dtype(),
+                    lora_b.dtype()
+                )));
+            }
+            if lora_a.shape() != [rank, in_features] || lora_b.shape() != [out_features, rank] {
+                return Err(Error::Config(format!(
+                    "adapter tensor shapes disagree with contract on layer {} `{}`: A={:?} B={:?}",
+                    item.layer,
+                    item.projection.peft_suffix(),
+                    lora_a.shape(),
+                    lora_b.shape()
+                )));
+            }
+            let target = self.layers[item.layer].projection_mut(item.projection)?;
+            target.apply_peft_lora(lora_a.clone(), lora_b.clone(), item.scale as f32)?;
+            applied_count += 1;
+        }
+
+        if applied_count != validated.projections.len() {
+            return Err(Error::Config(format!(
+                "applied {applied_count} LoRA projections, expected {}",
+                validated.projections.len()
+            )));
+        }
+        let unused = weights.unused_keys();
+        if !unused.is_empty() {
+            return Err(Error::Config(format!(
+                "adapter weights file contains {} unmapped tensor(s), starting with `{}`",
+                unused.len(),
+                unused[0]
+            )));
+        }
+
+        Ok(self.adapter_param_groups())
+    }
+
+    /// Load, apply, and materialize a validated PEFT LoRA adapter from disk, releasing lazy source
+    /// handles immediately.
+    pub fn apply_validated_qwen_lora(
+        &mut self,
+        validated: &core_llm::adapter::ValidatedLlmAdapter,
+    ) -> Result<()> {
+        let mut adapter_weights = Weights::from_file(&validated.weights_path)?;
+        let groups = self.apply_qwen_lora_adapter(validated, &adapter_weights)?;
+        let report = adapter_weights.materialize_groups(&groups)?;
+        if report.leftover > 0 {
+            return Err(Error::Config(format!(
+                "adapter materialization left {} unconsumed source tensor(s)",
+                report.leftover
+            )));
+        }
+        Ok(())
+    }
+
+    /// Read-only access to a targetable Qwen LoRA projection on `layer` for explicit model-proof
+    /// verification of resident factor dtypes and live projection parity (`SW-7291`).
+    #[doc(hidden)]
+    pub fn lora_projection(
+        &self,
+        layer: usize,
+        proj: core_llm::adapter::QwenLoraProjection,
+    ) -> Option<&Projection> {
+        self.layers.get(layer)?.projection(proj).ok()
+    }
+
+    pub(crate) fn adapter_param_groups(&self) -> Vec<Vec<Array>> {
+        self.layers
+            .iter()
+            .filter_map(|layer| {
+                let mut group = Vec::new();
+                layer.push_adapter_arrays(&mut group);
+                (!group.is_empty()).then_some(group)
+            })
+            .collect()
+    }
+
     /// The model's arrays in build order, grouped as load admission prices them (sc-24446): the
     /// arrays outside the layer stack, then one group per decoder layer, then the MTP predictor's
     /// own non-layer arrays and one group per predictor layer. [`Weights::materialize_groups`]

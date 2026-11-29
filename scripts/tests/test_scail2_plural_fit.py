@@ -14,7 +14,8 @@ from scripts.ci import scail2_plural_fit as runner
 from scripts.ci.scail_plural import contract as c
 
 
-def native(backend, count):
+def native(backend, count, artifact=None):
+    files = (artifact or c.ARTIFACTS[backend]).files
     size = (2 * count + 90) * 832 * 480 * 3
     digest = hashlib.sha256(b"scail2-plural-weights-v1")
     for n in (
@@ -25,13 +26,13 @@ def native(backend, count):
         "clip.safetensors",
         "vae.safetensors",
     ):
-        digest.update(bytes.fromhex(c.FILES[n][1]))
+        digest.update(bytes.fromhex(files[n][1]))
     return {
         "schema": 1,
         "backend": backend,
         "count": count,
         "pid": 31,
-        "files": [{"name": n, "sha256": v[1]} for n, v in c.FILES.items()],
+        "files": [{"name": n, "sha256": v[1]} for n, v in files.items()],
         "axes": {
             "backend": "mlx" if backend == "mlx" else "cuda",
             "artifact_tier": "q4",
@@ -107,7 +108,7 @@ class PluralQualification(unittest.TestCase):
             plan = runner.plan("candle-cuda", selected, "head")
             self.assertEqual(plan, dict(previous, request=selected, cuda_completion="supervisor-owned-windows-job",
                 fixture_module_sha256=hashlib.sha256(runner.source("candle-cuda", c.GPU0).encode()).hexdigest()))
-            self.assertEqual(previous["fixture_module_sha256"], "ea14d6259e4c2bfc903c69bb34178f413585e91eeeec48649d78d6a67377a67c")
+            self.assertEqual(previous["fixture_module_sha256"], "2231b181ad2f5a5a950c4380ddec75a38de3dc83df6394e9959f9ebe57ca846b")
             self.assertEqual(selected["policy"], dict(request["policy"], cudaDeviceUuid=c.GPU0))
             self.assertEqual(previous["request"]["policy"]["cudaDeviceUuid"], c.GPU)
             self.assertNotEqual(c.digest_json(plan), c.digest_json(previous))
@@ -147,6 +148,29 @@ class PluralQualification(unittest.TestCase):
             for crossed in (dict(hw, uuid=c.GPU), dict(hw, index="1"), dict(hw, index=False)):
                 with self.assertRaisesRegex(ValueError, "wrong Windows GPU"):
                     runner.require_release(claim, "candle-cuda", crossed, approved)
+
+    def test_retry_captures_only_six_on_the_original_candle_card_and_fixture(self):
+        backend = "candle-cuda"
+        full_request = {"selection": c.SELECTION, "policy": c.policy(backend)}
+        retry_request = dict(full_request, retry=c.CANDLE_SIX_RETRY,
+                             policy=c.policy(backend, cuda_uuid=c.GPU))
+        with patch.object(runner.proof, "repository_identity", return_value={"tree": "tree", "revision": "head"}):
+            full = runner.plan(backend, full_request, "head")
+            retry = runner.plan(backend, retry_request, "head")
+            self.assertEqual(retry["counts"], [6])
+            self.assertEqual(retry["retry_of"], c.CANDLE_SIX_RETRY_OF)
+            self.assertNotIn("cuda_card_selection", retry)
+            for key in ("cuda_completion", "fixture_module_sha256", "hub_snapshots",
+                        "inventory_sha256", "files", "case"):
+                self.assertEqual(retry[key], full[key])
+            for bad in (
+                dict(retry_request, counts=[5]), dict(retry_request, retry="arbitrary-run"),
+                dict(retry_request, policy=c.policy(backend)),
+                dict(retry_request, policy=c.policy(backend, cuda_uuid=c.GPU0)),
+                dict(retry_request, policy=dict(retry_request["policy"], pollMillis=500)),
+            ):
+                with self.assertRaisesRegex(ValueError, "complete fixed count set"):
+                    runner.plan(backend, bad, "head")
 
     def test_mlx_guard_accepts_the_tightened_policy_and_refuses_the_previous_cap(self):
         policy = c.policy("mlx")
@@ -326,29 +350,96 @@ class PluralQualification(unittest.TestCase):
                         c.validate_native(bad, backend, count)
 
     def test_stage_binds_six_complete_checked_files(self):
-        files = [
-            {"path": "q4/" + n, "bytes": v[0], "kind": "lfs_sha256", "digest": v[1]}
-            for n, v in c.FILES.items()
-        ]
-        files[1].update(kind="git_blob_sha1", digest="2f1647f3edc2ec8d1c9660f3910a91f45d06a675")
-        root = Path("cache/q4")
-        stage = dict(
-            repository=c.REPO,
-            revision=c.REV,
-            subfolder="q4",
-            path=str(root),
-            status="hub_content_verified",
-            files=files,
-        )
-        c.validate_stage(stage, root)
-        for bad in [
-            dict(stage, revision="0" * 40),
-            dict(stage, files=files[:-1]),
-            dict(stage, files=files[::-1]),
-            dict(stage, files=[dict(files[0], bytes=1), *files[1:]]),
-        ]:
+        blobs = {"mlx": "2f1647f3edc2ec8d1c9660f3910a91f45d06a675",
+                 "candle-cuda": "d197ec3a8451d6b34e043833c51e914790984b64"}
+        for backend, artifact in c.ARTIFACTS.items():
+            files = [
+                {"path": "q4/" + n, "bytes": v[0], "kind": "lfs_sha256", "digest": v[1]}
+                for n, v in artifact.files.items()
+            ]
+            files[1].update(kind="git_blob_sha1", digest=blobs[backend])
+            root = Path("cache/q4")
+            stage = dict(
+                repository=artifact.repository,
+                revision=artifact.revision,
+                subfolder="q4",
+                path=str(root),
+                status="hub_content_verified",
+                files=files,
+            )
+            c.validate_stage(stage, root, backend)
+            other = "mlx" if backend == "candle-cuda" else "candle-cuda"
+            for bad in [
+                dict(stage, revision="0" * 40),
+                dict(stage, repository=c.ARTIFACTS[other].repository, revision=c.ARTIFACTS[other].revision),
+                dict(stage, files=files[:-1]),
+                dict(stage, files=files[::-1]),
+                dict(stage, files=[dict(files[0], bytes=1), *files[1:]]),
+                dict(stage, files=[files[0], dict(files[1], digest=blobs[other]), *files[2:]]),
+            ]:
+                with self.subTest(backend=backend), self.assertRaises(ValueError):
+                    c.validate_stage(bad, root, backend)
+
+    def test_each_lane_measures_exactly_the_artifact_its_platform_installs(self):
+        # macOS installs the MLX q4 tier; Windows/Linux CUDA install the Candle GGML twin (SW-7285).
+        self.assertEqual(c.ARTIFACTS["mlx"].pin(), {"repository": "SceneWorks/scail2-mlx",
+                         "revision": "ce88cfdb1008f395e9c820e525e6db7b6695f7b3", "subfolder": "q4"})
+        self.assertEqual(c.ARTIFACTS["candle-cuda"].pin(), {"repository": "SceneWorks/scail2-candle",
+                         "revision": "b091ec1e6b8e528b55707d4dc88c4f49a4c1ae6e", "subfolder": "q4"})
+        self.assertEqual(set(c.ARTIFACTS), set(c.COUNTS))
+        mlx, twin = c.ARTIFACTS["mlx"].files, c.ARTIFACTS["candle-cuda"].files
+        self.assertEqual(list(mlx), list(twin))
+        self.assertEqual({n for n in mlx if mlx[n] != twin[n]}, {"config.json", "dit.safetensors"})
+        for backend, artifact in c.ARTIFACTS.items():
+            # The SceneWorks artifact inventory digest (scripts/hash-artifact-inventory.mjs).
+            inventory = hashlib.sha256()
+            for name, (size, digest) in sorted(artifact.files.items()):
+                inventory.update(b"\0".join([name.encode(), str(size).encode(), digest.encode()]) + b"\n")
+            self.assertEqual(artifact.inventory, inventory.hexdigest())
+            with patch.object(runner.proof, "repository_identity", return_value={"tree": "tree", "revision": "head"}):
+                plan = runner.plan(backend, {"selection": c.SELECTION, "policy": c.policy(backend)}, "head")
+            self.assertEqual(plan["hub_snapshots"], {c.SLOT: artifact.pin()})
+            self.assertEqual((plan["inventory_sha256"], plan["files"]), (artifact.inventory, artifact.files))
+            self.assertIs(c.archived_artifact(json.loads(json.dumps(plan))), artifact)
+            source = runner.source(backend)
+            for name, (_, digest) in artifact.files.items():
+                self.assertIn(f'("{name}","{digest}")', source)
+            other = c.ARTIFACTS["mlx" if backend == "candle-cuda" else "candle-cuda"]
+            self.assertNotIn(other.files["dit.safetensors"][1], source)
+            count = c.COUNTS[backend][0]
+            c.validate_native(native(backend, count), backend, count)
             with self.assertRaises(ValueError):
-                c.validate_stage(bad, root)
+                c.validate_native(native(backend, count, other), backend, count)
+            # A sealed archive replays against the artifact it measured, never the lane's current one.
+            c.validate_native(native(backend, count, other), backend, count, other)
+        with self.assertRaises(ValueError):
+            c.archived_artifact({"hub_snapshots": {c.SLOT: c.MLX_Q4.pin()}, "inventory_sha256": c.CANDLE_Q4.inventory,
+                                 "files": c.MLX_Q4.files})
+
+    def test_rendered_probe_pins_are_well_formed_rust_for_each_lane(self):
+        # Compiles nothing: the rendered probe's pin loop must be a literal array of exactly the
+        # lane's six (name, 64-hex digest) tuples, in artifact order, compared as unwrapped
+        # strings (ArtifactSeal::content_sha256_hex is Option<String>; an identity-only seal is
+        # refused, never compared against a pin).
+        import re
+
+        loop = re.compile(r"for \(name, sha\) in \[(?P<pins>[^\]]*)\] \{\n(?P<body>.*?)\n    \}\n", re.S)
+        pin = re.compile(r'\("([A-Za-z0-9_.]+)","([0-9a-f]{64})"\)')
+        for backend, artifact in c.ARTIFACTS.items():
+            for card in ((None, c.GPU, c.GPU0, c.ANY_CARD) if backend == "candle-cuda" else (None,)):
+                with self.subTest(backend=backend, card=card):
+                    source = runner.source(backend, card)
+                    self.assertIsNone(re.search(r"@[A-Z_]+@", source))
+                    [match] = loop.finditer(source)
+                    items = match["pins"].split(",\n")
+                    self.assertEqual([pin.fullmatch(item).groups() for item in items],
+                                     [(name, digest) for name, (_, digest) in artifact.files.items()])
+                    body = match["body"]
+                    self.assertIn('.content_sha256_hex()\n            .ok_or("prepared member sealed without a content digest")?;',
+                                  body)
+                    self.assertIn('assert_eq!(digest, sha, "changed {name}");', body)
+                    self.assertIn('json!({"name":name,"sha256":digest})', body)
+                    self.assertNotIn("content_sha256_hex(), sha", body)
 
     def test_one_same_tick_retry_retains_fresh_data_only(self):
         from scripts.ci import wddm_process_memory as w
@@ -539,12 +630,23 @@ class PluralQualification(unittest.TestCase):
         observer = runner.Observer.__new__(runner.Observer)
         observer.base = base
         observer.render_end = runner.RenderEnd()
+        observer.card_samples = []
         observer.shared = MagicMock()
+        base.dedicated.record = {"samples": []}
+        observer.shared.record = {"samples": []}
         owner = object()
-        base.gpu_free_and_tree_bytes.side_effect = runner.SupervisionError("probe-failure", "NVIDIA timeout")
+
+        def fail_with_dedicated_read(_owner):
+            base.dedicated.record["samples"].append([10, 4])
+            raise runner.SupervisionError("probe-failure", "NVIDIA timeout")
+
+        base.gpu_free_and_tree_bytes.side_effect = fail_with_dedicated_read
+        observer.shared.poll.side_effect = lambda *args, **kwargs: observer.shared.record["samples"].append([11, 0])
         with self.assertRaisesRegex(runner.SupervisionError, "NVIDIA timeout"):
             observer.gpu_free_and_tree_bytes(owner)
         observer.shared.poll.assert_called_once_with(owner, cuda_active=True)
+        failed, = observer.render_end.record["failed_reads"]
+        self.assertEqual((failed["next_card_index"], failed["dedicated"], failed["shared"]), (0, [[10, 4]], [[11, 0]]))
 
     def test_physical_measurements_require_owned_gpu_pool_proc_and_shared_counters(self):
         from scripts.ci import wddm_process_memory as w

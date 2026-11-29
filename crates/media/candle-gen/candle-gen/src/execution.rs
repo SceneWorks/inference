@@ -510,6 +510,7 @@ impl Observations {
             output_policy: ExecutionFact::resolved(json!(images)),
             provider_choices: BTreeMap::new(),
             output_units: images.len(),
+            adapter_digest: None,
         };
         match identity.validate(descriptor.id, descriptor.backend, images.len()) {
             Ok(()) => ExecutionIdentity::Resolved {

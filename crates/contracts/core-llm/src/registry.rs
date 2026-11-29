@@ -138,6 +138,16 @@ impl TextLlmRegistry {
         let registration = self
             .find(id)
             .ok_or_else(|| Error::Msg(format!("no textllm registered for id '{id}'")))?;
+        if spec.adapter.is_some() {
+            crate::adapter::reject_quantized_adapter_load(spec.quantize)?;
+            let desc = (registration.descriptor)();
+            if !desc.capabilities.supports_lora_adapter {
+                return Err(Error::Unsupported(format!(
+                    "provider '{}' ({}) does not support LoRA adapters (`supports_lora_adapter=false`)",
+                    desc.id, desc.backend
+                )));
+            }
+        }
         (registration.load)(spec)
     }
 
@@ -184,6 +194,10 @@ pub struct ModelRequirements {
     /// projector is independent of its vision embedder, so an audio-required load must not be
     /// satisfied by a merely vision-capable provider.
     pub audio: bool,
+    /// The provider must support external PEFT LoRA adapter loading alongside a dense base
+    /// checkpoint (`LoadSpec::adapter`, SW-F382). Also automatically required whenever
+    /// `spec.adapter.is_some()`.
+    pub lora_adapter: bool,
     /// The provider must be able to enforce each of these output constraints.
     pub constraints: Vec<Constraint>,
 }
@@ -200,6 +214,7 @@ impl ModelRequirements {
             vision: req.has_image() || video,
             video,
             audio: req.has_audio(),
+            lora_adapter: false,
             constraints: req.constraint.iter().cloned().collect(),
         }
     }
@@ -226,6 +241,12 @@ impl ModelRequirements {
         self
     }
 
+    /// Require external PEFT LoRA adapter loading support ([`crate::TextLlmCapabilities::supports_lora_adapter`]).
+    pub fn with_lora_adapter(mut self) -> Self {
+        self.lora_adapter = true;
+        self
+    }
+
     /// Require support for an output constraint (e.g. [`Constraint::Json`]).
     pub fn with_constraint(mut self, constraint: Constraint) -> Self {
         if !self.constraints.contains(&constraint) {
@@ -244,6 +265,10 @@ fn select<'a>(
     spec: &LoadSpec,
     reqs: &ModelRequirements,
 ) -> Result<&'a TextLlmRegistration> {
+    if spec.adapter.is_some() {
+        crate::adapter::reject_quantized_adapter_load(spec.quantize)?;
+    }
+
     let all: Vec<&TextLlmRegistration> = regs.collect();
 
     // 1. Architecture match: the weightless probe accepts the snapshot.
@@ -306,6 +331,9 @@ fn meets(reg: &TextLlmRegistration, spec: &LoadSpec, reqs: &ModelRequirements) -
         return false;
     }
     let caps = (reg.descriptor)().capabilities;
+    if (reqs.lora_adapter || spec.adapter.is_some()) && !caps.supports_lora_adapter {
+        return false;
+    }
     reqs.constraints.iter().all(|c| caps.supports_constraint(c))
 }
 
@@ -381,9 +409,10 @@ fn unmet_caps_msg(
     reqs: &ModelRequirements,
     accepting: &[&TextLlmRegistration],
 ) -> String {
+    let needs_lora = reqs.lora_adapter || spec.adapter.is_some();
     format!(
         "model '{}' is loadable, but no available provider meets the requested capabilities \
-         (vision={}, audio={}, constraints={:?}); providers that match the architecture: {}",
+         (vision={}, audio={}, lora_adapter={needs_lora}, constraints={:?}); providers that match the architecture: {}",
         spec.source,
         reqs.vision,
         reqs.audio,
@@ -443,6 +472,7 @@ mod tests {
             supported_constraints: constraints.iter().map(Constraint::kind).collect(),
             tree_verify: None,
             prefix_checkpoints: None,
+            supports_lora_adapter: false,
         }
     }
 
@@ -1132,5 +1162,125 @@ mod tests {
             !reqs.vision,
             "an audio-only request must not require vision"
         );
+    }
+
+    fn lora_desc() -> TextLlmDescriptor {
+        let mut c = caps(false, &[Constraint::Json]);
+        c.supports_lora_adapter = true;
+        TextLlmDescriptor {
+            id: "lora-capable".into(),
+            family: "qwen3_5".into(),
+            backend: "test".into(),
+            capabilities: c,
+        }
+    }
+
+    #[test]
+    fn lora_adapter_routing_requires_capability_and_refuses_quantized_load() {
+        let base_only = reg(text_desc, yes);
+        let lora = reg(lora_desc, yes);
+        let adapted_spec = LoadSpec::dense("/tmp/base").with_adapter("/tmp/pi-adapter");
+
+        // Adapter spec automatically requires `supports_lora_adapter`.
+        let err =
+            picked_for(&[&base_only], &adapted_spec, &ModelRequirements::default()).unwrap_err();
+        assert!(
+            matches!(err, Error::Unsupported(ref m) if m.contains("lora_adapter=true")),
+            "{err}"
+        );
+
+        // Explicit ModelRequirements::with_lora_adapter() also selects only capable providers.
+        assert_eq!(
+            picked_for(
+                &[&base_only, &lora],
+                &adapted_spec,
+                &ModelRequirements::default()
+            )
+            .unwrap(),
+            "lora-capable"
+        );
+        assert_eq!(
+            picked_for(
+                &[&base_only, &lora],
+                &LoadSpec::dense("/tmp/base"),
+                &ModelRequirements::default().with_lora_adapter()
+            )
+            .unwrap(),
+            "lora-capable"
+        );
+
+        // Quantized load + adapter refuses fail-closed before provider execution.
+        let mut quantized_adapted = adapted_spec;
+        quantized_adapted.quantize = Some(crate::Quantize::Q4);
+        assert!(matches!(
+            picked_for(&[&lora], &quantized_adapted, &ModelRequirements::default()),
+            Err(Error::Unsupported(ref m)) if m.contains("dense unquantized")
+        ));
+    }
+
+    #[test]
+    fn load_textllm_enforces_lora_capability_and_refuses_quantized_adapter_load() {
+        fn panic_if_loaded(_spec: &LoadSpec) -> Result<Box<dyn TextLlm>> {
+            panic!(
+                "load_textllm must reject unsupported adapter loads before invoking provider load"
+            );
+        }
+        fn loaded_dense_lora(spec: &LoadSpec) -> Result<Box<dyn TextLlm>> {
+            assert!(
+                spec.quantize.is_none(),
+                "load_textllm must reject quantized adapter load before invoking provider load"
+            );
+            Ok(Box::new(LoadedNonStar {
+                descriptor: lora_desc(),
+            }))
+        }
+
+        let registry = TextLlmRegistryBuilder::new()
+            .register(TextLlmRegistration {
+                descriptor: text_desc,
+                load: panic_if_loaded,
+                can_load: yes,
+                weightless_vision: None,
+                weightless_audio: None,
+            })
+            .register(TextLlmRegistration {
+                descriptor: lora_desc,
+                load: loaded_dense_lora,
+                can_load: yes,
+                weightless_vision: None,
+                weightless_audio: None,
+            })
+            .build()
+            .unwrap();
+
+        let adapted_spec = LoadSpec::dense("/tmp/base").with_adapter("/tmp/pi-adapter");
+
+        // Rejects adapter load on a provider with `supports_lora_adapter = false`.
+        let err = registry
+            .load_textllm("text", &adapted_spec)
+            .err()
+            .expect("non-LoRA provider must reject adapter load");
+        assert!(
+            matches!(err, Error::Unsupported(ref m) if m.contains("supports_lora_adapter=false")),
+            "{err}"
+        );
+
+        // Rejects quantized + adapter load even on a LoRA-capable provider.
+        let mut quantized_adapted = adapted_spec.clone();
+        quantized_adapted.quantize = Some(crate::Quantize::Q4);
+        let err = registry
+            .load_textllm("lora-capable", &quantized_adapted)
+            .err()
+            .expect("quantized+adapter load must be rejected");
+        assert!(
+            matches!(err, Error::Unsupported(ref m) if m.contains("dense unquantized")),
+            "{err}"
+        );
+
+        // Unquantized adapter load on a LoRA-capable provider proceeds to provider load.
+        let loaded = registry
+            .load_textllm("lora-capable", &adapted_spec)
+            .expect("LoRA-capable provider should load unquantized adapter");
+        assert_eq!(loaded.descriptor().id, "lora-capable");
     }
 }

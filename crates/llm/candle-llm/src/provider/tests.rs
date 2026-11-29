@@ -12,7 +12,7 @@ use super::{Decode as _, Decoder};
 use crate::decode::DecodePath;
 use crate::models::CausalLm;
 use candle_core::Tensor;
-use core_llm::ProposerKind;
+use core_llm::{Error as CoreError, ProposerKind};
 use std::collections::HashMap;
 
 #[test]
@@ -1487,6 +1487,7 @@ fn nvfp4_spec(source: &str) -> core_llm::LoadSpec {
         prefix_cache_bytes: None,
         draft_source: None,
         draft_quantize: None,
+        adapter: None,
     }
 }
 
@@ -6575,4 +6576,584 @@ fn prefix_checkpoint_clear_prefix_cache_drops_entries() {
     assert!(provider.prefix_cache_resident_bytes() > 0);
     TextLlm::clear_prefix_cache(&provider);
     assert_eq!(provider.prefix_cache_resident_bytes(), 0);
+}
+
+fn write_micro_lora_bundle(
+    root: &std::path::Path,
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    serde_json::Value,
+) {
+    use candle_core::{DType, Device, Tensor};
+
+    fn parse_tensor(val: &serde_json::Value, device: &Device) -> Tensor {
+        fn collect_f32(
+            v: &serde_json::Value,
+            dims: &mut Vec<usize>,
+            flat: &mut Vec<f32>,
+            depth: usize,
+        ) {
+            if let Some(arr) = v.as_array() {
+                if dims.len() == depth {
+                    dims.push(arr.len());
+                }
+                for item in arr {
+                    collect_f32(item, dims, flat, depth + 1);
+                }
+            } else if let Some(n) = v.as_f64() {
+                flat.push(n as f32);
+            }
+        }
+        let mut dims = Vec::new();
+        let mut flat = Vec::new();
+        collect_f32(val, &mut dims, &mut flat, 0);
+        Tensor::from_vec(flat, dims, device).unwrap()
+    }
+
+    let reference: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../release/qwen38-lora-micro-reference.json"
+    )))
+    .unwrap();
+    let base_dir = root.join("base");
+    std::fs::create_dir_all(&base_dir).unwrap();
+    std::fs::write(
+        base_dir.join("config.json"),
+        serde_json::to_vec_pretty(&reference["config"]).unwrap(),
+    )
+    .unwrap();
+    let vocab = reference["config"]["vocab_size"].as_u64().unwrap() as usize;
+    std::fs::write(
+        base_dir.join("tokenizer.json"),
+        synthetic_tokenizer_json(vocab),
+    )
+    .unwrap();
+    std::fs::write(
+        base_dir.join("tokenizer_config.json"),
+        serde_json::json!({
+            "bos_token": "",
+            "eos_token": "t0",
+            "chat_template": "{# enable_thinking reasoning_effort preserve_thinking tool_call #}{% for m in messages %}{{ m.content }}{% endfor %}"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        base_dir.join("generation_config.json"),
+        serde_json::json!({ "eos_token_id": [0] }).to_string(),
+    )
+    .unwrap();
+
+    let cpu = Device::Cpu;
+    let base_tensors: HashMap<String, Tensor> = reference["base_weights"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                parse_tensor(v, &cpu).to_dtype(DType::F32).unwrap(),
+            )
+        })
+        .collect();
+    candle_core::safetensors::save(&base_tensors, base_dir.join("model.safetensors")).unwrap();
+
+    let write_adapter = |name: &str| {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let adp = &reference["adapters"][name];
+        std::fs::write(
+            dir.join("adapter_config.json"),
+            serde_json::to_vec_pretty(&adp["adapter_config"]).unwrap(),
+        )
+        .unwrap();
+        let tensors: HashMap<String, Tensor> = adp["tensors"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    parse_tensor(v, &cpu).to_dtype(DType::F32).unwrap(),
+                )
+            })
+            .collect();
+        candle_core::safetensors::save(&tensors, dir.join("adapter_model.safetensors")).unwrap();
+        dir
+    };
+
+    let pi_dir = write_adapter("pi_style_lora");
+    let rs_dir = write_adapter("all_projections_rslora");
+    (base_dir, pi_dir, rs_dir, reference)
+}
+
+#[test]
+fn lora_descriptor_flag_and_rejection_before_allocation() {
+    use core_llm::{LlmAdapterSpec, LoadSpec, Quantize, TextLlm};
+
+    assert!(
+        super::provider_descriptor()
+            .capabilities
+            .supports_lora_adapter
+    );
+    assert!(
+        super::cuda_provider_descriptor()
+            .capabilities
+            .supports_lora_adapter
+    );
+    assert!(
+        !crate::llava::descriptor()
+            .capabilities
+            .supports_lora_adapter
+    );
+    assert!(
+        !crate::starvector::descriptor()
+            .capabilities
+            .supports_lora_adapter
+    );
+    assert!(
+        !crate::starvector_8b::descriptor()
+            .capabilities
+            .supports_lora_adapter
+    );
+
+    let root = tempfile::tempdir().unwrap();
+    let (_, pi_dir, _, _) = write_micro_lora_bundle(root.path());
+    let adapter = LlmAdapterSpec::from_source(pi_dir.display().to_string());
+
+    // Registry refuses non-supporting providers cleanly via Unsupported before opening paths.
+    let reg = crate::cuda_text_registry().unwrap();
+    for unsupported_id in [
+        "candle-llava",
+        "candle-starvector-1b",
+        "candle-starvector-8b",
+    ] {
+        let err = match reg.load_textllm(
+            unsupported_id,
+            &LoadSpec::dense(root.path().join("missing-model").display().to_string())
+                .with_adapter_spec(adapter.clone()),
+        ) {
+            Ok(_) => panic!("{unsupported_id} must refuse LoRA adapters"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, CoreError::Unsupported(_)),
+            "{unsupported_id}: {err:?}"
+        );
+    }
+
+    // Direct provider entry points also refuse adapter specs pre-allocation.
+    for direct in [
+        crate::LlavaProvider::load(
+            &LoadSpec::dense("/nonexistent").with_adapter_spec(adapter.clone()),
+        )
+        .err()
+        .unwrap(),
+        crate::starvector::CandleStarVectorProvider::load(
+            &LoadSpec::dense("/nonexistent").with_adapter_spec(adapter.clone()),
+        )
+        .err()
+        .unwrap(),
+        crate::starvector_8b::CandleStarVector8bProvider::load(
+            &LoadSpec::dense("/nonexistent").with_adapter_spec(adapter.clone()),
+        )
+        .err()
+        .unwrap(),
+    ] {
+        assert!(matches!(direct, CoreError::Unsupported(_)), "{direct:?}");
+    }
+
+    // Quantized load specs refuse before reading any weights.
+    for q in [Quantize::Q4, Quantize::Q8, Quantize::Nvfp4] {
+        let err = super::LlamaProvider::load(&LoadSpec {
+            quantize: Some(q),
+            ..LoadSpec::dense(root.path().join("base").display().to_string())
+                .with_adapter_spec(adapter.clone())
+        })
+        .err()
+        .unwrap();
+        assert!(matches!(err, CoreError::Unsupported(_)), "{q:?}: {err:?}");
+    }
+
+    // GGUF path refuses before opening file.
+    let gguf_err = super::LlamaProvider::load(
+        &LoadSpec::dense(root.path().join("fake.gguf").display().to_string())
+            .with_adapter_spec(adapter.clone()),
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(gguf_err, CoreError::Unsupported(_)),
+        "{gguf_err:?}"
+    );
+
+    // Non-Qwen base architecture (no safetensors file!) refuses pre-allocation.
+    let llama_dir = root.path().join("llama_cfg_only");
+    std::fs::create_dir_all(&llama_dir).unwrap();
+    std::fs::write(
+        llama_dir.join("config.json"),
+        r#"{"architectures":["LlamaForCausalLM"],"model_type":"llama","hidden_size":8,"intermediate_size":16,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,"vocab_size":24}"#,
+    )
+    .unwrap();
+    let llama_err = super::LlamaProvider::load(
+        &LoadSpec::dense(llama_dir.display().to_string()).with_adapter_spec(adapter.clone()),
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(llama_err, CoreError::Unsupported(_)),
+        "{llama_err:?}"
+    );
+
+    // Prism, SenseNova-Loop, MoE, and headless quantized checkpoints refuse pre-allocation without loading base weights.
+    for (name, cfg_body) in [
+        ("prism_cfg", r#"{"model_type":"prism_hadamard_qwen35"}"#),
+        ("loop_cfg", r#"{"model_type":"sensenova_loop"}"#),
+        ("moe_cfg", r#"{"model_type":"qwen3_5_moe","num_experts":4}"#),
+    ] {
+        let dir = root.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), cfg_body).unwrap();
+        let err = super::LlamaProvider::load(
+            &LoadSpec::dense(dir.display().to_string()).with_adapter_spec(adapter.clone()),
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(err, CoreError::Unsupported(_)), "{name}: {err:?}");
+    }
+
+    // Headless safetensors snapshot carrying `.scales` refuses pre-allocation.
+    let affine_dir = root.path().join("headless_affine");
+    std::fs::create_dir_all(&affine_dir).unwrap();
+    std::fs::copy(
+        root.path().join("base/config.json"),
+        affine_dir.join("config.json"),
+    )
+    .unwrap();
+    let scales = Tensor::zeros((2, 1), candle_core::DType::F32, &candle_core::Device::Cpu).unwrap();
+    candle_core::safetensors::save(
+        &HashMap::from([("model.layers.0.mlp.gate_proj.scales".to_string(), scales)]),
+        affine_dir.join("model.safetensors"),
+    )
+    .unwrap();
+    let affine_err = super::LlamaProvider::load(
+        &LoadSpec::dense(affine_dir.display().to_string()).with_adapter_spec(adapter),
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(affine_err, CoreError::Unsupported(_)),
+        "{affine_err:?}"
+    );
+
+    // Descriptor check on loaded base LlamaProvider verifies supports_lora_adapter survives descriptor rebuilds
+    // for dense Qwen3.5 and clears to false for quantized, non-Qwen3.5, and MoE descriptors.
+    let base_provider = super::LlamaProvider::load(&LoadSpec::dense(
+        root.path().join("base").display().to_string(),
+    ))
+    .unwrap();
+    assert!(
+        base_provider
+            .descriptor()
+            .capabilities
+            .supports_lora_adapter
+    );
+    let q8_dir = q8_capable_qwen35_snapshot(false);
+    let mut q8_spec = LoadSpec::dense(q8_dir.path().display().to_string());
+    q8_spec.quantize = Some(core_llm::Quantize::Q8);
+    let q8_provider = super::LlamaProvider::load(&q8_spec).unwrap();
+    assert!(!q8_provider.descriptor().capabilities.supports_lora_adapter);
+    let llama_cfg =
+        crate::config::ModelConfig::from_dir(&llama_dir).expect("synthetic llama config");
+    assert!(
+        !super::descriptor::descriptor_for(&llama_cfg, &candle_core::Device::Cpu)
+            .capabilities
+            .supports_lora_adapter
+    );
+    let qwen_base_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.path().join("base/config.json")).unwrap(),
+    )
+    .unwrap();
+    let mut moe_cfg = crate::models::qwen35::Qwen35Config::from_json(&qwen_base_json)
+        .expect("micro qwen35 config");
+    moe_cfg.moe = Some(crate::models::qwen35::MoeParams {
+        num_experts: 2,
+        experts_per_tok: 1,
+        moe_intermediate_size: 8,
+        shared_expert_intermediate_size: 8,
+    });
+    assert!(
+        !super::descriptor::descriptor_for_qwen35(&moe_cfg, &candle_core::Device::Cpu)
+            .capabilities
+            .supports_lora_adapter
+    );
+}
+
+#[test]
+fn lora_contract_rejects_invalid_peft_partial_layers_and_digest_mismatch_before_allocation() {
+    use core_llm::LlmAdapterSpec;
+
+    let root = tempfile::tempdir().unwrap();
+    let (base_dir, pi_dir, _, reference) = write_micro_lora_bundle(root.path());
+
+    // Remove base model.safetensors in a shadow copy to prove rejections fire strictly on metadata/headers.
+    let header_only_base = root.path().join("header_only_base");
+    std::fs::create_dir_all(&header_only_base).unwrap();
+    std::fs::copy(
+        base_dir.join("config.json"),
+        header_only_base.join("config.json"),
+    )
+    .unwrap();
+
+    // 1. Expected digest mismatch fails before opening base shards.
+    let err = super::LlamaProvider::load(
+        &core_llm::LoadSpec::dense(header_only_base.display().to_string()).with_adapter_spec(
+            LlmAdapterSpec::from_source(pi_dir.display().to_string())
+                .with_expected_digest(format!("sha256:{}", "0".repeat(64))),
+        ),
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(err, CoreError::Load(_)), "{err:?}");
+
+    // 2. Unsupported PEFT flags (use_dora, non-none bias) fail pre-allocation.
+    let bad_flags_dir = root.path().join("bad_dora");
+    std::fs::create_dir_all(&bad_flags_dir).unwrap();
+    let mut dora_cfg = reference["adapters"]["pi_style_lora"]["adapter_config"].clone();
+    dora_cfg["use_dora"] = serde_json::json!(true);
+    std::fs::write(
+        bad_flags_dir.join("adapter_config.json"),
+        dora_cfg.to_string(),
+    )
+    .unwrap();
+    std::fs::copy(
+        pi_dir.join("adapter_model.safetensors"),
+        bad_flags_dir.join("adapter_model.safetensors"),
+    )
+    .unwrap();
+    let err = super::LlamaProvider::load(
+        &core_llm::LoadSpec::dense(header_only_base.display().to_string()).with_adapter_spec(
+            LlmAdapterSpec::from_source(bad_flags_dir.display().to_string()),
+        ),
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(err, CoreError::Unsupported(_)), "{err:?}");
+
+    // 3. Partial layer coverage (drop layer 0 mlp.gate_proj while targeting gate_proj) fails pre-allocation.
+    let partial_dir = root.path().join("partial_adapter");
+    std::fs::create_dir_all(&partial_dir).unwrap();
+    std::fs::copy(
+        pi_dir.join("adapter_config.json"),
+        partial_dir.join("adapter_config.json"),
+    )
+    .unwrap();
+    let mut tensors = candle_core::safetensors::load(
+        pi_dir.join("adapter_model.safetensors"),
+        &candle_core::Device::Cpu,
+    )
+    .unwrap();
+    tensors.remove("base_model.model.model.layers.0.mlp.gate_proj.lora_A.weight");
+    tensors.remove("base_model.model.model.layers.0.mlp.gate_proj.lora_B.weight");
+    candle_core::safetensors::save(&tensors, partial_dir.join("adapter_model.safetensors"))
+        .unwrap();
+    let err = super::LlamaProvider::load(
+        &core_llm::LoadSpec::dense(header_only_base.display().to_string()).with_adapter_spec(
+            LlmAdapterSpec::from_source(partial_dir.display().to_string()),
+        ),
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(err, CoreError::Load(_) | CoreError::Unsupported(_)),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn lora_load_admission_accounts_host_and_device_bytes_and_refuses_tight_budget() {
+    use core_llm::LlmAdapterSpec;
+
+    let root = tempfile::tempdir().unwrap();
+    let (base_dir, _, rs_dir, _) = write_micro_lora_bundle(root.path());
+    let base_spec = core_llm::LoadSpec::dense(base_dir.display().to_string());
+    let adapted_spec = base_spec
+        .clone()
+        .with_adapter_spec(LlmAdapterSpec::from_source(rs_dir.display().to_string()));
+
+    let base_cpu = super::LlamaProvider::load_memory_estimate(&base_spec, false).unwrap();
+    let adapted_cpu = super::LlamaProvider::load_memory_estimate(&adapted_spec, false).unwrap();
+    assert!(
+        adapted_cpu.host_required_bytes > base_cpu.host_required_bytes,
+        "CPU estimate must account for adapter bytes: base={} adapted={}",
+        base_cpu.host_required_bytes,
+        adapted_cpu.host_required_bytes
+    );
+
+    let base_cuda = super::LlamaProvider::load_memory_estimate(&base_spec, true).unwrap();
+    let adapted_cuda = super::LlamaProvider::load_memory_estimate(&adapted_spec, true).unwrap();
+    assert!(adapted_cuda.source_bytes > base_cuda.source_bytes);
+    assert!(adapted_cuda.cast_copy_bytes > base_cuda.cast_copy_bytes);
+    // `rs_dir` stores F32 factors, so CUDA keeps them in F32 (4 B/elem) instead of halving to BF16.
+    assert_eq!(
+        adapted_cuda.cast_copy_bytes - base_cuda.cast_copy_bytes,
+        adapted_cuda.source_bytes - base_cuda.source_bytes,
+        "F32 adapter factors must be priced at 4 bytes/elem on CUDA (preserving F32 precision)"
+    );
+    assert!(adapted_cuda.device_required_bytes.unwrap() > base_cuda.device_required_bytes.unwrap());
+
+    // Base fits exact host budget, whereas the adapted load is refused cleanly before allocating.
+    let _base_ok = super::with_load_budget(base_cpu.host_required_bytes, || {
+        super::LlamaProvider::load(&base_spec)
+    })
+    .expect("base load fits its own admitted host budget");
+    let refused = super::with_load_budget(base_cpu.host_required_bytes, || {
+        super::LlamaProvider::load(&adapted_spec)
+    })
+    .err()
+    .unwrap();
+    assert!(
+        matches!(refused, CoreError::InvalidRequest(ref msg) if msg.contains("load admission:")),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn lora_load_preserves_qwen38_capabilities_load_report_and_prefix_isolation() {
+    use core_llm::{ConstraintKind, LlmAdapterSpec, LoadSpec, TextLlm};
+
+    let root = tempfile::tempdir().unwrap();
+    let (base_dir, pi_dir, rs_dir, _) = write_micro_lora_bundle(root.path());
+    let base_spec = LoadSpec::dense(base_dir.display().to_string());
+    let pi_validated = core_llm::adapter::validate_qwen_adapter_load(
+        &base_spec
+            .clone()
+            .with_adapter_spec(LlmAdapterSpec::from_source(pi_dir.display().to_string())),
+    )
+    .unwrap()
+    .unwrap();
+    let rs_validated = core_llm::adapter::validate_qwen_adapter_load(
+        &base_spec
+            .clone()
+            .with_adapter_spec(LlmAdapterSpec::from_source(rs_dir.display().to_string())),
+    )
+    .unwrap()
+    .unwrap();
+
+    let base_provider = super::LlamaProvider::load(&base_spec).unwrap();
+    let pi_provider = super::LlamaProvider::load(
+        &base_spec
+            .clone()
+            .with_adapter_spec(LlmAdapterSpec::from_source(pi_dir.display().to_string())),
+    )
+    .unwrap();
+    let rs_provider = super::LlamaProvider::load(
+        &base_spec.with_adapter_spec(LlmAdapterSpec::from_source(rs_dir.display().to_string())),
+    )
+    .unwrap();
+
+    assert!(base_provider.adapter_identity().is_none());
+    assert!(base_provider.load_report().unwrap().adapter.is_none());
+    assert_eq!(base_provider.prefix_cache().active_adapter(), None);
+
+    assert_eq!(pi_provider.adapter_identity(), Some(&pi_validated.identity));
+    assert_eq!(
+        pi_provider.load_report().unwrap().adapter.as_ref(),
+        Some(&pi_validated.identity)
+    );
+    assert_eq!(
+        pi_provider.prefix_cache().active_adapter(),
+        Some(pi_validated.identity.adapter_digest.as_str())
+    );
+    assert_eq!(rs_provider.adapter_identity(), Some(&rs_validated.identity));
+    assert_ne!(
+        pi_validated.identity.adapter_digest,
+        rs_validated.identity.adapter_digest
+    );
+
+    let base_caps = &base_provider.descriptor().capabilities;
+    let pi_caps = &pi_provider.descriptor().capabilities;
+    assert!(pi_caps.supports_lora_adapter);
+    assert!(pi_caps.supports_tools && pi_caps.supports_tools == base_caps.supports_tools);
+    assert!(pi_caps.supports_thinking && pi_caps.supports_thinking == base_caps.supports_thinking);
+    assert!(
+        pi_caps.supports_reasoning_effort
+            && pi_caps.supports_reasoning_effort == base_caps.supports_reasoning_effort
+    );
+    assert!(
+        pi_caps.supports_preserve_thinking
+            && pi_caps.supports_preserve_thinking == base_caps.supports_preserve_thinking
+    );
+    assert_eq!(
+        pi_caps.supported_constraints,
+        vec![ConstraintKind::Json, ConstraintKind::JsonSchema]
+    );
+    assert_eq!(
+        pi_caps.supported_constraints,
+        base_caps.supported_constraints
+    );
+
+    let base_census = base_provider.load_record().census.unwrap();
+    let pi_census = pi_provider.load_record().census.unwrap();
+    assert!(
+        pi_census.projections.dense.resident_bytes > base_census.projections.dense.resident_bytes
+    );
+}
+
+#[test]
+fn qwen35_apply_lora_rejects_duplicate_and_prism_targets() {
+    let root = tempfile::tempdir().unwrap();
+    let (base_dir, pi_dir, _, reference) = write_micro_lora_bundle(root.path());
+    let spec = core_llm::LoadSpec::dense(base_dir.display().to_string()).with_adapter_spec(
+        core_llm::LlmAdapterSpec::from_source(pi_dir.display().to_string()),
+    );
+    let validated = core_llm::adapter::validate_qwen_adapter_load(&spec)
+        .unwrap()
+        .unwrap();
+
+    let device = candle_core::Device::Cpu;
+    let qcfg = crate::models::Qwen35Config::from_json(&reference["config"]).unwrap();
+    let base_w = crate::primitives::Weights::from_dir(&base_dir, &device).unwrap();
+    let adapter_w =
+        crate::primitives::Weights::from_file(&validated.weights_path, &device).unwrap();
+
+    let mut model = crate::models::Qwen35Model::from_weights(&base_w, "model", qcfg).unwrap();
+    model
+        .apply_qwen_lora_adapter(&validated, &adapter_w)
+        .unwrap();
+    let dup = model
+        .apply_qwen_lora_adapter(&validated, &adapter_w)
+        .unwrap_err();
+    assert!(dup.to_string().contains("more than once"), "{dup}");
+
+    // Prism decoder refuses LoRA attachment without running any forward pass.
+    let prism_dir = root.path().join("prism_snapshot");
+    std::fs::create_dir_all(&prism_dir).unwrap();
+    crate::models::qwen35::tests::write_prism_snapshot(&prism_dir, 42);
+    let prism_cfg_json = crate::models::qwen35::tests::prism_text_config();
+    let prism_cfg = crate::models::Qwen35Config::from_json(&prism_cfg_json).unwrap();
+    let prism_ckpt = crate::prism_checkpoint::PrismMlxCheckpoint::open(
+        &prism_dir,
+        &device,
+        &serde_json::from_str(&std::fs::read_to_string(prism_dir.join("config.json")).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let mut prism_model = crate::models::Qwen35Model::from_prism_weights(
+        &prism_ckpt.weights,
+        "language_model.model",
+        prism_cfg,
+        &prism_ckpt.registry,
+        candle_core::DType::F32,
+    )
+    .unwrap();
+    let prism_err = prism_model
+        .apply_qwen_lora_adapter(&validated, &adapter_w)
+        .unwrap_err();
+    assert!(
+        prism_err.to_string().contains("dense unquantized"),
+        "{prism_err}"
+    );
 }

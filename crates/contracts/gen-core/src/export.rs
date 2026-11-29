@@ -1976,6 +1976,8 @@ pub struct ExportedLlmCapabilitiesV2 {
     pub tree_verify: Option<core_llm::TreeVerifyCapabilities>,
     pub prefix_checkpoints: Option<core_llm::PrefixCheckpointCapabilities>,
     pub supported_constraints: Vec<String>,
+    #[serde(default)]
+    pub supports_lora_adapter: bool,
 }
 
 impl ExportedLlmCapabilitiesV2 {
@@ -2011,6 +2013,7 @@ impl ExportedLlmCapabilitiesV2 {
                     ConstraintKind::JsonSchema => "json_schema".into(),
                 })
                 .collect(),
+            supports_lora_adapter: caps.supports_lora_adapter,
         }
     }
 }

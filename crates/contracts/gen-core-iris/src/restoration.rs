@@ -410,6 +410,7 @@ pub fn completed_execution_identity(
         output_policy: ExecutionFact::resolved(json!({"format":"rgb8","channels":Image::CHANNELS})),
         provider_choices: BTreeMap::new(),
         output_units: 1,
+        adapter_digest: None,
     };
     let execution = ExecutionIdentity::Resolved {
         identity: Box::new(identity),

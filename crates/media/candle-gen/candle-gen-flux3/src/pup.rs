@@ -47,6 +47,7 @@ impl Flux3PromptUpsampler {
             vision: true,
             video: false,
             audio: false,
+            lora_adapter: false,
             constraints: Vec::new(),
         };
         let llm = candle_llm::load_for_model_with(&llm_spec(dir), &requirements).map_err(|e| {

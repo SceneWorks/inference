@@ -176,3 +176,95 @@ pub fn write_snapshot(
     )
     .unwrap();
 }
+
+/// Write raw PEFT LoRA adapter files (`adapter_config.json` + `adapter_model.safetensors`) into
+/// `dir`.
+#[allow(dead_code)]
+pub fn write_peft_lora_adapter(
+    dir: &Path,
+    config: &serde_json::Value,
+    tensors: &std::collections::BTreeMap<String, mlx_rs::Array>,
+) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("adapter_config.json"),
+        serde_json::to_vec_pretty(config).unwrap(),
+    )
+    .unwrap();
+    let metadata: std::collections::HashMap<String, String> =
+        [("format".to_string(), "pt".to_string())].into();
+    mlx_rs::Array::save_safetensors(
+        tensors.iter().map(|(k, v)| (k.as_str(), v)),
+        &metadata,
+        dir.join("adapter_model.safetensors"),
+    )
+    .unwrap();
+}
+
+/// Parameters for [`write_seeded_qwen_peft_adapter`].
+#[allow(dead_code)]
+pub struct SeededQwenAdapterOptions<'a> {
+    pub targets: &'a [core_llm::adapter::QwenLoraProjection],
+    pub rank: u32,
+    pub lora_alpha: f64,
+    pub use_rslora: bool,
+    pub dtype: mlx_rs::Dtype,
+    pub seed: u64,
+}
+
+/// Write a valid deterministic PEFT LoRA adapter targeting `opts.targets` over a dense Qwen3.5/3.8
+/// base `base_config` using non-zero small factors (no learned forward/generate compute).
+#[allow(dead_code)]
+pub fn write_seeded_qwen_peft_adapter(
+    dir: &Path,
+    base_config: &serde_json::Value,
+    opts: &SeededQwenAdapterOptions<'_>,
+) {
+    let geom = core_llm::adapter::QwenAdapterGeometry::from_json_value(base_config).unwrap();
+    let short_targets: Vec<&str> = opts.targets.iter().map(|p| p.short_name()).collect();
+    let cfg = serde_json::json!({
+        "peft_type": "LORA",
+        "task_type": "CAUSAL_LM",
+        "base_model_name_or_path": "Qwen/Qwen3.8-27B",
+        "r": opts.rank,
+        "lora_alpha": opts.lora_alpha,
+        "use_rslora": opts.use_rslora,
+        "use_dora": false,
+        "fan_in_fan_out": false,
+        "bias": "none",
+        "target_modules": short_targets,
+    });
+    let mut state = opts.seed | 1;
+    let mut next_f32 = || -> f32 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let bits = ((state >> 32) as u32) as f32 / (u32::MAX as f32);
+        (bits - 0.5) * 0.2
+    };
+    let mut tensors = std::collections::BTreeMap::new();
+    let r = opts.rank as i32;
+    for (layer, &kind) in geom.layer_types.iter().enumerate() {
+        for &proj in opts.targets {
+            if !proj.applies_to(kind) {
+                continue;
+            }
+            let (out_f, in_f) = proj.projection_shape(&geom).unwrap();
+            let a_vals: Vec<f32> = (0..(r as usize * in_f)).map(|_| next_f32()).collect();
+            let b_vals: Vec<f32> = (0..(out_f * r as usize)).map(|_| next_f32()).collect();
+            let a = mlx_rs::Array::from_slice(&a_vals, &[r, in_f as i32])
+                .as_dtype(opts.dtype)
+                .unwrap();
+            let b = mlx_rs::Array::from_slice(&b_vals, &[out_f as i32, r])
+                .as_dtype(opts.dtype)
+                .unwrap();
+            let pfx = format!(
+                "base_model.model.model.language_model.layers.{layer}.{}",
+                proj.peft_suffix()
+            );
+            tensors.insert(format!("{pfx}.lora_A.weight"), a);
+            tensors.insert(format!("{pfx}.lora_B.weight"), b);
+        }
+    }
+    write_peft_lora_adapter(dir, &cfg, &tensors);
+}

@@ -7,6 +7,10 @@ Documentation for the SceneWorks inference workspace.
 - **[Getting Started](guide/getting-started.md)** — depend on a runtime bundle, build its
   validated registries, and load/run media generators, LLMs, and snapshot preparers. The
   consumer *how-to*.
+- **[Qwen3.8 Native PEFT LoRA Serving](guide/qwen38-lora-serving.md)** — LLM-only bundle
+  composition (`default-features = false`), `LlmAdapterSpec`, dense-only fail-closed
+  contract, and the machine-readable serving matrix (`release/qwen38-lora-matrix.json`) for
+  downstream consumers (DevWorks `DW-478`).
 - **[Model Catalog Reference](reference/model-catalog.md)** — every shipped provider id, per
   platform, with the MLX/Candle deltas. Built from the committed exact-surface tests.
 - **[Mochi 1 tier strategy](reference/mochi-1-tier-strategy.md)** — the accepted quantization

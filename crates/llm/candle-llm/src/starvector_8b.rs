@@ -177,6 +177,11 @@ pub(crate) fn quantize_gate(spec: &LoadSpec) -> CoreResult<()> {
 
 impl CandleStarVector8bProvider {
     pub fn load(spec: &LoadSpec) -> CoreResult<Self> {
+        if spec.adapter.is_some() {
+            return Err(CoreError::Unsupported(
+                "candle-starvector-8b does not support LoRA adapters (`LoadSpec::adapter`)".into(),
+            ));
+        }
         quantize_gate(spec)?;
         let dir = Path::new(&spec.source);
         validate_snapshot(dir).map_err(to_core)?;

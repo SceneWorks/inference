@@ -79,6 +79,12 @@ impl HeadRows {
                 }
             }
             Projection::Checkpoint(_, kind) => Self::Full(kind.label()),
+            Projection::Adapted(a) if !a.is_adapted() => match a.dense_base() {
+                Some(l) if l.bias().is_none() => Self::Dense(l.weight().clone()),
+                Some(_) => Self::Full("bias"),
+                None => Self::Full("adapted"),
+            },
+            Projection::Adapted(_) => Self::Full("adapted"),
             Projection::Prism(_) => Self::Full("prism"),
             Projection::Nvfp4(_) => Self::Full("nvfp4"),
         })

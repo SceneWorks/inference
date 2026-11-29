@@ -22,9 +22,17 @@ RECOVERED_SIX = {
     "archive_sha256": "83985597d8d0cf2399b2311c1f1d737058cc1c1530b1a53fce6c79faee123969",
     "receipt_sha256": "750313a3cdb89dd4a0e4e49b31935949301b309fe9410f2bf0ce47cb4628575f",
 }
-REV = "ce88cfdb1008f395e9c820e525e6db7b6695f7b3"
-REPO = "SceneWorks/scail2-mlx"
-INVENTORY = "cbe28c27f7a594cb3da8ec54d7f293963c36188a2d371a12be6c3e7fea42f59f"
+# The original Candle campaign accepted 2–5 and produced RGB for six, but
+# its six-reference measurement was rejected for missing WDDM telemetry.
+CANDLE_SIX_RETRY = "candle-twin-six"
+CANDLE_SIX_RETRY_OF = {
+    "run_id": "46197060356", "run_attempt": "1", "artifact_id": "15286332977",
+    "inference_revision": "d7f6cbabb41cccb1718d898dc7620248d168dffc",
+    "plan_sha256": "62a1f9c693af7e4b2fe8e9d33f67ab16984fb2f1d13e4d6a4919e596dd00558c",
+    "archive_sha256": "00cd66b88d1b79532ad28949c4d8ad61eb8392489cc863215fc22337e8a758f2",
+    "receipt_sha256": "8ad25202a879d59fd8144589b808c150652fb0d4c3c54905d9b12a4c1c05db57",
+}
+
 GPU = "GPU-e4b79931-7be6-f216-460a-f5405cfafffe"
 GPU0 = "GPU-b1a31911-c7b4-2901-3d8b-9a62e228bfc0"
 GPU0_PCI = "00000000:21:00.0"
@@ -35,29 +43,87 @@ CUDA_PCI = {GPU0: GPU0_PCI}
 # Request policies that name no card: the campaign runs on whichever registered card fits.
 ANY_CARD = "most-free-registered-card"
 SLOT = "SCAIL_PLURAL_Q4"
-FILES = {
-    "clip.safetensors": (
-        2528346712,
-        "90ddb7ff2d56e640b8ef991f498ec1f597fd86794e5c4790eb91622c5f551a5d",
-    ),
-    "config.json": (332, "7ccd156e99a51a80f93143acfc53a1f1edd0ca0f0f095cbdf35cc60345729061"),
-    "dit.safetensors": (
-        9578472129,
-        "1a46f805cf22dc74efeab0d4eae6a21ee48f4234281c4d09cf0755378661f614",
-    ),
-    "t5_encoder.safetensors": (
-        11361845504,
-        "70e44fce2fef5e7bf70a519f65a6dfa3a16a000f489c8c492c913eea77167f0d",
-    ),
-    "tokenizer.json": (
-        16837417,
-        "6e197b4d3dbd71da14b4eb255f4fa91c9c1f2068b20a2de2472967ca3d22602b",
-    ),
-    "vae.safetensors": (
-        507591212,
-        "42159a8b571dbeb3ea40327b88a6161a5342c0511202af7c031360629757163d",
-    ),
-}
+
+
+class Artifact:
+    """One immutable published q4 tier: its Hub pin, the six members' sizes and SHA-256 content
+    digests, config.json's Git blob id (the Hub's identity for the one non-LFS member) and the
+    SceneWorks artifact inventory digest (scripts/hash-artifact-inventory.mjs over the q4 folder:
+    `<name>\\0<bytes>\\0<sha256>\\n` per member in name order)."""
+
+    def __init__(self, repository, revision, inventory, config_blob, files):
+        self.repository, self.revision, self.inventory = repository, revision, inventory
+        self.config_blob, self.files = config_blob, files
+
+    def pin(self):
+        return {"repository": self.repository, "revision": self.revision, "subfolder": "q4"}
+
+
+# Each lane measures exactly the q4 artifact SceneWorks installs on that platform, so a witness's
+# artifact_sha256 matches the weights the worker loads: macOS installs the MLX q4 tier;
+# Windows/Linux CUDA install the Candle-native GGML twin (SW-7285). The two share clip, t5_encoder,
+# tokenizer and vae; config.json and dit.safetensors differ.
+MLX_Q4 = Artifact(
+    "SceneWorks/scail2-mlx",
+    "ce88cfdb1008f395e9c820e525e6db7b6695f7b3",
+    "cbe28c27f7a594cb3da8ec54d7f293963c36188a2d371a12be6c3e7fea42f59f",
+    "2f1647f3edc2ec8d1c9660f3910a91f45d06a675",
+    {
+        "clip.safetensors": (
+            2528346712,
+            "90ddb7ff2d56e640b8ef991f498ec1f597fd86794e5c4790eb91622c5f551a5d",
+        ),
+        "config.json": (332, "7ccd156e99a51a80f93143acfc53a1f1edd0ca0f0f095cbdf35cc60345729061"),
+        "dit.safetensors": (
+            9578472129,
+            "1a46f805cf22dc74efeab0d4eae6a21ee48f4234281c4d09cf0755378661f614",
+        ),
+        "t5_encoder.safetensors": (
+            11361845504,
+            "70e44fce2fef5e7bf70a519f65a6dfa3a16a000f489c8c492c913eea77167f0d",
+        ),
+        "tokenizer.json": (
+            16837417,
+            "6e197b4d3dbd71da14b4eb255f4fa91c9c1f2068b20a2de2472967ca3d22602b",
+        ),
+        "vae.safetensors": (
+            507591212,
+            "42159a8b571dbeb3ea40327b88a6161a5342c0511202af7c031360629757163d",
+        ),
+    },
+)
+CANDLE_Q4 = Artifact(
+    "SceneWorks/scail2-candle",
+    "b091ec1e6b8e528b55707d4dc88c4f49a4c1ae6e",
+    "4124feb58ba741eae88166f8d751b357d0467840c6ac08b7c23d29897e28aa29",
+    "d197ec3a8451d6b34e043833c51e914790984b64",
+    {
+        "clip.safetensors": MLX_Q4.files["clip.safetensors"],
+        "config.json": (333, "8441849410b1790a52f99fb39f22cba590c15b8b49118680082ae0ff3c25a103"),
+        "dit.safetensors": (
+            10587622184,
+            "f5a70462fa2eff9be3355b81a5cbf7ba89f99967d121c82c26ec939b32d88ad5",
+        ),
+        "t5_encoder.safetensors": MLX_Q4.files["t5_encoder.safetensors"],
+        "tokenizer.json": MLX_Q4.files["tokenizer.json"],
+        "vae.safetensors": MLX_Q4.files["vae.safetensors"],
+    },
+)
+ARTIFACTS = {"mlx": MLX_Q4, "candle-cuda": CANDLE_Q4}
+
+
+def archived_artifact(plan):
+    """The registered artifact a sealed archived plan measured. Only replays of historical
+    archives use it: the GPU 0 recovery captures predate SW-7285 and measured the MLX q4 tier on
+    CUDA. Every new plan binds its lane's artifact (ARTIFACTS)."""
+    files = {name: list(pin) for name, pin in (plan.get("files") or {}).items()}
+    for artifact in (MLX_Q4, CANDLE_Q4):
+        if (plan.get("hub_snapshots") == {SLOT: artifact.pin()} and plan.get("inventory_sha256") == artifact.inventory
+                and files == {name: list(pin) for name, pin in artifact.files.items()}):
+            return artifact
+    raise ValueError("archived plan names no registered SCAIL-2 q4 artifact")
+
+
 COUNTS = {"mlx": [6, 2], "candle-cuda": [6, 2, 3, 4, 5]}
 FQN = "plural_fit::measure_real_weights"
 CARRIERS = json.loads(Path(__file__).with_name("carriers.json").read_text(encoding="utf-8"))
@@ -180,17 +246,18 @@ def claim_estimate(policy_object):
                                                                     CUDA_DEVICE_ESTIMATE_BYTES))
 
 
-def validate_stage(stage, root):
+def validate_stage(stage, root, backend):
+    artifact = ARTIFACTS[backend]
     if (
         (stage["repository"], stage["revision"], stage["subfolder"], stage["status"])
-        != (REPO, REV, "q4", "hub_content_verified")
+        != (artifact.repository, artifact.revision, "q4", "hub_content_verified")
         or Path(stage["path"]).resolve() != root.resolve()
-        or [f["path"] for f in stage["files"]] != ["q4/" + n for n in FILES]
+        or [f["path"] for f in stage["files"]] != ["q4/" + n for n in artifact.files]
     ):
         raise ValueError("staging did not verify precisely the canonical q4 tier")
-    for item, (name, (size, digest)) in zip(stage["files"], FILES.items()):
+    for item, (name, (size, digest)) in zip(stage["files"], artifact.files.items()):
         kind, wanted = (
-            ("git_blob_sha1", "2f1647f3edc2ec8d1c9660f3910a91f45d06a675")
+            ("git_blob_sha1", artifact.config_blob)
             if name == "config.json"
             else ("lfs_sha256", digest)
         )
@@ -198,13 +265,14 @@ def validate_stage(stage, root):
             raise ValueError("staged file identity differs from the canonical tier")
 
 
-def validate_native(data, backend, count):
+def validate_native(data, backend, count, artifact=None):
+    files = (artifact or ARTIFACTS[backend]).files
     output = data["output"]
     if (
         data["schema"] != 1
         or data["backend"] != backend
         or data["count"] != count
-        or data["files"] != [{"name": n, "sha256": d} for n, (_, d) in FILES.items()]
+        or data["files"] != [{"name": n, "sha256": d} for n, (_, d) in files.items()]
         or data["prompt_tokens"] != [512, 512]
         or data["steps"] != [[n, 4] for n in range(1, 5)]
         or (output["width"], output["height"], output["fps"], output["frames"])
@@ -227,7 +295,7 @@ def validate_native(data, backend, count):
         "clip.safetensors",
         "vae.safetensors",
     ]:
-        digest.update(bytes.fromhex(FILES[name][1]))
+        digest.update(bytes.fromhex(files[name][1]))
     hashes = data["character_hashes"]
     if (
         axes.get("artifact_sha256") != digest.hexdigest()
@@ -272,7 +340,8 @@ class IncompleteWddmSamples(ValueError):
 
 
 def measured_row(data, guard, pool, adapter, hardware, backend, count, approved, revision, *,
-                 completed_job=None, archived_owned_zero=False, fresh_cuda=False):
+                 completed_job=None, archived_owned_zero=False, fresh_cuda=False, artifact=None):
+    """`artifact` defaults to the lane's; a historical archive replay passes archived_artifact()."""
     last_rejection_live = False
     if archived_owned_zero:
         from scripts.ci.scail_plural.completed_job import LAST_LIVE_CAPTURE, OWNED_ZERO_CAPTURE
@@ -282,7 +351,7 @@ def measured_row(data, guard, pool, adapter, hardware, backend, count, approved,
                 or not (earlier_capture or last_rejection_live) or completed_job is None
                 or completed_job[1] != "owned-job-completion"):
             raise ValueError("unexpected source for archived owned-zero evidence")
-    validate_native(data, backend, count)
+    validate_native(data, backend, count, artifact)
     validate_admission(guard["admission"], policy_sha256=approved.sha256)
     validate_stated_admission(guard["admission"], backend)
     if (

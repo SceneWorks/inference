@@ -818,4 +818,38 @@ mod tests {
             .iter()
             .any(|d| d.kind == ExportDisagreementKind::ExtraRouteInRuntime));
     }
+
+    #[test]
+    fn llm_only_catalog_and_export_advertise_mlx_llama_lora_support_only() {
+        let registry = super::llm::text_registry().expect("mlx text registry");
+        let find_desc = |id: &str| {
+            registry
+                .registrations()
+                .map(|r| (r.descriptor)())
+                .find(|d| d.id == id)
+                .unwrap_or_else(|| panic!("missing registration `{id}`"))
+        };
+        assert!(find_desc("mlx-llama").capabilities.supports_lora_adapter);
+        for unsupported in ["mlx-joycaption", "mlx-starvector-1b", "mlx-starvector-8b"] {
+            assert!(
+                !find_desc(unsupported).capabilities.supports_lora_adapter,
+                "{unsupported} must not advertise LoRA adapter support"
+            );
+        }
+
+        let export = super::capabilities_export().expect("capabilities export");
+        assert!(
+            export.llm_models["mlx-llama"]
+                .capabilities
+                .supports_lora_adapter
+        );
+        for unsupported in ["mlx-joycaption", "mlx-starvector-1b", "mlx-starvector-8b"] {
+            assert!(
+                !export.llm_models[unsupported]
+                    .capabilities
+                    .supports_lora_adapter,
+                "export `{unsupported}` must report supports_lora_adapter=false"
+            );
+        }
+    }
 }

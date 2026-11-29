@@ -193,9 +193,19 @@ pub struct ResolvedExecutionIdentity {
     pub provider_choices: BTreeMap<String, ExecutionFact>,
     /// Ordered output or artifact units to which `randomness` draws refer.
     pub output_units: usize,
+    /// Optional canonical adapter digest (`sha256:<hex>`) when an external LoRA/PEFT adapter was
+    /// active for this execution; `None` for unadapted base execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_digest: Option<String>,
 }
 
 impl ResolvedExecutionIdentity {
+    /// Attach or replace the resolved adapter identity digest on this execution identity.
+    pub fn with_adapter_digest(mut self, adapter_digest: Option<String>) -> Self {
+        self.adapter_digest = adapter_digest;
+        self
+    }
+
     /// Validate a provider report against the descriptor and the successfully completed output.
     /// Providers call this through their completed-output wrapper before publication.
     pub fn validate(&self, provider_id: &str, backend: &str, output_units: usize) -> Result<()> {
@@ -261,6 +271,13 @@ impl ResolvedExecutionIdentity {
             }
             fact.validate(name)?;
         }
+        if let Some(digest) = self.adapter_digest.as_deref() {
+            if !is_adapter_digest(digest) {
+                return Err(Error::Msg(format!(
+                    "execution identity invalid adapter_digest `{digest}`"
+                )));
+            }
+        }
         match &self.randomness {
             ExecutionRandomness::NoDraws { reason } if reason.trim().is_empty() => {
                 Err(Error::Msg("no_draws needs a reason".into()))
@@ -299,6 +316,15 @@ impl ResolvedExecutionIdentity {
 
 fn is_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_adapter_digest(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let hex = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
+    is_sha256(hex)
 }
 
 /// An explicit reason exact replay cannot rely on this attempt. Default trait implementations
@@ -414,6 +440,7 @@ mod tests {
                 output_policy: ExecutionFact::resolved(serde_json::json!({"max_new_tokens":8})),
                 provider_choices: BTreeMap::new(),
                 output_units: 1,
+                adapter_digest: None,
             }),
         }
     }
@@ -442,6 +469,15 @@ mod tests {
             scope: String::new(),
         };
         assert!(identity.validate("text-test", "mlx", 1).is_err());
+        identity.deterministic_replay = ExecutionReplaySupport::Deterministic {
+            scope: "same provider revision and device".into(),
+        };
+        let valid_sha = "sha256:869b2a089882c0dac4683993f11081bd70edc30b32c64a988c688d6ac26b792a";
+        *identity = identity.with_adapter_digest(Some(valid_sha.into()));
+        assert!(identity.validate("text-test", "mlx", 1).is_ok());
+        let mut bad_digest = identity.clone();
+        bad_digest.adapter_digest = Some("not-a-sha".into());
+        assert!(bad_digest.validate("text-test", "mlx", 1).is_err());
     }
 
     #[test]

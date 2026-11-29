@@ -190,6 +190,7 @@ fn run_quantized_conformance(env_var: &str, quant: Quantize) {
         prefix_cache_bytes: None,
         draft_source: None,
         draft_quantize: None,
+        adapter: None,
     };
     textllm_conformance(
         || {

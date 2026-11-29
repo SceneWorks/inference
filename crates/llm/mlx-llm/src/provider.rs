@@ -1077,6 +1077,9 @@ pub struct LlamaProvider {
     /// defaults-table row ([`core_llm::defaults::MLX`]) unless
     /// [`set_speculative_default`](LlamaProvider::set_speculative_default) overrides it.
     speculative_default: core_llm::Speculative,
+    /// Validated external PEFT LoRA adapter identity bound to this provider, or `None` for
+    /// unadapted base execution (SW-F382).
+    adapter_identity: Option<core_llm::adapter::AdapterIdentity>,
 }
 
 // A failing load unwinds partial arrays before this earlier-declared guard.
@@ -1192,6 +1195,7 @@ fn draft_load_spec(spec: &LoadSpec, source: &str) -> LoadSpec {
         // A block draft's own precision (SW-F360 E8) travels with its spec.
         draft_quantize: spec.draft_quantize,
         mtp_head_source: None,
+        adapter: None,
     }
 }
 
@@ -1882,7 +1886,44 @@ impl LlamaProvider {
         modelopt_refusal(Path::new(&spec.source))?;
         // sc-24135: NVFP4 is refused by name before admission, so a memory refusal cannot mask it.
         let quant = spec.quantize.map(quant_spec).transpose()?;
-        let required = crate::load_memory::required_bytes(spec)?;
+        let validated_adapter = if spec.adapter.is_some() {
+            core_llm::adapter::reject_quantized_adapter_load(spec.quantize)?;
+            let source_path = Path::new(&spec.source);
+            if source_path.extension().and_then(|v| v.to_str()) == Some("gguf") {
+                return Err(CoreError::Unsupported(
+                    "LoRA adapter requires a dense safetensors base snapshot directory with `config.json`; single-file GGUF bases are unsupported"
+                        .into(),
+                ));
+            }
+            let cfg_value = read_config_value(source_path)?;
+            if cfg_value.get("model_type").and_then(|v| v.as_str()) == Some("prism_hadamard_qwen35")
+            {
+                return Err(CoreError::Unsupported(
+                    "LoRA adapter requires an unquantized dense Qwen3.8/Qwen3.5 base; Prism/packed checkpoints are unsupported"
+                        .into(),
+                ));
+            }
+            if core_llm::sensenova_loop::SenseNovaLoop::from_config(&cfg_value)
+                .map_err(|e| CoreError::Load(e.to_string()))?
+                .is_some()
+            {
+                return Err(CoreError::Unsupported(
+                    "[mlx-llama] SenseNova Loop decoders do not support LoRA adapters".into(),
+                ));
+            }
+            let arch = Architecture::from_config(&cfg_value).map_err(|e| to_core(e.into()))?;
+            if arch != Architecture::Qwen35 {
+                return Err(CoreError::Unsupported(format!(
+                    "[mlx-llama] LoRA adapters are supported only on dense Qwen3.5/Qwen3.8 decoders, not `{}`",
+                    arch.family()
+                )));
+            }
+            core_llm::adapter::validate_qwen_adapter_load(spec)?
+        } else {
+            None
+        };
+        let required =
+            crate::load_memory::required_bytes_with_adapter(spec, validated_adapter.as_ref())?;
         let available = core_llm::effective_memory_budget(
             core_llm::available_host_memory_bytes(),
             load_memory_budget()?,
@@ -1922,8 +1963,13 @@ impl LlamaProvider {
                 .synchronize(crate::primitives::synchronize_stream)
                 .map_err(to_core)
         });
-        let mut provider = Self::load_admitted(spec, quant, materialize_campaign_weights)?
-            .with_prefix_budget(prefix_budget);
+        let mut provider = Self::load_admitted(
+            spec,
+            quant,
+            materialize_campaign_weights,
+            validated_adapter.as_ref(),
+        )?
+        .with_prefix_budget(prefix_budget);
         provider.load_report.requested = spec.quantize;
         // The load's own fallbacks (a refused companion head) join what the decoder's load named
         // (a configured native MTP head the snapshot does not carry).
@@ -1964,7 +2010,7 @@ impl LlamaProvider {
             Some(why) => Err(why),
             None => match spec.quantize.map(quant_spec).transpose() {
                 Err(e) => Err(core_llm::draft_refusal(e)),
-                Ok(quant) => match Self::load_admitted(spec, quant, false) {
+                Ok(quant) => match Self::load_admitted(spec, quant, false, None) {
                     Err(e) => Err(core_llm::draft_load_refusal(e)),
                     Ok(draft) => core_llm::draft_compatibility(
                         &self.tokenizer,
@@ -2067,15 +2113,28 @@ impl LlamaProvider {
         spec: &LoadSpec,
         quant: Option<QuantSpec>,
         materialize_campaign_weights: bool,
+        validated_adapter: Option<&core_llm::adapter::ValidatedLlmAdapter>,
     ) -> CoreResult<Self> {
         let dir = Path::new(&spec.source);
         if dir.extension().and_then(|v| v.to_str()) == Some("gguf") {
+            if validated_adapter.is_some() {
+                return Err(CoreError::Unsupported(
+                    "LoRA adapter requires a dense safetensors base snapshot directory with `config.json`; single-file GGUF bases are unsupported"
+                        .into(),
+                ));
+            }
             return Self::load_prism_gguf(spec, dir);
         }
         // Read config.json once to dispatch the architecture: the hybrid Qwen3.6 (`qwen3_5`) decoder
         // has its own config/weights path (and `ModelConfig` deliberately rejects it).
         let cfg_value = read_config_value(dir)?;
         let arch = Architecture::from_config(&cfg_value).map_err(|e| to_core(e.into()))?;
+        if validated_adapter.is_some() && arch != Architecture::Qwen35 {
+            return Err(CoreError::Unsupported(format!(
+                "[mlx-llama] LoRA adapters are supported only on dense Qwen3.5/Qwen3.8 decoders, not `{}`",
+                arch.family()
+            )));
+        }
         let text_config = cfg_value.get("text_config").unwrap_or(&cfg_value);
         let architecture_name = text_config
             .get("architectures")
@@ -2099,6 +2158,12 @@ impl LlamaProvider {
         if is_prism && quant.is_some() {
             return Err(CoreError::Load(
                 "Prism snapshots are already packed 2-bit and reject load-time Q4/Q8".into(),
+            ));
+        }
+        if is_prism && validated_adapter.is_some() {
+            return Err(CoreError::Unsupported(
+                "LoRA adapter requires an unquantized dense Qwen3.8/Qwen3.5 base; Prism/packed checkpoints are unsupported"
+                    .into(),
             ));
         }
 
@@ -2131,11 +2196,16 @@ impl LlamaProvider {
             } else {
                 // The text decoder nests under `model.language_model` in the VLM-wrapped checkpoint.
                 let prefix = qwen35_dense_prefix(|key| weights.contains(key))?;
-                let model =
+                let mut model =
                     Qwen35Model::build_lazy(&weights, prefix, qcfg, quant).map_err(to_core)?;
                 // Group by group: read, verify, convert, release (sc-24446) — the order
                 // `load_memory::required_bytes` prices.
                 materialize_decoder(&mut weights, &model.param_groups())?;
+                if let Some(validated) = validated_adapter {
+                    model
+                        .apply_validated_qwen_lora(validated)
+                        .map_err(to_core)?;
+                }
                 model
             };
             // A configured head that was not built is named and not advertised: the loaded
@@ -2143,6 +2213,9 @@ impl LlamaProvider {
             if let Some(why) = m.mtp_fallback() {
                 load_fallbacks.push(why.to_string());
                 descriptor.capabilities = descriptor_for_qwen35(m.config()).capabilities;
+            }
+            if is_prism || m.is_quantized() {
+                descriptor.capabilities.supports_lora_adapter = false;
             }
             (Decoder::Qwen35(Box::new(m)), descriptor)
         } else {
@@ -2261,6 +2334,8 @@ impl LlamaProvider {
         if materialize_campaign_weights {
             weights.materialize_accessed().map_err(to_core)?;
         }
+        let adapter_identity = validated_adapter.map(|v| v.identity.clone());
+        let prefix_adapter = core_llm::prefix::prefix_adapter_key(adapter_identity.as_ref());
         Ok(Self {
             descriptor,
             architecture: arch,
@@ -2281,15 +2356,17 @@ impl LlamaProvider {
             kv_reader: OnceCell::new(),
             kv_model_name: spec.source.clone(),
             _prism_vision_weights: prism_vision_weights,
-            prefix: RefCell::new(PrefixCache::with_budget(0)),
+            prefix: RefCell::new(PrefixCache::with_budget(0).with_active_adapter(prefix_adapter)),
             prefix_checkpoints_default: core_llm::defaults::MLX.prefix_checkpoints,
             speculative_default: core_llm::defaults::MLX.speculative,
             draft: None,
             block_draft: None,
             load_report: core_llm::LoadReport {
                 fallbacks: load_fallbacks,
+                adapter: adapter_identity.clone(),
                 ..weights.native_load_report()
             },
+            adapter_identity,
         })
     }
 
@@ -2357,6 +2434,7 @@ impl LlamaProvider {
         let qcfg = Qwen35Config::from_json(&loaded.config).map_err(to_core)?;
         let mut descriptor = descriptor_for_qwen35(&qcfg);
         descriptor.family = "prism_hadamard_qwen35".into();
+        descriptor.capabilities.supports_lora_adapter = false;
         let (thinking, reasoning, preserve, tools) = loaded.template_capabilities;
         descriptor.capabilities.supports_thinking = thinking;
         descriptor.capabilities.supports_reasoning_effort = reasoning;
@@ -2418,6 +2496,7 @@ impl LlamaProvider {
             draft: None,
             block_draft: None,
             load_report: core_llm::LoadReport::default(),
+            adapter_identity: None,
         })
     }
 
@@ -2446,10 +2525,44 @@ impl LlamaProvider {
         self.prefix.borrow_mut().clear();
     }
 
+    /// Direct access to the loaded dense Qwen3.5/Qwen3.8 decoder for explicit model-proof
+    /// inspection of resident LoRA factor dtypes and live projection parity (`SW-7291`).
+    #[doc(hidden)]
+    pub fn qwen35_model(&self) -> Option<&Qwen35Model> {
+        match &self.model {
+            Decoder::Qwen35(model) => Some(model),
+            Decoder::Causal(_) => None,
+        }
+    }
+
+    /// Evaluate first-step next-token logits for `req` using this loaded provider's active
+    /// decoder and adapter (for explicit model-proof step-0 logit verification without
+    /// double-loading large checkpoints).
+    #[doc(hidden)]
+    pub fn proof_step0_logits(&self, req: &TextLlmRequest) -> CoreResult<(Vec<i32>, Vec<f32>)> {
+        self.note_execution_stream().map_err(to_core)?;
+        let (_, prompt_ids) = self.render_prompt(req, &req.messages)?;
+        let ids = input_ids(&prompt_ids);
+        let logits = match &self.model {
+            Decoder::Qwen35(model) => {
+                let mut cache = model.new_cache();
+                model.decode_logits(&ids, &mut cache, 0).map_err(to_core)?
+            }
+            Decoder::Causal(model) => {
+                let mut cache = model.new_cache();
+                model.decode_logits(&ids, &mut cache, 0).map_err(to_core)?
+            }
+        };
+        let row = crate::primitives::nn::to_f32_host(&logits).map_err(to_core)?;
+        Ok((prompt_ids, row))
+    }
+
     /// Settle the prefix cache budget the load admitted: an empty cache of `budget` bytes, and
     /// the load report naming it.
     fn with_prefix_budget(mut self, budget: u64) -> Self {
-        self.prefix.replace(PrefixCache::with_budget(budget));
+        let prefix_adapter = core_llm::prefix::prefix_adapter_key(self.adapter_identity.as_ref());
+        self.prefix
+            .replace(PrefixCache::with_budget(budget).with_active_adapter(prefix_adapter));
         self.load_report.prefix_cache_bytes = Some(budget);
         self
     }
@@ -2494,6 +2607,7 @@ impl LlamaProvider {
         Self {
             descriptor: {
                 let mut d = provider_descriptor();
+                d.capabilities.supports_lora_adapter = false;
                 d.capabilities.speculative = vec![prompt_lookup_capabilities(
                     speculative_max_depth(causal_attention_geometries(model.config())),
                 )];
@@ -2526,6 +2640,7 @@ impl LlamaProvider {
             draft: None,
             block_draft: None,
             load_report: core_llm::LoadReport::default(),
+            adapter_identity: None,
         }
     }
 
@@ -3393,6 +3508,10 @@ impl TextLlm for LlamaProvider {
         Some(self.load_report.clone())
     }
 
+    fn adapter_identity(&self) -> Option<&core_llm::adapter::AdapterIdentity> {
+        self.adapter_identity.as_ref()
+    }
+
     fn plan_execution(
         &self,
         _request: &core_llm::TextLlmRequest,
@@ -3411,6 +3530,9 @@ impl TextLlm for LlamaProvider {
     ) -> core_llm::Result<core_llm::CompletedTextLlm> {
         let scope = core_llm::token_execution::TokenExecutionScope::new();
         scope.observe_numeric_policy(numeric_policy(&self.load_report, self.is_quantized()));
+        if let Some(identity) = self.adapter_identity.as_ref() {
+            scope.observe_adapter_digest(&identity.adapter_digest);
+        }
         let output = self.generate(request, &mut |event| {
             core_llm::token_execution::without_observations(|| events(event))
         })?;
@@ -4560,6 +4682,10 @@ impl LlamaProvider {
                 available,
                 PrefixPlannedContext {
                     prompt: Some(&prompt_ids),
+                    adapter_key: self
+                        .adapter_identity
+                        .as_ref()
+                        .map(|a| a.adapter_digest.as_str()),
                     keep_match: prefix_match_idx,
                     promote_reused: boundary_plan.promote_reused,
                     conversation_reuse: Some(reuse_mode),
@@ -4588,6 +4714,10 @@ impl LlamaProvider {
                         adm.admission.available,
                         PrefixPlannedContext {
                             prompt: Some(&prompt_ids),
+                            adapter_key: self
+                                .adapter_identity
+                                .as_ref()
+                                .map(|a| a.adapter_digest.as_str()),
                             keep_match: after_hit.map(|(idx, _)| idx),
                             promote_reused: boundary_plan.promote_reused,
                             conversation_reuse: Some(reuse_mode),
@@ -6434,6 +6564,7 @@ pub fn provider_descriptor() -> TextLlmDescriptor {
                 supports_document_span: true,
                 supports_hybrid_boundaries: true,
             }),
+            supports_lora_adapter: true,
         },
     }
 }
@@ -6443,6 +6574,7 @@ pub fn provider_descriptor() -> TextLlmDescriptor {
 fn descriptor_for(cfg: &ModelConfig) -> TextLlmDescriptor {
     let mut d = provider_descriptor();
     d.family = cfg.architecture.family().to_string();
+    d.capabilities.supports_lora_adapter = false;
     d.capabilities.max_context_tokens = cfg.max_position_embeddings.max(0) as usize;
     d.capabilities.speculative = vec![prompt_lookup_capabilities(speculative_max_depth(
         causal_attention_geometries(cfg),
@@ -6461,6 +6593,7 @@ fn descriptor_for_qwen35(cfg: &Qwen35Config) -> TextLlmDescriptor {
         Architecture::Qwen35.family()
     }
     .to_string();
+    d.capabilities.supports_lora_adapter = cfg.sensenova_loop.is_none() && cfg.moe.is_none();
     d.capabilities.max_context_tokens = cfg.max_position_embeddings.max(0) as usize;
     // Both proposers at the full-attention layers' backend-true depth (sc-24438); a configured
     // head — dense or sparse-MoE predictor layer — on both the legacy and the per-proposer field.

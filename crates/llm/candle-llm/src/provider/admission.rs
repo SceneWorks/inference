@@ -1167,13 +1167,49 @@ pub(super) fn request_available_memory(device: &Device) -> CoreResult<u64> {
             device.as_cuda_device().ok().and_then(|d| {
                 let stream = d.cuda_stream();
                 let context = stream.context();
+                // Graph allocations use a separate allocator from the ordinary async pool.
+                // Recover idle graph reservations after the synchronization above, including
+                // captures abandoned on an earlier error/demotion path. Crediting the ordinary
+                // pool alone can otherwise refuse a fresh chat while its VRAM is reclaimable.
+                use candle_core::cuda_backend::cudarc::driver::sys;
+                context.bind_to_thread().ok()?;
+                let mut graph_reserved = 0_u64;
+                // SAFETY: the live context is bound, the device belongs to it and the out
+                // pointer is a u64 as required by the graph-memory attribute.
+                let graph_status = unsafe {
+                    sys::cuDeviceGetGraphMemAttribute(
+                        context.cu_device(),
+                        sys::CUgraphMem_attribute::CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT,
+                        (&mut graph_reserved as *mut u64).cast(),
+                    )
+                };
+                // SAFETY: all work on this stream was synchronized above; CUDA releases only
+                // unused graph memory, preserving allocations used by any other live launch.
+                let trim_status = unsafe { sys::cuDeviceGraphMemTrim(context.cu_device()) };
+                if trim_status != sys::CUresult::CUDA_SUCCESS {
+                    tracing::warn!(
+                        ?trim_status,
+                        "Could not reclaim unused CUDA graph memory before admission"
+                    );
+                }
                 let (free, total) = context.mem_get_info().ok()?;
                 let pool_usage = if context.has_async_alloc() {
                     Some(cuda_pool_usage(context)?)
                 } else {
                     None
                 };
-                cuda_usable_memory_bytes(free as u64, total as u64, pool_usage)
+                let usable = cuda_usable_memory_bytes(free as u64, total as u64, pool_usage);
+                tracing::debug!(
+                    event = "llm_cuda_memory_admission",
+                    driver_free_bytes = free,
+                    device_total_bytes = total,
+                    async_pool_reserved_bytes = pool_usage.map(|(reserved, _)| reserved),
+                    async_pool_used_bytes = pool_usage.map(|(_, used)| used),
+                    graph_reserved_before_trim_bytes =
+                        (graph_status == sys::CUresult::CUDA_SUCCESS).then_some(graph_reserved),
+                    usable_bytes = usable,
+                );
+                usable
             })
         }
         #[cfg(not(feature = "cuda"))]
@@ -1184,4 +1220,133 @@ pub(super) fn request_available_memory(device: &Device) -> CoreResult<u64> {
         core_llm::available_host_memory_bytes()
     };
     core_llm::effective_memory_budget(capacity, load_memory_budget()?)
+}
+
+/// Pre-allocation contract validation for `LoadSpec::adapter` (SW-7292 / SW-F382).
+///
+/// Runs before any checkpoint weight or device tensor allocation:
+/// 1. Refuses quantized load specs (`CoreError::Unsupported`).
+/// 2. Refuses non-Qwen3.5/3.8 architectures (GGUF, Llama/CausalLm, Prism, SenseNova-Loop, MoE,
+///    packed/quantized checkpoints) with `CoreError::Unsupported`.
+/// 3. Validates the PEFT LoRA adapter config, complete projection mapping, headers, and SHA-256
+///    digests via [`core_llm::adapter::validate_qwen_adapter_load`].
+pub(super) fn validated_adapter_for_load(
+    spec: &LoadSpec,
+) -> CoreResult<Option<core_llm::ValidatedLlmAdapter>> {
+    let Some(_) = spec.adapter.as_ref() else {
+        return Ok(None);
+    };
+    core_llm::adapter::reject_quantized_adapter_load(spec.quantize)?;
+    if crate::gguf::is_gguf_path(&spec.source) {
+        return Err(CoreError::Unsupported(
+            "LoRA adapter requires a dense safetensors Qwen3.5/3.8 checkpoint; GGUF checkpoints are unsupported".into(),
+        ));
+    }
+    let source = Path::new(&spec.source);
+    if source.is_dir() {
+        if let Some(cfg) = read_json(source, "config.json") {
+            let root_model_type = cfg.get("model_type").and_then(Value::as_str).map(str::trim);
+            let text_model_type = cfg
+                .pointer("/text_config/model_type")
+                .and_then(Value::as_str)
+                .map(str::trim);
+            if matches!(
+                root_model_type,
+                Some("prism_hadamard_qwen35" | "sensenova_loop" | "qwen3_5_moe")
+            ) || matches!(text_model_type, Some("qwen3_5_moe"))
+                || cfg.get("num_experts").is_some_and(|v| !v.is_null())
+                || cfg
+                    .pointer("/text_config/num_experts")
+                    .is_some_and(|v| !v.is_null())
+            {
+                return Err(CoreError::Unsupported(
+                    "LoRA adapter supports dense unquantized Qwen3.5/3.8 decoders only".into(),
+                ));
+            }
+            match Architecture::from_config(&cfg) {
+                Ok(Architecture::Qwen35) => {}
+                Ok(other) => {
+                    return Err(CoreError::Unsupported(format!(
+                        "LoRA adapter supports dense Qwen3.5/3.8 decoders only, not `{}`",
+                        other.family()
+                    )));
+                }
+                Err(core_llm::model_config::ModelConfigError::Unsupported(why)) => {
+                    return Err(CoreError::Unsupported(why));
+                }
+                Err(core_llm::model_config::ModelConfigError::Config(_)) => {}
+            }
+            if let Some(reason) = packed_affine_refusal(source, &cfg) {
+                return Err(CoreError::Unsupported(format!(
+                    "LoRA adapter requires a dense unquantized base: {reason}"
+                )));
+            }
+            if core_llm::modelopt::modelopt_nvfp4(&cfg)
+                .map_err(CoreError::Unsupported)?
+                .is_some()
+            {
+                return Err(CoreError::Unsupported(
+                    "LoRA adapter requires a dense unquantized base; ModelOpt NVFP4 checkpoints are unsupported".into(),
+                ));
+            }
+        }
+        if let Ok(headers) = snapshot_tensor_headers(source) {
+            if headers.iter().any(|(k, t)| {
+                k.ends_with(".comfy_quant")
+                    || k.ends_with(".scales")
+                    || k.ends_with(".biases")
+                    || k.ends_with(".weight_scale")
+                    || t.dtype == "U32"
+                    || (t.dtype == "U8" && k.ends_with(".weight") && t.shape.len() == 3)
+                    || (t.dtype.starts_with("F8_") && !core_llm::modelopt::is_companion(k))
+            }) {
+                return Err(CoreError::Unsupported(
+                    "LoRA adapter requires a dense unquantized base checkpoint".into(),
+                ));
+            }
+        }
+    }
+    core_llm::adapter::validate_qwen_adapter_load(spec)
+}
+
+/// Host staging/resident bytes and device `(source_bytes, resident_copy_bytes)` needed by a
+/// validated PEFT LoRA adapter during load.
+pub(super) fn adapter_load_memory_bytes(
+    validated: &core_llm::ValidatedLlmAdapter,
+    cuda: bool,
+) -> CoreResult<(u64, u64, u64)> {
+    let overflow = || CoreError::Load("adapter memory estimate overflow".into());
+    let adapter_source = validated.identity.adapter_weight_bytes;
+    let adapter_file_len = std::fs::metadata(&validated.weights_path)
+        .map_err(|e| {
+            CoreError::Load(format!(
+                "adapter admission: unreadable {}: {e}",
+                validated.weights_path.display()
+            ))
+        })?
+        .len();
+    let adapter_resident = validated
+        .projections
+        .iter()
+        .try_fold(0u64, |acc, p| {
+            let dtype_bytes = if cuda {
+                p.dtype.byte_size()
+            } else {
+                p.dtype.byte_size().max(4)
+            };
+            let elems = (p.rank as u64)
+                .checked_mul((p.in_features as u64).checked_add(p.out_features as u64)?)?;
+            acc.checked_add(elems.checked_mul(dtype_bytes)?)
+        })
+        .ok_or_else(overflow)?;
+    let host_bytes = if cuda {
+        adapter_file_len.max(adapter_source)
+    } else {
+        adapter_source
+            .checked_add(adapter_source / 4)
+            .and_then(|n| n.checked_add(adapter_resident))
+            .ok_or_else(overflow)?
+            .max(adapter_file_len)
+    };
+    Ok((host_bytes, adapter_source, adapter_resident))
 }

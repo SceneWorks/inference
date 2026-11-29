@@ -320,6 +320,7 @@ mod tests {
                 supported_constraints: Vec::new(),
                 tree_verify: None,
                 prefix_checkpoints: None,
+                supports_lora_adapter: false,
             },
         };
         let star = StarVectorDescriptor {

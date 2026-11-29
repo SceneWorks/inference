@@ -645,6 +645,7 @@ mod tests {
                 output_policy: ExecutionFact::resolved("sceneworks-static-svg-v2"),
                 provider_choices: BTreeMap::new(),
                 output_units: 1,
+                adapter_digest: None,
             }),
         }
     }

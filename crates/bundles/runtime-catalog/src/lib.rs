@@ -2386,4 +2386,91 @@ mod tests {
             d.kind == gen_core::export::ExportDisagreementKind::RouteFeatureApplicabilityMismatch
         }));
     }
+
+    #[test]
+    fn llm_only_capabilities_export_preserves_lora_adapter_support_and_refuses_drift() {
+        fn lora_supported_descriptor() -> core_llm::TextLlmDescriptor {
+            core_llm::TextLlmDescriptor {
+                id: "test-lora-llm".to_string(),
+                family: "qwen3_5".to_string(),
+                backend: "mlx".to_string(),
+                capabilities: core_llm::TextLlmCapabilities {
+                    supports_lora_adapter: true,
+                    ..Default::default()
+                },
+            }
+        }
+        fn lora_unsupported_descriptor() -> core_llm::TextLlmDescriptor {
+            core_llm::TextLlmDescriptor {
+                id: "test-plain-llm".to_string(),
+                family: "test".to_string(),
+                backend: "mlx".to_string(),
+                capabilities: core_llm::TextLlmCapabilities::default(),
+            }
+        }
+
+        let text = core_llm::TextLlmRegistryBuilder::new()
+            .register(core_llm::TextLlmRegistration {
+                descriptor: lora_supported_descriptor,
+                can_load: cannot_load,
+                load: never_load,
+                weightless_vision: None,
+                weightless_audio: None,
+            })
+            .register(core_llm::TextLlmRegistration {
+                descriptor: lora_unsupported_descriptor,
+                can_load: cannot_load,
+                load: never_load,
+                weightless_vision: None,
+                weightless_audio: None,
+            })
+            .build();
+        let preparers = core_llm::SnapshotPreparerRegistryBuilder::new()
+            .register(core_llm::SnapshotPreparerRegistration {
+                backend: mlx_backend,
+                can_prepare: cannot_prepare,
+                prepare: never_prepare,
+            })
+            .build();
+
+        let catalog = RuntimeCatalog::try_new(
+            "macos",
+            "mlx",
+            gen_core::ProviderRegistryBuilder::new().build(),
+            text,
+            preparers,
+        )
+        .expect("LLM-only catalog must validate");
+
+        let opts = ExportAssemblyOptions::new("macos-mlx");
+        let export = catalog.capabilities_export(&opts);
+        assert!(export.routes.is_empty());
+        assert!(export.audio_routes.is_empty());
+        assert!(
+            export.llm_models["test-lora-llm"]
+                .capabilities
+                .supports_lora_adapter
+        );
+        assert!(
+            !export.llm_models["test-plain-llm"]
+                .capabilities
+                .supports_lora_adapter
+        );
+
+        catalog
+            .verify_against_export(&export, &opts)
+            .expect("matching LLM-only export must verify");
+
+        let mut drifted = export.clone();
+        drifted
+            .llm_models
+            .get_mut("test-lora-llm")
+            .unwrap()
+            .capabilities
+            .supports_lora_adapter = false;
+        let err = catalog
+            .verify_against_export(&drifted, &opts)
+            .expect_err("drifted supports_lora_adapter export must be rejected");
+        assert!(!err.disagreements.is_empty());
+    }
 }
