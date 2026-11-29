@@ -4,7 +4,7 @@
 //! Compiles purely from safetensors headers before `mmap_var_builder` / `PackedWeightSidecars`
 //! opens or moves any GPU payload, failing closed on missing required keys, missing transformer
 //! blocks, dialect mismatches, unsupported codecs, or tier-integrity violations, and emitting a
-//! deterministic typed [`WeightPlanReceipt`].
+//! deterministic typed [`WeightPlanReceipt`](candle_gen::gen_core::weight_plan::WeightPlanReceipt).
 
 use candle_gen::gen_core::weight_plan::{
     AlignmentFallback, BlockLayout, CompiledWeightPlan, ComponentPlan, ComponentTier,
@@ -274,7 +274,7 @@ fn comfy_vae_rules() -> Vec<KeyRule> {
 /// Declarative VAE [`ComponentPlan`] for Candle Z-Image.
 ///
 /// Conv2d stays OIHW (`Identity`) on Candle while MLX uses `OihwToOhwi`, and ComfyUI 1×1 conv
-/// attention projections reshape to `[O, I]` matrices. Declares an explicit dense [`TierFloor`]
+/// attention projections reshape to `[O, I]` matrices. Declares an explicit dense [`TierFloor`](candle_gen::gen_core::weight_plan::TierFloor)
 /// because Candle's `AutoEncoderKL` executes dense (even on packed tiers, the 8 tiny mid-block
 /// projections dequantize on load).
 pub fn z_image_vae_component_plan() -> ComponentPlan {

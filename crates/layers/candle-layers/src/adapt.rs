@@ -2325,11 +2325,16 @@ pub const DEFAULT_DORA_EPS: f32 = 1e-6;
 /// Pure weight-space **DoRA** (Weight-Decomposed Low-Rank Adaptation) fold (`WGT-3`):
 ///
 /// ```text
-/// W_prime = W + scale * (up @ down)
-/// W_new   = magnitude * W_prime / (||W_prime||_row + eps)
+/// W_prime = W + intrinsic_scale * (up @ down)
+/// W_dora  = magnitude * W_prime / (||W_prime||_row + eps)
+/// W_new   = W + strength * (W_dora - W)
 /// ```
 ///
-/// where `||·||_row` is the per-output-channel (axis 1) L2 norm matching PEFT's DoRA convention.
+/// where `intrinsic_scale` is the adapter's internal LoRA scaling (`alpha / rank`, default `1.0`),
+/// `strength` is the caller's request strength, and `||·||_row` is the per-output-channel (axis 1)
+/// L2 norm matching PEFT's DoRA convention. Interpolating the complete update `(W_dora - W)` by
+/// `strength` scales both directional (`up @ down`) and learned magnitude shifts continuously
+/// (`strength == 0.0` yields `W` identically; `strength == 1.0` yields `W_dora`).
 /// Computed in `F32` and cast back to `base_weight.dtype()`.
 ///
 /// Non-commutative: `fold(fold(W, A), B) != fold(fold(W, B), A)`.
@@ -2338,12 +2343,18 @@ pub fn apply_dora_fold(
     down: &Tensor,
     up: &Tensor,
     magnitude: &Tensor,
-    scale: f32,
+    intrinsic_scale: f32,
+    strength: f32,
     eps: f32,
 ) -> Result<Tensor> {
-    if !scale.is_finite() {
+    if !intrinsic_scale.is_finite() {
         return Err(CandleError::Msg(format!(
-            "DoRA: non-finite scale ({scale})"
+            "DoRA: non-finite intrinsic_scale ({intrinsic_scale})"
+        )));
+    }
+    if !strength.is_finite() {
+        return Err(CandleError::Msg(format!(
+            "DoRA: non-finite strength ({strength})"
         )));
     }
     if !eps.is_finite() || eps <= 0.0 {
@@ -2369,6 +2380,9 @@ pub fn apply_dora_fold(
             magnitude.elem_count()
         )));
     }
+    if strength == 0.0 {
+        return Ok(base_weight.clone());
+    }
     let orig_dtype = base_weight.dtype();
     let dev = base_weight.device();
     let w = base_weight.to_dtype(DType::F32)?;
@@ -2379,12 +2393,18 @@ pub fn apply_dora_fold(
         .to_device(dev)?
         .reshape((out_f, 1))?;
 
-    let delta = (b.matmul(&a)? * f64::from(scale))?;
-    let w_prime = (w + delta)?;
+    let delta = (b.matmul(&a)? * f64::from(intrinsic_scale))?;
+    let w_prime = (&w + delta)?;
     let row_norm = w_prime.sqr()?.sum_keepdim(1)?.sqrt()?;
     let denom = (row_norm + f64::from(eps))?;
     let factor = m.broadcast_div(&denom)?;
-    let w_new = w_prime.broadcast_mul(&factor)?;
+    let w_dora = w_prime.broadcast_mul(&factor)?;
+    let w_new = if strength == 1.0 {
+        w_dora
+    } else {
+        let diff = (w_dora - &w)?;
+        (w + (diff * f64::from(strength))?)?
+    };
     Ok(w_new.to_dtype(orig_dtype)?)
 }
 
@@ -2490,7 +2510,8 @@ pub enum OrderedFoldOp {
         alpha: f32,
         scale: f32,
     },
-    /// Non-commutative DoRA (`m * (W + (alpha / rank) * scale * (up @ down)) / (||...||_row + eps)`).
+    /// Non-commutative DoRA (`W + scale * (m * W' / (||W'||_row + eps) - W)` where
+    /// `W' = W + (alpha / rank) * (up @ down)`).
     Dora {
         down: Tensor,
         up: Tensor,
@@ -2571,15 +2592,8 @@ pub fn fold_ordered_adapters(base_weight: &Tensor, ops: &[OrderedFoldOp]) -> Res
                         "OrderedFoldOp::Dora: invalid rank/alpha/scale ({rank}, {alpha}, {scale})"
                     )));
                 }
-                if !eps.is_finite() || *eps <= 0.0 {
-                    return Err(CandleError::Msg(format!("DoRA: invalid eps ({eps})")));
-                }
-                if *scale == 0.0 {
-                    current
-                } else {
-                    let eff = ((f64::from(*alpha) / f64::from(rank)) * f64::from(*scale)) as f32;
-                    apply_dora_fold(&current, down, up, magnitude, eff, *eps)?
-                }
+                let intrinsic_scale = (f64::from(*alpha) / f64::from(rank)) as f32;
+                apply_dora_fold(&current, down, up, magnitude, intrinsic_scale, *scale, *eps)?
             }
             OrderedFoldOp::Bora { blocks, scale } => apply_bora_fold(&current, blocks, *scale)?,
             OrderedFoldOp::BoraLowRank {
@@ -2734,7 +2748,7 @@ mod tests {
         let up_a = Tensor::from_slice(&[0.4f32, 0.8], (2, 1), &dev).unwrap();
         let mag_a = Tensor::from_slice(&[3.0f32, 5.0], 2, &dev).unwrap();
 
-        let folded = apply_dora_fold(&w, &down_a, &up_a, &mag_a, 1.0, 1e-6).unwrap();
+        let folded = apply_dora_fold(&w, &down_a, &up_a, &mag_a, 1.0, 1.0, 1e-6).unwrap();
         let got = folded.flatten_all().unwrap().to_vec1::<f32>().unwrap();
 
         let wp = [1.2f32, 1.9, 3.4, 3.8];
@@ -2893,7 +2907,7 @@ mod tests {
 
         for bad_eps in [0.0f32, -1e-6, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert!(
-                apply_dora_fold(&w, &down, &up, &mag, 1.0, bad_eps).is_err(),
+                apply_dora_fold(&w, &down, &up, &mag, 1.0, 1.0, bad_eps).is_err(),
                 "apply_dora_fold must reject eps={bad_eps}"
             );
         }
@@ -2915,5 +2929,96 @@ mod tests {
             w.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
             "OrderedFoldOp::Dora at scale == 0.0 must be an exact no-op"
         );
+    }
+
+    #[test]
+    fn dora_request_strength_scales_complete_update_including_magnitude_only() {
+        let dev = Device::Cpu;
+        // Magnitude-only DoRA: W = [[1.0]], up @ down = 0, magnitude = [2.0].
+        // W_dora = 2.0 * 1.0 / (1.0 + eps) ≈ 2.0.
+        // Complete update interpolated by request strength: W + strength * (W_dora - W).
+        let w = Tensor::from_slice(&[1.0f32], (1, 1), &dev).unwrap();
+        let down = Tensor::from_slice(&[0.0f32], (1, 1), &dev).unwrap();
+        let up = Tensor::from_slice(&[0.0f32], (1, 1), &dev).unwrap();
+        let mag = Tensor::from_slice(&[2.0f32], 1, &dev).unwrap();
+        let eps = 1e-6f32;
+        let w_dora = 2.0f32 / (1.0 + eps);
+
+        for (strength, expected) in [
+            (0.0f32, 1.0f32),
+            (0.001f32, 1.0 + 0.001 * (w_dora - 1.0)),
+            (0.5f32, 1.0 + 0.5 * (w_dora - 1.0)),
+            (1.0f32, w_dora),
+        ] {
+            let direct = apply_dora_fold(&w, &down, &up, &mag, 1.0, strength, eps)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            assert!(
+                (direct[0] - expected).abs() < 1e-5,
+                "direct apply_dora_fold strength={strength}: got {}, expected {expected}",
+                direct[0]
+            );
+            let ordered = fold_ordered_adapters(
+                &w,
+                &[OrderedFoldOp::Dora {
+                    down: down.clone(),
+                    up: up.clone(),
+                    magnitude: mag.clone(),
+                    alpha: 1.0,
+                    scale: strength,
+                    eps,
+                }],
+            )
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+            assert!(
+                (ordered[0] - expected).abs() < 1e-5,
+                "OrderedFoldOp::Dora strength={strength}: got {}, expected {expected}",
+                ordered[0]
+            );
+        }
+
+        // Non-trivial intrinsic_scale (alpha/rank = 2.0) with fractional request strength = 0.5.
+        let w2 = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0], (2, 2), &dev).unwrap();
+        let down2 = Tensor::from_slice(&[0.5f32, -0.25], (1, 2), &dev).unwrap();
+        let up2 = Tensor::from_slice(&[0.4f32, 0.8], (2, 1), &dev).unwrap();
+        let mag2 = Tensor::from_slice(&[3.0f32, 5.0], 2, &dev).unwrap();
+        let full = apply_dora_fold(&w2, &down2, &up2, &mag2, 2.0, 1.0, eps)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let half = fold_ordered_adapters(
+            &w2,
+            &[OrderedFoldOp::Dora {
+                down: down2,
+                up: up2,
+                magnitude: mag2,
+                alpha: 2.0,
+                scale: 0.5,
+                eps,
+            }],
+        )
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
+        let base = [1.0f32, 2.0, 3.0, 4.0];
+        for i in 0..4 {
+            let expected = base[i] + 0.5 * (full[i] - base[i]);
+            assert!(
+                (half[i] - expected).abs() < 1e-5,
+                "half-strength DoRA with alpha/rank=2.0 at [{i}]: got {}, expected {expected}",
+                half[i]
+            );
+        }
     }
 }

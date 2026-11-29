@@ -1714,3 +1714,257 @@ fn execute_weight_lifecycle_for_paths_ignores_colocated_duplicate_shards_and_rea
         WeightLifecycleStage::ALL.to_vec()
     );
 }
+
+#[test]
+fn multi_shard_quantization_metadata_merges_disjoint_int8_shards_and_refuses_conflicts() {
+    fn write_st_with_meta(
+        path: &std::path::Path,
+        meta: Option<&str>,
+        tensors: &[(&str, &str, Vec<usize>, usize)],
+    ) {
+        let mut header = serde_json::Map::new();
+        if let Some(m) = meta {
+            header.insert(
+                "__metadata__".into(),
+                serde_json::json!({ "_quantization_metadata": m }),
+            );
+        }
+        let mut offset = 0usize;
+        for (name, dtype, shape, byte_len) in tensors {
+            let end = offset + byte_len;
+            header.insert(
+                (*name).to_owned(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [offset, end],
+                }),
+            );
+            offset = end;
+        }
+        let header_bytes = serde_json::to_vec(&header).unwrap();
+        let mut out = Vec::with_capacity(8 + header_bytes.len() + offset);
+        out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&header_bytes);
+        out.resize(out.len() + offset, 0);
+        std::fs::write(path, out).unwrap();
+    }
+
+    let cancel = CancelFlag::new();
+    let comp = minimal_component(
+        "transformer",
+        vec![SourceDialect::Diffusers, SourceDialect::ShardedSafetensors],
+    );
+    let plan = WeightPlan::new("sharded_int8_meta_test", vec![comp]);
+
+    // 1. Two shards with distinct metadata-only per-row INT8 declarations on shard 0 and shard 1
+    //    (using relative layer names under a shared wrapper prefix).
+    let dir = tempfile::tempdir().unwrap();
+    let shard0 = dir.path().join("model-00001-of-00002.safetensors");
+    let shard1 = dir.path().join("model-00002-of-00002.safetensors");
+    write_st_with_meta(
+        &shard0,
+        Some(
+            r#"{"format_version":"1.0","layers":{"blocks.0.attn":{"format":"int8_tensorwise","per_row":true}}}"#,
+        ),
+        &[
+            (
+                "model.diffusion_model.blocks.0.attn.weight",
+                "I8",
+                vec![8, 16],
+                8 * 16,
+            ),
+            (
+                "model.diffusion_model.blocks.0.attn.weight_scale",
+                "F32",
+                vec![8, 1],
+                8 * 4,
+            ),
+        ],
+    );
+    write_st_with_meta(
+        &shard1,
+        Some(
+            r#"{"format_version":"1.0","layers":{"blocks.1.attn":{"format":"int8_tensorwise","per_row":true}}}"#,
+        ),
+        &[
+            (
+                "model.diffusion_model.blocks.1.attn.weight",
+                "I8",
+                vec![8, 16],
+                8 * 16,
+            ),
+            (
+                "model.diffusion_model.blocks.1.attn.weight_scale",
+                "F32",
+                vec![8, 1],
+                8 * 4,
+            ),
+        ],
+    );
+
+    let mut hooks = RecordingLifecycleHooks::new();
+    let compiled = compile_component_source(
+        WeightPlanBackend::Candle,
+        &plan,
+        "transformer",
+        &WeightsSource::Dir(dir.path().to_path_buf()),
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+    )
+    .expect("two-shard checkpoint with per-shard INT8 _quantization_metadata must compile");
+    let c = compiled.component("transformer").unwrap();
+    assert_eq!(c.tensors.len(), 2);
+    for t in &c.tensors {
+        assert_eq!(t.codec_id, "int8-per-row-v1");
+        assert_eq!(t.encoding, WeightEncoding::Int8);
+    }
+
+    // 2. Two shards declaring conflicting metadata for the SAME layer MUST fail closed.
+    let conflict_dir = tempfile::tempdir().unwrap();
+    let c0 = conflict_dir.path().join("model-00001-of-00002.safetensors");
+    let c1 = conflict_dir.path().join("model-00002-of-00002.safetensors");
+    write_st_with_meta(
+        &c0,
+        Some(
+            r#"{"format_version":"1.0","layers":{"blocks.0.attn":{"format":"int8_tensorwise","per_row":true}}}"#,
+        ),
+        &[
+            ("blocks.0.attn.weight", "I8", vec![8, 16], 8 * 16),
+            ("blocks.0.attn.weight_scale", "F32", vec![8, 1], 8 * 4),
+        ],
+    );
+    write_st_with_meta(
+        &c1,
+        Some(
+            r#"{"format_version":"1.0","layers":{"blocks.0.attn":{"format":"float8_e4m3fn"},"blocks.1.attn":{"format":"int8_tensorwise","per_row":true}}}"#,
+        ),
+        &[
+            ("blocks.1.attn.weight", "I8", vec![8, 16], 8 * 16),
+            ("blocks.1.attn.weight_scale", "F32", vec![8, 1], 8 * 4),
+        ],
+    );
+    let inv_err = ComponentHeaderInventory::inspect_safetensors_dir(
+        "transformer",
+        conflict_dir.path(),
+        None,
+        false,
+    )
+    .expect_err("conflicting _quantization_metadata declarations across shards must fail closed");
+    assert!(
+        matches!(inv_err, WeightPlanError::MalformedPackedSurface { .. })
+            && inv_err
+                .to_string()
+                .contains("conflicting _quantization_metadata"),
+        "expected conflict MalformedPackedSurface, got: {inv_err:?}"
+    );
+    let mut conflict_hooks = RecordingLifecycleHooks::new();
+    let err = compile_component_source(
+        WeightPlanBackend::Candle,
+        &plan,
+        "transformer",
+        &WeightsSource::Dir(conflict_dir.path().to_path_buf()),
+        None,
+        None,
+        &cancel,
+        &mut conflict_hooks,
+    )
+    .expect_err("conflicting _quantization_metadata declarations across shards must fail closed");
+    assert!(
+        err.to_string()
+            .contains("conflicting _quantization_metadata"),
+        "expected conflict error, got: {err}"
+    );
+}
+
+#[test]
+fn ordinary_integer_buffers_pass_preflight_while_undescribed_u8_i8_and_2d_u32_weights_fail_closed()
+{
+    let codecs = CheckpointCodecRegistry::weight_plan_default();
+    let mut comp = minimal_component("text_encoder", vec![SourceDialect::Diffusers]);
+    comp.dtype_policy = DtypePolicy {
+        default_dtype: PlannedDtype::F16,
+        islands: Vec::new(),
+    };
+    comp.quant_predicate = QuantPredicate {
+        enabled: true,
+        quantizable: KeyMatcher::Any,
+        excluded: Vec::new(),
+        min_rank: 2,
+        group_size: 8,
+        alignment_fallback: AlignmentFallback::KeepDense,
+    };
+    let plan = WeightPlan::new("clip_integer_buffer_test", vec![comp]);
+
+    // 1. CLIP checkpoint containing `text_model.embeddings.position_ids` (I64) plus I32/I16/1-D U32
+    //    control buffers passes preflight, preserving integer dtype & KeepDense (never quantized).
+    let inv = HeaderInventory::new().with_component(ComponentHeaderInventory::from_headers(
+        "text_encoder",
+        SourceDialect::Diffusers,
+        vec![
+            hdr(
+                "text_model.embeddings.token_embedding.weight",
+                Dtype::F16,
+                vec![16, 8],
+            ),
+            hdr(
+                "text_model.embeddings.position_ids",
+                Dtype::I64,
+                vec![1, 77],
+            ),
+            hdr("text_model.aux.indices", Dtype::I32, vec![77]),
+            hdr("text_model.aux.short_ids", Dtype::I16, vec![16]),
+            hdr("text_model.aux.offsets", Dtype::U32, vec![8]),
+        ],
+    ));
+    let compiled = compile_weight_plan(
+        &plan,
+        &inv,
+        &codecs,
+        WeightPlanCompileTarget::new(WeightPlanBackend::Candle, Some(Quant::Q4)),
+    )
+    .expect("CLIP checkpoint with ordinary integer buffers must compile cleanly");
+    let c = compiled.component("text_encoder").unwrap();
+    let pos = c
+        .tensors
+        .iter()
+        .find(|t| t.physical_key == "text_model.embeddings.position_ids")
+        .expect("position_ids must be present in compiled plan");
+    assert_eq!(pos.codec_id, "passthrough-int64-v1");
+    assert_eq!(pos.encoding, WeightEncoding::Int64);
+    assert_eq!(pos.planned_dtype, "i64");
+    assert_eq!(pos.planned_resident_bytes, 77 * 8);
+    assert_eq!(
+        pos.quant_decision,
+        QuantDecision::KeepDense {
+            reason: "integer_buffer".into()
+        }
+    );
+
+    // 2. Undescribed U8, undescribed I8, and undescribed 2-D `.weight` U32 MUST STILL fail closed!
+    for (name, dtype, shape) in [
+        ("text_model.bad_u8.weight", Dtype::U8, vec![16, 16]),
+        ("text_model.bad_i8.weight", Dtype::I8, vec![16, 16]),
+        ("text_model.orphan_packed.weight", Dtype::U32, vec![16, 4]),
+    ] {
+        let bad_inv =
+            HeaderInventory::new().with_component(ComponentHeaderInventory::from_headers(
+                "text_encoder",
+                SourceDialect::Diffusers,
+                vec![hdr(name, dtype, shape)],
+            ));
+        let err = compile_weight_plan(
+            &plan,
+            &bad_inv,
+            &codecs,
+            WeightPlanCompileTarget::new(WeightPlanBackend::Candle, None),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, WeightPlanError::UnsupportedCodec { .. }),
+            "undescribed {name} ({dtype:?}) must fail closed with UnsupportedCodec, got: {err:?}"
+        );
+    }
+}

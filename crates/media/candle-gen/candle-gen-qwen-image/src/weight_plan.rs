@@ -4,8 +4,8 @@
 //! Covers Diffusers snapshots, pre-quantized MLX/stored-GGML `SplitTier` directories, and ComfyUI
 //! single-file plain-FP8 DiT (`model.diffusion_model.` prefix strip) + native WAN-VAE checkpoints,
 //! preserving:
-//! - Qwen2.5-VL dense text-encoder [`TierFloor`],
-//! - Wan 16-ch causal-Conv3d VAE **F32** dtype policy + dense [`TierFloor`] + Candle `OIDHW`,
+//! - Qwen2.5-VL dense text-encoder [`TierFloor`](candle_gen::gen_core::weight_plan::TierFloor),
+//! - Wan 16-ch causal-Conv3d VAE **F32** dtype policy + dense [`TierFloor`](candle_gen::gen_core::weight_plan::TierFloor) + Candle `OIDHW`,
 //! - 60-block dual-stream MMDiT (`transformer_blocks.0..60`).
 
 use candle_gen::gen_core::weight_plan::{

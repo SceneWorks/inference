@@ -78,7 +78,7 @@ fn eva_clip_component() -> ComponentPlan {
     }
 }
 
-/// Complete multi-component declarative [`WeightPlan`] attached to PuLID-FLUX [`RouteRecord`]s.
+/// Complete multi-component declarative [`WeightPlan`] attached to PuLID-FLUX [`RouteRecord`](mlx_gen::gen_core::RouteRecord)s.
 pub fn pulid_weight_plan(route_id: &'static str) -> WeightPlan {
     let mut components = mlx_gen_flux::weight_plan::flux_weight_plan().components;
     components.push(pulid_encoder_component());

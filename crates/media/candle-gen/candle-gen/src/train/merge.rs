@@ -68,8 +68,8 @@ use crate::quant::{
     apply_adapter_row_slice, fold_ordered_adapters, LokrFactors, OrderedFoldOp, DEFAULT_DORA_EPS,
 };
 use crate::train::lora::{
-    parse_lokr_metadata, reconstruct_loha_delta, reconstruct_lokr_delta, reconstruct_lora_delta,
-    LoraAdapterMeta,
+    conv_lora_delta, parse_lokr_metadata, reconstruct_loha_delta, reconstruct_lokr_delta,
+    reconstruct_lora_delta, LoraAdapterMeta,
 };
 use crate::{CandleError, Result};
 
@@ -968,22 +968,42 @@ pub fn merge_dora_file(
             parts.alpha.or(meta_alpha),
             &parts.target,
         )?;
-        let rank = meta_rank.unwrap_or_else(|| down.dims().first().copied().unwrap_or(0) as f32);
+        let factor_rank = down.dims().first().copied().unwrap_or(0) as f32;
+        let rank = meta_rank.unwrap_or(factor_rank);
         let alpha = alpha_opt.unwrap_or(rank);
         let base_key = format!("{module}.weight");
+        let (dn, un) = (down.dims().len(), up.dims().len());
+        if magnitude.is_none() && dn == 4 && un == 4 {
+            let Some(w) = base.get(&base_key) else {
+                report.skipped_keys += 1;
+                continue;
+            };
+            if w.rank() != 4 {
+                report.skipped_keys += 1;
+                continue;
+            }
+            let delta = conv_lora_delta(&down, &up, alpha, rank, scale)?;
+            merge_into(base, &base_key, &delta, report)?;
+            continue;
+        }
+        let effective_alpha = if factor_rank > 0.0 && rank > 0.0 && rank != factor_rank {
+            ((f64::from(alpha) / f64::from(rank)) * f64::from(factor_rank)) as f32
+        } else {
+            alpha
+        };
         let op = match magnitude {
             Some(magnitude) => OrderedFoldOp::Dora {
                 down,
                 up,
                 magnitude,
-                alpha,
+                alpha: effective_alpha,
                 scale,
                 eps: DEFAULT_DORA_EPS,
             },
             None => OrderedFoldOp::Lora {
                 down,
                 up,
-                alpha,
+                alpha: effective_alpha,
                 scale,
             },
         };
@@ -1285,8 +1305,27 @@ pub fn merge_adapters_with_policy(
                     )?;
                     let rank = meta_rank.unwrap_or_else(|| down.dims()[0] as f32);
                     let alpha = alpha_opt.unwrap_or(rank);
+                    let base_key = format!("{module}.weight");
+                    let (dn, un) = (down.dims().len(), up.dims().len());
+                    if dn == 4 && un == 4 {
+                        let Some(w) = base.get(&base_key) else {
+                            report.skipped_keys += 1;
+                            continue;
+                        };
+                        if w.rank() != 4 {
+                            report.skipped_keys += 1;
+                            continue;
+                        }
+                        let delta = conv_lora_delta(&down, &up, alpha, rank, step.scale)?;
+                        merge_into(base, &base_key, &delta, &mut report)?;
+                        continue;
+                    }
+                    if dn != 2 || un != 2 {
+                        report.skipped_keys += 1;
+                        continue;
+                    }
                     let delta = reconstruct_lora_delta(&down, &up, alpha, rank, step.scale)?;
-                    merge_into(base, &format!("{module}.weight"), &delta, &mut report)?;
+                    merge_into(base, &base_key, &delta, &mut report)?;
                 }
                 if keys_contain_diff_patch(af.tensors.keys().map(String::as_str)) {
                     merge_diff_patch_canonical(base, &af, step.scale, &router, &mut report)?;
@@ -2267,6 +2306,71 @@ mod tests {
             .to_vec1::<f32>()?;
         assert!((q_vals[0] - 4.0).abs() < 1e-3, "got {q_vals:?}");
         assert!((q_vals[3] - 2.0).abs() < 1e-3, "got {q_vals:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn merge_adapters_with_policy_scales_magnitude_only_dora_continuously() -> Result<()> {
+        use crate::gen_core::{adapter_routing::families, AdapterKind, CanonicalAdapterRouting};
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = Device::Cpu;
+        let dora_path = tmp.path().join("mag_only_dora.safetensors");
+        cst::save(
+            &HashMap::from([
+                (
+                    "transformer_blocks.0.attn.to_q.lora_down.weight".to_string(),
+                    t2(&[0.0], 1, 1),
+                ),
+                (
+                    "transformer_blocks.0.attn.to_q.lora_up.weight".to_string(),
+                    t2(&[0.0], 1, 1),
+                ),
+                (
+                    "transformer_blocks.0.attn.to_q.lora_magnitude_vector".to_string(),
+                    Tensor::from_vec(vec![2.0f32], 1, &dev)?,
+                ),
+            ]),
+            &dora_path,
+        )?;
+        let surface = AdapterSurface::lora_and_lokr(AdapterInstallPolicy::FusedMerge).with_routing(
+            CanonicalAdapterRouting::new(
+                "dora-strength-test",
+                "transformer",
+                families::standard_dit_alias_table("dora-strength-test", &["lora_unet_"]),
+                false,
+            ),
+        );
+        let w_dora = 2.0f32 / (1.0 + DEFAULT_DORA_EPS);
+        for (strength, expected) in [
+            (0.0f32, 1.0f32),
+            (0.001f32, 1.0 + 0.001 * (w_dora - 1.0)),
+            (0.5f32, 1.0 + 0.5 * (w_dora - 1.0)),
+            (1.0f32, w_dora),
+        ] {
+            let mut base = HashMap::from([(
+                "transformer_blocks.0.attn.to_q.weight".to_string(),
+                t2(&[1.0], 1, 1),
+            )]);
+            let (_plan, rep) = merge_adapters_with_policy(
+                &mut base,
+                &surface,
+                "dora-strength-test",
+                &[AdapterSpec::new(
+                    dora_path.clone(),
+                    strength,
+                    AdapterKind::Lora,
+                )],
+                false,
+            )?;
+            assert_eq!(rep.merged, 1);
+            let got = base["transformer_blocks.0.attn.to_q.weight"]
+                .flatten_all()?
+                .to_vec1::<f32>()?[0];
+            assert!(
+                (got - expected).abs() < 1e-5,
+                "magnitude-only DoRA at strength={strength}: got {got}, expected {expected}"
+            );
+        }
         Ok(())
     }
 }

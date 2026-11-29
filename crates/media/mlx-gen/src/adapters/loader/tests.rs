@@ -4047,3 +4047,138 @@ fn mlx_shared_loader_honors_comfyui_minimax_h3_alpha_divisor_half_swap_and_mixed
     assert!((q_vals[0] - 4.0).abs() < 1e-3, "got {:?}", q_vals);
     assert!((q_vals[3] - 2.0).abs() < 1e-3, "got {:?}", q_vals);
 }
+
+#[test]
+fn apply_adapters_with_policy_preserves_4d_conv_lora_with_linear_dora_and_scales_magnitude_only_dora(
+) {
+    use gen_core::adapter_routing::families;
+    use gen_core::route::{AdapterInstallPolicy, AdapterSurface};
+    use gen_core::CanonicalAdapterRouting;
+    use mlx_layers::adapters::{AdaptableConv2d, DEFAULT_DORA_EPS};
+
+    struct ConvAndLinearHost {
+        conv: AdaptableConv2d,
+        linear: AdaptableLinear,
+    }
+    impl ConvAndLinearHost {
+        fn new() -> Self {
+            Self {
+                // MLX stores conv weights NHWC: [out=2, kH=3, kW=3, in=2]
+                conv: AdaptableConv2d::new(Array::ones::<f32>(&[2, 3, 3, 2]).unwrap(), None),
+                linear: AdaptableLinear::dense(Array::from_slice(&[1.0f32], &[1, 1]), None),
+            }
+        }
+    }
+    impl AdaptableHost for ConvAndLinearHost {
+        fn adaptable_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableLinear> {
+            match path {
+                ["down_blocks", "1", "attn", "to_q"] => Some(&mut self.linear),
+                _ => None,
+            }
+        }
+        fn adaptable_conv_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableConv2d> {
+            match path {
+                ["down_blocks", "0", "resnets", "0", "conv1"] => Some(&mut self.conv),
+                _ => None,
+            }
+        }
+        fn adaptable_paths(&self) -> Vec<String> {
+            vec![
+                "down_blocks.0.resnets.0.conv1".into(),
+                "down_blocks.1.attn.to_q".into(),
+            ]
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let conv_down = Array::from_slice(
+        &(0..18).map(|i| (i as f32 + 1.0) * 0.1).collect::<Vec<_>>(),
+        &[1, 2, 3, 3],
+    );
+    let conv_up = Array::from_slice(&[0.5f32, -0.25], &[2, 1, 1, 1]);
+    let conv_path = tmp.path().join("conv_lora.safetensors");
+    write_st(
+        &conv_path,
+        &[
+            (
+                "lora_unet_down_blocks_0_resnets_0_conv1.lora_down.weight",
+                &conv_down,
+            ),
+            (
+                "lora_unet_down_blocks_0_resnets_0_conv1.lora_up.weight",
+                &conv_up,
+            ),
+        ],
+    );
+
+    let dora_path = tmp.path().join("mag_only_dora.safetensors");
+    write_st(
+        &dora_path,
+        &[
+            (
+                "base_model.model.unet.down_blocks.1.attn.to_q.lora_down.weight",
+                &Array::from_slice(&[0.0f32], &[1, 1]),
+            ),
+            (
+                "base_model.model.unet.down_blocks.1.attn.to_q.lora_up.weight",
+                &Array::from_slice(&[0.0f32], &[1, 1]),
+            ),
+            (
+                "base_model.model.unet.down_blocks.1.attn.to_q.lora_magnitude_vector",
+                &Array::from_slice(&[2.0f32], &[1]),
+            ),
+        ],
+    );
+
+    let surface = AdapterSurface::lora_and_lokr(AdapterInstallPolicy::FusedMerge).with_routing(
+        CanonicalAdapterRouting::new("sdxl", "unet", families::sdxl_alias_table(), false),
+    );
+    let w_dora = 2.0f32 / (1.0 + DEFAULT_DORA_EPS);
+    let expected_conv_delta =
+        mlx_layers::adapters::conv_lora_delta(&conv_down, &conv_up, 1.0, 1.0, 0.5)
+            .unwrap()
+            .transpose_axes(&[0, 2, 3, 1])
+            .unwrap();
+    let expected_conv = mlx_rs::ops::add(
+        &Array::ones::<f32>(&[2, 3, 3, 2]).unwrap(),
+        &expected_conv_delta,
+    )
+    .unwrap();
+    mlx_rs::transforms::eval([&expected_conv]).unwrap();
+    let expected_conv_vals = expected_conv.as_slice::<f32>().to_vec();
+
+    for (strength, expected_lin) in [
+        (0.0f32, 1.0f32),
+        (0.001f32, 1.0 + 0.001 * (w_dora - 1.0)),
+        (0.5f32, 1.0 + 0.5 * (w_dora - 1.0)),
+        (1.0f32, w_dora),
+    ] {
+        let mut host = ConvAndLinearHost::new();
+        let (plan, rep) = apply_adapters_with_policy(
+            &mut host,
+            &surface,
+            "sdxl",
+            &[
+                AdapterSpec::new(conv_path.clone(), 0.5, AdapterKind::Lora),
+                AdapterSpec::new(dora_path.clone(), strength, AdapterKind::Lora),
+            ],
+            false,
+        )
+        .expect("ordered [4-D conv LoRA, magnitude-only DoRA] must succeed");
+        assert!(plan.ordered_fold.requires_strict_order);
+        assert_eq!(rep.applied, 2);
+        assert!(rep.unmatched_paths.is_empty());
+
+        let got_conv = host.conv.weight().clone();
+        let got_lin = host.linear.dense_weight().unwrap().clone();
+        mlx_rs::transforms::eval([&got_conv, &got_lin]).unwrap();
+        for (g, e) in got_conv.as_slice::<f32>().iter().zip(&expected_conv_vals) {
+            assert!((g - e).abs() < 1e-5, "conv mismatch: got {g}, expected {e}");
+        }
+        let lin_val = got_lin.as_slice::<f32>()[0];
+        assert!(
+            (lin_val - expected_lin).abs() < 1e-5,
+            "magnitude-only DoRA at strength={strength}: got {lin_val}, expected {expected_lin}"
+        );
+    }
+}

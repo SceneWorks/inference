@@ -138,7 +138,7 @@ fn vae_component() -> ComponentPlan {
     }
 }
 
-/// Complete multi-component declarative [`WeightPlan`] attached to Ideogram 4 [`RouteRecord`]s.
+/// Complete multi-component declarative [`WeightPlan`] attached to Ideogram 4 [`RouteRecord`](mlx_gen::gen_core::RouteRecord)s.
 pub fn ideogram_weight_plan(route_id: &'static str, turbo: bool) -> WeightPlan {
     let mut components = vec![text_encoder_component(), dit_component("transformer")];
     if !turbo {

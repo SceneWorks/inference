@@ -69,7 +69,7 @@ fn mot_component() -> ComponentPlan {
     }
 }
 
-/// Complete declarative [`WeightPlan`] attached to SenseNova-U1 [`RouteRecord`]s.
+/// Complete declarative [`WeightPlan`] attached to SenseNova-U1 [`RouteRecord`](mlx_gen::gen_core::RouteRecord)s.
 pub fn sensenova_weight_plan(route_id: &'static str) -> WeightPlan {
     WeightPlan::new(format!("{route_id}_mlx"), vec![mot_component()])
 }

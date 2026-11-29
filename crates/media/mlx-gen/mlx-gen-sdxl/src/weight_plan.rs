@@ -1331,4 +1331,93 @@ mod tests {
             .expect("bare-weight_scale fused SDXL checkpoint must compile cleanly");
         assert_eq!(bare.components.len(), 4);
     }
+
+    #[test]
+    fn clip_l_preflight_admits_i64_position_ids_and_rejects_undescribed_u8() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cancel = CancelFlag::new();
+        let clip_plan = WeightPlan::new("sdxl_clip_l_test", vec![clip_l_component_plan()]);
+
+        let clip_dir = tmp.path().join("text_encoder");
+        std::fs::create_dir_all(&clip_dir).unwrap();
+        let clip_path = clip_dir.join("model.safetensors");
+        {
+            let mut header = serde_json::Map::new();
+            header.insert(
+                "text_model.embeddings.token_embedding.weight".into(),
+                serde_json::json!({
+                    "dtype": "F16",
+                    "shape": [16, 8],
+                    "data_offsets": [0, 256],
+                }),
+            );
+            header.insert(
+                "text_model.embeddings.position_ids".into(),
+                serde_json::json!({
+                    "dtype": "I64",
+                    "shape": [1, 77],
+                    "data_offsets": [256, 256 + 77 * 8],
+                }),
+            );
+            let hb = serde_json::to_vec(&header).unwrap();
+            let mut out = Vec::with_capacity(8 + hb.len() + 256 + 77 * 8);
+            out.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+            out.extend_from_slice(&hb);
+            out.resize(out.len() + 256 + 77 * 8, 0);
+            std::fs::write(&clip_path, out).unwrap();
+        }
+
+        let mut hooks = RecordingLifecycleHooks::new();
+        let compiled = compile_sdxl_component_source(
+            &clip_plan,
+            "text_encoder",
+            &WeightsSource::Dir(clip_dir),
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+        )
+        .expect("MLX SDXL CLIP-L preflight must accept I64 position_ids");
+        let te = compiled.component("text_encoder").unwrap();
+        assert!(te.tensors.iter().any(|t| {
+            t.physical_key == "text_model.embeddings.position_ids" && t.planned_dtype == "i64"
+        }));
+
+        // Undescribed U8 weight matrix MUST still fail closed with UnsupportedCodec.
+        let bad_dir = tmp.path().join("bad_text_encoder");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        let bad_path = bad_dir.join("model.safetensors");
+        {
+            let mut header = serde_json::Map::new();
+            header.insert(
+                "text_model.bad.weight".into(),
+                serde_json::json!({
+                    "dtype": "U8",
+                    "shape": [16, 16],
+                    "data_offsets": [0, 256],
+                }),
+            );
+            let hb = serde_json::to_vec(&header).unwrap();
+            let mut out = Vec::with_capacity(8 + hb.len() + 256);
+            out.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+            out.extend_from_slice(&hb);
+            out.resize(out.len() + 256, 0);
+            std::fs::write(&bad_path, out).unwrap();
+        }
+        let mut bad_hooks = RecordingLifecycleHooks::new();
+        let err = compile_sdxl_component_source(
+            &clip_plan,
+            "text_encoder",
+            &WeightsSource::Dir(bad_dir),
+            None,
+            None,
+            &cancel,
+            &mut bad_hooks,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported") || err.to_string().contains("uint8"),
+            "undescribed U8 must fail closed with UnsupportedCodec, got: {err}"
+        );
+    }
 }

@@ -72,7 +72,7 @@ pub(crate) struct ComfyuiExperts {
 }
 
 /// Construct name views over the import while keeping scale planes private to the source codec,
-/// compiling the declarative [`WeightPlan`] header-only through the 10-stage lifecycle before mmap.
+/// compiling the declarative [`WeightPlan`](candle_gen::gen_core::weight_plan::WeightPlan) header-only through the 10-stage lifecycle before mmap.
 pub(crate) fn scaled_builder(
     file: &std::path::Path,
     dtype: DType,
@@ -89,7 +89,7 @@ pub(crate) fn scaled_builder(
 }
 
 /// Cancellation-aware counterpart of [`scaled_builder`]: runs the declarative 10-stage
-/// [`WeightPlan`] lifecycle with the caller's [`CancelFlag`] so ComfyUI single-file expert loads
+/// [`WeightPlan`](candle_gen::gen_core::weight_plan::WeightPlan) lifecycle with the caller's [`CancelFlag`](candle_gen::gen_core::CancelFlag) so ComfyUI single-file expert loads
 /// honor cooperative cancellation during Stages 1–3 header preflight before mmap.
 pub(crate) fn scaled_builder_cancelable(
     file: &std::path::Path,

@@ -469,7 +469,7 @@ impl ComponentHeaderInventory {
         let mut headers = Vec::new();
         let mut seen_names = BTreeSet::new();
         let mut comfy_descriptors = BTreeMap::new();
-        let mut quantization_metadata = None;
+        let mut quantization_tables = Vec::new();
         for path in paths {
             cancel.check_or(|| WeightPlanError::Canceled)?;
             collect_seal_for_path(
@@ -517,20 +517,18 @@ impl ComponentHeaderInventory {
                 })?;
                 comfy_descriptors.extend(payloads);
             }
-            if quantization_metadata.is_none() {
-                quantization_metadata =
-                    safetensors_path_quantization_metadata(path).map_err(|err| {
-                        WeightPlanError::HeaderInspection {
-                            component_id: component_id.clone(),
-                            detail: format!(
-                                "read quantization metadata from {}: {err}",
-                                path.display()
-                            ),
-                        }
-                    })?;
+            if let Some(table) = safetensors_path_quantization_metadata(path).map_err(|err| {
+                WeightPlanError::HeaderInspection {
+                    component_id: component_id.clone(),
+                    detail: format!("read quantization metadata from {}: {err}", path.display()),
+                }
+            })? {
+                quantization_tables.push(table);
             }
             on_file_checked(path)?;
         }
+        let quantization_metadata =
+            merge_shard_quantization_metadata(&component_id, &headers, &quantization_tables)?;
         artifact_seals.sort();
         artifact_seals.dedup();
         Ok(Self {
@@ -544,6 +542,73 @@ impl ComponentHeaderInventory {
             quantization_metadata,
             component_config: None,
         })
+    }
+}
+
+/// Merge `__metadata__._quantization_metadata` declarations across every shard of a component,
+/// resolving each shard table's unique state-dict prefix against the complete header set and
+/// failing closed if two shards declare conflicting descriptors for the same physical layer
+/// (matching `checkpoint_codec::source::ProjectionSourceHeaders::select`).
+fn merge_shard_quantization_metadata(
+    component_id: &str,
+    headers: &[SafetensorsTensorHeader],
+    tables: &[String],
+) -> Result<Option<String>, WeightPlanError> {
+    match tables {
+        [] => Ok(None),
+        [single] => Ok(Some(single.clone())),
+        many => {
+            let by_name: BTreeMap<&str, &SafetensorsTensorHeader> =
+                headers.iter().map(|h| (h.name.as_str(), h)).collect();
+            let mut merged_layers = serde_json::Map::new();
+            for table in many {
+                let raw_layers =
+                    crate::comfy_quant::quantization_metadata_layers(table).map_err(|err| {
+                        WeightPlanError::MalformedPackedSurface {
+                            component_id: component_id.to_owned(),
+                            physical_key: "__metadata__._quantization_metadata".into(),
+                            detail: err.to_string(),
+                        }
+                    })?;
+                let parsed =
+                    crate::comfy_quant::parse_quantization_metadata(table).map_err(|err| {
+                        WeightPlanError::MalformedPackedSurface {
+                            component_id: component_id.to_owned(),
+                            physical_key: "__metadata__._quantization_metadata".into(),
+                            detail: err.to_string(),
+                        }
+                    })?;
+                let prefix = crate::checkpoint_codec::resolve_metadata_prefix(&by_name, &parsed)
+                    .map_err(|err| WeightPlanError::MalformedPackedSurface {
+                        component_id: component_id.to_owned(),
+                        physical_key: "__metadata__._quantization_metadata".into(),
+                        detail: err.to_string(),
+                    })?;
+                for (layer, descriptor) in raw_layers {
+                    let full_base = format!("{prefix}{layer}");
+                    if let Some(previous) =
+                        merged_layers.insert(full_base.clone(), descriptor.clone())
+                    {
+                        if previous != descriptor {
+                            return Err(WeightPlanError::MalformedPackedSurface {
+                                component_id: component_id.to_owned(),
+                                physical_key: format!("{full_base}.weight"),
+                                detail: format!(
+                                    "{full_base}: conflicting _quantization_metadata declarations across shards"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(Some(
+                serde_json::json!({
+                    "format_version": "1.0",
+                    "layers": merged_layers,
+                })
+                .to_string(),
+            ))
+        }
     }
 }
 
@@ -1724,13 +1789,29 @@ fn compile_safetensors_like(
                     }
                     let (layout_transform, post_shape) =
                         resolve_layout(plan, backend, inv.dialect, &out.logical_key, &out.shape)?;
+                    let is_integer_buffer = !already_packed
+                        && matches!(
+                            encoding,
+                            WeightEncoding::Int64
+                                | WeightEncoding::Int32
+                                | WeightEncoding::Int16
+                                | WeightEncoding::UInt32
+                        );
                     let (planned_dtype_spec, island) = plan.dtype_policy.resolve(&out.logical_key);
-                    let planned_dtype = planned_dtype_spec
-                        .resolve_label(Some(header.dtype))
-                        .to_owned();
+                    let planned_dtype = if is_integer_buffer {
+                        header.dtype.as_str().to_ascii_lowercase()
+                    } else {
+                        planned_dtype_spec
+                            .resolve_label(Some(header.dtype))
+                            .to_owned()
+                    };
                     let quant_decision = if already_packed {
                         QuantDecision::KeepDense {
                             reason: "already_packed_source".into(),
+                        }
+                    } else if is_integer_buffer {
+                        QuantDecision::KeepDense {
+                            reason: "integer_buffer".into(),
                         }
                     } else if effective_tier != PlannedQuantTier::Dense {
                         eval_quant_decision(plan, &out.logical_key, &post_shape)?
@@ -1750,6 +1831,12 @@ fn compile_safetensors_like(
                             packed_share.saturating_add(packed_rem)
                         } else {
                             packed_share
+                        }
+                    } else if is_integer_buffer {
+                        if idx == 0 {
+                            header.data_bytes
+                        } else {
+                            0
                         }
                     } else {
                         estimate_planned_bytes(
@@ -1982,6 +2069,16 @@ fn classify_safetensors_header(
                 detail: err.to_string(),
             }
         })?;
+    } else if let Some(passthrough_codec_id) =
+        ordinary_integer_buffer_codec_id(encoding, header, base)
+    {
+        return Ok((
+            encoding,
+            passthrough_codec_id,
+            PlannedTensorCodec::Dense,
+            header.shape.clone(),
+            false,
+        ));
     }
     let format = match effective_descriptor {
         Some(desc) => StoredTensorFormat::described(encoding, desc.format),
@@ -2070,6 +2167,27 @@ fn classify_safetensors_header(
         logical_shape,
         already_packed,
     ))
+}
+
+/// Ordinary non-weight integer/index buffers (such as CLIP `text_model.embeddings.position_ids`
+/// stored as `I64`, or `I32`/`I16` index buffers and 0-D/1-D non-`.weight` `U32` control buffers)
+/// pass through preflight without requiring a quantization codec, matching
+/// `checkpoint_codec::source`. Undescribed `U8`/`I8` weight matrices and 2-D `*.weight` `U32`
+/// tensors still fail closed via `UnsupportedCodec`.
+fn ordinary_integer_buffer_codec_id(
+    encoding: WeightEncoding,
+    header: &SafetensorsTensorHeader,
+    base: Option<&str>,
+) -> Option<&'static str> {
+    match encoding {
+        WeightEncoding::Int64 => Some("passthrough-int64-v1"),
+        WeightEncoding::Int32 => Some("passthrough-int32-v1"),
+        WeightEncoding::Int16 => Some("passthrough-int16-v1"),
+        WeightEncoding::UInt32 if base.is_none() && header.shape.len() <= 1 => {
+            Some("passthrough-uint32-v1")
+        }
+        _ => None,
+    }
 }
 
 struct MappedKeyOutput {

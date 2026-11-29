@@ -76,7 +76,7 @@ fn identitynet_component() -> ComponentPlan {
     }
 }
 
-/// Complete multi-component declarative [`WeightPlan`] attached to InstantID's [`RouteRecord`].
+/// Complete multi-component declarative [`WeightPlan`] attached to InstantID's [`RouteRecord`](mlx_gen::gen_core::RouteRecord).
 pub fn instantid_weight_plan() -> WeightPlan {
     let mut components = mlx_gen_sdxl::weight_plan::sdxl_weight_plan().components;
     components.push(identitynet_component());

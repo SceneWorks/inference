@@ -468,7 +468,7 @@ pub fn staged_expert_swap<E, St>(
     )
 }
 
-/// Cancellation-aware counterpart of [`staged_expert_swap`] (`WGT-5`, `PIPE-15`).
+/// Cancellation-aware counterpart of `staged_expert_swap` (`WGT-5`, `PIPE-15`).
 ///
 /// Polls `cancel` before and after each expert load and guarantees via
 /// [`mlx_gen::gen_core::weight_plan::SlotSwapGuard`] that any loaded expert is dropped AND

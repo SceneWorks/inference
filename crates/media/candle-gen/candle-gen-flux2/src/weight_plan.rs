@@ -2,7 +2,7 @@
 //!
 //! Covers Diffusers snapshots, pre-quantized MLX/stored-GGML `SplitTier` directories, and BFL /
 //! ComfyUI single-file checkpoints (dense BF16, FP8, MXFP8, Kitchen NVFP4) across Klein-9B and
-//! Dev-32B, preserving Candle `OIHW` VAE layout and dense VAE [`TierFloor`].
+//! Dev-32B, preserving Candle `OIHW` VAE layout and dense VAE [`TierFloor`](candle_gen::gen_core::weight_plan::TierFloor).
 
 use candle_gen::gen_core::weight_plan::{
     AlignmentFallback, BlockLayout, CompiledWeightPlan, ComponentPlan, ComponentTier,

@@ -5,7 +5,7 @@
 //! - GGUF k-quant resident `QTensor` (`gguf-container-v1` / `gguf-k-quant-v1`),
 //! - Stored-GGML (`Q4_0`/`Q4_1`/`Q8_0`/`Q4K`) and MLX-packed (`SplitTier`) tiers,
 //! - ComfyUI scaled-FP8 single-file native-Wan → diffusers key remap,
-//! - Wan VAE **F32** dtype island + explicit dense [`TierFloor`] + Candle `OIDHW`/`OIHW` layout.
+//! - Wan VAE **F32** dtype island + explicit dense [`TierFloor`](candle_gen::gen_core::weight_plan::TierFloor) + Candle `OIDHW`/`OIHW` layout.
 
 use std::path::Path;
 
@@ -271,7 +271,7 @@ pub fn wan_transformer_component_plan(
 
 /// Declarative Wan temporal VAE [`ComponentPlan`].
 ///
-/// Explicitly declares the **Wan VAE F32** dtype island and dense [`TierFloor`], while preserving
+/// Explicitly declares the **Wan VAE F32** dtype island and dense [`TierFloor`](candle_gen::gen_core::weight_plan::TierFloor), while preserving
 /// Candle `OIDHW`/`OIHW` convolution layouts (`Identity` on Candle; `OidhwToOdhwi` on MLX only).
 pub fn wan_vae_component_plan() -> ComponentPlan {
     ComponentPlan {

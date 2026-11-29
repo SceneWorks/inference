@@ -4,7 +4,7 @@
 //! Compiles purely from safetensors headers before any MLX array is allocated or Metal payload is
 //! moved, failing closed on missing required keys, missing transformer blocks, dialect mismatches,
 //! unsupported codecs, or tier-integrity violations, and emitting a deterministic typed
-//! [`WeightPlanReceipt`].
+//! [`WeightPlanReceipt`](mlx_gen::gen_core::weight_plan::WeightPlanReceipt).
 
 use mlx_gen::gen_core::weight_plan::{
     AlignmentFallback, BlockLayout, CompiledWeightPlan, ComponentPlan, ComponentTier,

@@ -2335,4 +2335,174 @@ mod tests {
             "production SDXL merge_adapters must preserve [LoRA, DoRA] vs [DoRA, LoRA] order, diff={diff}"
         );
     }
+
+    #[test]
+    fn sdxl_ordered_stack_preserves_4d_conv_lora_with_linear_dora() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = Device::Cpu;
+
+        // Adapter 1: 4-D convolutional LoRA (both PEFT and Kohya keys) + 2-D linear LoRA.
+        let conv_down = Tensor::from_vec(
+            (0..18).map(|i| (i as f32 + 1.0) * 0.1).collect::<Vec<_>>(),
+            (1, 2, 3, 3),
+            &dev,
+        )
+        .unwrap();
+        let conv_up = Tensor::from_vec(vec![0.5f32, -0.25, 0.75], (3, 1, 1, 1), &dev).unwrap();
+        let conv_alpha = Tensor::from_vec(vec![2.0f32], (1,), &dev).unwrap();
+
+        let kohya_conv_down =
+            Tensor::from_vec(vec![1.0f32, -0.5, 0.25, 0.5], (1, 4, 1, 1), &dev).unwrap();
+        let kohya_conv_up = Tensor::from_vec(vec![2.0f32, -1.0], (2, 1, 1, 1), &dev).unwrap();
+
+        let conv_lora_path = tmp.path().join("sdxl_conv_lora.safetensors");
+        candle_core::safetensors::save(
+            &HashMap::from([
+                (
+                    "base_model.model.unet.down_blocks.0.resnets.0.conv1.lora_A.weight".to_string(),
+                    conv_down.clone(),
+                ),
+                (
+                    "base_model.model.unet.down_blocks.0.resnets.0.conv1.lora_B.weight".to_string(),
+                    conv_up.clone(),
+                ),
+                (
+                    "base_model.model.unet.down_blocks.0.resnets.0.conv1.alpha".to_string(),
+                    conv_alpha,
+                ),
+                (
+                    "lora_unet_down_blocks_0_resnets_0_conv_shortcut.lora_down.weight".to_string(),
+                    kohya_conv_down.clone(),
+                ),
+                (
+                    "lora_unet_down_blocks_0_resnets_0_conv_shortcut.lora_up.weight".to_string(),
+                    kohya_conv_up.clone(),
+                ),
+                (
+                    "base_model.model.unet.down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q.lora_A.weight"
+                        .to_string(),
+                    Tensor::from_vec(vec![1.0f32, -0.5], (1, 2), &dev).unwrap(),
+                ),
+                (
+                    "base_model.model.unet.down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q.lora_B.weight"
+                        .to_string(),
+                    Tensor::from_vec(vec![2.0f32, -1.0], (2, 1), &dev).unwrap(),
+                ),
+            ]),
+            &conv_lora_path,
+        )
+        .unwrap();
+
+        // Adapter 2: linear DoRA targeting attn1.to_q.
+        let dora_path = tmp.path().join("sdxl_linear_dora.safetensors");
+        candle_core::safetensors::save(
+            &HashMap::from([
+                (
+                    "base_model.model.unet.down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q.lora_down.weight"
+                        .to_string(),
+                    Tensor::from_vec(vec![0.5f32, -0.25], (1, 2), &dev).unwrap(),
+                ),
+                (
+                    "base_model.model.unet.down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q.lora_up.weight"
+                        .to_string(),
+                    Tensor::from_vec(vec![0.5f32, 0.75], (2, 1), &dev).unwrap(),
+                ),
+                (
+                    "base_model.model.unet.down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q.lora_magnitude_vector"
+                        .to_string(),
+                    Tensor::from_vec(vec![3.0f32, 5.0], 2, &dev).unwrap(),
+                ),
+            ]),
+            &dora_path,
+        )
+        .unwrap();
+
+        let conv_key = "down_blocks.0.resnets.0.conv1.weight".to_string();
+        let shortcut_key = "down_blocks.0.resnets.0.conv_shortcut.weight".to_string();
+        let lin_key =
+            "down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q.weight".to_string();
+
+        let make_base = || {
+            HashMap::from([
+                (
+                    conv_key.clone(),
+                    Tensor::ones((3, 2, 3, 3), DType::F32, &dev).unwrap(),
+                ),
+                (
+                    shortcut_key.clone(),
+                    Tensor::zeros((2, 4, 1, 1), DType::F32, &dev).unwrap(),
+                ),
+                (
+                    lin_key.clone(),
+                    Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], (2, 2), &dev).unwrap(),
+                ),
+            ])
+        };
+
+        let s_conv = AdapterSpec::new(conv_lora_path, 0.5, AdapterKind::Lora);
+        let s_dora = AdapterSpec::new(dora_path, 1.0, AdapterKind::Lora);
+
+        let mut map_cd = make_base();
+        let rep_cd = merge_adapters(&mut map_cd, &[s_conv.clone(), s_dora.clone()])
+            .expect("SDXL ordered stack [4-D conv LoRA, linear DoRA] must succeed");
+        assert_eq!(rep_cd.merged, 4);
+
+        // Verify 4-D PEFT conv weight matches `base + conv_lora_delta(down, up, alpha=2.0, rank=1.0, scale=0.5)`.
+        let expected_conv = (Tensor::ones((3, 2, 3, 3), DType::F32, &dev).unwrap()
+            + conv_lora_delta(&conv_down, &conv_up, 2.0, 1.0, 0.5).unwrap())
+        .unwrap();
+        let conv_diff = (&map_cd[&conv_key] - &expected_conv)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(
+            conv_diff < 1e-6,
+            "4-D PEFT conv weight must equal base + conv_lora_delta, diff={conv_diff}"
+        );
+
+        // Verify 4-D Kohya conv_shortcut weight matches `conv_lora_delta`.
+        let expected_shortcut =
+            conv_lora_delta(&kohya_conv_down, &kohya_conv_up, 1.0, 1.0, 0.5).unwrap();
+        let shortcut_diff = (&map_cd[&shortcut_key] - &expected_shortcut)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(
+            shortcut_diff < 1e-6,
+            "4-D Kohya conv weight must equal conv_lora_delta, diff={shortcut_diff}"
+        );
+
+        // Verify exact request ordering is preserved between [conv+linear LoRA, linear DoRA] and reversed.
+        let mut map_dc = make_base();
+        let rep_dc = merge_adapters(&mut map_dc, &[s_dora, s_conv])
+            .expect("SDXL ordered stack [linear DoRA, 4-D conv LoRA] must succeed");
+        assert_eq!(rep_dc.merged, 4);
+        let lin_cd = map_cd[&lin_key]
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let lin_dc = map_dc[&lin_key]
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let order_diff = lin_cd
+            .iter()
+            .zip(lin_dc.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            order_diff > 0.1,
+            "exact stack order must be preserved on shared linear target, order_diff={order_diff}"
+        );
+    }
 }

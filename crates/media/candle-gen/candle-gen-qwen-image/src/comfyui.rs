@@ -38,7 +38,7 @@
 use candle_gen::candle_core::{DType, Device};
 use candle_gen::{CandleError, Result};
 
-/// Physical namespace admission runs through the declarative 10-stage [`WeightPlan`] lifecycle
+/// Physical namespace admission runs through the declarative 10-stage [`WeightPlan`](candle_gen::gen_core::weight_plan::WeightPlan) lifecycle
 /// before binding the shared checkpoint-aware builder.
 pub(crate) fn transformer_builder(
     path: &std::path::Path,

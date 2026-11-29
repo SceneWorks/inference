@@ -137,7 +137,7 @@ fn vae_component() -> ComponentPlan {
     }
 }
 
-/// Complete multi-component declarative [`WeightPlan`] attached to each Chroma [`RouteRecord`].
+/// Complete multi-component declarative [`WeightPlan`] attached to each Chroma [`RouteRecord`](mlx_gen::gen_core::RouteRecord).
 pub fn chroma_weight_plan(route_id: &'static str) -> WeightPlan {
     WeightPlan::new(
         format!("{route_id}_mlx"),

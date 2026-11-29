@@ -439,7 +439,7 @@ pub fn merge_adapters(
 /// delta into — per block, the attention projections (`attn.<to_q|to_k|to_v|to_gate|to_out.0>`) and
 /// the SwiGLU FFN (`ff.<gate|up|down>`), across the single-stream `transformer_blocks` **and** the
 /// `text_fusion` `layerwise_blocks` / `refiner_blocks`. This is the full 256-Linear surface MLX's Krea
-/// [`AdaptableHost`] exposes (sc-8776); the candle `krea_2_raw` trainer's own default is a subset
+/// `AdaptableHost` exposes (sc-8776); the candle `krea_2_raw` trainer's own default is a subset
 /// ([`crate::transformer::KREA_ATTN_TARGETS`], the 112 attention matrices), but an ai-toolkit LoKr adapts `to_gate` + the
 /// FFN too, so preloading only the attention subset would silently skip half its targets. Preloading
 /// exactly this surface (rather than the whole 12B model — norms, embedders, modulation stay out)

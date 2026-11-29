@@ -189,7 +189,7 @@ fn vae_component() -> ComponentPlan {
     }
 }
 
-/// Complete multi-component declarative [`WeightPlan`] attached to SD3.5 [`RouteRecord`]s.
+/// Complete multi-component declarative [`WeightPlan`] attached to SD3.5 [`RouteRecord`](mlx_gen::gen_core::RouteRecord)s.
 pub fn sd3_weight_plan(route_id: &'static str, blocks: usize) -> WeightPlan {
     WeightPlan::new(
         format!("{route_id}_mlx"),

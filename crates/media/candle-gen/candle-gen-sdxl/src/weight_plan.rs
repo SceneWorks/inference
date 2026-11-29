@@ -6,7 +6,7 @@
 //! - SDXL **fp16 under bf16** dtype policy (`sdxl-fp16-under-bf16` island),
 //! - Candle `OIHW` Conv2d layout (`Identity` on Candle; `OihwToOhwi` on MLX only),
 //! - LDM `Transpose2d` (`text_projection`) and `ReshapeMatrixFromConv1x1` (VAE mid-block attn),
-//! - Explicit dense [`TierFloor`] on VAE and CLIP text encoders.
+//! - Explicit dense [`TierFloor`](candle_gen::gen_core::weight_plan::TierFloor) on VAE and CLIP text encoders.
 
 use candle_gen::gen_core::weight_plan::{
     AlignmentFallback, BlockLayout, CompiledWeightPlan, ComponentPlan, ComponentTier,
@@ -823,5 +823,68 @@ mod tests {
         assert!(components.weight_plan_receipt().components[0]
             .artifact_seals
             .is_empty());
+    }
+
+    #[test]
+    fn clip_l_preflight_admits_i64_position_ids_and_rejects_undescribed_u8() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cancel = CancelFlag::new();
+
+        // Standard CLIP-L safetensors file containing `text_model.embeddings.position_ids` (I64 [1, 77]).
+        let clip_path = tmp.path().join("model.safetensors");
+        write_safetensors(
+            &clip_path,
+            &[
+                (
+                    "text_model.embeddings.token_embedding.weight",
+                    "F16",
+                    vec![16, 8],
+                    16 * 8 * 2,
+                ),
+                (
+                    "text_model.embeddings.position_ids",
+                    "I64",
+                    vec![1, 77],
+                    77 * 8,
+                ),
+            ],
+        );
+        let mut hooks = RecordingLifecycleHooks::new();
+        let compiled = compile_sdxl_component(
+            &clip_l_load_plan(),
+            "text_encoder",
+            &WeightsSource::File(clip_path),
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+        )
+        .expect("CLIP-L checkpoint with I64 position_ids must pass weight preflight");
+        let te = compiled.component("text_encoder").unwrap();
+        assert!(te.tensors.iter().any(|t| {
+            t.physical_key == "text_model.embeddings.position_ids" && t.planned_dtype == "i64"
+        }));
+
+        // Undescribed U8 weight matrix in a CLIP file MUST still fail closed with UnsupportedCodec.
+        let bad_clip = tmp.path().join("bad_u8_clip.safetensors");
+        write_safetensors(
+            &bad_clip,
+            &[("text_model.bad.weight", "U8", vec![16, 16], 16 * 16)],
+        );
+        let mut bad_hooks = RecordingLifecycleHooks::new();
+        let err = compile_sdxl_component(
+            &clip_l_load_plan(),
+            "text_encoder",
+            &WeightsSource::File(bad_clip),
+            None,
+            None,
+            &cancel,
+            &mut bad_hooks,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported") || err.to_string().contains("uint8"),
+            "undescribed U8 must fail closed with UnsupportedCodec, got: {err}"
+        );
     }
 }

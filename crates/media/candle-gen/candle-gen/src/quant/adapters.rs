@@ -460,22 +460,28 @@ fn install_dotted_adapters_ordered_fold(
                         parts.alpha.or(meta_alpha),
                         &parts.target,
                     )?;
-                    let rank = meta_rank
-                        .unwrap_or_else(|| down.dims().first().copied().unwrap_or(0) as f32);
+                    let factor_rank = down.dims().first().copied().unwrap_or(0) as f32;
+                    let rank = meta_rank.unwrap_or(factor_rank);
                     let alpha = alpha_opt.unwrap_or(rank);
+                    let effective_alpha = if factor_rank > 0.0 && rank > 0.0 && rank != factor_rank
+                    {
+                        ((f64::from(alpha) / f64::from(rank)) * f64::from(factor_rank)) as f32
+                    } else {
+                        alpha
+                    };
                     let op = match magnitude {
                         Some(magnitude) => OrderedFoldOp::Dora {
                             down,
                             up,
                             magnitude,
-                            alpha,
+                            alpha: effective_alpha,
                             scale: step.scale,
                             eps: DEFAULT_DORA_EPS,
                         },
                         None => OrderedFoldOp::Lora {
                             down,
                             up,
-                            alpha,
+                            alpha: effective_alpha,
                             scale: step.scale,
                         },
                     };

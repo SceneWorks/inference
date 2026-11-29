@@ -950,7 +950,7 @@ impl<'a> WeightLifecycleDriver<'a> {
         }
     }
 
-    /// Record the planned byte total (typically from [`CompiledComponentPlan::source_bytes`]) once
+    /// Record the planned byte total (typically from [`super::CompiledComponentPlan::source_bytes`]) once
     /// header-only planning completes.
     pub fn set_planned_total_bytes(&mut self, total_bytes: u64) {
         self.planned_total_bytes = Some(total_bytes);

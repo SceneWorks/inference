@@ -127,7 +127,7 @@ fn autoencoder_component() -> ComponentPlan {
     }
 }
 
-/// Complete multi-component declarative [`WeightPlan`] attached to FLUX 3 [`RouteRecord`]s.
+/// Complete multi-component declarative [`WeightPlan`] attached to FLUX 3 [`RouteRecord`](mlx_gen::gen_core::RouteRecord)s.
 pub fn flux3_weight_plan(route_id: &'static str) -> WeightPlan {
     WeightPlan::new(
         format!("{route_id}_mlx"),

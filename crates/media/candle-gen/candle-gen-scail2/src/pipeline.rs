@@ -237,7 +237,7 @@ pub fn descriptor() -> ModelDescriptor {
 }
 
 /// Load all `.safetensors` in the snapshot subdir `sub` as one f32 mmapped [`VarBuilder`]
-/// through the declarative 10-stage [`WeightPlan`] lifecycle.
+/// through the declarative 10-stage [`WeightPlan`](candle_gen::gen_core::weight_plan::WeightPlan) lifecycle.
 fn component_vb(root: &Path, device: &Device, sub: &str) -> CResult<VarBuilder<'static>> {
     let dir = root.join(sub);
     if !dir.is_dir() {

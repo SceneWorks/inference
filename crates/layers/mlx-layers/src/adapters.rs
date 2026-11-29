@@ -16,7 +16,7 @@ use mlx_rs::{
     nn::{Linear as MlxLinear, QuantizedLinear},
     ops::{
         add, addmm, divide, einsum, indexing::TryIndexOp, kron, matmul, multiply, quantized_matmul,
-        quantized_matmul_bias as quantized_matmul_bias_op, sqrt,
+        quantized_matmul_bias as quantized_matmul_bias_op, sqrt, subtract,
     },
     Array, Dtype,
 };
@@ -2031,11 +2031,16 @@ pub const DEFAULT_DORA_EPS: f32 = 1e-6;
 /// Pure weight-space **DoRA** (Weight-Decomposed Low-Rank Adaptation) fold (`WGT-3`):
 ///
 /// ```text
-/// W_prime = W + scale * (up @ down)
-/// W_new   = magnitude * W_prime / (||W_prime||_row + eps)
+/// W_prime = W + intrinsic_scale * (up @ down)
+/// W_dora  = magnitude * W_prime / (||W_prime||_row + eps)
+/// W_new   = W + strength * (W_dora - W)
 /// ```
 ///
-/// where `||·||_row` is the per-output-channel (axis 1) L2 norm, matching PEFT's DoRA convention.
+/// where `intrinsic_scale` is the adapter's internal LoRA scaling (`alpha / rank`, default `1.0`),
+/// `strength` is the caller's request strength, and `||·||_row` is the per-output-channel (axis 1)
+/// L2 norm, matching PEFT's DoRA convention. Interpolating the complete update `(W_dora - W)` by
+/// `strength` scales both directional (`up @ down`) and learned magnitude shifts continuously
+/// (`strength == 0.0` yields `W` identically; `strength == 1.0` yields `W_dora`).
 /// Computed in `Float32` and cast back to `base_weight.dtype()`.
 ///
 /// Non-commutative: `fold(fold(W, A), B) != fold(fold(W, B), A)`.
@@ -2044,11 +2049,19 @@ pub fn apply_dora_fold(
     down: &Array,
     up: &Array,
     magnitude: &Array,
-    scale: f32,
+    intrinsic_scale: f32,
+    strength: f32,
     eps: f32,
 ) -> Result<Array> {
-    if !scale.is_finite() {
-        return Err(Error::Msg(format!("DoRA: non-finite scale ({scale})")));
+    if !intrinsic_scale.is_finite() {
+        return Err(Error::Msg(format!(
+            "DoRA: non-finite intrinsic_scale ({intrinsic_scale})"
+        )));
+    }
+    if !strength.is_finite() {
+        return Err(Error::Msg(format!(
+            "DoRA: non-finite strength ({strength})"
+        )));
     }
     if !eps.is_finite() || eps <= 0.0 {
         return Err(Error::Msg(format!("DoRA: invalid eps ({eps})")));
@@ -2073,19 +2086,28 @@ pub fn apply_dora_fold(
             "DoRA: magnitude vector has {mag_size} elements, expected out_features={out_f}"
         )));
     }
+    if strength == 0.0 {
+        return Ok(base_weight.clone());
+    }
     let orig_dtype = base_weight.dtype();
     let w = base_weight.as_dtype(Dtype::Float32)?;
     let a = down.as_dtype(Dtype::Float32)?;
     let b = up.as_dtype(Dtype::Float32)?;
     let m = magnitude.as_dtype(Dtype::Float32)?.reshape(&[out_f, 1])?;
 
-    let delta = multiply(&matmul(&b, &a)?, scalar(scale))?;
+    let delta = multiply(&matmul(&b, &a)?, scalar(intrinsic_scale))?;
     let w_prime = add(&w, &delta)?;
     let sq = multiply(&w_prime, &w_prime)?;
     let row_norm = sqrt(&sq.sum_axis(1, true)?)?;
     let denom = add(&row_norm, scalar(eps))?;
     let factor = divide(&m, &denom)?;
-    let w_new = multiply(&w_prime, &factor)?;
+    let w_dora = multiply(&w_prime, &factor)?;
+    let w_new = if strength == 1.0 {
+        w_dora
+    } else {
+        let diff = subtract(&w_dora, &w)?;
+        add(&w, &multiply(&diff, scalar(strength))?)?
+    };
     Ok(w_new.as_dtype(orig_dtype)?)
 }
 
@@ -2197,7 +2219,8 @@ pub enum OrderedFoldOp {
         alpha: f32,
         scale: f32,
     },
-    /// Non-commutative DoRA (`m * (W + (alpha / rank) * scale * (up @ down)) / (||...||_row + eps)`).
+    /// Non-commutative DoRA (`W + scale * (m * W' / (||W'||_row + eps) - W)` where
+    /// `W' = W + (alpha / rank) * (up @ down)`).
     Dora {
         down: Array,
         up: Array,
@@ -2278,15 +2301,8 @@ pub fn fold_ordered_adapters(base_weight: &Array, ops: &[OrderedFoldOp]) -> Resu
                         "OrderedFoldOp::Dora: non-finite scale ({scale})"
                     )));
                 }
-                if !eps.is_finite() || *eps <= 0.0 {
-                    return Err(Error::Msg(format!("DoRA: invalid eps ({eps})")));
-                }
-                if *scale == 0.0 {
-                    current
-                } else {
-                    let eff = ((*alpha as f64 / rank as f64) * (*scale as f64)) as f32;
-                    apply_dora_fold(&current, down, up, magnitude, eff, *eps)?
-                }
+                let intrinsic_scale = (*alpha as f64 / rank as f64) as f32;
+                apply_dora_fold(&current, down, up, magnitude, intrinsic_scale, *scale, *eps)?
             }
             OrderedFoldOp::Bora { blocks, scale } => apply_bora_fold(&current, blocks, *scale)?,
             OrderedFoldOp::BoraLowRank {
@@ -2488,7 +2504,7 @@ mod tests {
         let up_a = Array::from_slice(&[0.4f32, 0.8], &[2, 1]);
         let mag_a = Array::from_slice(&[3.0f32, 5.0], &[2]);
 
-        let folded = apply_dora_fold(&w, &down_a, &up_a, &mag_a, 1.0, 1e-6).unwrap();
+        let folded = apply_dora_fold(&w, &down_a, &up_a, &mag_a, 1.0, 1.0, 1e-6).unwrap();
         mlx_rs::transforms::eval([&folded]).unwrap();
         let got: &[f32] = folded.as_slice();
 
@@ -2630,7 +2646,7 @@ mod tests {
 
         for bad_eps in [0.0f32, -1e-6, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert!(
-                apply_dora_fold(&w, &down, &up, &mag, 1.0, bad_eps).is_err(),
+                apply_dora_fold(&w, &down, &up, &mag, 1.0, 1.0, bad_eps).is_err(),
                 "apply_dora_fold must reject eps={bad_eps}"
             );
         }
@@ -2653,5 +2669,82 @@ mod tests {
             w.as_slice::<f32>(),
             "OrderedFoldOp::Dora at scale == 0.0 must be an exact no-op"
         );
+    }
+
+    #[test]
+    fn dora_request_strength_scales_complete_update_including_magnitude_only() {
+        // Magnitude-only DoRA: W = [[1.0]], up @ down = 0, magnitude = [2.0].
+        // W_dora = 2.0 * 1.0 / (1.0 + eps) ≈ 2.0.
+        // Complete update interpolated by request strength: W + strength * (W_dora - W).
+        let w = Array::from_slice(&[1.0f32], &[1, 1]);
+        let down = Array::from_slice(&[0.0f32], &[1, 1]);
+        let up = Array::from_slice(&[0.0f32], &[1, 1]);
+        let mag = Array::from_slice(&[2.0f32], &[1]);
+        let eps = 1e-6f32;
+        let w_dora = 2.0f32 / (1.0 + eps);
+
+        for (strength, expected) in [
+            (0.0f32, 1.0f32),
+            (0.001f32, 1.0 + 0.001 * (w_dora - 1.0)),
+            (0.5f32, 1.0 + 0.5 * (w_dora - 1.0)),
+            (1.0f32, w_dora),
+        ] {
+            let direct = apply_dora_fold(&w, &down, &up, &mag, 1.0, strength, eps).unwrap();
+            mlx_rs::transforms::eval([&direct]).unwrap();
+            let direct_val = direct.as_slice::<f32>()[0];
+            assert!(
+                (direct_val - expected).abs() < 1e-5,
+                "direct apply_dora_fold strength={strength}: got {direct_val}, expected {expected}"
+            );
+            let ordered = fold_ordered_adapters(
+                &w,
+                &[OrderedFoldOp::Dora {
+                    down: down.clone(),
+                    up: up.clone(),
+                    magnitude: mag.clone(),
+                    alpha: 1.0,
+                    scale: strength,
+                    eps,
+                }],
+            )
+            .unwrap();
+            mlx_rs::transforms::eval([&ordered]).unwrap();
+            let ordered_val = ordered.as_slice::<f32>()[0];
+            assert!(
+                (ordered_val - expected).abs() < 1e-5,
+                "OrderedFoldOp::Dora strength={strength}: got {ordered_val}, expected {expected}"
+            );
+        }
+
+        // Non-trivial intrinsic_scale (alpha/rank = 2.0) with fractional request strength = 0.5.
+        let w2 = Array::from_slice(&[1.0f32, 2.0, 3.0, 4.0], &[2, 2]);
+        let down2 = Array::from_slice(&[0.5f32, -0.25], &[1, 2]);
+        let up2 = Array::from_slice(&[0.4f32, 0.8], &[2, 1]);
+        let mag2 = Array::from_slice(&[3.0f32, 5.0], &[2]);
+        let full = apply_dora_fold(&w2, &down2, &up2, &mag2, 2.0, 1.0, eps).unwrap();
+        let half = fold_ordered_adapters(
+            &w2,
+            &[OrderedFoldOp::Dora {
+                down: down2,
+                up: up2,
+                magnitude: mag2,
+                alpha: 2.0,
+                scale: 0.5,
+                eps,
+            }],
+        )
+        .unwrap();
+        mlx_rs::transforms::eval([&full, &half]).unwrap();
+        let full_s = full.as_slice::<f32>();
+        let half_s = half.as_slice::<f32>();
+        let base = [1.0f32, 2.0, 3.0, 4.0];
+        for i in 0..4 {
+            let expected = base[i] + 0.5 * (full_s[i] - base[i]);
+            assert!(
+                (half_s[i] - expected).abs() < 1e-4,
+                "half-strength DoRA with alpha/rank=2.0 at [{i}]: got {}, expected {expected}",
+                half_s[i]
+            );
+        }
     }
 }

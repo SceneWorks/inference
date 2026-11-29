@@ -3,7 +3,7 @@
 //! Covers Diffusers snapshots, MLX/stored-GGML `SplitTier` directories, and native-mmdit
 //! `SingleFile` imports (dense BF16, INT8-ConvRot, plain INT8 per-row, Kitchen NVFP4, W4A8),
 //! preserving:
-//! - Explicit **Krea control Q8 [`TierFloor`] under Q4** (`krea-control-q8-floor`),
+//! - Explicit **Krea control Q8 [`TierFloor`](candle_gen::gen_core::weight_plan::TierFloor) under Q4** (`krea-control-q8-floor`),
 //! - Qwen3-VL-4B text encoder and Qwen-VAE dense floor (Candle `OIDHW`/`OIHW` preserved).
 
 use candle_gen::gen_core::weight_plan::{
@@ -186,7 +186,7 @@ pub fn krea_vae_component_plan() -> ComponentPlan {
     }
 }
 
-/// Declarative Krea 2 pose control branch [`ComponentPlan`] with explicit **Q8 [`TierFloor`] under
+/// Declarative Krea 2 pose control branch [`ComponentPlan`] with explicit **Q8 [`TierFloor`](candle_gen::gen_core::weight_plan::TierFloor) under
 /// Q4** (`WGT-1`).
 pub fn krea_control_component_plan() -> ComponentPlan {
     ComponentPlan {

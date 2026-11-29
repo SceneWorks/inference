@@ -4,7 +4,7 @@
 //! Covers Lightricks single-file unified bundles (`SingleFile`), LTX-2.3 MLX split-tier directories
 //! (`SplitTier` with `to_out.0`/`net.0.proj`/`net.2`/`linear_1`/`linear_2` key remap and
 //! channels-last → channels-first VAE conv layout rules), and LTX-2.5 split Gemma-4 bundles
-//! (with explicit Gemma-4 `below-quality-bar` dense [`TierFloor`] under Q4).
+//! (with explicit Gemma-4 `below-quality-bar` dense [`TierFloor`](candle_gen::gen_core::weight_plan::TierFloor) under Q4).
 
 use candle_gen::gen_core::weight_plan::{
     AlignmentFallback, BlockLayout, CompiledWeightPlan, ComponentPlan, ComponentTier,
@@ -184,7 +184,7 @@ pub fn ltx_connector_component_plan() -> ComponentPlan {
 }
 
 /// Declarative LTX video VAE [`ComponentPlan`] with MLX channels-last → Candle `OIHW` layout rule
-/// and explicit dense [`TierFloor`].
+/// and explicit dense [`TierFloor`](candle_gen::gen_core::weight_plan::TierFloor).
 pub fn ltx_vae_component_plan() -> ComponentPlan {
     ComponentPlan {
         component_id: "vae".into(),
