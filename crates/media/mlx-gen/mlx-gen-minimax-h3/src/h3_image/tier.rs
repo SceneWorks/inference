@@ -143,4 +143,81 @@ mod tests {
         let spec = LoadSpec::new(WeightsSource::Dir(tmp.path().into()));
         assert!(reconcile(&dit, &te, &spec).is_err());
     }
+
+    #[test]
+    fn reconcile_admits_native_w4a8_image_dit_checkpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dit = tmp.path().join("transformer_diffusers");
+        let te = tmp.path().join("text_encoder");
+        marked(&dit, Some(4));
+        marked(&te, Some(4));
+
+        let desc = mlx_gen::gen_core::w4a8_int8::pack::DESCRIPTOR_PAYLOAD;
+        let out = 32usize;
+        let inp = 256usize;
+        let raw_tensors: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = vec![
+            (
+                "transformer_blocks.0.attn.to_q.comfy_quant",
+                "U8",
+                vec![desc.len()],
+                desc.to_vec(),
+            ),
+            (
+                "transformer_blocks.0.attn.to_q.weight",
+                "I8",
+                vec![out, inp / 2],
+                vec![0u8; out * (inp / 2)],
+            ),
+            (
+                "transformer_blocks.0.attn.to_q.weight_codebook",
+                "F32",
+                vec![16],
+                vec![0u8; 16 * 4],
+            ),
+            (
+                "transformer_blocks.0.attn.to_q.weight_s_channel",
+                "F32",
+                vec![out],
+                vec![0u8; out * 4],
+            ),
+            (
+                "transformer_blocks.0.attn.to_q.weight_s_rel",
+                "F8_E4M3",
+                vec![out, inp / 16],
+                vec![0u8; out * (inp / 16)],
+            ),
+            (
+                "transformer_blocks.0.norm1.weight",
+                "BF16",
+                vec![out],
+                vec![0u8; out * 2],
+            ),
+        ];
+        let mut header = serde_json::Map::new();
+        let mut payload = Vec::new();
+        for (name, dtype, shape, bytes) in raw_tensors {
+            let start = payload.len();
+            payload.extend_from_slice(&bytes);
+            let end = payload.len();
+            header.insert(
+                name.to_owned(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+        let header_bytes = serde_json::to_vec(&header).unwrap();
+        let mut st = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+        st.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        st.extend_from_slice(&header_bytes);
+        st.extend_from_slice(&payload);
+        std::fs::write(dit.join("model.safetensors"), st).unwrap();
+
+        let mut spec = LoadSpec::new(WeightsSource::Dir(tmp.path().into()));
+        spec.quantize = Some(Quant::Q4);
+        reconcile(&dit, &te, &spec)
+            .expect("h3_image::tier::reconcile must admit a native W4A8 DiT checkpoint");
+    }
 }

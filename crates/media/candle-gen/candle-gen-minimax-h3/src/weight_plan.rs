@@ -58,7 +58,7 @@ pub fn h3_transformer_component_plan(
         },
         tier: ComponentTier::follow_selected(),
         block_layout: BlockLayout::IndexedBlocks {
-            prefix: "blocks.".into(),
+            prefix: "transformer_blocks.".into(),
             count: 40,
             streamable: true,
         },
@@ -348,5 +348,110 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("blocks.0.attn.qkv.weight"));
+    }
+
+    #[test]
+    fn h3_image_production_preflight_admits_native_w4a8_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let desc = candle_gen::gen_core::w4a8_int8::pack::DESCRIPTOR_PAYLOAD;
+        let out = 32usize;
+        let inp = 256usize;
+        let base = "transformer_blocks.0.attn.to_q";
+        let raw_tensors: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = vec![
+            (
+                "transformer_blocks.0.attn.to_q.comfy_quant",
+                "U8",
+                vec![desc.len()],
+                desc.to_vec(),
+            ),
+            (
+                "transformer_blocks.0.attn.to_q.weight",
+                "I8",
+                vec![out, inp / 2],
+                vec![0u8; out * (inp / 2)],
+            ),
+            (
+                "transformer_blocks.0.attn.to_q.weight_codebook",
+                "F32",
+                vec![16],
+                vec![0u8; 16 * 4],
+            ),
+            (
+                "transformer_blocks.0.attn.to_q.weight_s_channel",
+                "F32",
+                vec![out],
+                vec![0u8; out * 4],
+            ),
+            (
+                "transformer_blocks.0.attn.to_q.weight_s_rel",
+                "F8_E4M3",
+                vec![out, inp / 16],
+                vec![0u8; out * (inp / 16)],
+            ),
+            (
+                "transformer_blocks.0.norm1.weight",
+                "BF16",
+                vec![out],
+                vec![0u8; out * 2],
+            ),
+        ];
+        let mut header = serde_json::Map::new();
+        let mut payload = Vec::new();
+        for (name, dtype, shape, bytes) in raw_tensors {
+            let start = payload.len();
+            payload.extend_from_slice(&bytes);
+            let end = payload.len();
+            header.insert(
+                name.to_owned(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+        let header_bytes = serde_json::to_vec(&header).unwrap();
+        let mut st = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+        st.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        st.extend_from_slice(&header_bytes);
+        st.extend_from_slice(&payload);
+        std::fs::write(dir.path().join("model.safetensors"), st).unwrap();
+
+        let plan = transformer_load_plan();
+        let source = WeightsSource::Dir(dir.path().to_path_buf());
+        let cancel = CancelFlag::new();
+        let mut hooks = RecordingLifecycleHooks::new();
+        let (reached_decode, receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &plan,
+            "transformer",
+            &source,
+            Some(Quant::Q4),
+            None,
+            &cancel,
+            &mut hooks,
+            |compiled| {
+                let comp = compiled.component("transformer").unwrap();
+                let w = comp
+                    .tensors
+                    .iter()
+                    .find(|t| t.physical_key == format!("{base}.weight"))
+                    .expect("W4A8 weight must be accounted for in compiled plan");
+                assert_eq!(w.codec_id, candle_gen::gen_core::w4a8_int8::CODEC_ID);
+                assert_eq!(w.logical_shape, vec![out, inp]);
+                Ok(true)
+            },
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |v, receipt| Ok((v, receipt)),
+        )
+        .expect("MiniMax-H3-Image Candle preflight must admit native W4A8 checkpoint");
+        assert!(reached_decode);
+        assert!(receipt.components[0]
+            .codecs
+            .iter()
+            .any(|c| c.codec_id == candle_gen::gen_core::w4a8_int8::CODEC_ID));
     }
 }

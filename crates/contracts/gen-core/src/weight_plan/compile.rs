@@ -1170,8 +1170,25 @@ fn compile_component(
         plan.key_rules.mapping_id.clone()
     };
 
-    let (effective_tier, tier_floor_exception) =
-        resolve_component_tier(plan, inv, selected_tier, enforce_tier_integrity)?;
+    let w4a8_delegation = if inv.dialect == SourceDialect::Gguf {
+        crate::w4a8_int8::W4A8Delegation::default()
+    } else {
+        crate::w4a8_int8::delegate_projections(&inv.headers, &inv.comfy_descriptors).map_err(
+            |detail| WeightPlanError::MalformedPackedSurface {
+                component_id: plan.component_id.clone(),
+                physical_key: ".comfy_quant".into(),
+                detail,
+            },
+        )?
+    };
+
+    let (effective_tier, tier_floor_exception) = resolve_component_tier(
+        plan,
+        inv,
+        &w4a8_delegation,
+        selected_tier,
+        enforce_tier_integrity,
+    )?;
 
     let mut tensors = Vec::new();
     let mut companions = Vec::new();
@@ -1195,6 +1212,7 @@ fn compile_component(
         compile_safetensors_like(
             plan,
             inv,
+            &w4a8_delegation,
             codecs,
             backend,
             dialect_rules,
@@ -1294,6 +1312,7 @@ fn compile_component(
 fn resolve_component_tier(
     plan: &ComponentPlan,
     inv: &ComponentHeaderInventory,
+    w4a8_delegation: &crate::w4a8_int8::W4A8Delegation,
     selected_tier: PlannedQuantTier,
     enforce_tier_integrity: bool,
 ) -> Result<(PlannedQuantTier, Option<String>), WeightPlanError> {
@@ -1304,7 +1323,7 @@ fn resolve_component_tier(
     //    the component stays Dense and MUST be checked against `TierIntegrityPolicy` / `TierFloor`.
     let mut effective = if let Some(override_tier) = plan.tier.override_tier {
         override_tier
-    } else if let Some(inferred) = infer_source_tier(inv) {
+    } else if let Some(inferred) = infer_source_tier(inv, w4a8_delegation) {
         inferred
     } else if !plan.quant_predicate.enabled {
         PlannedQuantTier::Dense
@@ -1361,7 +1380,10 @@ fn dominant_quantized_tier(
         .map(|(tier, _)| tier)
 }
 
-fn infer_source_tier(inv: &ComponentHeaderInventory) -> Option<PlannedQuantTier> {
+fn infer_source_tier(
+    inv: &ComponentHeaderInventory,
+    w4a8_delegation: &crate::w4a8_int8::W4A8Delegation,
+) -> Option<PlannedQuantTier> {
     if let Some(cfg) = &inv.component_config {
         if let Some(bits) = cfg
             .get("quantization")
@@ -1402,6 +1424,11 @@ fn infer_source_tier(inv: &ComponentHeaderInventory) -> Option<PlannedQuantTier>
             entry.0 = entry.0.saturating_add(h.data_bytes);
             entry.1 += 1;
         }
+    }
+    for geom in w4a8_delegation.projections.values() {
+        let entry = totals.entry(PlannedQuantTier::Q4).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(geom.resident_bytes() as u64);
+        entry.1 += 1;
     }
     dominant_quantized_tier(totals)
 }
@@ -1546,6 +1573,7 @@ fn classify_component_ownership(
 fn compile_safetensors_like(
     plan: &ComponentPlan,
     inv: &ComponentHeaderInventory,
+    w4a8_delegation: &crate::w4a8_int8::W4A8Delegation,
     codecs: &CheckpointCodecRegistry,
     backend: WeightPlanBackend,
     dialect_rules: Option<&DialectKeyRules>,
@@ -1559,14 +1587,30 @@ fn compile_safetensors_like(
     let by_name: BTreeMap<&str, &SafetensorsTensorHeader> =
         inv.headers.iter().map(|h| (h.name.as_str(), h)).collect();
 
-    // Reuse `checkpoint_codec`'s shared ComfyUI descriptor reconciliation:
+    // Filter out the pre-validated native packed W4A8 (`asym_w4a8_int8`) projections before
+    // ComfyUI descriptor reconciliation (matching `checkpoint_codec::plan_safetensors_delegating_w4a8`).
+    // File-level `_quantization_metadata` is deliberately NOT stripped so a checkpoint declaring a
+    // delegated layer twice still fails closed.
+    let non_w4a8_by_name: BTreeMap<&str, &SafetensorsTensorHeader> = by_name
+        .iter()
+        .filter(|(name, _)| !w4a8_delegation.owns(name))
+        .map(|(&k, &v)| (k, v))
+        .collect();
+    let non_w4a8_descriptors: BTreeMap<String, Vec<u8>> = inv
+        .comfy_descriptors
+        .iter()
+        .filter(|(name, _)| !w4a8_delegation.owns(name))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    // Reuse `checkpoint_codec`'s shared ComfyUI descriptor reconciliation on all non-W4A8 layers:
     // - unique relative state-dict prefix resolution for `_quantization_metadata`,
     // - authoritative `.comfy_quant` blob vs `_quantization_metadata` conflict detection,
     // - standalone `into_complete()` validation (e.g. `Int8NotPerRow`).
     let comfy_descriptors: BTreeMap<String, ComfyQuantDescriptor> =
         resolve_comfy_quant_descriptors(
-            &by_name,
-            &inv.comfy_descriptors,
+            &non_w4a8_by_name,
+            &non_w4a8_descriptors,
             inv.quantization_metadata.as_deref(),
             false,
             false,
@@ -1624,6 +1668,9 @@ fn compile_safetensors_like(
                 | "input_scale"
                 | "scale_weight"
                 | "scale_input"
+                | "weight_codebook"
+                | "weight_s_channel"
+                | "weight_s_rel"
         );
         let is_affine_companion = matches!(suffix, "scales" | "biases");
         if !is_comfy_companion && !is_affine_companion {
@@ -1739,6 +1786,7 @@ fn compile_safetensors_like(
                 &plan.component_id,
                 header,
                 &by_name,
+                &w4a8_delegation,
                 &comfy_descriptors,
                 config_affine_bits,
                 config_affine_group_size,
@@ -1887,6 +1935,7 @@ fn classify_safetensors_header(
     component_id: &str,
     header: &SafetensorsTensorHeader,
     by_name: &BTreeMap<&str, &SafetensorsTensorHeader>,
+    w4a8_delegation: &crate::w4a8_int8::W4A8Delegation,
     comfy_descriptors: &BTreeMap<String, ComfyQuantDescriptor>,
     config_affine_bits: Option<usize>,
     config_affine_group_size: Option<usize>,
@@ -1902,6 +1951,30 @@ fn classify_safetensors_header(
     WeightPlanError,
 > {
     let base = header.name.strip_suffix(".weight");
+
+    // 0. Check delegated native W4A8 (`asym_w4a8_int8`) projection first so its packed I8 weights
+    //    and four companions (`comfy_quant`, `weight_codebook`, `weight_s_channel`, `weight_s_rel`)
+    //    are accounted for in the plan and routed to the backend's native W4A8 layer.
+    if let Some(b) = base {
+        if let Some(geom) = w4a8_delegation.geometry(b) {
+            let companions = vec![
+                format!("{b}.comfy_quant"),
+                format!("{b}.weight_codebook"),
+                format!("{b}.weight_s_channel"),
+                format!("{b}.weight_s_rel"),
+            ];
+            return Ok((
+                WeightEncoding::Int8,
+                crate::w4a8_int8::CODEC_ID,
+                PlannedTensorCodec::ComfyQuant {
+                    format: crate::w4a8_int8::FORMAT.to_owned(),
+                    companions,
+                },
+                vec![geom.out_features, geom.in_features],
+                true,
+            ));
+        }
+    }
 
     // 1. Check MLX affine triple (`{base}.weight` + `{base}.scales` + `{base}.biases`).
     if let Some(base) = base {

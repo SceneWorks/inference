@@ -1968,3 +1968,155 @@ fn ordinary_integer_buffers_pass_preflight_while_undescribed_u8_i8_and_2d_u32_we
         );
     }
 }
+
+#[test]
+fn native_w4a8_projections_delegate_cleanly_and_refuse_conflicts_or_malformed_operands() {
+    use std::collections::BTreeMap;
+
+    let codecs = CheckpointCodecRegistry::weight_plan_default();
+    let desc = crate::w4a8_int8::pack::DESCRIPTOR_PAYLOAD.to_vec();
+    let out = 32usize;
+    let inp = 256usize;
+    let base = "transformer_blocks.0.attn.to_q";
+    let expected_geom =
+        crate::w4a8_int8::W4A8Int8::parse(&desc, &[out, inp / 2], &[out, inp / 16], &[out], &[16])
+            .unwrap();
+
+    let comp = ComponentPlan {
+        component_id: "transformer".into(),
+        required: true,
+        subdir: Some("transformer_diffusers".into()),
+        accepted_dialects: vec![SourceDialect::Diffusers, SourceDialect::SplitTier],
+        key_rules: KeyRules::identity("h3-w4a8-test"),
+        layout_rules: Vec::new(),
+        dtype_policy: DtypePolicy {
+            default_dtype: PlannedDtype::PreserveSource,
+            islands: Vec::new(),
+        },
+        quant_predicate: QuantPredicate::disabled(),
+        tier: ComponentTier::follow_selected(),
+        block_layout: BlockLayout::Monolithic,
+        expectations: WeightExpectation {
+            required_keys: Vec::new(),
+            required_prefixes: vec!["transformer_blocks.0.".into()],
+            min_tensor_count: 1,
+            allow_extra_keys: true,
+            require_all_indexed_blocks: false,
+        },
+    };
+    let plan = WeightPlan::new("h3-w4a8-test", vec![comp]);
+
+    let w4a8_headers = vec![
+        hdr(&format!("{base}.comfy_quant"), Dtype::U8, vec![desc.len()]),
+        hdr(&format!("{base}.weight"), Dtype::I8, vec![out, inp / 2]),
+        hdr(&format!("{base}.weight_codebook"), Dtype::F32, vec![16]),
+        hdr(&format!("{base}.weight_s_channel"), Dtype::F32, vec![out]),
+        hdr(
+            &format!("{base}.weight_s_rel"),
+            Dtype::F8_E4M3,
+            vec![out, inp / 16],
+        ),
+        // Ordinary dense bias beside the delegated W4A8 projection remains dense.
+        hdr(&format!("{base}.bias"), Dtype::BF16, vec![out]),
+    ];
+    let w4a8_descs = BTreeMap::from([(format!("{base}.comfy_quant"), desc.clone())]);
+
+    // 1. Valid native W4A8 checkpoint compiles cleanly (even under Q4 with no config.json),
+    //    records exact logical shape, codec_id, companions, and resident bytes.
+    let inv = HeaderInventory::new().with_component(
+        ComponentHeaderInventory::from_headers(
+            "transformer",
+            SourceDialect::Diffusers,
+            w4a8_headers.clone(),
+        )
+        .with_comfy_descriptors(w4a8_descs.clone()),
+    );
+    let compiled = compile_weight_plan(
+        &plan,
+        &inv,
+        &codecs,
+        WeightPlanCompileTarget::new(WeightPlanBackend::Candle, Some(Quant::Q4)),
+    )
+    .expect("native W4A8 checkpoint must pass weight-plan preflight");
+    let c = compiled.component("transformer").unwrap();
+    assert_eq!(c.effective_tier, PlannedQuantTier::Q4);
+    assert_eq!(c.companions.len(), 4);
+    let w = c
+        .tensors
+        .iter()
+        .find(|t| t.physical_key == format!("{base}.weight"))
+        .expect("delegated W4A8 weight must be accounted for in compiled plan");
+    assert_eq!(w.codec_id, crate::w4a8_int8::CODEC_ID);
+    assert_eq!(w.logical_shape, vec![out, inp]);
+    assert_eq!(
+        w.planned_resident_bytes,
+        expected_geom.resident_bytes() as u64
+    );
+    assert_eq!(
+        w.source_bytes,
+        expected_geom.resident_bytes() as u64 + desc.len() as u64
+    );
+    assert!(c
+        .tensors
+        .iter()
+        .any(|t| t.physical_key == format!("{base}.bias")));
+
+    // 2. Dual-declaring the delegated W4A8 layer in `_quantization_metadata` MUST fail closed.
+    let conflict_inv = HeaderInventory::new().with_component(
+        ComponentHeaderInventory::from_headers(
+            "transformer",
+            SourceDialect::Diffusers,
+            w4a8_headers.clone(),
+        )
+        .with_comfy_descriptors(w4a8_descs)
+        .with_quantization_metadata(
+            serde_json::json!({
+                "format_version": "1.0",
+                "layers": {
+                    base: {"format": "int8_tensorwise", "per_row": true}
+                }
+            })
+            .to_string(),
+        ),
+    );
+    let err = compile_weight_plan(
+        &plan,
+        &conflict_inv,
+        &codecs,
+        WeightPlanCompileTarget::new(WeightPlanBackend::Candle, Some(Quant::Q4)),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, WeightPlanError::MalformedPackedSurface { .. }),
+        "dual-declared W4A8 layer must fail closed, got {err:?}"
+    );
+
+    // 3. Malformed W4A8 descriptor (wrong group_size) MUST fail closed.
+    let bad_desc =
+        br#"{"format":"asym_w4a8_int8","group_size":8,"convrot_groupsize":256}"#.to_vec();
+    let mut bad_headers = w4a8_headers;
+    bad_headers[0] = hdr(
+        &format!("{base}.comfy_quant"),
+        Dtype::U8,
+        vec![bad_desc.len()],
+    );
+    let bad_inv = HeaderInventory::new().with_component(
+        ComponentHeaderInventory::from_headers(
+            "transformer",
+            SourceDialect::Diffusers,
+            bad_headers,
+        )
+        .with_comfy_descriptors(BTreeMap::from([(format!("{base}.comfy_quant"), bad_desc)])),
+    );
+    let err = compile_weight_plan(
+        &plan,
+        &bad_inv,
+        &codecs,
+        WeightPlanCompileTarget::new(WeightPlanBackend::Mlx, Some(Quant::Q4)),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, WeightPlanError::MalformedPackedSurface { .. }),
+        "malformed W4A8 descriptor must fail closed, got {err:?}"
+    );
+}

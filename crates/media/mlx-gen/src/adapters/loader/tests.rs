@@ -4096,10 +4096,10 @@ fn apply_adapters_with_policy_preserves_4d_conv_lora_with_linear_dora_and_scales
         &[1, 2, 3, 3],
     );
     let conv_up = Array::from_slice(&[0.5f32, -0.25], &[2, 1, 1, 1]);
-    let conv_path = tmp.path().join("conv_lora.safetensors");
-    write_st(
-        &conv_path,
-        &[
+    let conv_path = save_one(
+        &tmp,
+        "conv_lora.safetensors",
+        vec![
             (
                 "lora_unet_down_blocks_0_resnets_0_conv1.lora_down.weight",
                 &conv_down,
@@ -4111,21 +4111,24 @@ fn apply_adapters_with_policy_preserves_4d_conv_lora_with_linear_dora_and_scales
         ],
     );
 
-    let dora_path = tmp.path().join("mag_only_dora.safetensors");
-    write_st(
-        &dora_path,
-        &[
+    let dora_down = Array::from_slice(&[0.0f32], &[1, 1]);
+    let dora_up = Array::from_slice(&[0.0f32], &[1, 1]);
+    let dora_mag = Array::from_slice(&[2.0f32], &[1]);
+    let dora_path = save_one(
+        &tmp,
+        "mag_only_dora.safetensors",
+        vec![
             (
                 "base_model.model.unet.down_blocks.1.attn.to_q.lora_down.weight",
-                &Array::from_slice(&[0.0f32], &[1, 1]),
+                &dora_down,
             ),
             (
                 "base_model.model.unet.down_blocks.1.attn.to_q.lora_up.weight",
-                &Array::from_slice(&[0.0f32], &[1, 1]),
+                &dora_up,
             ),
             (
                 "base_model.model.unet.down_blocks.1.attn.to_q.lora_magnitude_vector",
-                &Array::from_slice(&[2.0f32], &[1]),
+                &dora_mag,
             ),
         ],
     );
@@ -4170,7 +4173,8 @@ fn apply_adapters_with_policy_preserves_4d_conv_lora_with_linear_dora_and_scales
         assert!(rep.unmatched_paths.is_empty());
 
         let got_conv = host.conv.weight().clone();
-        let got_lin = host.linear.dense_weight().unwrap().clone();
+        let (got_lin_ref, _) = host.linear.dense_weight().unwrap();
+        let got_lin = got_lin_ref.clone();
         mlx_rs::transforms::eval([&got_conv, &got_lin]).unwrap();
         for (g, e) in got_conv.as_slice::<f32>().iter().zip(&expected_conv_vals) {
             assert!((g - e).abs() < 1e-5, "conv mismatch: got {g}, expected {e}");

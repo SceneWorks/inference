@@ -1082,7 +1082,7 @@ mod tests {
                 }) {
                     trigger.cancel();
                 }
-                sink.lock().unwrap().push(ev);
+                crate::lock_recover(&sink).push(ev);
             });
 
             let err = dequantized_vae_vb_cancelable(&files, DType::F32, &Device::Cpu, &cancel)
@@ -1092,7 +1092,7 @@ mod tests {
                 matches!(err, CandleError::Canceled),
                 "expected Canceled, got {err}"
             );
-            let observed = events.lock().unwrap();
+            let observed = crate::lock_recover(&events);
             assert_eq!(
                 observed.last(),
                 Some(&None),
@@ -1116,14 +1116,15 @@ mod tests {
         {
             let events = Arc::new(Mutex::new(Vec::new()));
             let sink = events.clone();
-            let _observer =
-                crate::gen_core::LoadActivityObserver::new(move |ev| sink.lock().unwrap().push(ev));
+            let _observer = crate::gen_core::LoadActivityObserver::new(move |ev| {
+                crate::lock_recover(&sink).push(ev)
+            });
             let vb = dequantized_vae_vb_cancelable(&files, DType::F32, &Device::Cpu, &fresh)
                 .expect("subsequent 2-shard VAE load must succeed");
             assert!(vb.contains_tensor("mid.attn0.weight"));
             assert!(vb.contains_tensor("mid.attn1.weight"));
             assert!(vb.contains_tensor("mid.attn2.weight"));
-            let observed = events.lock().unwrap();
+            let observed = crate::lock_recover(&events);
             assert_eq!(observed.last(), Some(&None));
             let comp_bytes: Vec<u64> = observed
                 .iter()

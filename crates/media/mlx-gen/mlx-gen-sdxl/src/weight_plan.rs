@@ -1336,7 +1336,10 @@ mod tests {
     fn clip_l_preflight_admits_i64_position_ids_and_rejects_undescribed_u8() {
         let tmp = tempfile::tempdir().unwrap();
         let cancel = CancelFlag::new();
-        let clip_plan = WeightPlan::new("sdxl_clip_l_test", vec![clip_l_component_plan()]);
+        let clip_plan = WeightPlan::new(
+            "sdxl_clip_l_test",
+            vec![sdxl_clip_l_component_plan(PlannedDtype::F16)],
+        );
 
         let clip_dir = tmp.path().join("text_encoder");
         std::fs::create_dir_all(&clip_dir).unwrap();

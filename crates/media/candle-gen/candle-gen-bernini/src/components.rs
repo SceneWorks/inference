@@ -420,7 +420,7 @@ mod tests {
         assert!(matches!(err, CandleError::Canceled));
         assert_eq!(live.get(), 0, "all acquired experts must drop on cancel");
         assert!(
-            cache.lock().unwrap().is_none(),
+            candle_gen::lock_recover(&cache).is_none(),
             "cancelled load must leave cached slot cleanly None"
         );
         assert_eq!(

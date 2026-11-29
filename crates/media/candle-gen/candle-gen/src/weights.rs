@@ -1382,7 +1382,7 @@ mod tests {
             {
                 trigger.cancel();
             }
-            sink.lock().unwrap().push(ev);
+            crate::lock_recover(&sink).push(ev);
         });
 
         let err = Weights::from_file_cancelable(&file, &Device::Cpu, DType::F32, &cancel)
@@ -1393,7 +1393,7 @@ mod tests {
             "expected Canceled, got {err}"
         );
         {
-            let observed = events.lock().unwrap();
+            let observed = crate::lock_recover(&events);
             assert_eq!(
                 observed.last(),
                 Some(&None),
@@ -1412,14 +1412,14 @@ mod tests {
         }
 
         // Recovery run with a fresh CancelFlag succeeds with monotonic, bounded progress.
-        events.lock().unwrap().clear();
+        crate::lock_recover(&events).clear();
         let fresh = crate::gen_core::CancelFlag::new();
         let loaded = Weights::from_file_cancelable(&file, &Device::Cpu, DType::F32, &fresh)
             .expect("subsequent load with fresh CancelFlag must succeed");
         assert!(loaded.contains("a.weight"));
         assert!(loaded.contains("b.weight"));
         {
-            let observed = events.lock().unwrap();
+            let observed = crate::lock_recover(&events);
             assert_eq!(observed.last(), Some(&None));
             let bytes: Vec<u64> = observed.iter().flatten().map(|a| a.bytes_read).collect();
             assert!(
@@ -1483,7 +1483,7 @@ mod tests {
                     }) {
                         trigger.cancel();
                     }
-                    sink.lock().unwrap().push(ev);
+                    crate::lock_recover(&sink).push(ev);
                 });
 
                 let err = match mode {
@@ -1506,7 +1506,7 @@ mod tests {
                     matches!(err, CandleError::Canceled),
                     "{mode}: expected Canceled, got {err}"
                 );
-                let observed = events.lock().unwrap();
+                let observed = crate::lock_recover(&events);
                 assert_eq!(observed.last(), Some(&None), "{mode}: must clear activity");
                 let max_comp = observed
                     .iter()
@@ -1526,7 +1526,7 @@ mod tests {
                 let events = Arc::new(Mutex::new(Vec::new()));
                 let sink = events.clone();
                 let _observer = crate::gen_core::LoadActivityObserver::new(move |ev| {
-                    sink.lock().unwrap().push(ev);
+                    crate::lock_recover(&sink).push(ev);
                 });
                 let fresh = crate::gen_core::CancelFlag::new();
                 let loaded = match mode {
@@ -1549,7 +1549,7 @@ mod tests {
                 assert!(loaded.contains("c.weight"));
                 assert!(loaded.contains("d.weight"));
 
-                let observed = events.lock().unwrap();
+                let observed = crate::lock_recover(&events);
                 assert_eq!(observed.last(), Some(&None), "{mode}: must clear activity");
                 let comp_bytes: Vec<u64> = observed
                     .iter()

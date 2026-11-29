@@ -3353,7 +3353,7 @@ mod tests {
             }) {
                 trigger.cancel();
             }
-            sink.lock().unwrap().push(ev);
+            crate::lock_recover(&sink).push(ev);
         });
 
         let err = PackedWeightSidecars::prepare_cancelable(
@@ -3372,7 +3372,7 @@ mod tests {
             "expected sidecar cancellation error, got {err}"
         );
         assert_eq!(
-            events.lock().unwrap().last(),
+            crate::lock_recover(&events).last(),
             Some(&None),
             "cancelled sidecar build must clear LoadActivity"
         );

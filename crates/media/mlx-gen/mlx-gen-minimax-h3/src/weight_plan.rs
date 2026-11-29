@@ -70,13 +70,13 @@ pub fn h3_dit_component_plan(subdir: &str, mapping_id: &str) -> ComponentPlan {
         },
         tier: ComponentTier::follow_selected(),
         block_layout: BlockLayout::IndexedBlocks {
-            prefix: "blocks.".into(),
+            prefix: "transformer_blocks.".into(),
             count: H3_DIT_BLOCKS,
             streamable: true,
         },
         expectations: WeightExpectation {
             required_keys: Vec::new(),
-            required_prefixes: vec!["blocks.0.".into()],
+            required_prefixes: vec!["transformer_blocks.0.".into()],
             min_tensor_count: 1,
             allow_extra_keys: true,
             require_all_indexed_blocks: false,
@@ -346,9 +346,21 @@ mod tests {
                 "transformer",
                 SourceDialect::SplitTier,
                 vec![
-                    hdr("blocks.0.attn.qkv.weight", StoredDtype::U32, vec![64, 8]),
-                    hdr("blocks.0.attn.qkv.scales", StoredDtype::BF16, vec![64, 1]),
-                    hdr("blocks.0.attn.qkv.biases", StoredDtype::BF16, vec![64, 1]),
+                    hdr(
+                        "transformer_blocks.0.attn.to_q.weight",
+                        StoredDtype::U32,
+                        vec![64, 8],
+                    ),
+                    hdr(
+                        "transformer_blocks.0.attn.to_q.scales",
+                        StoredDtype::BF16,
+                        vec![64, 1],
+                    ),
+                    hdr(
+                        "transformer_blocks.0.attn.to_q.biases",
+                        StoredDtype::BF16,
+                        vec![64, 1],
+                    ),
                 ],
             )
             .with_config(serde_json::json!({
