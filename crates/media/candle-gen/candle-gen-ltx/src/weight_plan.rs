@@ -537,5 +537,60 @@ mod tests {
         assert!(err
             .to_string()
             .contains("transformer_blocks.0.ff.proj_in.weight"));
+
+        // 4. Single-file Q8 LTX split-tier `transformer.safetensors` beside sibling
+        //    `quantize_config.json` (`bits: 8, group_size: 64`) compiles as Q8, not 4-bit.
+        let q8_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            q8_dir.path().join("quantize_config.json"),
+            r#"{"quantization":{"bits":8,"group_size":64}}"#,
+        )
+        .unwrap();
+        let q8_dit = q8_dir.path().join("transformer.safetensors");
+        write_safetensors(
+            &q8_dit,
+            &[
+                (
+                    "transformer_blocks.0.attn1.to_q.weight",
+                    "U32",
+                    vec![16, 32],
+                    16 * 32 * 4,
+                ),
+                (
+                    "transformer_blocks.0.attn1.to_q.scales",
+                    "BF16",
+                    vec![16, 2],
+                    16 * 2 * 2,
+                ),
+                (
+                    "transformer_blocks.0.attn1.to_q.biases",
+                    "BF16",
+                    vec![16, 2],
+                    16 * 2 * 2,
+                ),
+            ],
+        );
+        let mut q8_hooks = RecordingLifecycleHooks::new();
+        let q8_compiled = compile_ltx_component(
+            &transformer_load_plan(),
+            "transformer",
+            &WeightsSource::File(q8_dit),
+            None,
+            None,
+            &cancel,
+            &mut q8_hooks,
+        )
+        .expect("LTX Q8 single-file transformer beside quantize_config.json must compile as Q8");
+        let q8_comp = q8_compiled.component("transformer").unwrap();
+        assert_eq!(q8_comp.effective_tier, PlannedQuantTier::Q8);
+        assert_eq!(
+            q8_comp.tensors[0].codec,
+            candle_gen::gen_core::weight_plan::PlannedTensorCodec::MlxAffine {
+                bits: 8,
+                group_size: 64,
+                scales_key: "transformer_blocks.0.attn1.to_q.scales".into(),
+                biases_key: "transformer_blocks.0.attn1.to_q.biases".into(),
+            }
+        );
     }
 }

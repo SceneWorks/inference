@@ -1,4 +1,10 @@
-//! Pure SDXL LDM/A1111 single-file key conversion shared by MLX and candle.
+//! Pure SDXL LDM/A1111 single-file key conversion and fused header-inventory helpers shared by MLX
+//! and candle.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use gen_core::weight_plan::{ComponentHeaderInventory, HeaderInventory};
+use gen_core::weightsmeta::SafetensorsTensorHeader;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SdxlComponent {
@@ -242,6 +248,183 @@ pub fn remap_sdxl_ldm_key(key: &str) -> Option<TensorRemap> {
         });
     }
     None
+}
+
+/// Companion suffixes that can accompany an OpenCLIP `...in_proj_weight` tensor under the dotted
+/// `...in_proj.<suffix>` stem in fused SDXL LDM checkpoints.
+const OPENCLIP_IN_PROJ_COMPANION_SUFFIXES: [&str; 5] = [
+    ".in_proj.comfy_quant",
+    ".in_proj.weight_scale",
+    ".in_proj.scale_weight",
+    ".in_proj.input_scale",
+    ".in_proj.scale_input",
+];
+
+/// Canonical `(component_id, physical_prefix)` partitions of a fused SDXL LDM/A1111 safetensors
+/// checkpoint.
+pub const FUSED_LDM_COMPONENT_PREFIXES: [(&str, &str); 4] = [
+    ("unet", "model.diffusion_model."),
+    ("text_encoder", "conditioner.embedders.0.transformer."),
+    ("text_encoder_2", "conditioner.embedders.1.model."),
+    ("vae", "first_stage_model."),
+];
+
+/// Normalize OpenCLIP `...in_proj_weight` header names to `...in_proj.weight` whenever any dotted
+/// `.in_proj.{comfy_quant,weight_scale,scale_weight,input_scale,scale_input}` companion exists.
+///
+/// Shared by both MLX and Candle fused SDXL preflight so descriptor-backed FP8, metadata-scoped
+/// FP8, and bare-`.weight_scale` / legacy-`.scale_weight` FP8 checkpoints all pair their companion
+/// tensors with the `in_proj` weight matrix cleanly before `compile_weight_plan`.
+pub fn normalize_openclip_in_proj_weight_headers(headers: &mut [SafetensorsTensorHeader]) {
+    let present: BTreeSet<String> = headers.iter().map(|h| h.name.clone()).collect();
+    for h in headers.iter_mut() {
+        let Some(stem) = h.name.strip_suffix(".in_proj_weight") else {
+            continue;
+        };
+        let normalized = format!("{stem}.in_proj.weight");
+        if present.contains(&normalized) {
+            continue;
+        }
+        if OPENCLIP_IN_PROJ_COMPANION_SUFFIXES
+            .iter()
+            .any(|suffix| present.contains(&format!("{stem}{suffix}")))
+        {
+            h.name = normalized;
+        }
+    }
+}
+
+/// Partition one fused SDXL LDM [`ComponentHeaderInventory`] into per-component inventories
+/// (`unet`, `text_encoder`, `text_encoder_2`, `vae`), normalizing OpenCLIP `...in_proj_weight`
+/// headers and scoping `__metadata__._quantization_metadata` entries per component prefix.
+///
+/// Components with no matching metadata layer omit `_quantization_metadata` so UNet-only FP8
+/// metadata never fails `vae` or text-encoder compilation. Malformed metadata JSON or unresolvable
+/// layer names are preserved on `unet` so `compile_weight_plan` still fails closed.
+pub fn partition_fused_ldm_inventory(raw: &ComponentHeaderInventory) -> HeaderInventory {
+    let mut comp_headers_by_id: Vec<(&str, &str, Vec<SafetensorsTensorHeader>)> =
+        Vec::with_capacity(FUSED_LDM_COMPONENT_PREFIXES.len());
+    for (component_id, prefix) in FUSED_LDM_COMPONENT_PREFIXES {
+        let mut comp_headers: Vec<_> = raw
+            .headers
+            .iter()
+            .filter(|h| h.name.starts_with(prefix))
+            .cloned()
+            .collect();
+        if component_id == "text_encoder_2" {
+            normalize_openclip_in_proj_weight_headers(&mut comp_headers);
+        }
+        comp_headers_by_id.push((component_id, prefix, comp_headers));
+    }
+
+    let scoped_metadata =
+        scope_quantization_metadata(raw.quantization_metadata.as_deref(), &comp_headers_by_id);
+
+    let mut inventory = HeaderInventory::new();
+    for (idx, (component_id, prefix, comp_headers)) in comp_headers_by_id.into_iter().enumerate() {
+        let comp_descriptors: BTreeMap<String, Vec<u8>> = raw
+            .comfy_descriptors
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut comp_inv =
+            ComponentHeaderInventory::from_headers(component_id, raw.dialect, comp_headers)
+                .with_comfy_descriptors(comp_descriptors)
+                .with_artifact_seals(raw.artifact_seals.clone());
+        comp_inv.lexical_paths = raw.lexical_paths.clone();
+        if let Some(meta) = scoped_metadata[idx].clone() {
+            comp_inv = comp_inv.with_quantization_metadata(meta);
+        }
+        inventory.insert(comp_inv);
+    }
+    inventory
+}
+
+fn scope_quantization_metadata(
+    raw_metadata: Option<&str>,
+    components: &[(&str, &str, Vec<SafetensorsTensorHeader>)],
+) -> Vec<Option<String>> {
+    let mut out = vec![None; components.len()];
+    let Some(meta_str) = raw_metadata else {
+        return out;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(meta_str) else {
+        // Preserve malformed JSON on `unet` so `compile_weight_plan` fails closed with the
+        // standard `QuantizationMetadata` diagnostic.
+        if !out.is_empty() {
+            out[0] = Some(meta_str.to_owned());
+        }
+        return out;
+    };
+    let Some(obj) = parsed.as_object() else {
+        if !out.is_empty() {
+            out[0] = Some(meta_str.to_owned());
+        }
+        return out;
+    };
+    let Some(layers) = obj.get("layers").and_then(serde_json::Value::as_object) else {
+        if !out.is_empty() {
+            out[0] = Some(meta_str.to_owned());
+        }
+        return out;
+    };
+    if layers.is_empty() {
+        if !out.is_empty() {
+            out[0] = Some(meta_str.to_owned());
+        }
+        return out;
+    }
+
+    let comp_names: Vec<BTreeSet<&str>> = components
+        .iter()
+        .map(|(_, _, hdrs)| hdrs.iter().map(|h| h.name.as_str()).collect())
+        .collect();
+    let mut per_comp_layers: Vec<serde_json::Map<String, serde_json::Value>> =
+        vec![serde_json::Map::new(); components.len()];
+
+    for (layer_name, layer_val) in layers {
+        // 1. Direct prefix match (`model.diffusion_model.*`, `first_stage_model.*`, etc.).
+        let direct = components
+            .iter()
+            .position(|(_, prefix, _)| layer_name.starts_with(*prefix));
+        let target_idx = if let Some(idx) = direct {
+            Some(idx)
+        } else {
+            // 2. Relative layer name (e.g. UNet-only `input_blocks.0.0`): resolve against each
+            //    component's normalized `{prefix}{layer}.weight` set.
+            let matches: Vec<usize> = components
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, (_, prefix, _))| {
+                    let candidate = format!("{prefix}{layer_name}.weight");
+                    comp_names[idx].contains(candidate.as_str()).then_some(idx)
+                })
+                .collect();
+            match matches.as_slice() {
+                [only] => Some(*only),
+                _ => None,
+            }
+        };
+        // Route unmatched/ambiguous layer names to `unet` (index 0) so `compile_weight_plan`
+        // refuses them fail-closed instead of silently dropping them.
+        let dest = target_idx.unwrap_or(0);
+        if dest < per_comp_layers.len() {
+            per_comp_layers[dest].insert(layer_name.clone(), layer_val.clone());
+        }
+    }
+
+    for (idx, comp_layers) in per_comp_layers.into_iter().enumerate() {
+        if comp_layers.is_empty() {
+            continue;
+        }
+        let mut scoped_obj = obj.clone();
+        scoped_obj.insert("layers".into(), serde_json::Value::Object(comp_layers));
+        if let Ok(serialized) = serde_json::to_string(&serde_json::Value::Object(scoped_obj)) {
+            out[idx] = Some(serialized);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

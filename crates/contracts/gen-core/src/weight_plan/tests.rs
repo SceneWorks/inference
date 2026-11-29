@@ -1458,3 +1458,259 @@ fn prepared_file_pins_fail_closed_when_inspected_path_is_absent() {
         "expected ArtifactSealDrift when path is absent from prepared pins, got: {err:?}"
     );
 }
+
+#[test]
+fn publisher_nvfp4_compiles_without_comfy_quant_and_validates_geometry_fail_closed() {
+    let codecs = CheckpointCodecRegistry::weight_plan_default();
+    let comp = minimal_component("transformer", vec![SourceDialect::SingleFile]);
+    let plan = WeightPlan::new("publisher_nvfp4_test", vec![comp]);
+
+    // 1. Real publisher NVFP4 layout (BFL FLUX.3 `base.nvfp4`): rank-2 U8 `[3072, 1536]` +
+    //    F8_E4M3 `.weight_scale` `[3072, 192]` + F32 `.weight_scale_2` `[]` + F32 `.input_scale` `[]`
+    //    with NO `.comfy_quant` and NO `_quantization_metadata`.
+    let inv = HeaderInventory::new().with_component(ComponentHeaderInventory::from_headers(
+        "transformer",
+        SourceDialect::SingleFile,
+        vec![
+            hdr(
+                "content_mode_blocks.image.1.attn_out.weight",
+                Dtype::U8,
+                vec![3072, 1536],
+            ),
+            hdr(
+                "content_mode_blocks.image.1.attn_out.weight_scale",
+                Dtype::F8_E4M3,
+                vec![3072, 192],
+            ),
+            hdr(
+                "content_mode_blocks.image.1.attn_out.weight_scale_2",
+                Dtype::F32,
+                vec![],
+            ),
+            hdr(
+                "content_mode_blocks.image.1.attn_out.input_scale",
+                Dtype::F32,
+                vec![],
+            ),
+        ],
+    ));
+    let compiled = compile_weight_plan(
+        &plan,
+        &inv,
+        &codecs,
+        WeightPlanCompileTarget::new(WeightPlanBackend::Candle, None),
+    )
+    .expect("publisher NVFP4 must compile cleanly without .comfy_quant");
+    let c = compiled.component("transformer").unwrap();
+    assert_eq!(c.tensors.len(), 1);
+    let t = &c.tensors[0];
+    assert_eq!(t.codec_id, "nvfp4-v1");
+    assert_eq!(t.logical_shape, vec![3072, 3072]);
+    assert_eq!(
+        t.codec,
+        PlannedTensorCodec::ComfyQuant {
+            format: "nvfp4".into(),
+            companions: vec![
+                "content_mode_blocks.image.1.attn_out.weight_scale".into(),
+                "content_mode_blocks.image.1.attn_out.weight_scale_2".into(),
+                "content_mode_blocks.image.1.attn_out.input_scale".into(),
+            ],
+        }
+    );
+
+    // 2. Bad NVFP4 block-scale geometry MUST fail closed with `MalformedPackedSurface`.
+    let bad_scale_inv =
+        HeaderInventory::new().with_component(ComponentHeaderInventory::from_headers(
+            "transformer",
+            SourceDialect::SingleFile,
+            vec![
+                hdr("proj.weight", Dtype::U8, vec![128, 64]),
+                hdr("proj.weight_scale", Dtype::F8_E4M3, vec![128, 4]), // expected [128, 8]
+                hdr("proj.weight_scale_2", Dtype::F32, vec![]),
+            ],
+        ));
+    let err = compile_weight_plan(
+        &plan,
+        &bad_scale_inv,
+        &codecs,
+        WeightPlanCompileTarget::new(WeightPlanBackend::Candle, None),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, WeightPlanError::MalformedPackedSurface { .. }),
+        "malformed publisher NVFP4 scale shape must fail closed, got: {err:?}"
+    );
+
+    // 3. Undescribed plain U8 without NVFP4 scales MUST still fail closed with `UnsupportedCodec`.
+    let plain_u8_inv =
+        HeaderInventory::new().with_component(ComponentHeaderInventory::from_headers(
+            "transformer",
+            SourceDialect::SingleFile,
+            vec![hdr("raw.weight", Dtype::U8, vec![128, 64])],
+        ));
+    let err_u8 = compile_weight_plan(
+        &plan,
+        &plain_u8_inv,
+        &codecs,
+        WeightPlanCompileTarget::new(WeightPlanBackend::Candle, None),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_u8, WeightPlanError::UnsupportedCodec { .. }),
+        "plain undescribed U8 must still fail closed with UnsupportedCodec, got: {err_u8:?}"
+    );
+}
+
+#[test]
+fn single_file_q8_split_tier_expert_reads_sibling_config_and_avoids_q4_misclassification() {
+    let cancel = CancelFlag::new();
+    let comp = minimal_component(
+        "low_noise_model",
+        vec![SourceDialect::SingleFile, SourceDialect::SplitTier],
+    );
+    let plan = WeightPlan::new("q8_split_expert_test", vec![comp]);
+
+    for (config_filename, config_body) in [
+        (
+            "config.json",
+            r#"{"quantization":{"bits":8,"group_size":64}}"#,
+        ),
+        (
+            "quantize_config.json",
+            r#"{"bits":8,"quantization":{"bits":8,"group_size":64}}"#,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(config_filename), config_body).unwrap();
+        let expert = dir.path().join("low_noise_model.safetensors");
+        // Q8 MLX-affine matrix: logical [16, 128] -> packed U32 [16, 128*8/32 = 32],
+        // scales/biases [16, 128/64 = 2]. If misclassified as 4-bit, logical cols would be 256
+        // and group_size=64 would fail with scales_cols=2 != 4 (or infer group_size=128 & bits=4)!
+        write_safetensors_fixture(
+            &expert,
+            &[
+                (
+                    "blocks.0.attn.to_q.weight",
+                    safetensors::Dtype::U32,
+                    vec![16, 32],
+                    vec![0u8; 16 * 32 * 4],
+                ),
+                (
+                    "blocks.0.attn.to_q.scales",
+                    safetensors::Dtype::BF16,
+                    vec![16, 2],
+                    vec![0u8; 16 * 2 * 2],
+                ),
+                (
+                    "blocks.0.attn.to_q.biases",
+                    safetensors::Dtype::BF16,
+                    vec![16, 2],
+                    vec![0u8; 16 * 2 * 2],
+                ),
+            ],
+        );
+
+        let mut hooks = RecordingLifecycleHooks::new();
+        let compiled = compile_component_source(
+            WeightPlanBackend::Mlx,
+            &plan,
+            "low_noise_model",
+            &WeightsSource::File(expert),
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+        )
+        .unwrap_or_else(|e| panic!("Q8 expert with sibling {config_filename} must compile: {e}"));
+        let c = compiled.component("low_noise_model").unwrap();
+        assert_eq!(c.effective_tier, PlannedQuantTier::Q8);
+        assert_eq!(c.tensors.len(), 1);
+        assert_eq!(c.tensors[0].logical_shape, vec![16, 128]);
+        assert_eq!(
+            c.tensors[0].codec,
+            PlannedTensorCodec::MlxAffine {
+                bits: 8,
+                group_size: 64,
+                scales_key: "blocks.0.attn.to_q.scales".into(),
+                biases_key: "blocks.0.attn.to_q.biases".into(),
+            }
+        );
+    }
+}
+
+#[test]
+fn execute_weight_lifecycle_for_paths_ignores_colocated_duplicate_shards_and_reads_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let active = dir.path().join("model-00001-of-00001.safetensors");
+    let duplicate = dir.path().join("model.fp16.safetensors");
+    let data = vec![0u8; 8 * 8 * 2];
+    write_safetensors_fixture(
+        &active,
+        &[(
+            "proj.weight",
+            safetensors::Dtype::BF16,
+            vec![8, 8],
+            data.clone(),
+        )],
+    );
+    write_safetensors_fixture(
+        &duplicate,
+        &[("proj.weight", safetensors::Dtype::F16, vec![8, 8], data)],
+    );
+    std::fs::write(dir.path().join("config.json"), r#"{"model_type":"demo"}"#).unwrap();
+
+    let comp = minimal_component(
+        "transformer",
+        vec![SourceDialect::Diffusers, SourceDialect::ShardedSafetensors],
+    );
+    let plan = WeightPlan::new("explicit_paths_test", vec![comp]);
+    let cancel = CancelFlag::new();
+
+    // Globbing the whole directory fails closed on duplicate tensor `proj.weight`.
+    let mut bad_hooks = RecordingLifecycleHooks::new();
+    let err = compile_component_source(
+        WeightPlanBackend::Candle,
+        &plan,
+        "transformer",
+        &WeightsSource::Dir(dir.path().to_path_buf()),
+        None,
+        None,
+        &cancel,
+        &mut bad_hooks,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("duplicate physical tensor"),
+        "expected duplicate physical tensor when globbing dir, got: {err}"
+    );
+
+    // Inspecting ONLY the resolved path succeeds cleanly and reads sibling `config.json`.
+    let mut ok_hooks = RecordingLifecycleHooks::new();
+    let receipt: WeightPlanReceipt = execute_weight_lifecycle_for_paths(
+        WeightPlanBackend::Candle,
+        &plan,
+        "transformer",
+        dir.path(),
+        &[active],
+        None,
+        None,
+        &cancel,
+        &mut ok_hooks,
+        |compiled| {
+            assert_eq!(compiled.component("transformer").unwrap().tensors.len(), 1);
+            Ok::<_, crate::Error>(())
+        },
+        |_, v| Ok(v),
+        |_, v| Ok(v),
+        |_, v| Ok(v),
+        |_, v| Ok(v),
+        |_, v| Ok(v),
+        |_, receipt| Ok(receipt),
+    )
+    .expect("explicit resolved paths must ignore co-located duplicate shards");
+    assert_eq!(receipt.components[0].tensor_count, 1);
+    assert_eq!(
+        ok_hooks.entered_stages(),
+        WeightLifecycleStage::ALL.to_vec()
+    );
+}

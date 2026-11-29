@@ -229,4 +229,111 @@ mod tests {
             Some("flux3-ae-f32-dense-floor")
         );
     }
+
+    #[test]
+    fn real_flux3_publisher_nvfp4_and_fp8r_checkpoint_headers_compile_cleanly() {
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../../contracts/gen-core-flux3/tests/fixtures/flux3-real-checkpoints/headers.json",
+        );
+        let raw: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&fixture_path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", fixture_path.display())),
+        )
+        .expect("parse flux3 real checkpoints headers.json");
+
+        let parse_headers = |section: &str| -> Vec<SafetensorsTensorHeader> {
+            raw["base"][section]
+                .as_array()
+                .unwrap_or_else(|| panic!("base.{section} array"))
+                .iter()
+                .map(|entry| {
+                    let arr = entry.as_array().expect("header tuple [name, dtype, shape]");
+                    let name = arr[0].as_str().expect("tensor name").to_owned();
+                    let dtype_str = arr[1].as_str().expect("tensor dtype");
+                    let dtype = match dtype_str {
+                        "BF16" => Dtype::BF16,
+                        "F32" => Dtype::F32,
+                        "F16" => Dtype::F16,
+                        "F8_E4M3" => Dtype::F8_E4M3,
+                        "F8_E5M2" => Dtype::F8_E5M2,
+                        "U8" => Dtype::U8,
+                        other => panic!("unexpected dtype {other} in fixture"),
+                    };
+                    let shape: Vec<usize> = arr[2]
+                        .as_array()
+                        .expect("shape array")
+                        .iter()
+                        .map(|d| d.as_u64().expect("dim") as usize)
+                        .collect();
+                    let elems: u64 = shape.iter().fold(1_u64, |a, &d| a * (d as u64));
+                    SafetensorsTensorHeader {
+                        name,
+                        dtype,
+                        shape,
+                        data_bytes: elems * (dtype.size() as u64),
+                    }
+                })
+                .collect()
+        };
+
+        // 1. Official BFL publisher NVFP4 (`base.nvfp4`): 198 rank-2 U8 weights paired with
+        //    F8_E4M3 `.weight_scale` + F32 `.weight_scale_2` + F32 `.input_scale`, zero
+        //    `.comfy_quant` / `_quantization_metadata`.
+        let nvfp4_headers = parse_headers("nvfp4");
+        let expected_nvfp4_weights = nvfp4_headers
+            .iter()
+            .filter(|h| h.dtype == Dtype::U8)
+            .count();
+        assert_eq!(expected_nvfp4_weights, 198);
+
+        let nvfp4_inv =
+            HeaderInventory::new().with_component(ComponentHeaderInventory::from_headers(
+                "transformer",
+                SourceDialect::SingleFile,
+                nvfp4_headers,
+            ));
+        let nvfp4_compiled = compile_weight_plan(
+            &dit_load_plan(),
+            &nvfp4_inv,
+            &CheckpointCodecRegistry::weight_plan_default(),
+            WeightPlanCompileTarget::new(WeightPlanBackend::Candle, None),
+        )
+        .expect("real BFL FLUX.3 base.nvfp4 checkpoint headers must compile cleanly");
+        let dit = nvfp4_compiled.component("transformer").unwrap();
+        let nvfp4_planned: Vec<_> = dit
+            .tensors
+            .iter()
+            .filter(|t| t.codec_id == "nvfp4-v1")
+            .collect();
+        assert_eq!(nvfp4_planned.len(), expected_nvfp4_weights);
+        let sample = nvfp4_planned
+            .iter()
+            .find(|t| t.logical_key == "content_mode_blocks.image.1.attn_out.weight")
+            .expect("sample nvfp4 layer");
+        assert_eq!(sample.logical_shape, vec![3072, 3072]);
+
+        // 2. Official BFL publisher FP8 rowwise (`base.fp8r`) also compiles cleanly.
+        let fp8r_headers = parse_headers("fp8r");
+        let fp8r_inv =
+            HeaderInventory::new().with_component(ComponentHeaderInventory::from_headers(
+                "transformer",
+                SourceDialect::SingleFile,
+                fp8r_headers,
+            ));
+        let fp8r_compiled = compile_weight_plan(
+            &dit_load_plan(),
+            &fp8r_inv,
+            &CheckpointCodecRegistry::weight_plan_default(),
+            WeightPlanCompileTarget::new(WeightPlanBackend::Candle, None),
+        )
+        .expect("real BFL FLUX.3 base.fp8r checkpoint headers must compile cleanly");
+        assert!(
+            fp8r_compiled
+                .component("transformer")
+                .unwrap()
+                .tensors
+                .len()
+                > 100
+        );
+    }
 }

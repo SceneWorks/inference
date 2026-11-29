@@ -998,4 +998,110 @@ mod tests {
             WeightPlanError::MissingIndexedBlock { block_index: 1, .. }
         ));
     }
+
+    #[test]
+    fn vace_fun_q8_single_file_split_tier_expert_reads_sibling_quantize_config_as_q8() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("quantize_config.json"),
+            r#"{"bits":8,"quantization":{"bits":8,"group_size":64}}"#,
+        )
+        .unwrap();
+        let file = dir.path().join("high_noise_model.safetensors");
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        for (name, dtype, shape, byte_len) in [
+            (
+                "patch_embedding.weight",
+                "BF16",
+                vec![16, 16, 1, 2, 2],
+                16 * 16 * 4 * 2,
+            ),
+            (
+                "vace_patch_embedding.weight",
+                "BF16",
+                vec![16, 16, 1, 2, 2],
+                16 * 16 * 4 * 2,
+            ),
+            ("proj_out.weight", "BF16", vec![16, 16], 16 * 16 * 2),
+            (
+                "blocks.0.attn1.to_q.weight",
+                "U32",
+                vec![16, 32],
+                16 * 32 * 4,
+            ),
+            (
+                "blocks.0.attn1.to_q.scales",
+                "BF16",
+                vec![16, 2],
+                16 * 2 * 2,
+            ),
+            (
+                "blocks.0.attn1.to_q.biases",
+                "BF16",
+                vec![16, 2],
+                16 * 2 * 2,
+            ),
+            (
+                "vace_blocks.0.attn1.to_q.weight",
+                "U32",
+                vec![16, 32],
+                16 * 32 * 4,
+            ),
+            (
+                "vace_blocks.0.attn1.to_q.scales",
+                "BF16",
+                vec![16, 2],
+                16 * 2 * 2,
+            ),
+            (
+                "vace_blocks.0.attn1.to_q.biases",
+                "BF16",
+                vec![16, 2],
+                16 * 2 * 2,
+            ),
+        ] {
+            let end = offset + byte_len;
+            header.insert(
+                name.to_owned(),
+                serde_json::json!({ "dtype": dtype, "shape": shape, "data_offsets": [offset, end] }),
+            );
+            offset = end;
+        }
+        let header_bytes = serde_json::to_vec(&header).unwrap();
+        let mut bytes = (header_bytes.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(&header_bytes);
+        bytes.resize(bytes.len() + offset, 0);
+        std::fs::write(&file, bytes).unwrap();
+
+        let cancel = CancelFlag::new();
+        let mut hooks = RecordingLifecycleHooks::new();
+        let compiled = compile_component_weight_plan(
+            &wan_vace_fun_expert_load_plan("transformer", 1),
+            "transformer",
+            &WeightsSource::File(file),
+            Some(Quant::Q8),
+            None,
+            &cancel,
+            &mut hooks,
+        )
+        .expect("VACE-Fun Q8 single-file expert beside quantize_config.json must compile as Q8");
+        let comp = compiled.component("transformer").unwrap();
+        assert_eq!(comp.effective_tier, PlannedQuantTier::Q8);
+        let q = comp
+            .tensors
+            .iter()
+            .find(|t| t.logical_key == "blocks.0.attn1.to_q.weight")
+            .unwrap();
+        assert_eq!(q.logical_shape, vec![16, 128]);
+        assert_eq!(
+            q.codec,
+            candle_gen::gen_core::weight_plan::PlannedTensorCodec::MlxAffine {
+                bits: 8,
+                group_size: 64,
+                scales_key: "blocks.0.attn1.to_q.scales".into(),
+                biases_key: "blocks.0.attn1.to_q.biases".into(),
+            }
+        );
+    }
 }

@@ -4,14 +4,14 @@
 //! Delegates the 10-stage weight lifecycle directly to the single backend-parameterized driver in
 //! [`gen_core::weight_plan`].
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use candle_core::Tensor;
 use gen_core::runtime::{CancelFlag, PreparedFilePins, Quant, WeightsSource};
 use gen_core::weight_plan::{
-    compile_component_source, execute_weight_lifecycle, execute_weight_lifecycle_tracked,
-    CompiledWeightPlan, LayoutTransform, WeightLifecycleHooks, WeightPlan, WeightPlanBackend,
-    WeightPlanReceipt,
+    compile_component_source, execute_weight_lifecycle, execute_weight_lifecycle_for_paths,
+    execute_weight_lifecycle_tracked, CompiledWeightPlan, LayoutTransform, WeightLifecycleHooks,
+    WeightPlan, WeightPlanBackend, WeightPlanReceipt,
 };
 pub use gen_core::weight_plan::{
     BatchCancelGuard, CancellableSlot, LoadProgressTracker, SlotSwapGuard,
@@ -101,6 +101,46 @@ pub fn execute_candle_weight_lifecycle<T, D, L, Q, R, B, A>(
         plan,
         component_id,
         source,
+        selected_tier,
+        prepared_pins,
+        cancel,
+        hooks,
+        decode,
+        layout,
+        quantize,
+        residency,
+        bind,
+        adapters,
+        finalize,
+    )
+}
+
+/// Complete 10-stage Candle weight lifecycle driver over an explicit list of resolved
+/// `.safetensors` files in `dir`, never globbing co-located duplicate/fp16/sidecar `.safetensors`.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_candle_weight_lifecycle_for_paths<T, D, L, Q, R, B, A>(
+    plan: &WeightPlan,
+    component_id: &str,
+    dir: &Path,
+    paths: &[PathBuf],
+    selected_tier: Option<Quant>,
+    prepared_pins: Option<&PreparedFilePins>,
+    cancel: &CancelFlag,
+    hooks: &mut dyn WeightLifecycleHooks,
+    decode: impl FnOnce(&CompiledWeightPlan) -> Result<D>,
+    layout: impl FnOnce(&CompiledWeightPlan, D) -> Result<L>,
+    quantize: impl FnOnce(&CompiledWeightPlan, L) -> Result<Q>,
+    residency: impl FnOnce(&CompiledWeightPlan, Q) -> Result<R>,
+    bind: impl FnOnce(&CompiledWeightPlan, R) -> Result<B>,
+    adapters: impl FnOnce(&CompiledWeightPlan, B) -> Result<A>,
+    finalize: impl FnOnce(A, WeightPlanReceipt) -> Result<T>,
+) -> Result<T> {
+    execute_weight_lifecycle_for_paths(
+        WeightPlanBackend::Candle,
+        plan,
+        component_id,
+        dir,
+        paths,
         selected_tier,
         prepared_pins,
         cancel,

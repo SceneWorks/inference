@@ -776,11 +776,21 @@ pub fn compile_sdxl_fused_ldm_preflight(
 ) -> Result<CompiledWeightPlan> {
     use mlx_gen::gen_core::checkpoint_codec::CheckpointCodecRegistry;
     use mlx_gen::gen_core::weight_plan::{
-        compile_weight_plan, ComponentHeaderInventory, HeaderInventory, WeightPlanCompileTarget,
+        compile_weight_plan, ComponentHeaderInventory, WeightPlanCompileTarget,
     };
 
-    let raw = ComponentHeaderInventory::inspect_single_file("fused_ldm", path, prepared_pins, true)
-        .map_err(mlx_gen::gen_core::Error::from)?;
+    // Header-only inspection with `acquire_seals = false` so the hot path never hashes a 6.5 GB
+    // checkpoint file when caller-supplied `prepared_pins` are absent; caller pins are still
+    // verified unchanged whenever supplied.
+    let raw = ComponentHeaderInventory::inspect_single_file_cancelable(
+        "fused_ldm",
+        path,
+        prepared_pins,
+        false,
+        cancel,
+        |_| Ok(()),
+    )
+    .map_err(mlx_gen::gen_core::Error::from)?;
 
     let mut plan = sdxl_fused_ldm_plan();
     plan.plan_id = "sdxl_fused_ldm_preflight_mlx".into();
@@ -795,54 +805,30 @@ pub fn compile_sdxl_fused_ldm_preflight(
         }
     }
 
-    let prefixes = [
-        ("unet", "model.diffusion_model."),
-        ("text_encoder", "conditioner.embedders.0.transformer."),
-        ("text_encoder_2", "conditioner.embedders.1.model."),
-        ("vae", "first_stage_model."),
-    ];
-    let mut inventory = HeaderInventory::new();
-    for (component_id, prefix) in prefixes {
-        let mut comp_headers: Vec<_> = raw
-            .headers
-            .iter()
-            .filter(|h| h.name.starts_with(prefix))
-            .cloned()
-            .collect();
-        let comp_descriptors: std::collections::BTreeMap<String, Vec<u8>> = raw
-            .comfy_descriptors
-            .iter()
-            .filter(|(k, _)| k.starts_with(prefix))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        // OpenCLIP fused checkpoints pair `...in_proj_weight` (underscore) with
-        // `...in_proj.comfy_quant` / `...in_proj.weight_scale` (dot); align the header copy so
-        // codec descriptor validation governs the packed matrix header cleanly.
-        if component_id == "text_encoder_2" {
-            for h in &mut comp_headers {
-                if let Some(stem) = h.name.strip_suffix(".in_proj_weight") {
-                    if comp_descriptors.contains_key(&format!("{stem}.in_proj.comfy_quant")) {
-                        h.name = format!("{stem}.in_proj.weight");
-                    }
-                }
-            }
-        }
-        let mut comp_inv =
-            ComponentHeaderInventory::from_headers(component_id, raw.dialect, comp_headers)
-                .with_comfy_descriptors(comp_descriptors)
-                .with_artifact_seals(raw.artifact_seals.clone());
-        comp_inv.lexical_paths = raw.lexical_paths.clone();
-        if let Some(meta) = &raw.quantization_metadata {
-            comp_inv = comp_inv.with_quantization_metadata(meta.clone());
-        }
-        inventory.insert(comp_inv);
-    }
+    let inventory = gen_core_family::sdxl_ldm::partition_fused_ldm_inventory(&raw);
 
     let codecs = CheckpointCodecRegistry::weight_plan_default();
     let target =
         WeightPlanCompileTarget::new(WeightPlanBackend::Mlx, selected_tier).with_cancel(cancel);
-    compile_weight_plan(&plan, &inventory, &codecs, target)
-        .map_err(|err| mlx_gen::Error::from(mlx_gen::gen_core::Error::from(err)))
+    compile_weight_plan(&plan, &inventory, &codecs, target).map_err(|err| match &err {
+        mlx_gen::gen_core::weight_plan::WeightPlanError::InsufficientTensors {
+            component_id,
+            actual: 0,
+            ..
+        } => {
+            let label = match component_id.as_str() {
+                "unet" => "UNet",
+                "text_encoder" => "CLIP-L",
+                "text_encoder_2" => "OpenCLIP-bigG",
+                "vae" => "VAE",
+                other => other,
+            };
+            mlx_gen::Error::Msg(format!(
+                "sdxl LDM checkpoint is missing the {label} component ({err})"
+            ))
+        }
+        _ => mlx_gen::Error::from(mlx_gen::gen_core::Error::from(err)),
+    })
 }
 
 /// Compile one SDXL component source header-only before MLX reads any weight payload.
@@ -1189,5 +1175,160 @@ mod tests {
             err.to_string().contains("dialect mismatch"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn fused_ldm_preflight_scopes_fp8_metadata_normalizes_bare_weight_scale_in_proj_and_skips_unpinned_hashing(
+    ) {
+        fn write_st(
+            path: &std::path::Path,
+            metadata: Option<&str>,
+            tensors: &[(&str, &str, Vec<usize>, usize)],
+        ) {
+            let mut header = serde_json::Map::new();
+            if let Some(meta) = metadata {
+                header.insert(
+                    "__metadata__".into(),
+                    serde_json::json!({ "_quantization_metadata": meta }),
+                );
+            }
+            let mut offset = 0usize;
+            for (name, dtype, shape, byte_len) in tensors {
+                let end = offset + byte_len;
+                header.insert(
+                    (*name).to_owned(),
+                    serde_json::json!({
+                        "dtype": dtype,
+                        "shape": shape,
+                        "data_offsets": [offset, end],
+                    }),
+                );
+                offset = end;
+            }
+            let header_bytes = serde_json::to_vec(&header).unwrap();
+            let mut out = Vec::with_capacity(8 + header_bytes.len() + offset);
+            out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(&header_bytes);
+            out.resize(out.len() + offset, 0);
+            std::fs::write(path, out).unwrap();
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cancel = CancelFlag::new();
+
+        // 1. Metadata-scoped UNet-only FP8 (relative layer name) + dense VAE + OpenCLIP
+        //    `in_proj_weight` with bare `.in_proj.weight_scale` (NO `.comfy_quant`!).
+        let meta_path = tmp.path().join("meta_unet_fp8.safetensors");
+        let unet_only_meta =
+            r#"{"format_version":"1.0","layers":{"input_blocks.0.0":{"format":"float8_e4m3fn"}}}"#;
+        write_st(
+            &meta_path,
+            Some(unet_only_meta),
+            &[
+                (
+                    "model.diffusion_model.input_blocks.0.0.weight",
+                    "F8_E4M3",
+                    vec![16, 16],
+                    16 * 16,
+                ),
+                (
+                    "model.diffusion_model.input_blocks.0.0.weight_scale",
+                    "F32",
+                    vec![],
+                    4,
+                ),
+                (
+                    "conditioner.embedders.0.transformer.text_model.final_layer_norm.weight",
+                    "F16",
+                    vec![16],
+                    32,
+                ),
+                (
+                    "conditioner.embedders.1.model.transformer.resblocks.0.attn.in_proj_weight",
+                    "F8_E4M3",
+                    vec![48, 16],
+                    48 * 16,
+                ),
+                (
+                    "conditioner.embedders.1.model.transformer.resblocks.0.attn.in_proj.weight_scale",
+                    "F32",
+                    vec![],
+                    4,
+                ),
+                (
+                    "first_stage_model.decoder.conv_in.weight",
+                    "F16",
+                    vec![16, 4, 3, 3],
+                    16 * 4 * 9 * 2,
+                ),
+            ],
+        );
+        let compiled = compile_sdxl_fused_ldm_preflight(&meta_path, None, None, &cancel)
+            .expect("UNet-only _quantization_metadata + bare in_proj.weight_scale must compile");
+        assert_eq!(compiled.components.len(), 4);
+        // No full-file SHA-256 hashing on hot path when `prepared_pins` is `None`.
+        assert!(
+            compiled
+                .receipt
+                .components
+                .iter()
+                .all(|c| c.artifact_seals.is_empty()),
+            "hot-path preflight without prepared_pins must not acquire full-file SHA-256 seals"
+        );
+
+        // 2. Pure bare-`.weight_scale` FP8 (no `_quantization_metadata`, no `.comfy_quant`) with
+        //    OpenCLIP `in_proj_weight` + `.in_proj.weight_scale` + `.in_proj.input_scale`.
+        let bare_path = tmp.path().join("bare_fp8.safetensors");
+        write_st(
+            &bare_path,
+            None,
+            &[
+                (
+                    "model.diffusion_model.input_blocks.0.0.weight",
+                    "F8_E4M3",
+                    vec![16, 16],
+                    16 * 16,
+                ),
+                (
+                    "model.diffusion_model.input_blocks.0.0.weight_scale",
+                    "F32",
+                    vec![],
+                    4,
+                ),
+                (
+                    "conditioner.embedders.0.transformer.text_model.final_layer_norm.weight",
+                    "F16",
+                    vec![16],
+                    32,
+                ),
+                (
+                    "conditioner.embedders.1.model.transformer.resblocks.0.attn.in_proj_weight",
+                    "F8_E4M3",
+                    vec![48, 16],
+                    48 * 16,
+                ),
+                (
+                    "conditioner.embedders.1.model.transformer.resblocks.0.attn.in_proj.weight_scale",
+                    "F32",
+                    vec![],
+                    4,
+                ),
+                (
+                    "conditioner.embedders.1.model.transformer.resblocks.0.attn.in_proj.input_scale",
+                    "F32",
+                    vec![],
+                    4,
+                ),
+                (
+                    "first_stage_model.decoder.conv_in.weight",
+                    "F16",
+                    vec![16, 4, 3, 3],
+                    16 * 4 * 9 * 2,
+                ),
+            ],
+        );
+        let bare = compile_sdxl_fused_ldm_preflight(&bare_path, None, None, &cancel)
+            .expect("bare-weight_scale fused SDXL checkpoint must compile cleanly");
+        assert_eq!(bare.components.len(), 4);
     }
 }

@@ -711,11 +711,11 @@ pub fn load_transformer_var_builder(
             .map_err(|e| CandleError::Msg(format!("mochi dit: {e}")))?
     };
     let files: Vec<_> = files.into_iter().map(|path| path.canonical_path).collect();
-    let source = candle_gen::gen_core::WeightsSource::Dir(dir.clone());
-    let (_receipt, vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+    let (_receipt, vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle_for_paths(
         &crate::weight_plan::transformer_load_plan(),
         "transformer",
-        &source,
+        &dir,
+        &files,
         None,
         None,
         &candle_gen::gen_core::CancelFlag::new(),
@@ -743,6 +743,46 @@ mod tests {
         bytes.extend_from_slice(header.as_bytes());
         bytes.extend_from_slice(&value.to_le_bytes());
         std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn indexed_transformer_preflights_only_bf16_index_shards_when_overlapping_sets_coexist() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join("transformer");
+        std::fs::create_dir(&dir).unwrap();
+        // Overlapping shard sets (real Mochi transformer ships both *-of-00003.bf16 and *-of-00005
+        // with identical tensor keys).
+        shard(
+            &dir.join("diffusion_pytorch_model-00001-of-00005.safetensors"),
+            "patch_embed.proj.weight",
+            9.0,
+        );
+        shard(
+            &dir.join("diffusion_pytorch_model-00001-of-00003.bf16.safetensors"),
+            "patch_embed.proj.weight",
+            3.0,
+        );
+        std::fs::write(
+            dir.join("diffusion_pytorch_model.safetensors.index.bf16.json"),
+            r#"{"weight_map":{"patch_embed.proj.weight":"diffusion_pytorch_model-00001-of-00003.bf16.safetensors"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("diffusion_pytorch_model.safetensors.index.json"),
+            r#"{"weight_map":{"patch_embed.proj.weight":"diffusion_pytorch_model-00001-of-00005.safetensors"}}"#,
+        )
+        .unwrap();
+
+        let vb = load_transformer_var_builder(root, DType::F32, &Device::Cpu)
+            .expect("indexed transformer loader must preflight only the bf16 index shards");
+        assert_eq!(
+            vb.get((1,), "patch_embed.proj.weight")
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap(),
+            vec![3.0]
+        );
     }
 
     #[test]

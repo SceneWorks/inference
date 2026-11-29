@@ -387,4 +387,89 @@ mod tests {
             .unwrap();
         assert_eq!(conv3d.layout_transform, LayoutTransform::OidhwToOdhwi);
     }
+
+    #[test]
+    fn a14b_q8_single_file_split_tier_expert_reads_sibling_config_as_q8_not_q4() {
+        use mlx_gen::gen_core::weight_plan::{PlannedTensorCodec, RecordingLifecycleHooks};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"quantization":{"bits":8,"group_size":64}}"#,
+        )
+        .unwrap();
+        let file = dir.path().join("low_noise_model.safetensors");
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        for (name, dtype, shape, byte_len) in [
+            (
+                "patch_embedding_proj.weight",
+                "BF16",
+                vec![16, 16, 1, 2, 2],
+                16 * 16 * 4 * 2,
+            ),
+            ("head.head.weight", "BF16", vec![16, 16], 16 * 16 * 2),
+            // Q8 MLX affine: logical [16, 128] -> packed U32 [16, 32], scales/biases [16, 2]
+            (
+                "blocks.0.attn1.to_q.weight",
+                "U32",
+                vec![16, 32],
+                16 * 32 * 4,
+            ),
+            (
+                "blocks.0.attn1.to_q.scales",
+                "BF16",
+                vec![16, 2],
+                16 * 2 * 2,
+            ),
+            (
+                "blocks.0.attn1.to_q.biases",
+                "BF16",
+                vec![16, 2],
+                16 * 2 * 2,
+            ),
+        ] {
+            let end = offset + byte_len;
+            header.insert(
+                name.to_owned(),
+                serde_json::json!({ "dtype": dtype, "shape": shape, "data_offsets": [offset, end] }),
+            );
+            offset = end;
+        }
+        let header_bytes = serde_json::to_vec(&header).unwrap();
+        let mut bytes = (header_bytes.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(&header_bytes);
+        bytes.resize(bytes.len() + offset, 0);
+        std::fs::write(&file, bytes).unwrap();
+
+        let cancel = CancelFlag::new();
+        let mut hooks = RecordingLifecycleHooks::new();
+        let compiled = compile_component_weight_plan(
+            &wan_a14b_expert_preflight_plan("low_noise_model", 1),
+            "low_noise_model",
+            &WeightsSource::File(file),
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+        )
+        .expect("Q8 A14B single-file split-tier expert must compile as Q8");
+        let comp = compiled.component("low_noise_model").unwrap();
+        assert_eq!(comp.effective_tier, PlannedQuantTier::Q8);
+        let q = comp
+            .tensors
+            .iter()
+            .find(|t| t.logical_key == "blocks.0.attn1.to_q.weight")
+            .unwrap();
+        assert_eq!(q.logical_shape, vec![16, 128]);
+        assert_eq!(
+            q.codec,
+            PlannedTensorCodec::MlxAffine {
+                bits: 8,
+                group_size: 64,
+                scales_key: "blocks.0.attn1.to_q.scales".into(),
+                biases_key: "blocks.0.attn1.to_q.biases".into(),
+            }
+        );
+    }
 }

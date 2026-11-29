@@ -11,7 +11,7 @@ use crate::checkpoint_codec::{
     check_descriptor_dtype_agreement, resolve_comfy_quant_descriptors,
     validate_described_comfy_tensor, CheckpointCodecRegistry, StoredTensorFormat, WeightEncoding,
 };
-use crate::comfy_quant::ComfyQuantDescriptor;
+use crate::comfy_quant::{ComfyQuantDescriptor, ComfyQuantFormat};
 use crate::runtime::{ArtifactSeal, CancelFlag, PreparedFilePins, Quant};
 use crate::stored_ggml::{stored_ggml_header_geometry, StoredGgmlBlock, StoredGgmlWidths};
 use crate::tier_integrity::{fidelity_rank, is_above_selected_tier};
@@ -178,6 +178,38 @@ impl ComponentHeaderInventory {
         self
     }
 
+    /// Attach an optional sibling quantization/component config from `dir`.
+    ///
+    /// Checks `quantize_config.json` first (used by LTX-2.3 and Wan VACE-Fun split tiers where a
+    /// sibling `config.json` may omit `quantization`), then falls back to `config.json`. Leaves
+    /// `component_config` unchanged when neither file exists.
+    pub fn with_optional_sibling_config(
+        mut self,
+        dir: &Path,
+        cancel: &CancelFlag,
+    ) -> Result<Self, WeightPlanError> {
+        cancel.check_or(|| WeightPlanError::Canceled)?;
+        let candidate = [dir.join("quantize_config.json"), dir.join("config.json")]
+            .into_iter()
+            .find(|p| p.is_file());
+        if let Some(config_path) = candidate {
+            cancel.check_or(|| WeightPlanError::Canceled)?;
+            let bytes =
+                std::fs::read(&config_path).map_err(|err| WeightPlanError::HeaderInspection {
+                    component_id: self.component_id.clone(),
+                    detail: format!("read {}: {err}", config_path.display()),
+                })?;
+            let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|err| {
+                WeightPlanError::HeaderInspection {
+                    component_id: self.component_id.clone(),
+                    detail: format!("parse {}: {err}", config_path.display()),
+                }
+            })?;
+            self.component_config = Some(value);
+        }
+        Ok(self)
+    }
+
     pub fn with_comfy_descriptors(mut self, descriptors: BTreeMap<String, Vec<u8>>) -> Self {
         self.comfy_descriptors = descriptors;
         self
@@ -243,34 +275,47 @@ impl ComponentHeaderInventory {
         }
         let lexical_paths: Vec<PathBuf> =
             shard_names.into_iter().map(|name| dir.join(name)).collect();
-        let config_path = dir.join("config.json");
-        let component_config = if config_path.is_file() {
-            cancel.check_or(|| WeightPlanError::Canceled)?;
-            let bytes =
-                std::fs::read(&config_path).map_err(|err| WeightPlanError::HeaderInspection {
-                    component_id: component_id.clone(),
-                    detail: format!("read {}: {err}", config_path.display()),
-                })?;
-            let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|err| {
-                WeightPlanError::HeaderInspection {
-                    component_id: component_id.clone(),
-                    detail: format!("parse {}: {err}", config_path.display()),
-                }
-            })?;
-            Some(value)
-        } else {
-            None
-        };
-        let mut inventory = Self::inspect_safetensors_paths_cancelable(
+        Self::inspect_safetensors_dir_paths_cancelable(
             component_id,
-            SourceDialect::Diffusers,
+            dir,
             &lexical_paths,
             prepared_pins,
             acquire_seals,
             cancel,
             on_file_checked,
-        )?;
-        let has_quant_marker = component_config
+        )
+    }
+
+    /// Inspect an explicit list of `.safetensors` paths belonging to a component directory
+    /// **header-only** without globbing other co-located `.safetensors` files (e.g. overlapping
+    /// shard sets, co-located `.fp16.safetensors` copies, or LoRA sidecars).
+    ///
+    /// Reads optional sibling `quantize_config.json` / `config.json` from `dir` and classifies the
+    /// directory dialect (`SplitTier` / `ShardedSafetensors` / `Diffusers`) identically to
+    /// [`Self::inspect_safetensors_dir_cancelable`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn inspect_safetensors_dir_paths_cancelable(
+        component_id: impl Into<String>,
+        dir: &Path,
+        paths: &[PathBuf],
+        prepared_pins: Option<&PreparedFilePins>,
+        acquire_seals: bool,
+        cancel: &CancelFlag,
+        on_file_checked: impl FnMut(&Path) -> Result<(), WeightPlanError>,
+    ) -> Result<Self, WeightPlanError> {
+        cancel.check_or(|| WeightPlanError::Canceled)?;
+        let mut inventory = Self::inspect_safetensors_paths_cancelable(
+            component_id,
+            SourceDialect::Diffusers,
+            paths,
+            prepared_pins,
+            acquire_seals,
+            cancel,
+            on_file_checked,
+        )?
+        .with_optional_sibling_config(dir, cancel)?;
+        let has_quant_marker = inventory
+            .component_config
             .as_ref()
             .is_some_and(|cfg| cfg.get("quantization").is_some());
         let has_packed_headers = inventory.headers.iter().any(|h| {
@@ -278,12 +323,11 @@ impl ComponentHeaderInventory {
         });
         inventory.dialect = if has_quant_marker || has_packed_headers {
             SourceDialect::SplitTier
-        } else if component_config.is_none() && lexical_paths.len() > 1 {
+        } else if inventory.component_config.is_none() && paths.len() > 1 {
             SourceDialect::ShardedSafetensors
         } else {
             SourceDialect::Diffusers
         };
-        inventory.component_config = component_config;
         Ok(inventory)
     }
 
@@ -326,15 +370,28 @@ impl ComponentHeaderInventory {
             }
         })?;
         match dialect {
-            SourceDialect::SingleFile => Self::inspect_safetensors_paths_cancelable(
-                component_id,
-                SourceDialect::SingleFile,
-                &[path.to_path_buf()],
-                prepared_pins,
-                acquire_seals,
-                cancel,
-                on_file_checked,
-            ),
+            SourceDialect::SingleFile => {
+                let mut inventory = Self::inspect_safetensors_paths_cancelable(
+                    component_id,
+                    SourceDialect::SingleFile,
+                    &[path.to_path_buf()],
+                    prepared_pins,
+                    acquire_seals,
+                    cancel,
+                    on_file_checked,
+                )?;
+                let has_packed_headers = inventory.headers.iter().any(|h| {
+                    h.is_stored_ggml_block()
+                        || h.name.ends_with(".scales")
+                        || h.name.ends_with(".biases")
+                });
+                if has_packed_headers {
+                    if let Some(parent) = path.parent() {
+                        inventory = inventory.with_optional_sibling_config(parent, cancel)?;
+                    }
+                }
+                Ok(inventory)
+            }
             SourceDialect::Gguf | SourceDialect::Pth => {
                 // Verify pin/seal if requested; container header parsing is delegated to format
                 // adapters or passed explicitly via `from_gguf_headers` / `from_headers`.
@@ -1244,6 +1301,7 @@ fn infer_source_tier(inv: &ComponentHeaderInventory) -> Option<PlannedQuantTier>
         if let Some(bits) = cfg
             .get("quantization")
             .and_then(|q| q.get("bits"))
+            .or_else(|| cfg.get("bits"))
             .and_then(serde_json::Value::as_u64)
         {
             return match bits {
@@ -1470,8 +1528,11 @@ fn compile_safetensors_like(
     let config_affine_bits = inv
         .component_config
         .as_ref()
-        .and_then(|c| c.get("quantization"))
-        .and_then(|q| q.get("bits"))
+        .and_then(|c| {
+            c.get("quantization")
+                .and_then(|q| q.get("bits"))
+                .or_else(|| c.get("bits"))
+        })
         .and_then(serde_json::Value::as_u64)
         .and_then(|v| usize::try_from(v).ok());
     let config_affine_group_size = inv
@@ -1550,15 +1611,41 @@ fn compile_safetensors_like(
         }
     }
 
-    // Validate stored-GGML width overrides across the whole component when declared.
+    // Validate stored-GGML width overrides across the component when declared.
     if let Some(widths) = &stored_ggml_widths {
-        widths.admit_headers(&inv.headers).map_err(|err| {
-            WeightPlanError::MalformedPackedSurface {
-                component_id: plan.component_id.clone(),
-                physical_key: "config.json".into(),
-                detail: err.to_string(),
+        if inv.dialect == SourceDialect::SingleFile
+            && inv
+                .lexical_paths
+                .first()
+                .and_then(|p| p.parent())
+                .is_some_and(|dir| dir.join("split_model.json").is_file())
+        {
+            // Multi-expert split tiers (e.g. VACE-Fun) record `overrides[*].count` across all
+            // experts together; validate every stored block in this single expert file against
+            // `widths.admit` without requiring the full multi-expert aggregate count in one file.
+            for h in &inv.headers {
+                if let (Some(base), Some(geom)) = (
+                    h.name.strip_suffix(".weight"),
+                    stored_ggml_header_geometry(h),
+                ) {
+                    widths.admit(base, geom.block).map_err(|err| {
+                        WeightPlanError::MalformedPackedSurface {
+                            component_id: plan.component_id.clone(),
+                            physical_key: h.name.clone(),
+                            detail: err.to_string(),
+                        }
+                    })?;
+                }
             }
-        })?;
+        } else {
+            widths.admit_headers(&inv.headers).map_err(|err| {
+                WeightPlanError::MalformedPackedSurface {
+                    component_id: plan.component_id.clone(),
+                    physical_key: "config.json".into(),
+                    detail: err.to_string(),
+                }
+            })?;
+        }
     }
 
     for header in by_name.values() {
@@ -1854,7 +1941,7 @@ fn classify_safetensors_header(
         ));
     }
 
-    // 3. Standard / ComfyUI descriptor-gated safetensors format.
+    // 3. Standard / ComfyUI descriptor-gated / publisher-NVFP4 safetensors format.
     let encoding = WeightEncoding::from_dtype(header.dtype).ok_or_else(|| {
         WeightPlanError::UnsupportedCodec {
             component_id: component_id.to_owned(),
@@ -1863,7 +1950,31 @@ fn classify_safetensors_header(
         }
     })?;
     let descriptor = base.and_then(|b| comfy_descriptors.get(b));
-    if let Some(desc) = descriptor {
+    // Publisher NVFP4 checkpoints (e.g. BFL FLUX.3 `base.nvfp4`) ship rank-2 `U8` weights paired
+    // with `F8_E4M3` `.weight_scale` + `F32` `.weight_scale_2` (+ optional `F32` `.input_scale`)
+    // and no `.comfy_quant` / `_quantization_metadata`. Classify them through the shared NVFP4
+    // descriptor + `validate_nvfp4_geometry` path so malformed geometry still fails closed.
+    let publisher_nvfp4_descriptor =
+        if descriptor.is_none() && header.dtype == Dtype::U8 && header.shape.len() == 2 {
+            base.and_then(|b| {
+                let scale_key = format!("{b}.weight_scale");
+                let scale2_key = format!("{b}.weight_scale_2");
+                let scale = by_name.get(scale_key.as_str())?;
+                let scale2 = by_name.get(scale2_key.as_str())?;
+                (scale.dtype == Dtype::F8_E4M3 && scale2.dtype == Dtype::F32).then_some(
+                    ComfyQuantDescriptor {
+                        rotation_group: None,
+                        format: ComfyQuantFormat::Nvfp4,
+                        full_precision_matrix_mult: false,
+                        orig_shape: None,
+                    },
+                )
+            })
+        } else {
+            None
+        };
+    let effective_descriptor = descriptor.or(publisher_nvfp4_descriptor.as_ref());
+    if let Some(desc) = effective_descriptor {
         check_descriptor_dtype_agreement(header, desc).map_err(|err| {
             WeightPlanError::MalformedPackedSurface {
                 component_id: component_id.to_owned(),
@@ -1872,7 +1983,7 @@ fn classify_safetensors_header(
             }
         })?;
     }
-    let format = match descriptor {
+    let format = match effective_descriptor {
         Some(desc) => StoredTensorFormat::described(encoding, desc.format),
         None => StoredTensorFormat::undescribed(encoding),
     };
@@ -1883,7 +1994,7 @@ fn classify_safetensors_header(
             physical_key: header.name.clone(),
             format: format.to_string(),
         })?;
-    let (planned_codec, logical_shape, already_packed) = match descriptor {
+    let (planned_codec, logical_shape, already_packed) = match effective_descriptor {
         Some(desc) => {
             let b = base.expect("descriptor lookup requires `.weight` suffix");
             let (_, logical_shape) = validate_described_comfy_tensor(

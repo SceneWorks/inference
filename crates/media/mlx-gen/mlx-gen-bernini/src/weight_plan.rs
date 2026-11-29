@@ -604,5 +604,73 @@ mod tests {
             matches!(err_cancel, mlx_gen::Error::Canceled),
             "expected Canceled, got {err_cancel}"
         );
+
+        // Single-file Q8 split-tier expert beside sibling `config.json` (`bits: 8, group_size: 64`)
+        // must classify as Q8 / MlxAffine { bits: 8, group_size: 64 }, never 4-bit.
+        let q8_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            q8_dir.path().join("config.json"),
+            r#"{"quantization":{"bits":8,"group_size":64}}"#,
+        )
+        .unwrap();
+        let q8_expert = q8_dir.path().join("low_noise_model.safetensors");
+        write_safetensors(
+            &q8_expert,
+            &[
+                (
+                    "patch_embedding_proj.weight",
+                    "BF16",
+                    vec![16, 16, 1, 2, 2],
+                    16 * 16 * 4 * 2,
+                ),
+                ("head.head.weight", "BF16", vec![16, 16], 16 * 16 * 2),
+                (
+                    "blocks.0.attn1.to_q.weight",
+                    "U32",
+                    vec![16, 32],
+                    16 * 32 * 4,
+                ),
+                (
+                    "blocks.0.attn1.to_q.scales",
+                    "BF16",
+                    vec![16, 2],
+                    16 * 2 * 2,
+                ),
+                (
+                    "blocks.0.attn1.to_q.biases",
+                    "BF16",
+                    vec![16, 2],
+                    16 * 2 * 2,
+                ),
+            ],
+        );
+        let mut q8_hooks = RecordingLifecycleHooks::new();
+        let compiled_q8 = compile_component_weight_plan(
+            &plan,
+            "low_noise_model",
+            &WeightsSource::File(q8_expert),
+            None,
+            None,
+            &cancel,
+            &mut q8_hooks,
+        )
+        .expect("Bernini Q8 single-file expert beside config.json must compile as Q8");
+        let q8_comp = compiled_q8.component("low_noise_model").unwrap();
+        assert_eq!(q8_comp.effective_tier, PlannedQuantTier::Q8);
+        let q8_tensor = q8_comp
+            .tensors
+            .iter()
+            .find(|t| t.logical_key == "blocks.0.attn1.to_q.weight")
+            .unwrap();
+        assert_eq!(q8_tensor.logical_shape, vec![16, 128]);
+        assert_eq!(
+            q8_tensor.codec,
+            mlx_gen::gen_core::weight_plan::PlannedTensorCodec::MlxAffine {
+                bits: 8,
+                group_size: 64,
+                scales_key: "blocks.0.attn1.to_q.scales".into(),
+                biases_key: "blocks.0.attn1.to_q.biases".into(),
+            }
+        );
     }
 }

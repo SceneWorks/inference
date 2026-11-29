@@ -444,6 +444,41 @@ pub fn ldm_single_file_plan() -> WeightPlan {
     )
 }
 
+/// Header-only preflight for a fused SDXL LDM/A1111 `.safetensors` checkpoint (`ldm.rs`).
+///
+/// Inspects headers without hashing the full file on the hot path (`acquire_seals = false`) and
+/// normalizes OpenCLIP `...in_proj_weight` -> `...in_proj.weight` whenever any dotted
+/// `.in_proj.{comfy_quant,weight_scale,scale_weight,input_scale,scale_input}` companion exists.
+pub fn compile_sdxl_fused_ldm_preflight(
+    path: &std::path::Path,
+    selected_tier: Option<Quant>,
+    prepared_pins: Option<&PreparedFilePins>,
+    cancel: &CancelFlag,
+) -> Result<CompiledWeightPlan> {
+    use candle_gen::gen_core::checkpoint_codec::CheckpointCodecRegistry;
+    use candle_gen::gen_core::weight_plan::{
+        compile_weight_plan, ComponentHeaderInventory, HeaderInventory, WeightPlanCompileTarget,
+    };
+
+    let mut inv = ComponentHeaderInventory::inspect_single_file_cancelable(
+        "ldm_checkpoint",
+        path,
+        prepared_pins,
+        false,
+        cancel,
+        |_| Ok(()),
+    )
+    .map_err(candle_gen::gen_core::Error::from)?;
+    gen_core_family::sdxl_ldm::normalize_openclip_in_proj_weight_headers(&mut inv.headers);
+
+    let inventory = HeaderInventory::new().with_component(inv);
+    let codecs = CheckpointCodecRegistry::weight_plan_default();
+    let target =
+        WeightPlanCompileTarget::new(WeightPlanBackend::Candle, selected_tier).with_cancel(cancel);
+    compile_weight_plan(&ldm_single_file_plan(), &inventory, &codecs, target)
+        .map_err(|err| candle_gen::CandleError::from(candle_gen::gen_core::Error::from(err)))
+}
+
 /// Single-component plans for individual SDXL loaders (`loaders.rs`).
 pub fn unet_load_plan() -> WeightPlan {
     WeightPlan::new("sdxl_unet_candle", vec![sdxl_unet_component_plan()])
@@ -648,5 +683,145 @@ mod tests {
             .err()
             .expect("missing VAE prefix must fail closed before decode");
         assert!(err.to_string().contains("first_stage_model."));
+    }
+
+    #[test]
+    fn fused_ldm_preflight_accepts_metadata_scoped_and_bare_weight_scale_openclip_in_proj_fp8() {
+        fn write_st(
+            path: &std::path::Path,
+            metadata: Option<&str>,
+            tensors: &[(&str, &str, Vec<usize>, usize)],
+        ) {
+            let mut header = serde_json::Map::new();
+            if let Some(meta) = metadata {
+                header.insert(
+                    "__metadata__".into(),
+                    serde_json::json!({ "_quantization_metadata": meta }),
+                );
+            }
+            let mut offset = 0usize;
+            for (name, dtype, shape, byte_len) in tensors {
+                let end = offset + byte_len;
+                header.insert(
+                    (*name).to_owned(),
+                    serde_json::json!({
+                        "dtype": dtype,
+                        "shape": shape,
+                        "data_offsets": [offset, end],
+                    }),
+                );
+                offset = end;
+            }
+            let header_bytes = serde_json::to_vec(&header).unwrap();
+            let mut out = Vec::with_capacity(8 + header_bytes.len() + offset);
+            out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(&header_bytes);
+            out.resize(out.len() + offset, 0);
+            std::fs::write(path, out).unwrap();
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cancel = CancelFlag::new();
+
+        // 1. Metadata-scoped UNet-only FP8 + dense VAE + OpenCLIP `in_proj_weight` with bare
+        //    `.in_proj.weight_scale`.
+        let meta_path = tmp.path().join("meta_fp8.safetensors");
+        let meta =
+            r#"{"format_version":"1.0","layers":{"input_blocks.0.0":{"format":"float8_e4m3fn"}}}"#;
+        write_st(
+            &meta_path,
+            Some(meta),
+            &[
+                (
+                    "model.diffusion_model.input_blocks.0.0.weight",
+                    "F8_E4M3",
+                    vec![16, 16],
+                    16 * 16,
+                ),
+                (
+                    "model.diffusion_model.input_blocks.0.0.weight_scale",
+                    "F32",
+                    vec![],
+                    4,
+                ),
+                (
+                    "conditioner.embedders.0.transformer.text_model.final_layer_norm.weight",
+                    "F16",
+                    vec![16],
+                    32,
+                ),
+                (
+                    "conditioner.embedders.1.model.transformer.resblocks.0.attn.in_proj_weight",
+                    "F8_E4M3",
+                    vec![48, 16],
+                    48 * 16,
+                ),
+                (
+                    "conditioner.embedders.1.model.transformer.resblocks.0.attn.in_proj.weight_scale",
+                    "F32",
+                    vec![],
+                    4,
+                ),
+                (
+                    "first_stage_model.decoder.conv_in.weight",
+                    "F16",
+                    vec![16, 4, 3, 3],
+                    16 * 4 * 9 * 2,
+                ),
+            ],
+        );
+        let compiled = compile_sdxl_fused_ldm_preflight(&meta_path, None, None, &cancel)
+            .expect("Candle fused LDM preflight must accept UNet-scoped FP8 metadata + in_proj.weight_scale");
+        assert!(compiled.receipt.components[0].artifact_seals.is_empty());
+
+        // 2. Pure bare-`.weight_scale` FP8 fused checkpoint through full `split_ldm_checkpoint`.
+        let bare_path = tmp.path().join("bare_fp8.safetensors");
+        write_st(
+            &bare_path,
+            None,
+            &[
+                (
+                    "model.diffusion_model.input_blocks.0.0.weight",
+                    "F8_E4M3",
+                    vec![2, 2],
+                    4,
+                ),
+                (
+                    "model.diffusion_model.input_blocks.0.0.weight_scale",
+                    "F32",
+                    vec![],
+                    4,
+                ),
+                (
+                    "conditioner.embedders.0.transformer.text_model.final_layer_norm.weight",
+                    "F32",
+                    vec![2],
+                    8,
+                ),
+                (
+                    "conditioner.embedders.1.model.transformer.resblocks.0.attn.in_proj_weight",
+                    "F8_E4M3",
+                    vec![3, 2],
+                    6,
+                ),
+                (
+                    "conditioner.embedders.1.model.transformer.resblocks.0.attn.in_proj.weight_scale",
+                    "F32",
+                    vec![],
+                    4,
+                ),
+                (
+                    "first_stage_model.decoder.mid.attn_1.q.weight",
+                    "F8_E4M3",
+                    vec![2, 2, 1, 1],
+                    4,
+                ),
+            ],
+        );
+        let components = crate::ldm::split_ldm_checkpoint(&bare_path, &candle_core::Device::Cpu)
+            .expect("split_ldm_checkpoint must accept bare-weight_scale OpenCLIP in_proj_weight");
+        assert!(components.weight_plan_receipt().components[0]
+            .artifact_seals
+            .is_empty());
     }
 }

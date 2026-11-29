@@ -1159,6 +1159,11 @@ where
     }
 }
 
+enum PlanInput<'a> {
+    Source(&'a WeightsSource),
+    DirPaths { dir: &'a Path, paths: &'a [PathBuf] },
+}
+
 fn discover_source_files(source: &WeightsSource) -> Vec<(PathBuf, u64)> {
     match source {
         WeightsSource::File(path) => {
@@ -1177,13 +1182,23 @@ fn discover_source_files(source: &WeightsSource) -> Vec<(PathBuf, u64)> {
     }
 }
 
+fn stat_explicit_paths(paths: &[PathBuf]) -> Vec<(PathBuf, u64)> {
+    paths
+        .iter()
+        .map(|path| {
+            let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            (path.clone(), size)
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_plan_stages<E>(
     driver: &mut WeightLifecycleDriver<'_>,
     backend: WeightPlanBackend,
     plan: &WeightPlan,
     component_id: &str,
-    source: &WeightsSource,
+    input: PlanInput<'_>,
     selected_tier: Option<Quant>,
     prepared_pins: Option<&PreparedFilePins>,
     cancel: &CancelFlag,
@@ -1191,31 +1206,56 @@ fn run_plan_stages<E>(
 where
     E: std::fmt::Display + From<crate::Error>,
 {
-    let (staged, discovered_files) = driver
+    let discovered_files = driver
         .run_stage_tracked(
             WeightLifecycleStage::Stage,
             Some("stage_lexical_source"),
             |tracker| {
                 tracker.check_cancel_or(|| E::from(crate::Error::Canceled))?;
-                match source {
-                    WeightsSource::Dir(p) if !p.is_dir() => {
+                match input {
+                    PlanInput::Source(WeightsSource::Dir(p)) if !p.is_dir() => {
                         Err(E::from(crate::Error::Msg(format!(
                             "component '{component_id}': expected directory at {}",
                             p.display()
                         ))))
                     }
-                    WeightsSource::File(p) if !p.is_file() => {
+                    PlanInput::Source(WeightsSource::File(p)) if !p.is_file() => {
                         Err(E::from(crate::Error::Msg(format!(
                             "component '{component_id}': expected file at {}",
                             p.display()
                         ))))
                     }
-                    _ => {
+                    PlanInput::Source(source) => {
                         let discovered = discover_source_files(source);
                         if !discovered.is_empty() {
                             tracker.set_file_counts(discovered.len(), Some(discovered.len()));
                         }
-                        Ok((source.clone(), discovered))
+                        Ok(discovered)
+                    }
+                    PlanInput::DirPaths { dir, paths } => {
+                        if !dir.is_dir() {
+                            return Err(E::from(crate::Error::Msg(format!(
+                                "component '{component_id}': expected directory at {}",
+                                dir.display()
+                            ))));
+                        }
+                        if paths.is_empty() {
+                            return Err(E::from(crate::Error::Msg(format!(
+                                "component '{component_id}': no checkpoint paths provided in {}",
+                                dir.display()
+                            ))));
+                        }
+                        for p in paths {
+                            if !p.is_file() {
+                                return Err(E::from(crate::Error::Msg(format!(
+                                    "component '{component_id}': expected file at {}",
+                                    p.display()
+                                ))));
+                            }
+                        }
+                        let discovered = stat_explicit_paths(paths);
+                        tracker.set_file_counts(discovered.len(), Some(discovered.len()));
+                        Ok(discovered)
                     }
                 }
             },
@@ -1236,8 +1276,8 @@ where
                         .record_file_checked_or(|| WeightPlanError::Canceled)
                         .map(|_| ())
                 };
-                let inv = match &staged {
-                    WeightsSource::Dir(dir) => {
+                let inv = match input {
+                    PlanInput::Source(WeightsSource::Dir(dir)) => {
                         ComponentHeaderInventory::inspect_safetensors_dir_cancelable(
                             component_id,
                             dir,
@@ -1247,10 +1287,21 @@ where
                             &mut on_file,
                         )
                     }
-                    WeightsSource::File(file) => {
+                    PlanInput::Source(WeightsSource::File(file)) => {
                         ComponentHeaderInventory::inspect_single_file_cancelable(
                             component_id,
                             file,
+                            prepared_pins,
+                            false,
+                            cancel,
+                            &mut on_file,
+                        )
+                    }
+                    PlanInput::DirPaths { dir, paths } => {
+                        ComponentHeaderInventory::inspect_safetensors_dir_paths_cancelable(
+                            component_id,
+                            dir,
+                            paths,
                             prepared_pins,
                             false,
                             cancel,
@@ -1316,7 +1367,36 @@ pub fn compile_component_source(
         backend,
         plan,
         component_id,
-        source,
+        PlanInput::Source(source),
+        selected_tier,
+        prepared_pins,
+        cancel,
+    )
+}
+
+/// Compile a declarative [`WeightPlan`] for an explicit list of resolved `.safetensors` files
+/// inside `dir` (Stages 1–3: `Stage -> PinSeal -> Plan`) without globbing other co-located
+/// `.safetensors` files in `dir`.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_component_paths(
+    backend: WeightPlanBackend,
+    plan: &WeightPlan,
+    component_id: &str,
+    dir: &Path,
+    paths: &[PathBuf],
+    selected_tier: Option<Quant>,
+    prepared_pins: Option<&PreparedFilePins>,
+    cancel: &CancelFlag,
+    hooks: &mut dyn WeightLifecycleHooks,
+) -> crate::Result<CompiledWeightPlan> {
+    let activity = LoadActivityContext::capture();
+    let mut driver = WeightLifecycleDriver::new(component_id, dir, cancel, activity, hooks);
+    run_plan_stages(
+        &mut driver,
+        backend,
+        plan,
+        component_id,
+        PlanInput::DirPaths { dir, paths },
         selected_tier,
         prepared_pins,
         cancel,
@@ -1368,6 +1448,51 @@ where
     )
 }
 
+/// Complete backend-parameterized 10-stage weight lifecycle driver over an explicit list of
+/// resolved `.safetensors` files in `dir` (never globbing other co-located `.safetensors` files
+/// such as overlapping shard sets, `.fp16.safetensors` copies, or LoRA sidecars).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_weight_lifecycle_for_paths<E, T, D, L, Q, R, B, A>(
+    backend: WeightPlanBackend,
+    plan: &WeightPlan,
+    component_id: &str,
+    dir: &Path,
+    paths: &[PathBuf],
+    selected_tier: Option<Quant>,
+    prepared_pins: Option<&PreparedFilePins>,
+    cancel: &CancelFlag,
+    hooks: &mut dyn WeightLifecycleHooks,
+    decode: impl FnOnce(&CompiledWeightPlan) -> std::result::Result<D, E>,
+    layout: impl FnOnce(&CompiledWeightPlan, D) -> std::result::Result<L, E>,
+    quantize: impl FnOnce(&CompiledWeightPlan, L) -> std::result::Result<Q, E>,
+    residency: impl FnOnce(&CompiledWeightPlan, Q) -> std::result::Result<R, E>,
+    bind: impl FnOnce(&CompiledWeightPlan, R) -> std::result::Result<B, E>,
+    adapters: impl FnOnce(&CompiledWeightPlan, B) -> std::result::Result<A, E>,
+    finalize: impl FnOnce(A, WeightPlanReceipt) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E>
+where
+    E: std::fmt::Display + From<crate::Error>,
+{
+    execute_weight_lifecycle_input_tracked(
+        backend,
+        plan,
+        component_id,
+        dir,
+        PlanInput::DirPaths { dir, paths },
+        selected_tier,
+        prepared_pins,
+        cancel,
+        hooks,
+        |compiled, _| decode(compiled),
+        |compiled, d, _| layout(compiled, d),
+        |compiled, l, _| quantize(compiled, l),
+        |compiled, q, _| residency(compiled, q),
+        |compiled, r, _| bind(compiled, r),
+        |compiled, b, _| adapters(compiled, b),
+        |a, receipt, _| finalize(a, receipt),
+    )
+}
+
 /// Tracked 10-stage weight lifecycle driver: identical to [`execute_weight_lifecycle`], handing
 /// each post-plan stage its [`LoadProgressTracker`] so decode/layout/quantize loops report exact
 /// monotonic byte progress and poll [`CancelFlag`] cooperatively at batch/tensor boundaries.
@@ -1392,10 +1517,52 @@ pub fn execute_weight_lifecycle_tracked<E, T, D, L, Q, R, B, A>(
 where
     E: std::fmt::Display + From<crate::Error>,
 {
-    let activity = LoadActivityContext::capture();
     let activity_path = match source {
         WeightsSource::Dir(p) | WeightsSource::File(p) => p.as_path(),
     };
+    execute_weight_lifecycle_input_tracked(
+        backend,
+        plan,
+        component_id,
+        activity_path,
+        PlanInput::Source(source),
+        selected_tier,
+        prepared_pins,
+        cancel,
+        hooks,
+        decode,
+        layout,
+        quantize,
+        residency,
+        bind,
+        adapters,
+        finalize,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_weight_lifecycle_input_tracked<E, T, D, L, Q, R, B, A>(
+    backend: WeightPlanBackend,
+    plan: &WeightPlan,
+    component_id: &str,
+    activity_path: &Path,
+    input: PlanInput<'_>,
+    selected_tier: Option<Quant>,
+    prepared_pins: Option<&PreparedFilePins>,
+    cancel: &CancelFlag,
+    hooks: &mut dyn WeightLifecycleHooks,
+    decode: impl FnOnce(&CompiledWeightPlan, &LoadProgressTracker) -> std::result::Result<D, E>,
+    layout: impl FnOnce(&CompiledWeightPlan, D, &LoadProgressTracker) -> std::result::Result<L, E>,
+    quantize: impl FnOnce(&CompiledWeightPlan, L, &LoadProgressTracker) -> std::result::Result<Q, E>,
+    residency: impl FnOnce(&CompiledWeightPlan, Q, &LoadProgressTracker) -> std::result::Result<R, E>,
+    bind: impl FnOnce(&CompiledWeightPlan, R, &LoadProgressTracker) -> std::result::Result<B, E>,
+    adapters: impl FnOnce(&CompiledWeightPlan, B, &LoadProgressTracker) -> std::result::Result<A, E>,
+    finalize: impl FnOnce(A, WeightPlanReceipt, &LoadProgressTracker) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E>
+where
+    E: std::fmt::Display + From<crate::Error>,
+{
+    let activity = LoadActivityContext::capture();
     let mut driver =
         WeightLifecycleDriver::new(component_id, activity_path, cancel, activity, hooks);
 
@@ -1404,7 +1571,7 @@ where
         backend,
         plan,
         component_id,
-        source,
+        input,
         selected_tier,
         prepared_pins,
         cancel,
