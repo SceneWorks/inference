@@ -1824,10 +1824,16 @@ fn verify_27b_refusal_and_cancellation(
     expected_digest: &str,
 ) -> Value {
     // 1. Request-level CUDA memory refusal + post-refusal recovery parity.
+    // Size the refused request above any reclaimable prefix-cache checkpoints (while remaining
+    // within Qwen3.8's 262,144-token context) so admission cannot satisfy it by evicting cache.
     {
         let _budget = EnvVarGuard::set(AVAILABLE_MEMORY_OVERRIDE, "1");
+        let refuse_req = TextLlmRequest {
+            max_new_tokens: 65_536,
+            ..req0.clone()
+        };
         let err = provider
-            .generate(req0, &mut |_| {})
+            .generate(&refuse_req, &mut |_| {})
             .expect_err("1-byte CUDA memory budget must refuse cleanly");
         assert!(
             matches!(err, CoreError::RequestResourceExhausted(_)),
