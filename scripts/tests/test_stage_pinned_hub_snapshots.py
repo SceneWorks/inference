@@ -516,12 +516,15 @@ class Staging(unittest.TestCase):
                 raise OSError(code, os.strerror(code))
             return flock
         with tempfile.TemporaryDirectory() as temporary, open(Path(temporary) / "x.lock", "a+b") as handle:
-            for code in (errno.EWOULDBLOCK, errno.EAGAIN):
-                with self.subTest(posix_busy=code), patch("fcntl.flock", side_effect=failing(code)):
+            for code in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+                fake = SimpleNamespace(LOCK_EX=2, LOCK_NB=4, flock=failing(code))
+                with self.subTest(posix_busy=code), patch.dict(sys.modules, {"fcntl": fake}), \
+                        patch.object(staging, "os", SimpleNamespace(name="posix")):
                     self.assertFalse(staging._try_lock(handle))
             for code in (errno.ENOLCK, errno.ENOTSUP, errno.EBADF, errno.EINVAL):
-                with self.subTest(posix_error=code), patch("fcntl.flock", side_effect=failing(code)), \
-                        self.assertRaises(OSError):
+                fake = SimpleNamespace(LOCK_EX=2, LOCK_NB=4, flock=failing(code))
+                with self.subTest(posix_error=code), patch.dict(sys.modules, {"fcntl": fake}), \
+                        patch.object(staging, "os", SimpleNamespace(name="posix")), self.assertRaises(OSError):
                     staging._try_lock(handle)
             for code, busy in ((errno.EACCES, True), (errno.EDEADLK, True), (errno.ENOLCK, False),
                                (errno.EBADF, False)):
@@ -534,6 +537,18 @@ class Staging(unittest.TestCase):
                         with self.assertRaises(OSError):
                             staging._try_lock(handle)
 
+    def test_open_permission_denial_is_not_retried_as_lock_contention(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "denied.lock"
+            opener = unittest.mock.Mock(side_effect=PermissionError(errno.EACCES, "denied", str(path)))
+            attempt = unittest.mock.Mock()
+            sleep = unittest.mock.Mock()
+            with self.assertRaises(PermissionError):
+                with staging.exclusive_file_lock(path, open_persistent=opener, try_lock=attempt, sleep=sleep):
+                    self.fail("a denied open must not acquire a lock")
+            attempt.assert_not_called()
+            sleep.assert_not_called()
+
     def test_a_long_wait_on_the_staging_lock_is_logged_periodically(self):
         clock = {"now": 0.0}
         attempts = iter([False] * 7 + [True])
@@ -542,7 +557,8 @@ class Staging(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary, \
                 patch.object(staging, "_try_lock", side_effect=lambda _handle: next(attempts)), \
                 patch.object(staging.time, "monotonic", side_effect=lambda: clock["now"]), \
-                patch.object(staging.time, "sleep", side_effect=sleep), patch("builtins.print") as printed:
+                patch.object(staging.time, "sleep", side_effect=sleep), \
+                patch("scripts.ci.file_lock.unlock_handle"), patch("builtins.print") as printed:
             with staging.staging_lock(Path(temporary), self.PIN["repository"], REV, "q8/model.safetensors"):
                 pass
         lines = [call.args[0] for call in printed.call_args_list]

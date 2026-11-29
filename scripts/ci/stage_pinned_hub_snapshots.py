@@ -194,7 +194,7 @@ def native_lock_handle(home: Path, path: Path):
 
 @contextmanager
 def staging_lock(hub: Path, repository: str, revision: str, file: str, *, native_home=None):
-    """Hold the host-wide lock for one pinned file. The lock file is never deleted, because a
+    """Hold the shared-cache lock for one pinned file. The lock file is never deleted, because a
     waiter could otherwise lock a different inode; the OS releases the lock if a job dies."""
     if native_home is None:
         hub = hub.resolve(strict=True)
