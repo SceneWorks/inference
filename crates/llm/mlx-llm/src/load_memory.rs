@@ -24,8 +24,27 @@ fn overflow() -> Error {
 ///
 /// Every safetensors bound adds the load's host heap ([`host_bytes`]).
 pub(crate) fn required_bytes(spec: &LoadSpec) -> Result<u64> {
+    required_bytes_with_adapter(spec, None)
+}
+
+/// Like [`required_bytes`], reusing an already-validated PEFT adapter when the caller has already
+/// run [`core_llm::adapter::validate_qwen_adapter_load`] so the adapter safetensors file is not
+/// re-read and re-hashed on load.
+pub(crate) fn required_bytes_with_adapter(
+    spec: &LoadSpec,
+    validated_adapter: Option<&core_llm::adapter::ValidatedLlmAdapter>,
+) -> Result<u64> {
+    if spec.adapter.is_some() {
+        core_llm::adapter::reject_quantized_adapter_load(spec.quantize)?;
+    }
     let path = Path::new(&spec.source);
     if path.extension().and_then(|s| s.to_str()) == Some("gguf") {
+        if spec.adapter.is_some() {
+            return Err(Error::Unsupported(
+                "LoRA adapter requires a dense safetensors base snapshot directory with `config.json`; single-file GGUF bases are unsupported"
+                    .into(),
+            ));
+        }
         let language = gguf_bytes(path, false)?;
         let projector = spec
             .projector_source
@@ -36,7 +55,75 @@ pub(crate) fn required_bytes(spec: &LoadSpec) -> Result<u64> {
         return language.checked_add(projector).ok_or_else(overflow);
     }
     let quant = spec.quantize.map(crate::provider::quant_spec).transpose()?;
-    SnapshotFacts::read(path)?.required(quant)
+    let facts = SnapshotFacts::read(path)?;
+    if spec.adapter.is_some() {
+        let extra = adapter_required_bytes(&facts, spec, validated_adapter)?;
+        let base = facts.required(quant)?;
+        return base.checked_add(extra).ok_or_else(overflow);
+    }
+    facts.required(quant)
+}
+
+/// Validate that `facts` is an unquantized dense Qwen3.5/Qwen3.8 snapshot and return the extra
+/// memory budget required to load and materialize `spec.adapter` before any allocation.
+fn adapter_required_bytes(
+    facts: &SnapshotFacts,
+    spec: &LoadSpec,
+    validated_adapter: Option<&core_llm::adapter::ValidatedLlmAdapter>,
+) -> Result<u64> {
+    let arch =
+        core_llm::model_config::Architecture::from_config(&facts.config).map_err(|e| match e {
+            core_llm::model_config::ModelConfigError::Config(msg) => Error::Load(msg),
+            core_llm::model_config::ModelConfigError::Unsupported(msg) => Error::Unsupported(msg),
+        })?;
+    if arch != core_llm::model_config::Architecture::Qwen35 {
+        return Err(Error::Unsupported(format!(
+            "[mlx-llama] LoRA adapters are supported only on dense Qwen3.5/Qwen3.8 decoders, not `{}`",
+            arch.family()
+        )));
+    }
+    if core_llm::sensenova_loop::SenseNovaLoop::from_config(&facts.config)
+        .map_err(|e| Error::Load(e.to_string()))?
+        .is_some()
+    {
+        return Err(Error::Unsupported(
+            "[mlx-llama] SenseNova Loop decoders do not support LoRA adapters".into(),
+        ));
+    }
+    let has_quant_parts = facts
+        .headers
+        .iter()
+        .filter_map(Value::as_object)
+        .flat_map(|h| h.keys())
+        .any(|k| k.ends_with(".scales") || k.ends_with(".biases"));
+    if has_quant_parts || has_source_encoding(&facts.headers) {
+        return Err(Error::Unsupported(
+            "LoRA adapter requires a dense unquantized base checkpoint; quantized or native-packed bases are unsupported"
+                .into(),
+        ));
+    }
+    let owned_validated;
+    let validated = match validated_adapter {
+        Some(v) => v,
+        None => {
+            owned_validated =
+                core_llm::adapter::validate_qwen_adapter_load(spec)?.ok_or_else(|| {
+                    Error::Load("adapter_required_bytes expected Some(LlmAdapterSpec)".into())
+                })?;
+            &owned_validated
+        }
+    };
+    let tensor_bytes = validated
+        .identity
+        .adapter_weight_bytes
+        .checked_mul(2)
+        .ok_or_else(overflow)?;
+    let rounding = u64::try_from(validated.identity.tensor_count)
+        .map_err(|_| overflow())?
+        .checked_mul(2)
+        .and_then(|count| count.checked_mul(ALLOCATION_ROUNDING))
+        .ok_or_else(overflow)?;
+    tensor_bytes.checked_add(rounding).ok_or_else(overflow)
 }
 
 /// Everything [`required_bytes`] reads from a safetensors snapshot — header-only: its
@@ -2430,5 +2517,124 @@ mod tests {
         );
         assert_eq!(gguf_tensor_bytes(1024, 128, 8, true).unwrap(), (4096, 4096));
         assert!(gguf_tensor_bytes(u64::MAX, 128, 143, false).is_err());
+    }
+
+    #[test]
+    fn lora_adapter_load_admission_accounts_weight_bytes_and_refuses_incompatible_bases() {
+        use core_llm::adapter::{LlmAdapterSpec, QwenLoraProjection};
+        use core_llm::Quantize;
+
+        let base_dir = crate::test_fixture::Fixture::new("mlx-load-mem-qwen-", None);
+        let (tensors, config) = crate::snapshot::tests::tiny_qwen35(false);
+        let weights: std::collections::HashMap<String, mlx_rs::Array> =
+            tensors.into_iter().collect();
+        crate::test_fixture::write_snapshot(&base_dir, &config, &weights, 8);
+
+        let adapter_dir = crate::test_fixture::Fixture::new("mlx-load-mem-lora-", None);
+        crate::test_fixture::write_seeded_qwen_peft_adapter(
+            &adapter_dir,
+            &config,
+            &crate::test_fixture::SeededQwenAdapterOptions {
+                targets: &QwenLoraProjection::ALL,
+                rank: 2,
+                lora_alpha: 4.0,
+                use_rslora: true,
+                dtype: mlx_rs::Dtype::Float32,
+                seed: 0x7291,
+            },
+        );
+
+        let base_spec = LoadSpec::dense(base_dir.to_string_lossy());
+        let adapter_spec = LlmAdapterSpec::from_source(adapter_dir.to_string_lossy());
+        let adapted_spec = base_spec.clone().with_adapter_spec(adapter_spec.clone());
+
+        let validated = core_llm::adapter::validate_qwen_adapter_load(&adapted_spec)
+            .unwrap()
+            .expect("validated adapter");
+        let base_bytes = required_bytes(&base_spec).unwrap();
+        let adapted_bytes = required_bytes(&adapted_spec).unwrap();
+        let adapted_bytes_prevalidated =
+            required_bytes_with_adapter(&adapted_spec, Some(&validated)).unwrap();
+        let expected_extra = 2 * validated.identity.adapter_weight_bytes
+            + 2 * (validated.identity.tensor_count as u64) * R;
+        assert_eq!(adapted_bytes, base_bytes + expected_extra);
+        assert_eq!(adapted_bytes_prevalidated, adapted_bytes);
+        assert!(adapted_bytes > base_bytes);
+
+        let mut quant_adapted = adapted_spec.clone();
+        quant_adapted.quantize = Some(Quantize::Q4);
+        assert!(matches!(
+            required_bytes(&quant_adapted),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            required_bytes(
+                &LoadSpec::dense(base_dir.join("dummy.gguf").to_string_lossy())
+                    .with_adapter_spec(adapter_spec.clone())
+            ),
+            Err(Error::Unsupported(_))
+        ));
+
+        let llama_dir = crate::test_fixture::Fixture::new("mlx-load-mem-llama-", None);
+        std::fs::write(
+            llama_dir.join("config.json"),
+            json!({
+                "model_type": "llama",
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "vocab_size": 8
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let empty = mlx_rs::Array::from_slice(&[0.0f32; 8 * 64], &[8, 64]);
+        mlx_rs::Array::save_safetensors(
+            [("model.embed_tokens.weight", &empty)],
+            None,
+            llama_dir.join("model.safetensors"),
+        )
+        .unwrap();
+        assert!(matches!(
+            required_bytes(
+                &LoadSpec::dense(llama_dir.to_string_lossy())
+                    .with_adapter_spec(adapter_spec.clone())
+            ),
+            Err(Error::Unsupported(_))
+        ));
+
+        let quant_dir = crate::test_fixture::Fixture::new("mlx-load-mem-quant-", None);
+        crate::test_fixture::write_snapshot(&quant_dir, &config, &weights, 8);
+        let scales = mlx_rs::Array::from_slice(&[1.0f32; 64], &[64, 1]);
+        mlx_rs::Array::save_safetensors(
+            [(
+                "model.language_model.layers.0.mlp.gate_proj.scales",
+                &scales,
+            )],
+            None,
+            quant_dir.join("model.safetensors"),
+        )
+        .unwrap();
+        assert!(matches!(
+            required_bytes(
+                &LoadSpec::dense(quant_dir.to_string_lossy())
+                    .with_adapter_spec(adapter_spec.clone())
+            ),
+            Err(Error::Unsupported(_))
+        ));
+
+        let missing_spec = base_spec
+            .clone()
+            .with_adapter_spec(LlmAdapterSpec::from_source(
+                adapter_dir.join("missing").to_string_lossy(),
+            ));
+        assert!(required_bytes(&missing_spec).is_err());
+        assert_eq!(
+            required_bytes_with_adapter(&missing_spec, Some(&validated)).unwrap(),
+            adapted_bytes,
+            "pre-validated path must reuse ValidatedLlmAdapter without re-reading/re-hashing disk"
+        );
     }
 }

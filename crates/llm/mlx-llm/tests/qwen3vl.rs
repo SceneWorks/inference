@@ -501,6 +501,7 @@ fn qwen3vl_vision_q4_q8_import_path() {
             prefix_cache_bytes: None,
             draft_source: None,
             draft_quantize: None,
+            adapter: None,
         };
 
         // The concrete provider exposes `is_quantized()` — assert the decoder actually quantized

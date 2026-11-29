@@ -250,6 +250,7 @@ impl Facts {
             output_policy: ExecutionFact::resolved(output),
             provider_choices: BTreeMap::new(),
             output_units: 1,
+            adapter_digest: None,
         };
         ExecutionIdentity::Resolved {
             identity: Box::new(identity),

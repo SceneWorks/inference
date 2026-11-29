@@ -128,6 +128,9 @@ pub struct TextLlmCapabilities {
     /// grammar a caller will send, so advertising concrete values would make any payload-carrying
     /// constraint permanently unsupportable. See [`ConstraintKind`].
     pub supported_constraints: Vec<ConstraintKind>,
+    /// Whether this provider supports loading an external validated PEFT LoRA adapter alongside a
+    /// dense base checkpoint (`LoadSpec::adapter`, SW-F382).
+    pub supports_lora_adapter: bool,
 }
 
 impl TextLlmCapabilities {

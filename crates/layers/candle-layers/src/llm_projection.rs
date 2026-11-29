@@ -885,10 +885,12 @@ pub struct CheckpointProjection {
     dims: (usize, usize),
 }
 
-/// A linear projection weight, dense or quantized.
+/// A linear projection weight, dense, adapted, or quantized.
 pub enum Projection {
     /// A dense `[out, in]` weight wrapped in a Candle linear.
     Dense(Linear),
+    /// A dense base projection wrapped with forward-time additive residuals ([`AdaptLinear`]).
+    Adapted(Box<AdaptLinear>),
     /// A checkpoint-native operator with frozen codes and source scales.
     Checkpoint(Box<CheckpointProjection>, ProjectionKind),
     /// A group-wise quantized weight.
@@ -1461,12 +1463,87 @@ impl Projection {
         }
     }
 
+    /// Attach a forward-time LoRA residual (`a_t` `[in, rank]`, `b_t` `[rank, out]`, `scale`) to
+    /// a dense projection via the shared [`AdaptLinear`] seam without mutating or duplicating the
+    /// frozen base weight, pre-preparing higher-precision factor views without downcasting `F32`
+    /// factors to `BF16`/`F16`.
+    pub fn with_lora(
+        &self,
+        a_t: Tensor,
+        b_t: Tensor,
+        scale: f64,
+        compute_dtype: DType,
+    ) -> Result<Self> {
+        if !scale.is_finite() {
+            return Err(Error::Config(format!(
+                "LoRA scale must be finite, got {scale}"
+            )));
+        }
+        let linear = match self {
+            Projection::Dense(l) => l.clone(),
+            Projection::Adapted(_) => {
+                return Err(Error::Unsupported(
+                    "LoRA adapter already applied to this projection".into(),
+                ));
+            }
+            Projection::Checkpoint(_, kind) => {
+                return Err(Error::Unsupported(format!(
+                    "LoRA adapter requires a dense base projection, got {}",
+                    kind.label()
+                )));
+            }
+            Projection::Quantized(_) => {
+                return Err(Error::Unsupported(
+                    "LoRA adapter requires a dense base projection, got quantized ggml".into(),
+                ));
+            }
+            Projection::Prism(_) => {
+                return Err(Error::Unsupported(
+                    "LoRA adapter requires a dense base projection, got prism".into(),
+                ));
+            }
+            Projection::Nvfp4(_) => {
+                return Err(Error::Unsupported(
+                    "LoRA adapter requires a dense base projection, got nvfp4".into(),
+                ));
+            }
+        };
+        let (out_dim, in_dim) = linear.weight_dims()?;
+        let mut adapt = AdaptLinear::from_dense(linear, in_dim, out_dim);
+        if adapt.is_quantized() || adapt.dense_base().is_none() {
+            return Err(Error::Unsupported(
+                "LoRA adapter requires a dense base projection".into(),
+            ));
+        }
+        adapt.push_lora_preserving_precision(a_t, b_t, scale)?;
+        adapt.prepare_lora(compute_dtype)?;
+        Ok(Projection::Adapted(Box::new(adapt)))
+    }
+
+    /// Inspect the inner [`AdaptLinear`] when this projection carries adapters.
+    pub fn adapt_linear(&self) -> Option<&AdaptLinear> {
+        match self {
+            Projection::Adapted(a) => Some(a),
+            _ => None,
+        }
+    }
+
     /// Convert a dense or GGML-quantized [`Projection`] into a [`QLinear`] on the shared
     /// `candle-layers` spine (`BACK-1`, `BACK-4`).
     pub fn to_qlinear(&self) -> Result<QLinear> {
         match self {
             Projection::Checkpoint(p, _) => Ok(p.layer.clone()),
             Projection::Dense(l) => Ok(QLinear::Dense(DenseLinear::Linear(l.clone()))),
+            Projection::Adapted(a) if !a.is_adapted() => match a.dense_base() {
+                Some(l) => Ok(QLinear::Dense(DenseLinear::Linear(l.clone()))),
+                None => Err(Error::Unsupported(
+                    "non-dense adapted Projection cannot convert to a base-only QLinear".into(),
+                )),
+            },
+            Projection::Adapted(_) => Err(Error::Unsupported(
+                "adapted Projection with active residuals cannot convert to a base-only QLinear"
+                    .into(),
+            )),
             Projection::Quantized(q) => {
                 let weight = match &q.inner {
                     QuantizedWeight::Matmul(m) => QuantWeight::Matmul(m.clone()),
@@ -1505,8 +1582,8 @@ impl Projection {
         }
     }
 
-    /// Convert a dense or GGML-quantized [`Projection`] into an [`AdaptLinear`] (`crate::Linear`)
-    /// on the shared `candle-layers` spine (`BACK-1`, `BACK-4`).
+    /// Convert a dense, adapted, or GGML-quantized [`Projection`] into an [`AdaptLinear`]
+    /// (`crate::Linear`) on the shared `candle-layers` spine (`BACK-1`, `BACK-4`).
     pub fn to_adapt_linear(&self) -> Result<AdaptLinear> {
         let (out_dim, in_dim) = self.dims();
         match self {
@@ -1514,6 +1591,7 @@ impl Projection {
                 Ok(AdaptLinear::from_packed(p.layer.clone(), in_dim, out_dim))
             }
             Projection::Dense(l) => Ok(AdaptLinear::from_dense(l.clone(), in_dim, out_dim)),
+            Projection::Adapted(a) => Ok((**a).clone()),
             Projection::Quantized(_) => Ok(AdaptLinear::from_packed(
                 self.to_qlinear()?,
                 in_dim,
@@ -1533,6 +1611,7 @@ impl Projection {
         match self {
             Projection::Checkpoint(p, _) => Ok(__model_proof_output!(p.layer.forward(x))?),
             Projection::Dense(l) => Ok(__model_proof_output!(l.forward(x))?),
+            Projection::Adapted(a) => Ok(__model_proof_output!(a.forward(x))?),
             Projection::Quantized(q) => __model_proof_output!(q.forward(x)),
             Projection::Prism(weight) => __model_proof_output!(weight.forward(x)),
             Projection::Nvfp4(weight) => super::nvfp4_path::forward(weight, x),
@@ -1545,20 +1624,51 @@ impl Projection {
     pub fn forward_with_scales(
         &self,
         x: &Tensor,
-        _scales: Option<&ScaleContext<'_>>,
+        scales: Option<&ScaleContext<'_>>,
     ) -> Result<Tensor> {
-        self.forward(x)
+        match self {
+            Projection::Adapted(a) => Ok(__model_proof_output!(a.forward_with_scales(x, scales))?),
+            other => other.forward(x),
+        }
     }
 
     /// Whether this projection is quantized.
     pub fn is_quantized(&self) -> bool {
-        !matches!(self, Projection::Dense(_))
+        match self {
+            Projection::Dense(_) => false,
+            Projection::Adapted(a) => a.is_quantized(),
+            _ => true,
+        }
     }
 
     /// Which representation this projection holds.
     pub fn kind(&self) -> ProjectionKind {
         match self {
             Projection::Dense(_) => ProjectionKind::Dense,
+            Projection::Adapted(a) => {
+                if a.dense_base().is_some() {
+                    ProjectionKind::Dense
+                } else if a.is_nvfp4() {
+                    ProjectionKind::Nvfp4
+                } else if a.is_convrot_int8() {
+                    ProjectionKind::ConvRot
+                } else if let Some(q) = a.base_qlinear() {
+                    match q.native_format_id() {
+                        Some("fp8-e4m3-rowwise-v1") => ProjectionKind::Fp8Rowwise,
+                        Some("fp8-e4m3-scalar-v1") => ProjectionKind::Fp8E4m3,
+                        Some("fp8-e5m2-scalar-v1") => ProjectionKind::Fp8E5m2,
+                        Some("mxfp8-v1") => ProjectionKind::MxFp8,
+                        Some("convrot-int8-native") => ProjectionKind::ConvRot,
+                        _ => ProjectionKind::Ggml,
+                    }
+                } else if a.is_fp8() {
+                    ProjectionKind::Fp8E4m3
+                } else if a.is_int8() {
+                    ProjectionKind::ConvRot
+                } else {
+                    ProjectionKind::Ggml
+                }
+            }
             Projection::Checkpoint(_, kind) => *kind,
             Projection::Quantized(_) => ProjectionKind::Ggml,
             Projection::Prism(_) => ProjectionKind::Prism,
@@ -1570,6 +1680,10 @@ impl Projection {
     pub fn params(&self) -> u64 {
         (match self {
             Projection::Dense(l) => l.weight().elem_count(),
+            Projection::Adapted(a) => {
+                let (n, k) = a.base_shape();
+                n * k
+            }
             Projection::Checkpoint(_, _) => {
                 let (n, k) = self.dims();
                 n * k
@@ -1588,6 +1702,7 @@ impl Projection {
         match self {
             Projection::Checkpoint(p, _) => p.dims,
             Projection::Dense(l) => l.weight_dims().unwrap_or((0, 0)),
+            Projection::Adapted(a) => a.base_shape(),
             Projection::Quantized(q) => q.dims(),
             Projection::Prism(w) => (w.rows(), w.input_width()),
             Projection::Nvfp4(w) => w.shape(),
@@ -1601,6 +1716,13 @@ impl Projection {
         match self {
             Projection::Checkpoint(p, _) => p.layer.native_resident_bytes(),
             Projection::Dense(l) => Some(dense(l.weight()) + l.bias().map_or(0, dense)),
+            Projection::Adapted(a) => {
+                let base_bytes = match a.dense_base() {
+                    Some(l) => dense(l.weight()) + l.bias().map_or(0, dense),
+                    None => return None,
+                };
+                Some(base_bytes.saturating_add(a.frozen_adapter_bytes() as u64))
+            }
             Projection::Quantized(q) => Some(q.resident_bytes() as u64),
             Projection::Prism(_) => None,
             Projection::Nvfp4(w) => Some(w.resident_bytes() as u64),
@@ -1786,5 +1908,66 @@ mod tests {
             None
         );
         assert_eq!(Q8RowEmbedding::device_bytes(6, 64), Some(6 * 64 + 12 * 2));
+    }
+
+    #[test]
+    fn projection_with_lora_preserves_dense_metadata_and_prewarms() {
+        let dev = Device::Cpu;
+        let base_w = Tensor::zeros((8, 4), DType::F32, &dev).unwrap();
+        let proj = Projection::Dense(Linear::new(base_w, None));
+        let a_t = Tensor::zeros((4, 2), DType::F32, &dev).unwrap();
+        let b_t = Tensor::zeros((2, 8), DType::F32, &dev).unwrap();
+        let adapted = proj.with_lora(a_t, b_t, 2.0, DType::F32).unwrap();
+
+        assert_eq!(adapted.dims(), (8, 4));
+        assert_eq!(adapted.params(), 32);
+        assert_eq!(adapted.kind(), ProjectionKind::Dense);
+        assert!(!adapted.is_quantized());
+        // Base (8*4*4 = 128) + lora_a_t (4*2*4 = 32) + lora_b_t (2*8*4 = 64)
+        assert_eq!(adapted.resident_bytes(), Some(128 + 32 + 64));
+        let inner = adapted.adapt_linear().expect("adapted inner");
+        assert_eq!(inner.frozen_adapter_preparation_count(), 1);
+
+        // Duplicate application, mismatched shape, and quantized base fail closed.
+        let bad_a = Tensor::zeros((5, 2), DType::F32, &dev).unwrap();
+        let bad_b = Tensor::zeros((2, 8), DType::F32, &dev).unwrap();
+        assert!(proj.with_lora(bad_a, bad_b, 1.0, DType::F32).is_err());
+
+        let dup_a = Tensor::zeros((4, 2), DType::F32, &dev).unwrap();
+        let dup_b = Tensor::zeros((2, 8), DType::F32, &dev).unwrap();
+        assert!(matches!(
+            adapted.with_lora(dup_a, dup_b, 1.0, DType::F32),
+            Err(Error::Unsupported(_))
+        ));
+
+        let q = Projection::load(
+            Tensor::zeros((8, 64), DType::F32, &dev).unwrap(),
+            Some(QuantSpec::q8()),
+        )
+        .unwrap();
+        let qa = Tensor::zeros((64, 2), DType::F32, &dev).unwrap();
+        let qb = Tensor::zeros((2, 8), DType::F32, &dev).unwrap();
+        assert!(matches!(
+            q.with_lora(qa, qb, 1.0, DType::F32),
+            Err(Error::Unsupported(_))
+        ));
+
+        // F32 LoRA factors installed against a BF16 compute regime must keep F32 precision
+        // without allocating an extra BF16 downcast copy inside PreparedLora.
+        let bf16_base = Projection::Dense(Linear::new(
+            Tensor::zeros((8, 4), DType::BF16, &dev).unwrap(),
+            None,
+        ));
+        let a_f32 = Tensor::zeros((4, 2), DType::F32, &dev).unwrap();
+        let b_f32 = Tensor::zeros((2, 8), DType::F32, &dev).unwrap();
+        let bf16_adapted = bf16_base.with_lora(a_f32, b_f32, 2.0, DType::BF16).unwrap();
+        assert_eq!(bf16_adapted.resident_bytes(), Some(8 * 4 * 2 + 32 + 64));
+        assert_eq!(
+            bf16_adapted
+                .adapt_linear()
+                .unwrap()
+                .frozen_adapter_preparation_count(),
+            1
+        );
     }
 }

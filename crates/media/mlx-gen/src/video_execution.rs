@@ -230,6 +230,7 @@ pub fn complete(
                 output_policy: ExecutionFact::resolved(output),
                 provider_choices: BTreeMap::new(),
                 output_units: units,
+                adapter_digest: None,
             }),
         }
     } else {

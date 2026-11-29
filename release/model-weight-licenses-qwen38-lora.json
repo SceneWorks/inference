@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "kind": "model-weight-licenses",
+  "families": [
+    {
+      "id": "apache-2-0",
+      "spdx_id": "Apache-2.0",
+      "name": "Apache License 2.0",
+      "text_url": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "terms": [
+        {
+          "term": "attribution_required"
+        },
+        {
+          "term": "notice_file_required"
+        },
+        {
+          "term": "downstream_license_copy",
+          "family": "apache-2-0"
+        }
+      ]
+    }
+  ],
+  "components": [
+    {
+      "component": "pi_qwen38_27b_adapter",
+      "source_url": "https://huggingface.co/harness-hub/Qwen3.8-27B-pi-adapted",
+      "gated": false,
+      "declared": "apache-2.0",
+      "family": "apache-2-0",
+      "attribution": "Qwen3.8-27B-pi-adapted © harness-hub — licensed under Apache-2.0",
+      "retrieved": "2026-11-28"
+    },
+    {
+      "component": "qwen3_8_27b",
+      "source_url": "https://huggingface.co/Qwen/Qwen3.8-27B",
+      "gated": false,
+      "declared": "apache-2.0",
+      "family": "apache-2-0",
+      "attribution": "Qwen3.8-27B © Qwen Team, Alibaba Group — licensed under Apache-2.0",
+      "retrieved": "2026-11-28"
+    }
+  ],
+  "providers": [
+    {
+      "provider_id": "qwen38_pi_lora_fixture",
+      "components": [
+        "pi_qwen38_27b_adapter",
+        "qwen3_8_27b"
+      ],
+      "terms": [
+        {
+          "term": "attribution_required"
+        },
+        {
+          "term": "downstream_license_copy",
+          "family": "apache-2-0"
+        },
+        {
+          "term": "notice_file_required"
+        }
+      ]
+    }
+  ]
+}

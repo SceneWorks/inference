@@ -47,6 +47,7 @@ use crate::primitives::projection::{Projection, ProjectionFormat, QuantSpec, Wei
 use crate::primitives::quant::is_ggml_block_tensor;
 use crate::primitives::rope::{rms_norm_rope, Rope};
 use crate::primitives::{KvCache, PrismRegistry, Weights};
+use core_llm::adapter::{QwenLoraProjection, ValidatedLlmAdapter};
 use core_llm::sensenova_loop::SenseNovaLoop;
 
 /// Whether a dense [`Qwen35Model`] / [`Qwen35Mtp`] load stores the checkpoint tensor `key` in a
@@ -2792,6 +2793,43 @@ impl Qwen35Mtp {
     }
 }
 
+macro_rules! qwen_projection_slot {
+    ($layer:expr, $layer_idx:expr, $projection:expr $(, $mut_kw:tt)?) => {
+        match (&$($mut_kw)? $layer.mixer, &$($mut_kw)? $layer.ffn, $projection) {
+            (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnQProj) => Ok(&$($mut_kw)? a.q_proj),
+            (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnKProj) => Ok(&$($mut_kw)? a.k_proj),
+            (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnVProj) => Ok(&$($mut_kw)? a.v_proj),
+            (Mixer::Attn(a), _, QwenLoraProjection::SelfAttnOProj) => Ok(&$($mut_kw)? a.o_proj),
+            (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjQkv) => {
+                Ok(&$($mut_kw)? d.in_proj_qkv)
+            }
+            (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjZ) => {
+                Ok(&$($mut_kw)? d.in_proj_z)
+            }
+            (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjA) => {
+                Ok(&$($mut_kw)? d.in_proj_a)
+            }
+            (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnInProjB) => {
+                Ok(&$($mut_kw)? d.in_proj_b)
+            }
+            (Mixer::Delta(d), _, QwenLoraProjection::LinearAttnOutProj) => {
+                Ok(&$($mut_kw)? d.out_proj)
+            }
+            (_, Ffn::Dense(m), QwenLoraProjection::MlpGateProj) => Ok(&$($mut_kw)? m.gate),
+            (_, Ffn::Dense(m), QwenLoraProjection::MlpUpProj) => Ok(&$($mut_kw)? m.up),
+            (_, Ffn::Dense(m), QwenLoraProjection::MlpDownProj) => Ok(&$($mut_kw)? m.down),
+            (_, Ffn::Moe(_), _) => Err(Error::Unsupported(
+                "LoRA adapter cannot target sparse MoE layers".into(),
+            )),
+            (Mixer::Attn(_), _, proj) | (Mixer::Delta(_), _, proj) => Err(Error::Config(format!(
+                "LoRA adapter layer {} mixer type does not match projection `{}`",
+                $layer_idx,
+                proj.peft_suffix()
+            ))),
+        }
+    };
+}
+
 impl Qwen35Model {
     /// The parsed config.
     pub fn config(&self) -> &Qwen35Config {
@@ -2913,6 +2951,127 @@ impl Qwen35Model {
     /// The compute dtype (bf16 on GPU, f32 on CPU).
     pub fn compute_dtype(&self) -> DType {
         self.dtype
+    }
+
+    /// Look up one projection slot inside this decoder (`layer`, `projection`) without mutating
+    /// base or adapter state, for inspection or per-projection verification.
+    pub fn lora_projection(
+        &self,
+        layer_idx: usize,
+        projection: QwenLoraProjection,
+    ) -> Option<&Projection> {
+        let layer = self.layers.get(layer_idx)?;
+        qwen_projection_slot!(layer, layer_idx, projection).ok()
+    }
+
+    /// Apply every validated PEFT LoRA projection in `validated` onto this dense Qwen3.5/3.8
+    /// decoder via the shared [`Projection::with_lora`] / [`AdaptLinear`](crate::candle_layers::AdaptLinear)
+    /// seam without mutating base weights, pre-transposing factors contiguously on `&self.device`
+    /// in their native compute precision (never downcasting `F32` factors to `BF16`).
+    pub fn apply_qwen_lora_adapter(
+        &mut self,
+        validated: &ValidatedLlmAdapter,
+        adapter_weights: &Weights,
+    ) -> Result<()> {
+        if self.prism
+            || self.quantized
+            || self.cfg.moe.is_some()
+            || self.cfg.sensenova_loop.is_some()
+        {
+            return Err(Error::Unsupported(
+                "LoRA adapter requires a dense unquantized Qwen3.5/3.8 decoder".into(),
+            ));
+        }
+        if validated.projections.is_empty() {
+            return Err(Error::Config(
+                "LoRA adapter resolved zero target projections".into(),
+            ));
+        }
+        if self.layers.len() != validated.geometry.num_hidden_layers {
+            return Err(Error::Config(format!(
+                "LoRA adapter geometry mismatch: model has {} layers, validated adapter expects {}",
+                self.layers.len(),
+                validated.geometry.num_hidden_layers
+            )));
+        }
+        let mut applied_count = 0usize;
+        let num_layers = self.layers.len();
+        for item in &validated.projections {
+            let layer = self.layers.get_mut(item.layer).ok_or_else(|| {
+                Error::Config(format!(
+                    "LoRA adapter references layer {} out of {num_layers} layers",
+                    item.layer,
+                ))
+            })?;
+            let proj_slot: &mut Projection =
+                qwen_projection_slot!(layer, item.layer, item.projection, mut)?;
+            if matches!(proj_slot, Projection::Adapted(_)) {
+                return Err(Error::Config(format!(
+                    "LoRA adapter targets layer {} `{}` more than once",
+                    item.layer,
+                    item.projection.peft_suffix()
+                )));
+            }
+            if !matches!(proj_slot, Projection::Dense(_)) {
+                return Err(Error::Unsupported(format!(
+                    "LoRA adapter layer {} `{}` base projection is not dense ({:?})",
+                    item.layer,
+                    item.projection.peft_suffix(),
+                    proj_slot.kind()
+                )));
+            }
+            let actual_dims = proj_slot.dims();
+            let expected_dims = (item.out_features, item.in_features);
+            if actual_dims != expected_dims {
+                return Err(Error::Config(format!(
+                    "LoRA adapter layer {} `{}` base dims {:?} differ from validated {:?}",
+                    item.layer,
+                    item.projection.peft_suffix(),
+                    actual_dims,
+                    expected_dims
+                )));
+            }
+            let raw_a = adapter_weights.require(&item.lora_a_key)?;
+            let raw_b = adapter_weights.require(&item.lora_b_key)?;
+            let a_dims = raw_a.dims2()?;
+            let b_dims = raw_b.dims2()?;
+            let rank = item.rank as usize;
+            if a_dims != (rank, item.in_features) || b_dims != (item.out_features, rank) {
+                return Err(Error::Config(format!(
+                    "LoRA adapter factor shapes for layer {} `{}`: expected A [{}, {}] B [{}, {}], got A {a_dims:?} B {b_dims:?}",
+                    item.layer,
+                    item.projection.peft_suffix(),
+                    rank,
+                    item.in_features,
+                    item.out_features,
+                    rank,
+                )));
+            }
+            let factor_dtype = crate::candle_layers::adapt::effective_lora_dtype(
+                self.dtype,
+                raw_a.dtype(),
+                raw_b.dtype(),
+            );
+            let a_t = raw_a
+                .t()?
+                .to_device(&self.device)?
+                .to_dtype(factor_dtype)?
+                .contiguous()?;
+            let b_t = raw_b
+                .t()?
+                .to_device(&self.device)?
+                .to_dtype(factor_dtype)?
+                .contiguous()?;
+            *proj_slot = proj_slot.with_lora(a_t, b_t, item.scale, self.dtype)?;
+            applied_count += 1;
+        }
+        if applied_count != validated.projections.len() {
+            return Err(Error::Config(format!(
+                "LoRA adapter application mismatch: applied {applied_count} of {} validated projections",
+                validated.projections.len()
+            )));
+        }
+        Ok(())
     }
 
     /// A fresh per-layer cache (linear vs full-attn slot per the schedule) for the reference and MTP

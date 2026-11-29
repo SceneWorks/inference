@@ -114,6 +114,12 @@ pub trait TextLlm {
         None
     }
 
+    /// Validated external PEFT LoRA adapter identity currently bound to this loaded provider, or
+    /// `None` for unadapted base execution (SW-F382).
+    fn adapter_identity(&self) -> Option<&crate::adapter::AdapterIdentity> {
+        None
+    }
+
     /// Fence this provider's OWN asynchronous execution before a caller releases
     /// its model/cache owner. Success means the work completed, NOT that dropping
     /// a borrowed handle evicts any weights or that memory was reclaimed.

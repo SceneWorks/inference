@@ -27,6 +27,7 @@ struct Observations {
     image_schedules: Vec<Value>,
     document_draws: Vec<ExecutionDraw>,
     image_schemes: Vec<String>,
+    adapter_digest: Option<String>,
 }
 thread_local! {
     static ATTEMPTS: RefCell<Vec<Observations>> = const { RefCell::new(Vec::new()) };
@@ -65,6 +66,19 @@ impl TokenExecutionScope {
                 .find(|frame| frame.id == self.0)
                 .expect("owned scope");
             frame.numeric_policy = Some(policy);
+        });
+    }
+
+    /// Record the canonical SHA-256 adapter identity digest when an external adapter is loaded.
+    pub fn observe_adapter_digest(&self, adapter_digest: impl Into<String>) {
+        let digest = adapter_digest.into();
+        ATTEMPTS.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            let frame = stack
+                .iter_mut()
+                .find(|frame| frame.id == self.0)
+                .expect("owned scope");
+            frame.adapter_digest = Some(digest);
         });
     }
 
@@ -130,6 +144,7 @@ impl TokenExecutionScope {
                 geometry:ExecutionFact::resolved(output_policy.clone()),
                 quality_policy:ExecutionFact::resolved(json!({"decode":observed.decodes,"execution_policies":observed.policies,"loaded_numeric_policy":numeric_policy})),
                 output_policy:ExecutionFact::resolved(output_policy), provider_choices:Default::default(),output_units:1,
+                adapter_digest: observed.adapter_digest.clone(),
             }) }
         })
     }
@@ -184,6 +199,7 @@ impl TokenExecutionScope {
                 quality_policy: ExecutionFact::resolved(json!({"decode":format!("{decode:?}"), "kv_cache":kv,"loaded_numeric_policy":numeric_policy})),
                 output_policy: ExecutionFact::resolved(json!({"decoder_policies":observed.policies,"completed":output})),
                 provider_choices: Default::default(), output_units:1,
+                adapter_digest: observed.adapter_digest.clone(),
             }) }
         })
     }
@@ -488,6 +504,19 @@ mod tests {
             ExecutionReplaySupport::NonDeterministic { reason }
                 if reason.contains("Bitwise replay has not been attested")
         ));
+        assert_eq!(identity.adapter_digest, None);
+    }
+
+    #[test]
+    fn observed_adapter_digest_is_bound_into_execution_identity() {
+        let digest = "sha256:949cb0b283e1810ff0b3f50a9f1e50d1b96ce414ea1eb94df9f973cc330d5dea";
+        let scope = fixture_scope();
+        scope.observe_adapter_digest(digest);
+        observe(123);
+        let completed = scope.finish_text(output(), &descriptor()).unwrap();
+        let resolved = completed.execution.resolved().unwrap();
+        resolved.validate("native-test", "candle", 1).unwrap();
+        assert_eq!(resolved.adapter_digest.as_deref(), Some(digest));
     }
     #[test]
     fn cancellation_retry_and_missing_sampler_never_reuse_success() {

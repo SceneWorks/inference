@@ -285,6 +285,7 @@ fn indexed_part(
             IndexedExperts::nvfp4(&weights)
         }
         Some(Projection::Checkpoint(_, kind)) => return Ok(Err(kind.label())),
+        Some(Projection::Adapted(_)) => return Ok(Err("adapted")),
         Some(Projection::Prism(_)) => return Ok(Err("prism")),
         // A dense projection in a per-expert bank: a biased or mixed bank (an all-dense, bias-free
         // bank is stacked instead).

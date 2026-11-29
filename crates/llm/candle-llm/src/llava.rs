@@ -463,6 +463,11 @@ impl LlavaProvider {
     /// `spec.quantize` (or the snapshot's persisted `quantization` block) quantizes the language
     /// decoder's projections; the vision tower and projector stay dense.
     pub fn load(spec: &LoadSpec) -> CoreResult<Self> {
+        if spec.adapter.is_some() {
+            return Err(CoreError::Unsupported(
+                "candle-llava does not support LoRA adapters (`LoadSpec::adapter`)".into(),
+            ));
+        }
         let requested = requested_quantization(spec)?;
         let dir = Path::new(&spec.source);
         let device = select_eager_device().map_err(to_core)?;
@@ -740,6 +745,7 @@ pub fn descriptor() -> TextLlmDescriptor {
             supported_constraints: Vec::new(),
             tree_verify: None,
             prefix_checkpoints: None,
+            supports_lora_adapter: false,
         },
     }
 }

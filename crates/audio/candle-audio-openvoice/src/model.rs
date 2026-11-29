@@ -217,6 +217,7 @@ fn completed_identity(facts: OpenVoiceObserved, tracks: &[AudioTrack]) -> Execut
             output_policy: ExecutionFact::resolved(json!({"tracks":outputs})),
             provider_choices,
             output_units: tracks.len(),
+            adapter_digest: None,
         }),
     }
 }

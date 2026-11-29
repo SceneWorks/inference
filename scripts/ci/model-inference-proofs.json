@@ -304461,5 +304461,382 @@
       "source_identity": "crates/layers/candle-layers/src/op_mode.rs::op_mode::tests::composable_mode_differentiates_learned_adaln_and_adapt_linear",
       "requirements": []
     }
+  },
+  {
+    "package": "candle-layers",
+    "target": "candle_layers",
+    "target_kind": "lib",
+    "fqn": "adapt::tests::f32_lora_preserving_precision_over_bf16_external_base_matches_peft_f32",
+    "source": "crates/layers/candle-layers/src/adapt.rs",
+    "cargo_target_metadata": {
+      "name": "candle_layers",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "CPU synthetic F32-preserving PEFT LoRA over BF16 external base and F16 dense AdaptLinear fixture; crates/layers/candle-layers/src/adapt.rs::adapt::tests::f32_lora_preserving_precision_over_bf16_external_base_matches_peft_f32",
+    "configuration_source": "crates/layers/candle-layers/src/adapt.rs::adapt::tests::f32_lora_preserving_precision_over_bf16_external_base_matches_peft_f32",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/layers/candle-layers/src/adapt.rs::adapt::tests::f32_lora_preserving_precision_over_bf16_external_base_matches_peft_f32/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/layers/candle-layers/src/adapt.rs::adapt::tests::f32_lora_preserving_precision_over_bf16_external_base_matches_peft_f32",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "qwen38_lora",
+    "target_kind": "test",
+    "fqn": "qwen38_lora_micro_peft_parity_candle",
+    "source": "crates/llm/candle-llm/tests/qwen38_lora.rs",
+    "cargo_target_metadata": {
+      "name": "qwen38_lora",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/tests/qwen38_lora.rs::qwen38_lora_micro_peft_parity_candle; source-defined 2-layer Qwen3.5/3.8 hybrid micro reference (`release/qwen38-lora-micro-reference.json`) covering all 12 QwenLoraProjection targets, PEFT/rslora equivalence, LlamaProvider prefix isolation, eviction/reload, memory refusal, and cancellation",
+    "configuration_source": "crates/llm/candle-llm/tests/qwen38_lora.rs::qwen38_lora_micro_peft_parity_candle",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary across AdaptLinear, Projection, Qwen35Model, and LlamaProvider execution on CPU or CUDA",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [
+      "CANDLE_LLM_DEVICE"
+    ],
+    "default_configuration": "source-fixed-candle-cpu",
+    "configurations": {
+      "source-fixed-candle-cpu": {
+        "source_identity": "crates/llm/candle-llm/tests/qwen38_lora.rs::qwen38_lora_micro_peft_parity_candle/source-fixed-candle-cpu",
+        "environment": {
+          "CANDLE_LLM_DEVICE": null
+        },
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "Entire selected source test body including all 12 LoRA projection targets, full 2-layer decoder PEFT/rsLoRA logit parity, prefix/cache isolation, eviction/reload, memory refusal, and cancellation.",
+        "required_work": [
+          "Entire selected source test body including all 12 LoRA projection targets, full 2-layer decoder PEFT/rsLoRA logit parity, prefix/cache isolation, eviction/reload, memory refusal, and cancellation."
+        ]
+      },
+      "source-fixed-candle-cuda": {
+        "source_identity": "crates/llm/candle-llm/tests/qwen38_lora.rs::qwen38_lora_micro_peft_parity_candle/source-fixed-candle-cuda",
+        "environment": {
+          "CANDLE_LLM_DEVICE": null
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "Entire selected source test body on CUDA including CUDA graph capture/replay verification, all 12 LoRA projection targets, full 2-layer decoder PEFT/rsLoRA parity, prefix/cache isolation, eviction/reload, memory refusal, and cancellation.",
+        "required_work": [
+          "Entire selected source test body on CUDA including CUDA graph capture/replay verification, all 12 LoRA projection targets, full 2-layer decoder PEFT/rsLoRA parity, prefix/cache isolation, eviction/reload, memory refusal, and cancellation."
+        ]
+      }
+    },
+    "configuration_kind": "source-controls",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/tests/qwen38_lora.rs::qwen38_lora_micro_peft_parity_candle",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "qwen38_lora",
+    "target_kind": "test",
+    "fqn": "qwen38_27b_pi_lora_qualification_candle_cuda",
+    "source": "crates/llm/candle-llm/tests/qwen38_lora.rs",
+    "cargo_target_metadata": {
+      "name": "qwen38_lora",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": null,
+    "expected_devices": [],
+    "cargo_features": [],
+    "fixture_identity": "product-pinned Hub snapshots staged into the runner Hub cache and bound by path: base Qwen/Qwen3.8-27B@1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0 (BONSAI_QWEN38_SNAPSHOT) and Pi compatibility LoRA harness-hub/Qwen3.8-27B-pi-adapted@e2cfb6e6300c344aa9d5dca5201fd0a90ec114d7 (PI_QWEN38_27B_ADAPTER_SNAPSHOT); verifies contract validation, F32 PEFT parity/merged-weight check, capabilities, reasoning efforts, tool calling, constrained JSON, vision conditioning, prefix reuse, eviction/reload parity, CUDA graph replay, memory refusal, and cancellation",
+    "configuration_source": "crates/llm/candle-llm/tests/qwen38_lora.rs::qwen38_27b_pi_lora_qualification_candle_cuda",
+    "required_environment": [
+      "BONSAI_QWEN38_SNAPSHOT",
+      "PI_QWEN38_27B_ADAPTER_SNAPSHOT"
+    ],
+    "optional_environment": [
+      "QWEN38_LORA_RECEIPT_OUT",
+      "QWEN38_LORA_REFERENCE_JSON"
+    ],
+    "device_witness": "Source-owned successful learned Tensor boundary on Candle CUDA with real Qwen3.8-27B and Pi compatibility LoRA weights",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [
+      "CANDLE_LLM_CUDA_STREAM",
+      "CANDLE_LLM_DEVICE"
+    ],
+    "default_configuration": null,
+    "configurations": {
+      "source-fixed-candle-cuda": {
+        "source_identity": "crates/llm/candle-llm/tests/qwen38_lora.rs::qwen38_27b_pi_lora_qualification_candle_cuda/source-fixed-candle-cuda",
+        "environment": {
+          "CANDLE_LLM_CUDA_STREAM": "own",
+          "CANDLE_LLM_DEVICE": null
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "Entire selected source test body including base Qwen3.8-27B load/prompts, Pi LoRA load/prompts, F32 PEFT parity/merged-weight checks, optional frozen reference comparison, capabilities preservation, divergence assertion, reasoning efforts, tool calling, constrained JSON, vision conditioning, prefix reuse, eviction/reload parity, CUDA graph capture/replay check, memory refusal, and cancellation.",
+        "required_work": [
+          "Entire selected source test body including base Qwen3.8-27B load/prompts, Pi LoRA load/prompts, F32 PEFT parity/merged-weight checks, optional frozen reference comparison, capabilities preservation, divergence assertion, reasoning efforts, tool calling, constrained JSON, vision conditioning, prefix reuse, eviction/reload parity, CUDA graph capture/replay check, memory refusal, and cancellation."
+        ]
+      }
+    },
+    "configuration_kind": "source-controls",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/candle-llm/tests/qwen38_lora.rs::qwen38_27b_pi_lora_qualification_candle_cuda",
+      "requirements": [
+        {
+          "slot": "base-weights",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::primitives::Weights::from_dir"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "adapter-weights",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::primitives::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-configurations",
+          "role": "artifact-input",
+          "readers": [
+            "crates/llm/candle-llm/src/provider.rs::read_json::std::fs::read_to_string@267613"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "core-llm::tokenizer::Tokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "hub_snapshots": [
+      {
+        "environment": "BONSAI_QWEN38_SNAPSHOT",
+        "pin": "Qwen/Qwen3.8-27B@1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0"
+      },
+      {
+        "environment": "PI_QWEN38_27B_ADAPTER_SNAPSHOT",
+        "pin": "harness-hub/Qwen3.8-27B-pi-adapted@e2cfb6e6300c344aa9d5dca5201fd0a90ec114d7"
+      }
+    ]
+  },
+  {
+    "package": "mlx-llm",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "qwen38_lora::qwen38_lora_micro_peft_parity_mlx",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Deterministic 2-layer hybrid Qwen3.8 micro reference (release/qwen38-lora-micro-reference.json) and frozen PEFT tolerances (release/qwen38-lora-fixture.json)",
+    "configuration_source": "crates/llm/mlx-llm/tests/qwen38_lora.rs::qwen38_lora::qwen38_lora_micro_peft_parity_mlx",
+    "output_contract": "Original micro F32/BF16 parity asserts, base vs adapter cache/weight isolation, memory refusal, cancellation, late static actual-FQN BODY, and runtime-stream device witness.",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/llm/mlx-llm/tests/qwen38_lora.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/tests/qwen38_lora.rs::qwen38_lora::qwen38_lora_micro_peft_parity_mlx",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-llm",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "qwen38_lora::qwen38_27b_pi_lora_qualification_mlx",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Product-pinned dense Qwen/Qwen3.8-27B@1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0 base snapshot (BONSAI_QWEN38_SNAPSHOT) and Pi compatibility PEFT LoRA harness-hub/Qwen3.8-27B-pi-adapted@e2cfb6e6300c344aa9d5dca5201fd0a90ec114d7 (PI_QWEN38_27B_ADAPTER_SNAPSHOT) with optional external reference JSON (QWEN38_LORA_REFERENCE_JSON), optional receipt file (QWEN38_LORA_RECEIPT_OUT), and frozen tolerances in release/qwen38-lora-fixture.json; verifies contract validation, F32 factor retention and live projection PEFT/merged-weight parity, capabilities, reasoning efforts, tool calling + Role::Tool continuation, constrained JSON + JsonSchema, 256x256 vision conditioning, prefix-cache reuse, eviction/reload parity, load-time and request-time memory refusal + recovery, and pre/mid-stream cancellation + recovery",
+    "configuration_source": "crates/llm/mlx-llm/tests/qwen38_lora.rs::qwen38_lora::qwen38_27b_pi_lora_qualification_mlx",
+    "output_contract": "Pinned 27B base vs Pi LoRA identity, F32 factor retention and live projection PEFT/merged-weight parity, non-vacuous capability preservation (reasoning efforts, tool calling + Role::Tool continuation, Constraint::Json + JsonSchema, 256x256 vision), prompt-suite divergence + step-0 SHA-256/top-32 logits, strict optional external PEFT reference parity, prefix-cache hit + eviction/reload parity, load-time and request-time memory refusal + recovery, pre/mid-stream cancellation + recovery, schema_version 2 receipt JSON (stdout + optional file), late static actual-FQN BODY, and runtime-stream device witness.",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/llm/mlx-llm/tests/qwen38_lora.rs",
+    "required_environment": [
+      "BONSAI_QWEN38_SNAPSHOT",
+      "PI_QWEN38_27B_ADAPTER_SNAPSHOT"
+    ],
+    "optional_environment": [
+      "QWEN38_LORA_REFERENCE_JSON",
+      "QWEN38_LORA_RECEIPT_OUT"
+    ],
+    "external_asset_environment": [
+      "BONSAI_QWEN38_SNAPSHOT",
+      "PI_QWEN38_27B_ADAPTER_SNAPSHOT"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "BONSAI_QWEN38_SNAPSHOT",
+        "pin": "Qwen/Qwen3.8-27B@1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0"
+      },
+      {
+        "environment": "PI_QWEN38_27B_ADAPTER_SNAPSHOT",
+        "pin": "harness-hub/Qwen3.8-27B-pi-adapted@e2cfb6e6300c344aa9d5dca5201fd0a90ec114d7"
+      }
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/mlx-llm/tests/qwen38_lora.rs::qwen38_lora::qwen38_27b_pi_lora_qualification_mlx",
+      "requirements": [
+        {
+          "slot": "base-model-weight-collections",
+          "role": "model-weights",
+          "readers": [
+            "mlx-llm::primitives::Weights::from_dir"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "adapter-model-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-llm::primitives::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-configurations",
+          "role": "artifact-input",
+          "readers": [
+            "crates/llm/mlx-llm/src/provider.rs::read_config_value::std::fs::read_to_string@232605"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "core-llm::tokenizer::Tokenizer::from_file",
+            "crates/llm/mlx-llm/src/provider.rs::load_admitted::Tokenizer::from_file@87862"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
   }
 ]

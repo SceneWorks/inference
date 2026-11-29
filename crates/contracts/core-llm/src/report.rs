@@ -503,6 +503,9 @@ pub struct LoadReport {
     /// epic sc-24432 story sc-24436): resident, or refused with the reason named. `None` when no
     /// draft was named.
     pub draft: Option<DraftReport>,
+    /// Validated external PEFT LoRA adapter identity bound to this loaded model (SW-F382). `None`
+    /// for an unadapted base load.
+    pub adapter: Option<crate::adapter::AdapterIdentity>,
 }
 
 impl LoadReport {

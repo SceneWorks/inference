@@ -55,6 +55,7 @@ fn stub_caps() -> TextLlmCapabilities {
         supported_constraints: Vec::new(),
         tree_verify: None,
         prefix_checkpoints: None,
+        supports_lora_adapter: false,
     }
 }
 
