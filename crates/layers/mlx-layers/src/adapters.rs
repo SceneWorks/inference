@@ -798,10 +798,26 @@ pub struct AdaptableLinear {
     /// Active multi-pass index (e.g. distilled stage pass), consultable via `&self` when
     /// callers invoke [`Self::forward`] after [`Self::set_active_pass`] / [`Self::set_lora_pass`].
     active_pass: std::cell::Cell<usize>,
-    /// `true` only for a **training** adapter stack (installed via
-    /// [`set_training_adapters`](Self::set_training_adapters)), which opts OUT of both sc-15265
-    /// rules in `apply_adapters` — see that method's doc for why.
+    /// The stack is flagged so `apply_adapters` leaves the trainer's
+    /// numerics **exactly as they shipped** — no scale-0 skip, no narrowing cast (sc-15265). Both
+    /// the traced `loss_fn` install (`train::lora::install_training_lora_as` /
+    /// `install_training_lokr`) and every family's gradient-checkpoint recompute go through this
+    /// method, so the train/recompute consistency invariant is preserved by construction.
     training_residual: bool,
+    /// When true (`push_peft_lora`), cast `x` to each LoRA adapter `A`'s dtype before running the
+    /// low-rank residual, matching HuggingFace PEFT `LoraLayer.forward`.
+    peft_input_cast: bool,
+}
+
+impl std::fmt::Debug for AdaptableLinear {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdaptableLinear")
+            .field("base_shape", &self.base_shape())
+            .field("quantized", &self.is_quantized())
+            .field("adapter_count", &self.adapters.len())
+            .field("peft_input_cast", &self.peft_input_cast)
+            .finish()
+    }
 }
 
 impl From<Array> for AdaptableLinear {
@@ -819,6 +835,7 @@ impl AdaptableLinear {
             pass_scales: Vec::new(),
             active_pass: std::cell::Cell::new(0),
             training_residual: false,
+            peft_input_cast: false,
         }
     }
 
@@ -913,6 +930,13 @@ impl AdaptableLinear {
         self.pass_scales.push(None);
     }
 
+    /// Stack a PEFT LoRA residual (`a = Aᵀ [in, rank]`, `b = Bᵀ [rank, out]`, `scale`) and cast
+    /// forward inputs to each `A` factor's dtype, matching HuggingFace PEFT `LoraLayer.forward`.
+    pub fn push_peft_lora(&mut self, a: Array, b: Array, scale: f32) {
+        self.peft_input_cast = true;
+        self.push(Adapter::Lora { a, b, scale });
+    }
+
     /// Stack an adapter with an explicit per-pass scale schedule (`SW-6956`, `PIPE-14`).
     /// During forward, the active pass index (from [`ScaleContext::pass`] or [`Self::active_pass`])
     /// clamps into `pass_scales` to select that pass's effective base scale.
@@ -942,6 +966,7 @@ impl AdaptableLinear {
         self.phase_bindings.clear();
         self.active_pass.set(0);
         self.training_residual = false;
+        self.peft_input_cast = false;
     }
 
     /// Clear all installed adapters and reset pass state back to the bare frozen base.
@@ -951,6 +976,7 @@ impl AdaptableLinear {
         self.pass_scales.clear();
         self.active_pass.set(0);
         self.training_residual = false;
+        self.peft_input_cast = false;
     }
 
     /// Select the active multi-pass index (e.g. distilled stage pass) when no explicit
@@ -1012,6 +1038,7 @@ impl AdaptableLinear {
         self.phase_bindings.clear();
         self.active_pass.set(0);
         self.training_residual = true;
+        self.peft_input_cast = false;
     }
 
     pub fn adapters(&self) -> &[Adapter] {
@@ -1574,7 +1601,15 @@ impl AdaptableLinear {
         if scale == 0.0 {
             return Ok(out);
         }
-        let residual = adapter.residual_with_scale(x, scale)?;
+        let casted;
+        let adapter_x = match (self.peft_input_cast, adapter) {
+            (true, Adapter::Lora { a, .. }) if x.dtype() != a.dtype() => {
+                casted = x.as_dtype(a.dtype())?;
+                &casted
+            }
+            _ => x,
+        };
+        let residual = adapter.residual_with_scale(adapter_x, scale)?;
         let residual = if residual.dtype() == out.dtype() {
             residual
         } else {

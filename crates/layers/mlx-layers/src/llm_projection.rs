@@ -571,6 +571,8 @@ pub enum Projection {
     Prism(PrismLinear),
     /// Original signed codes, F32 row scales and shared rotation.
     Native(crate::NativeProjection),
+    /// Base linear projection wrapped with runtime additive adapters (PEFT LoRA, etc.).
+    Adapted(Box<AdaptableLinear>),
 }
 
 impl Projection {
@@ -584,9 +586,11 @@ impl Projection {
             Self::Quantized(q) if q.bias.is_none() && q.scales.ndim() == 2 => {
                 Ok([q.scales.shape()[0], q.scales.shape()[1] * q.group_size])
             }
-            _ => Err(Error::Unsupported(
-                "expert projection has unsupported layout or additive bias".into(),
-            )),
+            Self::Adapted(_) | Self::Prism(_) | Self::Dense { .. } | Self::Quantized(_) => {
+                Err(Error::Unsupported(
+                    "expert projection has unsupported layout or additive bias".into(),
+                ))
+            }
         }
     }
 
@@ -752,9 +756,98 @@ impl Projection {
             }
             Projection::Quantized(q) => Ok(q.to_adaptable_linear()),
             Projection::Native(p) => Ok(AdaptableLinear::from_native(p.clone())),
+            Projection::Adapted(a) => Ok((**a).clone()),
             Projection::Prism(_) => Err(Error::Unsupported(
                 "Prism projection cannot convert to an affine/dense AdaptableLinear".into(),
             )),
+        }
+    }
+
+    /// Install a PEFT LoRA adapter pair (`lora_a`: `[rank, in]`, `lora_b`: `[out, rank]`, `scale`)
+    /// onto a dense projection, matching HuggingFace PEFT forward arithmetic.
+    pub fn apply_peft_lora(&mut self, lora_a: Array, lora_b: Array, scale: f32) -> Result<()> {
+        if !scale.is_finite() {
+            return Err(Error::Config(format!(
+                "PEFT LoRA scale must be finite, got {scale}"
+            )));
+        }
+        let a_shape = lora_a.shape();
+        let b_shape = lora_b.shape();
+        if a_shape.len() != 2 || b_shape.len() != 2 {
+            return Err(Error::Config(format!(
+                "PEFT LoRA tensors must be rank-2 matrices, got lora_A={a_shape:?} lora_B={b_shape:?}"
+            )));
+        }
+        let rank = a_shape[0];
+        let in_features = a_shape[1];
+        let out_features = b_shape[0];
+        if rank <= 0 || b_shape[1] != rank {
+            return Err(Error::Config(format!(
+                "PEFT LoRA rank mismatch between lora_A={a_shape:?} and lora_B={b_shape:?}"
+            )));
+        }
+        if lora_a.dtype() != lora_b.dtype()
+            || !matches!(
+                lora_a.dtype(),
+                Dtype::Float16 | Dtype::Bfloat16 | Dtype::Float32
+            )
+        {
+            return Err(Error::Config(format!(
+                "PEFT LoRA tensors must share a supported float dtype, got {:?} and {:?}",
+                lora_a.dtype(),
+                lora_b.dtype()
+            )));
+        }
+        let base_shape = match self {
+            Projection::Dense { weight, .. } => weight.shape().to_vec(),
+            Projection::Adapted(a) if !a.is_quantized() => a.base_shape(),
+            Projection::Quantized(_)
+            | Projection::Prism(_)
+            | Projection::Native(_)
+            | Projection::Adapted(_) => {
+                return Err(Error::Unsupported(
+                    "PEFT LoRA adapter requires a dense unquantized base projection".into(),
+                ))
+            }
+        };
+        if base_shape.as_slice() != [out_features, in_features] {
+            return Err(Error::Config(format!(
+                "PEFT LoRA shape mismatch: lora_A={a_shape:?} lora_B={b_shape:?} cannot adapt base projection {base_shape:?}"
+            )));
+        }
+
+        let a_t = lora_a.t();
+        let b_t = lora_b.t();
+        match self {
+            Projection::Dense { .. } => {
+                let mut adapted = self.to_adaptable_linear()?;
+                adapted.push_peft_lora(a_t, b_t, scale);
+                *self = Projection::Adapted(Box::new(adapted));
+            }
+            Projection::Adapted(adapted) => {
+                adapted.push_peft_lora(a_t, b_t, scale);
+            }
+            _ => unreachable!("guarded above"),
+        }
+        Ok(())
+    }
+
+    /// Append any runtime adapter factor arrays held by this projection.
+    pub fn push_adapter_arrays(&self, out: &mut Vec<Array>) {
+        if let Projection::Adapted(adapted) = self {
+            for adapter in adapted.adapters() {
+                for arr in adapter.arrays() {
+                    out.push(arr.clone());
+                }
+            }
+        }
+    }
+
+    /// Number of runtime adapters attached to this projection (`0` for unadapted bases).
+    pub fn adapter_count(&self) -> usize {
+        match self {
+            Projection::Adapted(adapted) => adapted.adapters().len(),
+            _ => 0,
         }
     }
 
@@ -765,6 +858,7 @@ impl Projection {
             Projection::Quantized(q) => q.forward(x),
             Projection::Prism(p) => p.forward(x),
             Projection::Native(p) => Ok(p.forward(x)?),
+            Projection::Adapted(a) => Ok(a.forward(x)?),
         }
     }
 
@@ -774,9 +868,12 @@ impl Projection {
     pub fn forward_with_scales(
         &self,
         x: &Array,
-        _scales: Option<&ScaleContext<'_>>,
+        scales: Option<&ScaleContext<'_>>,
     ) -> Result<Array> {
-        self.forward(x)
+        match self {
+            Projection::Adapted(a) => Ok(a.forward_with_scales(x, scales)?),
+            _ => self.forward(x),
+        }
     }
 
     /// The weight rows for `ids` (any integer shape `[..]`) as dense `[.., in]` in the stored
@@ -804,6 +901,11 @@ impl Projection {
                     "a Prism projection has no dense rows to gather".into(),
                 ))
             }
+            Projection::Adapted(_) => {
+                return Err(Error::Unsupported(
+                    "an adapted projection has no standalone base rows to gather".into(),
+                ))
+            }
         };
         let width = *rows.shape().last().unwrap_or(&0);
         let mut out = shape;
@@ -813,10 +915,11 @@ impl Projection {
 
     /// Whether this projection is quantized.
     pub fn is_quantized(&self) -> bool {
-        matches!(
-            self,
-            Projection::Quantized(_) | Projection::Prism(_) | Projection::Native(_)
-        )
+        match self {
+            Projection::Quantized(_) | Projection::Prism(_) | Projection::Native(_) => true,
+            Projection::Adapted(a) => a.is_quantized(),
+            Projection::Dense { .. } => false,
+        }
     }
 
     /// Elements a forward materializes when its activations are **wider** than this projection's
@@ -829,6 +932,19 @@ impl Projection {
         match self {
             Projection::Dense { weight, bias: b } => n(weight) + bias(b),
             Projection::Quantized(q) => n(&q.scales) + n(&q.biases) + bias(&q.bias),
+            Projection::Adapted(a) => {
+                let base = match &a.base {
+                    crate::adapters::LinearBase::Dense(l) => {
+                        n(&l.weight.value) + bias(&l.bias.value)
+                    }
+                    crate::adapters::LinearBase::Quantized(q) => {
+                        n(&q.scales.value) + n(&q.biases.value) + bias(&q.inner.bias.value)
+                    }
+                    _ => 0,
+                };
+                let adapters: u64 = a.adapters().iter().flat_map(|ad| ad.arrays()).map(n).sum();
+                base + adapters
+            }
             Projection::Prism(_) | Projection::Native(_) => 0,
         }
     }
@@ -846,6 +962,16 @@ impl Projection {
             }
             Projection::Prism(p) => p.push_arrays(out),
             Projection::Native(p) => p.push_arrays(out),
+            Projection::Adapted(a) => {
+                for arr in a.base_arrays() {
+                    out.push(arr.clone());
+                }
+                for adapter in a.adapters() {
+                    for arr in adapter.arrays() {
+                        out.push(arr.clone());
+                    }
+                }
+            }
         }
     }
 }
@@ -959,5 +1085,91 @@ mod tests {
         assert!(matches!(canceled, crate::Error::Canceled));
         let back: Error = canceled.into();
         assert!(matches!(back, Error::Canceled));
+    }
+
+    #[test]
+    fn peft_lora_installation_validates_geometry_dtype_and_reports_arrays() {
+        let weight = Array::from_slice(&[1.0f32; 12], &[3, 4]);
+        let mut dense = Projection::Dense { weight, bias: None };
+
+        let good_a = Array::from_slice(&[0.5f32; 8], &[2, 4]);
+        let good_b = Array::from_slice(&[0.25f32; 6], &[3, 2]);
+        assert!(matches!(
+            dense.apply_peft_lora(good_a.clone(), good_b.clone(), f32::NAN),
+            Err(Error::Config(_))
+        ));
+        assert!(matches!(
+            dense.apply_peft_lora(good_a.clone(), good_b.clone(), f32::INFINITY),
+            Err(Error::Config(_))
+        ));
+
+        let bad_dim = Array::from_slice(&[1.0f32; 4], &[4]);
+        assert!(matches!(
+            dense.apply_peft_lora(bad_dim, good_b.clone(), 1.0),
+            Err(Error::Config(_))
+        ));
+        let bad_rank_b = Array::from_slice(&[1.0f32; 9], &[3, 3]);
+        assert!(matches!(
+            dense.apply_peft_lora(good_a.clone(), bad_rank_b, 1.0),
+            Err(Error::Config(_))
+        ));
+        let mismatch_dtype_b = good_b.as_dtype(Dtype::Bfloat16).unwrap();
+        assert!(matches!(
+            dense.apply_peft_lora(good_a.clone(), mismatch_dtype_b, 1.0),
+            Err(Error::Config(_))
+        ));
+        let int_a = Array::from_slice(&[1i32; 8], &[2, 4]);
+        let int_b = Array::from_slice(&[1i32; 6], &[3, 2]);
+        assert!(matches!(
+            dense.apply_peft_lora(int_a, int_b, 1.0),
+            Err(Error::Config(_))
+        ));
+        let bad_shape_a = Array::from_slice(&[0.5f32; 10], &[2, 5]);
+        assert!(matches!(
+            dense.apply_peft_lora(bad_shape_a, good_b.clone(), 1.0),
+            Err(Error::Config(_))
+        ));
+
+        let dense_promoted = dense.promoted_elements();
+        dense
+            .apply_peft_lora(good_a, good_b, 2.0)
+            .expect("install valid F32 LoRA on dense projection");
+        assert!(!dense.is_quantized());
+        assert_eq!(dense.adapter_count(), 1);
+        assert!(format!("{dense:?}").contains("Adapted"));
+        assert!(dense.promoted_elements() > dense_promoted);
+
+        let mut adapter_arrays = Vec::new();
+        dense.push_adapter_arrays(&mut adapter_arrays);
+        assert_eq!(adapter_arrays.len(), 2);
+        assert_eq!(adapter_arrays[0].shape(), &[4, 2]);
+        assert_eq!(adapter_arrays[1].shape(), &[2, 3]);
+
+        let mut all_arrays = Vec::new();
+        dense.push_arrays(&mut all_arrays);
+        assert_eq!(all_arrays.len(), 3);
+
+        let bf16_a = Array::from_slice(&[0.25f32; 4], &[1, 4])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let bf16_b = Array::from_slice(&[0.25f32; 3], &[3, 1])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        dense
+            .apply_peft_lora(bf16_a, bf16_b, 1.0)
+            .expect("stack second BF16 LoRA adapter");
+        assert_eq!(dense.adapter_count(), 2);
+        let ids = Array::from_slice(&[0i32], &[1]);
+        assert!(matches!(dense.rows(&ids), Err(Error::Unsupported(_))));
+
+        let q_weight = Array::from_slice(&[1.0f32; 64 * 2], &[2, 64]);
+        let mut q_proj =
+            Projection::Quantized(QuantizedLinear::quantize(&q_weight, 64, 4, None).unwrap());
+        let qa = Array::from_slice(&[0.1f32; 64], &[1, 64]);
+        let qb = Array::from_slice(&[0.1f32; 2], &[2, 1]);
+        assert!(matches!(
+            q_proj.apply_peft_lora(qa, qb, 1.0),
+            Err(Error::Unsupported(_))
+        ));
     }
 }

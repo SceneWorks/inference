@@ -323795,5 +323795,133 @@
       "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/vae.rs::vae::fused_norm_silu_pad_tests::cuda_ltx_blocks_fused_norm_silu_pad_equal_op_chain",
       "requirements": []
     }
+  },
+  {
+    "package": "mlx-llm",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "qwen38_lora::qwen38_lora_micro_peft_parity_mlx",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Deterministic 2-layer hybrid Qwen3.8 micro reference (release/qwen38-lora-micro-reference.json) and frozen PEFT tolerances (release/qwen38-lora-fixture.json)",
+    "configuration_source": "crates/llm/mlx-llm/tests/qwen38_lora.rs::qwen38_lora::qwen38_lora_micro_peft_parity_mlx",
+    "output_contract": "Original micro F32/BF16 parity asserts, base vs adapter cache/weight isolation, memory refusal, cancellation, late static actual-FQN BODY, and runtime-stream device witness.",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/llm/mlx-llm/tests/qwen38_lora.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/mlx-llm/tests/qwen38_lora.rs::qwen38_lora::qwen38_lora_micro_peft_parity_mlx",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-llm",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "qwen38_lora::qwen38_27b_pi_lora_qualification_mlx",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Product-pinned dense Qwen/Qwen3.8-27B base snapshot (BONSAI_QWEN38_SNAPSHOT) and PEFT Pi adapter snapshot (PI_QWEN38_27B_ADAPTER_SNAPSHOT) with optional external reference JSON (QWEN38_LORA_REFERENCE_JSON) and tolerances in release/qwen38-lora-fixture.json",
+    "configuration_source": "crates/llm/mlx-llm/tests/qwen38_lora.rs::qwen38_lora::qwen38_27b_pi_lora_qualification_mlx",
+    "output_contract": "Pinned 27B base vs Pi LoRA identity/capability preservation, prompt-suite divergence, optional external PEFT reference parity, prefix-cache reuse, memory refusal, cancellation, late static actual-FQN BODY, and runtime-stream device witness.",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/llm/mlx-llm/tests/qwen38_lora.rs",
+    "required_environment": [
+      "BONSAI_QWEN38_SNAPSHOT",
+      "PI_QWEN38_27B_ADAPTER_SNAPSHOT"
+    ],
+    "optional_environment": [
+      "QWEN38_LORA_REFERENCE_JSON",
+      "QWEN38_LORA_RECEIPT_OUT"
+    ],
+    "external_asset_environment": [
+      "BONSAI_QWEN38_SNAPSHOT",
+      "PI_QWEN38_27B_ADAPTER_SNAPSHOT"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "BONSAI_QWEN38_SNAPSHOT",
+        "pin": "Qwen/Qwen3.8-27B@1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0"
+      },
+      {
+        "environment": "PI_QWEN38_27B_ADAPTER_SNAPSHOT",
+        "pin": "harness-hub/Qwen3.8-27B-pi-adapted@e2cfb6e6300c344aa9d5dca5201fd0a90ec114d7"
+      }
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/mlx-llm/tests/qwen38_lora.rs::qwen38_lora::qwen38_27b_pi_lora_qualification_mlx",
+      "requirements": [
+        {
+          "slot": "base-model-weight-collections",
+          "role": "model-weights",
+          "readers": [
+            "mlx-llm::primitives::Weights::from_dir"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "adapter-model-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-llm::primitives::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-configurations",
+          "role": "artifact-input",
+          "readers": [
+            "crates/llm/mlx-llm/src/provider.rs::read_config_value::std::fs::read_to_string@232605"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "core-llm::tokenizer::Tokenizer::from_file",
+            "crates/llm/mlx-llm/src/provider.rs::load_admitted::Tokenizer::from_file@87862"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
   }
 ]
