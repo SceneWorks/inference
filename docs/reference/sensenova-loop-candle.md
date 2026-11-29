@@ -105,6 +105,14 @@ The explicit `sensenova_mtp_correctness_and_benchmark` proof compares identical
 greedy text and image requests with MTP off and at depths 1, 3 and 5, checks JSON
 and cancellation reentry, and prints `SENSENOVA_MTP_BENCH` rows from three warmed,
 alternating on/off pairs at depth 3. It requires accepted and rejected proposals.
+Text and JSON tokens must match exactly. Image streams must reproduce within each
+fixed decode route; a differing stream is accepted only when both cached and fresh
+teacher-forced target logits put both first differing choices within the shared
+engine's documented 0.25-logit BF16 bound, and their centered cache drift stays
+within that bound. Every emitted token of each differing image stream is also
+teacher-forced under its own history and must stay within the same target-argmax
+bound. The proof logs these comparisons instead of assuming every
+batched greedy stream is bit-identical to single-token decoding.
 The registry selects an optimized `release` build and binds the target tier and
 official head to immutable Hub snapshots;
 the workflow records the exact source SHA, actual compute device, native timings,

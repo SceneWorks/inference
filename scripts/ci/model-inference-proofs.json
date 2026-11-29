@@ -304864,7 +304864,7 @@
       "cuda",
       "model-inference-proof"
     ],
-    "fixture_identity": "Pinned SenseNova target tier and official BF16 MTP head; identical greedy text/vision on/off, accepted/rejected draft recovery, JSON, cancellation and synchronized warmed timings",
+    "fixture_identity": "Pinned SenseNova target tier and official BF16 MTP head; greedy text/vision on/off with exact text and oracle-bounded BF16 image parity, accepted/rejected draft recovery, JSON, cancellation and synchronized warmed timings",
     "configuration_source": "crates/llm/candle-llm/tests/sensenova_mtp.rs::sensenova_mtp_correctness_and_benchmark",
     "output_contract": "One successful exact model test, end-only body marker, actual device witness and source-required tier/feature assertions.",
     "required_environment": [
@@ -304931,7 +304931,7 @@
     "cargo_features": [
       "model-inference-proof"
     ],
-    "fixture_identity": "Pinned SenseNova target tier and official BF16 MTP head; identical greedy text/vision on/off, accepted/rejected draft recovery, JSON, cancellation and synchronized warmed timings",
+    "fixture_identity": "Pinned SenseNova target tier and official BF16 MTP head; greedy text/vision on/off with exact text and oracle-bounded BF16 image parity, accepted/rejected draft recovery, JSON, cancellation and synchronized warmed timings",
     "configuration_source": "crates/llm/mlx-llm/tests/sensenova_mtp.rs::sensenova_mtp_correctness_and_benchmark",
     "output_contract": "One successful exact model test, end-only body marker, actual device witness and source-required tier/feature assertions.",
     "required_environment": [
