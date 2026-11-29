@@ -89,6 +89,7 @@ pub(crate) fn route_instantid() -> RouteRecord {
                 required_components: REQUIRED_COMPONENTS,
                 requires_identity_overlay: true,
                 requires_control_overlay: true,
+                plan: Some(crate::weight_plan::instantid_weight_plan()),
                 ..Default::default()
             },
             ..Default::default()

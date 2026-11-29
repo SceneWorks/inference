@@ -505,6 +505,7 @@ impl Flux2Variant {
                     requires_control_overlay: false,
                     requires_ip_adapter_overlay: false,
                     requires_identity_overlay: false,
+                    plan: Some(crate::weight_plan::flux2_weight_plan(self)),
                     ..Default::default()
                 },
                 output: OutputSurface {

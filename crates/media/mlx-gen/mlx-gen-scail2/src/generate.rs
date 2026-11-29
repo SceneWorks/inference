@@ -371,8 +371,31 @@ pub(crate) fn generate_scoped(
 
     // --- VAE (kept resident: per-segment pose encode + final decode) ---
     let vae = {
-        let w = Weights::from_file(root.join("vae.safetensors"))?;
-        ProviderVae::from_weights(&w)?
+        let vae_path = root.join("vae.safetensors");
+        let plan = mlx_gen::gen_core::weight_plan::WeightPlan::new(
+            "scail2_vae_mlx",
+            vec![mlx_gen_wan::weight_plan::wan_vae_component_plan(
+                "scail2-wan-vae-z16-mlx-v1",
+            )],
+        );
+        let source = mlx_gen::WeightsSource::File(vae_path.clone());
+        let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+            &plan,
+            "vae",
+            &source,
+            None,
+            None,
+            cancel,
+            &mut hooks,
+            |_compiled| Weights::from_file(&vae_path),
+            |_compiled, w| Ok(w),
+            |_compiled, w| Ok(w),
+            |_compiled, w| Ok(w),
+            |_compiled, w| ProviderVae::from_weights(&w),
+            |_compiled, vae| Ok(vae),
+            |vae, _receipt| Ok(vae),
+        )?
     };
 
     // Reference char latent + its 28-ch mask (1 latent frame).

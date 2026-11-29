@@ -45,8 +45,33 @@ pub(crate) fn load_stock_clip(
     device: &Device,
     dtype: DType,
 ) -> Result<candle_transformers::models::stable_diffusion::clip::ClipTextTransformer> {
-    let vb = candle_gen::mmap_var_builder(&[file], dtype, device)?;
-    Ok(candle_transformers::models::stable_diffusion::clip::ClipTextTransformer::new(vb, config)?)
+    let plan = crate::weight_plan::clip_l_load_plan();
+    let source = WeightsSource::File(file.clone());
+    let cancel = candle_gen::gen_core::CancelFlag::default();
+    let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    let (clip, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+        &plan,
+        "text_encoder",
+        &source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| candle_gen::mmap_var_builder(&[file], dtype, device),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| {
+            Ok(
+                candle_transformers::models::stable_diffusion::clip::ClipTextTransformer::new(
+                    vb, config,
+                )?,
+            )
+        },
+        |_compiled, clip| Ok(clip),
+        |clip, receipt| Ok((clip, receipt)),
+    )?;
+    Ok(clip)
 }
 
 /// Load the **vendored** SDXL UNet with the `add_embedding` head loaded (so
@@ -66,10 +91,26 @@ pub fn load_instantid_unet(
     dtype: DType,
 ) -> Result<UNet2DConditionModel> {
     let unet_file = instantid_unet_file(root)?;
-    // One mmap'd VarBuilder feeds both the UNet body and the `add_embedding` head (both live in the
-    // same `unet/` checkpoint). `VarBuilder` is Arc-backed, so the clone is cheap.
-    let vs = candle_gen::mmap_var_builder(&[unet_file], dtype, device)?;
-    let unet = new_sdxl_unet(vs)?;
+    let plan = crate::weight_plan::unet_load_plan();
+    let source = WeightsSource::File(unet_file.clone());
+    let cancel = candle_gen::gen_core::CancelFlag::default();
+    let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    let (unet, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+        &plan,
+        "unet",
+        &source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| candle_gen::mmap_var_builder(&[unet_file], dtype, device),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vs| new_sdxl_unet(vs),
+        |_compiled, unet| Ok(unet),
+        |unet, receipt| Ok((unet, receipt)),
+    )?;
     Ok(unet)
 }
 
@@ -214,8 +255,27 @@ pub fn load_sdxl_vae_encoder(
     dtype: DType,
 ) -> Result<VaeMomentsEncoder> {
     let vae_file = resolve_vae_file(vae_fp16_fix);
-    let vs = candle_gen::mmap_var_builder(&[vae_file], dtype, device)?;
-    Ok(VaeMomentsEncoder::new(vs, VAE_SCALE)?)
+    let plan = crate::weight_plan::vae_load_plan();
+    let source = WeightsSource::File(vae_file.clone());
+    let cancel = candle_gen::gen_core::CancelFlag::default();
+    let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    let (enc, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+        &plan,
+        "vae",
+        &source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| candle_gen::mmap_var_builder(&[vae_file], dtype, device),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vs| Ok(VaeMomentsEncoder::new(vs, VAE_SCALE)?),
+        |_compiled, enc| Ok(enc),
+        |enc, receipt| Ok((enc, receipt)),
+    )?;
+    Ok(enc)
 }
 
 /// Load a stock diffusers SDXL `ControlNetModel` (the InstantID IdentityNet, or the OpenPose CN for
@@ -246,8 +306,27 @@ pub fn load_sdxl_controlnet(
             }
         }
     };
-    let vs = candle_gen::mmap_var_builder(&[file], dtype, device)?;
-    ControlNet::new(vs, &ControlNetConfig::sdxl())
+    let plan = crate::weight_plan::controlnet_load_plan();
+    let file_src = WeightsSource::File(file.clone());
+    let cancel = candle_gen::gen_core::CancelFlag::default();
+    let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    let (cn, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+        &plan,
+        "controlnet",
+        &file_src,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| candle_gen::mmap_var_builder(&[file], dtype, device),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vs| ControlNet::new(vs, &ControlNetConfig::sdxl()),
+        |_compiled, cn| Ok(cn),
+        |cn, receipt| Ok((cn, receipt)),
+    )?;
+    Ok(cn)
 }
 
 #[cfg(test)]

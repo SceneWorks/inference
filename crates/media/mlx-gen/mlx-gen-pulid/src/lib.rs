@@ -15,6 +15,7 @@ pub mod eva_clip;
 pub mod idformer;
 pub mod memory_strategy;
 pub mod pulid_flux;
+pub mod weight_plan;
 
 /// Add the MLX PuLID-FLUX generator to an explicit media registry builder.
 pub fn register_providers(

@@ -108,6 +108,23 @@ impl VaceFunTierPaths {
         Ok(())
     }
 
+    pub(crate) fn bits(&self) -> Quant {
+        self.bits
+    }
+
+    pub(crate) fn expert_source(&self, sub: &str) -> Result<candle_gen::gen_core::WeightsSource> {
+        let file = match sub {
+            "transformer" => self.root.join(HIGH),
+            "transformer_2" => self.root.join(LOW),
+            _ => {
+                return Err(CandleError::Msg(format!(
+                    "wan VACE-Fun tier has no split expert for subdir `{sub}`"
+                )));
+            }
+        };
+        Ok(candle_gen::gen_core::WeightsSource::File(file))
+    }
+
     pub(crate) fn component_vb(
         &self,
         sub: &str,

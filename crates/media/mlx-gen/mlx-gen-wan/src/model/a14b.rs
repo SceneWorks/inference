@@ -135,11 +135,23 @@ impl Wan14b {
         let guard = mlx_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(cleanup);
         cancel.check_or(|| Error::Canceled)?;
         let cfg = &self.config;
-        let file = match which {
-            MoeExpert::Low => "low_noise_model.safetensors",
-            MoeExpert::High => "high_noise_model.safetensors",
+        let (component_id, file) = match which {
+            MoeExpert::Low => ("low_noise_model", "low_noise_model.safetensors"),
+            MoeExpert::High => ("high_noise_model", "high_noise_model.safetensors"),
         };
-        let mut w = Weights::from_file_cancelable(self.root.join(file), cancel)?;
+        let path = self.root.join(file);
+        let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        crate::weight_plan::compile_component_weight_plan(
+            &crate::weight_plan::wan_a14b_expert_preflight_plan(component_id, cfg.num_layers),
+            component_id,
+            &mlx_gen::WeightsSource::File(path.clone()),
+            self.quant,
+            None,
+            cancel,
+            &mut hooks,
+        )?;
+        cancel.check_or(|| Error::Canceled)?;
+        let mut w = Weights::from_file_cancelable(path, cancel)?;
         cancel.check_or(|| Error::Canceled)?;
         let prequantized = cfg.quantization.is_some();
         mlx_gen::video_execution::policy(
@@ -198,11 +210,35 @@ impl Wan14b {
         let guard = mlx_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(cleanup);
         cancel.check_or(|| Error::Canceled)?;
         let cfg = &self.config;
-        let mut low_w =
-            Weights::from_file_cancelable(self.root.join("low_noise_model.safetensors"), cancel)?;
+        let low_path = self.root.join("low_noise_model.safetensors");
+        let high_path = self.root.join("high_noise_model.safetensors");
+        // Preflight BOTH MoE experts header-only before opening either weight payload so a broken
+        // or missing high-noise expert never wastes memory loading `low_w` first.
+        let mut low_hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        crate::weight_plan::compile_component_weight_plan(
+            &crate::weight_plan::wan_a14b_expert_preflight_plan("low_noise_model", cfg.num_layers),
+            "low_noise_model",
+            &mlx_gen::WeightsSource::File(low_path.clone()),
+            self.quant,
+            None,
+            cancel,
+            &mut low_hooks,
+        )?;
         cancel.check_or(|| Error::Canceled)?;
-        let mut high_w =
-            Weights::from_file_cancelable(self.root.join("high_noise_model.safetensors"), cancel)?;
+        let mut high_hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        crate::weight_plan::compile_component_weight_plan(
+            &crate::weight_plan::wan_a14b_expert_preflight_plan("high_noise_model", cfg.num_layers),
+            "high_noise_model",
+            &mlx_gen::WeightsSource::File(high_path.clone()),
+            self.quant,
+            None,
+            cancel,
+            &mut high_hooks,
+        )?;
+        cancel.check_or(|| Error::Canceled)?;
+        let mut low_w = Weights::from_file_cancelable(low_path, cancel)?;
+        cancel.check_or(|| Error::Canceled)?;
+        let mut high_w = Weights::from_file_cancelable(high_path, cancel)?;
         cancel.check_or(|| Error::Canceled)?;
         // Adapter routing (sc-2683 / sc-2393 / sc-10045), two mutually-exclusive paths:
         //   • DENSE bf16 snapshot → FOLD LoRA/LoKr into each expert's dense weights BEFORE
@@ -606,16 +642,28 @@ mod a14b_cancel_tests {
 
     fn write_tiny_safetensors(path: &std::path::Path) {
         let w = Array::from_slice(&[1.0f32, 2.0, 3.0, 4.0], &[2, 2]);
-        Array::save_safetensors(vec![("dummy.weight", &w)], None, path).unwrap();
+        Array::save_safetensors(
+            vec![
+                ("patch_embedding_proj.weight", &w),
+                ("head.head.weight", &w),
+                ("blocks.0.self_attn.q.weight", &w),
+            ],
+            None,
+            path,
+        )
+        .unwrap();
     }
 
     #[test]
     fn resident_and_staged_expert_builders_cancel_mid_load_and_run_cleanup() {
         let dir = tempfile::tempdir().unwrap();
         let low_path = dir.path().join("low_noise_model.safetensors");
+        let high_path = dir.path().join("high_noise_model.safetensors");
         write_tiny_safetensors(&low_path);
-        // Deliberately omit `high_noise_model.safetensors` so if cancellation between low and high
-        // is ignored, loading `high_noise_model.safetensors` fails with Io/Msg instead of Canceled.
+        // Both experts pass header-only preflight before either payload opens; `high_path` carries
+        // only the 3 tiny keys so if cancellation between `low_w` and `high_w` were ignored,
+        // `WanTransformer::from_weights` would fail with MissingTensor instead of `Error::Canceled`.
+        write_tiny_safetensors(&high_path);
         let model = dummy_wan14b(dir.path().to_path_buf());
 
         // 1. Pre-cancelled resident build aborts before touching disk and runs cleanup.
@@ -638,7 +686,9 @@ mod a14b_cancel_tests {
         let mid_cancel = CancelFlag::new();
         let trigger = mid_cancel.clone();
         let _observer = mlx_gen::gen_core::LoadActivityObserver::new(move |ev| {
-            if ev.as_ref().is_some_and(|a| a.bytes_read > 0) {
+            if ev.as_ref().is_some_and(|a| {
+                a.phase == mlx_gen::gen_core::LoadActivityPhase::Loading && a.bytes_read > 0
+            }) {
                 trigger.cancel();
             }
             sink.lock().unwrap().push(ev);
@@ -665,7 +715,9 @@ mod a14b_cancel_tests {
         drop(_observer);
         let sink2 = events.clone();
         let _observer2 = mlx_gen::gen_core::LoadActivityObserver::new(move |ev| {
-            if ev.as_ref().is_some_and(|a| a.bytes_read > 0) {
+            if ev.as_ref().is_some_and(|a| {
+                a.phase == mlx_gen::gen_core::LoadActivityPhase::Loading && a.bytes_read > 0
+            }) {
                 staged_trigger.cancel();
             }
             sink2.lock().unwrap().push(ev);
@@ -719,5 +771,146 @@ mod a14b_cancel_tests {
             matches!(err, Error::Canceled),
             "expected Canceled from denoise_moe_swapped, got {err}"
         );
+    }
+
+    /// Tier 0 refusal-before-payload test (`SW-6993`, `WGT-1`, `WGT-5`): MLX Wan A14B expert load
+    /// paths compile the declarative `WeightPlan` purely from headers before calling
+    /// `Weights::from_file_cancelable`, refusing missing keys and dialect mismatches with zero
+    /// payload reads while still honoring `CancelFlag` and `SlotSwapGuard` cleanup.
+    #[test]
+    fn expert_preflight_refuses_missing_keys_and_dialect_mismatch_before_payload_while_honoring_cancel(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let low_path = dir.path().join("low_noise_model.safetensors");
+        let w = Array::zeros::<f32>(&[64, 64]).unwrap(); // 16 KiB payload
+        Array::save_safetensors(vec![("unrelated.weight", &w)], None, &low_path).unwrap();
+        let model = dummy_wan14b(dir.path().to_path_buf());
+
+        let saw_loading = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let max_bytes_read = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let observed_loading = saw_loading.clone();
+        let observed_bytes = max_bytes_read.clone();
+        let _observer = mlx_gen::gen_core::LoadActivityObserver::new(move |ev| {
+            if let Some(activity) = ev {
+                if activity.phase == mlx_gen::gen_core::LoadActivityPhase::Loading {
+                    observed_loading.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                observed_bytes.fetch_max(activity.bytes_read, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let cleaned = Cell::new(0usize);
+        let cancel = CancelFlag::new();
+        let err = model
+            .build_expert_staged_cancelable_with_cleanup(MoeExpert::Low, &cancel, || {
+                cleaned.set(cleaned.get() + 1);
+            })
+            .err()
+            .expect("missing required keys must fail closed at header preflight");
+        assert!(
+            err.to_string().contains("patch_embedding_proj.weight"),
+            "expected missing key refusal, got {err}"
+        );
+        assert!(
+            !saw_loading.load(std::sync::atomic::Ordering::SeqCst),
+            "preflight refusal must happen before entering LoadActivityPhase::Loading"
+        );
+        assert!(
+            max_bytes_read.load(std::sync::atomic::Ordering::SeqCst) < 1024,
+            "preflight refusal must only read the safetensors header, not the 16 KiB tensor payload"
+        );
+        assert_eq!(
+            cleaned.get(),
+            1,
+            "SlotSwapGuard cleanup must run on preflight refusal"
+        );
+
+        // Dialect mismatch (.gguf) refuses before payload read.
+        let wrong_dialect = dir.path().join("wrong.gguf");
+        std::fs::write(&wrong_dialect, b"GGUF\x03\x00\x00\x00").unwrap();
+        let mut hooks = mlx_gen::gen_core::weight_plan::RecordingLifecycleHooks::new();
+        let err_dialect = crate::weight_plan::compile_component_weight_plan(
+            &crate::weight_plan::wan_a14b_expert_preflight_plan("low_noise_model", 40),
+            "low_noise_model",
+            &mlx_gen::WeightsSource::File(wrong_dialect),
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+        )
+        .unwrap_err();
+        assert!(
+            err_dialect.to_string().contains("dialect") || err_dialect.to_string().contains("gguf"),
+            "expected dialect refusal, got {err_dialect}"
+        );
+
+        // Pre-set CancelFlag still returns Error::Canceled before header inspection.
+        let cancelled = CancelFlag::new();
+        cancelled.cancel();
+        let cleaned_cancel = Cell::new(0usize);
+        let err_cancel = model
+            .build_expert_staged_cancelable_with_cleanup(MoeExpert::Low, &cancelled, || {
+                cleaned_cancel.set(cleaned_cancel.get() + 1);
+            })
+            .err()
+            .expect("cancelled expert load must abort");
+        assert!(matches!(err_cancel, Error::Canceled), "got {err_cancel}");
+        assert_eq!(cleaned_cancel.get(), 1);
+    }
+
+    #[test]
+    fn resident_experts_preflight_both_low_and_high_before_opening_low_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let low_path = dir.path().join("low_noise_model.safetensors");
+        let high_path = dir.path().join("high_noise_model.safetensors");
+        let w = Array::zeros::<f32>(&[64, 64]).unwrap(); // 16 KiB payload
+        Array::save_safetensors(
+            vec![
+                ("patch_embedding_proj.weight", &w),
+                ("head.head.weight", &w),
+                ("blocks.0.attn1.to_q.weight", &w),
+            ],
+            None,
+            &low_path,
+        )
+        .unwrap();
+        // High-noise expert is missing required keys; must fail before `low_w` payload is opened.
+        Array::save_safetensors(vec![("unrelated.weight", &w)], None, &high_path).unwrap();
+
+        let model = dummy_wan14b(dir.path().to_path_buf());
+        let saw_loading = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let max_bytes_read = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let observed_loading = saw_loading.clone();
+        let observed_bytes = max_bytes_read.clone();
+        let _observer = mlx_gen::gen_core::LoadActivityObserver::new(move |ev| {
+            if let Some(activity) = ev {
+                if activity.phase == mlx_gen::gen_core::LoadActivityPhase::Loading {
+                    observed_loading.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                observed_bytes.fetch_max(activity.bytes_read, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let cleaned = Cell::new(0usize);
+        let cancel = CancelFlag::new();
+        let err = model
+            .build_resident_experts_cancelable_with_cleanup(&cancel, || {
+                cleaned.set(cleaned.get() + 1);
+            })
+            .err()
+            .expect("broken high_noise_model must fail closed before low_w payload opens");
+        assert!(
+            err.to_string().contains("patch_embedding_proj.weight"),
+            "expected missing key refusal on high_noise_model, got {err}"
+        );
+        assert!(
+            !saw_loading.load(std::sync::atomic::Ordering::SeqCst),
+            "high_noise_model preflight refusal must occur before Loading low_noise_model payload"
+        );
+        assert!(
+            max_bytes_read.load(std::sync::atomic::Ordering::SeqCst) < 1024,
+            "low_noise_model payload must not be read before both experts pass preflight"
+        );
+        assert_eq!(cleaned.get(), 1);
     }
 }

@@ -602,6 +602,7 @@ pub(crate) fn route_video() -> gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::minimax_h3_video_weight_plan()),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {

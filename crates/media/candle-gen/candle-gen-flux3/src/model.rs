@@ -182,6 +182,7 @@ pub(crate) fn route_distilled_for_target(cuda_target: bool) -> gen_core::RouteRe
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::flux3_weight_plan("flux3_klein_candle")),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {

@@ -99,6 +99,17 @@ impl RendererComponents {
         let component = |index: usize| -> CResult<VarBuilder<'static>> {
             cancel.check_or(|| CandleError::Canceled)?;
             let (subdir, dtype) = COMPONENT_PLAN[index];
+            let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+            crate::weight_plan::compile_component_weight_plan(
+                &crate::weight_plan::component_load_plan(subdir),
+                subdir,
+                &candle_gen::gen_core::WeightsSource::Dir(root.join(subdir)),
+                None,
+                None,
+                cancel,
+                &mut hooks,
+            )?;
+            cancel.check_or(|| CandleError::Canceled)?;
             let vb = candle_gen::component_vb(root, subdir, dtype, device, provider_id)?;
             cancel.check_or(|| CandleError::Canceled)?;
             Ok(vb)
@@ -183,6 +194,17 @@ fn load_expert(
             &candle_gen::exec_policy::CandleExecPolicy::new(sync_device),
         );
     });
+    cancel.check_or(|| CandleError::Canceled)?;
+    let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    crate::weight_plan::compile_component_weight_plan(
+        &crate::weight_plan::component_load_plan(subdir),
+        subdir,
+        &candle_gen::gen_core::WeightsSource::Dir(root.join(subdir)),
+        None,
+        None,
+        cancel,
+        &mut hooks,
+    )?;
     cancel.check_or(|| CandleError::Canceled)?;
     let specs: Vec<AdapterSpec> = adapters
         .iter()

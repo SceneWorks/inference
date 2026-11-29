@@ -2058,4 +2058,48 @@ mod tests {
         assert!(turbo_features["inert_phase_split"].applicable);
         assert!(!turbo_features["krea_multiphase"].applicable);
     }
+
+    /// SW-6993 (`WGT-1`, `REG-1`): 100% of registered MLX generator routes attach a valid
+    /// declarative [`WeightPlan`] (`RouteStructure.weight_plan.plan = Some(...)`) and pass the
+    /// full route-record conformance sweep without touching GPU or weights.
+    #[test]
+    fn sw6993_every_migrated_mlx_route_carries_valid_declarative_weight_plan() {
+        let registry = super::provider_registry().expect("MLX catalog builds");
+        let mut checked = 0usize;
+        for route in registry.route_records() {
+            let plan = route
+                .structure
+                .weight_plan
+                .plan
+                .as_ref()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "SW-6993: MLX route `{}` (family `{}`) is missing declarative WeightPlan",
+                        route.route_id, route.family
+                    )
+                });
+            plan.validate_definition().unwrap_or_else(|err| {
+                panic!(
+                    "SW-6993: MLX route `{}` WeightPlan `{}` failed definition validation: {err}",
+                    route.route_id, plan.plan_id
+                )
+            });
+            assert!(
+                !plan.components.is_empty(),
+                "SW-6993: MLX route `{}` WeightPlan `{}` has no components",
+                route.route_id,
+                plan.plan_id
+            );
+            checked += 1;
+        }
+        assert!(
+            checked >= 40,
+            "expected at least 40 migrated MLX routes, checked {checked}"
+        );
+        assert_eq!(
+            registry.route_conformance_errors(),
+            Vec::<String>::new(),
+            "MLX catalog route-record conformance sweep failed"
+        );
+    }
 }

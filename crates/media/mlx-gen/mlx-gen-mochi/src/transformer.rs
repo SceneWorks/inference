@@ -68,6 +68,12 @@ pub fn load_transformer_weights(root: &Path) -> Result<Weights> {
             .map_err(|e| Error::Msg(e.to_string()))?,
     };
     let paths: Vec<_> = paths.into_iter().map(|path| path.loader_path).collect();
+    let _plan_receipt = crate::weight_plan::preflight_mochi_shards(
+        &crate::weight_plan::mochi_transformer_plan(),
+        "transformer",
+        &paths,
+        &dir,
+    )?;
     Weights::from_paths(&paths, &dir)
 }
 

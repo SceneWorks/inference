@@ -66,6 +66,7 @@ pub(crate) fn route_qwen_image_control() -> gen_core::RouteRecord {
     );
     route.structure.adapters.install_policy = gen_core::AdapterInstallPolicy::BaseDenoiserOnly;
     route.structure.weight_plan.requires_control_overlay = true;
+    route.structure.weight_plan.plan = Some(crate::weight_plan::qwen_image_control_weight_plan());
     route.structure.output.preview = gen_core::PreviewSupport::Unsupported;
     route.bindings =
         gen_core::RouteBindings::generator(descriptor, |spec| load(spec).map_err(Into::into))

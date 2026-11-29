@@ -95,6 +95,7 @@ pub fn route() -> RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::ltx_2_3_weight_plan()),
                 ..Default::default()
             },
             output: OutputSurface {
@@ -168,6 +169,7 @@ pub fn route_25() -> RouteRecord {
         supports_auto_duration: true,
         supports_generated_keyframes: true,
     };
+    out.structure.weight_plan.plan = Some(crate::weight_plan::ltx_2_5_weight_plan());
     out.limits.supported_steps = StepSupport::Exact(vec![crate::pipeline::NATIVE_STEPS, 30]);
     out.bindings =
         RouteBindings::generator(descriptor_25, |spec| load_25(spec).map_err(Into::into))

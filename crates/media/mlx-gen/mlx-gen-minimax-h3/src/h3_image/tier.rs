@@ -50,7 +50,25 @@ pub fn reconcile(dit_dir: &Path, text_encoder_dir: &Path, spec: &LoadSpec) -> Re
         }
         _ => {}
     }
-    reconcile_text_encoder(text_encoder_dir)
+    reconcile_text_encoder(text_encoder_dir)?;
+    if mlx_gen::gen_core::weightsmeta::visible_safetensors(dit_dir)
+        .is_ok_and(|shards| !shards.is_empty())
+    {
+        let plan = crate::weight_plan::h3_image_dit_plan();
+        let source = WeightsSource::Dir(dit_dir.to_path_buf());
+        let cancel = mlx_gen::CancelFlag::new();
+        let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        let _compiled = mlx_gen::weight_plan::compile_mlx_component_source(
+            &plan,
+            "transformer",
+            &source,
+            spec.quantize,
+            None,
+            &cancel,
+            &mut hooks,
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

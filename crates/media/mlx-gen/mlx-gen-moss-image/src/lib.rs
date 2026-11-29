@@ -13,6 +13,7 @@ mod text_encoder;
 pub mod training;
 mod training_memory;
 mod transformer;
+pub mod weight_plan;
 pub use model::{descriptor_base, descriptor_sft, load_base, load_sft, MossImage};
 
 /// Compose both MOSS generators and their footprint/memory surfaces into an explicit registry.

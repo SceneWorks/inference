@@ -154,28 +154,47 @@ pub fn load_text_encoder_from(
     vision: Option<&VisionConfig>,
 ) -> Result<QwenImage21TextEncoder> {
     let cfg = TextEncoderConfig::from_json_file(&dir.join("config.json"))?;
-    let w = Weights::from_dir(dir)?;
-    let encoder = QwenImage21TextEncoder::from_weights(&w, TEXT_ENCODER_PREFIX, &cfg)?;
-    let Some(vision) = vision else {
-        w.materialize_accessed()?;
-        return Ok(encoder);
-    };
-    // The ViT tower reads its own disjoint `model.visual.*` slice of the same shards. `mlx-llm`
-    // carries the shared Qwen3-VL tower, so the weights are handed across on its own `Weights`.
-    let visual =
-        w.select_renamed(|key| key.starts_with(VISION_TOWER_PREFIX).then(|| key.to_owned()));
-    if visual.is_empty() {
-        return Err(Error::MissingTensor(format!("{VISION_TOWER_PREFIX}.*")));
-    }
-    let tower = mlx_llm::models::Qwen3VLVisionModel::from_weights(
-        &visual.into_language_weights(),
-        VISION_TOWER_PREFIX,
-        vision.tower.clone(),
+    let plan = crate::weight_plan::qwen_image_2_1_text_encoder_plan();
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "text_encoder",
+        &mlx_gen::WeightsSource::Dir(dir.to_path_buf()),
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_dir(dir),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let encoder = QwenImage21TextEncoder::from_weights(&w, TEXT_ENCODER_PREFIX, &cfg)?;
+            let Some(vision) = vision else {
+                w.materialize_accessed()?;
+                return Ok(encoder);
+            };
+            // The ViT tower reads its own disjoint `model.visual.*` slice of the same shards. `mlx-llm`
+            // carries the shared Qwen3-VL tower, so the weights are handed across on its own `Weights`.
+            let visual = w
+                .select_renamed(|key| key.starts_with(VISION_TOWER_PREFIX).then(|| key.to_owned()));
+            if visual.is_empty() {
+                return Err(Error::MissingTensor(format!("{VISION_TOWER_PREFIX}.*")));
+            }
+            let tower = mlx_llm::models::Qwen3VLVisionModel::from_weights(
+                &visual.into_language_weights(),
+                VISION_TOWER_PREFIX,
+                vision.tower.clone(),
+            )
+            .map_err(|e| Error::Msg(format!("qwen_image_2_1: Qwen3-VL vision tower: {e}")))?;
+            // The `visual` slice was read through `get`, so it is in the accessed set too.
+            w.materialize_accessed()?;
+            Ok(encoder.with_vision(tower, vision.clone()))
+        },
+        |_compiled, encoder| Ok(encoder),
+        |encoder, _receipt| Ok(encoder),
     )
-    .map_err(|e| Error::Msg(format!("qwen_image_2_1: Qwen3-VL vision tower: {e}")))?;
-    // The `visual` slice was read through `get`, so it is in the accessed set too.
-    w.materialize_accessed()?;
-    Ok(encoder.with_vision(tower, vision.clone()))
 }
 
 /// The Qwen3-VL language tower from `<root>/text_encoder/`, plus the ViT tower when the snapshot
@@ -233,19 +252,57 @@ pub(crate) fn load_transformer_lazy(root: &Path) -> Result<QwenImage21Transforme
 fn transformer_graph(root: &Path) -> Result<(Weights, QwenImage21Transformer)> {
     let dir = root.join("transformer");
     let cfg = TransformerConfig::from_json_file(&dir.join("config.json"))?;
-    let w = Weights::from_dir(&dir)?;
-    let transformer = QwenImage21Transformer::from_weights(&w, &cfg)?;
-    Ok((w, transformer))
+    let plan = crate::weight_plan::qwen_image_2_1_transformer_plan();
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "transformer",
+        &mlx_gen::WeightsSource::Dir(dir.clone()),
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_dir(&dir),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let transformer = QwenImage21Transformer::from_weights(&w, &cfg)?;
+            Ok((w, transformer))
+        },
+        |_compiled, pair| Ok(pair),
+        |pair, _receipt| Ok(pair),
+    )
 }
 
 /// The RGBA VAE from `<root>/vae/`.
 pub fn load_vae(root: &Path) -> Result<QwenImage21Vae> {
     let dir = root.join("vae");
     let cfg = VaeConfig::from_json_file(&dir.join("config.json"))?;
-    let w = Weights::from_dir(&dir)?;
-    let vae = QwenImage21Vae::from_weights(&w, &cfg)?;
-    w.materialize_accessed()?;
-    Ok(vae)
+    let plan = crate::weight_plan::qwen_image_2_1_vae_plan();
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "vae",
+        &mlx_gen::WeightsSource::Dir(dir.clone()),
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_dir(&dir),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let vae = QwenImage21Vae::from_weights(&w, &cfg)?;
+            w.materialize_accessed()?;
+            Ok(vae)
+        },
+        |_compiled, vae| Ok(vae),
+        |vae, _receipt| Ok(vae),
+    )
 }
 
 /// `<root>/scheduler/scheduler_config.json`, or the frozen production values when the snapshot

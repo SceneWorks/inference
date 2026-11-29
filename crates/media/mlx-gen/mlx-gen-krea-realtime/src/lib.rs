@@ -124,6 +124,7 @@ pub mod pipeline;
 pub mod plan;
 pub mod scheduler;
 pub mod t2v;
+pub mod weight_plan;
 
 /// The single VAE implementation used by Krea Realtime.
 pub type ProviderVae = mlx_gen_wan::WanVae;

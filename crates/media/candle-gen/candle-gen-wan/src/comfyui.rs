@@ -71,98 +71,86 @@ pub(crate) struct ComfyuiExperts {
     pub vae_file: Option<PathBuf>,
 }
 
-/// Construct name views over the import while keeping scale planes private to the source codec.
+/// Construct name views over the import while keeping scale planes private to the source codec,
+/// compiling the declarative [`WeightPlan`] header-only through the 10-stage lifecycle before mmap.
 pub(crate) fn scaled_builder(
     file: &std::path::Path,
     dtype: DType,
     dev: &candle_gen::candle_core::Device,
     rename: impl Fn(&str) -> String,
 ) -> Result<candle_gen::candle_nn::VarBuilder<'static>> {
-    let (builder, encoded) =
-        candle_gen::loader::remap_file_var_builder_with_source(file, dtype, dev, |key, _| {
-            if key == "scaled_fp8"
-                || key == "freqs"
-                || key.ends_with(".freqs")
-                || candle_gen::gen_core::checkpoint_codec::projection_companion_base(key).is_some()
-            {
-                return Ok(Vec::new());
+    scaled_builder_cancelable(
+        file,
+        dtype,
+        dev,
+        rename,
+        &candle_gen::gen_core::CancelFlag::default(),
+    )
+}
+
+/// Cancellation-aware counterpart of [`scaled_builder`]: runs the declarative 10-stage
+/// [`WeightPlan`] lifecycle with the caller's [`CancelFlag`] so ComfyUI single-file expert loads
+/// honor cooperative cancellation during Stages 1–3 header preflight before mmap.
+pub(crate) fn scaled_builder_cancelable(
+    file: &std::path::Path,
+    dtype: DType,
+    dev: &candle_gen::candle_core::Device,
+    rename: impl Fn(&str) -> String,
+    cancel: &candle_gen::gen_core::CancelFlag,
+) -> Result<candle_gen::candle_nn::VarBuilder<'static>> {
+    let remap_native = rename("head.head.weight") == "proj_out.weight";
+    let component_id = if remap_native {
+        "transformer"
+    } else {
+        "text_encoder"
+    };
+    let plan = crate::weight_plan::comfyui_single_file_plan(component_id, remap_native);
+    let source = candle_gen::gen_core::WeightsSource::File(file.to_path_buf());
+    let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    let (builder, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+        &plan,
+        component_id,
+        &source,
+        None,
+        None,
+        cancel,
+        &mut hooks,
+        |_compiled| {
+            let (builder, encoded) = candle_gen::loader::remap_file_var_builder_with_source(
+                file,
+                dtype,
+                dev,
+                |key, _| {
+                    if key == "scaled_fp8"
+                        || key == "freqs"
+                        || key.ends_with(".freqs")
+                        || candle_gen::gen_core::checkpoint_codec::projection_companion_base(key)
+                            .is_some()
+                    {
+                        return Ok(Vec::new());
+                    }
+                    Ok(vec![candle_gen::loader::SourceView::Whole(rename(key))])
+                },
+            )?;
+            if !encoded {
+                return Err(CandleError::Msg(
+                    "Wan ComfyUI encoded checkpoint has no supported projection operands".into(),
+                ));
             }
-            Ok(vec![candle_gen::loader::SourceView::Whole(rename(key))])
-        })?;
-    if !encoded {
-        return Err(CandleError::Msg(
-            "Wan ComfyUI encoded checkpoint has no supported projection operands".into(),
-        ));
-    }
+            Ok(builder)
+        },
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |vb, receipt| Ok((vb, receipt)),
+    )?;
     Ok(builder)
 }
 
 pub(crate) fn remap_wan_key(key: &str) -> String {
-    // --- top-level head ---
-    if let Some(rest) = key.strip_prefix("head.head.") {
-        return format!("proj_out.{rest}"); // native head Linear → diffusers proj_out
-    }
-    if key == "head.modulation" {
-        return "scale_shift_table".to_owned(); // top-level [1,2,dim] head modulation
-    }
-    // --- top-level condition embedders ---
-    const TOP: &[(&str, &str)] = &[
-        (
-            "text_embedding.0.",
-            "condition_embedder.text_embedder.linear_1.",
-        ),
-        (
-            "text_embedding.2.",
-            "condition_embedder.text_embedder.linear_2.",
-        ),
-        (
-            "time_embedding.0.",
-            "condition_embedder.time_embedder.linear_1.",
-        ),
-        (
-            "time_embedding.2.",
-            "condition_embedder.time_embedder.linear_2.",
-        ),
-        ("time_projection.1.", "condition_embedder.time_proj."),
-    ];
-    for (from, to) in TOP {
-        if let Some(rest) = key.strip_prefix(from) {
-            return format!("{to}{rest}");
-        }
-    }
-    // --- per-block ---
-    if key.starts_with("blocks.") {
-        // Block modulation `[1,6,dim]` → per-block scale_shift_table (exact suffix).
-        if let Some(prefix) = key.strip_suffix(".modulation") {
-            return format!("{prefix}.scale_shift_table");
-        }
-        // Segment renames inside a block. Each block key matches at most one (all mutually exclusive),
-        // so a single pass suffices; norm_q/norm_k precede q/k so the shorter pattern can't shadow them.
-        const BLOCK: &[(&str, &str)] = &[
-            (".self_attn.norm_q.", ".attn1.norm_q."),
-            (".self_attn.norm_k.", ".attn1.norm_k."),
-            (".self_attn.q.", ".attn1.to_q."),
-            (".self_attn.k.", ".attn1.to_k."),
-            (".self_attn.v.", ".attn1.to_v."),
-            (".self_attn.o.", ".attn1.to_out.0."),
-            (".cross_attn.norm_q.", ".attn2.norm_q."),
-            (".cross_attn.norm_k.", ".attn2.norm_k."),
-            (".cross_attn.q.", ".attn2.to_q."),
-            (".cross_attn.k.", ".attn2.to_k."),
-            (".cross_attn.v.", ".attn2.to_v."),
-            (".cross_attn.o.", ".attn2.to_out.0."),
-            (".ffn.0.", ".ffn.net.0.proj."),
-            (".ffn.2.", ".ffn.net.2."),
-            (".norm3.", ".norm2."),
-        ];
-        for (from, to) in BLOCK {
-            if let Some(idx) = key.find(from) {
-                return format!("{}{to}{}", &key[..idx], &key[idx + from.len()..]);
-            }
-        }
-    }
-    // patch_embedding.* and anything else already match candle's schema.
-    key.to_owned()
+    crate::weight_plan::apply_wan_native_key_rules(key)
 }
 
 #[cfg(test)]

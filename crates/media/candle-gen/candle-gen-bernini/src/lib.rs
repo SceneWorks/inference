@@ -75,6 +75,7 @@ mod testfix;
 pub mod vision;
 pub mod vit_guidance;
 pub mod vit_preprocess;
+pub mod weight_plan;
 
 /// The single VAE implementation used by both Bernini generator ids.
 pub type ProviderVae = candle_gen_wan::vae16::WanVae16;

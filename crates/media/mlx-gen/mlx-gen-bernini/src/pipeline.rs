@@ -184,6 +184,7 @@ pub fn route_renderer() -> RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::bernini_renderer_weight_plan()),
                 ..Default::default()
             },
             output: OutputSurface {
@@ -1164,7 +1165,18 @@ impl BerniniRenderer {
         // --- Stage 1: UMT5 text encode (loaded → used → freed) ---
         let tokenizer = load_tokenizer(self.root.join("tokenizer.json"), cfg.text_len)?;
         let (context, context_null) = {
-            let w = Weights::from_file(self.root.join("t5_encoder.safetensors"))?;
+            let t5_path = self.root.join("t5_encoder.safetensors");
+            let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+            crate::weight_plan::compile_component_weight_plan(
+                &crate::weight_plan::component_preflight_plan("text_encoder"),
+                "text_encoder",
+                &WeightsSource::File(t5_path.clone()),
+                self.quant,
+                None,
+                &req.cancel,
+                &mut hooks,
+            )?;
+            let w = Weights::from_file(t5_path)?;
             let enc = Umt5Encoder::from_weights(&w, cfg)?;
             let (context, context_null) = mlx_gen::gen_core::with_prompt_encoding(
                 on_progress,
@@ -1192,7 +1204,18 @@ impl BerniniRenderer {
 
         // --- Stage 1b: VAE-encode source media → conditioning latents (→ encoder freed) ---
         let (videos, images) = if has_video || has_image {
-            let w = Weights::from_file(self.root.join("vae.safetensors"))?;
+            let vae_path = self.root.join("vae.safetensors");
+            let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+            crate::weight_plan::compile_component_weight_plan(
+                &crate::weight_plan::component_preflight_plan("vae"),
+                "vae",
+                &WeightsSource::File(vae_path.clone()),
+                self.quant,
+                None,
+                &req.cancel,
+                &mut hooks,
+            )?;
+            let w = Weights::from_file(vae_path)?;
             let vae = ProviderVae::from_weights(&w)?;
             let mut videos = Vec::new();
             let mut images = Vec::new();
@@ -1260,7 +1283,23 @@ impl BerniniRenderer {
         let load_expert = |name: &str| -> Result<(WanTransformer, Option<WanBlockStream>)> {
             let guard = mlx_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(clear_cache);
             req.cancel.check_or(|| Error::Canceled)?;
+            let component_id = if name.starts_with("low_") {
+                "low_noise_model"
+            } else {
+                "high_noise_model"
+            };
             let path = self.root.join(name);
+            let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+            crate::weight_plan::compile_component_weight_plan(
+                &crate::weight_plan::expert_preflight_plan(component_id, cfg.num_layers),
+                component_id,
+                &WeightsSource::File(path.clone()),
+                self.quant,
+                None,
+                &req.cancel,
+                &mut hooks,
+            )?;
+            req.cancel.check_or(|| Error::Canceled)?;
             let w = Weights::from_file_cancelable(&path, &req.cancel)?;
             req.cancel.check_or(|| Error::Canceled)?;
             mlx_gen::video_execution::policy(
@@ -1362,7 +1401,18 @@ impl BerniniRenderer {
             None => TilingConfig::auto(out_height, out_width, out_frames),
         };
         let frames_u8 = {
-            let w = Weights::from_file(self.root.join("vae.safetensors"))?;
+            let vae_path = self.root.join("vae.safetensors");
+            let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+            crate::weight_plan::compile_component_weight_plan(
+                &crate::weight_plan::component_preflight_plan("vae"),
+                "vae",
+                &WeightsSource::File(vae_path.clone()),
+                self.quant,
+                None,
+                &req.cancel,
+                &mut hooks,
+            )?;
+            let w = Weights::from_file(vae_path)?;
             let vae = ProviderVae::from_weights(&w)?;
             decode_to_frames(&vae, &latents, tiling.as_ref(), Some(&req.cancel))?
         };

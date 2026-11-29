@@ -60,6 +60,9 @@ pub(crate) fn component_header_source(path: &Path) -> Result<pricing::FusedHeade
 }
 
 pub fn split_ldm_checkpoint(path: &Path) -> Result<LdmComponents> {
+    let cancel = mlx_gen::CancelFlag::new();
+    let _compiled =
+        crate::weight_plan::compile_sdxl_fused_ldm_preflight(path, None, None, &cancel)?;
     split_ldm_source(Weights::from_file_with_projection_layout(path, |key| {
         key == "conditioner.embedders.1.model.text_projection"
     })?)

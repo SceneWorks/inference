@@ -49,13 +49,32 @@ pub(crate) fn load_text_encoder_from_source(
     source: &WeightsSource,
 ) -> Result<KreaTextEncoder> {
     let cfg = KreaTeConfig::qwen3_vl_4b();
-    let w = prepare_text_weights(match source {
-        WeightsSource::Dir(path) => Weights::from_dir(path)?,
-        WeightsSource::File(path) => Weights::from_file(path)?,
-    })?;
-    let encoder = KreaTextEncoder::from_weights(&w, "language_model", &cfg)?;
-    w.materialize_accessed()?;
-    Ok(encoder)
+    let plan = crate::weight_plan::text_encoder_plan();
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "text_encoder",
+        source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| match source {
+            WeightsSource::Dir(path) => Weights::from_dir(path),
+            WeightsSource::File(path) => Weights::from_file(path),
+        },
+        |_compiled, w| prepare_text_weights(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let encoder = KreaTextEncoder::from_weights(&w, "language_model", &cfg)?;
+            w.materialize_accessed()?;
+            Ok(encoder)
+        },
+        |_compiled, encoder| Ok(encoder),
+        |encoder, _receipt| Ok(encoder),
+    )
 }
 
 /// Load the Qwen3-VL-4B **vision tower** from the same `text_encoder/` dir (epic 10871 P2.1, sc-10879):
@@ -79,27 +98,48 @@ pub fn load_vision_tower(root: impl AsRef<Path>) -> Result<VisionTower> {
 }
 
 pub(crate) fn load_vision_tower_from_source(source: &WeightsSource) -> Result<VisionTower> {
-    let mut w = match source {
-        WeightsSource::Dir(path) => Weights::from_dir(path)?,
-        WeightsSource::File(path) => Weights::from_file(path)?,
-    };
-    let keys: Vec<String> = w
-        .keys()
-        .filter(|k| k.starts_with("visual."))
-        .map(String::from)
-        .collect();
-    for k in keys {
-        let t = w.require(&k)?.as_dtype(mlx_rs::Dtype::Float32)?;
-        w.insert(k, t);
-    }
-    let tower = VisionTower::from_weights(
-        &w,
-        krea_vision_config(),
-        "visual",
-        crate::convert::QUANT_GROUP_SIZE,
-    )?;
-    w.materialize_accessed()?;
-    Ok(tower)
+    let plan = crate::weight_plan::vision_tower_plan();
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "vision_tower",
+        source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| match source {
+            WeightsSource::Dir(path) => Weights::from_dir(path),
+            WeightsSource::File(path) => Weights::from_file(path),
+        },
+        |_compiled, mut w| {
+            let keys: Vec<String> = w
+                .keys()
+                .filter(|k| k.starts_with("visual."))
+                .map(String::from)
+                .collect();
+            for k in keys {
+                let t = w.require(&k)?.as_dtype(mlx_rs::Dtype::Float32)?;
+                w.insert(k, t);
+            }
+            Ok(w)
+        },
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let tower = VisionTower::from_weights(
+                &w,
+                krea_vision_config(),
+                "visual",
+                crate::convert::QUANT_GROUP_SIZE,
+            )?;
+            w.materialize_accessed()?;
+            Ok(tower)
+        },
+        |_compiled, tower| Ok(tower),
+        |tower, _receipt| Ok(tower),
+    )
 }
 
 /// Load the single-stream DiT from a snapshot's `transformer/` dir: parse + validate the config, load
@@ -118,28 +158,49 @@ pub(crate) fn load_transformer_with_stream(
 ) -> Result<Krea2Transformer> {
     let root = root.as_ref();
     let cfg = Krea2Config::from_snapshot(root)?;
-    let w = Weights::from_dir(root.join("transformer"))?;
-    crate::convert::validate_transformer(&w, &cfg)?;
-    let transformer = Krea2Transformer::from_weights(&w, &cfg)?;
-    // Materialize at load (sc-24245; see mlx_gen_qwen_image::loader::load_transformer_with). A
-    // streamable load reads only the non-block tensors; each window materializes its own blocks.
-    if streamable {
-        let resident: Vec<(String, mlx_rs::Array)> = w
-            .accessed_entries()
-            .into_iter()
-            .filter(|(key, _)| !key.starts_with("transformer_blocks."))
-            .collect();
-        let mut named: Vec<(&str, &mlx_rs::Array)> =
-            resident.iter().map(|(k, a)| (k.as_str(), a)).collect();
-        Weights::materialize_named(&mut named)?;
-    } else {
-        w.materialize_accessed()?;
-    }
-    Ok(if streamable {
-        transformer.with_block_stream(WeightsSource::Dir(root.join("transformer")))
-    } else {
-        transformer
-    })
+    let dir = root.join("transformer");
+    let source = WeightsSource::Dir(dir.clone());
+    let plan = crate::weight_plan::transformer_plan_for_config(&cfg);
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "transformer",
+        &source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_dir(&dir),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            crate::convert::validate_transformer(&w, &cfg)?;
+            let transformer = Krea2Transformer::from_weights(&w, &cfg)?;
+            // Materialize at load (sc-24245). A streamable load reads only the non-block tensors;
+            // each window materializes its own blocks.
+            if streamable {
+                let resident: Vec<(String, mlx_rs::Array)> = w
+                    .accessed_entries()
+                    .into_iter()
+                    .filter(|(key, _)| !key.starts_with("transformer_blocks."))
+                    .collect();
+                let mut named: Vec<(&str, &mlx_rs::Array)> =
+                    resident.iter().map(|(k, a)| (k.as_str(), a)).collect();
+                Weights::materialize_named(&mut named)?;
+            } else {
+                w.materialize_accessed()?;
+            }
+            Ok(if streamable {
+                transformer.with_block_stream(WeightsSource::Dir(dir.clone()))
+            } else {
+                transformer
+            })
+        },
+        |_compiled, transformer| Ok(transformer),
+        |transformer, _receipt| Ok(transformer),
+    )
 }
 
 /// Load a community single-file Krea 2 DiT through the mapped logical-weight reader and the

@@ -301,20 +301,45 @@ impl KolorsText {
         dtype: Dtype,
         streamed: bool,
     ) -> Result<Self> {
-        let te_w = Weights::from_dir(snapshot.join("text_encoder"))?;
-        let chatglm = ChatGlmModel::from_weights(&te_w, ChatGlmConfig::chatglm3_6b(), None, dtype)?;
-        if streamed {
-            let resident: Vec<(String, Array)> = te_w
-                .accessed_entries()
-                .into_iter()
-                .filter(|(key, _)| !key.starts_with("encoder.layers."))
-                .collect();
-            let mut named: Vec<(&str, &Array)> =
-                resident.iter().map(|(k, a)| (k.as_str(), a)).collect();
-            Weights::materialize_named(&mut named)?;
-        } else {
-            te_w.materialize_accessed()?;
-        }
+        let te_dir = snapshot.join("text_encoder");
+        let source = mlx_gen::WeightsSource::Dir(te_dir.clone());
+        let plan = crate::weight_plan::chatglm_plan(
+            mlx_gen_sdxl::weight_plan::planned_dtype_from_mlx(dtype),
+        );
+        let cancel = CancelFlag::new();
+        let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        let chatglm = mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+            &plan,
+            "text_encoder",
+            &source,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| Weights::from_dir(&te_dir),
+            |_compiled, w| Ok(w),
+            |_compiled, w| Ok(w),
+            |_compiled, w| Ok(w),
+            |_compiled, te_w| {
+                let chatglm =
+                    ChatGlmModel::from_weights(&te_w, ChatGlmConfig::chatglm3_6b(), None, dtype)?;
+                if streamed {
+                    let resident: Vec<(String, Array)> = te_w
+                        .accessed_entries()
+                        .into_iter()
+                        .filter(|(key, _)| !key.starts_with("encoder.layers."))
+                        .collect();
+                    let mut named: Vec<(&str, &Array)> =
+                        resident.iter().map(|(k, a)| (k.as_str(), a)).collect();
+                    Weights::materialize_named(&mut named)?;
+                } else {
+                    te_w.materialize_accessed()?;
+                }
+                Ok(chatglm)
+            },
+            |_compiled, chatglm| Ok(chatglm),
+            |chatglm, _receipt| Ok(chatglm),
+        )?;
         let tokenizer = KolorsTokenizer::from_dir(snapshot.join("tokenizer"))?;
         Ok(Self { chatglm, tokenizer })
     }

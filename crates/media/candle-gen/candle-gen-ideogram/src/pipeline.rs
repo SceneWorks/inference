@@ -311,7 +311,31 @@ fn component_vb(
     dtype: DType,
     device: &Device,
 ) -> CResult<VarBuilder<'static>> {
-    candle_gen::component_vb(root, sub, dtype, device, "ideogram")
+    let dir = root.join(sub);
+    if !dir.is_dir() {
+        return candle_gen::component_vb(root, sub, dtype, device, "ideogram");
+    }
+    let plan = crate::weight_plan::component_load_plan(sub);
+    let source = candle_gen::gen_core::WeightsSource::Dir(dir);
+    let cancel = candle_gen::gen_core::CancelFlag::default();
+    let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    let (vb, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+        &plan,
+        sub,
+        &source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| candle_gen::component_vb(root, sub, dtype, device, "ideogram"),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |vb, receipt| Ok((vb, receipt)),
+    )?;
+    Ok(vb)
 }
 
 /// The TE weight **store** dtype for this snapshot (sc-12828): [`TE_STORE_DTYPE`] (bf16) when the

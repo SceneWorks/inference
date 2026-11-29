@@ -50,8 +50,27 @@ pub fn load_t5(root: &Path, device: &Device) -> Result<T5EncoderModel> {
     // The T5 runs at the checkpoint's native BF16 width. Its sequence embedding is promoted at the
     // existing `context_embedder` call site, where the F32 Chroma DiT actually requires it.
     let dtype = crate::native_component_dtype(crate::NativeComponent::T5);
-    let vb = candle_gen::mmap_var_builder(&files, dtype, device)?;
-    T5EncoderModel::load(vb, &cfg).map_err(Into::into)
+    let plan = crate::weight_plan::text_encoder_load_plan();
+    let source = candle_gen::gen_core::WeightsSource::Dir(dir);
+    let cancel = candle_gen::gen_core::CancelFlag::default();
+    let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    let (t5, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+        &plan,
+        "text_encoder",
+        &source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| candle_gen::mmap_var_builder(&files, dtype, device),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| T5EncoderModel::load(vb, &cfg).map_err(Into::into),
+        |_compiled, t5| Ok(t5),
+        |t5, receipt| Ok((t5, receipt)),
+    )?;
+    Ok(t5)
 }
 
 /// Encode `prompt` → the T5 sequence embedding `[1, L, 4096]` (BF16), at natural length (the `</s>`

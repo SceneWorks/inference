@@ -345,7 +345,28 @@ impl Pipeline {
         candle_gen::execution::policy("kolors/unet_build", format!("{build:?}").into());
         match (packed, build) {
             (Some((unet_file, group_size)), _) => {
-                let vs = candle_gen::mmap_var_builder(&[unet_file], DType::F32, &self.device)?;
+                let unet_source = candle_gen::gen_core::WeightsSource::File(unet_file.clone());
+                let (_receipt, vs) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+                    &candle_gen::gen_core::weight_plan::WeightPlan::new(
+                        "kolors_unet_candle",
+                        vec![crate::weight_plan::kolors_unet_component_plan()],
+                    ),
+                    "unet",
+                    &unet_source,
+                    None,
+                    None,
+                    &candle_gen::gen_core::CancelFlag::new(),
+                    &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+                    |_compiled| {
+                        candle_gen::mmap_var_builder(&[unet_file], DType::F32, &self.device)
+                    },
+                    |_compiled, v| Ok(v),
+                    |_compiled, v| Ok(v),
+                    |_compiled, v| Ok(v),
+                    |_compiled, v| Ok(v),
+                    |_compiled, v| Ok(v),
+                    |v, receipt| Ok((receipt, v)),
+                )?;
                 // The vendored UNet + the 5632 `add_embedding` (both packed-detecting via the shared
                 // `candle_gen::quant` seam); `sdxl_unet_config` is the canonical 3-block SDXL geometry
                 // Kolors shares. `false` = math attention (the vendored flash path is a stub).

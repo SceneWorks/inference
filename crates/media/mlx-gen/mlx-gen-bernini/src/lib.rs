@@ -40,6 +40,7 @@ pub mod vae_preprocess;
 pub mod vision;
 pub mod vit_guidance;
 pub mod vit_preprocess;
+pub mod weight_plan;
 
 /// The single VAE implementation used by both Bernini generator ids.
 pub type ProviderVae = mlx_gen_wan::WanVae;

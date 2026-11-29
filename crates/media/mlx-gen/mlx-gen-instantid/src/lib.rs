@@ -19,6 +19,7 @@ pub mod model;
 pub mod openpose;
 mod registry;
 pub mod restore;
+pub mod weight_plan;
 
 pub use kps::{draw_kps, letterbox, view_angle_kps, ANGLE_SET_ORDER, VIEW_ANGLE_KPS};
 pub use model::{
