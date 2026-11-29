@@ -403,7 +403,6 @@ impl Weights {
         let mut execution_metadata = std::collections::BTreeSet::new();
         let mut packed_bases = std::collections::HashSet::new();
         let mut stored_blocks = false;
-        let mut tensor_bytes = HashMap::<String, u64>::new();
         for (key, view) in st.tensors() {
             check()?;
             if !prefixes.iter().any(|prefix| key.starts_with(prefix)) {
@@ -429,7 +428,6 @@ impl Weights {
                     "duplicate tensor key {key:?} while merging shards {paths:?}"
                 )));
             }
-            tensor_bytes.insert(key.clone(), view.data().len() as u64);
             if host_packed {
                 if let Some(base) = key.strip_suffix(".scales") {
                     packed_bases.insert(base.to_owned());
@@ -472,27 +470,9 @@ impl Weights {
                     .map(|c| c.physical_key.clone()),
             );
         }
-        let selected_total_bytes: u64 = names
-            .iter()
-            .filter(|key| {
-                !weights.companion_keys.contains(*key)
-                    && !source
-                        .as_ref()
-                        .is_ok_and(|src| src.reader().planned(key).is_some())
-            })
-            .filter_map(|key| tensor_bytes.get(key))
-            .fold(0u64, |acc, &b| acc.saturating_add(b));
-        let activity_path = paths
-            .first()
-            .map(std::path::PathBuf::as_path)
-            .unwrap_or_else(|| Path::new("weights"));
-        let tracker = crate::gen_core::weight_plan::LoadProgressTracker::from_current_context(
-            crate::gen_core::LoadActivityContext::capture().component(activity_path),
-            activity_path,
-            crate::gen_core::LoadActivityPhase::Loading,
-            (selected_total_bytes > 0).then_some(selected_total_bytes),
-            crate::gen_core::CancelFlag::new(),
-        );
+        // `MmapedSafetensors::{new,multi}` + `st.load` already register every shard and report
+        // exact per-shard byte ranges via `candle-core::safetensors_progress`; avoid opening a
+        // duplicate tracker here so multi-shard loads never double-count or thrash `total_bytes`.
         for key in names {
             check()?;
             if weights.companion_keys.contains(&key) {
@@ -525,11 +505,9 @@ impl Weights {
             } else {
                 load_map_tensor(mmap, &key, device, dtype)?
             };
-            let bytes = tensor_bytes.get(&key).copied().unwrap_or(0);
-            let _ = tracker.record_bytes(bytes);
+            check()?;
             weights.map.insert(key, t);
         }
-        tracker.finish();
         weights.source = source.ok().map(|src| (src, device.clone(), dtype));
         // A host-resident stored block names its destination explicitly, as a host-packed triple
         // does; every other tensor is already on `device`, so the target is the same device the
@@ -813,6 +791,16 @@ impl Weights {
         cancel: &crate::gen_core::CancelFlag,
     ) -> Result<Self> {
         cancel.check_or(|| CandleError::Canceled)?;
+        // Register the complete shard inventory once (matching `MmapedSafetensors::multi`) so
+        // `candle-core::safetensors_progress` aggregates truthful component totals across all
+        // shards without double-counting.
+        crate::gen_core::LoadActivityContext::capture().register_files(files.iter().filter_map(
+            |p| {
+                std::fs::metadata(p.as_ref())
+                    .ok()
+                    .map(|m| (p.as_ref().to_path_buf(), m.len()))
+            },
+        ));
         // Header/descriptor/scale pass first: no tensor, CUDA handle or rotation is allocated
         // until every native projection is validated, even when companions live in other shards.
         let mut stores = Vec::with_capacity(files.len());
@@ -1016,23 +1004,7 @@ impl Weights {
         weights
             .map
             .reserve(headers.len() - weights.encoded_keys.len());
-        let activity_path = files
-            .first()
-            .map(|p| p.as_ref())
-            .unwrap_or_else(|| Path::new("weights"));
-        let total_bytes: u64 = files
-            .iter()
-            .filter_map(|p| std::fs::metadata(p.as_ref()).ok().map(|m| m.len()))
-            .sum();
-        let tracker = crate::gen_core::weight_plan::LoadProgressTracker::from_current_context(
-            crate::gen_core::LoadActivityContext::capture().component(activity_path),
-            activity_path,
-            crate::gen_core::LoadActivityPhase::Loading,
-            (total_bytes > 0).then_some(total_bytes),
-            cancel.clone(),
-        );
-        let mut guard =
-            crate::gen_core::weight_plan::BatchCancelGuard::with_tracker(cancel, &tracker);
+        let mut guard = crate::gen_core::weight_plan::BatchCancelGuard::new(cancel);
         for st in &stores {
             for (key, view) in st.tensors() {
                 guard.checkpoint_or(|| CandleError::Canceled)?;
@@ -1062,7 +1034,6 @@ impl Weights {
             }
         }
         guard.commit();
-        tracker.finish();
         Ok(weights)
     }
 
@@ -1378,6 +1349,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn safetensors_header_and_file_len(path: &Path) -> (u64, u64) {
+        let raw = std::fs::read(path).unwrap();
+        let header_len = 8 + u64::from_le_bytes(raw[..8].try_into().unwrap());
+        (header_len, raw.len() as u64)
+    }
+
     #[test]
     fn weights_cancelable_aborts_at_tensor_boundary_clears_activity_and_recovers() {
         use std::sync::{Arc, Mutex};
@@ -1390,13 +1367,19 @@ mod tests {
             &file,
         )
         .unwrap();
+        let (header_len, file_len) = safetensors_header_and_file_len(&file);
+        assert_eq!(file_len, header_len + 32);
 
+        // Trigger cancel strictly AFTER header parse AND after tensor 0 loads (header_len < bytes_read < file_len).
         let events = Arc::new(Mutex::new(Vec::new()));
         let sink = events.clone();
         let cancel = crate::gen_core::CancelFlag::new();
         let trigger = cancel.clone();
         let _observer = crate::gen_core::LoadActivityObserver::new(move |ev| {
-            if ev.as_ref().is_some_and(|a| a.bytes_read >= 16) {
+            if ev
+                .as_ref()
+                .is_some_and(|a| a.bytes_read > header_len && a.bytes_read < file_len)
+            {
                 trigger.cancel();
             }
             sink.lock().unwrap().push(ev);
@@ -1409,28 +1392,212 @@ mod tests {
             matches!(err, CandleError::Canceled),
             "expected Canceled, got {err}"
         );
-        assert_eq!(
-            events.lock().unwrap().last(),
-            Some(&None),
-            "cancelled load must clear LoadActivity"
-        );
+        {
+            let observed = events.lock().unwrap();
+            assert_eq!(
+                observed.last(),
+                Some(&None),
+                "cancelled load must clear LoadActivity"
+            );
+            let max_bytes = observed
+                .iter()
+                .flatten()
+                .map(|a| a.bytes_read)
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_bytes > header_len && max_bytes < file_len,
+                "cancel must occur strictly between tensor 0 and tensor 1 ({header_len} < {max_bytes} < {file_len})"
+            );
+        }
 
+        // Recovery run with a fresh CancelFlag succeeds with monotonic, bounded progress.
+        events.lock().unwrap().clear();
         let fresh = crate::gen_core::CancelFlag::new();
         let loaded = Weights::from_file_cancelable(&file, &Device::Cpu, DType::F32, &fresh)
             .expect("subsequent load with fresh CancelFlag must succeed");
         assert!(loaded.contains("a.weight"));
         assert!(loaded.contains("b.weight"));
-        assert_eq!(events.lock().unwrap().last(), Some(&None));
+        {
+            let observed = events.lock().unwrap();
+            assert_eq!(observed.last(), Some(&None));
+            let bytes: Vec<u64> = observed.iter().flatten().map(|a| a.bytes_read).collect();
+            assert!(
+                bytes.windows(2).all(|w| w[0] <= w[1]),
+                "recovery bytes_read regressed: {bytes:?}"
+            );
+            assert_eq!(bytes.last(), Some(&file_len));
+            for a in observed.iter().flatten() {
+                assert_eq!(a.total_bytes, Some(file_len));
+                assert!(a.bytes_read <= file_len);
+                if let Some(comp_total) = a.component_total_bytes {
+                    assert!(a.component_bytes_read <= comp_total);
+                }
+            }
+        }
+    }
 
-        // Same contract on native_int8 path.
-        let cancel_i8 = crate::gen_core::CancelFlag::new();
-        cancel_i8.cancel();
-        assert!(matches!(
-            Weights::from_files_native_int8_cancelable(&[&file], &Device::Cpu, &cancel_i8),
-            Err(CandleError::Canceled)
-        ));
-        let loaded_i8 = Weights::from_files_native_int8_cancelable(&[&file], &Device::Cpu, &fresh)
-            .expect("subsequent native_int8 load succeeds");
-        assert!(loaded_i8.contains("a.weight"));
+    #[test]
+    fn two_shard_candle_weights_cancel_mid_tensor_and_never_double_count() {
+        use std::sync::{Arc, Mutex};
+        let tmp = tempfile::tempdir().unwrap();
+        let comp_dir = tmp.path().join("transformer");
+        std::fs::create_dir_all(&comp_dir).unwrap();
+        let shard0 = comp_dir.join("model-00001-of-00002.safetensors");
+        let shard1 = comp_dir.join("model-00002-of-00002.safetensors");
+
+        let t0 = Tensor::new(&[1.0f32, 2.0, 3.0, 4.0], &Device::Cpu).unwrap();
+        let t1 = Tensor::new(&[5.0f32, 6.0, 7.0, 8.0], &Device::Cpu).unwrap();
+        let t2 = Tensor::new(&[9.0f32, 10.0, 11.0, 12.0], &Device::Cpu).unwrap();
+        let t3 = Tensor::new(&[13.0f32, 14.0, 15.0, 16.0], &Device::Cpu).unwrap();
+        cst::save(
+            &HashMap::from([("a.weight".to_string(), t0), ("b.weight".to_string(), t1)]),
+            &shard0,
+        )
+        .unwrap();
+        cst::save(
+            &HashMap::from([("c.weight".to_string(), t2), ("d.weight".to_string(), t3)]),
+            &shard1,
+        )
+        .unwrap();
+
+        let (h0, len0) = safetensors_header_and_file_len(&shard0);
+        let (h1, len1) = safetensors_header_and_file_len(&shard1);
+        let headers_total = h0 + h1;
+        let files_total = len0 + len1;
+
+        // Exercise both `Weights::from_files_cancelable` and `Weights::from_files_native_int8_cancelable`
+        // across 2 shards: mid-tensor cancel strictly after headers + tensor 0, then full recovery
+        // asserting monotonicity and zero ~2x component overshoot.
+        for mode in ["from_files", "native_int8"] {
+            // Request 1: cancel mid-tensor strictly after headers + tensor 0.
+            {
+                let events = Arc::new(Mutex::new(Vec::new()));
+                let sink = events.clone();
+                let cancel = crate::gen_core::CancelFlag::new();
+                let trigger = cancel.clone();
+                let _observer = crate::gen_core::LoadActivityObserver::new(move |ev| {
+                    if ev.as_ref().is_some_and(|a| {
+                        a.component_bytes_read > headers_total
+                            && a.component_bytes_read < files_total
+                    }) {
+                        trigger.cancel();
+                    }
+                    sink.lock().unwrap().push(ev);
+                });
+
+                let err = match mode {
+                    "from_files" => Weights::from_files_cancelable(
+                        &[&shard0, &shard1],
+                        &Device::Cpu,
+                        DType::F32,
+                        &cancel,
+                    )
+                    .err(),
+                    _ => Weights::from_files_native_int8_cancelable(
+                        &[&shard0, &shard1],
+                        &Device::Cpu,
+                        &cancel,
+                    )
+                    .err(),
+                }
+                .expect("2-shard mid-tensor cancel must abort");
+                assert!(
+                    matches!(err, CandleError::Canceled),
+                    "{mode}: expected Canceled, got {err}"
+                );
+                let observed = events.lock().unwrap();
+                assert_eq!(observed.last(), Some(&None), "{mode}: must clear activity");
+                let max_comp = observed
+                    .iter()
+                    .flatten()
+                    .map(|a| a.component_bytes_read)
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    max_comp > headers_total && max_comp < files_total,
+                    "{mode}: cancel must occur after headers + tensor 0 ({headers_total} < {max_comp} < {files_total})"
+                );
+            }
+
+            // Request 2: fresh request (`LoadActivityObserver` + `CancelFlag`) recovers cleanly
+            // across both shards with strictly monotonic, non-overshooting component progress.
+            {
+                let events = Arc::new(Mutex::new(Vec::new()));
+                let sink = events.clone();
+                let _observer = crate::gen_core::LoadActivityObserver::new(move |ev| {
+                    sink.lock().unwrap().push(ev);
+                });
+                let fresh = crate::gen_core::CancelFlag::new();
+                let loaded = match mode {
+                    "from_files" => Weights::from_files_cancelable(
+                        &[&shard0, &shard1],
+                        &Device::Cpu,
+                        DType::F32,
+                        &fresh,
+                    )
+                    .expect("2-shard recovery must succeed"),
+                    _ => Weights::from_files_native_int8_cancelable(
+                        &[&shard0, &shard1],
+                        &Device::Cpu,
+                        &fresh,
+                    )
+                    .expect("2-shard native_int8 recovery must succeed"),
+                };
+                assert!(loaded.contains("a.weight"));
+                assert!(loaded.contains("b.weight"));
+                assert!(loaded.contains("c.weight"));
+                assert!(loaded.contains("d.weight"));
+
+                let observed = events.lock().unwrap();
+                assert_eq!(observed.last(), Some(&None), "{mode}: must clear activity");
+                let comp_bytes: Vec<u64> = observed
+                    .iter()
+                    .flatten()
+                    .map(|a| a.component_bytes_read)
+                    .collect();
+                assert!(
+                    !comp_bytes.is_empty(),
+                    "{mode}: recovery must emit progress"
+                );
+                assert!(
+                    comp_bytes.windows(2).all(|w| w[0] <= w[1]),
+                    "{mode}: component_bytes_read regressed: {comp_bytes:?}"
+                );
+                assert_eq!(
+                    comp_bytes.last(),
+                    Some(&files_total),
+                    "{mode}: component_bytes_read must equal exact 2-shard sum (no ~2x double-count)"
+                );
+                for a in observed.iter().flatten() {
+                    let expected_file_len = if a.file.ends_with("model-00001-of-00002.safetensors")
+                    {
+                        len0
+                    } else {
+                        len1
+                    };
+                    assert_eq!(
+                        a.total_bytes,
+                        Some(expected_file_len),
+                        "{mode}: total_bytes must match active shard size without thrashing"
+                    );
+                    assert!(
+                        a.bytes_read <= expected_file_len,
+                        "{mode}: bytes_read ({}) must not exceed shard size ({expected_file_len})",
+                        a.bytes_read
+                    );
+                    assert_eq!(
+                        a.component_total_bytes,
+                        Some(files_total),
+                        "{mode}: component_total_bytes must equal 2-shard sum"
+                    );
+                    assert!(
+                        a.component_bytes_read <= files_total,
+                        "{mode}: component_bytes_read ({}) must not exceed component_total_bytes ({files_total})",
+                        a.component_bytes_read
+                    );
+                }
+            }
+        }
     }
 }

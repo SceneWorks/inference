@@ -15,7 +15,7 @@ use crate::weightsmeta::visible_safetensors;
 
 use super::compile::{
     compile_weight_plan, CompiledWeightPlan, ComponentHeaderInventory, HeaderInventory,
-    WeightPlanCompileTarget, WeightPlanReceipt,
+    WeightPlanCompileTarget, WeightPlanError, WeightPlanReceipt,
 };
 use super::plan::{WeightPlan, WeightPlanBackend};
 
@@ -227,6 +227,99 @@ pub enum WeightLifecycleError<E> {
     },
 }
 
+enum TrackerScope {
+    Single(Option<LoadActivityFile>),
+    ShardedLazy {
+        activity: LoadActivityContext,
+        shards: Vec<(PathBuf, u64)>,
+        active_index: Option<usize>,
+        active_scope: Option<LoadActivityFile>,
+    },
+}
+
+impl TrackerScope {
+    fn advance_to(&mut self, phase: LoadActivityPhase, updated: u64) {
+        match self {
+            Self::Single(scope) => {
+                if let Some(scope) = scope.as_ref() {
+                    scope.advance_to(updated);
+                }
+            }
+            Self::ShardedLazy {
+                activity,
+                shards,
+                active_index,
+                active_scope,
+            } => {
+                if !activity.is_observed() || updated == 0 || shards.is_empty() {
+                    return;
+                }
+                let mut shard_start = 0u64;
+                for (idx, (shard_path, shard_size)) in shards.iter().enumerate() {
+                    let shard_end = shard_start.saturating_add(*shard_size);
+                    if active_index.is_some_and(|active| idx < active) {
+                        shard_start = shard_end;
+                        continue;
+                    }
+                    let shard_bytes = updated.saturating_sub(shard_start).min(*shard_size);
+                    if shard_bytes == 0 && *shard_size > 0 {
+                        break;
+                    }
+                    if *active_index != Some(idx) {
+                        // Open the incoming shard scope BEFORE retiring the outgoing shard so
+                        // `LoadActivityContext` transitions seamlessly without emitting a `None`
+                        // flicker between consecutive shards.
+                        let next_scope = activity.file_with_bytes(
+                            phase,
+                            shard_path,
+                            Some(*shard_size),
+                            shard_bytes,
+                        );
+                        if let Some(prev) = active_scope.replace(next_scope) {
+                            prev.finish();
+                        }
+                        *active_index = Some(idx);
+                    } else if let Some(scope) = active_scope.as_ref() {
+                        scope.advance_to(shard_bytes);
+                    }
+                    shard_start = shard_end;
+                    if updated <= shard_end {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_checked(&mut self, checked: usize, total: Option<usize>) {
+        match self {
+            Self::Single(Some(scope))
+            | Self::ShardedLazy {
+                active_scope: Some(scope),
+                ..
+            } => {
+                scope.checked(checked, total);
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(&mut self) {
+        match self {
+            Self::Single(scope) => {
+                if let Some(scope) = scope.take() {
+                    scope.finish();
+                }
+            }
+            Self::ShardedLazy { active_scope, .. } => {
+                if let Some(scope) = active_scope.take() {
+                    scope.finish();
+                }
+            }
+        }
+    }
+}
+
 /// Reusable, truthful, monotonic load-progress and cooperative-cancellation tracker (`WGT-2`,
 /// `WGT-5`).
 ///
@@ -243,7 +336,7 @@ pub struct LoadProgressTracker {
     cancel: CancelFlag,
     bytes_recorded: Arc<AtomicU64>,
     files_checked: Arc<AtomicUsize>,
-    scope: Mutex<Option<LoadActivityFile>>,
+    scope: Mutex<TrackerScope>,
 }
 
 impl LoadProgressTracker {
@@ -276,7 +369,48 @@ impl LoadProgressTracker {
             cancel,
             bytes_recorded: Arc::new(AtomicU64::new(initial)),
             files_checked: Arc::new(AtomicUsize::new(0)),
-            scope: Mutex::new(scope),
+            scope: Mutex::new(TrackerScope::Single(scope)),
+        }
+    }
+
+    /// Start a lazy per-shard tracker for `Loading` stages where the component's shard inventory is
+    /// already known. Opens no `LoadActivityFile` unless the stage body explicitly advances this
+    /// tracker (so already-instrumented readers like `MmapedSafetensors` or `mlx_llm::load_progress`
+    /// emit directly without duplicate scopes), and distributes manually recorded bytes shard-by-shard
+    /// so every shard reports its own exact `total_bytes` without billing all shards onto `shard[0]`.
+    fn new_sharded_lazy(
+        component_id: impl Into<String>,
+        shards: &[(PathBuf, u64)],
+        phase: LoadActivityPhase,
+        initial_bytes: u64,
+        cancel: CancelFlag,
+        activity: LoadActivityContext,
+    ) -> Self {
+        let component_id = component_id.into();
+        let path = shards
+            .first()
+            .map(|(p, _)| p.clone())
+            .unwrap_or_else(|| PathBuf::from(&component_id));
+        let total = shards
+            .iter()
+            .fold(0u64, |acc, (_, size)| acc.saturating_add(*size));
+        let total_bytes = (total > 0).then_some(total);
+        let initial = total_bytes.map_or(initial_bytes, |t| initial_bytes.min(t));
+        Self {
+            component_id,
+            path,
+            phase,
+            total_bytes,
+            total_files: None,
+            cancel,
+            bytes_recorded: Arc::new(AtomicU64::new(initial)),
+            files_checked: Arc::new(AtomicUsize::new(0)),
+            scope: Mutex::new(TrackerScope::ShardedLazy {
+                activity,
+                shards: shards.to_vec(),
+                active_index: None,
+                active_scope: None,
+            }),
         }
     }
 
@@ -304,14 +438,10 @@ impl LoadProgressTracker {
     pub fn set_file_counts(&self, checked: usize, total: Option<usize>) {
         let clamped = total.map_or(checked, |t| checked.min(t));
         self.files_checked.store(clamped, Ordering::Relaxed);
-        if let Some(scope) = self
-            .scope
+        self.scope
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            scope.checked(clamped, total);
-        }
+            .set_checked(clamped, total);
     }
 
     /// Attach known file counts (`Checking` / `Verifying` phases) without fabricating bytes read.
@@ -395,14 +525,10 @@ impl LoadProgressTracker {
             }
         };
         if updated > current {
-            if let Some(scope) = self
-                .scope
+            self.scope
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-            {
-                scope.advance_to(updated);
-            }
+                .advance_to(self.phase, updated);
         }
         Ok(updated)
     }
@@ -426,14 +552,10 @@ impl LoadProgressTracker {
         let previous = self.bytes_recorded.fetch_max(target, Ordering::AcqRel);
         let updated = previous.max(target);
         if updated > previous {
-            if let Some(scope) = self
-                .scope
+            self.scope
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-            {
-                scope.advance_to(updated);
-            }
+                .advance_to(self.phase, updated);
         }
         Ok(updated)
     }
@@ -463,14 +585,10 @@ impl LoadProgressTracker {
                 Err(actual) => current = actual,
             }
         };
-        if let Some(scope) = self
-            .scope
+        self.scope
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            scope.checked(updated, self.total_files);
-        }
+            .set_checked(updated, self.total_files);
         Ok(updated)
     }
 
@@ -480,9 +598,10 @@ impl LoadProgressTracker {
     }
 
     fn finish_in_place(&self) {
-        if let Some(scope) = self.scope.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            scope.finish();
-        }
+        self.scope
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish();
     }
 }
 
@@ -919,40 +1038,45 @@ impl<'a> WeightLifecycleDriver<'a> {
         self.hooks.on_stage_enter(&event);
 
         let phase = stage.load_activity_phase();
-        let has_real_inventory =
-            !self.component_files.is_empty() || self.planned_total_bytes.is_some();
-        let (total_bytes, initial_bytes) = match phase {
-            LoadActivityPhase::Loading => (self.planned_total_bytes, self.bytes_loaded),
-            LoadActivityPhase::Checking | LoadActivityPhase::Verifying => (None, 0),
-        };
-        let mut tracker = LoadProgressTracker::new(
-            self.component_id.clone(),
-            &self.activity_path,
-            phase,
-            total_bytes,
-            initial_bytes,
-            self.cancel.clone(),
-            self.activity.clone(),
-        );
-        if has_real_inventory {
-            if !self.component_files.is_empty()
-                && matches!(
-                    phase,
-                    LoadActivityPhase::Checking | LoadActivityPhase::Verifying
-                )
-            {
-                let total_files = self.component_files.len();
-                let checked = match stage {
-                    WeightLifecycleStage::Stage => self.files_checked.min(total_files),
-                    WeightLifecycleStage::PinSeal => self.files_checked.min(total_files),
-                    WeightLifecycleStage::Plan => total_files,
-                    _ => self.files_checked.min(total_files),
-                };
-                tracker = tracker.with_file_counts(checked, Some(total_files));
-            }
+        let mut tracker = if phase == LoadActivityPhase::Loading && !self.component_files.is_empty()
+        {
+            LoadProgressTracker::new_sharded_lazy(
+                self.component_id.clone(),
+                &self.component_files,
+                phase,
+                self.bytes_loaded,
+                self.cancel.clone(),
+                self.activity.clone(),
+            )
         } else {
-            tracker = tracker
-                .with_file_counts(stage.ordinal() + 1, Some(WeightLifecycleStage::ALL.len()));
+            let (total_bytes, initial_bytes) = match phase {
+                LoadActivityPhase::Loading => (self.planned_total_bytes, self.bytes_loaded),
+                LoadActivityPhase::Checking | LoadActivityPhase::Verifying => (None, 0),
+            };
+            LoadProgressTracker::new(
+                self.component_id.clone(),
+                &self.activity_path,
+                phase,
+                total_bytes,
+                initial_bytes,
+                self.cancel.clone(),
+                self.activity.clone(),
+            )
+        };
+        if !self.component_files.is_empty()
+            && matches!(
+                phase,
+                LoadActivityPhase::Checking | LoadActivityPhase::Verifying
+            )
+        {
+            let total_files = self.component_files.len();
+            let checked = match stage {
+                WeightLifecycleStage::Stage => self.files_checked.min(total_files),
+                WeightLifecycleStage::PinSeal => 0,
+                WeightLifecycleStage::Plan => total_files,
+                _ => self.files_checked.min(total_files),
+            };
+            tracker = tracker.with_file_counts(checked, Some(total_files));
         }
 
         let outcome = body(&tracker);
@@ -1101,31 +1225,40 @@ where
         driver.register_component_files(discovered_files);
     }
 
-    let file_count = driver.component_file_count();
     let comp_inv = driver
         .run_stage_tracked(
             WeightLifecycleStage::PinSeal,
             Some("pin_and_inspect_headers"),
             |tracker| -> std::result::Result<ComponentHeaderInventory, E> {
                 tracker.check_cancel_or(|| E::from(crate::Error::Canceled))?;
+                let mut on_file = |_path: &Path| {
+                    tracker
+                        .record_file_checked_or(|| WeightPlanError::Canceled)
+                        .map(|_| ())
+                };
                 let inv = match &staged {
-                    WeightsSource::Dir(dir) => ComponentHeaderInventory::inspect_safetensors_dir(
-                        component_id,
-                        dir,
-                        prepared_pins,
-                        false,
-                    ),
-                    WeightsSource::File(file) => ComponentHeaderInventory::inspect_single_file(
-                        component_id,
-                        file,
-                        prepared_pins,
-                        false,
-                    ),
+                    WeightsSource::Dir(dir) => {
+                        ComponentHeaderInventory::inspect_safetensors_dir_cancelable(
+                            component_id,
+                            dir,
+                            prepared_pins,
+                            false,
+                            cancel,
+                            &mut on_file,
+                        )
+                    }
+                    WeightsSource::File(file) => {
+                        ComponentHeaderInventory::inspect_single_file_cancelable(
+                            component_id,
+                            file,
+                            prepared_pins,
+                            false,
+                            cancel,
+                            &mut on_file,
+                        )
+                    }
                 }
                 .map_err(|err| E::from(crate::Error::from(err)))?;
-                for _ in 0..file_count {
-                    tracker.record_file_checked_or(|| E::from(crate::Error::Canceled))?;
-                }
                 Ok(inv)
             },
         )
@@ -1147,9 +1280,11 @@ where
         )
         .map_err(map_lifecycle_err)?;
 
-    if let Some(comp) = compiled.component(component_id) {
-        if comp.source_bytes > 0 {
-            driver.set_planned_total_bytes(comp.source_bytes);
+    if driver.planned_total_bytes().is_none() {
+        if let Some(comp) = compiled.component(component_id) {
+            if comp.source_bytes > 0 {
+                driver.set_planned_total_bytes(comp.source_bytes);
+            }
         }
     }
     Ok(compiled)
@@ -1640,14 +1775,27 @@ mod lifecycle_unit_tests {
         let observed = events.lock().unwrap();
         assert_eq!(observed.last(), Some(&None));
 
-        for (component_label, expected_bytes) in
-            [("text encoder", 1024u64), ("transformer", 3072u64)]
-        {
+        for (component_label, comp_dir, expected_payload_bytes) in [
+            ("text encoder", &te_dir, 1024u64),
+            ("transformer", &dit_dir, 3072u64),
+        ] {
+            let shard0 = comp_dir.join("model-00001-of-00002.safetensors");
+            let shard1 = comp_dir.join("model-00002-of-00002.safetensors");
+            let shard0_len = std::fs::metadata(&shard0).unwrap().len();
+            let shard1_len = std::fs::metadata(&shard1).unwrap().len();
+            let expected_component_total = shard0_len + shard1_len;
+
             let comp_events: Vec<&LoadActivity> = observed
                 .iter()
                 .flatten()
                 .filter(|a| a.component == component_label)
                 .collect();
+            assert!(
+                comp_events
+                    .iter()
+                    .all(|a| a.total_files.is_none() || a.total_files == Some(2)),
+                "{component_label} must never emit synthetic stage-count total_files (e.g. 1/10)"
+            );
             assert!(
                 comp_events
                     .iter()
@@ -1657,38 +1805,273 @@ mod lifecycle_unit_tests {
             assert!(
                 comp_events.iter().any(|a| {
                     a.phase == LoadActivityPhase::Verifying
+                        && a.files_checked == 1
+                        && a.total_files == Some(2)
+                }),
+                "{component_label} must advance Verifying file count per file (1/2)"
+            );
+            assert!(
+                comp_events.iter().any(|a| {
+                    a.phase == LoadActivityPhase::Verifying
                         && a.files_checked == 2
                         && a.total_files == Some(2)
                 }),
                 "{component_label} must report real Verifying file count (2/2)"
             );
-            let loading_bytes: Vec<u64> = comp_events
+            let loading_events: Vec<&LoadActivity> = comp_events
                 .iter()
+                .copied()
                 .filter(|a| a.phase == LoadActivityPhase::Loading)
-                .map(|a| a.bytes_read)
                 .collect();
             assert!(
-                !loading_bytes.is_empty(),
+                !loading_events.is_empty(),
                 "{component_label} must emit Loading byte progress"
             );
+            let component_bytes: Vec<u64> = loading_events
+                .iter()
+                .map(|a| a.component_bytes_read)
+                .collect();
             assert!(
-                loading_bytes.windows(2).all(|w| w[0] <= w[1]),
-                "{component_label} loading bytes regressed: {loading_bytes:?}"
+                component_bytes.windows(2).all(|w| w[0] <= w[1]),
+                "{component_label} component loading bytes regressed: {component_bytes:?}"
             );
             assert_eq!(
-                loading_bytes.last(),
-                Some(&expected_bytes),
-                "{component_label} loading bytes must reach exact planned total"
+                component_bytes.last(),
+                Some(&expected_payload_bytes),
+                "{component_label} component loading bytes must reach exact decoded bytes"
             );
-            assert!(
-                comp_events
-                    .iter()
-                    .filter(|a| a.phase == LoadActivityPhase::Loading)
-                    .all(
-                        |a| a.total_bytes == Some(expected_bytes) && a.bytes_read <= expected_bytes
-                    ),
-                "{component_label} loading total_bytes must stay truthful and never overshoot"
+            // Both shards must be accounted to their own paths (never billing all shards onto shard[0]).
+            let distinct_files: std::collections::BTreeSet<&Path> =
+                loading_events.iter().map(|a| a.file.as_path()).collect();
+            assert_eq!(
+                distinct_files.len(),
+                2,
+                "{component_label} must account multi-shard progress across both shards, got {distinct_files:?}"
             );
+            for ev in &loading_events {
+                let expected_file_len = if ev.file.ends_with("model-00001-of-00002.safetensors") {
+                    shard0_len
+                } else {
+                    shard1_len
+                };
+                assert_eq!(
+                    ev.total_bytes,
+                    Some(expected_file_len),
+                    "{component_label} shard total_bytes must match actual shard size"
+                );
+                assert!(
+                    ev.bytes_read <= expected_file_len,
+                    "{component_label} shard bytes_read ({}) must not overshoot shard size ({expected_file_len})",
+                    ev.bytes_read
+                );
+                assert_eq!(
+                    ev.component_total_bytes,
+                    Some(expected_component_total),
+                    "{component_label} component_total_bytes must equal sum of shard sizes"
+                );
+                assert!(
+                    ev.component_bytes_read <= expected_component_total,
+                    "{component_label} component_bytes_read ({}) must not overshoot component_total_bytes ({expected_component_total})",
+                    ev.component_bytes_read
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pin_seal_cancels_per_file_and_omits_synthetic_stage_file_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let dit_dir = dir.path().join("transformer");
+        std::fs::create_dir_all(&dit_dir).unwrap();
+        write_safetensors_fixture(
+            &dit_dir.join("model-00001-of-00002.safetensors"),
+            &[("dit.w0", "BF16", vec![16, 16], 512)],
+        );
+        // Deliberately corrupt shard 2: if PinSeal runs atomically before checking cancel between
+        // files, it will fail with a header-parse error instead of Canceled!
+        std::fs::write(
+            dit_dir.join("model-00002-of-00002.safetensors"),
+            b"not-a-valid-safetensors-header",
+        )
+        .unwrap();
+
+        let plan = WeightPlan::new(
+            "pin_seal_cancel_test",
+            vec![ComponentPlan {
+                component_id: "transformer".into(),
+                required: true,
+                subdir: Some("transformer".into()),
+                accepted_dialects: vec![
+                    SourceDialect::Diffusers,
+                    SourceDialect::ShardedSafetensors,
+                ],
+                key_rules: KeyRules::identity("dit-v1"),
+                layout_rules: Vec::new(),
+                dtype_policy: DtypePolicy::default(),
+                quant_predicate: QuantPredicate::disabled(),
+                tier: ComponentTier::follow_selected(),
+                block_layout: BlockLayout::Monolithic,
+                expectations: WeightExpectation::default(),
+            }],
+        );
+
+        let events = Arc::new(Mutex::new(Vec::<Option<LoadActivity>>::new()));
+        let sink = events.clone();
+        let cancel = CancelFlag::new();
+        let trigger = cancel.clone();
+        let _observer = LoadActivityObserver::new(move |ev| {
+            if ev.as_ref().is_some_and(|a| {
+                a.phase == LoadActivityPhase::Verifying
+                    && a.files_checked == 1
+                    && a.total_files == Some(2)
+            }) {
+                trigger.cancel();
+            }
+            sink.lock().unwrap().push(ev);
+        });
+
+        let mut hooks = RecordingLifecycleHooks::new();
+        let err = compile_component_source(
+            WeightPlanBackend::Candle,
+            &plan,
+            "transformer",
+            &WeightsSource::Dir(dit_dir),
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, crate::Error::Canceled),
+            "expected per-file PinSeal cancel before corrupt shard 2, got {err}"
+        );
+
+        let observed = events.lock().unwrap();
+        assert_eq!(observed.last(), Some(&None));
+        assert!(
+            observed
+                .iter()
+                .flatten()
+                .all(|a| a.total_files != Some(WeightLifecycleStage::ALL.len())),
+            "must never emit synthetic stage-count total_files = 10"
+        );
+        let verifying_counts: Vec<usize> = observed
+            .iter()
+            .flatten()
+            .filter(|a| a.phase == LoadActivityPhase::Verifying)
+            .map(|a| a.files_checked)
+            .collect();
+        assert!(
+            verifying_counts.contains(&0) && verifying_counts.contains(&1),
+            "PinSeal must start at 0/2 and advance to 1/2 after shard 1, got {verifying_counts:?}"
+        );
+        assert!(
+            !verifying_counts.contains(&2),
+            "PinSeal must abort before inspecting shard 2, got {verifying_counts:?}"
+        );
+    }
+
+    #[test]
+    fn decode_with_instrumented_reader_does_not_open_duplicate_scopes_or_overshoot() {
+        let dir = tempfile::tempdir().unwrap();
+        let dit_dir = dir.path().join("transformer");
+        std::fs::create_dir_all(&dit_dir).unwrap();
+        let shard0 = dit_dir.join("model-00001-of-00002.safetensors");
+        let shard1 = dit_dir.join("model-00002-of-00002.safetensors");
+        write_safetensors_fixture(&shard0, &[("dit.w0", "BF16", vec![16, 16], 512)]);
+        write_safetensors_fixture(&shard1, &[("dit.w1", "BF16", vec![32, 16], 1024)]);
+        let shard0_len = std::fs::metadata(&shard0).unwrap().len();
+        let shard1_len = std::fs::metadata(&shard1).unwrap().len();
+        let total_len = shard0_len + shard1_len;
+
+        let plan = WeightPlan::new(
+            "instrumented_reader_test",
+            vec![ComponentPlan {
+                component_id: "transformer".into(),
+                required: true,
+                subdir: Some("transformer".into()),
+                accepted_dialects: vec![
+                    SourceDialect::Diffusers,
+                    SourceDialect::ShardedSafetensors,
+                ],
+                key_rules: KeyRules::identity("dit-v1"),
+                layout_rules: Vec::new(),
+                dtype_policy: DtypePolicy::default(),
+                quant_predicate: QuantPredicate::disabled(),
+                tier: ComponentTier::follow_selected(),
+                block_layout: BlockLayout::Monolithic,
+                expectations: WeightExpectation {
+                    required_keys: vec![
+                        KeyExpectation::required("dit.w0"),
+                        KeyExpectation::required("dit.w1"),
+                    ],
+                    ..Default::default()
+                },
+            }],
+        );
+
+        let events = Arc::new(Mutex::new(Vec::<Option<LoadActivity>>::new()));
+        let sink = events.clone();
+        let _observer = LoadActivityObserver::new(move |ev| sink.lock().unwrap().push(ev));
+        let cancel = CancelFlag::new();
+        let mut hooks = RecordingLifecycleHooks::new();
+
+        let receipt: WeightPlanReceipt =
+            execute_weight_lifecycle::<crate::Error, _, _, _, _, _, _, _>(
+                WeightPlanBackend::Candle,
+                &plan,
+                "transformer",
+                &WeightsSource::Dir(dit_dir.clone()),
+                None,
+                None,
+                &cancel,
+                &mut hooks,
+                |_compiled| {
+                    // Already-instrumented reader consumes both shards directly without touching
+                    // `LoadProgressTracker`: lifecycle driver must NOT open a competing scope.
+                    let _b0 =
+                        load_progress::reader::read_with_phase(&shard0, LoadActivityPhase::Loading)
+                            .map_err(|e| crate::Error::Msg(e.to_string()))?;
+                    let _b1 =
+                        load_progress::reader::read_with_phase(&shard1, LoadActivityPhase::Loading)
+                            .map_err(|e| crate::Error::Msg(e.to_string()))?;
+                    Ok(())
+                },
+                |_, ()| Ok(()),
+                |_, ()| Ok(()),
+                |_, ()| Ok(()),
+                |_, ()| Ok(()),
+                |_, ()| Ok(()),
+                |(), receipt| Ok(receipt),
+            )
+            .unwrap();
+        assert_eq!(receipt.total_source_bytes, 1536);
+
+        let observed = events.lock().unwrap();
+        assert_eq!(observed.last(), Some(&None));
+        let loading: Vec<&LoadActivity> = observed
+            .iter()
+            .flatten()
+            .filter(|a| a.phase == LoadActivityPhase::Loading)
+            .collect();
+        assert!(!loading.is_empty());
+        let comp_bytes: Vec<u64> = loading.iter().map(|a| a.component_bytes_read).collect();
+        assert!(
+            comp_bytes.windows(2).all(|w| w[0] <= w[1]),
+            "component_bytes_read regressed: {comp_bytes:?}"
+        );
+        assert_eq!(comp_bytes.last(), Some(&total_len));
+        for ev in &loading {
+            let expected_len = if ev.file.ends_with("model-00001-of-00002.safetensors") {
+                shard0_len
+            } else {
+                shard1_len
+            };
+            assert_eq!(ev.total_bytes, Some(expected_len));
+            assert!(ev.bytes_read <= expected_len);
+            assert_eq!(ev.component_total_bytes, Some(total_len));
+            assert!(ev.component_bytes_read <= total_len);
         }
     }
 

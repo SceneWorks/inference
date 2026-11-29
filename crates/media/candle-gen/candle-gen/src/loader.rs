@@ -109,9 +109,9 @@ pub fn dequantized_vae_vb(
 }
 
 /// Cancellation-aware counterpart of [`dequantized_vae_vb`]: polls `cancel` at every tensor
-/// dequantization boundary and reports truthful monotonic byte progress through
-/// [`crate::gen_core::weight_plan::LoadProgressTracker`], releasing partial host tensors on cancel
-/// (`WGT-2`, `WGT-5`).
+/// dequantization boundary via [`crate::gen_core::weight_plan::BatchCancelGuard`] while letting
+/// `MmapedSafetensors::multi` (`candle-core::safetensors_progress`) remain the sole per-shard byte
+/// progress emitter, releasing partial host tensors on cancel (`WGT-2`, `WGT-5`).
 pub fn dequantized_vae_vb_cancelable(
     files: &[PathBuf],
     dtype: DType,
@@ -120,21 +120,7 @@ pub fn dequantized_vae_vb_cancelable(
 ) -> Result<VarBuilder<'static>> {
     cancel.check_or(|| CandleError::Canceled)?;
     let st = mmap_safetensors_multi(files)?;
-    let total_bytes: u64 = files
-        .iter()
-        .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
-        .sum();
-    let tracker = crate::gen_core::weight_plan::LoadProgressTracker::from_current_context(
-        "vae",
-        files
-            .first()
-            .map(PathBuf::as_path)
-            .unwrap_or_else(|| Path::new("vae")),
-        crate::gen_core::LoadActivityPhase::Loading,
-        (total_bytes > 0).then_some(total_bytes),
-        cancel.clone(),
-    );
-    let mut guard = crate::gen_core::weight_plan::BatchCancelGuard::with_tracker(cancel, &tracker);
+    let mut guard = crate::gen_core::weight_plan::BatchCancelGuard::new(cancel);
     let mut views = std::collections::BTreeMap::new();
     let mut overrides = std::collections::HashMap::new();
     for (key, view) in st.tensors() {
@@ -192,7 +178,6 @@ pub fn dequantized_vae_vb_cancelable(
     guard.checkpoint_or(|| CandleError::Canceled)?;
     let source = candle_checkpoint::remapped_var_builder(st, files, dtype, device, views)?;
     guard.commit();
-    tracker.finish();
     Ok(overlay_var_builder(source, overrides))
 }
 
@@ -1040,12 +1025,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn safetensors_header_and_file_len(path: &Path) -> (u64, u64) {
+        let raw = std::fs::read(path).unwrap();
+        let header_len = 8 + u64::from_le_bytes(raw[..8].try_into().unwrap());
+        (header_len, raw.len() as u64)
+    }
+
     #[test]
     fn dequantized_vae_and_remapped_loaders_cancel_at_tensor_boundaries_and_recover() {
         use crate::quant::{pack_mlx_affine, repack_packed_weight_uncached, MLX_GROUP_SIZE};
         use std::sync::{Arc, Mutex};
 
         let tmp = tempfile::tempdir().unwrap();
+        let vae_dir = tmp.path().join("vae");
+        std::fs::create_dir_all(&vae_dir).unwrap();
         let dense = Tensor::arange(0f32, (8 * 128) as f32, &Device::Cpu)
             .unwrap()
             .reshape((8, 128))
@@ -1055,63 +1048,112 @@ mod tests {
         let (wq, s, b) = pack_mlx_affine(&dense, 4, MLX_GROUP_SIZE).unwrap();
         let qt = repack_packed_weight_uncached(&wq, &s, &b, MLX_GROUP_SIZE, &Device::Cpu).unwrap();
         let stored = crate::candle_layers::llm_projection::to_ggml_block_tensor(&qt).unwrap();
-        let path = tmp.path().join("vae.safetensors");
+        let shard0 = vae_dir.join("vae-00001-of-00002.safetensors");
+        let shard1 = vae_dir.join("vae-00002-of-00002.safetensors");
         candle_core::safetensors::save(
             &std::collections::HashMap::from([
                 ("mid.attn0.weight".to_owned(), stored.clone()),
-                ("mid.attn1.weight".to_owned(), stored),
+                ("mid.attn1.weight".to_owned(), stored.clone()),
             ]),
-            &path,
+            &shard0,
         )
         .unwrap();
-
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let sink = events.clone();
-        let cancel = crate::gen_core::CancelFlag::new();
-        let trigger = cancel.clone();
-        let _observer = crate::gen_core::LoadActivityObserver::new(move |ev| {
-            if ev.as_ref().is_some_and(|a| a.bytes_read > 0) {
-                trigger.cancel();
-            }
-            sink.lock().unwrap().push(ev);
-        });
-
-        let err = dequantized_vae_vb_cancelable(
-            std::slice::from_ref(&path),
-            DType::F32,
-            &Device::Cpu,
-            &cancel,
+        candle_core::safetensors::save(
+            &std::collections::HashMap::from([("mid.attn2.weight".to_owned(), stored)]),
+            &shard1,
         )
-        .err()
-        .expect("mid-tensor cancel must abort dequantized_vae_vb");
-        assert!(
-            matches!(err, CandleError::Canceled),
-            "expected Canceled, got {err}"
-        );
-        assert_eq!(
-            events.lock().unwrap().last(),
-            Some(&None),
-            "cancelled VAE load must clear LoadActivity"
-        );
+        .unwrap();
+        let (h0, len0) = safetensors_header_and_file_len(&shard0);
+        let (h1, len1) = safetensors_header_and_file_len(&shard1);
+        let headers_total = h0 + h1;
+        let files_total = len0 + len1;
 
-        // Subsequent request with a fresh CancelFlag completes cleanly.
+        let files = vec![shard0.clone(), shard1.clone()];
+        // Request 1: trigger cancel strictly AFTER both shard headers are parsed AND after tensor 0
+        // is loaded from disk (headers_total < component_bytes_read < files_total).
+        {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sink = events.clone();
+            let cancel = crate::gen_core::CancelFlag::new();
+            let trigger = cancel.clone();
+            let _observer = crate::gen_core::LoadActivityObserver::new(move |ev| {
+                if ev.as_ref().is_some_and(|a| {
+                    a.component_bytes_read > headers_total && a.component_bytes_read < files_total
+                }) {
+                    trigger.cancel();
+                }
+                sink.lock().unwrap().push(ev);
+            });
+
+            let err = dequantized_vae_vb_cancelable(&files, DType::F32, &Device::Cpu, &cancel)
+                .err()
+                .expect("mid-tensor cancel must abort dequantized_vae_vb");
+            assert!(
+                matches!(err, CandleError::Canceled),
+                "expected Canceled, got {err}"
+            );
+            let observed = events.lock().unwrap();
+            assert_eq!(
+                observed.last(),
+                Some(&None),
+                "cancelled VAE load must clear LoadActivity"
+            );
+            let max_comp = observed
+                .iter()
+                .flatten()
+                .map(|a| a.component_bytes_read)
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_comp > headers_total && max_comp < files_total,
+                "VAE cancel must happen strictly after tensor 0 ({headers_total} < {max_comp} < {files_total})"
+            );
+        }
+
+        // Request 2: fresh request (`LoadActivityObserver` + `CancelFlag`) completes cleanly with
+        // monotonic, non-overshooting per-shard and component progress (zero ~2x double-counting).
         let fresh = crate::gen_core::CancelFlag::new();
-        let vb = dequantized_vae_vb_cancelable(
-            std::slice::from_ref(&path),
-            DType::F32,
-            &Device::Cpu,
-            &fresh,
-        )
-        .expect("subsequent VAE load must succeed");
-        assert!(vb.contains_tensor("mid.attn0.weight"));
-        assert!(vb.contains_tensor("mid.attn1.weight"));
-        assert_eq!(events.lock().unwrap().last(), Some(&None));
+        {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sink = events.clone();
+            let _observer =
+                crate::gen_core::LoadActivityObserver::new(move |ev| sink.lock().unwrap().push(ev));
+            let vb = dequantized_vae_vb_cancelable(&files, DType::F32, &Device::Cpu, &fresh)
+                .expect("subsequent 2-shard VAE load must succeed");
+            assert!(vb.contains_tensor("mid.attn0.weight"));
+            assert!(vb.contains_tensor("mid.attn1.weight"));
+            assert!(vb.contains_tensor("mid.attn2.weight"));
+            let observed = events.lock().unwrap();
+            assert_eq!(observed.last(), Some(&None));
+            let comp_bytes: Vec<u64> = observed
+                .iter()
+                .flatten()
+                .map(|a| a.component_bytes_read)
+                .collect();
+            assert!(!comp_bytes.is_empty());
+            assert!(
+                comp_bytes.windows(2).all(|w| w[0] <= w[1]),
+                "VAE component_bytes_read regressed: {comp_bytes:?}"
+            );
+            assert_eq!(comp_bytes.last(), Some(&files_total));
+            for a in observed.iter().flatten() {
+                let expected_file_len = if a.file.ends_with("vae-00001-of-00002.safetensors") {
+                    len0
+                } else {
+                    len1
+                };
+                assert_eq!(a.total_bytes, Some(expected_file_len));
+                assert!(a.bytes_read <= expected_file_len);
+                assert_eq!(a.component_total_bytes, Some(files_total));
+                assert!(a.component_bytes_read <= files_total);
+            }
+        }
 
         // Remap loader cancels between tensor mappings and recovers on next request.
         let cancel_remap = crate::gen_core::CancelFlag::new();
         let mut mapped = 0usize;
         let err_remap = remap_file_var_builder_with_source_cancelable(
-            &path,
+            &shard0,
             DType::F32,
             &Device::Cpu,
             &cancel_remap,
@@ -1126,8 +1168,12 @@ mod tests {
         .err()
         .expect("mid-mapping cancel must abort remap loader");
         assert!(matches!(err_remap, CandleError::Canceled));
+        assert_eq!(
+            mapped, 1,
+            "remap loader must stop after tensor 0 without mapping tensor 1"
+        );
         let (vb2, _) = remap_file_var_builder_with_source_cancelable(
-            &path,
+            &shard0,
             DType::F32,
             &Device::Cpu,
             &fresh,

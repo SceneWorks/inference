@@ -355,16 +355,43 @@ fn read_reader_cancelable_chunked<R: Read>(
         .try_reserve_exact(expected_len)
         .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
     let chunk_limit = chunk_bytes.max(1);
-    let mut chunk = vec![0u8; chunk_limit.min(expected_len.max(1))];
+    let mut filled = 0usize;
+    let mut tail_probe = [0u8; 8 * 1024];
     loop {
         if is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "load cancelled"));
         }
-        let read = reader.read(&mut chunk)?;
-        if read == 0 {
-            break;
+        if filled < expected_len {
+            let next_len = filled.saturating_add(chunk_limit).min(expected_len);
+            if next_len > bytes.len() {
+                bytes.resize(next_len, 0);
+            }
+            match reader.read(&mut bytes[filled..next_len]) {
+                Ok(0) => {
+                    bytes.truncate(filled);
+                    break;
+                }
+                Ok(read) => {
+                    filled += read;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        } else {
+            let probe_len = chunk_limit.min(tail_probe.len());
+            match reader.read(&mut tail_probe[..probe_len]) {
+                Ok(0) => break,
+                Ok(read) => {
+                    bytes
+                        .try_reserve(read)
+                        .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
+                    bytes.extend_from_slice(&tail_probe[..read]);
+                    filled += read;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
         }
-        bytes.extend_from_slice(&chunk[..read]);
     }
     Ok(bytes)
 }
@@ -598,5 +625,118 @@ mod tests {
         let events = events.lock().unwrap();
         assert_eq!(events.last(), Some(&None));
         assert!(events.iter().flatten().any(|v| v.bytes_read == 256));
+    }
+
+    #[test]
+    fn cancelable_chunked_read_retries_eintr_rechecks_cancel_and_reads_directly() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct EintrReader {
+            data: Vec<u8>,
+            pos: usize,
+            eintr_on_calls: Vec<usize>,
+            calls: usize,
+            on_eintr: Option<Box<dyn FnMut()>>,
+        }
+
+        impl Read for EintrReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let call = self.calls;
+                self.calls += 1;
+                if self.eintr_on_calls.contains(&call) {
+                    if let Some(cb) = self.on_eintr.as_mut() {
+                        cb();
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "simulated EINTR",
+                    ));
+                }
+                let remaining = self.data.len().saturating_sub(self.pos);
+                let n = remaining.min(buf.len()).min(17);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        impl Seek for EintrReader {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                let next = match pos {
+                    SeekFrom::Start(offset) => offset as i64,
+                    SeekFrom::End(offset) => self.data.len() as i64 + offset,
+                    SeekFrom::Current(offset) => self.pos as i64 + offset,
+                };
+                if next < 0 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative seek"));
+                }
+                self.pos = next as usize;
+                Ok(self.pos as u64)
+            }
+        }
+
+        // Case 1: transient EINTR while NOT cancelled retries and delivers exact bytes (including tail growth).
+        let payload: Vec<u8> = (0u8..=199).collect();
+        let source = SourceProgress::new_with_phase(
+            "transformer/eintr.safetensors",
+            Some(payload.len() as u64),
+            LoadActivityPhase::Loading,
+        );
+        let mut reader = source
+            .reader(EintrReader {
+                data: payload.clone(),
+                pos: 0,
+                eintr_on_calls: vec![0, 2, 5],
+                calls: 0,
+                on_eintr: None,
+            })
+            .unwrap();
+        reader.begin();
+        // Use smaller expected_len (128 < 200) to also exercise tail_probe direct extension & EINTR retry.
+        let got = read_reader_cancelable_chunked(&mut reader, 128, 32, || false).unwrap();
+        assert_eq!(got, payload);
+
+        // Case 2: EINTR followed by cancel stops immediately on re-check without reading further.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_on_eintr = cancelled.clone();
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let source2 = SourceProgress::new_with_phase(
+            "transformer/eintr-cancel.safetensors",
+            Some(payload.len() as u64),
+            LoadActivityPhase::Loading,
+        );
+        let mut reader2 = source2
+            .reader(EintrReader {
+                data: payload.clone(),
+                pos: 0,
+                eintr_on_calls: vec![1],
+                calls: 0,
+                on_eintr: Some(Box::new(move || {
+                    cancel_on_eintr.store(true, Ordering::SeqCst);
+                })),
+            })
+            .unwrap();
+        reader2.begin();
+        let err = read_reader_cancelable_chunked(&mut reader2, payload.len(), 32, || {
+            read_calls.fetch_add(1, Ordering::SeqCst);
+            cancelled.load(Ordering::SeqCst)
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        // Only call 0 (17 bytes) and call 1 (EINTR) ran; call 2 must never execute after cancel.
+        assert_eq!(reader2.get_ref().calls, 2);
+        assert_eq!(reader2.get_ref().pos, 17);
+
+        // Case 3: file shorter than expected_len truncates cleanly to actual bytes read.
+        let short = vec![7u8; 40];
+        let source3 = SourceProgress::new_with_phase(
+            "transformer/short.safetensors",
+            Some(40),
+            LoadActivityPhase::Loading,
+        );
+        let mut reader3 = source3.reader(io::Cursor::new(short.clone())).unwrap();
+        reader3.begin();
+        let got_short = read_reader_cancelable_chunked(&mut reader3, 128, 32, || false).unwrap();
+        assert_eq!(got_short, short);
     }
 }

@@ -337,6 +337,24 @@ pub(super) fn select_curated_expert<'a, E>(
     Ok(&active.as_ref().expect("selected expert").1)
 }
 
+/// Guard a curated sequential-swap session so that any early exit (initial `High` load cancel,
+/// `build_cache` error, mid-sampler cancel/error, or unwind) drops all acquired expert tensors
+/// FIRST (inside `body`) and THEN runs `cleanup` (flushing MLX's Metal buffer cache), except when
+/// `Error::ProcessPoisoned` indicates the backend itself must not be touched (`WGT-5`, `PIPE-15`).
+fn with_curated_swap_cleanup<T>(
+    cleanup: impl FnOnce(),
+    body: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let clear_guard = mlx_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(cleanup);
+    let result = body();
+    if matches!(&result, Err(Error::ProcessPoisoned(_))) {
+        clear_guard.commit();
+    } else {
+        clear_guard.abort();
+    }
+    result
+}
+
 /// Sequential-residency twin of [`denoise_moe_curated`]. The curated solver remains in control of
 /// every model evaluation (including Heun / DPM++ SDE sub-evaluations); this wrapper changes only
 /// which expert is resident for that evaluation. Curated sigma trajectories are monotonically
@@ -357,49 +375,49 @@ pub(crate) fn denoise_moe_curated_swapped(
     let time = VideoModelCoordinate::TruncatedTimestep {
         num_train_timesteps,
     };
-    let mut prepare = |slot| {
-        let (transformer, cond, uncond, guidance) = load(slot == MoeExpert::High)?;
-        if cancel.is_cancelled() {
-            return Err(Error::Canceled);
-        }
-        let grid = transformer.patch_grid(init_noise);
-        let cache = build_cache(&transformer, &cond, uncond.as_ref(), grid)?;
-        Ok((transformer, cache, guidance))
-    };
-    let release = |outgoing| {
-        mlx_gen::sc20686::mark_phase("load");
-        drop(outgoing);
-        mlx_rs::memory::clear_cache();
-    };
-    let mut active = None;
-    // High owns its adapter match receipt even when the first model evaluation selects Low.
-    let guidance =
-        select_curated_expert(&mut active, MoeExpert::High, cancel, release, &mut prepare)?.2;
-    mlx_gen::video_execution::curated_sampling(
-        "wan_curated",
-        sampler_name,
-        "flow_velocity",
-        serde_json::json!({"guidance_bits":guidance.to_bits()}),
-    );
-    mlx_gen::video_execution::schedule("wan_curated", &phase.sigmas);
-    let result = mlx_gen::sampler::run_video_flow_sampler(
-        phase,
-        None,
-        init_noise.clone(),
-        cancel,
-        on_progress,
-        |x, sigma, slot| {
-            let t = time.at_sigma(sigma);
-            let (transformer, cache, guidance) =
-                select_curated_expert(&mut active, slot, cancel, release, &mut prepare)?;
-            predict(transformer, x, t, cache, *guidance, y)
-        },
-    );
-    drop(active);
-    if !matches!(&result, Err(Error::ProcessPoisoned(_))) {
-        mlx_rs::memory::clear_cache();
-    }
-    result
+    with_curated_swap_cleanup(mlx_rs::memory::clear_cache, || {
+        let mut prepare = |slot| {
+            let (transformer, cond, uncond, guidance) = load(slot == MoeExpert::High)?;
+            if cancel.is_cancelled() {
+                drop((transformer, cond, uncond));
+                return Err(Error::Canceled);
+            }
+            let grid = transformer.patch_grid(init_noise);
+            let cache = build_cache(&transformer, &cond, uncond.as_ref(), grid)?;
+            Ok((transformer, cache, guidance))
+        };
+        let release = |outgoing| {
+            mlx_gen::sc20686::mark_phase("load");
+            drop(outgoing);
+            mlx_rs::memory::clear_cache();
+        };
+        let mut active = None;
+        // High owns its adapter match receipt even when the first model evaluation selects Low.
+        let guidance =
+            select_curated_expert(&mut active, MoeExpert::High, cancel, release, &mut prepare)?.2;
+        mlx_gen::video_execution::curated_sampling(
+            "wan_curated",
+            sampler_name,
+            "flow_velocity",
+            serde_json::json!({"guidance_bits":guidance.to_bits()}),
+        );
+        mlx_gen::video_execution::schedule("wan_curated", &phase.sigmas);
+        let result = mlx_gen::sampler::run_video_flow_sampler(
+            phase,
+            None,
+            init_noise.clone(),
+            cancel,
+            on_progress,
+            |x, sigma, slot| {
+                let t = time.at_sigma(sigma);
+                let (transformer, cache, guidance) =
+                    select_curated_expert(&mut active, slot, cancel, release, &mut prepare)?;
+                predict(transformer, x, t, cache, *guidance, y)
+            },
+        );
+        drop(active);
+        result
+    })
 }
 
 /// Drive the A14B high→low MoE expert swap so the two ~8-9 GB experts are **never co-resident**
@@ -425,6 +443,7 @@ pub(crate) fn denoise_moe_curated_swapped(
 /// the resident/sequential parity rests on [`denoise_expert_slice`]. The load closures receive `&mut St` so
 /// they can emit their [`Progress::Loading`] before the (heavy) load; the use closures receive `&mut St`
 /// to advance the shared scheduler/latents.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn staged_expert_swap<E, St>(
     k: usize,
@@ -754,5 +773,93 @@ mod swap_cancel_tests {
         assert_eq!(active.as_ref().map(|(k, _)| *k), Some(MoeExpert::Low));
         drop(active);
         assert_eq!(live.get(), 0);
+    }
+
+    #[test]
+    fn curated_swap_cleanup_flushes_cache_after_initial_high_cancel_or_build_cache_error() {
+        let live = Cell::new(0usize);
+        let peak = Cell::new(0usize);
+        let log = RefCell::new(Vec::<&'static str>::new());
+
+        // Case 1: initial `select_curated_expert(High)` cancels inside `prepare` AFTER loading High
+        // (before `build_cache` completes) -> High MUST drop first, then `clear_cache` runs!
+        let cancel = CancelFlag::new();
+        let err = with_curated_swap_cleanup(
+            || log.borrow_mut().push("clear-cache"),
+            || -> Result<()> {
+                let mut active: Option<(MoeExpert, SwapWitness<'_>)> = None;
+                let release = |w: SwapWitness<'_>| {
+                    drop(w);
+                    log.borrow_mut().push("release");
+                };
+                let prepare = |_slot| -> Result<SwapWitness<'_>> {
+                    let loaded = SwapWitness::new(&live, &peak, &log, "load-high", "drop-high");
+                    cancel.cancel();
+                    if cancel.is_cancelled() {
+                        drop(loaded);
+                        return Err(Error::Canceled);
+                    }
+                    Ok(loaded)
+                };
+                let _ =
+                    select_curated_expert(&mut active, MoeExpert::High, &cancel, release, prepare)?;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Canceled));
+        assert_eq!(live.get(), 0);
+        assert_eq!(
+            *log.borrow(),
+            vec!["load-high", "drop-high", "clear-cache"],
+            "initial High prepare cancel must drop weights BEFORE flushing MLX cache"
+        );
+
+        // Case 2: initial `build_cache` fails with a non-poison error -> High drops, then `clear_cache`.
+        log.borrow_mut().clear();
+        let fresh = CancelFlag::new();
+        let err2 = with_curated_swap_cleanup(
+            || log.borrow_mut().push("clear-cache"),
+            || -> Result<()> {
+                let mut active: Option<(MoeExpert, SwapWitness<'_>)> = None;
+                let release = |w: SwapWitness<'_>| {
+                    drop(w);
+                    log.borrow_mut().push("release");
+                };
+                let prepare = |_slot| -> Result<SwapWitness<'_>> {
+                    let _loaded = SwapWitness::new(&live, &peak, &log, "load-high", "drop-high");
+                    Err(Error::Msg("simulated build_cache failure".into()))
+                };
+                let _ =
+                    select_curated_expert(&mut active, MoeExpert::High, &fresh, release, prepare)?;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err2, Error::Msg(_)));
+        assert_eq!(live.get(), 0);
+        assert_eq!(
+            *log.borrow(),
+            vec!["load-high", "drop-high", "clear-cache"],
+            "initial build_cache failure must drop weights BEFORE flushing MLX cache"
+        );
+
+        // Case 3: `Error::ProcessPoisoned` drops active witness but must NOT invoke `clear_cache`.
+        log.borrow_mut().clear();
+        let err3 = with_curated_swap_cleanup(
+            || log.borrow_mut().push("clear-cache"),
+            || -> Result<()> {
+                let _loaded = SwapWitness::new(&live, &peak, &log, "load-high", "drop-high");
+                Err(Error::ProcessPoisoned("poisoned backend".into()))
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err3, Error::ProcessPoisoned(_)));
+        assert_eq!(live.get(), 0);
+        assert_eq!(
+            *log.borrow(),
+            vec!["load-high", "drop-high"],
+            "ProcessPoisoned must not invoke MLX clear_cache"
+        );
     }
 }

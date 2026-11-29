@@ -40,8 +40,8 @@ use crate::pipeline::{
     crossing_index, decode_to_frames, decode_to_frames_22, denoise_approx, denoise_expert_slice,
     denoise_moe, denoise_moe_curated_swapped, denoise_ti2v, frames_to_images, latent_shape,
     preflight_denoise_memory_guard, preprocess_ti2v_image, refuse_unwired_approximation,
-    reject_off_grid, reject_over_area, resolve_sampler_knobs, seq_len, staged_expert_swap,
-    ti2v_blend_init, Expert,
+    reject_off_grid, reject_over_area, resolve_sampler_knobs, seq_len,
+    staged_expert_swap_cancelable, ti2v_blend_init, Expert,
 };
 use crate::scheduler::{compute_sigmas, integer_timesteps, SolverKind};
 use crate::text_encoder::encode_text_staged_for_tier_with_progress;

@@ -816,16 +816,25 @@ fn ten_stage_lifecycle_hook_ordering_activity_and_cancel_checkpoints() {
     assert_eq!(hooks.entered_stages(), WeightLifecycleStage::ALL.to_vec());
     assert_eq!(hooks.exited_stages(), WeightLifecycleStage::ALL.to_vec());
 
-    // Activity observer saw all three LoadActivityPhases without breaking consumer enums.
+    // Activity observer saw all three LoadActivityPhases without breaking consumer enums
+    // and without fabricating synthetic stage-ordinal `/10` file counts when inventory is unknown.
     let observed = activities.lock().unwrap();
     assert!(observed
         .iter()
         .flatten()
-        .any(|a| a.files_checked == 1 && a.total_files == Some(10)));
+        .any(|a| a.phase == crate::load_activity::LoadActivityPhase::Checking));
     assert!(observed
         .iter()
         .flatten()
-        .any(|a| a.files_checked == 10 && a.total_files == Some(10)));
+        .any(|a| a.phase == crate::load_activity::LoadActivityPhase::Verifying));
+    assert!(observed
+        .iter()
+        .flatten()
+        .any(|a| a.phase == crate::load_activity::LoadActivityPhase::Loading));
+    assert!(
+        observed.iter().flatten().all(|a| a.total_files.is_none()),
+        "unknown inventory must leave total_files = None instead of fabricating stage counts"
+    );
 
     // Out-of-order stage is refused immediately.
     let mut hooks2 = RecordingLifecycleHooks::new();
