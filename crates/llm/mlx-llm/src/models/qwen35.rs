@@ -855,6 +855,61 @@ struct DecoderLayer {
 }
 
 impl DecoderLayer {
+    fn projection(&self, proj: core_llm::adapter::QwenLoraProjection) -> Result<&Projection> {
+        use core_llm::adapter::QwenLoraProjection as P;
+        match proj {
+            P::SelfAttnQProj | P::SelfAttnKProj | P::SelfAttnVProj | P::SelfAttnOProj => {
+                let Mixer::Attn(attn) = &self.mixer else {
+                    return Err(Error::Config(format!(
+                        "adapter projection `{}` requires a full-attention layer",
+                        proj.peft_suffix()
+                    )));
+                };
+                Ok(match proj {
+                    P::SelfAttnQProj => &attn.q_proj,
+                    P::SelfAttnKProj => &attn.k_proj,
+                    P::SelfAttnVProj => &attn.v_proj,
+                    P::SelfAttnOProj => &attn.o_proj,
+                    _ => unreachable!(),
+                })
+            }
+            P::LinearAttnInProjQkv
+            | P::LinearAttnInProjZ
+            | P::LinearAttnInProjA
+            | P::LinearAttnInProjB
+            | P::LinearAttnOutProj => {
+                let Mixer::Delta(delta) = &self.mixer else {
+                    return Err(Error::Config(format!(
+                        "adapter projection `{}` requires a linear-attention layer",
+                        proj.peft_suffix()
+                    )));
+                };
+                Ok(match proj {
+                    P::LinearAttnInProjQkv => &delta.in_proj_qkv,
+                    P::LinearAttnInProjZ => &delta.in_proj_z,
+                    P::LinearAttnInProjA => &delta.in_proj_a,
+                    P::LinearAttnInProjB => &delta.in_proj_b,
+                    P::LinearAttnOutProj => &delta.out_proj,
+                    _ => unreachable!(),
+                })
+            }
+            P::MlpGateProj | P::MlpUpProj | P::MlpDownProj => {
+                let Ffn::Dense(mlp) = &self.ffn else {
+                    return Err(Error::Config(format!(
+                        "adapter projection `{}` requires a dense MLP layer",
+                        proj.peft_suffix()
+                    )));
+                };
+                Ok(match proj {
+                    P::MlpGateProj => &mlp.gate,
+                    P::MlpUpProj => &mlp.up,
+                    P::MlpDownProj => &mlp.down,
+                    _ => unreachable!(),
+                })
+            }
+        }
+    }
+
     fn projection_mut(
         &mut self,
         proj: core_llm::adapter::QwenLoraProjection,
@@ -1775,6 +1830,17 @@ impl Qwen35Model {
             )));
         }
         Ok(())
+    }
+
+    /// Read-only access to a targetable Qwen LoRA projection on `layer` for explicit model-proof
+    /// verification of resident factor dtypes and live projection parity (`SW-7291`).
+    #[doc(hidden)]
+    pub fn lora_projection(
+        &self,
+        layer: usize,
+        proj: core_llm::adapter::QwenLoraProjection,
+    ) -> Option<&Projection> {
+        self.layers.get(layer)?.projection(proj).ok()
     }
 
     pub(crate) fn adapter_param_groups(&self) -> Vec<Vec<Array>> {

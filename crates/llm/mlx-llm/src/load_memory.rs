@@ -24,6 +24,16 @@ fn overflow() -> Error {
 ///
 /// Every safetensors bound adds the load's host heap ([`host_bytes`]).
 pub(crate) fn required_bytes(spec: &LoadSpec) -> Result<u64> {
+    required_bytes_with_adapter(spec, None)
+}
+
+/// Like [`required_bytes`], reusing an already-validated PEFT adapter when the caller has already
+/// run [`core_llm::adapter::validate_qwen_adapter_load`] so the adapter safetensors file is not
+/// re-read and re-hashed on load.
+pub(crate) fn required_bytes_with_adapter(
+    spec: &LoadSpec,
+    validated_adapter: Option<&core_llm::adapter::ValidatedLlmAdapter>,
+) -> Result<u64> {
     if spec.adapter.is_some() {
         core_llm::adapter::reject_quantized_adapter_load(spec.quantize)?;
     }
@@ -47,7 +57,7 @@ pub(crate) fn required_bytes(spec: &LoadSpec) -> Result<u64> {
     let quant = spec.quantize.map(crate::provider::quant_spec).transpose()?;
     let facts = SnapshotFacts::read(path)?;
     if spec.adapter.is_some() {
-        let extra = adapter_required_bytes(&facts, spec)?;
+        let extra = adapter_required_bytes(&facts, spec, validated_adapter)?;
         let base = facts.required(quant)?;
         return base.checked_add(extra).ok_or_else(overflow);
     }
@@ -56,7 +66,11 @@ pub(crate) fn required_bytes(spec: &LoadSpec) -> Result<u64> {
 
 /// Validate that `facts` is an unquantized dense Qwen3.5/Qwen3.8 snapshot and return the extra
 /// memory budget required to load and materialize `spec.adapter` before any allocation.
-fn adapter_required_bytes(facts: &SnapshotFacts, spec: &LoadSpec) -> Result<u64> {
+fn adapter_required_bytes(
+    facts: &SnapshotFacts,
+    spec: &LoadSpec,
+    validated_adapter: Option<&core_llm::adapter::ValidatedLlmAdapter>,
+) -> Result<u64> {
     let arch =
         core_llm::model_config::Architecture::from_config(&facts.config).map_err(|e| match e {
             core_llm::model_config::ModelConfigError::Config(msg) => Error::Load(msg),
@@ -88,9 +102,17 @@ fn adapter_required_bytes(facts: &SnapshotFacts, spec: &LoadSpec) -> Result<u64>
                 .into(),
         ));
     }
-    let validated = core_llm::adapter::validate_qwen_adapter_load(spec)?.ok_or_else(|| {
-        Error::Load("adapter_required_bytes expected Some(LlmAdapterSpec)".into())
-    })?;
+    let owned_validated;
+    let validated = match validated_adapter {
+        Some(v) => v,
+        None => {
+            owned_validated =
+                core_llm::adapter::validate_qwen_adapter_load(spec)?.ok_or_else(|| {
+                    Error::Load("adapter_required_bytes expected Some(LlmAdapterSpec)".into())
+                })?;
+            &owned_validated
+        }
+    };
     let tensor_bytes = validated
         .identity
         .adapter_weight_bytes
@@ -2531,9 +2553,12 @@ mod tests {
             .expect("validated adapter");
         let base_bytes = required_bytes(&base_spec).unwrap();
         let adapted_bytes = required_bytes(&adapted_spec).unwrap();
+        let adapted_bytes_prevalidated =
+            required_bytes_with_adapter(&adapted_spec, Some(&validated)).unwrap();
         let expected_extra = 2 * validated.identity.adapter_weight_bytes
             + 2 * (validated.identity.tensor_count as u64) * R;
         assert_eq!(adapted_bytes, base_bytes + expected_extra);
+        assert_eq!(adapted_bytes_prevalidated, adapted_bytes);
         assert!(adapted_bytes > base_bytes);
 
         let mut quant_adapted = adapted_spec.clone();
@@ -2606,5 +2631,10 @@ mod tests {
                 adapter_dir.join("missing").to_string_lossy(),
             ));
         assert!(required_bytes(&missing_spec).is_err());
+        assert_eq!(
+            required_bytes_with_adapter(&missing_spec, Some(&validated)).unwrap(),
+            adapted_bytes,
+            "pre-validated path must reuse ValidatedLlmAdapter without re-reading/re-hashing disk"
+        );
     }
 }

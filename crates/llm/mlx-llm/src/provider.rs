@@ -1919,7 +1919,8 @@ impl LlamaProvider {
         } else {
             None
         };
-        let required = crate::load_memory::required_bytes(spec)?;
+        let required =
+            crate::load_memory::required_bytes_with_adapter(spec, validated_adapter.as_ref())?;
         let available = core_llm::effective_memory_budget(
             core_llm::available_host_memory_bytes(),
             load_memory_budget()?,
@@ -2521,11 +2522,22 @@ impl LlamaProvider {
         self.prefix.borrow_mut().clear();
     }
 
+    /// Direct access to the loaded dense Qwen3.5/Qwen3.8 decoder for explicit model-proof
+    /// inspection of resident LoRA factor dtypes and live projection parity (`SW-7291`).
+    #[doc(hidden)]
+    pub fn qwen35_model(&self) -> Option<&Qwen35Model> {
+        match &self.model {
+            Decoder::Qwen35(model) => Some(model),
+            Decoder::Causal(_) => None,
+        }
+    }
+
     /// Evaluate first-step next-token logits for `req` using this loaded provider's active
     /// decoder and adapter (for explicit model-proof step-0 logit verification without
     /// double-loading large checkpoints).
     #[doc(hidden)]
     pub fn proof_step0_logits(&self, req: &TextLlmRequest) -> CoreResult<(Vec<i32>, Vec<f32>)> {
+        self.note_execution_stream().map_err(to_core)?;
         let (_, prompt_ids) = self.render_prompt(req, &req.messages)?;
         let ids = input_ids(&prompt_ids);
         let logits = match &self.model {
