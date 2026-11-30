@@ -155,7 +155,18 @@ fn measure_z_image_tier() {
         )]);
     }
     let style_variation = std::env::var("Z_IMAGE_STYLE_VARIATION").as_deref() == Ok("1");
+    let nag =
+        std::env::var("Z_IMAGE_NAG")
+            .ok()
+            .map(|negative_prompt| candle_gen::gen_core::NagConfig {
+                negative_prompt,
+                ..Default::default()
+            });
     let base_request = GenerationRequest {
+        features: candle_gen::gen_core::FeatureParams {
+            nag,
+            ..Default::default()
+        },
         prompt: "a rusty robot holding a lit candle, cinematic studio lighting, highly detailed"
             .into(),
         width,
@@ -192,8 +203,10 @@ fn measure_z_image_tier() {
     for repeat in 0..repeats {
         let mut observed = None;
         let mut phase_index = 0usize;
-        let output = generator
-            .generate(&request, &mut |progress| {
+        let output = candle_gen::testkit::generate_with_nag_probe(
+            generator.as_ref(),
+            &request,
+            &mut |progress| {
                 if matches!(
                     progress,
                     Progress::Loading(
@@ -212,8 +225,23 @@ fn measure_z_image_tier() {
                     phase_index += 1;
                     observed = Some((name, probe.phase()));
                 }
-            })
-            .expect("generate");
+            },
+            "z-image",
+            candle_gen::attention::CONSTRAINED_ATTN_SCORES_BUDGET,
+        )
+        .expect("generate");
+        if request.features.nag.is_some() && memory.stage_residency {
+            assert!(
+                phase_index >= 2,
+                "expected staged text and denoise lifecycles"
+            );
+        }
+        if request.features.nag.is_some() && memory.stage_residency {
+            assert!(
+                phase_index >= 2,
+                "expected staged text and denoise lifecycles"
+            );
+        }
         if let Some((name, phase)) = observed.take() {
             phase_peaks.push((repeat, name, probe.end_observed(phase)));
         }

@@ -1187,6 +1187,7 @@ dependencies = [
  "rand",
  "rand_distr",
  "safetensors 0.7.0",
+ "sceneworks-gen-core-family",
  "sceneworks-gen-core-testkit",
  "sceneworks-gen-core-tokenizer",
  "sceneworks-gen-core-train",

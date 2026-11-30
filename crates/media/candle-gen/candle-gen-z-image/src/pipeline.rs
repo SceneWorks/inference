@@ -147,6 +147,16 @@ fn request_attention_plan_with_cancel(
     .with_cancel(cancel)
 }
 
+fn active_nag(req: &GenerationRequest) -> Option<&gen_core::NagConfig> {
+    req.features.nag.as_ref().filter(|cfg| cfg.is_active())
+}
+
+fn negative_conditioning_prompt(req: &GenerationRequest, cfg_on: bool) -> Option<&str> {
+    active_nag(req)
+        .map(|n| n.negative_prompt.as_str())
+        .or_else(|| cfg_on.then(|| req.negative_prompt.as_deref().unwrap_or("")))
+}
+
 /// Evaluate the Z-Image DiT velocity at timestep `t` (`1 - sigma`) with optional classifier-free
 /// guidance and Perturbed-Attention Guidance (PAG). Keeping this shared between `render`,
 /// `render_base`, and the sequential variants guarantees identical CFG/PAG combination ordering and
@@ -1513,15 +1523,9 @@ impl Pipeline {
                         "z-image/pipeline/guidance",
                         format!("{guidance:?}").into(),
                     );
-                    let neg_cap = if guidance != 1.0 {
-                        Some(self.uncond_embeddings(
-                            &text.text_encoder,
-                            &text.tokenizer,
-                            req.negative_prompt.as_deref().unwrap_or(""),
-                        )?)
-                    } else {
-                        None
-                    };
+                    let neg_cap = negative_conditioning_prompt(req, guidance != 1.0)
+                        .map(|neg| self.uncond_embeddings(&text.text_encoder, &text.tokenizer, neg))
+                        .transpose()?;
                     Ok((cap, neg_cap))
                 };
                 match run {
@@ -1852,21 +1856,14 @@ impl Pipeline {
                 None => None,
             };
             let mut cached_dims = prepared.latents.dims().to_vec();
-            let mut dit_prepared = transformer.prepare_conditioning(
+            let (mut dit_prepared, mut uncond_prepared) = transformer.prepare_conditioning_pair(
                 &prepared.latents,
                 &cap_feats,
                 &cap_mask,
+                uncond.as_ref(),
+                active_nag(req),
                 request_attention_plan(req, attention_budget),
             )?;
-            let mut uncond_prepared = match uncond.as_ref() {
-                Some((neg_feats, neg_mask)) => Some(transformer.prepare_conditioning(
-                    &prepared.latents,
-                    neg_feats,
-                    neg_mask,
-                    request_attention_plan(req, attention_budget),
-                )?),
-                None => None,
-            };
 
             let preview = match run {
                 Some(run) => crate::preview::hook_for_plan(&req.preview, run.plan()),
@@ -1892,20 +1889,14 @@ impl Pipeline {
                 Some(&preview),
                 |latents, t| -> Result<Tensor> {
                     if latents.dims() != cached_dims.as_slice() {
-                        dit_prepared = transformer.prepare_conditioning(
+                        (dit_prepared, uncond_prepared) = transformer.prepare_conditioning_pair(
                             latents,
                             &cap_feats,
                             &cap_mask,
+                            uncond.as_ref(),
+                            active_nag(req),
                             request_attention_plan(req, attention_budget),
                         )?;
-                        if let Some((neg_feats, neg_mask)) = uncond.as_ref() {
-                            uncond_prepared = Some(transformer.prepare_conditioning(
-                                latents,
-                                neg_feats,
-                                neg_mask,
-                                request_attention_plan(req, attention_budget),
-                            )?);
-                        }
                         cached_dims = latents.dims().to_vec();
                     }
                     let candidate_step = gen_core::sampling::step_index_for_eval(
@@ -1928,7 +1919,7 @@ impl Pipeline {
                         latents,
                         t,
                         &dit_prepared,
-                        uncond.is_some(),
+                        guidance != 1.0,
                         uncond_prepared.as_ref(),
                         guidance,
                         pag,
@@ -2204,16 +2195,15 @@ impl Pipeline {
                         &components.tokenizer,
                         &req.prompt,
                     )?;
-                    let neg_cap = if cfg_on {
-                        let neg = req.negative_prompt.as_deref().unwrap_or("");
-                        Some(self.uncond_embeddings(
-                            &components.text_encoder,
-                            &components.tokenizer,
-                            neg,
-                        )?)
-                    } else {
-                        None
-                    };
+                    let neg_cap = negative_conditioning_prompt(req, cfg_on)
+                        .map(|neg| {
+                            self.uncond_embeddings(
+                                &components.text_encoder,
+                                &components.tokenizer,
+                                neg,
+                            )
+                        })
+                        .transpose()?;
                     Ok((cap, neg_cap))
                 },
             )
@@ -2276,21 +2266,15 @@ impl Pipeline {
                 None => None,
             };
             let mut cached_dims = prepared.latents.dims().to_vec();
-            let mut dit_prepared = components.transformer.prepare_conditioning(
-                &prepared.latents,
-                &cap_feats,
-                &cap_mask,
-                request_attention_plan(req, attention_budget),
-            )?;
-            let mut uncond_prepared = match uncond.as_ref() {
-                Some((features, mask)) => Some(components.transformer.prepare_conditioning(
+            let (mut dit_prepared, mut uncond_prepared) =
+                components.transformer.prepare_conditioning_pair(
                     &prepared.latents,
-                    features,
-                    mask,
+                    &cap_feats,
+                    &cap_mask,
+                    uncond.as_ref(),
+                    active_nag(req),
                     request_attention_plan(req, attention_budget),
-                )?),
-                None => None,
-            };
+                )?;
 
             let preview = match run {
                 Some(run) => crate::preview::hook_for_plan(&req.preview, run.plan()),
@@ -2316,20 +2300,15 @@ impl Pipeline {
                 Some(&preview),
                 |latents, t| -> Result<Tensor> {
                     if latents.dims() != cached_dims.as_slice() {
-                        dit_prepared = components.transformer.prepare_conditioning(
-                            latents,
-                            &cap_feats,
-                            &cap_mask,
-                            request_attention_plan(req, attention_budget),
-                        )?;
-                        if let Some((features, mask)) = uncond.as_ref() {
-                            uncond_prepared = Some(components.transformer.prepare_conditioning(
+                        (dit_prepared, uncond_prepared) =
+                            components.transformer.prepare_conditioning_pair(
                                 latents,
-                                features,
-                                mask,
+                                &cap_feats,
+                                &cap_mask,
+                                uncond.as_ref(),
+                                active_nag(req),
                                 request_attention_plan(req, attention_budget),
-                            )?);
-                        }
+                            )?;
                         cached_dims = latents.dims().to_vec();
                     }
                     let candidate_step = gen_core::sampling::step_index_for_eval(
@@ -2352,7 +2331,7 @@ impl Pipeline {
                         latents,
                         t,
                         &dit_prepared,
-                        uncond.is_some(),
+                        guidance != 1.0,
                         uncond_prepared.as_ref(),
                         guidance,
                         pag,
