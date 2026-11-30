@@ -11,6 +11,7 @@ autotests = false
 
 [dependencies]
 mlx-gen = { path = ".." }
+mlx-llm = { workspace = true }
 # The Bernini renderer IS Wan2.2-T2V-A14B: the DiT, z16 VAE, UMT5, RoPE table, flow/UniPC scheduler,
 # patchify, and the converter all come from mlx-gen-wan (sc-4705 emits a wan2_2_t2v_14b snapshot).
 mlx-gen-wan = { path = "../mlx-gen-wan" }
@@ -46,4 +47,4 @@ name = "integration"
 path = "tests/main.rs"
 
 [features]
-model-inference-proof = ["mlx-gen/model-inference-proof", "mlx-gen-wan/model-inference-proof", "sceneworks-gen-core-family/model-inference-proof"]
+model-inference-proof = ["mlx-gen/model-inference-proof", "mlx-llm/model-inference-proof", "mlx-gen-wan/model-inference-proof", "sceneworks-gen-core-family/model-inference-proof"]

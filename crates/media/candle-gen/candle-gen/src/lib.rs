@@ -190,7 +190,6 @@ pub mod gpu;
 // matrix. Provider crates' packed-detect loaders build on this.
 pub mod ggml_tier;
 pub mod quant;
-pub mod qwen3_vl;
 pub mod text_encoder;
 // Shared L2 text & vision encoder towers (SW-7004): T5/UMT5, CLIP text, and CLIP/OpenCLIP vision.
 pub mod towers;

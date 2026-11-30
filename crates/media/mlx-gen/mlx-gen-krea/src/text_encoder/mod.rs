@@ -28,20 +28,20 @@ pub use mlx_gen::nn::TextRope;
 
 use std::path::Path;
 
-use image::RgbImage;
 use mlx_rs::Array;
 
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::media::Image;
 use mlx_gen::nn::TokenEmbedding;
-use mlx_gen::qwen3_vl::{preprocess::preprocess_image, VisionConfig, VisionTower};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
+use mlx_llm::core_llm::vision_preprocess::{Qwen35ImageProcessor, ResampleFilter};
+use mlx_llm::models::{Qwen3VLVisionConfig as VisionConfig, Qwen3VLVisionModel as VisionTower};
 
 /// The Krea 2 Qwen3-VL-**4B** vision-tower config (epic 10871 P2.1, sc-10879), read from the real
 /// `text_encoder/config.json` `vision_config` (sc-10875): a narrower/shallower trunk than boogu's 8B
 /// (`hidden 1024` vs 1152, `depth 24` vs 27) projecting to the 4B LM width (`out_hidden 2560`), with
-/// deepstack taps at `[5,11,17]` (vs boogu's `[8,16,24]`). Feeds the (shared) `mlx_gen::qwen3_vl::VisionTower`
+/// deepstack taps at `[5,11,17]` (vs boogu's `[8,16,24]`). Feeds the shared `mlx_llm::models::Qwen3VLVisionModel`
 /// so the parity-critical tower is not duplicated. `out_hidden_size` MUST equal the LM `hidden_size`
 /// (2560) so the merged image embeds splice straight into the token stream.
 pub fn krea_vision_config() -> VisionConfig {
@@ -50,7 +50,7 @@ pub fn krea_vision_config() -> VisionConfig {
         hidden_size: contract.hidden_size as i32,
         num_heads: contract.num_attention_heads as i32,
         intermediate_size: contract.intermediate_size as i32,
-        depth: contract.num_hidden_layers as i32,
+        depth: contract.num_hidden_layers,
         out_hidden_size: contract.output_width as i32,
         norm_eps: contract.normalization_eps.get() as f32,
         rope_theta: contract.rope_theta.get() as f32,
@@ -62,11 +62,7 @@ pub fn krea_vision_config() -> VisionConfig {
             .num_position_embeddings
             .expect("Qwen3-VL contract requires learned position embeddings")
             as i32,
-        deepstack_visual_indexes: contract
-            .deepstack_visual_indexes
-            .iter()
-            .map(|&index| index as i32)
-            .collect(),
+        deepstack_visual_indexes: contract.deepstack_visual_indexes.to_vec(),
     }
 }
 
@@ -94,19 +90,24 @@ pub fn run_vision(vision: &VisionTower, sources: &[&Image]) -> Result<GroundedVi
             "krea grounded: at least one source image is required".into(),
         ));
     }
+    let processor = Qwen35ImageProcessor::default().with_resample(ResampleFilter::CatmullRom);
     let mut embeds = Vec::with_capacity(sources.len());
     let mut deepstack = Vec::with_capacity(sources.len());
     let mut grids = Vec::with_capacity(sources.len());
     let mut counts = Vec::with_capacity(sources.len());
     for &src in sources {
-        let rgb = RgbImage::from_raw(src.width, src.height, src.pixels.clone())
-            .ok_or_else(|| Error::Msg("krea grounded: source image is not valid RGB8".into()))?;
-        let (pixels, grid) = preprocess_image(&rgb)?;
+        let (rows, img_grids) = processor
+            .image_patches(&src.pixels, src.width as usize, src.height as usize)
+            .map_err(|e| Error::Msg(format!("krea grounded: {e}")))?;
+        let grid = img_grids[0];
+        let pixels = Array::from_slice(&rows.values, &[rows.rows as i32, rows.features as i32]);
         // Merged image embeds `[nⱼ, hidden]` + deepstack (one per `deepstack_visual_indexes` entry).
-        let (emb, ds) = vision.forward(&pixels, &[grid])?;
-        counts.push(emb.shape()[0] as usize);
-        embeds.push(emb);
-        deepstack.push(ds);
+        let out = vision
+            .forward_with_deepstack(&pixels, &[grid])
+            .map_err(Error::from)?;
+        counts.push(out.pooler_output.shape()[0] as usize);
+        embeds.push(out.pooler_output);
+        deepstack.push(out.deepstack_features);
         grids.push(grid);
     }
     Ok(GroundedVision {

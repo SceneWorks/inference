@@ -9,6 +9,7 @@ pub mod block_draft;
 pub mod deepstack;
 pub mod gemma4_mm;
 pub mod llama;
+pub mod qwen25_vision;
 pub mod qwen35;
 pub mod qwen35_vision;
 pub mod siglip;
@@ -28,10 +29,17 @@ pub use gemma4_mm::{
 };
 pub use llama::{shard_plan, CausalLm, DeepStackFeatures, RopeTables, TapOutput, TapPositions};
 pub mod starvector;
+pub use qwen25_vision::{
+    split_vit_features as split_qwen25_vit_features, CuSeqlensMode, Qwen25VisionConfig,
+    Qwen25VisionModel, VisionGrid,
+};
 pub use qwen35::{
     Qwen35Cache, Qwen35Config, Qwen35Model, Qwen35Mtp, Qwen35MtpCache, Qwen35PrefixState,
 };
-pub use qwen35_vision::{Qwen35VisionConfig, Qwen35VisionModel, Qwen35VisionOutput};
+pub use qwen35_vision::{
+    Qwen35VisionConfig, Qwen35VisionModel, Qwen35VisionOutput, Qwen35VisionWeights,
+    Qwen3VLVisionConfig, Qwen3VLVisionModel, Qwen3VLVisionOutput,
+};
 pub use siglip::{
     select_vision_feature, SiglipVisionConfig, SiglipVisionOutput, SiglipVisionTower,
 };

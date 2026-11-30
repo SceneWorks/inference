@@ -4,7 +4,6 @@
 //! The first and second forwards exercise fresh-load and already-loaded embedding views;
 //! Set MINIMAX_H3_RESIDENT=1 to exercise the resident lazy-load constructor as well.
 //! This does not claim to evict the operating system's file cache.
-use mlx_gen::qwen3_vl::VisionTower;
 use mlx_gen_minimax_h3::text_encoder::{
     self as te, MiniMaxH3TeConfig, MiniMaxH3TextEncoder, MiniMaxH3Tokenizer, LM_PREFIX,
     VISION_PREFIX,
@@ -70,9 +69,7 @@ origin = mlx_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
     let fitted = mlx_gen_minimax_h3::keyframe::fit_keyframes(&[&im], 768, 1024).unwrap();
     let grounded = {
         let w = te::map_shards(&root.join("text_encoder"), true).unwrap();
-        let tower =
-            VisionTower::from_weights(&w, te::minimax_h3_vision_config(), VISION_PREFIX, 64)
-                .unwrap();
+        let tower = te::load_vision_tower_from_weights(&w, VISION_PREFIX, 64).unwrap();
         let g = te::run_vision(&tower, &[&fitted[0]]).unwrap();
         let mut outputs: Vec<&Array> = g.embeds.iter().collect();
         outputs.extend(g.deepstack.iter().flatten());

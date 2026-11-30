@@ -55,18 +55,15 @@ pub use mlx_gen::nn::TextRope;
 
 use std::path::Path;
 
-use image::RgbImage;
 use mlx_rs::Array;
 
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::media::Image;
 use mlx_gen::nn::TokenEmbedding;
-use mlx_gen::qwen3_vl::{
-    preprocess::{preprocess_frames, preprocess_image},
-    VisionConfig, VisionTower,
-};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
+use mlx_llm::core_llm::vision_preprocess::{Qwen35ImageProcessor, ResampleFilter};
+pub use mlx_llm::models::{Qwen3VLVisionConfig as VisionConfig, Qwen3VLVisionModel as VisionTower};
 
 /// Weight-key prefix of the text tower inside `text_encoder/`. The published checkpoint nests the
 /// Qwen3-VL submodules under `model.` (`model.language_model.*`, `model.visual.*`, plus a top-level
@@ -300,6 +297,25 @@ pub fn minimax_h3_vision_config() -> VisionConfig {
     }
 }
 
+/// Build the shared Qwen3-VL [`VisionTower`] from the `{prefix}.*` slice of a mapped shard set
+/// (`w`, typically shards 1..=12 + shard 14). Selecting `{prefix}.*` records those keys in `w`'s
+/// accessed set so `w.materialize_accessed()` verifies them before the tower runs.
+pub fn load_vision_tower_from_weights(
+    w: &Weights,
+    prefix: &str,
+    group_size: i32,
+) -> Result<VisionTower> {
+    let dot_prefix = format!("{prefix}.");
+    let visual = w.select_renamed(|key| key.starts_with(&dot_prefix).then(|| key.to_owned()));
+    VisionTower::from_weights_with_group_size(
+        &visual.into_language_weights(),
+        prefix,
+        minimax_h3_vision_config(),
+        group_size,
+    )
+    .map_err(Error::from)
+}
+
 /// The vision-tower output for a set of references, computed once and reusable across CFG branches:
 /// per-reference merged image embeds `[nⱼ, hidden]`, the deepstack features (one stack per
 /// reference), the `[t, h, w]` patch grids, and the merged-token counts that drive the template.
@@ -366,26 +382,42 @@ pub fn run_vision_sources(
             "minimax-h3 te (grounded): at least one reference image is required".into(),
         ));
     }
+    let processor = Qwen35ImageProcessor::default().with_resample(ResampleFilter::CatmullRom);
     let mut embeds = Vec::with_capacity(sources.len());
     let mut deepstack = Vec::with_capacity(sources.len());
     let mut grids = Vec::with_capacity(sources.len());
     let mut counts = Vec::with_capacity(sources.len());
-    let rgb = |image: &Image| {
-        RgbImage::from_raw(image.width, image.height, image.pixels.clone()).ok_or_else(|| {
-            Error::Msg("minimax-h3 te (grounded): reference image is not valid RGB8".into())
-        })
-    };
     for &src in sources {
-        let (pixels, grid) = match src {
-            VisionSource::Image(image) => preprocess_image(&rgb(image)?)?,
+        let (rows, grid) = match src {
+            VisionSource::Image(image) => {
+                let (rows, img_grids) = processor
+                    .image_patches(&image.pixels, image.width as usize, image.height as usize)
+                    .map_err(|e| Error::Msg(format!("minimax-h3 te (grounded): {e}")))?;
+                (rows, img_grids[0])
+            }
             VisionSource::FramePair(first, second) => {
-                preprocess_frames(&[&rgb(first)?, &rgb(second)?])?
+                if (first.width, first.height) != (second.width, second.height) {
+                    return Err(Error::Msg(
+                        "minimax-h3 te (grounded): a clip's frame pair must share one geometry"
+                            .into(),
+                    ));
+                }
+                processor
+                    .temporal_patch_frames(
+                        &[&first.pixels, &second.pixels],
+                        first.width as usize,
+                        first.height as usize,
+                    )
+                    .map_err(|e| Error::Msg(format!("minimax-h3 te (grounded): {e}")))?
             }
         };
-        let (emb, ds) = vision.forward(&pixels, &[grid])?;
-        counts.push(emb.shape()[0] as usize);
-        embeds.push(emb);
-        deepstack.push(ds);
+        let pixels = Array::from_slice(&rows.values, &[rows.rows as i32, rows.features as i32]);
+        let out = vision
+            .forward_with_deepstack(&pixels, &[grid])
+            .map_err(Error::from)?;
+        counts.push(out.pooler_output.shape()[0] as usize);
+        embeds.push(out.pooler_output);
+        deepstack.push(out.deepstack_features);
         grids.push(grid);
     }
     // SCREENED AFTER THE LOOP, ON PURPOSE. The screen forces evaluation, and this is a

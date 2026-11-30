@@ -176,6 +176,98 @@ pub fn resize_bicubic_u8(
     Ok(out)
 }
 
+/// Resampling filter used when resizing uint8 RGB images before patchification.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResampleFilter {
+    /// PIL fixed-point `Image.BICUBIC` ([`resize_bicubic_u8`]).
+    #[default]
+    PilBicubic,
+    /// Separable floating-point Catmull-Rom cubic (`B = 0, C = 0.5`, matching
+    /// `image::imageops::FilterType::CatmullRom`) for Krea / MiniMax-H3 MLX parity.
+    CatmullRom,
+}
+
+/// Separable Catmull-Rom (`B = 0, C = 0.5`, support 2.0) resize of a uint8 RGB HWC image, matching
+/// `image::imageops::FilterType::CatmullRom`. Returns f32 HWC, integer-valued in `[0, 255]`.
+pub fn resize_catmull_rom_u8(
+    src: &[u8],
+    in_h: usize,
+    in_w: usize,
+    out_h: usize,
+    out_w: usize,
+) -> Result<Vec<f32>> {
+    const C: usize = 3;
+    if in_h == 0 || in_w == 0 || out_h == 0 || out_w == 0 {
+        return Err(PreprocessError(format!(
+            "resize: zero dimension {in_w}x{in_h} -> {out_w}x{out_h}"
+        )));
+    }
+    if src.len() < in_h * in_w * C {
+        return Err(PreprocessError(format!(
+            "resize: pixel buffer too small ({} bytes for {in_w}x{in_h} RGB, need {})",
+            src.len(),
+            in_h * in_w * C
+        )));
+    }
+
+    let build_weights = |in_size: usize, out_size: usize| -> Vec<(usize, Vec<f32>)> {
+        let ratio = in_size as f32 / out_size as f32;
+        let s = ratio.max(1.0);
+        let support = 2.0 * s;
+        let mut table = Vec::with_capacity(out_size);
+        for out_i in 0..out_size {
+            let center = (out_i as f32 + 0.5) * ratio;
+            let left = ((center - support).floor() as isize).max(0) as usize;
+            let right = ((center + support).ceil() as isize).min(in_size as isize) as usize;
+            let mut weights = Vec::with_capacity(right.saturating_sub(left));
+            let mut total = 0.0f32;
+            for x in left..right {
+                let w = cubic(((x as f32 + 0.5 - center) / s) as f64) as f32;
+                weights.push(w);
+                total += w;
+            }
+            if total != 0.0 {
+                for w in &mut weights {
+                    *w /= total;
+                }
+            }
+            table.push((left, weights));
+        }
+        table
+    };
+
+    // Horizontal pass: (in_h, in_w) -> (in_h, out_w), rounded to integer u8 values like `image`.
+    let hweights = build_weights(in_w, out_w);
+    let mut horiz = vec![0f32; in_h * out_w * C];
+    for y in 0..in_h {
+        for (xx, (xmin, w)) in hweights.iter().enumerate() {
+            for ch in 0..C {
+                let mut acc = 0.0f32;
+                for (k, &wk) in w.iter().enumerate() {
+                    acc += src[(y * in_w + xmin + k) * C + ch] as f32 * wk;
+                }
+                horiz[(y * out_w + xx) * C + ch] = acc.round().clamp(0.0, 255.0);
+            }
+        }
+    }
+
+    // Vertical pass: (in_h, out_w) -> (out_h, out_w).
+    let vweights = build_weights(in_h, out_h);
+    let mut out = vec![0f32; out_h * out_w * C];
+    for (yy, (ymin, w)) in vweights.iter().enumerate() {
+        for x in 0..out_w {
+            for ch in 0..C {
+                let mut acc = 0.0f32;
+                for (k, &wk) in w.iter().enumerate() {
+                    acc += horiz[((ymin + k) * out_w + x) * C + ch] * wk;
+                }
+                out[(yy * out_w + x) * C + ch] = acc.round().clamp(0.0, 255.0);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// RGB uint8 → SigLIP input: resize (BICUBIC) to a square `size`, rescale to `[0,1]`, and normalize
 /// per channel.
 #[derive(Clone, Debug)]
@@ -250,6 +342,9 @@ pub struct Qwen35ImageProcessor {
     pub video_max_pixels: usize,
     pub mean: [f32; 3],
     pub std: [f32; 3],
+    /// Resampling filter used when resizing input images/frames (`PilBicubic` by default;
+    /// `CatmullRom` preserves Krea / MiniMax-H3 MLX parity).
+    pub resample: ResampleFilter,
 }
 
 impl Default for Qwen35ImageProcessor {
@@ -265,11 +360,34 @@ impl Default for Qwen35ImageProcessor {
             video_max_pixels: 25165824, // video_preprocessor_config size.longest_edge
             mean: [0.5, 0.5, 0.5],
             std: [0.5, 0.5, 0.5],
+            resample: ResampleFilter::PilBicubic,
         }
     }
 }
 
 impl Qwen35ImageProcessor {
+    /// Return a copy configured with `resample`.
+    pub fn with_resample(mut self, resample: ResampleFilter) -> Self {
+        self.resample = resample;
+        self
+    }
+
+    fn resize_rgb_u8(
+        &self,
+        src: &[u8],
+        in_h: usize,
+        in_w: usize,
+        out_h: usize,
+        out_w: usize,
+    ) -> Result<Vec<f32>> {
+        if out_h == in_h && out_w == in_w {
+            return Ok(src.iter().map(|&p| p as f32).collect());
+        }
+        match self.resample {
+            ResampleFilter::PilBicubic => resize_bicubic_u8(src, in_h, in_w, out_h, out_w),
+            ResampleFilter::CatmullRom => resize_catmull_rom_u8(src, in_h, in_w, out_h, out_w),
+        }
+    }
     /// Smart-resize: round each dimension to a multiple of `patch_size·merge_size` while keeping the
     /// total pixel count within `[min_pixels, max_pixels]` and the aspect ratio as close as possible
     /// (`Qwen2VL.smart_resize`). The initial round is **half-to-even** (Python `round`), which the
@@ -338,12 +456,8 @@ impl Qwen35ImageProcessor {
             )));
         }
         let (rh, rw) = self.smart_resize(height, width)?;
-        // HWC f32 in [0,255]: either the raw pixels (no-op resize) or the BICUBIC resample.
-        let resized: Vec<f32> = if rh == height && rw == width {
-            pixels.iter().map(|&p| p as f32).collect()
-        } else {
-            resize_bicubic_u8(pixels, height, width, rh, rw)?
-        };
+        // HWC f32 in [0,255]: either the raw pixels (no-op resize) or the configured resample.
+        let resized = self.resize_rgb_u8(pixels, height, width, rh, rw)?;
 
         let (p, m, t) = (self.patch_size, self.merge_size, self.temporal_patch_size);
         let (grid_h, grid_w) = (rh / p, rw / p);
@@ -431,12 +545,7 @@ impl Qwen35ImageProcessor {
         // Resize every frame to the common `(rh, rw)` (HWC f32 in [0, 255]).
         let mut resized_frames: Vec<Vec<f32>> = Vec::with_capacity(frames.len());
         for &(px, w, h) in frames {
-            let r: Vec<f32> = if rh == h && rw == w {
-                px.iter().map(|&v| v as f32).collect()
-            } else {
-                resize_bicubic_u8(px, h, w, rh, rw)?
-            };
-            resized_frames.push(r);
+            resized_frames.push(self.resize_rgb_u8(px, h, w, rh, rw)?);
         }
 
         // Pad the frame count up to a multiple of `temporal_patch_size` by repeating the last frame
@@ -487,6 +596,96 @@ impl Qwen35ImageProcessor {
                 features: feat,
             },
             [grid_t as i32, grid_h as i32, grid_w as i32],
+        ))
+    }
+
+    /// Preprocess a single temporal patch of exactly `temporal_patch_size` RGB8 frames of one
+    /// geometry `(width, height)`, sized under the image pixel budget (`smart_resize`), into
+    /// `(PatchRows, [1, grid_h, grid_w])`.
+    ///
+    /// Replaces `*_gen::qwen3_vl::preprocess::preprocess_frames`: a single image is this with the
+    /// same frame repeated `temporal_patch_size` times, while a video reference frame pair places
+    /// the two distinct frames in temporal slots `0` and `1` of the same `grid_t == 1` block.
+    pub fn temporal_patch_frames(
+        &self,
+        frames: &[&[u8]],
+        width: usize,
+        height: usize,
+    ) -> Result<(PatchRows, [i32; 3])> {
+        let (p, m, t) = (self.patch_size, self.merge_size, self.temporal_patch_size);
+        if frames.len() != t {
+            return Err(PreprocessError(format!(
+                "Qwen3-VL vision: a temporal patch is {t} frames, got {}",
+                frames.len()
+            )));
+        }
+        if width == 0 || height == 0 {
+            return Err(PreprocessError(format!(
+                "Qwen3-VL vision: zero dimension ({width}x{height})"
+            )));
+        }
+        let expected = width
+            .checked_mul(height)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| {
+                PreprocessError(format!(
+                    "Qwen3-VL vision: dimension overflow {width}x{height}"
+                ))
+            })?;
+        for &px in frames {
+            if px.len() != expected {
+                return Err(PreprocessError(format!(
+                    "Qwen3-VL vision: pixel buffer {} != {width}x{height}x3",
+                    px.len()
+                )));
+            }
+        }
+
+        let (rh, rw) = self.smart_resize(height, width)?;
+        let (grid_h, grid_w) = (rh / p, rw / p);
+
+        // Resize each frame; when a caller repeats the same buffer pointer (single image), resize once.
+        let mut resized_frames: Vec<Vec<f32>> = Vec::with_capacity(t);
+        for (idx, &px) in frames.iter().enumerate() {
+            if idx > 0 && std::ptr::eq(px, frames[idx - 1]) {
+                resized_frames.push(resized_frames[idx - 1].clone());
+            } else {
+                resized_frames.push(self.resize_rgb_u8(px, height, width, rh, rw)?);
+            }
+        }
+
+        let feat = 3 * t * p * p;
+        let mut out = Vec::with_capacity(grid_h * grid_w * feat);
+        for bh in 0..grid_h / m {
+            for bw in 0..grid_w / m {
+                for ih in 0..m {
+                    for iw in 0..m {
+                        let (gh, gw) = (bh * m + ih, bw * m + iw);
+                        for c in 0..3 {
+                            for frame in &resized_frames {
+                                for pr in 0..p {
+                                    for pc in 0..p {
+                                        let row = gh * p + pr;
+                                        let col = gw * p + pc;
+                                        let v = (frame[(row * rw + col) * 3 + c] / 255.0
+                                            - self.mean[c])
+                                            / self.std[c];
+                                        out.push(v);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok((
+            PatchRows {
+                values: out,
+                rows: grid_h * grid_w,
+                features: feat,
+            },
+            [1, grid_h as i32, grid_w as i32],
         ))
     }
 }
@@ -541,5 +740,40 @@ mod tests {
         let mismatched: Vec<(&[u8], usize, usize)> = vec![(&frame, 64, 64), (&small, 16, 16)];
         assert!(processor.video_patches(&mismatched).is_err());
         assert!(processor.video_patches(&[]).is_err());
+    }
+
+    #[test]
+    fn catmull_rom_uniform_image_and_error_checks() {
+        let src = [200u8, 100, 50].repeat(64 * 48);
+        let out = resize_catmull_rom_u8(&src, 48, 64, 128, 96).unwrap();
+        assert_eq!(out.len(), 128 * 96 * 3);
+        for px in out.chunks_exact(3) {
+            assert_eq!(px, &[200.0, 100.0, 50.0]);
+        }
+        assert!(resize_catmull_rom_u8(&[0u8; 12], 0, 2, 4, 4).is_err());
+        assert!(resize_catmull_rom_u8(&[0u8; 3], 2, 2, 4, 4).is_err());
+    }
+
+    #[test]
+    fn temporal_patch_frames_places_each_frame_in_its_slot() {
+        let proc = Qwen35ImageProcessor::default().with_resample(ResampleFilter::CatmullRom);
+        let a = [10u8, 10, 10].repeat(256 * 256);
+        let b = [200u8, 200, 200].repeat(256 * 256);
+        let (img_rows, img_grid) = proc.image_patches(&a, 256, 256).unwrap();
+        let (rep_rows, rep_grid) = proc.temporal_patch_frames(&[&a, &a], 256, 256).unwrap();
+        assert_eq!(img_grid, vec![rep_grid]);
+        assert_eq!(img_rows, rep_rows);
+
+        let (pair_rows, pair_grid) = proc.temporal_patch_frames(&[&a, &b], 256, 256).unwrap();
+        assert_eq!(pair_grid, [1, 16, 16]);
+        let p2 = proc.patch_size * proc.patch_size;
+        let row = &pair_rows.values[..pair_rows.features];
+        let level = |u: f32| (u / 255.0 - 0.5) / 0.5;
+        assert!(row[..p2].iter().all(|&x| (x - level(10.0)).abs() < 1e-5));
+        assert!(row[p2..2 * p2]
+            .iter()
+            .all(|&x| (x - level(200.0)).abs() < 1e-5));
+        assert!(proc.temporal_patch_frames(&[&a], 256, 256).is_err());
+        assert!(proc.temporal_patch_frames(&[&a, &b], 0, 256).is_err());
     }
 }

@@ -87,12 +87,7 @@ impl MiniMaxH3 {
         let tok = MiniMaxH3Tokenizer::from_snapshot(&self.root)?;
         let mut w = self.map_te_shards(true)?;
 
-        let vision = VisionTower::from_weights(
-            &w,
-            crate::text_encoder::minimax_h3_vision_config(),
-            VISION_PREFIX,
-            VISION_GROUP_SIZE,
-        )?;
+        let vision = load_vision_tower_from_weights(&w, VISION_PREFIX, VISION_GROUP_SIZE)?;
         // sc-23402: the tower's 351 source tensors are the read set of `w` at this point — force
         // and GPU-verify them (sc-22414) before the first tower kernel touches them cold. Peak
         // -neutral: the tower is resident for the whole `run_vision` either way.
@@ -218,12 +213,7 @@ impl MiniMaxH3 {
             )));
         }
 
-        let vision = VisionTower::from_weights(
-            &w,
-            crate::text_encoder::minimax_h3_vision_config(),
-            VISION_PREFIX,
-            VISION_GROUP_SIZE,
-        )?;
+        let vision = load_vision_tower_from_weights(&w, VISION_PREFIX, VISION_GROUP_SIZE)?;
         // sc-23402: same as `encode_prompt_grounded` — the tower is the FIRST big load of a
         // `ref2va` request and the packed token table the second; both are verified at their
         // load boundary now, the table in `MiniMaxH3TextEncoder::from_weights`.
