@@ -2065,6 +2065,31 @@ fn cancel_is_visible_on_the_shared_token() {
     );
 }
 
+#[test]
+fn cancel_flag_bridges_bidirectionally_with_core_llm() {
+    let gen_flag = CancelFlag::new();
+    let llm_flag: crate::core_llm::CancelFlag = (&gen_flag).into();
+    assert!(Arc::ptr_eq(gen_flag.as_arc(), llm_flag.as_arc()));
+    assert!(llm_flag.check().is_ok());
+    assert!(gen_flag.check().is_ok());
+
+    gen_flag.cancel();
+    assert!(llm_flag.is_cancelled());
+    assert!(matches!(
+        llm_flag.check(),
+        Err(crate::core_llm::Error::Canceled)
+    ));
+
+    let roundtrip = CancelFlag::from(&llm_flag);
+    assert!(Arc::ptr_eq(roundtrip.as_arc(), gen_flag.as_arc()));
+    assert!(roundtrip.is_cancelled());
+
+    // Confirm canonical L0 tap contract is re-exported at the gen-core root.
+    let plan = crate::TapPolicy::penultimate().resolve(6).unwrap();
+    assert_eq!(plan.deepest_block, Some(4));
+    assert_eq!(plan.retained_count, 1);
+}
+
 /// The inert default is the zero-cost path: engines gate their projection on `is_active`, and
 /// `emit` on an inert sink must not panic (a provider may emit unconditionally).
 #[test]

@@ -37,7 +37,7 @@ use candle_gen::gen_core::safetensors_shards::{
 use candle_gen::{CandleError as Error, Result};
 use candle_llm::primitives::attention::AttnMask;
 use candle_llm::primitives::weights::Weights as LlmWeights;
-use candle_llm::{CausalLm, ModelConfig};
+use candle_llm::{CausalLm, FinalNormPolicy, ModelConfig, TapCombine, TapMaskMode, TapPolicy};
 use gen_core_flux3::{
     assemble_window, chat_text, padded_causal_additive, text_ids, TextEncoderConfig, TextWindow,
     PAD_TOKEN, TEXT_ENCODER_UPSTREAM_REPO,
@@ -343,28 +343,19 @@ impl Flux3TextEncoder {
             &self.device,
         )?
         .to_dtype(self.lm.compute_dtype())?;
-        let mut cache = self.lm.new_cache();
-        let states = self
-            .lm
-            .hidden_states_with_mask_at(
-                &ids,
-                &mut cache,
-                &window.positions,
-                AttnMask::Additive(&mask),
-            )
-            .map_err(from_llm)?;
-        let picked: Vec<Tensor> = self
-            .layers
-            .iter()
-            .map(|&k| -> Result<Tensor> {
-                let state = states
-                    .get(k)
-                    .ok_or_else(|| Error::Msg(format!("flux3: hidden state {k} not returned")))?;
-                Ok(state.reshape((n, self.hidden))?)
-            })
-            .collect::<Result<_>>()?;
+        let policy = TapPolicy::hidden_states(self.layers.clone())
+            .with_final_norm(FinalNormPolicy::ApplyToFinalBlock)
+            .with_combine(TapCombine::ConcatLastDim)
+            .with_mask_mode(TapMaskMode::CausalWithPadding);
         // `stack(dim=1).permute(0, 2, 1, 3).reshape(L, -1)`: layer-major within each token row.
-        let tokens = __model_proof_output!(Tensor::cat(&picked, 1)?.to_dtype(self.output_dtype))?;
+        let stacked = self
+            .lm
+            .encode_taps_at(&ids, &window.positions, AttnMask::Additive(&mask), &policy)
+            .map_err(from_llm)?
+            .into_single()
+            .map_err(from_llm)?
+            .reshape((n, self.layers.len() * self.hidden))?;
+        let tokens = __model_proof_output!(stacked.to_dtype(self.output_dtype))?;
         Ok(TextConditioning {
             tokens,
             ids: text_ids(n),

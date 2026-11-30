@@ -26,7 +26,7 @@ pub use gemma4_mm::{
     Gemma4AudioConfig, Gemma4AudioEmbedder, Gemma4Layout, Gemma4Mm, Gemma4MmConfig,
     Gemma4VisionConfig, Gemma4VisionEmbedder,
 };
-pub use llama::{shard_plan, CausalLm, RopeTables};
+pub use llama::{shard_plan, CausalLm, DeepStackFeatures, RopeTables, TapOutput, TapPositions};
 pub mod starvector;
 pub use qwen35::{
     Qwen35Cache, Qwen35Config, Qwen35Model, Qwen35Mtp, Qwen35MtpCache, Qwen35PrefixState,

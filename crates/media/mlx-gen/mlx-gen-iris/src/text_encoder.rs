@@ -1150,20 +1150,21 @@ impl IrisTextEncoder {
         self.model_config().num_layers
     }
 
-    /// The resident tower's hidden states `0..=deepest` (each evaluated in its own quantum).
+    /// The resident tower's picked hidden states (cache-free, early-exiting at `deepest`).
     fn resident_states(&self, lm: &CausalLm, window: &TextWindow) -> Result<Vec<Option<Array>>> {
         let n = window.input_ids.len() as i32;
         let ids = Array::from_slice(&window.input_ids, &[1, n]);
-        let deepest = *self.hidden_layers.last().unwrap_or(&0);
+        let deepest = self.hidden_layers.iter().copied().max().unwrap_or(0);
+        let policy = mlx_llm::TapPolicy::hidden_states(self.hidden_layers.clone())
+            .with_final_norm(mlx_llm::FinalNormPolicy::ApplyToFinalBlock)
+            .with_combine(mlx_llm::TapCombine::List)
+            .with_mask_mode(mlx_llm::TapMaskMode::Causal);
         // The whole walk's floor (one layer plus every state it holds), checked before the shared
-        // decoder builds anything: a window longer than the decoder's prefill checkpoint
-        // (`mlx_llm`'s 256 rows) is evaluated layer by layer INSIDE `hidden_states`, before the
-        // per-layer checks below can run.
+        // decoder builds anything.
         mlx_gen::ios_quantum::before(quanta::TOWER, self.layer_scratch(n, deepest))?;
-        let mut cache = lm.new_cache();
         // Every decoder layer is ALSO checked against live headroom before its graph is built, from
-        // inside the shared decoder stack (which evaluates long windows layer by layer itself).
-        let states = if mlx_gen::ios_quantum::enabled() {
+        // inside the shared decoder stack (which evaluates each layer in its own command buffer).
+        let picked = if mlx_gen::ios_quantum::enabled() {
             let scratch: Vec<u64> = (0..=lm.config().num_layers)
                 .map(|k| self.layer_scratch(n, k + 1))
                 .collect();
@@ -1175,26 +1176,28 @@ impl IrisTextEncoder {
                     )
                     .map_err(|e| e.to_string())
                 },
-                || lm.hidden_states(&ids, &mut cache, 0),
+                || lm.encode_taps(&ids, mlx_llm::primitives::AttnMask::Causal, &policy),
             )
         } else {
-            lm.hidden_states(&ids, &mut cache, 0)
+            lm.encode_taps(&ids, mlx_llm::primitives::AttnMask::Causal, &policy)
         }
+        .map_err(from_llm)?
+        .into_list()
         .map_err(from_llm)?;
-        // One command buffer per layer: the returned handles are a single lazy graph. On a
-        // physical iOS device each layer is also a checked, synchronized and drained quantum.
-        for (k, state) in states.iter().take(deepest + 1).enumerate() {
+        let mut slots: Vec<Option<Array>> = vec![None; deepest + 1];
+        for (&k, state) in self.hidden_layers.iter().zip(picked) {
             let label = if k == 0 {
                 quanta::EMBEDDING
             } else {
                 quanta::LAYER
             };
             mlx_gen::ios_quantum::before(label, self.layer_scratch(n, k))?;
-            materialize(state)?;
-            mlx_gen::ios_quantum::finish(label, &[state])?;
+            materialize(&state)?;
+            mlx_gen::ios_quantum::finish(label, &[&state])?;
+            slots[k] = Some(state);
         }
         mlx_gen::ios_quantum::finish(quanta::TOWER, &[])?;
-        Ok(states.into_iter().map(Some).collect())
+        Ok(slots)
     }
 
     /// The streamed tower's picked hidden states (rung 4): the embedding (and the RoPE tables) in
@@ -1211,7 +1214,7 @@ impl IrisTextEncoder {
     ) -> Result<Vec<Option<Array>>> {
         let cfg = &tower.cfg;
         let n = window.input_ids.len() as i32;
-        let deepest = *self.hidden_layers.last().unwrap_or(&0);
+        let deepest = self.hidden_layers.iter().copied().max().unwrap_or(0);
         let keep = |k: usize| self.hidden_layers.contains(&k);
         mlx_gen::ios_quantum::before(
             quanta::EMBEDDING,

@@ -104,6 +104,10 @@ pub use core_llm;
 pub use mlx_layers;
 
 pub use config::ModelConfig;
+pub use core_llm::{
+    EncoderLoadOptions, FinalNormPolicy, ResolvedTapPlan, TapCombine, TapLayers, TapMaskMode,
+    TapPolicy, TapPolicyError, TapSlot,
+};
 pub use decode::{
     generate, generate_batch, generate_cached, generate_cached_with, generate_continuous,
     generate_draft_speculative, generate_prompt_lookup, generate_with_cache, BatchExactness,
@@ -112,7 +116,7 @@ pub use decode::{
 };
 pub use error::{Error, Result};
 pub use joycaption::{JoyCaptionModel, JoyCaptionProvider};
-pub use models::CausalLm;
+pub use models::{CausalLm, DeepStackFeatures, TapOutput, TapPositions};
 pub use provider::LlamaProvider;
 pub use residency::{EncoderResidency, StreamObservation};
 

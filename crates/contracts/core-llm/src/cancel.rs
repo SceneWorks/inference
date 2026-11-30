@@ -27,6 +27,13 @@ impl CancelFlag {
         Self(flag)
     }
 
+    /// The underlying atomic token, so a caller can bridge or share the same flag with another
+    /// contract (such as `gen_core::CancelFlag`) without a forwarding hop. The inverse of
+    /// [`from_arc`](Self::from_arc).
+    pub fn as_arc(&self) -> &Arc<AtomicBool> {
+        &self.0
+    }
+
     /// Request cancellation.
     pub fn cancel(&self) {
         self.0.store(true, Ordering::SeqCst);
@@ -35,6 +42,26 @@ impl CancelFlag {
     /// Whether cancellation has been requested.
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::SeqCst)
+    }
+
+    /// Return `Err(crate::Error::Canceled)` when cancellation has been requested, or `Ok(())`.
+    #[inline]
+    pub fn check(&self) -> crate::Result<()> {
+        if self.is_cancelled() {
+            Err(crate::Error::Canceled)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Return `Err(err())` when cancellation has been requested, or `Ok(())`.
+    #[inline]
+    pub fn check_or<E>(&self, err: impl FnOnce() -> E) -> std::result::Result<(), E> {
+        if self.is_cancelled() {
+            Err(err())
+        } else {
+            Ok(())
+        }
     }
 
     /// Clear the flag for reuse.
@@ -51,12 +78,18 @@ mod tests {
     fn adopted_atomic_is_shared_before_any_stream_event() {
         let atomic = Arc::new(AtomicBool::new(false));
         let flag = CancelFlag::from_arc(atomic.clone());
+        assert!(Arc::ptr_eq(flag.as_arc(), &atomic));
+        assert!(flag.check().is_ok());
         atomic.store(true, Ordering::SeqCst);
         assert!(flag.is_cancelled());
+        assert!(matches!(flag.check(), Err(crate::Error::Canceled)));
+        assert_eq!(flag.check_or(|| "stopped"), Err("stopped"));
         flag.reset();
         assert!(!atomic.load(Ordering::SeqCst));
+        assert!(flag.check().is_ok());
         flag.cancel();
         assert!(atomic.load(Ordering::SeqCst));
+        assert!(matches!(flag.check(), Err(crate::Error::Canceled)));
     }
 
     #[test]

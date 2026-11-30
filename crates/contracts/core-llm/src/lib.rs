@@ -90,6 +90,7 @@ pub mod speculative;
 pub mod starvector;
 pub mod stop;
 pub mod switch;
+pub mod tap;
 pub mod template;
 pub mod text_llm;
 pub mod thinking;
@@ -245,6 +246,10 @@ pub use starvector::{
     StarVectorStreamStatus, StarVectorTier, VisionEncoderArchitecture,
 };
 pub use stop::{StopChunk, StopMatcher};
+pub use tap::{
+    EncoderLoadOptions, FinalNormPolicy, ResolvedTapPlan, TapCombine, TapLayers, TapMaskMode,
+    TapPolicy, TapPolicyError, TapSlot,
+};
 pub use template::{
     ChatMlTemplate, ChatTemplate, JinjaChatTemplate, Llama3Template, RenderOptions,
 };
