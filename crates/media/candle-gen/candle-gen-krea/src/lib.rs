@@ -1194,6 +1194,7 @@ impl KreaGenerator {
         // Loud-reject a multi-phase request on a diff-patch model (sc-13887): its baked `.diff` delta
         // can't be toggled off per phase, so it would silently corrupt "base-only" phases.
         ensure_multiphase_allowed_for(self.descriptor.id, self.has_diff_patch, req)?;
+        let resolved_nag = self.descriptor.capabilities.resolve_nag(req)?;
         let resolved_pag = self
             .descriptor
             .capabilities
@@ -1297,6 +1298,9 @@ impl KreaGenerator {
                 .map(|pag| pag.execution_report(run.plan().executed_steps() as u32));
             let mut report =
                 gen_core::GenerationReport::from_output(GenerationOutput::Images(images));
+            report.nag = resolved_nag
+                .filter(|_| run.plan().executed_steps() > 0)
+                .map(|nag| nag.execution_report(run.plan().executed_steps() as u32));
             report.pag = pag_report;
             return Ok(report);
         }
@@ -1487,28 +1491,31 @@ impl KreaGenerator {
                 _ => unreachable!("residency phase variants are constructed in matching pairs"),
             },
         )?;
-        let pag_report = match (&resolved_pag, plan) {
-            (Some(pag), Some(plan)) if !plan.adapter_phases().is_empty() => {
-                Some(pag.execution_report_for_prefix(
-                    plan.executed_steps() as u32,
-                    plan.sigmas().len().saturating_sub(1) as u32,
-                ))
-            }
-            (Some(pag), Some(plan)) => Some(pag.execution_report(plan.executed_steps() as u32)),
-            (Some(pag), None) => {
-                let raw_schedule = raw || (edit && !turbo_edit);
-                let img2img_strength = if edit {
+        let executed_steps = if resolved_pag.is_some() || resolved_nag.is_some() {
+            if let Some(plan) = plan {
+                plan.executed_steps() as u32
+            } else {
+                let strength = if edit {
                     None
                 } else {
                     reference.map(|(_, strength)| strength)
                 };
-                let executed_steps =
-                    pipeline::executed_steps_for_request(raw_schedule, img2img_strength, req)?;
-                Some(pag.execution_report(executed_steps))
+                pipeline::executed_steps_for_request(raw || (edit && !turbo_edit), strength, req)?
             }
-            (None, _) => None,
+        } else {
+            0
         };
+        let pag_report = resolved_pag.as_ref().map(|pag| match plan {
+            Some(plan) if !plan.adapter_phases().is_empty() => pag.execution_report_for_prefix(
+                executed_steps,
+                plan.sigmas().len().saturating_sub(1) as u32,
+            ),
+            _ => pag.execution_report(executed_steps),
+        });
         let mut report = gen_core::GenerationReport::from_output(GenerationOutput::Images(images));
+        report.nag = resolved_nag
+            .filter(|_| executed_steps > 0)
+            .map(|nag| nag.execution_report(executed_steps));
         report.pag = pag_report;
         Ok(report)
     }
@@ -1592,7 +1599,12 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
                 supports_h3_image_sampler: false,
             },
             denoiser: gen_core::ModelBinding::family_model(
-                gen_core::FamilyModelSpec::new("krea2_dit").with_pag(turbo_pag_capability()),
+                gen_core::FamilyModelSpec::new("krea2_dit")
+                    .with_pag(turbo_pag_capability())
+                    .with_nag(
+                        gen_core::NagCapability::new(0.0, 0.0)
+                            .with_workspace(gen_core_family::KREA_NAG_WORKSPACE),
+                    ),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("qwen_vae"),
@@ -1683,7 +1695,11 @@ pub(crate) fn route_raw() -> gen_core::RouteRecord {
     route.structure.denoiser = gen_core::ModelBinding::family_model(
         gen_core::FamilyModelSpec::new("krea2_dit")
             .with_multiphase_denoise()
-            .with_pag(raw_pag_capability()),
+            .with_pag(raw_pag_capability())
+            .with_nag(
+                gen_core::NagCapability::new(pipeline::RAW_GUIDANCE, 0.0)
+                    .with_workspace(gen_core_family::KREA_NAG_WORKSPACE),
+            ),
     );
     route.defaults.steps = Some(pipeline::RAW_STEPS as u32);
     route.defaults.guidance = Some(pipeline::RAW_GUIDANCE);
@@ -1716,7 +1732,12 @@ pub(crate) fn route_edit() -> gen_core::RouteRecord {
     route.structure.conditioning.pass0_requirement =
         gen_core::Pass0ConditioningRequirement::RequiresEdit;
     route.structure.denoiser = gen_core::ModelBinding::family_model(
-        gen_core::FamilyModelSpec::new("krea2_dit").with_pag(raw_pag_capability()),
+        gen_core::FamilyModelSpec::new("krea2_dit")
+            .with_pag(raw_pag_capability())
+            .with_nag(
+                gen_core::NagCapability::new(pipeline::RAW_GUIDANCE, 0.0)
+                    .with_workspace(gen_core_family::KREA_NAG_WORKSPACE),
+            ),
     );
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
     let mut bindings = gen_core::RouteBindings::generator(edit_descriptor, load_edit);
@@ -1739,7 +1760,12 @@ pub(crate) fn route_turbo_edit() -> gen_core::RouteRecord {
     let mut route = route_edit();
     route.route_id = KREA_2_TURBO_EDIT_ID;
     route.structure.denoiser = gen_core::ModelBinding::family_model(
-        gen_core::FamilyModelSpec::new("krea2_dit").with_pag(turbo_pag_capability()),
+        gen_core::FamilyModelSpec::new("krea2_dit")
+            .with_pag(turbo_pag_capability())
+            .with_nag(
+                gen_core::NagCapability::new(0.0, 0.0)
+                    .with_workspace(gen_core_family::KREA_NAG_WORKSPACE),
+            ),
     );
     route.defaults.steps = Some(TURBO_STEPS as u32);
     route.defaults.guidance = Some(0.0);
@@ -4423,6 +4449,9 @@ fn compile_raw_render_plan(
     spec: &LoadSpec,
     req: &GenerationRequest,
 ) -> gen_core::Result<Option<gen_core::RenderPlan>> {
+    if req.features.nag.is_some() {
+        raw_descriptor().capabilities.resolve_nag(req)?;
+    }
     if req.features.phases.is_none() {
         return Ok(None);
     }
@@ -8340,7 +8369,18 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
             memory.is_none() || (!raw && !edit),
             "KREA_MEMORY_RUNG measures ordinary Turbo text-to-image only"
         );
+        let nag = std::env::var("KREA_TIER_NAG")
+            .ok()
+            .map(|negative_prompt| gen_core::NagConfig {
+                negative_prompt,
+                ..Default::default()
+            });
         let req = GenerationRequest {
+            guidance: nag.as_ref().map(|_| 0.0),
+            features: gen_core::FeatureParams {
+                nag,
+                ..Default::default()
+            },
             prompt: if edit {
                 "make the person smile warmly, keep their identity".into()
             } else {
@@ -8451,8 +8491,10 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
             let mut observed = None;
             let mut phase_index = 0usize;
             let repeat_started = std::time::Instant::now();
-            let output = g
-                .generate(&req, &mut |progress| {
+            let output = candle_gen::testkit::generate_with_nag_probe(
+                g.as_ref(),
+                &req,
+                &mut |progress| {
                     if matches!(
                         progress,
                         Progress::Loading(
@@ -8471,8 +8513,17 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
                         phase_index += 1;
                         observed = Some((name, probe.phase()));
                     }
-                })
-                .expect("generate");
+                },
+                "krea",
+                pipeline::CONSTRAINED_ATTN_SCORES_BUDGET as u64,
+            )
+            .expect("generate");
+            if req.features.nag.is_some() && memory.is_some_and(|m| m.stage_residency) {
+                assert!(
+                    phase_index >= 2,
+                    "expected staged text and denoise lifecycles"
+                );
+            }
             repeat_elapsed.push(repeat_started.elapsed().as_secs_f64());
             if let Some((name, phase)) = observed.take() {
                 phase_peaks.push((repeat, name, probe.end_observed(phase)));
@@ -8504,109 +8555,117 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
         let img = img.expect("at least one repeated image");
         std::fs::write(&out, &img.pixels).expect("write pixels");
 
-        let (strategy, parameters) = match memory_mode.as_str() {
-            "three-stage" => (
-                gen_core::MemoryStrategy::StagedResidency,
-                gen_core::MemoryStrategyParameters::default(),
-            ),
-            "" if stage_residency => (
-                gen_core::MemoryStrategy::StagedResidency,
-                gen_core::MemoryStrategyParameters::default(),
-            ),
-            "" => (
-                gen_core::MemoryStrategy::Resident,
-                gen_core::MemoryStrategyParameters::default(),
-            ),
-            "tiled-vae" => (
-                gen_core::MemoryStrategy::BoundedDecode,
-                gen_core::MemoryStrategyParameters {
-                    decode_tile_edge: Some(512),
-                    decode_overlap: Some(128),
-                    ..Default::default()
-                },
-            ),
-            "chunked-attention" => (
-                gen_core::MemoryStrategy::BoundedAttention,
-                gen_core::MemoryStrategyParameters {
-                    decode_tile_edge: Some(512),
-                    decode_overlap: Some(128),
-                    attention_chunk_size: Some(pipeline::CONSTRAINED_ATTN_SCORES_BUDGET as u32),
-                    ..Default::default()
-                },
-            ),
-            "streamed-blocks" => (
-                gen_core::MemoryStrategy::BoundedTransformerResidency,
-                gen_core::MemoryStrategyParameters {
-                    decode_tile_edge: Some(512),
-                    decode_overlap: Some(128),
-                    attention_chunk_size: Some(pipeline::CONSTRAINED_ATTN_SCORES_BUDGET as u32),
-                    transformer_window_size: Some(1),
-                    ..Default::default()
-                },
-            ),
-            other => unreachable!("validated KREA_MEMORY_RUNG {other}"),
-        };
-        let engaged_composition = if raw || edit {
-            if strategy == gen_core::MemoryStrategy::StagedResidency {
-                vec![
-                    gen_core::MemoryStrategy::Resident,
+        // A guided render is a distinct activation workload. Its measured peak is reported below
+        // without writing a calibration observation for the ordinary unguided cell.
+        if req.features.nag.is_none() {
+            let (strategy, parameters) = match memory_mode.as_str() {
+                "three-stage" => (
                     gen_core::MemoryStrategy::StagedResidency,
-                ]
-            } else {
-                vec![gen_core::MemoryStrategy::Resident]
-            }
-        } else {
-            build_krea_turbo_memory_strategy_contract(&spec).engaged_composition(strategy)
-        };
-        let observed_calibration = if raw || edit {
-            gen_core::MemoryCalibrationIdentity::new(
-                RESIDENCY_CALIBRATION_FINGERPRINT,
-                spec.load_shape,
-            )
-        } else {
-            build_krea_turbo_memory_strategy_contract(&spec)
-                .calibration
-                .clone()
-                .expect("Krea Turbo contract must export its calibration identity")
-        };
-        let evidence_load_shape = observed_calibration.load_shape;
-        eprintln!(
-            "{}",
-            candle_gen::testkit::memory_evidence_v1_line(
-                candle_gen::testkit::MemoryEvidenceProbe {
-                    resolved_route: id,
-                    declared_calibration: candle_gen::testkit::expected_memory_calibration(
-                        evidence_load_shape,
-                    ),
-                    observed_calibration,
-                    tier: gen_core::MemoryNumericTier {
-                        precision: spec.precision,
-                        quant: actual_quant_tier(&spec, id).expect("resolve measured Krea tier"),
-                        component_precision_floors: &[],
+                    gen_core::MemoryStrategyParameters::default(),
+                ),
+                "" if stage_residency => (
+                    gen_core::MemoryStrategy::StagedResidency,
+                    gen_core::MemoryStrategyParameters::default(),
+                ),
+                "" => (
+                    gen_core::MemoryStrategy::Resident,
+                    gen_core::MemoryStrategyParameters::default(),
+                ),
+                "tiled-vae" => (
+                    gen_core::MemoryStrategy::BoundedDecode,
+                    gen_core::MemoryStrategyParameters {
+                        decode_tile_edge: Some(512),
+                        decode_overlap: Some(128),
+                        ..Default::default()
                     },
-                    load_shape: evidence_load_shape,
-                    mode: if edit {
-                        gen_core::MemoryMode::Edit
-                    } else {
-                        gen_core::MemoryMode::TextToImage
+                ),
+                "chunked-attention" => (
+                    gen_core::MemoryStrategy::BoundedAttention,
+                    gen_core::MemoryStrategyParameters {
+                        decode_tile_edge: Some(512),
+                        decode_overlap: Some(128),
+                        attention_chunk_size: Some(pipeline::CONSTRAINED_ATTN_SCORES_BUDGET as u32),
+                        ..Default::default()
                     },
-                    overlay: edit.then(|| "edit-adapter".to_owned()),
-                    geometry: gen_core::MemoryGeometry {
-                        width: req.width,
-                        height: req.height,
-                        batch: req.count,
-                        frames: 1,
-                        reference_count: u32::from(edit),
+                ),
+                "streamed-blocks" => (
+                    gen_core::MemoryStrategy::BoundedTransformerResidency,
+                    gen_core::MemoryStrategyParameters {
+                        decode_tile_edge: Some(512),
+                        decode_overlap: Some(128),
+                        attention_chunk_size: Some(pipeline::CONSTRAINED_ATTN_SCORES_BUDGET as u32),
+                        transformer_window_size: Some(1),
+                        ..Default::default()
                     },
-                    strategy,
-                    engaged_composition,
-                    parameters,
-                    observed_peak_bytes: live_peak_bytes,
-                    harness_version: "candle-krea-residency-ladder-v1",
-                    output_bytes: &img.pixels,
+                ),
+                other => unreachable!("validated KREA_MEMORY_RUNG {other}"),
+            };
+            let engaged_composition = if raw || edit {
+                if strategy == gen_core::MemoryStrategy::StagedResidency {
+                    vec![
+                        gen_core::MemoryStrategy::Resident,
+                        gen_core::MemoryStrategy::StagedResidency,
+                    ]
+                } else {
+                    vec![gen_core::MemoryStrategy::Resident]
                 }
-            )
-        );
+            } else {
+                build_krea_turbo_memory_strategy_contract(&spec).engaged_composition(strategy)
+            };
+            let observed_calibration = if raw || edit {
+                gen_core::MemoryCalibrationIdentity::new(
+                    RESIDENCY_CALIBRATION_FINGERPRINT,
+                    spec.load_shape,
+                )
+            } else {
+                build_krea_turbo_memory_strategy_contract(&spec)
+                    .calibration
+                    .clone()
+                    .expect("Krea Turbo contract must export its calibration identity")
+            };
+            let evidence_load_shape = observed_calibration.load_shape;
+            eprintln!(
+                "{}",
+                candle_gen::testkit::memory_evidence_v1_line(
+                    candle_gen::testkit::MemoryEvidenceProbe {
+                        resolved_route: id,
+                        declared_calibration: candle_gen::testkit::expected_memory_calibration(
+                            evidence_load_shape,
+                        ),
+                        observed_calibration,
+                        tier: gen_core::MemoryNumericTier {
+                            precision: spec.precision,
+                            quant: actual_quant_tier(&spec, id)
+                                .expect("resolve measured Krea tier"),
+                            component_precision_floors: &[],
+                        },
+                        load_shape: evidence_load_shape,
+                        mode: if edit {
+                            gen_core::MemoryMode::Edit
+                        } else {
+                            gen_core::MemoryMode::TextToImage
+                        },
+                        overlay: edit.then(|| "edit-adapter".to_owned()),
+                        geometry: gen_core::MemoryGeometry {
+                            width: req.width,
+                            height: req.height,
+                            batch: req.count,
+                            frames: 1,
+                            reference_count: u32::from(edit),
+                        },
+                        strategy,
+                        engaged_composition,
+                        parameters,
+                        observed_peak_bytes: live_peak_bytes,
+                        harness_version: "candle-krea-residency-ladder-v1",
+                        output_bytes: &img.pixels,
+                    }
+                )
+            );
+        } else {
+            let quant = actual_quant_tier(&spec, id).expect("resolved Krea tier");
+            eprintln!("NAG_KREA_TIER quant={quant:?} live_peak_bytes={live_peak_bytes}");
+        }
         eprintln!(
             "MEMORY_EVIDENCE_DIAGNOSTIC id={id} gpu={} {}x{} steps={:?} repeats={repeats} \
              elapsed_s={elapsed_s:.3} repeat_elapsed_s={repeat_elapsed:?} | {report} | bytes={} out={out}",
@@ -8624,6 +8683,26 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED tests::krea_probed_generate_for_offload_ab");
+    }
+
+    #[cfg(all(feature = "cuda", feature = "model-inference-proof"))]
+    #[test]
+    #[ignore = "requires the pinned Krea Turbo Q4 snapshot and the dedicated CUDA lane"]
+    fn krea_nag_q4_bounded_cuda() {
+        let root =
+            std::env::var_os("KREA_TURBO_DIR").expect("select pinned Krea Turbo Q4 snapshot");
+        let output = std::path::PathBuf::from(
+            std::env::var_os("MODEL_PROOF_OUTPUT_DIR").expect("select proof artifact directory"),
+        );
+        let spec = LoadSpec::new(WeightsSource::Dir(root.into()));
+        let generator = load(&spec).expect("load Krea Turbo Q4");
+        candle_gen::testkit::run_bounded_nag_proof(
+            generator.as_ref(),
+            "krea",
+            pipeline::CONSTRAINED_ATTN_SCORES_BUDGET as u64,
+            &output,
+        );
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED tests::krea_nag_q4_bounded_cuda");
     }
 
     /// Test helper: attach a ConvRot DiT single-file selector on `text_encoder` (sc-9300).
@@ -9360,6 +9439,13 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
         }
 
         for desc in [descriptor(), turbo_edit_descriptor()] {
+            assert_eq!(
+                desc.capabilities.nag,
+                Some(
+                    gen_core::NagCapability::new(0.0, 0.0)
+                        .with_workspace(gen_core_family::KREA_NAG_WORKSPACE)
+                )
+            );
             let pag = desc
                 .capabilities
                 .pag
@@ -9375,6 +9461,13 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
         }
 
         for desc in [raw_descriptor(), edit_descriptor()] {
+            assert_eq!(
+                desc.capabilities.nag,
+                Some(
+                    gen_core::NagCapability::new(pipeline::RAW_GUIDANCE, 0.0)
+                        .with_workspace(gen_core_family::KREA_NAG_WORKSPACE)
+                )
+            );
             let pag = desc.capabilities.pag.as_ref().expect("Raw PAG advertised");
             assert_eq!(pag.num_blocks, 28);
             assert_eq!(pag.block_domain, "single_stream_blocks");
@@ -9386,6 +9479,20 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
         }
 
         let ctrl = crate::control_registry::descriptor();
+        assert!(ctrl.capabilities.nag.is_none());
+        let nag_request = GenerationRequest {
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "blur".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            matches!(ctrl.capabilities.validate_request(ctrl.id,&nag_request), Err(gen_core::Error::Unsupported(message)) if message.contains("NAG"))
+        );
         assert!(ctrl.capabilities.pag.is_none());
         let ctrl_req = GenerationRequest {
             prompt: "a pose".into(),

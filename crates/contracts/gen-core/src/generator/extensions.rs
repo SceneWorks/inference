@@ -60,6 +60,8 @@ impl PidParams {
 pub struct FeatureParams {
     /// Perturbed-Attention Guidance (PAG) controls (`Capabilities::pag`).
     pub pag: Option<crate::PagConfig>,
+    /// Opt-in negative-prompt guidance inside joint attention.
+    pub nag: Option<crate::NagConfig>,
     /// Multi-phase denoise schedule (`Capabilities::supports_phases`).
     pub phases: Option<Vec<GenerationPhase>>,
     /// Two-phase low-resolution start recipe (`Capabilities::supports_low_res_start`).
@@ -74,12 +76,14 @@ impl FeatureParams {
     pub fn is_empty(&self) -> bool {
         let Self {
             pag,
+            nag,
             phases,
             low_res_start,
             pid,
             extra,
         } = self;
         pag.is_none()
+            && nag.is_none()
             && phases.is_none()
             && low_res_start.is_none()
             && pid.is_none()
@@ -90,11 +94,18 @@ impl FeatureParams {
     pub fn first_nonfinite_float(&self) -> Option<(&'static str, f32)> {
         let Self {
             pag,
+            nag,
             phases,
             low_res_start,
             pid,
             extra: _,
         } = self;
+        if let Some(nonfinite) = nag
+            .as_ref()
+            .and_then(crate::NagConfig::first_nonfinite_float)
+        {
+            return Some(nonfinite);
+        }
         if let Some(nonfinite) = pag.as_ref().and_then(|v| v.first_nonfinite_float()) {
             return Some(nonfinite);
         }

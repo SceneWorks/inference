@@ -1210,6 +1210,7 @@ impl QwenImage21 {
             pag: resolved_pag
                 .as_ref()
                 .map(|p| p.execution_report(actual_steps)),
+            nag: None,
             low_res_start: None,
             adapter_apply_reports: Vec::new(),
             family_report: None,

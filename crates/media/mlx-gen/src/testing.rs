@@ -14,6 +14,9 @@
 //! explicit peak floor). The backend-neutral slice metrics and env resolvers come from
 //! [`gen_core_testkit::host`] and are re-exported here, so a test needs one import path.
 
+/// Fixed-seed real-weight NAG proof support for the manual model-validation suite.
+pub mod nag;
+
 use std::path::{Path, PathBuf};
 
 use mlx_rs::ops::{abs, max, multiply, sqrt, subtract, sum};

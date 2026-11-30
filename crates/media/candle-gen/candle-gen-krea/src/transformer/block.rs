@@ -26,6 +26,73 @@ use candle_gen::gen_core::attention_budget::AttentionPlan;
 use candle_gen::quant::AdaptLinear;
 use candle_gen::train::projection::FrozenProjectionPack;
 
+/// The hidden sequence in guided blocks is [positive text, references, target, negative text].
+/// The image interval is represented once, including during projection and residual updates.
+#[derive(Clone, Copy)]
+pub(super) enum BlockGuidance<'a> {
+    Ordinary(Option<usize>),
+    Nag(NagTokenLayout<'a>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct NagTokenLayout<'a> {
+    pub config: &'a candle_gen::gen_core::NagConfig,
+    pub image_start: usize,
+    pub target_start: usize,
+    pub negative_start: usize,
+}
+
+impl NagTokenLayout<'_> {
+    fn attend(
+        self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        scale: f64,
+        plan: AttentionPlan<'_>,
+    ) -> candle_gen::Result<Tensor> {
+        let Self {
+            config,
+            image_start,
+            target_start,
+            negative_start,
+        } = self;
+        let (batch, heads, length, head_dim) = q.dims4()?;
+        let attend = |query_start: usize, query_end: usize, key_start: usize, key_end: usize| {
+            sdpa_planned(
+                &q.narrow(2, query_start, query_end - query_start)?,
+                &k.narrow(2, key_start, key_end - key_start)?,
+                &v.narrow(2, key_start, key_end - key_start)?,
+                scale,
+                plan,
+            )
+        };
+        // Bidirectional attention is invariant under the joint permutation of keys and values.
+        // These views therefore share projected image keys/values without copying either branch.
+        let positive = attend(0, negative_start, 0, negative_start)?;
+        let negative = attend(target_start, length, image_start, length)?;
+        let target_len = negative_start - target_start;
+        let flatten = |x: &Tensor| {
+            x.transpose(1, 2)?
+                .contiguous()?
+                .reshape((batch, x.dim(2)?, heads * head_dim))
+        };
+        let guided = candle_gen::sampler::normalized_attention_guidance_bhsd(
+            &positive.narrow(2, target_start, target_len)?,
+            &negative.narrow(2, 0, target_len)?,
+            config,
+            plan,
+        )?;
+        let parts = [
+            flatten(&positive.narrow(2, 0, target_start)?)?,
+            guided,
+            flatten(&negative.narrow(2, target_len, length - negative_start)?)?,
+        ];
+        candle_gen::execution::policy("krea/nag/shared_image_target_rows", target_len.into());
+        Ok(Tensor::cat(&parts, 1)?)
+    }
+}
+
 fn plan_from_budget(budget: usize) -> AttentionPlan<'static> {
     AttentionPlan::budgeted(candle_gen::attention::attention_budget_from_usize(budget))
 }
@@ -449,7 +516,13 @@ impl GatedAttention {
         attention_plan: AttentionPlan<'_>,
         perturb_after_prefix: Option<usize>,
     ) -> candle_gen::Result<Tensor> {
-        self.forward_with_attention_and_phase(x, rope, attention_plan, perturb_after_prefix, None)
+        self.forward_with_attention_and_phase(
+            x,
+            rope,
+            attention_plan,
+            BlockGuidance::Ordinary(perturb_after_prefix),
+            None,
+        )
     }
 
     fn forward_with_attention_and_phase(
@@ -457,7 +530,7 @@ impl GatedAttention {
         x: &Tensor,
         rope: Option<(&Tensor, &Tensor)>,
         attention_plan: AttentionPlan<'_>,
-        perturb_after_prefix: Option<usize>,
+        guidance: BlockGuidance<'_>,
         phase: Option<&PhaseAdapterSelection<'_>>,
     ) -> candle_gen::Result<Tensor> {
         let (b, s, _) = x.dims3()?;
@@ -522,49 +595,57 @@ impl GatedAttention {
         let q = q.transpose(1, 2)?;
         let k = k.transpose(1, 2)?;
         let v = v.transpose(1, 2)?;
-        let o = if candle_gen::op_mode::is_composable_mode()
-            || q.track_op()
-            || k.track_op()
-            || v.track_op()
-        {
-            if perturb_after_prefix.is_some() {
-                return Err(candle_gen::CandleError::Msg(
+        let o = match guidance {
+            BlockGuidance::Nag(layout) => layout.attend(&q, &k, &v, self.scale, attention_plan)?,
+            BlockGuidance::Ordinary(perturb_after_prefix) => {
+                let o = if candle_gen::op_mode::is_composable_mode()
+                    || q.track_op()
+                    || k.track_op()
+                    || v.track_op()
+                {
+                    if perturb_after_prefix.is_some() {
+                        return Err(candle_gen::CandleError::Msg(
                     "Krea GatedAttention PAG perturbation is unsupported under OpMode::Composable / autograd"
                         .into(),
                 ));
-            }
-            let mut typed_err = None;
-            let out = candle_gen::train::profile::span("attention_forward", q.device(), || {
-                match candle_gen::fused_attention::training_sdpa_standard_bhsd(
-                    &q,
-                    &k,
-                    &v,
-                    self.scale,
-                    None,
-                    attention_plan,
-                ) {
-                    Ok(t) => Ok(t),
-                    Err(candle_gen::CandleError::Candle(e)) => Err(e),
-                    Err(e) => {
-                        let msg = e.to_string();
-                        typed_err = Some(e);
-                        Err(candle_gen::candle_core::Error::Msg(msg))
                     }
-                }
-            });
-            match out {
-                Ok(t) => t,
-                Err(e) => return Err(typed_err.unwrap_or(candle_gen::CandleError::Candle(e))),
-            }
-        } else {
-            match perturb_after_prefix {
-                Some(prefix_len) => {
-                    pag_attention_bhsd(&q, &k, &v, self.scale, prefix_len, attention_plan)?
-                }
-                None => sdpa_planned(&q, &k, &v, self.scale, attention_plan)?,
+                    let mut typed_err = None;
+                    let out =
+                        candle_gen::train::profile::span("attention_forward", q.device(), || {
+                            match candle_gen::fused_attention::training_sdpa_standard_bhsd(
+                                &q,
+                                &k,
+                                &v,
+                                self.scale,
+                                None,
+                                attention_plan,
+                            ) {
+                                Ok(t) => Ok(t),
+                                Err(candle_gen::CandleError::Candle(e)) => Err(e),
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    typed_err = Some(e);
+                                    Err(candle_gen::candle_core::Error::Msg(msg))
+                                }
+                            }
+                        });
+                    match out {
+                        Ok(t) => t,
+                        Err(e) => {
+                            return Err(typed_err.unwrap_or(candle_gen::CandleError::Candle(e)))
+                        }
+                    }
+                } else {
+                    match perturb_after_prefix {
+                        Some(prefix_len) => {
+                            pag_attention_bhsd(&q, &k, &v, self.scale, prefix_len, attention_plan)?
+                        }
+                        None => sdpa_planned(&q, &k, &v, self.scale, attention_plan)?,
+                    }
+                };
+                o.transpose(1, 2)?.contiguous()?.reshape((b, s, nh * hd))?
             }
         };
-        let o = o.transpose(1, 2)?.contiguous()?.reshape((b, s, nh * hd))?;
 
         // Sigmoid gate the attention output, then the shared output projection.
         let gated =
@@ -793,7 +874,7 @@ impl TextFusionBlock {
             &self.prenorm.forward(x)?,
             None,
             plan_from_budget(candle_gen::ATTN_SCORES_BUDGET),
-            None,
+            BlockGuidance::Ordinary(None),
             phase,
         ))?;
         let x = (x + attn)?;
@@ -1050,20 +1131,20 @@ impl SingleStreamBlock {
             cos,
             sin,
             attention_plan,
-            perturb_after_prefix,
+            BlockGuidance::Ordinary(perturb_after_prefix),
             None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward_with_attention_and_phase(
+    pub(super) fn forward_with_attention_and_phase(
         &self,
         x: &Tensor,
         tvec: &Tensor,
         cos: &Tensor,
         sin: &Tensor,
         attention_plan: AttentionPlan<'_>,
-        perturb_after_prefix: Option<usize>,
+        guidance: BlockGuidance<'_>,
         phase: Option<&PhaseAdapterSelection<'_>>,
     ) -> candle_gen::Result<Tensor> {
         let m = tvec.broadcast_add(&self.scale_shift_table)?; // [b, 1, 6·hidden]
@@ -1076,7 +1157,7 @@ impl SingleStreamBlock {
             &pre,
             Some((cos, sin)),
             attention_plan,
-            perturb_after_prefix,
+            guidance,
             phase,
         )?;
         let x = candle_gen::train::profile::span("residual_forward", x.device(), || {

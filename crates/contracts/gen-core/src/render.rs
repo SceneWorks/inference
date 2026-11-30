@@ -193,10 +193,20 @@ impl From<&GenerationRequest> for ExactImageControls {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct NagInputs {
+    negative_prompt_sha256: [u8; 32],
+    phi_bits: u32,
+    tau_bits: u32,
+    alpha_bits: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 struct ImageInputs {
     prompt_sha256: [u8; 32],
     negative_prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nag: Option<NagInputs>,
     width: u32,
     height: u32,
     count: u32,
@@ -549,6 +559,18 @@ impl TryFrom<&GenerationRequest> for ImageInputs {
         Ok(Self {
             prompt_sha256: Sha256::digest(req.prompt.as_bytes()).into(),
             negative_prompt: req.negative_prompt.clone(),
+            nag: req
+                .features
+                .nag
+                .as_ref()
+                .filter(|config| config.is_active())
+                .map(|config| NagInputs {
+                    negative_prompt_sha256: Sha256::digest(config.negative_prompt.as_bytes())
+                        .into(),
+                    phi_bits: config.phi.to_bits(),
+                    tau_bits: config.tau.to_bits(),
+                    alpha_bits: config.alpha.to_bits(),
+                }),
             width: req.width,
             height: req.height,
             count: req.count,
@@ -1023,6 +1045,7 @@ impl RenderPlan {
             inputs: ImageInputs {
                 prompt_sha256: Sha256::digest(b"").into(),
                 negative_prompt: None,
+                nag: None,
                 width,
                 height,
                 count,

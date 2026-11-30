@@ -78,6 +78,66 @@ impl LatentOps for CandleLatentOps {
     }
 }
 
+/// Fuse matching image attention outputs [B, heads, tokens, head_dim] over complete feature
+/// channels and return [B, tokens, hidden]. Bounded token strips keep float32 scratch independent
+/// of the image resolution and give cancellable callers a checkpoint between strips.
+pub fn normalized_attention_guidance_bhsd(
+    positive: &Tensor,
+    negative: &Tensor,
+    config: &gen_core::NagConfig,
+    plan: gen_core::attention_budget::AttentionPlan<'_>,
+) -> Result<Tensor> {
+    let (batch, heads, tokens, dim) = positive.dims4()?;
+    if positive.dims() != negative.dims() || tokens == 0 {
+        return Err(CandleError::Msg(
+            "NAG requires matching nonempty attention outputs".into(),
+        ));
+    }
+    let mut strips = Vec::with_capacity(tokens.div_ceil(128));
+    for start in (0..tokens).step_by(128) {
+        if plan.is_cancelled() {
+            return Err(CandleError::Canceled);
+        }
+        let rows = (tokens - start).min(128);
+        let strip = |x: &Tensor| {
+            x.narrow(2, start, rows)?
+                .transpose(1, 2)?
+                .contiguous()?
+                .reshape((batch, rows, heads * dim))
+        };
+        let pos = strip(positive)?;
+        let neg = strip(negative)?;
+        let guided = gen_core::guidance::normalized_attention_guidance(
+            &CandleLatentOps,
+            &pos,
+            &neg,
+            pos.dims(),
+            config,
+        )
+        .map_err(|e| CandleError::Msg(e.to_string()))?;
+        if rows == tokens {
+            return Ok(guided);
+        }
+        strips.push(guided);
+    }
+    Ok(Tensor::cat(&strips, 1)?)
+}
+
+impl gen_core::guidance::NagOps for CandleLatentOps {
+    fn nag_shape_matches(&self, x: &Tensor, shape: &[usize]) -> bool {
+        x.dims() == shape
+    }
+    fn float32(&self, x: &Tensor) -> gen_core::Result<Tensor> {
+        ge(x.to_dtype(candle_core::DType::F32))
+    }
+    fn cast_like(&self, x: &Tensor, like: &Tensor) -> gen_core::Result<Tensor> {
+        ge(x.to_dtype(like.dtype()))
+    }
+    fn channel_l1(&self, x: &Tensor, _: &[usize]) -> gen_core::Result<Tensor> {
+        ge(x.abs().and_then(|x| x.sum_keepdim(candle_core::D::Minus1)))
+    }
+}
+
 /// Normalize gen-core's (possibly negative) reduction `axes` to candle's `usize` dims for `x`.
 fn candle_dims(x: &Tensor, axes: &[i32]) -> Vec<usize> {
     let r = x.rank() as i32;

@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use candle_core::{DType, Device, Module, Result, Tensor, TensorId, D};
 use candle_gen::block_window::BlockPlan;
+use candle_gen::gen_core;
 #[cfg(test)]
 use candle_gen::gen_core::attention_budget::AttentionBudget;
 use candle_gen::gen_core::attention_budget::AttentionPlan;
@@ -387,14 +388,14 @@ impl ZImageAttention {
         })
     }
 
-    fn forward_with_attention_plan_and_pag(
+    fn forward_with_guidance(
         &self,
         hidden_states: &Tensor,
         attention_mask: Option<&Tensor>,
         cos: &Tensor,
         sin: &Tensor,
         attention_plan: AttentionPlan<'_>,
-        pag_x_len: Option<usize>,
+        guidance: BlockGuidance<'_>,
     ) -> candle_gen::Result<Tensor> {
         let (b, seq_len, _) = hidden_states.dims3()?;
 
@@ -443,11 +444,70 @@ impl ZImageAttention {
         let v = v.transpose(1, 2)?.contiguous()?;
 
         let scale = 1.0 / (self.head_dim as f64).sqrt();
-        let context = crate::common::apply_attention_with_pag(&q, &k, &v, pag_x_len, |q, k, v| {
-            self.attention_dispatch(q, k, v, attention_mask, scale, attention_plan)
-        })?;
-
-        let context = context.transpose(1, 2)?.reshape((b, seq_len, ()))?;
+        let context = match guidance {
+            BlockGuidance::Ordinary(pag_x_len) => {
+                let ctx =
+                    crate::common::apply_attention_with_pag(&q, &k, &v, pag_x_len, |q, k, v| {
+                        self.attention_dispatch(q, k, v, attention_mask, scale, attention_plan)
+                    })?;
+                ctx.transpose(1, 2)?.reshape((b, seq_len, ()))?
+            }
+            BlockGuidance::Nag(nag) => {
+                let pos_end = nag.image_tokens + nag.positive_caption_tokens;
+                let neg_len = seq_len - pos_end;
+                let pos = self.attention_dispatch(
+                    &q.narrow(2, 0, pos_end)?,
+                    &k.narrow(2, 0, pos_end)?,
+                    &v.narrow(2, 0, pos_end)?,
+                    attention_mask,
+                    scale,
+                    attention_plan,
+                )?;
+                // Main-stack ordering is image first, caption last in both branches. Reuse the
+                // same projected and rotated image rows in each SDPA invocation.
+                let branch = |x: &Tensor| {
+                    Tensor::cat(
+                        &[
+                            x.narrow(2, 0, nag.image_tokens)?,
+                            x.narrow(2, pos_end, neg_len)?,
+                        ],
+                        2,
+                    )
+                };
+                let neg = self.attention_dispatch(
+                    &branch(&q)?,
+                    &branch(&k)?,
+                    &branch(&v)?,
+                    nag.negative_mask.as_ref(),
+                    scale,
+                    attention_plan,
+                )?;
+                let image = candle_gen::sampler::normalized_attention_guidance_bhsd(
+                    &pos.narrow(2, 0, nag.image_tokens)?,
+                    &neg.narrow(2, 0, nag.image_tokens)?,
+                    &nag.config,
+                    attention_plan,
+                )?;
+                let caption = |x: &Tensor, len| {
+                    x.narrow(2, nag.image_tokens, len)?
+                        .transpose(1, 2)?
+                        .contiguous()?
+                        .reshape((b, len, self.n_heads * self.head_dim))
+                };
+                candle_gen::execution::policy(
+                    "z-image/nag/shared_image_target_rows",
+                    nag.image_tokens.into(),
+                );
+                Tensor::cat(
+                    &[
+                        image,
+                        caption(&pos, nag.positive_caption_tokens)?,
+                        caption(&neg, neg_len)?,
+                    ],
+                    1,
+                )?
+            }
+        };
         Ok(self.to_out.forward(&context)?)
     }
 
@@ -847,19 +907,19 @@ impl ZImageTransformerBlock {
         adaln_input: Option<&Tensor>,
         attention_plan: AttentionPlan<'_>,
     ) -> candle_gen::Result<Tensor> {
-        self.forward_with_attention_plan_and_pag(
+        self.forward_with_guidance(
             x,
             attn_mask,
             cos,
             sin,
             adaln_input,
             attention_plan,
-            None,
+            BlockGuidance::Ordinary(None),
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn forward_with_attention_plan_and_pag(
+    fn forward_with_guidance(
         &self,
         x: &Tensor,
         attn_mask: Option<&Tensor>,
@@ -867,7 +927,7 @@ impl ZImageTransformerBlock {
         sin: &Tensor,
         adaln_input: Option<&Tensor>,
         attention_plan: AttentionPlan<'_>,
-        pag_x_len: Option<usize>,
+        guidance: BlockGuidance<'_>,
     ) -> candle_gen::Result<Tensor> {
         if let Some(ref adaln) = self.adaln_modulation {
             let adaln_input = adaln_input.expect("adaln_input required when modulation=true");
@@ -881,13 +941,13 @@ impl ZImageTransformerBlock {
             let scaled = self
                 .execution
                 .rms_scale(&self.attention_norm1, x, scale_msa)?;
-            let attn_out = self.attention.forward_with_attention_plan_and_pag(
+            let attn_out = self.attention.forward_with_guidance(
                 &scaled,
                 attn_mask,
                 cos,
                 sin,
                 attention_plan,
-                pag_x_len,
+                guidance,
             )?;
             let attn_out = self.execution.rms(&self.attention_norm2, &attn_out)?;
             let x = (x + gate_msa.broadcast_mul(&attn_out)?)?;
@@ -898,13 +958,13 @@ impl ZImageTransformerBlock {
             Ok((x + gate_mlp.broadcast_mul(&ffn_out)?)?)
         } else {
             let normed = self.execution.rms(&self.attention_norm1, x)?;
-            let attn_out = self.attention.forward_with_attention_plan_and_pag(
+            let attn_out = self.attention.forward_with_guidance(
                 &normed,
                 attn_mask,
                 cos,
                 sin,
                 attention_plan,
-                pag_x_len,
+                guidance,
             )?;
             let attn_out = self.execution.rms(&self.attention_norm2, &attn_out)?;
             let x = (x + attn_out)?;
@@ -1001,6 +1061,19 @@ pub struct ZImageTransformer2DModel {
     prepare_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
+#[derive(Clone, Copy)]
+enum BlockGuidance<'a> {
+    Ordinary(Option<usize>),
+    Nag(&'a PreparedNag),
+}
+
+struct PreparedNag {
+    config: gen_core::NagConfig,
+    image_tokens: usize,
+    positive_caption_tokens: usize,
+    negative_mask: Option<Tensor>,
+}
+
 /// Request-owned geometry conditioning. RoPE tables and the refined caption stream are independent of
 /// the current denoise latent and timestep, so the render creates this once per CFG branch.
 pub(crate) struct PreparedConditioning {
@@ -1016,6 +1089,7 @@ pub(crate) struct PreparedConditioning {
     /// exactly what an all-ones mask's zero additive term does.
     x_attn_mask: Option<Tensor>,
     cap: Tensor,
+    nag: Option<PreparedNag>,
     unified_cos: Tensor,
     unified_sin: Tensor,
     /// `None` when the caption padding was trimmed ([`caption_padding_trim`]): every remaining key
@@ -1443,13 +1517,13 @@ impl ZImageTransformer2DModel {
             adaln,
             attention_plan,
             transformer_window,
-            |_| None,
+            |_| BlockGuidance::Ordinary(None),
             after_layer,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_layers(
+    fn run_layers<'a>(
         &self,
         mut hidden: Tensor,
         attention_mask: Option<&Tensor>,
@@ -1458,20 +1532,20 @@ impl ZImageTransformer2DModel {
         adaln: &Tensor,
         attention_plan: AttentionPlan<'_>,
         transformer_window: usize,
-        pag_for_layer: impl Fn(usize) -> Option<usize>,
+        guidance_for_layer: impl Fn(usize) -> BlockGuidance<'a>,
         mut after_layer: impl FnMut(usize, Tensor) -> candle_gen::Result<Tensor>,
     ) -> candle_gen::Result<Tensor> {
         match &self.layers {
             TransformerLayers::Resident(layers) => {
                 for (index, layer) in layers.iter().enumerate() {
-                    hidden = layer.forward_with_attention_plan_and_pag(
+                    hidden = layer.forward_with_guidance(
                         &hidden,
                         attention_mask,
                         cos,
                         sin,
                         Some(adaln),
                         attention_plan,
-                        pag_for_layer(index),
+                        guidance_for_layer(index),
                     )?;
                     hidden = after_layer(index, hidden)?;
                 }
@@ -1529,14 +1603,14 @@ impl ZImageTransformer2DModel {
                         for (offset, block) in blocks.iter().enumerate() {
                             candle_gen::check_cancel(cancel)?;
                             let index = first + offset;
-                            state = block.forward_with_attention_plan_and_pag(
+                            state = block.forward_with_guidance(
                                 &state,
                                 attention_mask,
                                 cos,
                                 sin,
                                 Some(adaln),
                                 attention_plan,
-                                pag_for_layer(index),
+                                guidance_for_layer(index),
                             )?;
                             state = after_layer(index, state)?;
                         }
@@ -1572,7 +1646,7 @@ impl ZImageTransformer2DModel {
                     &ctx.adaln_input,
                     default_attention_plan(),
                     self.plain_forward_transformer_window(),
-                    |_| None,
+                    |_| BlockGuidance::Ordinary(None),
                     |_, hidden| Ok(hidden),
                 ))?;
                 self.velocity_out(&unified, &ctx)
@@ -1701,10 +1775,72 @@ impl ZImageTransformer2DModel {
             x_sin: geometry.image.sin,
             x_attn_mask: None,
             cap,
+            nag: None,
             unified_cos: unified.cos,
             unified_sin: unified.sin,
             unified_attn_mask: trim.is_none().then_some(unified.mask),
         })
+    }
+
+    /// Prepare the ordinary CFG pair or join two independently refined captions for NAG. In
+    /// the latter case the sampler receives exactly one handle and evaluates one denoiser.
+    pub(crate) fn prepare_conditioning_pair(
+        &self,
+        latent: &Tensor,
+        features: &Tensor,
+        mask: &Tensor,
+        negative: Option<&(Tensor, Tensor)>,
+        nag: Option<&gen_core::NagConfig>,
+        plan: AttentionPlan<'_>,
+    ) -> candle_gen::Result<(PreparedConditioning, Option<PreparedConditioning>)> {
+        let mut pos = self.prepare_conditioning(latent, features, mask, plan)?;
+        let Some((neg_features, neg_mask)) = negative else {
+            if nag.is_some() {
+                return Err(candle_gen::CandleError::Msg(
+                    "NAG negative conditioning is missing".into(),
+                ));
+            }
+            return Ok((pos, None));
+        };
+        let neg = self.prepare_conditioning(latent, neg_features, neg_mask, plan)?;
+        let Some(config) = nag else {
+            return Ok((pos, Some(neg)));
+        };
+        let pos_padded = features.dim(1)?;
+        let neg_padded = neg_features.dim(1)?;
+        let max_padded = pos_padded.max(neg_padded);
+        // Both image streams originally start at padded_caption_len+1. Translate each branch's
+        // whole coordinate frame along time to the later origin; all its relative RoPE positions
+        // stay the same. Candle patchify produces only real image rows (no synthetic pad rows).
+        let common_image = if pos_padded >= neg_padded { &pos } else { &neg };
+        let images = pos.img_seq_len;
+        let caption_rope = |branch: &PreparedConditioning, padded| -> Result<(Tensor, Tensor)> {
+            let length = branch.cap.dim(1)?;
+            let shift = max_padded - padded;
+            if shift == 0 {
+                return Ok((
+                    branch.unified_cos.narrow(0, images, length)?,
+                    branch.unified_sin.narrow(0, images, length)?,
+                ));
+            }
+            let positions =
+                create_coordinate_grid((length, 1, 1), (1 + shift, 0, 0), latent.device())?;
+            self.rope_embedder.forward(&positions)
+        };
+        let (pc, ps) = caption_rope(&pos, pos_padded)?;
+        let (nc, ns) = caption_rope(&neg, neg_padded)?;
+        let cos = Tensor::cat(&[common_image.unified_cos.narrow(0, 0, images)?, pc, nc], 0)?;
+        let sin = Tensor::cat(&[common_image.unified_sin.narrow(0, 0, images)?, ps, ns], 0)?;
+        pos.unified_cos = cos;
+        pos.unified_sin = sin;
+        pos.nag = Some(PreparedNag {
+            config: config.clone(),
+            image_tokens: images,
+            positive_caption_tokens: pos.cap.dim(1)?,
+            negative_mask: neg.unified_attn_mask,
+        });
+        pos.cap = Tensor::cat(&[pos.cap, neg.cap], 1)?;
+        Ok((pos, None))
     }
 
     #[cfg(test)]
@@ -1801,7 +1937,12 @@ impl ZImageTransformer2DModel {
             &adaln_input,
             attention_plan,
             transformer_window,
-            |i| pag.and_then(|ctx| ctx.layer_x_len(i, prepared.img_seq_len)),
+            |i| match &prepared.nag {
+                Some(nag) => BlockGuidance::Nag(nag),
+                None => BlockGuidance::Ordinary(
+                    pag.and_then(|ctx| ctx.layer_x_len(i, prepared.img_seq_len)),
+                ),
+            },
             |_, hidden| Ok(hidden),
         )?;
         Ok(self.output_velocity(
@@ -2213,6 +2354,64 @@ mod parity_tests {
             1,
             "actual forwards must not reconstruct request conditioning"
         );
+        // The image has four real rows. The negative crosses the 32-token padding boundary;
+        // the two captions therefore need different temporal coordinate translations.
+        let nag = gen_core::NagConfig {
+            negative_prompt: "negative".into(),
+            ..Default::default()
+        };
+        let negative = Tensor::randn(0f32, 1f32, (35, cfg.cap_feat_dim), &dev).unwrap();
+        let negative = prepare_inputs(&latent, &[negative], &dev).unwrap();
+        assert_ne!(
+            inputs.cap_feats.dim(1).unwrap(),
+            negative.cap_feats.dim(1).unwrap()
+        );
+        let (guided, cfg_branch) = model
+            .prepare_conditioning_pair(
+                &inputs.latents,
+                &inputs.cap_feats,
+                &inputs.cap_mask,
+                Some(&(negative.cap_feats, negative.cap_mask)),
+                Some(&nag),
+                default_attention_plan(),
+            )
+            .unwrap();
+        assert!(cfg_branch.is_none());
+        let guided_values = model
+            .forward_prepared(&inputs.latents, &t, &guided)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert!(guided_values.iter().all(|v| v.is_finite()));
+        let ordinary_values = first.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        assert!(guided_values
+            .iter()
+            .zip(&ordinary_values)
+            .any(|(a, b)| (a - b).abs() > 1e-6));
+        // Equal attention branches give zero direction even through the fused main stack.
+        let (identical, _) = model
+            .prepare_conditioning_pair(
+                &inputs.latents,
+                &inputs.cap_feats,
+                &inputs.cap_mask,
+                Some(&(inputs.cap_feats.clone(), inputs.cap_mask.clone())),
+                Some(&nag),
+                default_attention_plan(),
+            )
+            .unwrap();
+        let values = model
+            .forward_prepared(&inputs.latents, &t, &identical)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert!(values
+            .iter()
+            .zip(&ordinary_values)
+            .all(|(a, b)| (a - b).abs() < 1e-4));
         let stale = Tensor::zeros((1, cfg.in_channels, 1, 6, 4), DType::F32, &dev).unwrap();
         assert!(model.forward_prepared(&stale, &t, &prepared).is_err());
         let wrong_dtype = inputs.latents.to_dtype(DType::F64).unwrap();

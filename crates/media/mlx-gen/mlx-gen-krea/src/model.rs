@@ -387,7 +387,12 @@ pub fn route_turbo() -> RouteRecord {
                 supports_h3_image_sampler: false,
             },
             denoiser: ModelBinding::family_model(
-                FamilyModelSpec::new("krea2_dit").with_pag(turbo_pag_capability()),
+                FamilyModelSpec::new("krea2_dit")
+                    .with_pag(turbo_pag_capability())
+                    .with_nag(
+                        gen_core::NagCapability::new(0.0, 0.0)
+                            .with_workspace(gen_core_family::KREA_NAG_WORKSPACE),
+                    ),
             ),
             latent_codec: LatentCodecDeclaration {
                 codec_id: Some("qwen_image_vae"),
@@ -492,7 +497,11 @@ pub fn route_raw() -> RouteRecord {
     route.structure.denoiser = ModelBinding::family_model(
         FamilyModelSpec::new("krea2_dit")
             .with_multiphase_denoise()
-            .with_pag(raw_pag_capability()),
+            .with_pag(raw_pag_capability())
+            .with_nag(
+                gen_core::NagCapability::new(DEFAULT_RAW_GUIDANCE, 0.0)
+                    .with_workspace(gen_core_family::KREA_NAG_WORKSPACE),
+            ),
     );
     route.defaults = RouteDefaults {
         steps: Some(DEFAULT_RAW_STEPS),
@@ -536,7 +545,12 @@ pub fn route_edit() -> RouteRecord {
     route.structure.conditioning.pass0_requirement = Pass0ConditioningRequirement::RequiresEdit;
     route.structure.conditioning.modules = vec!["krea2_kontext_edit"];
     route.structure.denoiser = ModelBinding::family_model(
-        FamilyModelSpec::new("krea2_dit").with_pag(raw_pag_capability()),
+        FamilyModelSpec::new("krea2_dit")
+            .with_pag(raw_pag_capability())
+            .with_nag(
+                gen_core::NagCapability::new(DEFAULT_RAW_GUIDANCE, 0.0)
+                    .with_workspace(gen_core_family::KREA_NAG_WORKSPACE),
+            ),
     );
     route.bindings =
         RouteBindings::generator(edit_descriptor, |spec| load_edit(spec).map_err(Into::into))
@@ -1638,6 +1652,12 @@ impl Krea {
         )?;
         let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
         report.pag = pag_report;
+        report.nag = request.nag.map(|n| {
+            n.execution_report(match &request.schedule {
+                KreaSchedule::Compiled(plan) => plan.executed_steps() as u32,
+                KreaSchedule::Local(trajectory) => trajectory.executed_steps() as u32,
+            })
+        });
         Ok(report)
     }
 
@@ -1701,7 +1721,12 @@ impl Krea {
             },
             RenderPlan::guidance,
         );
-        let negative = req.negative_prompt.clone().unwrap_or_default();
+        let nag = self.descriptor.capabilities.resolve_nag(req)?;
+        let negative = nag
+            .map(|n| &n.negative_prompt)
+            .or(req.negative_prompt.as_ref())
+            .cloned()
+            .unwrap_or_default();
         let pag = self
             .descriptor
             .capabilities
@@ -1727,6 +1752,7 @@ impl Krea {
             guidance,
             negative,
             pag,
+            nag,
         })
     }
 
@@ -1737,10 +1763,11 @@ impl Krea {
             text,
             req,
             request.is_edit,
-            request.schedule.adapter_phase_plan().map_or_else(
-                || crate::pipeline::krea_uses_cfg(request.guidance),
-                RenderPlan::adapter_phases_need_negative,
-            ),
+            request.nag.is_some()
+                || request.schedule.adapter_phase_plan().map_or_else(
+                    || crate::pipeline::krea_uses_cfg(request.guidance),
+                    RenderPlan::adapter_phases_need_negative,
+                ),
             &request.negative,
             &request.edit_sources,
         )?;
@@ -1807,6 +1834,7 @@ impl Krea {
                     &opts,
                     decoder,
                     request.pag.as_ref(),
+                    request.nag,
                     req,
                     on_progress,
                 )?
@@ -1819,6 +1847,7 @@ impl Krea {
                     &opts,
                     decoder,
                     request.pag.as_ref(),
+                    request.nag,
                     req,
                     on_progress,
                 )?
@@ -1835,15 +1864,18 @@ impl Krea {
                 plan.guidance = request.guidance;
                 plan.sigmas = Some(trajectory.sigmas.clone());
                 plan.pag = request.pag.clone();
+                plan.nag = request.nag.cloned();
             }
             KreaRenderPlan::Img2ImgRaw { plan, .. } => {
                 plan.denoise.guidance = request.guidance;
                 plan.denoise.sigmas = Some(trajectory.sigmas.clone());
                 plan.denoise.pag = request.pag.clone();
+                plan.denoise.nag = request.nag.cloned();
             }
             KreaRenderPlan::Edit(plan) => {
                 plan.sigmas = Some(trajectory.sigmas.clone());
                 plan.pag = request.pag.clone();
+                plan.nag = request.nag.cloned();
             }
         }
         let mut images = Vec::with_capacity(req.count as usize);
@@ -1954,6 +1986,7 @@ struct KreaRequest<'r> {
     schedule: KreaSchedule<'r>,
     guidance: f32,
     negative: String,
+    nag: Option<&'r gen_core::NagConfig>,
     pag: Option<mlx_gen::gen_core::PagResolved>,
 }
 
@@ -4724,6 +4757,40 @@ mod tests {
     fn single_phase_request_is_unaffected() {
         assert!(validate_request(&raw_descriptor(), &req(1024, 1024)).is_ok());
         assert_eq!(req(1024, 1024).features.phases, None);
+    }
+
+    #[test]
+    fn nag_matches_the_authored_cfg_defaults_and_provider_routes() {
+        let mut req = req(512, 512);
+        req.features.nag = Some(gen_core::NagConfig {
+            negative_prompt: "blue".into(),
+            ..Default::default()
+        });
+        for (desc, default) in [
+            (descriptor(), 0.0),
+            (turbo_edit_descriptor(), 0.0),
+            (raw_descriptor(), DEFAULT_RAW_GUIDANCE),
+            (edit_descriptor(), DEFAULT_RAW_GUIDANCE),
+        ] {
+            assert_eq!(
+                desc.capabilities.nag,
+                Some(
+                    gen_core::NagCapability::new(default, 0.0)
+                        .with_workspace(gen_core_family::KREA_NAG_WORKSPACE)
+                )
+            );
+            req.guidance = None;
+            assert_eq!(desc.capabilities.resolve_nag(&req).is_ok(), default == 0.0);
+            req.guidance = Some(0.0);
+            assert_eq!(
+                desc.capabilities.resolve_nag(&req).unwrap(),
+                req.features.nag.as_ref()
+            );
+        }
+        assert!(crate::model_control::descriptor()
+            .capabilities
+            .resolve_nag(&req)
+            .is_err());
     }
 
     #[test]
