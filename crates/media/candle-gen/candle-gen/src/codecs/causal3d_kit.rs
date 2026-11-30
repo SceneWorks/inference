@@ -317,6 +317,40 @@ pub enum SpatialPadMode3d {
     ReflectSymmetric { h_pad: usize, w_pad: usize },
 }
 
+/// Minimum unpadded `(min_h, min_w)` input dims accepted by [`conv3d_ncthw_taps`] for `spatial_mode`.
+///
+/// - `ZeroSymmetric { pad }`: `conv2d` applies `pad` symmetrically on both sides.
+/// - `EdgeReplicate { h_pad, w_pad }`: `edge_pad2d` is applied inside the tap loop before `conv2d`
+///   (and requires at least 1 element along any padded axis to replicate).
+/// - `ReflectSymmetric { .. }`: the caller already reflect-padded `x` before entering
+///   [`conv3d_ncthw_taps`], so only `conv2d_padding` remains.
+#[inline]
+fn min_spatial_dims_for_taps(
+    kh: usize,
+    kw: usize,
+    conv2d_padding: usize,
+    spatial_mode: SpatialPadMode3d,
+) -> (usize, usize) {
+    match spatial_mode {
+        SpatialPadMode3d::ZeroSymmetric { pad } => {
+            (kh.saturating_sub(2 * pad), kw.saturating_sub(2 * pad))
+        }
+        SpatialPadMode3d::EdgeReplicate { h_pad, w_pad } => {
+            let min_h = kh
+                .saturating_sub(2 * (h_pad + conv2d_padding))
+                .max(usize::from(h_pad > 0));
+            let min_w = kw
+                .saturating_sub(2 * (w_pad + conv2d_padding))
+                .max(usize::from(w_pad > 0));
+            (min_h, min_w)
+        }
+        SpatialPadMode3d::ReflectSymmetric { .. } => (
+            kh.saturating_sub(2 * conv2d_padding),
+            kw.saturating_sub(2 * conv2d_padding),
+        ),
+    }
+}
+
 /// Shared raw 3-D NCTHW tap-decomposed convolution over pre-padded `x` `[B, C, T_pad, H_pad, W_pad]`.
 ///
 /// Decomposes `[O, I, kt, kh, kw]` into `kt` `conv2d` taps summed over time. Equal spatial strides
@@ -351,14 +385,7 @@ pub fn conv3d_ncthw_taps(
             "{label}: conv3d input has {c} channels, the weight expects {i}"
         )));
     }
-    let min_h = match spatial_mode {
-        SpatialPadMode3d::ZeroSymmetric { pad } => kh.saturating_sub(2 * pad),
-        SpatialPadMode3d::EdgeReplicate { .. } | SpatialPadMode3d::ReflectSymmetric { .. } => kh,
-    };
-    let min_w = match spatial_mode {
-        SpatialPadMode3d::ZeroSymmetric { pad } => kw.saturating_sub(2 * pad),
-        SpatialPadMode3d::EdgeReplicate { .. } | SpatialPadMode3d::ReflectSymmetric { .. } => kw,
-    };
+    let (min_h, min_w) = min_spatial_dims_for_taps(kh, kw, conv2d_padding, spatial_mode);
     if t < kt || h < min_h || wd < min_w {
         return Err(candle_core::Error::Msg(format!(
             "{label}: a {kt}x{kh}x{kw} kernel does not fit a {t}x{h}x{wd} volume"
@@ -837,5 +864,35 @@ mod tests {
         .to_string();
         assert!(err.contains("minimax-h3 encoder"), "{err}");
         assert!(err.contains("spatial tiling"), "{err}");
+    }
+
+    #[test]
+    fn min_spatial_dims_accounts_for_deferred_edge_replication_padding() {
+        // Mochi 2x2 latent with 3x3 conv + EdgeReplicate(1, 1): edge_pad2d expands 2x2 -> 4x4
+        // inside the tap loop, so min dims are (1, 1) (2x2 is valid, 0x2 is refused).
+        assert_eq!(
+            min_spatial_dims_for_taps(
+                3,
+                3,
+                0,
+                SpatialPadMode3d::EdgeReplicate { h_pad: 1, w_pad: 1 }
+            ),
+            (1, 1)
+        );
+        // ReflectSymmetric is pre-applied by `forward_with`, so conv3d_ncthw_taps still requires
+        // the full kernel extent when conv2d_padding == 0.
+        assert_eq!(
+            min_spatial_dims_for_taps(
+                3,
+                3,
+                0,
+                SpatialPadMode3d::ReflectSymmetric { h_pad: 1, w_pad: 1 }
+            ),
+            (3, 3)
+        );
+        assert_eq!(
+            min_spatial_dims_for_taps(3, 3, 0, SpatialPadMode3d::ZeroSymmetric { pad: 1 }),
+            (1, 1)
+        );
     }
 }
