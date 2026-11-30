@@ -759,7 +759,7 @@ impl LatentCodec for MiniMaxH3VideoVae {
     }
 
     fn encode(&self, image: &Array) -> Result<Array> {
-        Ok(self.encode(image)?.mean().clone())
+        self.normalize(self.encode(image)?.mean())
     }
 }
 
@@ -905,6 +905,107 @@ mod tests {
         match MiniMaxH3VideoVae::load(&missing, Dtype::Float32) {
             Err(e) => assert!(e.to_string().contains("config.json")),
             Ok(_) => panic!("expected a load error for a missing snapshot"),
+        }
+    }
+
+    #[test]
+    fn latent_codec_encode_normalizes_mean_while_inherent_encode_stays_unnormalized() {
+        let cfg = MiniMaxH3VaeConfig {
+            latent_channels: 2,
+            out_channels: 3,
+            num_layers: 0,
+            num_heads: 1,
+            head_dim: 8,
+            num_register_tokens: 1,
+            ffn_mult: 1,
+            rope_theta: 100.0,
+            rope_dim_ratio: 0.75,
+            norm_eps: 1e-5,
+            patch_size: 1,
+            patch_size_t: 1,
+            clip_length: 1,
+            token_drop: 0,
+            latents_mean: vec![1.5, -2.5],
+            latents_std: vec![2.0, 0.5],
+            in_channels: 3,
+            block_out_channels: vec![4],
+            layers_per_block: 1,
+            spatial_downsample_factors: vec![1],
+            temporal_downsample_factors: vec![1],
+            norm_num_groups: 2,
+            encoder_norm_eps: 1e-6,
+            decoder_layout: crate::config::DecoderLayout::Video3d,
+        };
+        let z = |shape: &[i32]| {
+            let n: usize = shape.iter().map(|&d| d as usize).product();
+            Array::from_slice(&vec![0.0f32; n], shape)
+        };
+        let o = |shape: &[i32]| {
+            let n: usize = shape.iter().map(|&d| d as usize).product();
+            Array::from_slice(&vec![1.0f32; n], shape)
+        };
+        let mut map = std::collections::HashMap::new();
+        map.insert("post_quant_conv.weight".into(), z(&[2, 2, 1, 1, 1]));
+        map.insert("post_quant_conv.bias".into(), z(&[2]));
+        map.insert("quant_conv.weight".into(), z(&[4, 4, 1, 1, 1]));
+        map.insert(
+            "quant_conv.bias".into(),
+            Array::from_slice(&[5.5f32, -1.5, 0.0, 0.0], &[4]),
+        );
+        map.insert("decoder.proj_in.weight".into(), z(&[8, 2]));
+        map.insert("decoder.proj_in.bias".into(), z(&[8]));
+        map.insert("decoder.register_tokens".into(), z(&[1, 1, 8]));
+        map.insert("decoder.norm_out.weight".into(), o(&[8]));
+        map.insert("decoder.norm_out.bias".into(), z(&[8]));
+        map.insert("decoder.proj_out.weight".into(), z(&[3, 8]));
+        map.insert("decoder.proj_out.bias".into(), z(&[3]));
+        map.insert("encoder.conv_in.weight".into(), z(&[4, 3, 3, 3, 3]));
+        map.insert("encoder.conv_in.bias".into(), z(&[4]));
+        map.insert(
+            "encoder.down_blocks.0.resnets.0.norm1.weight".into(),
+            o(&[4]),
+        );
+        map.insert("encoder.down_blocks.0.resnets.0.norm1.bias".into(), z(&[4]));
+        map.insert(
+            "encoder.down_blocks.0.resnets.0.conv1.weight".into(),
+            z(&[4, 4, 3, 3, 3]),
+        );
+        map.insert("encoder.down_blocks.0.resnets.0.conv1.bias".into(), z(&[4]));
+        map.insert(
+            "encoder.down_blocks.0.resnets.0.norm2.weight".into(),
+            o(&[4]),
+        );
+        map.insert("encoder.down_blocks.0.resnets.0.norm2.bias".into(), z(&[4]));
+        map.insert(
+            "encoder.down_blocks.0.resnets.0.conv2.weight".into(),
+            z(&[4, 4, 3, 3, 3]),
+        );
+        map.insert("encoder.down_blocks.0.resnets.0.conv2.bias".into(), z(&[4]));
+        map.insert("encoder.norm_out.weight".into(), o(&[4]));
+        map.insert("encoder.norm_out.bias".into(), z(&[4]));
+        map.insert("encoder.conv_out.weight".into(), z(&[4, 4, 3, 3, 3]));
+        map.insert("encoder.conv_out.bias".into(), z(&[4]));
+
+        let mut w = Weights::from_map(map);
+        let vae = MiniMaxH3VideoVae::from_weights(&mut w, &cfg, Dtype::Float32).unwrap();
+        let pixels = z(&[1, 3, 1, 2, 2]);
+
+        let raw_mean = vae.encode(&pixels).unwrap().mean().clone();
+        let normalized = <MiniMaxH3VideoVae as LatentCodec>::encode(&vae, &pixels).unwrap();
+        let raw_vals = raw_mean.as_slice::<f32>().to_vec();
+        let norm_vals = normalized.as_slice::<f32>().to_vec();
+        for &v in &raw_vals[..4] {
+            assert!((v - 5.5).abs() < 1e-6, "raw ch0 {v}");
+        }
+        for &v in &raw_vals[4..] {
+            assert!((v - (-1.5)).abs() < 1e-6, "raw ch1 {v}");
+        }
+        for &v in &norm_vals {
+            assert!((v - 2.0).abs() < 1e-6, "normalized {v}");
+        }
+        let roundtrip = vae.denormalize(&normalized).unwrap();
+        for (a, b) in roundtrip.as_slice::<f32>().iter().zip(&raw_vals) {
+            assert!((a - b).abs() < 1e-5, "{a} != {b}");
         }
     }
 }

@@ -401,8 +401,12 @@ impl AudioLatentCodec for OobleckEncoder {
         if cancel.is_some_and(CancelFlag::is_cancelled) {
             return Err(AudioError::Canceled);
         }
-        self.encode(audio, &|| cancel.is_some_and(CancelFlag::is_cancelled))?
-            .ok_or(AudioError::Canceled)
+        let encoded = self
+            .encode(audio, &|| cancel.is_some_and(CancelFlag::is_cancelled))?
+            .ok_or(AudioError::Canceled)?;
+        // `OobleckEncoder::encode` returns `[1, T', latent]` for DiT callers; `AudioLatentCodec`
+        // standardizes on `[B, C_lat, T_lat]` matching `OobleckDecoder::decode`.
+        Ok(encoded.transpose(1, 2)?.contiguous()?)
     }
 }
 
@@ -498,5 +502,100 @@ mod tests {
         // Row 0 norm 5 → [0.6, 0.8]; row 1 norm 5 → [0, 1].
         assert!((w[0] - 0.6).abs() < 1e-6 && (w[1] - 0.8).abs() < 1e-6);
         assert!((w[2] - 0.0).abs() < 1e-6 && (w[3] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn encode_audio_returns_channel_first_while_encode_preserves_dit_layout() {
+        let dev = Device::Cpu;
+        let audio_ch = 2usize;
+        let latent_ch = 4usize;
+        let hidden = 4usize;
+
+        let conv1 = Conv1d::new(
+            Tensor::zeros((hidden, audio_ch, 7), DType::F32, &dev).unwrap(),
+            Some(Tensor::zeros(hidden, DType::F32, &dev).unwrap()),
+            Conv1dConfig {
+                padding: 3,
+                ..Default::default()
+            },
+        );
+        let snake_out = Snake::LogScale {
+            alpha: Tensor::ones((1, hidden, 1), DType::F32, &dev).unwrap(),
+            beta: Tensor::ones((1, hidden, 1), DType::F32, &dev).unwrap(),
+        };
+        let bias: Vec<f32> = (0..(2 * latent_ch)).map(|i| i as f32 + 1.0).collect();
+        let conv_out = Conv1d::new(
+            Tensor::zeros((2 * latent_ch, hidden, 3), DType::F32, &dev).unwrap(),
+            Some(Tensor::from_vec(bias, 2 * latent_ch, &dev).unwrap()),
+            Conv1dConfig {
+                padding: 1,
+                ..Default::default()
+            },
+        );
+        let encoder = OobleckEncoder {
+            conv1,
+            blocks: Vec::new(),
+            snake_out,
+            conv_out,
+            hop_length: 1,
+            latent_channels: latent_ch,
+            audio_channels: audio_ch,
+            sample_rate: 48_000,
+        };
+        let dec = OobleckDecoder {
+            conv1: Conv1d::new(
+                Tensor::zeros((hidden, latent_ch, 7), DType::F32, &dev).unwrap(),
+                Some(Tensor::zeros(hidden, DType::F32, &dev).unwrap()),
+                Conv1dConfig {
+                    padding: 3,
+                    ..Default::default()
+                },
+            ),
+            blocks: Vec::new(),
+            snake_out: Snake::LogScale {
+                alpha: Tensor::ones((1, hidden, 1), DType::F32, &dev).unwrap(),
+                beta: Tensor::ones((1, hidden, 1), DType::F32, &dev).unwrap(),
+            },
+            conv_out: Conv1d::new(
+                Tensor::zeros((audio_ch, hidden, 7), DType::F32, &dev).unwrap(),
+                None,
+                Conv1dConfig {
+                    padding: 3,
+                    ..Default::default()
+                },
+            ),
+            hop_length: 1,
+            audio_channels: audio_ch,
+            latent_channels: latent_ch,
+            sample_rate: 48_000,
+        };
+
+        let t_frames = 6usize;
+        let waveform = Tensor::zeros((1, audio_ch, t_frames), DType::F32, &dev).unwrap();
+
+        let dit_latents = encoder.encode(&waveform, &|| false).unwrap().unwrap();
+        assert_eq!(dit_latents.dims(), &[1, t_frames, latent_ch]);
+
+        let codec_latents = encoder.encode_audio(&waveform, None).unwrap();
+        assert_eq!(codec_latents.dims(), &[1, latent_ch, t_frames]);
+
+        let expected = dit_latents
+            .transpose(1, 2)
+            .unwrap()
+            .contiguous()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let actual = codec_latents
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert_eq!(actual, expected);
+
+        let decoded = dec.decode_latent(&codec_latents, None).unwrap();
+        assert_eq!(decoded.dims(), &[1, audio_ch, t_frames]);
     }
 }
