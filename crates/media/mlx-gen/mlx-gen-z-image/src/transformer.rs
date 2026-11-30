@@ -724,13 +724,14 @@ impl ZImageTransformer {
             ))
     }
 
-    /// The caption stream's RMSNorm / `cap_embedder` / pad tokens, as one iOS quantum (priced by
-    /// [`Self::caption_bytes`]). Returns `cap_emb [1, C, D]`.
+    /// Convenience for the macOS quantum proof's complete prepared caption.
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn caption_quantum(&self, prep: &Prepared) -> Result<Array> {
         self.caption_quantum_parts(&prep.cap_tokens, &prep.cap_keep)
     }
 
-    /// [`Self::caption_quantum`] over the padded caption tokens and their keep mask.
+    /// The caption stream's RMSNorm / `cap_embedder` / pad tokens, as one iOS quantum (priced by
+    /// [`Self::caption_bytes`]). Returns `cap_emb [1, C, D]`.
     pub(crate) fn caption_quantum_parts(
         &self,
         cap_tokens: &Array,
@@ -749,7 +750,7 @@ impl ZImageTransformer {
         })
     }
 
-    /// [`Self::caption_quantum`]'s counted price over `cap_tokens` (`[C, cap_dim]`, f32): the
+    /// [`Self::caption_quantum_parts`]'s counted price over `cap_tokens` (`[C, cap_dim]`, f32): the
     /// RMSNorm ([`crate::quantum::rms_units`]); `cap_linear`'s output and the pad merge's two
     /// products (`[C, D]` at their promoted widths); the dense projection's copy and any adapter
     /// residuals.
