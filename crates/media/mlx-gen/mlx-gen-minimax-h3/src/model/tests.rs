@@ -32,7 +32,7 @@ fn render_wires_selected_patch_and_actual_reference_channels_before_conditioning
         compact.matches("keyframe_condition_rows(&c,patch,").count(),
         2
     );
-    assert!(compact.contains("build_condition_rows(&vae,&pixels,&anchors,patch,"));
+    assert!(compact.contains("build_condition_rows_with_blur(&vae,&pixels,&anchors,patch,"));
     assert!(compact.contains("reference_audio_channels.push(t.shape()[0]);"));
     assert!(compact.contains("ref2va_layout_with_audio_channels(geometry,&text_tags,&geometries,&reference_audio_channels,patch"));
 }
@@ -1697,6 +1697,7 @@ fn refmod_requests_resolve_to_ref2va_and_are_validated_up_front() {
         )
         .unwrap(),
         strength,
+        options: Default::default(),
     };
     let with = |conditioning: Vec<Conditioning>| GenerationRequest {
         conditioning,

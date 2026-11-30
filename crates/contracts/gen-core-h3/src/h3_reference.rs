@@ -720,28 +720,46 @@ impl Ref2VaReference {
     }
 }
 
-/// One stored **RefMod** a `ref2va` request carries (SW-6056): a normalized H3 video-VAE latent and
-/// its request strength.
+/// One stored **RefMod** block a `ref2va` request packs (SW-6056 / SW-6059): a normalized H3
+/// video-VAE latent and how it is mixed toward its blur.
 ///
 /// Unlike every [`Ref2VaReference`] it is **latent-only**: it never reaches the vision tower or the
 /// `<Picture i>` presentation, is never re-encoded from pixels, and occupies no per-modality cap
-/// slot. Its rows are packed **after** every native reference, in request order — upstream appends
-/// RefMod blocks to `minimax_refs` after the native ones (`nodes:921-932`).
+/// slot. Its rows are packed **after** every native reference, in resolved order — upstream appends
+/// RefMod blocks to `minimax_refs` after the native ones (`nodes:921-932`). One block per resolved
+/// copy: copies, axes, retention and scrambling are already applied
+/// ([`gen_core::refmod::resolve_composition`], through [`crate::h3_refmod::request_refmods`]).
 #[derive(Debug, Clone)]
 pub struct RefModReference {
     /// The stored latent, `[24, T, H, W]`.
     pub latent: gen_core::refmod::RefModLatentTensor,
-    /// Request strength in `(0, 1]` — a zero-strength block never reaches this type.
+    /// Effective strength `clamp(row strength · retention)` in `(0, 1]` — a zero-strength block
+    /// never reaches this type.
     pub strength: f32,
+    /// How [`Self::effective_latent`] mixes the stored latent: uniform at `strength`, or per frame
+    /// under a non-flat reference-frame curve.
+    pub mix: gen_core::refmod::RefModBlockMix,
 }
 
 impl RefModReference {
-    /// The latent this block actually contributes: the stored one at strength 1, otherwise blended
-    /// toward its blur ([`gen_core::refmod::apply_strength`]).
+    /// A block mixed uniformly at `strength` (no frame curve).
+    pub fn uniform(latent: gen_core::refmod::RefModLatentTensor, strength: f32) -> Self {
+        Self {
+            latent,
+            strength,
+            mix: gen_core::refmod::RefModBlockMix::Uniform(strength),
+        }
+    }
+
+    /// The latent this block actually contributes: the stored one at a uniform strength of 1,
+    /// otherwise blended toward its blur ([`gen_core::refmod::apply_block_mix`]).
     pub fn effective_latent(&self) -> Result<gen_core::refmod::RefModLatentTensor> {
-        gen_core::refmod::apply_strength(&self.latent, self.strength)?.ok_or_else(|| {
-            Error::Msg("minimax-h3 ref2va: a zero-strength RefMod reached the packer".into())
-        })
+        if self.strength <= 0.0 {
+            return Err(Error::Msg(
+                "minimax-h3 ref2va: a zero-strength RefMod reached the packer".into(),
+            ));
+        }
+        Ok(gen_core::refmod::apply_block_mix(&self.latent, &self.mix)?)
     }
 
     /// The rotary slot kind: an image slot for `T == 1`, a video run on the temporal grid otherwise.
@@ -892,12 +910,13 @@ impl Ref2VaReferences {
         })
     }
 
-    /// The RefMod rules: at most [`gen_core::refmod::REFMOD_MAX_BLOCKS_PER_REQUEST`] blocks, each with
-    /// a strength in `(0, 1]` (a zero-strength block is dropped before it gets here).
+    /// The RefMod rules: at most [`gen_core::refmod::REFMOD_MAX_BLOCKS_PER_REQUEST`] blocks (after
+    /// copies expand), each with a strength in `(0, 1]` (a zero-strength block is dropped before it
+    /// gets here).
     pub fn validate_refmods(strengths: &[f32]) -> Result<()> {
         if strengths.len() > gen_core::refmod::REFMOD_MAX_BLOCKS_PER_REQUEST {
             return Err(Error::Msg(format!(
-                "minimax-h3 ref2va: at most {} RefMods per request, got {}",
+                "minimax-h3 ref2va: at most {} RefMod blocks per request (copies included), got {}",
                 gen_core::refmod::REFMOD_MAX_BLOCKS_PER_REQUEST,
                 strengths.len()
             )));

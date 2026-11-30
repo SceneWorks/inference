@@ -141,6 +141,9 @@ pub struct Request<'a> {
     pub reference_image_short_edge: Option<u32>,
     /// sc-26691: `None` ⇒ [`crate::ReferenceImageResizeMode::Match`].
     pub reference_image_resize_mode: Option<crate::ReferenceImageResizeMode>,
+    /// SW-6059: the request-level RefMod composition (`None` = identity), so every pricer resolves
+    /// exactly the blocks the engines pack (copies, axes and scramble change the block set).
+    pub refmods: Option<&'a crate::refmod::RefModComposition>,
 }
 impl<'a> From<&'a GenerationRequest> for Request<'a> {
     fn from(r: &'a GenerationRequest) -> Self {
@@ -159,6 +162,7 @@ impl<'a> From<&'a GenerationRequest> for Request<'a> {
             conditioning: &r.conditioning,
             reference_image_short_edge: h3.and_then(|ext| ext.reference_image_short_edge),
             reference_image_resize_mode: h3.and_then(|ext| ext.reference_image_resize_mode),
+            refmods: h3.and_then(|ext| ext.refmods.as_ref()),
         }
     }
 }

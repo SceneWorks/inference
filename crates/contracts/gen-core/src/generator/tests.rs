@@ -3550,6 +3550,7 @@ fn refmod_latent_is_default_denied_and_strength_is_floored() {
         conditioning: vec![Conditioning::RefModLatent {
             latent: latent.clone(),
             strength,
+            options: Default::default(),
         }],
         ..Default::default()
     };
@@ -3580,6 +3581,25 @@ fn refmod_latent_is_default_denied_and_strength_is_floored() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("conditioning.ref_mod_latent.strength"), "{e}");
+    // SW-6059: the per-RefMod frame curve and the request-level composition are floored too.
+    let mut curved = req(1.0);
+    if let Conditioning::RefModLatent { options, .. } = &mut curved.conditioning[0] {
+        options.frame_curve = Some(crate::refmod::RefModFrameCurve::PerFrame {
+            values: vec![0.5, f32::NAN],
+        });
+    }
+    let e = h3.validate_request("h3", &curved).unwrap_err().to_string();
+    assert!(e.contains("frame_curve.values"), "{e}");
+    let mut retained = req(1.0);
+    retained.extensions.h3_mut().refmods = Some(crate::refmod::RefModComposition {
+        retention: f32::INFINITY,
+        ..Default::default()
+    });
+    let e = h3
+        .validate_request("h3", &retained)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("refmods.retention"), "{e}");
     assert_eq!(
         crate::export::conditioning_name(ConditioningKind::RefModLatent),
         "refModLatent"

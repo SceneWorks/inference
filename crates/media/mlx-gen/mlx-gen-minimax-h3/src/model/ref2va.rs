@@ -114,6 +114,11 @@ impl MiniMaxH3 {
         let mut audio_rows_per_ref: Vec<mlx_rs::Array> = Vec::new();
         let mut geometries: Vec<ReferenceLatentGeometry> = Vec::new();
         let mut reference_audio_channels = Vec::new();
+        // SW-6059: with a denoising-step curve, every condition latent (native references and
+        // RefMods alike) also gets the rows of its blurred copy, built from the same latent and
+        // seeded noise, which the step curve mixes toward per evaluation.
+        let step_curve = gen_core_h3::h3_refmod::request_step_curve(req);
+        let mut blurred_rows: Vec<mlx_rs::Array> = Vec::new();
         // The VAEs are mapped only when a native reference needs encoding: RefMods are stored
         // latents and are never re-encoded from pixels.
         if !normalized.is_empty() {
@@ -150,6 +155,14 @@ impl MiniMaxH3 {
                             &KeyframeNoise::Seeded,
                             i,
                         )?);
+                        if step_curve.is_some() {
+                            blurred_rows.push(crate::step_curve::blurred_condition_rows(
+                                &c,
+                                patch,
+                                &KeyframeNoise::Seeded,
+                                i,
+                            )?);
+                        }
                         (s[2], s[3], s[4])
                     }
                     Ref2VaReference::Video(v) => {
@@ -179,6 +192,14 @@ impl MiniMaxH3 {
                             &KeyframeNoise::Seeded,
                             i,
                         )?);
+                        if step_curve.is_some() {
+                            blurred_rows.push(crate::step_curve::blurred_condition_rows(
+                                &c,
+                                patch,
+                                &KeyframeNoise::Seeded,
+                                i,
+                            )?);
+                        }
                         (s[2], s[3], s[4])
                     }
                 };
@@ -194,6 +215,7 @@ impl MiniMaxH3 {
             // holding every weight they were computed from, so dropping first frees nothing.
             let mut forced: Vec<&mlx_rs::Array> = condition_rows.iter().collect();
             forced.extend(audio_rows_per_ref.iter());
+            forced.extend(blurred_rows.iter());
             if !forced.is_empty() {
                 mlx_gen::exec_policy::materialize_all(forced)?;
             }
@@ -217,6 +239,19 @@ impl MiniMaxH3 {
             reference_audio_channels.extend(std::iter::repeat_n(0, refmod_geometries.len()));
             geometries.extend(refmod_geometries);
             condition_rows.extend(refmod_rows);
+            if step_curve.is_some() {
+                let blurred = crate::step_curve::refmod_blurred_condition_rows(
+                    references.refmods(),
+                    patch,
+                    self.dtype,
+                    &KeyframeNoise::Seeded,
+                    normalized.len(),
+                )?;
+                if !blurred.is_empty() {
+                    mlx_gen::exec_policy::materialize_all(blurred.iter())?;
+                }
+                blurred_rows.extend(blurred);
+            }
         }
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);
@@ -304,8 +339,19 @@ impl MiniMaxH3 {
                 }));
                 }
             };
+        // The step curve wraps the DiT for this render only (nothing is held on the provider).
+        let curved = match (step_curve, condition_video.clone()) {
+            (Some(curve), Some(pristine)) => Some(crate::step_curve::StepCurveRows::new(
+                pristine,
+                mlx_rs::ops::concatenate_axis(&blurred_rows, 1)?,
+                curve,
+            )?),
+            _ => None,
+        };
+        let mut curved = crate::step_curve::StepCurveVelocity::new(&mut model, curved);
+        release(blurred_rows);
         let rendered = render_latents_with_observer(
-            &mut model,
+            &mut curved,
             &layout,
             schedule,
             &video_rows,
@@ -319,6 +365,7 @@ impl MiniMaxH3 {
         if let Some(probe) = terminal_probe {
             self.veda_report.borrow_mut().terminal_telemetry = Some(probe.finish("mlx"));
         }
+        drop(curved);
 
         release((model, video_rows, audio_rows));
 

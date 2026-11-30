@@ -244,6 +244,10 @@ pub struct H3Extension {
     pub reference_image_short_edge: Option<u32>,
     /// Reference-image resize policy before encoding (ref2va).
     pub reference_image_resize_mode: Option<crate::ReferenceImageResizeMode>,
+    /// Request-level RefMod composition (SW-6059): master retention, signed A/B axis values,
+    /// deterministic scramble seed and the denoising-step curve. `None` = the identity
+    /// composition. Per-RefMod options ride on each `Conditioning::RefModLatent`.
+    pub refmods: Option<crate::refmod::RefModComposition>,
 }
 
 impl H3Extension {
@@ -253,6 +257,7 @@ impl H3Extension {
             && !self.terminal_telemetry
             && self.reference_image_short_edge.is_none()
             && self.reference_image_resize_mode.is_none()
+            && self.refmods.is_none()
     }
 
     pub fn first_nonfinite_float(&self) -> Option<(&'static str, f32)> {
@@ -262,8 +267,11 @@ impl H3Extension {
             terminal_telemetry: _,
             reference_image_short_edge: _,
             reference_image_resize_mode: _,
+            refmods,
         } = self;
-        image_sampler.and_then(|v| v.first_nonfinite_float())
+        image_sampler
+            .and_then(|v| v.first_nonfinite_float())
+            .or_else(|| refmods.as_ref().and_then(|c| c.first_nonfinite_float()))
     }
 }
 

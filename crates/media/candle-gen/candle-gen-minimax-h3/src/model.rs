@@ -1534,8 +1534,12 @@ impl MiniMaxH3 {
         // --- 1b. keyframe conditioning latents (fl2va) ----------------------------------------
         // The VAE encode, the second of the keyframe's two paths. Done before the DiT is mapped so
         // the ~10 GB VAE and the ~66 GB DiT are never both resident.
-        let condition_rows = if anchors.is_empty() {
-            None
+        // SW-6059: the RefMod denoising-step curve re-mixes every condition latent per step —
+        // fl2va keyframes included, as upstream's wrapper does — so their blurred rows are built
+        // alongside, from the same encoded latents, while the VAE is still held.
+        let step_curve = gen_core_h3::h3_refmod::request_step_curve(req);
+        let (condition_rows, blurred_rows) = if anchors.is_empty() {
+            (None, None)
         } else {
             let phase = PhaseLog::start("keyframe_vae_encode");
             let pixels = fitted
@@ -1546,13 +1550,14 @@ impl MiniMaxH3 {
                 Some(vae) => vae,
                 None => MiniMaxH3VideoVae::load(&self.root, &self.device, self.dtype)?,
             };
-            let rows = crate::conditioning::build_condition_rows(
+            let rows = crate::conditioning::build_condition_rows_with_blur(
                 &vae,
                 &pixels,
                 &anchors,
                 patch,
                 &crate::conditioning::KeyframeNoise::Seeded,
                 &self.device,
+                step_curve.is_some(),
             );
             if keep {
                 warm.video_vae = warm.hold(vae, |w| w.video_vae_decode);
@@ -1561,7 +1566,10 @@ impl MiniMaxH3 {
             }
             crate::dit::release_device_memory(&self.device)?;
             phase.done();
-            rows?
+            match rows? {
+                Some((r, b)) => (Some(r), b),
+                None => (None, None),
+            }
         };
         if req.cancel.is_cancelled() {
             return Err(CandleError::Canceled);
@@ -1634,8 +1642,17 @@ impl MiniMaxH3 {
             }
         };
         let phase = PhaseLog::start("denoise");
+        // The step curve wraps the DiT for this render only (nothing is held on the provider or
+        // its warm set).
+        let curved = match (step_curve, condition_rows, blurred_rows) {
+            (Some(curve), Some(pristine), Some(blurred)) => Some(
+                crate::step_curve::StepCurveRows::new(pristine, blurred, curve)?,
+            ),
+            _ => None,
+        };
+        let mut curved = crate::step_curve::StepCurveVelocity::new(&mut model, curved);
         let rendered = render_latents_with_observer(
-            &mut model,
+            &mut curved,
             &layout,
             &schedule,
             &video_rows,
@@ -1648,6 +1665,7 @@ impl MiniMaxH3 {
                 .then_some(&mut observe_step as &mut dyn FnMut(usize, std::time::Duration)),
         )?;
         phase.done();
+        drop(curved);
         if let Some(probe) = terminal_probe {
             self.veda_report.borrow_mut().terminal_telemetry =
                 Some(probe.finish(if self.device.is_cuda() {
@@ -1870,6 +1888,11 @@ impl MiniMaxH3 {
         let mut audio_rows_per_ref: Vec<candle_gen::candle_core::Tensor> = Vec::new();
         let mut geometries: Vec<ReferenceLatentGeometry> = Vec::new();
         let mut reference_audio_channels = Vec::new();
+        // SW-6059: with a denoising-step curve, every condition latent (native references and
+        // RefMods alike) also gets the rows of its blurred copy, built from the same latent and
+        // seeded noise, which the step curve mixes toward per evaluation.
+        let step_curve = gen_core_h3::h3_refmod::request_step_curve(req);
+        let mut blurred_rows: Vec<candle_gen::candle_core::Tensor> = Vec::new();
         // The VAEs are mapped only when a native reference needs encoding: RefMods are stored
         // latents and are never re-encoded from pixels.
         if !normalized.is_empty() {
@@ -1920,6 +1943,15 @@ impl MiniMaxH3 {
                             i,
                             &self.device,
                         )?);
+                        if step_curve.is_some() {
+                            blurred_rows.push(crate::step_curve::blurred_condition_rows(
+                                &c,
+                                patch,
+                                &KeyframeNoise::Seeded,
+                                i,
+                                &self.device,
+                            )?);
+                        }
                         (s[2], s[3], s[4])
                     }
                     Ref2VaReference::Video(v) => {
@@ -1963,6 +1995,15 @@ impl MiniMaxH3 {
                             i,
                             &self.device,
                         )?);
+                        if step_curve.is_some() {
+                            blurred_rows.push(crate::step_curve::blurred_condition_rows(
+                                &c,
+                                patch,
+                                &KeyframeNoise::Seeded,
+                                i,
+                                &self.device,
+                            )?);
+                        }
                         (s[2], s[3], s[4])
                     }
                 };
@@ -1999,6 +2040,16 @@ impl MiniMaxH3 {
             reference_audio_channels.extend(std::iter::repeat_n(0, refmod_geometries.len()));
             geometries.extend(refmod_geometries);
             condition_rows.extend(refmod_rows);
+            if step_curve.is_some() {
+                blurred_rows.extend(crate::step_curve::refmod_blurred_condition_rows(
+                    references.refmods(),
+                    patch,
+                    self.dtype,
+                    &KeyframeNoise::Seeded,
+                    normalized.len(),
+                    &self.device,
+                )?);
+            }
         }
         if req.cancel.is_cancelled() {
             return Err(CandleError::Canceled);
@@ -2083,8 +2134,20 @@ impl MiniMaxH3 {
             }
         };
         let phase = PhaseLog::start("denoise");
+        // The step curve wraps the DiT for this render only (nothing is held on the provider or
+        // its warm set).
+        let curved = match (step_curve, condition_video.clone()) {
+            (Some(curve), Some(pristine)) => Some(crate::step_curve::StepCurveRows::new(
+                pristine,
+                candle_gen::candle_core::Tensor::cat(&blurred_rows, 1)?.contiguous()?,
+                curve,
+            )?),
+            _ => None,
+        };
+        drop(blurred_rows);
+        let mut curved = crate::step_curve::StepCurveVelocity::new(&mut model, curved);
         let rendered = render_latents_with_observer(
-            &mut model,
+            &mut curved,
             &layout,
             schedule,
             &video_rows,
@@ -2097,6 +2160,7 @@ impl MiniMaxH3 {
                 .then_some(&mut observe_step as &mut dyn FnMut(usize, std::time::Duration)),
         )?;
         phase.done();
+        drop(curved);
         if let Some(probe) = terminal_probe {
             self.veda_report.borrow_mut().terminal_telemetry =
                 Some(probe.finish(if self.device.is_cuda() {
@@ -2530,7 +2594,10 @@ pub(crate) fn request_references(req: &GenerationRequest) -> Result<Option<Ref2V
     }
     // SW-6056: the request's effective RefMods (zero strength dropped, keyframes refused), packed
     // after every native reference. A RefMod-only request is still `ref2va`.
-    let refmods = gen_core_h3::h3_refmod::request_refmods(&req.conditioning)?;
+    let refmods = gen_core_h3::h3_refmod::request_refmods(
+        &req.conditioning,
+        gen_core_h3::h3_refmod::request_composition(req),
+    )?;
     if refs.is_empty() && refmods.is_empty() {
         return Ok(None);
     }
@@ -2999,7 +3066,7 @@ mod tests {
             compact.matches("keyframe_condition_rows(&c,patch,").count(),
             2
         );
-        assert!(compact.contains("build_condition_rows(&vae,&pixels,&anchors,patch,"));
+        assert!(compact.contains("build_condition_rows_with_blur(&vae,&pixels,&anchors,patch,"));
         assert!(compact.contains("reference_audio_channels.push(t.dims()[0]);"));
         assert!(compact.contains("ref2va_layout_with_audio_channels(geometry,&text_tags,&geometries,&reference_audio_channels,patch"));
     }
@@ -4585,6 +4652,7 @@ mod tests {
             )
             .unwrap(),
             strength,
+            options: Default::default(),
         };
         let with = |conditioning: Vec<Conditioning>| GenerationRequest {
             prompt: "p".into(),

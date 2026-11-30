@@ -129,8 +129,12 @@ impl MiniMaxH3 {
         // --- 1b. keyframe conditioning latents (fl2va) ----------------------------------------
         // The VAE encode, the second of the keyframe's two paths. Done before the DiT is mapped so
         // the ~10 GB VAE and the ~62 GB DiT are never both resident.
-        let condition_rows = if anchors.is_empty() {
-            None
+        // SW-6059: the RefMod denoising-step curve re-mixes every condition latent per step —
+        // fl2va keyframes included, as upstream's wrapper does — so their blurred rows are built
+        // alongside, from the same encoded latents, while the VAE is still mapped.
+        let step_curve = gen_core_h3::h3_refmod::request_step_curve(req);
+        let (condition_rows, blurred_rows) = if anchors.is_empty() {
+            (None, None)
         } else {
             in_fl2va_phase(
                 FL2VA_KEYFRAME_VAE_PHASE,
@@ -140,20 +144,26 @@ impl MiniMaxH3 {
                         .map(crate::keyframe::keyframe_to_vae_pixels)
                         .collect::<Result<_>>()?;
                     let vae = MiniMaxH3VideoVae::load(&self.root, self.dtype)?;
-                    let rows = crate::conditioning::build_condition_rows(
+                    let built = crate::conditioning::build_condition_rows_with_blur(
                         &vae,
                         &pixels,
                         &anchors,
                         patch,
                         &crate::conditioning::KeyframeNoise::Seeded,
+                        step_curve.is_some(),
                     )?;
-                    if let Some(r) = &rows {
-                        // Force before the VAE is dropped, for the same lazy-evaluation reason the
-                        // context is forced above.
-                        mlx_gen::exec_policy::materialize(r)?;
+                    let (rows, blurred) = match built {
+                        Some((r, b)) => (Some(r), b),
+                        None => (None, None),
+                    };
+                    // Force before the VAE is dropped, for the same lazy-evaluation reason the
+                    // context is forced above.
+                    let forced: Vec<&mlx_rs::Array> = rows.iter().chain(blurred.iter()).collect();
+                    if !forced.is_empty() {
+                        mlx_gen::exec_policy::materialize_all(forced)?;
                     }
                     release((vae, pixels));
-                    Ok(rows)
+                    Ok((rows, blurred))
                 })(),
             )?
         };
@@ -261,8 +271,16 @@ impl MiniMaxH3 {
                 }));
                 }
             };
+        // The step curve wraps the DiT for this render only (nothing is held on the provider).
+        let curved = match (step_curve, condition_rows, blurred_rows) {
+            (Some(curve), Some(pristine), Some(blurred)) => Some(
+                crate::step_curve::StepCurveRows::new(pristine, blurred, curve)?,
+            ),
+            _ => None,
+        };
+        let mut curved = crate::step_curve::StepCurveVelocity::new(&mut model, curved);
         let rendered = render_latents_with_observer(
-            &mut model,
+            &mut curved,
             &layout,
             &schedule,
             &video_rows,
@@ -276,6 +294,7 @@ impl MiniMaxH3 {
         if let Some(probe) = terminal_probe {
             self.veda_report.borrow_mut().terminal_telemetry = Some(probe.finish("mlx"));
         }
+        drop(curved);
 
         release((model, video_rows, audio_rows));
 

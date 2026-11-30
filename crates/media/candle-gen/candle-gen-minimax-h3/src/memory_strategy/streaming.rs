@@ -624,7 +624,8 @@ pub fn host_peak_bytes(
                 | candle_gen::gen_core::Conditioning::ReferenceVideo { .. }
                 | candle_gen::gen_core::Conditioning::ReferenceAudio { .. }
         )
-    }) || !gen_core_h3::h3_refmod::request_refmods(req.conditioning)?.is_empty();
+    }) || !gen_core_h3::h3_refmod::request_refmods(req.conditioning, req.refmods)?
+        .is_empty();
     let dit = if reference {
         &paths.reference_dit_dir
     } else {

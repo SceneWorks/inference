@@ -707,7 +707,10 @@ impl H3RenderPlan {
                 }
             }
         }
-        let refmods = crate::h3_refmod::request_refmods(&req.conditioning)?;
+        let refmods = crate::h3_refmod::request_refmods(
+            &req.conditioning,
+            crate::h3_refmod::request_composition(req),
+        )?;
         if !keyframes.is_empty() && !refs.is_empty() {
             return Err(Error::Msg(
                 "minimax_h3: cannot mix keyframes (fl2va) and unpositioned references (ref2va)"
@@ -2079,6 +2082,7 @@ mod tests {
             )
             .unwrap(),
             strength,
+            options: Default::default(),
         };
         let request = |conditioning: Vec<Conditioning>| GenerationRequest {
             prompt: "a portrait".into(),
@@ -2177,5 +2181,103 @@ mod tests {
             ws(&with).conditioning_bytes,
             ws(&without).conditioning_bytes
         );
+    }
+
+    /// SW-6059: every pricer charges the **expanded** composition — copies count in full, the
+    /// unselected axis side and a zero-retention stack contribute nothing, and the scramble subset is
+    /// what is priced — through the same resolver the engines pack from.
+    #[test]
+    fn refmod_composition_prices_the_expanded_blocks() {
+        use gen_core::refmod::{
+            RefModAxis, RefModAxisMembership, RefModAxisSide, RefModComposition,
+            RefModEntryOptions, RefModLatentTensor, RefModSourceDtype,
+        };
+        let latent = RefModLatentTensor::new(
+            [24, 2, 32, 32],
+            vec![0.0; 24 * 2 * 32 * 32],
+            RefModSourceDtype::F16,
+        )
+        .unwrap();
+        let per = 2 * 16 * 16;
+        let entry = |copies: u32, side: Option<RefModAxisSide>| Conditioning::RefModLatent {
+            latent: latent.clone(),
+            strength: 1.0,
+            options: RefModEntryOptions {
+                copies,
+                axis: side.map(|side| RefModAxisMembership {
+                    axis: "mood".into(),
+                    side,
+                }),
+                ..Default::default()
+            },
+        };
+        let request = |composition: RefModComposition| {
+            let mut r = GenerationRequest {
+                prompt: "a portrait".into(),
+                width: H3_CANVAS_DEFAULT_WIDTH,
+                height: H3_CANVAS_DEFAULT_HEIGHT,
+                frames: Some(124),
+                conditioning: vec![
+                    entry(3, None),
+                    entry(1, Some(RefModAxisSide::A)),
+                    entry(2, Some(RefModAxisSide::B)),
+                ],
+                ..Default::default()
+            };
+            r.extensions.h3_mut().refmods = Some(composition);
+            r
+        };
+        let plan = |req: &GenerationRequest| {
+            H3RenderPlan::from_video_generation_request(
+                req,
+                H3BudgetDomainKey::UnifiedMemory,
+                H3EnvelopeSpec::m5_24gib(),
+            )
+            .unwrap()
+        };
+        let axis = |value: f32| RefModComposition {
+            axes: vec![RefModAxis {
+                id: "mood".into(),
+                value,
+            }],
+            ..Default::default()
+        };
+        // Side B (two copies) + three plain copies = five blocks.
+        let b = request(axis(0.5));
+        assert_eq!(plan(&b).condition_video_tokens, 5 * per);
+        assert_eq!(plan(&b).reference_count, 5);
+        let (_, spans) = crate::veda::workspace::h3_visual_grids((&b).into()).unwrap();
+        assert_eq!(spans.len(), 5);
+        let rows = crate::h3_memory::request_rows((&b).into(), 8).unwrap();
+        let none = request(RefModComposition {
+            retention: 0.0,
+            ..axis(0.5)
+        });
+        assert_eq!(
+            plan(&none).route,
+            H3RouteKind::T2va,
+            "retention 0 removes every block"
+        );
+        let base = crate::h3_memory::request_rows((&none).into(), 8).unwrap();
+        assert_eq!(rows.packed, base.packed + 5 * per as u64);
+        // Side A: one block plus the three plain copies.
+        assert_eq!(plan(&request(axis(-1.0))).condition_video_tokens, 4 * per);
+        // The scramble subset is what is priced (CPython Random(42) over 5 entries keeps 3).
+        let scrambled = request(RefModComposition {
+            scramble_seed: Some(42),
+            ..axis(0.5)
+        });
+        let kept = gen_core::refmod::scramble_order(5, 42).len();
+        assert_eq!(kept, 3);
+        assert_eq!(plan(&scrambled).condition_video_tokens, kept * per);
+        // A malformed composition is refused before any pricing.
+        let e = H3RenderPlan::from_video_generation_request(
+            &request(axis(2.0)),
+            H3BudgetDomainKey::UnifiedMemory,
+            H3EnvelopeSpec::m5_24gib(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("outside -1..=1"), "{e}");
     }
 }

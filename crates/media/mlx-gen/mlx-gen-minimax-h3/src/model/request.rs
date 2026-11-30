@@ -282,7 +282,10 @@ pub(crate) fn request_references(req: &GenerationRequest) -> Result<Option<Ref2V
     }
     // SW-6056: the request's effective RefMods (zero strength dropped, keyframes refused), packed
     // after every native reference. A RefMod-only request is still `ref2va`.
-    let refmods = gen_core_h3::h3_refmod::request_refmods(&req.conditioning)?;
+    let refmods = gen_core_h3::h3_refmod::request_refmods(
+        &req.conditioning,
+        gen_core_h3::h3_refmod::request_composition(req),
+    )?;
     if refs.is_empty() && refmods.is_empty() {
         return Ok(None);
     }

@@ -363,8 +363,9 @@ pub use memory_strategy::{
 };
 pub use op_mode::OpMode;
 pub use refmod::{
-    RefModArtifact, RefModError, RefModExtractRequest, RefModExtractor, RefModExtractorDescriptor,
-    RefModLatentTensor, RefModMeta, RefModMode, RefModRecipe, RefModSourceDtype,
+    RefModArtifact, RefModComposeError, RefModComposition, RefModEntryOptions, RefModError,
+    RefModExtractRequest, RefModExtractor, RefModExtractorDescriptor, RefModLatentTensor,
+    RefModMeta, RefModMode, RefModPresetError, RefModRecipe, RefModSourceDtype,
 };
 pub use registry::{
     candle_memory_contract_surface_specs, candle_nvfp4_memory_contract_surface_specs,

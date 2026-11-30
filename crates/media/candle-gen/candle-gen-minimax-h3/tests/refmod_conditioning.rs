@@ -9,8 +9,10 @@
 //! | the model is handed native rows then RefMod rows, and never denoises them | `the_model_sees_refmod_rows_after_native_references_and_never_denoises_them` |
 //! | extraction stores the VAE posterior **mean**, normalized, matching the reference encode | `refmod_extraction_encodes_the_reference_posterior_mean` |
 //! | extraction runs end to end with progress and stops on cancellation | `refmod_extraction_reports_progress_and_honors_cancellation` |
+//! | SW-6059: the step curve re-mixes every condition row (native + RefMod) per evaluation at `1 − σ`, matching upstream's latent mix | `step_curve_remixes_every_condition_row_per_denoise_step` |
+//! | SW-6059: sequential renders on one warm model see only their own composition | `sequential_renders_on_a_warm_model_inherit_no_prior_composition` |
 //!
-//! The first three drive only raw noise/patchify/layout operations. The last three execute the
+//! The first three drive only raw noise/patchify/layout operations. The rest execute the
 //! committed tiny VAE encoder or the denoise loop, so they are model-proof cases.
 
 use crate::common;
@@ -69,10 +71,7 @@ fn stored(frames: usize, seed: u32) -> RefModLatentTensor {
 }
 
 fn block(frames: usize, seed: u32, strength: f32) -> RefModReference {
-    RefModReference {
-        latent: stored(frames, seed),
-        strength,
-    }
+    RefModReference::uniform(stored(frames, seed), strength)
 }
 
 fn as_tensor(l: &RefModLatentTensor) -> Tensor {
@@ -438,4 +437,238 @@ fn refmod_extraction_reports_progress_and_honors_cancellation() {
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED refmod_conditioning::refmod_extraction_reports_progress_and_honors_cancellation");
+}
+
+/// SW-6059: one native reference (real VAE encode) and two RefMods, as pristine and blurred
+/// condition rows plus their layout, the two generated blocks, and the pristine condition
+/// latents (for the linearity check).
+struct StepCurveFixture {
+    layout: PackedLayout,
+    pristine: Tensor,
+    blurred: Tensor,
+    video: Tensor,
+    audio: Tensor,
+    native_condition: Tensor,
+}
+
+fn step_curve_fixture(seed: u32, refmod_strength: f32) -> StepCurveFixture {
+    use candle_gen_minimax_h3::step_curve::{
+        blurred_condition_rows, refmod_blurred_condition_rows,
+    };
+    let v = vae();
+    let pixels = reference_clip_to_vae_pixels(&[probe_image(24, seed)], &dev()).unwrap();
+    let condition =
+        encode_reference_condition(&v, &pixels, &KeyframeNoise::Seeded, 0, &dev()).unwrap();
+    let native =
+        keyframe_condition_rows(&condition, PATCH, &KeyframeNoise::Seeded, 0, &dev()).unwrap();
+    let native_blur =
+        blurred_condition_rows(&condition, PATCH, &KeyframeNoise::Seeded, 0, &dev()).unwrap();
+    let blocks = [block(1, seed + 1, 1.0), block(2, seed + 2, refmod_strength)];
+    let (refmod_rows, geometries) = refmod_condition_rows(
+        &blocks,
+        PATCH,
+        DType::F32,
+        &KeyframeNoise::Seeded,
+        1,
+        &dev(),
+    )
+    .unwrap();
+    let refmod_blur = refmod_blurred_condition_rows(
+        &blocks,
+        PATCH,
+        DType::F32,
+        &KeyframeNoise::Seeded,
+        1,
+        &dev(),
+    )
+    .unwrap();
+    let mut refs = vec![image_geometry()];
+    refs.extend(geometries);
+    let l = layout(&refs);
+    let mut all = vec![native];
+    all.extend(refmod_rows);
+    let mut all_blur = vec![native_blur];
+    all_blur.extend(refmod_blur);
+    let pristine = Tensor::cat(&all, 1).unwrap();
+    let blurred = Tensor::cat(&all_blur, 1).unwrap();
+    let g = l.geometry();
+    let video = prepend_condition_rows(
+        &l,
+        Some(&pristine),
+        &generated(g.num_latent_frames * l.rows_per_frame(), 96, 0.011),
+    )
+    .unwrap();
+    let audio = prepend_condition_audio_rows(
+        &l,
+        None,
+        &generated(g.num_audio_latents * AUDIO_CHANNELS, 32, 0.013),
+    )
+    .unwrap();
+    StepCurveFixture {
+        layout: l,
+        pristine,
+        blurred,
+        video,
+        audio,
+        native_condition: condition,
+    }
+}
+
+/// Denoise `f` through a fresh step-curve wrapper around `rec` (the warm DiT stand-in).
+fn denoise_with_curve(
+    rec: &mut Recorder,
+    f: &StepCurveFixture,
+    curve: Option<candle_gen::gen_core::refmod::RefModCurveEnvelope>,
+    schedule: &JointSchedule,
+) -> Tensor {
+    use candle_gen_minimax_h3::step_curve::{StepCurveRows, StepCurveVelocity};
+    let rows = curve.map(|c| StepCurveRows::new(f.pristine.clone(), f.blurred.clone(), c).unwrap());
+    let mut curved = StepCurveVelocity::new(rec, rows);
+    let adaln = candle_gen_minimax_h3::adaln_schedule(schedule).unwrap();
+    denoise_av(
+        &mut curved,
+        &f.layout,
+        schedule,
+        &adaln,
+        &f.video,
+        &f.audio,
+        &dev(),
+        &CancelFlag::default(),
+        &mut |_| {},
+    )
+    .unwrap()
+    .0
+}
+
+/// The condition prefix each evaluation should see under `curve`.
+fn expected_prefix(
+    f: &StepCurveFixture,
+    curve: Option<candle_gen::gen_core::refmod::RefModCurveEnvelope>,
+    t: f32,
+) -> Tensor {
+    match curve.and_then(|c| candle_gen::gen_core::refmod::step_curve_mix(&c, t)) {
+        None => f.pristine.clone(),
+        Some(s) => ((&f.pristine * f64::from(s)).unwrap()
+            + (&f.blurred * f64::from(1.0 - s)).unwrap())
+        .unwrap(),
+    }
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn step_curve_remixes_every_condition_row_per_denoise_step() {
+    use candle_gen::gen_core::refmod::{blur_latent, step_curve_mix, RefModCurveEnvelope};
+    let f = step_curve_fixture(0, 0.75);
+    let curve = RefModCurveEnvelope::UPSTREAM_NODE_DEFAULT;
+    let schedule = JointSchedule::new(6).unwrap();
+    let mut rec = Recorder {
+        seen_video: Vec::new(),
+    };
+    let final_v = denoise_with_curve(&mut rec, &f, Some(curve), &schedule);
+    let n = f.layout.num_condition_video_rows();
+    assert_eq!(
+        n,
+        9 + 9 + 18,
+        "native reference and both RefMods are re-mixed"
+    );
+    let timesteps = schedule.video().timesteps();
+    assert_eq!(rec.seen_video.len(), timesteps.len());
+    let mut mixes = Vec::new();
+    for (i, seen) in rec.seen_video.iter().enumerate() {
+        let want = expected_prefix(&f, Some(curve), timesteps[i]);
+        let (peak, _) = rel(&slice(seen, 0, n), &want);
+        assert!(peak < DETERMINISM_CEILING, "step {i}: {peak:e}");
+        mixes.push(step_curve_mix(&curve, timesteps[i]));
+    }
+    assert_eq!(mixes[0], None, "the first step (sigma 1) is pristine");
+    let later: Vec<f32> = mixes.iter().flatten().copied().collect();
+    assert_eq!(
+        later.len(),
+        mixes.len() - 1,
+        "every later step re-mixes: {mixes:?}"
+    );
+    assert!(
+        later.windows(2).all(|w| w[1] < w[0]) && later[0] < 1.0,
+        "concept_at_end releases the references as sigma falls: {mixes:?}"
+    );
+    // The scheduler state keeps the pristine rows; only the model input is re-mixed.
+    let (peak, _) = rel(&slice(&final_v, 0, n), &f.pristine);
+    assert!(peak < DETERMINISM_CEILING, "{peak:e}");
+    let tail = f.video.dims()[1];
+    let (peak, _) = rel(&slice(&final_v, n, tail), &slice(&f.video, n, tail));
+    assert!(
+        peak > MUTATION_FLOOR,
+        "the generated tail must move: {peak:e}"
+    );
+    // Upstream mixes the LATENT, the engine mixes ROWS: they agree because augmentation and
+    // patchify are linear with the augmentation noise fixed per condition index.
+    let s = 0.3f32;
+    let c = &f.native_condition;
+    let dims = c.dims().to_vec();
+    let host: Vec<f32> = c.flatten_all().unwrap().to_vec1().unwrap();
+    let blurred = blur_latent(&host, [dims[1], dims[2], dims[3], dims[4]]);
+    let mixed: Vec<f32> = host
+        .iter()
+        .zip(&blurred)
+        .map(|(p, b)| s * p + (1.0 - s) * b)
+        .collect();
+    let mixed = Tensor::from_vec(mixed, dims.as_slice(), &dev()).unwrap();
+    let latent_mix =
+        keyframe_condition_rows(&mixed, PATCH, &KeyframeNoise::Seeded, 0, &dev()).unwrap();
+    let rows_mix = ((slice(&f.pristine, 0, 9) * f64::from(s)).unwrap()
+        + (slice(&f.blurred, 0, 9) * f64::from(1.0 - s)).unwrap())
+    .unwrap();
+    let (peak, _) = rel(&rows_mix, &latent_mix);
+    assert!(peak < 1e-5, "row mix == latent mix: {peak:e}");
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED refmod_conditioning::step_curve_remixes_every_condition_row_per_denoise_step");
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn sequential_renders_on_a_warm_model_inherit_no_prior_composition() {
+    use candle_gen::gen_core::refmod::{RefModCurveDirection, RefModCurveEnvelope};
+    let schedule = JointSchedule::new(5).unwrap();
+    let timesteps = schedule.video().timesteps().to_vec();
+    // One recorder plays the warm DiT across three requests.
+    let mut rec = Recorder {
+        seen_video: Vec::new(),
+    };
+    let a = step_curve_fixture(0, 0.5);
+    let b = step_curve_fixture(3, 1.0);
+    let curve_a = Some(RefModCurveEnvelope::UPSTREAM_NODE_DEFAULT);
+    let curve_c = Some(RefModCurveEnvelope {
+        direction: RefModCurveDirection::Constant,
+        shape: candle_gen::gen_core::refmod::RefModCurveShape::Linear,
+        value: 0.25,
+    });
+    denoise_with_curve(&mut rec, &a, curve_a, &schedule);
+    let a_steps = rec.seen_video.len();
+    // Request B: different references, no step curve — every step sees B's pristine rows.
+    denoise_with_curve(&mut rec, &b, None, &schedule);
+    let b_steps = rec.seen_video.len();
+    // Request C: B's references under a different curve — its own mix, never A's.
+    denoise_with_curve(&mut rec, &b, curve_c, &schedule);
+    let n = b.layout.num_condition_video_rows();
+    for (i, seen) in rec.seen_video[a_steps..b_steps].iter().enumerate() {
+        let (peak, _) = rel(&slice(seen, 0, n), &b.pristine);
+        assert!(peak < DETERMINISM_CEILING, "B step {i}: {peak:e}");
+    }
+    for (i, seen) in rec.seen_video[b_steps..].iter().enumerate() {
+        let want = expected_prefix(&b, curve_c, timesteps[i]);
+        let (peak, _) = rel(&slice(seen, 0, n), &want);
+        assert!(peak < DETERMINISM_CEILING, "C step {i}: {peak:e}");
+        let (peak, _) = rel(
+            &slice(seen, 0, n),
+            &expected_prefix(&a, curve_a, timesteps[i]),
+        );
+        assert!(
+            peak > MUTATION_FLOOR,
+            "C step {i} carries A's state: {peak:e}"
+        );
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED refmod_conditioning::sequential_renders_on_a_warm_model_inherit_no_prior_composition");
 }

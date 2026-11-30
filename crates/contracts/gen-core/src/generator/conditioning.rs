@@ -310,9 +310,16 @@ pub enum Conditioning {
     /// (no tokens), and a value between blends it toward a blurred copy of itself (upstream
     /// `H3RefMod.ref_block`). Default-deny through [`ConditioningKind::RefModLatent`]: only routes
     /// that advertise it accept one.
+    ///
+    /// `options` (SW-6059) carries the rest of the RefMod's stack row — copies, signed A/B axis
+    /// membership and its reference-frame curve; the request-level half of the composition
+    /// (retention, axis values, scramble seed, denoising-step curve) is
+    /// [`H3Extension::refmods`](crate::H3Extension::refmods). Both resolve through
+    /// [`crate::refmod::resolve_composition`].
     RefModLatent {
         latent: crate::refmod::RefModLatentTensor,
         strength: f32,
+        options: crate::refmod::RefModEntryOptions,
     },
 }
 

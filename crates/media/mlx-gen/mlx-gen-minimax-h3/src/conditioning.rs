@@ -234,16 +234,43 @@ pub fn build_condition_rows(
     patch: [i32; 3],
     noise: &KeyframeNoise,
 ) -> Result<Option<Array>> {
+    Ok(build_condition_rows_with_blur(vae, pixels, anchors, patch, noise, false)?.map(|(r, _)| r))
+}
+
+/// [`build_condition_rows`], plus — when `blur` — the rows of every keyframe's **blurred**
+/// conditioning latent in the same order and noise indices, which the RefMod denoising-step curve
+/// (SW-6059, [`crate::step_curve`]) mixes toward. Upstream re-mixes fl2va keyframe latents with
+/// every other condition latent.
+pub fn build_condition_rows_with_blur(
+    vae: &MiniMaxH3VideoVae,
+    pixels: &[Array],
+    anchors: &[KeyframeAnchor],
+    patch: [i32; 3],
+    noise: &KeyframeNoise,
+    blur: bool,
+) -> Result<Option<(Array, Option<Array>)>> {
     if validate_condition_arity(pixels.len(), anchors)?.is_none() {
         return Ok(None);
     }
     let mut rows = Vec::with_capacity(pixels.len());
+    let mut blurred = Vec::new();
     for (i, p) in pixels.iter().enumerate() {
         let condition = encode_keyframe_condition(vae, p, noise, i)?;
         rows.push(keyframe_condition_rows(&condition, patch, noise, i)?);
+        if blur {
+            blurred.push(crate::step_curve::blurred_condition_rows(
+                &condition, patch, noise, i,
+            )?);
+        }
     }
     // Row axis 1: `patchify_video_latents` emits `[1, rows, features]`.
-    Ok(Some(mlx_rs::ops::concatenate_axis(&rows, 1)?))
+    let rows = mlx_rs::ops::concatenate_axis(&rows, 1)?;
+    let blurred = if blur {
+        Some(mlx_rs::ops::concatenate_axis(&blurred, 1)?)
+    } else {
+        None
+    };
+    Ok(Some((rows, blurred)))
 }
 
 /// A `ref2va` reference clip's pixels in the video VAE's space — `[1, 3, F, H, W]`.

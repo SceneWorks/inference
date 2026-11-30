@@ -111,12 +111,10 @@ pub fn blur_latent(data: &[f32], shape: [usize; 4]) -> Vec<f32> {
 /// * `strength == 1` → the stored latent, bit-identical.
 /// * `0 < strength < 1` → `strength · z + (1 − strength) · blur(z)`, for image **and** video RefMods.
 ///
-/// **Port decision (stated, not parity with the Apply node's default curve).** Upstream's Apply node
-/// always passes a curve, and its flat `constant/linear/1.0` curve makes a *video* RefMod ignore a
-/// fractional strength (SPEC §9.1). SceneWorks exposes no curve, so this follows upstream's
-/// curve-less `ref_block` branch, which blends every kind: a strength control either works or is
-/// refused, never silently inert. Arithmetic is f32 (upstream ran in the stored f16; ports may
-/// compute in f32, SPEC §3.3).
+/// A video RefMod blends too, even though upstream's Apply node with its flat curve leaves it
+/// unchanged — see the flat-curve port decision in [`super::compose`], whose resolver
+/// ([`super::resolve_composition`]) is what a render uses; this is the curve-less uniform case.
+/// Arithmetic is f32 (upstream ran in the stored f16; ports may compute in f32, SPEC §3.3).
 pub fn apply_strength(
     latent: &RefModLatentTensor,
     strength: f32,

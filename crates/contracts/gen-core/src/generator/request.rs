@@ -528,9 +528,16 @@ impl GenerationRequest {
                 Conditioning::Mask { image: _ } => {}
                 Conditioning::VideoSync { frames: _ } => {}
                 Conditioning::ConversationHistory { turns: _ } => {}
-                Conditioning::RefModLatent { latent, strength } => {
+                Conditioning::RefModLatent {
+                    latent,
+                    strength,
+                    options,
+                } => {
                     if !strength.is_finite() {
                         return Some(("conditioning.ref_mod_latent.strength", *strength));
+                    }
+                    if let Some(found) = options.first_nonfinite_float() {
+                        return Some(found);
                     }
                     // `RefModLatentTensor::new` already refuses a non-finite value; re-checked
                     // here so this floor stays the one place that owns conditioning floats.
