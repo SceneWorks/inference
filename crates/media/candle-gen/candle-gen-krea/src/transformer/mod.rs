@@ -2251,6 +2251,46 @@ mod tests {
             "changing the caption must steer the fixture"
         );
 
+        // Two single-channel heads must reduce together. The guided intermediate exceeds fp16
+        // range but the normalized result fits both storage dtypes.
+        let caption = candle_gen::gen_core::NagConfig {
+            negative_prompt: "contrast".into(),
+            phi: 4.0,
+            tau: 1.0,
+            alpha: 1.0,
+        };
+        for dtype in [DType::F16, DType::BF16] {
+            let storage = |values: [f32; 2]| {
+                Tensor::from_vec(values.to_vec(), (1, 2, 1, 1), &Device::Cpu)
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap()
+            };
+            let pos = storage([32768.0, -16384.0]);
+            let neg = storage([-32768.0, 0.0]);
+            let output = candle_gen::sampler::normalized_attention_guidance_bhsd(
+                &pos,
+                &neg,
+                &caption,
+                AttentionPlan::UNBOUNDED,
+            )
+            .unwrap();
+            assert_eq!(output.dtype(), dtype);
+            assert_eq!(output.dims(), &[1, 1, 2]);
+            let factor = 49152.0_f32 / (294912.0 + 81920.0);
+            let expected = storage([294912.0 * factor, -81920.0 * factor]);
+            let fp32 = |x: Tensor| {
+                x.to_dtype(DType::F32)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap()
+            };
+            let actual = fp32(output);
+            assert!(actual.iter().all(|v| v.is_finite()));
+            assert_eq!(actual, fp32(expected));
+        }
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::prepared_conditioning_is_once_per_request_and_matches_unprepared_for_every_storage_variant");
     }
