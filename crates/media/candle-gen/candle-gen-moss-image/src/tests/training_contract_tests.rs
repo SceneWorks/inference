@@ -1268,7 +1268,7 @@ fn external_prefixed_bf16_lora_loads_as_is_on_both_checkpoints() {
         let reports = result.unwrap();
         assert_eq!(reports[0].applied, 2);
         assert!(reports[0].skipped.is_empty());
-        // q: per-target alpha 4 over rank 2; ffn_up_gate: kohya fallback alpha 6 over rank 3.
+        // q: per-target alpha 4 over rank 2; ffn_up_gate: kohya fallback alpha 9 over rank 3.
         let mut scales = host.adapter_scales();
         scales.sort_by(f64::total_cmp);
         assert_eq!(scales, vec![2., 3.]);
@@ -1312,8 +1312,7 @@ fn external_prefixed_bf16_lora_loads_as_is_on_both_checkpoints() {
         &generation(&host_native, &x_e, &context_e),
         0.,
     );
-    // Refusals stay actionable and install nothing: external LoKr, missing alpha provenance,
-    // unknown targets. (A native-stamped bf16 tensor is already pinned refused by the "bf16"
+    // Refusals stay actionable and install nothing: external LoKr and unknown targets. (A native-stamped bf16 tensor is already pinned refused by the "bf16"
     // defect case above.)
     let mut no_alpha_meta = kohya.clone();
     no_alpha_meta.remove("ss_network_alpha");
@@ -1324,6 +1323,31 @@ fn external_prefixed_bf16_lora_loads_as_is_on_both_checkpoints() {
         .collect();
     let no_alpha_path = temp.path().join("no-alpha.safetensors");
     write_adapter_file(&no_alpha_path, &no_alpha, &no_alpha_meta);
+    // Missing alpha is the same as explicitly setting alpha to each target's own rank.
+    // These targets have ranks 2 and 3; stale ss_network_dim=8 must not change either scale.
+    let mut explicit_rank_alpha = no_alpha.clone();
+    explicit_rank_alpha.extend([
+        ("diffusion_model.layers.0.proj.q.alpha".into(), scalar(2.)),
+        (
+            "diffusion_model.layers.1.proj.ffn_up_gate.alpha".into(),
+            scalar(3.),
+        ),
+    ]);
+    let rank_alpha_path = temp.path().join("rank-alpha.safetensors");
+    write_adapter_file(&rank_alpha_path, &explicit_rank_alpha, &no_alpha_meta);
+    for variant in [MossImageVariant::Base, MossImageVariant::Sft] {
+        let (host, x, context, result) = apply_one(&no_alpha_path, false, variant);
+        assert_eq!(result.unwrap()[0].applied, 2);
+        assert_eq!(host.adapter_scales(), vec![1., 1.]);
+        let (explicit, _, _, result) = apply_one(&rank_alpha_path, false, variant);
+        result.unwrap();
+        close(
+            &generation(&host, &x, &context),
+            &generation(&explicit, &x, &context),
+            0.,
+        );
+        assert_ne!(values(&generation(&host, &x, &context)), values(&bare));
+    }
     let stray = BTreeMap::from([
         (
             "diffusion_model.text_encoder.q.lora_A.weight".to_owned(),
@@ -1356,7 +1380,6 @@ fn external_prefixed_bf16_lora_loads_as_is_on_both_checkpoints() {
     write_adapter_file(&collision_path, &collision, &kohya);
     for (path, lokr, needle) in [
         (&external_path, true, "PEFT LoRA only"),
-        (&no_alpha_path, false, "no alpha"),
         (&stray_path, false, "unknown transformer projection"),
         (&collision_path, false, "name the same factor"),
     ] {
