@@ -570,6 +570,10 @@ impl CausalLm {
         })
     }
 
+    fn require_causal_capable(&self, entrypoint: &str) -> Result<()> {
+        check_causal_entrypoint_for_config(&self.cfg, entrypoint)
+    }
+
     /// The one constructor. `stream_source` selects the layer stack's shape: `None` builds every
     /// layer here and holds it ([`Stack::Resident`]); `Some(path)` builds **no** layer here and
     /// hands the plan to a [`Stack::Sequential`] stream that materializes them per forward.
@@ -601,12 +605,34 @@ impl CausalLm {
         // flat root.
         let bindings_before = w.native_bindings();
         let (decoder_root, head_key) = if let Some(wp) = &options.weight_prefix {
+            let resolve_head = |wp: &str| {
+                let prefixed = join(wp, "lm_head.weight");
+                if w.contains(&prefixed) {
+                    return prefixed;
+                }
+                if let Some(stripped) = wp
+                    .strip_suffix(".model.language_model")
+                    .or_else(|| wp.strip_suffix(".language_model"))
+                    .or_else(|| wp.strip_suffix(".model"))
+                {
+                    let parent_head = join(stripped, "lm_head.weight");
+                    if w.contains(&parent_head) {
+                        return parent_head;
+                    }
+                }
+                if w.contains("lm_head.weight") {
+                    "lm_head.weight".to_string()
+                } else {
+                    prefixed
+                }
+            };
+            let head = resolve_head(wp);
             if w.contains(&join(wp, "embed_tokens.weight")) {
-                (wp.clone(), join(wp, "lm_head.weight"))
+                (wp.clone(), head)
             } else if w.contains(&join(wp, "model.language_model.embed_tokens.weight")) {
-                (join(wp, "model.language_model"), join(wp, "lm_head.weight"))
+                (join(wp, "model.language_model"), head)
             } else {
-                (join(wp, "model"), join(wp, "lm_head.weight"))
+                (join(wp, "model"), head)
             }
         } else {
             let gemma4_nested = cfg.architecture.is_gemma4()
@@ -868,13 +894,13 @@ impl CausalLm {
 
     /// A fresh contiguous KV cache sized for this model.
     pub fn new_cache(&self) -> ContiguousKvCache {
-        ContiguousKvCache::new(self.cfg.num_layers)
+        ContiguousKvCache::new(self.loaded_layers())
     }
 
     /// A fresh single-sequence **paged** KV cache (story 7169) sized for this model, with
     /// `block_size`-token blocks.
     pub fn new_paged_cache(&self, block_size: usize) -> PagedKvCache {
-        PagedKvCache::new(self.cfg.num_layers, block_size)
+        PagedKvCache::new(self.loaded_layers(), block_size)
     }
 
     /// A single-sequence paged cache under the compressed-KV policy (sc-20680; crate-internal since
@@ -1157,6 +1183,7 @@ impl CausalLm {
         visual_pos_mask: &[bool],
         deepstack: &[Array],
     ) -> Result<Array> {
+        self.require_causal_capable("decode_logits_from_embeds_mrope_deepstack")?;
         // Interleaved M-RoPE is a Qwen3-VL schedule; no Gemma 4 model reaches this entry (it has no
         // `mrope_section`), so the single-table pass is the whole model.
         let (cos, sin) = self.rope.mrope_interleaved_cos_sin(
@@ -1200,6 +1227,7 @@ impl CausalLm {
         cache: &mut dyn KvCache,
         offset: i32,
     ) -> Result<Array> {
+        self.require_causal_capable("decode_logits_all")?;
         let embeds = self.embed(input_ids)?;
         let s = embeds.shape()[1];
         let ropes = self.stack_rope(s, offset)?;
@@ -1221,6 +1249,7 @@ impl CausalLm {
         positions: &[i32],
         mask: &Array,
     ) -> Result<Array> {
+        self.require_causal_capable("decode_logits_tree")?;
         if let Some(why) = self.tree_unsupported() {
             return Err(Error::Unsupported(why.into()));
         }
@@ -1318,6 +1347,7 @@ impl CausalLm {
         caches: &mut [&mut dyn KvCache],
         positions: &[i32],
     ) -> Result<Array> {
+        self.require_causal_capable("decode_logits_per_seq")?;
         let sh = input_ids.shape();
         let (b, s) = (sh[0], sh[1]);
         if caches.len() != b as usize {
@@ -1400,6 +1430,9 @@ impl CausalLm {
         positions: &[i32],
         mask: AttnMask<'_>,
     ) -> Result<Vec<Array>> {
+        if matches!(mask, AttnMask::Causal | AttnMask::SlidingCausal { .. }) {
+            self.require_causal_capable("hidden_states_with_mask_at")?;
+        }
         let sh = input_ids.shape();
         let (b, s) = (sh[0], sh[1]);
         if positions.len() != (b * s) as usize {
@@ -1467,6 +1500,9 @@ impl CausalLm {
         offset: i32,
         mask: AttnMask<'_>,
     ) -> Result<Vec<Array>> {
+        if matches!(mask, AttnMask::Causal | AttnMask::SlidingCausal { .. }) {
+            self.require_causal_capable("hidden_states_from_embeds_with_mask")?;
+        }
         let norm = self.require_norm()?;
         let s = input_embeds.shape()[1];
         let ropes = self.stack_rope(s, offset)?;
@@ -1574,7 +1610,7 @@ impl CausalLm {
             .validate_seq_len(s as usize)
             .map_err(|e| Error::Config(e.to_string()))? as i32;
 
-        validate_tap_mask(plan.mask_mode, mask)?;
+        validate_tap_mask(&self.cfg, plan.mask_mode, mask)?;
         let narrowing = match plan.mask_mode {
             TapMaskMode::Causal | TapMaskMode::CausalWithPadding => MaskNarrowing::Causal,
             TapMaskMode::Bidirectional | TapMaskMode::BidirectionalWithPadding => {
@@ -1603,6 +1639,12 @@ impl CausalLm {
                         "encode_taps_from_embeds: 3-D M-RoPE expects batch 1, got {b}"
                     )));
                 }
+                if pos.iter().any(|row| row.len() != s as usize) {
+                    return Err(Error::Msg(format!(
+                        "encode_taps_from_embeds: M-RoPE position rows {:?} must each have length {s}",
+                        pos.map(<[i32]>::len)
+                    )));
+                }
                 if self.needs_per_type_rope() {
                     return Err(Error::Unsupported(
                         "interleaved M-RoPE is a whole-model schedule; per-layer-type RoPE \
@@ -1623,6 +1665,12 @@ impl CausalLm {
                 if b != 1 {
                     return Err(Error::Msg(format!(
                         "encode_taps_from_embeds: 3-D M-RoPE expects batch 1, got {b}"
+                    )));
+                }
+                if pos.iter().any(|row| row.len() != s as usize) {
+                    return Err(Error::Msg(format!(
+                        "encode_taps_from_embeds: M-RoPE position rows {:?} must each have length {s}",
+                        pos.map(<[i32]>::len)
                     )));
                 }
                 if self.needs_per_type_rope() {
@@ -1791,6 +1839,7 @@ impl CausalLm {
         ropes: &RopeTables,
         mask: AttnMask<'_>,
     ) -> Result<Array> {
+        self.require_causal_capable("forward_to_last_logits")?;
         let sh = input_embeds.shape();
         let (b, s) = (sh[0], sh[1]);
         let h = self.run_decoder_stack(input_embeds, cache, ropes, mask)?;
@@ -1903,7 +1952,34 @@ impl CausalLm {
     }
 }
 
-fn validate_tap_mask(mode: TapMaskMode, mask: AttnMask<'_>) -> Result<()> {
+fn is_bidirectional_all_config(cfg: &ModelConfig) -> bool {
+    cfg.gemma4
+        .as_ref()
+        .is_some_and(|g| g.bidirectional == Some(BidirectionalAttention::All))
+}
+
+fn check_causal_entrypoint_for_config(cfg: &ModelConfig, entrypoint: &str) -> Result<()> {
+    if is_bidirectional_all_config(cfg) {
+        return Err(Error::Unsupported(format!(
+            "{entrypoint}: Gemma 4 `use_bidirectional_attention: \"all\"` is a bidirectional \
+             encoder configuration and cannot run through a causal decode/mask entrypoint; use \
+             `encode_taps*` with `TapMaskMode::Bidirectional`, `BidirectionalWithPadding`, or \
+             `Explicit` with a non-causal mask"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_tap_mask(cfg: &ModelConfig, mode: TapMaskMode, mask: AttnMask<'_>) -> Result<()> {
+    if is_bidirectional_all_config(cfg)
+        && (mode.is_causal() || matches!(mask, AttnMask::Causal | AttnMask::SlidingCausal { .. }))
+    {
+        return Err(Error::Unsupported(format!(
+            "encode_taps: Gemma 4 `use_bidirectional_attention: \"all\"` refuses causal mask mode \
+             `TapMaskMode::{mode:?}` / mask `{mask:?}`; use `TapMaskMode::Bidirectional`, \
+             `BidirectionalWithPadding`, or `Explicit` with a non-causal mask"
+        )));
+    }
     let ok = match mode {
         TapMaskMode::Causal => matches!(mask, AttnMask::Causal | AttnMask::SlidingCausal { .. }),
         TapMaskMode::CausalWithPadding | TapMaskMode::BidirectionalWithPadding => {
@@ -1926,7 +2002,7 @@ impl crate::decode::Decode for CausalLm {
         // Every decoder now crosses the experimental cache factory before its first mutation.
         // The explicit override remains off by default, so this returns the identical established
         // contiguous cache while preserving a single, testable future selection seam.
-        select_decoder_cache(PackedCacheRequest::disabled(self.cfg.num_layers)).into_cache()
+        select_decoder_cache(PackedCacheRequest::disabled(self.loaded_layers())).into_cache()
     }
 
     fn step(&self, input_ids: &Array, cache: &mut dyn KvCache, offset: i32) -> Result<Array> {
@@ -1963,7 +2039,7 @@ impl CausalLm {
                 enabled: true,
                 backend: "mlx-metal".into(),
                 identity: handle.cache_identity().to_owned(),
-                layers: self.cfg.num_layers,
+                layers: self.loaded_layers(),
                 batch,
                 kv_heads: self.cfg.num_kv_heads as usize,
                 head_dimension: self.cfg.head_dim as usize,
@@ -3368,6 +3444,72 @@ mod tests {
         assert_eq!(
             join("language_model", "model.norm.weight"),
             "language_model.model.norm.weight"
+        );
+    }
+
+    #[test]
+    fn gemma4_bidirectional_all_refuses_causal_entrypoints_and_allows_bidirectional_taps() {
+        let cfg = ModelConfig::from_json(&serde_json::json!({
+            "model_type": "gemma4_unified",
+            "architectures": ["Gemma4UnifiedForConditionalGeneration"],
+            "text_config": {
+                "model_type": "gemma4_unified_text",
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 8,
+                "global_head_dim": 16,
+                "num_global_key_value_heads": 1,
+                "vocab_size": 64,
+                "max_position_embeddings": 128,
+                "sliding_window": 16,
+                "use_bidirectional_attention": "all"
+            }
+        }))
+        .unwrap();
+
+        assert!(matches!(
+            check_causal_entrypoint_for_config(&cfg, "decode_logits"),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            validate_tap_mask(&cfg, TapMaskMode::Causal, AttnMask::Causal),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            validate_tap_mask(&cfg, TapMaskMode::Explicit, AttnMask::Causal),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            validate_tap_mask(
+                &cfg,
+                TapMaskMode::Explicit,
+                AttnMask::SlidingCausal { window: 4 }
+            ),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(validate_tap_mask(&cfg, TapMaskMode::Bidirectional, AttnMask::None).is_ok());
+        assert!(validate_tap_mask(&cfg, TapMaskMode::Explicit, AttnMask::None).is_ok());
+
+        let dummy_mask = Array::from_slice(&[0.0f32; 4], &[1, 1, 2, 2]);
+        assert!(matches!(
+            validate_tap_mask(
+                &cfg,
+                TapMaskMode::CausalWithPadding,
+                AttnMask::Additive(&dummy_mask)
+            ),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(validate_tap_mask(
+            &cfg,
+            TapMaskMode::BidirectionalWithPadding,
+            AttnMask::Additive(&dummy_mask)
+        )
+        .is_ok());
+        assert!(
+            validate_tap_mask(&cfg, TapMaskMode::Explicit, AttnMask::Additive(&dummy_mask)).is_ok()
         );
     }
 }

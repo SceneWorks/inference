@@ -277,9 +277,13 @@ impl TapPolicy {
                 }
             }
             FinalNormPolicy::ApplyToLastTap => {
-                if let Some(TapSlot::Block {
-                    apply_final_norm, ..
-                }) = raw_slots.last_mut()
+                if let Some(apply_final_norm) =
+                    raw_slots.iter_mut().rev().find_map(|slot| match slot {
+                        TapSlot::Block {
+                            apply_final_norm, ..
+                        } => Some(apply_final_norm),
+                        TapSlot::Embedding => None,
+                    })
                 {
                     *apply_final_norm = true;
                 }
@@ -673,6 +677,32 @@ mod tests {
         assert_eq!(opts.max_layers, Some(0));
         assert!(!opts.load_final_norm);
         assert!(!opts.load_lm_head);
+    }
+
+    #[test]
+    fn apply_to_last_tap_finds_last_block_even_with_trailing_embedding() {
+        let policy =
+            TapPolicy::hidden_states(vec![4, 0]).with_final_norm(FinalNormPolicy::ApplyToLastTap);
+        let plan = policy.resolve(8).unwrap();
+        assert!(plan.include_embeddings);
+        assert!(plan.needs_final_norm());
+        assert_eq!(
+            plan.taps,
+            vec![
+                TapSlot::Block {
+                    index: 3,
+                    apply_final_norm: true,
+                },
+                TapSlot::Embedding,
+            ]
+        );
+
+        let embed_only = TapPolicy::hidden_states(vec![0])
+            .with_final_norm(FinalNormPolicy::ApplyToLastTap)
+            .with_combine(TapCombine::Single);
+        let embed_plan = embed_only.resolve(8).unwrap();
+        assert!(!embed_plan.needs_final_norm());
+        assert_eq!(embed_plan.taps, vec![TapSlot::Embedding]);
     }
 
     #[test]
