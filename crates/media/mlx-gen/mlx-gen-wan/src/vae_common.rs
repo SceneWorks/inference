@@ -3,194 +3,27 @@
 //! byte-identical across the two layouts live here; the per-file conv/norm leaves (which carry the
 //! channel axis at different positions) stay with their respective modules.
 
+#[cfg(test)]
 use mlx_gen::exec_policy::MlxExecPolicy;
+#[cfg(test)]
 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
-use mlx_gen::tiling::{
-    TilePlan, TilingConfig, VaeTiling, MIN_TEMPORAL_TILE_LATENT_FRAMES,
-    MIN_TEMPORAL_TILE_LATENT_OVERLAP,
-};
-use mlx_gen::{CancelFlag, Error, Result};
+#[cfg(test)]
 use mlx_rs::Array;
 
+#[cfg(test)]
 pub(crate) use mlx_gen::array::scalar;
-/// Force a logically-contiguous copy at the host-read boundary (the public decode/encode output) —
-/// mlx-rs `as_slice` returns the *physical* buffer, so a `transpose`-strided array reads scrambled.
-/// sc-12748: delegates to the shared [`mlx_gen::array::contiguous`], which is int64-safe (an over-
-/// `i32::MAX` output flattens via a 2-D split, not a single-dim `reshape(-1)` that would raise).
-pub(crate) fn contiguous(x: &Array) -> Result<Array> {
+#[cfg(test)]
+pub(crate) fn contiguous(x: &Array) -> mlx_gen::Result<Array> {
     mlx_gen::array::contiguous(x)
 }
 
-/// Gather the contiguous range `[start, end)` along `axis` — the shared core
-/// [`mlx_gen::array::slice_range`] (sc-27448). Layout-agnostic: the z16 VAE slices the
-/// temporal/spatial axes at 2/3/4, the z48 VAE (channels-last) at 1/2/3.
-pub(crate) use mlx_gen::array::slice_range as slice_axis;
-
-/// Last `n` frames along the temporal axis `t_axis`: the reference `x[…, -n:, …]`. The temporal axis
-/// differs by layout — z16 (NCTHW) at 2, z48 (channels-last NTHWC) at 1 — so each VAE binds its axis.
-pub(crate) fn last_t_axis(x: &Array, n: i32, t_axis: i32) -> Result<Array> {
-    let t = x.shape()[t_axis as usize];
-    let idx: Vec<i32> = (t - n..t).collect();
-    Ok(x.take_axis(Array::from_slice(&idx, &[n]), t_axis)?)
-}
-
-/// Bound the lazy computation graph + peak memory by forcing materialization here (the reference's
-/// per-chunk / per-tile `mx.eval`). Used by the z48 VAE's chunked encode/decode to keep the wider
-/// feature maps from accumulating into one unbounded graph.
-pub(crate) fn materialize(x: &Array) -> Result<()> {
+#[cfg(test)]
+pub(crate) fn materialize(x: &Array) -> mlx_gen::Result<()> {
     MlxExecPolicy::new().materialize(x)
 }
 
-/// What a decoder's up-sampling tail does with the buffers each finished block frees (sc-20686).
-///
-/// The Wan decoders' calibrated cost models (`pipeline.rs`) are fit to `get_peak_memory`, i.e. live
-/// arrays only. MLX, however, keeps every freed buffer in its allocator cache until its own GC
-/// limit (~0.95 x the device working set), and that cache counts toward the process footprint. In a
-/// single-pass decode each up-stage runs at a larger extent than the one before, so a freed buffer
-/// rarely serves a later block: on the production-width z48 decoder (bf16, synthetic weights) live
-/// peaked at 3.0-3.2 kB per output voxel but live + cache at 8.1-10.1 kB, so a single-pass
-/// 768x512x33 decode priced at 41.6 GiB carried a footprint far past 64 GiB.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DeadStageBuffers {
-    /// Every block boundary materializes its output and returns all freed buffers to the OS, so the
-    /// cache stays near zero and the live-only cost model holds. Both the single-pass and the tiled
-    /// decode run their tails this way (sc-20686).
-    Release,
-    /// The tail stays one lazy graph and its freed buffers stay pooled (reference/test control
-    /// only: it is what let a tiled decode outgrow its planned budget).
-    Keep,
-}
-
-impl DeadStageBuffers {
-    /// Whether this pass releases at block boundaries.
-    pub(crate) fn releases(self) -> bool {
-        self == Self::Release
-    }
-
-    /// Materialize `x`, then (on [`Self::Release`]) return every freed buffer to the OS. The
-    /// evaluation and the release are one operation so a release can never run ahead of the graph
-    /// whose buffers it is meant to free.
-    pub(crate) fn materialize(self, x: &Array) -> Result<()> {
-        materialize(x)?;
-        self.release();
-        Ok(())
-    }
-
-    /// [`Self::materialize`] for a chunked encoder: `x` is evaluated together with every carried
-    /// conv-cache slot, so a lazy slot (a slice of a block's full output) can never keep that
-    /// output alive past the release.
-    pub(crate) fn materialize_with_cache(self, x: &Array, cache: &FeatCache) -> Result<()> {
-        let mut arrays: Vec<&Array> = cache.slots.iter().flatten().collect();
-        arrays.push(x);
-        MlxExecPolicy::new().materialize_all(arrays)?;
-        self.release();
-        Ok(())
-    }
-
-    pub(crate) fn release(self) {
-        if self.releases() {
-            #[cfg(test)]
-            BLOCK_RELEASES.with(|count| count.set(count.get() + 1));
-            mlx_gen::memory_probe::clear_cache();
-        }
-    }
-}
-
 #[cfg(test)]
-thread_local! {
-    /// Per-thread count of [`DeadStageBuffers::Release`] releases, so a test pins every release
-    /// site without reading the process-global MLX counters.
-    pub(crate) static BLOCK_RELEASES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Per-conv last-frames cache threaded through the chunked encode. `idx` resets to 0 each chunk and
-/// advances once per cache-bearing conv (in the fixed traversal order), so slots stay aligned.
-pub(crate) struct FeatCache {
-    pub(crate) slots: Vec<Option<Array>>,
-    pub(crate) idx: usize,
-}
-impl FeatCache {
-    pub(crate) fn new(n: usize) -> Self {
-        Self {
-            slots: vec![None; n],
-            idx: 0,
-        }
-    }
-}
-
-/// The trapezoidally-blended tile-accumulate loop shared by both VAEs' `decode_tiled`. Slices each
-/// overlapping tile out of the tiled input, evaluates it via the layout-specific `decode_tile`
-/// closure, trapezoidally blends along the three tiled axes, and accumulates into the full output.
-/// `axes` are the `[t, h, w]` axis indices for the layout (`[2, 3, 4]` for NCTHW z16, `[1, 2, 3]`
-/// for channels-last z48).
-///
-/// The slice/blend/pad/accumulate/normalize loop itself is the backend-shared
-/// [`mlx_gen::vae_tiling::tiled_decode`] (lifted there in sc-11747 so the Qwen-Image still-image VAE
-/// reuses the exact same implementation, not a per-crate copy); this thin wrapper keeps the wan call
-/// sites (`vae.rs`, `vae22.rs`) and their tests pointed at `crate::vae_common`.
-///
-/// **What "seam-free" does and does not mean here (sc-19753).** This loop's masks are a partition of
-/// unity, so it reconstructs a *tile-consistent* closure exactly — that is what its unit tests below
-/// pin, with a synthetic block-upsample decode. It says nothing about the closure: an op whose
-/// result depends on the whole spatial field (a GroupNorm, a global pool, or — as both wan decoders
-/// carry — a softmax attention over every `H·W` token) is **not** tile-consistent, and no blend
-/// width recovers it. Both callers therefore hoist their attention-bearing middle blocks into a
-/// dense head and pass only a spatially-local tail through here.
-///
-/// **Memory (sc-20686).** Every tile's fold is materialized and, once only the accumulators are
-/// live, MLX's buffer cache is released ([`DeadStageBuffers::Release`]), so a tile's decoder and
-/// assembly buffers never pool into the next tile's. A tiled decode that kept its pool across
-/// tiles (and ran each tile's tail as one lazy graph) peaked at 75+ GiB on an A14B 768x512x33
-/// render planned at a 58.7 GiB safe budget -- above the 63 GiB the releasing single pass took.
-pub(crate) fn tile_decode_accumulate(
-    denorm: &Array,
-    plan: &TilePlan,
-    axes: [i32; 3],
-    cancel: Option<&CancelFlag>,
-    decode_tile: impl Fn(&Array) -> Result<Array>,
-) -> Result<Array> {
-    mlx_gen::vae_tiling::tiled_decode_with_hooks(
-        denorm,
-        plan,
-        axes,
-        cancel,
-        decode_tile,
-        |accumulators| MlxExecPolicy::new().materialize_all(accumulators.iter().copied()),
-        || DeadStageBuffers::Release.release(),
-    )
-}
-
-/// Validate a temporal tile policy before it crosses the generic [`mlx_gen::LatentDecoder`] seam.
-/// Production Wan plans already come from `budgeted_plan`, which enforces this floor; the seam is a
-/// new public route and must not let an arbitrary caller re-introduce the short-window temporal
-/// starvation corruption documented by sc-15325. Spatial-only plans and temporal policies that do
-/// not actually tile this latent are unaffected.
-pub(crate) fn validate_decoder_tiling(
-    cfg: &TilingConfig,
-    vae: VaeTiling,
-    latent_frames: i32,
-) -> Result<()> {
-    let Some(temporal) = cfg.temporal else {
-        return Ok(());
-    };
-    let scale = vae.temporal_scale.max(1);
-    let tile_latent = temporal.tile_frames / scale;
-    if latent_frames <= tile_latent {
-        return Ok(());
-    }
-    let overlap_latent = temporal.overlap_frames / scale;
-    if tile_latent < MIN_TEMPORAL_TILE_LATENT_FRAMES {
-        return Err(Error::Msg(format!(
-            "Wan tiled decoder requires at least {MIN_TEMPORAL_TILE_LATENT_FRAMES} latent frames per temporal tile; got {tile_latent}"
-        )));
-    }
-    if overlap_latent < MIN_TEMPORAL_TILE_LATENT_OVERLAP || overlap_latent >= tile_latent {
-        return Err(Error::Msg(format!(
-            "Wan tiled decoder requires temporal overlap in [{MIN_TEMPORAL_TILE_LATENT_OVERLAP}, {tile_latent}) latent frames; got {overlap_latent}"
-        )));
-    }
-    Ok(())
-}
+pub(crate) use mlx_gen::codecs::wan_causal3d::{tile_decode_accumulate, validate_decoder_tiling};
 
 #[cfg(test)]
 mod tests {
@@ -198,6 +31,7 @@ mod tests {
     use mlx_gen::tiling::{
         AxisTile, SpatialTiling, TemporalTiling, TilePlan, TilingConfig, VaeTiling,
     };
+    use mlx_gen::CancelFlag;
 
     /// Two non-overlapping tiles along the temporal axis with all-ones masks and an identity decode
     /// must exactly reconstruct the input — exercising slice/mask/pad placement and accumulation for

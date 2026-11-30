@@ -346,6 +346,7 @@ pub(crate) fn route_vace() -> mlx_gen::gen_core::RouteRecord {
                 pixel_stride: Some(16),
                 token_width: None,
                 supports_diffusion_decoder: false,
+                tiling_law: Some(&mlx_gen::gen_core::WAN_VAE16_TILING_LAW),
                 ..Default::default()
             },
             upsamplers: mlx_gen::gen_core::UpsamplerSurface::default(),

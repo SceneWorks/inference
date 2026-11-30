@@ -1338,6 +1338,8 @@ pub struct ExportedTilingLawV2 {
     pub temporal_supported: bool,
     pub temporal_scale: u16,
     pub causal: bool,
+    #[serde(default)]
+    pub encode_causal: bool,
 }
 
 impl ExportedTilingLawV2 {
@@ -1352,6 +1354,7 @@ impl ExportedTilingLawV2 {
             temporal_supported: law.temporal.supported,
             temporal_scale: law.temporal.temporal_scale,
             causal: law.temporal.causal,
+            encode_causal: law.temporal.encode_causal,
         }
     }
 }
@@ -3322,5 +3325,32 @@ mod tests {
         assert_eq!(flux3.spatial_scale, 16);
         assert_eq!(flux3.quality_class, "untiled_launch_bounded");
         assert_eq!(flux3.decode_override, "op_launch_bounded");
+
+        let wan16 =
+            ExportedTilingLawV2::from_tiling_law(&crate::latent_codec::WAN_VAE16_TILING_LAW);
+        assert!(wan16.temporal_supported);
+        assert_eq!(wan16.temporal_scale, 4);
+        assert!(!wan16.causal);
+        assert!(wan16.encode_causal);
+
+        let wan16_causal =
+            ExportedTilingLawV2::from_tiling_law(&crate::latent_codec::WAN_VAE16_CAUSAL_TILING_LAW);
+        assert!(wan16_causal.causal);
+        assert!(wan16_causal.encode_causal);
+
+        let legacy_json = r#"{
+            "codec_family": "wan_vae16",
+            "spatial_supported": true,
+            "spatial_scale": 8,
+            "requires_global_group_norm": false,
+            "quality_class": "local_tile_overlap_blend",
+            "decode_override": "native_codec",
+            "temporal_supported": true,
+            "temporal_scale": 4,
+            "causal": false
+        }"#;
+        let decoded: ExportedTilingLawV2 = serde_json::from_str(legacy_json).unwrap();
+        assert!(!decoded.causal);
+        assert!(!decoded.encode_causal);
     }
 }

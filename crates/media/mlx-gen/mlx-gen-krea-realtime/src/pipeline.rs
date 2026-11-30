@@ -83,6 +83,7 @@ pub fn route() -> RouteRecord {
                 pixel_stride: Some(16),
                 token_width: None,
                 supports_diffusion_decoder: false,
+                tiling_law: Some(&mlx_gen::gen_core::SCAIL2_TILING_LAW),
                 ..Default::default()
             },
             adapters: AdapterSurface::lora_and_lokr(AdapterInstallPolicy::ForwardResidual),

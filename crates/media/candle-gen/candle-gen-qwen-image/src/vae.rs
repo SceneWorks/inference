@@ -1,334 +1,57 @@
-//! The Qwen-Image **AutoencoderKLQwenImage** decoder (decode-only). Port of `mlx-gen-qwen-image`'s
-//! `vae/`, run in candle-native NCHW f32.
-//!
-//! It is a **causal-Conv3d** (video) VAE, but for a single image the temporal axis is `T = 1`. A
-//! CausalConv3d left-pads time by `kD-1` (zeros) then does a valid `kD`-tap conv, so on a length-1
-//! frame **only the last depth tap survives** — each `[O,I,kD,kH,kW]` conv3d weight reduces to the
-//! 2-D slice `weight[:, :, kD-1, :, :]` and a plain conv2d. (candle has no conv3d.) The temporal
-//! `time_conv` of the upsamplers is unused (skipped, like the fork).
-//!
-//! Two more non-obvious points: the norm is a **channel-L2 normalization** (NOT GroupNorm and NOT a
-//! feature-axis RMSNorm) — `x / max(‖x‖₂ over C, 1e-12) · √C · gamma` — and the latent is
-//! de-normalized as `z·std + mean` with per-channel constants before `post_quant_conv`.
+//! The Qwen-Image **AutoencoderKLQwenImage** codec (decoder and encoder), delegating to the
+//! shared parametric [`WanCausal3d`] Candle implementation while preserving Qwen-Image's
+//! im2col-safe tail tiling and precision-observation hooks.
 
-use candle_gen::candle_core::{DType, Error as CandleError, IndexOp, Result, Tensor};
-use candle_gen::candle_nn::{Conv2dConfig, Module, VarBuilder};
+use candle_gen::candle_core::{Result, Tensor};
+use candle_gen::candle_nn::VarBuilder;
+use candle_gen::codecs::wan_causal3d::{
+    to_core_error, WanCausal3d, WanCausal3dConfig, QWEN_DECODE_TILE_ABOVE_PX,
+};
+use candle_gen::gen_core::latent_codec::TilingLaw;
 use candle_gen::gen_core::tiling::{TilingConfig, VaeTiling};
-use candle_gen::gen_core::{QWEN_WAN_Z16_MEAN as LATENTS_MEAN, QWEN_WAN_Z16_STD as LATENTS_STD};
-use candle_gen::BudgetedConv2d as Conv2d;
-use candle_gen::LatentDecoder;
+use candle_gen::gen_core::{CancelFlag, LatentSpace};
+use candle_gen::{LatentCodec, LatentDecoder};
 
-const NORM_EPS: f64 = 1e-12;
-
-/// Load a `CausalConv3d` (`[O,I,kD,kH,kW]`) as a candle `Conv2d`, keeping only the last depth tap.
-fn causal_conv2d(
-    in_c: usize,
-    out_c: usize,
-    k: usize,
-    pad: usize,
-    vb: VarBuilder,
-) -> Result<Conv2d> {
-    let w = vb.get((out_c, in_c, k, k, k), "weight")?;
-    let w2 = w.narrow(2, k - 1, 1)?.squeeze(2)?.contiguous()?; // [O,I,kH,kW]
-    let b = vb.get(out_c, "bias")?;
-    Ok(Conv2d::new(
-        w2,
-        Some(b),
-        Conv2dConfig {
-            padding: pad,
-            ..Default::default()
-        },
-    ))
-}
-
-/// Load a native 2-D conv (`[O,I,kH,kW]` on disk — the spatial resample + attention 1×1 convs).
-fn conv2d_native(
-    in_c: usize,
-    out_c: usize,
-    k: usize,
-    pad: usize,
-    vb: VarBuilder,
-) -> Result<Conv2d> {
-    let w = vb.get((out_c, in_c, k, k), "weight")?.contiguous()?;
-    let b = vb.get(out_c, "bias")?;
-    Ok(Conv2d::new(
-        w,
-        Some(b),
-        Conv2dConfig {
-            padding: pad,
-            ..Default::default()
-        },
-    ))
-}
-
-/// A channel-L2 norm weight (`gamma`), stored as `[1, C, 1, 1]`.
-struct ChanNorm {
-    gamma: Tensor,
-    sqrt_c: f64,
-}
-
-impl ChanNorm {
-    fn new(channels: usize, vb: VarBuilder, key: &str) -> Result<Self> {
-        // gamma ships as [C,1,1,1] (resnet/norm_out) or [C,1,1] (attention) — flatten to [C].
-        let g = vb
-            .get_unchecked(key)?
-            .flatten_all()?
-            .reshape((1, channels, 1, 1))?;
-        Ok(Self {
-            gamma: g,
-            sqrt_c: (channels as f64).sqrt(),
-        })
-    }
-
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        // x: [B,C,H,W]. L2 over channel axis (1), keepdim.
-        let l2 = (x.sqr()?.sum_keepdim(1)? + NORM_EPS)?.sqrt()?;
-        let normed = x.broadcast_div(&l2)?;
-        __model_proof_output!((normed * self.sqrt_c)?.broadcast_mul(&self.gamma))
-    }
-}
-
-struct Resnet {
-    norm1: ChanNorm,
-    conv1: Conv2d,
-    norm2: ChanNorm,
-    conv2: Conv2d,
-    shortcut: Option<Conv2d>,
-}
-
-impl Resnet {
-    fn new(in_c: usize, out_c: usize, vb: VarBuilder) -> Result<Self> {
-        Ok(Self {
-            norm1: ChanNorm::new(in_c, vb.pp("norm1"), "gamma")?,
-            conv1: causal_conv2d(in_c, out_c, 3, 1, vb.pp("conv1"))?,
-            norm2: ChanNorm::new(out_c, vb.pp("norm2"), "gamma")?,
-            conv2: causal_conv2d(out_c, out_c, 3, 1, vb.pp("conv2"))?,
-            shortcut: if in_c != out_c {
-                Some(causal_conv2d(in_c, out_c, 1, 0, vb.pp("conv_shortcut"))?)
-            } else {
-                None
-            },
-        })
-    }
-
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let h = self.conv1.forward(&self.norm1.forward(x)?.silu()?)?;
-        let h = self.conv2.forward(&self.norm2.forward(&h)?.silu()?)?;
-        let res = match &self.shortcut {
-            Some(c) => c.forward(x)?,
-            None => x.clone(),
-        };
-        h + res
-    }
-}
-
-struct MidAttention {
-    norm: ChanNorm,
-    qkv: Conv2d,
-    proj: Conv2d,
-    channels: usize,
-}
-
-impl MidAttention {
-    fn new(channels: usize, vb: VarBuilder) -> Result<Self> {
-        Ok(Self {
-            norm: ChanNorm::new(channels, vb.pp("norm"), "gamma")?,
-            qkv: conv2d_native(channels, channels * 3, 1, 0, vb.pp("to_qkv"))?,
-            proj: conv2d_native(channels, channels, 1, 0, vb.pp("proj"))?,
-            channels,
-        })
-    }
-
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let (b, c, h, w) = x.dims4()?;
-        let normed = self.norm.forward(x)?;
-        let qkv = self.qkv.forward(&normed)?; // [B, 3C, H, W]
-        let qkv = qkv.reshape((b, 3, c, h * w))?;
-        let q = qkv.i((.., 0))?.transpose(1, 2)?.contiguous()?; // [B, HW, C]
-        let k = qkv.i((.., 1))?.transpose(1, 2)?.contiguous()?;
-        let v = qkv.i((.., 2))?.transpose(1, 2)?.contiguous()?;
-        let scale = (self.channels as f64).powf(-0.5);
-        // i32-overflow guard (sc-9116): the single-head spatial scores `[B, HW, HW]` reach `65536² ≈
-        // 4.3e9 > i32::MAX` at a 2048² decode, so chunk over the query rows (byte-identical for the
-        // common sizes). Shared helper; softmax closure keeps the exact fused `softmax_last_dim`.
-        let o = candle_gen::sdpa_budgeted_flat(
-            &q,
-            &k,
-            &v,
-            scale,
-            candle_gen::candle_nn::ops::softmax_last_dim,
-            candle_gen::ATTN_SCORES_BUDGET,
-        )?; // [B, HW, C]
-        let o = o.transpose(1, 2)?.reshape((b, c, h, w))?;
-        x + self.proj.forward(&o)?
-    }
-}
-
-struct Upsampler {
-    conv: Conv2d,
-}
-
-impl Upsampler {
-    fn new(in_c: usize, out_c: usize, vb: VarBuilder) -> Result<Self> {
-        // The spatial resample conv ships as a native 2-D conv at `resample.1`.
-        Ok(Self {
-            conv: conv2d_native(in_c, out_c, 3, 1, vb.pp("resample").pp("1"))?,
-        })
-    }
-
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let (_, _, h, w) = x.dims4()?;
-        let up = x.upsample_nearest2d(h * 2, w * 2)?;
-        self.conv.forward(&up)
-    }
-}
-
-struct UpBlock {
-    resnets: Vec<Resnet>,
-    upsampler: Option<Upsampler>,
-}
-
-impl UpBlock {
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let mut h = x.clone();
-        for r in &self.resnets {
-            h = r.forward(&h)?;
-        }
-        if let Some(u) = &self.upsampler {
-            h = u.forward(&h)?;
-        }
-        Ok(h)
-    }
-}
-
-/// Output side (px) above which a **monolithic** decode overflows candle's im2col launch (sc-10023) and
-/// must be tiled. The `up_block2` upsampler conv runs at the FULL output resolution with 192 input
-/// channels, so its im2col column tensor is `out² · (192·9) = out² · 1728` elements. candle-core builds
-/// that buffer with `LaunchConfig::for_num_elems(dst_el as u32)` — the `as u32` silently truncates once
-/// `dst_el` crosses `u32::MAX` (4.29e9), leaving the tail rows uninitialized (a hard flat band). That
-/// crossing is at `out ≈ 1576`; gate a touch below it so every `≤ 1536²` render stays a **bit-exact**
-/// monolithic decode and only larger targets pay the (seam-free) tiled path.
-const DECODE_TILE_ABOVE_PX: usize = 1536;
+/// Output side (px) above which a **monolithic** decode overflows candle's im2col launch (sc-10023)
+/// and must be tiled.
+#[cfg_attr(not(test), allow(dead_code))]
+const DECODE_TILE_ABOVE_PX: usize = QWEN_DECODE_TILE_ABOVE_PX;
 
 /// Whether [`QwenVae::decode_with`] tiles the upsampling tail for an output whose larger side is
-/// `out_px_max` pixels. Two independent reasons to tile, OR'd:
-///  - **correctness** (sc-10023): above [`DECODE_TILE_ABOVE_PX`] a monolithic tail conv overflows
-///    candle's im2col launch and must tile regardless of the caller — so this fires even when
-///    `force_tile` is false;
-///  - **VRAM** (sc-11744): `force_tile` engages the tiled tail *below* the threshold to cap the
-///    end-of-render decode spike on a constrained card. The tiling is normalization-correct but not
-///    bit-exact (see [`QwenVae::decode_with`]), so the default caller keeps it false and a card with
-///    headroom decodes monolithically at full speed.
+/// `out_px_max` pixels.
+#[cfg_attr(not(test), allow(dead_code))]
 fn should_tile_tail(out_px_max: usize, force_tile: bool) -> bool {
     force_tile || out_px_max > DECODE_TILE_ABOVE_PX
 }
 
-/// Tail-decode tiling geometry (sc-10023): the decoder tail upsamples ×8 spatially, an image VAE has no
-/// temporal axis (`f = 1`, non-causal). Matches SDXL's `SDXL_VAE_TILING`. `pub(crate)` so the memory
-/// contract publishes `vae_spatial_scale` from this geometry rather than from a literal.
-pub(crate) const TAIL_TILING: VaeTiling = VaeTiling {
-    spatial_scale: 8,
-    temporal_scale: 1,
-    causal_temporal: false,
-    // 96 ch at full resolution. At T=1 this cannot approach MAX_WRITABLE_ELEMS below ~4730x4730.
-    full_res_channels: 96,
-};
+/// Tail-decode tiling geometry (sc-10023): the decoder tail upsamples ×8 spatially, an image VAE has
+/// no temporal axis (`f = 1`, non-causal). `pub(crate)` so the memory contract publishes
+/// `vae_spatial_scale` from this geometry rather than from a literal.
+pub(crate) const TAIL_TILING: VaeTiling = VaeTiling::QWEN_IMAGE;
 
-/// The Qwen-Image VAE (decode-only).
+/// The Qwen-Image VAE (decode-only), backed by [`WanCausal3d`].
 pub struct QwenVae {
-    mean: Tensor, // [1,16,1,1]
-    std: Tensor,  // [1,16,1,1]
-    post_quant_conv: Conv2d,
-    conv_in: Conv2d,
-    mid_resnet0: Resnet,
-    mid_attn: MidAttention,
-    mid_resnet1: Resnet,
-    up_blocks: Vec<UpBlock>,
-    norm_out: ChanNorm,
-    conv_out: Conv2d,
+    codec: WanCausal3d,
 }
 
 impl QwenVae {
     pub fn new(vb: VarBuilder) -> Result<Self> {
-        let device = vb.device();
-        let mean = Tensor::from_vec(LATENTS_MEAN.to_vec(), (1, 16, 1, 1), device)?;
-        let std = Tensor::from_vec(LATENTS_STD.to_vec(), (1, 16, 1, 1), device)?;
-        let post_quant_conv = causal_conv2d(16, 16, 1, 0, vb.pp("post_quant_conv"))?;
+        let codec = WanCausal3d::from_vb(WanCausal3dConfig::qwen_image(true, false), vb)
+            .map_err(to_core_error)?;
+        Ok(Self { codec })
+    }
 
-        let dec = vb.pp("decoder");
-        let conv_in = causal_conv2d(16, 384, 3, 1, dec.pp("conv_in"))?;
-        let mid = dec.pp("mid_block");
-        let mid_resnet0 = Resnet::new(384, 384, mid.pp("resnets").pp("0"))?;
-        let mid_attn = MidAttention::new(384, mid.pp("attentions").pp("0"))?;
-        let mid_resnet1 = Resnet::new(384, 384, mid.pp("resnets").pp("1"))?;
-
-        // (resnet0_in, block_width, upsampler_out?) per up_block — read from the checkpoint shapes.
-        let up_cfg: [(usize, usize, Option<usize>); 4] = [
-            (384, 384, Some(192)),
-            (192, 384, Some(192)),
-            (192, 192, Some(96)),
-            (96, 96, None),
-        ];
-        let mut up_blocks = Vec::with_capacity(4);
-        for (i, &(in_c, width, up_out)) in up_cfg.iter().enumerate() {
-            let ub = dec.pp("up_blocks").pp(i);
-            let mut resnets = Vec::with_capacity(3);
-            for j in 0..3 {
-                let rin = if j == 0 { in_c } else { width };
-                resnets.push(Resnet::new(rin, width, ub.pp("resnets").pp(j))?);
-            }
-            let upsampler = match up_out {
-                Some(out) => Some(Upsampler::new(width, out, ub.pp("upsamplers").pp("0"))?),
-                None => None,
-            };
-            up_blocks.push(UpBlock { resnets, upsampler });
-        }
-
-        let norm_out = ChanNorm::new(96, dec.pp("norm_out"), "gamma")?;
-        let conv_out = causal_conv2d(96, 3, 3, 1, dec.pp("conv_out"))?;
-
-        Ok(Self {
-            mean,
-            std,
-            post_quant_conv,
-            conv_in,
-            mid_resnet0,
-            mid_attn,
-            mid_resnet1,
-            up_blocks,
-            norm_out,
-            conv_out,
-        })
+    /// Access the underlying shared [`WanCausal3d`] codec.
+    pub fn codec(&self) -> &WanCausal3d {
+        &self.codec
     }
 
     /// Decode VAE latents `[1, 16, H/8, W/8]` (NCHW) → RGB `[1, 3, H, W]` in `[-1, 1]`.
-    ///
-    /// At or below `DECODE_TILE_ABOVE_PX` this is the plain monolithic decode (bit-exact:
-    /// [`Self::decode_mid`] ∘ [`Self::decode_tail`] is the identical op sequence). Above it — where a
-    /// single decoder conv would overflow candle's im2col launch (sc-10023) — the global-context head runs
-    /// **once on the full latent** (so the mid-block self-attention still sees the whole field) and only
-    /// the resolution-growing tail is tiled with a trapezoidal seam blend.
     pub fn decode(&self, latents: &Tensor) -> Result<Tensor> {
         self.decode_with(latents, false)
     }
 
-    /// Decode with the tail-tiling policy under caller control (sc-11744). `force_tile = false` is
-    /// [`Self::decode`] exactly (monolithic at/below `DECODE_TILE_ABOVE_PX`, tiled above it — the
-    /// im2col-overflow correctness gate, unchanged). `force_tile = true` runs the seam-free tiled tail
-    /// even *below* the threshold: the tail's peak activation is the ~full-resolution upsampler conv, so
-    /// tiling it caps the end-of-render VRAM spike that OOMs a constrained card at a resolution the
-    /// denoise loop itself fits (the Krea pose-ControlNet fit-ladder's cheapest rung).
-    ///
-    /// What the head/tail split guarantees is that the tiling is **normalization-correct**: no global
-    /// statistic is ever computed per crop, because the only global op — [`Self::decode_mid`]'s
-    /// `mid_attn`, a softmax over all H·W tokens — runs once on the whole latent, and every op in
-    /// [`Self::decode_tail`] is spatially local (convs, nearest upsample, and `ChanNorm`, whose
-    /// reduction is over the channel axis). It is **not** bit-exact: each tile's padded convolutions
-    /// zero-pad at their own crop boundary, so the tiled result is a close *approximation* of the
-    /// single-pass decode. `tests/vae_tiled_decode_parity.rs` holds that as a PSNR floor (≥ 40 dB)
-    /// rather than an equality, and proves the split is load-bearing by measuring the same tiling
-    /// applied to the whole decoder. The default caller keeps `force_tile = false` so nothing tiles on
-    /// a card with headroom.
+    /// Decode with the tail-tiling policy under caller control (sc-11744).
     pub fn decode_with(&self, latents: &Tensor, force_tile: bool) -> Result<Tensor> {
         let tile = force_tile.then_some((
             crate::memory_strategy::DECODE_TILE_EDGE,
@@ -337,320 +60,163 @@ impl QwenVae {
         self.decode_with_tile(latents, tile)
     }
 
-    /// Decode with an explicit production tail-tile candidate in output pixels. `None` preserves the
-    /// default monolithic path below the correctness threshold; above it the same provider fallback is
-    /// engaged so candle's im2col index limit cannot corrupt the output.
+    /// Decode with an explicit production tail-tile candidate in output pixels.
     pub fn decode_with_tile(&self, latents: &Tensor, tile: Option<(u32, u32)>) -> Result<Tensor> {
-        match self.decode_with_tile_cancelable(latents, tile, None) {
-            Ok(decoded) => Ok(decoded),
-            Err(candle_gen::CandleError::Candle(error)) => Err(error),
-            Err(error) => Err(CandleError::Msg(error.to_string())),
-        }
+        self.decode_with_tile_cancelable(latents, tile, None)
+            .map_err(to_core_error)
     }
 
     fn decode_with_tile_cancelable(
         &self,
         latents: &Tensor,
         tile: Option<(u32, u32)>,
-        cancel: Option<&candle_gen::gen_core::CancelFlag>,
+        cancel: Option<&CancelFlag>,
     ) -> candle_gen::Result<Tensor> {
-        if cancel.is_some_and(candle_gen::gen_core::CancelFlag::is_cancelled) {
-            return Err(candle_gen::CandleError::Canceled);
-        }
-        let (_, _, lh, lw) = latents.dims4()?;
-        let mid = self.decode_mid(latents)?;
-        let decoded = if should_tile_tail((lh * 8).max(lw * 8), tile.is_some()) {
-            // Keep the pre-ladder high-resolution correctness fallback byte-for-byte compatible.
-            // The calibrated 64 px overlap applies only to an explicit memory-ladder selection;
-            // legacy automatic tiling above the im2col threshold remains 512/128.
-            let (edge, overlap) = tile.unwrap_or((512, 128));
-            self.tile_blend_tail(&mid, edge, overlap, cancel)
-        } else {
-            Ok(self.decode_tail(&mid)?)
-        }?;
+        let decoded = self.codec.decode_qwen_with_tile(latents, tile, cancel)?;
         crate::observe_component_precision("vae", decoded.device(), decoded.dtype());
         Ok(decoded)
     }
 
-    /// The **global-context head**: de-normalize → post_quant_conv → conv_in → mid block (resnet, GLOBAL
-    /// self-attention, resnet). Runs at latent resolution (`H/8`), so the whole spatial field is present
-    /// for the mid-block attention. Output `[1, 384, H/8, W/8]`. Kept whole even in the tiled path so the
-    /// attention never sees a truncated field (the source of the naive-tiling seam).
+    /// The **global-context head**: de-normalize → post_quant_conv → conv_in → mid block.
     pub fn decode_mid(&self, latents: &Tensor) -> Result<Tensor> {
-        let l = latents.to_dtype(DType::F32)?;
-        // De-normalize: z·std + mean.
-        let l = l.broadcast_mul(&self.std)?.broadcast_add(&self.mean)?;
-        let l = self.post_quant_conv.forward(&l)?;
-        let mut h = self.conv_in.forward(&l)?;
-        h = self.mid_resnet0.forward(&h)?;
-        h = self.mid_attn.forward(&h)?;
-        self.mid_resnet1.forward(&h)
+        self.codec.decode_qwen_mid(latents).map_err(to_core_error)
     }
 
-    /// The **upsampling tail**: up_blocks (×8 spatial) → norm_out → conv_out. Purely spatially-local
-    /// (convs + nearest upsample, no attention), so it tiles cleanly with an overlap. Input the mid
-    /// feature map `[1, 384, h, w]`; output `[1, 3, 8h, 8w]` in `[-1, 1]`.
+    /// The **upsampling tail**: up_blocks (×8 spatial) → norm_out → conv_out.
     pub fn decode_tail(&self, mid: &Tensor) -> Result<Tensor> {
-        let mut h = mid.clone();
-        for ub in &self.up_blocks {
-            h = ub.forward(&h)?;
-        }
-        let h = self.norm_out.forward(&h)?.silu()?;
-        self.conv_out.forward(&h)
-    }
-
-    /// Tiled [`Self::decode_tail`] with trapezoidal seam blending (sc-10023) — the SDXL sc-4987
-    /// `tile_blend_decode` policy specialized to the Qwen tail. Splits the mid feature map `[1,384,h,w]`
-    /// into caller-selected output-pixel tiles (512²/64 px by default), decodes each tail tile, and
-    /// accumulates `Σ(maskᵢ·decodeᵢ) / Σ maskᵢ`. Because the tail is attention-free and the per-axis
-    /// trapezoidal masks are a partition of unity over the overlap, the blend is seam-free.
-    fn tile_blend_tail(
-        &self,
-        mid: &Tensor,
-        tile_edge: u32,
-        overlap: u32,
-        cancel: Option<&candle_gen::gen_core::CancelFlag>,
-    ) -> candle_gen::Result<Tensor> {
-        let device = mid.device();
-        let (_b, _c, h, w) = mid.dims4()?;
-        let cfg = TilingConfig::spatial_only(tile_edge as i32, overlap as i32);
-        let plan = cfg.plan(TAIL_TILING, 1, h as i32, w as i32);
-        let (out_h, out_w) = (plan.out_h as usize, plan.out_w as usize);
-
-        let mut output: Option<Tensor> = None; // [1, 3, out_h, out_w] f32
-        let mut weights: Option<Tensor> = None; // [1, 1, out_h, out_w] f32
-        for hh in &plan.h {
-            for ww in &plan.w {
-                if cancel.is_some_and(candle_gen::gen_core::CancelFlag::is_cancelled) {
-                    return Err(candle_gen::CandleError::Canceled);
-                }
-                let tile = mid
-                    .narrow(2, hh.start as usize, (hh.end - hh.start) as usize)?
-                    .narrow(3, ww.start as usize, (ww.end - ww.start) as usize)?;
-                let dec = self.decode_tail(&tile)?;
-
-                // Clip the decoded tile + masks to the planned output span (the Qwen tail's exact ×8 makes
-                // this a no-op, but it guards a decoder returning a pixel or two over/under).
-                let (_, _, dh, dw) = dec.dims4()?;
-                let ah = dh.min((hh.out_stop - hh.out_start) as usize);
-                let aw = dw.min((ww.out_stop - ww.out_start) as usize);
-                let dec = dec.narrow(2, 0, ah)?.narrow(3, 0, aw)?;
-
-                let hm = Tensor::from_slice(&hh.mask[..ah], (1, 1, ah, 1), device)?;
-                let wm = Tensor::from_slice(&ww.mask[..aw], (1, 1, 1, aw), device)?;
-                let blend = hm.broadcast_mul(&wm)?; // [1, 1, ah, aw]
-                let weighted = dec.broadcast_mul(&blend)?; // [1, 3, ah, aw]
-
-                let (pad_top, pad_bottom) =
-                    (hh.out_start as usize, out_h - (hh.out_start as usize + ah));
-                let (pad_left, pad_right) =
-                    (ww.out_start as usize, out_w - (ww.out_start as usize + aw));
-                let weighted_full = weighted
-                    .pad_with_zeros(2, pad_top, pad_bottom)?
-                    .pad_with_zeros(3, pad_left, pad_right)?;
-                let blend_full = blend
-                    .pad_with_zeros(2, pad_top, pad_bottom)?
-                    .pad_with_zeros(3, pad_left, pad_right)?;
-
-                output = Some(match output {
-                    None => weighted_full,
-                    Some(acc) => (acc + weighted_full)?,
-                });
-                weights = Some(match weights {
-                    None => blend_full,
-                    Some(acc) => (acc + blend_full)?,
-                });
-            }
-        }
-        let output =
-            output.ok_or_else(|| CandleError::Msg("vae tail tiling produced no tiles".into()))?;
-        let weights =
-            weights.ok_or_else(|| CandleError::Msg("vae tail tiling produced no tiles".into()))?;
-        // Floor the divisor to avoid a divide-by-zero at any coverage gap (the plan guarantees > 0).
-        Ok(output.broadcast_div(&weights.clamp(1e-8f32, f32::MAX)?)?)
+        self.codec.decode_2d_tail(mid).map_err(to_core_error)
     }
 }
 
-impl LatentDecoder for QwenVae {
-    fn input_latent_space(&self) -> Option<&candle_gen::gen_core::LatentSpace> {
-        Some(&candle_gen::gen_core::QWEN_KREA_Z16_LATENT_SPACE)
+impl AsRef<WanCausal3d> for QwenVae {
+    fn as_ref(&self) -> &WanCausal3d {
+        &self.codec
+    }
+}
+
+impl LatentCodec for QwenVae {
+    fn latent_space(&self) -> Option<&LatentSpace> {
+        self.codec.latent_space()
+    }
+
+    fn tiling_law(&self) -> &TilingLaw {
+        self.codec.tiling_law()
+    }
+
+    fn supports_encode(&self) -> bool {
+        false
     }
 
     fn decode(&self, latents: &Tensor) -> candle_gen::Result<Tensor> {
-        Ok(QwenVae::decode(self, latents)?)
+        let decoded = LatentCodec::decode(&self.codec, latents)?;
+        crate::observe_component_precision("vae", decoded.device(), decoded.dtype());
+        Ok(decoded)
     }
 
     fn decode_tiled(
         &self,
         latents: &Tensor,
         tiling: &TilingConfig,
-        cancel: Option<&candle_gen::gen_core::CancelFlag>,
+        cancel: Option<&CancelFlag>,
     ) -> candle_gen::Result<Tensor> {
-        if cancel.is_some_and(candle_gen::gen_core::CancelFlag::is_cancelled) {
-            return Err(candle_gen::CandleError::Canceled);
-        }
-        let tile = tiling
-            .spatial
-            .map(|spatial| {
-                if spatial.tile_px <= 0
-                    || spatial.overlap_px < 0
-                    || spatial.overlap_px >= spatial.tile_px
-                {
-                    return Err(candle_gen::CandleError::Msg(format!(
-                        "Qwen VAE tile policy requires 0 <= overlap < edge, got {}/{}",
-                        spatial.tile_px, spatial.overlap_px
-                    )));
-                }
-                Ok((spatial.tile_px as u32, spatial.overlap_px as u32))
-            })
-            .transpose()?;
-        let Some(tile) = tile else {
-            return Ok(QwenVae::decode(self, latents)?);
-        };
-        let (_, _, h, w) = latents.dims4()?;
-        if !tiling.needs_tiling(TAIL_TILING, 1, h as i32, w as i32) {
-            return Ok(QwenVae::decode(self, latents)?);
-        }
-        self.decode_with_tile_cancelable(latents, Some(tile), cancel)
+        let decoded = LatentCodec::decode_tiled(&self.codec, latents, tiling, cancel)?;
+        crate::observe_component_precision("vae", decoded.device(), decoded.dtype());
+        Ok(decoded)
     }
 }
 
-/// A spatial 2× **down**sample (the encoder's `down_blocks.{i}.resample.1`): an asymmetric pad
-/// (bottom/right by 1) then a stride-2 3×3 conv — the fork's `Resample3d` downsample (the temporal
-/// `time_conv` is unused for a single image, like the decoder upsampler). The `resample.1` weight is a
-/// native 2-D conv on disk (`[C, C, 3, 3]`), so it loads directly (no causal-3d depth-tap reduction).
-struct Downsampler {
-    conv: Conv2d,
-}
-
-impl Downsampler {
-    fn new(channels: usize, vb: VarBuilder) -> Result<Self> {
-        let r = vb.pp("resample").pp("1");
-        let w = r.get((channels, channels, 3, 3), "weight")?.contiguous()?;
-        let b = r.get(channels, "bias")?;
-        Ok(Self {
-            conv: Conv2d::new(
-                w,
-                Some(b),
-                Conv2dConfig {
-                    padding: 0,
-                    stride: 2,
-                    ..Default::default()
-                },
-            ),
-        })
+impl LatentDecoder for QwenVae {
+    fn input_latent_space(&self) -> Option<&LatentSpace> {
+        self.latent_space()
     }
 
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        // Asymmetric pad: H bottom +1, W right +1 (NCHW dims 2, 3), then valid stride-2 conv.
-        let x = x.pad_with_zeros(2, 0, 1)?.pad_with_zeros(3, 0, 1)?;
-        self.conv.forward(&x)
+    fn decode(&self, latents: &Tensor) -> candle_gen::Result<Tensor> {
+        LatentCodec::decode(self, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> candle_gen::Result<Tensor> {
+        LatentCodec::decode_tiled(self, latents, tiling, cancel)
     }
 }
 
-/// One encoder `down_blocks.{i}` module — the flat diffusers list mixes resnets and downsamplers.
-enum DownModule {
-    Res(Resnet),
-    Down(Downsampler),
-}
-
-impl DownModule {
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        match self {
-            DownModule::Res(r) => r.forward(x),
-            DownModule::Down(d) => d.forward(x),
-        }
-    }
-}
-
-/// The Qwen-Image **VAE encoder** (sc-5489): image → scaled 16-ch latent, the inverse of
-/// [`QwenVae::decode`]. Needed by the ControlNet path (the pose skeleton is VAE-encoded + packed before
-/// the control branch sees it). The on-disk `encoder.down_blocks` is a **flat** list of 11 modules —
-/// `[res, res, ↓, res(+sc), res, ↓, res(+sc), res, ↓, res, res]` (3 spatial downsamples → /8, channels
-/// 96→192→384) — unlike the nested decoder `up_blocks`. Reuses the decoder's `Resnet`/`MidAttention`/
-/// `ChanNorm`/`causal_conv2d`. Loaded separately from [`QwenVae`] so the txt2img path stays decode-only.
+/// The Qwen-Image **VAE encoder** (sc-5489), backed by [`WanCausal3d`].
 pub struct QwenVaeEncoder {
-    conv_in: Conv2d,
-    down: Vec<DownModule>,
-    mid_resnet0: Resnet,
-    mid_attn: MidAttention,
-    mid_resnet1: Resnet,
-    norm_out: ChanNorm,
-    conv_out: Conv2d,
-    quant_conv: Conv2d,
-    mean: Tensor, // [1,16,1,1]
-    std: Tensor,  // [1,16,1,1]
+    codec: WanCausal3d,
 }
 
 impl QwenVaeEncoder {
     pub fn new(vb: VarBuilder) -> Result<Self> {
-        let device = vb.device();
-        let mean = Tensor::from_vec(LATENTS_MEAN.to_vec(), (1, 16, 1, 1), device)?;
-        let std = Tensor::from_vec(LATENTS_STD.to_vec(), (1, 16, 1, 1), device)?;
-        let quant_conv = causal_conv2d(32, 32, 1, 0, vb.pp("quant_conv"))?;
-
-        let enc = vb.pp("encoder");
-        let conv_in = causal_conv2d(3, 96, 3, 1, enc.pp("conv_in"))?;
-        // (is_downsample, in_c, out_c) per flat `down_blocks` index (read from the checkpoint shapes).
-        let schedule: [(bool, usize, usize); 11] = [
-            (false, 96, 96),
-            (false, 96, 96),
-            (true, 96, 96),
-            (false, 96, 192),
-            (false, 192, 192),
-            (true, 192, 192),
-            (false, 192, 384),
-            (false, 384, 384),
-            (true, 384, 384),
-            (false, 384, 384),
-            (false, 384, 384),
-        ];
-        let mut down = Vec::with_capacity(schedule.len());
-        for (i, &(is_down, in_c, out_c)) in schedule.iter().enumerate() {
-            let dvb = enc.pp("down_blocks").pp(i);
-            if is_down {
-                down.push(DownModule::Down(Downsampler::new(in_c, dvb)?));
-            } else {
-                down.push(DownModule::Res(Resnet::new(in_c, out_c, dvb)?));
-            }
-        }
-
-        let mid = enc.pp("mid_block");
-        let mid_resnet0 = Resnet::new(384, 384, mid.pp("resnets").pp("0"))?;
-        let mid_attn = MidAttention::new(384, mid.pp("attentions").pp("0"))?;
-        let mid_resnet1 = Resnet::new(384, 384, mid.pp("resnets").pp("1"))?;
-        let norm_out = ChanNorm::new(384, enc.pp("norm_out"), "gamma")?;
-        let conv_out = causal_conv2d(384, 32, 3, 1, enc.pp("conv_out"))?;
-
-        Ok(Self {
-            conv_in,
-            down,
-            mid_resnet0,
-            mid_attn,
-            mid_resnet1,
-            norm_out,
-            conv_out,
-            quant_conv,
-            mean,
-            std,
-        })
+        let codec = WanCausal3d::from_vb(WanCausal3dConfig::qwen_image(false, true), vb)
+            .map_err(to_core_error)?;
+        Ok(Self { codec })
     }
 
-    /// Encode an image `[1, 3, H, W]` in `[-1, 1]` (NCHW) → the scaled 16-ch latent `[1, 16, H/8, W/8]`
-    /// (the `(z − mean)/std` normalization the DiT consumes — inverse of `decode`'s `z·std + mean`).
+    /// Access the underlying shared [`WanCausal3d`] codec.
+    pub fn codec(&self) -> &WanCausal3d {
+        &self.codec
+    }
+
+    /// Encode an image `[1, 3, H, W]` in `[-1, 1]` (NCHW) → scaled 16-ch latent `[1, 16, H/8, W/8]`.
     pub fn encode(&self, image: &Tensor) -> Result<Tensor> {
-        let mut h = self.conv_in.forward(&image.to_dtype(DType::F32)?)?;
-        for m in &self.down {
-            h = m.forward(&h)?;
-        }
-        h = self.mid_resnet0.forward(&h)?;
-        h = self.mid_attn.forward(&h)?;
-        h = self.mid_resnet1.forward(&h)?;
-        let h = self.norm_out.forward(&h)?.silu()?;
-        let h = self.conv_out.forward(&h)?; // [1, 32, H/8, W/8]
-        let e = self.quant_conv.forward(&h)?; // [1, 32, H/8, W/8]
-        let e16 = e.narrow(1, 0, 16)?; // keep the mean (first 16 of 32)
-        let encoded = e16.broadcast_sub(&self.mean)?.broadcast_div(&self.std)?;
+        let encoded = self
+            .codec
+            .encode_qwen_normalized(image)
+            .map_err(to_core_error)?;
+        crate::observe_component_precision("vae_encoder", encoded.device(), encoded.dtype());
+        Ok(encoded)
+    }
+}
+
+impl AsRef<WanCausal3d> for QwenVaeEncoder {
+    fn as_ref(&self) -> &WanCausal3d {
+        &self.codec
+    }
+}
+
+impl LatentCodec for QwenVaeEncoder {
+    fn latent_space(&self) -> Option<&LatentSpace> {
+        self.codec.latent_space()
+    }
+
+    fn tiling_law(&self) -> &TilingLaw {
+        self.codec.tiling_law()
+    }
+
+    fn supports_encode(&self) -> bool {
+        true
+    }
+
+    fn decode(&self, latents: &Tensor) -> candle_gen::Result<Tensor> {
+        LatentCodec::decode(&self.codec, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> candle_gen::Result<Tensor> {
+        LatentCodec::decode_tiled(&self.codec, latents, tiling, cancel)
+    }
+
+    fn encode(&self, image: &Tensor) -> candle_gen::Result<Tensor> {
+        let encoded = LatentCodec::encode(&self.codec, image)?;
+        crate::observe_component_precision("vae_encoder", encoded.device(), encoded.dtype());
+        Ok(encoded)
+    }
+
+    fn encode_tiled(
+        &self,
+        image: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> candle_gen::Result<Tensor> {
+        let encoded = LatentCodec::encode_tiled(&self.codec, image, tiling, cancel)?;
         crate::observe_component_precision("vae_encoder", encoded.device(), encoded.dtype());
         Ok(encoded)
     }
