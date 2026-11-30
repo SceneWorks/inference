@@ -1679,3 +1679,67 @@ fn the_requested_step_count_is_evaluations() {
     assert_eq!(s.num_evals(), DEFAULT_STEPS as usize);
     assert_eq!(DEFAULT_STEPS, 50);
 }
+
+/// SW-6056: the route advertises `RefModLatent`; a RefMod-only request validates and resolves to
+/// the ref2va task with no native reference (so the prompt is encoded as plain text); strength 0
+/// drops the block (t2va); RefMods beside keyframes and out-of-range strengths are refused before
+/// any weight is read.
+#[test]
+fn refmod_requests_resolve_to_ref2va_and_are_validated_up_front() {
+    use mlx_gen::gen_core::refmod::{RefModLatentTensor, RefModSourceDtype};
+    let caps = descriptor().capabilities;
+    assert!(caps.conditioning.contains(&ConditioningKind::RefModLatent));
+    let refmod = |strength: f32| Conditioning::RefModLatent {
+        latent: RefModLatentTensor::new(
+            [24, 2, 8, 8],
+            (0..24 * 2 * 64).map(|i| (i % 5) as f32).collect(),
+            RefModSourceDtype::F16,
+        )
+        .unwrap(),
+        strength,
+    };
+    let with = |conditioning: Vec<Conditioning>| GenerationRequest {
+        conditioning,
+        ..request(1344, 768)
+    };
+
+    let only = with(vec![refmod(1.0)]);
+    validate_request(&caps, &only).unwrap();
+    let refs = request_references(&only)
+        .unwrap()
+        .expect("a RefMod is a reference");
+    assert!(
+        refs.is_empty(),
+        "no native reference reaches the conditioner"
+    );
+    assert_eq!(refs.refmods().len(), 1);
+    assert_eq!(
+        MiniMaxH3Task::resolve(false, true).unwrap(),
+        MiniMaxH3Task::Ref2va
+    );
+
+    let zero = with(vec![refmod(0.0)]);
+    validate_request(&caps, &zero).unwrap();
+    assert!(
+        request_references(&zero).unwrap().is_none(),
+        "strength 0 removes the block"
+    );
+
+    let mut keyframed = with(vec![refmod(1.0)]);
+    keyframed.conditioning.push(Conditioning::Keyframe {
+        image: mlx_gen::media::Image {
+            width: 64,
+            height: 64,
+            pixels: vec![0; 64 * 64 * 3],
+        },
+        frame_idx: 0,
+        strength: 1.0,
+    });
+    let e = validate_request(&caps, &keyframed).unwrap_err();
+    assert!(e.to_string().contains("RefMods cannot be combined"), "{e}");
+
+    let e = validate_request(&caps, &with(vec![refmod(1.25)]))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("outside 0..=1"), "{e}");
+}

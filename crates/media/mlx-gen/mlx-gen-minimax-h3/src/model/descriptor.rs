@@ -34,6 +34,8 @@ pub fn route() -> RouteRecord {
                     ConditioningKind::Reference,
                     ConditioningKind::ReferenceVideo,
                     ConditioningKind::ReferenceAudio,
+                    // SW-6056: stored RefMod latents, latent-only reference rows.
+                    ConditioningKind::RefModLatent,
                 ],
                 control_kinds: None,
                 pass0_requirement: Pass0ConditioningRequirement::NoiseStartSupported,

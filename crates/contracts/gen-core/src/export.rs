@@ -116,6 +116,10 @@ pub struct CapabilitiesExportV2 {
     pub transcribers: BTreeMap<String, ExportedTranscriberEntry>,
     /// Embedders separated by modality (image, text, voice, audio).
     pub embedders: ExportedEmbeddersV2,
+    /// MiniMax-H3 RefMod extractors keyed by extractor `id` (SW-6056). Absent in exports that
+    /// predate the provider kind, which therefore read as "no extractor".
+    #[serde(default)]
+    pub refmod_extractors: BTreeMap<String, ExportedRefModExtractorEntry>,
     /// Non-prompt transforms separated by modality (image, audio).
     pub transforms: ExportedTransformsV2,
     /// Imported model routes derived from checkpoint adapters.
@@ -242,6 +246,7 @@ pub enum ExportDisagreementKind {
     CaptionersMismatch,
     TranscribersMismatch,
     EmbeddersMismatch,
+    RefModExtractorsMismatch,
     TransformsMismatch,
     ImportedModelsMismatch,
     CheckpointAdaptersMismatch,
@@ -443,6 +448,17 @@ pub fn verify_runtime_against_export(
             kind: ExportDisagreementKind::EmbeddersMismatch,
             subject: "embedders".into(),
             detail: "embedder descriptors differ".into(),
+        });
+    }
+    if runtime.refmod_extractors != expected.refmod_extractors {
+        disagreements.push(ExportDisagreement {
+            kind: ExportDisagreementKind::RefModExtractorsMismatch,
+            subject: "refmod_extractors".into(),
+            detail: format!(
+                "runtime ids {:?} != export ids {:?}",
+                runtime.refmod_extractors.keys().collect::<Vec<_>>(),
+                expected.refmod_extractors.keys().collect::<Vec<_>>()
+            ),
         });
     }
     if runtime.transforms != expected.transforms {
@@ -2264,6 +2280,33 @@ impl ExportedTextEmbedderEntry {
     }
 }
 
+/// A RefMod extractor's exported surface (SW-6056).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedRefModExtractorEntry {
+    pub id: String,
+    pub family: String,
+    pub backend: String,
+    /// Implemented extraction modes (`encode`, `training`).
+    pub modes: Vec<String>,
+    pub latent_channels: usize,
+    pub max_sources: usize,
+    pub mac_only: bool,
+}
+
+impl ExportedRefModExtractorEntry {
+    pub fn from_descriptor(d: &crate::refmod::RefModExtractorDescriptor) -> Self {
+        Self {
+            id: d.id.to_string(),
+            family: d.family.to_string(),
+            backend: d.backend.to_string(),
+            modes: d.modes.iter().map(|m| m.as_str().to_string()).collect(),
+            latent_channels: d.latent_channels,
+            max_sources: d.max_sources,
+            mac_only: d.mac_only,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportedVoiceEmbedderEntry {
     pub id: String,
@@ -2738,6 +2781,7 @@ pub fn conditioning_name(kind: ConditioningKind) -> &'static str {
         ConditioningKind::ControlClip => "controlClip",
         ConditioningKind::VideoSync => "videoSync",
         ConditioningKind::ConversationHistory => "conversationHistory",
+        ConditioningKind::RefModLatent => "refModLatent",
     }
 }
 
@@ -2983,6 +3027,7 @@ mod tests {
             captioners: BTreeMap::new(),
             transcribers: BTreeMap::new(),
             embedders: ExportedEmbeddersV2::default(),
+            refmod_extractors: BTreeMap::new(),
             transforms: ExportedTransformsV2::default(),
             imported_models: Vec::new(),
             checkpoint_adapters: BTreeMap::new(),

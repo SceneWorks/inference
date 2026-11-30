@@ -192,7 +192,9 @@ impl GenerationRequest {
                 | Conditioning::VideoClip { .. }
                 | Conditioning::ControlClip { .. }
                 | Conditioning::VideoSync { .. }
-                | Conditioning::ConversationHistory { .. } => 0,
+                | Conditioning::ConversationHistory { .. }
+                // A RefMod is an already-encoded latent, not an image input to any encoder.
+                | Conditioning::RefModLatent { .. } => 0,
             };
             count.saturating_add(increment)
         })
@@ -526,6 +528,16 @@ impl GenerationRequest {
                 Conditioning::Mask { image: _ } => {}
                 Conditioning::VideoSync { frames: _ } => {}
                 Conditioning::ConversationHistory { turns: _ } => {}
+                Conditioning::RefModLatent { latent, strength } => {
+                    if !strength.is_finite() {
+                        return Some(("conditioning.ref_mod_latent.strength", *strength));
+                    }
+                    // `RefModLatentTensor::new` already refuses a non-finite value; re-checked
+                    // here so this floor stays the one place that owns conditioning floats.
+                    if let Some(&x) = latent.data().iter().find(|x| !x.is_finite()) {
+                        return Some(("conditioning.ref_mod_latent.latent", x));
+                    }
+                }
             }
         }
         None

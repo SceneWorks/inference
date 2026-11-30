@@ -82,6 +82,9 @@ mod ref2va_checkpoint;
 #[path = "ref2va_conditioning.rs"]
 mod ref2va_conditioning;
 
+#[path = "refmod_conditioning.rs"]
+mod refmod_conditioning;
+
 #[path = "turbo_lora.rs"]
 mod turbo_lora;
 

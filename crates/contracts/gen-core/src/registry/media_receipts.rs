@@ -2,6 +2,9 @@
 use super::*;
 use crate::caption::{CaptionOutput, CaptionRequest};
 use crate::media::{AudioTrack, Image};
+use crate::refmod::{
+    RefModArtifact, RefModExtractRequest, RefModExtractor, RefModExtractorDescriptor,
+};
 use crate::runtime::Progress;
 use crate::transform::{CompletedTransform, TransformRequest};
 use crate::{
@@ -62,6 +65,10 @@ scope_model!(load_audio_embedder,AudioEmbedder,AudioEmbedderDescriptor;
 );
 scope_model!(load_voice_embedder,VoiceEmbedder,VoiceEmbedderDescriptor;
     fn embed(audio: &AudioTrack) -> Result<VoiceEmbedding>;
+);
+scope_model!(load_refmod_extractor,RefModExtractor,RefModExtractorDescriptor;
+    fn validate(req: &RefModExtractRequest) -> Result<()>;
+    fn extract(req: &RefModExtractRequest, on_progress: &mut dyn FnMut(Progress)) -> Result<RefModArtifact>;
 );
 scope_model!(load_transcriber,Transcriber,TranscriberDescriptor;
     fn validate(req: &TranscribeRequest) -> Result<()>;

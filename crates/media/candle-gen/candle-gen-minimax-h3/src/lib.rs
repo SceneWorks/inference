@@ -148,6 +148,7 @@ pub mod nn;
 pub mod pipeline;
 pub mod quant;
 pub mod reference;
+pub mod refmod;
 pub mod rope;
 pub mod spatial_tiling;
 pub mod tensor;
@@ -310,6 +311,13 @@ pub fn register_providers(
         .register_route(image_model::route_image())
         // SW-7098: the MiniMax-H3-Image LoRA/LoKr trainer, at the generator's id.
         .register_trainer(training::TRAINER_REGISTRATION)
+        // SW-6056: the VAE-only RefMod extractor, beside the generator it feeds.
+        .register_refmod_extractor(REFMOD_EXTRACTOR_REGISTRATION)
+}
+
+candle_gen::gen_core::register_refmod_extractor! {
+    pub const REFMOD_EXTRACTOR_REGISTRATION =
+        refmod::refmod_extractor_descriptor => refmod::load_refmod_extractor
 }
 
 /// Register only weights-free memory-contract surfaces; safe on every build platform.
@@ -336,6 +344,11 @@ mod sw6979_route_conformance_tests {
     fn sw6979_route_records_pass_tier0_conformance() {
         let registry = super::provider_registry().unwrap();
         assert_eq!(registry.route_records().len(), 2);
+        let extractors: Vec<&str> = registry
+            .refmod_extractors()
+            .map(|r| (r.descriptor)().id)
+            .collect();
+        assert_eq!(extractors, vec![super::refmod::REFMOD_EXTRACTOR_ID]);
         assert!(
             registry.route_conformance_errors().is_empty(),
             "route conformance errors: {:?}",

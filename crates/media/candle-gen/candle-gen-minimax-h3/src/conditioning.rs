@@ -351,6 +351,55 @@ pub fn encode_reference_condition(
     vae.normalize(&fp16_round_trip(&sampled)?)
 }
 
+/// Every **RefMod** block's condition rows and latent geometry, in request order (SW-6056).
+///
+/// A RefMod is a stored, already-normalized H3 video-VAE latent, so it skips the encode, posterior
+/// sample and fp16 round-trip [`encode_reference_condition`] performs and enters exactly where that
+/// function's output does: cast to the model `dtype` (what `vae.normalize` hands an encoded
+/// reference), noise-augmented to [`KEYFRAME_NOISE_AUG_T`] and patchified by
+/// [`keyframe_condition_rows`]. Its geometry comes from the stored latent — one image slot for
+/// `T == 1`, a video run on the temporal grid otherwise — with no audio rows.
+///
+/// `first_index` continues the native references' seeded-noise index so each block draws its own
+/// augmentation stream, exactly as one more reference would. The strength blend
+/// ([`gen_core_h3::h3_reference::RefModReference::effective_latent`]) is applied on the host
+/// before the latent reaches `device`.
+pub fn refmod_condition_rows(
+    refmods: &[gen_core_h3::h3_reference::RefModReference],
+    patch: [usize; 3],
+    dtype: DType,
+    noise: &KeyframeNoise,
+    first_index: usize,
+    device: &Device,
+) -> Result<(
+    Vec<Tensor>,
+    Vec<crate::dit::positions::ReferenceLatentGeometry>,
+)> {
+    let mut rows = Vec::with_capacity(refmods.len());
+    let mut geometries = Vec::with_capacity(refmods.len());
+    for (j, r) in refmods.iter().enumerate() {
+        let latent = r.effective_latent()?;
+        let [c, t, h, w] = latent.shape();
+        let condition =
+            Tensor::from_slice(latent.data(), (1, c, t, h, w), device)?.to_dtype(dtype)?;
+        rows.push(keyframe_condition_rows(
+            &condition,
+            patch,
+            noise,
+            first_index + j,
+            device,
+        )?);
+        geometries.push(crate::dit::positions::ReferenceLatentGeometry {
+            kind: r.kind(),
+            num_latent_frames: t,
+            latent_height: h,
+            latent_width: w,
+            num_audio_latents: 0,
+        });
+    }
+    Ok((rows, geometries))
+}
+
 /// Snap a reference clip's frame count **down** to the `17n + 5` lattice the video VAE encodes
 /// without padding.
 ///

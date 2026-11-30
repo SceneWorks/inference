@@ -3534,3 +3534,54 @@ fn schedule_shift_requires_positive_native_float() {
     };
     assert!(caps().validate_request("m", &request).is_ok());
 }
+
+/// SW-6056: a RefMod latent is default-denied on every route that does not advertise
+/// `ConditioningKind::RefModLatent`, accepted where it is, and its strength joins the shared
+/// finiteness floor.
+#[test]
+fn refmod_latent_is_default_denied_and_strength_is_floored() {
+    use crate::refmod::{RefModLatentTensor, RefModSourceDtype};
+    let latent =
+        RefModLatentTensor::new([24, 1, 2, 2], vec![0.5; 96], RefModSourceDtype::F16).unwrap();
+    let req = |strength: f32| GenerationRequest {
+        prompt: "p".into(),
+        width: 64,
+        height: 64,
+        conditioning: vec![Conditioning::RefModLatent {
+            latent: latent.clone(),
+            strength,
+        }],
+        ..Default::default()
+    };
+    assert_eq!(
+        req(1.0).conditioning[0].kind(),
+        ConditioningKind::RefModLatent
+    );
+    assert_eq!(req(1.0).image_reference_count(), 0);
+    let plain = Capabilities {
+        conditioning: vec![ConditioningKind::Reference, ConditioningKind::Keyframe],
+        max_count: 1,
+        max_size: 4096,
+        ..Default::default()
+    };
+    assert!(matches!(
+        plain.validate_request("plain", &req(1.0)),
+        Err(Error::Unsupported(_))
+    ));
+    let h3 = Capabilities {
+        conditioning: vec![ConditioningKind::RefModLatent],
+        max_count: 1,
+        max_size: 4096,
+        ..Default::default()
+    };
+    assert!(h3.validate_request("h3", &req(1.0)).is_ok());
+    let e = h3
+        .validate_request("h3", &req(f32::NAN))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("conditioning.ref_mod_latent.strength"), "{e}");
+    assert_eq!(
+        crate::export::conditioning_name(ConditioningKind::RefModLatent),
+        "refModLatent"
+    );
+}

@@ -614,6 +614,8 @@ pub fn host_peak_bytes(
         Path::to_path_buf,
     );
     let (_, te_prepare, _) = runtime_payloads(&te, true)?;
+    // A non-zero-strength RefMod (SW-6056) also selects the reference DiT, exactly as the engine's
+    // task resolution does.
     let reference = req.conditioning.iter().any(|c| {
         matches!(
             c,
@@ -622,7 +624,8 @@ pub fn host_peak_bytes(
                 | candle_gen::gen_core::Conditioning::ReferenceVideo { .. }
                 | candle_gen::gen_core::Conditioning::ReferenceAudio { .. }
         )
-    });
+    }) || gen_core_h3::h3_refmod::request_refmod_entries(req.conditioning)
+        .any(|(_, strength)| strength > 0.0);
     let dit = if reference {
         &paths.reference_dit_dir
     } else {

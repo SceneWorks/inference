@@ -27,15 +27,19 @@ pub fn request_rows(
     evaluations: usize,
 ) -> Result<NativeRows> {
     validate_request_geometry(req.width, req.height, u64::from(req.frames), req.count)?;
-    let references = req.conditioning.iter().any(|c| {
-        matches!(
-            c,
-            gen_core::Conditioning::Reference { .. }
-                | gen_core::Conditioning::MultiReference { .. }
-                | gen_core::Conditioning::ReferenceVideo { .. }
-                | gen_core::Conditioning::ReferenceAudio { .. }
-        )
-    });
+    // A non-zero-strength RefMod is a reference too (SW-6056); the shared resolver also refuses
+    // RefMods beside keyframes and drops zero-strength blocks, exactly as the engines do.
+    let refmods = crate::h3_refmod::request_refmods(req.conditioning)?;
+    let references = !refmods.is_empty()
+        || req.conditioning.iter().any(|c| {
+            matches!(
+                c,
+                gen_core::Conditioning::Reference { .. }
+                    | gen_core::Conditioning::MultiReference { .. }
+                    | gen_core::Conditioning::ReferenceVideo { .. }
+                    | gen_core::Conditioning::ReferenceAudio { .. }
+            )
+        });
     let keyframes = req
         .conditioning
         .iter()

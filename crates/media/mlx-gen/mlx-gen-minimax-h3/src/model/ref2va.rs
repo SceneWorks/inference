@@ -31,6 +31,13 @@ impl MiniMaxH3 {
         use crate::pipeline::{prepend_condition_audio_rows, ref2va_layout_with_audio_channels};
 
         let patch = self.task_dit_config(task)?.patch_size;
+        // SW-6056: every RefMod must patch cleanly at this checkpoint's patch, refused before any
+        // weight is read rather than as a reshape error inside the packer.
+        gen_core_h3::h3_refmod::check_refmod_patch(
+            references.refmods(),
+            patch[1] as usize,
+            patch[2] as usize,
+        )?;
 
         // --- 0. normalize every reference onto the model's own rates and resolutions ------------
         // References do NOT bind the canvas: the geometry was already resolved (16:9 by default)
@@ -85,9 +92,18 @@ impl MiniMaxH3 {
         }
 
         // --- 1. the conditioner: vision tower over the visual references, then the 66.7 GB LM ---
+        //
+        // RefMods are latent-only and never reach the conditioner (SW-6056), so a request whose
+        // only references are RefMods presents its prompt as **plain text** — no vision block,
+        // exactly the t2va encode upstream's RefMod workflow conditions on.
         on_progress(Progress::Loading(mlx_gen::gen_core::LoadPhase::TextEncoder));
-        let (context, text_tags) =
-            self.encode_prompt_ref2va(&req.prompt, &normalized, window, &req.cancel, on_progress)?;
+        let (context, text_tags) = if normalized.is_empty() {
+            let context = self.encode_prompt(&req.prompt, window, &req.cancel, on_progress)?;
+            let tags = vec![crate::denoise::TEXT_TAG; context.shape()[1] as usize];
+            (context, tags)
+        } else {
+            self.encode_prompt_ref2va(&req.prompt, &normalized, window, &req.cancel, on_progress)?
+        };
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
@@ -98,7 +114,9 @@ impl MiniMaxH3 {
         let mut audio_rows_per_ref: Vec<mlx_rs::Array> = Vec::new();
         let mut geometries: Vec<ReferenceLatentGeometry> = Vec::new();
         let mut reference_audio_channels = Vec::new();
-        {
+        // The VAEs are mapped only when a native reference needs encoding: RefMods are stored
+        // latents and are never re-encoded from pixels.
+        if !normalized.is_empty() {
             let vae = MiniMaxH3VideoVae::load(&self.root, self.dtype)?;
             let audio_enc = self.load_audio_encoder()?;
             for (i, r) in normalized.iter().enumerate() {
@@ -180,6 +198,25 @@ impl MiniMaxH3 {
                 mlx_gen::exec_policy::materialize_all(forced)?;
             }
             release((vae, audio_enc));
+        }
+        // --- 2b. RefMods: the stored latent at its request strength, through the SAME noise
+        //         augmentation and patchify an encoded reference takes, packed after every native
+        //         reference. Its seeded noise index continues the native count, so each block draws
+        //         its own stream exactly as one more reference would.
+        {
+            let (refmod_rows, refmod_geometries) = crate::conditioning::refmod_condition_rows(
+                references.refmods(),
+                patch,
+                self.dtype,
+                &KeyframeNoise::Seeded,
+                normalized.len(),
+            )?;
+            if !refmod_rows.is_empty() {
+                mlx_gen::exec_policy::materialize_all(refmod_rows.iter())?;
+            }
+            reference_audio_channels.extend(std::iter::repeat_n(0, refmod_geometries.len()));
+            geometries.extend(refmod_geometries);
+            condition_rows.extend(refmod_rows);
         }
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);

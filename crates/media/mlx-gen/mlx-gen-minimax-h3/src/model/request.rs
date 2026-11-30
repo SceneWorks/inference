@@ -273,16 +273,20 @@ pub(crate) fn request_references(req: &GenerationRequest) -> Result<Option<Ref2V
                     audio: audio.clone(),
                 }));
             }
-            // Keyframes belong to `fl2va` and are resolved by `keyframe_anchors`; everything else
-            // is refused upstream by `Capabilities::accepts`, which default-denies any kind this
-            // descriptor does not advertise.
+            // RefMods are collected below by the shared resolver; keyframes belong to `fl2va` and
+            // are resolved by `keyframe_anchors`; everything else is refused upstream by
+            // `Capabilities::accepts`, which default-denies any kind this descriptor does not
+            // advertise.
             _ => {}
         }
     }
-    if refs.is_empty() {
+    // SW-6056: the request's effective RefMods (zero strength dropped, keyframes refused), packed
+    // after every native reference. A RefMod-only request is still `ref2va`.
+    let refmods = gen_core_h3::h3_refmod::request_refmods(&req.conditioning)?;
+    if refs.is_empty() && refmods.is_empty() {
         return Ok(None);
     }
-    Ok(Some(Ref2VaReferences::new(refs)?))
+    Ok(Some(Ref2VaReferences::with_refmods(refs, refmods)?))
 }
 
 /// Resolve the request's geometry: the canvas, and the frame count from `frames` (exact) or

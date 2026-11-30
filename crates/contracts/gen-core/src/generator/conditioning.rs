@@ -296,6 +296,24 @@ pub enum Conditioning {
     /// rejects a conversation on a non-advertising model as the typed [`Error::Unsupported`] (F-008)
     /// and an empty `turns` as [`Error::Msg`].
     ConversationHistory { turns: Vec<ConversationTurn> },
+    /// A stored **MiniMax-H3 RefMod** (SW-6056): a normalized H3 video-VAE latent
+    /// ([`RefModLatentTensor`](crate::refmod::RefModLatentTensor), `[24, T, H, W]`) conditioning the
+    /// render as **latent-only** reference rows.
+    ///
+    /// A distinct variant, not an overload of [`Conditioning::Reference`]: a native reference is
+    /// pixels the engine encodes twice — through the video VAE *and* the vision-language prompt
+    /// tower — while a RefMod is an already-encoded latent that reaches only the VAE-row path. It is
+    /// never re-encoded from pixels, never decoded back to media and never presented to the text
+    /// encoder. Its rows are packed after every native reference, in request order.
+    ///
+    /// `strength` is in `0..=1`: `1` applies the stored latent unchanged, `0` removes the block
+    /// (no tokens), and a value between blends it toward a blurred copy of itself (upstream
+    /// `H3RefMod.ref_block`). Default-deny through [`ConditioningKind::RefModLatent`]: only routes
+    /// that advertise it accept one.
+    RefModLatent {
+        latent: crate::refmod::RefModLatentTensor,
+        strength: f32,
+    },
 }
 
 impl Conditioning {
@@ -320,6 +338,7 @@ impl Conditioning {
             Conditioning::ControlClip { .. } => ConditioningKind::ControlClip,
             Conditioning::VideoSync { .. } => ConditioningKind::VideoSync,
             Conditioning::ConversationHistory { .. } => ConditioningKind::ConversationHistory,
+            Conditioning::RefModLatent { .. } => ConditioningKind::RefModLatent,
         }
     }
 }
@@ -391,4 +410,8 @@ pub enum ConditioningKind {
     VideoSync,
     /// multi-turn conversation history ([`Conditioning::ConversationHistory`]).
     ConversationHistory,
+    /// A stored MiniMax-H3 RefMod latent ([`Conditioning::RefModLatent`], SW-6056; wire name
+    /// `refModLatent`). Distinct from [`Reference`](Self::Reference) so every route that predates
+    /// RefMods refuses one as a typed [`Error::Unsupported`] rather than misreading a latent.
+    RefModLatent,
 }

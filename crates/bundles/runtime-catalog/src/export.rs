@@ -12,8 +12,8 @@ use gen_core::export::{
     ExportedBespokeSurfaceV2, ExportedCapabilitiesV2, ExportedCaptionerEntry,
     ExportedCheckpointAdapterEntry, ExportedEmbeddersV2, ExportedFeatureApplicabilityV2,
     ExportedFeatureRouteV2, ExportedImageEmbedderEntry, ExportedImportedModelEntry,
-    ExportedLlmEntry, ExportedRouteV2, ExportedTextEmbedderEntry, ExportedTrainerEntry,
-    ExportedTranscriberEntry, ExportedTransformEntry, ExportedTransformsV2,
+    ExportedLlmEntry, ExportedRefModExtractorEntry, ExportedRouteV2, ExportedTextEmbedderEntry,
+    ExportedTrainerEntry, ExportedTranscriberEntry, ExportedTransformEntry, ExportedTransformsV2,
     ExportedVoiceEmbedderEntry, CAPABILITIES_EXPORT_SCHEMA_VERSION,
 };
 use gen_core::{FeatureRegistry, FeatureRouteStructure, ProviderRegistry, Quant};
@@ -140,6 +140,15 @@ pub fn assemble_capabilities_export(
         }
     }
 
+    let mut refmod_extractors = BTreeMap::new();
+    for reg in catalog.media().refmod_extractors() {
+        let descriptor = (reg.descriptor)();
+        refmod_extractors.insert(
+            descriptor.id.to_string(),
+            ExportedRefModExtractorEntry::from_descriptor(&descriptor),
+        );
+    }
+
     let mut transforms = ExportedTransformsV2::default();
     for reg in catalog.media().transforms() {
         let descriptor = (reg.descriptor)();
@@ -232,6 +241,7 @@ pub fn assemble_capabilities_export(
         captioners,
         transcribers,
         embedders,
+        refmod_extractors,
         transforms,
         imported_models,
         checkpoint_adapters,

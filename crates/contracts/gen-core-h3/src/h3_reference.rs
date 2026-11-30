@@ -720,15 +720,55 @@ impl Ref2VaReference {
     }
 }
 
-/// A **validated**, ordered `ref2va` reference list.
+/// One stored **RefMod** a `ref2va` request carries (SW-6056): a normalized H3 video-VAE latent and
+/// its request strength.
 ///
-/// The only constructor is [`Ref2VaReferences::new`], so a value of this type has already passed
-/// every cap and every structural rule. That is deliberate: it makes "the caps were checked" a
-/// property of the type rather than a discipline every call site has to remember, and it is why the
-/// engine boundary cannot be bypassed by a caller that assembles rows directly.
+/// Unlike every [`Ref2VaReference`] it is **latent-only**: it never reaches the vision tower or the
+/// `<Picture i>` presentation, is never re-encoded from pixels, and occupies no per-modality cap
+/// slot. Its rows are packed **after** every native reference, in request order — upstream appends
+/// RefMod blocks to `minimax_refs` after the native ones (`nodes:921-932`).
+#[derive(Debug, Clone)]
+pub struct RefModReference {
+    /// The stored latent, `[24, T, H, W]`.
+    pub latent: gen_core::refmod::RefModLatentTensor,
+    /// Request strength in `(0, 1]` — a zero-strength block never reaches this type.
+    pub strength: f32,
+}
+
+impl RefModReference {
+    /// The latent this block actually contributes: the stored one at strength 1, otherwise blended
+    /// toward its blur ([`gen_core::refmod::apply_strength`]).
+    pub fn effective_latent(&self) -> Result<gen_core::refmod::RefModLatentTensor> {
+        gen_core::refmod::apply_strength(&self.latent, self.strength)?.ok_or_else(|| {
+            Error::Msg("minimax-h3 ref2va: a zero-strength RefMod reached the packer".into())
+        })
+    }
+
+    /// The rotary slot kind: an image slot for `T == 1`, a video run on the temporal grid otherwise.
+    pub fn kind(&self) -> ReferenceKind {
+        match self.latent.kind() {
+            gen_core::refmod::RefModLatentKind::Image => ReferenceKind::Image,
+            gen_core::refmod::RefModLatentKind::Video => ReferenceKind::Video,
+        }
+    }
+
+    /// Tokens injected: `T · (H/2) · (W/2)`.
+    pub fn token_count(&self) -> usize {
+        self.latent.token_count()
+    }
+}
+
+/// A **validated**, ordered `ref2va` reference list: the native references, then the RefMods.
+///
+/// The only constructors are [`Ref2VaReferences::new`] and [`Ref2VaReferences::with_refmods`], so a
+/// value of this type has already passed every cap and every structural rule. That is deliberate:
+/// it makes "the caps were checked" a property of the type rather than a discipline every call site
+/// has to remember, and it is why the engine boundary cannot be bypassed by a caller that assembles
+/// rows directly.
 #[derive(Debug, Clone)]
 pub struct Ref2VaReferences {
     references: Vec<Ref2VaReference>,
+    refmods: Vec<RefModReference>,
 }
 
 impl Ref2VaReferences {
@@ -830,12 +870,72 @@ impl Ref2VaReferences {
     ///    image and a non-finite or non-positive frame rate are all refused rather than
     ///    propagated into a shape error 50 layers deep.
     pub fn new(references: Vec<Ref2VaReference>) -> Result<Self> {
+        Self::with_refmods(references, Vec::new())
+    }
+
+    /// [`Self::new`] plus RefMod blocks (SW-6056). The native list may be **empty** when at least one
+    /// RefMod is present — a RefMod-only request is still `ref2va`. Every native rule applies to the
+    /// native references unchanged; the RefMods are checked by [`Self::validate_refmods`].
+    pub fn with_refmods(
+        references: Vec<Ref2VaReference>,
+        refmods: Vec<RefModReference>,
+    ) -> Result<Self> {
         let views: Vec<Ref2VaReferenceRef<'_>> = references
             .iter()
             .map(Ref2VaReference::as_ref_view)
             .collect();
-        Self::validate_borrowed(&views)?;
-        Ok(Self { references })
+        let strengths: Vec<f32> = refmods.iter().map(|r| r.strength).collect();
+        Self::validate_borrowed_with_refmods(&views, &strengths)?;
+        Ok(Self {
+            references,
+            refmods,
+        })
+    }
+
+    /// The RefMod rules: at most [`gen_core::refmod::REFMOD_MAX_BLOCKS_PER_REQUEST`] blocks, each with
+    /// a strength in `(0, 1]` (a zero-strength block is dropped before it gets here).
+    pub fn validate_refmods(strengths: &[f32]) -> Result<()> {
+        if strengths.len() > gen_core::refmod::REFMOD_MAX_BLOCKS_PER_REQUEST {
+            return Err(Error::Msg(format!(
+                "minimax-h3 ref2va: at most {} RefMods per request, got {}",
+                gen_core::refmod::REFMOD_MAX_BLOCKS_PER_REQUEST,
+                strengths.len()
+            )));
+        }
+        for &s in strengths {
+            gen_core::refmod::validate_strength(s)?;
+            if s == 0.0 {
+                return Err(Error::Msg(
+                    "minimax-h3 ref2va: a zero-strength RefMod contributes nothing and must be \
+                     dropped before the reference list is built"
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::validate_borrowed`] for a request that may also carry RefMods (their strengths).
+    pub fn validate_borrowed_with_refmods(
+        references: &[Ref2VaReferenceRef<'_>],
+        refmod_strengths: &[f32],
+    ) -> Result<()> {
+        Self::validate_refmods(refmod_strengths)?;
+        if references.is_empty() && !refmod_strengths.is_empty() {
+            return Ok(());
+        }
+        Self::validate_borrowed(references).map_err(|e| {
+            // The audio-is-never-alone rule still binds with RefMods present: a RefMod never reaches
+            // the conditioner, so it cannot carry the vision block an audio label is presented with.
+            if refmod_strengths.is_empty() {
+                e
+            } else {
+                Error::Msg(format!(
+                    "{e} (RefMods do not count here: they are latent-only and never reach the \
+                     conditioner — add an image or video reference, or remove the audio reference)"
+                ))
+            }
+        })
     }
 
     fn check_image(index: usize, image: &Image) -> Result<()> {
@@ -886,9 +986,14 @@ impl Ref2VaReferences {
         Ok(())
     }
 
-    /// The references, in packed order.
+    /// The **native** references, in packed order (the RefMods follow them; see [`Self::refmods`]).
     pub fn as_slice(&self) -> &[Ref2VaReference] {
         &self.references
+    }
+
+    /// The RefMod blocks, in request order — packed after every native reference.
+    pub fn refmods(&self) -> &[RefModReference] {
+        &self.refmods
     }
 
     /// How many references of every kind, for the presentation's per-modality numbering.
@@ -916,13 +1021,13 @@ impl Ref2VaReferences {
         self.references.iter().filter(|r| r.has_audio()).count()
     }
 
-    /// Total references.
+    /// Native references (excluding RefMods; see [`Self::refmods`]).
     pub fn len(&self) -> usize {
         self.references.len()
     }
 
-    /// Whether the list is empty. Never true for a constructed value — [`Self::new`] refuses an
-    /// empty list — but required by the lint that pairs it with [`Self::len`].
+    /// Whether there is no **native** reference — true exactly for a RefMod-only request, which
+    /// presents its prompt as plain text because nothing reaches the vision tower.
     pub fn is_empty(&self) -> bool {
         self.references.is_empty()
     }

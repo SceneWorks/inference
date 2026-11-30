@@ -698,6 +698,8 @@ impl H3RenderPlan {
                         audio: audio.as_ref(),
                     });
                 }
+                // Resolved below by the shared `request_refmods`, which also refuses keyframes.
+                Conditioning::RefModLatent { .. } => {}
                 _ => {
                     return Err(Error::Unsupported(
                         "minimax_h3: unsupported conditioning kind on video route".into(),
@@ -705,20 +707,26 @@ impl H3RenderPlan {
                 }
             }
         }
+        let refmods = crate::h3_refmod::request_refmods(&req.conditioning)?;
         if !keyframes.is_empty() && !refs.is_empty() {
             return Err(Error::Msg(
                 "minimax_h3: cannot mix keyframes (fl2va) and unpositioned references (ref2va)"
                     .into(),
             ));
         }
-        if !refs.is_empty() {
-            Ref2VaReferences::validate_borrowed(&refs)?;
+        if !refs.is_empty() || !refmods.is_empty() {
+            let strengths: Vec<f32> = refmods.iter().map(|r| r.strength).collect();
+            Ref2VaReferences::validate_borrowed_with_refmods(&refs, &strengths)?;
         }
         validate_reference_image_short_edge("minimax_h3", req)?;
 
         let (route, condition_video_tokens, condition_audio_rows, reference_count) =
-            if !refs.is_empty() {
-                let mut ref_video_tokens = 0usize;
+            if !refs.is_empty() || !refmods.is_empty() {
+                // RefMods (SW-6056) are priced exactly like encoded references: their stored latent
+                // is `T · (H/2) · (W/2)` condition tokens, with no VAE encode and no vision tokens.
+                let mut ref_video_tokens = refmods
+                    .iter()
+                    .fold(0usize, |n, r| n.saturating_add(r.token_count()));
                 let mut ref_audio_rows = 0usize;
                 for item in &refs {
                     match item {
@@ -779,7 +787,7 @@ impl H3RenderPlan {
                     H3RouteKind::Ref2va,
                     ref_video_tokens,
                     ref_audio_rows,
-                    refs.len(),
+                    refs.len() + refmods.len(),
                 )
             } else if !keyframes.is_empty() {
                 let grid_w = (width / SPATIAL_STRIDE) as usize;
@@ -2055,5 +2063,119 @@ mod tests {
             H3EnvelopeSpec::m5_24gib(),
         )
         .is_err());
+    }
+
+    /// SW-6056: a RefMod is priced with the ordinary references at its stored `T · (H/2) · (W/2)`
+    /// tokens, selects the ref2va route on its own, drops at strength 0 and is refused beside
+    /// keyframes — the same rules the engines apply, from the same shared resolver.
+    #[test]
+    fn refmods_are_priced_as_reference_tokens_and_select_ref2va() {
+        use gen_core::refmod::{RefModLatentTensor, RefModSourceDtype};
+        let refmod = |strength: f32| Conditioning::RefModLatent {
+            latent: RefModLatentTensor::new(
+                [24, 8, 64, 64],
+                vec![0.0; 24 * 8 * 64 * 64],
+                RefModSourceDtype::F16,
+            )
+            .unwrap(),
+            strength,
+        };
+        let request = |conditioning: Vec<Conditioning>| GenerationRequest {
+            prompt: "a portrait".into(),
+            width: H3_CANVAS_DEFAULT_WIDTH,
+            height: H3_CANVAS_DEFAULT_HEIGHT,
+            frames: Some(124),
+            conditioning,
+            ..Default::default()
+        };
+        let plan = |req: &GenerationRequest| {
+            H3RenderPlan::from_video_generation_request(
+                req,
+                H3BudgetDomainKey::UnifiedMemory,
+                H3EnvelopeSpec::m5_24gib(),
+            )
+        };
+
+        let only = plan(&request(vec![refmod(1.0)])).unwrap();
+        assert_eq!(only.route, H3RouteKind::Ref2va);
+        assert_eq!(only.condition_video_tokens, 8 * 32 * 32);
+        assert_eq!(only.reference_count, 1);
+
+        let image = gen_core::Image {
+            width: 512,
+            height: 512,
+            pixels: Vec::new(),
+        };
+        let native = plan(&request(vec![Conditioning::Reference {
+            image: image.clone(),
+            strength: None,
+        }]))
+        .unwrap();
+        let mixed = plan(&request(vec![
+            refmod(0.5),
+            Conditioning::Reference {
+                image,
+                strength: None,
+            },
+        ]))
+        .unwrap();
+        assert_eq!(
+            mixed.condition_video_tokens,
+            native.condition_video_tokens + 8 * 32 * 32
+        );
+        assert_eq!(mixed.reference_count, 2);
+
+        let dropped = plan(&request(vec![refmod(0.0)])).unwrap();
+        assert_eq!(
+            dropped.route,
+            H3RouteKind::T2va,
+            "strength 0 removes the block"
+        );
+        assert_eq!(dropped.condition_video_tokens, 0);
+
+        let keyframe = Conditioning::Keyframe {
+            image: gen_core::Image {
+                width: 1344,
+                height: 768,
+                pixels: Vec::new(),
+            },
+            frame_idx: 0,
+            strength: 1.0,
+        };
+        let e = plan(&request(vec![keyframe, refmod(1.0)])).unwrap_err();
+        assert!(matches!(e, Error::Unsupported(_)), "{e}");
+        let audio = Conditioning::ReferenceAudio {
+            audio: gen_core::AudioTrack {
+                sample_rate: 32_000,
+                channels: 1,
+                samples: vec![0.0; 64],
+                stems: Vec::new(),
+            },
+            strength: None,
+        };
+        let e = plan(&request(vec![audio, refmod(1.0)]))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("RefMods do not count"), "{e}");
+        assert!(plan(&request(vec![refmod(1.5)])).is_err());
+
+        // The packed-row and workspace pricers agree: the RefMod is one trailing latent-only span
+        // in the row envelope, and it adds no VAE-encode workspace.
+        let with = request(vec![refmod(1.0)]);
+        let (_, spans) = crate::veda::workspace::h3_visual_grids((&with).into()).unwrap();
+        assert_eq!(spans, vec![[8, 32, 32]]);
+        let rows = crate::h3_memory::request_rows((&with).into(), 8).unwrap();
+        assert_eq!(rows.task, NativeTaskSelection::Reference);
+        let without = request(Vec::new());
+        let base = crate::h3_memory::request_rows((&without).into(), 8).unwrap();
+        assert_eq!(rows.packed, base.packed + 8 * 32 * 32);
+        let facts = crate::h3_conditioning_memory::H3ConditioningMemoryFacts::default();
+        let ws = |r: &GenerationRequest| {
+            crate::h3_conditioning_memory::workspace(&r.into(), &facts).unwrap()
+        };
+        assert_eq!(
+            ws(&with).conditioning_bytes,
+            ws(&without).conditioning_bytes
+        );
     }
 }

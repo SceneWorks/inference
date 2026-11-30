@@ -788,7 +788,25 @@ fn layout_envelope_with_patch(req: Request<'_>, patch: [usize; 3]) -> Result<Lay
             Conditioning::ReferenceAudio { audio, .. } => {
                 globals = globals.saturating_add(audio_rows(audio)?)
             }
+            // RefMods (SW-6056) are priced after the loop: the engines pack them after every
+            // native reference, and they carry no vision or text tokens.
+            Conditioning::RefModLatent { .. } => {}
             _ => return Err(bad("unsupported H3 conditioning carrier")),
+        }
+    }
+    // Each effective RefMod is one latent-only span at its stored geometry, in DiT patch units,
+    // packed after the native references (which is also what `h3_conditioning_memory` relies on to
+    // exclude them from VAE-encode pricing).
+    for (latent, strength) in crate::h3_refmod::request_refmod_entries(req.conditioning) {
+        if strength > 0.0 {
+            spans.insert(
+                spans.len() - 1,
+                [
+                    latent.frames(),
+                    latent.height().div_ceil(patch[1]),
+                    latent.width().div_ceil(patch[2]),
+                ],
+            );
         }
     }
     let volume = |g: &[usize; 3]| {

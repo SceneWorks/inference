@@ -434,9 +434,15 @@ pub fn workspace_with_patch(
 ) -> Result<H3ConditioningWorkspace> {
     f.validate()?;
     let (target, refs) = h3_visual_grids_with_patch(*req, patch)?;
+    // RefMod spans (SW-6056) are the trailing grids and are stored latents: no VAE encode, so they
+    // add no encode workspace here (their rows are priced with the packed sequence).
+    let refmod_spans = crate::h3_refmod::request_refmod_entries(req.conditioning)
+        .filter(|(_, strength)| *strength > 0.0)
+        .count();
+    let encoded = refs.len().saturating_sub(refmod_spans);
     let mut transient = 0;
     let mut retained = 0;
-    for grid in refs {
+    for grid in refs.into_iter().take(encoded) {
         let frames = if grid[0] == 1 {
             1
         } else {
