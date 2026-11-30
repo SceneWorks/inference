@@ -12,9 +12,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    Error, EstimateSource, FeatureClass, MemoryBudget, MemoryGeometry, MemoryPhase,
-    MemoryRequestScope, MemoryRunOutcome, MemoryStrategy, RenderPlan, RenderRun,
-    ResolvedLowResStartPlan, Result,
+    Error, EstimateSource, FeatureClass, MemoryBudget, MemoryDecodePolicyQuery, MemoryGeometry,
+    MemoryPhase, MemoryProviderContract, MemoryRequestScope, MemoryRunOutcome, MemoryStrategy,
+    MemoryStrategyParameters, RenderPlan, RenderRun, ResolvedLowResStartPlan, Result,
 };
 
 // -------------------------------------------------------------------------------------------------
@@ -736,6 +736,273 @@ pub fn select_equivalent_only_admission(
             forbidden_candidates_skipped: forbidden_skipped,
         },
     )
+}
+
+/// One R2 bounded-decode candidate evaluated against `FeatureClass::Equivalent`, [`TilingLaw`],
+/// and [`MemoryDecodeGeometryPolicy`] (`MEM-4` / `DEC-8`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EquivalentR2Candidate {
+    pub id: String,
+    pub feature_class: FeatureClass,
+    pub tile_edge: u32,
+    pub overlap: u32,
+    /// Must remain `false`: R2 admission never downgrades or switches quantization tiers.
+    pub changes_quantization_tier: bool,
+    /// Must remain `false`: R2 admission never injects `low_res_start`, chained passes, or recipes.
+    pub alters_recipe_trajectory: bool,
+    /// Predicted/calibrated incremental decode peak in bytes if this tile candidate is selected.
+    pub incremental_peak_bytes: u64,
+}
+
+impl EquivalentR2Candidate {
+    /// Construct a standard [`FeatureClass::Equivalent`] R2 tiled-decode candidate.
+    pub fn equivalent(
+        id: impl Into<String>,
+        tile_edge: u32,
+        overlap: u32,
+        incremental_peak_bytes: u64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            feature_class: FeatureClass::Equivalent,
+            tile_edge,
+            overlap,
+            changes_quantization_tier: false,
+            alters_recipe_trajectory: false,
+            incremental_peak_bytes,
+        }
+    }
+}
+
+/// Typed refusal reason returned when R2 decode qualification or admission fails closed (`MEM-4`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum R2AdmissionRefusal {
+    /// Candidate is non-`Equivalent` (`Recipe` or `Diagnostic`), mutates quant tier, or alters trajectory.
+    ForbiddenNonEquivalentFeature {
+        candidate_id: String,
+        feature_class: FeatureClass,
+        changes_quantization_tier: bool,
+        alters_recipe_trajectory: bool,
+    },
+    /// Codec declares `SinglePassOnly` or disables spatial R2 tiling.
+    UnsupportedSinglePassCodec {
+        codec_family: &'static str,
+        quality_class: crate::latent_codec::TilingQualityClass,
+        spatial_supported: bool,
+    },
+    /// Candidate geometry violates `TilingLaw` bounds (`min_tile_px..=max_tile_px`, `tile_step_px`, overlap floor).
+    TilingLawViolation {
+        candidate_id: String,
+        reason: String,
+    },
+    /// Candidate coordinate was refused or unmeasured in `MemoryDecodeGeometryPolicy`.
+    GeometryPolicyRefused {
+        candidate_id: String,
+        reason: String,
+    },
+    /// Qualified `FeatureClass::Equivalent` candidates exist, or all candidates were refused/insufficient,
+    /// leaving no admitted candidate that fits `budget`.
+    InsufficientEquivalentBudget {
+        effective_budget_bytes: u64,
+        lowest_qualified_peak_bytes: Option<u64>,
+        skipped_reasons: Vec<String>,
+    },
+}
+
+impl std::fmt::Display for R2AdmissionRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ForbiddenNonEquivalentFeature {
+                candidate_id,
+                feature_class,
+                changes_quantization_tier,
+                alters_recipe_trajectory,
+            } => write!(
+                f,
+                "R2 admission candidate '{candidate_id}' violates MEM-4/DEC-8 (class={}, \
+                 changes_quantization_tier={changes_quantization_tier}, \
+                 alters_recipe_trajectory={alters_recipe_trajectory})",
+                feature_class.as_str()
+            ),
+            Self::UnsupportedSinglePassCodec {
+                codec_family,
+                quality_class,
+                spatial_supported,
+            } => write!(
+                f,
+                "codec '{codec_family}' does not admit R2 tiled decode \
+                 (quality_class={}, spatial_supported={spatial_supported})",
+                quality_class.as_key()
+            ),
+            Self::TilingLawViolation {
+                candidate_id,
+                reason,
+            } => write!(
+                f,
+                "R2 candidate '{candidate_id}' rejected by TilingLaw: {reason}"
+            ),
+            Self::GeometryPolicyRefused {
+                candidate_id,
+                reason,
+            } => write!(
+                f,
+                "R2 candidate '{candidate_id}' rejected by decode_quality policy: {reason}"
+            ),
+            Self::InsufficientEquivalentBudget {
+                effective_budget_bytes,
+                lowest_qualified_peak_bytes,
+                skipped_reasons,
+            } => write!(
+                f,
+                "no qualified FeatureClass::Equivalent R2 decode candidate fits budget \
+                 {effective_budget_bytes} B (lowest_qualified_peak_bytes={lowest_qualified_peak_bytes:?}, \
+                 skipped={skipped_reasons:?})"
+            ),
+        }
+    }
+}
+
+impl From<R2AdmissionRefusal> for Error {
+    fn from(value: R2AdmissionRefusal) -> Self {
+        Self::Unsupported(value.to_string())
+    }
+}
+
+/// Qualify one R2 tiled-decode candidate against `MEM-4`/`DEC-8`, [`TilingLaw`], and
+/// (when supplied or authoritative) [`MemoryDecodeGeometryPolicy`].
+pub fn qualify_r2_tile_candidate(
+    law: &crate::latent_codec::TilingLaw,
+    contract: Option<&MemoryProviderContract>,
+    query: Option<MemoryDecodePolicyQuery<'_>>,
+    candidate: &EquivalentR2Candidate,
+) -> std::result::Result<(), R2AdmissionRefusal> {
+    if candidate.feature_class != FeatureClass::Equivalent
+        || candidate.changes_quantization_tier
+        || candidate.alters_recipe_trajectory
+    {
+        return Err(R2AdmissionRefusal::ForbiddenNonEquivalentFeature {
+            candidate_id: candidate.id.clone(),
+            feature_class: candidate.feature_class,
+            changes_quantization_tier: candidate.changes_quantization_tier,
+            alters_recipe_trajectory: candidate.alters_recipe_trajectory,
+        });
+    }
+    if !law.supports_decode_quality_bound() || !law.spatial.supported {
+        return Err(R2AdmissionRefusal::UnsupportedSinglePassCodec {
+            codec_family: law.codec_family,
+            quality_class: law.spatial.quality_class,
+            spatial_supported: law.spatial.supported,
+        });
+    }
+    let (published_edges, published_overlaps): (&[u32], &[u32]) = contract
+        .and_then(|c| c.capability(MemoryStrategy::BoundedDecode))
+        .map_or((&[][..], &[][..]), |cap| {
+            (
+                cap.parameters.decode_tile_edges.as_slice(),
+                cap.parameters.decode_overlaps.as_slice(),
+            )
+        });
+    if let Err(err) = law.qualify_r2_decode_tiling(
+        published_edges,
+        published_overlaps,
+        Some(candidate.tile_edge),
+        Some(candidate.overlap),
+    ) {
+        return Err(R2AdmissionRefusal::TilingLawViolation {
+            candidate_id: candidate.id.clone(),
+            reason: err.to_string(),
+        });
+    }
+    if let Some(contract) = contract {
+        let has_policies = contract.decode_geometry_policy_authoritative
+            || contract
+                .capability(MemoryStrategy::BoundedDecode)
+                .is_some_and(|cap| !cap.parameters.decode_geometry_policies.is_empty());
+        if let Some(query) = query {
+            let params = MemoryStrategyParameters {
+                decode_tile_edge: Some(candidate.tile_edge),
+                decode_overlap: Some(candidate.overlap),
+                ..Default::default()
+            };
+            if let Err(err) = contract.decode_geometry_policy(query, Some(params)) {
+                return Err(R2AdmissionRefusal::GeometryPolicyRefused {
+                    candidate_id: candidate.id.clone(),
+                    reason: err.to_string(),
+                });
+            }
+        } else if has_policies {
+            return Err(R2AdmissionRefusal::GeometryPolicyRefused {
+                candidate_id: candidate.id.clone(),
+                reason: format!(
+                    "{}: contract adopts decode_quality policies and requires an exact MemoryDecodePolicyQuery coordinate",
+                    contract.provider_id
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Select the first budget-fitting R2 tiled-decode candidate that passes
+/// [`qualify_r2_tile_candidate`] (`MEM-4` / `DEC-8`).
+///
+/// Enforces:
+/// - Only `FeatureClass::Equivalent` candidates without quant-tier or recipe mutations are admissible.
+/// - `SinglePassOnly` codecs refuse immediately with [`R2AdmissionRefusal::UnsupportedSinglePassCodec`].
+/// - Refused `MemoryDecodeGeometryPolicy` rows or `TilingLaw` violations fail closed.
+/// - When all candidates were individually rejected (and none qualified), surfaces the specific refusal
+///   reason for single-candidate requests or [`R2AdmissionRefusal::InsufficientEquivalentBudget`] with
+///   every refusal reason preserved.
+pub fn select_equivalent_r2_admission<'a>(
+    budget: MemoryBudget,
+    law: &crate::latent_codec::TilingLaw,
+    contract: Option<&MemoryProviderContract>,
+    query: Option<MemoryDecodePolicyQuery<'_>>,
+    candidates: &'a [EquivalentR2Candidate],
+) -> std::result::Result<&'a EquivalentR2Candidate, R2AdmissionRefusal> {
+    if !law.supports_decode_quality_bound() || !law.spatial.supported {
+        return Err(R2AdmissionRefusal::UnsupportedSinglePassCodec {
+            codec_family: law.codec_family,
+            quality_class: law.spatial.quality_class,
+            spatial_supported: law.spatial.supported,
+        });
+    }
+
+    let mut lowest_qualified_peak: Option<u64> = None;
+    let mut skipped_reasons = Vec::new();
+    let mut first_refusal: Option<R2AdmissionRefusal> = None;
+
+    for candidate in candidates {
+        match qualify_r2_tile_candidate(law, contract, query, candidate) {
+            Ok(()) => {
+                lowest_qualified_peak = Some(match lowest_qualified_peak {
+                    Some(prev) => prev.min(candidate.incremental_peak_bytes),
+                    None => candidate.incremental_peak_bytes,
+                });
+                if budget.fits(candidate.incremental_peak_bytes) {
+                    return Ok(candidate);
+                }
+            }
+            Err(refusal) => {
+                skipped_reasons.push(refusal.to_string());
+                if first_refusal.is_none() {
+                    first_refusal = Some(refusal);
+                }
+            }
+        }
+    }
+
+    if lowest_qualified_peak.is_none() && candidates.len() == 1 {
+        if let Some(refusal) = first_refusal {
+            return Err(refusal);
+        }
+    }
+
+    Err(R2AdmissionRefusal::InsufficientEquivalentBudget {
+        effective_budget_bytes: budget.effective_bytes(),
+        lowest_qualified_peak_bytes: lowest_qualified_peak,
+        skipped_reasons,
+    })
 }
 
 // -------------------------------------------------------------------------------------------------

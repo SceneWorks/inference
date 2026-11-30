@@ -1139,7 +1139,12 @@ pub(crate) fn decode_tiling_for_contract(
             "{provider_id}: bounded decode is withheld until an exact production-latent geometry-quality row is packaged for this loaded route"
         )));
     }
-    mlx_gen::request_scope::geometry_decode_tiling(provider_id, req, memory).map(Some)
+    let law = if req.use_pid() {
+        &mlx_gen::gen_core::PID_OVERRIDE_TILING_LAW
+    } else {
+        &mlx_gen::gen_core::KL2D_16CH_TILING_LAW
+    };
+    mlx_gen::request_scope::geometry_decode_tiling_with_law(provider_id, law, req, memory).map(Some)
 }
 
 /// Request-local conformance fault at a completed physical phase boundary (SC-15449). The shared

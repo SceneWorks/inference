@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::latent_codec::{TilingLaw, TilingQualityClass};
 use crate::sampling::{ModelSampling, Solver};
 use crate::{
     Conditioning, ConditioningKind, ControlKind, Error, GenerationPhase, GenerationRequest,
@@ -2536,6 +2537,7 @@ pub struct FeatureRouteStructure {
     pub pixel_stride: Option<u32>,
     pub token_width: Option<u32>,
     pub min_size: Option<u32>,
+    pub tiling_law: Option<TilingLaw>,
 }
 
 impl FeatureRouteStructure {
@@ -2734,6 +2736,7 @@ impl FeatureRouteStructure {
             pixel_stride,
             token_width,
             min_size,
+            tiling_law: None,
         }
     }
 }
@@ -2789,6 +2792,8 @@ pub enum FeatureInapplicabilityCode {
     MissingProducedReferenceSupport,
     MissingExpertSwitchingSupport,
     MissingPagCapability,
+    MissingTilingLaw,
+    SinglePassDecodeOnly,
 }
 
 impl FeatureInapplicabilityCode {
@@ -2814,6 +2819,8 @@ impl FeatureInapplicabilityCode {
             Self::MissingProducedReferenceSupport => "missing_produced_reference_support",
             Self::MissingExpertSwitchingSupport => "missing_expert_switching_support",
             Self::MissingPagCapability => "missing_pag_capability",
+            Self::MissingTilingLaw => "missing_tiling_law",
+            Self::SinglePassDecodeOnly => "single_pass_decode_only",
         }
     }
 }
@@ -2964,6 +2971,14 @@ pub struct ComposedPagConfig {
     pub layers: Vec<u32>,
 }
 
+/// Resolved R2 equivalent bounded-decode configuration carried on a [`ComposedPassPlan`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ComposedBoundedDecodeConfig {
+    pub tile_edge: u32,
+    pub overlap: u32,
+    pub quality_class: TilingQualityClass,
+}
+
 /// One pass inside a [`ComposedRenderPlan`].
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ComposedPassPlan {
@@ -2982,6 +2997,8 @@ pub struct ComposedPassPlan {
     pub transitions: Vec<ComposedPhaseTransition>,
     pub pag_active: bool,
     pub pag: Option<ComposedPagConfig>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub bounded_decode: Option<ComposedBoundedDecodeConfig>,
     pub diagnostic_observers: Vec<String>,
 }
 
@@ -3052,6 +3069,7 @@ impl ComposedPassPlan {
             transitions: Vec::new(),
             pag_active: false,
             pag: None,
+            bounded_decode: None,
             diagnostic_observers: Vec::new(),
         })
     }
@@ -3240,6 +3258,10 @@ pub enum FeatureParameters {
     },
     InertPhaseSplit {
         step: usize,
+    },
+    BoundedDecode {
+        tile_edge: u32,
+        overlap: u32,
     },
     TrajectoryObserver {
         label: String,
@@ -4367,6 +4389,162 @@ impl FeatureSpec for InertPhaseSplitFeature {
     }
 }
 
+/// `"bounded_decode"` (`FeatureClass::Equivalent`, version 1):
+/// Quality-qualified R2 spatial decode tiling governed by the route's declared [`TilingLaw`].
+/// Guaranteed equivalent within declared `TilingLaw` bounds; refused on `SinglePassOnly` codecs
+/// or non-spatial-tiling routes (`MEM-4` / `DEC-8`).
+pub struct BoundedDecodeFeature;
+
+impl BoundedDecodeFeature {
+    pub const ID: &'static str = "bounded_decode";
+    pub const VERSION: u32 = 1;
+}
+
+impl FeatureSpec for BoundedDecodeFeature {
+    fn id(&self) -> &'static str {
+        Self::ID
+    }
+
+    fn version(&self) -> u32 {
+        Self::VERSION
+    }
+
+    fn class(&self) -> FeatureClass {
+        FeatureClass::Equivalent
+    }
+
+    fn parameter_schema(&self, route: Option<&FeatureRouteStructure>) -> FeatureParameterSchema {
+        let (min_edge, max_edge, default_edge, default_overlap) = route
+            .and_then(|r| r.tiling_law)
+            .filter(|law| law.supports_decode_quality_bound() && law.spatial.supported)
+            .map_or((128u32, 4096u32, 512u32, 64u32), |law| {
+                let min_e = u32::from(law.spatial.min_tile_px.max(1));
+                let max_e = u32::from(law.spatial.max_tile_px.max(law.spatial.min_tile_px).max(1));
+                let def_e = 512u32.clamp(min_e, max_e);
+                let def_o = u32::from(law.spatial.overlap_px);
+                (min_e, max_e, def_e, def_o)
+            });
+        FeatureParameterSchema {
+            version: 1,
+            parameters: vec![
+                FeatureParameterSpec {
+                    name: "tile_edge",
+                    required: true,
+                    domain: FeatureParameterDomain::IntegerRange {
+                        min: min_edge,
+                        max: max_edge,
+                        default: Some(default_edge),
+                    },
+                    description:
+                        "Output-pixel spatial tile edge aligned to TilingLaw::tile_step_px",
+                },
+                FeatureParameterSpec {
+                    name: "overlap",
+                    required: true,
+                    domain: FeatureParameterDomain::IntegerRange {
+                        min: 0,
+                        max: max_edge.saturating_sub(1),
+                        default: Some(default_overlap),
+                    },
+                    description: "Output-pixel tile overlap bounded by TilingLaw::overlap_px",
+                },
+            ],
+        }
+    }
+
+    fn relations(&self) -> FeatureRelations {
+        FeatureRelations {
+            conflicts_with_features: Vec::new(),
+            conflicts_with_axes: Vec::new(),
+            requires_features: Vec::new(),
+            requires_capabilities: vec!["tiling_law"],
+            before: vec![TrajectoryObserverFeature::ID],
+            after: vec![HiresFixFeature::ID],
+        }
+    }
+
+    fn hook_bindings(&self) -> Vec<FeatureHookBinding> {
+        vec![FeatureHookBinding {
+            hook_point: HookPoint::PhaseTransition,
+            stage: RenderStage::Decode,
+            timing: HookTiming::Observe,
+            pass_scope: None,
+            result_changing: false,
+        }]
+    }
+
+    fn memory_effect(&self) -> FeatureMemoryEffect {
+        FeatureMemoryEffect {
+            extra_resident_weight_bytes: 0,
+            transition_residency: TransitionResidency::None,
+            introduces_denoise_phase_boundary: false,
+            introduces_pass_boundary: false,
+            retains_single_pass_schedule: true,
+        }
+    }
+
+    fn inapplicability_reasons(
+        &self,
+        route: &FeatureRouteStructure,
+    ) -> Vec<FeatureInapplicabilityReason> {
+        let mut reasons = Vec::new();
+        match route.tiling_law {
+            None => reasons.push(FeatureInapplicabilityReason {
+                code: FeatureInapplicabilityCode::MissingTilingLaw,
+                message: format!(
+                    "route '{}' does not declare a latent_codec TilingLaw",
+                    route.route_id
+                ),
+            }),
+            Some(law) if !law.supports_decode_quality_bound() || !law.spatial.supported => {
+                reasons.push(FeatureInapplicabilityReason {
+                    code: FeatureInapplicabilityCode::SinglePassDecodeOnly,
+                    message: format!(
+                        "route '{}' codec '{}' does not support R2 spatial tiled decode \
+                         (quality_class={}, spatial_supported={})",
+                        route.route_id,
+                        law.codec_family,
+                        law.spatial.quality_class.as_key(),
+                        law.spatial.supported
+                    ),
+                });
+            }
+            Some(_) => {}
+        }
+        reasons
+    }
+
+    fn rewrite_plan(
+        &self,
+        route: &FeatureRouteStructure,
+        plan: &mut ComposedRenderPlan,
+        parameters: &FeatureParameters,
+    ) -> Result<()> {
+        let FeatureParameters::BoundedDecode { tile_edge, overlap } = parameters else {
+            return Err(Error::Unsupported(
+                "bounded_decode requires FeatureParameters::BoundedDecode".into(),
+            ));
+        };
+        let law = route.tiling_law.ok_or_else(|| {
+            Error::Unsupported(format!(
+                "{}: bounded_decode requires a declared TilingLaw",
+                route.route_id
+            ))
+        })?;
+        let (qualified_edge, qualified_overlap) = law
+            .qualify_r2_decode_tiling(&[], &[], Some(*tile_edge), Some(*overlap))
+            .map_err(|err| Error::Unsupported(format!("{}: {err}", route.route_id)))?;
+        for pass in &mut plan.passes {
+            pass.bounded_decode = Some(ComposedBoundedDecodeConfig {
+                tile_edge: qualified_edge,
+                overlap: qualified_overlap,
+                quality_class: law.spatial.quality_class,
+            });
+        }
+        Ok(())
+    }
+}
+
 /// `"trajectory_observer"` (`FeatureClass::Diagnostic`, version 1):
 /// Non-mutating diagnostic observer on `HookPoint::AttentionBlock` and `HookPoint::PhaseTransition`.
 pub struct TrajectoryObserverFeature;
@@ -4410,6 +4588,7 @@ impl FeatureSpec for TrajectoryObserverFeature {
                 HiresFixFeature::ID,
                 PagFeature::ID,
                 InertPhaseSplitFeature::ID,
+                BoundedDecodeFeature::ID,
             ],
         }
     }
@@ -4506,6 +4685,7 @@ impl FeatureRegistry {
                 Box::new(WanExpertSwitchFeature),
                 Box::new(PagFeature),
                 Box::new(InertPhaseSplitFeature),
+                Box::new(BoundedDecodeFeature),
                 Box::new(TrajectoryObserverFeature),
             ],
         }
@@ -4848,6 +5028,7 @@ mod tests {
             pixel_stride: Some(16),
             token_width: Some(64),
             min_size: Some(256),
+            tiling_law: Some(crate::latent_codec::KL2D_16CH_TILING_LAW),
         }
     }
 
@@ -4918,6 +5099,10 @@ mod tests {
                 layers: vec![28],
             },
             InertPhaseSplitFeature::ID => FeatureParameters::InertPhaseSplit { step: 10 },
+            BoundedDecodeFeature::ID => FeatureParameters::BoundedDecode {
+                tile_edge: 512,
+                overlap: 64,
+            },
             TrajectoryObserverFeature::ID => FeatureParameters::TrajectoryObserver {
                 label: "step_trace".into(),
             },
@@ -5348,6 +5533,7 @@ mod tests {
 
         let reversed_registry = FeatureRegistry::with_specs(vec![
             Box::new(TrajectoryObserverFeature),
+            Box::new(BoundedDecodeFeature),
             Box::new(InertPhaseSplitFeature),
             Box::new(PagFeature),
             Box::new(WanExpertSwitchFeature),
@@ -5361,6 +5547,7 @@ mod tests {
             Box::new(HiresFixFeature),
             Box::new(TrajectoryObserverFeature),
             Box::new(LowResStartFeature),
+            Box::new(BoundedDecodeFeature),
             Box::new(PagFeature),
             Box::new(KreaMultiphaseFeature),
             Box::new(InertPhaseSplitFeature),
@@ -6917,5 +7104,75 @@ mod tests {
             0,
         )
         .is_err());
+    }
+
+    #[test]
+    fn bounded_decode_feature_qualifies_equivalent_r2_tiling_and_refuses_single_pass_or_invalid() {
+        let registry = FeatureRegistry::standard();
+        let spec = registry
+            .get(BoundedDecodeFeature::ID)
+            .expect("bounded_decode must be registered");
+        assert_eq!(spec.class(), FeatureClass::Equivalent);
+
+        let route = synthetic_full_route();
+        assert!(spec.applicability(&route).applicable);
+
+        let mut single_pass = route.clone();
+        single_pass.tiling_law = Some(crate::latent_codec::AUDIO_CODEC_TILING_LAW);
+        let single_pass_app = spec.applicability(&single_pass);
+        assert!(!single_pass_app.applicable);
+        assert!(single_pass_app
+            .reasons
+            .iter()
+            .any(|r| r.code == FeatureInapplicabilityCode::SinglePassDecodeOnly));
+
+        let mut no_law = route.clone();
+        no_law.tiling_law = None;
+        assert!(spec
+            .applicability(&no_law)
+            .reasons
+            .iter()
+            .any(|r| r.code == FeatureInapplicabilityCode::MissingTilingLaw));
+
+        // Valid Equivalent composition attaches ComposedBoundedDecodeConfig on every pass.
+        let composed = registry
+            .compose(
+                &route,
+                synthetic_base_plan(&route, 8),
+                &[
+                    sample_invocation(BoundedDecodeFeature::ID),
+                    sample_invocation(HiresFixFeature::ID),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            composed.resolved_feature_order,
+            vec![HiresFixFeature::ID, BoundedDecodeFeature::ID]
+        );
+        for pass in &composed.passes {
+            assert_eq!(
+                pass.bounded_decode,
+                Some(ComposedBoundedDecodeConfig {
+                    tile_edge: 512,
+                    overlap: 64,
+                    quality_class: TilingQualityClass::ExactGlobalNormHalo,
+                })
+            );
+        }
+
+        // Misaligned step (KL2D_16CH requires multiple of 8) fails closed.
+        assert!(registry
+            .compose(
+                &route,
+                synthetic_base_plan(&route, 8),
+                &[FeatureInvocation {
+                    feature_id: BoundedDecodeFeature::ID.to_string(),
+                    parameters: FeatureParameters::BoundedDecode {
+                        tile_edge: 515,
+                        overlap: 64,
+                    },
+                }],
+            )
+            .is_err());
     }
 }

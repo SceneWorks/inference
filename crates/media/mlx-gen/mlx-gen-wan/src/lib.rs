@@ -77,7 +77,6 @@ pub mod transformer;
 pub mod vace;
 pub mod vae;
 pub mod vae22;
-mod vae_common;
 
 /// Operational Wan video ceiling: `1 + 4 * 256` pixel frames.
 pub(crate) const MAX_WAN_FRAMES: usize = 1025;

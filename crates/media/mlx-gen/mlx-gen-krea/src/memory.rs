@@ -299,26 +299,18 @@ pub fn require_control_geometry(width: u32, height: u32, feasible: bool) -> Resu
 pub fn requested_control_decode_tiling(
     memory: mlx_gen::gen_core::GenerationMemory,
 ) -> Result<TilingConfig> {
-    let edge = memory.decode_tile_edge.ok_or_else(|| {
-        Error::Msg("krea_2_turbo_control bounded decode requires decode_tile_edge".to_owned())
-    })?;
-    let overlap = memory.decode_overlap.ok_or_else(|| {
-        Error::Msg("krea_2_turbo_control bounded decode requires decode_overlap".to_owned())
-    })?;
-    if !crate::memory_strategy::DECODE_TILE_EDGES.contains(&edge)
-        || overlap != crate::memory_strategy::DECODE_OVERLAP
-    {
-        return Err(Error::Msg(format!(
-            "krea_2_turbo_control unsupported bounded decode {edge}/{overlap}"
-        )));
-    }
-    Ok(TilingConfig {
-        spatial: Some(mlx_gen::tiling::SpatialTiling {
-            tile_px: edge as i32,
-            overlap_px: overlap as i32,
+    let resolved = mlx_gen::request_scope::explicit_decode_tiling_with_law(
+        "krea_2_turbo_control",
+        &mlx_gen::gen_core::QWEN_IMAGE_TILING_LAW,
+        Some(mlx_gen::gen_core::GenerationMemory {
+            tile_vae_decode: true,
+            ..memory
         }),
-        temporal: None,
-    })
+        &crate::memory_strategy::DECODE_TILE_EDGES,
+        &[crate::memory_strategy::DECODE_OVERLAP],
+        |_, _| Ok(()),
+    )?;
+    Ok(resolved.expect("tile_vae_decode: true produces Some(TilingConfig)"))
 }
 
 #[cfg(test)]

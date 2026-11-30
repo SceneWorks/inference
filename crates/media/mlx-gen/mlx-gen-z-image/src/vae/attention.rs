@@ -77,6 +77,7 @@ impl VaeAttention {
         self.forward_planned(x_nchw, AttentionPlan::UNBOUNDED)
     }
 
+    #[cfg(test)]
     pub(crate) fn plan() -> AttentionPlan<'static> {
         if mlx_gen::ios_quantum::enabled() {
             Self::bounded_plan()

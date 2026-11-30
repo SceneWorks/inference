@@ -145,26 +145,14 @@ pub fn decode_tiling(
             "Wan Attention/Transformer rungs are Missing".to_owned(),
         ));
     }
-    let edge = memory.decode_tile_edge.ok_or_else(|| {
-        mlx_gen::Error::Unsupported("Wan BoundedDecode requires a tile edge".to_owned())
-    })?;
-    let overlap = memory.decode_overlap.ok_or_else(|| {
-        mlx_gen::Error::Unsupported("Wan BoundedDecode requires an overlap".to_owned())
-    })?;
-    if !gen_core_memory_wan::DECODE_TILE_EDGES.contains(&edge)
-        || !gen_core_memory_wan::DECODE_OVERLAPS.contains(&overlap)
-    {
-        return Err(mlx_gen::Error::Unsupported(format!(
-            "Wan decode pair {edge}/{overlap} is outside the sealed domain"
-        )));
-    }
-    Ok(Some(mlx_gen::TilingConfig {
-        spatial: Some(mlx_gen::tiling::SpatialTiling {
-            tile_px: edge as i32,
-            overlap_px: overlap as i32,
-        }),
-        temporal: None,
-    }))
+    mlx_gen::request_scope::explicit_decode_tiling_with_law(
+        "wan_i2v",
+        &gen_core::WAN_VAE16_TILING_LAW,
+        Some(memory),
+        gen_core_memory_wan::DECODE_TILE_EDGES,
+        gen_core_memory_wan::DECODE_OVERLAPS,
+        |_, _| Ok(()),
+    )
 }
 
 pub fn safety_check(

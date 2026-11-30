@@ -253,7 +253,8 @@ fn sample_audio_route() -> RouteRecord {
             latent_codec: LatentCodecDeclaration {
                 codec_id: Some("istftnet_vocoder"),
                 ..Default::default()
-            },
+            }
+            .with_tiling_law(&crate::latent_codec::AUDIO_CODEC_TILING_LAW),
             adapters: AdapterSurface::unsupported(),
             residency: ResidencySurface {
                 lifetime_graph: vec![ResidencyPhaseNode::new(
@@ -619,6 +620,11 @@ fn tier0_conformance_rejects_negative_fixtures_for_all_behavioural_declarations(
         .bindings
         .with_multiphase_render_plan(stub_compile_plan);
     assert!(verify_route_conformance(&bad_scope_no_phases).is_err());
+
+    // 17. codec_id declared without tiling_law is refused.
+    let mut bad_codec = det;
+    bad_codec.structure.latent_codec.tiling_law = None;
+    assert!(verify_route_conformance(&bad_codec).is_err());
 }
 
 #[test]

@@ -149,14 +149,21 @@ pub fn streamable(spec: &LoadSpec) -> bool {
 
 /// Refuse every decode geometry except the shipped one.
 pub fn validate_decode_geometry(edge: u32, overlap: u32) -> mlx_gen::gen_core::Result<()> {
-    if edge == IMAGE_DECODE_TILE_EDGE && overlap == IMAGE_DECODE_OVERLAP {
-        return Ok(());
-    }
-    Err(mlx_gen::gen_core::Error::Unsupported(format!(
-        "{IMAGE_MODEL_ID}: bounded decode admits only the shipped geometry {IMAGE_DECODE_TILE_EDGE}px \
-         tile / {IMAGE_DECODE_OVERLAP}px overlap, got {edge}/{overlap}; the released images are \
-         the blended-tile ones, so another tile edge changes the picture"
-    )))
+    mlx_gen::request_scope::validate_r2_decode_domain(
+        IMAGE_MODEL_ID,
+        &mlx_gen::gen_core::H3_IMAGE_TILING_LAW,
+        &[IMAGE_DECODE_TILE_EDGE],
+        IMAGE_DECODE_OVERLAP,
+        Some(edge),
+        Some(overlap),
+    )
+    .map_err(|_| {
+        mlx_gen::gen_core::Error::Unsupported(format!(
+            "{IMAGE_MODEL_ID}: bounded decode admits only the shipped geometry {IMAGE_DECODE_TILE_EDGE}px \
+             tile / {IMAGE_DECODE_OVERLAP}px overlap, got {edge}/{overlap}; the released images are \
+             the blended-tile ones, so another tile edge changes the picture"
+        ))
+    })
 }
 
 fn phases() -> Vec<MemoryPhase> {

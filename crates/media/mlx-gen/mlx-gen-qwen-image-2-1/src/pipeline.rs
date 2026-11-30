@@ -872,13 +872,16 @@ pub const DECODE_OVERLAP: u32 = 64;
 ///   is a preferred memory optimization, bitwise parity with candle is not required). At and
 ///   below 512² the decode is the exact single pass.
 pub fn decode_tiling(req: &GenerationRequest) -> Option<TilingConfig> {
-    match req.memory.filter(|memory| memory.tile_vae_decode) {
-        Some(memory) => Some(TilingConfig::spatial_only(
-            memory.decode_tile_edge.unwrap_or(DECODE_TILE_EDGE) as i32,
-            memory.decode_overlap.unwrap_or(DECODE_OVERLAP) as i32,
-        )),
-        None => crate::memory_strategy::default_decode_is_bounded(req.width, req.height)
-            .then(|| TilingConfig::spatial_only(DECODE_TILE_EDGE as i32, DECODE_OVERLAP as i32)),
+    if req.memory.is_some_and(|memory| memory.tile_vae_decode) {
+        mlx_gen::request_scope::requested_optional_decode_tiling_with_law(
+            &mlx_gen::gen_core::QWEN_IMAGE_2_1_TILING_LAW,
+            req.memory,
+            DECODE_TILE_EDGE,
+            DECODE_OVERLAP,
+        )
+    } else {
+        crate::memory_strategy::default_decode_is_bounded(req.width, req.height)
+            .then(|| TilingConfig::spatial_only(DECODE_TILE_EDGE as i32, DECODE_OVERLAP as i32))
     }
 }
 

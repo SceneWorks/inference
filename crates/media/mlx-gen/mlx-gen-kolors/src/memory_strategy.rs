@@ -1470,8 +1470,18 @@ fn decode_tiling_with_contract(
         return Ok(None);
     };
     if contract.is_some_and(mlx_gen::request_scope::has_decode_geometry_table) {
-        return mlx_gen::request_scope::geometry_decode_tiling(crate::MODEL_ID, req, memory)
-            .map(Some);
+        let law = if req.use_pid() {
+            &mlx_gen::gen_core::PID_OVERRIDE_TILING_LAW
+        } else {
+            &mlx_gen::gen_core::KL2D_SDXL_TILING_LAW
+        };
+        return mlx_gen::request_scope::geometry_decode_tiling_with_law(
+            crate::MODEL_ID,
+            law,
+            req,
+            memory,
+        )
+        .map(Some);
     }
     Err(mlx_gen::Error::Unsupported(
         refuse_decode(

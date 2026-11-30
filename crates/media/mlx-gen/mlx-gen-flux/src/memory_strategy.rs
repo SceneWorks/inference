@@ -1198,8 +1198,11 @@ pub(crate) use mlx_gen::request_scope::constrained_attention_plan as attention_p
 /// the historical one-pass decode exactly intact. PiD is deliberately handled before this plan at
 /// the decode call site and therefore never inherits native VAE geometry.
 pub(crate) fn decode_tiling(req: &GenerationRequest) -> mlx_gen::Result<Option<TilingConfig>> {
-    mlx_gen::request_scope::requested_decode_tiling(
+    mlx_gen::request_scope::requested_decode_tiling_with_law(
+        "flux1",
+        &mlx_gen::gen_core::KL2D_16CH_TILING_LAW,
         req.memory,
+        DECODE_TILE_EDGES,
         DECODE_TILE_EDGE,
         DECODE_OVERLAP,
         |_, _| {

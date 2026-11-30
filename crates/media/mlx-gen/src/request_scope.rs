@@ -658,6 +658,136 @@ pub fn requested_stage_residency(memory: Option<GenerationMemory>, default_stage
     memory.map_or(default_staged, |memory| memory.stage_residency)
 }
 
+/// Rung 2: validate a bounded-decode `(edge, overlap)` selection against both the provider's
+/// published `(edges, expected_overlap)` domain AND its codec's [`TilingLaw`](crate::gen_core::TilingLaw).
+pub fn validate_r2_decode_domain(
+    model_id: &str,
+    law: &crate::gen_core::TilingLaw,
+    edges: &[u32],
+    expected_overlap: u32,
+    edge: Option<u32>,
+    overlap: Option<u32>,
+) -> Result<()> {
+    crate::gen_core::validate_bounded_decode_params_with_law(
+        model_id,
+        law,
+        edges,
+        expected_overlap,
+        edge,
+        overlap,
+    )
+}
+
+/// Rung 2: multi-overlap variant of [`validate_r2_decode_domain`].
+pub fn validate_r2_decode_domain_with_overlaps(
+    model_id: &str,
+    law: &crate::gen_core::TilingLaw,
+    edges: &[u32],
+    expected_overlaps: &[u32],
+    edge: Option<u32>,
+    overlap: Option<u32>,
+) -> Result<()> {
+    crate::gen_core::validate_bounded_decode_params_with_overlaps_and_law(
+        model_id,
+        law,
+        edges,
+        expected_overlaps,
+        edge,
+        overlap,
+    )
+}
+
+/// Rung 2: require an explicit selected `(edge, overlap)` when `tile_vae_decode` is set and
+/// qualify it against `law`, `published_edges`, and `published_overlaps` (`MEM-1` / `MEM-4`).
+pub fn explicit_decode_tiling_with_law(
+    provider_id: &str,
+    law: &crate::gen_core::TilingLaw,
+    memory: Option<GenerationMemory>,
+    published_edges: &[u32],
+    published_overlaps: &[u32],
+    extra_validate: impl FnOnce(u32, u32) -> crate::Result<()>,
+) -> crate::Result<Option<crate::TilingConfig>> {
+    let Some(memory) = memory.filter(|memory| memory.tile_vae_decode) else {
+        return Ok(None);
+    };
+    validate_r2_decode_domain_with_overlaps(
+        provider_id,
+        law,
+        published_edges,
+        published_overlaps,
+        memory.decode_tile_edge,
+        memory.decode_overlap,
+    )
+    .map_err(crate::Error::from)?;
+    let (Some(edge), Some(overlap)) = (memory.decode_tile_edge, memory.decode_overlap) else {
+        unreachable!("validate_r2_decode_domain_with_overlaps rejects missing tile edge/overlap");
+    };
+    extra_validate(edge, overlap)?;
+    Ok(Some(crate::TilingConfig::spatial_only(
+        edge as i32,
+        overlap as i32,
+    )))
+}
+
+/// Rung 2: resolve spatial decode tiling qualified against `law` and `published_edges`.
+///
+/// Replaces per-family R2 edge-check boilerplate (`MEM-1` / `MEM-4`). Returns `Ok(None)` for an
+/// unselected request and fails closed with `Error::Unsupported` on out-of-domain or misaligned
+/// coordinates, or `SinglePassOnly` codecs.
+pub fn requested_decode_tiling_with_law(
+    provider_id: &str,
+    law: &crate::gen_core::TilingLaw,
+    memory: Option<GenerationMemory>,
+    published_edges: &[u32],
+    default_edge: u32,
+    default_overlap: u32,
+    extra_validate: impl FnOnce(u32, u32) -> crate::Result<()>,
+) -> crate::Result<Option<crate::TilingConfig>> {
+    let Some(memory) = memory.filter(|memory| memory.tile_vae_decode) else {
+        return Ok(None);
+    };
+    let edge = memory.decode_tile_edge.unwrap_or(default_edge);
+    let overlap = memory.decode_overlap.unwrap_or(default_overlap);
+    validate_r2_decode_domain(
+        provider_id,
+        law,
+        published_edges,
+        default_overlap,
+        Some(edge),
+        Some(overlap),
+    )
+    .map_err(crate::Error::from)?;
+    extra_validate(edge, overlap)?;
+    Ok(Some(crate::TilingConfig::spatial_only(
+        edge as i32,
+        overlap as i32,
+    )))
+}
+
+/// Pure `Option<TilingConfig>` R2 spatial selector governed by `law` (for request paths whose
+/// signature returns `Option<TilingConfig>` after scope admission has validated exact parameters).
+pub fn requested_optional_decode_tiling_with_law(
+    law: &crate::gen_core::TilingLaw,
+    memory: Option<GenerationMemory>,
+    default_edge: u32,
+    default_overlap: u32,
+) -> Option<crate::TilingConfig> {
+    if !law.supports_decode_quality_bound() || !law.spatial.supported {
+        return None;
+    }
+    let memory = memory.filter(|memory| memory.tile_vae_decode)?;
+    let edge = memory.decode_tile_edge.unwrap_or(default_edge);
+    let overlap = memory.decode_overlap.unwrap_or(default_overlap);
+    let clamped = law.spatial.clamp_tiling(crate::tiling::SpatialTiling {
+        tile_px: edge as i32,
+        overlap_px: overlap as i32,
+    });
+    Some(crate::TilingConfig {
+        spatial: Some(clamped),
+        temporal: None,
+    })
+}
+
 /// Rung 2: the spatial decode tiling a request's memory block selects, or `None` for the
 /// single-pass decode.
 ///
@@ -777,6 +907,28 @@ pub fn geometry_decode_tiling(
         edge as i32,
         overlap as i32,
     ))
+}
+
+/// [`geometry_decode_tiling`] qualified against the codec's [`TilingLaw`](crate::gen_core::TilingLaw).
+pub fn geometry_decode_tiling_with_law(
+    provider_id: &'static str,
+    law: &crate::gen_core::TilingLaw,
+    req: &GenerationRequest,
+    memory: GenerationMemory,
+) -> crate::Result<crate::TilingConfig> {
+    let edge = memory.decode_tile_edge.ok_or_else(|| {
+        crate::Error::Unsupported(format!(
+            "{provider_id}: geometry-aware bounded decode requires an exact tile edge"
+        ))
+    })?;
+    let overlap = memory.decode_overlap.ok_or_else(|| {
+        crate::Error::Unsupported(format!(
+            "{provider_id}: geometry-aware bounded decode requires an exact overlap"
+        ))
+    })?;
+    law.qualify_r2_decode_tiling(&[], &[], Some(edge), Some(overlap))
+        .map_err(|err| crate::Error::Unsupported(format!("{provider_id}: {err}")))?;
+    geometry_decode_tiling(provider_id, req, memory)
 }
 
 /// Record one whole-render overlay component that no published rung bounds, skipping a zero: the

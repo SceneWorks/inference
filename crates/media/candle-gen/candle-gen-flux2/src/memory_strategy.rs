@@ -1445,14 +1445,14 @@ impl MemoryRequestScope for Flux2MemoryScope {
                 self.provider_id
             )));
         }
-        if self.decode_tile_edges.contains(&tile_edge) && self.decode_overlaps.contains(&overlap) {
-            Ok(())
-        } else {
-            Err(gen_core::Error::Unsupported(format!(
-                "{}: decode does not publish {tile_edge}/{overlap}",
-                self.provider_id
-            )))
-        }
+        candle_gen::request_scope::validate_r2_decode_domain_with_overlaps(
+            &self.provider_id,
+            &gen_core::KL2D_FLUX2_TILING_LAW,
+            &self.decode_tile_edges,
+            &self.decode_overlaps,
+            Some(tile_edge),
+            Some(overlap),
+        )
     }
 
     fn configure_attention(&mut self, chunk_size: u32) -> gen_core::Result<()> {

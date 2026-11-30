@@ -170,7 +170,8 @@ pub fn chunked_conv2d(x: &Tensor, w: &Tensor, padding: usize, stride: usize) -> 
     chunked_conv2d_budgeted(x, w, padding, stride, WAN_IM2COL_BUDGET)
 }
 
-/// [`chunked_conv2d`] with explicit im2col element budget (unit-testable at fixture sizes).
+/// [`chunked_conv2d`] with explicit im2col element budget (unit-testable at fixture sizes),
+/// delegating directly to the shared [`crate::codecs::causal3d_kit::chunked_conv2d_budgeted`].
 pub fn chunked_conv2d_budgeted(
     x: &Tensor,
     w: &Tensor,
@@ -178,61 +179,14 @@ pub fn chunked_conv2d_budgeted(
     stride: usize,
     budget: usize,
 ) -> CoreResult<Tensor> {
-    let n = x.dim(0)?;
-    let (c, h, wd) = (x.dim(1)?, x.dim(2)?, x.dim(3)?);
-    let (_o, _i, kh, kw) = w.dims4()?;
-    let h_out = (h + 2 * padding).saturating_sub(kh) / stride + 1;
-    let w_out = (wd + 2 * padding).saturating_sub(kw) / stride + 1;
-    let cols_per_frame = (h_out * w_out * c * kh * kw).max(1);
-    if cols_per_frame > budget {
-        return row_chunked_conv2d(x, w, padding, stride, budget);
-    }
-    let max_batch = (budget / cols_per_frame).clamp(1, n);
-    if n <= max_batch {
-        return x.conv2d(w, padding, stride, 1, 1);
-    }
-    let mut parts = Vec::new();
-    let mut start = 0;
-    while start < n {
-        let len = (n - start).min(max_batch);
-        parts.push(x.narrow(0, start, len)?.conv2d(w, padding, stride, 1, 1)?);
-        start += len;
-    }
-    let refs: Vec<&Tensor> = parts.iter().collect();
-    Tensor::cat(&refs, 0)
-}
-
-fn row_chunked_conv2d(
-    x: &Tensor,
-    w: &Tensor,
-    padding: usize,
-    stride: usize,
-    budget: usize,
-) -> CoreResult<Tensor> {
-    let n = x.dim(0)?;
-    let c = x.dim(1)?;
-    let (_o, _i, kh, kw) = w.dims4()?;
-    let xp = if padding > 0 {
-        x.pad_with_zeros(2, padding, padding)?
-            .pad_with_zeros(3, padding, padding)?
-    } else {
-        x.clone()
-    };
-    let hp = xp.dim(2)?;
-    let wp = xp.dim(3)?;
-    let h_out = hp.saturating_sub(kh) / stride + 1;
-    let cols_per_out_row = (n * (wp.saturating_sub(kw) / stride + 1) * c * kh * kw).max(1);
-    let band_rows = (budget / cols_per_out_row).max(1);
-    let mut parts = Vec::new();
-    let mut ro = 0;
-    while ro < h_out {
-        let rb = (h_out - ro).min(band_rows);
-        let band = xp.narrow(2, ro * stride, (rb - 1) * stride + kh)?;
-        parts.push(band.conv2d(w, 0, stride, 1, 1)?);
-        ro += rb;
-    }
-    let refs: Vec<&Tensor> = parts.iter().collect();
-    Tensor::cat(&refs, 2)
+    crate::codecs::causal3d_kit::chunked_conv2d_budgeted(
+        x,
+        w,
+        padding,
+        stride,
+        budget,
+        "wan conv3d",
+    )
 }
 
 /// Causal 3-D convolution decomposed into `kD` per-frame `conv2d` taps over NCTHW tensors.

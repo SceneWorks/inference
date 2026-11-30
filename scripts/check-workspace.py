@@ -4274,6 +4274,13 @@ def main() -> int:
                 "duplicate trainer graph structural guard violation (WGT-4 / DEC-6):\n  "
                 + "\n  ".join(duplicate_trainer_violations)
             )
+        from check_latent_codecs import check as check_latent_codec_violations
+        latent_codec_violations = check_latent_codec_violations(ROOT)
+        if latent_codec_violations:
+            fail(
+                "latent codec / R2 qualification guard violation (ENG-10 / DEC-6):\n  "
+                + "\n  ".join(latent_codec_violations)
+            )
         check_memory_profile_ratchet(ROOT)
         check_cross_backend_geometry(metadata, ROOT)
     except (AssertionError, json.JSONDecodeError) as error:
@@ -4293,6 +4300,7 @@ def main() -> int:
         "all attention routes through AttentionOp, "
         "all eval/sync routes through ExecPolicy, "
         "no duplicate trainer graph files, "
+        "single-owner latent codecs with FeatureClass::Equivalent R2 qualification, "
         "no new bespoke provider memory-strategy skeletons, "
         "no cross-backend geometry drift)"
     )

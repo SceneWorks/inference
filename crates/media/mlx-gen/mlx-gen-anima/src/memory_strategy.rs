@@ -537,19 +537,14 @@ fn contract_with_asset_facts(
 /// Validate a decode geometry against the published domain. Narrower than the static contract only
 /// in the direction the contract allows — it can reject, never broaden.
 fn validate_decode(edge: Option<u32>, overlap: Option<u32>) -> CoreResult<()> {
-    let edge = edge.ok_or_else(|| {
-        CoreError::Unsupported("anima bounded decode requires an explicit tile edge".to_owned())
-    })?;
-    let overlap = overlap.ok_or_else(|| {
-        CoreError::Unsupported("anima bounded decode requires an explicit overlap".to_owned())
-    })?;
-    if !DECODE_TILE_EDGES.contains(&edge) || overlap != DECODE_OVERLAP {
-        return Err(CoreError::Unsupported(format!(
-            "anima decode geometry {edge}/{overlap} is outside the calibrated domain \
-             {DECODE_TILE_EDGES:?} at overlap {DECODE_OVERLAP}"
-        )));
-    }
-    Ok(())
+    mlx_gen::request_scope::validate_r2_decode_domain(
+        "anima",
+        &mlx_gen::gen_core::QWEN_IMAGE_TILING_LAW,
+        DECODE_TILE_EDGES,
+        DECODE_OVERLAP,
+        edge,
+        overlap,
+    )
 }
 
 /// Validate a rung-4 transformer window against the published domain — the window-size twin of
@@ -788,15 +783,14 @@ pub(crate) fn decode_tiling(req: &GenerationRequest) -> mlx_gen::Result<Option<T
 pub(crate) fn decode_tiling_for(
     memory: Option<RequestMemory>,
 ) -> mlx_gen::Result<Option<TilingConfig>> {
-    mlx_gen::request_scope::requested_decode_tiling(
+    mlx_gen::request_scope::requested_decode_tiling_with_law(
+        "anima",
+        &mlx_gen::gen_core::QWEN_IMAGE_TILING_LAW,
         memory,
+        DECODE_TILE_EDGES,
         DECODE_TILE_EDGE,
         DECODE_OVERLAP,
-        |edge, overlap| {
-            validate_decode(Some(edge), Some(overlap)).map_err(|error| {
-                mlx_gen::Error::Unsupported(format!("anima decode tiling rejected: {error}"))
-            })
-        },
+        |_, _| Ok(()),
     )
 }
 

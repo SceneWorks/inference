@@ -2351,4 +2351,156 @@ mod tests {
         let odd_hw = Array::zeros::<f32>(&[1, 3, 1, 15, 16]).unwrap();
         assert!(validate_video_encode_ncthw_shape(&wan22, &odd_hw, "enc").is_err());
     }
+
+    fn roundtrip_blend(denorm: &Array, axes: [i32; 3], t_full: i32) -> Vec<f32> {
+        let half = t_full / 2;
+        let tile = |start, out_start| crate::tiling::AxisTile {
+            start,
+            end: start + half,
+            out_start,
+            out_stop: out_start + half,
+            mask: vec![1.0; half as usize],
+        };
+        let unit = crate::tiling::AxisTile {
+            start: 0,
+            end: 2,
+            out_start: 0,
+            out_stop: 2,
+            mask: vec![1.0; 2],
+        };
+        let plan = crate::tiling::TilePlan {
+            t: vec![tile(0, 0), tile(half, half)],
+            h: vec![unit.clone()],
+            w: vec![unit],
+            out_f: t_full,
+            out_h: 2,
+            out_w: 2,
+        };
+        let out =
+            tile_decode_accumulate(denorm, &plan, axes, None, |tile| Ok(tile.clone())).unwrap();
+        out.eval().unwrap();
+        out.as_slice::<f32>().to_vec()
+    }
+
+    #[test]
+    fn identity_roundtrip_ncthw() {
+        let vals: Vec<f32> = (0..16).map(|i| i as f32).collect();
+        let denorm = Array::from_slice(&vals, &[1, 1, 4, 2, 2]);
+        assert_eq!(roundtrip_blend(&denorm, [2, 3, 4], 4), vals);
+    }
+
+    #[test]
+    fn identity_roundtrip_channels_last() {
+        let vals: Vec<f32> = (0..16).map(|i| i as f32).collect();
+        let denorm = Array::from_slice(&vals, &[1, 4, 2, 2, 1]);
+        assert_eq!(roundtrip_blend(&denorm, [1, 2, 3], 4), vals);
+    }
+
+    #[test]
+    fn tile_decode_honors_pretripped_cancel() {
+        let vals: Vec<f32> = (0..16).map(|i| i as f32).collect();
+        let denorm = Array::from_slice(&vals, &[1, 1, 4, 2, 2]);
+        let tile = |start, out_start| crate::tiling::AxisTile {
+            start,
+            end: start + 2,
+            out_start,
+            out_stop: out_start + 2,
+            mask: vec![1.0; 2],
+        };
+        let unit = crate::tiling::AxisTile {
+            start: 0,
+            end: 2,
+            out_start: 0,
+            out_stop: 2,
+            mask: vec![1.0; 2],
+        };
+        let plan = crate::tiling::TilePlan {
+            t: vec![tile(0, 0), tile(2, 2)],
+            h: vec![unit.clone()],
+            w: vec![unit],
+            out_f: 4,
+            out_h: 2,
+            out_w: 2,
+        };
+        let cancel = CancelFlag::new();
+        cancel.cancel();
+        let res =
+            tile_decode_accumulate(&denorm, &plan, [2, 3, 4], Some(&cancel), |t| Ok(t.clone()));
+        assert!(matches!(res, Err(crate::Error::Canceled)));
+    }
+
+    fn repeat_upsample(x: &Array, axes: [i32; 3], scales: [i32; 3]) -> Array {
+        let mut y = x.clone();
+        for (&ax, &s) in axes.iter().zip(scales.iter()) {
+            if s > 1 {
+                y = Array::repeat_axis::<f32>(y, s, ax).unwrap();
+            }
+        }
+        y
+    }
+
+    fn assert_combined_reconstructs(
+        shape: [i32; 5],
+        axes: [i32; 3],
+        cfg: &TilingConfig,
+        label: &str,
+    ) {
+        let vae = VaeTiling::WAN;
+        let scales = [vae.temporal_scale, vae.spatial_scale, vae.spatial_scale];
+        let (f, h, w) = (
+            shape[axes[0] as usize],
+            shape[axes[1] as usize],
+            shape[axes[2] as usize],
+        );
+        assert!(cfg.needs_tiling(vae, f, h, w), "{label}: must tile");
+        let plan = cfg.plan(vae, f, h, w);
+        let n: i32 = shape.iter().product();
+        let vals: Vec<f32> = (0..n).map(|i| (i as f32 * 0.137).sin()).collect();
+        let denorm = Array::from_slice(&vals, &shape);
+
+        let expected = repeat_upsample(&denorm, axes, scales);
+        let got = tile_decode_accumulate(&denorm, &plan, axes, None, |t| {
+            Ok(repeat_upsample(t, axes, scales))
+        })
+        .unwrap();
+        got.eval().unwrap();
+        assert_eq!(got.shape(), expected.shape(), "{label}: shape");
+        let (g, e) = (got.as_slice::<f32>(), expected.as_slice::<f32>());
+        let max = g
+            .iter()
+            .zip(e)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(max < 1e-4, "{label}: max|Δ|={max:.3e}");
+    }
+
+    fn small_wan_blend_cfg() -> TilingConfig {
+        TilingConfig {
+            spatial: Some(crate::tiling::SpatialTiling {
+                tile_px: 64,
+                overlap_px: 32,
+            }),
+            temporal: Some(crate::tiling::TemporalTiling {
+                tile_frames: 16,
+                overlap_frames: 8,
+            }),
+        }
+    }
+
+    #[test]
+    fn combined_axes_reconstruct_ncthw() {
+        let cfg = small_wan_blend_cfg();
+        assert_combined_reconstructs([1, 2, 6, 8, 12], [2, 3, 4], &cfg, "asym t+w (h single)");
+        assert_combined_reconstructs([1, 2, 6, 12, 8], [2, 3, 4], &cfg, "asym t+h (w single)");
+        assert_combined_reconstructs([1, 2, 6, 12, 12], [2, 3, 4], &cfg, "symmetric t+h+w");
+        assert_combined_reconstructs([1, 2, 7, 13, 13], [2, 3, 4], &cfg, "ragged 3x3x3");
+    }
+
+    #[test]
+    fn combined_axes_reconstruct_channels_last() {
+        let cfg = small_wan_blend_cfg();
+        assert_combined_reconstructs([1, 6, 8, 12, 2], [1, 2, 3], &cfg, "cl asym t+w (h single)");
+        assert_combined_reconstructs([1, 6, 12, 12, 2], [1, 2, 3], &cfg, "cl symmetric t+h+w");
+        assert_combined_reconstructs([1, 7, 13, 13, 2], [1, 2, 3], &cfg, "cl ragged 3x3x3");
+    }
 }

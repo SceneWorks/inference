@@ -149,8 +149,13 @@ impl LatentDecoder for Wan22Vae {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vae_common::{contiguous, materialize as eval, scalar};
+    use mlx_gen::array::{contiguous, scalar};
     use mlx_gen::codecs::wan_causal3d::blocks::repeat_last;
+    use mlx_gen::exec_policy::MlxExecPolicy;
+    use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+    fn eval(x: &Array) -> mlx_gen::Result<()> {
+        MlxExecPolicy::new().materialize(x)
+    }
     use mlx_gen::codecs::wan_causal3d::config::Wan22Topology;
     use mlx_gen::codecs::wan_causal3d::{
         apply_channel_norm, block_release_count, patchify_nthwc, unpatchify_nthwc,

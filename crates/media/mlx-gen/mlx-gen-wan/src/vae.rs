@@ -139,7 +139,7 @@ impl LatentDecoder for WanVae {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vae_common::{contiguous, scalar};
+    use mlx_gen::array::{contiguous, scalar};
     use mlx_gen::codecs::wan_causal3d::{
         apply_channel_norm, block_release_count, last_t_axis, reparameterize, DeadStageBuffers,
         FeatCache, WanTensorLayout,

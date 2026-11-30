@@ -160,18 +160,14 @@ impl TurboOptions {
     }
 
     fn decode_tiling(&self) -> Result<Option<TilingConfig>> {
-        if self.memory.tile_vae_decode {
-            Ok(Some(TilingConfig::spatial_only(
-                self.memory.decode_tile_edge.ok_or_else(|| {
-                    Error::Unsupported("krea: bounded decode requires a selected tile edge".into())
-                })? as i32,
-                self.memory.decode_overlap.ok_or_else(|| {
-                    Error::Unsupported("krea: bounded decode requires a selected overlap".into())
-                })? as i32,
-            )))
-        } else {
-            Ok(None)
-        }
+        mlx_gen::request_scope::explicit_decode_tiling_with_law(
+            self.provider_id,
+            &mlx_gen::gen_core::QWEN_IMAGE_TILING_LAW,
+            Some(self.memory),
+            &[],
+            &[],
+            |_, _| Ok(()),
+        )
     }
 }
 

@@ -992,29 +992,15 @@ fn calibrated_default_frames() -> gen_core::Result<u32> {
 }
 
 pub(crate) fn validate_decode(edge: Option<u32>, overlap: Option<u32>) -> gen_core::Result<()> {
-    let edge = edge.ok_or_else(|| {
-        gen_core::Error::Unsupported(format!(
-            "{MODEL_ID}: bounded decode requires a tile-edge cap"
-        ))
-    })?;
-    let overlap = overlap.ok_or_else(|| {
-        gen_core::Error::Unsupported(format!(
-            "{MODEL_ID}: bounded decode requires a tile overlap"
-        ))
-    })?;
-    if !crate::pipeline::VAE22_SPATIAL_PX.contains(&(edge as i32)) {
-        return Err(gen_core::Error::Unsupported(format!(
-            "{MODEL_ID}: decode tile-edge cap {edge} is outside the production domain {:?}",
-            crate::pipeline::VAE22_SPATIAL_PX
-        )));
-    }
-    if overlap != crate::pipeline::VAE22_SELECTED_OVERLAP {
-        return Err(gen_core::Error::Unsupported(format!(
-            "{MODEL_ID}: decode overlap {overlap} is not the production overlap {}",
-            crate::pipeline::VAE22_SELECTED_OVERLAP
-        )));
-    }
-    Ok(())
+    let edges = crate::pipeline::VAE22_SPATIAL_PX.map(|tile| tile as u32);
+    mlx_gen::request_scope::validate_r2_decode_domain(
+        MODEL_ID,
+        &gen_core::WAN_VAE22_TILING_LAW,
+        &edges,
+        crate::pipeline::VAE22_SELECTED_OVERLAP,
+        edge,
+        overlap,
+    )
 }
 
 pub(crate) fn validate_geometry(

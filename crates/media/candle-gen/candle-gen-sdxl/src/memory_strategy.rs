@@ -166,7 +166,17 @@ pub(crate) fn decode_tiling_config(
     let overlap = memory
         .and_then(|memory| memory.decode_overlap)
         .unwrap_or(DECODE_OVERLAP);
-    gen_core::tiling::TilingConfig::spatial_only(edge as i32, overlap as i32)
+    let clamped =
+        gen_core::KL2D_SDXL_TILING_LAW
+            .spatial
+            .clamp_tiling(gen_core::tiling::SpatialTiling {
+                tile_px: edge as i32,
+                overlap_px: overlap as i32,
+            });
+    gen_core::tiling::TilingConfig {
+        spatial: Some(clamped),
+        temporal: None,
+    }
 }
 
 pub(crate) fn backend() -> MemoryBackendRealization {
