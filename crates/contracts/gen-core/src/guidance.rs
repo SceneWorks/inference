@@ -853,6 +853,10 @@ mod tests {
         };
         let guided =
             normalized_attention_guidance(&OPS, &positive, &negative, &[2, 2], &config).unwrap();
+        assert!(guided.iter().all(|v| v.is_finite()));
+        let floor =
+            normalized_attention_guidance(&OPS, &vec![0.0], &vec![1.0], &[1], &config).unwrap();
+        assert_eq!(floor, vec![-0.5 * f32::EPSILON]);
         assert!(max_abs(&guided, &[0.5 + 4.5 / 13.0, -1.0 - 15.0 / 13.0, 0.0, 0.0]) < 1e-6);
         assert!(
             normalized_attention_guidance(&OPS, &positive, &vec![0.0], &[2, 2], &config).is_err()

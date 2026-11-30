@@ -284,6 +284,13 @@ pub fn model_descriptor_errors(d: &ModelDescriptor) -> Vec<String> {
     // value for every image/video provider and every single-file audio model) is trivially
     // conformant.
     check_name_list(&mut errs, &ctx, "required_component", d.required_components);
+    if let Some(nag) = &caps.nag {
+        if !nag.cfg_off_guidance.is_finite() || !nag.default_guidance.is_finite() {
+            errs.push(format!(
+                "{ctx}: NAG requires finite default and CFG-off guidance"
+            ));
+        }
+    }
     if let Some(pag) = &caps.pag {
         if let Err(err) = pag.validate_definition() {
             errs.push(format!("{ctx}: {err}"));
