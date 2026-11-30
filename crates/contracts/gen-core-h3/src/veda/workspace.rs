@@ -797,17 +797,19 @@ fn layout_envelope_with_patch(req: Request<'_>, patch: [usize; 3]) -> Result<Lay
     // Each effective RefMod is one latent-only span at its stored geometry, in DiT patch units,
     // packed after the native references (which is also what `h3_conditioning_memory` relies on to
     // exclude them from VAE-encode pricing).
-    for (latent, strength) in crate::h3_refmod::request_refmod_entries(req.conditioning) {
-        if strength > 0.0 {
-            spans.insert(
-                spans.len() - 1,
-                [
-                    latent.frames(),
-                    latent.height().div_ceil(patch[1]),
-                    latent.width().div_ceil(patch[2]),
-                ],
-            );
-        }
+    // The shared, validating resolver (strength in 0..=1, zero dropped, keyframes refused), so the
+    // pricer admits exactly the blocks the engines pack.
+    let refmods =
+        crate::h3_refmod::request_refmods(req.conditioning).map_err(|e| bad(&e.to_string()))?;
+    for r in &refmods {
+        spans.insert(
+            spans.len() - 1,
+            [
+                r.latent.frames(),
+                r.latent.height().div_ceil(patch[1]),
+                r.latent.width().div_ceil(patch[2]),
+            ],
+        );
     }
     let volume = |g: &[usize; 3]| {
         g.iter()

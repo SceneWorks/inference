@@ -356,13 +356,16 @@ fn refmod_extraction_encodes_the_reference_posterior_mean() {
         peak < TOL,
         "the stored latent must be the normalized posterior mean: {peak:e}"
     );
-    let spread = g
-        .f32("out.encode_single.std")
-        .iter()
-        .fold(0.0f32, |m, &x| m.max(x.abs()));
+    // Discrimination: a posterior SAMPLE (here mean + 1·std, the unit-noise draw) is a different
+    // latent by far more than the tolerance, so this parity can only pass on the mean.
+    let mean_plus_std =
+        (g.tensor("out.encode_single.mean") + g.tensor("out.encode_single.std")).unwrap();
+    let sample = v.normalize(&mean_plus_std).unwrap();
+    let (sample_peak, _) = rel(&as_tensor(&latents[0]), &sample);
+    println!("refmod encode vs a posterior sample: peak-rel {sample_peak:.3e}");
     assert!(
-        spread > 1e-3,
-        "the posterior has spread, so mean vs sample is observable"
+        sample_peak > TOL && sample_peak > 10.0 * peak,
+        "mean and sample must be distinguishable at this tolerance: {sample_peak:e} vs {peak:e}"
     );
 
     let artifact = candle_gen::gen_core::refmod::assemble_encode_artifact(

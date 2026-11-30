@@ -110,7 +110,8 @@ pub fn video_warm_estimate(
     })?;
     let workspace =
         gen_core_h3::h3_conditioning_memory::workspace_with_patch(&request, conditioning, patch)?;
-    let encodes = !req.conditioning.is_empty();
+    // RefMods are stored latents: they hold neither the vision tower nor the VAE encoder.
+    let encodes = gen_core_h3::h3_refmod::encodes_media(&req.conditioning);
 
     // --- conditioning: the vision tower (fl2va / ref2va), then the layer-50 tap ----------------
     let te_cfg = crate::text_encoder::MiniMaxH3TeConfig::from_component_dir(te_dir)

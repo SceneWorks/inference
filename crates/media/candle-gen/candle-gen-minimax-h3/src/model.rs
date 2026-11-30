@@ -579,7 +579,7 @@ pub(crate) fn route_video() -> gen_core::RouteRecord {
             )
             .with_routing(gen_core::CanonicalAdapterRouting::new(
                 "minimax-h3-candle",
-                "transformer",
+                crate::weight_plan::DIT_COMPONENT_ID,
                 gen_core::adapter_routing::families::minimax_h3_alias_table(),
                 true,
             )),
@@ -1332,7 +1332,8 @@ impl MiniMaxH3 {
             // Components this request does not use are not part of its warm estimate, so they are
             // released rather than held unpriced: the vision tower without keyframes or references,
             // the soundtrack encoder outside ref2va.
-            let encodes = !req.conditioning.is_empty();
+            // RefMods are stored latents: they hold neither the vision tower nor the VAE encoder.
+            let encodes = gen_core_h3::h3_refmod::encodes_media(&req.conditioning);
             let unused_vision = (!encodes).then(|| warm.vision.take()).flatten();
             let unused_encoder = (task != MiniMaxH3Task::Ref2va)
                 .then(|| warm.audio_encoder.take())

@@ -190,11 +190,20 @@ impl RefModMeta {
         let integer = |field: &'static str, default: u64| -> Result<u64, RefModError> {
             match object.get(field) {
                 None | Some(Value::Null) => Ok(default),
-                Some(Value::Number(n)) => n.as_u64().ok_or_else(|| RefModError::MetadataField {
-                    field,
-                    expected: "a non-negative integer",
-                    got: n.to_string(),
-                }),
+                // Upstream's `int(...)` also accepts an integral float such as `2.0`.
+                Some(Value::Number(n)) => n
+                    .as_u64()
+                    .or_else(|| {
+                        n.as_f64()
+                            .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0)
+                            .filter(|f| *f <= u64::MAX as f64)
+                            .map(|f| f as u64)
+                    })
+                    .ok_or_else(|| RefModError::MetadataField {
+                        field,
+                        expected: "a non-negative integer",
+                        got: n.to_string(),
+                    }),
                 // Upstream's `int(meta.get(...))` also accepts an integer string.
                 Some(Value::String(s)) => {
                     s.trim()
@@ -258,33 +267,26 @@ impl RefModMeta {
             s if s.is_empty() => "generic".to_string(),
             s => s,
         };
+        // Upstream writes `_format_version` and never reads it, so an unreadable value is
+        // ignored (kept as `None`) rather than failing the load.
         let format_version = match object.get("_format_version") {
             None | Some(Value::Null) => None,
-            Some(_) => Some(integer("_format_version", REFMOD_FORMAT_VERSION)?),
+            Some(_) => integer("_format_version", REFMOD_FORMAT_VERSION).ok(),
         };
+        // A `sceneworks` key this version cannot read (another tool's value, or a malformed block)
+        // is preserved verbatim as an extra key rather than failing the load: upstream ignores
+        // every key it does not model, and the latent is still valid.
         let provenance = match object.get(SCENEWORKS_PROVENANCE_KEY) {
-            None | Some(Value::Null) => None,
-            Some(v @ Value::Object(_)) => Some(
-                serde_json::from_value::<RefModProvenance>(v.clone()).map_err(|e| {
-                    RefModError::MetadataField {
-                        field: "sceneworks",
-                        expected: "a SceneWorks provenance object",
-                        got: e.to_string(),
-                    }
-                })?,
-            ),
-            Some(other) => {
-                return Err(RefModError::MetadataField {
-                    field: "sceneworks",
-                    expected: "an object",
-                    got: json_type(other),
-                })
+            Some(v @ Value::Object(_)) => {
+                serde_json::from_value::<RefModProvenance>(v.clone()).ok()
             }
+            _ => None,
         };
         let extra = object
             .iter()
             .filter(|(k, _)| {
-                !UPSTREAM_KEYS.contains(&k.as_str()) && k.as_str() != SCENEWORKS_PROVENANCE_KEY
+                !UPSTREAM_KEYS.contains(&k.as_str())
+                    && (k.as_str() != SCENEWORKS_PROVENANCE_KEY || provenance.is_none())
             })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
@@ -346,7 +348,13 @@ impl RefModMeta {
             ));
         }
         for (k, v) in &self.extra {
-            parts.push((k.clone(), v.clone()));
+            // Typed provenance, when set, replaces a preserved foreign `sceneworks` value; upstream's
+            // own keys are always the typed fields above. Neither is ever written twice.
+            let shadowed = UPSTREAM_KEYS.contains(&k.as_str())
+                || (k == SCENEWORKS_PROVENANCE_KEY && self.provenance.is_some());
+            if !shadowed {
+                parts.push((k.clone(), v.clone()));
+            }
         }
         let body: Vec<String> = parts
             .iter()

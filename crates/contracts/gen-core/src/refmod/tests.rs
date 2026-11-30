@@ -684,3 +684,72 @@ fn single_source_assembly_is_an_image_kind_refmod() {
     assert_eq!(a.meta.pool, "full-res 544x320px (short-edge cap 1024px)");
     assert_eq!(a.meta.tags, vec!["1 img, 0 vid".to_string()]);
 }
+
+/// Review fix: a stack whose raw token count exceeds the per-artifact bound before fitting (70
+/// stills at 64x64 = 71 680 tokens > 65 536) is fitted to the identity budget, exactly as upstream
+/// stacks then fits, rather than refused.
+#[test]
+fn a_stack_above_the_artifact_bound_is_fitted_not_refused() {
+    let sources: Vec<RefModLatentTensor> = (0..70)
+        .map(|i| {
+            RefModLatentTensor::new(
+                [24, 1, 64, 64],
+                vec![(i + 1) as f32 * 0.5; 24 * 64 * 64],
+                RefModSourceDtype::F32,
+            )
+            .unwrap()
+        })
+        .collect();
+    const { assert!(70 * 1024 > REFMOD_MAX_TOKENS) };
+    assert!(
+        RefModLatentTensor::concat_frames(&sources).is_err(),
+        "the bound applies to artifacts"
+    );
+    let a =
+        assemble_encode_artifact(&RefModRecipe::identity("many"), &sources, &mut |_| {}).unwrap();
+    assert_eq!(a.latent.shape(), [24, 8, 64, 64]);
+    assert_eq!(a.token_count(), 8192);
+    assert_eq!(a.meta.tags, vec!["70 img, 0 vid".to_string()]);
+    assert_eq!(a.meta.source_shape.split(" +").count(), 70);
+    // First and last stills survive the even resample.
+    assert_eq!(a.latent.data()[0], 0.5);
+    assert_eq!(a.latent.data()[7 * 64 * 64], 35.0);
+}
+
+/// Review fix: be as lenient as upstream's loader where upstream is lenient — integral floats for
+/// integer fields, an unreadable `_format_version` it never reads, and a foreign `sceneworks` value
+/// preserved as an extra key instead of failing the read.
+#[test]
+fn metadata_is_as_lenient_as_upstream_where_upstream_is() {
+    let latent = f16_bytes(&[0.5; 96]);
+    let read_meta = |meta: Value| {
+        read(&file_with(
+            Some(&meta.to_string()),
+            &[("latent", "F16", vec![1, 24, 1, 2, 2], latent.clone())],
+        ))
+    };
+    let a = read_meta(
+        json!({"kind": "image", "latent_h": 2.0, "optimize_steps": 500.0,
+                             "_format_version": "two", "sceneworks": "not-an-object"}),
+    )
+    .unwrap();
+    assert_eq!(a.meta.optimize_steps, 500);
+    assert_eq!(a.meta.format_version, None);
+    assert!(a.meta.provenance.is_none());
+    assert_eq!(
+        a.meta.extra.get("sceneworks"),
+        Some(&json!("not-an-object"))
+    );
+    // Preserved across a rewrite, so the foreign value is not lost.
+    let back = read(&a.to_safetensors_bytes()).unwrap();
+    assert_eq!(
+        back.meta.extra.get("sceneworks"),
+        Some(&json!("not-an-object"))
+    );
+    let b = read_meta(json!({"kind": "image", "sceneworks": {"backend": 7}})).unwrap();
+    assert!(b.meta.provenance.is_none());
+    assert_eq!(b.meta.extra.get("sceneworks"), Some(&json!({"backend": 7})));
+    // Non-integral and negative numbers are still refused for integer fields.
+    assert!(read_meta(json!({"kind": "image", "optimize_steps": 2.5})).is_err());
+    assert!(read_meta(json!({"kind": "image", "latent_h": -2})).is_err());
+}

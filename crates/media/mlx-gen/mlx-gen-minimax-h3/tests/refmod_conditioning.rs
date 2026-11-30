@@ -347,12 +347,15 @@ fn refmod_extraction_encodes_the_reference_posterior_mean() {
         peak < TOL,
         "the stored latent must be the normalized posterior mean: {peak:e}"
     );
-    // A sample instead of the mean would be a different tensor (the golden std is non-zero).
-    let std = f.require("out.encode_single.std").unwrap();
-    let s: f32 = std.abs().unwrap().max(None).unwrap().item();
+    // Discrimination: a posterior SAMPLE (here mean + 1·std, the unit-noise draw) is a different
+    // latent by far more than the tolerance, so this parity can only pass on the mean.
+    let std = f.require("out.encode_single.std").unwrap().clone();
+    let sample = v.normalize(&mean.add(&std).unwrap()).unwrap();
+    let (sample_peak, _) = rel(&got, &sample);
+    println!("refmod encode vs a posterior sample: peak-rel {sample_peak:.3e}");
     assert!(
-        s > 1e-3,
-        "the posterior has spread, so mean vs sample is observable"
+        sample_peak > TOL && sample_peak > 10.0 * peak,
+        "mean and sample must be distinguishable at this tolerance: {sample_peak:e} vs {peak:e}"
     );
 
     // Assembled and written, it reads back bit-exactly as an upstream-format F16 RefMod.

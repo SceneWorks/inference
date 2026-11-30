@@ -104,20 +104,41 @@ pub fn encode_sources(
     cancel: &mlx_gen::gen_core::CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Vec<RefModLatentTensor>> {
-    let total = pixels.len() as u32;
-    let mut out = Vec::with_capacity(pixels.len());
-    for (i, p) in pixels.iter().enumerate() {
+    encode_sources_with(
+        vae,
+        pixels.len(),
+        &mut |i| Ok(pixels[i].clone()),
+        cancel,
+        on_progress,
+    )
+}
+
+/// [`encode_sources`] over `count` sources produced **one at a time** by `pixels_for(i)`: each
+/// source's VAE pixels exist only while it is encoded, so a 256-image extraction never holds more
+/// than one prepared source on the device.
+pub fn encode_sources_with(
+    vae: &MiniMaxH3VideoVae,
+    count: usize,
+    pixels_for: &mut dyn FnMut(usize) -> Result<Array>,
+    cancel: &mlx_gen::gen_core::CancelFlag,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<Vec<RefModLatentTensor>> {
+    let total = count as u32;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
         if cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
+        let p = pixels_for(i)?;
         let s = p.shape();
         if s.len() != 5 || s[0] != 1 || s[2] != 1 {
             return Err(Error::Msg(format!(
                 "{REFMOD_EXTRACTOR_ID}: source {i} must be one frame, [1, 3, 1, H, W]; got {s:?}"
             )));
         }
-        let z = LatentCodec::encode(vae, p)?.as_dtype(Dtype::Float32)?;
+        let z = LatentCodec::encode(vae, &p)?.as_dtype(Dtype::Float32)?;
         mlx_gen::exec_policy::materialize(&z)?;
+        drop(p);
         let zs = z.shape();
         let shape = [
             zs[1] as usize,
@@ -137,20 +158,27 @@ pub fn encode_sources(
     Ok(out)
 }
 
-/// The whole extraction against an already-loaded VAE: prepare, encode, assemble.
+/// The whole extraction against an already-loaded VAE: each source is resized, converted to VAE
+/// pixels, encoded and dropped in turn, then the latents are assembled.
 pub fn extract_with_vae(
     vae: &MiniMaxH3VideoVae,
     req: &RefModExtractRequest,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<RefModArtifact> {
     req.validate().map_err(GenCoreError::from)?;
-    let prepared =
-        gen_core_h3::h3_refmod::prepare_encode_sources(&req.images, req.recipe.short_edge)?;
-    let pixels = prepared
-        .iter()
-        .map(crate::keyframe::keyframe_to_vae_pixels)
-        .collect::<Result<Vec<_>>>()?;
-    let latents = encode_sources(vae, &pixels, &req.cancel, on_progress)?;
+    let short_edge = req.recipe.short_edge;
+    let canvas = gen_core_h3::h3_refmod::encode_canvas(&req.images, short_edge)?;
+    let latents = encode_sources_with(
+        vae,
+        req.images.len(),
+        &mut |i| {
+            let prepared =
+                gen_core_h3::h3_refmod::prepare_encode_source(&req.images[i], canvas, short_edge)?;
+            crate::keyframe::keyframe_to_vae_pixels(&prepared)
+        },
+        &req.cancel,
+        on_progress,
+    )?;
     if req.cancel.is_cancelled() {
         return Err(Error::Canceled);
     }

@@ -80,6 +80,15 @@ pub fn request_refmods(conditioning: &[Conditioning]) -> Result<Vec<RefModRefere
     Ok(blocks)
 }
 
+/// Whether the request carries conditioning that is **encoded from media** (keyframes or native
+/// references through the vision tower and the video/audio VAE). RefMods are stored latents and
+/// encode nothing, so a RefMod-only request prices and holds no encoder.
+pub fn encodes_media(conditioning: &[Conditioning]) -> bool {
+    conditioning
+        .iter()
+        .any(|c| !matches!(c, Conditioning::RefModLatent { .. }))
+}
+
 /// Check that every RefMod's latent patches cleanly at the DiT's spatial patch — the ref2va rows
 /// are `patchify`d at the task's own patch, so `H` and `W` must divide by it.
 pub fn check_refmod_patch(
@@ -152,6 +161,17 @@ fn lanczos_to(image: &Image, width: u32, height: u32) -> Result<Image> {
 /// Lanczos-3 stands in for ComfyUI's PIL Lanczos; pixel-level drift from upstream is expected and
 /// accepted (SPEC §2.4).
 pub fn prepare_encode_sources(images: &[Image], short_edge: u32) -> Result<Vec<Image>> {
+    let canvas = encode_canvas(images, short_edge)?;
+    images
+        .iter()
+        .map(|img| prepare_encode_source(img, canvas, short_edge))
+        .collect()
+}
+
+/// The shared canvas every source is fitted onto: source 0's resize target when there is more than
+/// one source, `None` (each source on its own target) for a single source. Validates that there is
+/// at least one source and that none is empty.
+pub fn encode_canvas(images: &[Image], short_edge: u32) -> Result<Option<(u32, u32)>> {
     let Some(first) = images.first() else {
         return Err(Error::Msg("refmod: no source images to prepare".into()));
     };
@@ -160,35 +180,38 @@ pub fn prepare_encode_sources(images: &[Image], short_edge: u32) -> Result<Vec<I
             "refmod: a source image has an empty extent".into(),
         ));
     }
-    let canvas = (images.len() > 1)
-        .then(|| gen_core::refmod::resize_target_short_edge(first.width, first.height, short_edge));
-    images
-        .iter()
-        .map(|img| {
-            let resized = match canvas {
-                Some((cw, ch)) => {
-                    let cropped = center_crop_to_aspect(img, cw, ch)?;
-                    lanczos_to(&cropped, cw, ch)?
-                }
-                None => {
-                    let (tw, th) = gen_core::refmod::resize_target_short_edge(
-                        img.width, img.height, short_edge,
-                    );
-                    lanczos_to(img, tw, th)?
-                }
-            };
-            let (mw, mh) = gen_core::refmod::ensure_min_size(
-                resized.width,
-                resized.height,
-                gen_core::refmod::REFMOD_MIN_SOURCE_EDGE,
-            );
-            if (mw, mh) == (resized.width, resized.height) {
-                Ok(resized)
-            } else {
-                lanczos_to(&resized, mw, mh)
-            }
-        })
-        .collect()
+    Ok((images.len() > 1)
+        .then(|| gen_core::refmod::resize_target_short_edge(first.width, first.height, short_edge)))
+}
+
+/// Prepare **one** source onto `canvas` (from [`encode_canvas`]) — so an extractor can resize,
+/// encode and drop each source in turn instead of holding every prepared copy at once.
+pub fn prepare_encode_source(
+    img: &Image,
+    canvas: Option<(u32, u32)>,
+    short_edge: u32,
+) -> Result<Image> {
+    let resized = match canvas {
+        Some((cw, ch)) => {
+            let cropped = center_crop_to_aspect(img, cw, ch)?;
+            lanczos_to(&cropped, cw, ch)?
+        }
+        None => {
+            let (tw, th) =
+                gen_core::refmod::resize_target_short_edge(img.width, img.height, short_edge);
+            lanczos_to(img, tw, th)?
+        }
+    };
+    let (mw, mh) = gen_core::refmod::ensure_min_size(
+        resized.width,
+        resized.height,
+        gen_core::refmod::REFMOD_MIN_SOURCE_EDGE,
+    );
+    if (mw, mh) == (resized.width, resized.height) {
+        Ok(resized)
+    } else {
+        lanczos_to(&resized, mw, mh)
+    }
 }
 
 #[cfg(test)]
@@ -234,6 +257,7 @@ mod tests {
         assert_eq!(blocks[0].latent.frames(), 1);
         assert_eq!(blocks[1].latent.frames(), 3);
         assert!(has_refmods(&c));
+        assert!(!encodes_media(&c), "RefMods encode nothing");
         assert_eq!(blocks[0].kind(), crate::h3_reference::ReferenceKind::Image);
         assert_eq!(blocks[1].kind(), crate::h3_reference::ReferenceKind::Video);
         assert_eq!(blocks[1].token_count(), 3);

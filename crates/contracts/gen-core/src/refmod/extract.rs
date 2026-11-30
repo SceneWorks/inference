@@ -281,14 +281,19 @@ pub fn assemble_encode_artifact(
         .map(|l| format!("{}x{}x{}", l.frames(), l.height(), l.width()))
         .collect::<Vec<_>>()
         .join(" +");
-    let stacked = RefModLatentTensor::concat_frames(&rounded)?;
+    // Stack WITHOUT the per-artifact token bound, fit the budget, then validate the fitted
+    // latent: upstream stacks every source first, and a large stack only fits after the budget.
+    let (stacked_shape, stacked) = super::stack_frames_raw(&rounded)?;
+    drop(rounded);
     let budget = recipe.token_budget();
-    let kept = fit_token_budget_indices(stacked.data(), stacked.shape(), budget);
-    let latent = if kept.len() == stacked.frames() {
+    let kept = fit_token_budget_indices(&stacked, stacked_shape, budget);
+    let [c, t, h, w] = stacked_shape;
+    let data = if kept.len() == t {
         stacked
     } else {
-        stacked.select_frames(&kept)?
+        super::select_frames_raw(&stacked, stacked_shape, &kept)?
     };
+    let latent = RefModLatentTensor::new([c, kept.len(), h, w], data, RefModSourceDtype::F16)?;
     let (h, w) = (latent.height(), latent.width());
     let meta = RefModMeta {
         name: recipe.sanitized_name()?,

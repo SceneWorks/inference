@@ -319,54 +319,17 @@ impl RefModLatentTensor {
 
     /// A new latent holding only frames `indices`, in that order (each index `< T`).
     pub fn select_frames(&self, indices: &[usize]) -> Result<Self, RefModError> {
-        let [c, t, h, w] = self.shape;
-        if indices.is_empty() || indices.iter().any(|&i| i >= t) {
-            return Err(RefModError::BadAxis {
-                axis: "frame selection",
-                value: indices.len(),
-            });
-        }
-        let plane = h * w;
-        let mut out = Vec::with_capacity(c * indices.len() * plane);
-        for ci in 0..c {
-            for &ti in indices {
-                let start = (ci * t + ti) * plane;
-                out.extend_from_slice(&self.data[start..start + plane]);
-            }
-        }
+        let out = select_frames_raw(&self.data, self.shape, indices)?;
+        let [c, _, h, w] = self.shape;
         Self::new([c, indices.len(), h, w], out, self.source_dtype)
     }
 
-    /// Concatenate latents along `T` (every part must share `C`, `H`, `W`).
+    /// Concatenate latents along `T` (every part must share `C`, `H`, `W`). The result is
+    /// validated like any latent, so it is subject to [`REFMOD_MAX_TOKENS`]; extraction stacks
+    /// through an unchecked raw stack instead and validates only the budget-fitted result.
     pub fn concat_frames(parts: &[Self]) -> Result<Self, RefModError> {
-        let Some(first) = parts.first() else {
-            return Err(RefModError::BadAxis {
-                axis: "frame concatenation",
-                value: 0,
-            });
-        };
-        let [c, _, h, w] = first.shape;
-        for p in parts {
-            if p.channels() != c || p.height() != h || p.width() != w {
-                return Err(RefModError::GeometryMismatch {
-                    field: "stacked source H x W",
-                    meta: h * w,
-                    tensor: p.height() * p.width(),
-                });
-            }
-        }
-        let t: usize = parts.iter().map(Self::frames).sum();
-        let plane = h * w;
-        let mut out = Vec::with_capacity(c * t * plane);
-        for ci in 0..c {
-            for p in parts {
-                let pt = p.frames();
-                let start = ci * pt * plane;
-                out.extend_from_slice(&p.data[start..start + pt * plane]);
-            }
-        }
-        let dtype = first.source_dtype;
-        Self::new([c, t, h, w], out, dtype)
+        let (shape, out) = stack_frames_raw(parts)?;
+        Self::new(shape, out, parts[0].source_dtype)
     }
 
     /// The same latent rounded through the given storage dtype (what writing then reading it
@@ -387,6 +350,65 @@ impl RefModLatentTensor {
         };
         Self::new(self.shape, data, dtype)
     }
+}
+
+/// Stack latents along `T` into a raw `[C, ΣT, H, W]` buffer **without** the per-artifact token
+/// bound — the intermediate upstream's extractor builds before it fits the token budget (a stack of
+/// 256 stills legitimately exceeds the bound until it is fitted). Every part must share `C x H x W`.
+pub(crate) fn stack_frames_raw(
+    parts: &[RefModLatentTensor],
+) -> Result<([usize; 4], Vec<f32>), RefModError> {
+    let Some(first) = parts.first() else {
+        return Err(RefModError::BadAxis {
+            axis: "frame concatenation",
+            value: 0,
+        });
+    };
+    let [c, _, h, w] = first.shape;
+    for p in parts {
+        if p.channels() != c || p.height() != h || p.width() != w {
+            return Err(RefModError::GeometryMismatch {
+                field: "stacked source H x W",
+                meta: h * w,
+                tensor: p.height() * p.width(),
+            });
+        }
+    }
+    let t: usize = parts.iter().map(RefModLatentTensor::frames).sum();
+    let plane = h * w;
+    let mut out = Vec::with_capacity(c * t * plane);
+    for ci in 0..c {
+        for p in parts {
+            let pt = p.frames();
+            let start = ci * pt * plane;
+            out.extend_from_slice(&p.data[start..start + pt * plane]);
+        }
+    }
+    Ok(([c, t, h, w], out))
+}
+
+/// Frames `indices` (in order, each `< T`) of a raw `[C, T, H, W]` buffer.
+pub(crate) fn select_frames_raw(
+    data: &[f32],
+    shape: [usize; 4],
+    indices: &[usize],
+) -> Result<Vec<f32>, RefModError> {
+    let [c, t, h, w] = shape;
+    if indices.is_empty() || indices.iter().any(|&i| i >= t) {
+        return Err(RefModError::BadAxis {
+            axis: "frame selection",
+            value: indices.len(),
+        });
+    }
+    let plane = h * w;
+    let mut out = Vec::with_capacity(c * indices.len() * plane);
+    for ci in 0..c {
+        for &ti in indices {
+            let start = (ci * t + ti) * plane;
+            out.extend_from_slice(&data[start..start + plane]);
+        }
+    }
+    Ok(out)
 }
 
 /// The structural rules on a `[1, 24, T, H, W]` latent shape, shared by the artifact reader and

@@ -1018,8 +1018,10 @@ mod tests {
                 "{frames} frames: {e}"
             );
         }
-        // Durations outside 5-15 s, even when they ARE 17n+5.
-        for frames in [5, 39, 107, 362, 379] {
+        // Durations outside the range, even when they ARE 17n+5. The range is 124..=481 since
+        // bc2d832fb (clips through 20 s); 362 and 379 are legal counts now, so the above-range
+        // probes are the next two lattice points past 481.
+        for frames in [5, 39, 107, 498, 515] {
             assert!(resolve_geometry(576, 320, frames).is_err(), "{frames}");
         }
         // ...and every legal count resolves.
