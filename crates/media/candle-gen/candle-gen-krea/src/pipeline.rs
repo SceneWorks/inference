@@ -1315,6 +1315,7 @@ pub fn render(
     device: &Device,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Vec<Image>> {
+    validate_render_nag(req, crate::descriptor)?;
     render_turbo(comps, None, req, device, None, on_progress)
 }
 
@@ -1661,6 +1662,7 @@ pub fn render_tap_reweight(
     weights: &[f32],
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Vec<Image>> {
+    validate_render_nag(req, crate::descriptor)?;
     let (_base_context, context) = candle_gen::gen_core::with_prompt_encoding(
         on_progress,
         || -> std::result::Result<_, candle_gen::CandleError> {
@@ -1987,6 +1989,7 @@ pub fn render_img2img(
     device: &Device,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Vec<Image>> {
+    validate_render_nag(req, crate::descriptor)?;
     render_turbo(
         comps,
         Some(TurboReference {
@@ -2016,6 +2019,7 @@ pub fn render_base(
     device: &Device,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Vec<Image>> {
+    validate_render_nag(req, crate::raw_descriptor)?;
     let guidance = req.guidance.unwrap_or(RAW_GUIDANCE);
     candle_gen::execution::policy("krea/pipeline/guidance", format!("{guidance:?}").into());
     let (context, neg_context) = candle_gen::gen_core::with_prompt_encoding(
@@ -2036,26 +2040,25 @@ pub fn render_base(
     )
 }
 
-/// Select one negative caption under the actual route/phase guidance. NAG and CFG have
-/// independent prompt fields; a disabled NAG request leaves the ordinary CFG decision intact.
-fn negative_conditioning_prompt(
+/// Public render helpers can be called directly with preloaded components, outside the
+/// generator's request validator. Check their declared provider before any prompt encoding.
+fn validate_render_nag(
     req: &GenerationRequest,
-    guidance: f32,
-    cfg: bool,
-) -> Result<Option<&str>> {
+    descriptor: fn() -> gen_core::ModelDescriptor,
+) -> Result<()> {
     if req.features.nag.is_some() {
-        let capabilities = gen_core::Capabilities {
-            nag: Some(gen_core::NagCapability::new(guidance, 0.0)),
-            ..Default::default()
-        };
-        if let Some(nag) = capabilities
+        descriptor()
+            .capabilities
             .resolve_nag(req)
-            .map_err(|error| CandleError::Msg(error.to_string()))?
-        {
-            return Ok(Some(&nag.negative_prompt));
-        }
+            .map_err(|error| CandleError::Msg(error.to_string()))?;
     }
-    Ok(cfg.then(|| req.negative_prompt.as_deref().unwrap_or_default()))
+    Ok(())
+}
+
+fn negative_conditioning_prompt(req: &GenerationRequest, cfg: bool) -> Option<&str> {
+    active_nag(req)
+        .map(|nag| nag.negative_prompt.as_str())
+        .or_else(|| cfg.then(|| req.negative_prompt.as_deref().unwrap_or_default()))
 }
 
 fn active_nag(req: &GenerationRequest) -> Option<&gen_core::NagConfig> {
@@ -2072,7 +2075,7 @@ fn encode_base_contexts(
 ) -> Result<(Tensor, Option<Tensor>)> {
     // Positive (conditional) condition encoding (seed-independent): the 12 selected Qwen3-VL hidden
     // layers → the DiT's text_fusion context [1, n_tok, 12, 2560].
-    let negative = negative_conditioning_prompt(req, guidance, krea_uses_cfg(guidance))?;
+    let negative = negative_conditioning_prompt(req, krea_uses_cfg(guidance));
     let context = encode_prompt_context(text, req)?;
     let neg_context = negative
         .map(|prompt| encode_negative_context(text, prompt))
@@ -2236,8 +2239,7 @@ pub(crate) fn encode_multiphase_contexts(
     req: &GenerationRequest,
     need_neg: bool,
 ) -> Result<(Tensor, Option<Tensor>)> {
-    let negative =
-        negative_conditioning_prompt(req, req.guidance.unwrap_or(RAW_GUIDANCE), need_neg)?;
+    let negative = negative_conditioning_prompt(req, need_neg);
     let context = encode_prompt_context(text, req)?;
     let neg = negative
         .map(|prompt| encode_negative_context(text, prompt))
@@ -2445,6 +2447,7 @@ pub fn render_base_img2img(
     device: &Device,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Vec<Image>> {
+    validate_render_nag(req, crate::raw_descriptor)?;
     let guidance = req.guidance.unwrap_or(RAW_GUIDANCE);
     candle_gen::execution::policy("krea/pipeline/guidance", format!("{guidance:?}").into());
 
@@ -2667,6 +2670,14 @@ pub fn render_edit(
     device: &Device,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Vec<Image>> {
+    validate_render_nag(
+        req,
+        if distilled {
+            crate::turbo_edit_descriptor
+        } else {
+            crate::edit_descriptor
+        },
+    )?;
     let encoded = candle_gen::gen_core::with_prompt_encoding(on_progress, || {
         encode_edit_context(&comps.text, req, references, distilled, device)
     })?;
@@ -2717,7 +2728,7 @@ pub(crate) fn encode_edit_context(
         .unwrap_or(if distilled { 0.0 } else { RAW_GUIDANCE });
     candle_gen::execution::policy("krea/pipeline/guidance", format!("{guidance:?}").into());
 
-    let negative = negative_conditioning_prompt(req, guidance, krea_uses_cfg(guidance))?;
+    let negative = negative_conditioning_prompt(req, krea_uses_cfg(guidance));
 
     // Wire (b): run the vision tower ONCE per reference (shared across the pos/neg instruction encodings).
     let vision = text.vision()?;
