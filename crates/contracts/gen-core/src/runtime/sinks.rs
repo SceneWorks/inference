@@ -70,6 +70,35 @@ impl CancelFlag {
     pub fn as_arc(&self) -> &Arc<AtomicBool> {
         &self.0
     }
+
+    /// Share this cancellation token with a `core_llm::CancelFlag` (zero allocation, same atomic).
+    pub fn to_llm(&self) -> core_llm::CancelFlag {
+        core_llm::CancelFlag::from_arc(Arc::clone(&self.0))
+    }
+}
+
+impl From<&CancelFlag> for core_llm::CancelFlag {
+    fn from(flag: &CancelFlag) -> Self {
+        flag.to_llm()
+    }
+}
+
+impl From<CancelFlag> for core_llm::CancelFlag {
+    fn from(flag: CancelFlag) -> Self {
+        core_llm::CancelFlag::from_arc(flag.0)
+    }
+}
+
+impl From<&core_llm::CancelFlag> for CancelFlag {
+    fn from(flag: &core_llm::CancelFlag) -> Self {
+        Self::from_arc(Arc::clone(flag.as_arc()))
+    }
+}
+
+impl From<core_llm::CancelFlag> for CancelFlag {
+    fn from(flag: core_llm::CancelFlag) -> Self {
+        Self::from_arc(Arc::clone(flag.as_arc()))
+    }
 }
 
 impl std::fmt::Debug for CancelFlag {

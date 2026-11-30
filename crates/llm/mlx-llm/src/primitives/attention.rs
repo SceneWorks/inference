@@ -419,6 +419,15 @@ pub fn sliding_causal_mask(q_len: i32, k_len: i32, window: i32) -> Result<Array>
     )?)
 }
 
+/// The additive symmetric **bidirectional** sliding-window mask `[1, 1, q_len, k_len]` (`0` keep /
+/// a large finite negative to block) — Gemma 4 `use_bidirectional_attention: "all"` and
+/// bidirectional encoder taps on sliding-window layers.
+pub fn sliding_bidirectional_mask(q_len: i32, k_len: i32, window: i32) -> Result<Array> {
+    Ok(mlx_layers::attention::sliding_bidirectional_mask(
+        q_len, k_len, window,
+    )?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

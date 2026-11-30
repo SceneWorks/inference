@@ -31,8 +31,7 @@ use mlx_gen::exec_policy::materialize;
 use mlx_gen::gen_core;
 use mlx_gen::{Error, Result};
 use mlx_llm::primitives::attention::AttnMask;
-use mlx_llm::{CausalLm, ModelConfig};
-use mlx_rs::ops::concatenate_axis;
+use mlx_llm::{CausalLm, FinalNormPolicy, ModelConfig, TapCombine, TapMaskMode, TapPolicy};
 use mlx_rs::{Array, Dtype};
 
 /// One prompt's conditioning, as `TextEncoder.encode` returns it.
@@ -268,34 +267,21 @@ impl Flux3TextEncoder {
         let ids = Array::from_slice(&window.input_ids, &[1, n]);
         let mask = Array::from_slice(&padded_causal_additive(&window.mask), &[1, 1, n, n])
             .as_dtype(self.lm.compute_dtype())?;
-        let mut cache = self.lm.new_cache();
-        let states = self
-            .lm
-            .hidden_states_with_mask_at(
-                &ids,
-                &mut cache,
-                &window.positions,
-                AttnMask::Additive(&mask),
-            )
-            .map_err(from_llm)?;
-        // One command buffer per layer: the returned handles are a single lazy graph.
-        let deepest = *self.layers.last().unwrap_or(&0);
-        for state in states.iter().take(deepest + 1) {
-            materialize(state)?;
-        }
-        let picked: Vec<Array> = self
-            .layers
-            .iter()
-            .map(|&k| -> Result<Array> {
-                let state = states
-                    .get(k)
-                    .ok_or_else(|| Error::Msg(format!("flux3: hidden state {k} not returned")))?;
-                Ok(state.reshape(&[n, self.hidden as i32])?)
-            })
-            .collect::<Result<_>>()?;
-        let refs: Vec<&Array> = picked.iter().collect();
+        let policy = TapPolicy::hidden_states(self.layers.clone())
+            .with_final_norm(FinalNormPolicy::ApplyToFinalBlock)
+            .with_combine(TapCombine::ConcatLastDim)
+            .with_mask_mode(TapMaskMode::CausalWithPadding);
+        // Bounded cache-free tap forward: stops after the deepest tapped block, retains only the
+        // picked layers, and evaluates one layer per Metal command buffer.
         // `stack(dim=1).permute(0, 2, 1, 3).reshape(L, -1)`: layer-major within each token row.
-        let tokens = concatenate_axis(&refs, 1)?.as_dtype(self.output_dtype)?;
+        let tokens = self
+            .lm
+            .encode_taps_at(&ids, &window.positions, AttnMask::Additive(&mask), &policy)
+            .map_err(from_llm)?
+            .into_single()
+            .map_err(from_llm)?
+            .reshape(&[n, (self.layers.len() * self.hidden) as i32])?
+            .as_dtype(self.output_dtype)?;
         materialize(&tokens)?;
         Ok(TextConditioning {
             tokens,

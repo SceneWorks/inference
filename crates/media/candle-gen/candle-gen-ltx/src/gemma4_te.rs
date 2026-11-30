@@ -359,9 +359,12 @@ fn masked_hidden_states(
     device: &Device,
 ) -> Result<Vec<Tensor>> {
     let mask = causal_padding_mask(mask01, model.compute_dtype(), device)?;
-    let mut cache = model.new_cache();
+    let policy = candle_llm::TapPolicy::all_hidden_states()
+        .with_mask_mode(candle_llm::TapMaskMode::CausalWithPadding);
     model
-        .hidden_states_with_mask(input_ids, &mut cache, 0, AttnMask::Additive(&mask))
+        .encode_taps(input_ids, AttnMask::Additive(&mask), &policy)
+        .map_err(from_llm)?
+        .into_list()
         .map_err(from_llm)
 }
 

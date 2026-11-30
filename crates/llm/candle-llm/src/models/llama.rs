@@ -28,16 +28,25 @@
 //! `full_attention` layers, and the **scale-free** per-head value norm applied to the raw
 //! projection output on every layer.
 
-use candle_core::{DType, Device, Tensor};
+use std::collections::HashMap;
 
-use crate::config::{Architecture, LayerAttentionType, LayerRope, ModelConfig};
+use candle_core::{DType, Device, Tensor};
+use core_llm::{CancelFlag, EncoderLoadOptions, TapCombine, TapMaskMode, TapPolicy, TapSlot};
+
+use crate::config::{
+    Architecture, BidirectionalAttention, LayerAttentionType, LayerRope, ModelConfig,
+};
 use crate::decode::step::{
     LogitsScope, StepModel, StepOutput, StepRequest, TreeOutput, TreeVerify,
 };
 use crate::device::compute_dtype;
 use crate::error::{Error, Result};
-use crate::models::deepstack::{self, deepstack_fused_decoder_layers, MropePositions};
-use crate::primitives::attention::{sdpa, sdpa_gqa, sdpa_gqa_causal, AttnFormulation, AttnMask};
+use crate::models::deepstack::{
+    self, add_visual_features, deepstack_fused_decoder_layers, MropePositions,
+};
+use crate::primitives::attention::{
+    sdpa, sdpa_gqa, sdpa_gqa_causal, sliding_bidirectional_mask, AttnFormulation, AttnMask,
+};
 use crate::primitives::decode_cache::DecodeCache;
 use crate::primitives::device_positions::{DevicePositions, DeviceRope, MAX_DEVICE_STEP_TOKENS};
 use crate::primitives::kv_cache::{KvCache, KvCacheKind};
@@ -251,15 +260,106 @@ fn projection_from_weights(
     }
 }
 
+/// Output produced by [`CausalLm::encode_taps`](CausalLm::encode_taps) and its siblings according
+/// to [`TapPolicy::combine`].
+#[derive(Debug)]
+pub enum TapOutput {
+    /// A single combined or single-tap tensor (`Single`, `ConcatLastDim`, `Stack`,
+    /// `InterleaveLastDim`).
+    Single(Tensor),
+    /// Ordered list of tapped tensors (`TapCombine::List`).
+    List(Vec<Tensor>),
+}
+
+impl TapOutput {
+    /// Extract the single tensor when [`TapCombine`] produced [`TapOutput::Single`].
+    pub fn into_single(self) -> Result<Tensor> {
+        match self {
+            Self::Single(t) => Ok(t),
+            Self::List(v) => Err(Error::Msg(format!(
+                "expected TapOutput::Single, got TapOutput::List of {} tensors",
+                v.len()
+            ))),
+        }
+    }
+
+    /// Extract the ordered tensor list when [`TapCombine`] produced [`TapOutput::List`].
+    pub fn into_list(self) -> Result<Vec<Tensor>> {
+        match self {
+            Self::List(v) => Ok(v),
+            Self::Single(_) => Err(Error::Msg(
+                "expected TapOutput::List, got TapOutput::Single".into(),
+            )),
+        }
+    }
+
+    /// Borrow the single tensor if this is [`TapOutput::Single`].
+    pub fn as_single(&self) -> Option<&Tensor> {
+        match self {
+            Self::Single(t) => Some(t),
+            Self::List(_) => None,
+        }
+    }
+
+    /// Borrow the tensor slice if this is [`TapOutput::List`].
+    pub fn as_list(&self) -> Option<&[Tensor]> {
+        match self {
+            Self::List(v) => Some(v),
+            Self::Single(_) => None,
+        }
+    }
+}
+
+/// Rotary position specification for [`CausalLm::encode_taps_from_embeds`].
+#[derive(Debug, Clone, Copy)]
+pub enum TapPositions<'a> {
+    /// Contiguous positions `offset..offset + seq` shared across the batch.
+    Contiguous { offset: i32 },
+    /// Explicit row-major `[batch, seq]` absolute positions (1-D for `B=1`, 2-D grid for `B>=1`).
+    Explicit(&'a [i32]),
+    /// 3-D interleaved M-RoPE `(t, h, w)` position rows (Qwen3-VL / Qwen3.6, `B=1`).
+    /// Uses `cfg.mrope_section_resolved()` when `sections` is `None`.
+    MropeInterleaved {
+        positions: [&'a [i32]; 3],
+        sections: Option<[usize; 3]>,
+    },
+    /// 3-D chunked M-RoPE `(t, h, w)` position rows (Qwen2.5-VL, `B=1`).
+    /// Uses `cfg.mrope_section_resolved()` when `sections` is `None`.
+    MropeChunked {
+        positions: [&'a [i32]; 3],
+        sections: Option<[usize; 3]>,
+    },
+}
+
+/// Optional DeepStack visual-feature fusion inputs for [`CausalLm::encode_taps_from_embeds`].
+#[derive(Debug, Clone, Copy)]
+pub struct DeepStackFeatures<'a> {
+    /// Per-token mask (`len == seq`) marking visual-token rows (`true`).
+    pub visual_pos_mask: &'a [bool],
+    /// Visual feature tensors fused after decoder layer `i` for `i < features.len()`.
+    pub features: &'a [Tensor],
+}
+
+/// How a sliding-window attention layer narrows an incoming [`AttnMask`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MaskNarrowing {
+    /// Standard causal sliding window (default for decode and `CausalWithPadding` encoder taps).
+    Causal,
+    /// Symmetric bidirectional sliding window (no causal triangle injected).
+    Bidirectional,
+    /// Caller owns the complete explicit mask (do not inject a causal sliding triangle).
+    Explicit,
+}
+
 /// A loaded causal decoder.
 pub struct CausalLm {
     embed_tokens: Tensor,
     layers: Vec<LlamaLayer>,
-    norm: Tensor,
+    norm: Option<Tensor>,
     /// The LM head (dense, or NVFP4 under an NVFP4 load — sc-24140) and the device its weight
     /// lives on. Boxed: a projection plus a CUDA device handle would otherwise grow the provider's
-    /// decoder enum past its other variant.
-    lm_head: Box<LmHead>,
+    /// decoder enum past its other variant. `None` for encoder-only loads.
+    lm_head: Option<Box<LmHead>>,
     /// The RoPE every layer uses on a uniform model — and Gemma 4's `sliding_attention` schedule.
     rope: Rope,
     /// Gemma 4's `full_attention` RoPE (`proportional`, its own theta and head dim); `None` for
@@ -354,7 +454,15 @@ impl CausalLm {
         cfg: ModelConfig,
         format: Option<&ProjectionFormat>,
     ) -> Result<Self> {
-        Self::from_weights_dtype_impl(w, prefix, cfg, format, compute_dtype(w.device()), None)
+        Self::from_weights_dtype_impl(
+            w,
+            prefix,
+            cfg,
+            format,
+            compute_dtype(w.device()),
+            None,
+            &EncoderLoadOptions::full(),
+        )
     }
 
     /// Build from host-staged weights while materializing the resulting decoder on `device`.
@@ -378,6 +486,7 @@ impl CausalLm {
             format.as_ref(),
             compute_dtype(device),
             Some(device),
+            &EncoderLoadOptions::full(),
         )
     }
 
@@ -394,7 +503,15 @@ impl CausalLm {
         device: &Device,
     ) -> Result<Self> {
         let format = quant.map(ProjectionFormat::from);
-        Self::from_weights_dtype_impl(w, prefix, cfg, format.as_ref(), dtype, Some(device))
+        Self::from_weights_dtype_impl(
+            w,
+            prefix,
+            cfg,
+            format.as_ref(),
+            dtype,
+            Some(device),
+            &EncoderLoadOptions::full(),
+        )
     }
 
     /// Like [`CausalLm::from_weights_with`] but with an explicit dense compute `dtype` — the
@@ -408,7 +525,95 @@ impl CausalLm {
         dtype: DType,
     ) -> Result<Self> {
         let format = quant.map(ProjectionFormat::from);
-        Self::from_weights_dtype_impl(w, prefix, cfg, format.as_ref(), dtype, None)
+        Self::from_weights_dtype_impl(
+            w,
+            prefix,
+            cfg,
+            format.as_ref(),
+            dtype,
+            None,
+            &EncoderLoadOptions::full(),
+        )
+    }
+
+    /// Build from a loaded checkpoint under explicit [`EncoderLoadOptions`] (skipping unused
+    /// `lm_head` / `norm` weights and capping loaded layers at `max_layers` when requested).
+    pub fn from_weights_with_options(
+        w: &Weights,
+        prefix: &str,
+        cfg: ModelConfig,
+        quant: Option<QuantSpec>,
+        options: &EncoderLoadOptions,
+    ) -> Result<Self> {
+        Self::from_weights_dtype_with_options(
+            w,
+            prefix,
+            cfg,
+            quant,
+            compute_dtype(w.device()),
+            options,
+        )
+    }
+
+    /// [`CausalLm::from_weights_dtype`] under explicit [`EncoderLoadOptions`].
+    pub fn from_weights_dtype_with_options(
+        w: &Weights,
+        prefix: &str,
+        cfg: ModelConfig,
+        quant: Option<QuantSpec>,
+        dtype: DType,
+        options: &EncoderLoadOptions,
+    ) -> Result<Self> {
+        let format = quant.map(ProjectionFormat::from);
+        Self::from_weights_dtype_impl(w, prefix, cfg, format.as_ref(), dtype, None, options)
+    }
+
+    /// [`CausalLm::from_weights_on_device_dtype`] under explicit [`EncoderLoadOptions`].
+    pub fn from_weights_on_device_with_options(
+        w: &Weights,
+        prefix: &str,
+        cfg: ModelConfig,
+        quant: Option<QuantSpec>,
+        dtype: DType,
+        device: &Device,
+        options: &EncoderLoadOptions,
+    ) -> Result<Self> {
+        let format = quant.map(ProjectionFormat::from);
+        Self::from_weights_dtype_impl(
+            w,
+            prefix,
+            cfg,
+            format.as_ref(),
+            dtype,
+            Some(device),
+            options,
+        )
+    }
+
+    /// Build an encoder-only decoder loading only the weights required by `policy` (no `lm_head`,
+    /// `norm` only when needed by `policy`, and only layers `0..plan.max_layers_executed`).
+    pub fn from_weights_encoder(
+        w: &Weights,
+        cfg: ModelConfig,
+        quant: Option<QuantSpec>,
+        policy: &TapPolicy,
+    ) -> Result<Self> {
+        let options = EncoderLoadOptions::for_tap_policy(policy, cfg.num_layers)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        Self::from_weights_with_options(w, "", cfg, quant, &options)
+    }
+
+    /// [`CausalLm::from_weights_encoder`] with an explicit compute `dtype`.
+    pub fn from_weights_encoder_dtype(
+        w: &Weights,
+        cfg: ModelConfig,
+        quant: Option<QuantSpec>,
+        dtype: DType,
+        policy: &TapPolicy,
+    ) -> Result<Self> {
+        let options = EncoderLoadOptions::for_tap_policy(policy, cfg.num_layers)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        Self::from_weights_dtype_with_options(w, "", cfg, quant, dtype, &options)
     }
 
     fn from_weights_dtype_impl(
@@ -418,7 +623,12 @@ impl CausalLm {
         format: Option<&ProjectionFormat>,
         dtype: DType,
         target_device: Option<&Device>,
+        options: &EncoderLoadOptions,
     ) -> Result<Self> {
+        let num_layers_to_load = options
+            .resolve_num_layers(cfg.num_layers)
+            .map_err(|e| Error::Config(e.to_string()))?;
+
         // NVFP4 also quantizes the LM head (sc-24140); a GGML format keeps it dense, as before.
         let nvfp4 = format.filter(|f| f.is_nvfp4());
         let device = target_device.cloned().unwrap_or_else(|| w.device().clone());
@@ -432,8 +642,24 @@ impl CausalLm {
         // packed encoder, whose weights are re-rooted on unpack) keeps the plain `model.*` layout.
         // Probe rather than guess: the nesting is a checkpoint fact, not a config one, and picking
         // the wrong stem fails on the very first weight lookup with a key the caller never wrote.
-        let vlm_nested = vlm_nested(&cfg, |key| w.contains(key));
-        let decoder_root = decoder_root(&cfg, prefix, |key| w.contains(key));
+        let (decoder_root, head_key) = if let Some(wp) = &options.weight_prefix {
+            if w.contains(&join(wp, "embed_tokens.weight")) {
+                (wp.clone(), join(wp, "lm_head.weight"))
+            } else if w.contains(&join(wp, "model.language_model.embed_tokens.weight")) {
+                (join(wp, "model.language_model"), join(wp, "lm_head.weight"))
+            } else {
+                (join(wp, "model"), join(wp, "lm_head.weight"))
+            }
+        } else {
+            let nested = vlm_nested(&cfg, |key| w.contains(key));
+            let root = decoder_root(&cfg, prefix, |key| w.contains(key));
+            let head = if nested {
+                "lm_head.weight".to_owned()
+            } else {
+                join(prefix, "lm_head.weight")
+            };
+            (root, head)
+        };
         let p = |suffix: &str| join(&decoder_root, suffix);
         let req = |key: String| -> Result<Tensor> { dense_tensor(w, &key, dtype, target_device) };
         let proj = |key: String| -> Result<Projection> {
@@ -463,37 +689,40 @@ impl CausalLm {
         };
 
         let embed_tokens = req(p("embed_tokens.weight"))?;
-        let norm = norm_w(p("norm.weight"))?;
-        let (head_projection, head_device) = if cfg.tie_word_embeddings {
-            (
-                match w.native_projection(
-                    &p("embed_tokens.weight"),
-                    dtype,
-                    embed_tokens.device(),
-                    None,
-                )? {
-                    Some(op) => op,
-                    None => Projection::load_eligible(embed_tokens.clone(), None, nvfp4)?,
-                },
-                embed_tokens.device().clone(),
-            )
+        let norm = if options.load_final_norm {
+            Some(norm_w(p("norm.weight"))?)
         } else {
-            let key = if vlm_nested {
-                "lm_head.weight".to_owned()
-            } else {
-                join(prefix, "lm_head.weight")
-            };
-            let device = target_device.unwrap_or(w.tensor_device(&key)?);
-            let projection = match w.checkpoint_projection(&key, dtype, device, None)? {
-                Some(p) => p,
-                None => Projection::load_eligible(req(key)?, None, nvfp4)?,
-            };
-            (projection, device.clone())
+            None
         };
-        let lm_head = Box::new(LmHead {
-            device: head_device,
-            projection: head_projection,
-        });
+        let lm_head = if !options.load_lm_head {
+            None
+        } else {
+            let (head_projection, head_device) = if cfg.tie_word_embeddings {
+                (
+                    match w.native_projection(
+                        &p("embed_tokens.weight"),
+                        dtype,
+                        embed_tokens.device(),
+                        None,
+                    )? {
+                        Some(op) => op,
+                        None => Projection::load_eligible(embed_tokens.clone(), None, nvfp4)?,
+                    },
+                    embed_tokens.device().clone(),
+                )
+            } else {
+                let device = target_device.unwrap_or(w.tensor_device(&head_key)?);
+                let projection = match w.checkpoint_projection(&head_key, dtype, device, None)? {
+                    Some(p) => p,
+                    None => Projection::load_eligible(req(head_key)?, None, nvfp4)?,
+                };
+                (projection, device.clone())
+            };
+            Some(Box::new(LmHead {
+                device: head_device,
+                projection: head_projection,
+            }))
+        };
 
         let qk_norm = cfg.has_qk_norm();
         let num_heads = cfg.num_heads as usize;
@@ -504,8 +733,8 @@ impl CausalLm {
         // on every layer (shared with K or not). Off for every other architecture.
         let v_norm = cfg.architecture.has_v_norm();
 
-        let mut layers = Vec::with_capacity(cfg.num_layers);
-        for i in 0..cfg.num_layers {
+        let mut layers = Vec::with_capacity(num_layers_to_load);
+        for i in 0..num_layers_to_load {
             let lp = |suffix: &str| join(&decoder_root, &format!("layers.{i}.{suffix}"));
 
             // **Per layer**, not per model: Gemma 4's two layer types disagree on head dim, KV-head
@@ -641,6 +870,10 @@ impl CausalLm {
                     softcap: cfg.attn_logit_softcap,
                     rope_interleaved: cfg.architecture.rope_interleaved(),
                     sliding_window: la.sliding_window,
+                    bidirectional_sliding: cfg
+                        .gemma4
+                        .as_deref()
+                        .is_some_and(|g| g.bidirectional == Some(BidirectionalAttention::All)),
                     kv_share,
                     stores_shared_kv,
                     layer_kind: cfg.layer_type(i),
@@ -896,17 +1129,58 @@ impl CausalLm {
     /// under `nvfp4`. A dense tied head *is* the embedding tensor, so its storage is counted once.
     pub fn weight_census(&self) -> WeightCensus {
         let mut census = WeightCensus::default();
-        let head_is_embedding =
-            self.cfg.tie_word_embeddings && matches!(self.lm_head.projection, Projection::Dense(_));
+        let head_is_embedding = self.cfg.tie_word_embeddings
+            && self
+                .lm_head
+                .as_ref()
+                .is_some_and(|head| matches!(head.projection, Projection::Dense(_)));
         if !head_is_embedding {
             census.record_tensor(&self.embed_tokens);
         }
-        census.projections.record(&self.lm_head.projection);
-        census.record_tensor(&self.norm);
+        if let Some(lm_head) = &self.lm_head {
+            census.projections.record(&lm_head.projection);
+        }
+        if let Some(norm) = &self.norm {
+            census.record_tensor(norm);
+        }
         for layer in &self.layers {
             layer.record(&mut census);
         }
         census
+    }
+
+    /// Number of decoder layers actually loaded (`cfg.num_layers` for a full load, or `max_layers`
+    /// for a partial encoder load).
+    pub fn loaded_layers(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Whether the final RMSNorm (`model.norm`) was loaded.
+    pub fn has_final_norm(&self) -> bool {
+        self.norm.is_some()
+    }
+
+    /// Whether the output LM head (`lm_head`) was loaded.
+    pub fn has_lm_head(&self) -> bool {
+        self.lm_head.is_some()
+    }
+
+    fn require_norm(&self) -> Result<&Tensor> {
+        self.norm.as_ref().ok_or_else(|| {
+            Error::Unsupported(
+                "final RMSNorm (`model.norm`) was not loaded (EncoderLoadOptions::load_final_norm = false)"
+                    .into(),
+            )
+        })
+    }
+
+    fn require_lm_head(&self) -> Result<&LmHead> {
+        self.lm_head.as_deref().ok_or_else(|| {
+            Error::Unsupported(
+                "output head (`lm_head`) was not loaded (EncoderLoadOptions::load_lm_head = false)"
+                    .into(),
+            )
+        })
     }
 
     /// The device the model lives on.
@@ -1400,6 +1674,7 @@ impl CausalLm {
                 positions.len()
             )));
         }
+        let norm = self.require_norm()?;
         let embeds = self.embed(input_ids)?;
         let tables = self.rope_tables(positions, b as i32, s as i32)?;
         let mut out = Vec::with_capacity(self.layers.len() + 1);
@@ -1414,7 +1689,7 @@ impl CausalLm {
             false,
         )?;
         if let Some(last) = out.last_mut() {
-            *last = rms_norm(last, &self.norm, self.cfg.rms_norm_eps as f64)?;
+            *last = rms_norm(last, norm, self.cfg.rms_norm_eps as f64)?;
         }
         Ok(out)
     }
@@ -1453,6 +1728,7 @@ impl CausalLm {
         offset: i32,
         mask: AttnMask<'_>,
     ) -> Result<Vec<Tensor>> {
+        let norm = self.require_norm()?;
         let s = input_embeds.dim(1)? as i32;
         let tables = self.rope_tables_seq(s, offset)?;
         let mut out = Vec::with_capacity(self.layers.len() + 1);
@@ -1467,9 +1743,325 @@ impl CausalLm {
             false,
         )?;
         if let Some(last) = out.last_mut() {
-            *last = rms_norm(last, &self.norm, self.cfg.rms_norm_eps as f64)?;
+            *last = rms_norm(last, norm, self.cfg.rms_norm_eps as f64)?;
         }
         Ok(out)
+    }
+
+    /// Bounded, cache-free encoder forward over token ids `[batch, seq]` at contiguous positions
+    /// `0..seq`, returning only the hidden states selected by `policy` with early exit after
+    /// `plan.deepest_block`.
+    pub fn encode_taps(
+        &self,
+        input_ids: &Tensor,
+        mask: AttnMask<'_>,
+        policy: &TapPolicy,
+    ) -> Result<TapOutput> {
+        let embeds = self.embed(input_ids)?;
+        self.encode_taps_from_embeds(
+            &embeds,
+            TapPositions::Contiguous { offset: 0 },
+            mask,
+            None,
+            None,
+            policy,
+        )
+    }
+
+    /// Bounded, cache-free encoder forward over token ids `[batch, seq]` at explicit row-major
+    /// `[batch, seq]` absolute `positions`, returning only the hidden states selected by `policy`.
+    pub fn encode_taps_at(
+        &self,
+        input_ids: &Tensor,
+        positions: &[i32],
+        mask: AttnMask<'_>,
+        policy: &TapPolicy,
+    ) -> Result<TapOutput> {
+        let (b, s) = input_ids.dims2()?;
+        if positions.len() != b * s {
+            return Err(Error::Msg(format!(
+                "encode_taps_at: {} positions for a {b}x{s} window",
+                positions.len()
+            )));
+        }
+        let embeds = self.embed(input_ids)?;
+        self.encode_taps_from_embeds(
+            &embeds,
+            TapPositions::Explicit(positions),
+            mask,
+            None,
+            None,
+            policy,
+        )
+    }
+
+    /// Bounded, cache-free encoder forward from pre-computed `embeds` `[batch, seq, hidden]`,
+    /// supporting 1-D/2-D/3-D M-RoPE `positions`, optional DeepStack visual fusion, cooperative
+    /// cancellation between layers, early exit after `plan.deepest_block`, and bounded hidden-state
+    /// retention.
+    pub fn encode_taps_from_embeds(
+        &self,
+        embeds: &Tensor,
+        positions: TapPositions<'_>,
+        mask: AttnMask<'_>,
+        deepstack: Option<DeepStackFeatures<'_>>,
+        cancel: Option<&CancelFlag>,
+        policy: &TapPolicy,
+    ) -> Result<TapOutput> {
+        if let Some(flag) = cancel {
+            flag.check_or(|| Error::Canceled)?;
+        }
+        let plan = policy
+            .resolve(self.cfg.num_layers)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        if plan.max_layers_executed > self.loaded_layers() {
+            return Err(Error::Config(format!(
+                "tap policy requires {} decoder layers, but only {} were loaded",
+                plan.max_layers_executed,
+                self.loaded_layers()
+            )));
+        }
+        let final_norm = if plan.needs_final_norm() {
+            Some(self.require_norm()?)
+        } else {
+            None
+        };
+
+        let (b, s, hidden) = embeds.dims3()?;
+        let seq_out = plan
+            .validate_seq_len(s)
+            .map_err(|e| Error::Config(e.to_string()))?;
+
+        validate_tap_mask(plan.mask_mode, mask)?;
+        let narrowing = match plan.mask_mode {
+            TapMaskMode::Causal | TapMaskMode::CausalWithPadding => MaskNarrowing::Causal,
+            TapMaskMode::Bidirectional | TapMaskMode::BidirectionalWithPadding => {
+                MaskNarrowing::Bidirectional
+            }
+            TapMaskMode::Explicit => MaskNarrowing::Explicit,
+        };
+
+        let tables = match positions {
+            TapPositions::Contiguous { offset } => self.rope_tables_seq(s as i32, offset)?,
+            TapPositions::Explicit(pos) => {
+                if pos.len() != b * s {
+                    return Err(Error::Msg(format!(
+                        "encode_taps_from_embeds: {} positions for a {b}x{s} window",
+                        pos.len()
+                    )));
+                }
+                self.rope_tables(pos, b as i32, s as i32)?
+            }
+            TapPositions::MropeInterleaved {
+                positions: pos,
+                sections,
+            } => {
+                if b != 1 {
+                    return Err(Error::Msg(format!(
+                        "encode_taps_from_embeds: 3-D M-RoPE expects batch 1, got {b}"
+                    )));
+                }
+                if self.rope_full.is_some() {
+                    return Err(Error::Unsupported(
+                        "interleaved M-RoPE is a whole-model schedule; per-layer-type RoPE \
+                         (Gemma 4) is not supported"
+                            .into(),
+                    ));
+                }
+                let sections = sections.unwrap_or_else(|| self.cfg.mrope_section_resolved());
+                let (cos, sin) =
+                    self.rope
+                        .mrope_interleaved_cos_sin(pos, sections, self.dtype, &self.device)?;
+                RopeTables {
+                    primary: (cos, sin),
+                    full: None,
+                }
+            }
+            TapPositions::MropeChunked {
+                positions: pos,
+                sections,
+            } => {
+                if b != 1 {
+                    return Err(Error::Msg(format!(
+                        "encode_taps_from_embeds: 3-D M-RoPE expects batch 1, got {b}"
+                    )));
+                }
+                if self.rope_full.is_some() {
+                    return Err(Error::Unsupported(
+                        "chunked M-RoPE is a whole-model schedule; per-layer-type RoPE \
+                         (Gemma 4) is not supported"
+                            .into(),
+                    ));
+                }
+                let sections = sections.unwrap_or_else(|| self.cfg.mrope_section_resolved());
+                let (cos, sin) =
+                    self.rope
+                        .mrope_cos_sin(pos, sections, self.dtype, &self.device)?;
+                RopeTables {
+                    primary: (cos, sin),
+                    full: None,
+                }
+            }
+        };
+
+        let mut h = embeds.to_dtype(self.dtype)?;
+        let captured_embed = if plan.include_embeddings {
+            Some(h.clone())
+        } else {
+            None
+        };
+        let mut captured_blocks: HashMap<usize, Tensor> = HashMap::with_capacity(
+            plan.retained_count
+                .saturating_sub(usize::from(plan.include_embeddings)),
+        );
+
+        if let Some(deepest) = plan.deepest_block {
+            let mut cur = h.device().clone();
+            let mut tables_d = tables.clone();
+            let mut shared_kv = SharedKv::default();
+            let mut mask_d: Option<Tensor> = match mask {
+                AttnMask::Additive(m) | AttnMask::AdditiveSliding { additive: m, .. } => {
+                    Some(m.clone())
+                }
+                _ => None,
+            };
+
+            for (i, layer) in self.layers.iter().enumerate().take(deepest + 1) {
+                if let Some(flag) = cancel {
+                    flag.check_or(|| Error::Canceled)?;
+                }
+                let dev = &self.layer_devices[i];
+                if !cur.same_device(dev) {
+                    h = h.to_device(dev)?;
+                    tables_d = tables.to_device(dev)?;
+                    if let Some(m) = &mask_d {
+                        mask_d = Some(m.to_device(dev)?);
+                    }
+                    cur = dev.clone();
+                }
+                let layer_mask = match mask {
+                    AttnMask::Causal => AttnMask::Causal,
+                    AttnMask::None => AttnMask::None,
+                    AttnMask::Additive(_) => AttnMask::Additive(mask_d.as_ref().unwrap()),
+                    AttnMask::AdditiveSliding { window, .. } => AttnMask::AdditiveSliding {
+                        additive: mask_d.as_ref().unwrap(),
+                        window,
+                    },
+                    AttnMask::SlidingCausal { window } => AttnMask::SlidingCausal { window },
+                };
+                let (cos_d, sin_d) = tables_d.for_type(self.cfg.layer_type(i));
+                let mut state = LayerState {
+                    cache: None,
+                    layer_idx: i,
+                    shared_kv: &mut shared_kv,
+                    formulation: self.attn_formulation,
+                    additive_gqa: false,
+                    step: StepAttention::Reference,
+                    narrowing,
+                };
+                h = layer.forward(&h, cos_d, sin_d, layer_mask, &mut state)?;
+                if let Some(ds) = deepstack {
+                    if let Some(feat) = ds.features.get(i) {
+                        h = add_visual_features(&h, ds.visual_pos_mask, feat)?;
+                    }
+                }
+                if plan.captures_block(i) {
+                    captured_blocks.insert(i, h.clone());
+                }
+            }
+        }
+        drop(h);
+
+        if let Some(flag) = cancel {
+            flag.check_or(|| Error::Canceled)?;
+        }
+
+        let mut outputs = Vec::with_capacity(plan.taps.len());
+        for slot in &plan.taps {
+            let mut state = match *slot {
+                TapSlot::Embedding => captured_embed
+                    .as_ref()
+                    .ok_or_else(|| Error::Msg("tap plan missed embedding state".into()))?
+                    .clone(),
+                TapSlot::Block { index, .. } => captured_blocks
+                    .get(&index)
+                    .ok_or_else(|| Error::Msg(format!("tap plan missed block {index}")))?
+                    .clone(),
+            };
+            if plan.drop_prefix > 0 {
+                state = state.narrow(1, plan.drop_prefix, seq_out)?.contiguous()?;
+            }
+            if matches!(
+                slot,
+                TapSlot::Block {
+                    apply_final_norm: true,
+                    ..
+                }
+            ) {
+                let norm = final_norm.ok_or_else(|| {
+                    Error::Msg("tap plan requested final norm without loaded norm weight".into())
+                })?;
+                if !state.device().same_device(norm.device()) {
+                    state = state.to_device(norm.device())?;
+                }
+                state = rms_norm(&state, norm, self.cfg.rms_norm_eps as f64)?;
+            }
+            outputs.push(state);
+        }
+
+        // For pipeline-sharded models, align tensors onto one device before combining.
+        let align_for_combine = |items: Vec<Tensor>| -> Result<Vec<Tensor>> {
+            let Some(first_dev) = items.first().map(Tensor::device).cloned() else {
+                return Ok(items);
+            };
+            items
+                .into_iter()
+                .map(|t| {
+                    if t.device().same_device(&first_dev) {
+                        Ok(t)
+                    } else {
+                        Ok(t.to_device(&first_dev)?)
+                    }
+                })
+                .collect()
+        };
+
+        match plan.combine {
+            TapCombine::List => Ok(TapOutput::List(outputs)),
+            TapCombine::Single => {
+                Ok(TapOutput::Single(outputs.into_iter().next().ok_or_else(
+                    || Error::Msg("TapCombine::Single produced no output".into()),
+                )?))
+            }
+            TapCombine::ConcatLastDim => {
+                if outputs.len() == 1 {
+                    Ok(TapOutput::Single(outputs.into_iter().next().unwrap()))
+                } else {
+                    let aligned = align_for_combine(outputs)?;
+                    let refs: Vec<&Tensor> = aligned.iter().collect();
+                    Ok(TapOutput::Single(Tensor::cat(&refs, 2)?))
+                }
+            }
+            TapCombine::Stack { axis } => {
+                let aligned = align_for_combine(outputs)?;
+                let refs: Vec<&Tensor> = aligned.iter().collect();
+                Ok(TapOutput::Single(Tensor::stack(&refs, axis)?))
+            }
+            TapCombine::InterleaveLastDim => {
+                if outputs.len() == 1 {
+                    Ok(TapOutput::Single(outputs.into_iter().next().unwrap()))
+                } else {
+                    let k = outputs.len();
+                    let aligned = align_for_combine(outputs)?;
+                    let refs: Vec<&Tensor> = aligned.iter().collect();
+                    let interleaved =
+                        Tensor::stack(&refs, 3)?
+                            .contiguous()?
+                            .reshape((b, seq_out, hidden * k))?;
+                    Ok(TapOutput::Single(interleaved))
+                }
+            }
+        }
     }
 
     /// Embed token ids `[1, S]` → `[1, S, hidden]` in the compute dtype — the Qwen3-VL multimodal
@@ -1645,12 +2237,13 @@ impl CausalLm {
                     h.to_device(dev)?
                 };
                 let mut state = LayerState {
-                    cache: &mut *cache,
+                    cache: Some(&mut *cache),
                     layer_idx: i,
                     shared_kv: &mut shared_kv,
                     formulation,
                     additive_gqa: false,
                     step: StepAttention::Reference,
+                    narrowing: MaskNarrowing::Causal,
                 };
                 self.layers[i].forward(&h, &cos_d, &sin_d, AttnMask::Causal, &mut state)
             },
@@ -1936,12 +2529,13 @@ impl CausalLm {
             // type. The window that narrows the mask lives on the attention itself.
             let (cos_d, sin_d) = tables_d.for_type(self.cfg.layer_type(i));
             let mut state = LayerState {
-                cache: &mut *cache,
+                cache: Some(&mut *cache),
                 layer_idx: i,
                 shared_kv: &mut shared_kv,
                 formulation,
                 additive_gqa,
                 step,
+                narrowing: MaskNarrowing::Causal,
             };
             h = layer.forward(&h, cos_d, sin_d, layer_mask, &mut state)?;
             if let Some(sink) = collect.as_deref_mut() {
@@ -1955,16 +2549,40 @@ impl CausalLm {
     /// giving logits `[batch, n, vocab]`. `n` is `1` for the last-position forward, `seq` for the
     /// all-positions one.
     fn project_logits(&self, h: &Tensor) -> Result<Tensor> {
-        let normed = rms_norm(h, &self.norm, self.cfg.rms_norm_eps as f64)?;
+        let norm = self.require_norm()?;
+        let lm_head = self.require_lm_head()?;
+        let normed = rms_norm(h, norm, self.cfg.rms_norm_eps as f64)?;
         // When sharded, the final norm sits on the last shard but the LM head may live elsewhere
         // (tied embeddings stay on the first shard); move the small hidden state to the head's device.
-        let normed = normed.to_device(&self.lm_head.device)?;
-        let logits = self.lm_head.projection.forward(&normed)?;
+        let normed = normed.to_device(&lm_head.device)?;
+        let logits = lm_head.projection.forward(&normed)?;
         // Gemma-2 soft-caps the final logits.
         match self.final_softcap {
             Some(c) => Ok(soft_cap(&logits, c)?),
             None => Ok(logits),
         }
+    }
+}
+
+fn validate_tap_mask(mode: TapMaskMode, mask: AttnMask<'_>) -> Result<()> {
+    let ok = match mode {
+        TapMaskMode::Causal => matches!(mask, AttnMask::Causal | AttnMask::SlidingCausal { .. }),
+        TapMaskMode::CausalWithPadding => {
+            matches!(
+                mask,
+                AttnMask::Additive(_) | AttnMask::AdditiveSliding { .. }
+            )
+        }
+        TapMaskMode::Bidirectional => matches!(mask, AttnMask::None),
+        TapMaskMode::BidirectionalWithPadding => matches!(mask, AttnMask::Additive(_)),
+        TapMaskMode::Explicit => true,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Config(format!(
+            "TapMaskMode::{mode:?} is incompatible with attention mask {mask:?}"
+        )))
     }
 }
 
@@ -2148,7 +2766,8 @@ impl StepModel for CausalLm {
             LogitsScope::All => self.project_logits(&h)?,
         };
         let hidden = if request.want_hidden {
-            Some(rms_norm(&h, &self.norm, self.cfg.rms_norm_eps as f64)?)
+            let norm = self.require_norm()?;
+            Some(rms_norm(&h, norm, self.cfg.rms_norm_eps as f64)?)
         } else {
             None
         };
@@ -2190,7 +2809,8 @@ impl StepModel for CausalLm {
         )?;
         let logits = self.project_logits(&h)?;
         let hidden = if tree.want_hidden {
-            Some(rms_norm(&h, &self.norm, self.cfg.rms_norm_eps as f64)?)
+            let norm = self.require_norm()?;
+            Some(rms_norm(&h, norm, self.cfg.rms_norm_eps as f64)?)
         } else {
             None
         };
@@ -2405,7 +3025,7 @@ struct KvShare {
 /// parameters — they always travel together, and the layer/attention forwards were at the argument
 /// limit already.
 struct LayerState<'a> {
-    cache: &'a mut dyn KvCache,
+    cache: Option<&'a mut dyn KvCache>,
     layer_idx: usize,
     shared_kv: &'a mut SharedKv,
     /// How a grouped-query layer attends (see [`CausalLm::effective_attn_formulation`]).
@@ -2416,6 +3036,8 @@ struct LayerState<'a> {
     additive_gqa: bool,
     /// How a short causal step attends (sc-24441; see [`StepAttention`]).
     step: StepAttention<'a>,
+    /// How sliding-window layers narrow the incoming mask.
+    narrowing: MaskNarrowing,
 }
 
 /// How a layer attends on one forward (sc-24441).
@@ -2657,9 +3279,12 @@ struct LlamaAttention {
     softcap: Option<f32>,
     /// Whether RoPE uses the interleaved (GPT-J) pairing (GLM-4).
     rope_interleaved: bool,
-    /// `Some(w)` ⇒ this layer attends only the `w` most recent keys (Gemma 4 `sliding_attention`);
-    /// `None` ⇒ the full causal prefix, which is every pre-Gemma-4 layer.
+    /// `Some(w)` ⇒ this layer attends only the `w` most recent keys (Gemma 4 `sliding_attention`,
+    /// or symmetric `|q - j| < w` when `bidirectional_sliding`); `None` ⇒ the full prefix.
     sliding_window: Option<i32>,
+    /// Gemma 4 `use_bidirectional_attention: "all"` — sliding windows are symmetric
+    /// (`|q - j| < window`) rather than causal.
+    bidirectional_sliding: bool,
     /// `Some` ⇒ this layer reads its keys/values from [`SharedKv`] instead of projecting them
     /// (Gemma 4's `num_kv_shared_layers` tail).
     kv_share: Option<KvShare>,
@@ -2757,13 +3382,54 @@ impl LlamaAttention {
     }
 
     /// The mask this layer actually attends under: the forward's mask, narrowed by the layer's
-    /// sliding window when it has one.
-    fn layer_mask<'m>(&self, mask: AttnMask<'m>) -> AttnMask<'m> {
+    /// sliding window when it has one. `buf` owns any newly constructed symmetric sliding mask.
+    fn layer_mask<'m>(
+        &self,
+        mask: AttnMask<'m>,
+        narrowing: MaskNarrowing,
+        q: &Tensor,
+        k_len: usize,
+        buf: &'m mut Option<Tensor>,
+    ) -> Result<AttnMask<'m>> {
         let Some(window) = self.sliding_window else {
-            return mask;
+            return Ok(mask);
         };
-        match mask {
-            AttnMask::Additive(additive) => AttnMask::AdditiveSliding { additive, window },
+        let q_len = q.dim(2)?;
+        let symmetric = self.bidirectional_sliding || narrowing == MaskNarrowing::Bidirectional;
+        Ok(match mask {
+            AttnMask::None => {
+                if symmetric {
+                    let m =
+                        sliding_bidirectional_mask(q_len, k_len, window, q.dtype(), q.device())?;
+                    *buf = Some(m);
+                    match buf.as_ref() {
+                        Some(m) => AttnMask::Additive(m),
+                        None => AttnMask::None,
+                    }
+                } else {
+                    AttnMask::None
+                }
+            }
+            AttnMask::Additive(additive) => {
+                if symmetric {
+                    let band = sliding_bidirectional_mask(
+                        q_len,
+                        k_len,
+                        window,
+                        additive.dtype(),
+                        additive.device(),
+                    )?;
+                    *buf = Some(additive.broadcast_add(&band)?);
+                    match buf.as_ref() {
+                        Some(m) => AttnMask::Additive(m),
+                        None => AttnMask::Additive(additive),
+                    }
+                } else if narrowing == MaskNarrowing::Explicit {
+                    AttnMask::Additive(additive)
+                } else {
+                    AttnMask::AdditiveSliding { additive, window }
+                }
+            }
             AttnMask::AdditiveSliding {
                 additive,
                 window: outer,
@@ -2776,10 +3442,7 @@ impl LlamaAttention {
             AttnMask::SlidingCausal { window: w } => AttnMask::SlidingCausal {
                 window: w.min(window),
             },
-            // A deliberately unmasked (bidirectional) forward is not a causal one — a window would
-            // be a different model, not a narrowing, so it is left alone.
-            m => m,
-        }
+        })
     }
 
     /// Project the attended output `[b, heads, s, head_dim]` back to `[b, s, hidden]` through `o`. The
@@ -2829,8 +3492,10 @@ impl LlamaAttention {
                 // this layer's sliding window and soft-cap included. (A KV-sharing stack never
                 // takes this path: `device_positions_support` refuses it.)
                 let (q, k, v) = self.project(x, cos, sin)?;
-                let kv = state
-                    .cache
+                let cache = state.cache.as_deref_mut().ok_or_else(|| {
+                    Error::Msg("device-positions step requires a KV cache".into())
+                })?;
+                let kv = cache
                     .update_indexed(state.layer_idx, &k, &v)?
                     .ok_or_else(|| {
                         Error::Msg(
@@ -2857,7 +3522,10 @@ impl LlamaAttention {
                     // GQA expansion (the tail layer expands with its own group count).
                     state.shared_kv.put(self.layer_kind, (k.clone(), v.clone()));
                 }
-                let (k_all, v_all) = state.cache.update(state.layer_idx, &k, &v)?;
+                let (k_all, v_all) = match state.cache.as_deref_mut() {
+                    Some(cache) => cache.update(state.layer_idx, &k, &v)?,
+                    None => (k, v),
+                };
                 (q, k_all, v_all)
             }
         };
@@ -2875,7 +3543,8 @@ impl LlamaAttention {
             )?;
             return self.output(&out);
         }
-        let mask = self.layer_mask(mask);
+        let mut mask_buf = None;
+        let mask = self.layer_mask(mask, state.narrowing, &q, k_all.dim(2)?, &mut mask_buf)?;
         // [b, heads, s, head_dim]. Un-expanded where the formulation asks for it and the layer can
         // express it (plain causal, no soft-cap — a sliding layer's mask is `SlidingCausal` here);
         // otherwise the `repeat_kv` expansion through `sdpa`, the pre-migration arithmetic. An
@@ -3093,7 +3762,7 @@ impl MlaAttention {
         mask: AttnMask<'_>,
         state: &mut LayerState<'_>,
     ) -> Result<Tensor> {
-        let (cache, layer_idx, step) = (&mut *state.cache, state.layer_idx, state.step);
+        let (layer_idx, step) = (state.layer_idx, state.step);
         let (b, s, _) = x.dims3()?;
         let nh = self.num_heads;
         let (nope, rope, vhd) = (
@@ -3156,6 +3825,9 @@ impl MlaAttention {
         };
         let out = match step {
             StepAttention::Indexed => {
+                let cache = state.cache.as_deref_mut().ok_or_else(|| {
+                    Error::Msg("device-positions step requires a KV cache".into())
+                })?;
                 let kv = cache.update_indexed(layer_idx, &k, &v)?.ok_or_else(|| {
                     Error::Msg("device-positions step on a cache without device positions".into())
                 })?;
@@ -3164,6 +3836,9 @@ impl MlaAttention {
                 )?
             }
             StepAttention::Decode(start) => {
+                let cache = state.cache.as_deref_mut().ok_or_else(|| {
+                    Error::Msg("decode attention step requires a KV cache".into())
+                })?;
                 let (k_all, v_all) = cache.update(layer_idx, &k, &v)?;
                 candle_layers::attention::AttentionOp::attend_decode_cuda(
                     &q,
@@ -3174,7 +3849,10 @@ impl MlaAttention {
                 )?
             }
             StepAttention::Reference => {
-                let (k_all, v_all) = cache.update(layer_idx, &k, &v)?;
+                let (k_all, v_all) = match state.cache.as_deref_mut() {
+                    Some(cache) => cache.update(layer_idx, &k, &v)?,
+                    None => (k, v),
+                };
                 sdpa(&q, &k_all, &v_all, self.scale, None, mask)? // [b, nh, s, v_head_dim]
             }
         };

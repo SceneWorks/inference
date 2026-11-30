@@ -113,6 +113,18 @@ impl Rope {
         Ok(self.0.cos_sin_at(positions, dtype, device)?)
     }
 
+    pub fn mrope_cos_sin(
+        &self,
+        position_ids: [&[i32]; 3],
+        sections: [usize; 3],
+        dtype: DType,
+        device: &Device,
+    ) -> Result<(Tensor, Tensor)> {
+        Ok(self
+            .0
+            .mrope_cos_sin(position_ids, sections, dtype, device)?)
+    }
+
     pub fn mrope_interleaved_cos_sin(
         &self,
         position_ids: [&[i32]; 3],

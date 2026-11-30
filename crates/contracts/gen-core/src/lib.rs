@@ -431,6 +431,10 @@ pub use weightsmeta::{
 // sc-7692). All text-LLM serving — including model-first resolution via `core_llm::load_for_model` —
 // goes through this path.
 pub use ::core_llm;
+pub use ::core_llm::tap::{
+    self, EncoderLoadOptions, FinalNormPolicy, ResolvedTapPlan, TapCombine, TapLayers, TapMaskMode,
+    TapPolicy, TapPolicyError, TapSlot,
+};
 // NOTE: `TrainOptimizer` is intentionally NOT re-exported here — it wraps an mlx-rs optimizer and
 // lives in mlx-gen (`mlx_gen::train::optim`). `LrSchedule` is pure policy and lives here.
 pub use train::{

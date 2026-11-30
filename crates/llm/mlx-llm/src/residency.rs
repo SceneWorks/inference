@@ -73,7 +73,7 @@ use mlx_rs::Array;
 
 use crate::config::ModelConfig;
 use crate::error::Result;
-use crate::models::llama::{LayerPlan, RopeTables, SharedKv};
+use crate::models::llama::{LayerPlan, MaskNarrowing, RopeTables, SharedKv};
 use crate::primitives::projection::QuantSpec;
 use crate::primitives::{AttnMask, KvCache, Weights};
 
@@ -164,6 +164,8 @@ pub(crate) struct SequentialStack {
     plan: LayerPlan,
     /// Replayed per materialized layer so a streamed layer is byte-identical to its resident twin.
     quant: Option<QuantSpec>,
+    /// Maximum number of layers available to stream (respects `EncoderLoadOptions::max_layers`).
+    max_layers: usize,
     observation: Arc<StreamObservation>,
 }
 
@@ -171,6 +173,7 @@ impl std::fmt::Debug for SequentialStack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SequentialStack")
             .field("source", &self.source)
+            .field("max_layers", &self.max_layers)
             .field(
                 "layers_materialized",
                 &self.observation.layers_materialized(),
@@ -180,13 +183,23 @@ impl std::fmt::Debug for SequentialStack {
 }
 
 impl SequentialStack {
-    pub(crate) fn new(source: PathBuf, plan: LayerPlan, quant: Option<QuantSpec>) -> Self {
+    pub(crate) fn new(
+        source: PathBuf,
+        plan: LayerPlan,
+        quant: Option<QuantSpec>,
+        max_layers: usize,
+    ) -> Self {
         Self {
             source,
             plan,
             quant,
+            max_layers,
             observation: Arc::new(StreamObservation::default()),
         }
+    }
+
+    pub(crate) fn max_layers(&self) -> usize {
+        self.max_layers
     }
 
     pub(crate) fn observation(&self) -> &Arc<StreamObservation> {
@@ -225,7 +238,8 @@ impl SequentialStack {
         h: &Array,
         ropes: &RopeTables,
         mask: AttnMask<'_>,
-        cache: &mut dyn KvCache,
+        narrowing: MaskNarrowing,
+        cache: Option<&mut dyn KvCache>,
         shared: &mut SharedKv,
     ) -> Result<Array> {
         let out = {
@@ -235,7 +249,7 @@ impl SequentialStack {
             // the GPU reads the same bytes before the forward consumes them.
             view.verify_accessed_gpu_view()?;
             self.observation.record_layer();
-            let out = layer.forward(h, ropes, mask, cache, i, shared)?;
+            let out = layer.forward(h, ropes, mask, narrowing, cache, i, shared)?;
             MlxExecPolicy::new().materialize(&out)?;
             out
             // `layer` drops here, after its output is materialized.

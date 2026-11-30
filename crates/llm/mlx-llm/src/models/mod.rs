@@ -26,7 +26,7 @@ pub use gemma4_mm::{
     Gemma4VisionConfig, Gemma4VisionEmbedder,
 };
 pub use gpt_bigcode::{GptBigCode, GptBigCodeConfig};
-pub use llama::CausalLm;
+pub use llama::{CausalLm, DeepStackFeatures, TapOutput, TapPositions};
 pub use qwen35::{Qwen35Cache, Qwen35Config, Qwen35Model};
 pub use qwen35_vision::{
     Qwen35VisionConfig, Qwen35VisionModel, Qwen35VisionOutput, Qwen3VLVisionConfig,
