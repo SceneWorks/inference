@@ -38,9 +38,13 @@
 use candle_gen::candle_core::{DType, Error, Result, Tensor, D};
 use candle_gen::candle_nn::ops::silu;
 use candle_gen::candle_nn::{Conv2dConfig, Module};
-use candle_gen::gen_core::tiling::{TilingConfig, VaeTiling};
-use candle_gen::BudgetedConv2d as Conv2d;
-use candle_gen::Weights;
+use candle_gen::codecs::singletons::{dcae_tail_vae_tiling, DCAE_TILING_LAW};
+use candle_gen::codecs::LatentCodec;
+use candle_gen::gen_core::tiling::TilingConfig;
+#[cfg(test)]
+use candle_gen::gen_core::tiling::VaeTiling;
+use candle_gen::gen_core::{CancelFlag, LatentSpace, TilingLaw, SANA_LATENT_SPACE};
+use candle_gen::{BudgetedConv2d as Conv2d, CandleError, LatentDecoder, Weights};
 
 use crate::config::{BlockType, DcAeConfig};
 use crate::memory_strategy::{DECODE_OVERLAP, DECODE_TILE_EDGE};
@@ -704,14 +708,7 @@ impl DcAeDecoder {
     fn tile_blend_tail(&self, head: &Tensor, cfg: &TilingConfig) -> Result<Tensor> {
         let device = head.device();
         let (_b, _c, h, w) = head.dims4()?;
-        let vae = VaeTiling {
-            spatial_scale: self.tail_scale() as i32,
-            temporal_scale: 1,
-            causal_temporal: false,
-            // DC-AE tail: 128 ch at full output resolution. A still image at T=1 cannot approach
-            // MAX_WRITABLE_ELEMS below ~4096², so this never binds at any shipped size.
-            full_res_channels: 128,
-        };
+        let vae = dcae_tail_vae_tiling(self.tail_scale() as i32, 128);
         if !cfg.needs_tiling(vae, 1, h as i32, w as i32) {
             return self.decode_tail(head);
         }
@@ -778,6 +775,61 @@ impl DcAeDecoder {
 
     pub fn config(&self) -> &DcAeConfig {
         &self.cfg
+    }
+}
+
+impl LatentCodec for DcAeDecoder {
+    fn latent_space(&self) -> Option<&LatentSpace> {
+        Some(&SANA_LATENT_SPACE)
+    }
+
+    fn tiling_law(&self) -> &TilingLaw {
+        &DCAE_TILING_LAW
+    }
+
+    fn decode(&self, latents: &Tensor) -> candle_gen::Result<Tensor> {
+        let unscaled = (latents / f64::from(self.cfg.scaling_factor))?;
+        Ok(DcAeDecoder::decode(self, &unscaled)?)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> candle_gen::Result<Tensor> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(CandleError::Canceled);
+        }
+        let unscaled = (latents / f64::from(self.cfg.scaling_factor))?;
+        let head = self.decode_head(&unscaled)?;
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(CandleError::Canceled);
+        }
+        if self.num_tail_stages() > 0 {
+            Ok(self.tile_blend_tail(&head, tiling)?)
+        } else {
+            Ok(self.decode_tail(&head)?)
+        }
+    }
+}
+
+impl LatentDecoder for DcAeDecoder {
+    fn input_latent_space(&self) -> Option<&LatentSpace> {
+        self.latent_space()
+    }
+
+    fn decode(&self, latents: &Tensor) -> candle_gen::Result<Tensor> {
+        LatentCodec::decode(self, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> candle_gen::Result<Tensor> {
+        LatentCodec::decode_tiled(self, latents, tiling, cancel)
     }
 }
 

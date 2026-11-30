@@ -68,6 +68,9 @@
 //! per-channel latent normalization are conditioning policy, not VAE structure.
 
 use candle_gen::candle_core::{DType, Tensor};
+use candle_gen::codecs::causal3d_kit::{
+    self, CausalConv3d as KitCausalConv3d, HARD_IM2COL_CEILING,
+};
 use candle_gen::{CandleError, Result, Weights};
 
 use crate::config::MiniMaxH3VaeConfig;
@@ -102,90 +105,53 @@ const IM2COL_BUDGET: usize = 128 * 1024 * 1024;
 /// candle can address in a single launch. Beyond this the answer is to tile, not to chunk, so
 /// `chunked_conv2d` raises a typed error naming that rather than truncating to `u32` and leaving an
 /// uninitialized output tail.
-const IM2COL_HARD_CEILING: usize = u32::MAX as usize;
+const IM2COL_HARD_CEILING: usize = HARD_IM2COL_CEILING;
 
 // -------------------------------------------------------------------------------------------
 // Padding
 // -------------------------------------------------------------------------------------------
 
 /// Reflect-pad `x` along `axis` by `before` / `after`, matching `torch.nn.functional.pad(mode =
-/// "reflect")`.
-///
-/// The reflection does **not** repeat the edge sample: padded position `j` before the start maps to
-/// source `before - j`, and position `k` past the end maps to source `n - 2 - k`. Torch requires
-/// the pad to be strictly smaller than the axis, and so does this — a larger pad would need to
-/// reflect off an already-reflected sample, which torch rejects rather than defines.
+/// "reflect")` (delegated to [`causal3d_kit::reflect_pad_axis`]).
 pub fn reflect_pad_axis(x: &Tensor, axis: usize, before: usize, after: usize) -> Result<Tensor> {
-    if before == 0 && after == 0 {
-        return Ok(x.clone());
-    }
-    let rank = x.dims().len();
-    if axis >= rank {
-        return Err(CandleError::Msg(format!(
-            "minimax-h3 encoder: reflect pad axis {axis} is outside a rank-{rank} tensor"
-        )));
-    }
-    let n = x.dims()[axis];
-    if before >= n || after >= n {
-        return Err(CandleError::Msg(format!(
-            "minimax-h3 encoder: cannot reflect-pad {before}/{after} off an axis of length {n}; \
-             torch requires the pad to be smaller than the axis"
-        )));
-    }
-    let mut idx: Vec<u32> = Vec::with_capacity(before + n + after);
-    for j in (1..=before).rev() {
-        idx.push(j as u32);
-    }
-    idx.extend((0..n).map(|i| i as u32));
-    for k in 0..after {
-        idx.push((n - 2 - k) as u32);
-    }
-    let index = Tensor::from_vec(idx, (before + n + after,), x.device())?;
-    Ok(x.index_select(&index, axis)?.contiguous()?)
+    Ok(causal3d_kit::reflect_pad_axis(
+        x,
+        axis,
+        before,
+        after,
+        "minimax-h3 encoder",
+    )?)
 }
 
-/// Prepend `frames` zero frames along the temporal axis of an NCTHW tensor — the causal pad.
+/// Prepend `frames` zero frames along the temporal axis of an NCTHW tensor (delegated to
+/// [`causal3d_kit::zero_pad_front_time`]).
 pub fn zero_pad_front_time(x: &Tensor, frames: usize) -> Result<Tensor> {
-    if frames == 0 {
-        return Ok(x.clone());
-    }
-    let s = x.dims();
-    if s.len() != 5 {
-        return Err(CandleError::Msg(format!(
-            "minimax-h3 encoder: expected an NCTHW tensor to causal-pad, got {s:?}"
-        )));
-    }
-    let pad = Tensor::zeros((s[0], s[1], frames, s[3], s[4]), x.dtype(), x.device())?;
-    Ok(Tensor::cat(&[&pad, x], 2)?)
+    Ok(causal3d_kit::zero_pad_front_time(
+        x,
+        frames,
+        "minimax-h3 encoder",
+    )?)
 }
 
 // -------------------------------------------------------------------------------------------
-// conv3d, built from conv2d taps
+// conv3d, built from conv2d taps via causal3d_kit
 // -------------------------------------------------------------------------------------------
 
+#[cfg(test)]
 fn checked_product(values: &[usize], what: &str) -> Result<usize> {
-    values.iter().try_fold(1usize, |acc, &v| {
-        acc.checked_mul(v).ok_or_else(|| {
-            CandleError::Msg(format!("minimax-h3 encoder: {what} size overflows usize"))
-        })
-    })
+    Ok(causal3d_kit::checked_product(
+        values,
+        "minimax-h3 encoder",
+        what,
+    )?)
 }
 
-/// `x.conv2d(w, padding = 0, stride)`, split across the batch axis so no im2col buffer can enter
-/// candle's u32-overflow band.
-///
-/// Batch splitting cannot help when a **single** frame's im2col already exceeds `u32::MAX`, so that
-/// case is a typed error rather than a silently truncated launch. Production never reaches it —
-/// tiling is on by default, and a 256 px tile at 1024 channels is ~1.5e9 columns — but
-/// [`crate::vae::MiniMaxH3VideoVae::encode_clip_tiled`] takes a caller-supplied tile size, and a
-/// caller who disables tiling on a 2048 px canvas would otherwise get a corrupt output tail on CUDA
-/// with nothing to indicate it.
+#[cfg(test)]
 fn chunked_conv2d(x: &Tensor, w: &Tensor, stride: usize, budget: usize) -> Result<Tensor> {
     chunked_conv2d_ceilinged(x, w, stride, budget, IM2COL_HARD_CEILING)
 }
 
-/// [`chunked_conv2d`] with an explicit addressable ceiling, so the guard can be exercised without
-/// allocating the multi-gigabyte tensor that would trip the real one.
+#[cfg(test)]
 fn chunked_conv2d_ceilinged(
     x: &Tensor,
     w: &Tensor,
@@ -193,119 +159,51 @@ fn chunked_conv2d_ceilinged(
     budget: usize,
     ceiling: usize,
 ) -> Result<Tensor> {
-    let (n, c, h, wd) = x.dims4()?;
-    let (_o, _i, kh, kw) = w.dims4()?;
-    let h_out = h.saturating_sub(kh) / stride + 1;
-    let w_out = wd.saturating_sub(kw) / stride + 1;
-    let cols_per_frame = checked_product(&[h_out, w_out, c, kh, kw], "im2col frame")?.max(1);
-    if cols_per_frame > ceiling {
-        return Err(CandleError::Msg(format!(
-            "minimax-h3 encoder: one {h_out}x{w_out}x{c} frame needs {cols_per_frame} im2col \
-             columns, over the {ceiling} candle can address in a single launch; encode with \
-             spatial tiling (the shipped default is {TILE_SAMPLE_MIN_SIZE}px) rather than in one \
-             pass"
-        )));
-    }
-    let max_batch = (budget / cols_per_frame).clamp(1, n.max(1));
-    if n <= max_batch {
-        return Ok(x.conv2d(w, 0, stride, 1, 1)?);
-    }
-    let mut parts = Vec::new();
-    let mut start = 0;
-    while start < n {
-        let len = (n - start).min(max_batch);
-        parts.push(x.narrow(0, start, len)?.conv2d(w, 0, stride, 1, 1)?);
-        start += len;
-    }
-    let refs: Vec<&Tensor> = parts.iter().collect();
-    Ok(Tensor::cat(&refs, 0)?)
+    let hint = format!(
+        "encode with spatial tiling (the shipped default is {TILE_SAMPLE_MIN_SIZE}px) rather than \
+         in one pass"
+    );
+    Ok(causal3d_kit::chunked_conv2d_ceilinged(
+        x,
+        w,
+        stride,
+        budget,
+        ceiling,
+        "minimax-h3 encoder",
+        &hint,
+    )?)
 }
 
 /// A **strided** 3-D cross-correlation over NCTHW `x` with a torch-layout `[O, I, kT, kH, kW]`
-/// weight, applying **no padding of its own** — every pad this encoder needs is asymmetric or
-/// non-zero-valued, so the callers apply it explicitly and this stays a pure convolution.
-///
-/// candle ships no `conv3d`. Output frame `o` is the sum over taps `kd` of
-/// `conv2d(x[:, :, o·stride_t + kd], W[:, :, kd])`, which is the definition of a 3-D convolution
-/// with temporal stride `stride_t` written as `kT` two-dimensional ones.
-///
-/// The two spatial strides must be equal — every downsampler in this family strides height and
-/// width by the same `spatial_downsample_factors[level]`, and candle's `conv2d` takes one stride.
+/// weight, delegating tap decomposition + hard im2col ceiling check to
+/// [`causal3d_kit::conv3d_ncthw_taps_ceilinged`].
 pub fn conv3d_ncthw(
     x: &Tensor,
     w: &Tensor,
     bias: Option<&Tensor>,
     stride: (usize, usize, usize),
 ) -> Result<Tensor> {
-    let (b, c, t, h, wd) = x.dims5()?;
-    let (o, i, kt, kh, kw) = w.dims5()?;
-    let (st, sh, sw) = stride;
-    if sh != sw {
-        return Err(CandleError::Msg(format!(
-            "minimax-h3 encoder: conv3d needs equal spatial strides, got {sh}/{sw}"
-        )));
-    }
-    if st == 0 || sh == 0 {
-        return Err(CandleError::Msg(
-            "minimax-h3 encoder: conv3d strides must be positive".into(),
-        ));
-    }
-    if c != i {
-        return Err(CandleError::Msg(format!(
-            "minimax-h3 encoder: conv3d input has {c} channels, the weight expects {i}"
-        )));
-    }
-    if t < kt || h < kh || wd < kw {
-        return Err(CandleError::Msg(format!(
-            "minimax-h3 encoder: a {kt}x{kh}x{kw} kernel does not fit a {t}x{h}x{wd} volume; the \
-             caller must pad before convolving"
-        )));
-    }
-    let t_out = (t - kt) / st + 1;
-
-    let mut acc: Option<Tensor> = None;
-    for kd in 0..kt {
-        // The `t_out` frames this tap convolves: x[:, :, kd + o·st] for o in 0..t_out.
-        let frames = if st == 1 {
-            x.narrow(2, kd, t_out)?
-        } else {
-            let idx: Vec<u32> = (0..t_out).map(|o| (kd + o * st) as u32).collect();
-            let index = Tensor::from_vec(idx, (t_out,), x.device())?;
-            x.index_select(&index, 2)?
-        };
-        // [B, C, T', H, W] -> [B·T', C, H, W] for conv2d.
-        let merged =
-            frames
-                .permute((0, 2, 1, 3, 4))?
-                .contiguous()?
-                .reshape((b * t_out, c, h, wd))?;
-        let wk = w.narrow(2, kd, 1)?.squeeze(2)?.contiguous()?;
-        let y = chunked_conv2d(&merged, &wk, sh, IM2COL_BUDGET)?;
-        acc = Some(match acc {
-            Some(a) => (a + y)?,
-            None => y,
-        });
-    }
-    let y = acc.ok_or_else(|| {
-        CandleError::Msg("minimax-h3 encoder: a conv3d kernel must have at least one tap".into())
-    })?;
-    let (_, _, h_out, w_out) = y.dims4()?;
-    let y = y
-        .reshape((b, t_out, o, h_out, w_out))?
-        .permute((0, 2, 1, 3, 4))?
-        .contiguous()?;
-    match bias {
-        Some(bias) => Ok(y.broadcast_add(&bias.reshape((1, o, 1, 1, 1))?)?),
-        None => Ok(y),
-    }
+    let hint = format!(
+        "encode with spatial tiling (the shipped default is {TILE_SAMPLE_MIN_SIZE}px) rather than \
+         in one pass"
+    );
+    Ok(causal3d_kit::conv3d_ncthw_taps_ceilinged(
+        x,
+        w,
+        bias,
+        stride,
+        IM2COL_BUDGET,
+        IM2COL_HARD_CEILING,
+        "minimax-h3 encoder",
+        &hint,
+    )?)
 }
 
 /// A 3-D convolution that is **causal in time** (front-only zero padding) and **reflecting in
-/// space**.
+/// space**, backed by [`KitCausalConv3d`].
 #[derive(Debug, Clone)]
 pub struct CausalConv3d {
-    weight: Tensor,
-    bias: Tensor,
+    inner: KitCausalConv3d,
     stride: (usize, usize, usize),
     spatial_padding: usize,
     temporal_padding: usize,
@@ -328,9 +226,16 @@ impl CausalConv3d {
                 "minimax-h3 encoder: {prefix}.weight must be a rank-5 Conv3d weight, got {s:?}"
             )));
         }
+        let bias = w.require(&format!("{prefix}.bias"))?.to_dtype(dtype)?;
+        let inner = KitCausalConv3d::from_parts(
+            weight,
+            Some(bias),
+            stride,
+            Some(IM2COL_BUDGET),
+            "minimax-h3 encoder",
+        )?;
         Ok(Self {
-            weight: weight.contiguous()?,
-            bias: w.require(&format!("{prefix}.bias"))?.to_dtype(dtype)?,
+            inner,
             stride,
             spatial_padding,
             temporal_padding,
@@ -352,8 +257,8 @@ impl CausalConv3d {
         h = zero_pad_front_time(&h, self.temporal_padding)?;
         __model_proof_output!(conv3d_ncthw(
             &h,
-            &self.weight,
-            Some(&self.bias),
+            self.inner.weight(),
+            self.inner.bias(),
             self.stride
         ))
     }

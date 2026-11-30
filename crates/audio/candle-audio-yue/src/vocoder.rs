@@ -33,6 +33,9 @@
 use std::path::Path;
 
 use candle_audio::candle_core::{DType, Device, Tensor};
+use candle_audio::codec::{
+    AudioCodecDescriptor, AudioCodecKind, AudioLatentCodec, AUDIO_BOUNDED_TILING_LAW,
+};
 use candle_audio::gen_core::{self, CancelFlag};
 use candle_audio::vocos::{Vocos, VocosConfig};
 use candle_audio::AudioError;
@@ -236,6 +239,21 @@ impl Vocoder for VocosUpsampler {
             &|| cancel.is_cancelled(),
         )?
         .ok_or(gen_core::Error::Canceled)
+    }
+}
+
+impl AudioLatentCodec for VocosUpsampler {
+    fn codec_descriptor(&self) -> AudioCodecDescriptor {
+        AudioCodecDescriptor {
+            codec_id: "vocos_upsampler",
+            kind: AudioCodecKind::XcodecVocos,
+            sample_rate_hz: SAMPLE_RATE,
+            output_channels: 1,
+            latent_channels: self.vocals.config().input_channels as u16,
+            hop_length: SAMPLES_PER_FRAME as u32,
+            causal: false,
+            tiling_law: &AUDIO_BOUNDED_TILING_LAW,
+        }
     }
 }
 

@@ -23,7 +23,10 @@ use std::path::Path;
 
 use candle_gen::candle_core::{DType, Device, Tensor};
 use candle_gen::candle_nn::{GroupNorm, Module, VarBuilder};
-use candle_gen::{CandleError, Result};
+use candle_gen::codecs::LatentCodec;
+use candle_gen::gen_core::tiling::TilingConfig;
+use candle_gen::gen_core::{CancelFlag, LatentSpace, TilingLaw, MOCHI_VIDEO_LATENT_SPACE};
+use candle_gen::{CandleError, LatentDecoder, Result};
 
 use crate::config::MochiVaeConfig;
 use crate::conv3d::{CausalConv3d, FrameCache};
@@ -346,6 +349,30 @@ impl MochiVaeDecoder {
         latents: &Tensor,
         chunk_frames: usize,
     ) -> Result<Tensor> {
+        self.decode_denormalized_chunked_cancellable(latents, chunk_frames, None)
+    }
+
+    /// Cancellable variant of [`Self::decode_denormalized_chunked`], polling `cancel` before entry
+    /// and before every chunk so cancellation aborts remaining chunks identically to MLX.
+    pub fn decode_denormalized_chunked_cancellable(
+        &self,
+        latents: &Tensor,
+        chunk_frames: usize,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Tensor> {
+        self.decode_denormalized_chunked_with_hook(latents, chunk_frames, cancel, |_| {})
+    }
+
+    fn decode_denormalized_chunked_with_hook(
+        &self,
+        latents: &Tensor,
+        chunk_frames: usize,
+        cancel: Option<&CancelFlag>,
+        mut on_chunk: impl FnMut(usize),
+    ) -> Result<Tensor> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(CandleError::Canceled);
+        }
         let t_lat = latents.dim(2)?;
         let chunk = chunk_frames.max(1);
         if chunk >= t_lat {
@@ -355,7 +382,11 @@ impl MochiVaeDecoder {
         let mut cache = FrameCache::new(self.conv_count());
         let mut chunks: Vec<Tensor> = Vec::new();
         let mut start = 0usize;
+        let mut chunk_idx = 0usize;
         while start < t_lat {
+            if cancel.is_some_and(CancelFlag::is_cancelled) {
+                return Err(CandleError::Canceled);
+            }
             let len = chunk.min(t_lat - start);
             cache.rewind();
             let v = self.decode_body(&latents.narrow(2, start, len)?, Some(&mut cache))?;
@@ -367,6 +398,8 @@ impl MochiVaeDecoder {
                 v
             };
             chunks.push(v);
+            on_chunk(chunk_idx);
+            chunk_idx += 1;
             start += len;
         }
         Ok(Tensor::cat(&chunks, 2)?)
@@ -382,10 +415,24 @@ impl MochiVaeDecoder {
     /// [`decode_denormalized_chunked`](Self::decode_denormalized_chunked); `chunk_frames` of
     /// [`DEFAULT_DECODE_CHUNK_FRAMES`] is the shipped default.
     pub fn decode_chunked(&self, latents: &Tensor, chunk_frames: usize) -> Result<Tensor> {
+        self.decode_chunked_cancellable(latents, chunk_frames, None)
+    }
+
+    /// Cancellable variant of [`Self::decode_chunked`], checking `cancel` at entry and between
+    /// every temporal chunk.
+    pub fn decode_chunked_cancellable(
+        &self,
+        latents: &Tensor,
+        chunk_frames: usize,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Tensor> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(CandleError::Canceled);
+        }
         // De-normalization is per-element on the *latent*, so doing it once up front costs a latent-
         // sized tensor (12 ch), not a decode-sized one.
         let denorm = self.denormalize(latents)?;
-        self.decode_denormalized_chunked(&denorm, chunk_frames)
+        self.decode_denormalized_chunked_cancellable(&denorm, chunk_frames, cancel)
     }
 
     /// Drop the leading `temporal_ratio − 1` decoded frames (`drop_last_temporal_frames=True`), which
@@ -398,6 +445,54 @@ impl MochiVaeDecoder {
         } else {
             Ok(x.clone())
         }
+    }
+}
+
+impl LatentCodec for MochiVaeDecoder {
+    fn latent_space(&self) -> Option<&LatentSpace> {
+        Some(&MOCHI_VIDEO_LATENT_SPACE)
+    }
+
+    fn tiling_law(&self) -> &TilingLaw {
+        &candle_gen::codecs::MOCHI_TILING_LAW
+    }
+
+    fn decode(&self, latents: &Tensor) -> Result<Tensor> {
+        MochiVaeDecoder::decode(self, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Tensor> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(CandleError::Canceled);
+        }
+        let chunk_frames = tiling.temporal.map_or(DEFAULT_DECODE_CHUNK_FRAMES, |t| {
+            (t.tile_frames / 6).max(1) as usize
+        });
+        self.decode_chunked_cancellable(latents, chunk_frames, cancel)
+    }
+}
+
+impl LatentDecoder for MochiVaeDecoder {
+    fn input_latent_space(&self) -> Option<&LatentSpace> {
+        self.latent_space()
+    }
+
+    fn decode(&self, latents: &Tensor) -> Result<Tensor> {
+        LatentCodec::decode(self, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Tensor> {
+        LatentCodec::decode_tiled(self, latents, tiling, cancel)
     }
 }
 
@@ -631,5 +726,45 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED vae::tests::chunked_decode_is_identical_to_single_shot");
+    }
+
+    #[test]
+    fn chunked_decode_stops_between_chunks_when_cancelled() {
+        let dev = Device::Cpu;
+        let cfg = tiny_cfg();
+        let vb = VarBuilder::from_tensors(synthetic_weights(&cfg, &dev), DType::F32, &dev);
+        let dec = MochiVaeDecoder::new(vb, &cfg, DType::F32, &dev).expect("build decoder");
+        let latent = rnd(&[1, 12, 3, 4, 4], 7, &dev);
+
+        let pre_cancelled = CancelFlag::new();
+        pre_cancelled.cancel();
+        assert!(matches!(
+            <MochiVaeDecoder as LatentCodec>::decode_tiled(
+                &dec,
+                &latent,
+                &TilingConfig::temporal_only(6, 0),
+                Some(&pre_cancelled),
+            ),
+            Err(CandleError::Canceled)
+        ));
+
+        let mid_cancel = CancelFlag::new();
+        let mut chunks_started = 0usize;
+        let err = dec
+            .decode_denormalized_chunked_with_hook(&latent, 1, Some(&mid_cancel), |idx| {
+                chunks_started += 1;
+                if idx == 0 {
+                    mid_cancel.cancel();
+                }
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, CandleError::Canceled),
+            "expected CandleError::Canceled, got {err:?} (chunks_started={chunks_started})"
+        );
+        assert_eq!(
+            chunks_started, 1,
+            "mid-decode cancel must halt before decoding chunk 1 of 3"
+        );
     }
 }

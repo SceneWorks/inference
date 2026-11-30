@@ -174,23 +174,17 @@ pub(crate) fn route_for(id: &'static str) -> gen_core::RouteRecord {
                 "sensenova_u1_ar_fm",
             )),
             latent_codec: gen_core::LatentCodecDeclaration {
-                codec_id: Some("sensenova_vae"),
+                codec_id: None,
+                pixel_stride: Some(SIZE_MULTIPLE),
                 ..Default::default()
             },
             adapters: gen_core::AdapterSurface::unsupported(),
             residency: gen_core::ResidencySurface {
-                lifetime_graph: vec![
-                    gen_core::ResidencyPhaseNode::new(
-                        gen_core::ResidencyPhaseKind::Denoise,
-                        ["sensenova_u1_backbone"],
-                        false,
-                    ),
-                    gen_core::ResidencyPhaseNode::new(
-                        gen_core::ResidencyPhaseKind::Decode,
-                        ["sensenova_vae"],
-                        false,
-                    ),
-                ],
+                lifetime_graph: vec![gen_core::ResidencyPhaseNode::new(
+                    gen_core::ResidencyPhaseKind::Denoise,
+                    ["sensenova_u1_backbone"],
+                    false,
+                )],
                 supports_kv_cache: true,
                 ..Default::default()
             },

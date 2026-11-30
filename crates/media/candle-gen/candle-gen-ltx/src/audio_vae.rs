@@ -156,6 +156,7 @@ pub struct AudioDecoder {
     mean_of_means: Tensor, // (128,)
     std_of_means: Tensor,
     out_ch: usize,
+    z_channels: usize,
     mel_bins: usize,
     downsample_factor: usize,
 }
@@ -195,9 +196,24 @@ impl AudioDecoder {
                 .get_unchecked("per_channel_statistics.std-of-means")?
                 .contiguous()?,
             out_ch: cfg.out_ch as usize,
+            z_channels: cfg.z_channels as usize,
             mel_bins: cfg.mel_bins as usize,
             downsample_factor: crate::config::AUDIO_LATENT_DOWNSAMPLE_FACTOR as usize,
         })
+    }
+
+    /// Shared `AudioCodecDescriptor` contract declaring causal 4x temporal mel-VAE geometry.
+    pub fn codec_descriptor(&self) -> candle_gen::codecs::AudioCodecDescriptor {
+        candle_gen::codecs::AudioCodecDescriptor {
+            codec_id: "ltx_audio_vae",
+            kind: candle_gen::codecs::AudioCodecKind::Causal2dAudioVae,
+            sample_rate_hz: crate::config::AUDIO_LATENT_SAMPLE_RATE as u32,
+            output_channels: self.out_ch as u16,
+            latent_channels: self.z_channels as u16,
+            hop_length: self.downsample_factor as u32,
+            causal: true,
+            tiling_law: &candle_gen::codecs::LTX_AUDIO_VAE_TILING_LAW,
+        }
     }
 
     /// Denormalize the latent `(B, C, T, F)` (NCHW): patchify over `(C, F)` per time step, `·std +

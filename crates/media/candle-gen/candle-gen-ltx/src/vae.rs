@@ -14,10 +14,12 @@
 
 use candle_gen::candle_core::{Result, Tensor};
 use candle_gen::candle_nn::VarBuilder;
+use candle_gen::codecs::{LatentCodec, LatentDecoder, LTX_TILING_LAW};
 use candle_gen::gen_core::tiling::{
     TemporalOverlapPolicy, TileCandidates, TilingConfig, VaeTiling,
 };
-use candle_gen::vae_tiling;
+use candle_gen::gen_core::{CancelFlag, LatentSpace, TilingLaw, LTX_VIDEO_LATENT_SPACE};
+use candle_gen::{vae_tiling, CandleError, Result as CResult};
 
 use crate::config::{LATENT_CHANNELS, SPATIAL_SCALE, TEMPORAL_SCALE};
 use crate::conv3d::CausalConv3d;
@@ -690,6 +692,70 @@ impl LtxVideoVae {
             overlap_px: overlap as i32,
         });
         self.decode_tiled(latent, &cfg)
+    }
+}
+
+impl LatentCodec for LtxVideoVae {
+    fn latent_space(&self) -> Option<&LatentSpace> {
+        Some(&LTX_VIDEO_LATENT_SPACE)
+    }
+
+    fn tiling_law(&self) -> &TilingLaw {
+        &LTX_TILING_LAW
+    }
+
+    fn supports_encode(&self) -> bool {
+        self.encoder.is_some()
+    }
+
+    fn decode(&self, latents: &Tensor) -> CResult<Tensor> {
+        Ok(LtxVideoVae::decode(self, latents)?)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> CResult<Tensor> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(CandleError::Canceled);
+        }
+        Ok(vae_tiling::decode_tiled(
+            Self::VAE_TILING,
+            "ltx vae",
+            latents,
+            tiling,
+            |tile| -> CResult<Tensor> {
+                if cancel.is_some_and(CancelFlag::is_cancelled) {
+                    return Err(CandleError::Canceled);
+                }
+                Ok(LtxVideoVae::decode(self, tile)?)
+            },
+        )?)
+    }
+
+    fn encode(&self, image: &Tensor) -> CResult<Tensor> {
+        Ok(LtxVideoVae::encode(self, image)?)
+    }
+}
+
+impl LatentDecoder for LtxVideoVae {
+    fn input_latent_space(&self) -> Option<&LatentSpace> {
+        self.latent_space()
+    }
+
+    fn decode(&self, latents: &Tensor) -> CResult<Tensor> {
+        LatentCodec::decode(self, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> CResult<Tensor> {
+        LatentCodec::decode_tiled(self, latents, tiling, cancel)
     }
 }
 

@@ -9,61 +9,39 @@
 
 use candle_gen::candle_core::{Result, Tensor};
 use candle_gen::candle_nn::VarBuilder;
+use candle_gen::codecs::causal3d_kit::{
+    CausalConv3d as KitCausalConv3d, SpatialPadMode3d, TemporalPadMode3d,
+};
 
 /// A temporal Conv3d with a `(kD, 1, 1)` kernel and **symmetric** temporal padding `(kD-1)/2` (SD
-/// "same"), spatial kernel/pad 1×1/0. Weight is stored diffusers-layout `[O, I, kD, 1, 1]`.
+/// "same"), spatial kernel/pad 1×1/0. Backed by [`KitCausalConv3d`].
 pub struct TemporalConv3d {
-    weight: Tensor, // [O, I, kD, 1, 1]
-    bias: Tensor,   // [1, O, 1, 1, 1]
-    kd: usize,
+    inner: KitCausalConv3d,
 }
 
 impl TemporalConv3d {
     /// Load `[O, I, kD, 1, 1]` weight + `[O]` bias from `vb`.
     pub fn load(in_c: usize, out_c: usize, kd: usize, vb: VarBuilder) -> Result<Self> {
         let weight = vb.get((out_c, in_c, kd, 1, 1), "weight")?.contiguous()?;
-        let bias = vb.get(out_c, "bias")?.reshape((1, out_c, 1, 1, 1))?;
-        Ok(Self { weight, bias, kd })
+        let bias = vb.get(out_c, "bias")?;
+        let inner = KitCausalConv3d::from_parts(
+            weight,
+            Some(bias),
+            (1, 1, 1),
+            None,
+            "svd temporal conv3d",
+        )?;
+        Ok(Self { inner })
     }
 
     /// `x`: `[B, C, T, H, W]` → `[B, O, T, H, W]` (temporal "same", symmetric zero-pad).
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let (b, c, t, h, w) = x.dims5()?;
-        let pad = (self.kd - 1) / 2;
-        let xpad = if pad > 0 {
-            x.pad_with_zeros(2, pad, pad)?
-        } else {
-            x.clone()
-        };
-        debug_assert_eq!(
-            xpad.dim(2)?,
-            t + self.kd - 1,
-            "temporal pad must yield t+(kD-1)"
-        );
-        let mut acc: Option<Tensor> = None;
-        for kd in 0..self.kd {
-            // Tap weight W[:, :, kd] → [O, I, 1, 1] (a pointwise 1×1 conv2d).
-            let wk = self.weight.narrow(2, kd, 1)?.squeeze(2)?.contiguous()?;
-            // The T frames this tap convolves: x_pad[:, :, kd : kd+T].
-            let frames = xpad.narrow(2, kd, t)?;
-            // Merge (B, T) into the conv2d batch axis: [B, C, T, H, W] → [B·T, C, H, W].
-            let merged = frames
-                .permute((0, 2, 1, 3, 4))?
-                .reshape((b * t, c, h, w))?
-                .contiguous()?;
-            let y = __model_proof_output!(merged.conv2d(&wk, 0, 1, 1, 1))?; // [B·T, O, H, W]
-            acc = Some(match acc {
-                Some(a) => (a + y)?,
-                None => y,
-            });
-        }
-        let y = acc.expect("kD >= 1");
-        let (_, o, hp, wp) = y.dims4()?;
-        let y = y
-            .reshape((b, t, o, hp, wp))?
-            .permute((0, 2, 1, 3, 4))?
-            .contiguous()?;
-        __model_proof_output!(y.broadcast_add(&self.bias))
+        self.inner.forward_with(
+            x,
+            TemporalPadMode3d::ZeroSymmetric,
+            SpatialPadMode3d::ZeroSymmetric { pad: 0 },
+            None,
+        )
     }
 }
 
@@ -79,9 +57,13 @@ mod tests {
         let dev = Device::Cpu;
         let (o, i) = (4usize, 3usize);
         let conv = TemporalConv3d {
-            weight: Tensor::randn(0f32, 1.0, (o, i, 1, 1, 1), &dev)?,
-            bias: Tensor::zeros((1, o, 1, 1, 1), DType::F32, &dev)?,
-            kd: 1,
+            inner: KitCausalConv3d::from_parts(
+                Tensor::randn(0f32, 1.0, (o, i, 1, 1, 1), &dev)?,
+                Some(Tensor::zeros(o, DType::F32, &dev)?),
+                (1, 1, 1),
+                None,
+                "svd test",
+            )?,
         };
         let x = Tensor::randn(0f32, 1.0, (1, i, 5, 2, 2), &dev)?;
         let y = conv.forward(&x)?;
@@ -98,9 +80,13 @@ mod tests {
         let dev = Device::Cpu;
         let (o, i) = (2usize, 2usize);
         let conv = TemporalConv3d {
-            weight: Tensor::randn(0f32, 1.0, (o, i, 3, 1, 1), &dev)?,
-            bias: Tensor::zeros((1, o, 1, 1, 1), DType::F32, &dev)?,
-            kd: 3,
+            inner: KitCausalConv3d::from_parts(
+                Tensor::randn(0f32, 1.0, (o, i, 3, 1, 1), &dev)?,
+                Some(Tensor::zeros(o, DType::F32, &dev)?),
+                (1, 1, 1),
+                None,
+                "svd test",
+            )?,
         };
         let x = Tensor::randn(0f32, 1.0, (1, i, 7, 3, 3), &dev)?;
         let y = conv.forward(&x)?;

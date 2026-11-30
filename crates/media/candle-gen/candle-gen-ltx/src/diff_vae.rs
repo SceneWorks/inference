@@ -2512,6 +2512,16 @@ impl NaDiffusionDecoder {
         }
     }
 
+    /// Shared `LTX_DIFF_VAE_TILING_LAW` governing R2 DiffVAE bounded/tiled decode.
+    pub fn tiling_law(&self) -> &'static candle_gen::gen_core::TilingLaw {
+        &candle_gen::codecs::LTX_DIFF_VAE_TILING_LAW
+    }
+
+    /// Output/latent space declaration (`LTX_VIDEO_LATENT_SPACE`) shared with `LtxVideoVae`.
+    pub fn latent_space(&self) -> &'static candle_gen::gen_core::LatentSpace {
+        &candle_gen::gen_core::LTX_VIDEO_LATENT_SPACE
+    }
+
     /// The ordinary-provider entry point for a reproducible memory-budgeted decode.  It preserves
     /// [`Self::decode_seeded`]'s full-canvas noise identity while making the DiffVAE selector
     /// load-bearing instead of accepting an unbounded seeded fallback.

@@ -4,7 +4,10 @@
 //! backend-neutral [`gen_core::TilingLaw`] and [`gen_core::LatentNormalization`] contracts (`MEM-1`)
 //! so families supply declarations and hooks rather than forked encoder/decoder trees.
 
+pub mod causal3d_kit;
 pub mod kl2d;
+pub mod pid_override;
+pub mod singletons;
 pub mod wan_causal3d;
 
 use mlx_rs::Array;
@@ -15,10 +18,15 @@ pub use gen_core::latent::{
     LatentNormalization, LatentPatchLayout, LatentSpace, LatentTemporalLaw, SpatialCompression,
 };
 pub use gen_core::latent_codec::{
-    DecodeOverrideKind, DecodePlan, EncodePlan, SpatialTilingLaw, TemporalTilingLaw, TilingLaw,
-    TilingQualityClass, FLUX3_BATCHNORM_NORMALIZATION, KL2D_16CH_TILING_LAW, KL2D_FLUX2_TILING_LAW,
-    KL2D_FLUX3_TILING_LAW, KL2D_SDXL_TILING_LAW, QWEN_IMAGE_2_1_TILING_LAW, QWEN_IMAGE_TILING_LAW,
-    SCAIL2_TILING_LAW, WAN_VAE16_TILING_LAW, WAN_VAE22_TILING_LAW,
+    AudioCodecDescriptor, AudioCodecKind, DecodeOverrideKind, DecodeOverrideSpec, DecodePlan,
+    EncodePlan, SpatialTilingLaw, TemporalTilingLaw, TilingLaw, TilingQualityClass,
+    AUDIO_BOUNDED_TILING_LAW, AUDIO_CODEC_TILING_LAW, DCAE_TILING_LAW,
+    FLUX3_BATCHNORM_NORMALIZATION, H3_AUDIO_VAE_TILING_LAW, H3_IMAGE_TILING_LAW,
+    H3_LEARNED_NORMALIZATION, H3_VIDEO_TILING_LAW, KL2D_16CH_TILING_LAW, KL2D_FLUX2_TILING_LAW,
+    KL2D_FLUX3_TILING_LAW, KL2D_SDXL_TILING_LAW, LTX_AUDIO_VAE_TILING_LAW, LTX_DIFF_VAE_TILING_LAW,
+    LTX_TILING_LAW, MOCHI_TILING_LAW, PID_DECODE_OVERRIDE_SPEC, PID_OVERRIDE_TILING_LAW,
+    QWEN_IMAGE_2_1_TILING_LAW, QWEN_IMAGE_TILING_LAW, SCAIL2_TILING_LAW, SEEDVR2_TILING_LAW,
+    SVD_TILING_LAW, WAN_VAE16_CAUSAL_TILING_LAW, WAN_VAE16_TILING_LAW, WAN_VAE22_TILING_LAW,
 };
 use gen_core::tiling::TilingConfig;
 pub use kl2d::{

@@ -288,6 +288,7 @@ pub(crate) fn route() -> gen_core::RouteRecord {
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("svd_temporal_vae"),
                 output_latent_space: Some(&candle_gen::gen_core::SVD_LATENT_SPACE),
+                tiling_law: Some(&candle_gen::codecs::SVD_TILING_LAW),
                 ..Default::default()
             },
             adapters: gen_core::AdapterSurface::unsupported(),

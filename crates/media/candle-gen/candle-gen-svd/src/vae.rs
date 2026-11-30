@@ -12,11 +12,12 @@
 use candle_gen::candle_core::{DType, Result, Tensor, D};
 use candle_gen::candle_nn::ops::softmax_last_dim;
 use candle_gen::candle_nn::{linear, Linear, Module, VarBuilder};
+use candle_gen::codecs::{LatentCodec, LatentDecoder, SVD_TILING_LAW};
 use candle_gen::gen_core::tiling::{
     TemporalOverlapPolicy, TileCandidates, TilingConfig, VaeTiling,
 };
-use candle_gen::gen_core::{CancelFlag, Progress};
-use candle_gen::{check_cancel, vae_tiling, Result as CResult};
+use candle_gen::gen_core::{CancelFlag, LatentSpace, Progress, TilingLaw, SVD_LATENT_SPACE};
+use candle_gen::{check_cancel, vae_tiling, CandleError, Result as CResult};
 
 use crate::config::VaeConfig;
 use crate::conv3d::TemporalConv3d;
@@ -619,16 +620,11 @@ pub struct SvdVae {
 }
 
 impl SvdVae {
-    /// Geometry owned by this concrete decoder and consumed by its budget planner and tiled driver.
-    ///
-    /// SVD keeps the input frame count and upsamples spatially by 8. The penultimate up block
-    /// materializes its 256-channel input after nearest-neighbor expansion and before the reducing
-    /// convolution, so 256 is the conservative full-output-resolution write width.
-    pub const VAE_TILING: VaeTiling = VaeTiling {
-        spatial_scale: 8,
-        temporal_scale: 1,
-        causal_temporal: false,
-        full_res_channels: 256,
+    /// Geometry owned by this concrete decoder and consumed by its budget planner and tiled driver,
+    /// single-sourced from [`SVD_TILING_LAW`].
+    pub const VAE_TILING: VaeTiling = match SVD_TILING_LAW.to_vae_tiling() {
+        Some(tiling) => tiling,
+        None => unreachable!(),
     };
 
     /// Build from a VarBuilder rooted at the `vae/` safetensors (keys `encoder.*`, `decoder.*`,
@@ -738,6 +734,102 @@ impl SvdVae {
             .permute((0, 2, 1, 3, 4))?
             .contiguous()?
             .reshape((f, oc, oh, ow))?)
+    }
+}
+
+impl LatentCodec for SvdVae {
+    fn latent_space(&self) -> Option<&LatentSpace> {
+        Some(&SVD_LATENT_SPACE)
+    }
+
+    fn tiling_law(&self) -> &TilingLaw {
+        &SVD_TILING_LAW
+    }
+
+    fn supports_encode(&self) -> bool {
+        true
+    }
+
+    fn decode(&self, latents: &Tensor) -> CResult<Tensor> {
+        let was_4d = latents.rank() == 4;
+        let z5 = if was_4d {
+            latents.unsqueeze(2)?
+        } else {
+            latents.clone()
+        };
+        let (b, c, f, h, w) = z5.dims5()?;
+        let unscaled = (z5 / f64::from(self.scaling_factor))?;
+        let flat = unscaled
+            .permute((0, 2, 1, 3, 4))?
+            .contiguous()?
+            .reshape((b * f, c, h, w))?;
+        let decoded = self.decoder.forward(&flat, f)?;
+        let (_, oc, oh, ow) = decoded.dims4()?;
+        let out = decoded
+            .reshape((b, f, oc, oh, ow))?
+            .permute((0, 2, 1, 3, 4))?
+            .contiguous()?;
+        if was_4d && out.dim(2)? == 1 {
+            Ok(out.squeeze(2)?)
+        } else {
+            Ok(out)
+        }
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> CResult<Tensor> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(CandleError::Canceled);
+        }
+        let was_4d = latents.rank() == 4;
+        let z5 = if was_4d {
+            latents.unsqueeze(2)?
+        } else {
+            latents.clone()
+        };
+        let vae_tiling = self
+            .tiling_law()
+            .to_vae_tiling()
+            .expect("svd tiling law exposes VaeTiling");
+        let out = vae_tiling::decode_tiled(vae_tiling, "svd temporal vae", &z5, tiling, |tile| {
+            if cancel.is_some_and(CancelFlag::is_cancelled) {
+                return Err(CandleError::Canceled);
+            }
+            LatentCodec::decode(self, tile)
+        })?;
+        if was_4d && out.dim(2)? == 1 {
+            Ok(out.squeeze(2)?)
+        } else {
+            Ok(out)
+        }
+    }
+
+    fn encode(&self, image: &Tensor) -> CResult<Tensor> {
+        let mode = self.encode_mode(image)?;
+        Ok((mode * f64::from(self.scaling_factor))?)
+    }
+}
+
+impl LatentDecoder for SvdVae {
+    fn input_latent_space(&self) -> Option<&LatentSpace> {
+        self.latent_space()
+    }
+
+    fn decode(&self, latents: &Tensor) -> CResult<Tensor> {
+        LatentCodec::decode(self, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> CResult<Tensor> {
+        LatentCodec::decode_tiled(self, latents, tiling, cancel)
     }
 }
 

@@ -2254,6 +2254,16 @@ impl NaDiffusionDecoder {
         }
     }
 
+    /// Shared `LTX_DIFF_VAE_TILING_LAW` governing R2 DiffVAE bounded/tiled decode.
+    pub fn tiling_law(&self) -> &'static mlx_gen::gen_core::TilingLaw {
+        &mlx_gen::codecs::LTX_DIFF_VAE_TILING_LAW
+    }
+
+    /// Output/latent space declaration (`LTX_VIDEO_LATENT_SPACE`) shared with `LtxVideoVae`.
+    pub fn latent_space(&self) -> &'static mlx_gen::gen_core::LatentSpace {
+        &mlx_gen::gen_core::LTX_VIDEO_LATENT_SPACE
+    }
+
     /// **Memory-budgeted** decode (sc-18799): let [`budget::auto_diffvae_tiling_budgeted_ltx`]
     /// choose between the single-pass [`Self::decode`] and a [`Self::decode_tiled`] whose tile fits
     /// this machine's budget, then run it. An over-budget geometry returns a catchable error here

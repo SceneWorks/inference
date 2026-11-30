@@ -34,8 +34,15 @@ use mlx_rs::ops::{add, concatenate_axis, divide, mean_axes, multiply, pad, subtr
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::array::slice_range;
-use mlx_gen::nn::{conv3d, silu};
-use mlx_gen::vae_norm_silu_pad::{self as norm_silu_pad, ChannelNorm, PadSpec, TemporalPad};
+use mlx_gen::codecs::causal3d_kit::{
+    CausalConv3d as KitCausalConv3d, SpatialPadMode3d, TemporalPadMode3d,
+};
+use mlx_gen::codecs::{LatentCodec, LatentDecoder, LTX_TILING_LAW};
+use mlx_gen::gen_core::{LatentSpace, TilingLaw, LTX_VIDEO_LATENT_SPACE};
+#[cfg(test)]
+use mlx_gen::nn::silu;
+#[cfg(test)]
+use mlx_gen::vae_norm_silu_pad::ChannelNorm;
 use mlx_gen::weights::{to_dtype, Weights};
 use mlx_gen::{CancelFlag, Error, Result};
 
@@ -74,17 +81,16 @@ fn check_norm_input(x: &Array) -> Result<()> {
 /// `x / sqrt(mean(x² over C, axis 1, keepdims) + eps)` — LTX PixelNorm (no √C scale, no γ). The
 /// op chain (`Σx²`, `/C`, `+eps`, `sqrt`, divide) lives in the shared [`ChannelNorm::Pixel`] so
 /// the fused conv input (SW-6142) divides by exactly this denominator.
+#[cfg(test)]
 fn pixel_norm(x: &Array, eps: f32) -> Result<Array> {
     check_norm_input(x)?;
     ChannelNorm::Pixel { eps }.apply(x)
 }
 
-/// 3-D conv with frame-replication temporal padding + symmetric spatial zero-pad. NCTHW I/O; weight
-/// is the on-disk MLX `[O, kt, kh, kw, I]`. `causal` toggles left-only vs symmetric temporal pad.
+/// 3-D conv with frame-replication temporal padding + symmetric spatial zero-pad backed by
+/// [`KitCausalConv3d`].
 struct CausalConv3d {
-    w: Array,
-    b: Array,
-    kt: i32,
+    inner: KitCausalConv3d,
     ph: i32,
     pw: i32,
 }
@@ -93,95 +99,38 @@ impl CausalConv3d {
     fn from_weights(w: &Weights, prefix: &str) -> Result<Self> {
         let weight = f32(w, &format!("{prefix}.weight"))?;
         let sh = weight.shape(); // [O, kt, kh, kw, I]
-        let (kt, kh, kw) = (sh[1], sh[2], sh[3]);
+        let (kh, kw) = (sh[2], sh[3]);
+        let inner = KitCausalConv3d::from_mlx_parts(
+            weight,
+            Some(f32(w, &format!("{prefix}.bias"))?),
+            (1, 1, 1),
+            "ltx vae",
+        )?;
         Ok(Self {
-            w: weight,
-            b: f32(w, &format!("{prefix}.bias"))?,
-            kt,
+            inner,
             ph: (kh - 1) / 2,
             pw: (kw - 1) / 2,
         })
     }
 
-    /// Replicate `frame` (a `[B, C, 1, H, W]` slice) `n` times along the temporal axis.
-    fn repeat_frame(frame: &Array, n: i32) -> Result<Array> {
-        let parts: Vec<&Array> = (0..n).map(|_| frame).collect();
-        Ok(concatenate_axis(&parts, 2)?)
-    }
-
     fn forward(&self, x_ncthw: &Array, causal: bool) -> Result<Array> {
-        let mut x = x_ncthw.clone();
-        if self.kt > 1 {
-            let t = x.shape()[2];
-            if causal {
-                let first = slice_t(&x, 0, 1)?;
-                let pad_front = Self::repeat_frame(&first, self.kt - 1)?;
-                x = concatenate_axis(&[&pad_front, &x], 2)?;
-            } else {
-                let ps = (self.kt - 1) / 2;
-                if ps > 0 {
-                    let first = slice_t(&x, 0, 1)?;
-                    let last = slice_t(&x, t - 1, t)?;
-                    let pad_front = Self::repeat_frame(&first, ps)?;
-                    let pad_back = Self::repeat_frame(&last, ps)?;
-                    x = concatenate_axis(&[&pad_front, &x, &pad_back], 2)?;
-                }
-            }
-        }
-        if self.ph > 0 || self.pw > 0 {
-            x = pad(
-                &x,
-                &[
-                    (0, 0),
-                    (0, 0),
-                    (0, 0),
-                    (self.ph, self.ph),
-                    (self.pw, self.pw),
-                ][..],
-                None,
-                None,
-            )?;
-        }
-        self.conv_ndhwc(&x.transpose_axes(&[0, 2, 3, 4, 1])?) // NDHWC
-    }
-
-    /// The conv on an already padded channels-last input; NCTHW (a view of the NDHWC result) out.
-    fn conv_ndhwc(&self, x_ndhwc: &Array) -> Result<Array> {
-        let y = conv3d(x_ndhwc, &self.w, Some(&self.b), (1, 1, 1), (0, 0, 0))?;
-        Ok(y.transpose_axes(&[0, 4, 1, 2, 3])?) // NCTHW
+        self.inner.forward_ncthw(
+            x_ncthw,
+            TemporalPadMode3d::ReplicateCausalToggle { causal },
+            SpatialPadMode3d::ZeroSymmetric {
+                h_pad: self.ph,
+                w_pad: self.pw,
+            },
+            None,
+        )
     }
 
     /// `self.forward(silu(pixel_norm(x, eps)), causal)` with the norm, SiLU, frame replication,
     /// spatial zero pad and layout copy produced by the shared fused conv input when it serves
-    /// (SW-6142, [`norm_silu_pad::try_fused`]); otherwise exactly the eager chain.
+    /// (SW-6142); otherwise exactly the eager chain.
     fn forward_normed(&self, x: &Array, eps: f32, causal: bool) -> Result<Array> {
-        // An empty channel axis or a non-5-D input is refused by the fused plan, so it reaches
-        // `pixel_norm`'s F-049 rejection below exactly as before.
-        let norm = ChannelNorm::Pixel { eps };
-        let temporal = match (self.kt > 1, causal) {
-            (false, _) => TemporalPad::Replicate { front: 0, back: 0 },
-            (true, true) => TemporalPad::Replicate {
-                front: self.kt - 1,
-                back: 0,
-            },
-            (true, false) => {
-                let ps = (self.kt - 1) / 2;
-                TemporalPad::Replicate {
-                    front: ps,
-                    back: ps,
-                }
-            }
-        };
-        let spec = PadSpec {
-            temporal,
-            cache: None,
-            ph: self.ph,
-            pw: self.pw,
-        };
-        if let Some(fused) = norm_silu_pad::try_fused(x, &norm, &spec, 0)? {
-            return self.conv_ndhwc(&fused.ndhwc);
-        }
-        self.forward(&silu(&pixel_norm(x, eps)?)?, causal)
+        check_norm_input(x)?;
+        self.inner.forward_normed_pixel_ltx(x, eps, causal)
     }
 }
 
@@ -370,7 +319,7 @@ struct SpaceToDepth {
 impl SpaceToDepth {
     fn from_weights(w: &Weights, prefix: &str, stride: (i32, i32, i32)) -> Result<Self> {
         let conv = CausalConv3d::from_weights(w, &format!("{prefix}.conv.conv"))?;
-        let csh = conv.w.shape(); // [O, kt, kh, kw, I]
+        let csh = conv.inner.w.shape(); // [O, kt, kh, kw, I]
         let (conv_out, in_channels) = (csh[0], csh[4]);
         let mult = stride.0 * stride.1 * stride.2;
         let out_channels = conv_out * mult; // after space-to-depth on the conv branch
@@ -483,7 +432,7 @@ impl VideoEncoder {
         // encoder head, and taking the first `latent_channels` channels anyway would hand back a
         // plausible-looking latent built from the wrong slice.
         let expected = cfg.latent_log_var.conv_out_channels(c);
-        let actual = conv_out.w.shape()[0];
+        let actual = conv_out.inner.w.shape()[0];
         if actual != expected {
             return Err(Error::Msg(format!(
                 "ltx vae encoder: conv_out emits {actual} channels but latent_log_var={:?} with \
@@ -766,6 +715,60 @@ impl LtxVideoVae {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some()
             || self.lazy.is_some()
+    }
+}
+
+impl LatentCodec for LtxVideoVae {
+    fn latent_space(&self) -> Option<&LatentSpace> {
+        Some(&LTX_VIDEO_LATENT_SPACE)
+    }
+
+    fn tiling_law(&self) -> &TilingLaw {
+        &LTX_TILING_LAW
+    }
+
+    fn supports_encode(&self) -> bool {
+        self.has_encoder()
+    }
+
+    fn decode(&self, latents: &Array) -> Result<Array> {
+        LtxVideoVae::decode(self, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Array,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(Error::Canceled);
+        }
+        let local_cancel = CancelFlag::new();
+        LtxVideoVae::decode_tiled(self, latents, tiling, cancel.unwrap_or(&local_cancel))
+    }
+
+    fn encode(&self, image: &Array) -> Result<Array> {
+        LtxVideoVae::encode(self, image)
+    }
+}
+
+impl LatentDecoder for LtxVideoVae {
+    fn input_latent_space(&self) -> Option<&LatentSpace> {
+        self.latent_space()
+    }
+
+    fn decode(&self, latents: &Array) -> Result<Array> {
+        LatentCodec::decode(self, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Array,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        LatentCodec::decode_tiled(self, latents, tiling, cancel)
     }
 }
 

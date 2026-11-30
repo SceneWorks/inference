@@ -212,6 +212,7 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
                 output_latent_space: Some(&candle_gen::gen_core::SANA_LATENT_SPACE),
                 pixel_stride: Some(RES_MULTIPLE),
                 token_width: Some(32),
+                tiling_law: Some(&candle_gen::codecs::DCAE_TILING_LAW),
                 ..Default::default()
             },
             adapters: gen_core::AdapterSurface::unsupported(),
@@ -319,6 +320,7 @@ pub(crate) fn route_sprint() -> gen_core::RouteRecord {
                 output_latent_space: Some(&candle_gen::gen_core::SANA_LATENT_SPACE),
                 pixel_stride: Some(RES_MULTIPLE),
                 token_width: Some(32),
+                tiling_law: Some(&candle_gen::codecs::DCAE_TILING_LAW),
                 ..Default::default()
             },
             adapters: gen_core::AdapterSurface::unsupported(),
