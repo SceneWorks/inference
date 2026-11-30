@@ -15,6 +15,8 @@ autotests = false
 # reference: the Cosmos-Predict2 DiT + AnimaTextConditioner + the plain Qwen3-0.6B encoder are all
 # written here on candle-core/candle-nn.
 candle-gen = { path = "../candle-gen" }
+# Shared Qwen3-0.6B causal decoder (`candle_llm::CausalLm` + `TapPolicy::final_hidden`).
+candle-llm = { workspace = true }
 # VAE: Anima's `qwen_image_vae.safetensors` IS the Qwen-Image `AutoencoderKLQwenImage` (z16, 8×,
 # per-channel latents_mean/std). Reuse `candle_gen_qwen_image::vae::QwenVae` wholesale rather than
 # re-porting the Conv3d VAE; this crate only ports the original→diffusers key rename (`vae::convert_vae_key`).
@@ -32,14 +34,14 @@ sceneworks-gen-core-tokenizer = { workspace = true }
 sceneworks-gen-core-train = { workspace = true }
 
 [features]
-model-inference-proof = ["candle-gen-depth/model-inference-proof", "candle-gen-perceptual/model-inference-proof", "candle-gen-qwen-image/model-inference-proof", "candle-gen/model-inference-proof", "sceneworks-gen-core-tokenizer/model-inference-proof", "sceneworks-gen-core-train/model-inference-proof"]
+model-inference-proof = ["candle-gen-depth/model-inference-proof", "candle-gen-perceptual/model-inference-proof", "candle-gen-qwen-image/model-inference-proof", "candle-gen/model-inference-proof", "candle-llm/model-inference-proof", "sceneworks-gen-core-tokenizer/model-inference-proof", "sceneworks-gen-core-train/model-inference-proof"]
 # Default works on Mac / Linux CPU with NO extra features (candle-core defaults to the CPU backend);
 # this is the lane the `cargo check -F backend-candle` parity build and the CPU golden tests use.
 default = []
 # Apple Metal GPU backend (Mac dev). Forwarded to candle-gen + the reused VAE crate.
-metal = ["candle-gen/metal", "candle-gen-qwen-image/metal", "candle-gen-perceptual/metal"]
+metal = ["candle-gen/metal", "candle-llm/metal", "candle-gen-qwen-image/metal", "candle-gen-perceptual/metal"]
 # NVIDIA CUDA backend (the production Windows/Linux target). Forwarded to candle-gen + the VAE crate.
-cuda = ["candle-gen/cuda", "candle-gen-qwen-image/cuda", "candle-gen-perceptual/cuda"]
+cuda = ["candle-gen/cuda", "candle-llm/cuda", "candle-gen-qwen-image/cuda", "candle-gen-perceptual/cuda"]
 
 [dev-dependencies]
 # RAII fixture roots for the test helpers (sc-17791). A `TempDir` guard removes the tree on

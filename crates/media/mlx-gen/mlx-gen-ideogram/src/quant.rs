@@ -8,7 +8,6 @@
 //! exactly as before, so the same loaders serve both.
 
 use mlx_gen::adapters::AdaptableLinear;
-use mlx_gen::nn::TokenEmbedding;
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
 
@@ -20,10 +19,4 @@ pub(crate) const GROUP_SIZE: i32 = 64;
 /// the dense `{base}.bias` (the quantization's own `{base}.biases` is distinct, always loaded packed).
 pub(crate) fn lin(w: &Weights, base: &str, bias: bool) -> Result<AdaptableLinear> {
     mlx_gen::quant::lin(w, base, bias, GROUP_SIZE)
-}
-
-/// Load `{base}` as a [`TokenEmbedding`] at Ideogram's [`GROUP_SIZE`] — packed when `{base}.scales`
-/// is present, else dense ([`mlx_gen::quant::embedding`]).
-pub(crate) fn embedding(w: &Weights, base: &str) -> Result<TokenEmbedding> {
-    mlx_gen::quant::embedding(w, base, GROUP_SIZE)
 }

@@ -1,82 +1,30 @@
 //! Qwen3-VL text conditioning for Qwen-Image 2.1 — the port of
-//! `QwenImage21Pipeline._get_qwen_prompt_embeds` for the text-only (T2I) path.
-//!
-//! The prompt is rendered into the **raw** T2I template (not `apply_chat_template`; upstream notes
-//! the two tokenize differently and the checkpoint expects this one):
-//!
-//! ```text
-//! <|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n
-//! ```
-//!
-//! tokenized with the snapshot's own `processor/tokenizer.json`, run through the Qwen3-VL **language
-//! tower**, and the hidden state of the **last decoder layer before the final RMSNorm** is taken
-//! (upstream neutralises `norm` with a forward hook because transformers ≥ 5.0 ties
-//! `hidden_states[-1]` to the normalised `last_hidden_state`). The leading system-role tokens are
-//! then dropped: upstream derives that count by tokenizing the system message through the chat
-//! template, and [`system_prompt_drop_count`] derives it the same way from the loaded tokenizer
-//! instead of hard-coding it.
-//!
-//! For a text-only prompt the three mRoPE position streams (`mrope_section [24, 20, 20]`,
-//! interleaved) are all the plain token index, so the rotary embedding is exactly 1-D RoPE at
-//! `rope_theta = 5e6`. The MLX twin reuses `mlx_gen_z_image::text_encoder::EncoderLayer` for this;
-//! candle's Z-Image Qwen3 decoder is a private module (`candle_gen_z_image::text_encoder`,
-//! and its block is additionally pinned to Z-Image's layer[-2]/`model.` conventions), so the same
-//! pre-norm decoder block is ported here rather than reached across a crate boundary — the forward
-//! math is the stock Qwen3 one (per-head `q_norm`/`k_norm`, bias-free GQA, HF half-split RoPE,
-//! SwiGLU). The DeepStack visual injection and the vision tower engage only with condition images
-//! — see *The image-conditioned path* below.
+//! `QwenImage21Pipeline._get_qwen_prompt_embeds`, backed by the shared [`candle_llm::CausalLm`]
+//! decoder and [`candle_llm::TapPolicy`] (`TapLayers::Final`, `FinalNormPolicy::None`,
+//! `drop_prefix`, interleaved M-RoPE + DeepStack via `encode_taps_from_embeds`).
 //!
 //! Activations run at the dtype the tower's `VarBuilder` was built at — the backend's
 //! [`crate::loader::compute_dtype`]: the checkpoint's own bf16 on CUDA/Metal, exactly as upstream
-//! runs the encoder, and f32 on the CPU parity lane (sc-24114). Every table this module builds
-//! (rotary, causal mask, M-RoPE) is cast to that dtype; the DiT rounds the result to its own compute
-//! dtype at `txt_in` either way.
-//!
-//! # The image-conditioned path (sc-24110)
-//!
-//! With condition images the template becomes [`prompt_template_ti2i`] — one
-//! `<imageN><|vision_start|><|image_pad|><|vision_end|>` group per reference, in order, ahead of
-//! the prompt — and the full Qwen3-VL multimodal path engages:
-//!
-//! * each `<|image_pad|>` placeholder is **expanded** to one token per merged 2x2 vision patch,
-//!   exactly as `Qwen3VLProcessor` does when it sees `pixel_values`;
-//! * the ViT tower ([`candle_llm::models::Qwen35VisionModel`]) encodes the references and its
-//!   merged rows are **spliced** into the image-token positions;
-//! * positions become **interleaved M-RoPE** (`mrope_section`) instead of plain 1-D RoPE — with a
-//!   text-only prompt all three rows are the token index, so the T2I path is bit-unchanged;
-//! * **DeepStack**: the tower's tapped features are added to the visual rows after each of the
-//!   first `deepstack_visual_indexes.len()` decoder layers.
-//!
-//! The returned [`TextConditioning`] carries the image-token mask alongside the hidden states —
-//! the DiT needs it to know which joint positions its condition latents occupy.
+//! runs the encoder, and f32 on the CPU parity lane (sc-24114).
 
-use std::sync::Arc;
+use std::collections::HashMap;
 
-use candle_core::{DType, Device, IndexOp, Module, Tensor};
-use candle_gen::candle_nn::{ops::softmax_last_dim, rms_norm, Embedding, RmsNorm, VarBuilder};
+use candle_core::{DType, Device, Tensor};
+use candle_gen::candle_nn::VarBuilder;
 use candle_gen::{CandleError as Error, Result};
-use candle_llm::models::deepstack::{
-    add_visual_features, mrope_positions_mm, splice_vision_features,
-};
+use candle_llm::models::deepstack::{mrope_positions_mm, splice_vision_features};
 use candle_llm::models::Qwen35VisionModel;
-use candle_llm::primitives::{apply_rope, Rope};
+use candle_llm::primitives::attention::AttnMask;
+use candle_llm::primitives::weights::Weights as LlmWeights;
+use candle_llm::{
+    Architecture, CausalLm, DeepStackFeatures, EncoderLoadOptions, FinalNormPolicy, ModelConfig,
+    TapCombine, TapLayers, TapMaskMode, TapPolicy, TapPositions,
+};
 use gen_core_tokenizer::TextTokenizer;
 
 use crate::config::{TextEncoderConfig, VisionConfig, SYSTEM_PROMPT};
-use crate::quant::{guard_dense, QLinear, GROUP_SIZE};
+use crate::quant::{guard_dense, GROUP_SIZE};
 use crate::reference::PreparedReference;
-use candle_gen::attention::repeat_kv;
-use candle_gen::grounding::Rotary;
-
-/// A bias-less, packed-detecting `[out, in]` projection — the seam that makes a pre-quantized
-/// Qwen-Image 2.1 tier installable on candle. Qwen3-VL text attention and its SwiGLU are bias-free
-/// (the config reader refuses `attention_bias: true`), and every decoder `Linear` in an installed
-/// tier is packed at [`GROUP_SIZE`], so this is the only width the detect loader ever needs.
-fn lin(in_dim: usize, out_dim: usize, vb: &VarBuilder, base: &str) -> Result<QLinear> {
-    Ok(QLinear::linear_detect_gs(
-        in_dim, out_dim, vb, base, false, GROUP_SIZE,
-    )?)
-}
 
 /// The system-role prefix of the T2I template — exactly what upstream tokenizes to derive
 /// `_drop_idx`.
@@ -146,216 +94,48 @@ pub fn system_prompt_drop_count(tokenizer: &TextTokenizer) -> Result<usize> {
     Ok(ids.len())
 }
 
-struct Attention {
-    q_proj: QLinear,
-    k_proj: QLinear,
-    v_proj: QLinear,
-    o_proj: QLinear,
-    q_norm: RmsNorm,
-    k_norm: RmsNorm,
-    heads: usize,
-    kv_heads: usize,
-    kv_groups: usize,
-    head_dim: usize,
-    rotary: Arc<Rotary>,
-}
-
-impl Attention {
-    fn new(cfg: &TextEncoderConfig, rotary: Arc<Rotary>, vb: VarBuilder) -> Result<Self> {
-        let (heads, kv_heads, head_dim) = (
-            cfg.num_attention_heads,
-            cfg.num_key_value_heads,
-            cfg.head_dim,
+fn collect_vb_projection(
+    vb: &VarBuilder,
+    rel_base: &str,
+    full_base: &str,
+    out: &mut HashMap<String, Tensor>,
+) -> Result<()> {
+    let w_rel = format!("{rel_base}.weight");
+    let w_full = format!("{full_base}.weight");
+    if candle_gen::candle_layers::stored_ggml::stored_ggml_vb(vb, rel_base)?.is_some() {
+        let host_vb = vb.clone().set_device(Device::Cpu);
+        out.insert(w_full, host_vb.get_unchecked_dtype(&w_rel, DType::U8)?);
+        return Ok(());
+    }
+    let scales_rel = format!("{rel_base}.scales");
+    if vb.contains_tensor(&scales_rel) {
+        let host_vb = vb.clone().set_device(Device::Cpu);
+        out.insert(w_full, host_vb.get_unchecked_dtype(&w_rel, DType::U32)?);
+        out.insert(
+            format!("{full_base}.scales"),
+            host_vb.get_unchecked_dtype(&scales_rel, DType::F32)?,
         );
-        // Packed-detect: an installed q8/q4 tier binds the packed triple straight into the
-        // quantized weight; a dense snapshot takes the plain `candle_nn::Linear` path unchanged.
-        let qkv = |out: usize, name: &str| lin(cfg.hidden_size, out, &vb, name);
-        // The per-head RMSNorms are the leaves that stay dense in every tier.
-        for name in ["q_norm", "k_norm"] {
-            guard_dense(&vb, name)?;
-        }
-        Ok(Self {
-            q_proj: qkv(heads * head_dim, "q_proj")?,
-            k_proj: qkv(kv_heads * head_dim, "k_proj")?,
-            v_proj: qkv(kv_heads * head_dim, "v_proj")?,
-            o_proj: lin(heads * head_dim, cfg.hidden_size, &vb, "o_proj")?,
-            q_norm: rms_norm(head_dim, cfg.rms_norm_eps as f64, vb.pp("q_norm"))?,
-            k_norm: rms_norm(head_dim, cfg.rms_norm_eps as f64, vb.pp("k_norm"))?,
-            heads,
-            kv_heads,
-            kv_groups: heads / kv_heads.max(1),
-            head_dim,
-            rotary,
-        })
+        out.insert(
+            format!("{full_base}.biases"),
+            host_vb.get_unchecked_dtype(&format!("{rel_base}.biases"), DType::F32)?,
+        );
+        return Ok(());
     }
-
-    /// `rope` is `None` for the plain 1-D path (the text-to-image route, unchanged) and
-    /// `Some((cos, sin))` — each `[1, L, head_dim]`, the NeoX `cat(freqs, freqs)` layout — for the
-    /// interleaved M-RoPE tables the image-conditioned path builds.
-    fn forward(
-        &self,
-        x: &Tensor,
-        mask: &Tensor,
-        rope: Option<(&Tensor, &Tensor)>,
-    ) -> Result<Tensor> {
-        let (b, len, _) = x.dims3()?;
-        let shape = |t: Tensor, heads: usize| -> candle_core::Result<Tensor> {
-            t.reshape((b, len, heads, self.head_dim))?.transpose(1, 2)
-        };
-        let q = shape(self.q_proj.forward(x)?, self.heads)?;
-        let k = shape(self.k_proj.forward(x)?, self.kv_heads)?;
-        let v = shape(self.v_proj.forward(x)?, self.kv_heads)?;
-        // Per-head RMSNorm (Qwen3).
-        let q = __model_proof_output!(self.q_norm.forward(&q.flatten(0, 2)?))?.reshape((
-            b,
-            self.heads,
-            len,
-            self.head_dim,
-        ))?;
-        let k = __model_proof_output!(self.k_norm.forward(&k.flatten(0, 2)?))?.reshape((
-            b,
-            self.kv_heads,
-            len,
-            self.head_dim,
-        ))?;
-        let (q, k) = match rope {
-            // The 1-D table precomputed at load: byte-for-byte the text-to-image path.
-            None => self.rotary.apply(&q, &k)?,
-            // `apply_rope` wants `[B, L, H, D]`; both conventions are the same NeoX half-split.
-            Some((cos, sin)) => {
-                let rotate = |t: &Tensor| -> Result<Tensor> {
-                    let t = t.transpose(1, 2)?.contiguous()?;
-                    let t = apply_rope(&t, cos, sin, false).map_err(from_llm)?;
-                    Ok(t.transpose(1, 2)?.contiguous()?)
-                };
-                (rotate(&q)?, rotate(&k)?)
-            }
-        };
-        let k = repeat_kv(&k, self.kv_groups)?.contiguous()?;
-        let v = repeat_kv(&v, self.kv_groups)?.contiguous()?;
-        let scale = 1.0 / (self.head_dim as f64).sqrt();
-        let ctx = attend(&q, &k, &v, mask, scale, candle_gen::ATTN_SCORES_BUDGET)?;
-        let ctx = ctx
-            .transpose(1, 2)?
-            .reshape((b, len, self.heads * self.head_dim))?;
-        Ok(self.o_proj.forward(&ctx)?)
-    }
-}
-
-/// The scores → context step of [`Attention::forward`], through the F-003 i32-overflow guard
-/// ([`candle_gen::sdpa_budgeted_bhsd`]) with the additive `[1, 1, L, L]` causal `mask`.
-///
-/// This used to be a plain `matmul · scale + mask → softmax → matmul` on the argument that
-/// [`crate::loader::MAX_PROMPT_TOKENS`] (4096) bounds the sequence, so the widest scores tensor
-/// was `32 · 4096² ≈ 5.4e8` elements. That cap bounds only the **tokenizer**: the image-conditioned
-/// route ([`QwenImage21TextEncoder::encode_conditioning`]) expands each `<|image_pad|>` to one
-/// token per merged vision patch *after* tokenizing — 1,024 per reference fitted to 1024² — so the
-/// advertised ten-reference request runs this tower at ≈10.3k tokens and `32 · 10.3k² ≈ 3.4e9`
-/// score elements, past `i32::MAX`. candle's CUDA softmax kernel indexes `row · ncols + col` as an
-/// `int`, so that single pass wrapped negative and faulted (`CUDA_ERROR_ILLEGAL_ADDRESS`, the
-/// sc-24114 ten-reference evidence run). The guard chunks the query rows past the budget; below it
-/// — every text-to-image prompt, and up to six 1024²-fitted references — it is the same single
-/// pass as before (see `chunked_and_unchunked_text_attention_agree` and
-/// `ten_reference_conditioning_overflows_i32_and_chunks`).
-fn attend(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    mask: &Tensor,
-    scale: f64,
-    budget: usize,
-) -> Result<Tensor> {
-    Ok(candle_gen::sdpa_budgeted_bhsd(
-        q,
-        k,
-        v,
-        scale,
-        Some(mask),
-        softmax_last_dim,
-        budget,
-    )?)
-}
-
-struct Mlp {
-    gate_proj: QLinear,
-    up_proj: QLinear,
-    down_proj: QLinear,
-}
-
-impl Mlp {
-    fn new(cfg: &TextEncoderConfig, vb: VarBuilder) -> Result<Self> {
-        let (h, i) = (cfg.hidden_size, cfg.intermediate_size);
-        Ok(Self {
-            gate_proj: lin(h, i, &vb, "gate_proj")?,
-            up_proj: lin(h, i, &vb, "up_proj")?,
-            down_proj: lin(i, h, &vb, "down_proj")?,
-        })
-    }
-
-    /// SwiGLU: `down(silu(gate(x)) · up(x))`.
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let gated = (self.gate_proj.forward(x)?.silu()? * self.up_proj.forward(x)?)?;
-        Ok(self.down_proj.forward(&gated)?)
-    }
-}
-
-/// One pre-norm Qwen3 decoder block.
-struct DecoderLayer {
-    attn: Attention,
-    mlp: Mlp,
-    input_layernorm: RmsNorm,
-    post_attention_layernorm: RmsNorm,
-}
-
-impl DecoderLayer {
-    fn new(cfg: &TextEncoderConfig, rotary: Arc<Rotary>, vb: VarBuilder) -> Result<Self> {
-        Ok(Self {
-            attn: Attention::new(cfg, rotary, vb.pp("self_attn"))?,
-            mlp: Mlp::new(cfg, vb.pp("mlp"))?,
-            input_layernorm: rms_norm(
-                cfg.hidden_size,
-                cfg.rms_norm_eps as f64,
-                vb.pp("input_layernorm"),
-            )?,
-            post_attention_layernorm: rms_norm(
-                cfg.hidden_size,
-                cfg.rms_norm_eps as f64,
-                vb.pp("post_attention_layernorm"),
-            )?,
-        })
-    }
-
-    fn forward(
-        &self,
-        x: &Tensor,
-        mask: &Tensor,
-        rope: Option<(&Tensor, &Tensor)>,
-    ) -> Result<Tensor> {
-        let h = self.attn.forward(
-            &__model_proof_output!(self.input_layernorm.forward(x))?,
-            mask,
-            rope,
-        )?;
-        let x = (x + h)?;
-        let h = self.mlp.forward(&__model_proof_output!(self
-            .post_attention_layernorm
-            .forward(&x))?)?;
-        Ok((&x + h)?)
-    }
+    out.insert(w_full, vb.get_unchecked(&w_rel)?);
+    Ok(())
 }
 
 /// The Qwen3-VL language tower as Qwen-Image 2.1 conditions on it: token embedding → N pre-norm
-/// decoder layers → the last layer's **un-normalised** hidden states.
+/// decoder layers → the last layer's **un-normalised** hidden states, backed by
+/// [`candle_llm::CausalLm`].
 pub struct QwenImage21TextEncoder {
-    embed_tokens: Embedding,
-    layers: Vec<DecoderLayer>,
+    lm: CausalLm,
     hidden_size: usize,
     device: Device,
     /// The dtype the weights were materialized at and the activations run at
     /// ([`crate::loader::compute_dtype`] on the production path).
     dtype: DType,
-    /// Interleaved M-RoPE geometry for the image-conditioned path.
-    mrope: Rope,
+    /// Interleaved M-RoPE section widths for the image-conditioned path.
     mrope_section: [usize; 3],
     /// The ViT tower + its host processor geometry. `None` on a snapshot that ships no
     /// `vision_config` / `model.visual.*`, which makes the reference route a typed refusal
@@ -388,43 +168,120 @@ impl QwenImage21TextEncoder {
             .split('.')
             .filter(|part| !part.is_empty())
             .fold(vb.clone(), |vb, part| vb.pp(part));
-        // The token embedding stays dense in every installable tier (`crate::quant`), so it is
-        // read as floats and guarded against a packed sibling rather than packed-detected.
+        // The token embedding and final norm stay dense in every installable tier (`crate::quant`).
         guard_dense(&tower, "embed_tokens")?;
         guard_dense(&tower, "norm")?;
-        let embed_tokens = candle_gen::candle_nn::embedding(
-            cfg.vocab_size,
-            cfg.hidden_size,
-            tower.pp("embed_tokens"),
-        )?;
-        // The compute dtype is the `VarBuilder`'s: whatever the loader materialized the weights at
-        // is what the activations run at (bf16 on CUDA/Metal like upstream, f32 on CPU).
-        let dtype = vb.dtype();
-        // The table is computed in f32 and cast to the compute `dtype` once, so a bf16 tower rotates
-        // bf16 queries with a bf16 table (candle's rope kernel wants one dtype throughout).
-        let rotary = Arc::new(
-            Rotary::new(
-                cfg.head_dim,
-                cfg.rope_theta,
-                crate::loader::MAX_PROMPT_TOKENS,
-                vb.device(),
-            )?
-            .to_dtype(dtype)?,
+
+        let root_prefix = if prefix.is_empty() {
+            "model.language_model"
+        } else {
+            prefix
+        };
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            format!("{root_prefix}.embed_tokens.weight"),
+            tower.get((cfg.vocab_size, cfg.hidden_size), "embed_tokens.weight")?,
         );
-        let vb_layers = tower.pp("layers");
-        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut any_packed_q4 = false;
+        let mut any_packed_q8 = false;
         for i in 0..cfg.num_hidden_layers {
-            layers.push(DecoderLayer::new(cfg, rotary.clone(), vb_layers.pp(i))?);
+            let lr = format!("layers.{i}");
+            let lf = format!("{root_prefix}.layers.{i}");
+            let layer_vb = tower.pp(&lr);
+            let attn_vb = layer_vb.pp("self_attn");
+            // The per-head RMSNorms are the leaves that stay dense in every tier.
+            guard_dense(&attn_vb, "q_norm")?;
+            guard_dense(&attn_vb, "k_norm")?;
+            for norm in [
+                "input_layernorm.weight",
+                "post_attention_layernorm.weight",
+                "self_attn.q_norm.weight",
+                "self_attn.k_norm.weight",
+            ] {
+                tensors.insert(format!("{lf}.{norm}"), layer_vb.get_unchecked(norm)?);
+            }
+            for (proj, in_dim) in [
+                ("self_attn.q_proj", cfg.hidden_size),
+                ("self_attn.k_proj", cfg.hidden_size),
+                ("self_attn.v_proj", cfg.hidden_size),
+                ("self_attn.o_proj", cfg.num_attention_heads * cfg.head_dim),
+                ("mlp.gate_proj", cfg.hidden_size),
+                ("mlp.up_proj", cfg.hidden_size),
+                ("mlp.down_proj", cfg.intermediate_size),
+            ] {
+                collect_vb_projection(&layer_vb, proj, &format!("{lf}.{proj}"), &mut tensors)?;
+                if let Some(scales) = tensors.get(&format!("{lf}.{proj}.scales")) {
+                    let w = &tensors[&format!("{lf}.{proj}.weight")];
+                    let packed_cols = w.dim(1)?;
+                    if packed_cols * 8 == in_dim {
+                        any_packed_q4 = true;
+                    } else if packed_cols * 4 == in_dim {
+                        any_packed_q8 = true;
+                    }
+                    let _ = scales;
+                }
+            }
         }
-        // The final norm (`…norm.weight`) is deliberately NOT loaded — the conditioning is the last
-        // layer's output before it.
+        let quantization = if any_packed_q4 {
+            candle_llm::primitives::projection::QuantSpec::from_bits_and_group_size(4, GROUP_SIZE)
+        } else if any_packed_q8 {
+            candle_llm::primitives::projection::QuantSpec::from_bits_and_group_size(8, GROUP_SIZE)
+        } else {
+            None
+        };
+        let model_cfg = ModelConfig {
+            hidden_size: cfg.hidden_size as i32,
+            intermediate_size: cfg.intermediate_size as i32,
+            num_layers: cfg.num_hidden_layers,
+            num_heads: cfg.num_attention_heads as i32,
+            num_kv_heads: cfg.num_key_value_heads as i32,
+            head_dim: cfg.head_dim as i32,
+            vocab_size: cfg.vocab_size as i32,
+            rms_norm_eps: cfg.rms_norm_eps,
+            rope_theta: cfg.rope_theta,
+            rope_scaling: None,
+            tie_word_embeddings: false,
+            architecture: Architecture::Qwen3Vl,
+            max_position_embeddings: 0,
+            quantization,
+            moe: None,
+            attn_logit_softcap: None,
+            final_logit_softcap: None,
+            query_pre_attn_scalar: None,
+            partial_rotary_factor: 1.0,
+            mla: None,
+            yarn: None,
+            mrope_section: Some([
+                cfg.mrope_section[0] as i32,
+                cfg.mrope_section[1] as i32,
+                cfg.mrope_section[2] as i32,
+            ]),
+            gemma4: None,
+        };
+        let policy = TapPolicy::new(TapLayers::Final)
+            .with_final_norm(FinalNormPolicy::None)
+            .with_combine(TapCombine::Single)
+            .with_mask_mode(TapMaskMode::Causal);
+        let options = EncoderLoadOptions::for_tap_policy(&policy, cfg.num_hidden_layers)
+            .map_err(|e| Error::Msg(format!("qwen_image_2_1 te: {e}")))?
+            .with_weight_prefix(root_prefix)
+            .with_prefer_dequant_forward(true);
+        let dtype = vb.dtype();
+        let weights = LlmWeights::from_map(tensors, vb.device().clone());
+        let lm = CausalLm::from_weights_dtype_with_options(
+            &weights,
+            root_prefix,
+            model_cfg,
+            None,
+            dtype,
+            &options,
+        )
+        .map_err(from_llm)?;
         Ok(Self {
-            embed_tokens,
-            layers,
+            lm,
             hidden_size: cfg.hidden_size,
             device: vb.device().clone(),
             dtype,
-            mrope: Rope::standard(cfg.head_dim as i32, cfg.rope_theta),
             mrope_section: cfg.mrope_section,
             vision: None,
         })
@@ -462,12 +319,6 @@ impl QwenImage21TextEncoder {
         &self.device
     }
 
-    /// The additive causal mask for a `len`-token prompt (prompts are never padded, so the
-    /// attention mask is all-ones and the block is purely causal).
-    fn causal_mask(&self, len: usize) -> Result<Tensor> {
-        causal_mask(len, self.dtype, &self.device)
-    }
-
     /// `input_ids` `[1, L]` (u32) → the last decoder layer's hidden states `[1, L, hidden]` at
     /// [`Self::dtype`], **before** the final norm.
     pub fn forward(&self, input_ids: &Tensor) -> Result<Tensor> {
@@ -481,21 +332,43 @@ impl QwenImage21TextEncoder {
         input_ids: &Tensor,
         trace: bool,
     ) -> Result<(Tensor, Vec<(String, Tensor)>)> {
-        let (_, len) = input_ids.dims2()?;
-        let mut stages = Vec::new();
-        let mut x =
-            __model_proof_output!(self.embed_tokens.forward(input_ids))?.to_dtype(self.dtype)?;
-        if trace {
-            stages.push(("embed".to_string(), x.clone()));
+        if !trace {
+            let policy = TapPolicy::new(TapLayers::Final)
+                .with_final_norm(FinalNormPolicy::None)
+                .with_combine(TapCombine::Single)
+                .with_mask_mode(TapMaskMode::Causal);
+            let hidden = self
+                .lm
+                .encode_taps(input_ids, AttnMask::Causal, &policy)
+                .map_err(from_llm)?
+                .into_single()
+                .map_err(from_llm)?;
+            return Ok((hidden, Vec::new()));
         }
-        let mask = self.causal_mask(len)?;
-        for (i, layer) in self.layers.iter().enumerate() {
-            x = layer.forward(&x, &mask, None)?;
-            if trace {
-                stages.push((format!("layer_{i}"), x.clone()));
-            }
+        let policy = TapPolicy::new(TapLayers::All)
+            .with_final_norm(FinalNormPolicy::None)
+            .with_combine(TapCombine::List)
+            .with_mask_mode(TapMaskMode::Causal);
+        let states = self
+            .lm
+            .encode_taps(input_ids, AttnMask::Causal, &policy)
+            .map_err(from_llm)?
+            .into_list()
+            .map_err(from_llm)?;
+        let last = states
+            .last()
+            .ok_or_else(|| Error::Msg("qwen_image_2_1 te: empty hidden states".into()))?
+            .clone();
+        let mut stages = Vec::with_capacity(states.len());
+        for (idx, state) in states.into_iter().enumerate() {
+            let label = if idx == 0 {
+                "embed".to_string()
+            } else {
+                format!("layer_{}", idx - 1)
+            };
+            stages.push((label, state));
         }
-        Ok((x, stages))
+        Ok((last, stages))
     }
 
     /// Prompt → conditioning `[1, L − drop, hidden]` at [`Self::dtype`]: render the template,
@@ -514,9 +387,18 @@ impl QwenImage21TextEncoder {
             )));
         }
         let ids = input_ids(&tokens.ids, &self.device)?;
-        let hidden = self.forward(&ids)?;
-        let total = hidden.dim(1)?;
-        Ok(hidden.i((.., drop..total, ..))?.contiguous()?)
+        let policy = TapPolicy::new(TapLayers::Final)
+            .with_final_norm(FinalNormPolicy::None)
+            .with_combine(TapCombine::Single)
+            .with_mask_mode(TapMaskMode::Causal)
+            .with_drop_prefix(drop);
+        Ok(self
+            .lm
+            .encode_taps(&ids, AttnMask::Causal, &policy)
+            .map_err(from_llm)?
+            .into_single()
+            .map_err(from_llm)?
+            .contiguous()?)
     }
 
     /// Prompt (+ ordered condition images) → [`TextConditioning`].
@@ -626,55 +508,54 @@ impl QwenImage21TextEncoder {
 
         // 3. Embed, splice the vision rows in, build interleaved M-RoPE positions.
         let input_ids = input_ids(&ids, &self.device)?;
-        let embeds =
-            __model_proof_output!(self.embed_tokens.forward(&input_ids))?.to_dtype(self.dtype)?;
+        let embeds = self.lm.embed(&input_ids).map_err(from_llm)?;
         let embeds = splice_vision_features(&embeds, &ids, &vision_features, &[image_token])
             .map_err(from_llm)?;
         let (t_row, h_row, w_row, _) =
             mrope_positions_mm(&ids, &grids, image_token, &[], i32::MIN, merge)
                 .map_err(from_llm)?;
-        let (cos, sin) = self
-            .mrope
-            .mrope_interleaved_cos_sin(
-                [&t_row, &h_row, &w_row],
-                self.mrope_section,
-                self.dtype,
-                &self.device,
-            )
-            .map_err(from_llm)?;
 
-        // 4. Decoder layers with DeepStack fusion on the first `deepstack.len()` of them.
+        // 4. Shared decoder layers with interleaved M-RoPE + DeepStack fusion + prefix drop.
         let visual_pos_mask: Vec<bool> = ids.iter().map(|&id| id == image_token).collect();
-        let mask = self.causal_mask(ids.len())?;
-        let mut x = embeds;
-        for (i, layer) in self.layers.iter().enumerate() {
-            x = layer.forward(&x, &mask, Some((&cos, &sin)))?;
-            if let Some(feature) = deepstack.get(i) {
-                x = add_visual_features(&x, &visual_pos_mask, feature).map_err(from_llm)?;
-            }
-        }
+        let policy = TapPolicy::new(TapLayers::Final)
+            .with_final_norm(FinalNormPolicy::None)
+            .with_combine(TapCombine::Single)
+            .with_mask_mode(TapMaskMode::Causal)
+            .with_drop_prefix(drop);
+        let hidden = self
+            .lm
+            .encode_taps_from_embeds(
+                &embeds,
+                TapPositions::MropeInterleaved {
+                    positions: [&t_row, &h_row, &w_row],
+                    sections: Some(self.mrope_section),
+                },
+                AttnMask::Causal,
+                Some(DeepStackFeatures {
+                    visual_pos_mask: &visual_pos_mask,
+                    features: &deepstack,
+                }),
+                None,
+                &policy,
+            )
+            .map_err(from_llm)?
+            .into_single()
+            .map_err(from_llm)?
+            .contiguous()?;
 
-        let total = x.dim(1)?;
         Ok(TextConditioning {
-            hidden: x.i((.., drop..total, ..))?.contiguous()?,
+            hidden,
             image_pad_mask: visual_pos_mask[drop..].to_vec(),
         })
     }
 }
 
-/// The additive `[1, 1, len, len]` causal mask: `0` at and below the diagonal, `-inf` above.
-fn causal_mask(len: usize, dtype: DType, device: &Device) -> Result<Tensor> {
-    let mask: Vec<f32> = (0..len)
-        .flat_map(|i| (0..len).map(move |j| if j <= i { 0.0 } else { f32::NEG_INFINITY }))
-        .collect();
-    Ok(Tensor::from_vec(mask, (1, 1, len, len), device)?.to_dtype(dtype)?)
-}
-
-/// `candle-llm`'s error into this crate's. `CandleError` has no `Unsupported` variant (unlike the
-/// MLX twin's), so every non-tensor failure keeps its message under `Msg`.
+/// `candle-llm`'s error into this crate's.
 fn from_llm(e: candle_llm::Error) -> Error {
     match e {
         candle_llm::Error::Candle(c) => Error::Candle(c),
+        candle_llm::Error::Unsupported(m) => Error::Unsupported(m),
+        candle_llm::Error::Canceled => Error::Canceled,
         other => Error::Msg(format!("qwen_image_2_1 vision: {other}")),
     }
 }
@@ -689,6 +570,33 @@ pub fn input_ids(ids: &[i32], device: &Device) -> Result<Tensor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use candle_gen::candle_nn::ops::softmax_last_dim;
+
+    fn causal_mask(len: usize, dtype: DType, device: &Device) -> Result<Tensor> {
+        let mask: Vec<f32> = (0..len)
+            .flat_map(|i| (0..len).map(move |j| if j <= i { 0.0 } else { f32::NEG_INFINITY }))
+            .collect();
+        Ok(Tensor::from_vec(mask, (1, 1, len, len), device)?.to_dtype(dtype)?)
+    }
+
+    fn attend(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        mask: &Tensor,
+        scale: f64,
+        budget: usize,
+    ) -> Result<Tensor> {
+        Ok(candle_gen::sdpa_budgeted_bhsd(
+            q,
+            k,
+            v,
+            scale,
+            Some(mask),
+            softmax_last_dim,
+            budget,
+        )?)
+    }
 
     #[test]
     fn template_matches_upstream_shape() {

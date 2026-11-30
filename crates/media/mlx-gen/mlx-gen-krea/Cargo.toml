@@ -11,6 +11,8 @@ autotests = false
 
 [dependencies]
 mlx-gen = { path = ".." }
+# Shared Qwen3-VL text encoder (`mlx_llm::CausalLm` + `TapPolicy`).
+mlx-llm = { workspace = true }
 # Krea 2's VAE is the **Qwen-Image** `AutoencoderKLQwenImage` (the published `vae/config.json` declares
 # `_name_or_path = "Qwen/Qwen-Image"`); reuse `QwenVae` + its diffusers→internal key remap wholesale
 # rather than re-port the causal-Conv3d VAE (the boogu→z-image / kolors→sdxl provider-reuse precedent).
@@ -63,4 +65,4 @@ name = "integration"
 path = "tests/main.rs"
 
 [features]
-model-inference-proof = ["mlx-gen/model-inference-proof", "mlx-gen-qwen-image/model-inference-proof", "mlx-gen-wan/model-inference-proof", "mlx-gen-pid/model-inference-proof", "mlx-gen-perceptual/model-inference-proof", "sceneworks-gen-core-family/model-inference-proof", "sceneworks-gen-core-train/model-inference-proof"]
+model-inference-proof = ["mlx-gen/model-inference-proof", "mlx-llm/model-inference-proof", "mlx-gen-qwen-image/model-inference-proof", "mlx-gen-wan/model-inference-proof", "mlx-gen-pid/model-inference-proof", "mlx-gen-perceptual/model-inference-proof", "sceneworks-gen-core-family/model-inference-proof", "sceneworks-gen-core-train/model-inference-proof"]

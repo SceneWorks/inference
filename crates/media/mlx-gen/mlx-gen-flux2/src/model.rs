@@ -4977,10 +4977,8 @@ mod tests {
         assert_eq!(actual, expected);
 
         let runtime = [
-            // The decoder block's projections are constructed by the shared core block
-            // (sc-27326), which this crate's layer loads through its `lin`.
-            include_str!("../../src/text_decoder.rs"),
-            include_str!("text_encoder/layer.rs"),
+            // The decoder block's projections are constructed by `mlx_llm::CausalLm`.
+            include_str!("../../../../llm/mlx-llm/src/models/llama.rs"),
             include_str!("text_encoder/encoder.rs"),
             include_str!("text_encoder/mod.rs"),
         ]

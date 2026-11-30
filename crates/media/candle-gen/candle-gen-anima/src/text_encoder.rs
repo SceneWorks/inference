@@ -1,183 +1,134 @@
-//! Anima's source text encoder — **Qwen3-0.6B base** (`Qwen3Model`), the candle transcription of
-//! `mlx-gen-anima`'s `text_encoder.rs`. Anima consumes the model's **`last_hidden_state`** (the last
-//! decoder layer AFTER the final `norm`), which is then mask-multiplied (in the pipeline) and fed to
-//! the `AnimaTextConditioner` as `source_hidden_states`.
-//!
-//! ## GQA 16/8 (the candle-gen-z-image wart the story flags)
-//! Qwen3-0.6B is **GQA 16/8**: 16 query heads, 8 KV heads. The candle-gen-z-image *DiT* attention
-//! (`dit.rs`) sizes its K/V by `n_kv_heads` but reshapes by `n_heads` — an MHA-only shortcut that
-//! `debug_assert`s `n_kv_heads == n_heads` and would collapse a true GQA config. This encoder instead
-//! reshapes K/V by `n_kv_heads` and **repeat-expands** them by `kv_groups` (`n_heads / n_kv_heads = 2`)
-//! before the attention (query head `i` reads KV head `i / groups`), the same
-//! `repeat_kv`/`repeat_interleave` the diffusers Qwen3 + `mlx_gen::nn::repeat_kv` use.
+//! Anima's source text encoder — **Qwen3-0.6B base** (`Qwen3Model`), backed by the shared
+//! [`candle_llm::CausalLm`] decoder and [`candle_llm::TapPolicy::final_hidden`]. Anima consumes
+//! the model's **`last_hidden_state`** (the last decoder layer AFTER the final `norm`), which is
+//! then mask-multiplied (in the pipeline) and fed to the `AnimaTextConditioner` as
+//! `source_hidden_states`.
 //!
 //! ## Masking
 //! Qwen3 is a causal decoder LM; the encoder runs a **causal** mask. Anima is batch-1 with
-//! `padding="longest"` (no pad tokens in a real prompt), so the reference's causal+padding mask equals
-//! a pure causal mask here; the padding of the single empty-uncond token is applied by the pipeline's
-//! post-encoder mask-multiply (which also avoids the fully-masked-row NaN a padding-in-the-softmax
-//! would produce). For the golden's 18-real-token prompt (mask all ones) this is numerically identical.
+//! `padding="longest"` (no pad tokens in a real prompt), so the reference's causal+padding mask
+//! equals a pure causal mask here; the padding of the single empty-uncond token is applied by the
+//! pipeline's post-encoder mask-multiply (which also avoids the fully-masked-row NaN a
+//! padding-in-the-softmax would produce).
 
-use candle_gen::candle_core::{DType, Device, Tensor};
-use candle_gen::candle_nn::{Embedding, Linear, Module, VarBuilder};
-use candle_gen::Result;
+use std::collections::HashMap;
+
+use candle_gen::candle_core::{DType, Tensor};
+use candle_gen::candle_nn::VarBuilder;
+use candle_gen::{CandleError, Result};
+use candle_llm::primitives::attention::AttnMask;
+use candle_llm::primitives::weights::Weights as LlmWeights;
+use candle_llm::{Architecture, CausalLm, EncoderLoadOptions, ModelConfig, TapPolicy};
 
 use crate::config::Qwen3Config;
-use crate::nn::{apply_rope_half, lin, rms_norm, sdpa};
-use crate::rope::text_rope;
-use candle_gen::attention::repeat_kv;
 
-/// Additive causal-mask fill (a large finite negative — avoids `-inf` propagation through the softmax
-/// kernel; every causal row keeps its on-diagonal 0, so no row is fully masked).
-const MASK_NEG: f32 = -1e30;
-
-/// One Qwen3 decoder layer: pre-RMSNorm GQA self-attn + pre-RMSNorm SwiGLU MLP (both residual).
-struct DecoderLayer {
-    input_ln: Tensor,
-    post_ln: Tensor,
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
-    o_proj: Linear,
-    q_norm: Tensor,
-    k_norm: Tensor,
-    gate: Linear,
-    up: Linear,
-    down: Linear,
-    n_heads: usize,
-    n_kv_heads: usize,
-    head_dim: usize,
-    groups: usize,
-    scale: f64,
-    eps: f64,
-}
-
-impl DecoderLayer {
-    fn new(vb: &VarBuilder, prefix: &str, cfg: &Qwen3Config) -> Result<Self> {
-        let attn = format!("{prefix}.self_attn");
-        let mlp = format!("{prefix}.mlp");
-        Ok(Self {
-            input_ln: vb.get_unchecked(&format!("{prefix}.input_layernorm.weight"))?,
-            post_ln: vb.get_unchecked(&format!("{prefix}.post_attention_layernorm.weight"))?,
-            q_proj: lin(vb, &format!("{attn}.q_proj"))?,
-            k_proj: lin(vb, &format!("{attn}.k_proj"))?,
-            v_proj: lin(vb, &format!("{attn}.v_proj"))?,
-            o_proj: lin(vb, &format!("{attn}.o_proj"))?,
-            q_norm: vb.get_unchecked(&format!("{attn}.q_norm.weight"))?,
-            k_norm: vb.get_unchecked(&format!("{attn}.k_norm.weight"))?,
-            gate: lin(vb, &format!("{mlp}.gate_proj"))?,
-            up: lin(vb, &format!("{mlp}.up_proj"))?,
-            down: lin(vb, &format!("{mlp}.down_proj"))?,
-            n_heads: cfg.n_heads,
-            n_kv_heads: cfg.n_kv_heads,
-            head_dim: cfg.head_dim,
-            groups: cfg.kv_groups(),
-            scale: (cfg.head_dim as f64).powf(-0.5),
-            eps: cfg.rms_norm_eps,
-        })
-    }
-
-    fn forward(&self, x: &Tensor, cos: &Tensor, sin: &Tensor, mask: &Tensor) -> Result<Tensor> {
-        let (b, s, _) = x.dims3()?;
-        let normed = rms_norm(x, &self.input_ln, self.eps)?;
-
-        let q = __model_proof_output!(self.q_proj.forward(&normed))?.reshape((
-            b,
-            s,
-            self.n_heads,
-            self.head_dim,
-        ))?;
-        let k = __model_proof_output!(self.k_proj.forward(&normed))?.reshape((
-            b,
-            s,
-            self.n_kv_heads,
-            self.head_dim,
-        ))?;
-        let v = __model_proof_output!(self.v_proj.forward(&normed))?.reshape((
-            b,
-            s,
-            self.n_kv_heads,
-            self.head_dim,
-        ))?;
-
-        // Per-head q/k RMSNorm over head_dim (Qwen3 q_norm/k_norm), then half-split RoPE.
-        let q = rms_norm(&q, &self.q_norm, self.eps)?;
-        let k = rms_norm(&k, &self.k_norm, self.eps)?;
-        let q = apply_rope_half(&q, cos, sin)?;
-        let k = apply_rope_half(&k, cos, sin)?;
-
-        // [b,s,h,hd] -> [b,h,s,hd], then GQA-expand K/V from n_kv_heads to n_heads.
-        let q = q.transpose(1, 2)?.contiguous()?;
-        let k = repeat_kv(&k.transpose(1, 2)?.contiguous()?, self.groups)?;
-        let v = repeat_kv(&v.transpose(1, 2)?.contiguous()?, self.groups)?;
-
-        let attn = sdpa(&q, &k, &v, self.scale, Some(mask))?;
-        let attn = attn
-            .transpose(1, 2)?
-            .reshape((b, s, self.n_heads * self.head_dim))?;
-        let x = (x + __model_proof_output!(self.o_proj.forward(&attn))?)?;
-
-        // SwiGLU MLP.
-        let normed = rms_norm(&x, &self.post_ln, self.eps)?;
-        let gated = (__model_proof_output!(self.gate.forward(&normed))?.silu()?
-            * __model_proof_output!(self.up.forward(&normed))?)?;
-        Ok((x + __model_proof_output!(self.down.forward(&gated))?)?)
+fn from_llm(e: candle_llm::Error) -> CandleError {
+    match e {
+        candle_llm::Error::Candle(c) => CandleError::Candle(c),
+        candle_llm::Error::Unsupported(m) => CandleError::Unsupported(m),
+        candle_llm::Error::Canceled => CandleError::Canceled,
+        other => CandleError::Msg(format!("anima text encoder: {other}")),
     }
 }
 
-/// The Qwen3-0.6B text tower (token embed → 28 pre-norm decoder layers → final RMSNorm).
+/// The Qwen3-0.6B text tower (token embed → 28 pre-norm decoder layers → final RMSNorm), backed by
+/// [`candle_llm::CausalLm`].
 pub struct AnimaQwen3 {
-    embed: Embedding,
-    layers: Vec<DecoderLayer>,
-    norm: Tensor,
-    head_dim: usize,
-    rope_theta: f64,
-    eps: f64,
-    device: Device,
+    lm: CausalLm,
 }
 
 impl AnimaQwen3 {
     /// `vb` is a VarBuilder rooted at the Qwen3 model (`"model"` for `model.embed_tokens.*`).
     pub fn new(vb: &VarBuilder, cfg: &Qwen3Config) -> Result<Self> {
-        let embed = Embedding::new(vb.get_unchecked("embed_tokens.weight")?, cfg.hidden_size);
-        let mut layers = Vec::with_capacity(cfg.n_layers);
+        let mut tensors = HashMap::new();
+        let insert = |tensors: &mut HashMap<String, Tensor>, rel: &str| -> Result<()> {
+            let t = vb.get_unchecked(rel)?;
+            tensors.insert(format!("model.{rel}"), t);
+            Ok(())
+        };
+        insert(&mut tensors, "embed_tokens.weight")?;
+        insert(&mut tensors, "norm.weight")?;
+        let mut intermediate_size = cfg.hidden_size * 3;
         for i in 0..cfg.n_layers {
-            layers.push(DecoderLayer::new(vb, &format!("layers.{i}"), cfg)?);
-        }
-        Ok(Self {
-            embed,
-            layers,
-            norm: vb.get_unchecked("norm.weight")?,
-            head_dim: cfg.head_dim,
-            rope_theta: cfg.rope_theta,
-            eps: cfg.rms_norm_eps,
-            device: vb.device().clone(),
-        })
-    }
-
-    /// Additive causal mask `[1, 1, s, s]` (0 on/below the diagonal, `MASK_NEG` above) at `dtype`.
-    fn causal_mask(&self, s: usize, dtype: DType) -> Result<Tensor> {
-        let mut data = vec![0f32; s * s];
-        for i in 0..s {
-            for j in (i + 1)..s {
-                data[i * s + j] = MASK_NEG;
+            for leaf in [
+                "input_layernorm.weight",
+                "post_attention_layernorm.weight",
+                "self_attn.q_proj.weight",
+                "self_attn.k_proj.weight",
+                "self_attn.v_proj.weight",
+                "self_attn.o_proj.weight",
+                "self_attn.q_norm.weight",
+                "self_attn.k_norm.weight",
+                "mlp.gate_proj.weight",
+                "mlp.up_proj.weight",
+                "mlp.down_proj.weight",
+            ] {
+                let rel = format!("layers.{i}.{leaf}");
+                let t = vb.get_unchecked(&rel)?;
+                if i == 0 && leaf == "mlp.gate_proj.weight" {
+                    intermediate_size = t.dim(0)?;
+                }
+                tensors.insert(format!("model.{rel}"), t);
             }
         }
-        Ok(Tensor::from_vec(data, (1, 1, s, s), &self.device)?.to_dtype(dtype)?)
+        let model_cfg = ModelConfig {
+            hidden_size: cfg.hidden_size as i32,
+            intermediate_size: intermediate_size as i32,
+            num_layers: cfg.n_layers,
+            num_heads: cfg.n_heads as i32,
+            num_kv_heads: cfg.n_kv_heads as i32,
+            head_dim: cfg.head_dim as i32,
+            vocab_size: cfg.vocab_size as i32,
+            rms_norm_eps: cfg.rms_norm_eps as f32,
+            rope_theta: cfg.rope_theta as f32,
+            rope_scaling: None,
+            tie_word_embeddings: false,
+            architecture: Architecture::Qwen3,
+            max_position_embeddings: 0,
+            quantization: None,
+            moe: None,
+            attn_logit_softcap: None,
+            final_logit_softcap: None,
+            query_pre_attn_scalar: None,
+            partial_rotary_factor: 1.0,
+            mla: None,
+            yarn: None,
+            mrope_section: None,
+            gemma4: None,
+        };
+        let policy = TapPolicy::final_hidden();
+        let options = EncoderLoadOptions::for_tap_policy(&policy, cfg.n_layers)
+            .map_err(|e| CandleError::Msg(format!("anima text encoder: {e}")))?
+            .with_weight_prefix("model");
+        let weights = LlmWeights::from_map(tensors, vb.device().clone());
+        let lm = CausalLm::from_weights_dtype_with_options(
+            &weights,
+            "model",
+            model_cfg,
+            None,
+            vb.dtype(),
+            &options,
+        )
+        .map_err(from_llm)?;
+        Ok(Self { lm })
     }
 
-    /// `input_ids`: `[B, S]` **U32** token ids. Returns the **last_hidden_state** `[B, S, hidden]` (the
-    /// last decoder layer AFTER the final norm). `dtype` is the tower compute dtype (bf16 in production,
-    /// f32 for CPU parity). Attention is causal; padding is applied by the pipeline's mask-multiply.
+    /// `input_ids`: `[B, S]` **U32** token ids. Returns the **last_hidden_state** `[B, S, hidden]`
+    /// (the last decoder layer AFTER the final norm). `dtype` is the tower compute dtype (bf16 in
+    /// production, f32 for CPU parity). Attention is causal; padding is applied by the pipeline's
+    /// mask-multiply.
     pub fn forward(&self, input_ids: &Tensor, dtype: DType) -> Result<Tensor> {
-        let s = input_ids.dim(1)?;
-        let mut h = __model_proof_output!(self.embed.forward(input_ids))?.to_dtype(dtype)?;
-        let (cos, sin) = text_rope(s, self.head_dim, self.rope_theta, &self.device)?;
-        let mask = self.causal_mask(s, dtype)?;
-        for layer in &self.layers {
-            h = layer.forward(&h, &cos, &sin, &mask)?;
+        let policy = TapPolicy::final_hidden();
+        let out = self
+            .lm
+            .encode_taps(input_ids, AttnMask::Causal, &policy)
+            .map_err(from_llm)?
+            .into_single()
+            .map_err(from_llm)?;
+        if out.dtype() != dtype {
+            Ok(out.to_dtype(dtype)?)
+        } else {
+            Ok(out)
         }
-        // last_hidden_state = final RMSNorm applied to the last layer.
-        rms_norm(&h, &self.norm, self.eps)
     }
 }

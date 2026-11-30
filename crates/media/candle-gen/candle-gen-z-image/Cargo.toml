@@ -13,6 +13,7 @@ autotests = false
 # Core crate — re-exports gen_core + candle, so this provider links exactly one gen-core / candle
 # build (single resolution; see scripts/check-gen-core-skew.sh).
 candle-gen = { path = "../candle-gen" }
+candle-llm = { workspace = true }
 # NVIDIA PiD optional super-resolving decoder (epic 7840 / sc-7853). Z-Image ships the FLUX.1 16-ch
 # VAE, so it aliases the `flux` PiD latent-space student (via the `zimage-turbo` tag). Wired behind
 # `req.use_pid` (default off → the byte-exact native VAE decode).
@@ -48,15 +49,15 @@ sceneworks-gen-core-tokenizer = { workspace = true }
 sceneworks-gen-core-train = { workspace = true }
 
 [features]
-model-inference-proof = ["candle-gen-perceptual/model-inference-proof", "candle-gen-pid/model-inference-proof", "candle-gen/model-inference-proof", "candle-core/model-inference-proof", "sceneworks-gen-core-tokenizer/model-inference-proof", "sceneworks-gen-core-train/model-inference-proof"]
+model-inference-proof = ["candle-gen-perceptual/model-inference-proof", "candle-gen-pid/model-inference-proof", "candle-gen/model-inference-proof", "candle-llm/model-inference-proof", "candle-core/model-inference-proof", "sceneworks-gen-core-tokenizer/model-inference-proof", "sceneworks-gen-core-train/model-inference-proof"]
 # Pass the backend selection through to the core crate AND candle-transformers so a downstream
 # `--features metal`/`cuda` on this provider crate selects the matching candle backend everywhere.
 default = []
-metal = ["candle-gen/metal", "candle-transformers/metal", "candle-gen-pid/metal", "candle-gen-perceptual/metal"]
-cuda = ["candle-gen/cuda", "candle-transformers/cuda", "candle-gen-pid/cuda", "candle-gen-perceptual/cuda"]
+metal = ["candle-gen/metal", "candle-llm/metal", "candle-transformers/metal", "candle-gen-pid/metal", "candle-gen-perceptual/metal"]
+cuda = ["candle-gen/cuda", "candle-llm/cuda", "candle-transformers/cuda", "candle-gen-pid/cuda", "candle-gen-perceptual/cuda"]
 # FlashAttention-2 through the shared candle-gen router (SW-6130): what the Z-Image DiT's unmasked
 # attention dispatches to on a flash build. Selected by the explicit key-padding model proof.
-flash-attn = ["cuda", "candle-gen/flash-attn"]
+flash-attn = ["cuda", "candle-gen/flash-attn", "candle-llm/flash-attn"]
 
 [dev-dependencies]
 # RAII fixture roots for the test helpers (sc-17791). A `TempDir` guard removes the tree on
