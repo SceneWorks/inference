@@ -37,6 +37,23 @@ pub enum WanTensorLayout {
     Nhwc2d,
 }
 
+impl WanTensorLayout {
+    /// Temporal axis index (`2` for NCTHW, `1` for NTHWC), or `None` for 2-D `Nhwc2d`.
+    pub const fn temporal_axis(self) -> Option<i32> {
+        match self {
+            Self::Ncthw => Some(2),
+            Self::Nthwc => Some(1),
+            Self::Nhwc2d => None,
+        }
+    }
+
+    /// Temporal axis index for 3-D cached streaming, rejecting 2-D `Nhwc2d`.
+    pub(crate) fn cached_temporal_axis(self) -> Result<i32> {
+        self.temporal_axis()
+            .ok_or_else(|| Error::Msg("wan_causal3d: Nhwc2d cannot be cached".into()))
+    }
+}
+
 /// Checkpoint key naming convention and conv layout for [`super::WanCausal3d`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WanCausal3dKeyDialect {

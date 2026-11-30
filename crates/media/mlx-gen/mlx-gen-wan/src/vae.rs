@@ -106,6 +106,15 @@ impl LatentCodec for WanVae {
     fn encode(&self, image: &Array) -> Result<Array> {
         LatentCodec::encode(&self.codec, image)
     }
+
+    fn encode_tiled(
+        &self,
+        image: &Array,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        LatentCodec::encode_tiled(&self.codec, image, tiling, cancel)
+    }
 }
 
 impl LatentDecoder for WanVae {

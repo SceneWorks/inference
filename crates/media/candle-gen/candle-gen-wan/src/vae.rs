@@ -159,6 +159,15 @@ impl LatentCodec for WanVae {
     fn encode(&self, image: &Tensor) -> CResult<Tensor> {
         LatentCodec::encode(&self.codec, image)
     }
+
+    fn encode_tiled(
+        &self,
+        image: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> CResult<Tensor> {
+        LatentCodec::encode_tiled(&self.codec, image, tiling, cancel)
+    }
 }
 
 impl LatentDecoder for WanVae {

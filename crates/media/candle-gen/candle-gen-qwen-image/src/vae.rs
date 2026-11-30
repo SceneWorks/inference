@@ -108,7 +108,9 @@ impl LatentCodec for QwenVae {
     }
 
     fn decode(&self, latents: &Tensor) -> candle_gen::Result<Tensor> {
-        self.decode_with_tile_cancelable(latents, None, None)
+        let decoded = LatentCodec::decode(&self.codec, latents)?;
+        crate::observe_component_precision("vae", decoded.device(), decoded.dtype());
+        Ok(decoded)
     }
 
     fn decode_tiled(
@@ -117,32 +119,9 @@ impl LatentCodec for QwenVae {
         tiling: &TilingConfig,
         cancel: Option<&CancelFlag>,
     ) -> candle_gen::Result<Tensor> {
-        if cancel.is_some_and(CancelFlag::is_cancelled) {
-            return Err(candle_gen::CandleError::Canceled);
-        }
-        let tile = tiling
-            .spatial
-            .map(|spatial| {
-                if spatial.tile_px <= 0
-                    || spatial.overlap_px < 0
-                    || spatial.overlap_px >= spatial.tile_px
-                {
-                    return Err(candle_gen::CandleError::Msg(format!(
-                        "Qwen VAE tile policy requires 0 <= overlap < edge, got {}/{}",
-                        spatial.tile_px, spatial.overlap_px
-                    )));
-                }
-                Ok((spatial.tile_px as u32, spatial.overlap_px as u32))
-            })
-            .transpose()?;
-        let Some(tile) = tile else {
-            return self.decode_with_tile_cancelable(latents, None, cancel);
-        };
-        let (_, _, h, w) = latents.dims4()?;
-        if !tiling.needs_tiling(TAIL_TILING, 1, h as i32, w as i32) {
-            return self.decode_with_tile_cancelable(latents, None, cancel);
-        }
-        self.decode_with_tile_cancelable(latents, Some(tile), cancel)
+        let decoded = LatentCodec::decode_tiled(&self.codec, latents, tiling, cancel)?;
+        crate::observe_component_precision("vae", decoded.device(), decoded.dtype());
+        Ok(decoded)
     }
 }
 
@@ -226,7 +205,20 @@ impl LatentCodec for QwenVaeEncoder {
     }
 
     fn encode(&self, image: &Tensor) -> candle_gen::Result<Tensor> {
-        Ok(QwenVaeEncoder::encode(self, image)?)
+        let encoded = LatentCodec::encode(&self.codec, image)?;
+        crate::observe_component_precision("vae_encoder", encoded.device(), encoded.dtype());
+        Ok(encoded)
+    }
+
+    fn encode_tiled(
+        &self,
+        image: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> candle_gen::Result<Tensor> {
+        let encoded = LatentCodec::encode_tiled(&self.codec, image, tiling, cancel)?;
+        crate::observe_component_precision("vae_encoder", encoded.device(), encoded.dtype());
+        Ok(encoded)
     }
 }
 

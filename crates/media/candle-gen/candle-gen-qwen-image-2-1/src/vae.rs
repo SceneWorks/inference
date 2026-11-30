@@ -170,6 +170,15 @@ impl LatentCodec for QwenImage21Vae {
     fn encode(&self, image: &Tensor) -> Result<Tensor> {
         LatentCodec::encode(&self.codec, image)
     }
+
+    fn encode_tiled(
+        &self,
+        image: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Tensor> {
+        LatentCodec::encode_tiled(&self.codec, image, tiling, cancel)
+    }
 }
 
 impl LatentDecoder for QwenImage21Vae {

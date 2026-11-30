@@ -97,8 +97,11 @@ pub struct TemporalTilingLaw {
     pub supported: bool,
     /// Temporal compression factor (`1` for still images).
     pub temporal_scale: u16,
-    /// Whether frame zero is handled under causal `(N-1)/t + 1` semantics.
+    /// Whether frame zero is handled under causal `(N-1)/t + 1` semantics on decode.
     pub causal: bool,
+    /// Whether encode uses causal `(frames - 1) / t + 1` semantics independently of decode
+    /// causality (`causal`).
+    pub encode_causal: bool,
     /// Minimum latent frames per temporal tile (`1` for non-temporal codecs).
     pub min_latent_frames: u16,
     /// Minimum temporal overlap in latent frames (`0` when unsupported).
@@ -114,6 +117,7 @@ impl TemporalTilingLaw {
             supported: false,
             temporal_scale: 1,
             causal: false,
+            encode_causal: false,
             min_latent_frames: 1,
             min_latent_overlap: 0,
             quality_class: TilingQualityClass::SinglePassOnly,
@@ -131,6 +135,7 @@ impl TemporalTilingLaw {
             supported: true,
             temporal_scale,
             causal: true,
+            encode_causal: true,
             min_latent_frames,
             min_latent_overlap,
             quality_class,
@@ -496,7 +501,7 @@ impl TilingLaw {
             quality_class: self.spatial.quality_class,
             latent_height: image_h / scale,
             latent_width: image_w / scale,
-            latent_frames: if self.temporal.causal {
+            latent_frames: if self.temporal.encode_causal {
                 (frames - 1) / self.temporal.temporal_scale.max(1) as usize + 1
             } else {
                 frames / self.temporal.temporal_scale.max(1) as usize
@@ -570,10 +575,18 @@ impl TemporalTilingLaw {
             supported: true,
             temporal_scale,
             causal: false,
+            encode_causal: false,
             min_latent_frames,
             min_latent_overlap,
             quality_class,
         }
+    }
+
+    /// Override encode causality (`(frames - 1) / temporal_scale + 1`) independently of decode
+    /// causality (`causal`).
+    pub const fn with_encode_causal(mut self, encode_causal: bool) -> Self {
+        self.encode_causal = encode_causal;
+        self
     }
 }
 
@@ -604,11 +617,12 @@ impl TilingLaw {
     }
 }
 
-/// Canonical tiling law for MLX Wan 2.1 z16 VAEs (`wan`, `bernini` — 8× spatial, non-causal 4× temporal, Candidate overlap).
+/// Canonical tiling law for MLX Wan 2.1 z16 VAEs (`wan`, `bernini` — 8× spatial, non-causal 4× decode / causal 4× encode, Candidate overlap).
 pub const WAN_VAE16_TILING_LAW: TilingLaw = TilingLaw::wan_overlap(
     "wan_vae16",
     8,
-    TemporalTilingLaw::non_causal(4, 8, 2, TilingQualityClass::LocalTileOverlapBlend),
+    TemporalTilingLaw::non_causal(4, 8, 2, TilingQualityClass::LocalTileOverlapBlend)
+        .with_encode_causal(true),
     96,
 );
 
@@ -620,11 +634,12 @@ pub const WAN_VAE16_CAUSAL_TILING_LAW: TilingLaw = TilingLaw::wan_overlap(
     96,
 );
 
-/// Canonical tiling law for MLX SCAIL-2 and Krea-Realtime Wan 2.1 z16 VAEs (8× spatial, non-causal 4× temporal, HalfTile min overlap 4).
+/// Canonical tiling law for MLX SCAIL-2 and Krea-Realtime Wan 2.1 z16 VAEs (8× spatial, non-causal 4× decode / causal 4× encode, HalfTile min overlap 4).
 pub const SCAIL2_TILING_LAW: TilingLaw = TilingLaw::wan_overlap(
     "scail2_wan_vae16",
     8,
-    TemporalTilingLaw::non_causal(4, 8, 4, TilingQualityClass::LocalTileOverlapBlend),
+    TemporalTilingLaw::non_causal(4, 8, 4, TilingQualityClass::LocalTileOverlapBlend)
+        .with_encode_causal(true),
     96,
 );
 
@@ -956,5 +971,52 @@ mod wan_qwen_tests {
             ),
             (1, 1024, 1024)
         );
+    }
+
+    #[test]
+    fn wan_vae16_and_scail2_plan_causal_encode_with_non_causal_decode() {
+        for law in [WAN_VAE16_TILING_LAW, SCAIL2_TILING_LAW] {
+            assert!(!law.temporal.causal);
+            assert!(law.temporal.encode_causal);
+            assert_eq!(law.to_vae_tiling(), Some(VaeTiling::WAN));
+
+            let enc1 = law.plan_encode(1, 1, 64, 64, None).unwrap();
+            assert_eq!(enc1.latent_frames, 1);
+            assert_eq!((enc1.latent_height, enc1.latent_width), (8, 8));
+
+            let enc5 = law.plan_encode(1, 5, 64, 64, None).unwrap();
+            assert_eq!(enc5.latent_frames, 2);
+
+            let dec1 = law.plan_decode(1, 1, 8, 8, None, false).unwrap();
+            assert_eq!(dec1.output_frames, 4);
+
+            let dec2 = law.plan_decode(1, 2, 8, 8, None, false).unwrap();
+            assert_eq!(dec2.output_frames, 8);
+        }
+
+        for law in [WAN_VAE16_CAUSAL_TILING_LAW, WAN_VAE22_TILING_LAW] {
+            assert!(law.temporal.causal);
+            assert!(law.temporal.encode_causal);
+            assert_eq!(
+                law.plan_encode(1, 1, 64, 64, None).unwrap().latent_frames,
+                1
+            );
+            assert_eq!(
+                law.plan_encode(1, 5, 64, 64, None).unwrap().latent_frames,
+                2
+            );
+            assert_eq!(
+                law.plan_decode(1, 1, 8, 8, None, false)
+                    .unwrap()
+                    .output_frames,
+                1
+            );
+            assert_eq!(
+                law.plan_decode(1, 2, 8, 8, None, false)
+                    .unwrap()
+                    .output_frames,
+                5
+            );
+        }
     }
 }

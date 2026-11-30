@@ -654,13 +654,7 @@ impl WanEncoder {
         cache: &mut FeatCache,
     ) -> Result<Array> {
         let dead = DeadStageBuffers::Release;
-        let t_axis = match cfg.layout {
-            WanTensorLayout::Ncthw => 2,
-            WanTensorLayout::Nthwc => 1,
-            WanTensorLayout::Nhwc2d => {
-                return Err(Error::Msg("wan_causal3d: Nhwc2d cannot be cached".into()))
-            }
-        };
+        let t_axis = cfg.layout.cached_temporal_axis()?;
         let mut h = blocks::cached_conv(&self.conv1, x, t_axis, cache)?;
         dead.materialize_with_cache(&h, cache)?;
         for stage in &self.stages {
@@ -985,6 +979,26 @@ impl WanCausal3d {
         }
     }
 
+    fn ncthw_to_nthwc(x5: &Array) -> Result<Array> {
+        let s = x5.shape();
+        if s.len() != 5 {
+            return Err(Error::Msg(format!(
+                "wan_causal3d: expected 5-D [B, C, T, H, W], got {s:?}"
+            )));
+        }
+        Ok(x5.transpose_axes(&[0, 2, 3, 4, 1])?)
+    }
+
+    fn nthwc_to_ncthw(x5: &Array) -> Result<Array> {
+        let s = x5.shape();
+        if s.len() != 5 {
+            return Err(Error::Msg(format!(
+                "wan_causal3d: expected 5-D [B, T, H, W, C], got {s:?}"
+            )));
+        }
+        Ok(x5.transpose_axes(&[0, 4, 1, 2, 3])?)
+    }
+
     fn czthw_to_nthwc(latent_czthw: &Array) -> Result<Array> {
         let s = latent_czthw.shape();
         if s.len() == 4 {
@@ -1092,6 +1106,11 @@ impl WanCausal3d {
         match self.cfg.variant {
             WanCausal3dVariant::Wan21 => {
                 let sh = latents.shape();
+                if sh.len() != 5 {
+                    return Err(Error::Msg(format!(
+                        "wan_causal3d: decode_ncthw_tiled(Wan21) expects [B, C, T, H, W], got {sh:?}"
+                    )));
+                }
                 let (f, h, w) = (sh[2], sh[3], sh[4]);
                 if !cfg.needs_tiling(self.cfg.vae_tiling, f, h, w) {
                     return self.decode_ncthw(latents);
@@ -1232,7 +1251,8 @@ impl WanCausal3d {
         Ok(out)
     }
 
-    /// `Wan22` bounded tiled decode → channels-last `[1, T', 16H, 16W, 3]`.
+    /// `Wan22` bounded tiled decode from `[z, T, H, W]` (or `[B, z, T, H, W]`) → channels-last
+    /// `[1, T', 16H, 16W, 3]`.
     pub fn decode_czthw_to_nthwc_tiled(
         &self,
         latent_czthw: &Array,
@@ -1243,13 +1263,31 @@ impl WanCausal3d {
             return Err(Error::Canceled);
         }
         let z = Self::czthw_to_nthwc(latent_czthw)?;
+        self.decode_nthwc_cl_tiled(&z, cfg, cancel)
+    }
+
+    /// `Wan22` bounded tiled decode from channels-last `[B, T, H, W, z]` → `[B, T', 16H, 16W, 3]`.
+    pub fn decode_nthwc_cl_tiled(
+        &self,
+        z: &Array,
+        cfg: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(Error::Canceled);
+        }
         let sh = z.shape();
+        if sh.len() != 5 {
+            return Err(Error::Msg(format!(
+                "wan_causal3d: decode_nthwc_cl_tiled expects [B, T, H, W, z], got {sh:?}"
+            )));
+        }
         let (f, h, w) = (sh[1], sh[2], sh[3]);
         if !cfg.needs_tiling(self.cfg.vae_tiling, f, h, w) {
-            return self.decode_nthwc_cl(&z);
+            return self.decode_nthwc_cl(z);
         }
         let middle = {
-            let denorm = self.denormalize_latents(&z)?.as_dtype(self.compute_dtype)?;
+            let denorm = self.denormalize_latents(z)?.as_dtype(self.compute_dtype)?;
             self.decoder
                 .forward_middle(&self.post_quant_conv.forward(&denorm, None)?, &self.cfg)?
         };
@@ -1509,6 +1547,95 @@ impl WanCausal3d {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CodecInputRank {
+    Rank4Nchw,
+    Rank5Ncthw,
+}
+
+fn normalize_ncthw_codec_input(
+    x: &Array,
+    require_singleton_t: bool,
+    who: &str,
+) -> Result<(Array, CodecInputRank)> {
+    let s = x.shape();
+    match s.len() {
+        4 => Ok((
+            x.reshape(&[s[0], s[1], 1, s[2], s[3]])?,
+            CodecInputRank::Rank4Nchw,
+        )),
+        5 => {
+            if require_singleton_t && s[2] != 1 {
+                return Err(Error::Msg(format!(
+                    "{who}: expected singleton temporal dimension T=1 for 5-D NCTHW input, got {s:?}"
+                )));
+            }
+            Ok((x.clone(), CodecInputRank::Rank5Ncthw))
+        }
+        _ => Err(Error::Msg(format!(
+            "{who}: expected rank-4 NCHW [B, C, H, W] or rank-5 NCTHW [B, C, T, H, W], got {s:?}"
+        ))),
+    }
+}
+
+fn restore_ncthw_codec_output(
+    out5: &Array,
+    rank: CodecInputRank,
+    take_first_frame_if_expanded: bool,
+    who: &str,
+) -> Result<Array> {
+    match rank {
+        CodecInputRank::Rank5Ncthw => Ok(out5.clone()),
+        CodecInputRank::Rank4Nchw => {
+            let s = out5.shape();
+            if s.len() != 5 || s[2] < 1 {
+                return Err(Error::Msg(format!(
+                    "{who}: expected 5-D [B, C, T, H, W] output with T >= 1, got {s:?}"
+                )));
+            }
+            if s[2] == 1 {
+                Ok(out5.reshape(&[s[0], s[1], s[3], s[4]])?)
+            } else if take_first_frame_if_expanded {
+                let first = slice_axis(out5, 2, 0, 1)?;
+                let fs = first.shape();
+                Ok(first.reshape(&[fs[0], fs[1], fs[3], fs[4]])?)
+            } else {
+                Err(Error::Msg(format!(
+                    "{who}: expected singleton temporal output T=1 for 4-D NCHW input, got {s:?}"
+                )))
+            }
+        }
+    }
+}
+
+fn validate_video_encode_ncthw_shape(
+    cfg: &WanCausal3dConfig,
+    img5: &Array,
+    who: &str,
+) -> Result<()> {
+    let sh = img5.shape();
+    if sh.len() != 5 || sh[1] != cfg.out_channels as i32 {
+        return Err(Error::Msg(format!(
+            "{who} expects [B, {}, T, H, W], got {sh:?}",
+            cfg.out_channels
+        )));
+    }
+    let t = sh[2];
+    if t <= 0 || (t - 1) % 4 != 0 {
+        return Err(Error::Msg(format!(
+            "{who}: frame count must be 1 + 4·k (got {t})"
+        )));
+    }
+    let p = cfg.spatial_patch_size as i32;
+    if p > 1 && (sh[3] % p != 0 || sh[4] % p != 0) {
+        return Err(Error::Msg(format!(
+            "{who}: spatial dimensions must be divisible by patch size {p}, got {}x{}",
+            sh[4], sh[3]
+        )));
+    }
+    Ok(())
+}
+
 impl AsRef<WanCausal3d> for WanCausal3d {
     fn as_ref(&self) -> &WanCausal3d {
         self
@@ -1540,37 +1667,37 @@ impl LatentCodec for WanCausal3d {
     fn decode(&self, latents: &Array) -> Result<Array> {
         match self.cfg.variant {
             WanCausal3dVariant::Wan21 => {
-                if latents.shape().len() == 4 {
-                    let s = latents.shape();
-                    let l5 = latents.reshape(&[s[0], s[1], 1, s[2], s[3]])?;
-                    let out5 = self.decode_ncthw(&l5)?;
-                    let first = slice_axis(&out5, 2, 0, 1)?;
-                    let fs = first.shape();
-                    Ok(first.reshape(&[fs[0], fs[1], fs[3], fs[4]])?)
-                } else {
-                    self.decode_ncthw(latents)
-                }
+                let (l5, rank) =
+                    normalize_ncthw_codec_input(latents, false, "WanCausal3d(Wan21)::decode")?;
+                let out5 = self.decode_ncthw(&l5)?;
+                restore_ncthw_codec_output(
+                    &out5,
+                    rank,
+                    !self.cfg.temporal_causal_decode,
+                    "WanCausal3d(Wan21)::decode",
+                )
             }
             WanCausal3dVariant::Wan22 => {
-                let rank = latents.shape().len();
-                let out_cl = self.decode_czthw_to_nthwc(latents)?;
-                if rank == 5 || rank == 4 {
-                    Ok(out_cl.transpose_axes(&[0, 4, 1, 2, 3])?)
-                } else {
-                    unreachable!("decode_czthw_to_nthwc validates rank")
-                }
+                let (l5, rank) =
+                    normalize_ncthw_codec_input(latents, false, "WanCausal3d(Wan22)::decode")?;
+                let z_cl = Self::ncthw_to_nthwc(&l5)?;
+                let out_cl = self.decode_nthwc_cl(&z_cl)?;
+                let out5 = Self::nthwc_to_ncthw(&out_cl)?;
+                restore_ncthw_codec_output(&out5, rank, false, "WanCausal3d(Wan22)::decode")
             }
             WanCausal3dVariant::QwenImage => {
-                let rank = latents.shape().len();
-                let out5 = self.decode_ncthw(latents)?;
-                if rank == 4 {
-                    let os = out5.shape();
-                    Ok(out5.reshape(&[os[0], os[1], os[3], os[4]])?)
-                } else {
-                    Ok(out5)
-                }
+                let (l5, rank) =
+                    normalize_ncthw_codec_input(latents, true, "WanCausal3d(QwenImage)::decode")?;
+                let out5 = self.decode_ncthw(&l5)?;
+                restore_ncthw_codec_output(&out5, rank, false, "WanCausal3d(QwenImage)::decode")
             }
             WanCausal3dVariant::QwenImage21 => {
+                if latents.shape().len() != 4 {
+                    return Err(Error::Msg(format!(
+                        "qwen_image_2_1 vae: expected an NCHW tensor, got shape {:?}",
+                        latents.shape()
+                    )));
+                }
                 let rgba = self.decode_rgba(&self.denormalize_latents(latents)?)?;
                 rgba_to_rgb_over_white(&rgba)
             }
@@ -1588,33 +1715,53 @@ impl LatentCodec for WanCausal3d {
         }
         match self.cfg.variant {
             WanCausal3dVariant::Wan21 => {
-                if latents.shape().len() == 4 {
-                    let s = latents.shape();
-                    let l5 = latents.reshape(&[s[0], s[1], 1, s[2], s[3]])?;
-                    validate_decoder_tiling(tiling, self.cfg.vae_tiling, 1)?;
-                    let out5 = self.decode_ncthw_tiled(&l5, tiling, cancel)?;
-                    let first = slice_axis(&out5, 2, 0, 1)?;
-                    let fs = first.shape();
-                    Ok(first.reshape(&[fs[0], fs[1], fs[3], fs[4]])?)
-                } else {
-                    self.decode_ncthw_tiled(latents, tiling, cancel)
-                }
+                let (l5, rank) = normalize_ncthw_codec_input(
+                    latents,
+                    false,
+                    "WanCausal3d(Wan21)::decode_tiled",
+                )?;
+                validate_decoder_tiling(tiling, self.cfg.vae_tiling, l5.shape()[2])?;
+                let out5 = self.decode_ncthw_tiled(&l5, tiling, cancel)?;
+                restore_ncthw_codec_output(
+                    &out5,
+                    rank,
+                    !self.cfg.temporal_causal_decode,
+                    "WanCausal3d(Wan21)::decode_tiled",
+                )
             }
             WanCausal3dVariant::Wan22 => {
-                let out_cl = self.decode_czthw_to_nthwc_tiled(latents, tiling, cancel)?;
-                Ok(out_cl.transpose_axes(&[0, 4, 1, 2, 3])?)
+                let (l5, rank) = normalize_ncthw_codec_input(
+                    latents,
+                    false,
+                    "WanCausal3d(Wan22)::decode_tiled",
+                )?;
+                validate_decoder_tiling(tiling, self.cfg.vae_tiling, l5.shape()[2])?;
+                let z_cl = Self::ncthw_to_nthwc(&l5)?;
+                let out_cl = self.decode_nthwc_cl_tiled(&z_cl, tiling, cancel)?;
+                let out5 = Self::nthwc_to_ncthw(&out_cl)?;
+                restore_ncthw_codec_output(&out5, rank, false, "WanCausal3d(Wan22)::decode_tiled")
             }
             WanCausal3dVariant::QwenImage => {
-                let rank = latents.shape().len();
-                let out5 = self.decode_ncthw_tiled(latents, tiling, cancel)?;
-                if rank == 4 {
-                    let os = out5.shape();
-                    Ok(out5.reshape(&[os[0], os[1], os[3], os[4]])?)
-                } else {
-                    Ok(out5)
-                }
+                let (l5, rank) = normalize_ncthw_codec_input(
+                    latents,
+                    true,
+                    "WanCausal3d(QwenImage)::decode_tiled",
+                )?;
+                let out5 = self.decode_ncthw_tiled(&l5, tiling, cancel)?;
+                restore_ncthw_codec_output(
+                    &out5,
+                    rank,
+                    false,
+                    "WanCausal3d(QwenImage)::decode_tiled",
+                )
             }
             WanCausal3dVariant::QwenImage21 => {
+                if latents.shape().len() != 4 {
+                    return Err(Error::Msg(format!(
+                        "qwen_image_2_1 vae: expected an NCHW tensor, got shape {:?}",
+                        latents.shape()
+                    )));
+                }
                 let rgba =
                     self.decode_rgba_tiled(&self.denormalize_latents(latents)?, tiling, cancel)?;
                 rgba_to_rgb_over_white(&rgba)
@@ -1624,27 +1771,27 @@ impl LatentCodec for WanCausal3d {
 
     fn encode(&self, image: &Array) -> Result<Array> {
         match self.cfg.variant {
-            WanCausal3dVariant::Wan21 => self.encode_native(image),
+            WanCausal3dVariant::Wan21 => {
+                let (img5, rank) =
+                    normalize_ncthw_codec_input(image, false, "WanCausal3d(Wan21)::encode")?;
+                validate_video_encode_ncthw_shape(&self.cfg, &img5, "WanCausal3d(Wan21)::encode")?;
+                let out5 = self.encode_native(&img5)?;
+                restore_ncthw_codec_output(&out5, rank, false, "WanCausal3d(Wan21)::encode")
+            }
             WanCausal3dVariant::Wan22 => {
-                let sh = image.shape();
-                if sh.len() != 5 || sh[1] != 3 {
-                    return Err(Error::Msg(format!(
-                        "WanCausal3d(Wan22)::encode expects [B, 3, T, H, W], got {sh:?}"
-                    )));
-                }
-                let nthwc = image.transpose_axes(&[0, 2, 3, 4, 1])?;
+                let (img5, rank) =
+                    normalize_ncthw_codec_input(image, false, "WanCausal3d(Wan22)::encode")?;
+                validate_video_encode_ncthw_shape(&self.cfg, &img5, "WanCausal3d(Wan22)::encode")?;
+                let nthwc = Self::ncthw_to_nthwc(&img5)?;
                 let latent_cl = self.encode_native(&nthwc)?;
-                Ok(latent_cl.transpose_axes(&[0, 4, 1, 2, 3])?)
+                let out5 = Self::nthwc_to_ncthw(&latent_cl)?;
+                restore_ncthw_codec_output(&out5, rank, false, "WanCausal3d(Wan22)::encode")
             }
             WanCausal3dVariant::QwenImage => {
-                let rank = image.shape().len();
-                let out5 = self.encode_qwen_ncthw(image)?;
-                if rank == 4 {
-                    let os = out5.shape();
-                    Ok(out5.reshape(&[os[0], os[1], os[3], os[4]])?)
-                } else {
-                    Ok(out5)
-                }
+                let (img5, rank) =
+                    normalize_ncthw_codec_input(image, true, "WanCausal3d(QwenImage)::encode")?;
+                let out5 = self.encode_qwen_ncthw(&img5)?;
+                restore_ncthw_codec_output(&out5, rank, false, "WanCausal3d(QwenImage)::encode")
             }
             WanCausal3dVariant::QwenImage21 => {
                 let mode = self.encode_mode(image)?;
@@ -2049,5 +2196,159 @@ mod tests {
         desc.id = "qwen_image";
         desc.denoiser_output_latent_space = Some(&QWEN_KREA_Z16_LATENT_SPACE);
         assert!(validate_selected_single_frame_decoder(&spec, &desc).is_ok());
+    }
+
+    #[test]
+    fn codec_rank_normalization_lifts_nchw_preserves_ncthw_and_separates_wan22_czthw() {
+        // 4-D NCHW [B=1, C=48, H=4, W=6] lifts to [1, 48, 1, 4, 6] and converts to NTHWC
+        // [1, 1, 4, 6, 48] without treating B=1 as channel dim (unlike inherent czthw_to_nthwc).
+        let nchw = Array::zeros::<f32>(&[1, 48, 4, 6]).unwrap();
+        let (lifted, rank) =
+            normalize_ncthw_codec_input(&nchw, false, "WanCausal3d(Wan22)::decode").unwrap();
+        assert_eq!(rank, CodecInputRank::Rank4Nchw);
+        assert_eq!(lifted.shape(), &[1, 48, 1, 4, 6]);
+
+        let nthwc = WanCausal3d::ncthw_to_nthwc(&lifted).unwrap();
+        assert_eq!(nthwc.shape(), &[1, 1, 4, 6, 48]);
+        assert_eq!(
+            WanCausal3d::nthwc_to_ncthw(&nthwc).unwrap().shape(),
+            &[1, 48, 1, 4, 6]
+        );
+
+        // Inherent Wan22Vae czthw_to_nthwc preserves [z, T, H, W] -> [1, T, H, W, z] for legacy callers.
+        let czthw = Array::zeros::<f32>(&[48, 2, 4, 6]).unwrap();
+        assert_eq!(
+            WanCausal3d::czthw_to_nthwc(&czthw).unwrap().shape(),
+            &[1, 2, 4, 6, 48]
+        );
+        // Contrast: czthw_to_nthwc on [1, 48, 4, 6] puts 1 into channel dim, proving why LatentCodec
+        // must NOT route rank-4 NCHW through czthw_to_nthwc.
+        assert_eq!(
+            WanCausal3d::czthw_to_nthwc(&nchw).unwrap().shape(),
+            &[1, 48, 4, 6, 1]
+        );
+
+        // 5-D NCTHW preserves rank and requires singleton T=1 when requested (QwenImage).
+        let ncthw_singleton = Array::zeros::<f32>(&[2, 16, 1, 4, 6]).unwrap();
+        let (same, rank5) =
+            normalize_ncthw_codec_input(&ncthw_singleton, true, "WanCausal3d(QwenImage)::decode")
+                .unwrap();
+        assert_eq!(rank5, CodecInputRank::Rank5Ncthw);
+        assert_eq!(same.shape(), &[2, 16, 1, 4, 6]);
+
+        let ncthw_multi = Array::zeros::<f32>(&[1, 16, 2, 4, 6]).unwrap();
+        assert!(
+            normalize_ncthw_codec_input(&ncthw_multi, true, "WanCausal3d(QwenImage)::decode")
+                .is_err()
+        );
+        let (multi_video, rank5_video) =
+            normalize_ncthw_codec_input(&ncthw_multi, false, "WanCausal3d(Wan21)::decode").unwrap();
+        assert_eq!(rank5_video, CodecInputRank::Rank5Ncthw);
+        assert_eq!(multi_video.shape(), &[1, 16, 2, 4, 6]);
+
+        // Rank-3 and rank-6 are rejected.
+        assert!(normalize_ncthw_codec_input(
+            &Array::zeros::<f32>(&[3, 4, 6]).unwrap(),
+            false,
+            "bad"
+        )
+        .is_err());
+        assert!(normalize_ncthw_codec_input(
+            &Array::zeros::<f32>(&[1, 3, 1, 1, 4, 6]).unwrap(),
+            false,
+            "bad"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn codec_rank_restoration_preserves_input_rank_and_guards_unexpected_frames() {
+        let out_t1 = Array::zeros::<f32>(&[2, 3, 1, 8, 8]).unwrap();
+        assert_eq!(
+            restore_ncthw_codec_output(&out_t1, CodecInputRank::Rank4Nchw, false, "test")
+                .unwrap()
+                .shape(),
+            &[2, 3, 8, 8]
+        );
+        assert_eq!(
+            restore_ncthw_codec_output(&out_t1, CodecInputRank::Rank5Ncthw, false, "test")
+                .unwrap()
+                .shape(),
+            &[2, 3, 1, 8, 8]
+        );
+
+        // Non-causal MLX Wan21 decode emits 4 frames for T_lat=1; Rank4Nchw extracts frame 0 only
+        // when take_first_frame_if_expanded=true and rejects multi-frame expansion when false.
+        let out_t4 = Array::from_slice(
+            &(0..12).map(|v| v as f32).collect::<Vec<_>>(),
+            &[1, 3, 4, 1, 1],
+        );
+        let first =
+            restore_ncthw_codec_output(&out_t4, CodecInputRank::Rank4Nchw, true, "wan21").unwrap();
+        assert_eq!(first.shape(), &[1, 3, 1, 1]);
+        assert_eq!(first.as_slice::<f32>(), &[0.0, 4.0, 8.0]);
+        assert!(
+            restore_ncthw_codec_output(&out_t4, CodecInputRank::Rank4Nchw, false, "wan22").is_err()
+        );
+        assert_eq!(
+            restore_ncthw_codec_output(&out_t4, CodecInputRank::Rank5Ncthw, true, "wan21")
+                .unwrap()
+                .shape(),
+            &[1, 3, 4, 1, 1]
+        );
+    }
+
+    #[test]
+    fn layout_temporal_axis_and_causal_upsample_plan_match_wan21_wan22_and_2d() {
+        assert_eq!(WanTensorLayout::Ncthw.temporal_axis(), Some(2));
+        assert_eq!(WanTensorLayout::Nthwc.temporal_axis(), Some(1));
+        assert_eq!(WanTensorLayout::Nhwc2d.temporal_axis(), None);
+        assert_eq!(WanTensorLayout::Ncthw.cached_temporal_axis().unwrap(), 2);
+        assert_eq!(WanTensorLayout::Nthwc.cached_temporal_axis().unwrap(), 1);
+        assert!(WanTensorLayout::Nhwc2d.cached_temporal_axis().is_err());
+
+        assert_eq!(
+            blocks::TemporalUpsamplePlan::for_chunk(true, true, 1),
+            blocks::TemporalUpsamplePlan::KeepSingleFrame
+        );
+        assert_eq!(
+            blocks::TemporalUpsamplePlan::for_chunk(true, true, 2),
+            blocks::TemporalUpsamplePlan::KeepFirstDoubleRest
+        );
+        assert_eq!(
+            blocks::TemporalUpsamplePlan::for_chunk(true, false, 1),
+            blocks::TemporalUpsamplePlan::DoubleAll
+        );
+        assert_eq!(
+            blocks::TemporalUpsamplePlan::for_chunk(false, true, 1),
+            blocks::TemporalUpsamplePlan::DoubleAll
+        );
+    }
+
+    #[test]
+    fn video_encode_shape_validation_checks_channels_alignment_and_patch_size() {
+        let wan21 = WanCausal3dConfig::wan21();
+        let wan22 = WanCausal3dConfig::wan22();
+
+        let (lifted, _) = normalize_ncthw_codec_input(
+            &Array::zeros::<f32>(&[1, 3, 16, 16]).unwrap(),
+            false,
+            "enc",
+        )
+        .unwrap();
+        assert!(validate_video_encode_ncthw_shape(&wan21, &lifted, "enc").is_ok());
+        assert!(validate_video_encode_ncthw_shape(&wan22, &lifted, "enc").is_ok());
+
+        let aligned_5 = Array::zeros::<f32>(&[1, 3, 5, 16, 16]).unwrap();
+        assert!(validate_video_encode_ncthw_shape(&wan21, &aligned_5, "enc").is_ok());
+
+        let unaligned_t = Array::zeros::<f32>(&[1, 3, 2, 16, 16]).unwrap();
+        assert!(validate_video_encode_ncthw_shape(&wan21, &unaligned_t, "enc").is_err());
+
+        let bad_ch = Array::zeros::<f32>(&[1, 4, 1, 16, 16]).unwrap();
+        assert!(validate_video_encode_ncthw_shape(&wan21, &bad_ch, "enc").is_err());
+
+        let odd_hw = Array::zeros::<f32>(&[1, 3, 1, 15, 16]).unwrap();
+        assert!(validate_video_encode_ncthw_shape(&wan22, &odd_hw, "enc").is_err());
     }
 }

@@ -559,13 +559,8 @@ impl WanConv {
             }
         }
         let act = silu(&apply_channel_norm(x, gamma, cfg.layout, cfg.norm)?)?;
-        let t_axis = match cfg.layout {
-            WanTensorLayout::Ncthw => 2,
-            WanTensorLayout::Nthwc => 1,
-            WanTensorLayout::Nhwc2d => 0,
-        };
         let tail_arr = if tail > 0 {
-            Some(last_t_axis(&act, tail, t_axis)?)
+            Some(last_t_axis(&act, tail, cfg.layout.cached_temporal_axis()?)?)
         } else {
             None
         };
@@ -581,13 +576,7 @@ pub(super) fn cached_conv_normed(
     cache: &mut FeatCache,
 ) -> Result<Array> {
     let idx = cache.idx;
-    let t_axis = match cfg.layout {
-        WanTensorLayout::Ncthw => 2,
-        WanTensorLayout::Nthwc => 1,
-        WanTensorLayout::Nhwc2d => {
-            return Err(Error::Msg("wan_causal3d: Nhwc2d cannot be cached".into()))
-        }
-    };
+    let t_axis = cfg.layout.cached_temporal_axis()?;
     let t = x.shape()[t_axis as usize];
     let (y, tail) =
         conv.forward_normed(x, gamma, cfg, cache.slots[idx].as_ref(), t.min(CACHE_T))?;
@@ -797,19 +786,20 @@ impl WanResBlock {
         cfg: &WanCausal3dConfig,
         cache: &mut FeatCache,
     ) -> Result<Array> {
+        let t_axis = cfg.layout.cached_temporal_axis()?;
         let h = self.apply_shortcut(x)?;
         let y = if cfg.norm.use_fused_norm_silu_pad {
             cached_conv_normed(&self.conv1, x, &self.norm1, cfg, cache)?
         } else {
             let act = silu(&apply_channel_norm(x, &self.norm1, cfg.layout, cfg.norm)?)?;
-            cached_conv(&self.conv1, &act, 1, cache)?
+            cached_conv(&self.conv1, &act, t_axis, cache)?
         };
         DeadStageBuffers::Release.materialize_with_cache(&y, cache)?;
         let y = if cfg.norm.use_fused_norm_silu_pad {
             cached_conv_normed(&self.conv2, &y, &self.norm2, cfg, cache)?
         } else {
             let act = silu(&apply_channel_norm(&y, &self.norm2, cfg.layout, cfg.norm)?)?;
-            cached_conv(&self.conv2, &act, 1, cache)?
+            cached_conv(&self.conv2, &act, t_axis, cache)?
         };
         Ok(add(&y, &h)?)
     }
@@ -1054,6 +1044,31 @@ impl WanAttnBlock {
     }
 }
 
+/// Temporal upsampling strategy for one `WanResample` chunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TemporalUpsamplePlan {
+    /// `temporal_causal && first_chunk && t <= 1`: keep frame 0 directly (`t = 1`), skip `time_conv`.
+    KeepSingleFrame,
+    /// `temporal_causal && first_chunk && t > 1`: keep frame 0 and double `1..t` -> `2 * t - 1`.
+    KeepFirstDoubleRest,
+    /// Non-causal or continuation chunk: run `time_conv` across all `t` frames -> `2 * t`.
+    DoubleAll,
+}
+
+impl TemporalUpsamplePlan {
+    pub(super) const fn for_chunk(temporal_causal: bool, first_chunk: bool, t: i32) -> Self {
+        if temporal_causal && first_chunk {
+            if t > 1 {
+                Self::KeepFirstDoubleRest
+            } else {
+                Self::KeepSingleFrame
+            }
+        } else {
+            Self::DoubleAll
+        }
+    }
+}
+
 /// Spatial (and optional temporal) 2× resample shared across all four variants.
 pub struct WanResample {
     conv_w: Array,
@@ -1190,39 +1205,43 @@ impl WanResample {
         temporal_causal: bool,
         cfg: &WanCausal3dConfig,
     ) -> Result<Array> {
-        let exec =
-            || -> Result<Array> {
-                let sh = x_in.shape();
-                match self.layout {
-                    WanTensorLayout::Ncthw => {
-                        let (b, c) = (sh[0], sh[1]);
-                        let (mut x, mut t, h, w) = (x_in.clone(), sh[2], sh[3], sh[4]);
-                        if let Some(tc) = &self.time_conv {
-                            let xt = tc.forward(&x, None)?.reshape(&[b, 2, c, t, h, w])?;
-                            x = xt.transpose_axes(&[0, 2, 3, 1, 4, 5])?.reshape(&[
-                                b,
-                                c,
-                                t * 2,
-                                h,
-                                w,
-                            ])?;
-                            t *= 2;
-                        }
-                        let xs = x
-                            .transpose_axes(&[0, 2, 3, 4, 1])?
-                            .reshape(&[b * t, h, w, c])?;
-                        let up = upsample_nearest(&xs, 2)?;
-                        let y = conv2d(&up, &self.conv_w, self.conv_b.as_ref(), 1, 1)?;
-                        let c_out = y.shape()[3];
-                        Ok(y.reshape(&[b, t, h * 2, w * 2, c_out])?
-                            .transpose_axes(&[0, 4, 1, 2, 3])?)
+        let exec = || -> Result<Array> {
+            let sh = x_in.shape();
+            match self.layout {
+                WanTensorLayout::Ncthw => {
+                    let (b, c) = (sh[0], sh[1]);
+                    let (mut x, mut t, h, w) = (x_in.clone(), sh[2], sh[3], sh[4]);
+                    if let Some(tc) = &self.time_conv {
+                        let xt = tc.forward(&x, None)?.reshape(&[b, 2, c, t, h, w])?;
+                        x = xt.transpose_axes(&[0, 2, 3, 1, 4, 5])?.reshape(&[
+                            b,
+                            c,
+                            t * 2,
+                            h,
+                            w,
+                        ])?;
+                        t *= 2;
                     }
-                    WanTensorLayout::Nthwc => {
-                        let (b, _t0, h, w, c) = (sh[0], sh[1], sh[2], sh[3], sh[4]);
-                        let mut x = x_in.clone();
-                        if let Some(tc) = &self.time_conv {
-                            let t = x.shape()[1];
-                            if temporal_causal && first_chunk && t > 1 {
+                    let xs = x
+                        .transpose_axes(&[0, 2, 3, 4, 1])?
+                        .reshape(&[b * t, h, w, c])?;
+                    let up = upsample_nearest(&xs, 2)?;
+                    let y = conv2d(&up, &self.conv_w, self.conv_b.as_ref(), 1, 1)?;
+                    let c_out = y.shape()[3];
+                    Ok(y.reshape(&[b, t, h * 2, w * 2, c_out])?
+                        .transpose_axes(&[0, 4, 1, 2, 3])?)
+                }
+                WanTensorLayout::Nthwc => {
+                    let (b, _t0, h, w, c) = (sh[0], sh[1], sh[2], sh[3], sh[4]);
+                    let mut x = x_in.clone();
+                    if let Some(tc) = &self.time_conv {
+                        let t = x.shape()[1];
+                        match TemporalUpsamplePlan::for_chunk(temporal_causal, first_chunk, t) {
+                            TemporalUpsamplePlan::KeepSingleFrame => {
+                                // Single-latent-frame causal chunk stays at t == 1, matching
+                                // `WanDupUp` (slices `1..2`) and `WAN_VAE22_TILING_LAW`.
+                            }
+                            TemporalUpsamplePlan::KeepFirstDoubleRest => {
                                 let first = slice_axis(&x, 1, 0, 1)?;
                                 let rest = slice_axis(&x, 1, 1, t)?;
                                 let tc_out =
@@ -1231,7 +1250,9 @@ impl WanResample {
                                     .transpose_axes(&[0, 1, 4, 2, 3, 5])?
                                     .reshape(&[b, (t - 1) * 2, h, w, c])?;
                                 x = concatenate_axis(&[&first, &inter], 1)?;
-                            } else {
+                                MlxExecPolicy::new().materialize(&x)?;
+                            }
+                            TemporalUpsamplePlan::DoubleAll => {
                                 let tc_out = tc.forward(&x, None)?.reshape(&[b, t, h, w, 2, c])?;
                                 x = tc_out.transpose_axes(&[0, 1, 4, 2, 3, 5])?.reshape(&[
                                     b,
@@ -1240,22 +1261,23 @@ impl WanResample {
                                     w,
                                     c,
                                 ])?;
+                                MlxExecPolicy::new().materialize(&x)?;
                             }
-                            MlxExecPolicy::new().materialize(&x)?;
                         }
-                        let t = x.shape()[1];
-                        let xs = x.reshape(&[b * t, h, w, c])?;
-                        let up = upsample_nearest(&xs, 2)?;
-                        let y = conv2d(&up, &self.conv_w, self.conv_b.as_ref(), 1, 1)?;
-                        let c_out = y.shape()[3];
-                        Ok(y.reshape(&[b, t, h * 2, w * 2, c_out])?)
                     }
-                    WanTensorLayout::Nhwc2d => {
-                        let up = upsample_nearest(x_in, 2)?;
-                        conv2d(&up, &self.conv_w, self.conv_b.as_ref(), 1, 1)
-                    }
+                    let t = x.shape()[1];
+                    let xs = x.reshape(&[b * t, h, w, c])?;
+                    let up = upsample_nearest(&xs, 2)?;
+                    let y = conv2d(&up, &self.conv_w, self.conv_b.as_ref(), 1, 1)?;
+                    let c_out = y.shape()[3];
+                    Ok(y.reshape(&[b, t, h * 2, w * 2, c_out])?)
                 }
-            };
+                WanTensorLayout::Nhwc2d => {
+                    let up = upsample_nearest(x_in, 2)?;
+                    conv2d(&up, &self.conv_w, self.conv_b.as_ref(), 1, 1)
+                }
+            }
+        };
         if cfg.enable_ios_quanta {
             decode_quantum(
                 DECODE_UPSAMPLE_QUANTUM,
@@ -1659,8 +1681,9 @@ impl WanHead {
         if cfg.norm.use_fused_norm_silu_pad {
             cached_conv_normed(&self.conv, x, &self.norm, cfg, cache)
         } else {
+            let t_axis = cfg.layout.cached_temporal_axis()?;
             let y = silu(&apply_channel_norm(x, &self.norm, cfg.layout, cfg.norm)?)?;
-            cached_conv(&self.conv, &y, 1, cache)
+            cached_conv(&self.conv, &y, t_axis, cache)
         }
     }
 }

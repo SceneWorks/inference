@@ -1,9 +1,9 @@
 //! Qwen-Image causal-Conv3d VAE — thin facade delegating to the shared
 //! [`mlx_gen::codecs::WanCausal3d`] codec (`ENG-10` / `COMP-2` / `MEM-1` / `DEC-7`).
 //!
-//! Preserves NCTHW I/O (returning 5-D `[B, 3, 1, 8·H, 8·W]` from decode and `[B, 16, 1, H/8, W/8]`
-//! from encode), pre-upsample / upsample-tail split (`sc-11747` / `sc-19753`), iOS execution quanta,
-//! and [`LatentCodec`] / [`LatentDecoder`] contracts.
+//! Preserves inherent / [`LatentDecoder`] NCTHW I/O (returning 5-D `[B, 3, 1, 8·H, 8·W]` from
+//! decode and `[B, 16, 1, H/8, W/8]` from encode), pre-upsample / upsample-tail split (`sc-11747` /
+//! `sc-19753`), iOS execution quanta, and rank-preserving [`LatentCodec`] delegation (`BACK-4`).
 
 pub mod blocks;
 
@@ -126,7 +126,7 @@ impl LatentCodec for QwenVae {
     }
 
     fn decode(&self, latents: &Array) -> Result<Array> {
-        QwenVae::decode(self, latents)
+        LatentCodec::decode(&self.codec, latents)
     }
 
     fn decode_tiled(
@@ -135,11 +135,20 @@ impl LatentCodec for QwenVae {
         tiling: &TilingConfig,
         cancel: Option<&CancelFlag>,
     ) -> Result<Array> {
-        QwenVae::decode_tiled(self, latents, tiling, cancel)
+        LatentCodec::decode_tiled(&self.codec, latents, tiling, cancel)
     }
 
     fn encode(&self, image: &Array) -> Result<Array> {
-        QwenVae::encode(self, image)
+        LatentCodec::encode(&self.codec, image)
+    }
+
+    fn encode_tiled(
+        &self,
+        image: &Array,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        LatentCodec::encode_tiled(&self.codec, image, tiling, cancel)
     }
 }
 
