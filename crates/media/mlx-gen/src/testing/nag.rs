@@ -7,22 +7,21 @@ use crate::{
 use mlx_rs::Array;
 use std::path::{Path, PathBuf};
 
-/// Optional controls for manual native examples. Parsing checks authored f64 values before narrowing.
-pub fn from_env() -> Option<NagConfig> {
-    let prompt = std::env::var("NAG_NEGATIVE_PROMPT").ok()?;
-    let read = |key, default| {
-        std::env::var(key)
-            .ok()
-            .map_or(default, |v| v.parse::<f64>().expect("numeric NAG control"))
+/// Optional authored controls for manual examples; entrypoints own process input reads.
+/// Parsing checks authored f64 values before narrowing through the shared policy.
+pub fn from_controls(
+    prompt: Option<String>,
+    phi: Option<String>,
+    tau: Option<String>,
+    alpha: Option<String>,
+) -> Option<NagConfig> {
+    let prompt = prompt?;
+    let read = |value: Option<String>, default| {
+        value.map_or(default, |v| v.parse::<f64>().expect("numeric NAG control"))
     };
     Some(
-        NagConfig::from_authored(
-            prompt,
-            read("NAG_PHI", 4.0),
-            read("NAG_TAU", 2.5),
-            read("NAG_ALPHA", 0.25),
-        )
-        .expect("valid NAG controls"),
+        NagConfig::from_authored(prompt, read(phi, 4.0), read(tau, 2.5), read(alpha, 0.25))
+            .expect("valid NAG controls"),
     )
 }
 

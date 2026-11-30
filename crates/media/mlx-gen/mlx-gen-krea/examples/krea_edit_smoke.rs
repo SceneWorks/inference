@@ -190,7 +190,12 @@ fn main() {
         cancel: CancelFlag::new(),
         ..Default::default()
     };
-    request.features.nag = mlx_gen::testing::nag::from_env();
+    request.features.nag = mlx_gen::testing::nag::from_controls(
+        std::env::var("NAG_NEGATIVE_PROMPT").ok(),
+        std::env::var("NAG_PHI").ok(),
+        std::env::var("NAG_TAU").ok(),
+        std::env::var("NAG_ALPHA").ok(),
+    );
     let report = generator
         .generate_with_report(&request, &mut |_| {})
         .expect("generate edit");

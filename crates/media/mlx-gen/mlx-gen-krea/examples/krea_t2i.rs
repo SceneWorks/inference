@@ -80,7 +80,12 @@ fn main() {
         ..Default::default()
     };
     eprintln!("[t2i] '{prompt}' ({width}x{height}, {steps} steps, g={guidance}, seed={seed})");
-    request.features.nag = mlx_gen::testing::nag::from_env();
+    request.features.nag = mlx_gen::testing::nag::from_controls(
+        std::env::var("NAG_NEGATIVE_PROMPT").ok(),
+        std::env::var("NAG_PHI").ok(),
+        std::env::var("NAG_TAU").ok(),
+        std::env::var("NAG_ALPHA").ok(),
+    );
     let report = generator
         .generate_with_report(&request, &mut |_| {})
         .expect("t2i generate");
