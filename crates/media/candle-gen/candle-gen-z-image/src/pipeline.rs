@@ -732,15 +732,15 @@ impl Pipeline {
         tile_edge: u32,
         overlap: u32,
     ) -> Result<Image> {
-        if tile_edge != crate::memory_strategy::DECODE_TILE_EDGE
-            || overlap != crate::memory_strategy::DECODE_OVERLAP
-        {
-            return Err(CandleError::Msg(format!(
-                "z-image bounded host decode supports only the calibrated {}/{} tuple, got {tile_edge}/{overlap}",
-                crate::memory_strategy::DECODE_TILE_EDGE,
-                crate::memory_strategy::DECODE_OVERLAP,
-            )));
-        }
+        candle_gen::request_scope::validate_r2_decode_domain(
+            "z-image",
+            &gen_core::KL2D_16CH_TILING_LAW,
+            &[crate::memory_strategy::DECODE_TILE_EDGE],
+            crate::memory_strategy::DECODE_OVERLAP,
+            Some(tile_edge),
+            Some(overlap),
+        )
+        .map_err(CandleError::from)?;
         check_decode(cancel)?;
         // The legacy tile tuple now bounds the CUDA->host latent transfer rather than independently
         // decoding VAE tiles. Both values are operational: their difference is the output-space

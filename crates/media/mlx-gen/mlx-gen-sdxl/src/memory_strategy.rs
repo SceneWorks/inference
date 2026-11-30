@@ -1264,7 +1264,15 @@ fn validate_route_blind_decode(
 ) -> CoreResult<()> {
     decode_routes(provider_id)?
         .validate(use_pid, edge, overlap)
-        .map_err(|reason| refuse_decode_reason(provider_id, &reason))
+        .map_err(|reason| refuse_decode_reason(provider_id, &reason))?;
+    let law = if use_pid {
+        &mlx_gen::gen_core::PID_OVERRIDE_TILING_LAW
+    } else {
+        &mlx_gen::gen_core::KL2D_SDXL_TILING_LAW
+    };
+    law.qualify_r2_decode_tiling(&[], &[], edge, overlap)
+        .map(|_| ())
+        .map_err(|err| refuse_decode_reason(provider_id, &err.to_string()))
 }
 
 fn refuse_decode_reason(provider_id: &str, reason: &str) -> CoreError {
@@ -1552,8 +1560,18 @@ fn decode_tiling_with_contract(
         return Ok(None);
     };
     if contract.is_some_and(mlx_gen::request_scope::has_decode_geometry_table) {
-        return mlx_gen::request_scope::geometry_decode_tiling(crate::MODEL_ID, req, memory)
-            .map(Some);
+        let law = if req.use_pid() {
+            &mlx_gen::gen_core::PID_OVERRIDE_TILING_LAW
+        } else {
+            &mlx_gen::gen_core::KL2D_SDXL_TILING_LAW
+        };
+        return mlx_gen::request_scope::geometry_decode_tiling_with_law(
+            crate::MODEL_ID,
+            law,
+            req,
+            memory,
+        )
+        .map(Some);
     }
     if !matches!(DECODE_SUPPORT, MemoryStrategySupport::Implemented) {
         return Err(mlx_gen::Error::Unsupported(

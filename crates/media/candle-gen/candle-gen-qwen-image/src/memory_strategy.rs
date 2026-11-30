@@ -823,14 +823,14 @@ impl MemoryRequestScope for QwenMemoryScope {
                 self.provider_id
             )));
         }
-        if DECODE_TILE_EDGES.contains(&tile_edge) && overlap == DECODE_OVERLAP {
-            Ok(())
-        } else {
-            Err(gen_core::Error::Unsupported(format!(
-                "{}: native decode tiling does not publish {tile_edge}/{overlap}",
-                self.provider_id
-            )))
-        }
+        candle_gen::request_scope::validate_r2_decode_domain(
+            &self.provider_id,
+            &gen_core::QWEN_IMAGE_TILING_LAW,
+            DECODE_TILE_EDGES,
+            DECODE_OVERLAP,
+            Some(tile_edge),
+            Some(overlap),
+        )
     }
 
     fn configure_attention(&mut self, chunk_size: u32) -> gen_core::Result<()> {

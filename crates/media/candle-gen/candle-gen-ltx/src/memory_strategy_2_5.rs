@@ -551,8 +551,9 @@ pub(crate) fn contract_for_loaded(
 }
 
 fn validate_decode(edge: Option<u32>, overlap: Option<u32>) -> gen_core::Result<()> {
-    gen_core::validate_bounded_decode_params(
+    candle_gen::request_scope::validate_r2_decode_domain(
         LTX_2_5_DISTILLED_MODEL_ID,
+        &gen_core::LTX_TILING_LAW,
         DECODE_TILE_EDGES,
         DECODE_OVERLAP,
         edge,

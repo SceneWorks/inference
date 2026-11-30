@@ -246,18 +246,6 @@ pub(crate) const PATCH_SIZE: u32 = 2;
 /// Z-Image latent channel count (the VAE's `latent_channels` and the DiT's `in_channels`).
 pub(crate) const LATENT_CHANNELS: usize = 16;
 
-/// `VaeConfig::z_image().block_out_channels` — the decoder geometry [`VAE_DECODER`] bounds.
-#[cfg(test)]
-const VAE_BLOCK_OUT_CHANNELS: [usize; 4] = [128, 256, 512, 512];
-
-/// The Z-Image `AutoEncoderKL` decoder shape retained for geometry boundary assertions in tests
-/// while bounded R2 execution lives inside [`AutoEncoderKL`] (`AutoencoderKl2d`).
-#[cfg(test)]
-pub(crate) const VAE_DECODER: candle_gen::KlDecoderShape<'static> = candle_gen::KlDecoderShape {
-    latent_channels: LATENT_CHANNELS,
-    block_out_channels: &VAE_BLOCK_OUT_CHANNELS,
-};
-
 /// The axis `candle_transformers::models::z_image::preprocess::prepare_inputs` inserts, and the one
 /// the decode tail drops again: the singleton **frame** axis of the `(1, 16, 1, h, w)` running latent.
 ///
@@ -707,14 +695,34 @@ mod tests {
     #[test]
     fn native_decode_is_bounded_at_2048_and_single_pass_at_1024() {
         let cfg = VaeConfig::z_image();
-        assert_eq!(
-            VAE_DECODER.block_out_channels,
-            cfg.block_out_channels.as_slice()
-        );
-        assert_eq!(VAE_DECODER.latent_channels, cfg.latent_channels);
+        assert_eq!(cfg.block_out_channels, vec![128, 256, 512, 512]);
+        assert_eq!(cfg.latent_channels, LATENT_CHANNELS);
+        let law = candle_gen::gen_core::KL2D_16CH_TILING_LAW;
+        assert!(law.supports_decode_quality_bound());
+        assert_eq!(law.spatial.spatial_scale, SPATIAL_SCALE as u16);
         let latent = |px: usize| px / SPATIAL_SCALE as usize;
-        assert!(VAE_DECODER.exceeds_launch_bounds(latent(2048), latent(2048)));
-        assert!(!VAE_DECODER.exceeds_launch_bounds(latent(1024), latent(1024)));
+        let tiled = law
+            .plan_decode(
+                1,
+                1,
+                latent(2048),
+                latent(2048),
+                Some(&TilingConfig::spatial_only(1024, 64)),
+                false,
+            )
+            .unwrap();
+        assert!(tiled.tiled);
+        let single_pass = law
+            .plan_decode(
+                1,
+                1,
+                latent(1024),
+                latent(1024),
+                Some(&TilingConfig::spatial_only(1024, 64)),
+                false,
+            )
+            .unwrap();
+        assert!(!single_pass.tiled);
     }
 
     #[test]

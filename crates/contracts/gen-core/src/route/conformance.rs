@@ -450,6 +450,13 @@ pub fn route_record_conformance_errors(record: &RouteRecord) -> Vec<String> {
             ));
         }
     }
+    if let Some(codec_id) = s.latent_codec.codec_id {
+        if s.latent_codec.tiling_law.is_none() {
+            errs.push(format!(
+                "{ctx}: declares latent_codec.codec_id {codec_id:?} without latent_codec.tiling_law (ENG-10 / COMP-2)"
+            ));
+        }
+    }
 
     errs
 }

@@ -1340,15 +1340,15 @@ fn bounded_host_latent_transfer(
     tile_edge: u32,
     overlap: u32,
 ) -> Result<Tensor> {
-    if tile_edge != crate::memory_strategy::DECODE_TILE_EDGE
-        || overlap != crate::memory_strategy::DECODE_OVERLAP
-    {
-        return Err(CandleError::Msg(format!(
-            "FLUX bounded host decode supports only the calibrated {}/{} tuple, got {tile_edge}/{overlap}",
-            crate::memory_strategy::DECODE_TILE_EDGE,
-            crate::memory_strategy::DECODE_OVERLAP,
-        )));
-    }
+    candle_gen::request_scope::validate_r2_decode_domain(
+        "flux",
+        &gen_core::KL2D_16CH_TILING_LAW,
+        &[crate::memory_strategy::DECODE_TILE_EDGE],
+        crate::memory_strategy::DECODE_OVERLAP,
+        Some(tile_edge),
+        Some(overlap),
+    )
+    .map_err(CandleError::from)?;
     let output_stride = tile_edge.checked_sub(overlap).ok_or_else(|| {
         CandleError::Msg(format!(
             "FLUX bounded host decode requires overlap below tile edge, got {tile_edge}/{overlap}"

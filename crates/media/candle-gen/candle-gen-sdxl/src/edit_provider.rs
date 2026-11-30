@@ -426,7 +426,7 @@ impl SdxlEdit {
         let pid_decoder = self.pid_decoder_for(req)?;
         let pid_ref = pid_decoder.as_ref().map(|d| d as &dyn LatentDecoder);
         observe_decode_compute(&self.device, pid_ref.is_some());
-        let tiling = crate::denoise::decode_tiling(memory);
+        let tiling = crate::denoise::decode_tiling(memory)?;
         decode_image_with_tiling(&self.vae, &latents, pid_ref, Some(&req.cancel), tiling)
     }
 

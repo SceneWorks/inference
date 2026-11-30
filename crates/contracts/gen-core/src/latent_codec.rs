@@ -551,6 +551,113 @@ impl TilingLaw {
         Ok(())
     }
 
+    /// Canonical R2 quality qualification for a spatial tile selection against this `TilingLaw`
+    /// (`MEM-4` / `DEC-8`).
+    ///
+    /// Returns [`Error::Unsupported`] on:
+    /// - codecs whose [`TilingQualityClass`] is `SinglePassOnly` or that do not support spatial R2 tiling,
+    /// - missing `tile_px` or `overlap_px`,
+    /// - values outside `published_edges` or `published_overlaps` (when non-empty),
+    /// - values failing [`Self::check_quality_bound`] (`min_tile_px..=max_tile_px`, `tile_step_px`, overlap floor).
+    pub fn qualify_r2_decode_tiling(
+        &self,
+        published_edges: &[u32],
+        published_overlaps: &[u32],
+        tile_px: Option<u32>,
+        overlap_px: Option<u32>,
+    ) -> Result<(u32, u32)> {
+        if !self.supports_decode_quality_bound() || !self.spatial.supported {
+            return Err(Error::Unsupported(format!(
+                "{}: codec does not support R2 spatial tiled decode (quality_class={}, spatial_supported={})",
+                self.codec_family,
+                self.spatial.quality_class.as_key(),
+                self.spatial.supported
+            )));
+        }
+        let tile_px = tile_px.ok_or_else(|| {
+            Error::Unsupported(format!(
+                "{}: R2 bounded decode requires a tile edge",
+                self.codec_family
+            ))
+        })?;
+        let overlap_px = overlap_px.ok_or_else(|| {
+            Error::Unsupported(format!(
+                "{}: R2 bounded decode requires a tile overlap",
+                self.codec_family
+            ))
+        })?;
+        if !published_edges.is_empty() && !published_edges.contains(&tile_px) {
+            return Err(Error::Unsupported(format!(
+                "{}: decode tile edge {tile_px} is outside published domain {published_edges:?}",
+                self.codec_family
+            )));
+        }
+        if !published_overlaps.is_empty() && !published_overlaps.contains(&overlap_px) {
+            return Err(Error::Unsupported(format!(
+                "{}: decode overlap {overlap_px} is outside published overlaps {published_overlaps:?}",
+                self.codec_family
+            )));
+        }
+        self.check_quality_bound(self.spatial.quality_class, tile_px, overlap_px)
+            .map_err(|err| Error::Unsupported(err.to_string()))?;
+        Ok((tile_px, overlap_px))
+    }
+
+    /// Select the largest quality-qualified R2 spatial tile edge from `candidate_edges` at
+    /// `overlap_px` where `fits(edge, overlap_px)` holds (`MEM-1` / `MEM-4`).
+    ///
+    /// Fails closed with [`Error::Unsupported`] when `SinglePassOnly`/spatial-unsupported,
+    /// when no candidates pass [`Self::check_quality_bound`], or when no qualified candidate fits.
+    pub fn select_equivalent_r2_tile_edge<F>(
+        &self,
+        candidate_edges: &[u32],
+        overlap_px: u32,
+        mut fits: F,
+    ) -> Result<u32>
+    where
+        F: FnMut(u32, u32) -> bool,
+    {
+        if !self.supports_decode_quality_bound() || !self.spatial.supported {
+            return Err(Error::Unsupported(format!(
+                "{}: cannot select R2 tile edge for non-tileable codec (quality_class={}, spatial_supported={})",
+                self.codec_family,
+                self.spatial.quality_class.as_key(),
+                self.spatial.supported
+            )));
+        }
+        let mut sorted = candidate_edges.to_vec();
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        sorted.dedup();
+        let mut qualified_count = 0usize;
+        let mut last_bound_err: Option<Error> = None;
+        for edge in sorted {
+            match self.check_quality_bound(self.spatial.quality_class, edge, overlap_px) {
+                Ok(()) => {
+                    qualified_count += 1;
+                    if fits(edge, overlap_px) {
+                        return Ok(edge);
+                    }
+                }
+                Err(err) => {
+                    last_bound_err = Some(err);
+                }
+            }
+        }
+        if qualified_count == 0 {
+            return Err(Error::Unsupported(match last_bound_err {
+                Some(err) => err.to_string(),
+                None => format!(
+                    "{}: no R2 tile candidates supplied at overlap {overlap_px}",
+                    self.codec_family
+                ),
+            }));
+        }
+        Err(Error::Unsupported(format!(
+            "{}: no quality-qualified R2 tile edge fits the active budget at overlap {overlap_px}",
+            self.codec_family
+        )))
+    }
+
     /// Plan one decode call from latent grid dimensions and an optional caller [`TilingConfig`].
     pub fn plan_decode(
         &self,
@@ -751,6 +858,30 @@ impl TilingLaw {
             },
         })
     }
+}
+
+/// Top-level helper forwarding to [`TilingLaw::qualify_r2_decode_tiling`].
+pub fn qualify_r2_decode_tiling(
+    law: &TilingLaw,
+    published_edges: &[u32],
+    published_overlaps: &[u32],
+    tile_px: Option<u32>,
+    overlap_px: Option<u32>,
+) -> Result<(u32, u32)> {
+    law.qualify_r2_decode_tiling(published_edges, published_overlaps, tile_px, overlap_px)
+}
+
+/// Top-level helper forwarding to [`TilingLaw::select_equivalent_r2_tile_edge`].
+pub fn select_equivalent_r2_tile_edge<F>(
+    law: &TilingLaw,
+    candidate_edges: &[u32],
+    overlap_px: u32,
+    fits: F,
+) -> Result<u32>
+where
+    F: FnMut(u32, u32) -> bool,
+{
+    law.select_equivalent_r2_tile_edge(candidate_edges, overlap_px, fits)
 }
 
 /// Pure planned decode geometry returned by [`TilingLaw::plan_decode`].
@@ -1860,5 +1991,47 @@ mod wan_qwen_tests {
                 5
             );
         }
+    }
+
+    #[test]
+    fn qualify_r2_decode_tiling_and_select_equivalent_r2_tile_edge_enforce_bounds() {
+        assert_eq!(
+            qualify_r2_decode_tiling(
+                &KL2D_16CH_TILING_LAW,
+                &[512, 384],
+                &[64],
+                Some(512),
+                Some(64)
+            )
+            .unwrap(),
+            (512, 64)
+        );
+        // Misaligned tile_step_px fails closed.
+        assert!(
+            qualify_r2_decode_tiling(&KL2D_FLUX2_TILING_LAW, &[], &[], Some(520), Some(64),)
+                .is_err()
+        );
+        // SinglePassOnly / non-spatial codecs fail closed.
+        assert!(
+            qualify_r2_decode_tiling(&AUDIO_CODEC_TILING_LAW, &[], &[], Some(256), Some(64),)
+                .is_err()
+        );
+        assert!(
+            qualify_r2_decode_tiling(&KL2D_FLUX3_TILING_LAW, &[], &[], Some(512), Some(64),)
+                .is_err()
+        );
+        // Selection picks largest quality-qualified candidate edge that fits budget.
+        let picked = select_equivalent_r2_tile_edge(
+            &WAN_VAE22_TILING_LAW,
+            &[192, 256, 384, 512, 513, 640],
+            64,
+            |edge, overlap| edge <= 448 && overlap == 64,
+        )
+        .unwrap();
+        assert_eq!(picked, 384);
+        assert!(
+            select_equivalent_r2_tile_edge(&WAN_VAE22_TILING_LAW, &[384], 8, |_, _| true).is_err()
+        );
+        assert!(select_equivalent_r2_tile_edge(&LTX_TILING_LAW, &[384], 32, |_, _| true).is_err());
     }
 }

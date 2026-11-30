@@ -2225,7 +2225,8 @@ mod tests {
                         token_width: Some(64),
                         supports_diffusion_decoder: false,
                         ..Default::default()
-                    },
+                    }
+                    .with_tiling_law(&gen_core::KL2D_16CH_TILING_LAW),
                     adapters: gen_core::AdapterSurface::lora_and_lokr(
                         gen_core::AdapterInstallPolicy::ForwardResidual,
                     ),

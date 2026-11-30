@@ -591,15 +591,14 @@ impl gen_core::MemoryRequestScope for KreaMemoryScope {
                 self.provider_id
             )));
         }
-        if SUPPORTED_DECODE_TILE_EDGES.contains(&tile_edge)
-            && SUPPORTED_DECODE_OVERLAPS.contains(&overlap)
-        {
-            Ok(())
-        } else {
-            Err(gen_core::Error::Unsupported(format!(
-                "krea_2_turbo: decode tiling is fixed at 512/128, got {tile_edge}/{overlap}"
-            )))
-        }
+        candle_gen::request_scope::validate_r2_decode_domain_with_overlaps(
+            &self.provider_id,
+            &gen_core::QWEN_IMAGE_TILING_LAW,
+            SUPPORTED_DECODE_TILE_EDGES,
+            SUPPORTED_DECODE_OVERLAPS,
+            Some(tile_edge),
+            Some(overlap),
+        )
     }
 
     fn configure_attention(&mut self, chunk_size: u32) -> gen_core::Result<()> {

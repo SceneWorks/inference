@@ -303,8 +303,9 @@ pub fn contract_for(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract>
 }
 
 fn validate_decode(edge: Option<u32>, overlap: Option<u32>) -> gen_core::Result<()> {
-    gen_core::validate_bounded_decode_params(
+    candle_gen::request_scope::validate_r2_decode_domain(
         IMAGE_MODEL_ID,
+        &gen_core::H3_IMAGE_TILING_LAW,
         &[IMAGE_DECODE_TILE_EDGE],
         IMAGE_DECODE_OVERLAP,
         edge,

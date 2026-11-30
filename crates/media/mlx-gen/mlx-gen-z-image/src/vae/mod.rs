@@ -17,7 +17,6 @@ pub mod up_sampler;
 
 pub use attention::VaeAttention;
 pub use decoder::{Decoder, Vae, VaeDecoderConfig};
-pub use down_encoder_block::DownEncoderBlock;
 pub use down_sampler::DownSampler;
 pub use encoder::{Encoder, EncoderRef, VaeEncoderConfig};
 pub use resnet_block::ResnetBlock2D;

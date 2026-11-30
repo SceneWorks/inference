@@ -863,8 +863,9 @@ fn validate_decode(
     edge: Option<u32>,
     overlap: Option<u32>,
 ) -> gen_core::Result<()> {
-    gen_core::validate_bounded_decode_params(
+    candle_gen::request_scope::validate_r2_decode_domain(
         provider_id,
+        &gen_core::QWEN_IMAGE_2_1_TILING_LAW,
         DECODE_TILE_EDGES,
         DECODE_OVERLAP,
         edge,

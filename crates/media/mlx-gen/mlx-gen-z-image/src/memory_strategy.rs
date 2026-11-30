@@ -952,6 +952,11 @@ fn decode_route_gate(
                 context.selection.parameters.decode_overlap,
             )
             .map_err(CoreError::Unsupported)?;
+        mlx_gen::request_scope::qualify_r2_context_with_tiling_law(
+            contract,
+            context,
+            &mlx_gen::gen_core::KL2D_16CH_TILING_LAW,
+        )?;
     }
     Ok(())
 }
@@ -1020,7 +1025,19 @@ fn begin_request_with_cleanup(
                 move |use_pid, tile_edge, overlap| {
                     routes
                         .validate(use_pid, Some(tile_edge), Some(overlap))
-                        .map_err(CoreError::Unsupported)
+                        .map_err(CoreError::Unsupported)?;
+                    let pid_edges = mlx_gen_pid::DecodeRoutes::pid_edges();
+                    mlx_gen::request_scope::qualify_r2_decode_routes_with_law(
+                        provider_id,
+                        &mlx_gen::gen_core::KL2D_16CH_TILING_LAW,
+                        use_pid,
+                        routes.native_edges(),
+                        DECODE_OVERLAP,
+                        &pid_edges,
+                        mlx_gen_pid::DecodeRoutes::pid_overlap(),
+                        tile_edge,
+                        overlap,
+                    )
                 },
             )?;
             config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
@@ -3348,5 +3365,78 @@ mod tests {
             .parameters
             .transformer_window_sizes
             .contains(&params.transformer_window_size.unwrap()));
+    }
+
+    #[test]
+    fn tiling_law_qualification_enforces_kl2d_16ch_and_pid_override_domains() {
+        let tmp = tempfile::tempdir().unwrap();
+        let contract = contract(&tmp);
+
+        let native_ctx = context_for(MemoryStrategy::BoundedDecode, false);
+        mlx_gen::request_scope::qualify_r2_context_with_tiling_law(
+            &contract,
+            &native_ctx,
+            &mlx_gen::gen_core::KL2D_16CH_TILING_LAW,
+        )
+        .unwrap();
+        let mut native_scope = begin_request(
+            crate::model::MODEL_ID,
+            &contract,
+            native_ctx.selection.tier,
+            &native_ctx,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(native_scope
+            .configure_decode(515, DECODE_OVERLAP, native_ctx.geometry)
+            .is_err());
+        native_scope
+            .configure_decode(DECODE_TILE_EDGE, DECODE_OVERLAP, native_ctx.geometry)
+            .unwrap();
+        native_scope.finish(MemoryRunOutcome::Complete).unwrap();
+
+        let pid_ctx = context_for(MemoryStrategy::BoundedDecode, true);
+        mlx_gen::request_scope::qualify_r2_context_with_tiling_law(
+            &contract,
+            &pid_ctx,
+            &mlx_gen::gen_core::KL2D_16CH_TILING_LAW,
+        )
+        .unwrap();
+        let mut pid_scope = begin_request(
+            crate::model::MODEL_ID,
+            &contract,
+            pid_ctx.selection.tier,
+            &pid_ctx,
+        )
+        .unwrap()
+        .unwrap();
+        let pid_edge = mlx_gen_pid::DecodeRoutes::pid_edges()[0];
+        let pid_overlap = mlx_gen_pid::DecodeRoutes::pid_overlap();
+        pid_scope
+            .configure_decode(pid_edge, pid_overlap, pid_ctx.geometry)
+            .unwrap();
+        assert!(pid_scope
+            .configure_decode(pid_edge, 64, pid_ctx.geometry)
+            .is_err());
+        pid_scope.finish(MemoryRunOutcome::Complete).unwrap();
+
+        // Out-of-law PiD overlap (64 < 256) and misaligned native edge (515) refuse at gate level.
+        let mut bad_pid = pid_ctx;
+        bad_pid.selection.parameters.decode_overlap = Some(64);
+        assert!(mlx_gen::request_scope::qualify_r2_context_with_tiling_law(
+            &contract,
+            &bad_pid,
+            &mlx_gen::gen_core::KL2D_16CH_TILING_LAW,
+        )
+        .is_err());
+
+        let mut bad_native = native_ctx;
+        bad_native.selection.parameters.decode_tile_edge = Some(515);
+        assert!(mlx_gen::request_scope::qualify_r2_context_with_tiling_law(
+            &contract,
+            &bad_native,
+            &mlx_gen::gen_core::KL2D_16CH_TILING_LAW,
+        )
+        .is_err());
     }
 }

@@ -117,20 +117,16 @@ pub fn selected_decode_cap(request: &GenerationRequest) -> gen_core::Result<Opti
             "Wan Attention/Transformer rungs are Missing".to_owned(),
         ));
     }
-    let edge = memory.decode_tile_edge.ok_or_else(|| {
-        gen_core::Error::Unsupported("Wan BoundedDecode requires a tile edge".to_owned())
-    })?;
-    let overlap = memory.decode_overlap.ok_or_else(|| {
-        gen_core::Error::Unsupported("Wan BoundedDecode requires an overlap".to_owned())
-    })?;
-    if !gen_core_memory_wan::DECODE_TILE_EDGES.contains(&edge)
-        || !gen_core_memory_wan::DECODE_OVERLAPS.contains(&overlap)
-    {
-        return Err(gen_core::Error::Unsupported(format!(
-            "Wan decode pair {edge}/{overlap} is outside the sealed domain"
-        )));
-    }
-    Ok(Some(edge))
+    let selected = candle_gen::request_scope::explicit_decode_tiling_with_law(
+        "wan_i2v",
+        &gen_core::WAN_VAE16_CAUSAL_TILING_LAW,
+        Some(memory),
+        gen_core_memory_wan::DECODE_TILE_EDGES,
+        gen_core_memory_wan::DECODE_OVERLAPS,
+        |_, _| Ok(()),
+    )
+    .map_err(|err| gen_core::Error::Unsupported(err.to_string()))?;
+    Ok(selected.and_then(|cfg| cfg.spatial.map(|sp| sp.tile_px as u32)))
 }
 
 pub fn safety_check(

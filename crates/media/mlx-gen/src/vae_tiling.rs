@@ -10,8 +10,7 @@
 //!
 //! It is **layout-agnostic** (the caller passes the `[t, h, w]` axis indices for NCTHW vs channels-last
 //! and a decode closure that reaches its own VAE's decoder), so every VAE that tiles a whole decode tail
-//! shares it: the Wan z16/z48 video VAEs (`mlx-gen-wan`, via a thin `vae_common` delegator preserving
-//! their call sites), the LTX video VAE (`mlx-gen-ltx`, via [`tiled_decode_with_hooks`] for its
+//! shares it: the Wan z16/z48 video VAEs (`mlx-gen-wan`, via shared [`crate::codecs::wan_causal3d`]), the LTX video VAE (`mlx-gen-ltx`, via [`tiled_decode_with_hooks`] for its
 //! per-tile cache release), the Qwen-Image still-image VAE (`mlx-gen-qwen-image`, the Krea 2
 //! pose-control decode sc-11747 bounds), and Sana's and Mage's image VAEs. Lifting it here removes the
 //! divergence hazard of a per-crate copy of this subtle slice/blend/place/accumulate loop (the Wan

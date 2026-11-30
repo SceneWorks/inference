@@ -23,18 +23,6 @@ pub const LATENT_CHANNELS: usize = 16;
 /// downsamplers).
 pub const SPATIAL_SCALE: u32 = 8;
 
-/// `sd3_vae_config().block_out_channels` — the decoder geometry [`VAE_DECODER`] bounds.
-#[cfg(test)]
-const VAE_BLOCK_OUT_CHANNELS: [usize; 4] = [128, 256, 512, 512];
-
-/// The SD3.5 `AutoEncoderKL` decoder geometry retained for launch-bound unit assertions while
-/// bounded R2 execution lives inside [`AutoEncoderKL`] (`AutoencoderKl2d`).
-#[cfg(test)]
-pub const VAE_DECODER: candle_gen::KlDecoderShape<'static> = candle_gen::KlDecoderShape {
-    latent_channels: LATENT_CHANNELS,
-    block_out_channels: &VAE_BLOCK_OUT_CHANNELS,
-};
-
 /// The VAE **encoder**'s dtype for the img2img / `Reference` path (sc-11784): f32.
 pub const ENC_DTYPE: DType = DType::F32;
 
@@ -293,14 +281,34 @@ mod tests {
     #[test]
     fn native_decode_is_bounded_at_2048_and_single_pass_at_1024() {
         let cfg = sd3_vae_config();
-        assert_eq!(
-            VAE_DECODER.block_out_channels,
-            cfg.block_out_channels.as_slice()
-        );
-        assert_eq!(VAE_DECODER.latent_channels, cfg.latent_channels);
+        assert_eq!(cfg.block_out_channels, vec![128, 256, 512, 512]);
+        assert_eq!(cfg.latent_channels, LATENT_CHANNELS);
+        let law = candle_gen::gen_core::KL2D_16CH_TILING_LAW;
+        assert!(law.supports_decode_quality_bound());
+        assert_eq!(law.spatial.spatial_scale, SPATIAL_SCALE as u16);
         let latent = |px: usize| px / SPATIAL_SCALE as usize;
-        assert!(VAE_DECODER.exceeds_launch_bounds(latent(2048), latent(2048)));
-        assert!(!VAE_DECODER.exceeds_launch_bounds(latent(1024), latent(1024)));
+        let tiled = law
+            .plan_decode(
+                1,
+                1,
+                latent(2048),
+                latent(2048),
+                Some(&TilingConfig::spatial_only(1024, 64)),
+                false,
+            )
+            .unwrap();
+        assert!(tiled.tiled);
+        let single_pass = law
+            .plan_decode(
+                1,
+                1,
+                latent(1024),
+                latent(1024),
+                Some(&TilingConfig::spatial_only(1024, 64)),
+                false,
+            )
+            .unwrap();
+        assert!(!single_pass.tiled);
     }
 
     #[test]

@@ -1239,7 +1239,7 @@ impl Pipeline {
                             .map(|decoder| decoder as &dyn LatentDecoder),
                         &latents,
                         &req.cancel,
-                        crate::denoise::decode_tiling(req.memory),
+                        crate::denoise::decode_tiling(req.memory)?,
                     )
                 };
                 if let Some(run) = run {
@@ -1298,7 +1298,7 @@ impl Pipeline {
                         decoder.as_ref().map(|d| d as &dyn LatentDecoder),
                         latent,
                         &req.cancel,
-                        crate::denoise::decode_tiling(req.memory),
+                        crate::denoise::decode_tiling(req.memory)?,
                     )
                 };
                 if let Some(run) = run {
@@ -2286,7 +2286,7 @@ mod tests {
                 None,
                 &latents,
                 &cancel,
-                Some(crate::memory_strategy::decode_tiling_config(None)),
+                Some(crate::memory_strategy::decode_tiling_config(None).unwrap()),
             )
             .unwrap();
         assert!(tiled.pixels.iter().all(|pixel| *pixel == 255));
@@ -2575,7 +2575,7 @@ mod tests {
     /// decode — the guarantee that 512² output is unchanged by sc-4987.
     #[test]
     fn no_tiling_below_threshold() {
-        let cfg = crate::memory_strategy::decode_tiling_config(None);
+        let cfg = crate::memory_strategy::decode_tiling_config(None).unwrap();
         // 64² latent = 512² output: not > the 64-latent tile, so tiling must NOT fire.
         assert!(!cfg.needs_tiling(SDXL_VAE_TILING, 1, 64, 64));
         // 128² latent = 1024² output: must fire.
@@ -2592,7 +2592,7 @@ mod tests {
     /// latents. A real-VAE decode-parity check runs on the GPU conformance lane (no CPU VAE fixture).
     #[test]
     fn tiled_decode_gate_is_shared_and_size_driven() {
-        let cfg = crate::memory_strategy::decode_tiling_config(None);
+        let cfg = crate::memory_strategy::decode_tiling_config(None).unwrap();
         // The decision both trait-seam callers make is `enabled && needs_tiling`.
         // With the flag off, no latent tiles (registered + bespoke both decode monolithically).
         let gate =

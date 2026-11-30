@@ -1109,13 +1109,14 @@ pub(crate) fn request_scope(
                     "{provider_id}: PiD uses an alternate decoder whose explicit tile plan is not yet wired"
                 )));
             }
-            if tile_edge == DECODE_TILE_EDGE && overlap == DECODE_OVERLAP {
-                Ok(())
-            } else {
-                Err(gen_core::Error::Unsupported(format!(
-                    "{provider_id}: native decode tiling is fixed at {DECODE_TILE_EDGE}/{DECODE_OVERLAP}, got {tile_edge}/{overlap}"
-                )))
-            }
+            candle_gen::request_scope::validate_r2_decode_domain(
+                provider_id,
+                &gen_core::KL2D_16CH_TILING_LAW,
+                &[DECODE_TILE_EDGE],
+                DECODE_OVERLAP,
+                Some(tile_edge),
+                Some(overlap),
+            )
         },
     )?;
     config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);

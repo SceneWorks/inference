@@ -1998,13 +1998,19 @@ fn request_scope(
         context.use_pid,
         Ideogram4DitConfig::v4().num_layers,
         move |use_pid, edge, overlap| {
-            if !use_pid && edge == DECODE_TILE_EDGE && overlap == DECODE_OVERLAP {
-                Ok(())
-            } else {
-                Err(gen_core::Error::Unsupported(format!(
+            if use_pid {
+                return Err(gen_core::Error::Unsupported(format!(
                     "{provider_id}: native bounded decode requires {DECODE_TILE_EDGE}/{DECODE_OVERLAP} and is unavailable for PiD"
-                )))
+                )));
             }
+            candle_gen::request_scope::validate_r2_decode_domain(
+                provider_id,
+                &gen_core::KL2D_FLUX2_TILING_LAW,
+                &[DECODE_TILE_EDGE],
+                DECODE_OVERLAP,
+                Some(edge),
+                Some(overlap),
+            )
         },
     )?;
     if contract.engages(context.selection.strategy, MemoryStrategy::BoundedAttention) {
