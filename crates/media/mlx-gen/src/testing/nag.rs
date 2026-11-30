@@ -1,4 +1,4 @@
-//! Shared proof inputs and artifacts used by the two Metal model validation cases.
+//! Shared proof inputs and artifacts used by the Metal model validation cases.
 use crate::gen_core::{GenerationMemory, Generator, NagConfig, TransformerComponent};
 use crate::{
     AdapterKind, AdapterSpec, GenerationOutput, GenerationRequest, LoadShape, LoadSpec,
@@ -48,6 +48,15 @@ pub fn model_spec(root: PathBuf, adapter: &Path, q_path: &str, width: i32) -> Lo
 /// The negative text spans multiple caption blocks. 528x528 gives 1089 real patch tokens on Z:
 /// its main attention also sees 31 learned image pad rows under unequal caption offsets.
 pub fn steering(generator: &dyn Generator, out: &Path) {
+    steering_with_negative(
+        generator,
+        out,
+        "A bright blue studio backdrop fills the photograph, a deep cobalt blue wall and blue table, rich saturated azure and navy hues covering the entire background behind the subject, blue reflected light on the tabletop, every corner of the studio background painted an intense blue color.",
+    );
+}
+
+/// Render the fixed-seed off, default and custom arms for an explicit negative prompt.
+pub fn steering_with_negative(generator: &dyn Generator, out: &Path, negative_prompt: &str) {
     let mut req = GenerationRequest {
         prompt: "Studio photograph of a single red apple on a vivid blue background.".into(),
         width: 528,
@@ -66,7 +75,10 @@ pub fn steering(generator: &dyn Generator, out: &Path) {
         }),
         ..Default::default()
     };
-    let negative=NagConfig{negative_prompt:"A bright blue studio backdrop fills the photograph, a deep cobalt blue wall and blue table, rich saturated azure and navy hues covering the entire background behind the subject, blue reflected light on the tabletop, every corner of the studio background painted an intense blue color.".into(), ..Default::default()};
+    let negative = NagConfig {
+        negative_prompt: negative_prompt.into(),
+        ..Default::default()
+    };
     let custom = NagConfig {
         phi: 7.0,
         tau: 3.0,

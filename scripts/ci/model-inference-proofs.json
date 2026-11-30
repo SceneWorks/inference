@@ -305398,5 +305398,122 @@
         }
       ]
     }
+  },
+  {
+    "package": "mlx-gen-krea",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "nag_dry_apple::krea_nag_dry_apple",
+    "source": "crates/media/mlx-gen/mlx-gen-krea/tests/nag_dry_apple.rs",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "fixture_identity": "SceneWorks/krea-2-turbo-mlx@d009674080cc1bccf2b629d834c34bf5eccdb723/q4, deterministic rank-one main block query adapter and fixed seed 1234",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-krea/tests/nag_dry_apple.rs::nag_dry_apple::krea_nag_dry_apple plus crates/media/mlx-gen/src/testing/nag.rs",
+    "required_environment": [
+      "KREA_TURBO_DIR"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "KREA_TURBO_DIR",
+        "pin": "SceneWorks/krea-2-turbo-mlx@d009674080cc1bccf2b629d834c34bf5eccdb723/q4"
+      }
+    ],
+    "device_witness": "Actual selected MLX execution stream readback after all completed renders.",
+    "output_contract": "Three matched 528x528 eight-step CFG-off Q4 staged/window-one renders for visual inspection of surface wetness with guidance off, default and custom. Retain images, full native receipts, per-step progress, peak active bytes, latency, exact BODY and selected stream DEVICE.",
+    "output_artifacts": [
+      "off.png",
+      "default.png",
+      "custom.png",
+      "metrics.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "requirements": [
+        {
+          "minimum_collections": 3,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "krea-all-directory-model-components"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-krea/src/config.rs::from_snapshot::std::fs::read_to_string@4411"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-transformer-config"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-krea/src/config.rs::from_snapshot::std::fs::read_to_string@4898"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-optional-pipeline-manifest",
+          "when": "external-present"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::ValidatedEncoderSource::read_unchanged"
+          ],
+          "required_grade": "validated-content",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-finalized-retained-text-source"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::ValidatedTokenizerSource::read_unchanged"
+          ],
+          "required_grade": "validated-content",
+          "role": "tokenizer",
+          "scope": "case",
+          "slot": "krea-finalized-retained-tokenizer"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/src/quant.rs::packed_quant_bits_at::std::fs::read@3186"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-optional-packed-tier-config-probe",
+          "when": "external-present"
+        }
+      ],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/tests/nag_dry_apple.rs::nag_dry_apple::krea_nag_dry_apple@cfe5b0dc37f284f1e4d4b5260cf5269f99531ec2a67adf2d8fef7c926d34dfcb"
+    }
   }
 ]
