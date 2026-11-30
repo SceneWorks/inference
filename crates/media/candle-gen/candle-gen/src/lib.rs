@@ -192,6 +192,8 @@ pub mod ggml_tier;
 pub mod quant;
 pub mod qwen3_vl;
 pub mod text_encoder;
+// Shared L2 text & vision encoder towers (SW-7004): T5/UMT5, CLIP text, and CLIP/OpenCLIP vision.
+pub mod towers;
 
 // Shared per-step latent preview machinery (epic 16948 / sc-16949) — the candle twin of
 // `mlx_gen::preview`. Numbers schedule positions (deduping the repeat a multi-eval solver produces),

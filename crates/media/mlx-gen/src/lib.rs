@@ -132,6 +132,8 @@ pub mod scheduler;
 pub mod text_sample;
 // The Qwen3-style text-encoder decoder block (sc-27326), shared by the decoder-LM text encoders.
 pub mod text_decoder;
+// Shared L2 text & vision encoder towers (SW-7004): T5/UMT5, CLIP text, and CLIP/OpenCLIP vision.
+pub mod towers;
 // Shared test-only comparison helpers (sc-27323); opt-in via the `test-support` feature.
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
