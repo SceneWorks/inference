@@ -1683,6 +1683,7 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
                 pixel_stride: Some(SIZE_MULTIPLE),
                 token_width: Some(64),
                 supports_diffusion_decoder: false,
+                ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface {
                 components: vec!["pid_decoder"],

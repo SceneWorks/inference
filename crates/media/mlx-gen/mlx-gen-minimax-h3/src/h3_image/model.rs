@@ -153,6 +153,7 @@ pub fn route() -> RouteRecord {
                 pixel_stride: Some(VAE_SPATIAL_RATIO * 2),
                 token_width: None,
                 supports_diffusion_decoder: false,
+                ..Default::default()
             },
             adapters: AdapterSurface::lora_and_lokr(AdapterInstallPolicy::ForwardResidual),
             residency: ResidencySurface {

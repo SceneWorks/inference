@@ -165,6 +165,8 @@ fn sample_flux_route() -> RouteRecord {
                 pixel_stride: Some(16),
                 token_width: Some(64),
                 supports_diffusion_decoder: false,
+                tiling_law: Some(&crate::latent_codec::KL2D_16CH_TILING_LAW),
+                normalization: None,
             },
             upsamplers: UpsamplerSurface {
                 components: vec!["pid_decoder"],

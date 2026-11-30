@@ -287,6 +287,7 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
                 pixel_stride: Some(VAE_SCALE_FACTOR),
                 token_width: Some(TransformerConfig::production().in_channels as u32),
                 supports_diffusion_decoder: false,
+                ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface::default(),
             adapters: gen_core::AdapterSurface::lora_and_lokr(

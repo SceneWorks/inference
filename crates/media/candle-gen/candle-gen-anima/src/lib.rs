@@ -157,6 +157,7 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
                 pixel_stride: Some(RES_MULTIPLE),
                 token_width: Some(64),
                 supports_diffusion_decoder: false,
+                ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface::default(),
             // LoRA/LoKr injection is wired (the candle counterpart of MLX sc-10521): every trained

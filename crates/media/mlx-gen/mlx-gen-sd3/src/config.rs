@@ -255,7 +255,8 @@ impl Sd3Variant {
                     output_latent_space: Some(&mlx_gen::gen_core::SD3_LATENT_SPACE),
                     pixel_stride: Some(crate::SIZE_MULTIPLE),
                     token_width: Some(64),
-                    supports_diffusion_decoder: false,
+                    tiling_law: Some(&mlx_gen::gen_core::KL2D_16CH_TILING_LAW),
+                    ..Default::default()
                 },
                 upsamplers: mlx_gen::gen_core::UpsamplerSurface::default(),
                 adapters: mlx_gen::gen_core::AdapterSurface::lora_and_lokr(

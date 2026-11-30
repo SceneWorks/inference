@@ -1599,6 +1599,7 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
                 pixel_stride: Some(SIZE_MULTIPLE),
                 token_width: Some(64),
                 supports_diffusion_decoder: false,
+                ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface::default(),
             adapters: gen_core::AdapterSurface::lora_and_lokr(

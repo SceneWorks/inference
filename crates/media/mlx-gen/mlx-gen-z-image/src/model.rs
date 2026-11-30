@@ -112,7 +112,8 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
                 output_latent_space: Some(&mlx_gen::gen_core::FLUX1_LATENT_SPACE),
                 pixel_stride: Some(SIZE_MULTIPLE),
                 token_width: Some(16),
-                supports_diffusion_decoder: false,
+                tiling_law: Some(&mlx_gen::gen_core::KL2D_16CH_TILING_LAW),
+                ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface {
                 components: vec!["pid_decoder"],

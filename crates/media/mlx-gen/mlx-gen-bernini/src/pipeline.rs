@@ -137,6 +137,7 @@ pub fn route_renderer() -> RouteRecord {
                 pixel_stride: None,
                 token_width: None,
                 supports_diffusion_decoder: false,
+                ..Default::default()
             },
             adapters: AdapterSurface::unsupported(),
             residency: ResidencySurface {

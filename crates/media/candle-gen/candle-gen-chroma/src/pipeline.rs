@@ -700,7 +700,11 @@ impl Pipeline {
             None => {
                 let decoded = vae
                     .ok_or_else(|| CandleError::Msg("chroma: native decode lacks VAE".into()))?
-                    .decode(&latents)?;
+                    .decode_tiled(
+                        &latents,
+                        &candle_gen::gen_core::tiling::TilingConfig::spatial_only(1024, 0),
+                        None,
+                    )?;
                 candle_gen::execution::component_runtime(
                     "chroma/vae",
                     decoded.device(),

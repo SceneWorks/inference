@@ -65,13 +65,13 @@ use candle_gen_pid::{PidDecoder, PidEngine};
 /// 16-ch VAE, so it aliases the `flux` latent space — resolved via the `zimage-turbo` tag (which the
 /// PiD registry maps onto the shared `flux` student; no dedicated zimage checkpoint exists).
 const PID_BACKBONE: &str = "zimage-turbo";
+use crate::common::{AutoEncoderKL, VaeConfig, VaeEncoder};
 use candle_transformers::models::z_image::preprocess::prepare_inputs;
 use candle_transformers::models::z_image::scheduler::{
     calculate_shift, FlowMatchEulerDiscreteScheduler, SchedulerConfig, BASE_IMAGE_SEQ_LEN,
     BASE_SHIFT, MAX_IMAGE_SEQ_LEN, MAX_SHIFT,
 };
 use candle_transformers::models::z_image::transformer::Config as DitConfig;
-use candle_transformers::models::z_image::vae::{AutoEncoderKL, Encoder as VaeEncoder, VaeConfig};
 
 use gen_core_tokenizer::TextTokenizer;
 
@@ -692,18 +692,12 @@ impl Pipeline {
                 self.dtype,
                 &self.device,
             )?;
-            return Ok(AutoEncoderKL::new(&VaeConfig::z_image(), vb)?);
+            return AutoEncoderKL::new(&VaeConfig::z_image(), vb);
         }
         if self.component_is_packed("vae")? {
-            Ok(AutoEncoderKL::new(
-                &VaeConfig::z_image(),
-                self.vae_vb_dequantized(self.dtype)?,
-            )?)
+            AutoEncoderKL::new(&VaeConfig::z_image(), self.vae_vb_dequantized(self.dtype)?)
         } else {
-            Ok(AutoEncoderKL::new(
-                &VaeConfig::z_image(),
-                self.component_vb("vae")?,
-            )?)
+            AutoEncoderKL::new(&VaeConfig::z_image(), self.component_vb("vae")?)
         }
     }
 
@@ -719,7 +713,7 @@ impl Pipeline {
                 DType::F32,
                 &Device::Cpu,
             )?;
-            return Ok(AutoEncoderKL::new(&VaeConfig::z_image(), vb)?);
+            return AutoEncoderKL::new(&VaeConfig::z_image(), vb);
         }
         let device = Device::Cpu;
         let vb = if self.component_is_packed("vae")? {
@@ -727,7 +721,7 @@ impl Pipeline {
         } else {
             self.component_vb_on("vae", DType::F32, &device)?
         };
-        Ok(AutoEncoderKL::new(&VaeConfig::z_image(), vb)?)
+        AutoEncoderKL::new(&VaeConfig::z_image(), vb)
     }
 
     pub(crate) fn decode_cpu(
@@ -1028,7 +1022,7 @@ impl Pipeline {
             let files = self.component_files("vae")?;
             candle_gen::mmap_var_builder(&files, ENC_DTYPE, &self.device)?
         };
-        Ok(VaeEncoder::new(&VaeConfig::z_image(), vb.pp("encoder"))?)
+        VaeEncoder::new(&VaeConfig::z_image(), vb.pp("encoder"))
     }
 
     /// VAE-encode `source` (LANCZOS-resized to the render size, normalized to `[-1, 1]` NCHW) to the

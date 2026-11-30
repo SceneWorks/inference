@@ -424,7 +424,7 @@ impl TilingConfig {
 
 /// One tile along one axis: latent `[start, end)`, the output `[out_start, out_stop)` it maps to,
 /// and the 1-D blend `mask` (length `out_stop − out_start`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AxisTile {
     pub start: i32,
     pub end: i32,
@@ -581,6 +581,7 @@ fn temporal_tiles(
 }
 
 /// The full tiling plan for a latent `[_, _, f, h, w]`: per-axis tile lists + the output dims.
+#[derive(Clone, Debug, PartialEq)]
 pub struct TilePlan {
     pub t: Vec<AxisTile>,
     pub h: Vec<AxisTile>,

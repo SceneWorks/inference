@@ -2224,6 +2224,7 @@ mod tests {
                         pixel_stride: Some(16),
                         token_width: Some(64),
                         supports_diffusion_decoder: false,
+                        ..Default::default()
                     },
                     adapters: gen_core::AdapterSurface::lora_and_lokr(
                         gen_core::AdapterInstallPolicy::ForwardResidual,

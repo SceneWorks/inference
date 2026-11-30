@@ -38,6 +38,11 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::common::{
+    self, AutoEncoderKL, ResizePolicy, VaeConfig, VaeEncoder, ENC_DTYPE, PATCH_SIZE, SPATIAL_SCALE,
+};
+use crate::dit::{ZImageTransformer2DModel, ZImageTransformerBlock};
+use crate::pipeline::{Pipeline, TextEnc};
 use candle_gen::block_window::BlockPlan;
 use candle_gen::candle_core::{DType, Device, Tensor};
 use candle_gen::candle_nn::{self as nn, Linear, Module, VarBuilder};
@@ -58,12 +63,6 @@ use candle_transformers::models::z_image::scheduler::{
 use candle_transformers::models::z_image::transformer::{
     create_coordinate_grid, patchify, unpatchify, Config as DitConfig,
 };
-use candle_transformers::models::z_image::vae::{AutoEncoderKL, Encoder as VaeEncoder, VaeConfig};
-
-// Shared Z-Image plumbing (loader/decode/preprocess/tokenizer/seed) — one home (sc-9002 / F-022).
-use crate::common::{self, ResizePolicy, ENC_DTYPE, PATCH_SIZE, SPATIAL_SCALE};
-use crate::dit::{ZImageTransformer2DModel, ZImageTransformerBlock};
-use crate::pipeline::{Pipeline, TextEnc};
 
 /// The control transformer + context run bf16 (Z-Image native, candle txt2img dtype); the VAE encoder
 /// runs f32 (the encode path's dtype) and its output is cast to bf16 for the control context.

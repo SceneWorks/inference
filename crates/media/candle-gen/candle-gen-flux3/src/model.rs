@@ -140,6 +140,8 @@ pub(crate) fn route_distilled_for_target(cuda_target: bool) -> gen_core::RouteRe
                 // no shared decoder consumes it, so nothing is advertised and every decoder swap
                 // fails closed.
                 output_latent_space: None,
+                normalization: Some(gen_core::FLUX3_BATCHNORM_NORMALIZATION),
+                tiling_law: Some(&gen_core::KL2D_FLUX3_TILING_LAW),
                 pixel_stride: Some(SIZE_MULTIPLE),
                 token_width: None,
                 supports_diffusion_decoder: false,

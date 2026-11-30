@@ -1,15 +1,42 @@
-//! VAE `UpDecoderBlock`: a run of resnet blocks then an optional nearest-2× upsampler.
-//! NCHW I/O.
+//! VAE `UpDecoderBlock` — thin NCHW adapter over shared [`mlx_gen::codecs::Kl2dStage`].
 
 use mlx_rs::Array;
 
-use super::{ResnetBlock2D, UpSampler};
+use mlx_gen::codecs::kl2d::{
+    nchw_to_nhwc_tensor, nhwc_to_nchw_tensor, Kl2dConfig, Kl2dKeyDialect, Kl2dStage,
+};
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Result};
 
+use super::hooks::ZImageKl2dHooks;
+use super::resnet_block::ResnetBlockRef;
+use super::up_sampler::UpSamplerRef;
+
+/// Borrowed view over a decoder `Kl2dStage` stored inside `AutoencoderKl2d`.
+#[derive(Clone, Copy)]
+pub struct UpDecoderBlockRef<'a> {
+    inner: &'a Kl2dStage,
+}
+
+impl<'a> UpDecoderBlockRef<'a> {
+    pub(crate) fn new(inner: &'a Kl2dStage) -> Self {
+        Self { inner }
+    }
+
+    pub(crate) fn parts(&self) -> (Vec<ResnetBlockRef<'a>>, Option<UpSamplerRef<'a>>) {
+        (
+            self.inner.resnets.iter().map(ResnetBlockRef::new).collect(),
+            self.inner.upsample.as_ref().map(UpSamplerRef),
+        )
+    }
+
+    pub fn upsamples(&self) -> bool {
+        self.inner.upsamples()
+    }
+}
+
 pub struct UpDecoderBlock {
-    resnets: Vec<ResnetBlock2D>,
-    upsampler: Option<UpSampler>,
+    inner: Kl2dStage,
 }
 
 impl UpDecoderBlock {
@@ -19,55 +46,43 @@ impl UpDecoderBlock {
         num_layers: usize,
         add_upsample: bool,
     ) -> Result<Self> {
-        let resnets = (0..num_layers)
-            .map(|i| ResnetBlock2D::from_weights(w, &format!("{prefix}.resnets.{i}")))
-            .collect::<Result<Vec<_>>>()?;
-        let upsampler = if add_upsample {
-            Some(UpSampler::from_weights(
-                w,
-                &format!("{prefix}.upsamplers.0"),
-            )?)
-        } else {
-            None
-        };
-        Ok(Self { resnets, upsampler })
+        let cfg = Kl2dConfig::z_image().with_key_dialect(Kl2dKeyDialect::DiffusersPreTransposed {
+            decoder_prefix: String::new(),
+            encoder_prefix: String::new(),
+        });
+        Ok(Self {
+            inner: Kl2dStage::from_weights(w, prefix, num_layers, false, add_upsample, &cfg)?,
+        })
     }
 
-    /// iOS: each resnet and the upsample is one bounded quantum (pass-throughs off device).
-    pub fn forward(&self, x: &Array) -> Result<Array> {
-        let mut h = x.clone();
-        for resnet in &self.resnets {
-            h = resnet.forward_quantum(&h)?;
-        }
-        if let Some(up) = &self.upsampler {
-            h = up.forward_quantum(&h)?;
-        }
-        Ok(h)
+    pub fn forward(&self, x_nchw: &Array) -> Result<Array> {
+        let x = nchw_to_nhwc_tensor(x_nchw)?;
+        let h = self
+            .inner
+            .forward_up(&x, false, &ZImageKl2dHooks::default())?;
+        nhwc_to_nchw_tensor(&h)
     }
 
     pub fn forward_tiled(
         &self,
-        x: &Array,
+        x_nchw: &Array,
         tile_edge: i32,
         upsampled_tile_edge: i32,
         cancel: Option<&CancelFlag>,
     ) -> Result<Array> {
-        let mut h = x.clone();
-        for resnet in &self.resnets {
-            h = resnet.forward_tiled(&h, tile_edge, cancel)?;
-        }
-        if let Some(up) = &self.upsampler {
-            h = up.forward_tiled(&h, upsampled_tile_edge, cancel)?;
-        }
-        Ok(h)
-    }
-
-    /// The block's resnets and upsampler (the iOS pricing walks them).
-    pub(crate) fn parts(&self) -> (&[ResnetBlock2D], Option<&UpSampler>) {
-        (&self.resnets, self.upsampler.as_ref())
+        let x = nchw_to_nhwc_tensor(x_nchw)?;
+        let h = self.inner.forward_up_tiled(
+            &x,
+            tile_edge,
+            upsampled_tile_edge,
+            false,
+            cancel,
+            &ZImageKl2dHooks::default(),
+        )?;
+        nhwc_to_nchw_tensor(&h)
     }
 
     pub fn upsamples(&self) -> bool {
-        self.upsampler.is_some()
+        self.inner.upsamples()
     }
 }

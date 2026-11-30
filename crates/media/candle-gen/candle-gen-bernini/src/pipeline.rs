@@ -122,6 +122,7 @@ pub(crate) fn route_renderer() -> gen_core::RouteRecord {
                 pixel_stride: Some(16),
                 token_width: None,
                 supports_diffusion_decoder: false,
+                ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface::default(),
             // User LoRA/LoKr stacks apply to both dense bf16 and packed q4/q8 renderer tiers.

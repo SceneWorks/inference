@@ -91,6 +91,7 @@ fn route_for(
                 pixel_stride: Some(VAE_SCALE),
                 token_width: None,
                 supports_diffusion_decoder: false,
+                ..Default::default()
             },
             upsamplers: mlx_gen::gen_core::UpsamplerSurface::default(),
             adapters: mlx_gen::gen_core::AdapterSurface::unsupported(),

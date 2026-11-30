@@ -107,6 +107,7 @@ pub(crate) fn route_svd() -> gen_core::RouteRecord {
                 pixel_stride: Some(SIZE_ALIGN),
                 token_width: None,
                 supports_diffusion_decoder: false,
+                ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface::default(),
             adapters: gen_core::AdapterSurface::unsupported(),

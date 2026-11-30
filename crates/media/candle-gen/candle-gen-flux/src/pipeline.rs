@@ -782,7 +782,13 @@ impl Pipeline {
                 )?;
                 pid.decode(&latents)?
             }
-            None => vae.decode(&latents)?.to_dtype(DType::F32)?, // (1, 3, H, W) in [-1, 1]
+            None => vae
+                .decode_tiled(
+                    &latents,
+                    &candle_gen::gen_core::tiling::TilingConfig::spatial_only(1024, 0),
+                    None,
+                )?
+                .to_dtype(DType::F32)?, // (1, 3, H, W) in [-1, 1]
         };
         to_image(&decoded)
     }
@@ -1520,7 +1526,13 @@ pub fn decode_latents(
             )?;
             pid.decode(&latents)?
         }
-        None => vae.decode(&latents)?.to_dtype(DType::F32)?, // (1, 3, H, W) in [-1, 1]
+        None => vae
+            .decode_tiled(
+                &latents,
+                &candle_gen::gen_core::tiling::TilingConfig::spatial_only(1024, 0),
+                None,
+            )?
+            .to_dtype(DType::F32)?, // (1, 3, H, W) in [-1, 1]
     };
     to_image(&decoded)
 }
