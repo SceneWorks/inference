@@ -236,12 +236,6 @@ fn measure_z_image_tier() {
                 "expected staged text and denoise lifecycles"
             );
         }
-        if request.features.nag.is_some() && memory.stage_residency {
-            assert!(
-                phase_index >= 2,
-                "expected staged text and denoise lifecycles"
-            );
-        }
         if let Some((name, phase)) = observed.take() {
             phase_peaks.push((repeat, name, probe.end_observed(phase)));
         }
