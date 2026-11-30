@@ -316,6 +316,10 @@ impl SequentialStack {
         self.window_size
     }
 
+    pub(crate) fn set_quant(&mut self, quant: Option<QuantSpec>) {
+        self.quant = quant;
+    }
+
     pub(crate) fn observation(&self) -> &Arc<StreamObservation> {
         &self.observation
     }
