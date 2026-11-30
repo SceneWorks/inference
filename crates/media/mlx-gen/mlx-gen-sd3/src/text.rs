@@ -36,8 +36,8 @@
 use mlx_rs::ops::concatenate_axis;
 use mlx_rs::Array;
 
+use mlx_gen::towers::t5::T5TextEncoder;
 use mlx_gen::Result;
-use mlx_gen_flux::T5TextEncoder;
 use mlx_gen_sdxl::{ClipTextConfig, ClipTextEncoder};
 
 /// SD3's per-encoder padded CLIP sequence length (`tokenizer.model_max_length` = 77).

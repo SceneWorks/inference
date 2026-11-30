@@ -15,9 +15,9 @@ use std::path::Path;
 use gen_core_checkpoint::supra2::{
     Supra2Config, Supra2Tokenizer, PROMPT_TRUNCATED_WARNING, VAE_SCALE,
 };
+use mlx_gen::towers::t5::{T5Geometry, T5TextEncoder};
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, GenerationOutput, GenerationRequest, Generator, Progress};
-use mlx_gen_flux::text_encoder::{T5Geometry, T5TextEncoder};
 use mlx_gen_sdxl::config::VaeConfig;
 use mlx_gen_sdxl::vae::Autoencoder;
 use mlx_gen_supra2::{Supra2Image, SupraDit};

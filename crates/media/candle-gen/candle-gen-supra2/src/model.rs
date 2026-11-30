@@ -5,7 +5,6 @@
 //! both read [`gen_core_checkpoint::supra2`].
 
 use std::path::Path;
-use std::sync::Mutex;
 
 use candle_gen::candle_core::{DType, Device, Tensor};
 use candle_gen::gen_core::{
@@ -14,10 +13,10 @@ use candle_gen::gen_core::{
     MemorySafetyDecision, Modality, ModelDescriptor, OffloadPolicy, PerComponentBytes, Precision,
     Progress, SizeFloor, WeightsSource,
 };
+use candle_gen::towers::t5::{T5Encoder, T5HfSpec, T5Storage};
 use candle_gen::{CandleError as Error, Result};
 use candle_gen_sdxl::vae_decoder::SdxlVaeDecoder;
 use candle_transformers::models::stable_diffusion::vae::AutoEncoderKLConfig;
-use candle_transformers::models::t5::{Config as T5Config, T5EncoderModel};
 use gen_core_checkpoint::{
     supra2 as s2,
     supra2::{
@@ -154,12 +153,12 @@ pub fn load_vae(sources: &Supra2Sources, device: &Device) -> Result<SdxlVaeDecod
     )
 }
 
-/// Load the Flan-T5-Base encoder (12 blocks × 12 heads, f32) — candle's T5 v1.1 encoder, which reads
+/// Load the Flan-T5-Base encoder (12 blocks × 12 heads, f32) — shared L2 T5 encoder, which reads
 /// `shared.*` + `encoder.*` and never touches the decoder half of the checkpoint.
-pub fn load_text_encoder(sources: &Supra2Sources, device: &Device) -> Result<T5EncoderModel> {
+pub fn load_text_encoder(sources: &Supra2Sources, device: &Device) -> Result<T5Encoder> {
     let cfg_path = sources.text_encoder.join("config.json");
-    let cfg: T5Config =
-        serde_json::from_slice(&std::fs::read(&cfg_path).map_err(|e| {
+    let spec =
+        T5HfSpec::from_hf_slice(&std::fs::read(&cfg_path).map_err(|e| {
             Error::Unsupported(format!("supra2: read {}: {e}", cfg_path.display()))
         })?)
         .map_err(|e| Error::Unsupported(format!("supra2: invalid {}: {e}", cfg_path.display())))?;
@@ -181,7 +180,7 @@ pub fn load_text_encoder(sources: &Supra2Sources, device: &Device) -> Result<T5E
         |_compiled, v| Ok(v),
         |v, receipt| Ok((receipt, v)),
     )?;
-    Ok(T5EncoderModel::load(vb, &cfg)?)
+    Ok(T5Encoder::new_from_hf_spec(&spec, vb, T5Storage::Dense)?)
 }
 
 /// Load the converted denoiser, verifying the exact tensor inventory.
@@ -234,7 +233,7 @@ fn check(cancel: &CancelFlag) -> Result<()> {
 /// their weight is exactly zero (`tests/` asserts that invariance and holds the real rows to the
 /// torch reference).
 pub fn encode_tokens(
-    t5: &mut T5EncoderModel,
+    t5: &T5Encoder,
     tokens: &Supra2Tokens,
     ctx_dim: usize,
     device: &Device,
@@ -248,7 +247,7 @@ pub fn encode_tokens(
     }
     let ids: Vec<u32> = tokens.ids[..real].iter().map(|&i| i as u32).collect();
     let ids = Tensor::from_vec(ids, (1, real), device)?;
-    let hidden = t5.forward(&ids)?.to_dtype(DType::F32)?;
+    let hidden = t5.forward_in_load_dtype(&ids, None)?.to_dtype(DType::F32)?;
     if hidden.dims() != [1, real, ctx_dim] {
         return Err(Error::Msg(format!(
             "supra2: text encoder produced {:?}, expected [1, {real}, {ctx_dim}]",
@@ -269,8 +268,7 @@ pub struct Supra2Image {
     config: Supra2Config,
     device: Device,
     tokenizer: Supra2Tokenizer,
-    /// `T5EncoderModel::forward` takes `&mut self`; generation is serialized through this lock.
-    text_encoder: Mutex<T5EncoderModel>,
+    text_encoder: T5Encoder,
     dit: SupraDit,
     vae: SdxlVaeDecoder,
     stored_unconditional: Option<TextConditioning>,
@@ -323,7 +321,7 @@ impl Supra2Image {
             config: sources.bundle.manifest.config,
             device,
             tokenizer,
-            text_encoder: Mutex::new(text_encoder),
+            text_encoder,
             dit,
             vae,
             stored_unconditional,
@@ -341,7 +339,7 @@ impl Supra2Image {
         config: Supra2Config,
         device: Device,
         tokenizer: Supra2Tokenizer,
-        text_encoder: T5EncoderModel,
+        text_encoder: T5Encoder,
         dit: SupraDit,
         vae: SdxlVaeDecoder,
         stored_unconditional: Option<TextConditioning>,
@@ -352,7 +350,7 @@ impl Supra2Image {
             config,
             device,
             tokenizer,
-            text_encoder: Mutex::new(text_encoder),
+            text_encoder,
             dit,
             vae,
             stored_unconditional,
@@ -395,10 +393,7 @@ impl Supra2Image {
         let cfg = *self.config();
 
         let tokens = self.tokenizer.encode(prompt, cfg.ctx_len)?;
-        let context = {
-            let mut t5 = candle_gen::lock_recover(&self.text_encoder);
-            encode_tokens(&mut t5, &tokens, cfg.ctx_dim, &self.device)?
-        };
+        let context = encode_tokens(&self.text_encoder, &tokens, cfg.ctx_dim, &self.device)?;
         Ok((
             TextConditioning {
                 context,

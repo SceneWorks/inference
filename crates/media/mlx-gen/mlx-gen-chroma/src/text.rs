@@ -14,8 +14,8 @@
 //! mask ++ image ones) is assembled in the generate path (sc-3839).
 
 use mlx_gen::tokenizer::{to_arrays, TextTokenizer};
+use mlx_gen::towers::t5::T5TextEncoder;
 use mlx_gen::Result;
-use mlx_gen_flux::T5TextEncoder;
 use mlx_rs::{Array, Dtype};
 
 /// Large negative added to padded keys in the T5 self-attention (softmax → exactly 0 weight in f32).

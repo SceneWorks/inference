@@ -17,11 +17,11 @@ use mlx_rs::{random, Dtype};
 use gen_core_family::mochi::{MochiVideo, LATENT_CHANNELS, MOCHI_SHIFT};
 use mlx_gen::gen_core::MemoryRequestScope;
 use mlx_gen::gen_core::{self, RenderLoadBinding, VideoPlanLayout};
+use mlx_gen::towers::t5::T5TextEncoder;
 use mlx_gen::{
     default_seed, Capabilities, Error, GenerationOutput, GenerationRequest, Generator, Image,
     LoadSpec, Modality, ModelDescriptor, Precision, Progress, Result, WeightsSource,
 };
-use mlx_gen_flux::T5TextEncoder;
 
 use std::path::{Path, PathBuf};
 

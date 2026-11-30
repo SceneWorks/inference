@@ -19,7 +19,6 @@ mlx-gen = { path = ".." }
 #     bigG `text_encoder_2`). SD3's CLIP-L config differs only by gaining a 768 text projection.
 #   * mlx-gen-flux: the T5-XXL encoder (`text_encoder_3`), identical to FLUX's T5.
 mlx-gen-sdxl = { path = "../mlx-gen-sdxl" }
-mlx-gen-flux = { path = "../mlx-gen-flux" }
 # SD3.5's 16-channel VAE is structurally a near-exact match for Z-Image's diffusers `AutoencoderKL`
 # (16-ch latents, GroupNorm-32, [128,256,512,512] blocks, layers_per_block 2, with a parameterized
 # latent scale/shift de-norm). E4 (sc-7863) REUSES that module — the `Vae` AutoencoderKL + the
@@ -55,4 +54,4 @@ name = "integration"
 path = "tests/main.rs"
 
 [features]
-model-inference-proof = ["mlx-gen-perceptual/model-inference-proof", "mlx-gen/model-inference-proof", "mlx-gen-sdxl/model-inference-proof", "mlx-gen-flux/model-inference-proof", "mlx-gen-z-image/model-inference-proof", "sceneworks-gen-core-family/model-inference-proof", "sceneworks-gen-core-train/model-inference-proof"]
+model-inference-proof = ["mlx-gen-perceptual/model-inference-proof", "mlx-gen/model-inference-proof", "mlx-gen-sdxl/model-inference-proof", "mlx-gen-z-image/model-inference-proof", "sceneworks-gen-core-family/model-inference-proof", "sceneworks-gen-core-train/model-inference-proof"]

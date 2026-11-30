@@ -649,7 +649,6 @@ dependencies = [
  "candle-gen",
  "candle-gen-sdxl",
  "candle-nn",
- "candle-transformers",
  "tempfile",
  "tokenizers 0.22.2",
 ]
@@ -2896,7 +2895,6 @@ version = "0.0.0"
 dependencies = [
  "image",
  "mlx-gen",
- "mlx-gen-flux",
  "pmetal-mlx-rs",
  "sceneworks-gen-core-family",
  "serde_json",
@@ -3043,7 +3041,6 @@ version = "0.0.0"
 dependencies = [
  "image",
  "mlx-gen",
- "mlx-gen-flux",
  "mlx-gen-perceptual",
  "mlx-gen-sdxl",
  "mlx-gen-z-image",
@@ -3107,7 +3104,6 @@ version = "0.0.0"
 dependencies = [
  "image",
  "mlx-gen",
- "mlx-gen-flux",
  "mlx-gen-sdxl",
  "pmetal-mlx-rs",
  "sceneworks-gen-core-checkpoint",
@@ -3121,7 +3117,6 @@ version = "0.0.0"
 dependencies = [
  "image",
  "mlx-gen",
- "mlx-gen-sdxl",
  "pmetal-mlx-rs",
  "sceneworks-gen-core-family",
  "sceneworks-gen-core-testkit",

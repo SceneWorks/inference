@@ -60,10 +60,10 @@
 //! quantization of a dense tier is still NOT done (only the pre-packed tier is a quantized path).
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use candle_gen::candle_core::{DType, Device, IndexOp, Tensor};
-use candle_gen::candle_nn::{Module, VarBuilder};
+use candle_gen::candle_nn::VarBuilder;
 use candle_gen::gen_core::attention_budget::{AttentionBudget, AttentionPlan};
 use candle_gen::gen_core::sampling::TimestepConvention;
 use candle_gen::gen_core::{
@@ -90,12 +90,8 @@ fn request_attention_plan(req: &GenerationRequest) -> AttentionPlan<'_> {
 }
 use crate::vae::diffusers::{AutoEncoderKL, VaeConfig};
 use crate::vae::native::{AutoEncoder, Config as AeConfig};
-use candle_transformers::models::clip::text_model::{
-    Activation as ClipActivation, ClipTextConfig, ClipTextTransformer,
-};
 use candle_transformers::models::flux::model::Config as FluxConfig;
 use candle_transformers::models::flux::sampling::{get_schedule, unpack, State};
-use candle_transformers::models::t5::T5EncoderModel;
 use tokenizers::Tokenizer;
 
 use crate::transformer::{FluxDit, PreparedConditioning};
@@ -1458,17 +1454,14 @@ impl FluxTokenizers {
     }
 }
 
-/// Encode a FLUX prompt with caller-provided upstream Candle encoders.
-///
-/// The resident and sequential providers load the shared Candle text encoders. This helper
-/// preserves the public API for callers that already own a stock CLIP-L and T5 instance.
+/// Encode a FLUX prompt with caller-provided shared Candle encoders.
 pub fn encode_text(
     variant: Variant,
     toks: &FluxTokenizers,
     device: &Device,
     dtype: DType,
-    clip: &ClipTextTransformer,
-    t5: &Mutex<T5EncoderModel>,
+    clip: &ClipTextEncoder,
+    t5: &T5Encoder,
     prompt: &str,
 ) -> Result<(Tensor, Tensor)> {
     encode_text_with(
@@ -1477,7 +1470,7 @@ pub fn encode_text(
         device,
         dtype,
         prompt,
-        |tokens| __model_proof_output!(candle_gen::lock_recover(t5).forward(tokens)),
+        |tokens| __model_proof_output!(t5.forward(tokens, dtype)),
         |tokens| __model_proof_output!(clip.forward(tokens)),
     )
 }
@@ -1554,20 +1547,9 @@ pub fn decode_latents(
 }
 
 /// The fixed CLIP-L (openai/clip-vit-large-patch14) text config FLUX uses — identical across
-/// schnell/dev. Mirrors the candle `flux` example's hardcoded `ClipTextConfig`.
-pub fn clip_config() -> ClipTextConfig {
-    let clip = ClipConfig::flux();
-    ClipTextConfig {
-        vocab_size: clip.vocab_size,
-        projection_dim: clip.embed_dim,
-        activation: ClipActivation::QuickGelu,
-        intermediate_size: clip.intermediate_size,
-        embed_dim: clip.embed_dim,
-        max_position_embeddings: clip.max_position_embeddings,
-        pad_with: None,
-        num_hidden_layers: clip.num_hidden_layers,
-        num_attention_heads: clip.num_attention_heads,
-    }
+/// schnell/dev.
+pub fn clip_config() -> ClipConfig {
+    ClipConfig::flux()
 }
 
 /// The FLUX DiT config for `variant` — schnell and dev differ only in `guidance_embed`.
