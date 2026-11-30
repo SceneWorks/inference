@@ -1,63 +1,26 @@
-//! VAE `UNetMidBlock`: resnet → spatial attention → resnet. NCHW I/O.
+//! VAE `UNetMidBlock` — thin borrowed NCHW view over shared [`mlx_gen::codecs::Kl2dMid`].
 
-use mlx_rs::Array;
+use mlx_gen::codecs::kl2d::Kl2dMid;
 
-use super::{ResnetBlock2D, VaeAttention};
-use mlx_gen::weights::Weights;
-use mlx_gen::Result;
+use super::attention::VaeAttentionRef;
+use super::resnet_block::ResnetBlockRef;
 
-pub struct UNetMidBlock {
-    resnet0: ResnetBlock2D,
-    attention: VaeAttention,
-    resnet1: ResnetBlock2D,
+/// Borrowed view over a `Kl2dMid` stored inside `AutoencoderKl2d`.
+#[derive(Clone, Copy)]
+pub struct UNetMidBlockRef<'a> {
+    inner: &'a Kl2dMid,
 }
 
-impl UNetMidBlock {
-    /// A decoder-side mid block (the decoder's quantum labels).
-    pub fn from_weights(w: &Weights, prefix: &str) -> Result<Self> {
-        Self::from_weights_labeled(w, prefix, &crate::quantum::DECODE_LABELS)
+impl<'a> UNetMidBlockRef<'a> {
+    pub(crate) fn new(inner: &'a Kl2dMid) -> Self {
+        Self { inner }
     }
 
-    /// A mid block whose iOS quanta carry `labels` (the encoder's or the decoder's).
-    pub(crate) fn from_weights_labeled(
-        w: &Weights,
-        prefix: &str,
-        labels: &'static crate::quantum::VaeLabels,
-    ) -> Result<Self> {
-        Ok(Self {
-            resnet0: ResnetBlock2D::from_weights_labeled(
-                w,
-                &format!("{prefix}.resnets.0"),
-                labels,
-            )?,
-            attention: VaeAttention::from_weights_labeled(
-                w,
-                &format!("{prefix}.attentions.0"),
-                labels,
-            )?,
-            resnet1: ResnetBlock2D::from_weights_labeled(
-                w,
-                &format!("{prefix}.resnets.1"),
-                labels,
-            )?,
-        })
-    }
-
-    /// Quantize the block's only quantizable Linears — the spatial-attention QKV/out (the resnets
-    /// are all conv). Q4/Q8, group_size 64.
-    pub fn quantize(&mut self, bits: i32) -> Result<()> {
-        self.attention.quantize(bits)
-    }
-
-    /// The block's two resnets and its attention (the iOS pricing prices them).
-    pub(crate) fn parts(&self) -> (&ResnetBlock2D, &VaeAttention, &ResnetBlock2D) {
-        (&self.resnet0, &self.attention, &self.resnet1)
-    }
-
-    /// iOS: each resnet and the attention is one bounded quantum (pass-throughs off device).
-    pub fn forward(&self, x: &Array) -> Result<Array> {
-        let h = self.resnet0.forward_quantum(x)?;
-        let h = self.attention.forward_quantum(&h)?;
-        self.resnet1.forward_quantum(&h)
+    pub(crate) fn parts(&self) -> (ResnetBlockRef<'a>, VaeAttentionRef<'a>, ResnetBlockRef<'a>) {
+        (
+            ResnetBlockRef::new(&self.inner.resnet0),
+            VaeAttentionRef::new(&self.inner.attn),
+            ResnetBlockRef::new(&self.inner.resnet1),
+        )
     }
 }

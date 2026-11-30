@@ -46,10 +46,11 @@ use candle_transformers::models::z_image::scheduler::{
     BASE_SHIFT, MAX_IMAGE_SEQ_LEN, MAX_SHIFT,
 };
 use candle_transformers::models::z_image::transformer::Config as DitConfig;
-use candle_transformers::models::z_image::vae::{AutoEncoderKL, Encoder as VaeEncoder, VaeConfig};
 
 // Shared Z-Image plumbing (loader/decode/preprocess/tokenizer/seed) — one home (sc-9002 / F-022).
-use crate::common::{self, ResizePolicy, ENC_DTYPE, PATCH_SIZE, SPATIAL_SCALE};
+use crate::common::{
+    self, AutoEncoderKL, ResizePolicy, VaeConfig, VaeEncoder, ENC_DTYPE, PATCH_SIZE, SPATIAL_SCALE,
+};
 use crate::dit::ZImageTransformer2DModel;
 use crate::pipeline::{Pipeline, TextEnc};
 

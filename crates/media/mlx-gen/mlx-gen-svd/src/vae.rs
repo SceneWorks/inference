@@ -14,14 +14,18 @@
 //! Validated vs diffusers `encode().latent_dist.mode()` + chunked `decode(z, num_frames)` in f32
 //! (`tools/dump_svd_vae_golden.py` / `tests/vae_parity.rs`).
 
-use mlx_rs::ops::{add, multiply, pad, sigmoid, subtract};
+use mlx_rs::ops::{add, divide, multiply, pad, sigmoid, subtract};
 use mlx_rs::Array;
 
 use mlx_gen::array::scalar;
 use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
-use mlx_gen::nn::{conv2d, conv3d, group_norm, linear, silu, upsample_nearest};
+use mlx_gen::codecs::causal3d_kit::CausalConv3d as KitCausalConv3d;
+use mlx_gen::codecs::{LatentCodec, LatentDecoder, SVD_TILING_LAW};
+use mlx_gen::gen_core::tiling::TilingConfig;
+use mlx_gen::gen_core::{LatentSpace, TilingLaw, SVD_LATENT_SPACE};
+use mlx_gen::nn::{conv2d, group_norm, linear, silu, upsample_nearest};
 use mlx_gen::weights::Weights;
-use mlx_gen::{Error, Result};
+use mlx_gen::{CancelFlag, Error, Result};
 
 use crate::config::VaeConfig;
 
@@ -55,6 +59,11 @@ pub(crate) fn load_conv3d(w: &Weights, name: &str) -> Result<(Array, Array)> {
         conv3d_weight(w.require(&format!("{name}.weight"))?)?,
         w.require(&format!("{name}.bias"))?.clone(),
     ))
+}
+
+fn load_kit_conv3d(w: &Weights, name: &str) -> Result<KitCausalConv3d> {
+    let (weight, bias) = load_conv3d(w, name)?;
+    KitCausalConv3d::from_mlx_parts(weight, Some(bias), (1, 1, 1), "svd temporal vae")
 }
 
 /// Spatial `ResnetBlock2D` (temb-free in the VAE): GroupNorm→SiLU→Conv3×3 ×2 + a 1×1-conv residual
@@ -105,50 +114,38 @@ impl SpatialResnet {
 struct TemporalResnet {
     norm1_w: Array,
     norm1_b: Array,
-    conv1: (Array, Array),
+    conv1: KitCausalConv3d,
     norm2_w: Array,
     norm2_b: Array,
-    conv2: (Array, Array),
-    shortcut: Option<(Array, Array)>,
+    conv2: KitCausalConv3d,
+    shortcut: Option<KitCausalConv3d>,
 }
 
 impl TemporalResnet {
     fn from_weights(w: &Weights, prefix: &str) -> Result<Self> {
         let g = |n: &str| w.require(&format!("{prefix}.{n}")).cloned();
         let shortcut = match w.get(&format!("{prefix}.conv_shortcut.weight")) {
-            Some(_) => Some(load_conv3d(w, &format!("{prefix}.conv_shortcut"))?),
+            Some(_) => Some(load_kit_conv3d(w, &format!("{prefix}.conv_shortcut"))?),
             None => None,
         };
         Ok(Self {
             norm1_w: g("norm1.weight")?,
             norm1_b: g("norm1.bias")?,
-            conv1: load_conv3d(w, &format!("{prefix}.conv1"))?,
+            conv1: load_kit_conv3d(w, &format!("{prefix}.conv1"))?,
             norm2_w: g("norm2.weight")?,
             norm2_b: g("norm2.bias")?,
-            conv2: load_conv3d(w, &format!("{prefix}.conv2"))?,
+            conv2: load_kit_conv3d(w, &format!("{prefix}.conv2"))?,
             shortcut,
         })
     }
 
     fn forward(&self, x: &Array) -> Result<Array> {
         let y = group_norm(x, &self.norm1_w, &self.norm1_b, GN_GROUPS, EPS_TEMPORAL)?;
-        let y = conv3d(
-            &silu(&y)?,
-            &self.conv1.0,
-            Some(&self.conv1.1),
-            (1, 1, 1),
-            (1, 0, 0),
-        )?;
+        let y = self.conv1.conv_ndhwc_raw(&silu(&y)?, (1, 0, 0))?;
         let y = group_norm(&y, &self.norm2_w, &self.norm2_b, GN_GROUPS, EPS_TEMPORAL)?;
-        let y = conv3d(
-            &silu(&y)?,
-            &self.conv2.0,
-            Some(&self.conv2.1),
-            (1, 1, 1),
-            (1, 0, 0),
-        )?;
+        let y = self.conv2.conv_ndhwc_raw(&silu(&y)?, (1, 0, 0))?;
         let residual = match &self.shortcut {
-            Some((cw, cb)) => conv3d(x, cw, Some(cb), (1, 1, 1), (0, 0, 0))?,
+            Some(conv) => conv.conv_ndhwc_raw(x, (0, 0, 0))?,
             None => x.clone(),
         };
         Ok(add(&residual, &y)?)
@@ -398,7 +395,7 @@ struct TemporalDecoder {
     norm_out_w: Array,
     norm_out_b: Array,
     conv_out: (Array, Array),
-    time_conv_out: (Array, Array),
+    time_conv_out: KitCausalConv3d,
 }
 
 impl TemporalDecoder {
@@ -422,7 +419,7 @@ impl TemporalDecoder {
             norm_out_w: w.require("decoder.conv_norm_out.weight")?.clone(),
             norm_out_b: w.require("decoder.conv_norm_out.bias")?.clone(),
             conv_out: load_conv2d(w, "decoder.conv_out")?,
-            time_conv_out: load_conv3d(w, "decoder.time_conv_out")?,
+            time_conv_out: load_kit_conv3d(w, "decoder.time_conv_out")?,
         })
     }
 
@@ -447,13 +444,7 @@ impl TemporalDecoder {
         let (bf, h, w_, c) = (sh[0], sh[1], sh[2], sh[3]);
         let b = bf / num_frames;
         let x5 = x.reshape(&[b, num_frames, h, w_, c])?;
-        let x5 = conv3d(
-            &x5,
-            &self.time_conv_out.0,
-            Some(&self.time_conv_out.1),
-            (1, 1, 1),
-            (1, 0, 0),
-        )?;
+        let x5 = self.time_conv_out.conv_ndhwc_raw(&x5, (1, 0, 0))?;
         Ok(x5.reshape(&[bf, h, w_, c])?)
     }
 }
@@ -515,5 +506,107 @@ impl SvdVae {
     /// `[B·F, H, W, 3]`. Mirrors diffusers `vae.decode(z, num_frames)`.
     pub fn decode(&self, z: &Array, num_frames: i32) -> Result<Array> {
         self.decoder.forward(z, num_frames)
+    }
+}
+
+impl LatentCodec for SvdVae {
+    fn latent_space(&self) -> Option<&LatentSpace> {
+        Some(&SVD_LATENT_SPACE)
+    }
+
+    fn tiling_law(&self) -> &TilingLaw {
+        &SVD_TILING_LAW
+    }
+
+    fn supports_encode(&self) -> bool {
+        true
+    }
+
+    fn decode(&self, latents: &Array) -> Result<Array> {
+        let was_4d = latents.ndim() == 4;
+        let z5 = if was_4d {
+            latents.expand_dims(2)?
+        } else {
+            latents.clone()
+        };
+        let sh = z5.shape();
+        let (b, c, f, h, w) = (sh[0], sh[1], sh[2], sh[3], sh[4]);
+        let unscaled = divide(&z5, scalar(self.scaling_factor))?;
+        let flat = unscaled
+            .transpose_axes(&[0, 2, 3, 4, 1])?
+            .reshape(&[b * f, h, w, c])?;
+        let decoded = self.decoder.forward(&flat, f)?;
+        let dsh = decoded.shape();
+        let out = decoded
+            .reshape(&[b, f, dsh[1], dsh[2], dsh[3]])?
+            .transpose_axes(&[0, 4, 1, 2, 3])?;
+        if was_4d && out.shape()[2] == 1 {
+            Ok(out.squeeze_axes(&[2])?)
+        } else {
+            Ok(out)
+        }
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Array,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(Error::Canceled);
+        }
+        let was_4d = latents.ndim() == 4;
+        let z5 = if was_4d {
+            latents.expand_dims(2)?
+        } else {
+            latents.clone()
+        };
+        let vae_tiling = self
+            .tiling_law()
+            .to_vae_tiling()
+            .expect("svd tiling law exposes VaeTiling");
+        let sh = z5.shape();
+        let plan = tiling.plan(vae_tiling, sh[2], sh[3], sh[4]);
+        let out = mlx_gen::vae_tiling::tiled_decode(&z5, &plan, [2, 3, 4], cancel, |tile| {
+            LatentCodec::decode(self, tile)
+        })?;
+        if was_4d && out.shape()[2] == 1 {
+            Ok(out.squeeze_axes(&[2])?)
+        } else {
+            Ok(out)
+        }
+    }
+
+    fn encode(&self, image: &Array) -> Result<Array> {
+        if image.ndim() != 4 {
+            return Err(Error::Msg(format!(
+                "svd encode expects rank-4 NCHW image, got shape {:?}",
+                image.shape()
+            )));
+        }
+        let nhwc = image.transpose_axes(&[0, 2, 3, 1])?;
+        let mode = self.encode_mode(&nhwc)?;
+        let scaled = multiply(&mode, scalar(self.scaling_factor))?;
+        Ok(scaled.transpose_axes(&[0, 3, 1, 2])?)
+    }
+}
+
+impl LatentDecoder for SvdVae {
+    fn input_latent_space(&self) -> Option<&LatentSpace> {
+        self.latent_space()
+    }
+
+    fn decode(&self, latents: &Array) -> Result<Array> {
+        LatentCodec::decode(self, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Array,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        LatentCodec::decode_tiled(self, latents, tiling, cancel)
     }
 }

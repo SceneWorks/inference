@@ -57,10 +57,11 @@
 //! per-channel latent normalization are conditioning policy, not VAE structure, and live in
 //! [`crate::conditioning`].
 
-use mlx_rs::ops::{concatenate_axis, exp, maximum, minimum};
+use mlx_rs::ops::{exp, maximum, minimum};
 use mlx_rs::{Array, Dtype};
 
-use mlx_gen::nn::{conv3d, group_norm, silu};
+use mlx_gen::codecs::causal3d_kit::{self, CausalConv3d as KitCausalConv3d};
+use mlx_gen::nn::{group_norm, silu};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 
@@ -83,64 +84,15 @@ pub const ENCODER_TEMPORAL_PADDING: i32 = 2;
 pub const ENCODER_TILING_IS_ON_BY_DEFAULT: bool = TILING_IS_ON_BY_DEFAULT;
 
 /// Reflect-pad `x` along `axis` by `before` / `after`, matching `torch.nn.functional.pad(mode =
-/// "reflect")`.
-///
-/// The reflection does **not** repeat the edge sample: padded position `j` before the start maps to
-/// source `before - j`, and position `k` past the end maps to source `n - 2 - k`. Torch requires
-/// the pad to be strictly smaller than the axis, and so does this — a larger pad would need to
-/// reflect off an already-reflected sample, which torch rejects rather than defines.
+/// "reflect")` (delegated to [`causal3d_kit::reflect_pad_axis`]).
 pub fn reflect_pad_axis(x: &Array, axis: i32, before: i32, after: i32) -> Result<Array> {
-    if before == 0 && after == 0 {
-        return Ok(x.clone());
-    }
-    if before < 0 || after < 0 {
-        return Err(Error::Msg(format!(
-            "minimax-h3 encoder: reflect pad must be non-negative, got {before}/{after}"
-        )));
-    }
-    let rank = x.shape().len() as i32;
-    if axis < 0 || axis >= rank {
-        return Err(Error::Msg(format!(
-            "minimax-h3 encoder: reflect pad axis {axis} is outside a rank-{rank} tensor"
-        )));
-    }
-    let n = x.shape()[axis as usize];
-    if before >= n || after >= n {
-        return Err(Error::Msg(format!(
-            "minimax-h3 encoder: cannot reflect-pad {before}/{after} off an axis of length {n}; \
-             torch requires the pad to be smaller than the axis"
-        )));
-    }
-    let mut idx: Vec<i32> = Vec::with_capacity((before + n + after) as usize);
-    for j in (1..=before).rev() {
-        idx.push(j);
-    }
-    idx.extend(0..n);
-    for k in 0..after {
-        idx.push(n - 2 - k);
-    }
-    let index = Array::from_slice(&idx, &[idx.len() as i32]);
-    Ok(x.take_axis(&index, axis)?)
+    causal3d_kit::reflect_pad_axis(x, axis, before, after, "minimax-h3 encoder")
 }
 
-/// Prepend `frames` zero frames along the temporal axis of an NDHWC tensor — the causal pad.
+/// Prepend `frames` zero frames along the temporal axis of an NDHWC tensor (delegated to
+/// [`causal3d_kit::zero_pad_front_time_axis`]).
 pub fn zero_pad_front_time(x: &Array, frames: i32) -> Result<Array> {
-    if frames == 0 {
-        return Ok(x.clone());
-    }
-    if frames < 0 {
-        return Err(Error::Msg(format!(
-            "minimax-h3 encoder: temporal pad must be non-negative, got {frames}"
-        )));
-    }
-    let s = x.shape();
-    if s.len() != 5 {
-        return Err(Error::Msg(format!(
-            "minimax-h3 encoder: expected an NDHWC tensor to causal-pad, got {s:?}"
-        )));
-    }
-    let pad = mlx_rs::ops::zeros_dtype(&[s[0], frames, s[2], s[3], s[4]], x.dtype())?;
-    Ok(concatenate_axis(&[pad, x.clone()], 1)?)
+    causal3d_kit::zero_pad_front_time_axis(x, 1, frames, "minimax-h3 encoder")
 }
 
 /// NCTHW `[B, C, T, H, W]` → NDHWC `[B, T, H, W, C]`.
@@ -165,12 +117,10 @@ fn conv3d_weight(w: &Array) -> Result<Array> {
 }
 
 /// A 3-D convolution that is **causal in time** (front-only zero padding) and **reflecting in
-/// space**.
+/// space**, backed by [`KitCausalConv3d`].
 #[derive(Debug, Clone)]
 pub struct CausalConv3d {
-    weight: Array,
-    bias: Array,
-    stride: (i32, i32, i32),
+    inner: KitCausalConv3d,
     spatial_padding: i32,
     temporal_padding: i32,
 }
@@ -185,10 +135,12 @@ impl CausalConv3d {
         spatial_padding: i32,
         temporal_padding: i32,
     ) -> Result<Self> {
+        let weight = conv3d_weight(&w.require(&format!("{prefix}.weight"))?.as_dtype(dtype)?)?;
+        let bias = w.require(&format!("{prefix}.bias"))?.as_dtype(dtype)?;
+        let inner =
+            KitCausalConv3d::from_mlx_parts(weight, Some(bias), stride, "minimax-h3 encoder")?;
         Ok(Self {
-            weight: conv3d_weight(&w.require(&format!("{prefix}.weight"))?.as_dtype(dtype)?)?,
-            bias: w.require(&format!("{prefix}.bias"))?.as_dtype(dtype)?,
-            stride,
+            inner,
             spatial_padding,
             temporal_padding,
         })
@@ -207,7 +159,7 @@ impl CausalConv3d {
             h = reflect_pad_axis(&h, 3, self.spatial_padding, self.spatial_padding)?;
         }
         h = zero_pad_front_time(&h, self.temporal_padding)?;
-        conv3d(&h, &self.weight, Some(&self.bias), self.stride, (0, 0, 0))
+        self.inner.conv_ndhwc_raw(&h, (0, 0, 0))
     }
 }
 

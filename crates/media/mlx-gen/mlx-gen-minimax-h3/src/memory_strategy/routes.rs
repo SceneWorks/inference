@@ -41,17 +41,24 @@ pub(super) fn routes() -> Vec<(MemoryMode, u32)> {
 /// names *why* rather than only *what*, because a caller reaching it has asked for the one thing
 /// this rung cannot trade: output fidelity for memory.
 pub fn validate_decode_geometry(edge: u32, overlap: u32) -> mlx_gen::gen_core::Result<()> {
-    if edge == DECODE_TILE_EDGE && overlap == DECODE_OVERLAP {
-        return Ok(());
-    }
-    Err(CoreError::Unsupported(format!(
-        "{MODEL_ID}: bounded decode admits only the reference geometry {DECODE_TILE_EDGE}px tile / \
-         {DECODE_OVERLAP}px overlap, got {edge}/{overlap}. The tile geometry is an output-\
-         correctness input copied from the published VAE, not a memory lever: MiniMax-H3 was \
-         released with tiling on and the released frames are the blended-tile ones, so a budgeted \
-         tile would change the output (sc-18786). A zero overlap additionally starves the seams, \
-         and that corruption is visible across frames rather than within one."
-    )))
+    mlx_gen::request_scope::validate_r2_decode_domain(
+        MODEL_ID,
+        &mlx_gen::gen_core::H3_VIDEO_TILING_LAW,
+        &[DECODE_TILE_EDGE],
+        DECODE_OVERLAP,
+        Some(edge),
+        Some(overlap),
+    )
+    .map_err(|_| {
+        CoreError::Unsupported(format!(
+            "{MODEL_ID}: bounded decode admits only the reference geometry {DECODE_TILE_EDGE}px tile / \
+             {DECODE_OVERLAP}px overlap, got {edge}/{overlap}. The tile geometry is an output-\
+             correctness input copied from the published VAE, not a memory lever: MiniMax-H3 was \
+             released with tiling on and the released frames are the blended-tile ones, so a budgeted \
+             tile would change the output (sc-18786). A zero overlap additionally starves the seams, \
+             and that corruption is visible across frames rather than within one."
+        ))
+    })
 }
 
 /// Reject a run context whose geometry the render itself would refuse.

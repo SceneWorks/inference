@@ -77,7 +77,6 @@ pub mod transformer;
 pub mod vace;
 pub mod vae;
 pub mod vae22;
-mod vae_common;
 pub mod weight_plan;
 
 /// Operational Wan video ceiling: `1 + 4 * 256` pixel frames.
@@ -111,6 +110,9 @@ pub use block_stream::WanBlockStream;
 pub use chunk::{map_seq_chunks, slice_axis0, DitMemoryConfig};
 pub use config::{GuideScale, WanModelConfig, WanQuant, WanVaceConfig, SAMPLE_NEG_PROMPT};
 pub use feature_cache::TrunkCache;
+pub use mlx_gen::codecs::wan_causal3d::{
+    load_selected_single_frame_decoder, validate_selected_single_frame_decoder,
+};
 pub use model::{
     descriptor, descriptor_i2v_14b, descriptor_t2v_14b, load, Wan, Wan14b, MODEL_ID,
     MODEL_ID_I2V_14B, MODEL_ID_T2V_14B,
@@ -130,76 +132,6 @@ pub use scheduler::{
 };
 pub use token_pruning::TokenPruner;
 pub use vae::{OwnedWanSingleFrameDecoder, WanSingleFrameDecoder, WanVideoDecoder};
-
-/// Load the request-selected Wan z16 image decoder from `LoadSpec.components["vae"]`.
-///
-/// The component is optional: absence is the native decoder path. Presence is file-only, mutually
-/// exclusive with PiD, and checked against the provider's typed latent-space descriptor before any
-/// weight load. That makes z48 and unknown/learned normalization fail closed with an actionable
-/// compatibility error rather than reaching tensor execution.
-pub fn load_selected_single_frame_decoder(
-    spec: &mlx_gen::LoadSpec,
-    descriptor: &mlx_gen::ModelDescriptor,
-) -> mlx_gen::Result<Option<OwnedWanSingleFrameDecoder>> {
-    let Some(path) = validate_selected_single_frame_decoder(spec, descriptor)? else {
-        return Ok(None);
-    };
-    let source = spec.file_pin_for(path)?;
-    Ok(Some(OwnedWanSingleFrameDecoder::from_pinned(source)?))
-}
-
-/// Validate an alternate Wan decoder selection without opening its weights.
-///
-/// Providers call this from their public load entrypoint so deferred-residency loads still reject a
-/// z48/unknown latent space, a directory component, or a PiD conflict immediately. The returned path
-/// is safe to hand to [`OwnedWanSingleFrameDecoder::from_file`] when the heavy phase is materialized.
-pub fn validate_selected_single_frame_decoder<'a>(
-    spec: &'a mlx_gen::LoadSpec,
-    descriptor: &mlx_gen::ModelDescriptor,
-) -> mlx_gen::Result<Option<&'a std::path::Path>> {
-    use mlx_gen::{WeightsSource, VAE_COMPONENT};
-
-    let Some(source) = spec.components.get(VAE_COMPONENT) else {
-        return Ok(None);
-    };
-    if spec.pid.is_some() {
-        return Err(mlx_gen::Error::Unsupported(format!(
-            "{}: alternate decoder component '{VAE_COMPONENT}' cannot be combined with PiD; select exactly one decoder",
-            descriptor.id
-        )));
-    }
-    let path = match source {
-        WeightsSource::File(path) => path,
-        WeightsSource::Dir(path) => {
-            return Err(mlx_gen::Error::Unsupported(format!(
-                "{}: alternate decoder component '{VAE_COMPONENT}' must be the standalone pinned Wan z16 .safetensors file, got directory {}",
-                descriptor.id,
-                path.display()
-            )))
-        }
-    };
-    if !mlx_gen::gen_core::latent_spaces_compatible(
-        descriptor.denoiser_output_latent_space,
-        Some(&mlx_gen::gen_core::WAN_Z16_LATENT_SPACE),
-    ) {
-        return Err(mlx_gen::Error::Unsupported(format!(
-            "{}: Wan 2.1 VAE decoder is incompatible with the provider's declared latent space",
-            descriptor.id
-        )));
-    }
-    if !descriptor
-        .compatible_decoder_options()
-        .iter()
-        .any(|option| option.id == mlx_gen::gen_core::WAN_2_1_VAE_DECODER_ID)
-    {
-        return Err(mlx_gen::Error::Unsupported(format!(
-            "{}: decoder '{}' is not registered for this provider",
-            descriptor.id,
-            mlx_gen::gen_core::WAN_2_1_VAE_DECODER_ID
-        )));
-    }
-    Ok(Some(path.as_path()))
-}
 pub use vae22::Wan22VideoDecoder;
 
 #[cfg(test)]

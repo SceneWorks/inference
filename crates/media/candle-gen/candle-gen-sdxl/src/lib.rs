@@ -1212,6 +1212,7 @@ pub(crate) fn route_sdxl() -> gen_core::RouteRecord {
                 output_latent_space: Some(&candle_gen::gen_core::SDXL_LATENT_SPACE),
                 pixel_stride: Some(SIZE_MULTIPLE),
                 token_width: Some(4),
+                tiling_law: Some(&candle_gen::gen_core::KL2D_SDXL_TILING_LAW),
                 ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface {

@@ -981,6 +981,20 @@ impl MiniMaxH3AudioVaeEncoder {
         self.hop
     }
 
+    /// Shared `AudioCodecDescriptor` contract for the MiniMax-H3 audio VAE encoder.
+    pub fn codec_descriptor(&self) -> candle_gen::codecs::AudioCodecDescriptor {
+        candle_gen::codecs::AudioCodecDescriptor {
+            codec_id: "minimax_h3_audio_encoder",
+            kind: candle_gen::codecs::AudioCodecKind::DacBigVgan,
+            sample_rate_hz: self.cfg.sample_rate,
+            output_channels: 1,
+            latent_channels: self.cfg.latent_channels as u16,
+            hop_length: self.hop as u32,
+            causal: false,
+            tiling_law: &candle_gen::codecs::H3_AUDIO_VAE_TILING_LAW,
+        }
+    }
+
     /// `AutoencoderKLMiniMaxH3Audio.encode`: `[B, 1, samples]` → posterior over
     /// `[B, latent_channels, ⌈samples / hop⌉]`.
     ///

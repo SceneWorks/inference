@@ -6,12 +6,15 @@ use candle_gen::gen_core::{
 };
 
 pub(super) fn validate_decode(edge: u32, overlap: u32) -> candle_gen::gen_core::Result<()> {
-    if edge != crate::spatial_tiling::TILE_SAMPLE_MIN_SIZE as u32
-        || overlap != crate::spatial_tiling::TILE_SAMPLE_MIN_OVERLAP as u32
-    {
-        return Err(CoreError::Unsupported("minimax_h3: bounded decode requires reference tiles256/64 to preserve output semantics".into()));
-    }
-    Ok(())
+    candle_gen::request_scope::validate_r2_decode_domain(
+        "minimax_h3",
+        &candle_gen::gen_core::H3_VIDEO_TILING_LAW,
+        &[crate::spatial_tiling::TILE_SAMPLE_MIN_SIZE as u32],
+        crate::spatial_tiling::TILE_SAMPLE_MIN_OVERLAP as u32,
+        Some(edge),
+        Some(overlap),
+    )
+    .map_err(|_| CoreError::Unsupported("minimax_h3: bounded decode requires reference tiles256/64 to preserve output semantics".into()))
 }
 
 pub(super) fn route_gate(

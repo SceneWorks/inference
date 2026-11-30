@@ -47,6 +47,9 @@
 
 use candle_audio::candle_core::pickle::PthTensors;
 use candle_audio::candle_core::{DType, Device, Module, Result as CandleResult, Tensor};
+use candle_audio::codec::{
+    AudioCodecDescriptor, AudioCodecKind, AudioLatentCodec, AUDIO_CODEC_TILING_LAW,
+};
 use candle_audio::neural_codec::{resolve_weight_norm, rvq_dequantize};
 use candle_audio::vocos::{hann_window, Vocos, VocosConfig};
 use candle_audio::{AudioError, Result};
@@ -631,6 +634,21 @@ impl XyTokenizerCodec {
                 })
             },
         )
+    }
+}
+
+impl AudioLatentCodec for XyTokenizerCodec {
+    fn codec_descriptor(&self) -> AudioCodecDescriptor {
+        AudioCodecDescriptor {
+            codec_id: "xy_tokenizer_codec",
+            kind: AudioCodecKind::XyTokenizer,
+            sample_rate_hz: SAMPLE_RATE,
+            output_channels: 1,
+            latent_channels: NUM_QUANTIZERS as u16,
+            hop_length: SAMPLES_PER_FRAME as u32,
+            causal: false,
+            tiling_law: &AUDIO_CODEC_TILING_LAW,
+        }
     }
 }
 

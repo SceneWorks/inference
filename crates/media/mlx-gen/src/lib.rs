@@ -100,6 +100,8 @@ pub mod block_residency;
 // retained compilation and P3 exact epilogues default ON in production, with the benchmark keeping
 // A/B authority and a truthful opt-out for any path that cannot run one.
 pub mod capability;
+// Shared backend latent codec contract & parametric KL-2D implementation (ENG-10 / COMP-2).
+pub mod codecs;
 pub mod coherence;
 pub mod convrot_int8;
 pub mod driver;
@@ -186,6 +188,7 @@ pub use caption::{
     CaptionCapabilities, CaptionFinishReason, CaptionOptions, CaptionOutput, CaptionRequest,
     CaptionSampling, Captioner, CaptionerDescriptor,
 };
+pub use codecs::{AutoencoderKl2d, Kl2dConfig, LatentCodec, WanCausal3d, WanCausal3dConfig};
 pub use control::{
     require_base_dir, require_base_snapshot, require_component_file, require_control,
     AcceptedControlKinds, ControlBranch,

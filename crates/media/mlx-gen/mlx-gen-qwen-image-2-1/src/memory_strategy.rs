@@ -1910,21 +1910,14 @@ pub fn weights_free_memory_strategy_contract(
 }
 
 fn validate_decode(id: &str, edge: Option<u32>, overlap: Option<u32>) -> CoreResult<()> {
-    let edge = edge.ok_or_else(|| {
-        CoreError::Unsupported(format!(
-            "{id}: bounded decode requires an explicit tile edge"
-        ))
-    })?;
-    let overlap = overlap.ok_or_else(|| {
-        CoreError::Unsupported(format!("{id}: bounded decode requires an explicit overlap"))
-    })?;
-    if !DECODE_TILE_EDGES.contains(&edge) || overlap != DECODE_OVERLAP {
-        return Err(CoreError::Unsupported(format!(
-            "{id}: decode geometry {edge}/{overlap} is outside the published domain \
-             {DECODE_TILE_EDGES:?} at overlap {DECODE_OVERLAP}"
-        )));
-    }
-    Ok(())
+    mlx_gen::request_scope::validate_r2_decode_domain(
+        id,
+        &mlx_gen::gen_core::QWEN_IMAGE_2_1_TILING_LAW,
+        DECODE_TILE_EDGES,
+        DECODE_OVERLAP,
+        edge,
+        overlap,
+    )
 }
 
 /// The Qwen-Image-2.1 MLX memory profile (sc-27307): requested tier, this route's own gate inside

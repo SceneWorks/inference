@@ -2081,6 +2081,8 @@ pub(crate) fn route_ltx_2_3() -> gen_core::RouteRecord {
                 pixel_stride: Some(SIZE_MULTIPLE),
                 token_width: None,
                 supports_diffusion_decoder: false,
+                tiling_law: Some(&candle_gen::codecs::LTX_TILING_LAW),
+                ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface {
                 components: vec!["ltx_spatial_upsampler"],
@@ -2189,6 +2191,7 @@ pub(crate) fn route_ltx_2_5_for_variant(
     };
     route.structure.upsamplers.max_temporal_upsample_rounds = 2;
     route.structure.latent_codec.supports_diffusion_decoder = true;
+    route.structure.latent_codec.tiling_law = Some(&candle_gen::codecs::LTX_DIFF_VAE_TILING_LAW);
     route.structure.denoiser = gen_core::ModelBinding::family_driver(
         gen_core::FamilyDriverSpec::new(drivers::ltx_driver_support("candle_ltx_2_5")),
     );

@@ -44,8 +44,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use candle_audio::candle_core::{self, DType, Device, DeviceLocation, Tensor, D};
+use candle_audio::candle_core::{self, DType, Device, DeviceLocation, Tensor};
+use candle_audio::codec::{
+    AudioCodecDescriptor, AudioCodecKind, AudioLatentCodec, CancelFlag, AUDIO_BOUNDED_TILING_LAW,
+};
 use candle_audio::neural_codec::fold_weight_norm;
+use candle_audio::oobleck::{
+    oobleck_conv1d_output_length, oobleck_conv_transpose1d_output_length, OobleckConv1d,
+    OobleckConvKernel, OobleckConvT1d, OobleckSnakeBeta, StandardOobleckKernel,
+};
+use candle_audio::AudioError;
 use serde_json::{json, Value};
 
 use crate::inventory::{ComponentId, VaeVariant};
@@ -64,8 +72,6 @@ pub const DEFAULT_CORE_FRAMES: usize = 1024;
 /// Upstream's halo (`decode_halo_frames` in both configs, and the pipeline's fixed value).
 pub const DEFAULT_HALO_FRAMES: usize = 16;
 
-/// `SnakeBeta`'s division guard (`no_div_by_zero`).
-const SNAKE_EPS: f64 = 1e-9;
 /// The posterior standard deviation floor (`softplus(scale) + 1e-4`).
 const STDEV_FLOOR: f64 = 1e-4;
 /// torch `softplus` switches to the identity above this input (`threshold=20`).
@@ -483,120 +489,52 @@ pub enum VaeParts {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Layers
+// Layers (delegated to shared `candle_audio::oobleck` with YuE2 CUDA kernel hook)
 // ---------------------------------------------------------------------------------------------
-
-/// SnakeBeta with log-scale parameters, pre-exponentiated at load:
-/// `x + inv_beta · sin²(alpha · x)` where `alpha = exp(α)`, `inv_beta = 1 / (exp(β) + 1e-9)`.
-#[derive(Clone, Debug)]
-struct SnakeBeta {
-    alpha: Tensor,
-    inv_beta: Tensor,
-}
-
-impl SnakeBeta {
-    fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
-        let s = __model_proof_output!(x.broadcast_mul(&self.alpha))?
-            .sin()?
-            .sqr()?;
-        __model_proof_output!(x + __model_proof_output!(s.broadcast_mul(&self.inv_beta))?)
-    }
-}
-
-/// A (weight-norm-folded) 1-D convolution.
-#[derive(Clone, Debug)]
-struct Conv {
-    weight: Tensor,
-    bias: Option<Tensor>,
-    kernel: usize,
-    stride: usize,
-    padding: usize,
-    dilation: usize,
-}
 
 #[cfg(any(feature = "cuda", test))]
 fn stable_bf16_convolution(dtype: DType, location: DeviceLocation) -> bool {
     dtype == DType::BF16 && matches!(location, DeviceLocation::Cuda { .. })
 }
 
-impl Conv {
-    fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+#[derive(Clone, Copy, Debug)]
+struct Yue2ConvKernel;
+
+impl OobleckConvKernel for Yue2ConvKernel {
+    fn conv1d(
+        x: &Tensor,
+        w: &Tensor,
+        stride: usize,
+        padding: usize,
+        dilation: usize,
+    ) -> candle_core::Result<Tensor> {
         #[cfg(feature = "cuda")]
-        let y = if stable_bf16_convolution(x.dtype(), x.device().location()) {
-            candle_quant_kernels::yue2_stable_conv::conv1d(
-                x,
-                &self.weight,
-                self.stride,
-                self.padding,
-                self.dilation,
-            )?
-        } else {
-            __model_proof_output!(x.conv1d(
-                &self.weight,
-                self.padding,
-                self.stride,
-                self.dilation,
-                1
-            ))?
-        };
-        #[cfg(not(feature = "cuda"))]
-        let y = __model_proof_output!(x.conv1d(
-            &self.weight,
-            self.padding,
-            self.stride,
-            self.dilation,
-            1
-        ))?;
-        match &self.bias {
-            Some(b) => __model_proof_output!(y.broadcast_add(&b.reshape((1, (), 1))?)),
-            None => Ok(y),
+        if stable_bf16_convolution(x.dtype(), x.device().location()) {
+            return candle_quant_kernels::yue2_stable_conv::conv1d(x, w, stride, padding, dilation);
         }
+        StandardOobleckKernel::conv1d(x, w, stride, padding, dilation)
     }
 
-    fn output_length(&self, n: i64) -> i64 {
-        let (k, s, p, d) = (
-            self.kernel as i64,
-            self.stride as i64,
-            self.padding as i64,
-            self.dilation as i64,
-        );
-        (n + 2 * p - d * (k - 1) - 1).div_euclid(s) + 1
-    }
-}
-
-/// A (weight-norm-folded) transposed 1-D convolution with torch's `padding` and no output padding.
-#[derive(Clone, Debug)]
-struct ConvT {
-    weight: Tensor,
-    bias: Tensor,
-    kernel: usize,
-    stride: usize,
-    padding: usize,
-}
-
-impl ConvT {
-    /// Runs the unpadded transposed conv and crops `padding` samples from each end — exactly torch's
-    /// `padding` semantics. The CUDA BF16 leaf uses the fixed reduction; other dtypes retain
-    /// Candle's col2im path (which requires `padding == 0`).
-    fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+    fn conv_transpose1d(
+        x: &Tensor,
+        w: &Tensor,
+        stride: usize,
+        padding: usize,
+        output_padding: usize,
+    ) -> candle_core::Result<Tensor> {
         #[cfg(feature = "cuda")]
-        let y = if stable_bf16_convolution(x.dtype(), x.device().location()) {
-            candle_quant_kernels::yue2_stable_conv::conv_transpose1d(x, &self.weight, self.stride)?
-        } else {
-            __model_proof_output!(x.conv_transpose1d(&self.weight, 0, 0, self.stride, 1, 1))?
-        };
-        #[cfg(not(feature = "cuda"))]
-        let y = __model_proof_output!(x.conv_transpose1d(&self.weight, 0, 0, self.stride, 1, 1))?;
-        let len = y.dim(D::Minus1)? - 2 * self.padding;
-        __model_proof_output!(y
-            .narrow(D::Minus1, self.padding, len)?
-            .broadcast_add(&self.bias.reshape((1, (), 1))?))
-    }
-
-    fn output_length(&self, n: i64) -> i64 {
-        (n - 1) * self.stride as i64 - 2 * self.padding as i64 + (self.kernel as i64 - 1) + 1
+        if stable_bf16_convolution(x.dtype(), x.device().location()) {
+            debug_assert_eq!(padding, 0);
+            debug_assert_eq!(output_padding, 0);
+            return candle_quant_kernels::yue2_stable_conv::conv_transpose1d(x, w, stride);
+        }
+        StandardOobleckKernel::conv_transpose1d(x, w, stride, padding, output_padding)
     }
 }
+
+type SnakeBeta = OobleckSnakeBeta;
+type Conv = OobleckConv1d<Yue2ConvKernel>;
+type ConvT = OobleckConvT1d<Yue2ConvKernel>;
 
 /// One node of an Oobleck stack. `Residual` is `x + inner(x)`.
 #[derive(Clone, Debug)]
@@ -627,20 +565,33 @@ fn cast_layers(layers: Vec<Layer>, dtype: DType) -> Result<Vec<Layer>> {
         .into_iter()
         .map(|layer| {
             Ok(match layer {
-                Layer::Snake(s) => Layer::Snake(SnakeBeta {
-                    alpha: s.alpha.to_dtype(dtype)?,
-                    inv_beta: s.inv_beta.to_dtype(dtype)?,
+                Layer::Snake(s) => Layer::Snake(match s {
+                    OobleckSnakeBeta::Precomputed { alpha, inv_beta } => {
+                        OobleckSnakeBeta::Precomputed {
+                            alpha: alpha.to_dtype(dtype)?,
+                            inv_beta: inv_beta.to_dtype(dtype)?,
+                        }
+                    }
+                    OobleckSnakeBeta::LogScale { alpha, beta } => OobleckSnakeBeta::LogScale {
+                        alpha: alpha.to_dtype(dtype)?,
+                        beta: beta.to_dtype(dtype)?,
+                    },
                 }),
-                Layer::Conv(c) => Layer::Conv(Conv {
-                    weight: c.weight.to_dtype(dtype)?,
-                    bias: c.bias.map(|b| b.to_dtype(dtype)).transpose()?,
-                    ..c
-                }),
-                Layer::ConvT(c) => Layer::ConvT(ConvT {
-                    weight: c.weight.to_dtype(dtype)?,
-                    bias: c.bias.to_dtype(dtype)?,
-                    ..c
-                }),
+                Layer::Conv(c) => Layer::Conv(OobleckConv1d::new(
+                    c.weight.to_dtype(dtype)?,
+                    c.bias.map(|b| b.to_dtype(dtype)).transpose()?,
+                    c.kernel,
+                    c.stride,
+                    c.padding,
+                    c.dilation,
+                )),
+                Layer::ConvT(c) => Layer::ConvT(OobleckConvT1d::new_post_cropped(
+                    c.weight.to_dtype(dtype)?,
+                    c.bias.map(|b| b.to_dtype(dtype)).transpose()?,
+                    c.kernel,
+                    c.stride,
+                    c.padding,
+                )),
                 Layer::Residual(inner) => Layer::Residual(cast_layers(inner, dtype)?),
             })
         })
@@ -651,8 +602,12 @@ fn cast_layers(layers: Vec<Layer>, dtype: DType) -> Result<Vec<Layer>> {
 fn output_length(layers: &[Layer], mut n: i64) -> i64 {
     for layer in layers {
         n = match layer {
-            Layer::Conv(c) => c.output_length(n),
-            Layer::ConvT(c) => c.output_length(n),
+            Layer::Conv(c) => {
+                oobleck_conv1d_output_length(n, c.kernel, c.stride, c.padding, c.dilation)
+            }
+            Layer::ConvT(c) => {
+                oobleck_conv_transpose1d_output_length(n, c.kernel, c.stride, c.padding, 0)
+            }
             Layer::Snake(_) | Layer::Residual(_) => n,
         };
     }
@@ -720,11 +675,12 @@ impl Weights {
                 )));
             }
         }
-        let alpha = alpha.exp()?.reshape((1, channels, 1))?;
-        let inv_beta = (beta.exp()? + SNAKE_EPS)?
-            .recip()?
-            .reshape((1, channels, 1))?;
-        Ok(SnakeBeta { alpha, inv_beta })
+        Ok(OobleckSnakeBeta::from_log_params_precomputed(
+            &alpha,
+            &beta,
+            channels,
+            DType::F32,
+        )?)
     }
 
     /// A weight-norm pair folded to a plain weight; the expected `[dim0, dim1, k]` is checked.
@@ -765,9 +721,9 @@ impl Weights {
         dilation: usize,
         bias: bool,
     ) -> Result<Conv> {
-        Ok(Conv {
-            weight: self.wn(base, [cout, cin, kernel])?,
-            bias: if bias {
+        Ok(OobleckConv1d::new(
+            self.wn(base, [cout, cin, kernel])?,
+            if bias {
                 Some(self.bias(base, cout)?)
             } else {
                 None
@@ -776,7 +732,7 @@ impl Weights {
             stride,
             padding,
             dilation,
-        })
+        ))
     }
 
     fn residual(&mut self, base: &str, ch: usize, dilation: usize) -> Result<Layer> {
@@ -842,13 +798,13 @@ fn build_decoder(cfg: &OobleckConfig, w: &mut Weights) -> Result<Vec<Layer>> {
         let up = format!("{base}.layers.1");
         layers.push(Layer::Snake(w.snake(&format!("{base}.layers.0"), cin)?));
         // ConvTranspose1d weights are [in, out, k] and weight_norm(dim=0) normalizes per in-channel.
-        layers.push(Layer::ConvT(ConvT {
-            weight: w.wn(&up, [cin, cout, 2 * s])?,
-            bias: w.bias(&up, cout)?,
-            kernel: 2 * s,
-            stride: s,
-            padding: s.div_ceil(2),
-        }));
+        layers.push(Layer::ConvT(OobleckConvT1d::new_post_cropped(
+            w.wn(&up, [cin, cout, 2 * s])?,
+            Some(w.bias(&up, cout)?),
+            2 * s,
+            s,
+            s.div_ceil(2),
+        )));
         for (j, d) in [1, 3, 9].into_iter().enumerate() {
             layers.push(w.residual(&format!("{base}.layers.{}", j + 2), cout, d)?);
         }
@@ -1364,6 +1320,63 @@ config_path,
                 sampled: noise.is_some(),
             },
         )?)
+    }
+}
+
+impl AudioLatentCodec for Yue2Vae {
+    fn codec_descriptor(&self) -> AudioCodecDescriptor {
+        AudioCodecDescriptor {
+            codec_id: "yue2_oobleck_vae",
+            kind: AudioCodecKind::OobleckVae,
+            sample_rate_hz: self.config.sample_rate,
+            output_channels: self.config.audio_channels as u16,
+            latent_channels: self.config.latent_dim as u16,
+            hop_length: self.config.downsampling_ratio as u32,
+            causal: false,
+            tiling_law: &AUDIO_BOUNDED_TILING_LAW,
+        }
+    }
+
+    fn supports_encode(&self) -> bool {
+        self.has_encoder()
+    }
+
+    fn decode_latent(
+        &self,
+        latents: &Tensor,
+        cancel: Option<&CancelFlag>,
+    ) -> candle_audio::Result<Tensor> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(AudioError::Canceled);
+        }
+        self.decode_tiled(
+            latents,
+            self.config.decode_core_frames,
+            self.config.decode_halo_frames,
+            &|| cancel.is_some_and(CancelFlag::is_cancelled),
+            &mut |_, _| {},
+        )
+        .map_err(|e| match e {
+            VaeError::Cancelled { .. } => AudioError::Canceled,
+            VaeError::Candle(ce) => AudioError::from(ce),
+            other => AudioError::Msg(other.to_string()),
+        })
+    }
+
+    fn encode_audio(
+        &self,
+        audio: &Tensor,
+        cancel: Option<&CancelFlag>,
+    ) -> candle_audio::Result<Tensor> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(AudioError::Canceled);
+        }
+        self.encode(audio)
+            .map(|posterior| posterior.mean)
+            .map_err(|e| match e {
+                VaeError::Candle(ce) => AudioError::from(ce),
+                other => AudioError::Msg(other.to_string()),
+            })
     }
 }
 

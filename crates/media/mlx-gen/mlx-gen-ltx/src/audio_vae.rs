@@ -307,6 +307,20 @@ impl AudioDecoder {
         })
     }
 
+    /// Shared `AudioCodecDescriptor` contract declaring causal 4x temporal mel-VAE geometry.
+    pub fn codec_descriptor(&self) -> mlx_gen::codecs::AudioCodecDescriptor {
+        mlx_gen::codecs::AudioCodecDescriptor {
+            codec_id: "ltx_audio_vae",
+            kind: mlx_gen::codecs::AudioCodecKind::Causal2dAudioVae,
+            sample_rate_hz: crate::positions::AUDIO_LATENT_SAMPLE_RATE as u32,
+            output_channels: self.out_ch as u16,
+            latent_channels: self.z_channels as u16,
+            hop_length: self.downsample_factor as u32,
+            causal: true,
+            tiling_law: &mlx_gen::codecs::LTX_AUDIO_VAE_TILING_LAW,
+        }
+    }
+
     /// Denormalize the patchified latent: `(B,T,F,C)` → patchify `(B,T,C·F)` → `·std + mean` →
     /// unpatchify `(B,T,F,C)`. Matches `AudioPatchifier` + `PerChannelStatistics.un_normalize`.
     fn denormalize(&self, sample: &Array) -> Result<Array> {

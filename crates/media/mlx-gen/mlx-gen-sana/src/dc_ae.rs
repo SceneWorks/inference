@@ -30,6 +30,10 @@ use mlx_rs::ops::{
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::array::scalar;
+use mlx_gen::codecs::singletons::DCAE_TILING_LAW;
+use mlx_gen::codecs::{LatentCodec, LatentDecoder};
+use mlx_gen::gen_core::tiling::TilingConfig;
+use mlx_gen::gen_core::{LatentSpace, TilingLaw, SANA_LATENT_SPACE};
 use mlx_gen::nn::{conv2d_general, silu, upsample_nearest};
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Error, Result};
@@ -675,6 +679,61 @@ impl DcAeDecoder {
         let h = rms_norm(h, &self.norm_out_w, &self.norm_out_b, self.cfg.norm_eps)?;
         let h = relu(&h)?;
         self.conv_out.forward(&h)
+    }
+}
+
+impl LatentCodec for DcAeDecoder {
+    fn latent_space(&self) -> Option<&LatentSpace> {
+        Some(&SANA_LATENT_SPACE)
+    }
+
+    fn tiling_law(&self) -> &TilingLaw {
+        &DCAE_TILING_LAW
+    }
+
+    fn decode(&self, latents: &Array) -> Result<Array> {
+        let unscaled = divide(latents, scalar(self.cfg.scaling_factor))?;
+        let nhwc = DcAeDecoder::decode(self, &unscaled, &CancelFlag::new())?;
+        Ok(nhwc.transpose_axes(&[0, 3, 1, 2])?)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Array,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(Error::Canceled);
+        }
+        let unscaled = divide(latents, scalar(self.cfg.scaling_factor))?;
+        let local_cancel = CancelFlag::new();
+        let nhwc = crate::pipeline::decode_tiled(
+            self,
+            &unscaled,
+            tiling,
+            cancel.unwrap_or(&local_cancel),
+        )?;
+        Ok(nhwc.transpose_axes(&[0, 3, 1, 2])?)
+    }
+}
+
+impl LatentDecoder for DcAeDecoder {
+    fn input_latent_space(&self) -> Option<&LatentSpace> {
+        self.latent_space()
+    }
+
+    fn decode(&self, latents: &Array) -> Result<Array> {
+        LatentCodec::decode(self, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Array,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        LatentCodec::decode_tiled(self, latents, tiling, cancel)
     }
 }
 

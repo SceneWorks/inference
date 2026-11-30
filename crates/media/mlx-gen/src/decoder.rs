@@ -72,6 +72,12 @@ pub trait LatentDecoder {
             _ => self.decode(latents),
         }
     }
+
+    /// Whether this decoder is a PiD super-resolving override (versus a native VAE or a 1×
+    /// alternate VAE such as `OwnedWanSingleFrameDecoder`).
+    fn is_pid_override(&self) -> bool {
+        false
+    }
 }
 
 /// Require full latent-space compatibility before selecting an alternate decoder. Missing

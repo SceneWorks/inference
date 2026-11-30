@@ -383,6 +383,8 @@ pub struct Generator {
     bigvgan: bool,
     use_tanh_at_final: bool,
     apply_final_activation: bool,
+    upsample_factor: u32,
+    sample_rate_hz: u32,
 }
 
 impl Generator {
@@ -447,6 +449,10 @@ impl Generator {
             let k = w.dim(2)? as usize;
             Conv1d::load(vb, &format!("{prefix}.conv_post"), 1, k / 2, 1)?
         };
+        let upsample_factor = cfg
+            .upsample_rates
+            .iter()
+            .fold(1u32, |acc, &r| acc.saturating_mul(r.max(1) as u32));
         Ok(Self {
             conv_pre,
             ups,
@@ -457,6 +463,8 @@ impl Generator {
             bigvgan,
             use_tanh_at_final: cfg.use_tanh_at_final,
             apply_final_activation: cfg.apply_final_activation,
+            upsample_factor,
+            sample_rate_hz: 16_000,
         })
     }
 
@@ -651,6 +659,21 @@ impl VocoderWithBwe {
         lo.broadcast_add(&frac.broadcast_mul(&(hi - &lo)?)?)
     }
 
+    /// Shared `AudioCodecDescriptor` contract for the BWE-extended LTX vocoder.
+    pub fn codec_descriptor(&self) -> candle_gen::codecs::AudioCodecDescriptor {
+        let ratio = (self.output_sr / self.input_sr.max(1)).max(1) as u32;
+        candle_gen::codecs::AudioCodecDescriptor {
+            codec_id: "ltx_vocoder_bwe",
+            kind: candle_gen::codecs::AudioCodecKind::BigVganVocoder,
+            sample_rate_hz: self.output_sr as u32,
+            output_channels: 2,
+            latent_channels: 64,
+            hop_length: self.vocoder.upsample_factor.saturating_mul(ratio),
+            causal: false,
+            tiling_law: &candle_gen::codecs::AUDIO_CODEC_TILING_LAW,
+        }
+    }
+
     /// `(B, C, T_low)` low → mel → BWE residual + linear-interp skip, summed and clipped.
     pub fn forward(&self, mel_spec: &Tensor) -> Result<Tensor> {
         let low = self.vocoder.forward(mel_spec)?; // (B, C, T_low)
@@ -685,11 +708,26 @@ impl LtxVocoder {
         if cfg.bwe.is_some() {
             Ok(LtxVocoder::Bwe(Box::new(VocoderWithBwe::load(&vb, cfg)?)))
         } else {
-            Ok(LtxVocoder::Plain(Generator::load(
-                &vb,
-                "vocoder.vocoder",
-                &cfg.core,
-            )?))
+            let mut gen = Generator::load(&vb, "vocoder.vocoder", &cfg.core)?;
+            gen.sample_rate_hz = cfg.final_sample_rate().max(1) as u32;
+            Ok(LtxVocoder::Plain(gen))
+        }
+    }
+
+    /// Shared `AudioCodecDescriptor` contract for this LTX vocoder (`Plain` or `Bwe`).
+    pub fn codec_descriptor(&self) -> candle_gen::codecs::AudioCodecDescriptor {
+        match self {
+            LtxVocoder::Plain(g) => candle_gen::codecs::AudioCodecDescriptor {
+                codec_id: "ltx_vocoder",
+                kind: candle_gen::codecs::AudioCodecKind::BigVganVocoder,
+                sample_rate_hz: g.sample_rate_hz,
+                output_channels: 2,
+                latent_channels: 64,
+                hop_length: g.upsample_factor,
+                causal: false,
+                tiling_law: &candle_gen::codecs::AUDIO_CODEC_TILING_LAW,
+            },
+            LtxVocoder::Bwe(v) => v.codec_descriptor(),
         }
     }
 

@@ -480,7 +480,8 @@ impl Flux2Variant {
                     output_latent_space: Some(&FLUX2_PACKED_LATENT_SPACE),
                     pixel_stride: Some(SIZE_MULTIPLE),
                     token_width: Some(128),
-                    supports_diffusion_decoder: false,
+                    tiling_law: Some(&mlx_gen::gen_core::KL2D_FLUX2_TILING_LAW),
+                    ..Default::default()
                 },
                 upsamplers: UpsamplerSurface {
                     components: vec!["pid_decoder"],

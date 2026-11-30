@@ -11,7 +11,8 @@ use crate::generator::{
     FamilyExtensionKind, GenerationRequest, Generator, Modality, ModelDescriptor, SizeFloor,
     StepSupport,
 };
-use crate::latent::{LatentPatchLayout, LatentSpace};
+use crate::latent::{LatentNormalization, LatentPatchLayout, LatentSpace};
+use crate::latent_codec::TilingLaw;
 use crate::memory_strategy::{
     MemoryProviderContract, MemoryReferenceResourceFacts, MemoryRunContext, MemorySafetyDecision,
     MemoryStrategy,
@@ -369,9 +370,38 @@ pub struct LatentCodecDeclaration {
     pub token_width: Option<u32>,
     /// Whether this route can decode through a staged diffusion VAE decoder (DiffVAE).
     pub supports_diffusion_decoder: bool,
+    /// Codec tiling law and bounded-decode quality semantics (`SW-6997` / `ENG-10`).
+    #[serde(skip)]
+    pub tiling_law: Option<&'static TilingLaw>,
+    /// Explicit latent normalization law when distinct from or absent on `output_latent_space`
+    /// (for example closed-world learned stats where `output_latent_space` stays `None`).
+    #[serde(skip)]
+    pub normalization: Option<LatentNormalization>,
 }
 
 impl LatentCodecDeclaration {
+    /// Attach a [`TilingLaw`] to this codec declaration.
+    pub const fn with_tiling_law(mut self, tiling_law: &'static TilingLaw) -> Self {
+        self.tiling_law = Some(tiling_law);
+        self
+    }
+
+    /// Attach an explicit [`LatentNormalization`] to this codec declaration.
+    pub const fn with_normalization(mut self, normalization: LatentNormalization) -> Self {
+        self.normalization = Some(normalization);
+        self
+    }
+
+    /// Resolve effective normalization from explicit `normalization` or `output_latent_space`.
+    pub const fn effective_normalization(&self) -> Option<LatentNormalization> {
+        match self.normalization {
+            Some(norm) => Some(norm),
+            None => match self.output_latent_space {
+                Some(space) => Some(space.normalization),
+                None => None,
+            },
+        }
+    }
     /// Resolve the effective spatial pixel stride from explicit declaration, `SizeFloor`, or `LatentSpace`.
     pub fn effective_pixel_stride(&self, size_floor: SizeFloor) -> Option<u32> {
         self.pixel_stride

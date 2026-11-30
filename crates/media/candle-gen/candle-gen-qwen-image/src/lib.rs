@@ -1072,8 +1072,8 @@ fn decode_final_latents(
         })
         .transpose()?;
     let output = match tiling.as_ref() {
-        Some(tiling) => decoder.decode_tiled(latents, tiling, Some(cancel)),
-        None => decoder.decode(latents),
+        Some(tiling) if !selected_pid => decoder.decode_tiled(latents, tiling, Some(cancel)),
+        _ => decoder.decode(latents),
     }?;
     if selected_pid {
         observe_component_precision("pid_decoder", output.device(), output.dtype());
@@ -1744,9 +1744,11 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("qwen_vae"),
                 output_latent_space: Some(&candle_gen::gen_core::QWEN_KREA_Z16_LATENT_SPACE),
+                tiling_law: Some(&candle_gen::gen_core::QWEN_IMAGE_TILING_LAW),
                 pixel_stride: Some(SIZE_MULTIPLE),
                 token_width: Some(64),
                 supports_diffusion_decoder: false,
+                ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface {
                 components: vec!["pid_decoder"],

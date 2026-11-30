@@ -3783,3 +3783,133 @@ fn mem5_scope_lifecycle_records_phase_transitions_and_keeps_rungs_across_phases(
         })
     );
 }
+
+#[test]
+fn r2_qualification_enforces_equivalent_class_tiling_law_and_decode_quality_disposition() {
+    let budget = MemoryBudget {
+        total_bytes: 16_000_000_000,
+        committed_bytes: 0,
+        reclaimable_bytes: 0,
+        reserved_headroom_bytes: 0,
+    };
+
+    // Recipe, quant-tier mutation, Diagnostic, misaligned TilingLaw step, and out-of-budget candidates
+    // are all rejected so only the qualified FeatureClass::Equivalent R2 candidate wins.
+    let candidates = vec![
+        EquivalentR2Candidate {
+            id: "recipe_low_res".into(),
+            feature_class: FeatureClass::Recipe,
+            tile_edge: 512,
+            overlap: 64,
+            changes_quantization_tier: false,
+            alters_recipe_trajectory: true,
+            incremental_peak_bytes: 8_000_000_000,
+        },
+        EquivalentR2Candidate {
+            id: "quant_downgrade".into(),
+            feature_class: FeatureClass::Equivalent,
+            tile_edge: 512,
+            overlap: 64,
+            changes_quantization_tier: true,
+            alters_recipe_trajectory: false,
+            incremental_peak_bytes: 9_000_000_000,
+        },
+        EquivalentR2Candidate {
+            id: "diagnostic_hook".into(),
+            feature_class: FeatureClass::Diagnostic,
+            tile_edge: 512,
+            overlap: 64,
+            changes_quantization_tier: false,
+            alters_recipe_trajectory: false,
+            incremental_peak_bytes: 9_000_000_000,
+        },
+        EquivalentR2Candidate::equivalent("bad_step", 515, 64, 10_000_000_000),
+        EquivalentR2Candidate::equivalent("too_big_for_budget", 640, 64, 18_000_000_000),
+        EquivalentR2Candidate::equivalent("qualified_512_64", 512, 64, 15_000_000_000),
+    ];
+
+    let selected = select_equivalent_r2_admission(
+        budget,
+        &crate::latent_codec::KL2D_SDXL_TILING_LAW,
+        None,
+        None,
+        &candidates,
+    )
+    .unwrap();
+    assert_eq!(selected.id, "qualified_512_64");
+
+    // SinglePassOnly codec fails closed immediately.
+    let single_pass_err = select_equivalent_r2_admission(
+        budget,
+        &crate::latent_codec::AUDIO_CODEC_TILING_LAW,
+        None,
+        None,
+        &candidates,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        single_pass_err,
+        R2AdmissionRefusal::UnsupportedSinglePassCodec { .. }
+    ));
+
+    // Refused MemoryDecodeGeometryPolicy coordinate must never be selected even if budget fits.
+    let mut contract = adopted_contract();
+    let admitted_policy = decode_quality_policy(&contract);
+    let mut refused_policy = admitted_policy.clone();
+    refused_policy.tile_edge = 384;
+    refused_policy.overlap = 64;
+    refused_policy.geometry = MemoryGeometry {
+        width: 1024,
+        height: 1024,
+        batch: 1,
+        frames: 1,
+        reference_count: 0,
+    };
+    refused_policy.fixtures[0].observed_error = 99;
+    refused_policy.disposition = MemoryDecodeQualityDisposition::Refused {
+        reason: "excessive seam MSE".to_owned(),
+    };
+    let refused_policy = refused_policy.seal();
+    contract
+        .adopt_decode_geometry_policies(
+            "test-family",
+            vec![admitted_policy.clone(), refused_policy.clone()],
+        )
+        .unwrap();
+    let query = MemoryDecodePolicyQuery {
+        tier: admitted_policy.tier,
+        load_shape: admitted_policy.load_shape,
+        mode_key: admitted_policy.mode.as_key(),
+        overlay: admitted_policy.overlay.as_deref(),
+        geometry: MemoryGeometry {
+            width: 1024,
+            height: 1024,
+            batch: 1,
+            frames: 1,
+            reference_count: 0,
+        },
+        use_pid: false,
+    };
+    let refused_only = vec![EquivalentR2Candidate::equivalent(
+        "bad_seam",
+        384,
+        64,
+        8_000_000_000,
+    )];
+    let policy_err = select_equivalent_r2_admission(
+        budget,
+        &crate::latent_codec::KL2D_16CH_TILING_LAW,
+        Some(&contract),
+        Some(query),
+        &refused_only,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            policy_err,
+            R2AdmissionRefusal::GeometryPolicyRefused { .. }
+                | R2AdmissionRefusal::TilingLawViolation { .. }
+        ),
+        "expected geometry policy or domain refusal, got {policy_err:?}"
+    );
+}

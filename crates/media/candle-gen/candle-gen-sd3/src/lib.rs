@@ -579,6 +579,7 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
                 output_latent_space: Some(&candle_gen::gen_core::SD3_LATENT_SPACE),
                 pixel_stride: Some(SIZE_MULTIPLE),
                 token_width: Some(64),
+                tiling_law: Some(&candle_gen::gen_core::KL2D_16CH_TILING_LAW),
                 ..Default::default()
             },
             adapters: gen_core::AdapterSurface::lora_and_lokr(

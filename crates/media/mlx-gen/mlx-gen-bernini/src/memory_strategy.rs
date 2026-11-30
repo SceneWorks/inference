@@ -1190,23 +1190,14 @@ fn build_contract(
 
 /// Reject a decode geometry outside the published domain.
 fn validate_decode(edge: Option<u32>, overlap: Option<u32>) -> CoreResult<()> {
-    let edge = edge.ok_or_else(|| {
-        CoreError::Unsupported("bernini: bounded decode requires a tile edge".to_owned())
-    })?;
-    let overlap = overlap.ok_or_else(|| {
-        CoreError::Unsupported("bernini: bounded decode requires a tile overlap".to_owned())
-    })?;
-    if !DECODE_TILE_EDGES.contains(&edge) {
-        return Err(CoreError::Unsupported(format!(
-            "bernini: decode tile edge {edge} is outside the published domain {DECODE_TILE_EDGES:?}"
-        )));
-    }
-    if overlap != DECODE_OVERLAP {
-        return Err(CoreError::Unsupported(format!(
-            "bernini: decode overlap {overlap} is not the published {DECODE_OVERLAP}"
-        )));
-    }
-    Ok(())
+    mlx_gen::request_scope::validate_r2_decode_domain(
+        "bernini",
+        &mlx_gen::gen_core::WAN_VAE16_TILING_LAW,
+        DECODE_TILE_EDGES,
+        DECODE_OVERLAP,
+        edge,
+        overlap,
+    )
 }
 
 fn validate_geometry(width: u32, height: u32) -> CoreResult<()> {
@@ -2404,15 +2395,14 @@ pub(crate) fn transformer_window_size(req: &GenerationRequest) -> mlx_gen::Resul
 /// one thing, the tile edge, and the harness must compare against the composition this extends
 /// rather than against an untiled decode that never shipped.
 pub(crate) fn decode_tiling(req: &GenerationRequest) -> mlx_gen::Result<Option<TilingConfig>> {
-    mlx_gen::request_scope::requested_decode_tiling(
+    mlx_gen::request_scope::requested_decode_tiling_with_law(
+        "bernini",
+        &mlx_gen::gen_core::WAN_VAE16_TILING_LAW,
         req.memory,
+        DECODE_TILE_EDGES,
         DECODE_TILE_EDGE,
         DECODE_OVERLAP,
-        |edge, overlap| {
-            validate_decode(Some(edge), Some(overlap)).map_err(|error| {
-                mlx_gen::Error::Unsupported(format!("bernini decode tiling rejected: {error}"))
-            })
-        },
+        |_, _| Ok(()),
     )
 }
 

@@ -290,11 +290,12 @@ pub fn load_sdxl_vae(
     device: &Device,
     dtype: DType,
 ) -> Result<SdxlVaeDecoder> {
-    SdxlVaeDecoder::from_file(
+    SdxlVaeDecoder::from_file_with_scale(
         &resolve_vae_file(vae_fp16_fix),
         device,
         dtype,
         &crate::pipeline::sdxl_vae_config(),
+        VAE_SCALE,
     )
 }
 
@@ -326,7 +327,7 @@ pub fn load_sdxl_vae_encoder(
         |_compiled, vb| Ok(vb),
         |_compiled, vb| Ok(vb),
         |_compiled, vb| Ok(vb),
-        |_compiled, vs| Ok(VaeMomentsEncoder::new(vs, VAE_SCALE)?),
+        |_compiled, vs| VaeMomentsEncoder::new(vs, VAE_SCALE),
         |_compiled, enc| Ok(enc),
         |enc, receipt| Ok((enc, receipt)),
     )?;

@@ -36,17 +36,19 @@ use candle_gen::gen_core::runtime::CancelFlag;
 use candle_gen::gen_core::{AdapterSpec, Image, PreviewSink, Progress};
 use candle_gen::quant::{QLinear, MLX_GROUP_SIZE};
 use candle_gen::{CandleError, Result};
-use candle_transformers::models::stable_diffusion::vae::AutoEncoderKL;
-
 use candle_gen_sdxl::ip_adapter::{load_ip_kv_pairs, IpImageEncoder, Resampler, ResamplerConfig};
 use candle_gen_sdxl::vision_encoder::{check_layer_count, ClipVisionEncoder, VisionConfig};
 use candle_gen_sdxl::weights::Weights;
-use candle_gen_sdxl::{denoise_curated, load_vendored_unet_with_adapters, UNet2DConditionModel};
+use candle_gen_sdxl::{
+    denoise_curated, load_vendored_unet_with_adapters, SdxlVaeDecoder, UNet2DConditionModel,
+};
 
 use crate::chatglm3::ChatGlmModel;
 use crate::common::{self, CuratedSetup};
 use crate::config::ChatGlmConfig;
-use crate::pipeline::{curated_route, detect_packed_group, sdxl_vae_config, SynchronizedPhase};
+use crate::pipeline::{
+    curated_route, detect_packed_group, sdxl_vae_config, SynchronizedPhase, VAE_SCALE,
+};
 use crate::sampler::KolorsEulerSampler;
 use crate::tokenizer::KolorsTokenizer;
 
@@ -183,7 +185,7 @@ struct IpDenoisePhase {
 struct IpResident {
     conditioning: IpConditioningPhase,
     denoise: IpDenoisePhase,
-    vae: AutoEncoderKL,
+    vae: SdxlVaeDecoder,
 }
 
 pub struct IpAdapterKolors {
@@ -341,14 +343,13 @@ impl IpAdapterKolors {
         })
     }
 
-    fn load_vae(paths: &IpAdapterKolorsPaths, device: &Device) -> Result<AutoEncoderKL> {
-        AutoEncoderKL::new(
+    fn load_vae(paths: &IpAdapterKolorsPaths, device: &Device) -> Result<SdxlVaeDecoder> {
+        SdxlVaeDecoder::new_with_scale(
             f32_vb(&paths.kolors_base.join("vae"), device)?,
             3,
-            3,
-            sdxl_vae_config(),
+            &sdxl_vae_config(),
+            VAE_SCALE,
         )
-        .map_err(Into::into)
     }
 
     /// Reference-image T2I: condition the Kolors generation on `reference`'s CLIP-ViT-L/14-336 identity

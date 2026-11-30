@@ -55,6 +55,9 @@
 //! appended frames. The concatenated block outputs are the request's one canonical waveform path.
 
 use candle_audio::candle_core::{DType, Device, IndexOp, Module, Result as CandleResult, Tensor};
+use candle_audio::codec::{
+    AudioCodecDescriptor, AudioCodecKind, AudioLatentCodec, AUDIO_BOUNDED_TILING_LAW,
+};
 use candle_audio::{AudioError, Result};
 use candle_nn::{Conv1d, Conv1dConfig, LayerNorm, Linear, VarBuilder};
 use serde::Deserialize;
@@ -1436,6 +1439,21 @@ impl MossAudioCodec {
         let vb = candle_audio::weights::mmap_var_builder(&self.shards, DType::F32, &self.device)?;
         let built = EncoderHalf::load(&self.config, self.num_code_quantizers, &vb)?;
         Ok(self.encoder.get_or_init(|| built))
+    }
+}
+
+impl AudioLatentCodec for MossAudioCodec {
+    fn codec_descriptor(&self) -> AudioCodecDescriptor {
+        AudioCodecDescriptor {
+            codec_id: "moss_audio_tokenizer",
+            kind: AudioCodecKind::MossAudioTokenizer,
+            sample_rate_hz: self.config.sample_rate,
+            output_channels: 1,
+            latent_channels: self.num_code_quantizers as u16,
+            hop_length: self.config.downsample_rate as u32,
+            causal: true,
+            tiling_law: &AUDIO_BOUNDED_TILING_LAW,
+        }
     }
 }
 

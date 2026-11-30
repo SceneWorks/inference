@@ -217,7 +217,7 @@ use candle_gen::gen_core::{
     Modality, ModelDescriptor, PidWeights, Progress, Quant, WeightsSource, BASE_SNAPSHOT_COMPONENT,
     COMFYUI_TEXT_ENCODER_COMPONENT, COMFYUI_VAE_COMPONENT,
 };
-use candle_transformers::models::z_image::vae::Encoder as VaeEncoder;
+use common::VaeEncoder;
 
 use pipeline::{Components, Pipeline, DEFAULT_STEPS};
 
@@ -1148,6 +1148,7 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
                 output_latent_space: Some(&candle_gen::gen_core::FLUX1_LATENT_SPACE),
                 pixel_stride: Some(SIZE_MULTIPLE),
                 token_width: Some(16),
+                tiling_law: Some(&candle_gen::gen_core::KL2D_16CH_TILING_LAW),
                 ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface {

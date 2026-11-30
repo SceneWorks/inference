@@ -1301,6 +1301,6 @@ fn pipeline_and_vae_head_formulas_track_the_measured_peak() {
 }
 
 /// The encoder's `conv_in` (`first`) or `conv_out` weight.
-fn encoder_conv_weight(encoder: &crate::vae::Encoder, first: bool) -> Array {
+fn encoder_conv_weight(encoder: crate::vae::EncoderRef<'_>, first: bool) -> Array {
     encoder.conv_weight(first).clone()
 }

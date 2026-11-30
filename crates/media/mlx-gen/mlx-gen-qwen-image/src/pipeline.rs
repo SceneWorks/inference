@@ -330,18 +330,12 @@ pub(crate) fn decode_tiling(req: &GenerationRequest) -> Option<TilingConfig> {
     if let Some(control) = mlx_gen::diagnostics::benchmark_decode_control() {
         return Some(control.tiling_config());
     }
-    req.memory
-        .filter(|memory| memory.tile_vae_decode)
-        .map(|memory| {
-            TilingConfig::spatial_only(
-                memory
-                    .decode_tile_edge
-                    .unwrap_or(crate::memory_strategy::DECODE_TILE_EDGE) as i32,
-                memory
-                    .decode_overlap
-                    .unwrap_or(crate::memory_strategy::DECODE_OVERLAP) as i32,
-            )
-        })
+    mlx_gen::request_scope::requested_optional_decode_tiling_with_law(
+        &mlx_gen::gen_core::QWEN_IMAGE_TILING_LAW,
+        req.memory,
+        crate::memory_strategy::DECODE_TILE_EDGE,
+        crate::memory_strategy::DECODE_OVERLAP,
+    )
 }
 
 /// The request-scoped rung-3 budget. Unselected requests retain the historical one-call SDPA path.

@@ -1512,8 +1512,11 @@ pub(crate) fn transformer_window(req: &GenerationRequest) -> mlx_gen::Result<Opt
 }
 
 pub(crate) fn decode_tiling(req: &GenerationRequest) -> mlx_gen::Result<Option<TilingConfig>> {
-    mlx_gen::request_scope::requested_decode_tiling(
+    mlx_gen::request_scope::requested_decode_tiling_with_law(
+        "flux2_klein",
+        &mlx_gen::gen_core::KL2D_FLUX2_TILING_LAW,
         req.memory,
+        DECODE_TILE_EDGES,
         DECODE_TILE_EDGE,
         DECODE_OVERLAP,
         |_, _| {

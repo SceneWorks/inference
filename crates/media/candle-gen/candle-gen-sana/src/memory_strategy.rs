@@ -949,13 +949,19 @@ impl MemoryRequestScope for Scope {
         if self.finished {
             return Err(gen_core::Error::Unsupported("SANA scope finished".into()));
         }
-        if geometry != self.geometry || edge != DECODE_TILE_EDGE || overlap != DECODE_OVERLAP {
-            Err(gen_core::Error::Unsupported(
+        if geometry != self.geometry {
+            return Err(gen_core::Error::Unsupported(
                 "SANA decode parameters or geometry were not admitted".into(),
-            ))
-        } else {
-            Ok(())
+            ));
         }
+        candle_gen::request_scope::validate_r2_decode_domain(
+            crate::MODEL_ID,
+            &gen_core::DCAE_TILING_LAW,
+            &[DECODE_TILE_EDGE],
+            DECODE_OVERLAP,
+            Some(edge),
+            Some(overlap),
+        )
     }
     fn configure_attention(&mut self, size: u32) -> gen_core::Result<()> {
         if self.finished {

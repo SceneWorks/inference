@@ -59,6 +59,7 @@ pub(crate) fn route_instantid() -> RouteRecord {
                 codec_id: Some("sdxl_vae"),
                 output_latent_space: Some(&gen_core::SDXL_LATENT_SPACE),
                 pixel_stride: Some(SIZE_MULTIPLE),
+                tiling_law: Some(&gen_core::KL2D_SDXL_TILING_LAW),
                 ..Default::default()
             },
             adapters: gen_core::AdapterSurface::lora_and_lokr(

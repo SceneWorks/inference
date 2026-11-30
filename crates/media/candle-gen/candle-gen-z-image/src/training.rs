@@ -77,6 +77,7 @@ use candle_gen_perceptual::{AuxGeometry, AuxLossContext, DecoderSpec};
 use gen_core_tokenizer::TextTokenizer;
 use gen_core_train::subject_mask::PreparedSubjectMask;
 
+use crate::common::{AutoEncoderKL, VaeConfig, VaeEncoder};
 use candle_transformers::models::z_image::preprocess::prepare_inputs;
 use candle_transformers::models::z_image::sampling::postprocess_image;
 use candle_transformers::models::z_image::scheduler::{
@@ -84,7 +85,6 @@ use candle_transformers::models::z_image::scheduler::{
     BASE_SHIFT, MAX_IMAGE_SEQ_LEN, MAX_SHIFT,
 };
 use candle_transformers::models::z_image::transformer::Config as DitConfig;
-use candle_transformers::models::z_image::vae::{AutoEncoderKL, Encoder as VaeEncoder, VaeConfig};
 use rand::{rngs::StdRng, SeedableRng};
 
 use crate::dit::{ZImageTransformer2DModel, Z_IMAGE_ATTN_TARGETS};
@@ -337,10 +337,13 @@ fn image_seq_len((width, height): (u32, u32)) -> usize {
 fn decode_preview(vae: &AutoEncoderKL, latents: &Tensor) -> Result<Image> {
     // Drop the singleton frame axis: (1, 16, 1, h, w) -> (1, 16, h, w).
     let latents = latents.squeeze(2)?;
-    let decoded = candle_gen::bounded_kl_decode(&crate::common::VAE_DECODER, &latents, |l| {
-        __model_proof_output!(vae.decode(l))
-    })?
-    .to_dtype(DType::F32)?; // (1, 3, H, W) in [-1, 1]
+    let decoded = vae
+        .decode_tiled(
+            &latents,
+            &candle_gen::gen_core::tiling::TilingConfig::spatial_only(1024, 0),
+            None,
+        )?
+        .to_dtype(DType::F32)?; // (1, 3, H, W) in [-1, 1]
     let img = postprocess_image(&decoded)? // u8 (1, 3, H, W)
         .i(0)?
         .to_device(&Device::Cpu)?;

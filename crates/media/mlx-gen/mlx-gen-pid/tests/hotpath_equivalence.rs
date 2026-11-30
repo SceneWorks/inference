@@ -9,7 +9,6 @@
 //!   panic — the capture is best-effort (the casts no longer `unwrap()`), and `decode_tiled` honors the
 //!   env var symmetrically with `decode`.
 
-use mlx_gen::decoder::LatentDecoder;
 use mlx_gen::testing::max_abs_diff;
 use mlx_gen::weights::Weights;
 use mlx_gen_pid::{ConvPadding, PidConfig, PidDecoder, PidNet, Sampler, SamplerConfig};

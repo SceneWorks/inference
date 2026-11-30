@@ -1668,9 +1668,9 @@ fn every_quantum_label_maps_to_a_phase() {
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|x| x == "rs"))
         .collect();
-    // The Qwen-Image VAE decode this route runs (`mlx-gen-qwen-image/src/vae`).
-    let qwen_vae = manifest.join("../mlx-gen-qwen-image/src/vae");
-    sources.extend(["mod.rs", "blocks.rs"].map(|f| qwen_vae.join(f)));
+    // The Qwen-Image VAE decode this route runs (`mlx-gen/src/codecs/wan_causal3d`).
+    let qwen_vae = manifest.join("../src/codecs/wan_causal3d");
+    sources.push(qwen_vae.join("blocks.rs"));
     // The curated solver's step boundary (`mlx_gen::sampler`).
     sources.push(manifest.join("../src/sampler.rs"));
     let mut labels = Vec::new();

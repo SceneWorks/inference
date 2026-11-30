@@ -970,24 +970,15 @@ fn registered_tier(
 }
 
 fn validate_decode(edge: Option<u32>, overlap: Option<u32>) -> gen_core::Result<()> {
-    let edge = edge.ok_or_else(|| {
-        gen_core::Error::Unsupported("ltx_2_3: bounded decode requires a tile edge".into())
-    })?;
-    let overlap = overlap.ok_or_else(|| {
-        gen_core::Error::Unsupported("ltx_2_3: bounded decode requires a tile overlap".into())
-    })?;
     let edges = decode_tile_edges();
-    if !edges.contains(&edge) {
-        return Err(gen_core::Error::Unsupported(format!(
-            "ltx_2_3: decode tile edge {edge} is outside the production domain {edges:?}"
-        )));
-    }
-    if overlap != DECODE_OVERLAP {
-        return Err(gen_core::Error::Unsupported(format!(
-            "ltx_2_3: decode overlap {overlap} is not the production overlap {DECODE_OVERLAP}"
-        )));
-    }
-    Ok(())
+    mlx_gen::request_scope::validate_r2_decode_domain(
+        "ltx_2_3",
+        &gen_core::LTX_TILING_LAW,
+        &edges,
+        DECODE_OVERLAP,
+        edge,
+        overlap,
+    )
 }
 
 pub(crate) fn safety_check(
@@ -1686,26 +1677,27 @@ pub(crate) fn registered_begin_request(
 }
 
 pub(crate) fn decode_tiling(request: &GenerationRequest) -> Result<Option<TilingConfig>> {
-    let Some(memory) = request.memory.filter(|memory| memory.tile_vae_decode) else {
+    let edges = decode_tile_edges();
+    let Some(selected) = mlx_gen::request_scope::explicit_decode_tiling_with_law(
+        "ltx_2_3",
+        &gen_core::LTX_TILING_LAW,
+        request.memory,
+        &edges,
+        &[DECODE_OVERLAP],
+        |_, _| Ok(()),
+    )?
+    else {
         return Ok(None);
     };
-    let edge = memory.decode_tile_edge.ok_or_else(|| {
-        mlx_gen::Error::Unsupported(
-            "ltx_2_3: selected bounded decode is missing decode_tile_edge".into(),
-        )
-    })?;
-    let overlap = memory.decode_overlap.ok_or_else(|| {
-        mlx_gen::Error::Unsupported(
-            "ltx_2_3: selected bounded decode is missing decode_overlap".into(),
-        )
-    })?;
-    validate_decode(Some(edge), Some(overlap)).map_err(mlx_gen::Error::from)?;
+    let spatial = selected
+        .spatial
+        .expect("explicit_decode_tiling_with_law returns spatial tiling");
     crate::pipeline::selected_tiling_budgeted_ltx(
         request.height as i32,
         request.width as i32,
         request.frames.unwrap_or(1) as i32,
-        edge as i32,
-        overlap as i32,
+        spatial.tile_px,
+        spatial.overlap_px,
     )
     .map(Some)
 }

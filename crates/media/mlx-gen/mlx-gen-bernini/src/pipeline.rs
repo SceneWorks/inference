@@ -159,6 +159,8 @@ pub fn route_renderer() -> RouteRecord {
                 pixel_stride: None,
                 token_width: None,
                 supports_diffusion_decoder: false,
+                tiling_law: Some(&mlx_gen::gen_core::WAN_VAE16_TILING_LAW),
+                ..Default::default()
             },
             adapters: AdapterSurface::unsupported(),
             residency: ResidencySurface {

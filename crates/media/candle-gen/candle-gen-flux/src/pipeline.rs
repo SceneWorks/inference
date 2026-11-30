@@ -70,7 +70,7 @@ use candle_gen::gen_core::{
     self, AdapterSpec, GenerationRequest, Image, PidWeights, Progress, RenderPlan, RenderRun,
 };
 // Shared per-image batch seed (`base + index`) — one home in `candle-gen` (sc-9043 / F-059).
-use candle_gen::{CandleError, LatentDecoder, Result};
+use candle_gen::{CandleError, Result};
 use candle_gen_pid::{PidDecoder, PidEngine};
 
 /// The PiD backbone (latent-space) tag for FLUX (epic 7840 / sc-7853): the `flux` 16-ch latent-space
@@ -790,7 +790,13 @@ impl Pipeline {
                 )?;
                 pid.decode(&latents)?
             }
-            None => vae.decode(&latents)?.to_dtype(DType::F32)?, // (1, 3, H, W) in [-1, 1]
+            None => vae
+                .decode_tiled(
+                    &latents,
+                    &candle_gen::gen_core::tiling::TilingConfig::spatial_only(1024, 0),
+                    None,
+                )?
+                .to_dtype(DType::F32)?, // (1, 3, H, W) in [-1, 1]
         };
         to_image(&decoded)
     }
@@ -1350,15 +1356,15 @@ fn bounded_host_latent_transfer(
     tile_edge: u32,
     overlap: u32,
 ) -> Result<Tensor> {
-    if tile_edge != crate::memory_strategy::DECODE_TILE_EDGE
-        || overlap != crate::memory_strategy::DECODE_OVERLAP
-    {
-        return Err(CandleError::Msg(format!(
-            "FLUX bounded host decode supports only the calibrated {}/{} tuple, got {tile_edge}/{overlap}",
-            crate::memory_strategy::DECODE_TILE_EDGE,
-            crate::memory_strategy::DECODE_OVERLAP,
-        )));
-    }
+    candle_gen::request_scope::validate_r2_decode_domain(
+        "flux",
+        &gen_core::KL2D_16CH_TILING_LAW,
+        &[crate::memory_strategy::DECODE_TILE_EDGE],
+        crate::memory_strategy::DECODE_OVERLAP,
+        Some(tile_edge),
+        Some(overlap),
+    )
+    .map_err(CandleError::from)?;
     let output_stride = tile_edge.checked_sub(overlap).ok_or_else(|| {
         CandleError::Msg(format!(
             "FLUX bounded host decode requires overlap below tile edge, got {tile_edge}/{overlap}"
@@ -1536,7 +1542,13 @@ pub fn decode_latents(
             )?;
             pid.decode(&latents)?
         }
-        None => vae.decode(&latents)?.to_dtype(DType::F32)?, // (1, 3, H, W) in [-1, 1]
+        None => vae
+            .decode_tiled(
+                &latents,
+                &candle_gen::gen_core::tiling::TilingConfig::spatial_only(1024, 0),
+                None,
+            )?
+            .to_dtype(DType::F32)?, // (1, 3, H, W) in [-1, 1]
     };
     to_image(&decoded)
 }

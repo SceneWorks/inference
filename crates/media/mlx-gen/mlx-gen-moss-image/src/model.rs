@@ -177,7 +177,8 @@ fn route_for(variant: MossImageVariant) -> gen_core::RouteRecord {
                 output_latent_space: Some(&gen_core::FLUX2_PACKED_LATENT_SPACE),
                 pixel_stride: Some(crate::SIZE_MULTIPLE),
                 token_width: None,
-                supports_diffusion_decoder: false,
+                tiling_law: Some(&gen_core::KL2D_FLUX2_TILING_LAW),
+                ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface::default(),
             adapters: gen_core::AdapterSurface::lora_and_lokr(

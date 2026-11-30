@@ -4097,7 +4097,7 @@ fn held_block_input(i: usize, c: i32, h: i32, w: i32) -> u64 {
 fn mid_quanta(
     out: &mut Vec<(&'static str, u64, u64, i32, i32)>,
     labels: &'static q::VaeLabels,
-    mid: &crate::vae::mid_block::UNetMidBlock,
+    mid: crate::vae::mid_block::UNetMidBlockRef<'_>,
     c: i32,
     h: i32,
     w: i32,

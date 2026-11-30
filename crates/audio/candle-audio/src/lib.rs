@@ -68,10 +68,12 @@ pub use candle_core;
 
 use thiserror::Error;
 
+pub mod codec;
 pub mod dsp;
 pub mod harness;
 pub mod mel;
 pub mod neural_codec;
+pub mod oobleck;
 pub mod ops;
 pub mod prepare;
 pub mod qwen3;

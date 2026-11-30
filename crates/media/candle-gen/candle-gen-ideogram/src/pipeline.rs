@@ -34,7 +34,7 @@ use candle_gen::gen_core::sampling::init_time_step;
 use candle_gen::gen_core::{
     self, AdapterSpec, CancelFlag, Conditioning, GenerationRequest, Image, PidWeights, Progress,
 };
-use candle_gen::{CandleError, LatentDecoder, Result as CResult};
+use candle_gen::{CandleError, Result as CResult};
 use candle_gen_flux2::vae::Flux2Vae;
 use candle_gen_pid::{PidDecoder, PidEngine};
 use gen_core_tokenizer::{ChatTemplate, TextTokenizer, TokenizerConfig};

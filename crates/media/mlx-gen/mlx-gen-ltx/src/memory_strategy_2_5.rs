@@ -647,22 +647,15 @@ pub fn resolved_numeric_tier(spec: &LoadSpec) -> gen_core::Result<MemoryNumericT
 }
 
 fn validate_decode(edge: Option<u32>, overlap: Option<u32>) -> gen_core::Result<()> {
-    let edge = edge.ok_or_else(|| {
-        gen_core::Error::Unsupported(
-            "ltx_2_5: bounded decode requires a selected tile edge".to_owned(),
-        )
-    })?;
-    let overlap = overlap.ok_or_else(|| {
-        gen_core::Error::Unsupported(
-            "ltx_2_5: bounded decode requires a selected overlap".to_owned(),
-        )
-    })?;
-    if !decode_tile_edges().contains(&edge) || overlap != DECODE_OVERLAP {
-        return Err(gen_core::Error::Unsupported(format!(
-            "ltx_2_5: decode tile {edge}/{overlap} is outside the published domain"
-        )));
-    }
-    Ok(())
+    let edges = decode_tile_edges();
+    mlx_gen::request_scope::validate_r2_decode_domain(
+        "ltx_2_5",
+        &gen_core::LTX_TILING_LAW,
+        &edges,
+        DECODE_OVERLAP,
+        edge,
+        overlap,
+    )
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

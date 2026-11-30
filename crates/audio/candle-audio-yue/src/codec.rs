@@ -43,6 +43,9 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use candle_audio::candle_core::{DType, Device, Module, Tensor};
+use candle_audio::codec::{
+    AudioCodecDescriptor, AudioCodecKind, AudioLatentCodec, AUDIO_BOUNDED_TILING_LAW,
+};
 use candle_audio::gen_core::{self, CancelFlag};
 use candle_audio::neural_codec::{resolve_weight_norm, rvq_dequantize, DacDecoder};
 use candle_audio::AudioError;
@@ -136,6 +139,7 @@ pub fn load_stub(_assets: &Assets) -> gen_core::Result<Box<dyn CodecDecoder>> {
 pub struct XcodecDecoder {
     /// The first [`NUM_CODEBOOKS`] quantizers' `[CODEBOOK_SIZE, dim]` codebooks.
     codebooks: Vec<Tensor>,
+    embedding_dim: usize,
     fc_post2: Linear,
     decoder: DacDecoder,
     device: Device,
@@ -194,6 +198,7 @@ impl XcodecDecoder {
         }
         Ok(Self {
             codebooks,
+            embedding_dim: dim,
             fc_post2,
             decoder,
             device: device.clone(),
@@ -338,6 +343,38 @@ impl CodecDecoder for XcodecDecoder {
             )?
             .ok_or(gen_core::Error::Canceled)?;
         Ok(DecodedTrack { wave, embedding })
+    }
+}
+
+impl AudioLatentCodec for XcodecDecoder {
+    fn codec_descriptor(&self) -> AudioCodecDescriptor {
+        AudioCodecDescriptor {
+            codec_id: "xcodec_decoder",
+            kind: AudioCodecKind::XcodecVocos,
+            sample_rate_hz: SAMPLE_RATE,
+            output_channels: 1,
+            latent_channels: u16::try_from(self.embedding_dim).unwrap_or(u16::MAX),
+            hop_length: self.decoder.hop_length() as u32,
+            causal: false,
+            tiling_law: &AUDIO_BOUNDED_TILING_LAW,
+        }
+    }
+
+    fn decode_latent(
+        &self,
+        latents: &Tensor,
+        cancel: Option<&CancelFlag>,
+    ) -> candle_audio::Result<Tensor> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(AudioError::Canceled);
+        }
+        let wave = self
+            .decode_embedding_chunked(latents, self.chunk_frames, DECODER_CONTEXT_FRAMES, &|| {
+                cancel.is_some_and(CancelFlag::is_cancelled)
+            })?
+            .ok_or(AudioError::Canceled)?;
+        let n = wave.len();
+        Ok(Tensor::from_vec(wave, (1, 1, n), &self.device)?)
     }
 }
 
@@ -563,6 +600,15 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED codec::tests::get_embed_is_the_sum_of_the_first_eight_codebook_rows");
+    }
+
+    #[test]
+    fn codec_descriptor_reports_continuous_embedding_width_not_codebook_count() {
+        let snap = tiny_snapshot();
+        let dec = XcodecDecoder::load(&snap.path().join(CHECKPOINT), &Device::Cpu).unwrap();
+        let desc = dec.codec_descriptor();
+        assert_eq!(desc.latent_channels, E as u16);
+        assert_ne!(desc.latent_channels, NUM_CODEBOOKS as u16);
     }
 
     #[test]
