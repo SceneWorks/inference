@@ -3145,4 +3145,31 @@ mod tests {
             packed.flatten_all().unwrap().to_vec1::<f32>().unwrap()
         );
     }
+
+    #[test]
+    fn spatial_scale_and_vae_tiling_geometry_match_mlx_back4_contract() {
+        let vb = VarBuilder::zeros(DType::F32, &Device::Cpu);
+
+        let mut packed_cfg = Kl2dConfig::flux2(false, [32, 32, 32, 32]);
+        packed_cfg.up_blocks = Some(vec![(0, true), (0, true), (0, true), (0, false)]);
+        packed_cfg.post_quant_conv = Kl2dOptionalLayer::Disabled;
+        packed_cfg.batch_norm_stats = false;
+        let packed = AutoencoderKl2d::from_var_builder(&vb, packed_cfg).unwrap();
+        assert_eq!(packed.spatial_scale(), 16);
+        assert_eq!(packed.vae_spatial_scale(), 8);
+        assert_eq!(packed.vae_tiling_geometry().spatial_scale, 8);
+        assert_eq!(packed.metadata_summary()["spatial_scale"], 16);
+        assert_eq!(packed.tiling_law().spatial.spatial_scale, 16);
+
+        let mut plain_cfg = Kl2dConfig::sdxl(0.13025);
+        plain_cfg.block_out_channels = vec![32, 32, 32, 32];
+        plain_cfg.up_blocks = Some(vec![(0, true), (0, true), (0, true), (0, false)]);
+        plain_cfg.post_quant_conv = Kl2dOptionalLayer::Disabled;
+        let plain = AutoencoderKl2d::from_var_builder(&vb, plain_cfg).unwrap();
+        assert_eq!(plain.spatial_scale(), 8);
+        assert_eq!(plain.vae_spatial_scale(), 8);
+        assert_eq!(plain.vae_tiling_geometry().spatial_scale, 8);
+        assert_eq!(plain.metadata_summary()["spatial_scale"], 8);
+        assert_eq!(plain.tiling_law().spatial.spatial_scale, 8);
+    }
 }

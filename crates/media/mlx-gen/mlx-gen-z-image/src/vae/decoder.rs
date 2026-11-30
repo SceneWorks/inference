@@ -438,10 +438,7 @@ impl LatentCodec for Vae {
             return Err(Error::Canceled);
         }
         let image4 = squeeze_singleton_frame(image)?;
-        let tile_px = tiling
-            .spatial
-            .as_ref()
-            .map_or(IOS_ENCODE_TILE_PX, |s| s.tile_px);
+        let tile_px = tiling.spatial.as_ref().map_or(i32::MAX, |s| s.tile_px);
         Vae::encode_tiled(self, &image4, tile_px, cancel)
     }
 }

@@ -72,7 +72,7 @@ impl DecodeOverrideKind {
 pub struct SpatialTilingLaw {
     /// Whether spatial crop/halo tiling is supported cleanly by this codec.
     pub supported: bool,
-    /// Spatial upsampling/downsampling factor between raw decoder latent and output pixels.
+    /// Spatial upsampling/downsampling factor between contract latents and output pixels.
     pub spatial_scale: u16,
     /// Minimum supported output-pixel tile edge when spatial tiling is enabled.
     pub min_tile_px: u16,
@@ -156,16 +156,19 @@ pub struct TilingLaw {
 }
 
 impl TilingLaw {
-    /// Standard 8x spatial KL-2D codec using global GroupNorm and halo 3x3 conv tiling.
-    pub const fn kl2d_8x(codec_family: &'static str, full_res_channels: u32) -> Self {
+    const fn kl2d_halo_scaled(
+        codec_family: &'static str,
+        spatial_scale: u16,
+        full_res_channels: u32,
+    ) -> Self {
         Self {
             codec_family,
             spatial: SpatialTilingLaw {
                 supported: true,
-                spatial_scale: 8,
-                min_tile_px: 8,
+                spatial_scale,
+                min_tile_px: spatial_scale,
                 max_tile_px: 4096,
-                tile_step_px: 8,
+                tile_step_px: spatial_scale,
                 halo_px: 1,
                 overlap_px: 0,
                 requires_global_group_norm: true,
@@ -178,10 +181,9 @@ impl TilingLaw {
         }
     }
 
-    /// Full-image KL-2D codec bounded at operation level rather than cropped spatial tiles
-    /// (used by FLUX.3 for up to 4096^2 output activations with exact full-image GroupNorm).
-    pub const fn kl2d_op_bounded(
+    const fn kl2d_op_bounded_scaled(
         codec_family: &'static str,
+        spatial_scale: u16,
         full_res_channels: u32,
         max_writable_elements: u64,
     ) -> Self {
@@ -189,7 +191,7 @@ impl TilingLaw {
             codec_family,
             spatial: SpatialTilingLaw {
                 supported: false,
-                spatial_scale: 8,
+                spatial_scale,
                 min_tile_px: 0,
                 max_tile_px: 0,
                 tile_step_px: 0,
@@ -203,6 +205,36 @@ impl TilingLaw {
             full_res_channels,
             max_writable_elements,
         }
+    }
+
+    /// Standard 8x spatial KL-2D codec using global GroupNorm and halo 3x3 conv tiling.
+    pub const fn kl2d_8x(codec_family: &'static str, full_res_channels: u32) -> Self {
+        Self::kl2d_halo_scaled(codec_family, 8, full_res_channels)
+    }
+
+    /// Packed 16x spatial KL-2D codec (2x2 spatial packing over an 8x conv tower) using
+    /// global GroupNorm and halo 3x3 conv tiling.
+    pub const fn kl2d_packed_16x(codec_family: &'static str, full_res_channels: u32) -> Self {
+        Self::kl2d_halo_scaled(codec_family, 16, full_res_channels)
+    }
+
+    /// Full-image 8x KL-2D codec bounded at operation level rather than cropped spatial tiles.
+    pub const fn kl2d_op_bounded(
+        codec_family: &'static str,
+        full_res_channels: u32,
+        max_writable_elements: u64,
+    ) -> Self {
+        Self::kl2d_op_bounded_scaled(codec_family, 8, full_res_channels, max_writable_elements)
+    }
+
+    /// Full-image 16x packed KL-2D codec bounded at operation level rather than cropped spatial tiles
+    /// (used by FLUX.3 for up to 4096^2 output activations with exact full-image GroupNorm).
+    pub const fn kl2d_op_bounded_16x(
+        codec_family: &'static str,
+        full_res_channels: u32,
+        max_writable_elements: u64,
+    ) -> Self {
+        Self::kl2d_op_bounded_scaled(codec_family, 16, full_res_channels, max_writable_elements)
     }
 
     /// Spatial-temporal causal 3D codec law (for Wan / LTX / H3 integration).
@@ -275,6 +307,14 @@ impl TilingLaw {
             return Err(Error::Msg(format!(
                 "{}: tile_px={tile_px} outside declared bounds [{}..={}]",
                 self.codec_family, self.spatial.min_tile_px, self.spatial.max_tile_px
+            )));
+        }
+        if self.spatial.tile_step_px > 0
+            && !tile_px.is_multiple_of(u32::from(self.spatial.tile_step_px))
+        {
+            return Err(Error::Msg(format!(
+                "{}: tile_px={tile_px} must be a multiple of tile_step_px={}",
+                self.codec_family, self.spatial.tile_step_px
             )));
         }
         if matches!(quality_class, TilingQualityClass::LocalTileOverlapBlend)
@@ -351,8 +391,22 @@ impl TilingLaw {
                 self.codec_family
             ))
         })?;
-        let requested_spatial = tiling.and_then(|cfg| cfg.spatial.as_ref());
-        let needs_tiling = tiling.is_some_and(|cfg| {
+        let effective_tiling = tiling.map(|cfg| TilingConfig {
+            spatial: if self.spatial.supported {
+                cfg.spatial
+            } else {
+                None
+            },
+            temporal: if self.temporal.supported {
+                cfg.temporal
+            } else {
+                None
+            },
+        });
+        let requested_spatial = effective_tiling
+            .as_ref()
+            .and_then(|cfg| cfg.spatial.as_ref());
+        let needs_tiling = effective_tiling.as_ref().is_some_and(|cfg| {
             cfg.needs_tiling(vae_tiling, latent_frames_i32, latent_h_i32, latent_w_i32)
         });
         if !needs_tiling {
@@ -372,12 +426,18 @@ impl TilingLaw {
                 output_frames: out_t,
                 tile_px: requested_spatial.map(|s| s.tile_px.max(0) as u32),
                 overlap_px: requested_spatial.map_or(0, |s| s.overlap_px.max(0) as u32),
-                halo_px: self.spatial.halo_px,
+                halo_px: if self.spatial.supported {
+                    self.spatial.halo_px
+                } else {
+                    0
+                },
                 tile_plan: None,
             });
         }
 
-        let cfg = tiling.expect("needs_tiling implies Some(cfg)");
+        let cfg = effective_tiling
+            .as_ref()
+            .expect("needs_tiling implies Some(cfg)");
         let tile_plan = cfg.plan(vae_tiling, latent_frames_i32, latent_h_i32, latent_w_i32);
         Ok(DecodePlan {
             tiled: true,
@@ -388,7 +448,11 @@ impl TilingLaw {
             output_frames: tile_plan.out_f.max(0) as usize,
             tile_px: requested_spatial.map(|s| s.tile_px.max(0) as u32),
             overlap_px: requested_spatial.map_or(0, |s| s.overlap_px.max(0) as u32),
-            halo_px: self.spatial.halo_px,
+            halo_px: if self.spatial.supported {
+                self.spatial.halo_px
+            } else {
+                0
+            },
             tile_plan: Some(tile_plan),
         })
     }
@@ -480,13 +544,13 @@ pub const KL2D_SDXL_TILING_LAW: TilingLaw = TilingLaw::kl2d_8x("kl2d_sdxl", 128)
 /// Canonical tiling law for 16-channel KL-2D VAEs (`flux`, `z-image`, `sd3`, `chroma`, `pulid`).
 pub const KL2D_16CH_TILING_LAW: TilingLaw = TilingLaw::kl2d_8x("kl2d_16ch", 128);
 
-/// Canonical tiling law for FLUX.2 32-channel KL-2D VAEs (`flux2`, `ideogram`, `moss-image`).
-/// Note that the decoder conv tree runs at 8x relative to the unpatchified 32-ch latent
-/// (2x2 unpatchify maps 16x packed grids to 8x decoder latents).
-pub const KL2D_FLUX2_TILING_LAW: TilingLaw = TilingLaw::kl2d_8x("kl2d_flux2", 128);
+/// Canonical tiling law for 2x2-packed FLUX.2 32-channel KL-2D VAEs (`flux2`, `ideogram`, `moss-image`).
+/// Packed contract latents have 16x pixel stride (`2x2` spatial packing over the 8x decoder conv tower).
+pub const KL2D_FLUX2_TILING_LAW: TilingLaw = TilingLaw::kl2d_packed_16x("kl2d_flux2", 128);
 
-/// Canonical tiling law for FLUX.3's 8x KL-2D autoencoder (2x2 patchify + op-level launch bounds).
-pub const KL2D_FLUX3_TILING_LAW: TilingLaw = TilingLaw::kl2d_op_bounded("kl2d_flux3", 256, 1 << 28);
+/// Canonical tiling law for FLUX.3's 2x2-packed 8x KL-2D autoencoder (16x packed grid + op-level launch bounds).
+pub const KL2D_FLUX3_TILING_LAW: TilingLaw =
+    TilingLaw::kl2d_op_bounded_16x("kl2d_flux3", 256, 1 << 28);
 
 /// Closed-world BatchNorm normalization identity for FLUX.3's packed autoencoder space.
 pub const FLUX3_BATCHNORM_NORMALIZATION: LatentNormalization =
@@ -500,11 +564,7 @@ mod tests {
 
     #[test]
     fn kl2d_tiling_laws_preserve_8x_vae_tiling_and_quality_bounds() {
-        for law in [
-            KL2D_SDXL_TILING_LAW,
-            KL2D_16CH_TILING_LAW,
-            KL2D_FLUX2_TILING_LAW,
-        ] {
+        for law in [KL2D_SDXL_TILING_LAW, KL2D_16CH_TILING_LAW] {
             let vae_tiling = law.to_vae_tiling().expect("kl2d has spatial tiling");
             assert_eq!(vae_tiling.spatial_scale, 8);
             assert_eq!(vae_tiling.temporal_scale, 1);
@@ -537,9 +597,55 @@ mod tests {
     }
 
     #[test]
+    fn packed_16x_tiling_laws_plan_encode_decode_at_packed_stride() {
+        assert_eq!(KL2D_FLUX2_TILING_LAW.spatial.spatial_scale, 16);
+        assert_eq!(KL2D_FLUX2_TILING_LAW.spatial.min_tile_px, 16);
+        assert_eq!(KL2D_FLUX2_TILING_LAW.spatial.tile_step_px, 16);
+        let flux2_vae = KL2D_FLUX2_TILING_LAW
+            .to_vae_tiling()
+            .expect("flux2 has spatial tiling");
+        assert_eq!(flux2_vae.spatial_scale, 16);
+        assert_eq!(flux2_vae.full_res_channels, 128);
+
+        let cfg = TilingConfig::spatial_only(512, 64);
+        let dense = KL2D_FLUX2_TILING_LAW
+            .plan_decode(1, 1, 32, 32, Some(&cfg), false)
+            .unwrap();
+        assert!(!dense.tiled);
+        assert_eq!((dense.output_height, dense.output_width), (512, 512));
+
+        let tiled = KL2D_FLUX2_TILING_LAW
+            .plan_decode(1, 1, 64, 64, Some(&cfg), false)
+            .unwrap();
+        assert!(tiled.tiled);
+        assert_eq!((tiled.output_height, tiled.output_width), (1024, 1024));
+        assert!(tiled.tile_plan.is_some());
+
+        let enc_flux2 = KL2D_FLUX2_TILING_LAW
+            .plan_encode(1, 1, 1024, 1024, None)
+            .unwrap();
+        assert_eq!((enc_flux2.latent_height, enc_flux2.latent_width), (64, 64));
+
+        assert_eq!(KL2D_FLUX3_TILING_LAW.spatial.spatial_scale, 16);
+        let dec_flux3 = KL2D_FLUX3_TILING_LAW
+            .plan_decode(1, 1, 64, 64, Some(&cfg), false)
+            .unwrap();
+        assert!(!dec_flux3.tiled);
+        assert_eq!(
+            (dec_flux3.output_height, dec_flux3.output_width),
+            (1024, 1024)
+        );
+        let enc_flux3 = KL2D_FLUX3_TILING_LAW
+            .plan_encode(1, 1, 1024, 1024, None)
+            .unwrap();
+        assert_eq!((enc_flux3.latent_height, enc_flux3.latent_width), (64, 64));
+    }
+
+    #[test]
     fn flux3_tiling_law_preserves_untiled_launch_bounded_contract() {
         let law = std::hint::black_box(KL2D_FLUX3_TILING_LAW);
         assert!(!law.spatial.supported);
+        assert_eq!(law.spatial.spatial_scale, 16);
         assert_eq!(
             law.spatial.quality_class,
             TilingQualityClass::UntiledLaunchBounded
@@ -549,8 +655,87 @@ mod tests {
         let cfg = TilingConfig::spatial_only(512, 64);
         let plan = law.plan_decode(1, 1, 256, 256, Some(&cfg), false).unwrap();
         assert!(!plan.tiled);
+        assert_eq!((plan.output_height, plan.output_width), (4096, 4096));
         assert_eq!(plan.quality_class, TilingQualityClass::UntiledLaunchBounded);
         assert_eq!(plan.decode_override, DecodeOverrideKind::OpLaunchBounded);
+    }
+
+    #[test]
+    fn check_quality_bound_rejects_misaligned_tile_step_px() {
+        assert!(KL2D_SDXL_TILING_LAW
+            .check_quality_bound(TilingQualityClass::ExactGlobalNormHalo, 256, 0)
+            .is_ok());
+        let err_8x = KL2D_SDXL_TILING_LAW
+            .check_quality_bound(TilingQualityClass::ExactGlobalNormHalo, 259, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(err_8x.contains("tile_step_px=8"), "{err_8x}");
+
+        assert!(KL2D_FLUX2_TILING_LAW
+            .check_quality_bound(TilingQualityClass::ExactGlobalNormHalo, 512, 64)
+            .is_ok());
+        let err_16x = KL2D_FLUX2_TILING_LAW
+            .check_quality_bound(TilingQualityClass::ExactGlobalNormHalo, 520, 64)
+            .unwrap_err()
+            .to_string();
+        assert!(err_16x.contains("tile_step_px=16"), "{err_16x}");
+    }
+
+    #[test]
+    fn plan_decode_masks_unsupported_spatial_and_temporal_axes() {
+        // KL-2D has temporal.supported == false: caller temporal config must never trigger
+        // tiling or split tile_plan.t.
+        let temporal_only = TilingConfig::temporal_only(16, 4);
+        let kl2d_untiled = KL2D_SDXL_TILING_LAW
+            .plan_decode(1, 128, 32, 32, Some(&temporal_only), false)
+            .unwrap();
+        assert!(!kl2d_untiled.tiled);
+        assert!(kl2d_untiled.tile_plan.is_none());
+
+        let preset = TilingConfig::default_preset();
+        let kl2d_spatial_only = KL2D_SDXL_TILING_LAW
+            .plan_decode(1, 128, 128, 128, Some(&preset), false)
+            .unwrap();
+        assert!(kl2d_spatial_only.tiled);
+        let tp = kl2d_spatial_only.tile_plan.expect("spatial tiling active");
+        assert_eq!(tp.t.len(), 1);
+        assert!(tp.h.len() > 1 && tp.w.len() > 1);
+
+        // Temporal-only 3D law has spatial.supported == false: caller spatial config must
+        // stay masked off even when latent spatial dimensions exceed preset tile_px.
+        let temporal_only_law = TilingLaw::causal_3d(
+            "causal_3d_temporal_only",
+            SpatialTilingLaw {
+                supported: false,
+                spatial_scale: 8,
+                min_tile_px: 0,
+                max_tile_px: 0,
+                tile_step_px: 0,
+                halo_px: 0,
+                overlap_px: 0,
+                requires_global_group_norm: false,
+                quality_class: TilingQualityClass::LocalTileOverlapBlend,
+            },
+            TemporalTilingLaw::causal(4, 2, 1, TilingQualityClass::LocalTileOverlapBlend),
+            64,
+        );
+        let dense_temporal = temporal_only_law
+            .plan_decode(1, 4, 128, 128, Some(&preset), false)
+            .unwrap();
+        assert!(!dense_temporal.tiled);
+        assert_eq!(dense_temporal.tile_px, None);
+        assert_eq!(dense_temporal.overlap_px, 0);
+        assert!(dense_temporal.tile_plan.is_none());
+
+        let split_temporal = temporal_only_law
+            .plan_decode(1, 32, 128, 128, Some(&preset), false)
+            .unwrap();
+        assert!(split_temporal.tiled);
+        assert_eq!(split_temporal.tile_px, None);
+        assert_eq!(split_temporal.overlap_px, 0);
+        let tp3d = split_temporal.tile_plan.expect("temporal tiling active");
+        assert!(tp3d.t.len() > 1);
+        assert_eq!((tp3d.h.len(), tp3d.w.len()), (1, 1));
     }
 
     #[test]

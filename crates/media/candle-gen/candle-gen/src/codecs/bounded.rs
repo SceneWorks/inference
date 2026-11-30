@@ -550,6 +550,7 @@ mod tests {
     use candle_nn::Conv2dConfig;
 
     #[test]
+    #[ignore = "model inference; explicit model workflow only"]
     fn training_bf16_conv_cpu_emulation_fuses_bias_before_write_rounding() {
         let low = |v: Vec<f32>, shape| {
             Tensor::from_vec(v, shape, &Device::Cpu)
@@ -564,7 +565,7 @@ mod tests {
             .to_dtype(DType::BF16)
             .unwrap();
         let conv = BoundedConv2d::new(weight, Some(bias), Conv2dConfig::default());
-        let got = training_conv_f32_opmath(&x, &conv, false).unwrap();
+        let got = __model_proof_output!(training_conv_f32_opmath(&x, &conv, false)).unwrap();
         assert_eq!(got.dtype(), DType::BF16);
         assert_eq!(
             got.to_dtype(DType::F32)
@@ -576,6 +577,11 @@ mod tests {
             vec![1.0234375]
         );
         assert_eq!(conv.weight().dtype(), DType::BF16);
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED codecs::bounded::tests::training_bf16_conv_cpu_emulation_fuses_bias_before_write_rounding"
+        );
     }
 
     fn values(t: &Tensor) -> Vec<f32> {
@@ -701,6 +707,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "model inference; explicit model workflow only"]
     fn forced_group_chunks_keep_full_image_statistics_and_affine_parameters() {
         let x = Tensor::arange(0f32, 4096f32, &Device::Cpu)
             .unwrap()
@@ -716,11 +723,17 @@ mod tests {
         let norm = BoundedGroupNorm::new(weight, bias, 64, 32, 1e-6).unwrap();
         close(
             &norm.forward_with_limit(&x, 256).unwrap(),
-            &norm.inner.forward(&x).unwrap(),
+            &__model_proof_output!(norm.inner.forward(&x)).unwrap(),
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED codecs::bounded::tests::forced_group_chunks_keep_full_image_statistics_and_affine_parameters"
         );
     }
 
     #[test]
+    #[ignore = "model inference; explicit model workflow only"]
     fn forced_convolution_tiles_preserve_halos_shortcuts_and_asymmetric_padding() {
         let x = Tensor::arange(0f32, 252f32, &Device::Cpu)
             .unwrap()
@@ -752,7 +765,7 @@ mod tests {
                     if kernel == 1 { 128 } else { 1024 },
                 )
                 .unwrap(),
-                &conv.forward(&x).unwrap(),
+                &__model_proof_output!(conv.forward(&x)).unwrap(),
             );
             if kernel == 3 {
                 let down = Conv2d::new(
@@ -770,9 +783,14 @@ mod tests {
                     .unwrap();
                 close(
                     &conv_with_limit(&x, &down, Padding([0, 1, 0, 1]), 256).unwrap(),
-                    &down.forward(&padded).unwrap(),
+                    &__model_proof_output!(down.forward(&padded)).unwrap(),
                 );
             }
         }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED codecs::bounded::tests::forced_convolution_tiles_preserve_halos_shortcuts_and_asymmetric_padding"
+        );
     }
 }

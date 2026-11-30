@@ -95,16 +95,31 @@ mod tiling_tests {
 
     #[test]
     fn lens_decode_candidate_physically_splits_the_1024_tail_and_edge_is_load_bearing() {
-        // Lens packs 2x2, so a 1024 image enters the Flux2 decoder as a 128x128 raw latent.
+        // Packed FLUX.2 contract latents operate at 16x pixel stride (64x64 for 1024x1024).
+        assert_eq!(FLUX2_TILING.spatial_scale, 16);
         let bounded =
-            mlx_gen::tiling::TilingConfig::spatial_only(512, 128).plan(FLUX2_TILING, 1, 128, 128);
+            mlx_gen::tiling::TilingConfig::spatial_only(512, 128).plan(FLUX2_TILING, 1, 64, 64);
         assert!(bounded.h.len() > 1 && bounded.w.len() > 1);
         assert_eq!((bounded.out_h, bounded.out_w), (1024, 1024));
 
-        // Mutation control: doubling the edge collapses the same geometry to one tile.
+        // Mutation control: doubling the edge collapses the same packed geometry to one tile.
         let mutated =
-            mlx_gen::tiling::TilingConfig::spatial_only(1024, 128).plan(FLUX2_TILING, 1, 128, 128);
+            mlx_gen::tiling::TilingConfig::spatial_only(1024, 128).plan(FLUX2_TILING, 1, 64, 64);
         assert_eq!((mutated.h.len(), mutated.w.len()), (1, 1));
+
+        // After 2x2 unpatchify, AutoencoderKl2d::vae_tiling() exposes the 8x conv-tower stride
+        // where a 1024 image enters the decoder tail as a 128x128 raw latent.
+        let raw_tiling = mlx_gen::tiling::VaeTiling {
+            spatial_scale: 8,
+            ..FLUX2_TILING
+        };
+        let raw_bounded =
+            mlx_gen::tiling::TilingConfig::spatial_only(512, 128).plan(raw_tiling, 1, 128, 128);
+        assert!(raw_bounded.h.len() > 1 && raw_bounded.w.len() > 1);
+        assert_eq!((raw_bounded.out_h, raw_bounded.out_w), (1024, 1024));
+        let raw_mutated =
+            mlx_gen::tiling::TilingConfig::spatial_only(1024, 128).plan(raw_tiling, 1, 128, 128);
+        assert_eq!((raw_mutated.h.len(), raw_mutated.w.len()), (1, 1));
     }
 }
 

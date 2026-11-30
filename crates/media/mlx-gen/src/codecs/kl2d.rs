@@ -1574,7 +1574,12 @@ impl AutoencoderKl2d {
             },
             |d| d.up_blocks.iter().filter(|u| u.upsamples()).count(),
         );
-        let spatial_scale = 1_i32 << spatial_stages;
+        let vae_scale = 1_i32 << spatial_stages;
+        let spatial_scale = if config.patchify_2x2 {
+            vae_scale * PATCH_FACTOR
+        } else {
+            vae_scale
+        };
         let full_res_channels = decoder.as_ref().map_or(128, |d| d.conv_out.0.shape()[3]);
 
         Ok(Self {
@@ -1649,6 +1654,20 @@ impl AutoencoderKl2d {
         self.dtype
     }
 
+    /// Contract latent-to-pixel spatial scale (includes 2x2 packing when `patchify_2x2` is set).
+    pub fn spatial_scale(&self) -> i32 {
+        self.spatial_scale
+    }
+
+    /// Conv-tower spatial scale before any 2x2 latent patchify/unpatchify (`8` for FLUX.2/FLUX.3).
+    pub fn vae_spatial_scale(&self) -> i32 {
+        if self.config.patchify_2x2 {
+            self.spatial_scale / PATCH_FACTOR
+        } else {
+            self.spatial_scale
+        }
+    }
+
     pub fn decoder(&self) -> Option<&Kl2dDecoder> {
         self.decoder.as_ref()
     }
@@ -1687,13 +1706,15 @@ impl AutoencoderKl2d {
         Ok(())
     }
 
+    /// Equivalent `gen_core::tiling::VaeTiling` geometry descriptor for raw unpatchified decoder
+    /// latents (matches Candle [`AutoencoderKl2d::vae_tiling_geometry`]).
     pub fn vae_tiling(&self) -> VaeTiling {
-        self.config.tiling_law.to_vae_tiling().unwrap_or(VaeTiling {
-            spatial_scale: self.spatial_scale,
+        VaeTiling {
+            spatial_scale: self.vae_spatial_scale(),
             temporal_scale: 1,
             causal_temporal: false,
             full_res_channels: self.full_res_channels,
-        })
+        }
     }
 
     /// Every parameter array held by this codec (excluding derived constants unless computed as arrays).
@@ -2074,7 +2095,7 @@ impl AutoencoderKl2d {
         hooks: &dyn Kl2dHooks,
     ) -> Result<(Array, (i32, i32))> {
         let sh = image.shape();
-        let down_ratio = self.spatial_scale * PATCH_FACTOR;
+        let down_ratio = self.vae_spatial_scale() * PATCH_FACTOR;
         if sh.len() != 4
             || sh[0] != 1
             || sh[3] != self.config.in_channels
@@ -3119,5 +3140,94 @@ mod tests {
         assert_eq!(nchw.shape(), &[1, 2, 4, 4]);
         let packed_nchw = patchify_nchw_c_first(&nchw).unwrap();
         assert_eq!(packed_nchw.shape(), &[1, 8, 2, 2]);
+    }
+
+    #[test]
+    fn spatial_scale_and_vae_tiling_distinguish_packed_vs_conv_tower_geometry() {
+        use std::collections::HashMap;
+
+        mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || {
+            let mut tensors = HashMap::new();
+            let c = 32;
+            let k3 = Array::zeros::<f32>(&[c, c, 3, 3]).unwrap();
+            let k3_in = Array::zeros::<f32>(&[c, c, 3, 3]).unwrap();
+            let k3_out = Array::zeros::<f32>(&[3, c, 3, 3]).unwrap();
+            let k_proj = Array::zeros::<f32>(&[c, c]).unwrap();
+            let b_c = Array::zeros::<f32>(&[c]).unwrap();
+            let b_3 = Array::zeros::<f32>(&[3]).unwrap();
+
+            tensors.insert("decoder.conv_in.weight".into(), k3_in.clone());
+            tensors.insert("decoder.conv_in.bias".into(), b_c.clone());
+            for r in ["resnets.0", "resnets.1"] {
+                for n in ["norm1", "norm2"] {
+                    tensors.insert(format!("decoder.mid_block.{r}.{n}.weight"), b_c.clone());
+                    tensors.insert(format!("decoder.mid_block.{r}.{n}.bias"), b_c.clone());
+                }
+                for conv in ["conv1", "conv2"] {
+                    tensors.insert(format!("decoder.mid_block.{r}.{conv}.weight"), k3.clone());
+                    tensors.insert(format!("decoder.mid_block.{r}.{conv}.bias"), b_c.clone());
+                }
+            }
+            tensors.insert(
+                "decoder.mid_block.attentions.0.group_norm.weight".into(),
+                b_c.clone(),
+            );
+            tensors.insert(
+                "decoder.mid_block.attentions.0.group_norm.bias".into(),
+                b_c.clone(),
+            );
+            for proj in ["to_q", "to_k", "to_v", "to_out.0"] {
+                tensors.insert(
+                    format!("decoder.mid_block.attentions.0.{proj}.weight"),
+                    k_proj.clone(),
+                );
+                tensors.insert(
+                    format!("decoder.mid_block.attentions.0.{proj}.bias"),
+                    b_c.clone(),
+                );
+            }
+            for i in 0..3 {
+                tensors.insert(
+                    format!("decoder.up_blocks.{i}.upsamplers.0.conv.weight"),
+                    k3.clone(),
+                );
+                tensors.insert(
+                    format!("decoder.up_blocks.{i}.upsamplers.0.conv.bias"),
+                    b_c.clone(),
+                );
+            }
+            tensors.insert("decoder.conv_norm_out.weight".into(), b_c.clone());
+            tensors.insert("decoder.conv_norm_out.bias".into(), b_c.clone());
+            tensors.insert("decoder.conv_out.weight".into(), k3_out);
+            tensors.insert("decoder.conv_out.bias".into(), b_3);
+
+            let weights = Weights::from_map(tensors);
+
+            let mut packed_cfg = Kl2dConfig::flux2(false, [c, c, c, c]);
+            packed_cfg.up_blocks = Some(vec![(0, true), (0, true), (0, true), (0, false)]);
+            packed_cfg.post_quant_conv = Kl2dOptionalLayer::Disabled;
+            packed_cfg.batch_norm_stats = false;
+            packed_cfg.attention_op = Kl2dAttentionOp::SqueezeLinear;
+            let packed = AutoencoderKl2d::from_weights(&weights, packed_cfg).unwrap();
+            assert_eq!(packed.spatial_scale(), 16);
+            assert_eq!(packed.vae_spatial_scale(), 8);
+            assert_eq!(packed.vae_tiling().spatial_scale, 8);
+            assert_eq!(packed.metadata_summary()["spatial_scale"], 16);
+            assert_eq!(packed.tiling_law().spatial.spatial_scale, 16);
+
+            let mut plain_cfg = Kl2dConfig::sdxl(0.13025);
+            plain_cfg.load_encoder = false;
+            plain_cfg.quant_conv = Kl2dOptionalLayer::Disabled;
+            plain_cfg.block_out_channels = vec![c, c, c, c];
+            plain_cfg.up_blocks = Some(vec![(0, true), (0, true), (0, true), (0, false)]);
+            plain_cfg.post_quant_conv = Kl2dOptionalLayer::Disabled;
+            plain_cfg.attention_op = Kl2dAttentionOp::SqueezeLinear;
+            let plain = AutoencoderKl2d::from_weights(&weights, plain_cfg).unwrap();
+            assert_eq!(plain.spatial_scale(), 8);
+            assert_eq!(plain.vae_spatial_scale(), 8);
+            assert_eq!(plain.vae_tiling().spatial_scale, 8);
+            assert_eq!(plain.metadata_summary()["spatial_scale"], 8);
+            assert_eq!(plain.tiling_law().spatial.spatial_scale, 8);
+        });
     }
 }

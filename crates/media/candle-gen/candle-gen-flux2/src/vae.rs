@@ -316,8 +316,29 @@ mod tests {
     use super::*;
     use candle_gen::candle_core::Device;
 
+    #[test]
+    fn decoder_config_validates_defaults_and_rejects_invalid_widths() {
+        assert_eq!(
+            Flux2VaeDecoderConfig::default().block_out_channels,
+            BLOCK_OUT
+        );
+        Flux2VaeDecoderConfig {
+            block_out_channels: [96, 192, 384, 384],
+        }
+        .validate()
+        .unwrap();
+        for widths in [[0, 32, 32, 32], [16, 32, 32, 32]] {
+            assert!(Flux2VaeDecoderConfig {
+                block_out_channels: widths
+            }
+            .validate()
+            .is_err());
+        }
+    }
+
     /// The 2×2 unpatchify channel/spatial order matches the fork's `c·4 + ph·2 + pw` pinning.
     #[test]
+    #[ignore = "model inference; explicit model workflow only"]
     fn decoder_config_supports_asymmetric_widths_and_preserves_defaults() {
         assert_eq!(
             Flux2VaeDecoderConfig::default().block_out_channels,

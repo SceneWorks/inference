@@ -3307,4 +3307,20 @@ mod tests {
             .iter()
             .any(|d| d.kind == ExportDisagreementKind::RouteDefinitionMismatch));
     }
+
+    #[test]
+    fn exported_tiling_law_preserves_16x_packed_stride_on_flux2_and_flux3() {
+        let flux2 =
+            ExportedTilingLawV2::from_tiling_law(&crate::latent_codec::KL2D_FLUX2_TILING_LAW);
+        assert!(flux2.spatial_supported);
+        assert_eq!(flux2.spatial_scale, 16);
+        assert_eq!(flux2.quality_class, "exact_global_norm_halo");
+
+        let flux3 =
+            ExportedTilingLawV2::from_tiling_law(&crate::latent_codec::KL2D_FLUX3_TILING_LAW);
+        assert!(!flux3.spatial_supported);
+        assert_eq!(flux3.spatial_scale, 16);
+        assert_eq!(flux3.quality_class, "untiled_launch_bounded");
+        assert_eq!(flux3.decode_override, "op_launch_bounded");
+    }
 }
