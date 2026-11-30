@@ -582,6 +582,9 @@ REVIEWED_SGA_CAPABILITY_EXPORTS = {
 
 
 def reviewed_sga_capability_export(root: Path, args: list[str]) -> bool:
+    # The artifact form adds only this fixed destination to the same self-check.
+    if args[-2:] == ['--out-dir', 'ci-artifacts/sga-capabilities']:
+        args = args[:-2]
     entry = REVIEWED_SGA_CAPABILITY_EXPORTS.get(tuple(args))
     if not entry:
         return False
