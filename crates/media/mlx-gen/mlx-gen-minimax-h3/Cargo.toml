@@ -11,6 +11,7 @@ autotests = false
 
 [dependencies]
 mlx-gen = { path = ".." }
+mlx-llm = { workspace = true }
 # Opt-in H3 terminal telemetry (host RSS sampling), moved out of gen-core with its FFI (sc-27316).
 sceneworks-gen-core-telemetry = { workspace = true }
 sceneworks-gen-core-h3 = { workspace = true }
@@ -64,4 +65,4 @@ name = "integration"
 path = "tests/main.rs"
 
 [features]
-model-inference-proof = ["mlx-gen/model-inference-proof", "sceneworks-gen-core-h3/model-inference-proof", "sceneworks-gen-core-train/model-inference-proof"]
+model-inference-proof = ["mlx-gen/model-inference-proof", "mlx-llm/model-inference-proof", "sceneworks-gen-core-h3/model-inference-proof", "sceneworks-gen-core-train/model-inference-proof"]

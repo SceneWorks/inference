@@ -11,6 +11,7 @@ autotests = false
 
 [dependencies]
 candle-gen = { path = "../candle-gen" }
+candle-llm = { workspace = true }
 # NVIDIA PiD optional super-resolving decoder (epic 7840 / sc-7853): the `qwenimage` latent-space
 # student is the FIRST product-bearing PiD path (Qwen-Image + Krea). Wired behind `req.use_pid`
 # (default off → byte-exact native QwenVae decode).
@@ -26,10 +27,10 @@ safetensors = "0.7"
 sceneworks-gen-core-tokenizer = { workspace = true }
 
 [features]
-model-inference-proof = ["candle-gen-pid/model-inference-proof", "candle-gen/model-inference-proof", "sceneworks-gen-core-tokenizer/model-inference-proof"]
+model-inference-proof = ["candle-gen-pid/model-inference-proof", "candle-gen/model-inference-proof", "candle-llm/model-inference-proof", "sceneworks-gen-core-tokenizer/model-inference-proof"]
 default = []
-metal = ["candle-gen/metal", "candle-gen-pid/metal"]
-cuda = ["candle-gen/cuda", "candle-gen-pid/cuda"]
+metal = ["candle-gen/metal", "candle-llm/metal", "candle-gen-pid/metal"]
+cuda = ["candle-gen/cuda", "candle-llm/cuda", "candle-gen-pid/cuda"]
 
 [dev-dependencies]
 # RAII fixture roots for the test helpers (sc-17791). A `TempDir` guard removes the tree on

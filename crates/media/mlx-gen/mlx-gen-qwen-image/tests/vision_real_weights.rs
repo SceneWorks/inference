@@ -13,12 +13,12 @@
 use std::path::PathBuf;
 
 use mlx_gen::weights::Weights;
-use mlx_gen_qwen_image::text_encoder::vision::grid::{
-    cu_seqlens, rot_pos_emb, window_index, Grid, VisionGridConfig,
-};
-use mlx_gen_qwen_image::text_encoder::vision::{VisionConfig, VisionTransformer};
 use mlx_gen_qwen_image::vl_tokenizer::build_edit_text;
 use mlx_gen_qwen_image::{load_tokenizer, load_vision_encoder, load_vision_language_encoder};
+use mlx_llm::models::qwen25_vision::{
+    cu_seqlens, rot_pos_emb, window_index, CuSeqlensMode, Qwen25VisionConfig as VisionConfig,
+    Qwen25VisionModel as VisionTransformer, VisionGrid as Grid,
+};
 use mlx_rs::Array;
 
 const GOLDEN: &str = concat!(
@@ -67,10 +67,16 @@ fn grids_of(g: &Weights, name: &str) -> Vec<Grid> {
 #[ignore = "needs local vision golden"]
 fn window_index_and_cu_window_match_fork() {
     let g = Weights::from_file(GOLDEN).unwrap();
-    let cfg = VisionGridConfig::default();
+    let cfg = VisionConfig::default();
     for name in GRIDS {
         let grids = grids_of(&g, name);
-        let (wi, cu) = window_index(&grids, &cfg);
+        let (wi, cu) = window_index(
+            &grids,
+            cfg.spatial_merge_size,
+            cfg.window_size,
+            cfg.patch_size,
+        )
+        .unwrap();
         let want_wi = ints(g.require(&format!("{name}_window_index")).unwrap());
         let want_cu = ints(g.require(&format!("{name}_cu_window")).unwrap());
         assert_eq!(wi, want_wi, "{name} window_index");
@@ -88,7 +94,7 @@ fn cu_seqlens_match_fork() {
     let g = Weights::from_file(GOLDEN).unwrap();
     for name in GRIDS {
         let grids = grids_of(&g, name);
-        let got = cu_seqlens(&grids);
+        let got = cu_seqlens(&grids, CuSeqlensMode::PerGridEntry);
         let want = ints(g.require(&format!("{name}_cu_seqlens")).unwrap());
         assert_eq!(got, want, "{name} cu_seqlens");
         println!("{name}: cu_seqlens {got:?} OK");
@@ -99,10 +105,16 @@ fn cu_seqlens_match_fork() {
 #[ignore = "needs local vision golden"]
 fn rot_pos_emb_matches_fork() {
     let g = Weights::from_file(GOLDEN).unwrap();
-    let cfg = VisionGridConfig::default();
+    let cfg = VisionConfig::default();
     for name in GRIDS {
         let grids = grids_of(&g, name);
-        let got = rot_pos_emb(&grids, &cfg).unwrap();
+        let got = rot_pos_emb(
+            &grids,
+            cfg.spatial_merge_size,
+            cfg.rope_dim(),
+            cfg.rope_theta,
+        )
+        .unwrap();
         let want = g.require(&format!("{name}_rope")).unwrap();
         assert_eq!(got.shape(), want.shape(), "{name} rope shape");
         let (ga, wa) = (got.as_slice::<f32>(), want.as_slice::<f32>());
@@ -126,18 +138,21 @@ fn small_vision_transformer_matches_fork() {
         patch_size: 14,
         temporal_patch_size: 2,
         in_channels: 3,
-        embed_dim: 64,
+        hidden_size: 64,
         depth: 4,
         num_heads: 4,
-        mlp_hidden: 128, // int(64 * 2.0)
+        intermediate_size: 128, // int(64 * 2.0)
         out_hidden_size: 32,
         spatial_merge_size: 2,
         window_size: 112,
         fullatt_block_indexes: vec![1, 3],
         rope_theta: 10000.0,
         norm_eps: 1e-6,
+        cu_seqlens_mode: CuSeqlensMode::PerGridEntry,
     };
-    let vt = VisionTransformer::from_weights(&g, "vt", &cfg).unwrap();
+    let vt_weights = g.select_renamed(|key| key.starts_with("vt.").then(|| key.to_owned()));
+    let vt =
+        VisionTransformer::from_weights(&vt_weights.into_language_weights(), "vt", cfg).unwrap();
     let grids = grids_of(&g, "io");
     let pixel = g.require("io_pixel_values").unwrap();
     let got = vt.forward(pixel, &grids).unwrap();

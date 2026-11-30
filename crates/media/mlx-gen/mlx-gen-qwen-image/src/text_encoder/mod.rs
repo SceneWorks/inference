@@ -12,7 +12,6 @@ pub mod attention;
 pub mod encoder;
 pub mod layer;
 pub mod mlp;
-pub mod vision;
 pub mod vision_language;
 
 pub use attention::QwenTextAttention;

@@ -59,7 +59,7 @@ use crate::text_encoder::{
 };
 use crate::transformer::{EditPrep, JointPrep, Krea2Transformer};
 use crate::vae::{load_vae, QwenVae};
-use mlx_gen::qwen3_vl::VisionTower;
+use mlx_llm::models::Qwen3VLVisionModel as VisionTower;
 
 /// One Krea denoise trajectory's preview state. The Qwen provider owns the fitted projection;
 /// Krea owns schedule slicing and therefore the counter that numbers frames across this route.

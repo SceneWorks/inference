@@ -38,13 +38,13 @@ use crate::image_processor::{ImageInput, QwenImageProcessor};
 use crate::loader;
 use crate::model::{pag_capability, validate_request, SIZE_MULTIPLE};
 use crate::pipeline::{create_noise, resolve_run_params, PID_BACKBONE};
-use crate::text_encoder::vision::grid::Grid;
 use crate::text_encoder::QwenVisionLanguageEncoder;
 use crate::transformer::QwenTransformer;
 use crate::vae::QwenVae;
 use crate::vl_tokenizer::{
     condition_resize_dims, encode_reference_latents, preprocess_edit_image, tokenize_edit_text,
 };
+use mlx_llm::models::VisionGrid as Grid;
 
 /// Registry id for Qwen-Image-Edit.
 pub const MODEL_ID: &str = "qwen_image_edit";

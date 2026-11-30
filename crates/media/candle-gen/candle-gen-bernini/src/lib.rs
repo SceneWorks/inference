@@ -72,7 +72,6 @@ pub mod rng;
 pub mod template;
 #[cfg(test)]
 mod testfix;
-pub mod vision;
 pub mod vit_guidance;
 pub mod vit_preprocess;
 pub mod weight_plan;
@@ -121,6 +120,9 @@ pub fn conservative_video_decode_memory_profile(
 
 pub use assembly::{concat_with_zero_init, format_mllm_inputs_embeds, pad_and_truncate};
 pub use bernini::{denoise_bernini_wvitcfg, BVitExpert, Bernini};
+pub use candle_llm::models::qwen25_vision::{
+    split_vit_features, Qwen25VisionConfig as VisionConfig, Qwen25VisionModel as VisionTower,
+};
 pub use clip_diff::{DiffLossFm, FlowMatchScheduler};
 pub use config::{
     check_mode_conditioning, resolve_mode, validate_bernini_geometry, BerniniKnobs, Defaults, Mode,
@@ -143,7 +145,6 @@ pub use process::{
 };
 pub use qwen2_5_vl::{Qwen25VlText, QwenVlTextConfig};
 pub use template::{BerniniTemplate, TemplateOutput};
-pub use vision::{split_vit_features, VisionConfig, VisionTower};
 pub use vit_guidance::{rv2v_chain, vae_txt_vit};
 pub use vit_preprocess::{
     pack_patches, preprocess_image, smart_resize, smart_video_nframes, IMAGE_MEAN, IMAGE_STD,

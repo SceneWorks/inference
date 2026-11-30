@@ -25,10 +25,11 @@
 //! Compute follows the SigLIP path — runs in the loaded weights' dtype against the f32 patches, which
 //! MLX promotes to f32.
 
-use crate::primitives::Projection;
+use crate::primitives::{Projection, QuantGrid, QuantSpec};
+use mlx_layers::llm_projection::QuantizedLinear;
 use mlx_rs::ops::indexing::TryIndexOp;
 use mlx_rs::ops::{add, concatenate_axis, multiply, split, sum_axis};
-use mlx_rs::Array;
+use mlx_rs::{Array, Dtype};
 
 use crate::error::{Error, Result};
 use crate::primitives::attention::{sdpa, AttnMask};
@@ -36,12 +37,13 @@ use crate::primitives::nn::{gelu, gelu_tanh, layer_norm, linear};
 use crate::primitives::rope::apply_rope;
 use crate::primitives::Weights;
 
-/// LayerNorm epsilon — fixed in the reference (`nn.LayerNorm(..., eps=1e-6)`), not a config field.
-const LN_EPS: f32 = 1e-6;
-/// Vision rotary base — fixed in the reference (`Qwen3_5VisionRotaryEmbedding(theta=10000.0)`).
-const ROPE_THETA: f32 = 10000.0;
-/// Geometry of the Qwen3.6 vision tower (`vision_config`).
-#[derive(Clone, Debug)]
+/// Default LayerNorm epsilon (`nn.LayerNorm(..., eps=1e-6)`).
+pub const DEFAULT_NORM_EPS: f32 = 1e-6;
+/// Default vision rotary base (`Qwen3_5VisionRotaryEmbedding(theta=10000.0)`).
+pub const DEFAULT_ROPE_THETA: f32 = 10_000.0;
+
+/// Geometry of the Qwen3-VL / Qwen3.5 / Qwen3.6 vision tower (`vision_config`).
+#[derive(Clone, Debug, PartialEq)]
 pub struct Qwen35VisionConfig {
     pub depth: usize,
     pub hidden_size: i32,
@@ -54,15 +56,46 @@ pub struct Qwen35VisionConfig {
     pub out_hidden_size: i32,
     pub num_position_embeddings: i32,
     pub deepstack_visual_indexes: Vec<usize>,
+    /// LayerNorm epsilon (defaults to `1e-6`).
+    pub norm_eps: f32,
+    /// Vision 2-D RoPE base theta (defaults to `10000.0`).
+    pub rope_theta: f32,
+}
+
+impl Default for Qwen35VisionConfig {
+    fn default() -> Self {
+        Self::qwen3_vl()
+    }
 }
 
 impl Qwen35VisionConfig {
+    /// Reference Qwen3-VL-8B vision geometry.
+    pub fn qwen3_vl() -> Self {
+        Self {
+            depth: 27,
+            hidden_size: 1152,
+            num_heads: 16,
+            intermediate_size: 4304,
+            in_channels: 3,
+            patch_size: 16,
+            temporal_patch_size: 2,
+            spatial_merge_size: 2,
+            out_hidden_size: 4096,
+            num_position_embeddings: 2304,
+            deepstack_visual_indexes: vec![8, 16, 24],
+            norm_eps: DEFAULT_NORM_EPS,
+            rope_theta: DEFAULT_ROPE_THETA,
+        }
+    }
+
     /// Parse from a `config.json` value, descending into the `vision_config` sub-object.
     pub fn from_json(v: &serde_json::Value) -> Result<Self> {
         let c = v
             .get("vision_config")
             .ok_or_else(|| Error::Config("qwen3_5 config.json missing `vision_config`".into()))?;
         let int = |k: &str| -> Option<i32> { c.get(k).and_then(|x| x.as_i64()).map(|x| x as i32) };
+        let float =
+            |k: &str| -> Option<f32> { c.get(k).and_then(|x| x.as_f64()).map(|x| x as f32) };
         let req = |k: &str| -> Result<i32> {
             int(k).ok_or_else(|| Error::Config(format!("qwen3_5 vision_config missing `{k}`")))
         };
@@ -87,6 +120,10 @@ impl Qwen35VisionConfig {
             out_hidden_size: req("out_hidden_size")?,
             num_position_embeddings: req("num_position_embeddings")?,
             deepstack_visual_indexes,
+            norm_eps: float("layer_norm_eps")
+                .or_else(|| float("norm_eps"))
+                .unwrap_or(DEFAULT_NORM_EPS),
+            rope_theta: float("rope_theta").unwrap_or(DEFAULT_ROPE_THETA),
         })
     }
 
@@ -125,6 +162,57 @@ impl PatchEmbed {
     }
 }
 
+/// Load a vision projection: MLX affine packed triple (`{base}.scales` + `.biases` + `.weight`)
+/// when present, else native or dense via [`Projection::from_named`].
+fn load_vision_projection(w: &Weights, base: &str, group_size: i32) -> Result<Projection> {
+    let bias = w.get(&format!("{base}.bias")).cloned();
+    if let Some(scales) = w.get(&format!("{base}.scales")) {
+        let wq = w.require(&format!("{base}.weight"))?.clone();
+        let biases = w.require(&format!("{base}.biases"))?.clone();
+        let bits = mlx_layers::quant::packed_bits(&wq, scales, group_size)?;
+        let compute = scales.dtype();
+        let q = QuantizedLinear::from_stored(
+            wq,
+            scales.clone(),
+            biases,
+            group_size,
+            bits,
+            bias,
+            compute,
+        )?;
+        return Ok(Projection::Quantized(q));
+    }
+    Projection::from_named(w, &format!("{base}.weight"), bias, None)
+}
+
+/// Quantize a dense vision projection in place at `(bits, group_size)`, casting to bf16 first to
+/// match pre-quantized snapshots. Already-quantized projections are left unchanged; native
+/// projections refuse re-quantization.
+fn quantize_vision_projection(proj: &mut Projection, bits: i32, group_size: i32) -> Result<()> {
+    match proj {
+        Projection::Dense { weight, bias } => {
+            let weight = weight.as_dtype(Dtype::Bfloat16)?;
+            let bias = bias
+                .as_ref()
+                .map(|b| b.as_dtype(Dtype::Bfloat16))
+                .transpose()?;
+            let spec = QuantSpec {
+                group_size,
+                bits,
+                grid: QuantGrid::Computed,
+            };
+            *proj = Projection::load_with_bias(weight, bias, Some(spec))?;
+            Ok(())
+        }
+        Projection::Quantized(_) => Ok(()),
+        Projection::Native(_) | Projection::Prism(_) | Projection::Adapted(_) => {
+            Err(Error::Unsupported(
+                "non-dense vision projection refuses re-quantization as affine Q4/Q8".into(),
+            ))
+        }
+    }
+}
+
 /// One pre-norm transformer block: `h += attn(norm1(h)); h += mlp(norm2(h))`.
 struct VisionBlock {
     frozen_hf_bf16: bool,
@@ -139,6 +227,14 @@ struct VisionBlock {
 }
 
 impl VisionBlock {
+    fn quantize(&mut self, bits: i32, group_size: i32) -> Result<()> {
+        quantize_vision_projection(&mut self.qkv, bits, group_size)?;
+        quantize_vision_projection(&mut self.proj, bits, group_size)?;
+        quantize_vision_projection(&mut self.fc1, bits, group_size)?;
+        quantize_vision_projection(&mut self.fc2, bits, group_size)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
         x: &Array,
@@ -146,14 +242,15 @@ impl VisionBlock {
         sin: &Array,
         num_heads: i32,
         head_dim: i32,
+        norm_eps: f32,
         cu_seqlens: &[i32],
     ) -> Result<Array> {
-        let y = layer_norm(x, Some(&self.n1_w), Some(&self.n1_b), LN_EPS)?;
+        let y = layer_norm(x, Some(&self.n1_w), Some(&self.n1_b), norm_eps)?;
         let x = add(
             x,
             &self.attn(&y, cos, sin, num_heads, head_dim, cu_seqlens)?,
         )?;
-        let y = layer_norm(&x, Some(&self.n2_w), Some(&self.n2_b), LN_EPS)?;
+        let y = layer_norm(&x, Some(&self.n2_w), Some(&self.n2_b), norm_eps)?;
         Ok(add(&x, &self.mlp(&y)?)?)
     }
 
@@ -221,12 +318,17 @@ struct PatchMerger {
 }
 
 impl PatchMerger {
-    fn forward(&self, x: &Array) -> Result<Array> {
+    fn quantize(&mut self, bits: i32, group_size: i32) -> Result<()> {
+        quantize_vision_projection(&mut self.fc1, bits, group_size)?;
+        quantize_vision_projection(&mut self.fc2, bits, group_size)
+    }
+
+    fn forward(&self, x: &Array, norm_eps: f32) -> Result<Array> {
         let m = if self.use_postshuffle_norm {
             let grouped = x.reshape(&[-1, self.merge_dim])?;
-            layer_norm(&grouped, Some(&self.norm_w), Some(&self.norm_b), LN_EPS)?
+            layer_norm(&grouped, Some(&self.norm_w), Some(&self.norm_b), norm_eps)?
         } else {
-            layer_norm(x, Some(&self.norm_w), Some(&self.norm_b), LN_EPS)?
+            layer_norm(x, Some(&self.norm_w), Some(&self.norm_b), norm_eps)?
                 .reshape(&[-1, self.merge_dim])?
         };
         let m = gelu(&self.fc1.forward(&m)?)?; // nn.GELU() default = exact erf
@@ -244,7 +346,7 @@ pub type Qwen3VLVisionConfig = Qwen35VisionConfig;
 pub type Qwen3VLVisionOutput = Qwen35VisionOutput;
 pub type Qwen3VLVisionModel = Qwen35VisionModel;
 
-/// A loaded Qwen3.6 vision tower.
+/// A loaded Qwen3-VL / Qwen3.5 / Qwen3.6 vision tower.
 pub struct Qwen35VisionModel {
     frozen_hf_bf16: bool,
     patch_embed: PatchEmbed,
@@ -253,20 +355,46 @@ pub struct Qwen35VisionModel {
     merger: PatchMerger,
     deepstack_mergers: Vec<PatchMerger>,
     cfg: Qwen35VisionConfig,
+    group_size: i32,
 }
 
 impl Qwen35VisionModel {
     /// Load from a checkpoint. `prefix` points at the visual tower module — `model.visual` for the
-    /// `qwen3_5` checkpoint.
+    /// `qwen3_5` / Qwen3-VL checkpoint or `visual` for diffusers layouts.
     pub fn from_weights(w: &Weights, prefix: &str, cfg: Qwen35VisionConfig) -> Result<Self> {
-        Self::from_weights_layout(w, prefix, cfg, false, false)
+        Self::from_weights_layout(
+            w,
+            prefix,
+            cfg,
+            false,
+            false,
+            mlx_layers::quant::DEFAULT_GROUP_SIZE,
+        )
+    }
+
+    /// Load from a checkpoint using an explicit MLX quantization `group_size` for pre-quantized
+    /// `{base}.scales` triples and subsequent [`Self::quantize`] calls.
+    pub fn from_weights_with_group_size(
+        w: &Weights,
+        prefix: &str,
+        cfg: Qwen35VisionConfig,
+        group_size: i32,
+    ) -> Result<Self> {
+        Self::from_weights_layout(w, prefix, cfg, false, false, group_size)
     }
 
     /// Load the frozen Bonsai MLX vision tower. Its Conv3d kernel is stored as
     /// `[out, temporal, height, width, channels]`, while preprocessed patches are flattened in
     /// `[channels, temporal, height, width]` order.
     pub fn from_mlx_weights(w: &Weights, prefix: &str, cfg: Qwen35VisionConfig) -> Result<Self> {
-        Self::from_weights_layout(w, prefix, cfg, true, false)
+        Self::from_weights_layout(
+            w,
+            prefix,
+            cfg,
+            true,
+            false,
+            mlx_layers::quant::DEFAULT_GROUP_SIZE,
+        )
     }
 
     /// Load the original SenseNova BF16 vision tower with the pinned Transformers
@@ -276,7 +404,14 @@ impl Qwen35VisionModel {
         prefix: &str,
         cfg: Qwen35VisionConfig,
     ) -> Result<Self> {
-        Self::from_weights_layout(w, prefix, cfg, false, true)
+        Self::from_weights_layout(
+            w,
+            prefix,
+            cfg,
+            false,
+            true,
+            mlx_layers::quant::DEFAULT_GROUP_SIZE,
+        )
     }
 
     fn from_weights_layout(
@@ -285,6 +420,7 @@ impl Qwen35VisionModel {
         cfg: Qwen35VisionConfig,
         mlx_channels_last: bool,
         frozen_hf_bf16: bool,
+        group_size: i32,
     ) -> Result<Self> {
         let p = |leaf: &str| join(prefix, leaf);
         let req = |k: String| -> Result<Array> { w.require(&k).cloned() };
@@ -312,30 +448,10 @@ impl Qwen35VisionModel {
                     n1_b: req(b("norm1.bias"))?,
                     n2_w: req(b("norm2.weight"))?,
                     n2_b: req(b("norm2.bias"))?,
-                    qkv: Projection::from_named(
-                        w,
-                        &b("attn.qkv.weight"),
-                        opt(b("attn.qkv.bias")),
-                        None,
-                    )?,
-                    proj: Projection::from_named(
-                        w,
-                        &b("attn.proj.weight"),
-                        opt(b("attn.proj.bias")),
-                        None,
-                    )?,
-                    fc1: Projection::from_named(
-                        w,
-                        &b("mlp.linear_fc1.weight"),
-                        opt(b("mlp.linear_fc1.bias")),
-                        None,
-                    )?,
-                    fc2: Projection::from_named(
-                        w,
-                        &b("mlp.linear_fc2.weight"),
-                        opt(b("mlp.linear_fc2.bias")),
-                        None,
-                    )?,
+                    qkv: load_vision_projection(w, &b("attn.qkv"), group_size)?,
+                    proj: load_vision_projection(w, &b("attn.proj"), group_size)?,
+                    fc1: load_vision_projection(w, &b("mlp.linear_fc1"), group_size)?,
+                    fc2: load_vision_projection(w, &b("mlp.linear_fc2"), group_size)?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -345,18 +461,8 @@ impl Qwen35VisionModel {
             Ok(PatchMerger {
                 norm_w: req(m("norm.weight"))?,
                 norm_b: req(m("norm.bias"))?,
-                fc1: Projection::from_named(
-                    w,
-                    &m("linear_fc1.weight"),
-                    opt(m("linear_fc1.bias")),
-                    None,
-                )?,
-                fc2: Projection::from_named(
-                    w,
-                    &m("linear_fc2.weight"),
-                    opt(m("linear_fc2.bias")),
-                    None,
-                )?,
+                fc1: load_vision_projection(w, &m("linear_fc1"), group_size)?,
+                fc2: load_vision_projection(w, &m("linear_fc2"), group_size)?,
                 merge_dim: cfg.merge_dim(),
                 use_postshuffle_norm,
             })
@@ -376,6 +482,7 @@ impl Qwen35VisionModel {
             deepstack_mergers,
             frozen_hf_bf16,
             cfg,
+            group_size,
         };
         w.verify_accessed_gpu_view()?;
         // The patch kernel is the tower's one derived array (a channels-last kernel is
@@ -390,6 +497,24 @@ impl Qwen35VisionModel {
     /// The tower geometry.
     pub fn config(&self) -> &Qwen35VisionConfig {
         &self.cfg
+    }
+
+    /// Quantization group size this tower was built with.
+    pub fn group_size(&self) -> i32 {
+        self.group_size
+    }
+
+    /// Quantize every block and merger projection in place at [`Self::group_size`]. LayerNorm,
+    /// `patch_embed`, and `pos_embed` stay dense.
+    pub fn quantize(&mut self, bits: i32) -> Result<()> {
+        for b in &mut self.blocks {
+            b.quantize(bits, self.group_size)?;
+        }
+        self.merger.quantize(bits, self.group_size)?;
+        for m in &mut self.deepstack_mergers {
+            m.quantize(bits, self.group_size)?;
+        }
+        Ok(())
     }
 
     /// Encode preprocessed `pixel_values` `[total_patches, C·T·P·P]` for the images described by
@@ -422,12 +547,12 @@ impl Qwen35VisionModel {
         hs = add(&hs, &pos)?;
 
         let pos_ids = vision_position_ids(grid_thw, merge);
-        let (cos, sin) = vision_rotary(&pos_ids, head_dim, ROPE_THETA)?;
+        let (cos, sin) = vision_rotary(&pos_ids, head_dim, cfg.rope_theta)?;
         let cu = vision_cu_seqlens(grid_thw);
 
         let mut deepstack_features = Vec::with_capacity(self.deepstack_mergers.len());
         for (layer_num, blk) in self.blocks.iter().enumerate() {
-            hs = blk.forward(&hs, &cos, &sin, cfg.num_heads, head_dim, &cu)?;
+            hs = blk.forward(&hs, &cos, &sin, cfg.num_heads, head_dim, cfg.norm_eps, &cu)?;
             if self.frozen_hf_bf16 {
                 // Release each block's attention and FFN scratch before the
                 // next block on full-resolution product images.
@@ -441,10 +566,10 @@ impl Qwen35VisionModel {
                 .iter()
                 .position(|&idx| idx == layer_num)
             {
-                deepstack_features.push(self.deepstack_mergers[tap].forward(&hs)?);
+                deepstack_features.push(self.deepstack_mergers[tap].forward(&hs, cfg.norm_eps)?);
             }
         }
-        let pooler_output = self.merger.forward(&hs)?;
+        let pooler_output = self.merger.forward(&hs, cfg.norm_eps)?;
         Ok(Qwen35VisionOutput {
             last_hidden_state: hs,
             pooler_output,
@@ -702,6 +827,8 @@ mod tests {
             out_hidden_size: 48,
             num_position_embeddings: 36,
             deepstack_visual_indexes: Vec::new(),
+            norm_eps: DEFAULT_NORM_EPS,
+            rope_theta: DEFAULT_ROPE_THETA,
         }
     }
 
@@ -1046,10 +1173,13 @@ mod tests {
                 .iter()
                 .map(|x| x.as_u64().unwrap() as usize)
                 .collect(),
+            norm_eps: DEFAULT_NORM_EPS,
+            rope_theta: DEFAULT_ROPE_THETA,
         }
     }
 
-    /// Qwen3-VL parse: the `deepstack_visual_indexes` are read from `vision_config`.
+    /// Qwen3-VL parse: the `deepstack_visual_indexes`, `layer_norm_eps`, and `rope_theta` defaults
+    /// and overrides are read from `vision_config`.
     #[test]
     fn config_parses_deepstack_indexes() {
         let v = serde_json::json!({
@@ -1061,9 +1191,23 @@ mod tests {
             }
         });
         let cfg = Qwen35VisionConfig::from_json(&v).unwrap();
+        assert_eq!(cfg, Qwen35VisionConfig::qwen3_vl());
         assert_eq!(cfg.deepstack_visual_indexes, vec![8, 16, 24]);
         assert_eq!(cfg.out_hidden_size, 4096);
         assert_eq!(cfg.head_dim(), 72);
+        assert_eq!(cfg.norm_eps, DEFAULT_NORM_EPS);
+        assert_eq!(cfg.rope_theta, DEFAULT_ROPE_THETA);
+
+        let custom = serde_json::json!({
+            "vision_config": {
+                "depth": 24, "hidden_size": 1024, "num_heads": 16, "intermediate_size": 4096,
+                "out_hidden_size": 2560, "num_position_embeddings": 2304,
+                "layer_norm_eps": 1e-5, "rope_theta": 20000.0
+            }
+        });
+        let custom_cfg = Qwen35VisionConfig::from_json(&custom).unwrap();
+        assert_eq!(custom_cfg.norm_eps, 1e-5);
+        assert_eq!(custom_cfg.rope_theta, 20_000.0);
     }
 
     fn qwen3vl_snapshot_dir() -> Option<PathBuf> {
