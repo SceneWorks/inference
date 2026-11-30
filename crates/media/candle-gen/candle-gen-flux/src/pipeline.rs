@@ -70,7 +70,7 @@ use candle_gen::gen_core::{
     self, AdapterSpec, GenerationRequest, Image, PidWeights, Progress, RenderPlan, RenderRun,
 };
 // Shared per-image batch seed (`base + index`) — one home in `candle-gen` (sc-9043 / F-059).
-use candle_gen::{CandleError, LatentDecoder, Result};
+use candle_gen::{CandleError, Result};
 use candle_gen_pid::{PidDecoder, PidEngine};
 
 /// The PiD backbone (latent-space) tag for FLUX (epic 7840 / sc-7853): the `flux` 16-ch latent-space

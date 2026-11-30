@@ -824,7 +824,7 @@ impl MemoryRequestScope for QwenMemoryScope {
             )));
         }
         candle_gen::request_scope::validate_r2_decode_domain(
-            &self.provider_id,
+            self.provider_id,
             &gen_core::QWEN_IMAGE_TILING_LAW,
             DECODE_TILE_EDGES,
             DECODE_OVERLAP,

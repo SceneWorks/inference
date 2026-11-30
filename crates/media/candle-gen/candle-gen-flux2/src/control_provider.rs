@@ -31,7 +31,7 @@ use candle_gen::gen_core::{
     Progress, Quant,
 };
 // `LatentDecoder` brings the `PidDecoder::decode` trait method into scope (sc-8044).
-use candle_gen::{CandleError, LatentDecoder, Result};
+use candle_gen::{CandleError, Result};
 use candle_gen_pid::{PidDecoder, PidEngine};
 
 use crate::config::{Flux2Variant, DEFAULT_GUIDANCE_DEV, DEFAULT_STEPS_DEV, SIZE_MULTIPLE};

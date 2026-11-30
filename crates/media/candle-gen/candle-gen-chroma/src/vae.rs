@@ -29,16 +29,6 @@ impl Vae {
         Ok(Self { codec })
     }
 
-    /// Borrow the underlying shared [`AutoencoderKl2d`] codec.
-    pub fn codec(&self) -> &AutoencoderKl2d {
-        &self.codec
-    }
-
-    /// Canonical KL-2D tiling law advertised by this codec.
-    pub fn tiling_law(&self) -> &TilingLaw {
-        self.codec.tiling_law()
-    }
-
     /// Decode a 16-channel latent `[B, 16, H/8, W/8]` -> `[B, 3, H, W]`.
     pub fn decode(&self, latents: &Tensor) -> Result<Tensor> {
         self.codec.decode_nchw(latents, &NoopKl2dHooks)

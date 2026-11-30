@@ -19,7 +19,7 @@ use candle_gen::codecs::LatentCodec;
 use candle_gen::gen_core::sampling::{schedule_sigmas, DiscreteModelSampling, Scheduler};
 use candle_gen::gen_core::tiling::TilingConfig;
 use candle_gen::gen_core::{CfgBatching, GenerationRequest, Image};
-use candle_gen::{CandleError, LatentDecoder, Result};
+use candle_gen::{CandleError, Result};
 use candle_gen_pid::PidDecoder;
 use candle_gen_sdxl::SdxlVaeDecoder;
 use rand::{rngs::StdRng, SeedableRng};

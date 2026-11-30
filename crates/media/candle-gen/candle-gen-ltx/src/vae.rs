@@ -721,7 +721,7 @@ impl LatentCodec for LtxVideoVae {
         if cancel.is_some_and(CancelFlag::is_cancelled) {
             return Err(CandleError::Canceled);
         }
-        Ok(vae_tiling::decode_tiled(
+        vae_tiling::decode_tiled(
             Self::VAE_TILING,
             "ltx vae",
             latents,
@@ -732,7 +732,7 @@ impl LatentCodec for LtxVideoVae {
                 }
                 Ok(LtxVideoVae::decode(self, tile)?)
             },
-        )?)
+        )
     }
 
     fn encode(&self, image: &Tensor) -> CResult<Tensor> {

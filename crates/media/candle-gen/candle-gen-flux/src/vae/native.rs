@@ -81,10 +81,12 @@ impl Config {
 
 /// Standalone BFL FLUX encoder subtree (`conv_in`, `down.*`, `mid.*`, `norm_out`, `conv_out`),
 /// backed by [`AutoencoderKl2d::from_encoder_var_builder`].
+#[cfg(test)]
 pub struct Encoder {
     codec: AutoencoderKl2d,
 }
 
+#[cfg(test)]
 impl Encoder {
     pub fn new(cfg: &Config, vb: VarBuilder) -> Result<Self> {
         let kl_cfg = cfg.to_kl2d_config(true, false);
@@ -94,6 +96,7 @@ impl Encoder {
     }
 }
 
+#[cfg(test)]
 impl Module for Encoder {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         self.codec

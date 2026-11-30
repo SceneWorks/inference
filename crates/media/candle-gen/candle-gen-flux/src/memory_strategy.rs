@@ -946,7 +946,7 @@ impl MemoryRequestScope for FluxMemoryScope {
             )));
         }
         candle_gen::request_scope::validate_r2_decode_domain(
-            &self.provider_id,
+            self.provider_id,
             &gen_core::KL2D_16CH_TILING_LAW,
             DECODE_TILE_EDGES,
             DECODE_OVERLAP,

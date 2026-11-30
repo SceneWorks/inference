@@ -458,10 +458,7 @@ impl Pipeline {
 
     fn load_vae_encoder(&self) -> Result<VaeMomentsEncoder> {
         self.ensure_load_seal()?;
-        Ok(VaeMomentsEncoder::new(
-            self.f32_vb(&self.root.join("vae"))?,
-            VAE_SCALE,
-        )?)
+        VaeMomentsEncoder::new(self.f32_vb(&self.root.join("vae"))?, VAE_SCALE)
     }
 
     /// Render `req` against pre-loaded `components`, emitting per-step progress and honoring
@@ -1003,7 +1000,7 @@ impl Pipeline {
                 VAE_SCALE,
             )?))
         })?;
-        Ok(vae_encoder.encode_mean(&input)?)
+        vae_encoder.encode_mean(&input)
     }
 
     fn encode_reference_with(
@@ -1038,7 +1035,7 @@ impl Pipeline {
             .unsqueeze(0)?
             .contiguous()?
             .to_dtype(DType::F32)?;
-        Ok(vae_encoder.encode_mean(&input)?)
+        vae_encoder.encode_mean(&input)
     }
 
     /// Encode one prompt → `(context [1, 256, 4096], pooled [1, 4096])` via the ChatGLM3 encoder. Stays

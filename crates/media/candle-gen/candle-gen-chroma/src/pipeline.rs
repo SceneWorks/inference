@@ -30,7 +30,7 @@ use candle_gen::candle_nn::VarBuilder;
 use candle_gen::gen_core::sampling::TimestepConvention;
 use candle_gen::gen_core::{self, AdapterSpec, GenerationRequest, Image, PidWeights, Progress};
 // Shared per-image batch seed (`base + index`) — one home in `candle-gen` (sc-9043 / F-059).
-use candle_gen::{CandleError, LatentDecoder, Result};
+use candle_gen::{CandleError, Result};
 use candle_gen_pid::{PidDecoder, PidEngine};
 use candle_transformers::models::flux::sampling::unpack;
 
@@ -245,7 +245,7 @@ impl Pipeline {
 
     fn load_native_decoder(&self) -> Result<Vae> {
         let vae_dtype = crate::native_component_dtype(crate::NativeComponent::Vae);
-        Ok(Vae::new(self.vb(&self.root.join("vae"), vae_dtype)?)?)
+        Vae::new(self.vb(&self.root.join("vae"), vae_dtype)?)
     }
 
     fn load_pid_decoder(&self) -> Result<Option<PidEngine>> {

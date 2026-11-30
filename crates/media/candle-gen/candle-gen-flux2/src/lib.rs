@@ -98,7 +98,7 @@ use candle_gen::gen_core::{
     ModelDescriptor, PidWeights, PinnedWeightsFile, Progress, Quant, WeightsSource,
     BASE_SNAPSHOT_COMPONENT,
 };
-use candle_gen::{CandleError, LatentDecoder, Result as CResult};
+use candle_gen::{CandleError, Result as CResult};
 use candle_gen_pid::{PidDecoder, PidEngine};
 use gen_core_tokenizer::{ChatTemplate, TextTokenizer, TokenizerConfig};
 

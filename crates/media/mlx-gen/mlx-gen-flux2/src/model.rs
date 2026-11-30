@@ -21,9 +21,8 @@ use mlx_gen::image::decoded_to_image;
 use mlx_gen::tokenizer::TextTokenizer;
 use mlx_gen::{
     run_flow_sampler_with_phase_transition_spans, CancelFlag, Error, FlowMatchEuler,
-    GenerationOutput, GenerationRequest, Generator, LatentDecoder, LoadSpec, ModelDescriptor,
-    OffloadPolicy, Precision, Progress, Residency, Result, SamplerRun, TimestepConvention,
-    WeightsSource,
+    GenerationOutput, GenerationRequest, Generator, LoadSpec, ModelDescriptor, OffloadPolicy,
+    Precision, Progress, Residency, Result, SamplerRun, TimestepConvention, WeightsSource,
 };
 use mlx_gen_pid::{flow_capture_for_request, resolve_pid_decoder_at_sigma, PidDecoder, PidEngine};
 use mlx_rs::ops::{add, concatenate_axis, multiply, pad, subtract};

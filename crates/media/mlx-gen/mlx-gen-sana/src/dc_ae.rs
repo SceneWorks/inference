@@ -692,7 +692,7 @@ impl LatentCodec for DcAeDecoder {
     }
 
     fn decode(&self, latents: &Array) -> Result<Array> {
-        let unscaled = divide(latents, &scalar(self.cfg.scaling_factor))?;
+        let unscaled = divide(latents, scalar(self.cfg.scaling_factor))?;
         let nhwc = DcAeDecoder::decode(self, &unscaled, &CancelFlag::new())?;
         Ok(nhwc.transpose_axes(&[0, 3, 1, 2])?)
     }
@@ -706,7 +706,7 @@ impl LatentCodec for DcAeDecoder {
         if cancel.is_some_and(CancelFlag::is_cancelled) {
             return Err(Error::Canceled);
         }
-        let unscaled = divide(latents, &scalar(self.cfg.scaling_factor))?;
+        let unscaled = divide(latents, scalar(self.cfg.scaling_factor))?;
         let local_cancel = CancelFlag::new();
         let nhwc = crate::pipeline::decode_tiled(
             self,

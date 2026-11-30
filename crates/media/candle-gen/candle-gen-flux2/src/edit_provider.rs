@@ -33,7 +33,7 @@ use candle_gen::gen_core::{
     Progress, PromptEnhancementSink, Quant,
 };
 // `LatentDecoder` brings the `PidDecoder::decode` trait method into scope (sc-8044).
-use candle_gen::{CandleError, LatentDecoder, Result};
+use candle_gen::{CandleError, Result};
 use candle_gen_pid::{PidDecoder, PidEngine};
 
 use crate::caption_upsample::CaptionUpsampler;
