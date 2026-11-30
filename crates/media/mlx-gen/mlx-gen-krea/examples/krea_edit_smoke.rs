@@ -12,6 +12,8 @@
 //! a `Conditioning::MultiReference`. R5 ablation: `KREA_EDIT_LORA=none` loads WITHOUT the identity LoRA
 //! (dual conditioning present but untrained/inert) — used for the epic-10871 P4.2 dual-vs-inert delta.
 //!
+//! Set NAG_NEGATIVE_PROMPT with CFG 0 for grounded attention guidance. NAG_PHI, NAG_TAU and NAG_ALPHA override the defaults.
+//!
 //! Run: `cargo run --release --example krea_edit_smoke -p mlx-gen-krea`
 
 use std::path::PathBuf;
@@ -175,7 +177,7 @@ fn main() {
     // Reference / MultiReference source(s) to the edit entrypoint.
     // Turbo edit is CFG-free: its descriptor advertises no guidance / no negative prompt, so the request
     // MUST omit both (the capability floor rejects `Some(_)`). Raw edit carries the full-CFG knobs.
-    let request = GenerationRequest {
+    let mut request = GenerationRequest {
         prompt: instruction.clone(),
         negative_prompt: if turbo { None } else { Some(String::new()) },
         width: 1024,
@@ -188,10 +190,12 @@ fn main() {
         cancel: CancelFlag::new(),
         ..Default::default()
     };
-    let output = generator
-        .generate(&request, &mut |_| {})
+    request.features.nag = mlx_gen::testing::nag::from_env();
+    let report = generator
+        .generate_with_report(&request, &mut |_| {})
         .expect("generate edit");
-    let out = match output {
+    eprintln!("[smoke] NAG receipt {:?}", report.nag);
+    let out = match report.output.expect("edit output") {
         GenerationOutput::Images(mut images) => images.pop().expect("edit produced one image"),
         _ => panic!("edit generator returned non-image output"),
     };

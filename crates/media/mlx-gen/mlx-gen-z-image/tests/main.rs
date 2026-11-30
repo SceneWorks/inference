@@ -76,6 +76,9 @@ mod img2img_real_weights;
 #[path = "lokr_loader.rs"]
 mod lokr_loader;
 
+#[path = "nag_real_weights.rs"]
+mod nag_real_weights;
+
 #[path = "perf.rs"]
 mod perf;
 

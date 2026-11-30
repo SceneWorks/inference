@@ -54,6 +54,9 @@ mod e2e_real_weights;
 #[path = "img2img_spike_real_weights.rs"]
 mod img2img_spike_real_weights;
 
+#[path = "nag_real_weights.rs"]
+mod nag_real_weights;
+
 #[path = "pid_decode_real_weights.rs"]
 mod pid_decode_real_weights;
 

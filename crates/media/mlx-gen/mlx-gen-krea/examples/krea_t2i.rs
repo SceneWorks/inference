@@ -1,7 +1,8 @@
 //! Minimal Krea 2 Raw t2i generate — produce a clean, face-detectable portrait to use as the PERSON
 //! reference for the epic-10871 P4.2 identity-preservation scoring. NOT a CI test (a 12.9B model on
 //! Metal). Env overrides: KREA_SNAPSHOT, KREA_T2I_PROMPT, KREA_T2I_OUT, KREA_T2I_STEPS,
-//! KREA_T2I_GUIDANCE, KREA_T2I_SEED, KREA_T2I_W, KREA_T2I_H.
+//! KREA_T2I_GUIDANCE, KREA_T2I_SEED, KREA_T2I_W, KREA_T2I_H. For Turbo-on-Raw provide
+//! KREA_T2I_ADAPTER and CFG 0. Enable NAG with NAG_NEGATIVE_PROMPT and optional NAG_PHI, NAG_TAU, NAG_ALPHA.
 //!
 //! Run: `cargo run --release --example krea_t2i -p mlx-gen-krea`
 
@@ -55,11 +56,18 @@ fn main() {
     let width: u32 = env_or("KREA_T2I_W", "832").parse().expect("width");
     let height: u32 = env_or("KREA_T2I_H", "1152").parse().expect("height");
 
-    let spec = LoadSpec::new(WeightsSource::Dir(PathBuf::from(&snapshot)));
+    let mut spec = LoadSpec::new(WeightsSource::Dir(PathBuf::from(&snapshot)));
+    if let Some(path) = std::env::var_os("KREA_T2I_ADAPTER") {
+        spec = spec.with_adapters(vec![mlx_gen::AdapterSpec::new(
+            path.into(),
+            1.0,
+            mlx_gen::AdapterKind::Lora,
+        )]);
+    }
     eprintln!("[t2i] loading krea_2_raw from {snapshot}");
     let generator = load_raw(&spec).expect("load krea_2_raw generator");
 
-    let request = GenerationRequest {
+    let mut request = GenerationRequest {
         prompt: prompt.clone(),
         negative_prompt: Some(String::new()),
         width,
@@ -72,10 +80,12 @@ fn main() {
         ..Default::default()
     };
     eprintln!("[t2i] '{prompt}' ({width}x{height}, {steps} steps, g={guidance}, seed={seed})");
-    let output = generator
-        .generate(&request, &mut |_| {})
+    request.features.nag = mlx_gen::testing::nag::from_env();
+    let report = generator
+        .generate_with_report(&request, &mut |_| {})
         .expect("t2i generate");
-    let out = match output {
+    eprintln!("[t2i] NAG receipt {:?}", report.nag);
+    let out = match report.output.expect("t2i output") {
         GenerationOutput::Images(mut images) => images.pop().expect("t2i produced one image"),
         _ => panic!("raw generator returned non-image output"),
     };

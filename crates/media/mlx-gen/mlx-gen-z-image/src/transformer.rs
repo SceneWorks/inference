@@ -412,6 +412,54 @@ impl ZImageTransformer {
         Ok(prep)
     }
 
+    /// Shift both branches into the same temporal RoPE frame. This keeps the original
+    /// caption-to-image relative positions while allowing every real image Q and K to be shared.
+    pub(crate) fn prepare_nag(
+        &self,
+        dims: (i32, i32, i32, i32),
+        pos: &Prepared,
+        cap: &Array,
+    ) -> Result<NagPrepared> {
+        use mlx_gen::attention::slice_axis;
+        let neg = self.prepare(dims, cap)?;
+        let p = pos.cap_tokens.shape()[0];
+        let n = neg.cap_tokens.shape()[0];
+        let origin = p.max(n);
+        let image = pos.x_freqs.shape()[0];
+        let real = image - pos.img_pad;
+        let positions = |count, start, step| -> Result<Array> {
+            let ids: Vec<i32> = (0..count).flat_map(|i| [start + i * step, 0, 0]).collect();
+            self.rope.forward(&Array::from_slice(&ids, &[count, 3]))
+        };
+        let common_image = if n > p { &neg.x_freqs } else { &pos.x_freqs };
+        let mut parts = vec![slice_axis(common_image, 0, 0, real)?];
+        let mut negative_pad_freqs = None;
+        if pos.img_pad > 0 {
+            parts.push(positions(pos.img_pad, origin - p, 0)?);
+            if n != p {
+                negative_pad_freqs = Some(positions(pos.img_pad, origin - n, 0)?);
+            }
+        }
+        parts.push(if p == origin {
+            pos.cap_freqs.clone()
+        } else {
+            positions(p, 1 + origin - p, 1)?
+        });
+        parts.push(if n == origin {
+            neg.cap_freqs.clone()
+        } else {
+            positions(n, 1 + origin - n, 1)?
+        });
+        let freqs = concatenate_axis(&parts.iter().collect::<Vec<_>>(), 0)?;
+        Ok(NagPrepared {
+            cap_tokens: neg.cap_tokens,
+            cap_keep: neg.cap_keep,
+            cap_freqs: neg.cap_freqs,
+            freqs,
+            negative_pad_freqs,
+        })
+    }
+
     /// [`Self::prepare`]'s counted price for latent `dims` and caption `cap_feats`, new buffers
     /// (each page-rounded as allocated): the caption's zero padding and padded copy (`[C, cap_dim]`,
     /// f32); the position ids and keep masks; for the image rows and for the caption rows, each axis's
@@ -501,6 +549,20 @@ impl ZImageTransformer {
         window: Option<crate::block_stream::BlockWindow<'_>>,
         pag: Option<crate::attention::PagStepContext<'_>>,
     ) -> Result<Array> {
+        self.forward_guided(prep, x, timestep, plan, window, pag, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_guided(
+        &self,
+        prep: &Prepared,
+        x: &Array,
+        timestep: f32,
+        plan: AttentionPlan<'_>,
+        window: Option<crate::block_stream::BlockWindow<'_>>,
+        pag: Option<crate::attention::PagStepContext<'_>>,
+        nag: Option<(&NagPrepared, &mlx_gen::gen_core::NagConfig)>,
+    ) -> Result<Array> {
         // iOS: every stage below is one bounded quantum (checked against live headroom before its
         // graph is built, materialized before the next); off device each guard is a pass-through,
         // so the op sequence is exactly the historical forward.
@@ -512,35 +574,60 @@ impl ZImageTransformer {
         }
 
         // Caption stream: RMSNorm -> linear -> set padded to cap_pad_token -> context refiner.
-        let mut cap_emb = self.caption_quantum(prep)?;
-        for layer in &self.context_refiner {
-            cap_emb = layer.forward_quantum(&cap_emb, &prep.cap_freqs, plan)?;
-        }
+        let refine_caption = |tokens: &Array, keep: &Array, freqs: &Array| -> Result<Array> {
+            let mut cap = self.caption_quantum_parts(tokens, keep)?;
+            for layer in &self.context_refiner {
+                cap = layer.forward_quantum(&cap, freqs, plan)?;
+            }
+            Ok(cap)
+        };
+        let positive = refine_caption(&prep.cap_tokens, &prep.cap_keep, &prep.cap_freqs)?;
+        let cap_emb = match nag {
+            None => positive,
+            Some((n, _)) => concatenate_axis(
+                &[
+                    &positive,
+                    &refine_caption(&n.cap_tokens, &n.cap_keep, &n.cap_freqs)?,
+                ],
+                1,
+            )?,
+        };
 
         // Unify and run the main stack. In bf16 training the f32 caption stream joins cast to the
         // training dtype here (see `train_unify_dtype`); inference: None, no-op.
         let x_len = x_emb.shape()[1];
         let unified = self.unify_quantum(&x_emb, &cap_emb)?;
+        let freqs = nag.map_or(&prep.unified_freqs, |(n, _)| &n.freqs);
+        let layout = nag.map(|(n, config)| crate::attention::NagLayout {
+            real: x_len - prep.img_pad,
+            image: x_len,
+            positive_end: x_len + prep.cap_tokens.shape()[0],
+            negative_pad_freqs: n.negative_pad_freqs.as_ref(),
+            config,
+        });
         let unified = match window {
             None => {
                 let mut unified = unified;
                 for (i, layer) in self.layers.iter().enumerate() {
                     let pag_x_len = pag.and_then(|ctx| ctx.layer_x_len(i, x_len));
-                    unified = layer.forward_quantum_with_pag(
-                        &unified,
-                        &prep.unified_freqs,
-                        &t_emb,
-                        plan,
-                        pag_x_len,
-                        0,
-                        Ok,
+                    unified = layer.forward_quantum_guided(
+                        &unified, freqs, &t_emb, plan, pag_x_len, layout, 0, Ok,
                     )?;
                 }
                 unified
             }
-            Some(window) => {
-                self.run_windowed_layers_with_pag(unified, prep, &t_emb, x_len, plan, pag, window)?
-            }
+            Some(window) => self.run_windowed_layers_guided(
+                unified,
+                freqs,
+                &t_emb,
+                x_len,
+                plan,
+                pag,
+                layout,
+                window,
+                &|_, _| 0,
+                &mut |state, _| Ok(state.clone()),
+            )?,
         };
 
         // Final layer + unpatchify (only the real image tokens survive).
@@ -768,30 +855,6 @@ impl ZImageTransformer {
     /// images (238.4 MiB vs 8.0 MiB at window = 1), so a family-local copy of this loop is a silent
     /// failure waiting to happen.
     #[allow(clippy::too_many_arguments)]
-    fn run_windowed_layers_with_pag(
-        &self,
-        unified: Array,
-        prep: &Prepared,
-        t_emb: &Array,
-        x_len: i32,
-        plan: AttentionPlan<'_>,
-        pag: Option<crate::attention::PagStepContext<'_>>,
-        window: crate::block_stream::BlockWindow<'_>,
-    ) -> Result<Array> {
-        self.run_windowed_layers_with_hints_and_pag(
-            unified,
-            &prep.unified_freqs,
-            t_emb,
-            x_len,
-            plan,
-            pag,
-            window,
-            &|_: usize, _: &Array| 0,
-            &mut |state: &Array, _i: usize| Ok(state.clone()),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_windowed_layers_with_hints_and_pag(
         &self,
         unified: Array,
@@ -800,6 +863,34 @@ impl ZImageTransformer {
         x_len: i32,
         plan: AttentionPlan<'_>,
         pag: Option<crate::attention::PagStepContext<'_>>,
+        window: crate::block_stream::BlockWindow<'_>,
+        after_bytes: &dyn Fn(usize, &Array) -> u64,
+        after_block: &mut dyn FnMut(&Array, usize) -> Result<Array>,
+    ) -> Result<Array> {
+        self.run_windowed_layers_guided(
+            unified,
+            unified_freqs,
+            t_emb,
+            x_len,
+            plan,
+            pag,
+            None,
+            window,
+            after_bytes,
+            after_block,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_windowed_layers_guided(
+        &self,
+        unified: Array,
+        unified_freqs: &Array,
+        t_emb: &Array,
+        x_len: i32,
+        plan: AttentionPlan<'_>,
+        pag: Option<crate::attention::PagStepContext<'_>>,
+        nag: Option<crate::attention::NagLayout<'_>>,
         window: crate::block_stream::BlockWindow<'_>,
         after_bytes: &dyn Fn(usize, &Array) -> u64,
         after_block: &mut dyn FnMut(&Array, usize) -> Result<Array>,
@@ -836,12 +927,13 @@ impl ZImageTransformer {
                     let (block, read_bytes) = stream.materialize_counted(view, i)?;
                     let extra = read_bytes.saturating_add(after_bytes(i, &cur));
                     let pag_x_len = pag.and_then(|ctx| ctx.layer_x_len(i, x_len));
-                    cur = block.forward_quantum_with_pag(
+                    cur = block.forward_quantum_guided(
                         &cur,
                         unified_freqs,
                         t_emb,
                         plan,
                         pag_x_len,
+                        nag,
                         extra,
                         |out| after_block(&out, i),
                     )?;
@@ -1126,6 +1218,14 @@ pub(crate) struct PatchMeta {
     pub(crate) x_keep: Array,
     pub(crate) cap_keep: Array,
     pub(crate) img_pad: i32,
+}
+
+pub(crate) struct NagPrepared {
+    cap_tokens: Array,
+    cap_keep: Array,
+    cap_freqs: Array,
+    freqs: Array,
+    negative_pad_freqs: Option<Array>,
 }
 
 /// Cached step-invariant forward inputs — the patchify metadata plus the gathered RoPE freqs — that

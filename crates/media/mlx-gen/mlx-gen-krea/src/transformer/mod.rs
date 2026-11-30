@@ -563,6 +563,32 @@ impl Krea2Transformer {
         })
     }
 
+    /// Both instructions use the same reference embeddings. Text lengths can differ.
+    pub(crate) fn prepare_edit_negative(
+        &self,
+        context: &Array,
+        pos: &EditPrep,
+    ) -> Result<EditPrep> {
+        let (ctx, cap_len) = self.text_stream(context, None, None)?;
+        let (rcos, rsin) = RopeTables::build_edit(
+            cap_len as usize,
+            pos.ht as usize,
+            pos.wt as usize,
+            pos.n_refs as usize,
+            self.cfg.axes_dims_rope,
+            self.cfg.rope_theta as f64,
+        )
+        .joint();
+        Ok(EditPrep {
+            ctx,
+            cap_len,
+            rcos,
+            rsin,
+            ref_tokens: pos.ref_tokens.clone(),
+            ..*pos
+        })
+    }
+
     /// Velocity prediction for the **edit** path from a precomputed [`EditPrep`]: patch-embed the noise
     /// target, assemble the joint sequence `[ctx ; refs ; noise]`, run the block stack under the same
     /// shared modulation `tvec`, then the final layer — and slice back ONLY the noise (target) tokens,
@@ -676,6 +702,115 @@ impl Krea2Transformer {
             j.adapters.as_deref(),
         )?;
         self.finalize(&combined, &j.t, &j)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_nag_stack(
+        &self,
+        positive: &Array,
+        tvec: &Array,
+        cos: &Array,
+        sin: &Array,
+        neg_text: &Array,
+        pos_text: i32,
+        target_len: i32,
+        config: &mlx_gen::gen_core::NagConfig,
+        window: Option<crate::block_stream::BlockWindow<'_>>,
+        attention: AttentionPlan<'_>,
+        adapters: Option<&[PhaseAdapterScale]>,
+    ) -> Result<Array> {
+        let target_end = positive.shape()[1];
+        let combined = concatenate_axis(&[positive, neg_text], 1)?;
+        // All Krea text has identity RoPE, including a grounded edit instruction.
+        let shape = [1, neg_text.shape()[1], cos.shape()[2]];
+        let cos = concatenate_axis(&[cos, &mlx_rs::ops::ones::<f32>(&shape)?], 1)?;
+        let sin = concatenate_axis(&[sin, &mlx_rs::ops::zeros::<f32>(&shape)?], 1)?;
+        let layout = block::NagLayout {
+            pos_text,
+            target_start: target_end - target_len,
+            target_end,
+            config,
+        };
+        let output = self.run_blocks_guided(
+            combined,
+            tvec,
+            &cos,
+            &sin,
+            window,
+            attention,
+            adapters,
+            Some(layout),
+        )?;
+        mlx_gen::attention::slice_axis(&output, 1, 0, target_end)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_nag(
+        &self,
+        latent: &Array,
+        timestep: &Array,
+        positive: &JointPrep,
+        negative: &JointPrep,
+        config: &mlx_gen::gen_core::NagConfig,
+        window: Option<crate::block_stream::BlockWindow<'_>>,
+        attention: AttentionPlan<'_>,
+    ) -> Result<Array> {
+        let j = self.joint_inputs(latent, timestep, positive)?;
+        let out = self.run_nag_stack(
+            &j.combined,
+            &j.tvec,
+            &j.rcos,
+            &j.rsin,
+            &negative.ctx,
+            j.cap_len,
+            j.ht * j.wt,
+            config,
+            window,
+            attention,
+            j.adapters.as_deref(),
+        )?;
+        self.finalize(&out, &j.t, &j)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_edit_nag(
+        &self,
+        latent: &Array,
+        timestep: &Array,
+        positive: &EditPrep,
+        negative: &EditPrep,
+        config: &mlx_gen::gen_core::NagConfig,
+        window: Option<crate::block_stream::BlockWindow<'_>>,
+        attention: AttentionPlan<'_>,
+    ) -> Result<Array> {
+        let (combined, t, tvec) = self.edit_joint_inputs(latent, timestep, positive)?;
+        let img_len = positive.ht * positive.wt;
+        let output = self.run_nag_stack(
+            &combined,
+            &tvec,
+            &positive.rcos,
+            &positive.rsin,
+            &negative.ctx,
+            positive.cap_len,
+            img_len,
+            config,
+            window,
+            attention,
+            None,
+        )?;
+        let target = mlx_gen::attention::slice_axis(
+            &output,
+            1,
+            positive.cap_len + positive.n_refs * img_len,
+            img_len,
+        )?;
+        unpatchify(
+            &self.final_layer(&target, &t, None)?,
+            positive.ht,
+            positive.wt,
+            positive.p,
+            positive.latent_ch,
+        )
     }
 
     /// Run conditional and unconditional prepared states through one block traversal. Under bounded
@@ -1247,7 +1382,7 @@ impl Krea2Transformer {
     #[allow(clippy::too_many_arguments)]
     fn run_blocks(
         &self,
-        mut combined: Array,
+        combined: Array,
         tvec: &Array,
         rcos: &Array,
         rsin: &Array,
@@ -1255,11 +1390,28 @@ impl Krea2Transformer {
         attention: AttentionPlan<'_>,
         adapters: Option<&[PhaseAdapterScale]>,
     ) -> Result<Array> {
+        self.run_blocks_guided(
+            combined, tvec, rcos, rsin, window, attention, adapters, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_blocks_guided(
+        &self,
+        mut combined: Array,
+        tvec: &Array,
+        rcos: &Array,
+        rsin: &Array,
+        window: Option<crate::block_stream::BlockWindow<'_>>,
+        attention: AttentionPlan<'_>,
+        adapters: Option<&[PhaseAdapterScale]>,
+        nag: Option<block::NagLayout<'_>>,
+    ) -> Result<Array> {
         let Some(window) = window else {
             self.require_resident_blocks()?;
             for block in &self.blocks {
                 combined = block
-                    .forward_with_phase(&combined, tvec, rcos, rsin, attention, None, adapters)?;
+                    .forward_guided(&combined, tvec, rcos, rsin, attention, None, adapters, nag)?;
             }
             return Ok(combined);
         };
@@ -1287,8 +1439,8 @@ impl Krea2Transformer {
                 let mut current = state;
                 for index in range {
                     let block = stream.materialize(view, index)?;
-                    current = block.forward_with_phase(
-                        &current, tvec, rcos, rsin, attention, None, adapters,
+                    current = block.forward_guided(
+                        &current, tvec, rcos, rsin, attention, None, adapters, nag,
                     )?;
                 }
                 Ok(current)
