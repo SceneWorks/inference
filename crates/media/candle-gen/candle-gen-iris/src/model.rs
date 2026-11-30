@@ -84,6 +84,7 @@ pub(crate) fn route_generation() -> gen_core::RouteRecord {
                 pixel_stride: Some(SIZE_MULTIPLE),
                 token_width: None,
                 supports_diffusion_decoder: false,
+                ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface::default(),
             // LoRA / LoKr (and LyCORIS-layout LoHa) as forward-time residuals on the projections.

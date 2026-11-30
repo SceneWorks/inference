@@ -159,18 +159,27 @@ impl TurboOptions {
         }
     }
 
-    fn decode_tiling(&self) -> Result<Option<TilingConfig>> {
-        if self.memory.tile_vae_decode {
-            Ok(Some(TilingConfig::spatial_only(
-                self.memory.decode_tile_edge.ok_or_else(|| {
-                    Error::Unsupported("krea: bounded decode requires a selected tile edge".into())
-                })? as i32,
-                self.memory.decode_overlap.ok_or_else(|| {
-                    Error::Unsupported("krea: bounded decode requires a selected overlap".into())
-                })? as i32,
-            )))
+    fn decode_tiling(&self, pid_override: bool) -> Result<Option<TilingConfig>> {
+        if pid_override {
+            let pid_edges = mlx_gen_pid::DecodeRoutes::pid_edges();
+            let pid_overlap = [mlx_gen_pid::DecodeRoutes::pid_overlap()];
+            mlx_gen::request_scope::explicit_decode_tiling_with_law(
+                self.provider_id,
+                &mlx_gen::gen_core::PID_OVERRIDE_TILING_LAW,
+                Some(self.memory),
+                &pid_edges,
+                &pid_overlap,
+                |_, _| Ok(()),
+            )
         } else {
-            Ok(None)
+            mlx_gen::request_scope::explicit_decode_tiling_with_law(
+                self.provider_id,
+                &mlx_gen::gen_core::QWEN_IMAGE_TILING_LAW,
+                Some(self.memory),
+                &crate::memory_strategy::DECODE_TILE_EDGES,
+                &[crate::memory_strategy::DECODE_OVERLAP],
+                |_, _| Ok(()),
+            )
         }
     }
 }
@@ -966,7 +975,10 @@ impl KreaHeavy {
                     let image = self.decode_latents_with_tiling(
                         &latent,
                         decoder,
-                        opts.decode_tiling()?.as_ref(),
+                        opts.decode_tiling(
+                            req.use_pid() || decoder.is_some_and(LatentDecoder::is_pid_override),
+                        )?
+                        .as_ref(),
                         &req.cancel,
                     )?;
                     decode_exit_fault(opts)?;
@@ -1661,7 +1673,10 @@ impl KreaHeavy {
                     let image = self.decode_latents_with_tiling(
                         &latent,
                         decoder,
-                        opts.decode_tiling()?.as_ref(),
+                        opts.decode_tiling(
+                            req.use_pid() || decoder.is_some_and(LatentDecoder::is_pid_override),
+                        )?
+                        .as_ref(),
                         &req.cancel,
                     )?;
                     decode_exit_fault(&opts)?;
@@ -2033,8 +2048,13 @@ impl KreaHeavy {
         // the denoise phase's produced tensor and every route calls this immediately after its
         // `run_krea_sampler`, so this is the denoise exit; the decode exit follows the VAE below.
         denoise_exit_fault(lat, opts)?;
-        let image =
-            self.decode_latents_with_tiling(lat, decoder, opts.decode_tiling()?.as_ref(), cancel)?;
+        let image = self.decode_latents_with_tiling(
+            lat,
+            decoder,
+            opts.decode_tiling(decoder.is_some_and(LatentDecoder::is_pid_override))?
+                .as_ref(),
+            cancel,
+        )?;
         decode_exit_fault(opts)?;
         Ok(image)
     }
@@ -2687,6 +2707,120 @@ mod tests {
         assert_eq!(got, expected_pid);
         assert_eq!(native.calls.get(), 0);
         assert_eq!(pid.calls.get(), 1);
+    }
+
+    struct PidOverrideSpy;
+
+    impl LatentDecoder for PidOverrideSpy {
+        fn input_latent_space(&self) -> Option<&mlx_gen::gen_core::LatentSpace> {
+            Some(&mlx_gen::gen_core::QWEN_KREA_Z16_LATENT_SPACE)
+        }
+
+        fn decode(&self, latents: &Array) -> Result<Array> {
+            Ok(latents.clone())
+        }
+
+        fn is_pid_override(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn turbo_options_decode_tiling_qualifies_native_and_pid_domains_and_rejects_out_of_domain() {
+        let base_opts = |memory| TurboOptions {
+            width: 1024,
+            height: 1024,
+            steps: 1,
+            seed: 0,
+            sampler: None,
+            scheduler: None,
+            transformer_window_size: None,
+            memory,
+            provider_id: crate::KREA_2_TURBO_ID,
+        };
+        let off = base_opts(mlx_gen::gen_core::GenerationMemory::default());
+        assert!(off.decode_tiling(false).unwrap().is_none());
+        assert!(off.decode_tiling(true).unwrap().is_none());
+
+        let native_cfg = mlx_gen::gen_core::GenerationMemory {
+            tile_vae_decode: true,
+            decode_tile_edge: Some(crate::memory_strategy::DECODE_TILE_EDGE),
+            decode_overlap: Some(crate::memory_strategy::DECODE_OVERLAP),
+            ..Default::default()
+        };
+        let native_opts = base_opts(native_cfg);
+        let native_spy = DecodeSpy::new(Array::zeros::<f32>(&[1, 3, 1, 2, 2]).unwrap());
+        let pid_spy = PidOverrideSpy;
+        assert!(!LatentDecoder::is_pid_override(&native_spy));
+        assert!(LatentDecoder::is_pid_override(&pid_spy));
+
+        let native_tiling = native_opts
+            .decode_tiling(
+                Some(&native_spy as &dyn LatentDecoder).is_some_and(LatentDecoder::is_pid_override),
+            )
+            .unwrap()
+            .unwrap();
+        let native_spatial = native_tiling.spatial.expect("spatial tiling");
+        assert_eq!(
+            native_spatial.tile_px,
+            crate::memory_strategy::DECODE_TILE_EDGE as i32
+        );
+        assert_eq!(
+            native_spatial.overlap_px,
+            crate::memory_strategy::DECODE_OVERLAP as i32
+        );
+        assert!(native_tiling.temporal.is_none());
+        assert!(matches!(
+            native_opts.decode_tiling(
+                Some(&pid_spy as &dyn LatentDecoder).is_some_and(LatentDecoder::is_pid_override),
+            ),
+            Err(Error::Unsupported(_))
+        ));
+
+        let pid_edge = mlx_gen_pid::DecodeRoutes::pid_edges()[0];
+        let pid_overlap = mlx_gen_pid::DecodeRoutes::pid_overlap();
+        let pid_opts = base_opts(mlx_gen::gen_core::GenerationMemory {
+            tile_vae_decode: true,
+            decode_tile_edge: Some(pid_edge),
+            decode_overlap: Some(pid_overlap),
+            ..Default::default()
+        });
+        let pid_tiling = pid_opts
+            .decode_tiling(
+                Some(&pid_spy as &dyn LatentDecoder).is_some_and(LatentDecoder::is_pid_override),
+            )
+            .unwrap()
+            .unwrap();
+        let pid_spatial = pid_tiling.spatial.expect("spatial tiling");
+        assert_eq!(pid_spatial.tile_px, pid_edge as i32);
+        assert_eq!(pid_spatial.overlap_px, pid_overlap as i32);
+        assert!(pid_tiling.temporal.is_none());
+        assert!(matches!(
+            pid_opts.decode_tiling(
+                Some(&native_spy as &dyn LatentDecoder).is_some_and(LatentDecoder::is_pid_override),
+            ),
+            Err(Error::Unsupported(_))
+        ));
+
+        for (pid_override, edge, overlap) in [
+            (false, Some(384), Some(64)),
+            (false, Some(512), Some(32)),
+            (false, None, Some(64)),
+            (false, Some(512), None),
+            (true, Some(1536), Some(256)),
+            (true, Some(2048), Some(128)),
+        ] {
+            let bad = base_opts(mlx_gen::gen_core::GenerationMemory {
+                tile_vae_decode: true,
+                decode_tile_edge: edge,
+                decode_overlap: overlap,
+                ..Default::default()
+            });
+            assert!(
+                matches!(bad.decode_tiling(pid_override), Err(Error::Unsupported(_))),
+                "out-of-domain decode tiling (pid={pid_override}, edge={edge:?}, overlap={overlap:?}) must refuse"
+            );
+        }
     }
 
     fn zero_velocity(x: &Array, _sigma: f32) -> Result<Array> {

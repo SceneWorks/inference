@@ -703,13 +703,19 @@ pub(crate) fn validate_request_memory(
     memory: &GenerationMemory,
 ) -> CoreResult<()> {
     if memory.tile_vae_decode {
+        let edge = memory.decode_tile_edge.unwrap_or(DECODE_TILE_EDGE as u32);
+        let overlap = memory.decode_overlap.unwrap_or(DECODE_OVERLAP as u32);
         decode_routes(provider_id)?
-            .validate(
-                false,
-                Some(memory.decode_tile_edge.unwrap_or(DECODE_TILE_EDGE as u32)),
-                Some(memory.decode_overlap.unwrap_or(DECODE_OVERLAP as u32)),
-            )
+            .validate(false, Some(edge), Some(overlap))
             .map_err(CoreError::Unsupported)?;
+        mlx_gen::request_scope::validate_r2_decode_domain(
+            provider_id,
+            &mlx_gen::gen_core::DCAE_TILING_LAW,
+            DECODE_TILE_EDGES,
+            DECODE_OVERLAP as u32,
+            Some(edge),
+            Some(overlap),
+        )?;
     }
     if memory.chunk_attention {
         let size = memory.attention_chunk_size.unwrap_or(ATTENTION_CHUNK_SIZE);
@@ -799,6 +805,14 @@ fn decode_route_gate(
                 context.selection.parameters.decode_overlap,
             )
             .map_err(CoreError::Unsupported)?;
+        mlx_gen::request_scope::validate_r2_decode_domain(
+            &contract.provider_id,
+            &mlx_gen::gen_core::DCAE_TILING_LAW,
+            DECODE_TILE_EDGES,
+            DECODE_OVERLAP as u32,
+            context.selection.parameters.decode_tile_edge,
+            context.selection.parameters.decode_overlap,
+        )?;
     }
     Ok(())
 }

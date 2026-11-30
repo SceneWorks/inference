@@ -40,9 +40,10 @@ use candle_gen::{CandleError, Result};
 // Kolors IP-Adapter provider already does (sc-10819).
 use candle_gen_pid::PidEngine;
 use candle_gen_sdxl::{
-    load_vendored_unet_with_adapters, UNet2DConditionModel as VendoredUNet, VaeMomentsEncoder,
+    load_vendored_unet_with_adapters, SdxlVaeDecoder, UNet2DConditionModel as VendoredUNet,
+    VaeMomentsEncoder,
 };
-use candle_transformers::models::stable_diffusion::vae::{AutoEncoderKL, AutoEncoderKLConfig};
+use candle_transformers::models::stable_diffusion::vae::AutoEncoderKLConfig;
 
 use crate::chatglm3::ChatGlmModel;
 // Shared pipeline scaffolding (sc-9001 / F-021) — the time_ids / noise / decode / CFG-encode /
@@ -225,7 +226,7 @@ pub(crate) struct Components {
     tokenizer: Arc<KolorsTokenizer>,
     chatglm: Arc<ChatGlmModel>,
     unet: KolorsUnet,
-    vae: Arc<AutoEncoderKL>,
+    vae: Arc<SdxlVaeDecoder>,
     /// The img2img-only half of the VAE. Ordinary T2I must not pay for or retain a second copy of
     /// the encoder weights, so the first reference request populates this shared read-through slot.
     vae_encoder: Arc<Mutex<Option<Arc<VaeMomentsEncoder>>>>,
@@ -425,14 +426,14 @@ impl Pipeline {
 
     /// Materialize only the native F32 SDXL VAE decode phase.  bf16 snapshots
     /// intentionally still execute this exact F32 recipe.
-    fn load_vae(&self) -> Result<AutoEncoderKL> {
+    fn load_vae(&self) -> Result<SdxlVaeDecoder> {
         self.ensure_load_seal()?;
-        Ok(AutoEncoderKL::new(
+        SdxlVaeDecoder::new_with_scale(
             self.f32_vb(&self.root.join("vae"))?,
             3,
-            3,
-            sdxl_vae_config(),
-        )?)
+            &sdxl_vae_config(),
+            VAE_SCALE,
+        )
     }
 
     fn load_pid(&self) -> Result<Option<Arc<PidEngine>>> {
@@ -457,10 +458,7 @@ impl Pipeline {
 
     fn load_vae_encoder(&self) -> Result<VaeMomentsEncoder> {
         self.ensure_load_seal()?;
-        Ok(VaeMomentsEncoder::new(
-            self.f32_vb(&self.root.join("vae"))?,
-            VAE_SCALE,
-        )?)
+        VaeMomentsEncoder::new(self.f32_vb(&self.root.join("vae"))?, VAE_SCALE)
     }
 
     /// Render `req` against pre-loaded `components`, emitting per-step progress and honoring
@@ -1002,7 +1000,7 @@ impl Pipeline {
                 VAE_SCALE,
             )?))
         })?;
-        Ok(vae_encoder.encode_mean(&input)?)
+        vae_encoder.encode_mean(&input)
     }
 
     fn encode_reference_with(
@@ -1037,7 +1035,7 @@ impl Pipeline {
             .unsqueeze(0)?
             .contiguous()?
             .to_dtype(DType::F32)?;
-        Ok(vae_encoder.encode_mean(&input)?)
+        vae_encoder.encode_mean(&input)
     }
 
     /// Encode one prompt → `(context [1, 256, 4096], pooled [1, 4096])` via the ChatGLM3 encoder. Stays

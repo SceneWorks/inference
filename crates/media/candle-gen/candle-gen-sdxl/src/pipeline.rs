@@ -1086,16 +1086,17 @@ impl Pipeline {
             // numerically unstable. Consume the checkpoint's own VAE truthfully, but keep it at f32;
             // `decode_image` casts the latent at this boundary.
             let vs = ldm.builder(SdxlComponent::Vae, DType::F32, &self.device);
-            SdxlVaeDecoder::new(vs, 3, &sdxl_vae_config())?
+            SdxlVaeDecoder::new_with_scale(vs, 3, &sdxl_vae_config(), VAE_SCALE)?
         } else {
             let source = self.vae_fix.as_ref().ok_or_else(|| {
                 CandleError::Msg("sdxl: snapshot load is missing the fp16-fix VAE component".into())
             })?;
-            SdxlVaeDecoder::from_file(
+            SdxlVaeDecoder::from_file_with_scale(
                 &resolve_vae_file(source),
                 &self.device,
                 self.dtype,
                 &sdxl_vae_config(),
+                VAE_SCALE,
             )?
         };
         // Load the optional PiD super-resolving decoder once (epic 7840 / sc-7853) when the caller
@@ -1238,7 +1239,7 @@ impl Pipeline {
                             .map(|decoder| decoder as &dyn LatentDecoder),
                         &latents,
                         &req.cancel,
-                        crate::denoise::decode_tiling(req.memory),
+                        crate::denoise::decode_tiling(req.memory)?,
                     )
                 };
                 if let Some(run) = run {
@@ -1297,7 +1298,7 @@ impl Pipeline {
                         decoder.as_ref().map(|d| d as &dyn LatentDecoder),
                         latent,
                         &req.cancel,
-                        crate::denoise::decode_tiling(req.memory),
+                        crate::denoise::decode_tiling(req.memory)?,
                     )
                 };
                 if let Some(run) = run {
@@ -1312,7 +1313,7 @@ impl Pipeline {
     fn load_vae_encoder(&self) -> Result<crate::unet::VaeMomentsEncoder> {
         if let Some(ldm) = &self.ldm {
             let vs = ldm.builder(SdxlComponent::Vae, DType::F32, &self.device);
-            Ok(crate::unet::VaeMomentsEncoder::new(vs, VAE_SCALE)?)
+            crate::unet::VaeMomentsEncoder::new(vs, VAE_SCALE)
         } else {
             let source = self.vae_fix.as_ref().ok_or_else(|| {
                 CandleError::Msg("sdxl: snapshot load is missing the fp16-fix VAE component".into())
@@ -1920,8 +1921,10 @@ impl Pipeline {
             decoder,
         )?;
         let img = match &tiling {
-            Some(tiling) => decoder.decode_tiled(latents, tiling, Some(cancel))?,
-            None => decoder.decode(latents)?,
+            // Native SDXL VAE tiling (512/64) belongs only to the native VAE; PiD resolves and
+            // enforces its own S10 tile plan (`PID_OVERRIDE_TILING_LAW`) inside `PidDecoder::decode`.
+            Some(tiling) if pid.is_none() => decoder.decode_tiled(latents, tiling, Some(cancel))?,
+            _ => decoder.decode(latents)?,
         };
         self.to_image(&img)
     }
@@ -2285,7 +2288,7 @@ mod tests {
                 None,
                 &latents,
                 &cancel,
-                Some(crate::memory_strategy::decode_tiling_config(None)),
+                Some(crate::memory_strategy::decode_tiling_config(None).unwrap()),
             )
             .unwrap();
         assert!(tiled.pixels.iter().all(|pixel| *pixel == 255));
@@ -2294,6 +2297,62 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED pipeline::tests::decoder_seam_preserves_sdxl_default_and_pid_bytes");
+    }
+
+    /// Regression (SW-7001): with `memory: None` and the default enabled SDXL VAE tiling toggle,
+    /// `crate::denoise::decode_tiling(None)` yields the native VAE's `512/64` policy. A PiD
+    /// decode must omit that native VAE policy and route through `PidDecoder::decode` so PiD uses
+    /// its own S10 tile plan instead of failing `resolve_pid_tiling` on `512/64`.
+    #[test]
+    fn pid_decode_omits_native_vae_tiling_when_memory_is_none() {
+        struct PidTilingRejectSpy {
+            decode_calls: std::cell::Cell<usize>,
+            tiled_calls: std::cell::Cell<usize>,
+            out: Tensor,
+        }
+        impl LatentDecoder for PidTilingRejectSpy {
+            fn input_latent_space(&self) -> Option<&candle_gen::gen_core::LatentSpace> {
+                Some(&candle_gen::gen_core::SDXL_LATENT_SPACE)
+            }
+            fn decode(&self, _latents: &Tensor) -> Result<Tensor> {
+                self.decode_calls.set(self.decode_calls.get() + 1);
+                Ok(self.out.clone())
+            }
+            fn decode_tiled(
+                &self,
+                _latents: &Tensor,
+                tiling: &candle_gen::gen_core::tiling::TilingConfig,
+                _cancel: Option<&CancelFlag>,
+            ) -> Result<Tensor> {
+                self.tiled_calls.set(self.tiled_calls.get() + 1);
+                Err(CandleError::Msg(format!(
+                    "native VAE tiling must not be forwarded to PiD: {tiling:?}"
+                )))
+            }
+        }
+
+        let device = Device::Cpu;
+        let pipeline = decode_test_pipeline(&device);
+        let cancel = CancelFlag::default();
+        let latents = Tensor::zeros((1, 4, 2, 2), DType::F32, &device).unwrap();
+        let native = SdxlDecodeSpy::new(
+            Tensor::full(-1.0f32, (1, 3, 2, 3), &device).unwrap(),
+            Tensor::ones((1, 3, 2, 3), DType::F32, &device).unwrap(),
+        );
+        let pid = PidTilingRejectSpy {
+            decode_calls: std::cell::Cell::new(0),
+            tiled_calls: std::cell::Cell::new(0),
+            out: Tensor::ones((1, 3, 4, 7), DType::F32, &device).unwrap(),
+        };
+        let default_tiling = Some(crate::memory_strategy::decode_tiling_config(None).unwrap());
+        let got = pipeline
+            .decode_with_tiling_gate(&native, Some(&pid), &latents, &cancel, default_tiling)
+            .expect("PiD decode with default memory: None must not fail on native 512/64 tiling");
+        assert_eq!((got.width, got.height), (7, 4));
+        assert_eq!(pid.decode_calls.get(), 1);
+        assert_eq!(pid.tiled_calls.get(), 0);
+        assert_eq!(native.decode_calls.get(), 0);
+        assert_eq!(native.tiled_calls.get(), 0);
     }
 
     /// sc-9416: `detect_packed_unet` returns `Some((file, group_size))` for a snapshot whose
@@ -2574,7 +2633,7 @@ mod tests {
     /// decode — the guarantee that 512² output is unchanged by sc-4987.
     #[test]
     fn no_tiling_below_threshold() {
-        let cfg = crate::memory_strategy::decode_tiling_config(None);
+        let cfg = crate::memory_strategy::decode_tiling_config(None).unwrap();
         // 64² latent = 512² output: not > the 64-latent tile, so tiling must NOT fire.
         assert!(!cfg.needs_tiling(SDXL_VAE_TILING, 1, 64, 64));
         // 128² latent = 1024² output: must fire.
@@ -2591,7 +2650,7 @@ mod tests {
     /// latents. A real-VAE decode-parity check runs on the GPU conformance lane (no CPU VAE fixture).
     #[test]
     fn tiled_decode_gate_is_shared_and_size_driven() {
-        let cfg = crate::memory_strategy::decode_tiling_config(None);
+        let cfg = crate::memory_strategy::decode_tiling_config(None).unwrap();
         // The decision both trait-seam callers make is `enabled && needs_tiling`.
         // With the flag off, no latent tiles (registered + bespoke both decode monolithically).
         let gate =

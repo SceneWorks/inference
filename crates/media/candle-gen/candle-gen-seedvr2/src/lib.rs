@@ -107,6 +107,7 @@ pub(crate) fn route_for(id: &'static str) -> gen_core::RouteRecord {
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("seedvr2_video_vae"),
                 output_latent_space: Some(&candle_gen::gen_core::SEEDVR2_VIDEO_LATENT_SPACE),
+                tiling_law: Some(&candle_gen::codecs::SEEDVR2_TILING_LAW),
                 ..Default::default()
             },
             adapters: gen_core::AdapterSurface::unsupported(),

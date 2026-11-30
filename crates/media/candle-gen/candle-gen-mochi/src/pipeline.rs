@@ -212,9 +212,11 @@ impl Pipeline {
                 "temporal_compression": video.temporal_ratio, "spatial_compression": video.spatial_ratio
             }),
         );
-        let video = comps
-            .vae
-            .decode_chunked(&latents, DEFAULT_DECODE_CHUNK_FRAMES)?; // [1, 3, F, H, W], ~[-1, 1]
+        let video = comps.vae.decode_chunked_cancellable(
+            &latents,
+            DEFAULT_DECODE_CHUNK_FRAMES,
+            Some(&req.cancel),
+        )?; // [1, 3, F, H, W], ~[-1, 1]
         drop(latents);
         let frames_arr = to_uint8_frames(&video)?; // [F, H, W, 3] u8
         let images = frames_to_images(&frames_arr)?;

@@ -1213,7 +1213,15 @@ pub(crate) fn decode_tiling_for(
     // Publishing a one-element candidate list was what blocked SC-15508's "a single-point pass cannot
     // mark untested production parameters Verified".
     let requested = memory.is_some_and(|m| m.tile_vae_decode);
-    (is_sequential || requested || width.max(height) > 2048).then(|| {
+    if requested {
+        return mlx_gen::request_scope::requested_optional_decode_tiling_with_law(
+            &mlx_gen::gen_core::KL2D_16CH_TILING_LAW,
+            memory,
+            crate::memory_strategy::DECODE_TILE_EDGE,
+            crate::memory_strategy::DECODE_OVERLAP,
+        );
+    }
+    (is_sequential || width.max(height) > 2048).then(|| {
         let (edge, overlap) = decode_tile_geometry_for(memory);
         TilingConfig::spatial_only(edge as i32, overlap as i32)
     })

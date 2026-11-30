@@ -91,6 +91,8 @@ fn route_for(
                 pixel_stride: Some(VAE_SCALE),
                 token_width: None,
                 supports_diffusion_decoder: false,
+                tiling_law: Some(&mlx_gen::codecs::SEEDVR2_TILING_LAW),
+                ..Default::default()
             },
             upsamplers: mlx_gen::gen_core::UpsamplerSurface::default(),
             adapters: mlx_gen::gen_core::AdapterSurface::unsupported(),

@@ -56,7 +56,9 @@ use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::gen_core::{BoundaryState, EstimateSource, GenerationMemory};
 use mlx_gen::image::decoded_to_image;
 use mlx_gen::img2img::{add_noise_by_interpolation, init_time_step, preprocess_init_image};
-use mlx_gen::tiling::{TilingConfig, VaeTiling};
+use mlx_gen::tiling::TilingConfig;
+#[cfg(test)]
+use mlx_gen::tiling::VaeTiling;
 use mlx_gen::{
     run_flow_sampler_with_latent_hook, CancelFlag, Error, FlowMatchEuler, Image, PreviewSink,
     Progress, Result, SamplerRun, StagedHeavy, TimestepConvention,
@@ -622,7 +624,7 @@ pub(crate) fn resolved_rung_plan(
 ///
 /// The candle sibling (`candle_gen_sana::DcAeDecoder::decode_with`) has had this split since
 /// sc-11804; the MLX lane is the one that had not been converted.
-fn decode_tiled(
+pub(crate) fn decode_tiled(
     decoder: &DcAeDecoder,
     latent: &Array,
     tiling: &TilingConfig,
@@ -638,12 +640,7 @@ fn decode_tiled(
     let head = decoder.decode_head_cancellable(latent, cancel)?; // NHWC, tail input resolution
     let shape = head.shape();
     let (height, width, channels) = (shape[1], shape[2], shape[3]);
-    let vae = VaeTiling {
-        spatial_scale: decoder.tail_scale(),
-        temporal_scale: 1,
-        causal_temporal: false,
-        full_res_channels: 3,
-    };
+    let vae = mlx_gen::codecs::singletons::dcae_tail_vae_tiling(decoder.tail_scale(), 3);
     if !tiling.needs_tiling(vae, 1, height, width) {
         return decoder.decode_tail_cancellable(&head, cancel);
     }

@@ -519,6 +519,17 @@ fn decode_route_gate(
                 context.selection.parameters.decode_overlap,
             )
             .map_err(CoreError::Unsupported)?;
+        let law = if context.use_pid {
+            &mlx_gen::gen_core::PID_OVERRIDE_TILING_LAW
+        } else {
+            &mlx_gen::gen_core::QWEN_IMAGE_TILING_LAW
+        };
+        law.qualify_r2_decode_tiling(
+            &[],
+            &[],
+            context.selection.parameters.decode_tile_edge,
+            context.selection.parameters.decode_overlap,
+        )?;
     }
     Ok(())
 }

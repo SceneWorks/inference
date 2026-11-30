@@ -726,6 +726,16 @@ impl ExportedRouteV2 {
                 token_width: record.structure.latent_codec.effective_token_width(),
                 supports_diffusion_decoder: capabilities.supports_diffusion_decoder,
                 alternate_decoder_ids,
+                tiling_law: record
+                    .structure
+                    .latent_codec
+                    .tiling_law
+                    .map(ExportedTilingLawV2::from_tiling_law),
+                normalization: record
+                    .structure
+                    .latent_codec
+                    .effective_normalization()
+                    .map(ExportedLatentSpaceV2::format_normalization),
             },
             seed_and_batch: ExportedSeedAndBatchV2::from_semantics(&record.seed_and_batch),
             features,
@@ -963,6 +973,10 @@ impl ExportedRouteV2 {
                 token_width: None,
                 supports_diffusion_decoder: capabilities.supports_diffusion_decoder,
                 alternate_decoder_ids,
+                tiling_law: None,
+                normalization: descriptor
+                    .denoiser_output_latent_space
+                    .map(|space| ExportedLatentSpaceV2::format_normalization(space.normalization)),
             },
             seed_and_batch: ExportedSeedAndBatchV2 {
                 seed_scheme: seed_scheme_name(SeedScheme::DeterministicOffset).to_string(),
@@ -1270,6 +1284,22 @@ pub struct ExportedLatentSpaceV2 {
 }
 
 impl ExportedLatentSpaceV2 {
+    pub fn format_normalization(norm: LatentNormalization) -> String {
+        match norm {
+            LatentNormalization::Identity => "identity".to_string(),
+            LatentNormalization::Affine {
+                scale_bits,
+                shift_bits,
+            } => format!("affine:{scale_bits:08x}:{shift_bits:08x}"),
+            LatentNormalization::PerChannel(stats) => {
+                format!("per_channel:{}:ch={}", stats.identity, stats.channels)
+            }
+            LatentNormalization::LearnedPerChannel { identity } => {
+                format!("learned_per_channel:{identity}")
+            }
+        }
+    }
+
     pub fn from_space(space: &LatentSpace) -> Self {
         let patch_layout = match space.patch_layout {
             LatentPatchLayout::Unpacked => "unpacked".to_string(),
@@ -1284,19 +1314,7 @@ impl ExportedLatentSpaceV2 {
             LatentTemporalLaw::Causal6x => "causal_6x",
             LatentTemporalLaw::Causal8x => "causal_8x",
         };
-        let normalization = match space.normalization {
-            LatentNormalization::Identity => "identity".to_string(),
-            LatentNormalization::Affine {
-                scale_bits,
-                shift_bits,
-            } => format!("affine:{scale_bits:08x}:{shift_bits:08x}"),
-            LatentNormalization::PerChannel(stats) => {
-                format!("per_channel:{}:ch={}", stats.identity, stats.channels)
-            }
-            LatentNormalization::LearnedPerChannel { identity } => {
-                format!("learned_per_channel:{identity}")
-            }
-        };
+        let normalization = Self::format_normalization(space.normalization);
         Self {
             channels: space.channels,
             spatial_compression_height: space.spatial_compression.height,
@@ -1304,6 +1322,39 @@ impl ExportedLatentSpaceV2 {
             patch_layout,
             temporal_law: temporal_law.to_string(),
             normalization,
+        }
+    }
+}
+
+/// Exported codec tiling law metadata (`SW-6997` / `ENG-10`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedTilingLawV2 {
+    pub codec_family: String,
+    pub spatial_supported: bool,
+    pub spatial_scale: u16,
+    pub requires_global_group_norm: bool,
+    pub quality_class: String,
+    pub decode_override: String,
+    pub temporal_supported: bool,
+    pub temporal_scale: u16,
+    pub causal: bool,
+    #[serde(default)]
+    pub encode_causal: bool,
+}
+
+impl ExportedTilingLawV2 {
+    pub fn from_tiling_law(law: &crate::latent_codec::TilingLaw) -> Self {
+        Self {
+            codec_family: law.codec_family.to_string(),
+            spatial_supported: law.spatial.supported,
+            spatial_scale: law.spatial.spatial_scale,
+            requires_global_group_norm: law.spatial.requires_global_group_norm,
+            quality_class: law.spatial.quality_class.as_key().to_string(),
+            decode_override: law.decode_override.as_key().to_string(),
+            temporal_supported: law.temporal.supported,
+            temporal_scale: law.temporal.temporal_scale,
+            causal: law.temporal.causal,
+            encode_causal: law.temporal.encode_causal,
         }
     }
 }
@@ -1317,6 +1368,10 @@ pub struct ExportedDecoderSurfaceV2 {
     pub token_width: Option<u32>,
     pub supports_diffusion_decoder: bool,
     pub alternate_decoder_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tiling_law: Option<ExportedTilingLawV2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalization: Option<String>,
 }
 
 /// Exported seed derivation & batch count semantics for a route.
@@ -2862,6 +2917,8 @@ mod tests {
                     pixel_stride: Some(16),
                     token_width: Some(64),
                     supports_diffusion_decoder: false,
+                    tiling_law: Some(&crate::latent_codec::KL2D_16CH_TILING_LAW),
+                    normalization: None,
                 },
                 adapters: AdapterSurface::lora_and_lokr(AdapterInstallPolicy::ForwardResidual),
                 residency: ResidencySurface {
@@ -3252,5 +3309,48 @@ mod tests {
             .disagreements
             .iter()
             .any(|d| d.kind == ExportDisagreementKind::RouteDefinitionMismatch));
+    }
+
+    #[test]
+    fn exported_tiling_law_preserves_16x_packed_stride_on_flux2_and_flux3() {
+        let flux2 =
+            ExportedTilingLawV2::from_tiling_law(&crate::latent_codec::KL2D_FLUX2_TILING_LAW);
+        assert!(flux2.spatial_supported);
+        assert_eq!(flux2.spatial_scale, 16);
+        assert_eq!(flux2.quality_class, "exact_global_norm_halo");
+
+        let flux3 =
+            ExportedTilingLawV2::from_tiling_law(&crate::latent_codec::KL2D_FLUX3_TILING_LAW);
+        assert!(!flux3.spatial_supported);
+        assert_eq!(flux3.spatial_scale, 16);
+        assert_eq!(flux3.quality_class, "untiled_launch_bounded");
+        assert_eq!(flux3.decode_override, "op_launch_bounded");
+
+        let wan16 =
+            ExportedTilingLawV2::from_tiling_law(&crate::latent_codec::WAN_VAE16_TILING_LAW);
+        assert!(wan16.temporal_supported);
+        assert_eq!(wan16.temporal_scale, 4);
+        assert!(!wan16.causal);
+        assert!(wan16.encode_causal);
+
+        let wan16_causal =
+            ExportedTilingLawV2::from_tiling_law(&crate::latent_codec::WAN_VAE16_CAUSAL_TILING_LAW);
+        assert!(wan16_causal.causal);
+        assert!(wan16_causal.encode_causal);
+
+        let legacy_json = r#"{
+            "codec_family": "wan_vae16",
+            "spatial_supported": true,
+            "spatial_scale": 8,
+            "requires_global_group_norm": false,
+            "quality_class": "local_tile_overlap_blend",
+            "decode_override": "native_codec",
+            "temporal_supported": true,
+            "temporal_scale": 4,
+            "causal": false
+        }"#;
+        let decoded: ExportedTilingLawV2 = serde_json::from_str(legacy_json).unwrap();
+        assert!(!decoded.causal);
+        assert!(!decoded.encode_causal);
     }
 }

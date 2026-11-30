@@ -1,330 +1,162 @@
-//! Qwen-Image causal-Conv3d VAE — encoder (image → 16-ch latent) + decoder (latent → image),
-//! ported 1:1 from the fork (`qwen_vae.py`, `qwen_image_{encoder,decoder}_3d.py`). NCTHW I/O;
-//! for T2I the temporal axis is a singleton (T=1).
+//! Qwen-Image causal-Conv3d VAE — thin facade delegating to the shared
+//! [`mlx_gen::codecs::WanCausal3d`] codec (`ENG-10` / `COMP-2` / `MEM-1` / `DEC-7`).
 //!
-//! Latents are scaled by per-channel `mean`/`std` (fork `QwenVAE.LATENTS_{MEAN,STD}`). Weight keys
-//! mirror the fork's *internal* module tree (`decoder.conv_in.conv3d.weight`,
-//! `encoder.down_blocks.0.resnets.0.…`, etc.), so a `Weights` dumped from a loaded fork VAE drops
-//! straight in. The on-disk-snapshot key remapping (diffusers → this tree) is applied by the loader
-//! (`remap_vae_keys`).
+//! Preserves inherent / [`LatentDecoder`] NCTHW I/O (returning 5-D `[B, 3, 1, 8·H, 8·W]` from
+//! decode and `[B, 16, 1, H/8, W/8]` from encode), pre-upsample / upsample-tail split (`sc-11747` /
+//! `sc-19753`), iOS execution quanta, and rank-preserving [`LatentCodec`] delegation (`BACK-4`).
 
 pub mod blocks;
 
-use mlx_rs::ops::{add, divide, multiply, split, subtract};
 use mlx_rs::Array;
 
-use mlx_gen::gen_core::{QWEN_WAN_Z16_MEAN as LATENTS_MEAN, QWEN_WAN_Z16_STD as LATENTS_STD};
-use mlx_gen::nn::silu;
-use mlx_gen::tiling::{TilingConfig, VaeTiling};
-use mlx_gen::vae_tiling::{tiled_decode, tiled_decode_with_finalizer};
+use mlx_gen::codecs::wan_causal3d::{WanCausal3d, WanCausal3dConfig};
+use mlx_gen::codecs::LatentCodec;
+use mlx_gen::gen_core::latent_codec::TilingLaw;
+use mlx_gen::gen_core::LatentSpace;
+use mlx_gen::tiling::TilingConfig;
+#[cfg(test)]
+use mlx_gen::tiling::VaeTiling;
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, LatentDecoder, Result};
 
-use blocks::{
-    channel_norm_bytes, decode_quantum, element_bytes, ncthw, rms_norm_channels, CausalConv3d,
-    DownBlock3D, MidBlock3D, UpBlock3D, NORM_EPS,
+pub use mlx_gen::codecs::wan_causal3d::{
+    final_normalize_bytes, tile_fold_bytes, WanDecoder as Decoder3D, WanEncoder as Encoder3D,
+    DECODE_FINAL_NORMALIZE_QUANTUM, DECODE_HEAD_QUANTUM, DECODE_OUTPUT_QUANTUM,
+    DECODE_TILE_FOLD_QUANTUM,
 };
+#[cfg(test)]
+use mlx_gen::codecs::wan_causal3d::{ncthw, DeadStageBuffers};
 
-/// iOS decode-quantum labels (see [`mlx_gen::ios_quantum`]); the per-resnet/attention/upsample
-/// labels live in [`blocks`].
-pub const DECODE_HEAD_QUANTUM: &str = "Qwen VAE decode head";
-pub const DECODE_OUTPUT_QUANTUM: &str = "Qwen VAE decode output";
-pub const DECODE_TILE_FOLD_QUANTUM: &str = "Qwen VAE tile fold";
-pub const DECODE_FINAL_NORMALIZE_QUANTUM: &str = "Qwen VAE final normalize";
-
-/// Image → 32-ch (sliced to 16) latent. 4 down-stages (3 spatial-downsample), then a mid-block.
-pub struct Encoder3D {
-    conv_in: CausalConv3d,
-    down_blocks: Vec<DownBlock3D>,
-    mid_block: MidBlock3D,
-    norm_out: Array,
-    conv_out: CausalConv3d,
-}
-
-impl Encoder3D {
-    pub fn from_weights(w: &Weights) -> Result<Self> {
-        // (dim transitions 96→96→192→384→384; stages 0–2 downsample, stage 3 does not.)
-        let mut down_blocks = Vec::with_capacity(4);
-        for i in 0..4 {
-            down_blocks.push(DownBlock3D::from_weights(
-                w,
-                &format!("encoder.down_blocks.{i}"),
-                2,
-                i < 3,
-            )?);
-        }
-        Ok(Self {
-            conv_in: CausalConv3d::from_weights(w, "encoder.conv_in", 1)?,
-            down_blocks,
-            mid_block: MidBlock3D::from_weights(w, "encoder.mid_block")?,
-            norm_out: w.require("encoder.norm_out.weight")?.clone(),
-            conv_out: CausalConv3d::from_weights(w, "encoder.conv_out", 1)?,
-        })
-    }
-
-    pub fn forward(&self, x: &Array) -> Result<Array> {
-        let mut x = self.conv_in.forward(x)?;
-        for block in &self.down_blocks {
-            x = block.forward(&x)?;
-        }
-        x = self.mid_block.forward(&x)?;
-        x = rms_norm_channels(&x, &self.norm_out, NORM_EPS)?;
-        self.conv_out.forward(&silu(&x)?)
-    }
-}
-
-/// 16-ch latent → 3-ch image. Mid-block, then 4 up-stages (3 spatial-upsample).
-pub struct Decoder3D {
-    conv_in: CausalConv3d,
-    mid_block: MidBlock3D,
-    up_blocks: Vec<UpBlock3D>,
-    norm_out: Array,
-    conv_out: CausalConv3d,
-}
-
-impl Decoder3D {
-    pub fn from_weights(w: &Weights) -> Result<Self> {
-        // up_block0/1/2 upsample (2× spatial each → 8×); up_block3 does not.
-        let mut up_blocks = Vec::with_capacity(4);
-        for i in 0..4 {
-            up_blocks.push(UpBlock3D::from_weights(
-                w,
-                &format!("decoder.up_block{i}"),
-                2,
-                i < 3,
-            )?);
-        }
-        Ok(Self {
-            conv_in: CausalConv3d::from_weights(w, "decoder.conv_in", 1)?,
-            mid_block: MidBlock3D::from_weights(w, "decoder.mid_block")?,
-            up_blocks,
-            norm_out: w.require("decoder.norm_out.weight")?.clone(),
-            conv_out: CausalConv3d::from_weights(w, "decoder.conv_out", 1)?,
-        })
-    }
-
-    pub fn forward(&self, x: &Array) -> Result<Array> {
-        let x = self.forward_pre_upsample(x)?;
-        self.forward_upsample_tail(&x)
-    }
-
-    /// The **pre-upsample head**: `conv_in → mid_block` (the mid-block carries a *global* per-frame
-    /// spatial self-attention over all H·W tokens). Runs at LATENT resolution and is spatially GLOBAL,
-    /// so a tiled decode (sc-11747) must run this ONCE on the full latent — tiling it would make each
-    /// tile attend only within itself, changing the whole image. It runs at latent resolution, but its
-    /// single 384-wide head is not one the fused SDPA kernel serves, so its `H·W x H·W` scores
-    /// materialize; on a physical iOS device the attention is therefore query-chunked
-    /// (`AttentionBlock3D::forward_bounded`), bounding the scores per chunk without changing what any
-    /// query attends over.
-    pub(super) fn forward_pre_upsample(&self, x: &Array) -> Result<Array> {
-        let x = decode_quantum(
-            DECODE_HEAD_QUANTUM,
-            self.conv_in.quantum_bytes(ncthw(x), element_bytes(x)),
-            || self.conv_in.forward(x),
-        )?;
-        self.mid_block.forward_decode(&x)
-    }
-
-    /// The **upsample tail**: `up_blocks → norm_out → SiLU → conv_out`. Every op here is spatially LOCAL
-    /// — resnet convs, nearest-2× + conv upsamplers, the per-position channel-L2 `norm_out`, and the head
-    /// conv — so it is **normalization-correct under tiling**: no statistic here is scoped to a tile, and
-    /// a tile's interior is bit-identical to the dense decode's (proved in
-    /// `tests/vae_tiling_normalization_proof.rs`, sc-19753). This is also where the decode memory spike
-    /// lives (the 8× spatial growth), so tiling it is what bounds the peak (sc-11747). `x` is the
-    /// pre-upsample head output at latent resolution.
-    ///
-    /// ⚠️ Tile-*safe* is not seam-*free*. The tail's receptive field is **98 output px** — each stage
-    /// contributes 6 (3 resnets × 2 `k=3` convs) at its own resolution, each upsample doubles the
-    /// accumulated radius and adds 1, `conv_out` adds 1 — which is **wider than the 64 px overlap**
-    /// `TilingConfig::auto` ships. The trapezoidal blend attenuates that conv halo; it does not remove
-    /// it, so a residual seam term is expected by design. What tiling this stage cannot introduce is a
-    /// per-tile *statistic*, which is the sc-19753 property and the one the tests pin.
-    ///
-    /// On a physical iOS device (and the CPU diagnostic fixture) every resnet, upsampler and the
-    /// output head is one execution quantum, checked before its graph is built; elsewhere the
-    /// quanta are pass-throughs and this is the historical single lazy graph.
-    pub(super) fn forward_upsample_tail(&self, x: &Array) -> Result<Array> {
-        let mut x = x.clone();
-        for block in &self.up_blocks {
-            x = block.forward_decode(&x)?;
-        }
-        decode_quantum(
-            DECODE_OUTPUT_QUANTUM,
-            self.output_quantum_bytes(ncthw(&x), element_bytes(&x)),
-            || self.forward_output(&x),
-        )
-    }
-
-    /// The output head: `norm_out → SiLU → conv_out`.
-    pub(super) fn forward_output(&self, x: &Array) -> Result<Array> {
-        let x = rms_norm_channels(x, &self.norm_out, NORM_EPS)?;
-        self.conv_out.forward(&silu(&x)?)
-    }
-
-    /// Bytes [`Self::forward_output`] allocates over an `[B, C, T, H, W]` input: the channel norm,
-    /// the SiLU (1 full width) and `conv_out`.
-    pub(super) fn output_quantum_bytes(&self, x: [u64; 5], eb: u64) -> u64 {
-        channel_norm_bytes(x, eb)
-            .saturating_add(mlx_gen::ios_quantum::allocated_tensor_bytes(eb, &x))
-            .saturating_add(self.conv_out.quantum_bytes(x, eb))
-    }
-}
-
-/// The Qwen-Image VAE: `encode` (image → scaled 16-ch latent) and `decode` (latent → image).
+/// The Qwen-Image VAE: `encode` (image → scaled 16-ch latent) and `decode` (latent → image),
+/// backed by [`WanCausal3d`].
 pub struct QwenVae {
-    encoder: Encoder3D,
-    decoder: Decoder3D,
-    quant_conv: CausalConv3d,
-    post_quant_conv: CausalConv3d,
-    mean: Array,
-    std: Array,
+    codec: WanCausal3d,
 }
 
 impl QwenVae {
     pub fn from_weights(w: &Weights) -> Result<Self> {
         Ok(Self {
-            encoder: Encoder3D::from_weights(w)?,
-            decoder: Decoder3D::from_weights(w)?,
-            quant_conv: CausalConv3d::from_weights(w, "quant_conv", 0)?,
-            post_quant_conv: CausalConv3d::from_weights(w, "post_quant_conv", 0)?,
-            mean: Array::from_slice(&LATENTS_MEAN, &[1, 16, 1, 1, 1]),
-            std: Array::from_slice(&LATENTS_STD, &[1, 16, 1, 1, 1]),
+            codec: WanCausal3d::from_weights(w, WanCausal3dConfig::qwen_image())?,
         })
+    }
+
+    /// Access the underlying shared [`WanCausal3d`] codec.
+    pub fn codec(&self) -> &WanCausal3d {
+        &self.codec
     }
 
     /// 16-ch latent (NCHW or NCTHW) → image `(B, 3, 1, H, W)`. Denormalizes by `std`/`mean`.
     pub fn decode(&self, latents: &Array) -> Result<Array> {
-        let _quantum_scope = mlx_gen::ios_quantum::Scope::new();
-        self.decode_upsample_tail(&self.decode_pre_upsample(latents)?)
+        self.codec.decode_ncthw(latents)
     }
 
     /// The decode **head** at LATENT resolution: denormalize (`·std + mean`) → `post_quant_conv` →
-    /// decoder `conv_in` → mid-block. The mid-block carries a *global* per-frame spatial self-attention,
-    /// so a tiled decode (sc-11747) must run this ONCE on the full latent — it is spatially global, so
-    /// tiling it would corrupt the whole image (on iOS its scores are bounded by query chunking
-    /// instead; see `Decoder3D::forward_pre_upsample`). Output is the
-    /// pre-upsample feature map `[B, C, T, H, W]` (spatially unchanged from the latent).
+    /// decoder `conv_in` → mid-block.
     pub fn decode_pre_upsample(&self, latents: &Array) -> Result<Array> {
-        let l = to_5d(latents)?;
-        // One iOS head quantum: denormalize → `post_quant_conv` → decoder `conv_in`.
-        let x = decode_quantum(
-            DECODE_HEAD_QUANTUM,
-            self.head_quantum_bytes(ncthw(&l), element_bytes(&l)),
-            || self.decode_head(&l),
-        )?;
-        self.decoder.mid_block.forward_decode(&x)
+        self.codec.decode_pre_upsample(latents)
     }
 
-    /// The decode head quantum's body: denormalize (`·std + mean`) → `post_quant_conv` → decoder
-    /// `conv_in`, over a 5-D latent.
+    /// The decode head quantum's body over a 5-D latent.
+    #[cfg(test)]
     pub(super) fn decode_head(&self, l: &Array) -> Result<Array> {
-        let l = add(&multiply(l, &self.std)?, &self.mean)?;
-        let l = self.post_quant_conv.forward(&l)?;
-        self.decoder.conv_in.forward(&l)
+        self.codec.decode_head_qwen(l)
     }
 
-    /// Bytes [`Self::decode_head`] allocates over an `[B, 16, T, H, W]` latent: the denormalized
-    /// product and sum (2 latents), `post_quant_conv` and `conv_in`.
+    /// Bytes [`Self::decode_head`] allocates over an `[B, 16, T, H, W]` latent.
+    #[cfg(test)]
     pub(super) fn head_quantum_bytes(&self, l: [u64; 5], eb: u64) -> u64 {
-        (2 * mlx_gen::ios_quantum::allocated_tensor_bytes(eb, &l))
-            .saturating_add(self.post_quant_conv.quantum_bytes(l, eb))
-            .saturating_add(self.decoder.conv_in.quantum_bytes(l, eb))
+        self.codec.head_quantum_bytes(l, eb)
     }
 
-    /// The decode **upsample tail**: `up_blocks → norm_out → SiLU → conv_out`, taking the
-    /// [`decode_pre_upsample`](Self::decode_pre_upsample) head and producing the `(B, 3, 1, 8·H, 8·W)`
-    /// image. Every op is spatially LOCAL, so this is the stage a tiled decode splits into blended tiles
-    /// (and where the decode memory spike lives). Kept public so the tiling seam ([`Self::decode_tiled`])
-    /// and its parity tests can drive it directly.
+    /// The decode **upsample tail**: `up_blocks → norm_out → SiLU → conv_out`.
     pub fn decode_upsample_tail(&self, head: &Array) -> Result<Array> {
-        self.decoder.forward_upsample_tail(head)
+        self.codec.decode_upsample_tail(head)
     }
 
-    /// **Tiled** decode for a memory-bounded large-image decode (sc-11747): split the latent into
-    /// overlapping spatial tiles, run `post_quant_conv` + the decoder stack per tile, and trapezoidally
-    /// blend them into the full `(B, 3, 1, 8·H, 8·W)` image — so the end-of-generation decode spike
-    /// scales with the tile size, not the full resolution (the peak obstacle to a Krea pose-control
-    /// render fitting a 32 GB Mac). Falls back to the single-pass [`decode`](Self::decode) when `cfg`
-    /// doesn't fire for these dims (small image / large-memory machine → zero tiling overhead).
-    ///
-    /// **Denormalize + `post_quant_conv` + the decoder's pre-upsample head run ONCE on the full latent**
-    /// (the head carries a *global* spatial self-attention, so tiling it would change the whole image and
-    /// it is cheap at latent resolution), then only the **upsample tail** — the spatially-local, memory-
-    /// spiking stage — is tiled and trapezoidally blended. The Qwen-Image VAE is a still-image VAE
-    /// (spatial ×8, singleton temporal axis, [`VaeTiling::QWEN_IMAGE`]) so only H/W tile; the shared blend
-    /// geometry lives in [`mlx_gen::tiling`] and the Array loop in [`mlx_gen::vae_tiling`]. No clamp here
-    /// (the single-pass [`decode`](Self::decode) doesn't clamp either — the `[-1,1]` clamp is applied
-    /// later by the engine's `decoded_to_image`), so the tiled output matches the untiled one to within
-    /// the blend tolerance — the *conv-halo* seam term described on
-    /// `Decoder3D::forward_upsample_tail`, which the shipped 64 px overlap attenuates rather than
-    /// eliminates. It is never a per-tile normalization or attention term: that is the sc-19753
-    /// property, pinned by `tests/vae_tiling_normalization_proof.rs`.
+    /// **Tiled** decode for a memory-bounded large-image decode (`sc-11747` / `sc-19753`).
     pub fn decode_tiled(
         &self,
         latents: &Array,
         cfg: &TilingConfig,
         cancel: Option<&CancelFlag>,
     ) -> Result<Array> {
-        let (l, f, h, w, needs_tiling) = tiled_decode_preamble(latents, cfg, cancel)?;
-        if !needs_tiling {
-            return self.decode(latents);
-        }
-        let _quantum_scope = mlx_gen::ios_quantum::Scope::new();
-        // Head (denormalize → post_quant_conv → conv_in → mid-block global attention) runs ONCE on the
-        // full latent — identical to single-pass `decode` up to the up-blocks, so parity is exact here.
-        let head = self.decode_pre_upsample(&l)?;
-        // Tile the upsample tail. The head output is at latent resolution (H×W), so the same
-        // latent-shape plan drives the tiling; `VaeTiling::QWEN_IMAGE`'s ×8 spatial scale maps each
-        // tile to its 8× output slab. NCTHW: channel axis at 1, tiled axes [2, 3, 4] (T is the singleton).
-        let plan = cfg.plan(VaeTiling::QWEN_IMAGE, f, h, w);
-        if !mlx_gen::ios_quantum::enabled() {
-            return tiled_decode(&head, &plan, [2, 3, 4], cancel, |tile| {
-                self.decode_upsample_tail(tile)
-            });
-        }
-        // iOS: each tile's tail stages are their own quanta (inside `decode_upsample_tail`); the
-        // fold of a decoded tile into the full-size accumulators and the final normalization are
-        // checked before their graphs are built ([`tile_fold_bytes`], [`final_normalize_bytes`]).
-        let latent = ncthw(&l);
-        let output_bytes = tile_fold_bytes(latent);
-        let normalize_bytes = final_normalize_bytes(latent);
-        let out = tiled_decode_with_finalizer(
-            &head,
-            &plan,
-            [2, 3, 4],
-            cancel,
-            |tile| {
-                let decoded = self.decode_upsample_tail(tile)?;
-                mlx_gen::ios_quantum::before(DECODE_TILE_FOLD_QUANTUM, output_bytes)?;
-                Ok(decoded)
-            },
-            |accumulators| mlx_gen::ios_quantum::finish(DECODE_TILE_FOLD_QUANTUM, accumulators),
-            || {
-                mlx_gen::residency::drain_allocator_cache();
-            },
-            |_| mlx_gen::ios_quantum::before(DECODE_FINAL_NORMALIZE_QUANTUM, normalize_bytes),
-        )?;
-        mlx_gen::ios_quantum::finish(DECODE_FINAL_NORMALIZE_QUANTUM, &[&out])?;
-        Ok(out)
+        self.codec.decode_ncthw_tiled(latents, cfg, cancel)
     }
 
     /// Image `(B, 3, H, W)` (or NCTHW) → scaled 16-ch latent `(B, 16, 1, H/8, W/8)`.
     pub fn encode(&self, image: &Array) -> Result<Array> {
-        let x = to_5d(image)?;
-        let e = self.encoder.forward(&x)?;
-        let e = self.quant_conv.forward(&e)?;
-        let e16 = split(&e, 2, 1)?.swap_remove(0); // keep first 16 of 32 channels
-        Ok(divide(&subtract(&e16, &self.mean)?, &self.std)?)
+        self.codec.encode_qwen_ncthw(image)
+    }
+
+    /// Every decode quantum's counted scratch for a `[B, 16, F, H, W]` latent at `element_bytes`.
+    pub fn decode_quanta(
+        &self,
+        latent: [u64; 5],
+        tiling: Option<&TilingConfig>,
+        attention: mlx_gen::attention::AttentionPlan<'_>,
+        element_bytes: u64,
+    ) -> Vec<(&'static str, u64)> {
+        self.codec
+            .decode_quanta(latent, tiling, attention, element_bytes)
+    }
+
+    /// The attention plan an iOS decode runs the mid-block attention under.
+    pub fn ios_decode_attention_plan() -> mlx_gen::attention::AttentionPlan<'static> {
+        WanCausal3d::ios_decode_attention_plan()
+    }
+}
+
+impl AsRef<WanCausal3d> for QwenVae {
+    fn as_ref(&self) -> &WanCausal3d {
+        &self.codec
+    }
+}
+
+impl LatentCodec for QwenVae {
+    fn latent_space(&self) -> Option<&LatentSpace> {
+        self.codec.latent_space()
+    }
+
+    fn tiling_law(&self) -> &TilingLaw {
+        self.codec.tiling_law()
+    }
+
+    fn supports_encode(&self) -> bool {
+        self.codec.supports_encode()
+    }
+
+    fn decode(&self, latents: &Array) -> Result<Array> {
+        LatentCodec::decode(&self.codec, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Array,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        LatentCodec::decode_tiled(&self.codec, latents, tiling, cancel)
+    }
+
+    fn encode(&self, image: &Array) -> Result<Array> {
+        LatentCodec::encode(&self.codec, image)
+    }
+
+    fn encode_tiled(
+        &self,
+        image: &Array,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        LatentCodec::encode_tiled(&self.codec, image, tiling, cancel)
     }
 }
 
 /// The native decoder for the Qwen-Image latent space (the behavior-preserving default of the
-/// PiD decode seam, sc-7844). Delegates to the inherent [`QwenVae::decode`]; a PiD decoder for this
-/// same latent space (`mlx-gen-pid`, sc-7843/7845) implements the same trait so an engine can swap
-/// between them at the decode call site.
+/// PiD decode seam, sc-7844). Returns 5-D `[B, 3, 1, 8·H, 8·W]` matching [`QwenVae::decode`].
 impl LatentDecoder for QwenVae {
-    fn input_latent_space(&self) -> Option<&mlx_gen::gen_core::LatentSpace> {
-        Some(&mlx_gen::gen_core::QWEN_KREA_Z16_LATENT_SPACE)
+    fn input_latent_space(&self) -> Option<&LatentSpace> {
+        self.latent_space()
     }
 
     fn decode(&self, latents: &Array) -> Result<Array> {
@@ -337,131 +169,8 @@ impl LatentDecoder for QwenVae {
         tiling: &TilingConfig,
         cancel: Option<&CancelFlag>,
     ) -> Result<Array> {
-        if cancel.is_some_and(CancelFlag::is_cancelled) {
-            return Err(mlx_gen::Error::Canceled);
-        }
         QwenVae::decode_tiled(self, latents, tiling, cancel)
     }
-}
-
-/// The tile-fold quantum over a `[B, C, F, H, W]` latent: a fold pads the weighted tile into the
-/// full-size slab, sums it into the slab accumulator and the slab into the output — 3 f32 RGB
-/// outputs `[B, 3, F, 8H, 8W]` (proven in `quantum_tests::tile_fold_formula_tracks_the_measured_peak`).
-pub fn tile_fold_bytes([b, _, f, h, w]: [u64; 5]) -> u64 {
-    let scale = VaeTiling::QWEN_IMAGE.spatial_scale as u64;
-    3 * mlx_gen::ios_quantum::allocated_tensor_bytes(4, &[b, 3, f, h * scale, w * scale])
-}
-
-/// The final-normalization quantum over a `[B, C, F, H, W]` latent: the separable coverage
-/// normalizer built as one f32 `[B, 1, F, 8H, 8W]` plane from its three per-axis vectors and the
-/// clamp's f32 `1e-8` floor scalar. Its clamp and the quotient are elementwise outputs MLX donates
-/// into the normalizer and into the folded output, whose last handle is released before the graph
-/// runs.
-pub fn final_normalize_bytes([b, _, f, h, w]: [u64; 5]) -> u64 {
-    let scale = VaeTiling::QWEN_IMAGE.spatial_scale as u64;
-    // The plane is one (page-rounded) allocation; the per-axis vectors and the scalar are sub-page.
-    mlx_gen::ios_quantum::allocated_tensor_bytes(4, &[b, 1, f, h * scale, w * scale])
-        .saturating_add(mlx_gen::ios_quantum::tensor_bytes(
-            4,
-            &[f + (h + w) * scale + 1],
-        ))
-}
-
-impl QwenVae {
-    /// Every decode quantum's counted scratch for a `[B, 16, F, H, W]` latent at `element_bytes`,
-    /// from the loaded module shapes alone (no tensor is read): the head, the mid-block at the full
-    /// latent (its attention under `attention`), the upsample tail at the largest tile `tiling`
-    /// cuts (the full latent when it does not tile), and the tile fold and final normalization when
-    /// it does. Labels are the quanta's own. For planning predictions; a decode checks each quantum
-    /// itself.
-    pub fn decode_quanta(
-        &self,
-        latent: [u64; 5],
-        tiling: Option<&TilingConfig>,
-        attention: mlx_gen::attention::AttentionPlan<'_>,
-        element_bytes: u64,
-    ) -> Vec<(&'static str, u64)> {
-        let eb = element_bytes;
-        let [b, _, f, h, w] = latent;
-        let mut out = vec![(DECODE_HEAD_QUANTUM, self.head_quantum_bytes(latent, eb))];
-        let conv_in = self.decoder.conv_in.out_channels().max(0) as u64;
-        let mid =
-            self.decoder
-                .mid_block
-                .decode_quanta([b, conv_in, f, h, w], eb, attention, &mut out);
-        let dim = |x: u64| x.min(i32::MAX as u64) as i32;
-        let tiled =
-            tiling.filter(|cfg| cfg.needs_tiling(VaeTiling::QWEN_IMAGE, dim(f), dim(h), dim(w)));
-        let (th, tw) = match tiled {
-            Some(cfg) => {
-                let plan = cfg.plan(VaeTiling::QWEN_IMAGE, dim(f), dim(h), dim(w));
-                let largest = |tiles: &[mlx_gen::tiling::AxisTile]| {
-                    tiles
-                        .iter()
-                        .map(|t| (t.end - t.start).max(0) as u64)
-                        .max()
-                        .unwrap_or(0)
-                };
-                (largest(&plan.h), largest(&plan.w))
-            }
-            None => (h, w),
-        };
-        let mut x = [b, mid[1], f, th, tw];
-        for block in &self.decoder.up_blocks {
-            x = block.decode_quanta(x, eb, &mut out);
-        }
-        out.push((
-            DECODE_OUTPUT_QUANTUM,
-            self.decoder.output_quantum_bytes(x, eb),
-        ));
-        if tiled.is_some() {
-            out.push((DECODE_TILE_FOLD_QUANTUM, tile_fold_bytes(latent)));
-            out.push((
-                DECODE_FINAL_NORMALIZE_QUANTUM,
-                final_normalize_bytes(latent),
-            ));
-        }
-        out
-    }
-
-    /// The attention plan an iOS decode runs the mid-block attention under (the query-chunked
-    /// plan; see `AttentionBlock3D::forward_bounded`), for [`Self::decode_quanta`].
-    pub fn ios_decode_attention_plan() -> mlx_gen::attention::AttentionPlan<'static> {
-        mlx_gen::attention::AttentionPlan::budgeted(
-            mlx_gen::attention::AttentionBudget::from_score_elements(
-                blocks::DECODE_ATTENTION_SCORE_ELEMENTS,
-                true,
-            ),
-        )
-    }
-}
-
-/// Add a singleton temporal axis to a 4-D `(B, C, H, W)` tensor → `(B, C, 1, H, W)`.
-fn to_5d(x: &Array) -> Result<Array> {
-    if x.shape().len() == 4 {
-        let s = x.shape();
-        Ok(x.reshape(&[s[0], s[1], 1, s[2], s[3]])?)
-    } else {
-        Ok(x.clone())
-    }
-}
-
-/// The complete work-free preamble for Qwen's native tiled decode. Cancellation is intentionally
-/// first: a pre-tripped request must not validate/reshape a malformed tensor, choose a plan, enter
-/// the monolithic fallback, or execute the globally-scoped head.
-fn tiled_decode_preamble(
-    latents: &Array,
-    cfg: &TilingConfig,
-    cancel: Option<&CancelFlag>,
-) -> Result<(Array, i32, i32, i32, bool)> {
-    if cancel.is_some_and(CancelFlag::is_cancelled) {
-        return Err(mlx_gen::Error::Canceled);
-    }
-    let latent5 = to_5d(latents)?;
-    let shape = latent5.shape();
-    let (frames, height, width) = (shape[2], shape[3], shape[4]);
-    let needs_tiling = cfg.needs_tiling(VaeTiling::QWEN_IMAGE, frames, height, width);
-    Ok((latent5, frames, height, width, needs_tiling))
 }
 
 #[cfg(test)]
@@ -477,8 +186,15 @@ mod tiled_cancel_tests {
             TilingConfig::spatial_only(8, 2),
             TilingConfig::spatial_only(4096, 64),
         ] {
+            let plan = cfg.plan(VaeTiling::QWEN_IMAGE, 1, 8, 8);
             assert!(matches!(
-                tiled_decode_preamble(&malformed, &cfg, Some(&cancel)),
+                mlx_gen::vae_tiling::tiled_decode(
+                    &malformed,
+                    &plan,
+                    [2, 3, 4],
+                    Some(&cancel),
+                    |_| unreachable!()
+                ),
                 Err(mlx_gen::Error::Canceled)
             ));
         }
@@ -794,7 +510,7 @@ mod quantum_tests {
         };
         // The first mid-block resnet at latent extent: exactly its counted bytes.
         let vae8 = vae(8);
-        let (resnet, _) = vae8.decoder.mid_block.parts();
+        let (resnet, _, _) = vae8.codec().decoder().mid_block().parts();
         assert_eq!(
             first(8, 4, DECODE_RESNET_QUANTUM),
             resnet.quantum_bytes([1, 8, 1, 4, 4], 4)
@@ -802,7 +518,10 @@ mod quantum_tests {
         assert!(first(8, 8, DECODE_RESNET_QUANTUM) > first(8, 4, DECODE_RESNET_QUANTUM));
         assert!(first(12, 4, DECODE_RESNET_QUANTUM) > first(8, 4, DECODE_RESNET_QUANTUM));
         // An upsampler is priced at its doubled output extent.
-        let up = vae8.decoder.up_blocks[0].upsampler().unwrap();
+        let up = vae8.codec().decoder().stages()[0]
+            .upsample
+            .as_ref()
+            .unwrap();
         assert_eq!(
             first(8, 4, DECODE_UPSAMPLE_QUANTUM),
             up.quantum_bytes([1, 8, 1, 4, 4], 4)
@@ -909,11 +628,11 @@ mod quantum_tests {
             vae.head_quantum_bytes(ncthw(&latent), 4),
             measured(|| vae.decode_head(&latent)),
         );
-        let (resnet, attn) = vae.decoder.mid_block.parts();
+        let (resnet, attn, _) = vae.codec().decoder().mid_block().parts();
         prove(
             DECODE_RESNET_QUANTUM,
             resnet.quantum_bytes(shape, 4),
-            measured(|| resnet.forward(&x)),
+            measured(|| resnet.forward(&x, vae.codec().config(), DeadStageBuffers::Keep)),
         );
         let unbounded = mlx_gen::attention::AttentionPlan::UNBOUNDED;
         prove(
@@ -936,16 +655,20 @@ mod quantum_tests {
             mlx_gen::ios_quantum::attention_block_bytes(geometry),
             measured(|| attn.forward_bounded(&x, chunked)),
         );
-        let up = vae.decoder.up_blocks[0].upsampler().unwrap();
+        let up = vae.codec().decoder().stages()[0].upsample.as_ref().unwrap();
         prove(
             DECODE_UPSAMPLE_QUANTUM,
             up.quantum_bytes(shape, 4),
-            measured(|| up.forward(&x)),
+            measured(|| up.forward_upsample(&x, true, false, vae.codec().config())),
         );
         prove(
             DECODE_OUTPUT_QUANTUM,
-            vae.decoder.output_quantum_bytes(shape, 4),
-            measured(|| vae.decoder.forward_output(&x)),
+            vae.codec().decoder().output_quantum_bytes(shape, 4),
+            measured(|| {
+                vae.codec()
+                    .decoder()
+                    .forward_output(&x, vae.codec().config())
+            }),
         );
         // The causal 3-D convolution every stage formula sums, on its own: a narrow (3-channel)
         // and a full-width (C-channel) conv, whose padded staging copy and im2col buffer are each
@@ -955,13 +678,13 @@ mod quantum_tests {
         act.eval().unwrap();
         prove(
             "Qwen VAE causal conv (3 channels out)",
-            vae.decoder.conv_out.quantum_bytes(shape, 4),
-            measured(|| vae.decoder.conv_out.forward(&act)),
+            vae.codec().decoder().head().conv().quantum_bytes(shape, 4),
+            measured(|| vae.codec().decoder().head().conv().forward(&act, None)),
         );
         prove(
             "Qwen VAE causal conv (C channels out)",
             resnet.conv1().quantum_bytes(shape, 4),
-            measured(|| resnet.conv1().forward(&act)),
+            measured(|| resnet.conv1().forward(&act, None)),
         );
         assert_eq!(ratios.borrow().len(), 8);
         eprintln!("IOS_CAPTURE_BODY_COMPLETED vae::quantum_tests::decode_stage_formulas_track_the_measured_peak");
@@ -980,7 +703,7 @@ mod quantum_tests {
         }
         let c = 16;
         let vae = vae(c);
-        let (_, attn) = vae.decoder.mid_block.parts();
+        let (_, attn, _) = vae.codec().decoder().mid_block().parts();
         let x = values(&[1, c, 1, 12, 12], 0.4, 1.5);
         // The historical path is one SDPA call: `forward` is `forward_bounded(UNBOUNDED)`, whose
         // unbounded branch is that single `scaled_dot_product_attention` (no chunk loop).
@@ -1022,7 +745,7 @@ mod quantum_tests {
         );
         assert_eq!(count(&events, DECODE_ATTENTION_QUANTUM), 1);
         // ... and is priced per chunk: the checked scratch is the chunked geometry's.
-        let (_, attn) = vae.decoder.mid_block.parts();
+        let (_, attn, _) = vae.codec().decoder().mid_block().parts();
         let plan = mlx_gen::attention::AttentionPlan::budgeted(
             mlx_gen::attention::AttentionBudget::from_score_elements(
                 super::blocks::DECODE_ATTENTION_SCORE_ELEMENTS,

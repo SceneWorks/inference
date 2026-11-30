@@ -66,13 +66,13 @@ use candle_gen_pid::{PidDecoder, PidEngine};
 /// 16-ch VAE, so it aliases the `flux` latent space — resolved via the `zimage-turbo` tag (which the
 /// PiD registry maps onto the shared `flux` student; no dedicated zimage checkpoint exists).
 const PID_BACKBONE: &str = "zimage-turbo";
+use crate::common::{AutoEncoderKL, VaeConfig, VaeEncoder};
 use candle_transformers::models::z_image::preprocess::prepare_inputs;
 use candle_transformers::models::z_image::scheduler::{
     calculate_shift, FlowMatchEulerDiscreteScheduler, SchedulerConfig, BASE_IMAGE_SEQ_LEN,
     BASE_SHIFT, MAX_IMAGE_SEQ_LEN, MAX_SHIFT,
 };
 use candle_transformers::models::z_image::transformer::Config as DitConfig;
-use candle_transformers::models::z_image::vae::{AutoEncoderKL, Encoder as VaeEncoder, VaeConfig};
 
 use gen_core_tokenizer::TextTokenizer;
 
@@ -873,7 +873,7 @@ impl Pipeline {
             |_compiled, vb| Ok(vb),
             |_compiled, vb| Ok(vb),
             |_compiled, vb| Ok(vb),
-            |_compiled, vb| Ok(AutoEncoderKL::new(&VaeConfig::z_image(), vb)?),
+            |_compiled, vb| AutoEncoderKL::new(&VaeConfig::z_image(), vb),
             |_compiled, vae| Ok(vae),
             |vae, receipt| Ok((vae, receipt)),
         )?;
@@ -889,15 +889,15 @@ impl Pipeline {
         tile_edge: u32,
         overlap: u32,
     ) -> Result<Image> {
-        if tile_edge != crate::memory_strategy::DECODE_TILE_EDGE
-            || overlap != crate::memory_strategy::DECODE_OVERLAP
-        {
-            return Err(CandleError::Msg(format!(
-                "z-image bounded host decode supports only the calibrated {}/{} tuple, got {tile_edge}/{overlap}",
-                crate::memory_strategy::DECODE_TILE_EDGE,
-                crate::memory_strategy::DECODE_OVERLAP,
-            )));
-        }
+        candle_gen::request_scope::validate_r2_decode_domain(
+            "z-image",
+            &gen_core::KL2D_16CH_TILING_LAW,
+            &[crate::memory_strategy::DECODE_TILE_EDGE],
+            crate::memory_strategy::DECODE_OVERLAP,
+            Some(tile_edge),
+            Some(overlap),
+        )
+        .map_err(CandleError::from)?;
         check_decode(cancel)?;
         // The legacy tile tuple now bounds the CUDA->host latent transfer rather than independently
         // decoding VAE tiles. Both values are operational: their difference is the output-space
@@ -1247,7 +1247,7 @@ impl Pipeline {
             |_compiled, vb| Ok(vb),
             |_compiled, vb| Ok(vb),
             |_compiled, vb| Ok(vb),
-            |_compiled, vb| Ok(VaeEncoder::new(&VaeConfig::z_image(), vb.pp("encoder"))?),
+            |_compiled, vb| VaeEncoder::new(&VaeConfig::z_image(), vb.pp("encoder")),
             |_compiled, enc| Ok(enc),
             |enc, receipt| Ok((enc, receipt)),
         )?;

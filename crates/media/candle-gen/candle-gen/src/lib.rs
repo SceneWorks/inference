@@ -144,6 +144,12 @@ pub use conv::{
     budgeted_conv2d, conv2d_budgeted, conv2d_row_plan, BudgetedConv2d, CONV_IM2COL_BUDGET,
 };
 
+// Shared backend latent codec contract & parametric implementations (ENG-10 / COMP-2).
+pub mod codecs;
+pub use codecs::{
+    AutoencoderKl2d, Kl2dConfig, LatentCodec, WanCausal3d, WanCausal3dConfig, WanCausal3dVariant,
+};
+
 // Shared Qwen3-VL text-encoder grounding helpers (sc-11205 / F-118): the MRoPE / vision-splice
 // machinery (`Rotary` 1-D RoPE table, GQA `repeat_kv`, `<|image_pad|>` `image_blocks`, the vision-embed
 // `replace_seq`/`slice_seq`, the 3-D interleaved `mrope_positions` + `mrope_cos_sin`, and the additive
@@ -230,10 +236,6 @@ pub use seed::{
 // parameterized by each VAE's cost model + decode closure so the per-VAE numerics are unchanged.
 pub mod vae_tiling;
 
-// sc-24114: spatial bound for decodes through an EXTERNAL diffusers AutoencoderKL (z-image, boogu, sd3,
-// kolors) past candle's 32-bit CUDA im2col / softmax launch indices; in-tree VAEs chunk their convs.
-pub mod bounded_decode;
-pub use bounded_decode::{bounded_kl_decode, conv2d_im2col_elems, KlDecoderShape};
 pub use gen_core::tiling::VideoDecodeMemoryProfile;
 
 // Shared safetensors key→`Tensor` weight map (sc-9044 / F-060): the non-`VarBuilder` loader (float

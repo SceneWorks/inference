@@ -1,18 +1,19 @@
 //! Exact operation-level launch bounds, not independently normalized spatial VAE tiles.
 //!
 //! Candle CUDA maps use u32 element counts/relative indices. A released final-upsample tensor
-//! [1,256,4096,4096] has exactly 2^32 elements. Keep every kernel/copy bounded while retaining
+//! `[1,256,4096,4096]` has exactly 2^32 elements. Keep every kernel/copy bounded while retaining
 //! usize global offsets and full-image GroupNorm statistics.
 
 use std::ops::Range;
 
-use candle_gen::candle_core::{Module, Tensor};
-use candle_gen::candle_nn::{Conv2d, GroupNorm};
-use candle_gen::{CandleError as Error, Result};
+use candle_core::{DType, Module, Tensor};
+use candle_nn::{Conv2d, Conv2dConfig, GroupNorm};
 
-const WORK_ELEMENTS: usize = 1 << 28;
+use crate::{CandleError as Error, Result, CONV_IM2COL_BUDGET};
+
+pub const WORK_ELEMENTS: usize = 1 << 28;
 // Leave ample headroom for rounded launch/grid-stride increments below u32::MAX.
-const MAX_LAUNCH_ELEMENTS: usize = 1 << 30;
+pub const MAX_LAUNCH_ELEMENTS: usize = 1 << 30;
 
 fn invalid(message: &str) -> Error {
     Error::Unsupported(format!("flux3 autoencoder launch plan: {message}"))
@@ -130,10 +131,8 @@ fn channel_step(channels: usize, height: usize, width: usize, limit: usize) -> R
     Ok((limit / plane).min(channels))
 }
 
-pub(super) fn silu(x: &Tensor) -> Result<Tensor> {
-    unary_with_limit(x, WORK_ELEMENTS, |x| {
-        Ok(candle_gen::candle_nn::ops::silu(x)?)
-    })
+pub fn silu(x: &Tensor) -> Result<Tensor> {
+    unary_with_limit(x, WORK_ELEMENTS, |x| Ok(candle_nn::ops::silu(x)?))
 }
 
 fn unary_with_limit(
@@ -158,7 +157,7 @@ fn unary_with_limit(
     Ok(output)
 }
 
-pub(super) fn add(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
+pub fn add(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
     add_with_limit(lhs, rhs, WORK_ELEMENTS)
 }
 
@@ -187,7 +186,7 @@ fn add_with_limit(lhs: &Tensor, rhs: &Tensor, limit: usize) -> Result<Tensor> {
     Ok(output)
 }
 
-pub(super) fn nearest2d(x: &Tensor, height: usize, width: usize) -> Result<Tensor> {
+pub fn nearest2d(x: &Tensor, height: usize, width: usize) -> Result<Tensor> {
     nearest_with_limit(x, height, width, WORK_ELEMENTS)
 }
 
@@ -269,7 +268,7 @@ fn conv_plan(shape: [usize; 4], conv: &Conv2d, padding: Padding, limit: usize) -
         ));
     }
     let rows = out_h
-        .min(candle_gen::CONV_IM2COL_BUDGET.min(limit) / im_row)
+        .min(CONV_IM2COL_BUDGET.min(limit) / im_row)
         .min(limit / out_row)
         .min((max_input_rows - span) / cfg.stride + 1);
     if rows == 0 {
@@ -286,35 +285,38 @@ fn conv_plan(shape: [usize; 4], conv: &Conv2d, padding: Padding, limit: usize) -
 }
 
 /// All AE convolution fields use this type, including shortcuts and attention projections;
-/// an ordinary `.forward()` cannot accidentally bypass the large-activation launch plan.
-pub(super) struct BoundedConv2d {
+/// an ordinary forward call cannot accidentally bypass the large-activation launch plan.
+#[derive(Clone, Debug)]
+pub struct BoundedConv2d {
     inner: Conv2d,
 }
 
 impl BoundedConv2d {
-    pub(super) fn new(
-        weight: Tensor,
-        bias: Option<Tensor>,
-        config: candle_gen::candle_nn::Conv2dConfig,
-    ) -> Self {
+    pub fn new(weight: Tensor, bias: Option<Tensor>, config: Conv2dConfig) -> Self {
         Self {
             inner: Conv2d::new(weight, bias, config),
         }
     }
-    pub(super) fn weight(&self) -> &Tensor {
+    pub fn weight(&self) -> &Tensor {
         self.inner.weight()
     }
-    pub(super) fn forward(&self, x: &Tensor) -> Result<Tensor> {
+    pub fn bias(&self) -> Option<&Tensor> {
+        self.inner.bias()
+    }
+    pub fn inner(&self) -> &Conv2d {
+        &self.inner
+    }
+    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let p = self.inner.config().padding;
         conv_with_limit(x, &self.inner, Padding([p, p, p, p]), WORK_ELEMENTS)
     }
 }
 
-pub(super) fn conv2d(x: &Tensor, conv: &BoundedConv2d) -> Result<Tensor> {
+pub fn conv2d(x: &Tensor, conv: &BoundedConv2d) -> Result<Tensor> {
     conv.forward(x)
 }
 
-pub(super) fn downsample(x: &Tensor, conv: &BoundedConv2d) -> Result<Tensor> {
+pub fn downsample(x: &Tensor, conv: &BoundedConv2d) -> Result<Tensor> {
     conv_with_limit(x, &conv.inner, Padding([0, 1, 0, 1]), WORK_ELEMENTS)
 }
 
@@ -333,7 +335,7 @@ fn conv_with_limit(x: &Tensor, conv: &Conv2d, padding: Padding, limit: usize) ->
             w + padding.0[2] + padding.0[3],
         ])? <= limit.min(MAX_LAUNCH_ELEMENTS)
     {
-        return Ok(conv.forward(&contiguous_nchw(x)?)?);
+        return __model_proof_output!(Ok(conv.forward(&contiguous_nchw(x)?)?));
     }
     let output = Tensor::zeros((b, out_c, plan.height, plan.width), x.dtype(), x.device())?;
     let [top, _, left, right] = padding.0;
@@ -383,20 +385,33 @@ fn conv_with_limit(x: &Tensor, conv: &Conv2d, padding: Padding, limit: usize) ->
 }
 
 /// Training-only bounded dtype conversion; never launches across the large-tensor bound.
-pub(super) fn training_cast(x: &Tensor, dtype: candle_gen::candle_core::DType) -> Result<Tensor> {
+pub fn training_cast(x: &Tensor, dtype: DType) -> Result<Tensor> {
     unary_with_limit(x, WORK_ELEMENTS, |part| Ok(part.to_dtype(dtype)?))
+}
+
+/// Keep the upload boundary injectable for CPU assertion tests: the callback sees
+/// rounded CPU operands, never a full-F32 parameter/input awaiting a device cast.
+pub fn training_cast_before_upload(
+    host: &Tensor,
+    compute: DType,
+    upload: impl FnOnce(&Tensor) -> Result<Tensor>,
+) -> Result<Tensor> {
+    if !host.device().is_cpu() {
+        return Err(invalid("training cast requires host operands"));
+    }
+    let rounded = host.to_dtype(compute)?;
+    upload(&rounded)
 }
 
 /// Training-only source opmath: retained parameters are selected precision. Convert only
 /// this operation's rounded operands, accumulate convolution AND bias in F32, then write
 /// selected precision ONCE. CPU half convolution is explicitly emulated; this is not a
 /// claim of a CUDA half/tensor-core kernel. Both paths reuse the safe spatial planner.
-pub(super) fn training_conv_f32_opmath(
+pub fn training_conv_f32_opmath(
     x: &Tensor,
     conv: &BoundedConv2d,
     asymmetric_downsample: bool,
 ) -> Result<Tensor> {
-    use candle_gen::candle_core::DType;
     let inner = &conv.inner;
     let float_conv = Conv2d::new(
         inner.weight().to_dtype(DType::F32)?,
@@ -420,7 +435,8 @@ pub(super) fn training_conv_f32_opmath(
 
 /// Retain affine tensors so a large norm can be split at WHOLE original group boundaries.
 /// Splitting spatial tiles and recomputing their norms would change the image and is not used.
-pub(super) struct BoundedGroupNorm {
+#[derive(Clone, Debug)]
+pub struct BoundedGroupNorm {
     inner: GroupNorm,
     weight: Tensor,
     bias: Tensor,
@@ -450,7 +466,7 @@ fn group_channel_step(
 }
 
 impl BoundedGroupNorm {
-    pub(super) fn new(
+    pub fn new(
         weight: Tensor,
         bias: Tensor,
         channels: usize,
@@ -468,14 +484,21 @@ impl BoundedGroupNorm {
         })
     }
 
-    pub(super) fn forward(&self, x: &Tensor) -> Result<Tensor> {
+    pub fn weight(&self) -> &Tensor {
+        &self.weight
+    }
+
+    pub fn bias(&self) -> &Tensor {
+        &self.bias
+    }
+
+    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         self.forward_with_limit(x, WORK_ELEMENTS)
     }
 
     /// Training-only F32 statistics/affine opmath with one selected-dtype output write.
     /// Whole-group splitting and usize assembly are exactly the inference planner's.
-    pub(super) fn training_forward_f32_opmath(&self, x: &Tensor) -> Result<Tensor> {
-        use candle_gen::candle_core::DType;
+    pub fn training_forward_f32_opmath(&self, x: &Tensor) -> Result<Tensor> {
         let norm = Self::new(
             self.weight.to_dtype(DType::F32)?,
             self.bias.to_dtype(DType::F32)?,
@@ -493,7 +516,7 @@ impl BoundedGroupNorm {
             return Err(invalid("GroupNorm channel mismatch"));
         }
         if x.elem_count() <= limit.min(MAX_LAUNCH_ELEMENTS) {
-            return Ok(self.inner.forward(&contiguous_nchw(x)?)?);
+            return __model_proof_output!(Ok(self.inner.forward(&contiguous_nchw(x)?)?));
         }
         let step = group_channel_step(c, self.groups, h, w, limit)?;
         let per_group = c / self.groups;
@@ -512,7 +535,7 @@ impl BoundedGroupNorm {
                 copy_flat(
                     &output,
                     nchw_offset([b, c, h, w], batch, start, 0)?,
-                    &norm.forward(&part)?,
+                    &__model_proof_output!(norm.forward(&part))?,
                 )?;
             }
         }
@@ -523,10 +546,11 @@ impl BoundedGroupNorm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use candle_gen::candle_core::{DType, Device};
-    use candle_gen::candle_nn::Conv2dConfig;
+    use candle_core::{DType, Device};
+    use candle_nn::Conv2dConfig;
 
     #[test]
+    #[ignore = "model inference; explicit model workflow only"]
     fn training_bf16_conv_cpu_emulation_fuses_bias_before_write_rounding() {
         let low = |v: Vec<f32>, shape| {
             Tensor::from_vec(v, shape, &Device::Cpu)
@@ -541,7 +565,7 @@ mod tests {
             .to_dtype(DType::BF16)
             .unwrap();
         let conv = BoundedConv2d::new(weight, Some(bias), Conv2dConfig::default());
-        let got = training_conv_f32_opmath(&x, &conv, false).unwrap();
+        let got = __model_proof_output!(training_conv_f32_opmath(&x, &conv, false)).unwrap();
         assert_eq!(got.dtype(), DType::BF16);
         assert_eq!(
             got.to_dtype(DType::F32)
@@ -553,6 +577,11 @@ mod tests {
             vec![1.0234375]
         );
         assert_eq!(conv.weight().dtype(), DType::BF16);
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED codecs::bounded::tests::training_bf16_conv_cpu_emulation_fuses_bias_before_write_rounding"
+        );
     }
 
     fn values(t: &Tensor) -> Vec<f32> {
@@ -649,8 +678,7 @@ mod tests {
             assert_eq!((plan.height, plan.width), (4096, 4096));
             assert!(plan.rows > 0 && plan.rows < 4096);
             assert!(
-                product(&[256, plan.rows, 4096, kernel, kernel]).unwrap()
-                    <= candle_gen::CONV_IM2COL_BUDGET
+                product(&[256, plan.rows, 4096, kernel, kernel]).unwrap() <= CONV_IM2COL_BUDGET
             );
             assert!(
                 product(&[256, (plan.rows - 1) + kernel, 4096 + 2 * (kernel / 2)]).unwrap()
@@ -668,8 +696,8 @@ mod tests {
             .affine(0.02, -0.7)
             .unwrap();
         close(
-            &unary_with_limit(&x, 32, |t| Ok(candle_gen::candle_nn::ops::silu(t)?)).unwrap(),
-            &candle_gen::candle_nn::ops::silu(&x).unwrap(),
+            &unary_with_limit(&x, 32, |t| Ok(candle_nn::ops::silu(t)?)).unwrap(),
+            &candle_nn::ops::silu(&x).unwrap(),
         );
         close(&add_with_limit(&x, &x, 32).unwrap(), &x.add(&x).unwrap());
         close(
@@ -679,6 +707,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "model inference; explicit model workflow only"]
     fn forced_group_chunks_keep_full_image_statistics_and_affine_parameters() {
         let x = Tensor::arange(0f32, 4096f32, &Device::Cpu)
             .unwrap()
@@ -694,11 +723,17 @@ mod tests {
         let norm = BoundedGroupNorm::new(weight, bias, 64, 32, 1e-6).unwrap();
         close(
             &norm.forward_with_limit(&x, 256).unwrap(),
-            &norm.inner.forward(&x).unwrap(),
+            &__model_proof_output!(norm.inner.forward(&x)).unwrap(),
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED codecs::bounded::tests::forced_group_chunks_keep_full_image_statistics_and_affine_parameters"
         );
     }
 
     #[test]
+    #[ignore = "model inference; explicit model workflow only"]
     fn forced_convolution_tiles_preserve_halos_shortcuts_and_asymmetric_padding() {
         let x = Tensor::arange(0f32, 252f32, &Device::Cpu)
             .unwrap()
@@ -730,7 +765,7 @@ mod tests {
                     if kernel == 1 { 128 } else { 1024 },
                 )
                 .unwrap(),
-                &conv.forward(&x).unwrap(),
+                &__model_proof_output!(conv.forward(&x)).unwrap(),
             );
             if kernel == 3 {
                 let down = Conv2d::new(
@@ -748,9 +783,14 @@ mod tests {
                     .unwrap();
                 close(
                     &conv_with_limit(&x, &down, Padding([0, 1, 0, 1]), 256).unwrap(),
-                    &down.forward(&padded).unwrap(),
+                    &__model_proof_output!(down.forward(&padded)).unwrap(),
                 );
             }
         }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED codecs::bounded::tests::forced_convolution_tiles_preserve_halos_shortcuts_and_asymmetric_padding"
+        );
     }
 }

@@ -90,6 +90,8 @@ pub(crate) fn route_scail2() -> gen_core::RouteRecord {
                 pixel_stride: Some(DIM_ALIGN),
                 token_width: None,
                 supports_diffusion_decoder: false,
+                tiling_law: Some(&gen_core::SCAIL2_TILING_LAW),
+                ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface::default(),
             adapters: gen_core::AdapterSurface::lora_and_lokr(

@@ -401,6 +401,110 @@ pub fn validate_bounded_decode_params(
     Ok(())
 }
 
+/// Shared R2 qualification helper checking `edges`, `expected_overlaps`, and the codec's
+/// [`TilingLaw`](crate::latent_codec::TilingLaw) bounds (`MEM-1`, `MEM-4`, `DEC-8`).
+///
+/// Prefixing every refusal with `model_id` keeps per-family error attributions uniform across
+/// MLX and Candle without repeating per-family `validate_decode` boilerplate.
+pub fn validate_bounded_decode_params_with_overlaps_and_law(
+    model_id: &str,
+    law: &crate::latent_codec::TilingLaw,
+    edges: &[u32],
+    expected_overlaps: &[u32],
+    edge: Option<u32>,
+    overlap: Option<u32>,
+) -> Result<()> {
+    let resolved_edge = edge.ok_or_else(|| {
+        Error::Unsupported(format!("{model_id}: bounded decode requires a tile edge"))
+    })?;
+    let resolved_overlap = overlap.ok_or_else(|| {
+        Error::Unsupported(format!(
+            "{model_id}: bounded decode requires a tile overlap"
+        ))
+    })?;
+    if !edges.contains(&resolved_edge) || !expected_overlaps.contains(&resolved_overlap) {
+        return Err(Error::Unsupported(format!(
+            "{model_id}: decode tile {resolved_edge}/{resolved_overlap} is outside the published \
+             domain {edges:?} at overlaps {expected_overlaps:?}"
+        )));
+    }
+    law.qualify_r2_decode_tiling(edges, expected_overlaps, edge, overlap)
+        .map(|_| ())
+        .map_err(|err| Error::Unsupported(format!("{model_id}: {err}")))
+}
+
+/// Single-overlap convenience wrapper over [`validate_bounded_decode_params_with_overlaps_and_law`].
+pub fn validate_bounded_decode_params_with_law(
+    model_id: &str,
+    law: &crate::latent_codec::TilingLaw,
+    edges: &[u32],
+    expected_overlap: u32,
+    edge: Option<u32>,
+    overlap: Option<u32>,
+) -> Result<()> {
+    validate_bounded_decode_params(model_id, edges, expected_overlap, edge, overlap)?;
+    law.qualify_r2_decode_tiling(edges, &[expected_overlap], edge, overlap)
+        .map(|_| ())
+        .map_err(|err| Error::Unsupported(format!("{model_id}: {err}")))
+}
+
+/// Verify an active R2 `BoundedDecode` context against both its codec [`crate::TilingLaw`] and (when a
+/// request query or authoritative quality table is active) the sealed
+/// [`MemoryDecodeGeometryPolicy`] (`MEM-4` / `DEC-8`).
+pub fn qualify_r2_context_against_tiling_law(
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    law: &crate::latent_codec::TilingLaw,
+    query: Option<MemoryDecodePolicyQuery<'_>>,
+) -> Result<()> {
+    if !contract.engages_selection(&context.selection, MemoryStrategy::BoundedDecode) {
+        return Ok(());
+    }
+    let capability = contract
+        .capability(MemoryStrategy::BoundedDecode)
+        .filter(|cap| cap.support == MemoryStrategySupport::Implemented)
+        .ok_or_else(|| {
+            Error::Unsupported(format!(
+                "{}: contract has no Implemented BoundedDecode capability",
+                contract.provider_id
+            ))
+        })?;
+    law.qualify_r2_decode_tiling(
+        &capability.parameters.decode_tile_edges,
+        &capability.parameters.decode_overlaps,
+        context.selection.parameters.decode_tile_edge,
+        context.selection.parameters.decode_overlap,
+    )
+    .map_err(|err| Error::Unsupported(format!("{}: {err}", contract.provider_id)))?;
+    let has_policies = contract.decode_geometry_policy_authoritative
+        || !capability.parameters.decode_geometry_policies.is_empty();
+    if let Some(query) = query {
+        if has_policies {
+            let policy = contract
+                .decode_geometry_policy(query, Some(context.selection.parameters))?
+                .ok_or_else(|| {
+                    Error::Unsupported(format!(
+                        "{}: bounded decode requires an Admitted production-latent quality record",
+                        contract.provider_id
+                    ))
+                })?;
+            law.qualify_r2_decode_tiling(
+                &capability.parameters.decode_tile_edges,
+                &capability.parameters.decode_overlaps,
+                Some(policy.tile_edge),
+                Some(policy.overlap),
+            )
+            .map_err(|err| Error::Unsupported(format!("{}: {err}", contract.provider_id)))?;
+        }
+    } else if has_policies {
+        return Err(Error::Unsupported(format!(
+            "{}: contract adopts decode_quality policies and requires an exact query coordinate",
+            contract.provider_id
+        )));
+    }
+    Ok(())
+}
+
 /// The one place a provider's refused safety decision becomes a typed error.
 ///
 /// [`MemorySafetyDecision::Reject`] carries an already-rendered reason, so it is wrapped in

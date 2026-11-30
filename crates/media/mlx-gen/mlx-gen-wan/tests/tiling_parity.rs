@@ -338,7 +338,7 @@ fn frame_health(v: &[f32], t: usize, h: usize, w: usize, eps: f32) -> (f32, f32,
 /// sc-5690 regression (CI, tiny VAE): a **combined** plan that tiles the temporal axis together with
 /// (only) one spatial axis — the asymmetric shape the bug report blamed for flat output — must decode
 /// through the public [`WanVae::decode_tiled`] to a finite, full-shape, non-degenerate video (no flat
-/// frames). The exact blend equivalence is gated bit-for-bit by the `vae_common` unit tests and the
+/// frames). The exact blend equivalence is gated bit-for-bit by the `wan_causal3d` unit tests and the
 /// reference golden above; this is the end-to-end sanity check on the real decode path.
 #[ignore = "model inference; explicit model-proof workflow"]
 #[test]

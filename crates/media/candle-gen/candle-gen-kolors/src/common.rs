@@ -15,25 +15,16 @@
 //! them from inside its disjoint-field borrow region without fighting the borrow checker.
 
 use candle_gen::candle_core::{Device, IndexOp, Tensor};
+use candle_gen::codecs::LatentCodec;
 use candle_gen::gen_core::sampling::{schedule_sigmas, DiscreteModelSampling, Scheduler};
+use candle_gen::gen_core::tiling::TilingConfig;
 use candle_gen::gen_core::{CfgBatching, GenerationRequest, Image};
-use candle_gen::{CandleError, LatentDecoder, Result};
+use candle_gen::{CandleError, Result};
 use candle_gen_pid::PidDecoder;
-use candle_transformers::models::stable_diffusion::vae::AutoEncoderKL;
+use candle_gen_sdxl::SdxlVaeDecoder;
 use rand::{rngs::StdRng, SeedableRng};
 
-use crate::pipeline::{kolors_alpha_schedule, VAE_SCALE};
-
-/// `sdxl_vae_config().block_out_channels` — the decoder geometry [`VAE_DECODER`] bounds.
-const VAE_BLOCK_OUT_CHANNELS: [usize; 4] = [128, 256, 512, 512];
-
-/// The external SDXL `AutoEncoderKL` decoder's shape for the sc-24114 launch-bound guard: past
-/// candle's 32-bit CUDA im2col/softmax indices (a 2048² decode) the native decode is tiled, since
-/// that decoder's convs cannot be chunked in-tree ([`candle_gen::bounded_kl_decode`]).
-pub(crate) const VAE_DECODER: candle_gen::KlDecoderShape<'static> = candle_gen::KlDecoderShape {
-    latent_channels: 4,
-    block_out_channels: &VAE_BLOCK_OUT_CHANNELS,
-};
+use crate::pipeline::kolors_alpha_schedule;
 
 /// Reject `steps == 0` loudly instead of the silent 1-step render it would otherwise produce: the
 /// curated unified-sampler path feeds `req.steps` into gen-core `schedule_sigmas`, which clamps
@@ -94,7 +85,7 @@ pub(crate) fn initial_noise(
 /// `latents` while the VAE gets the pipeline-de-scaled raw latent (`latents / VAE_SCALE`) — candle
 /// de-scales here, not inside `vae.decode`, unlike the qwen/flux families. Matches MLX.
 pub(crate) fn decode(
-    vae: &AutoEncoderKL,
+    vae: &SdxlVaeDecoder,
     pid: Option<&PidDecoder>,
     latents: &Tensor,
 ) -> Result<Image> {
@@ -106,9 +97,10 @@ pub(crate) fn decode(
             )?;
             pid.decode(latents)?
         }
-        None => candle_gen::bounded_kl_decode(&VAE_DECODER, &(latents / VAE_SCALE)?, |l| {
-            __model_proof_output!(vae.decode(l))
-        })?,
+        None => {
+            let tiling = TilingConfig::spatial_only(1024, 0);
+            <SdxlVaeDecoder as LatentCodec>::decode_tiled(vae, latents, &tiling, None)?
+        }
     };
     to_image(&img)
 }
@@ -266,14 +258,34 @@ mod tests {
     #[test]
     fn native_decode_is_bounded_at_2048_and_single_pass_at_1024() {
         let cfg = crate::pipeline::sdxl_vae_config();
-        assert_eq!(
-            VAE_DECODER.block_out_channels,
-            cfg.block_out_channels.as_slice()
-        );
-        assert_eq!(VAE_DECODER.latent_channels, cfg.latent_channels);
-        let latent = |px: usize| px / 8;
-        assert!(VAE_DECODER.exceeds_launch_bounds(latent(2048), latent(2048)));
-        assert!(!VAE_DECODER.exceeds_launch_bounds(latent(1024), latent(1024)));
+        assert_eq!(cfg.block_out_channels, vec![128, 256, 512, 512]);
+        assert_eq!(cfg.latent_channels, 4);
+        let law = candle_gen::gen_core::KL2D_SDXL_TILING_LAW;
+        assert!(law.supports_decode_quality_bound());
+        assert_eq!(law.spatial.spatial_scale, 8);
+        let latent = |px: usize| px / usize::from(law.spatial.spatial_scale);
+        let tiled = law
+            .plan_decode(
+                1,
+                1,
+                latent(2048),
+                latent(2048),
+                Some(&TilingConfig::spatial_only(1024, 64)),
+                false,
+            )
+            .unwrap();
+        assert!(tiled.tiled);
+        let single_pass = law
+            .plan_decode(
+                1,
+                1,
+                latent(1024),
+                latent(1024),
+                Some(&TilingConfig::spatial_only(1024, 64)),
+                false,
+            )
+            .unwrap();
+        assert!(!single_pass.tiled);
     }
 
     fn cpu() -> Device {

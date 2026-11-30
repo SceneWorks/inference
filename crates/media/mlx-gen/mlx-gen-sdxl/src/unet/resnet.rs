@@ -11,11 +11,14 @@ use mlx_gen::adapters::{AdaptableConv2d, AdaptableHost, AdaptableLinear};
 use mlx_gen::exec_policy::MlxExecPolicy;
 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::nn::{conv2d, group_norm};
+#[cfg(all(test, target_os = "macos"))]
 use mlx_gen::vae_tiling::{tiled_conv2d_3x3_nhwc, GlobalGroupNorm};
 
 use crate::silu_glue;
 use mlx_gen::weights::Weights;
-use mlx_gen::{CancelFlag, Error, Result};
+use mlx_gen::Result;
+#[cfg(all(test, target_os = "macos"))]
+use mlx_gen::{CancelFlag, Error};
 
 use super::nchw_to_nhwc;
 
@@ -179,13 +182,6 @@ impl ResnetBlock2D {
         self.forward_core(x, temb, plan, false)
     }
 
-    /// Dense VAE inference with evaluation boundaries between convolutions. No spatial slicing or
-    /// arithmetic change; unlike the lazy/autograd forward this releases each convolution's
-    /// transients before constructing the next one.
-    pub(crate) fn forward_evaluated_vae(&self, x: &Array) -> Result<Array> {
-        self.forward_core(x, None, crate::plan::SdxlForwardPlan::UNBOUNDED, true)
-    }
-
     fn forward_core(
         &self,
         x: &Array,
@@ -279,16 +275,6 @@ impl ResnetBlock2D {
         )
     }
 
-    /// The dtype [`Self::forward_core`] returns for an `input`-typed input (the up path's
-    /// concatenation already applied) and a `temb`-typed time embedding: MLX promotes through
-    /// every weight, bias and norm affine the forward touches and the projected embedding
-    /// ([`crate::quantum::linear_output_dtype`]). Header-only pricing threads it.
-    #[cfg(test)]
-    pub(crate) fn output_dtype(&self, input: Dtype, temb: Option<Dtype>) -> Dtype {
-        self.output_dtype_with_effects(input, temb, &crate::quantum::EffectScope::native())
-            .expect("native projection facts are infallible")
-    }
-
     #[cfg(test)]
     pub(crate) fn output_dtype_with_effects(
         &self,
@@ -309,12 +295,6 @@ impl ResnetBlock2D {
     ) -> Result<Vec<i32>> {
         self.pricing_facts()
             .output_shape_with_effects(input, skip, effects)
-    }
-
-    /// The `[cin, cout]` of `conv1` and `cout` of `conv2` (header-only pricing).
-    #[cfg(test)]
-    pub(crate) fn conv_weights(&self) -> (&Array, &Array) {
-        (self.conv1.weight(), self.conv2.weight())
     }
 
     /// [`forward_planned`](Self::forward_planned) as one guarded iOS quantum (sc-26270). `skip`
@@ -341,6 +321,7 @@ impl ResnetBlock2D {
     ///
     /// The U-Net continues to use [`Self::forward`]. VAE resnets carry no time embedding, allowing
     /// their GroupNorms to use full-image statistics while only the two 3×3 convolutions tile.
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn forward_tiled_vae(
         &self,
         x: &Array,
@@ -406,64 +387,6 @@ impl ResnetBlock2D {
         MlxExecPolicy::new().materialize(&out)?;
         mlx_gen::ios_quantum::finish(labels.tiled_stage, &[&out])?;
         Ok(out)
-    }
-
-    /// Header-only pricing of [`Self::forward_tiled_vae`] over the shape-only `x`: the stage and
-    /// each convolution's widest tile, with the guards' own formulas. Returns the shape-only output.
-    #[cfg(test)]
-    pub(crate) fn price_tiled_vae(
-        &self,
-        x: &Array,
-        tile_edge: i32,
-        labels: crate::quantum::VaeLabels,
-        out: &mut crate::quantum::Quanta,
-    ) -> Result<Array> {
-        let s = x.shape();
-        let (cin, cout) = crate::quantum::conv_channels(self.conv1.weight());
-        out.push((
-            labels.tiled_stage,
-            crate::quantum::tiled_stage_bytes(s, cin, cout, crate::quantum::element_bytes(x), true),
-        ));
-        let tile = |input: &[i32], channels: i32, width: u64, weight: &Array| {
-            let (th, tw) = crate::vae::max_conv_tile(input[1], input[2], tile_edge);
-            crate::quantum::tile_bytes(
-                &[input[0], th, tw, channels],
-                crate::quantum::TileSource {
-                    full_width: input[2],
-                    normalized: true,
-                },
-                width,
-                weight,
-                false,
-                crate::quantum::backend(),
-            )
-        };
-        out.push((
-            labels.tile,
-            tile(
-                s,
-                s[3],
-                crate::quantum::element_bytes(x),
-                self.conv1.weight(),
-            ),
-        ));
-        let mut conv1 = vec![&self.norm1_w, &self.norm1_b, self.conv1.weight()];
-        conv1.extend(self.conv1.bias());
-        let y = crate::quantum::promote_all(x.dtype(), &conv1);
-        let mid = [s[0], s[1], s[2], self.conv2.weight().shape()[3]];
-        out.push((
-            labels.tile,
-            tile(
-                &mid,
-                mid[3],
-                crate::quantum::dtype_bytes(y),
-                self.conv2.weight(),
-            ),
-        ));
-        crate::quantum::shaped(
-            &[s[0], s[1], s[2], cout],
-            self.output_dtype(x.dtype(), None),
-        )
     }
 
     /// The one LoRA-targetable **Linear** on a U-Net resnet — `time_emb_proj`. The convs

@@ -168,6 +168,7 @@ pub(crate) fn route() -> candle_gen::gen_core::RouteRecord {
             latent_codec: candle_gen::gen_core::LatentCodecDeclaration {
                 codec_id: Some("wan_z16_video_vae"),
                 output_latent_space: Some(&candle_gen::gen_core::WAN_Z16_VIDEO_LATENT_SPACE),
+                tiling_law: Some(&candle_gen::gen_core::WAN_VAE16_CAUSAL_TILING_LAW),
                 ..Default::default()
             },
             adapters: candle_gen::gen_core::AdapterSurface::lora_and_lokr(

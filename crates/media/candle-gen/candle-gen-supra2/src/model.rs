@@ -65,6 +65,7 @@ pub(crate) fn route() -> gen_core::RouteRecord {
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("sd_vae_ft_mse"),
                 output_latent_space: Some(&gen_core::SVD_LATENT_SPACE),
+                tiling_law: Some(&gen_core::KL2D_SDXL_TILING_LAW),
                 ..Default::default()
             },
             adapters: gen_core::AdapterSurface::unsupported(),
@@ -144,7 +145,13 @@ pub fn vae_config() -> AutoEncoderKLConfig {
 /// the legacy `query`/`key`/`value`/`proj_attn` mid-block attention keys this checkpoint carries and
 /// diffusers' renamed `to_q`/… layout.
 pub fn load_vae(sources: &Supra2Sources, device: &Device) -> Result<SdxlVaeDecoder> {
-    SdxlVaeDecoder::from_file(&sources.vae_weights(), device, DType::F32, &vae_config())
+    SdxlVaeDecoder::from_file_with_scale(
+        &sources.vae_weights(),
+        device,
+        DType::F32,
+        &vae_config(),
+        s2::VAE_SCALE as f64,
+    )
 }
 
 /// Load the Flan-T5-Base encoder (12 blocks × 12 heads, f32) — candle's T5 v1.1 encoder, which reads
@@ -410,10 +417,10 @@ impl Supra2Image {
         }
     }
 
-    /// Decode one unscaled latent `[1, C, S, S]` (the VAE applies `/ 0.18215` here, as upstream's
+    /// Decode one unscaled latent `[1, C, S, S]` (the codec applies `/ 0.18215` here, as upstream's
     /// `vae.decode(z / VAE_SCALE)`) → `[1, 3, 8S, 8S]` f32 in ~[-1, 1].
     pub fn decode_latent(&self, z: &Tensor) -> Result<Tensor> {
-        self.vae.decode(&(z / s2::VAE_SCALE as f64)?)
+        <SdxlVaeDecoder as candle_gen::codecs::LatentCodec>::decode(&self.vae, z)
     }
 
     /// Full generation. `noise` overrides the seeded initial latents (`count × C×S×S` f32) so a

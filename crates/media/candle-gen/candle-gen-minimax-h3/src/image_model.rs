@@ -171,6 +171,8 @@ pub(crate) fn route_image() -> gen_core::RouteRecord {
                 pixel_stride: None,
                 token_width: None,
                 supports_diffusion_decoder: false,
+                tiling_law: Some(&candle_gen::codecs::H3_IMAGE_TILING_LAW),
+                normalization: Some(candle_gen::codecs::H3_LEARNED_NORMALIZATION),
             },
             upsamplers: gen_core::UpsamplerSurface::default(),
             adapters: gen_core::AdapterSurface::lora_and_lokr(

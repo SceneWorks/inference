@@ -22,9 +22,16 @@
 
 use std::path::Path;
 
-use mlx_rs::ops::{add, concatenate_axis, pad, PadMode};
+use mlx_rs::ops::{add, concatenate_axis};
 use mlx_rs::{Array, Dtype};
 
+pub use mlx_gen::codecs::causal3d_kit::FrameCache3d as FrameCache;
+use mlx_gen::codecs::causal3d_kit::{
+    CausalConv3d as KitCausalConv3d, SpatialPadMode3d, TemporalPadMode3d,
+};
+use mlx_gen::codecs::{LatentCodec, LatentDecoder, MOCHI_TILING_LAW};
+use mlx_gen::gen_core::tiling::TilingConfig;
+use mlx_gen::gen_core::{LatentSpace, TilingLaw, MOCHI_VIDEO_LATENT_SPACE};
 use mlx_gen::nn::{group_norm, linear, silu};
 use mlx_gen::tiling::MAX_WRITABLE_ELEMS;
 use mlx_gen::weights::{join, Weights};
@@ -70,64 +77,36 @@ const NUM_GROUPS: i32 = 32;
 /// (untiled ~11.5 GiB/latent-frame). See [`MAX_WRITABLE_ELEMS`].
 pub const DEFAULT_DECODE_CHUNK_FRAMES: usize = 1;
 
-/// Per-conv temporal cache threaded through a chunked decode: each slot holds the last `kt−1` frames
-/// of that conv's input from the previous chunk. `idx` resets to 0 each chunk and advances once per
-/// conv in the fixed traversal order, so slots stay aligned (the [`crate::vae`] decode body is a
-/// straight-line sequence, so the order is fixed). Mirrors the z48 Wan VAE's `FeatCache` idiom, and
-/// the `conv_cache` diffusers threads through `AutoencoderKLMochi`'s own framewise decode.
-///
-/// **Why a cache and not overlap+blend.** Every op in this decoder is either per-frame (the
-/// `GroupNorm(32)` is per-frame; silu/residual/proj are elementwise or per-position) or a causal conv,
-/// so feeding a chunk the previous chunk's real trailing frames reproduces the single-shot decode
-/// *exactly* — no seams to blend away. That matters here because the decoder's temporal receptive
-/// field is **~45 latent frames** (38 stacked `kt=3` causal convs: 12 + 24 latent-rate frames through
-/// `block_in`/`up_blocks[0]`, +5.3 at 3× and +4 at 6×) — *wider than a whole 5 s clip* (26 latent
-/// frames). The repo's shared `mlx_gen::tiling` gives causal tiles a **1**-frame left context, which
-/// would leave every tile after the first missing ~45 frames of history: not a boundary seam that a
-/// trapezoidal blend can hide, but a wrong tile. See `tests/chunked_decode.rs`.
-pub struct FrameCache {
-    slots: Vec<Option<Array>>,
-    idx: usize,
-}
-
-impl FrameCache {
-    /// A cache with one slot per causal conv, all empty (chunk 0 falls back to the replicate pad).
-    fn new(n: usize) -> Self {
-        Self {
-            slots: vec![None; n],
-            idx: 0,
-        }
-    }
-}
-
 /// A 3-D causal conv (`CogVideoXCausalConv3d`, `pad_mode="replicate"`). NCTHW I/O; the stored weight is
 /// already transposed to the mlx `[out, kt, kh, kw, in]` layout at load. Spatial padding is symmetric
 /// `(k−1)/2`; temporal padding is `(kt−1)` on the front only (causal). Both use **edge/replicate**
 /// padding. A `1×1×1` kernel (the decoder `conv_in`) degenerates to zero padding — a plain conv.
 struct CausalConv3d {
-    w: Array,
-    b: Array,
-    kt: i32,
-    kh: i32,
-    kw: i32,
+    inner: KitCausalConv3d,
+    h_pad: i32,
+    w_pad: i32,
 }
 
 impl CausalConv3d {
+    fn from_mlx_tensors(w_mlx: Array, b: Array) -> Result<Self> {
+        let sh = w_mlx.shape(); // [O, kt, kh, kw, I]
+        let (h_pad, w_pad) = ((sh[2] - 1) / 2, (sh[3] - 1) / 2);
+        let inner = KitCausalConv3d::from_mlx_parts(w_mlx, Some(b), (1, 1, 1), "mochi conv3d")?;
+        Ok(Self {
+            inner,
+            h_pad,
+            w_pad,
+        })
+    }
+
     /// Load `{prefix}.conv.weight` (torch `[O, I, kt, kh, kw]`) + `{prefix}.conv.bias`, transposing the
     /// weight to the mlx `[O, kt, kh, kw, I]` layout and casting to `dtype`.
     fn from_weights(w: &Weights, prefix: &str, dtype: Dtype) -> Result<Self> {
         let weight = w.require(&join(prefix, "conv.weight"))?;
-        let sh = weight.shape(); // [O, I, kt, kh, kw]
-        let (kt, kh, kw) = (sh[2], sh[3], sh[4]);
         // torch [O, I, kt, kh, kw] -> mlx [O, kt, kh, kw, I].
         let w_mlx = weight.transpose_axes(&[0, 2, 3, 4, 1])?.as_dtype(dtype)?;
-        Ok(Self {
-            w: w_mlx,
-            b: w.require(&join(prefix, "conv.bias"))?.as_dtype(dtype)?,
-            kt,
-            kh,
-            kw,
-        })
+        let bias = w.require(&join(prefix, "conv.bias"))?.as_dtype(dtype)?;
+        Self::from_mlx_tensors(w_mlx, bias)
     }
 
     /// `x_ncthw` → conv output (same T). `cache` threads the chunked decode: when its slot for this
@@ -135,68 +114,16 @@ impl CausalConv3d {
     /// in for the causal front-pad, which is what makes chunked == single-shot. `None` (or an empty
     /// slot) falls back to the reference replicate pad.
     fn forward(&self, x_ncthw: &Array, cache: Option<&mut FrameCache>) -> Result<Array> {
-        let time_pad = self.kt - 1;
-
-        // Temporal context: real history when chunking, else the causal replicate pad of frame 0.
-        let xt = if time_pad == 0 {
-            x_ncthw.clone()
-        } else {
-            match cache.as_ref().and_then(|c| c.slots[c.idx].clone()) {
-                Some(prev) => concatenate_axis(&[&prev, x_ncthw], 2)?,
-                None => pad(
-                    x_ncthw,
-                    &[(0, 0), (0, 0), (time_pad, 0), (0, 0), (0, 0)][..],
-                    None,
-                    Some(PadMode::Edge),
-                )?,
-            }
-        };
-
-        // Hand the next chunk this conv's trailing frames (taken post-concat, as diffusers does, so a
-        // chunk shorter than `time_pad` still carries forward the right history), then advance the slot.
-        if let Some(c) = cache {
-            if time_pad > 0 {
-                let tail = last_frames(&xt, time_pad)?;
-                // Materialize the slice NOW. Left lazy it is a view onto `xt`, so the slot would pin
-                // this conv's whole padded input — and its producing subgraph — alive until the
-                // end-of-chunk eval, forcing all 38 convs' inputs to be live at once. That pinning,
-                // not the working set, dominates the peak. Measured at 848×480/151 frames: it is worth
-                // 61.00 → 37.69 GiB at chunk=2 and 35.01 → 24.70 GiB at chunk=1, for ~1.5× decode
-                // wall-clock (the eval serializes on a GPU sync per conv). The decode runs once per
-                // generation, after minutes of denoise, so the memory is the better side of that trade.
-                mlx_gen::exec_policy::materialize(&tail)?;
-                c.slots[c.idx] = Some(tail);
-            }
-            c.idx += 1;
-        }
-
-        // Spatial replicate pad is symmetric and chunk-independent. NCTHW axes: 2=T, 3=H, 4=W.
-        let h_pad = (self.kh - 1) / 2;
-        let w_pad = (self.kw - 1) / 2;
-        let xp = if h_pad > 0 || w_pad > 0 {
-            pad(
-                &xt,
-                &[(0, 0), (0, 0), (0, 0), (h_pad, h_pad), (w_pad, w_pad)][..],
-                None,
-                Some(PadMode::Edge),
-            )?
-        } else {
-            xt
-        };
-
-        // NCTHW -> NDHWC, conv (valid), back to NCTHW.
-        let xp = xp.transpose_axes(&[0, 2, 3, 4, 1])?;
-        let y = mlx_gen::nn::conv3d(&xp, &self.w, Some(&self.b), (1, 1, 1), (0, 0, 0))?;
-        Ok(y.transpose_axes(&[0, 4, 1, 2, 3])?)
+        self.inner.forward_ncthw(
+            x_ncthw,
+            TemporalPadMode3d::ReplicateFrontCausal,
+            SpatialPadMode3d::EdgeReplicate {
+                h_pad: self.h_pad,
+                w_pad: self.w_pad,
+            },
+            cache,
+        )
     }
-}
-
-/// The last `n` frames along the NCTHW temporal axis.
-fn last_frames(x: &Array, n: i32) -> Result<Array> {
-    let t = x.shape()[2];
-    let idx: Vec<i32> = (t - n..t).collect();
-    let idx = Array::from_slice(&idx, &[idx.len() as i32]);
-    Ok(x.take_axis(&idx, 2)?)
 }
 
 /// Frames `[start, end)` along the NCTHW temporal axis.
@@ -696,14 +623,55 @@ fn scalar(v: f32, dtype: Dtype) -> Result<Array> {
 /// [`CausalConv3d`] — the decoder `conv_in`, whose `1×1×1` kernel makes the causal padding a no-op.
 fn load_plain_conv(w: &Weights, prefix: &str, dtype: Dtype) -> Result<CausalConv3d> {
     let weight = w.require(&join(prefix, "weight"))?;
-    let sh = weight.shape();
-    let (kt, kh, kw) = (sh[2], sh[3], sh[4]);
     let w_mlx = weight.transpose_axes(&[0, 2, 3, 4, 1])?.as_dtype(dtype)?;
-    Ok(CausalConv3d {
-        w: w_mlx,
-        b: w.require(&join(prefix, "bias"))?.as_dtype(dtype)?,
-        kt,
-        kh,
-        kw,
-    })
+    let bias = w.require(&join(prefix, "bias"))?.as_dtype(dtype)?;
+    CausalConv3d::from_mlx_tensors(w_mlx, bias)
+}
+
+impl LatentCodec for MochiVaeDecoder {
+    fn latent_space(&self) -> Option<&LatentSpace> {
+        Some(&MOCHI_VIDEO_LATENT_SPACE)
+    }
+
+    fn tiling_law(&self) -> &TilingLaw {
+        &MOCHI_TILING_LAW
+    }
+
+    fn decode(&self, latents: &Array) -> Result<Array> {
+        MochiVaeDecoder::decode(self, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Array,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(Error::Canceled);
+        }
+        let chunk_frames = tiling.temporal.map_or(DEFAULT_DECODE_CHUNK_FRAMES, |t| {
+            (t.tile_frames / 6).max(1) as usize
+        });
+        self.decode_chunked(latents, chunk_frames, cancel)
+    }
+}
+
+impl LatentDecoder for MochiVaeDecoder {
+    fn input_latent_space(&self) -> Option<&LatentSpace> {
+        self.latent_space()
+    }
+
+    fn decode(&self, latents: &Array) -> Result<Array> {
+        LatentCodec::decode(self, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Array,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        LatentCodec::decode_tiled(self, latents, tiling, cancel)
+    }
 }

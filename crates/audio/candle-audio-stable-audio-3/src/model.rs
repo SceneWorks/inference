@@ -1081,7 +1081,8 @@ pub fn route_for(variant: Variant) -> gen_core::RouteRecord {
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some(codec_id),
                 ..Default::default()
-            },
+            }
+            .with_tiling_law(&candle_audio::codec::AUDIO_BOUNDED_TILING_LAW),
             adapters: gen_core::AdapterSurface::lora_only(
                 gen_core::AdapterInstallPolicy::FusedMerge,
             )

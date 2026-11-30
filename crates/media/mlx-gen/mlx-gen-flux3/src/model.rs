@@ -118,6 +118,8 @@ pub fn route() -> RouteRecord {
             latent_codec: LatentCodecDeclaration {
                 codec_id: Some("flux3_ae"),
                 output_latent_space: None,
+                normalization: Some(mlx_gen::gen_core::FLUX3_BATCHNORM_NORMALIZATION),
+                tiling_law: Some(&mlx_gen::gen_core::KL2D_FLUX3_TILING_LAW),
                 pixel_stride: Some(SIZE_MULTIPLE),
                 token_width: None,
                 supports_diffusion_decoder: false,

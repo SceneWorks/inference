@@ -557,7 +557,8 @@ pub(crate) fn route_for(variant: ChromaVariant) -> gen_core::RouteRecord {
                 output_latent_space: Some(&candle_gen::gen_core::FLUX1_LATENT_SPACE),
                 pixel_stride: Some(SIZE_MULTIPLE),
                 token_width: Some(64),
-                supports_diffusion_decoder: false,
+                tiling_law: Some(&candle_gen::gen_core::KL2D_16CH_TILING_LAW),
+                ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface {
                 components: vec!["pid_decoder"],

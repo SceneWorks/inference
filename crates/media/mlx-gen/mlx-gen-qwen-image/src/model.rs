@@ -104,6 +104,8 @@ pub(crate) fn route_qwen_image() -> gen_core::RouteRecord {
                 pixel_stride: Some(SIZE_MULTIPLE),
                 token_width: Some(64),
                 supports_diffusion_decoder: false,
+                tiling_law: Some(&gen_core::QWEN_IMAGE_TILING_LAW),
+                ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface {
                 components: vec!["pid_decoder"],

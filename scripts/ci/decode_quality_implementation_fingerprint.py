@@ -34,6 +34,8 @@ SOURCE_ROOTS = (
     "crates/layers/mlx-layers/src",
     "crates/media/mlx-gen/Cargo.toml",
     "crates/media/mlx-gen/src",
+    "crates/media/mlx-gen/src/codecs",
+    "crates/media/candle-gen/candle-gen/src/codecs",
     "crates/media/mlx-gen/mlx-gen-z-image/Cargo.toml",
     "crates/media/mlx-gen/mlx-gen-z-image/src",
     "crates/media/mlx-gen/mlx-gen-flux/Cargo.toml",

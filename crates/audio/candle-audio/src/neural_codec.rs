@@ -408,6 +408,7 @@ pub struct DacDecoder {
     blocks: Vec<DecoderBlock>,
     snake_out: Snake,
     conv_out: Conv1d,
+    hop_length: usize,
 }
 
 impl DacDecoder {
@@ -462,6 +463,36 @@ impl DacDecoder {
             blocks,
             snake_out,
             conv_out,
+            hop_length: rates.iter().product(),
+        })
+    }
+
+    /// Total temporal upsampling factor (`∏ rates`).
+    pub fn hop_length(&self) -> usize {
+        self.hop_length
+    }
+
+    /// Build a [`crate::codec::AudioCodecDescriptor`] from this decoder's loaded input width and
+    /// upsampling hop (`∏ rates`).
+    pub fn codec_descriptor(
+        &self,
+        codec_id: &'static str,
+        kind: crate::codec::AudioCodecKind,
+        sample_rate_hz: u32,
+        output_channels: u16,
+        causal: bool,
+        tiling_law: &'static crate::codec::TilingLaw,
+    ) -> Result<crate::codec::AudioCodecDescriptor> {
+        let latent_channels = self.input_dim()? as u16;
+        Ok(crate::codec::AudioCodecDescriptor {
+            codec_id,
+            kind,
+            sample_rate_hz,
+            output_channels,
+            latent_channels,
+            hop_length: self.hop_length as u32,
+            causal,
+            tiling_law,
         })
     }
 

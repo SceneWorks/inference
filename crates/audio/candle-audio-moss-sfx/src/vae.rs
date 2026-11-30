@@ -27,6 +27,9 @@ use std::path::Path;
 
 use candle_audio::candle_core::pickle::PthTensors;
 use candle_audio::candle_core::{DType, Device, Module, Result as CandleResult, Tensor};
+use candle_audio::codec::{
+    AudioCodecDescriptor, AudioCodecKind, AudioLatentCodec, CancelFlag, AUDIO_CODEC_TILING_LAW,
+};
 use candle_audio::neural_codec::{resolve_weight_norm, DacDecoder as SharedDacDecoder};
 use candle_audio::{AudioError, Result};
 use candle_nn::{Conv1d, Conv1dConfig};
@@ -139,6 +142,29 @@ impl DacDecoder {
             Some(x) => Some(x.tanh()?),
             None => None,
         })
+    }
+}
+
+impl AudioLatentCodec for DacDecoder {
+    fn codec_descriptor(&self) -> AudioCodecDescriptor {
+        AudioCodecDescriptor {
+            codec_id: "dac_continuous_vae",
+            kind: AudioCodecKind::DacContinuous,
+            sample_rate_hz: 48_000,
+            output_channels: 1,
+            latent_channels: LATENT_DIM as u16,
+            hop_length: self.decoder.hop_length() as u32,
+            causal: false,
+            tiling_law: &AUDIO_CODEC_TILING_LAW,
+        }
+    }
+
+    fn decode_latent(&self, latents: &Tensor, cancel: Option<&CancelFlag>) -> Result<Tensor> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(AudioError::Canceled);
+        }
+        self.decode(latents, &|| cancel.is_some_and(CancelFlag::is_cancelled))?
+            .ok_or(AudioError::Canceled)
     }
 }
 

@@ -3308,7 +3308,8 @@ fn decode_via_seam(
     if cancel.is_some_and(gen_core::CancelFlag::is_cancelled) {
         return Err(CandleError::Canceled);
     }
-    let component = if decoder.is_some() {
+    let selected_pid = decoder.is_some();
+    let component = if selected_pid {
         "krea/pid_decoder"
     } else {
         "krea/vae"
@@ -3319,7 +3320,7 @@ fn decode_via_seam(
         decoder,
     )?;
     let decoded = match tile {
-        Some((edge, overlap)) => {
+        Some((edge, overlap)) if !selected_pid => {
             let tiling = gen_core::tiling::TilingConfig::spatial_only(
                 edge.try_into().map_err(|_| {
                     CandleError::Msg(format!("Krea decode tile edge {edge} exceeds i32"))
@@ -3330,7 +3331,7 @@ fn decode_via_seam(
             );
             decoder.decode_tiled(latents, &tiling, cancel)?
         }
-        None => decoder.decode(latents)?,
+        _ => decoder.decode(latents)?,
     };
     candle_gen::execution::component_runtime(component, decoded.device(), decoded.dtype());
     Ok(decoded.to_dtype(DType::F32)?)

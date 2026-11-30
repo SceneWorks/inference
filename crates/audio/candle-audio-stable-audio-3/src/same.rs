@@ -5,6 +5,9 @@
 //! seam for sliding windows without cloning the patch/resampling/SoftNorm pipeline here.
 
 use candle_audio::candle_core::{bail, DType, Device, Result, Tensor};
+use candle_audio::codec::{
+    AudioCodecDescriptor, AudioCodecKind, AudioLatentCodec, CancelFlag, AUDIO_BOUNDED_TILING_LAW,
+};
 use candle_nn::{linear_b, Conv1d, Conv1dConfig, Linear, Module, VarBuilder};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use rand_distr::StandardNormal;
@@ -1136,6 +1139,8 @@ pub struct SameTrace {
 pub struct SameAutoencoder {
     patch: PatchedPretransform,
     downsampling_ratio: usize,
+    audio_channels: usize,
+    latent_channels: usize,
     encoder: Vec<TransformerResamplingBlock>,
     encoder_out: Linear,
     decoder_in: Linear,
@@ -1178,6 +1183,8 @@ impl SameAutoencoder {
         Ok(Self {
             patch,
             downsampling_ratio: config.downsampling_ratio,
+            audio_channels: config.io_channels,
+            latent_channels: config.latent_dim,
             encoder,
             encoder_out,
             decoder_in,
@@ -1819,6 +1826,55 @@ impl SameAutoencoder {
             )
         }
         decoded.narrow(2, 0, original_samples)
+    }
+}
+
+impl AudioLatentCodec for SameAutoencoder {
+    fn codec_descriptor(&self) -> AudioCodecDescriptor {
+        AudioCodecDescriptor {
+            codec_id: "same_ae",
+            kind: AudioCodecKind::SameTransformerAe,
+            sample_rate_hz: crate::pipeline::SAMPLE_RATE,
+            output_channels: self.audio_channels as u16,
+            latent_channels: self.latent_channels as u16,
+            hop_length: self.downsampling_ratio as u32,
+            causal: false,
+            tiling_law: &AUDIO_BOUNDED_TILING_LAW,
+        }
+    }
+
+    fn supports_encode(&self) -> bool {
+        true
+    }
+
+    fn decode_latent(
+        &self,
+        latents: &Tensor,
+        cancel: Option<&CancelFlag>,
+    ) -> candle_audio::Result<Tensor> {
+        let mut rng = SeededNoise::new(0);
+        self.decode_audio_with_request_rng(
+            latents,
+            SameChunkingPolicy::standalone(true),
+            SameChunkingParameters::default(),
+            &mut rng,
+            &|| cancel.is_some_and(CancelFlag::is_cancelled),
+        )
+    }
+
+    fn encode_audio(
+        &self,
+        audio: &Tensor,
+        cancel: Option<&CancelFlag>,
+    ) -> candle_audio::Result<Tensor> {
+        let mut rng = SeededNoise::new(0);
+        self.encode_audio_with_request_rng(
+            audio,
+            SameChunkingPolicy::standalone(true),
+            SameChunkingParameters::default(),
+            &mut rng,
+            &|| cancel.is_some_and(CancelFlag::is_cancelled),
+        )
     }
 }
 

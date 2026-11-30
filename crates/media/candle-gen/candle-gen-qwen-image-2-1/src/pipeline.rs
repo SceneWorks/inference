@@ -855,14 +855,12 @@ pub const DECODE_OVERLAP: u32 = 64;
 /// The bounded-decode tiling a request selects: `GenerationMemory::tile_vae_decode` with its
 /// optional edge/overlap (output pixels), else `None` (single-pass decode).
 pub fn decode_tiling(req: &GenerationRequest) -> Option<TilingConfig> {
-    req.memory
-        .filter(|memory| memory.tile_vae_decode)
-        .map(|memory| {
-            TilingConfig::spatial_only(
-                memory.decode_tile_edge.unwrap_or(DECODE_TILE_EDGE) as i32,
-                memory.decode_overlap.unwrap_or(DECODE_OVERLAP) as i32,
-            )
-        })
+    candle_gen::request_scope::requested_optional_decode_tiling_with_law(
+        &candle_gen::gen_core::QWEN_IMAGE_2_1_TILING_LAW,
+        req.memory,
+        DECODE_TILE_EDGE,
+        DECODE_OVERLAP,
+    )
 }
 
 /// Final packed latents → the VAE's four-channel decode, NCHW `[1, 4, H, W]` in `[-1, 1]`:

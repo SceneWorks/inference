@@ -169,6 +169,7 @@ impl RouteRecord {
             pixel_stride,
             token_width,
             min_size,
+            tiling_law: s.latent_codec.tiling_law.copied(),
         }
     }
 

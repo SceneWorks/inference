@@ -18,6 +18,9 @@
 use std::path::{Path, PathBuf};
 
 use candle_audio::candle_core::{DType, Device, Result as CResult, Tensor};
+use candle_audio::codec::{
+    AudioCodecDescriptor, AudioCodecKind, AudioLatentCodec, CancelFlag, AUDIO_CODEC_TILING_LAW,
+};
 use candle_audio::gen_core::{ComponentLicense, WeightsSource};
 use candle_audio::{AudioError, Result};
 
@@ -330,6 +333,28 @@ impl AudioDecoder16k {
     }
 }
 
+impl AudioLatentCodec for AudioDecoder16k {
+    fn codec_descriptor(&self) -> AudioCodecDescriptor {
+        AudioCodecDescriptor {
+            codec_id: "mmaudio_mel_vae_bigvgan_16k",
+            kind: AudioCodecKind::MelVaeBigVgan,
+            sample_rate_hz: SAMPLE_RATE as u32,
+            output_channels: 1,
+            latent_channels: vae::EMBED_DIM as u16,
+            hop_length: (2 * HOP_SIZE) as u32,
+            causal: false,
+            tiling_law: &AUDIO_CODEC_TILING_LAW,
+        }
+    }
+
+    fn decode_latent(&self, latents: &Tensor, cancel: Option<&CancelFlag>) -> Result<Tensor> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(AudioError::Canceled);
+        }
+        self.latent_to_waveform(latents).map_err(AudioError::from)
+    }
+}
+
 /// The assembled MMAudio **44.1 kHz** output decoder (sc-13441): latent `(B, 40, L)` → 128-band mel
 /// (44k VAE) → 44.1 kHz waveform (NVIDIA BigVGAN v2). The VAE upsamples ×2 (`mel_len = 2·L`) and the
 /// vocoder ×512 (`waveform_len = 512·mel_len = 1024·L`).
@@ -384,6 +409,28 @@ impl AudioDecoder44k {
     pub fn latent_to_waveform(&self, latent: &Tensor) -> CResult<Tensor> {
         let mel = self.decode_latent(latent)?;
         self.vocode(&mel)
+    }
+}
+
+impl AudioLatentCodec for AudioDecoder44k {
+    fn codec_descriptor(&self) -> AudioCodecDescriptor {
+        AudioCodecDescriptor {
+            codec_id: "mmaudio_mel_vae_bigvgan_v2_44k",
+            kind: AudioCodecKind::MelVaeBigVgan,
+            sample_rate_hz: SAMPLE_RATE_44K as u32,
+            output_channels: 1,
+            latent_channels: vae::EMBED_DIM_44K as u16,
+            hop_length: (2 * HOP_SIZE_44K) as u32,
+            causal: false,
+            tiling_law: &AUDIO_CODEC_TILING_LAW,
+        }
+    }
+
+    fn decode_latent(&self, latents: &Tensor, cancel: Option<&CancelFlag>) -> Result<Tensor> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(AudioError::Canceled);
+        }
+        self.latent_to_waveform(latents).map_err(AudioError::from)
     }
 }
 

@@ -18,6 +18,9 @@
 //!   as-is.
 
 use candle_audio::candle_core::{IndexOp, Tensor};
+use candle_audio::codec::{
+    AudioCodecDescriptor, AudioCodecKind, AudioLatentCodec, AUDIO_CODEC_TILING_LAW,
+};
 use candle_audio::dsp::hann_window;
 use candle_audio::{AudioError, Result};
 use candle_nn::{
@@ -481,6 +484,7 @@ pub struct Decoder {
     n_conv: Conv1d,
     asr_res: Conv1d,
     pub generator: Generator,
+    dim_in: usize,
 }
 
 impl Decoder {
@@ -513,6 +517,7 @@ impl Decoder {
             n_conv,
             asr_res,
             generator,
+            dim_in,
         })
     }
 
@@ -550,6 +555,21 @@ impl Decoder {
         }
         let _ = res;
         self.generator.forward(&x, s, f0_curve, rng, cancel)
+    }
+}
+
+impl AudioLatentCodec for Decoder {
+    fn codec_descriptor(&self) -> AudioCodecDescriptor {
+        AudioCodecDescriptor {
+            codec_id: "istftnet_vocoder",
+            kind: AudioCodecKind::IstftNetVocoder,
+            sample_rate_hz: SAMPLE_RATE,
+            output_channels: 1,
+            latent_channels: self.dim_in as u16,
+            hop_length: (self.generator.upsample_scale * 2) as u32,
+            causal: false,
+            tiling_law: &AUDIO_CODEC_TILING_LAW,
+        }
     }
 }
 

@@ -135,6 +135,7 @@ fn route_for(id: &'static str) -> gen_core::RouteRecord {
                 pixel_stride: Some(CELL),
                 token_width: None,
                 supports_diffusion_decoder: false,
+                ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface::default(),
             adapters: gen_core::AdapterSurface::unsupported(),

@@ -592,15 +592,14 @@ impl gen_core::MemoryRequestScope for KreaMemoryScope {
                 self.provider_id
             )));
         }
-        if SUPPORTED_DECODE_TILE_EDGES.contains(&tile_edge)
-            && SUPPORTED_DECODE_OVERLAPS.contains(&overlap)
-        {
-            Ok(())
-        } else {
-            Err(gen_core::Error::Unsupported(format!(
-                "krea_2_turbo: decode tiling is fixed at 512/128, got {tile_edge}/{overlap}"
-            )))
-        }
+        candle_gen::request_scope::validate_r2_decode_domain_with_overlaps(
+            &self.provider_id,
+            &gen_core::QWEN_IMAGE_TILING_LAW,
+            SUPPORTED_DECODE_TILE_EDGES,
+            SUPPORTED_DECODE_OVERLAPS,
+            Some(tile_edge),
+            Some(overlap),
+        )
     }
 
     fn configure_attention(&mut self, chunk_size: u32) -> gen_core::Result<()> {
@@ -1597,9 +1596,11 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("qwen_vae"),
                 output_latent_space: Some(&candle_gen::gen_core::QWEN_KREA_Z16_LATENT_SPACE),
+                tiling_law: Some(&candle_gen::gen_core::QWEN_IMAGE_TILING_LAW),
                 pixel_stride: Some(SIZE_MULTIPLE),
                 token_width: Some(64),
                 supports_diffusion_decoder: false,
+                ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface::default(),
             adapters: gen_core::AdapterSurface::lora_and_lokr(

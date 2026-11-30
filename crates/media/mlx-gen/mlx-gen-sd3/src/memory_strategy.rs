@@ -564,11 +564,15 @@ fn decode_domain_error() -> CoreError {
 /// scope) and again at execution ([`decode_tiling`]) — so a caller that bypasses admission cannot run
 /// a tile geometry whose peak was never measured (the sdxl/anima execution-time check).
 fn validate_decode(edge: u32, overlap: u32) -> mlx_gen::gen_core::Result<()> {
-    if DECODE_TILE_EDGES.contains(&edge) && overlap == DECODE_OVERLAP {
-        Ok(())
-    } else {
-        Err(decode_domain_error())
-    }
+    mlx_gen::request_scope::validate_r2_decode_domain(
+        "sd3",
+        &mlx_gen::gen_core::KL2D_16CH_TILING_LAW,
+        DECODE_TILE_EDGES,
+        DECODE_OVERLAP,
+        Some(edge),
+        Some(overlap),
+    )
+    .map_err(|_| decode_domain_error())
 }
 
 pub(crate) fn transformer_window(req: &GenerationRequest) -> mlx_gen::Result<Option<usize>> {

@@ -320,7 +320,8 @@ mod tests {
         let st = unsafe { MmapedSafetensors::new(&tmp)? };
         let vb = VarBuilder::from_backend(Box::new(st), DType::F32, dev.clone());
 
-        let err = match crate::conv3d::CausalConv3d::load(64, 16, (1, 1, 1), vb.pp("conv_in")) {
+        let err = match crate::conv3d::CausalConv3d::load(64, 16, (1, 1, 1), true, vb.pp("conv_in"))
+        {
             Ok(_) => candle_gen::candle_core::bail!(
                 "production dense-conv loader accepted a `.scales` sibling"
             ),

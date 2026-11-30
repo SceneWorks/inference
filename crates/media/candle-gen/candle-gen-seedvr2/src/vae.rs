@@ -7,6 +7,10 @@
 //! pixel-shuffle upsampler) mirror the reference.
 
 use candle_gen::candle_core::{Result, Tensor};
+use candle_gen::codecs::LatentCodec;
+use candle_gen::gen_core::tiling::TilingConfig;
+use candle_gen::gen_core::{CancelFlag, LatentSpace, TilingLaw, SEEDVR2_VIDEO_LATENT_SPACE};
+use candle_gen::{vae_tiling, CandleError, LatentDecoder};
 
 use crate::config::VaeConfig;
 use crate::conv3d::CausalConv3d;
@@ -460,6 +464,97 @@ impl Seedvr2Vae {
         };
         let z = (z * (1.0 / self.scaling_factor))?;
         self.decoder.forward(&z)
+    }
+}
+
+impl LatentCodec for Seedvr2Vae {
+    fn latent_space(&self) -> Option<&LatentSpace> {
+        Some(&SEEDVR2_VIDEO_LATENT_SPACE)
+    }
+
+    fn tiling_law(&self) -> &TilingLaw {
+        &candle_gen::codecs::SEEDVR2_TILING_LAW
+    }
+
+    fn supports_encode(&self) -> bool {
+        true
+    }
+
+    fn decode(&self, latents: &Tensor) -> CResult<Tensor> {
+        let was_4d = latents.rank() == 4;
+        let out = Seedvr2Vae::decode(self, latents)?;
+        if was_4d && out.dim(2)? == 1 {
+            Ok(out.squeeze(2)?)
+        } else {
+            Ok(out)
+        }
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> CResult<Tensor> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(CandleError::Canceled);
+        }
+        let was_4d = latents.rank() == 4;
+        let z5 = if was_4d {
+            latents.unsqueeze(2)?
+        } else {
+            latents.clone()
+        };
+        let vae_tiling = self
+            .tiling_law()
+            .to_vae_tiling()
+            .expect("seedvr2 tiling law exposes VaeTiling");
+        let out = vae_tiling::decode_tiled(
+            vae_tiling,
+            "seedvr2 vae",
+            &z5,
+            tiling,
+            |tile| -> CResult<Tensor> {
+                if cancel.is_some_and(CancelFlag::is_cancelled) {
+                    return Err(CandleError::Canceled);
+                }
+                Ok(Seedvr2Vae::decode(self, tile)?)
+            },
+        )?;
+        if was_4d && out.dim(2)? == 1 {
+            Ok(out.squeeze(2)?)
+        } else {
+            Ok(out)
+        }
+    }
+
+    fn encode(&self, image: &Tensor) -> CResult<Tensor> {
+        let was_4d = image.rank() == 4;
+        let out = Seedvr2Vae::encode(self, image)?;
+        if was_4d && out.dim(2)? == 1 {
+            Ok(out.squeeze(2)?)
+        } else {
+            Ok(out)
+        }
+    }
+}
+
+impl LatentDecoder for Seedvr2Vae {
+    fn input_latent_space(&self) -> Option<&LatentSpace> {
+        self.latent_space()
+    }
+
+    fn decode(&self, latents: &Tensor) -> CResult<Tensor> {
+        LatentCodec::decode(self, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> CResult<Tensor> {
+        LatentCodec::decode_tiled(self, latents, tiling, cancel)
     }
 }
 

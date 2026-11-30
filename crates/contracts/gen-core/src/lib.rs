@@ -91,14 +91,14 @@ pub use feature::{
     resolve_img2img_truncated_schedule, transition_clean_estimate_f32,
     transition_clean_estimate_with_noise_f32, transition_packed_clean_estimate_f32,
     transition_packed_clean_estimate_with_noise_f32, unpack_packed_latents_f32,
-    validate_low_res_start_request, BoundaryState, ComposedDenoisePhase, ComposedPassPlan,
-    ComposedPhaseTransition, ComposedRenderPlan, EstimateProvenance, EstimateSource,
-    EvaluationKind, FeatureApplicability, FeatureClass, FeatureHookBinding,
-    FeatureInapplicabilityCode, FeatureInapplicabilityReason, FeatureInvocation,
-    FeatureMemoryEffect, FeatureParameterDomain, FeatureParameterSchema, FeatureParameterSpec,
-    FeatureParameters, FeatureRegistry, FeatureRelations, FeatureRouteStructure, FeatureSpec,
-    HiresFixFeature, HookPoint, HookPointMetadata, HookTiming, InertPhaseSplitFeature,
-    KreaMultiphaseFeature, LowResStartExecutionReport, LowResStartFeature,
+    validate_low_res_start_request, BoundaryState, BoundedDecodeFeature,
+    ComposedBoundedDecodeConfig, ComposedDenoisePhase, ComposedPassPlan, ComposedPhaseTransition,
+    ComposedRenderPlan, EstimateProvenance, EstimateSource, EvaluationKind, FeatureApplicability,
+    FeatureClass, FeatureHookBinding, FeatureInapplicabilityCode, FeatureInapplicabilityReason,
+    FeatureInvocation, FeatureMemoryEffect, FeatureParameterDomain, FeatureParameterSchema,
+    FeatureParameterSpec, FeatureParameters, FeatureRegistry, FeatureRelations,
+    FeatureRouteStructure, FeatureSpec, HiresFixFeature, HookPoint, HookPointMetadata, HookTiming,
+    InertPhaseSplitFeature, KreaMultiphaseFeature, LowResStartExecutionReport, LowResStartFeature,
     LowResStartMemoryProfile, LowResStartQualificationReport, LowResStartQualityMetrics,
     LowResStartSpec, LowResStartTraceSummary, LowResStartWorkProfile, PagFeature,
     Pass0ConditioningRequirement, PhaseTransitionAction, ResolvedLowResStartPlan,
@@ -121,6 +121,7 @@ pub mod image_embed;
 pub mod imageops;
 pub mod json_constraint;
 pub mod latent;
+pub mod latent_codec;
 pub mod layer_kit;
 pub mod license;
 pub mod load_activity;
@@ -286,6 +287,16 @@ pub use latent::{
     SVD_LATENT_SPACE, WAN_2_1_VAE_DECODER_ID, WAN_Z16_LATENT_SPACE, WAN_Z16_VIDEO_LATENT_SPACE,
     WAN_Z48_LATENT_SPACE, WAN_Z48_MEAN, WAN_Z48_NORMALIZATION, WAN_Z48_STD,
 };
+pub use latent_codec::{
+    qualify_r2_decode_tiling, select_equivalent_r2_tile_edge, DecodeOverrideKind, DecodePlan,
+    EncodePlan, SpatialTilingLaw, TemporalTilingLaw, TilingLaw, TilingQualityClass,
+    DCAE_TILING_LAW, FLUX3_BATCHNORM_NORMALIZATION, H3_AUDIO_VAE_TILING_LAW, H3_IMAGE_TILING_LAW,
+    H3_VIDEO_TILING_LAW, KL2D_16CH_TILING_LAW, KL2D_FLUX2_TILING_LAW, KL2D_FLUX3_TILING_LAW,
+    KL2D_SDXL_TILING_LAW, LTX_AUDIO_VAE_TILING_LAW, LTX_DIFF_VAE_TILING_LAW, LTX_TILING_LAW,
+    MOCHI_TILING_LAW, PID_OVERRIDE_TILING_LAW, QWEN_IMAGE_2_1_TILING_LAW, QWEN_IMAGE_TILING_LAW,
+    SCAIL2_TILING_LAW, SEEDVR2_TILING_LAW, SVD_TILING_LAW, WAN_VAE16_CAUSAL_TILING_LAW,
+    WAN_VAE16_TILING_LAW, WAN_VAE22_TILING_LAW,
+};
 pub use license::components::MEDIA_COMPONENT_LICENSES;
 pub use license::families::LICENSE_FAMILIES;
 pub use license::{
@@ -302,12 +313,14 @@ pub use memory_strategy::{
     adapter_stack_identity, adapter_stack_resident_bytes, adapter_stack_upcast_resident_bytes,
     admit_memory_safety, checked_byte_total, default_memory_strategy_safety_check,
     default_registered_memory_strategy_safety_check, evaluate_low_res_transition_admission,
-    qualify_flux1_low_res_transition_bound, select_equivalent_only_admission,
+    qualify_flux1_low_res_transition_bound, qualify_r2_context_against_tiling_law,
+    qualify_r2_tile_candidate, select_equivalent_only_admission, select_equivalent_r2_admission,
     standard_memory_behavior_context, standard_memory_strategy_safety_check,
     sum_deduplicated_live_bytes, trace_planned_low_res_scope_lifecycle,
-    validate_bounded_decode_params, validate_calibration_fingerprint,
+    validate_bounded_decode_params, validate_bounded_decode_params_with_law,
+    validate_bounded_decode_params_with_overlaps_and_law, validate_calibration_fingerprint,
     validate_equivalent_admission_candidate, AdapterResidencyMode, AdmissionAdjustmentCandidate,
-    EquivalentAdmissionRefusal, EvidencePeakBasis, LokrKroneckerDims,
+    EquivalentAdmissionRefusal, EquivalentR2Candidate, EvidencePeakBasis, LokrKroneckerDims,
     LowResTransitionAdmissionReceipt, LowResTransitionAdmissionRefusal,
     LowResTransitionCoverageTrace, LowResTransitionPricingPosture,
     LowResTransitionSixBufferCeiling, MemoryArchitectureFacts, MemoryAssetFacts, MemoryBackend,
@@ -328,10 +341,11 @@ pub use memory_strategy::{
     MemoryStrategyEngagementExclusion, MemoryStrategyParameters, MemoryStrategyPrerequisite,
     MemoryStrategySupport, MemoryStructuralResidentEvidence,
     MemoryStructuralResidentRequestIdentity, MemoryWarmRunSemantics, MemoryWindowMaterialization,
-    PhaseOperationLiveSet, PricedAllocation, PricedDomainPeak, RecordedScopeLifecycleEvent,
-    RequestLiveSetPlan, ResidentRequestMemory, ScopeLifecycleRecorder, StreamOutputMode,
-    StreamPhaseGeometry, TransformerComponent, TransitionMechanismKind, TransitionOperationLiveSet,
-    UpcastLoraCopy, CANDLE_FLUX1_DEV_Q4_1024_CONDITIONAL_LOW_RES_PEAK_BYTES,
+    PhaseOperationLiveSet, PricedAllocation, PricedDomainPeak, R2AdmissionRefusal,
+    RecordedScopeLifecycleEvent, RequestLiveSetPlan, ResidentRequestMemory, ScopeLifecycleRecorder,
+    StreamOutputMode, StreamPhaseGeometry, TransformerComponent, TransitionMechanismKind,
+    TransitionOperationLiveSet, UpcastLoraCopy,
+    CANDLE_FLUX1_DEV_Q4_1024_CONDITIONAL_LOW_RES_PEAK_BYTES,
     CANDLE_FLUX1_DEV_Q4_1024_ORDINARY_PEAK_BYTES, FLUX1_FULL_RES_1024_FP32_LATENT_BYTES,
     FLUX1_LOW_RES_1024_SIX_BUFFER_CEILING_BYTES, FLUX1_LOW_RES_512_FP32_LATENT_BYTES,
     MEMORY_CALIBRATION_ABI, MEMORY_DECODE_QUALITY_ABI, MEMORY_EVIDENCE_SCHEMA_VERSION,

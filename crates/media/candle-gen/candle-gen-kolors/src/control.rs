@@ -34,17 +34,18 @@ use candle_gen::gen_core::{AdapterSpec, Image, PidWeights, PreviewSink, Progress
 use candle_gen::quant::{QLinear, MLX_GROUP_SIZE};
 use candle_gen::{CandleError, Result};
 use candle_gen_pid::{PidDecoder, PidEngine};
-use candle_transformers::models::stable_diffusion::vae::AutoEncoderKL;
 
 use candle_gen_sdxl::{
     denoise_curated, load_vendored_unet_with_adapters, preprocess_control_image, ControlContext,
-    ControlNet, ControlNetConfig, UNet2DConditionModel,
+    ControlNet, ControlNetConfig, SdxlVaeDecoder, UNet2DConditionModel,
 };
 
 use crate::chatglm3::ChatGlmModel;
 use crate::common::{self, CuratedSetup};
 use crate::config::ChatGlmConfig;
-use crate::pipeline::{curated_route, detect_packed_group, sdxl_vae_config, SynchronizedPhase};
+use crate::pipeline::{
+    curated_route, detect_packed_group, sdxl_vae_config, SynchronizedPhase, VAE_SCALE,
+};
 use crate::sampler::KolorsEulerSampler;
 use crate::tokenizer::KolorsTokenizer;
 
@@ -191,7 +192,7 @@ struct ControlDenoisePhase {
 }
 
 struct ControlDecodePhase {
-    vae: AutoEncoderKL,
+    vae: SdxlVaeDecoder,
     /// Optional PiD super-resolving decoder (epic 7840, sc-8044), attached via [`with_pid`](Self::with_pid).
     /// Kolors composes the SDXL VAE, so it loads the `sdxl` student (same tag as the base Kolors provider).
     pid: Option<PidEngine>,
@@ -406,11 +407,11 @@ impl KolorsControl {
         pid: Option<&PidWeights>,
         device: &Device,
     ) -> Result<ControlDecodePhase> {
-        let vae = AutoEncoderKL::new(
+        let vae = SdxlVaeDecoder::new_with_scale(
             f32_vb(&paths.kolors_base.join("vae"), device)?,
             3,
-            3,
-            sdxl_vae_config(),
+            &sdxl_vae_config(),
+            VAE_SCALE,
         )?;
         let pid = pid
             .map(|spec| PidEngine::from_spec(spec, "sdxl", device))
