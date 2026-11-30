@@ -1,351 +1,42 @@
 //! The **Wan 2.1 `AutoencoderKLWan`** (z16, stride 4×8×8) — the temporal VAE used by **both** A14B
-//! MoE variants (`wan2_2_t2v_14b` / `wan2_2_i2v_14b`, sc-5174). Decode (always) + encode (I2V
-//! channel-concat conditioning), ported from the diffusers checkpoint
-//! (`Wan-AI/Wan2.2-T2V-A14B-Diffusers/vae`).
-//!
-//! Distinct from the 5B's z48 [`crate::vae`] `AutoencoderKLWan` on three structural axes (`vae/config.json`):
-//!  - **z16, base_dim 96** (`dim_mult [1,2,4,4]`) vs the z48 base 256.
-//!  - **non-residual** — no `DupUp3D`/`AvgDown3D` block-level shortcuts (the z48's `is_residual`).
-//!  - **no spatial patchify** — `conv_out` emits 3 channels directly (the z48 unpatchifies a 2×2 grid),
-//!    so the spatial scale is **8×** (3 up/down stages), not 16×.
-//!  - diffusers names the up-sampler `up_blocks.N.upsamplers.0.…` (plural) vs the z48's `upsampler.…`.
-//!
-//! It reuses the proven z48 building blocks (`ChanNorm`, `Conv2dW`, `Resnet`, `MidAttn`,
-//! `Upsampler`, `causal`) and the from-scratch [`CausalConv3d`](crate::conv3d) — only the encoder's
-//! stride-2 spatial/temporal downsamplers are new here. Decode **streams one latent frame at a time**
-//! (the sc-5176 fix, bit-equivalent to a single pass via the causal `feat_cache`); encode mirrors the
-//! diffusers **chunked** causal encode (frame 0 alone, then 4-frame chunks).
-//!
-//! **Dtype (sc-12818):** the decoder runs in the loaded weight dtype ([`WanVae16::dtype`]) — the A14B
-//! loads it **bf16**, ~halving the z16 decode's fixed VRAM floor (weights + the un-tileable f32
-//! activations) so the 1280×720/81f A14B decode fits a 24 GiB card; the 5B z48 path and the CPU tests
-//! stay f32. The channel-L2 `ChanNorm` and the `MidAttn` softmax reduce in f32 regardless (bf16's
-//! 8-bit mantissa is too coarse for those sums), applying the result back in the working dtype so the
-//! activation itself stays bf16 — the UMT5 RMS-norm idiom (sc-12778). candle's **CPU** backend has no
-//! bf16 matmul, so the bf16 decode is CUDA-only; CPU tests exercise the f32 reference forward.
-
-use std::sync::Mutex;
+//! MoE variants (`wan2_2_t2v_14b` / `wan2_2_i2v_14b`, `wan_vace`, `bernini`, `scail2`). Delegates
+//! the neural model and causal streaming runtime to the shared [`WanCausal3d`] codec while retaining
+//! the z16 free-aware VRAM budget planner and `BoundedDecode` tile-cap policy.
 
 use candle_gen::candle_core::{DType, Result, Tensor};
 use candle_gen::candle_nn::VarBuilder;
+use candle_gen::codecs::wan_causal3d::{
+    to_core_error as candle_error, WanCausal3d, WanCausal3dConfig,
+};
+use candle_gen::gen_core::latent_codec::{TilingLaw, WAN_VAE16_CAUSAL_TILING_LAW};
 use candle_gen::gen_core::runtime::CancelFlag;
 use candle_gen::gen_core::tiling::{
     SpatialTiling, TemporalOverlapPolicy, TileCandidates, TilingConfig, VaeTiling,
 };
-use candle_gen::vae_tiling;
-use candle_gen::Result as CResult;
+use candle_gen::gen_core::LatentSpace;
+use candle_gen::{vae_tiling, LatentCodec, LatentDecoder, Result as CResult};
 
-use crate::config::{Vae16Config, LATENTS16_MEAN, LATENTS16_STD};
-use crate::conv3d::{chunked_conv2d, CausalConv3d, Ctx};
-use crate::vae::{
-    candle_error, causal, norm_silu_conv, preflight_streaming_decode, run_streaming_chunks,
-    ChanNorm, Conv2dW, MidAttn, Resnet, Upsampler,
-};
-
-/// One z16 decoder up-stage: residual blocks then an optional spatial/temporal upsampler (no `Dup`
-/// residual — the z16 VAE is non-residual).
-struct UpBlock {
-    resnets: Vec<Resnet>,
-    upsampler: Option<Upsampler>,
-}
-
-impl UpBlock {
-    fn forward(&self, x: &Tensor, ctx: &Ctx) -> Result<Tensor> {
-        let mut h = x.clone();
-        for r in &self.resnets {
-            h = r.forward(&h, ctx)?;
-        }
-        if let Some(up) = &self.upsampler {
-            h = up.forward(&h, ctx)?;
-        }
-        Ok(h)
-    }
-
-    fn reset_cache(&self) {
-        for r in &self.resnets {
-            r.reset_cache();
-        }
-        if let Some(up) = &self.upsampler {
-            up.reset_cache();
-        }
-    }
-}
-
-/// Encoder spatial 2× downsample: `ZeroPad2d((0,1,0,1))` per frame + a stride-2 3×3 conv (the diffusers
-/// `WanResample` `resample.1`). Operates per-frame (no temporal cache).
-struct SpatialDown {
-    w: Tensor,
-    b: Tensor, // [1, O, 1, 1]
-}
-
-impl SpatialDown {
-    fn load(in_c: usize, out_c: usize, vb: VarBuilder) -> Result<Self> {
-        crate::quant::guard_dense(&vb)?;
-        Ok(Self {
-            w: vb.get((out_c, in_c, 3, 3), "weight")?.contiguous()?,
-            b: vb.get(out_c, "bias")?.reshape((1, out_c, 1, 1))?,
-        })
-    }
-
-    /// `x`: `[B,C,T,H,W]` → `[B,C,T,H/2,W/2]`.
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let (b, c, t, h, w) = x.dims5()?;
-        let merged = x
-            .permute((0, 2, 1, 3, 4))?
-            .reshape((b * t, c, h, w))?
-            .contiguous()?;
-        // ZeroPad2d((left,right,top,bottom)) = (0,1,0,1): pad right (W, dim 3) + bottom (H, dim 2).
-        let padded = merged.pad_with_zeros(2, 0, 1)?.pad_with_zeros(3, 0, 1)?;
-        // im2col-chunked (stride-2): a hi-res I2V conditioning frame's first spatial down (96-ch 3×3 at
-        // 720×1280 ⇒ ~199M-elem im2col) would otherwise hit candle's conv2d corruption band (sc-12773).
-        let y =
-            __model_proof_output!(chunked_conv2d(&padded, &self.w, 0, 2)?.broadcast_add(&self.b))?;
-        let (_, oc, oh, ow) = y.dims4()?;
-        y.reshape((b, t, oc, oh, ow))?
-            .permute((0, 2, 1, 3, 4))?
-            .contiguous()
-    }
-}
-
-/// Encoder temporal 2× downsample (`time_conv`, a causal stride-2 `(3,1,1)` conv). Chunked like the
-/// diffusers `WanResample` `downsample3d`: the **first chunk** stashes its last frame and passes
-/// through un-downsampled; later chunks prepend the stash as the single causal left-context frame
-/// (`causal = kt − st = 1`, fully covered by the cache → no zero-pad) and run the stride-2 conv.
-struct TemporalDown {
-    w: Tensor,                    // [O, I, 3, 1, 1]
-    b: Tensor,                    // [1, O, 1, 1, 1]
-    cache: Mutex<Option<Tensor>>, // previous chunk's last frame
-}
-
-impl TemporalDown {
-    fn load(in_c: usize, out_c: usize, vb: VarBuilder) -> Result<Self> {
-        crate::quant::guard_dense(&vb)?;
-        Ok(Self {
-            w: vb.get((out_c, in_c, 3, 1, 1), "weight")?.contiguous()?,
-            b: vb.get(out_c, "bias")?.reshape((1, out_c, 1, 1, 1))?,
-            cache: Mutex::new(None),
-        })
-    }
-
-    fn reset_cache(&self) {
-        // sc-9015 / F-031: recover from a poisoned lock (reset-on-miss streaming cache).
-        *candle_gen::lock_recover(&self.cache) = None;
-    }
-
-    fn forward(&self, x: &Tensor, ctx: &Ctx) -> Result<Tensor> {
-        let last = x.narrow(2, x.dim(2)? - 1, 1)?.contiguous()?;
-        if ctx.first_chunk {
-            // First chunk: passthrough (no temporal downsample), stash the last frame for next chunk.
-            // sc-9015 / F-031: recover from a poisoned lock (overwrite-on-miss streaming cache).
-            *candle_gen::lock_recover(&self.cache) = Some(last);
-            return Ok(x.clone());
-        }
-        // sc-9015 / F-031: recover from a poisoned lock; the `.expect` below is on the cached
-        // `Option`, not the lock (a warmed cache is a real precondition on the non-first chunk).
-        let prev = candle_gen::lock_recover(&self.cache)
-            .clone()
-            .expect("TemporalDown: non-first chunk needs a warmed cache");
-        let xcat = Tensor::cat(&[&prev, x], 2)?; // T+1 frames; cache supplies the 1 causal context frame
-        let out = self.strided_conv(&xcat)?;
-        *candle_gen::lock_recover(&self.cache) = Some(last);
-        Ok(out)
-    }
-
-    /// Stride-2, kernel-3 temporal conv over `[B,C,Tc,H,W]` (1×1 spatial) → `[B,O,(Tc-3)/2+1,H,W]`.
-    /// Three taps `out[o] = Σ_k W[:,:,k]·x[2o+k]`, each a per-frame 1×1 conv2d, summed.
-    fn strided_conv(&self, xcat: &Tensor) -> Result<Tensor> {
-        let (b, c, tc, h, w) = xcat.dims5()?;
-        let out_t = (tc - 3) / 2 + 1;
-        let dev = xcat.device();
-        let mut acc: Option<Tensor> = None;
-        for k in 0..3 {
-            let idx: Vec<u32> = (0..out_t).map(|o| (2 * o + k) as u32).collect();
-            let sel = Tensor::from_vec(idx, out_t, dev)?;
-            let frames = xcat.index_select(&sel, 2)?; // [B,C,out_t,H,W]
-            let merged = frames
-                .permute((0, 2, 1, 3, 4))?
-                .reshape((b * out_t, c, h, w))?
-                .contiguous()?;
-            let wk = self.w.narrow(2, k, 1)?.squeeze(2)?.contiguous()?; // [O,I,1,1]
-                                                                        // im2col-chunked for parity with the other VAE convs (1×1 ⇒ tiny im2col at these dims, so in
-                                                                        // practice a single un-chunked pass; keeps every z16 encoder conv uniformly safe, sc-12773).
-            let yk = chunked_conv2d(&merged, &wk, 0, 1)?;
-            acc = Some(match acc {
-                Some(a) => (a + yk)?,
-                None => yk,
-            });
-        }
-        let y = acc.expect("kernel 3 has >= 1 tap");
-        let (_, oc, oh, ow) = y.dims4()?;
-        y.reshape((b, out_t, oc, oh, ow))?
-            .permute((0, 2, 1, 3, 4))?
-            .contiguous()?
-            .broadcast_add(&self.b)
-    }
-}
-
-/// One encoder down-stage entry: a residual block or a spatial/temporal downsample.
-enum DownLayer {
-    Res(Resnet),
-    Down {
-        spatial: SpatialDown,
-        temporal: Option<TemporalDown>,
-    },
-}
-
-impl DownLayer {
-    fn forward(&self, x: &Tensor, ctx: &Ctx) -> Result<Tensor> {
-        match self {
-            DownLayer::Res(r) => r.forward(x, ctx),
-            DownLayer::Down { spatial, temporal } => {
-                let x = spatial.forward(x)?;
-                match temporal {
-                    Some(t) => t.forward(&x, ctx),
-                    None => Ok(x),
-                }
-            }
-        }
-    }
-
-    fn reset_cache(&self) {
-        match self {
-            DownLayer::Res(r) => r.reset_cache(),
-            DownLayer::Down { temporal, .. } => {
-                if let Some(t) = temporal {
-                    t.reset_cache();
-                }
-            }
-        }
-    }
-}
-
-/// The z16 encoder (`conv_in → flat down_blocks → mid → norm/SiLU/conv_out`) → `2·z` moments. Chunked
-/// causal: drive each chunk with [`Ctx::streaming`]; the convs carry their `feat_cache`.
-struct Encoder {
-    conv_in: CausalConv3d,
-    down_blocks: Vec<DownLayer>,
-    mid_resnet0: Resnet,
-    mid_attn: MidAttn,
-    mid_resnet1: Resnet,
-    norm_out: ChanNorm,
-    conv_out: CausalConv3d,
-}
-
-impl Encoder {
-    fn new(cfg: &Vae16Config, vb: VarBuilder) -> Result<Self> {
-        let b = cfg.base_dim;
-        // dim_mult [1,2,4,4] → stage dims [96,192,384,384]; downsample after stages 0,1,2.
-        let stage_dim = [b, b * 2, b * 4, b * 4];
-        let temporal_down = [false, true, true];
-
-        let conv_in = causal(3, b, (3, 3, 3), vb.pp("conv_in"))?;
-        let mut down_blocks = Vec::new();
-        let mut idx = 0usize;
-        for (s, &out_d) in stage_dim.iter().enumerate() {
-            let in_d = if s == 0 { b } else { stage_dim[s - 1] };
-            for j in 0..cfg.num_res_blocks {
-                let rin = if j == 0 { in_d } else { out_d };
-                down_blocks.push(DownLayer::Res(Resnet::new(
-                    rin,
-                    out_d,
-                    vb.pp("down_blocks").pp(idx),
-                )?));
-                idx += 1;
-            }
-            if s < 3 {
-                let db = vb.pp("down_blocks").pp(idx);
-                let spatial = SpatialDown::load(out_d, out_d, db.pp("resample").pp("1"))?;
-                let temporal = if temporal_down[s] {
-                    Some(TemporalDown::load(out_d, out_d, db.pp("time_conv"))?)
-                } else {
-                    None
-                };
-                down_blocks.push(DownLayer::Down { spatial, temporal });
-                idx += 1;
-            }
-        }
-
-        let mid = vb.pp("mid_block");
-        let mid_dim = b * 4;
-        Ok(Self {
-            conv_in,
-            down_blocks,
-            mid_resnet0: Resnet::new(mid_dim, mid_dim, mid.pp("resnets").pp("0"))?,
-            mid_attn: MidAttn::new(mid_dim, mid.pp("attentions").pp("0"))?,
-            mid_resnet1: Resnet::new(mid_dim, mid_dim, mid.pp("resnets").pp("1"))?,
-            norm_out: ChanNorm::new(mid_dim, vb.pp("norm_out"))?,
-            conv_out: causal(mid_dim, 2 * cfg.z_dim, (3, 3, 3), vb.pp("conv_out"))?,
-        })
-    }
-
-    fn forward(&self, x: &Tensor, ctx: &Ctx) -> Result<Tensor> {
-        let mut h = self.conv_in.forward(x, ctx)?;
-        for layer in &self.down_blocks {
-            h = layer.forward(&h, ctx)?;
-        }
-        h = self.mid_resnet0.forward(&h, ctx)?;
-        h = self.mid_attn.forward(&h)?;
-        h = self.mid_resnet1.forward(&h, ctx)?;
-        norm_silu_conv(&self.norm_out, &self.conv_out, &h, ctx)
-    }
-
-    fn reset_cache(&self) {
-        self.conv_in.reset_cache();
-        for layer in &self.down_blocks {
-            layer.reset_cache();
-        }
-        self.mid_resnet0.reset_cache();
-        self.mid_resnet1.reset_cache();
-        self.conv_out.reset_cache();
-    }
-}
+use crate::config::Vae16Config;
 
 /// Reject a conditioning-video temporal length the chunked causal encode cannot consume without
 /// dropping frames (F-126, sc-11220). The encode reads frame 0 alone then 4-frame chunks, i.e.
 /// exactly `1 + 4·k` frames; any other `t` leaves the trailing `(t - 1) % 4` frames unencoded.
+#[cfg_attr(not(test), allow(dead_code))]
 fn require_aligned_encode_frames(t: usize) -> Result<()> {
-    if t == 0 || !(t - 1).is_multiple_of(4) {
-        return Err(candle_gen::candle_core::Error::Msg(format!(
-            "WanVae16::encode: frame count must be 1 + 4·k (got {t}); the causal encode would \
-             silently drop the trailing {} frame(s)",
-            t.saturating_sub(1) % 4
-        )));
-    }
-    Ok(())
+    WanCausal3d::require_aligned_encode_frames(t)
 }
 
 /// The Wan 2.1 z16 VAE: a decoder (always) plus an optional encoder (I2V conditioning), with
-/// per-channel latent normalization.
+/// per-channel latent normalization, backed by [`WanCausal3d`].
 pub struct WanVae16 {
-    mean: Tensor, // [1,16,1,1,1]
-    std: Tensor,
-    post_quant_conv: CausalConv3d,
-    conv_in: CausalConv3d,
-    mid_resnet0: Resnet,
-    mid_attn: MidAttn,
-    mid_resnet1: Resnet,
-    up_blocks: Vec<UpBlock>,
-    norm_out: ChanNorm,
-    conv_out: CausalConv3d,
-    encoder: Option<(Encoder, CausalConv3d)>, // (encoder, quant_conv)
-    z_dim: usize,
-    /// The dtype the weights loaded at (the [`VarBuilder`] dtype), i.e. the dtype the decode runs in.
-    /// The A14B loads this **bf16** (sc-12818, ~halving the z16 decode's fixed VRAM floor); the 5B z48
-    /// path and the CPU tests load f32. [`Self::unnormalize`] casts the (f32-computed) unnormalized
-    /// latent to this so the decoder convs see a matching-dtype activation.
-    dtype: DType,
+    codec: WanCausal3d,
 }
 
 impl WanVae16 {
-    /// Geometry owned by the concrete causal z16 decoder.
-    ///
-    /// This deliberately differs from MLX's non-causal z16 temporal geometry while retaining the
-    /// same 96-channel full-resolution write bound.
-    pub const VAE_TILING: VaeTiling = VaeTiling {
-        spatial_scale: 8,
-        temporal_scale: 4,
-        causal_temporal: true,
-        full_res_channels: 96,
+    /// Geometry owned by the concrete causal z16 decoder (`WAN_VAE16_CAUSAL_TILING_LAW`).
+    pub const VAE_TILING: VaeTiling = match WAN_VAE16_CAUSAL_TILING_LAW.to_vae_tiling() {
+        Some(tiling) => tiling,
+        None => panic!("WAN_VAE16_CAUSAL_TILING_LAW must define VaeTiling"),
     };
 
     /// Build a **decode-only** z16 VAE from a diffusers `vae/` snapshot (T2V — no I2V conditioning).
@@ -359,97 +50,29 @@ impl WanVae16 {
     }
 
     fn build(cfg: &Vae16Config, vb: VarBuilder, with_encoder: bool) -> Result<Self> {
-        let device = vb.device();
-        let dtype = vb.dtype();
-        let z = cfg.z_dim;
-        let mean = Tensor::from_vec(LATENTS16_MEAN.to_vec(), (1, z, 1, 1, 1), device)?;
-        let std = Tensor::from_vec(LATENTS16_STD.to_vec(), (1, z, 1, 1, 1), device)?;
-        let post_quant_conv = causal(z, z, (1, 1, 1), vb.pp("post_quant_conv"))?;
-
-        let dec = vb.pp("decoder");
-        let b = cfg.base_dim;
-        // Per-up-block resnet output dims base·[4,4,2,1]; the spatial resample halves channels into the
-        // next block's input. temperal_upsample = reversed([false,true,true]) = [true,true,false].
-        let resnet_out = [b * 4, b * 4, b * 2, b];
-        let has_up = [true, true, true, false];
-        let temporal = [true, true, false, false];
-        let conv_in = causal(z, resnet_out[0], (3, 3, 3), dec.pp("conv_in"))?;
-
-        let mid = dec.pp("mid_block");
-        let mid_dim = b * 4;
-        let mid_resnet0 = Resnet::new(mid_dim, mid_dim, mid.pp("resnets").pp("0"))?;
-        let mid_attn = MidAttn::new(mid_dim, mid.pp("attentions").pp("0"))?;
-        let mid_resnet1 = Resnet::new(mid_dim, mid_dim, mid.pp("resnets").pp("1"))?;
-
-        let mut up_blocks = Vec::with_capacity(4);
-        let mut block_in = resnet_out[0]; // conv_in output feeds up_block 0
-        for i in 0..4 {
-            let out_c = resnet_out[i];
-            let ub = dec.pp("up_blocks").pp(i);
-            let mut resnets = Vec::with_capacity(cfg.num_res_blocks + 1);
-            let mut cur = block_in;
-            for j in 0..(cfg.num_res_blocks + 1) {
-                resnets.push(Resnet::new(cur, out_c, ub.pp("resnets").pp(j))?);
-                cur = out_c;
-            }
-            let upsampler = if has_up[i] {
-                let us = ub.pp("upsamplers").pp("0");
-                let resample = Conv2dW::load(out_c, out_c / 2, 3, 1, us.pp("resample").pp("1"))?;
-                Some(if temporal[i] {
-                    Upsampler::Temporal {
-                        time_conv: causal(out_c, out_c * 2, (3, 1, 1), us.pp("time_conv"))?,
-                        resample,
-                    }
-                } else {
-                    Upsampler::Spatial { resample }
-                })
-            } else {
-                None
-            };
-            up_blocks.push(UpBlock { resnets, upsampler });
-            block_in = out_c / 2; // the resample halves channels into the next block
-        }
-
-        let norm_out = ChanNorm::new(b, dec.pp("norm_out"))?;
-        let conv_out = causal(b, cfg.out_channels, (3, 3, 3), dec.pp("conv_out"))?;
-
-        let encoder = if with_encoder {
-            Some((
-                Encoder::new(cfg, vb.pp("encoder"))?,
-                causal(2 * z, 2 * z, (1, 1, 1), vb.pp("quant_conv"))?,
-            ))
-        } else {
-            None
-        };
-
+        let codec_cfg = WanCausal3dConfig::wan21(with_encoder).with_wan21_dims(
+            cfg.z_dim,
+            cfg.base_dim,
+            cfg.num_res_blocks,
+            cfg.out_channels,
+        );
         Ok(Self {
-            mean,
-            std,
-            post_quant_conv,
-            conv_in,
-            mid_resnet0,
-            mid_attn,
-            mid_resnet1,
-            up_blocks,
-            norm_out,
-            conv_out,
-            encoder,
-            z_dim: z,
-            dtype,
+            codec: WanCausal3d::from_vb(codec_cfg, vb).map_err(candle_error)?,
         })
     }
 
-    /// The dtype the VAE weights loaded at (and the decode runs in) — **bf16** for the A14B (sc-12818),
-    /// f32 for the CPU/test path. Exposed so a CUDA parity harness can assert the weights really loaded
-    /// bf16 (the VRAM-floor win) before comparing the bf16 vs f32 decode.
-    pub fn dtype(&self) -> DType {
-        self.dtype
+    /// Access the underlying shared [`WanCausal3d`] codec.
+    pub fn codec(&self) -> &WanCausal3d {
+        &self.codec
     }
 
-    /// Decode latents `[B,16,T,H,W]` → RGB frames `[B,3, 1+(T-1)·4, 8H, 8W]` in `[-1,1]`. **Streams one
-    /// latent frame at a time** (sc-5176), carrying the causal `feat_cache` while bounding peak memory
-    /// to ~one frame's activations — the 14B's heavier clips would otherwise OOM the
-    /// VAE-decode stage exactly as the 5B did.
+    /// The dtype the VAE weights loaded at (and the decode runs in) — **bf16** for the A14B (sc-12818),
+    /// f32 for the CPU/test path.
+    pub fn dtype(&self) -> DType {
+        self.codec.dtype()
+    }
+
+    /// Decode latents `[B,16,T,H,W]` → RGB frames `[B,3, 1+(T-1)·4, 8H, 8W]` in `[-1,1]`.
     pub fn decode(&self, z: &Tensor) -> Result<Tensor> {
         self.decode_with_cancel(z, &CancelFlag::default())
             .map_err(candle_error)
@@ -457,48 +80,10 @@ impl WanVae16 {
 
     /// Cancellable streaming decode. The flag is checked before every latent-frame decoder pass.
     pub fn decode_with_cancel(&self, z: &Tensor, cancel: &CancelFlag) -> CResult<Tensor> {
-        preflight_streaming_decode(cancel, || self.reset_caches())?;
-        let z = self.unnormalize(z)?;
-        let t_lat = z.dim(2)?;
-        candle_gen::execution::runtime(z.device(), z.dtype());
-        candle_gen::execution::policy(
-            "wan_z16_causal_decode",
-            serde_json::json!({"latent_frames": t_lat, "chunk_latent_frames": 1, "spatial_shape": [z.dim(3)?, z.dim(4)?]}),
-        );
-        // Collect the per-frame decoded chunks and `cat` once (sc-9037): cat-ing onto a growing
-        // accumulator each iteration re-copies every prior frame → O(T²) copy traffic and briefly
-        // holds old+new. A single `Tensor::cat` at the end is O(T) and equivalent (same frames, same
-        // order along the temporal axis).
-        let chunks = run_streaming_chunks(
-            t_lat,
-            cancel,
-            |i| {
-                let zi = z.narrow(2, i, 1)?.contiguous()?;
-                Ok(self.decode_inner(&zi, &Ctx::streaming(i == 0))?)
-            },
-            || self.reset_caches(),
-        )?;
-        assert!(!chunks.is_empty(), "decode needs >= 1 latent frame");
-        Ok(Tensor::cat(&chunks, 2)?.clamp(-1f32, 1f32)?)
+        self.codec.decode_video_with_cancel(z, cancel)
     }
 
-    /// Decode with **spatial tiling** for the memory-bounded A14B decode (sc-12758) — the z16 twin of the
-    /// z48 [`WanVae::decode_tiled`](crate::vae::WanVae::decode_tiled).
-    ///
-    /// Like the z48 path, [`decode`](Self::decode) already **streams one latent frame at a time**, so the
-    /// temporal axis is memory-bounded (peak ≈ one frame's decode). The only remaining spike is a single
-    /// **high-resolution frame** through the z16 decoder — GPU-measured at 42 GB for a 1280×720/81f A14B
-    /// T2V decode (sc-12771), the sole thing keeping the 14B off a 24 GB card. Spatial tiling caps that.
-    ///
-    /// Shares the pure [`gen_core::tiling`](candle_gen::gen_core::tiling) geometry + the seam-free
-    /// blend/stitch DRIVER ([`vae_tiling::decode_tiled`]) with the z48/LTX halves, but with the **z16**
-    /// geometry ([`Self::VAE_TILING`]: ×8 spatial — not the z48's ×16 — ×4 **causal** temporal): each
-    /// spatial tile is decoded via the per-frame streaming `decode`, then trapezoidally blended into
-    /// the full video.
-    /// Because the z16 `MidAttn` is **global per-frame spatial attention**, a tile attends only within
-    /// itself, so this is an *approximation* softened by the overlapping blend (seam-free ≈ PSNR ~35 dB,
-    /// not bit-exact) — exactly the z48 tradeoff. Falls back to a single streaming `decode` when `cfg`
-    /// does not fire for these dims. `cfg` is expected to carry **spatial** tiling only.
+    /// Decode with **spatial tiling** for the memory-bounded A14B decode (sc-12758).
     pub fn decode_tiled(&self, z: &Tensor, cfg: &TilingConfig) -> Result<Tensor> {
         self.decode_tiled_with_cancel(z, cfg, &CancelFlag::default())
             .map_err(candle_error)
@@ -510,33 +95,10 @@ impl WanVae16 {
         cfg: &TilingConfig,
         cancel: &CancelFlag,
     ) -> CResult<Tensor> {
-        // The tile/narrow/blend/slice-accumulate/normalize DRIVER is the shared
-        // `candle_gen::vae_tiling::decode_tiled`; what stays z16-specific is `Self::VAE_TILING` and the
-        // per-frame-streaming `decode` closure. With a spatial-only `cfg`, `plan.t` is a single full-
-        // extent temporal tile, so each `decode` call streams the whole clip (temporal bound kept).
-        //
-        // Each tile is decoded in the VAE's working dtype (bf16 on the A14B, sc-12818 — where the
-        // per-tile im2col/conv activations, the decode's dominant transient, get the VRAM win), then
-        // upcast to f32 so the shared seam-blend accumulates against its f32 trapezoidal mask (the
-        // accumulator is small vs. the per-tile activations, so f32 there costs little and keeps the
-        // stitch precise). A no-op cast on the f32 path.
-        vae_tiling::decode_tiled(Self::VAE_TILING, "wan z16 vae", z, cfg, |tile| {
-            Ok(self
-                .decode_with_cancel(tile, cancel)?
-                .to_dtype(DType::F32)?)
-        })
+        self.codec.decode_video_tiled_with_cancel(z, cfg, cancel)
     }
 
-    /// **Free-aware budgeted** decode (sc-12758): derive the decoded output dims from the z16 latent
-    /// geometry (×8 spatial, ×4 **causal** temporal ⇒ `out_f = 1 + (T_lat−1)·4`), pick a budgeted
-    /// **spatial** tiling via [`auto_tiling_budgeted_wan_z16`] (which budgets against **FREE** VRAM, the
-    /// sc-12734 resolver, and additionally forces tiling below the candle conv2d im2col-safe cap
-    /// `WAN_Z16_VAE_IM2COL_SAFE_PX`), and run [`decode_tiled`](Self::decode_tiled) — or the streaming
-    /// [`decode`](Self::decode) only when a single high-res frame both fits the budget **and** stays
-    /// under the im2col cap (so a hi-res / low-frame-count decode on a large-VRAM card still tiles rather
-    /// than silently corrupting). An over-budget decode returns a **catchable** error here instead of
-    /// OOM-ing the worker. The z16 analogue of the z48
-    /// [`WanVae::decode_budgeted`](crate::vae::WanVae::decode_budgeted).
+    /// **Free-aware budgeted** decode (sc-12758).
     pub fn decode_budgeted(&self, z: &Tensor) -> Result<Tensor> {
         self.decode_budgeted_with_cancel(z, &CancelFlag::default())
             .map_err(candle_error)
@@ -547,18 +109,6 @@ impl WanVae16 {
     }
 
     /// Budgeted z16 decode intersected with a provider-selected maximum spatial tile edge.
-    ///
-    /// `max_tile_edge` is the request-scoped rung-2 seam used by Bernini still generation. It does
-    /// not replace the live free-VRAM plan: it can only keep or shrink that plan. This makes the
-    /// selected cap load-bearing at the final decode without weakening the existing budget and
-    /// im2col guards.
-    ///
-    /// A selected cap **always** routes through [`decode_tiled_with_cancel`](Self::decode_tiled_with_cancel),
-    /// including when the output already fits inside one tile. Engaging only above the cap made
-    /// BoundedDecode a no-op at exactly the fitting geometries it is admitted for — a 512×512 output
-    /// at `decode_tile_edge = 512` ran the untiled path while the rung reported itself engaged, so
-    /// the observed peak belonged to a policy the request never selected. This matches the LTX
-    /// precedent in `candle-gen-ltx`'s `decode_budgeted_with_spatial_cap`.
     pub fn decode_budgeted_with_cancel_and_tile_cap(
         &self,
         z: &Tensor,
@@ -566,8 +116,8 @@ impl WanVae16 {
         max_tile_edge: Option<u32>,
     ) -> CResult<Tensor> {
         let (_b, _c, f, h, w) = z.dims5()?;
-        let out_f = 1 + (f as i32 - 1) * Self::VAE_TILING.temporal_scale; // causal ×4
-        let out_h = h as i32 * Self::VAE_TILING.spatial_scale; // ×8
+        let out_f = 1 + (f as i32 - 1) * Self::VAE_TILING.temporal_scale;
+        let out_h = h as i32 * Self::VAE_TILING.spatial_scale;
         let out_w = w as i32 * Self::VAE_TILING.spatial_scale;
         let plan = wan_z16_decode_plan(out_h, out_w, out_f, max_tile_edge)?;
         candle_gen::execution::policy(
@@ -580,85 +130,66 @@ impl WanVae16 {
         }
     }
 
-    fn decode_inner(&self, z: &Tensor, ctx: &Ctx) -> Result<Tensor> {
-        let mut h = self.post_quant_conv.forward(z, ctx)?;
-        h = self.conv_in.forward(&h, ctx)?;
-        h = self.mid_resnet0.forward(&h, ctx)?;
-        h = self.mid_attn.forward(&h)?;
-        h = self.mid_resnet1.forward(&h, ctx)?;
-        for ub in &self.up_blocks {
-            h = ub.forward(&h, ctx)?;
-        }
-        // [B,3,T',8H,8W] — no unpatchify (z16 has no spatial patchify)
-        norm_silu_conv(&self.norm_out, &self.conv_out, &h, ctx)
-    }
-
-    /// Encode a conditioning video `[B,3,T,H,W]` (`T = 1 + 4·k`, values in `[-1,1]`) → normalized latent
-    /// `[B,16,T_lat,H/8,W/8]`. Mirrors the diffusers **chunked** causal encode (frame 0 alone, then
-    /// 4-frame chunks; the convs carry their `feat_cache`), then `quant_conv` → take the posterior mean →
-    /// `(μ − mean)/std`. Requires encoder weights ([`Self::new_with_encoder`]).
+    /// Encode a conditioning video `[B,3,T,H,W]` (`T = 1 + 4·k`, values in `[-1,1]`) → normalized
+    /// latent `[B,16,T_lat,H/8,W/8]`.
     pub fn encode(&self, video: &Tensor) -> Result<Tensor> {
-        let (encoder, quant_conv) = self.encoder.as_ref().ok_or_else(|| {
-            candle_gen::candle_core::Error::Msg("WanVae16: encode needs encoder weights".into())
-        })?;
-        let t = video.dim(2)?;
-        // The chunked causal encode consumes exactly `1 + 4·(num_chunks-1)` frames (frame 0 alone,
-        // then 4-frame chunks). For `t % 4 != 1` the trailing `(t - 1) % 4` frames would silently
-        // vanish from the latent. All in-repo callers pre-align, but this method (and `Scail2Job`)
-        // is `pub`, so reject the unaligned length with a typed error rather than dropping frames.
-        require_aligned_encode_frames(t)?;
-        // sc-12894: the encoder convs run in the VAE's working dtype (bf16 on the A14B since sc-12818);
-        // the I2V conditioning video arrives f32, so cast it to match — the encode-side mirror of
-        // [`unnormalize`]'s decode cast. A no-op on the f32 5B/test path; without it the bf16 encoder's
-        // first conv2d hits a `dtype mismatch, lhs: F32, rhs: BF16` and every I2V render crashes.
-        let video = video.to_dtype(self.dtype)?;
-        let num_chunks = 1 + (t - 1) / 4;
-        encoder.reset_cache();
-        // Collect the per-chunk encoded features and `cat` once (sc-9037): cat-ing onto a growing
-        // accumulator each iteration re-copies every prior chunk → O(T²) copy traffic. A single
-        // `Tensor::cat` at the end is O(T) and equivalent (same chunks, same temporal order).
-        let mut chunks: Vec<Tensor> = Vec::with_capacity(num_chunks);
-        for i in 0..num_chunks {
-            let chunk = if i == 0 {
-                video.narrow(2, 0, 1)?
-            } else {
-                video.narrow(2, 1 + 4 * (i - 1), 4)?
-            }
-            .contiguous()?;
-            chunks.push(encoder.forward(&chunk, &Ctx::streaming(i == 0))?);
-        }
-        encoder.reset_cache();
-        assert!(!chunks.is_empty(), "encode needs >= 1 frame");
-        let out = Tensor::cat(&chunks, 2)?;
-        // quant_conv (1×1×1) over the full moments, take the mean (first z channels), normalize. The
-        // moments run in the VAE dtype (bf16 on the A14B, sc-12818); upcast to f32 for the per-channel
-        // normalize (`mean`/`std` are f32) so the returned conditioning latent stays f32 exactly as
-        // before — a no-op cast on the f32 path.
-        let moments = quant_conv.forward(&out, &Ctx::single_pass())?;
-        let mu = moments.narrow(1, 0, self.z_dim)?.to_dtype(DType::F32)?;
-        mu.broadcast_sub(&self.mean)?.broadcast_div(&self.std)
+        self.codec.encode_video(video).map_err(candle_error)
+    }
+}
+
+impl AsRef<WanCausal3d> for WanVae16 {
+    fn as_ref(&self) -> &WanCausal3d {
+        &self.codec
+    }
+}
+
+impl LatentCodec for WanVae16 {
+    fn latent_space(&self) -> Option<&LatentSpace> {
+        self.codec.latent_space()
     }
 
-    /// `z_pixel = z·std + mean` (the inverse of the encoder's per-channel normalize). The affine is
-    /// computed in **f32** (`mean`/`std` are f32) for precision, then cast to the VAE's working
-    /// [`dtype`](Self::dtype) so the decoder convs get a matching-dtype activation — bf16 for the A14B
-    /// (sc-12818), a no-op f32 clone for the 5B/test path.
-    fn unnormalize(&self, z: &Tensor) -> Result<Tensor> {
-        z.to_dtype(DType::F32)?
-            .broadcast_mul(&self.std)?
-            .broadcast_add(&self.mean)?
-            .to_dtype(self.dtype)
+    fn tiling_law(&self) -> &TilingLaw {
+        self.codec.tiling_law()
     }
 
-    fn reset_caches(&self) {
-        self.post_quant_conv.reset_cache();
-        self.conv_in.reset_cache();
-        self.mid_resnet0.reset_cache();
-        self.mid_resnet1.reset_cache();
-        for ub in &self.up_blocks {
-            ub.reset_cache();
-        }
-        self.conv_out.reset_cache();
+    fn supports_encode(&self) -> bool {
+        self.codec.supports_encode()
+    }
+
+    fn decode(&self, latents: &Tensor) -> CResult<Tensor> {
+        LatentCodec::decode(&self.codec, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> CResult<Tensor> {
+        LatentCodec::decode_tiled(&self.codec, latents, tiling, cancel)
+    }
+
+    fn encode(&self, image: &Tensor) -> CResult<Tensor> {
+        LatentCodec::encode(&self.codec, image)
+    }
+}
+
+impl LatentDecoder for WanVae16 {
+    fn input_latent_space(&self) -> Option<&LatentSpace> {
+        self.latent_space()
+    }
+
+    fn decode(&self, latents: &Tensor) -> CResult<Tensor> {
+        LatentCodec::decode(self, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> CResult<Tensor> {
+        LatentCodec::decode_tiled(self, latents, tiling, cancel)
     }
 }
 
@@ -1372,7 +903,7 @@ mod fused_norm_silu_pad_gate {
     //! ```
     use super::WanVae16;
     use crate::config::Vae16Config;
-    use crate::conv3d::MUTATE_PAD_SIDE;
+    use crate::conv3d::set_mutate_pad_side_for_test;
     use candle_gen::candle_core::{DType, Device, Result, Tensor};
     use candle_gen::candle_nn::VarBuilder;
     use candle_gen::cuda_mempool::MemPool;
@@ -1482,9 +1013,9 @@ mod fused_norm_silu_pad_gate {
             }
             let mutated = {
                 let _kernel = VAE_NORM_SILU_PAD_PATH.guard(Some(true));
-                MUTATE_PAD_SIDE.with(|m| m.set(true));
+                set_mutate_pad_side_for_test(true);
                 let run = decode(&vae, &z, &dev, &pool);
-                MUTATE_PAD_SIDE.with(|m| m.set(false));
+                set_mutate_pad_side_for_test(false);
                 run?
             };
             assert_eq!(fused.video.dims(), &[1, 3, 17, 480, 832]);

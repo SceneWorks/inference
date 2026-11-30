@@ -187,7 +187,7 @@ pub use caption::{
     CaptionCapabilities, CaptionFinishReason, CaptionOptions, CaptionOutput, CaptionRequest,
     CaptionSampling, Captioner, CaptionerDescriptor,
 };
-pub use codecs::{AutoencoderKl2d, Kl2dConfig, LatentCodec};
+pub use codecs::{AutoencoderKl2d, Kl2dConfig, LatentCodec, WanCausal3d, WanCausal3dConfig};
 pub use control::{
     require_base_dir, require_base_snapshot, require_component_file, require_control,
     AcceptedControlKinds, ControlBranch,

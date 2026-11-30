@@ -144,9 +144,11 @@ pub use conv::{
     budgeted_conv2d, conv2d_budgeted, conv2d_row_plan, BudgetedConv2d, CONV_IM2COL_BUDGET,
 };
 
-// Shared backend latent codec contract & parametric KL-2D implementation (ENG-10 / COMP-2).
+// Shared backend latent codec contract & parametric implementations (ENG-10 / COMP-2).
 pub mod codecs;
-pub use codecs::{AutoencoderKl2d, Kl2dConfig, LatentCodec};
+pub use codecs::{
+    AutoencoderKl2d, Kl2dConfig, LatentCodec, WanCausal3d, WanCausal3dConfig, WanCausal3dVariant,
+};
 
 // Shared Qwen3-VL text-encoder grounding helpers (sc-11205 / F-118): the MRoPE / vision-splice
 // machinery (`Rotary` 1-D RoPE table, GQA `repeat_kv`, `<|image_pad|>` `image_blocks`, the vision-embed

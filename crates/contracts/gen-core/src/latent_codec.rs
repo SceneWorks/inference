@@ -558,6 +558,92 @@ pub const FLUX3_BATCHNORM_NORMALIZATION: LatentNormalization =
         identity: "flux3-batchnorm-v1",
     };
 
+impl TemporalTilingLaw {
+    /// Non-causal 3D video temporal law (`T -> temporal_scale * T`), used by MLX Wan z16 / SCAIL-2 / Krea-Realtime.
+    pub const fn non_causal(
+        temporal_scale: u16,
+        min_latent_frames: u16,
+        min_latent_overlap: u16,
+        quality_class: TilingQualityClass,
+    ) -> Self {
+        Self {
+            supported: true,
+            temporal_scale,
+            causal: false,
+            min_latent_frames,
+            min_latent_overlap,
+            quality_class,
+        }
+    }
+}
+
+impl TilingLaw {
+    /// Spatial-overlap causal/non-causal Wan-family 3D codec law (`LocalTileOverlapBlend`).
+    pub const fn wan_overlap(
+        codec_family: &'static str,
+        spatial_scale: u16,
+        temporal: TemporalTilingLaw,
+        full_res_channels: u32,
+    ) -> Self {
+        Self::causal_3d(
+            codec_family,
+            SpatialTilingLaw {
+                supported: true,
+                spatial_scale,
+                min_tile_px: spatial_scale,
+                max_tile_px: 4096,
+                tile_step_px: spatial_scale,
+                halo_px: 0,
+                overlap_px: spatial_scale,
+                requires_global_group_norm: false,
+                quality_class: TilingQualityClass::LocalTileOverlapBlend,
+            },
+            temporal,
+            full_res_channels,
+        )
+    }
+}
+
+/// Canonical tiling law for MLX Wan 2.1 z16 VAEs (`wan`, `bernini` — 8× spatial, non-causal 4× temporal, Candidate overlap).
+pub const WAN_VAE16_TILING_LAW: TilingLaw = TilingLaw::wan_overlap(
+    "wan_vae16",
+    8,
+    TemporalTilingLaw::non_causal(4, 8, 2, TilingQualityClass::LocalTileOverlapBlend),
+    96,
+);
+
+/// Canonical tiling law for Candle Wan 2.1 z16 VAEs (`wan`, `bernini`, `scail2` — 8× spatial, causal 4× temporal).
+pub const WAN_VAE16_CAUSAL_TILING_LAW: TilingLaw = TilingLaw::wan_overlap(
+    "wan_vae16_causal",
+    8,
+    TemporalTilingLaw::causal(4, 8, 2, TilingQualityClass::LocalTileOverlapBlend),
+    96,
+);
+
+/// Canonical tiling law for MLX SCAIL-2 and Krea-Realtime Wan 2.1 z16 VAEs (8× spatial, non-causal 4× temporal, HalfTile min overlap 4).
+pub const SCAIL2_TILING_LAW: TilingLaw = TilingLaw::wan_overlap(
+    "scail2_wan_vae16",
+    8,
+    TemporalTilingLaw::non_causal(4, 8, 4, TilingQualityClass::LocalTileOverlapBlend),
+    96,
+);
+
+/// Canonical tiling law for Wan 2.2 z48 `vae22` VAEs (16× spatial via 2×2 patchify, causal 4× temporal).
+pub const WAN_VAE22_TILING_LAW: TilingLaw = TilingLaw::wan_overlap(
+    "wan_vae22",
+    16,
+    TemporalTilingLaw::causal(4, 8, 2, TilingQualityClass::LocalTileOverlapBlend),
+    64,
+);
+
+/// Canonical tiling law for Qwen-Image / Krea / Anima single-frame Wan 2.1 z16 VAEs (8× spatial, non-temporal).
+pub const QWEN_IMAGE_TILING_LAW: TilingLaw =
+    TilingLaw::wan_overlap("qwen_image_vae", 8, TemporalTilingLaw::none(), 96);
+
+/// Canonical tiling law for Qwen-Image 2.1 RGBA z64 VAEs (16× spatial, 5 stages `dim_mult`, non-temporal).
+pub const QWEN_IMAGE_2_1_TILING_LAW: TilingLaw =
+    TilingLaw::wan_overlap("qwen_image_2_1_vae", 16, TemporalTilingLaw::none(), 144);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -757,5 +843,118 @@ mod tests {
         assert!(KL2D_SDXL_TILING_LAW
             .plan_encode(1, 1, 250, 256, Some(&cfg))
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod wan_qwen_tests {
+    use super::*;
+
+    #[test]
+    fn wan_and_qwen_tiling_laws_match_vae_tiling_and_quality_bounds() {
+        assert_eq!(WAN_VAE16_TILING_LAW.to_vae_tiling(), Some(VaeTiling::WAN));
+        assert_eq!(SCAIL2_TILING_LAW.to_vae_tiling(), Some(VaeTiling::WAN));
+        assert_eq!(WAN_VAE16_TILING_LAW.temporal.min_latent_overlap, 2);
+        assert_eq!(SCAIL2_TILING_LAW.temporal.min_latent_overlap, 4);
+        assert_eq!(
+            WAN_VAE16_CAUSAL_TILING_LAW.to_vae_tiling(),
+            Some(VaeTiling {
+                spatial_scale: 8,
+                temporal_scale: 4,
+                causal_temporal: true,
+                full_res_channels: 96,
+            })
+        );
+        assert_eq!(WAN_VAE22_TILING_LAW.to_vae_tiling(), Some(VaeTiling::WAN22));
+        assert_eq!(
+            QWEN_IMAGE_TILING_LAW.to_vae_tiling(),
+            Some(VaeTiling::QWEN_IMAGE)
+        );
+        assert_eq!(
+            QWEN_IMAGE_2_1_TILING_LAW.to_vae_tiling(),
+            Some(VaeTiling::QWEN_IMAGE_2_1)
+        );
+
+        for law in [
+            WAN_VAE16_TILING_LAW,
+            WAN_VAE16_CAUSAL_TILING_LAW,
+            SCAIL2_TILING_LAW,
+            WAN_VAE22_TILING_LAW,
+            QWEN_IMAGE_TILING_LAW,
+            QWEN_IMAGE_2_1_TILING_LAW,
+        ] {
+            assert!(law.supports_decode_quality_bound());
+            assert!(law
+                .check_quality_bound(TilingQualityClass::LocalTileOverlapBlend, 512, 64)
+                .is_ok());
+            assert!(law
+                .check_quality_bound(TilingQualityClass::LocalTileOverlapBlend, 512, 0)
+                .is_err());
+            assert!(law
+                .check_quality_bound(TilingQualityClass::ExactGlobalNormHalo, 512, 64)
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn wan_and_qwen_decode_plans_honor_causal_and_single_frame_frame_counts() {
+        let dense_non_causal = WAN_VAE16_TILING_LAW
+            .plan_decode(1, 5, 16, 16, None, false)
+            .unwrap();
+        assert_eq!(dense_non_causal.output_frames, 20);
+        assert_eq!(
+            (
+                dense_non_causal.output_height,
+                dense_non_causal.output_width
+            ),
+            (128, 128)
+        );
+
+        let dense_causal_16 = WAN_VAE16_CAUSAL_TILING_LAW
+            .plan_decode(1, 5, 16, 16, None, false)
+            .unwrap();
+        assert_eq!(dense_causal_16.output_frames, 17);
+
+        let dense_22 = WAN_VAE22_TILING_LAW
+            .plan_decode(1, 5, 8, 8, None, false)
+            .unwrap();
+        assert_eq!(dense_22.output_frames, 17);
+        assert_eq!((dense_22.output_height, dense_22.output_width), (128, 128));
+
+        let qwen = QWEN_IMAGE_TILING_LAW
+            .plan_decode(
+                1,
+                1,
+                64,
+                64,
+                Some(&TilingConfig::spatial_only(256, 64)),
+                false,
+            )
+            .unwrap();
+        assert!(qwen.tiled);
+        assert_eq!(
+            (qwen.output_frames, qwen.output_height, qwen.output_width),
+            (1, 512, 512)
+        );
+
+        let qwen21 = QWEN_IMAGE_2_1_TILING_LAW
+            .plan_decode(
+                1,
+                1,
+                64,
+                64,
+                Some(&TilingConfig::spatial_only(512, 64)),
+                false,
+            )
+            .unwrap();
+        assert!(qwen21.tiled);
+        assert_eq!(
+            (
+                qwen21.output_frames,
+                qwen21.output_height,
+                qwen21.output_width
+            ),
+            (1, 1024, 1024)
+        );
     }
 }

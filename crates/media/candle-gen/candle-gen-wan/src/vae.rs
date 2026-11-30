@@ -1,790 +1,27 @@
-//! The **`AutoencoderKLWan`** (z48, `is_residual`) encoder/decoder — a port of diffusers
-//! `autoencoder_kl_wan.py`. Causal-Conv3d temporal VAE: latent `[B,48,T,H,W]` →
-//! `[B,3, 1+(T-1)·4, 16H, 16W]` in `[-1,1]`; the optional encoder supplies the inverse used by
-//! TI2V-5B Reference and keyframe conditioning.
-//!
-//! diffusers streams the decode frame-by-frame with a `feat_cache` (the causal temporal cache);
-//! that is mathematically identical to a single pass over all `T` frames with the causal
-//! left-padding ([`crate::conv3d`]) — except the temporal **upsampling**, where the first latent
-//! frame is passed through un-doubled and the rest are doubled via the `time_conv` channel
-//! interleave (the `first_chunk` rule). We reproduce that here in one pass.
-//!
-//! `WanRMS_norm` is a **channel-L2 normalization** over the channel axis (`x / max(‖x‖₂, 1e-12) ·
-//! √C · γ`), NOT GroupNorm; weights ship as `.gamma`.
+//! The **`AutoencoderKLWan`** (z48, `is_residual`) encoder/decoder — delegated to the shared
+//! [`WanCausal3d`] Candle codec (`WanCausal3dVariant::Wan22`), retaining the z48 free-aware VRAM
+//! budget planner and `BoundedDecode` tile-cap policy.
 
-use candle_gen::candle_core::{DType, Result, Tensor};
-use candle_gen::candle_nn::ops::softmax_last_dim;
+use candle_gen::candle_core::{Result, Tensor};
 use candle_gen::candle_nn::VarBuilder;
+use candle_gen::codecs::wan_causal3d::blocks::to_core_error as candle_error;
+#[cfg(test)]
+use candle_gen::codecs::wan_causal3d::blocks::{preflight_streaming_decode, run_streaming_chunks};
+use candle_gen::codecs::wan_causal3d::{WanCausal3d, WanCausal3dConfig};
+use candle_gen::gen_core::latent_codec::TilingLaw;
 use candle_gen::gen_core::runtime::CancelFlag;
 use candle_gen::gen_core::tiling::{
     TemporalOverlapPolicy, TileCandidates, TilingConfig, VaeTiling,
 };
-use candle_gen::vae_tiling;
-use candle_gen::{CandleError, Result as CResult};
-use std::sync::Mutex;
+use candle_gen::gen_core::LatentSpace;
+#[cfg(test)]
+use candle_gen::CandleError;
+use candle_gen::{vae_tiling, LatentCodec, LatentDecoder, Result as CResult};
 
-use crate::config::{VaeConfig, LATENTS_MEAN, LATENTS_STD};
-use crate::conv3d::{chunked_conv2d, CausalConv3d, Ctx};
-use candle_gen::vae_norm_silu_pad::{VaeNorm, VAE_NORM_SILU_PAD_PATH};
-
-const NORM_EPS: f64 = 1e-12;
-
-/// Run a streaming decode loop with cooperative cancellation and unconditional cache cleanup.
-/// Kept tensor-free so the cancellation/cleanup contract is unit-testable without a device.
-pub(crate) fn run_streaming_chunks<T>(
-    count: usize,
-    cancel: &CancelFlag,
-    mut decode_one: impl FnMut(usize) -> CResult<T>,
-    mut reset: impl FnMut(),
-) -> CResult<Vec<T>> {
-    reset();
-    let result = (|| {
-        let mut chunks = Vec::with_capacity(count);
-        for i in 0..count {
-            if cancel.is_cancelled() {
-                return Err(CandleError::Canceled);
-            }
-            chunks.push(decode_one(i)?);
-        }
-        Ok(chunks)
-    })();
-    reset();
-    result
-}
-
-/// Reset any stale streaming state, then reject a cancellation that was already set before decode.
-pub(crate) fn preflight_streaming_decode(
-    cancel: &CancelFlag,
-    mut reset: impl FnMut(),
-) -> CResult<()> {
-    reset();
-    if cancel.is_cancelled() {
-        Err(CandleError::Canceled)
-    } else {
-        Ok(())
-    }
-}
-
-pub(crate) fn candle_error(error: CandleError) -> candle_gen::candle_core::Error {
-    match error {
-        CandleError::Candle(error) => error,
-        CandleError::Msg(message) => candle_gen::candle_core::Error::Msg(message),
-        error @ (CandleError::Unsupported(_) | CandleError::GeometryRefused { .. }) => {
-            candle_gen::candle_core::Error::Msg(error.to_string())
-        }
-        // Compatibility wrappers use a fresh, never-cancelled flag, so this arm is defensive only.
-        CandleError::Canceled => candle_gen::candle_core::Error::Msg("cancelled".into()),
-        // Provider poison retires only the poisoned provider; keep process alive while surfacing error.
-        CandleError::ProviderPoisoned(message) => {
-            candle_gen::candle_core::Error::Msg(format!("provider poisoned: {message}"))
-        }
-        // This legacy Candle-result API cannot represent typed process poison. Stop before any
-        // GPU stack unwinds instead of erasing the fatal signal into a recoverable message.
-        CandleError::ProcessPoisoned(_) => std::process::abort(),
-    }
-}
-
-/// Channel-L2 norm (`F.normalize(dim=channel) · √C · γ`). Works on 4-D `[N,C,H,W]` and 5-D
-/// `[B,C,T,H,W]` tensors (channel axis 1). `pub(crate)` so the z16 [`crate::vae16`] sibling reuses it.
-pub(crate) struct ChanNorm {
-    gamma: Tensor, // [C]
-    sqrt_c: f64,
-}
-
-impl ChanNorm {
-    pub(crate) fn new(channels: usize, vb: VarBuilder) -> Result<Self> {
-        let gamma = vb.get_unchecked("gamma")?.flatten_all()?;
-        Ok(Self {
-            gamma,
-            sqrt_c: (channels as f64).sqrt(),
-        })
-    }
-
-    pub(crate) fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        // Channel-L2 reduction in f32 for bf16 stability — a **no-op when `x` is already f32** (the two
-        // `to_dtype` calls collapse to bit-identical copies), so the z48 f32 decode is byte-for-byte
-        // unchanged. Under the A14B's bf16 z16 VAE (sc-12818) this L2 sum runs over up to 384 channels;
-        // bf16's 8-bit mantissa loses too much there, so reduce in f32 and apply the per-position norm
-        // scalar back in the working dtype — the UMT5 RMS-norm idiom (sc-12778). The activation itself
-        // stays bf16 for the VRAM win; only the reduction transits f32.
-        let dt = x.dtype();
-        let l2 = x
-            .to_dtype(DType::F32)?
-            .sqr()?
-            .sum_keepdim(1)?
-            .sqrt()?
-            .clamp(NORM_EPS, 1e30)?
-            .to_dtype(dt)?;
-        let normed = (x.broadcast_div(&l2)? * self.sqrt_c)?;
-        let c = self.gamma.dim(0)?;
-        let gshape = match x.rank() {
-            5 => vec![1, c, 1, 1, 1],
-            4 => vec![1, c, 1, 1],
-            _ => vec![1, c],
-        };
-        __model_proof_output!(normed.broadcast_mul(&self.gamma.reshape(gshape)?))
-    }
-
-    /// This norm as the fused kernel's [`VaeNorm::ChannelL2`] (same `γ`, `√C` and floor).
-    pub(crate) fn spec(&self) -> VaeNorm<'_> {
-        VaeNorm::ChannelL2 {
-            gamma: &self.gamma,
-            scale: self.sqrt_c,
-            eps: NORM_EPS,
-        }
-    }
-}
-
-/// `conv(silu(norm(x)))` — every Wan VAE `norm → SiLU → CausalConv3d` site (the resnet convs and the
-/// encoder / decoder `conv_out`, z48 and z16). On CUDA the norm, SiLU and causal pad run as one fused
-/// kernel writing the conv input ([`CausalConv3d::forward_norm_silu`], SW-6133); the op chain
-/// `conv.forward(&norm.forward(x)?.silu()?)` stays as the parity oracle and the path for CPU, Metal,
-/// an unserved input or a failed compile, and which path ran is counted on
-/// [`VAE_NORM_SILU_PAD_PATH`] (`CANDLE_FUSED_VAE_NORM_SILU_PAD` turns the kernel off).
-pub(crate) fn norm_silu_conv(
-    norm: &ChanNorm,
-    conv: &CausalConv3d,
-    x: &Tensor,
-    ctx: &Ctx,
-) -> Result<Tensor> {
-    VAE_NORM_SILU_PAD_PATH.dispatch(
-        || conv.forward_norm_silu(x, &norm.spec(), ctx),
-        || conv.forward(&norm.forward(x)?.silu()?, ctx),
-    )
-}
-
-/// A native 2-D conv applied per video frame (resample / attention 1×1 convs). `pub(crate)` for the
-/// z16 [`crate::vae16`] sibling.
-pub(crate) struct Conv2dW {
-    w: Tensor,
-    b: Tensor, // [1,O,1,1]
-    pad: usize,
-}
-
-impl Conv2dW {
-    pub(crate) fn load(
-        in_c: usize,
-        out_c: usize,
-        k: usize,
-        pad: usize,
-        vb: VarBuilder,
-    ) -> Result<Self> {
-        crate::quant::guard_dense(&vb)?;
-        Ok(Self {
-            w: vb.get((out_c, in_c, k, k), "weight")?.contiguous()?,
-            b: vb.get(out_c, "bias")?.reshape((1, out_c, 1, 1))?,
-            pad,
-        })
-    }
-    /// `x`: `[N, C, H, W]`. The conv2d is im2col-chunked ([`chunked_conv2d`]) so the hi-res VAE path —
-    /// e.g. the last z16 upsampler resample (192-ch 3×3 at 1280×720, ~1.59B-elem im2col) — cannot drive
-    /// candle's CUDA conv2d into its silent-corruption band; low-res stays a single un-chunked pass.
-    pub(crate) fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        __model_proof_output!(chunked_conv2d(x, &self.w, self.pad, 1)?.broadcast_add(&self.b))
-    }
-}
-
-pub(crate) fn causal(
-    in_c: usize,
-    out_c: usize,
-    kernel: (usize, usize, usize),
-    vb: VarBuilder,
-) -> Result<CausalConv3d> {
-    CausalConv3d::load(in_c, out_c, kernel, vb)
-}
-
-pub(crate) struct Resnet {
-    norm1: ChanNorm,
-    conv1: CausalConv3d,
-    norm2: ChanNorm,
-    conv2: CausalConv3d,
-    shortcut: Option<CausalConv3d>,
-}
-
-impl Resnet {
-    pub(crate) fn new(in_c: usize, out_c: usize, vb: VarBuilder) -> Result<Self> {
-        Ok(Self {
-            norm1: ChanNorm::new(in_c, vb.pp("norm1"))?,
-            conv1: causal(in_c, out_c, (3, 3, 3), vb.pp("conv1"))?,
-            norm2: ChanNorm::new(out_c, vb.pp("norm2"))?,
-            conv2: causal(out_c, out_c, (3, 3, 3), vb.pp("conv2"))?,
-            shortcut: if in_c != out_c {
-                Some(causal(in_c, out_c, (1, 1, 1), vb.pp("conv_shortcut"))?)
-            } else {
-                None
-            },
-        })
-    }
-
-    pub(crate) fn forward(&self, x: &Tensor, ctx: &Ctx) -> Result<Tensor> {
-        let h = match &self.shortcut {
-            Some(c) => c.forward(x, ctx)?,
-            None => x.clone(),
-        };
-        let y = norm_silu_conv(&self.norm1, &self.conv1, x, ctx)?;
-        let y = norm_silu_conv(&self.norm2, &self.conv2, &y, ctx)?;
-        y + h
-    }
-
-    pub(crate) fn reset_cache(&self) {
-        self.conv1.reset_cache();
-        self.conv2.reset_cache();
-        if let Some(c) = &self.shortcut {
-            c.reset_cache();
-        }
-    }
-}
-
-pub(crate) struct MidAttn {
-    norm: ChanNorm,
-    qkv: Conv2dW,
-    proj: Conv2dW,
-    channels: usize,
-}
-
-impl MidAttn {
-    pub(crate) fn new(channels: usize, vb: VarBuilder) -> Result<Self> {
-        Ok(Self {
-            norm: ChanNorm::new(channels, vb.pp("norm"))?,
-            qkv: Conv2dW::load(channels, channels * 3, 1, 0, vb.pp("to_qkv"))?,
-            proj: Conv2dW::load(channels, channels, 1, 0, vb.pp("proj"))?,
-            channels,
-        })
-    }
-
-    /// `x`: `[B,C,T,H,W]`. Per-frame spatial self-attention.
-    pub(crate) fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let (b, c, t, h, w) = x.dims5()?;
-        let merged = x
-            .permute((0, 2, 1, 3, 4))?
-            .reshape((b * t, c, h, w))?
-            .contiguous()?;
-        let xn = self.norm.forward(&merged)?;
-        let qkv = self.qkv.forward(&xn)?; // [BT,3C,H,W]
-        let qkv = qkv
-            .reshape((b * t, 1, 3 * c, h * w))?
-            .permute((0, 1, 3, 2))?
-            .contiguous()?; // [BT,1,HW,3C]
-        let q = qkv.narrow(3, 0, c)?.contiguous()?;
-        let k = qkv.narrow(3, c, c)?.contiguous()?;
-        let v = qkv.narrow(3, 2 * c, c)?.contiguous()?;
-        let scale = (self.channels as f64).powf(-0.5);
-        // Softmax reduction in f32 for bf16 stability (a no-op at f32 — bit-identical z48 path). The
-        // exp/sum over the H·W keys is the attention "variance" the story flags (sc-12818); the bf16
-        // QK/AV matmuls already accumulate in f32 on the tensor cores, so only the softmax needs the
-        // explicit upcast.
-        let o = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
-            &q,
-            &k,
-            &v,
-            scale,
-            None,
-            |scores| {
-                let dtype = scores.dtype();
-                softmax_last_dim(&scores.to_dtype(DType::F32)?)?.to_dtype(dtype)
-            },
-            candle_gen::ATTN_SCORES_BUDGET,
-        )?; // [BT,1,HW,C]
-        let o = o
-            .squeeze(1)?
-            .permute((0, 2, 1))?
-            .reshape((b * t, c, h, w))?
-            .contiguous()?;
-        let o = self.proj.forward(&o)?;
-        let o = o
-            .reshape((b, t, c, h, w))?
-            .permute((0, 2, 1, 3, 4))?
-            .contiguous()?;
-        x + o
-    }
-}
-
-/// Parameter-free `DupUp3D` shortcut (channel-duplicate upsample). `first_chunk` drops the leading
-/// `factor_t-1` temporal frames to align with the causal main-path temporal expansion.
-struct Dup {
-    out_c: usize,
-    factor_t: usize,
-    factor_s: usize,
-    repeats: usize,
-}
-
-impl Dup {
-    fn new(in_c: usize, out_c: usize, factor_t: usize, factor_s: usize) -> Self {
-        let factor = factor_t * factor_s * factor_s;
-        Self {
-            out_c,
-            factor_t,
-            factor_s,
-            repeats: out_c * factor / in_c,
-        }
-    }
-
-    fn apply(&self, x: &Tensor, ctx: &Ctx) -> Result<Tensor> {
-        let (b, c, t, h, w) = x.dims5()?;
-        // repeat_interleave channels: [B,C,T,H,W] → [B,C,repeats,T,H,W] → [B,C*repeats,T,H,W].
-        let x = x
-            .unsqueeze(2)?
-            .broadcast_as((b, c, self.repeats, t, h, w))?
-            .reshape((b, c * self.repeats, t, h, w))?;
-        let (ft, fs) = (self.factor_t, self.factor_s);
-        let x = x
-            .reshape(&[b, self.out_c, ft, fs, fs, t, h, w][..])?
-            .permute(&[0usize, 1, 5, 2, 6, 3, 7, 4][..])? // [B,out,t,ft,h,fs,w,fs]
-            .reshape((b, self.out_c, t * ft, h * fs, w * fs))?
-            .contiguous()?;
-        // Drop the leading ft-1 duplicated frames so the shortcut aligns with the causal main-path
-        // temporal expansion (the "first frame un-doubled" rule). Single pass: always (the clip's
-        // leading frames). Streaming: only on the first latent frame — later chunks keep all t·ft
-        // frames, matching the temporal upsampler which doubles them.
-        let drop_leading = ft > 1 && (!ctx.streaming || ctx.first_chunk);
-        if drop_leading {
-            let tt = x.dim(2)?;
-            x.narrow(2, ft - 1, tt - (ft - 1))
-        } else {
-            Ok(x)
-        }
-    }
-}
-
-pub(crate) enum Upsampler {
-    /// Temporal (3D): `time_conv` doubling + spatial 2× conv.
-    Temporal {
-        time_conv: CausalConv3d,
-        resample: Conv2dW,
-    },
-    /// Spatial-only (2D): nearest-2× + conv.
-    Spatial { resample: Conv2dW },
-}
-
-impl Upsampler {
-    /// Per-frame nearest-2× upsample then the 3×3 resample conv. `x`: `[B,C,T,H,W]`.
-    fn spatial(resample: &Conv2dW, x: &Tensor) -> Result<Tensor> {
-        let (b, c, t, h, w) = x.dims5()?;
-        let merged = x
-            .permute((0, 2, 1, 3, 4))?
-            .reshape((b * t, c, h, w))?
-            .contiguous()?;
-        let up = merged.upsample_nearest2d(h * 2, w * 2)?;
-        let y = resample.forward(&up)?;
-        let (_, oc, oh, ow) = y.dims4()?;
-        y.reshape((b, t, oc, oh, ow))?
-            .permute((0, 2, 1, 3, 4))?
-            .contiguous()
-    }
-
-    /// Double `t` frames → `2t` via the channel-interleave of `time_conv` (a `[B,2C,t,H,W]` output).
-    fn double_temporal(time_conv: &CausalConv3d, x: &Tensor, ctx: &Ctx) -> Result<Tensor> {
-        let (b, c, t, h, w) = x.dims5()?;
-        let tc = time_conv.forward(x, ctx)?; // [B,2C,t,H,W]
-        tc.reshape((b, 2, c, t, h, w))?
-            .permute((0, 2, 3, 1, 4, 5))? // [B,C,t,2,H,W]
-            .reshape((b, c, 2 * t, h, w))?
-            .contiguous()
-    }
-
-    pub(crate) fn forward(&self, x: &Tensor, ctx: &Ctx) -> Result<Tensor> {
-        match self {
-            Upsampler::Spatial { resample } => Self::spatial(resample, x),
-            Upsampler::Temporal {
-                time_conv,
-                resample,
-            } => {
-                let x_t = if ctx.streaming {
-                    // Per-frame: the first latent frame passes un-doubled (and never touches the
-                    // time_conv cache, matching the single-pass `first`); every later frame is
-                    // doubled through the streaming time_conv.
-                    if ctx.first_chunk {
-                        x.clone()
-                    } else {
-                        Self::double_temporal(time_conv, x, ctx)?
-                    }
-                } else {
-                    // Single pass: frame 0 un-doubled, frames 1.. doubled in one time_conv call.
-                    let t = x.dim(2)?;
-                    if t > 1 {
-                        let first = x.narrow(2, 0, 1)?;
-                        let rest = x.narrow(2, 1, t - 1)?;
-                        let doubled = Self::double_temporal(time_conv, &rest, ctx)?;
-                        Tensor::cat(&[&first, &doubled], 2)?
-                    } else {
-                        x.narrow(2, 0, 1)?
-                    }
-                };
-                Self::spatial(resample, &x_t)
-            }
-        }
-    }
-
-    pub(crate) fn reset_cache(&self) {
-        if let Upsampler::Temporal { time_conv, .. } = self {
-            time_conv.reset_cache();
-        }
-    }
-}
-
-struct UpBlock {
-    resnets: Vec<Resnet>,
-    upsampler: Option<Upsampler>,
-    dup: Option<Dup>,
-}
-
-/// Encoder spatial 2× downsample: asymmetric bottom/right pad followed by a stride-2 3×3 conv.
-struct SpatialDown {
-    w: Tensor,
-    b: Tensor,
-}
-
-impl SpatialDown {
-    fn load(channels: usize, vb: VarBuilder) -> Result<Self> {
-        crate::quant::guard_dense(&vb)?;
-        Ok(Self {
-            w: vb.get((channels, channels, 3, 3), "weight")?.contiguous()?,
-            b: vb.get(channels, "bias")?.reshape((1, channels, 1, 1))?,
-        })
-    }
-
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let (b, c, t, h, w) = x.dims5()?;
-        let x = x
-            .permute((0, 2, 1, 3, 4))?
-            .reshape((b * t, c, h, w))?
-            .contiguous()?
-            .pad_with_zeros(2, 0, 1)?
-            .pad_with_zeros(3, 0, 1)?;
-        let y = chunked_conv2d(&x, &self.w, 0, 2)?.broadcast_add(&self.b)?;
-        let (_, oc, oh, ow) = y.dims4()?;
-        y.reshape((b, t, oc, oh, ow))?
-            .permute((0, 2, 1, 3, 4))?
-            .contiguous()
-    }
-}
-
-/// Encoder temporal stride-2 `(3,1,1)` conv. The first causal chunk passes through; every later
-/// chunk prepends the previous chunk's final frame, matching `WanResample(downsample3d)`.
-struct TemporalDown {
-    w: Tensor,
-    b: Tensor,
-    cache: Mutex<Option<Tensor>>,
-}
-
-impl TemporalDown {
-    fn load(channels: usize, vb: VarBuilder) -> Result<Self> {
-        crate::quant::guard_dense(&vb)?;
-        Ok(Self {
-            w: vb
-                .get((channels, channels, 3, 1, 1), "weight")?
-                .contiguous()?,
-            b: vb.get(channels, "bias")?.reshape((1, channels, 1, 1, 1))?,
-            cache: Mutex::new(None),
-        })
-    }
-
-    fn reset_cache(&self) {
-        *candle_gen::lock_recover(&self.cache) = None;
-    }
-
-    fn forward(&self, x: &Tensor, ctx: &Ctx) -> Result<Tensor> {
-        let t = x.dim(2)?;
-        let last = x.narrow(2, t - 1, 1)?.contiguous()?;
-        if ctx.first_chunk {
-            *candle_gen::lock_recover(&self.cache) = Some(last);
-            return Ok(x.clone());
-        }
-        let prev = candle_gen::lock_recover(&self.cache)
-            .clone()
-            .ok_or_else(|| {
-                candle_gen::candle_core::Error::Msg(
-                    "Wan z48 temporal encoder cache was not warmed".into(),
-                )
-            })?;
-        let x = Tensor::cat(&[&prev, x], 2)?;
-        *candle_gen::lock_recover(&self.cache) = Some(last);
-        self.strided_conv(&x)
-    }
-
-    fn strided_conv(&self, x: &Tensor) -> Result<Tensor> {
-        let (b, c, tc, h, w) = x.dims5()?;
-        let out_t = (tc - 3) / 2 + 1;
-        let mut acc: Option<Tensor> = None;
-        for k in 0..3 {
-            let indices = (0..out_t).map(|o| (2 * o + k) as u32).collect::<Vec<_>>();
-            let indices = Tensor::from_vec(indices, out_t, x.device())?;
-            let frames = x.index_select(&indices, 2)?;
-            let frames = frames
-                .permute((0, 2, 1, 3, 4))?
-                .reshape((b * out_t, c, h, w))?
-                .contiguous()?;
-            let wk = self.w.narrow(2, k, 1)?.squeeze(2)?.contiguous()?;
-            let y = chunked_conv2d(&frames, &wk, 0, 1)?;
-            acc = Some(match acc {
-                Some(sum) => (sum + y)?,
-                None => y,
-            });
-        }
-        let y = acc.expect("kernel has three taps");
-        let (_, oc, oh, ow) = y.dims4()?;
-        y.reshape((b, out_t, oc, oh, ow))?
-            .permute((0, 2, 1, 3, 4))?
-            .contiguous()?
-            .broadcast_add(&self.b)
-    }
-}
-
-/// Parameter-free residual down shortcut (`AvgDown3D`) used by the Wan2.2 z48 encoder.
-struct AvgDown {
-    out_c: usize,
-    factor_t: usize,
-    factor_s: usize,
-    factor: usize,
-    group_size: usize,
-}
-
-impl AvgDown {
-    fn new(in_c: usize, out_c: usize, factor_t: usize, factor_s: usize) -> Self {
-        let factor = factor_t * factor_s * factor_s;
-        Self {
-            out_c,
-            factor_t,
-            factor_s,
-            factor,
-            group_size: in_c * factor / out_c,
-        }
-    }
-
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let (b, c, mut t, h, w) = x.dims5()?;
-        let pad_t = (self.factor_t - t % self.factor_t) % self.factor_t;
-        let x = if pad_t > 0 {
-            t += pad_t;
-            x.pad_with_zeros(2, pad_t, 0)?
-        } else {
-            x.clone()
-        };
-        x.reshape(
-            &[
-                b,
-                c,
-                t / self.factor_t,
-                self.factor_t,
-                h / self.factor_s,
-                self.factor_s,
-                w / self.factor_s,
-                self.factor_s,
-            ][..],
-        )?
-        .permute(&[0usize, 1, 3, 5, 7, 2, 4, 6][..])?
-        .reshape((
-            b,
-            c * self.factor,
-            t / self.factor_t,
-            h / self.factor_s,
-            w / self.factor_s,
-        ))?
-        .reshape((
-            b,
-            self.out_c,
-            self.group_size,
-            t / self.factor_t,
-            h / self.factor_s,
-            w / self.factor_s,
-        ))?
-        .mean(2)
-    }
-}
-
-/// One grouped residual encoder stage (`WanResidualDownBlock`).
-struct DownBlock {
-    shortcut: AvgDown,
-    resnets: Vec<Resnet>,
-    spatial: Option<SpatialDown>,
-    temporal: Option<TemporalDown>,
-}
-
-impl DownBlock {
-    fn forward(&self, x: &Tensor, ctx: &Ctx) -> Result<Tensor> {
-        let shortcut = self.shortcut.forward(x)?;
-        let mut h = x.clone();
-        for resnet in &self.resnets {
-            h = resnet.forward(&h, ctx)?;
-        }
-        if let Some(spatial) = &self.spatial {
-            h = spatial.forward(&h)?;
-        }
-        if let Some(temporal) = &self.temporal {
-            h = temporal.forward(&h, ctx)?;
-        }
-        h + shortcut
-    }
-
-    fn reset_cache(&self) {
-        for resnet in &self.resnets {
-            resnet.reset_cache();
-        }
-        if let Some(temporal) = &self.temporal {
-            temporal.reset_cache();
-        }
-    }
-}
-
-/// Full Wan2.2 z48 encoder. RGB is 2×2 patchified to 12 channels before the 160-wide stack.
-struct Encoder {
-    conv_in: CausalConv3d,
-    down_blocks: Vec<DownBlock>,
-    mid_resnet0: Resnet,
-    mid_attn: MidAttn,
-    mid_resnet1: Resnet,
-    norm_out: ChanNorm,
-    conv_out: CausalConv3d,
-}
-
-/// Spatial 2x2 patchify used by the z48 encoder. Keeping this as a tensor-only seam makes the
-/// checkpoint's channel order testable without constructing the production-width encoder.
-fn patchify_encoder_input(video: &Tensor, patch_size: usize) -> Result<Tensor> {
-    if patch_size == 1 {
-        return Ok(video.clone());
-    }
-    let (b, c, t, h, w) = video.dims5()?;
-    video
-        .reshape(
-            &[
-                b,
-                c,
-                t,
-                h / patch_size,
-                patch_size,
-                w / patch_size,
-                patch_size,
-            ][..],
-        )?
-        // MLX order is channels, width-offset (`r`), height-offset (`q`).
-        .permute(&[0usize, 1, 6, 4, 2, 3, 5][..])?
-        .reshape((
-            b,
-            c * patch_size * patch_size,
-            t,
-            h / patch_size,
-            w / patch_size,
-        ))?
-        .contiguous()
-}
-
-impl Encoder {
-    fn new(cfg: &VaeConfig, vb: VarBuilder) -> Result<Self> {
-        const ENCODER_BASE: usize = 160;
-        let dims = [ENCODER_BASE, ENCODER_BASE, 320, 640, 640];
-        let temporal = [false, true, true, false];
-        let conv_in = causal(12, dims[0], (3, 3, 3), vb.pp("conv_in"))?;
-        let mut down_blocks = Vec::with_capacity(4);
-        for i in 0..4 {
-            let db = vb.pp("down_blocks").pp(i);
-            let mut resnets = Vec::with_capacity(cfg.num_res_blocks);
-            let mut in_c = dims[i];
-            for j in 0..cfg.num_res_blocks {
-                resnets.push(Resnet::new(in_c, dims[i + 1], db.pp("resnets").pp(j))?);
-                in_c = dims[i + 1];
-            }
-            let down = i != 3;
-            down_blocks.push(DownBlock {
-                shortcut: AvgDown::new(
-                    dims[i],
-                    dims[i + 1],
-                    if temporal[i] { 2 } else { 1 },
-                    if down { 2 } else { 1 },
-                ),
-                resnets,
-                spatial: if down {
-                    Some(SpatialDown::load(
-                        dims[i + 1],
-                        db.pp("downsampler").pp("resample").pp("1"),
-                    )?)
-                } else {
-                    None
-                },
-                temporal: if down && temporal[i] {
-                    Some(TemporalDown::load(
-                        dims[i + 1],
-                        db.pp("downsampler").pp("time_conv"),
-                    )?)
-                } else {
-                    None
-                },
-            });
-        }
-        let mid = vb.pp("mid_block");
-        Ok(Self {
-            conv_in,
-            down_blocks,
-            mid_resnet0: Resnet::new(640, 640, mid.pp("resnets").pp("0"))?,
-            mid_attn: MidAttn::new(640, mid.pp("attentions").pp("0"))?,
-            mid_resnet1: Resnet::new(640, 640, mid.pp("resnets").pp("1"))?,
-            norm_out: ChanNorm::new(640, vb.pp("norm_out"))?,
-            conv_out: causal(640, 2 * cfg.z_dim, (3, 3, 3), vb.pp("conv_out"))?,
-        })
-    }
-
-    fn forward(&self, x: &Tensor, ctx: &Ctx) -> Result<Tensor> {
-        let mut h = self.conv_in.forward(x, ctx)?;
-        for block in &self.down_blocks {
-            h = block.forward(&h, ctx)?;
-        }
-        h = self.mid_resnet0.forward(&h, ctx)?;
-        h = self.mid_attn.forward(&h)?;
-        h = self.mid_resnet1.forward(&h, ctx)?;
-        norm_silu_conv(&self.norm_out, &self.conv_out, &h, ctx)
-    }
-
-    fn reset_cache(&self) {
-        self.conv_in.reset_cache();
-        for block in &self.down_blocks {
-            block.reset_cache();
-        }
-        self.mid_resnet0.reset_cache();
-        self.mid_resnet1.reset_cache();
-        self.conv_out.reset_cache();
-    }
-}
-
-impl UpBlock {
-    fn forward(&self, x: &Tensor, ctx: &Ctx) -> Result<Tensor> {
-        let x_copy = x.clone();
-        let mut h = x.clone();
-        for r in &self.resnets {
-            h = r.forward(&h, ctx)?;
-        }
-        if let Some(up) = &self.upsampler {
-            h = up.forward(&h, ctx)?;
-        }
-        if let Some(dup) = &self.dup {
-            h = (h + dup.apply(&x_copy, ctx)?)?;
-        }
-        Ok(h)
-    }
-
-    fn reset_cache(&self) {
-        for r in &self.resnets {
-            r.reset_cache();
-        }
-        if let Some(up) = &self.upsampler {
-            up.reset_cache();
-        }
-    }
-}
+use crate::config::VaeConfig;
 
 pub struct WanVae {
-    mean: Tensor, // [1,48,1,1,1]
-    std: Tensor,
-    post_quant_conv: CausalConv3d,
-    conv_in: CausalConv3d,
-    mid_resnet0: Resnet,
-    mid_attn: MidAttn,
-    mid_resnet1: Resnet,
-    up_blocks: Vec<UpBlock>,
-    norm_out: ChanNorm,
-    conv_out: CausalConv3d,
-    patch_size: usize,
-    out_channels: usize,
-    encoder: Option<(Encoder, CausalConv3d)>,
-    z_dim: usize,
+    codec: WanCausal3d,
 }
 
 impl WanVae {
@@ -801,159 +38,30 @@ impl WanVae {
     }
 
     fn new_inner(cfg: &VaeConfig, vb: VarBuilder, with_encoder: bool) -> Result<Self> {
-        let device = vb.device();
-        let mean = Tensor::from_vec(LATENTS_MEAN.to_vec(), (1, 48, 1, 1, 1), device)?;
-        let std = Tensor::from_vec(LATENTS_STD.to_vec(), (1, 48, 1, 1, 1), device)?;
-        let post_quant_conv = causal(cfg.z_dim, cfg.z_dim, (1, 1, 1), vb.pp("post_quant_conv"))?;
-
-        let dec = vb.pp("decoder");
-        // dims = [base*4] + base*[reversed dim_mult] = [1024, 1024,1024,512,256] for base=256.
-        let b = cfg.base_dim;
-        let dims = [b * 4, b * 4, b * 4, b * 2, b];
-        let conv_in = causal(cfg.z_dim, dims[0], (3, 3, 3), dec.pp("conv_in"))?;
-
-        let mid = dec.pp("mid_block");
-        let mid_resnet0 = Resnet::new(dims[0], dims[0], mid.pp("resnets").pp("0"))?;
-        let mid_attn = MidAttn::new(dims[0], mid.pp("attentions").pp("0"))?;
-        let mid_resnet1 = Resnet::new(dims[0], dims[0], mid.pp("resnets").pp("1"))?;
-
-        // temperal_upsample = [true, true, false]; up_flag = i != 3.
-        let temporal = [true, true, false, false];
-        let mut up_blocks = Vec::with_capacity(4);
-        for i in 0..4 {
-            let (in_c, out_c) = (dims[i], dims[i + 1]);
-            let up_flag = i != 3;
-            let ub = dec.pp("up_blocks").pp(i);
-            let mut resnets = Vec::with_capacity(cfg.num_res_blocks + 1);
-            let mut cur = in_c;
-            for j in 0..(cfg.num_res_blocks + 1) {
-                resnets.push(Resnet::new(cur, out_c, ub.pp("resnets").pp(j))?);
-                cur = out_c;
-            }
-            let (upsampler, dup) = if up_flag {
-                let up = if temporal[i] {
-                    Upsampler::Temporal {
-                        time_conv: causal(
-                            out_c,
-                            out_c * 2,
-                            (3, 1, 1),
-                            ub.pp("upsampler").pp("time_conv"),
-                        )?,
-                        resample: Conv2dW::load(
-                            out_c,
-                            out_c,
-                            3,
-                            1,
-                            ub.pp("upsampler").pp("resample").pp("1"),
-                        )?,
-                    }
-                } else {
-                    Upsampler::Spatial {
-                        resample: Conv2dW::load(
-                            out_c,
-                            out_c,
-                            3,
-                            1,
-                            ub.pp("upsampler").pp("resample").pp("1"),
-                        )?,
-                    }
-                };
-                let factor_t = if temporal[i] { 2 } else { 1 };
-                (Some(up), Some(Dup::new(in_c, out_c, factor_t, 2)))
-            } else {
-                (None, None)
-            };
-            up_blocks.push(UpBlock {
-                resnets,
-                upsampler,
-                dup,
-            });
-        }
-
-        let norm_out = ChanNorm::new(dims[4], dec.pp("norm_out"))?;
-        let conv_out = causal(
-            dims[4],
+        let codec_cfg = WanCausal3dConfig::wan22(with_encoder).with_wan22_dims(
+            cfg.z_dim,
+            cfg.base_dim,
+            cfg.num_res_blocks,
+            cfg.patch_size,
             cfg.conv_out_channels,
-            (3, 3, 3),
-            dec.pp("conv_out"),
-        )?;
-        let encoder = if with_encoder {
-            Some((
-                Encoder::new(cfg, vb.pp("encoder"))?,
-                causal(2 * cfg.z_dim, 2 * cfg.z_dim, (1, 1, 1), vb.pp("quant_conv"))?,
-            ))
-        } else {
-            None
-        };
-
+            cfg.out_channels,
+        );
         Ok(Self {
-            mean,
-            std,
-            post_quant_conv,
-            conv_in,
-            mid_resnet0,
-            mid_attn,
-            mid_resnet1,
-            up_blocks,
-            norm_out,
-            conv_out,
-            patch_size: cfg.patch_size,
-            out_channels: cfg.out_channels,
-            encoder,
-            z_dim: cfg.z_dim,
+            codec: WanCausal3d::from_vb(codec_cfg, vb).map_err(candle_error)?,
         })
+    }
+
+    /// Access the underlying shared [`WanCausal3d`] codec.
+    pub fn codec(&self) -> &WanCausal3d {
+        &self.codec
     }
 
     /// Encode `[B,3,T,H,W]` pixels in `[-1,1]`, with `T = 1 + 4·k`, to normalized z48 latents.
     pub fn encode(&self, video: &Tensor) -> Result<Tensor> {
-        let (encoder, quant_conv) = self.encoder.as_ref().ok_or_else(|| {
-            candle_gen::candle_core::Error::Msg(
-                "WanVae: encode needs encoder weights (use new_with_encoder)".into(),
-            )
-        })?;
-        let (_b, c, t, h, w) = video.dims5()?;
-        if c != self.out_channels || t == 0 || !(t - 1).is_multiple_of(4) {
-            return Err(candle_gen::candle_core::Error::Msg(format!(
-                "WanVae::encode expects [B,{},1+4·k,H,W] (got channels={c}, frames={t})",
-                self.out_channels
-            )));
-        }
-        let p = self.patch_size;
-        if !h.is_multiple_of(p) || !w.is_multiple_of(p) {
-            return Err(candle_gen::candle_core::Error::Msg(format!(
-                "WanVae::encode image size must be divisible by patch size {p} (got {w}x{h})"
-            )));
-        }
-        let video = patchify_encoder_input(&video.to_dtype(DType::F32)?, p)?;
-
-        encoder.reset_cache();
-        let result = (|| {
-            let mut chunks = Vec::with_capacity(1 + (t - 1) / 4);
-            for i in 0..(1 + (t - 1) / 4) {
-                let (start, len) = if i == 0 { (0, 1) } else { (1 + 4 * (i - 1), 4) };
-                let chunk = video.narrow(2, start, len)?.contiguous()?;
-                chunks.push(encoder.forward(&chunk, &Ctx::streaming(i == 0))?);
-            }
-            let moments = Tensor::cat(&chunks.iter().collect::<Vec<_>>(), 2)?;
-            let moments = quant_conv.forward(&moments, &Ctx::single_pass())?;
-            moments
-                .narrow(1, 0, self.z_dim)?
-                .to_dtype(DType::F32)?
-                .broadcast_sub(&self.mean)?
-                .broadcast_div(&self.std)
-        })();
-        encoder.reset_cache();
-        quant_conv.reset_cache();
-        result
+        self.codec.encode_video(video).map_err(candle_error)
     }
 
     /// Decode latents `[B,48,T,H,W]` → RGB frames `[B,3, 1+(T-1)·4, 16H, 16W]` in `[-1,1]`.
-    ///
-    /// **Streams one latent frame at a time** (sc-5176): the original single pass decoded every frame
-    /// at once, spiking VAE memory ~60 GB on a 320²×17 clip (OOM). Each `CausalConv3d` carries its
-    /// causal `feat_cache` across frames while bounding peak memory to ~one frame's activations.
-    /// Frame 0 expands to 1 output frame, each later
-    /// latent frame to 4 (the two temporal upsamplers) — total `1+(T-1)·4`.
     pub fn decode(&self, z: &Tensor) -> Result<Tensor> {
         self.decode_with_cancel(z, &CancelFlag::default())
             .map_err(candle_error)
@@ -961,50 +69,11 @@ impl WanVae {
 
     /// Cancellable streaming decode. The flag is checked before every latent-frame decoder pass.
     pub fn decode_with_cancel(&self, z: &Tensor, cancel: &CancelFlag) -> CResult<Tensor> {
-        preflight_streaming_decode(cancel, || self.reset_caches())?;
-        let z = self.unnormalize(z)?;
-        let t_lat = z.dim(2)?;
-        candle_gen::execution::runtime(z.device(), z.dtype());
-        candle_gen::execution::policy(
-            "wan_z48_causal_decode",
-            serde_json::json!({"latent_frames": t_lat, "chunk_latent_frames": 1, "spatial_shape": [z.dim(3)?, z.dim(4)?]}),
-        );
-        // Collect the per-frame decoded chunks and `cat` once (sc-9037): cat-ing onto a growing
-        // accumulator each iteration re-copies every prior frame → O(T²) copy traffic and briefly
-        // holds old+new. A single `Tensor::cat` at the end is O(T) and equivalent (same frames, same
-        // order along the temporal axis).
-        let chunks = run_streaming_chunks(
-            t_lat,
-            cancel,
-            |i| {
-                let zi = z.narrow(2, i, 1)?.contiguous()?;
-                Ok(self.decode_inner(&zi, &Ctx::streaming(i == 0))?)
-            },
-            || self.reset_caches(),
-        )?;
-        assert!(!chunks.is_empty(), "decode needs >= 1 latent frame");
-        Ok(Tensor::cat(&chunks, 2)?.clamp(-1f32, 1f32)?)
+        self.codec.decode_video_with_cancel(z, cancel)
     }
 
     /// Decode with **spatial tiling** for memory-bounded high-resolution video (`cfg`) — the candle
-    /// half of sc-7111 (follow-on to the LTX budgeted decode, sc-7076/sc-6894).
-    ///
-    /// Unlike mlx-gen-wan's *single-pass* z48 decode (which needed full spatial **+ temporal** budgeted
-    /// tiling, sc-6894), candle-gen-wan's [`decode`](Self::decode) already **streams one latent frame at
-    /// a time** — so the temporal axis is already memory-bounded (peak ≈ one frame's decode, not the
-    /// whole clip). The only remaining spike is a single **high-resolution frame** decoded through the
-    /// z48 vae22 decoder; spatial tiling caps that. So this tiles **only the spatial axes** and keeps
-    /// the streaming temporal bound: each spatial tile is itself decoded via the per-frame streaming
-    /// `decode`, preserving the causal feat-cache semantics.
-    ///
-    /// Shares the pure [`gen_core::tiling`](candle_gen::gen_core::tiling) geometry verbatim with the LTX
-    /// half ([`VaeTiling::WAN22`]: ×16 spatial, ×4 **causal** temporal): splits the latent into
-    /// overlapping spatial tiles, decodes each through the streaming `decode`, and trapezoidally
-    /// blends them into the full video by pad-and-accumulate (bounded peak = one tile's streaming decode
-    /// plus the full-output `output`/`weights` buffers). Falls back to single-pass `decode` when `cfg`
-    /// does not fire for these dims. `cfg` is expected to carry **spatial** tiling only (the budgeted
-    /// selector never tiles the temporal axis here); a temporal `cfg` would split the causal stream at
-    /// tile boundaries and is not bit-exact vs. the streaming `decode`.
+    /// half of sc-7111.
     pub fn decode_tiled(&self, z: &Tensor, cfg: &TilingConfig) -> Result<Tensor> {
         self.decode_tiled_with_cancel(z, cfg, &CancelFlag::default())
             .map_err(candle_error)
@@ -1016,22 +85,10 @@ impl WanVae {
         cfg: &TilingConfig,
         cancel: &CancelFlag,
     ) -> CResult<Tensor> {
-        // The tile/narrow/blend/pad-accumulate/normalize DRIVER is shared with the LTX half in
-        // `candle_gen::vae_tiling::decode_tiled` (sc-9006 / F-026). What stays wan-specific: the
-        // `VaeTiling::WAN22` geometry and the per-frame-streaming `decode` closure. With a
-        // spatial-only `cfg`, `plan.t` is a single full-extent temporal tile, so the temporal loop
-        // runs once and each `decode` call streams the whole clip.
-        vae_tiling::decode_tiled(Self::VAE_TILING, "wan z48 vae22", z, cfg, |tile| {
-            self.decode_with_cancel(tile, cancel)
-        })
+        self.codec.decode_video_tiled_with_cancel(z, cfg, cancel)
     }
 
-    /// **Memory-bounded** decode (sc-7111): derive the decoded output dims from the latent geometry
-    /// (z48 vae22: ×16 spatial, ×4 **causal** temporal ⇒ `out_f = 1 + (T_lat−1)·4`), pick a budgeted
-    /// **spatial** tiling via [`auto_tiling_budgeted_wan22`], and run [`decode_tiled`](Self::decode_tiled)
-    /// — or the streaming [`decode`](Self::decode) when a single high-res frame already fits the VRAM
-    /// budget. An over-budget decode returns a **catchable** error here instead of OOM-ing the worker.
-    /// The candle z48 analogue of the LTX [`decode_budgeted`](crate::vae) wiring (sc-7076).
+    /// **Memory-bounded** decode (sc-7111).
     pub fn decode_budgeted(&self, z: &Tensor) -> Result<Tensor> {
         self.decode_budgeted_with_cancel(z, &CancelFlag::default())
             .map_err(candle_error)
@@ -1041,10 +98,7 @@ impl WanVae {
         self.decode_budgeted_with_cancel_and_tile_cap(z, cancel, None)
     }
 
-    /// Budgeted decode with an optional provider-admitted maximum spatial tile edge. The selected
-    /// cap is intersected with the same live free-VRAM budget as the automatic path; it never raises
-    /// the live planner's tile size or substitutes a fixed budget. A selected cap also forces an
-    /// actual tiled plan at Wan's supported render envelope.
+    /// Budgeted decode with an optional provider-admitted maximum spatial tile edge.
     pub fn decode_budgeted_with_cancel_and_tile_cap(
         &self,
         z: &Tensor,
@@ -1068,49 +122,61 @@ impl WanVae {
             None => self.decode_with_cancel(z, cancel),
         }
     }
+}
 
-    /// `z_pixel = z·std + mean` in f32 (the inverse of the encoder's per-channel normalize).
-    fn unnormalize(&self, z: &Tensor) -> Result<Tensor> {
-        z.to_dtype(DType::F32)?
-            .broadcast_mul(&self.std)?
-            .broadcast_add(&self.mean)
+impl AsRef<WanCausal3d> for WanVae {
+    fn as_ref(&self) -> &WanCausal3d {
+        &self.codec
+    }
+}
+
+impl LatentCodec for WanVae {
+    fn latent_space(&self) -> Option<&LatentSpace> {
+        self.codec.latent_space()
     }
 
-    /// The decoder graph for one chunk (`ctx.streaming` selects the per-frame `feat_cache` path).
-    fn decode_inner(&self, z: &Tensor, ctx: &Ctx) -> Result<Tensor> {
-        let mut h = self.post_quant_conv.forward(z, ctx)?;
-        h = self.conv_in.forward(&h, ctx)?;
-        h = self.mid_resnet0.forward(&h, ctx)?;
-        h = self.mid_attn.forward(&h)?;
-        h = self.mid_resnet1.forward(&h, ctx)?;
-        for ub in &self.up_blocks {
-            h = ub.forward(&h, ctx)?;
-        }
-        let h = norm_silu_conv(&self.norm_out, &self.conv_out, &h, ctx)?; // [B,12,T',H8,W8]
-        self.unpatchify(&h)
+    fn tiling_law(&self) -> &TilingLaw {
+        self.codec.tiling_law()
     }
 
-    /// Drop every streaming `feat_cache` (called around the [`Self::decode`] frame loop).
-    fn reset_caches(&self) {
-        self.post_quant_conv.reset_cache();
-        self.conv_in.reset_cache();
-        self.mid_resnet0.reset_cache();
-        self.mid_resnet1.reset_cache();
-        for ub in &self.up_blocks {
-            ub.reset_cache();
-        }
-        self.conv_out.reset_cache();
+    fn supports_encode(&self) -> bool {
+        self.codec.supports_encode()
     }
 
-    /// 12 → 3 channels, 2× spatial (inverse of the encoder's 2×2 patchify).
-    fn unpatchify(&self, x: &Tensor) -> Result<Tensor> {
-        let p = self.patch_size;
-        let (b, _cp, t, h, w) = x.dims5()?;
-        let c = self.out_channels;
-        x.reshape(&[b, c, p, p, t, h, w][..])?
-            .permute(&[0usize, 1, 4, 5, 3, 6, 2][..])? // [B,c,T,H,p,W,p]
-            .reshape((b, c, t, h * p, w * p))?
-            .contiguous()
+    fn decode(&self, latents: &Tensor) -> CResult<Tensor> {
+        LatentCodec::decode(&self.codec, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> CResult<Tensor> {
+        LatentCodec::decode_tiled(&self.codec, latents, tiling, cancel)
+    }
+
+    fn encode(&self, image: &Tensor) -> CResult<Tensor> {
+        LatentCodec::encode(&self.codec, image)
+    }
+}
+
+impl LatentDecoder for WanVae {
+    fn input_latent_space(&self) -> Option<&LatentSpace> {
+        self.latent_space()
+    }
+
+    fn decode(&self, latents: &Tensor) -> CResult<Tensor> {
+        LatentCodec::decode(self, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> CResult<Tensor> {
+        LatentCodec::decode_tiled(self, latents, tiling, cancel)
     }
 }
 
@@ -1343,14 +409,15 @@ fn plan_wan22_tiling_capped(
 
 #[cfg(test)]
 mod encoder_tests {
-    use super::{patchify_encoder_input, AvgDown};
     use candle_gen::candle_core::{Device, Result, Tensor};
+    use candle_gen::codecs::wan_causal3d::{AvgDown3d as AvgDown, WanCausal3d};
 
     #[test]
     fn z48_patchify_matches_mlx_channel_r_q_order() -> Result<()> {
         let device = Device::Cpu;
         let video = Tensor::from_vec(vec![0f32, 1.0, 2.0, 3.0], (1, 1, 1, 2, 2), &device)?;
-        let patchified = patchify_encoder_input(&video, 2)?;
+        let patchified = WanCausal3d::patchify_encoder_input(&video, 2)
+            .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
         assert_eq!(patchified.dims(), &[1, 4, 1, 1, 1]);
         assert_eq!(
             patchified.flatten_all()?.to_vec1::<f32>()?,
@@ -1662,15 +729,19 @@ mod norm_tests {
     //! reference over a wide channel count, and (b) the forward preserves the input activation dtype.
     //! candle's CPU backend has bf16 *storage* + elementwise/reductions (only matmul/conv are missing),
     //! so both run on CPU.
-    use super::ChanNorm;
     use candle_gen::candle_core::{DType, Device, Result, Tensor};
     use candle_gen::candle_nn::VarBuilder;
+    use candle_gen::codecs::wan_causal3d::{ChanNorm, ChanNormStyle};
     use std::collections::HashMap;
 
     fn build(gamma: &Tensor, c: usize, dt: DType, dev: &Device) -> Result<ChanNorm> {
         let mut map = HashMap::new();
         map.insert("gamma".to_string(), gamma.to_dtype(dt)?);
-        ChanNorm::new(c, VarBuilder::from_tensors(map, dt, dev))
+        ChanNorm::load(
+            c,
+            ChanNormStyle::WanClamped,
+            VarBuilder::from_tensors(map, dt, dev),
+        )
     }
 
     #[test]
@@ -1755,10 +826,10 @@ mod fused_norm_silu_pad_tests {
     //! inputs; only the norm's `Σ x²` order differs); bf16 fused no worse than the bf16 chain against
     //! the f32 block (rel-L2 within 1.05x + 1e-4) — the fused kernel rounds once, the chain after
     //! every op; mixed fused / reference chunks share one cache; a wrong-side pad fails.
-    use super::Resnet;
-    use crate::conv3d::{Ctx, MUTATE_PAD_SIDE};
+    use crate::conv3d::{set_mutate_pad_side_for_test, Ctx};
     use candle_gen::candle_core::{DType, Device, Result, Tensor};
     use candle_gen::candle_nn::VarBuilder;
+    use candle_gen::codecs::wan_causal3d::WanResnet3d as Resnet;
     use candle_gen::fused_path::media_fused_policy_guard;
     use candle_gen::vae_norm_silu_pad::VAE_NORM_SILU_PAD_PATH;
     use std::collections::HashMap;
@@ -1809,7 +880,7 @@ mod fused_norm_silu_pad_tests {
             .iter()
             .map(|(k, t)| Ok((k.clone(), t.to_device(dev)?.to_dtype(dt)?)))
             .collect::<Result<HashMap<_, _>>>()?;
-        Resnet::new(in_c, out_c, VarBuilder::from_tensors(on_dev, dt, dev))
+        Resnet::load(in_c, out_c, true, VarBuilder::from_tensors(on_dev, dt, dev))
     }
 
     /// Stream `x` one frame at a time; `fused[f]` picks frame `f`'s path.
@@ -1884,9 +955,9 @@ mod fused_norm_silu_pad_tests {
             );
 
             // Mutation: the zero pad on the wrong temporal side must fail parity.
-            MUTATE_PAD_SIDE.with(|m| m.set(true));
+            set_mutate_pad_side_for_test(true);
             let mutated = stream(&r32, &x, |_| true);
-            MUTATE_PAD_SIDE.with(|m| m.set(false));
+            set_mutate_pad_side_for_test(false);
             let rel_mut = rel_l2(&mutated?, &reference)?;
             assert!(
                 rel_mut > 1e-2,

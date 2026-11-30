@@ -23,7 +23,6 @@ use mlx_gen::sampler::{
 use mlx_gen::tiling::TilingConfig;
 use mlx_gen::tokenizer::TextTokenizer;
 use mlx_gen::{CancelFlag, Error, GenerationRequest, Image, Progress, Result, RgbaImage};
-use mlx_rs::ops::indexing::IndexOp;
 use mlx_rs::ops::{add, multiply, subtract};
 use mlx_rs::{random, Array, Dtype};
 
@@ -852,19 +851,7 @@ pub fn denoise_reported_with_pag_and_run(
 /// white, exactly as a viewer would show the RGBA result on a white page, rather than exposing
 /// whatever the decoder painted behind the alpha.
 pub fn rgba_to_rgb_over_white(rgba: &Array) -> Result<Array> {
-    let shape = rgba.shape().to_vec();
-    if shape.len() != 4 || shape[1] != 4 {
-        return Err(Error::Msg(format!(
-            "qwen_image_2_1: rgba_to_rgb_over_white expects [B, 4, H, W], got {shape:?}"
-        )));
-    }
-    let half = Array::from_f32(0.5);
-    let x = rgba.as_dtype(Dtype::Float32)?;
-    let rgb01 = add(&multiply(x.index((.., 0..3, .., ..)), &half)?, &half)?;
-    let a01 = add(&multiply(x.index((.., 3..4, .., ..)), &half)?, &half)?;
-    let one = Array::from_f32(1.0);
-    let out01 = add(&multiply(&rgb01, &a01)?, &subtract(&one, &a01)?)?;
-    Ok(subtract(&multiply(&out01, Array::from_f32(2.0))?, &one)?)
+    mlx_gen::codecs::wan_causal3d::rgba_to_rgb_over_white(rgba)
 }
 
 /// Default bounded-decode tile geometry (output pixels) when a request asks for tiling without
@@ -956,6 +943,7 @@ pub fn decode_rgba(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mlx_rs::ops::indexing::IndexOp;
 
     #[test]
     fn pack_unpack_round_trip() {

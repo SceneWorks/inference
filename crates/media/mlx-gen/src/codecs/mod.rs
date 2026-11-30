@@ -5,6 +5,7 @@
 //! so families supply declarations and hooks rather than forked encoder/decoder trees.
 
 pub mod kl2d;
+pub mod wan_causal3d;
 
 use mlx_rs::Array;
 
@@ -16,7 +17,8 @@ pub use gen_core::latent::{
 pub use gen_core::latent_codec::{
     DecodeOverrideKind, DecodePlan, EncodePlan, SpatialTilingLaw, TemporalTilingLaw, TilingLaw,
     TilingQualityClass, FLUX3_BATCHNORM_NORMALIZATION, KL2D_16CH_TILING_LAW, KL2D_FLUX2_TILING_LAW,
-    KL2D_FLUX3_TILING_LAW, KL2D_SDXL_TILING_LAW,
+    KL2D_FLUX3_TILING_LAW, KL2D_SDXL_TILING_LAW, QWEN_IMAGE_2_1_TILING_LAW, QWEN_IMAGE_TILING_LAW,
+    SCAIL2_TILING_LAW, WAN_VAE16_TILING_LAW, WAN_VAE22_TILING_LAW,
 };
 use gen_core::tiling::TilingConfig;
 pub use kl2d::{
@@ -24,6 +26,12 @@ pub use kl2d::{
     Kl2dAttention, Kl2dAttentionOp, Kl2dComputeDtype, Kl2dConfig, Kl2dDecoder, Kl2dEncoder,
     Kl2dHooks, Kl2dKeyDialect, Kl2dMid, Kl2dOptionalLayer, Kl2dPointwiseOp, Kl2dResnet,
     Kl2dShortcutOp, Kl2dStage, NoopKl2dHooks,
+};
+pub use wan_causal3d::{
+    load_selected_single_frame_decoder, production_wan22_weight_schema,
+    validate_selected_single_frame_decoder, OwnedWanSingleFrameDecoder, Wan22VideoDecoder,
+    WanCausal3d, WanCausal3dConfig, WanCausal3dKeyDialect, WanCausal3dVariant, WanChannelNormSpec,
+    WanSingleFrameDecoder, WanTensorLayout, WanVideoDecoder,
 };
 
 /// Shared backend contract for generative latent codecs (`LatentCodec`, `ENG-10` / `COMP-2`).

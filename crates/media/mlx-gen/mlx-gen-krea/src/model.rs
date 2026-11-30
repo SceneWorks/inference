@@ -395,6 +395,7 @@ pub fn route_turbo() -> RouteRecord {
                 pixel_stride: Some(RES_MULTIPLE),
                 token_width: Some(64),
                 supports_diffusion_decoder: false,
+                tiling_law: Some(&gen_core::QWEN_IMAGE_TILING_LAW),
                 ..Default::default()
             },
             upsamplers: UpsamplerSurface {

@@ -119,6 +119,7 @@ pub(crate) fn route_renderer() -> gen_core::RouteRecord {
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("wan_z16_vae"),
                 output_latent_space: Some(&candle_gen::gen_core::WAN_Z16_VIDEO_LATENT_SPACE),
+                tiling_law: Some(&candle_gen::gen_core::WAN_VAE16_CAUSAL_TILING_LAW),
                 pixel_stride: Some(16),
                 token_width: None,
                 supports_diffusion_decoder: false,

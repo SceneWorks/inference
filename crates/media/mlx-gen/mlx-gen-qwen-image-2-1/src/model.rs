@@ -287,6 +287,7 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
                 pixel_stride: Some(VAE_SCALE_FACTOR),
                 token_width: Some(TransformerConfig::production().in_channels as u32),
                 supports_diffusion_decoder: false,
+                tiling_law: Some(&gen_core::QWEN_IMAGE_2_1_TILING_LAW),
                 ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface::default(),

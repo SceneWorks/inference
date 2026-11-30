@@ -6,6 +6,7 @@
 
 pub mod bounded;
 pub mod kl2d;
+pub mod wan_causal3d;
 
 use candle_core::Tensor;
 
@@ -17,7 +18,8 @@ pub use gen_core::latent::{
 pub use gen_core::latent_codec::{
     DecodeOverrideKind, DecodePlan, EncodePlan, SpatialTilingLaw, TemporalTilingLaw, TilingLaw,
     TilingQualityClass, FLUX3_BATCHNORM_NORMALIZATION, KL2D_16CH_TILING_LAW, KL2D_FLUX2_TILING_LAW,
-    KL2D_FLUX3_TILING_LAW, KL2D_SDXL_TILING_LAW,
+    KL2D_FLUX3_TILING_LAW, KL2D_SDXL_TILING_LAW, QWEN_IMAGE_2_1_TILING_LAW, QWEN_IMAGE_TILING_LAW,
+    SCAIL2_TILING_LAW, WAN_VAE16_CAUSAL_TILING_LAW, WAN_VAE16_TILING_LAW, WAN_VAE22_TILING_LAW,
 };
 pub use gen_core::tiling::TilingConfig;
 pub use gen_core::CancelFlag;
@@ -27,6 +29,7 @@ pub use kl2d::{
     Kl2dConfig, Kl2dConv, Kl2dDecoder, Kl2dEncoder, Kl2dHooks, Kl2dKeyDialect, Kl2dMid, Kl2dNorm,
     Kl2dOptionalLayer, Kl2dResnet, Kl2dStage, NoopKl2dHooks,
 };
+pub use wan_causal3d::{ChanNormStyle, WanCausal3d, WanCausal3dConfig, WanCausal3dVariant};
 
 /// Shared backend contract for generative latent codecs (`LatentCodec`, `ENG-10` / `COMP-2`).
 ///

@@ -43,6 +43,7 @@ pub(crate) fn route_ti2v() -> gen_core::RouteRecord {
                 pixel_stride: Some(32),
                 token_width: None,
                 supports_diffusion_decoder: false,
+                tiling_law: Some(&gen_core::WAN_VAE22_TILING_LAW),
                 ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface::default(),
@@ -139,6 +140,7 @@ pub(crate) fn route_t2v_14b() -> gen_core::RouteRecord {
         pixel_stride: Some(16),
         token_width: None,
         supports_diffusion_decoder: false,
+        tiling_law: Some(&gen_core::WAN_VAE16_TILING_LAW),
         ..Default::default()
     };
     route.structure.residency.lifetime_graph = vec![

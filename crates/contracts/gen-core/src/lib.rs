@@ -276,7 +276,8 @@ pub use latent::{
 pub use latent_codec::{
     DecodeOverrideKind, DecodePlan, EncodePlan, SpatialTilingLaw, TemporalTilingLaw, TilingLaw,
     TilingQualityClass, FLUX3_BATCHNORM_NORMALIZATION, KL2D_16CH_TILING_LAW, KL2D_FLUX2_TILING_LAW,
-    KL2D_FLUX3_TILING_LAW, KL2D_SDXL_TILING_LAW,
+    KL2D_FLUX3_TILING_LAW, KL2D_SDXL_TILING_LAW, QWEN_IMAGE_2_1_TILING_LAW, QWEN_IMAGE_TILING_LAW,
+    SCAIL2_TILING_LAW, WAN_VAE16_CAUSAL_TILING_LAW, WAN_VAE16_TILING_LAW, WAN_VAE22_TILING_LAW,
 };
 pub use license::components::MEDIA_COMPONENT_LICENSES;
 pub use license::families::LICENSE_FAMILIES;

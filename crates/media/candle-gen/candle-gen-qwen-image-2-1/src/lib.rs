@@ -332,6 +332,7 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("qwen_image_2_1_z64_vae"),
                 output_latent_space: Some(&gen_core::QWEN_IMAGE_2_1_Z64_LATENT_SPACE),
+                tiling_law: Some(&gen_core::QWEN_IMAGE_2_1_TILING_LAW),
                 pixel_stride: Some(VAE_SCALE_FACTOR),
                 token_width: Some(TransformerConfig::production().in_channels as u32),
                 ..Default::default()

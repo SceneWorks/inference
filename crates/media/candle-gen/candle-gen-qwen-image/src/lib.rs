@@ -1680,6 +1680,7 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("qwen_vae"),
                 output_latent_space: Some(&candle_gen::gen_core::QWEN_KREA_Z16_LATENT_SPACE),
+                tiling_law: Some(&candle_gen::gen_core::QWEN_IMAGE_TILING_LAW),
                 pixel_stride: Some(SIZE_MULTIPLE),
                 token_width: Some(64),
                 supports_diffusion_decoder: false,
