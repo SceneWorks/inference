@@ -1,29 +1,30 @@
-//! Gemma-2-2B-IT decoder — PiD's caption text encoder. Port of HF `Gemma2Model` (the
-//! `.get_decoder()` stack PiD loads: embedding → 26 norm-sandwich decoder layers → final RMSNorm →
-//! last-hidden `[B, L, 2304]`; no lm_head / final-logit-softcap needed). Faithful port of
-//! `mlx-gen-pid`'s `gemma2.rs` in candle idioms; runs f32.
+//! Gemma-2-2B-IT decoder — PiD's and SANA's caption text encoder, backed by
+//! [`candle_llm::CausalLm`] + [`candle_llm::TapPolicy`].
 //!
-//! Gemma-2 specifics (vs the Gemma-3 LTX port): **attention logit soft-capping** `50·tanh(s/50)`
-//! pre-softmax (so no fused SDPA — explicit attention), **no q/k norm**, RoPE is the standard HF
-//! **rotate_half** convention (not PiD's interleaved), attention scale `query_pre_attn_scalar^-0.5`,
-//! GQA (8 query / 4 KV heads, head_dim 256 — independent of hidden 2304), gelu-tanh MLP, and the
-//! norm-sandwich block. RMSNorm is Gemma's `x·rsqrt(mean(x²)+eps)·(1+w)` (the `+1` pre-folded at load);
-//! token embeddings are scaled by `√hidden_size`.
-//!
-//! PiD captions are ≤300 tokens ≪ the 4096 sliding window, so every layer is plain full-causal — a
-//! single causal (+ optional padding) mask suffices.
+//! Port of HF `Gemma2Model` (the `.get_decoder()` stack PiD/SANA loads: embedding → 26
+//! norm-sandwich decoder layers → final RMSNorm → last-hidden `[B, L, 2304]`; no `lm_head` /
+//! final-logit-softcap needed). Faithful port of `mlx-gen-pid`'s `gemma2.rs` in candle idioms;
+//! runs f32.
+
+use std::collections::HashMap;
 
 use candle_gen::candle_core::{DType, Device, Tensor};
-use candle_gen::quant::{linear_from_weights, QLinear};
-use candle_gen::{Result, Weights};
+use candle_gen::{CandleError, Result, Weights};
+use candle_llm::config::{Architecture, ModelConfig};
+use candle_llm::primitives::attention::AttnMask;
+use candle_llm::primitives::weights::Weights as LlmWeights;
+use candle_llm::{
+    CausalLm, EncoderLoadOptions, FinalNormPolicy, TapCombine, TapMaskMode, TapPolicy,
+};
 
-use crate::nn::rms;
-use candle_gen::attention::repeat_kv;
-use candle_gen::rope::{RopeLayout, RopeMath, RopeSpec};
-
-/// Gemma-2's RoPE: HF half-split pairs on `[B, H, L, D]`, full-width `[L, D]` tables, rotated in the
-/// activation dtype.
-const GEMMA2_ROPE: RopeSpec = RopeSpec::split_half(RopeLayout::Bhsd).with_math(RopeMath::Native);
+fn from_llm(e: candle_llm::Error) -> CandleError {
+    match e {
+        candle_llm::Error::Candle(c) => CandleError::Candle(c),
+        candle_llm::Error::Unsupported(m) => CandleError::Unsupported(m),
+        candle_llm::Error::Canceled => CandleError::Canceled,
+        other => CandleError::Msg(format!("gemma2: {other}")),
+    }
+}
 
 /// Gemma-2 decoder configuration.
 #[derive(Debug, Clone)]
@@ -56,16 +57,34 @@ impl Gemma2Config {
             rms_eps: 1e-6,
         }
     }
-}
 
-/// Bias-less Gemma projection. Published SANA tiers replace only these `.weight` tensors with the
-/// MLX affine triple, so this packed-detecting seam keeps PiD's dense behavior unchanged while
-/// letting SANA consume the hosted q4/q8 text encoder without a dense fallback.
-fn lin(w: &Weights, key: &str) -> Result<QLinear> {
-    let base = key.strip_suffix(".weight").ok_or_else(|| {
-        candle_gen::CandleError::Msg(format!("gemma projection key lacks .weight suffix: {key}"))
-    })?;
-    linear_from_weights(w, base, false)
+    fn to_llm_config(&self, vocab_size: usize) -> ModelConfig {
+        ModelConfig {
+            hidden_size: self.hidden_size,
+            intermediate_size: self.intermediate_size,
+            num_layers: self.num_layers.max(0) as usize,
+            num_heads: self.num_heads,
+            num_kv_heads: self.num_kv_heads,
+            head_dim: self.head_dim,
+            vocab_size: vocab_size as i32,
+            rms_norm_eps: self.rms_eps,
+            rope_theta: self.rope_theta,
+            rope_scaling: None,
+            tie_word_embeddings: true,
+            architecture: Architecture::Gemma2,
+            max_position_embeddings: 0,
+            quantization: None,
+            moe: None,
+            attn_logit_softcap: Some(self.attn_softcap),
+            final_logit_softcap: None,
+            query_pre_attn_scalar: Some(self.query_pre_attn_scalar.round() as i32),
+            partial_rotary_factor: 1.0,
+            mla: None,
+            yarn: None,
+            mrope_section: None,
+            gemma4: None,
+        }
+    }
 }
 
 /// Validate the full Gemma affine tier before building any layer. SANA publishes this component as
@@ -120,20 +139,20 @@ fn validate_packed_tier(
         let biases_key = format!("{base}.biases");
         if let Some((dtype, ..)) = stored_ggml_storage(w, &base) {
             if w.contains(&scales_key) || w.contains(&biases_key) {
-                return Err(candle_gen::CandleError::Msg(format!(
+                return Err(CandleError::Msg(format!(
                     "Gemma packed tier stores {base} as GGML blocks and also carries affine parts — \
                      a tier stores a projection one way, never both"
                 )));
             }
             let block_bits = stored_ggml_bits(dtype).ok_or_else(|| {
-                candle_gen::CandleError::Msg(format!(
+                CandleError::Msg(format!(
                     "Gemma packed tier stores {base} as unsupported {dtype:?} blocks"
                 ))
             })?;
             // Admitted above against the declaration, whose tier it then is.
             let this_bits = declared.map_or(block_bits, |widths| widths.bits());
             if bits.is_some_and(|expected| expected != this_bits) {
-                return Err(candle_gen::CandleError::Msg(format!(
+                return Err(CandleError::Msg(format!(
                     "Gemma packed tier mixes Q{} and Q{this_bits} projections; select one coherent \
                      Q4 or Q8 tier",
                     bits.unwrap_or_default()
@@ -144,7 +163,7 @@ fn validate_packed_tier(
         }
         for key in [&weight_key, &scales_key, &biases_key] {
             if !w.contains(key) {
-                return Err(candle_gen::CandleError::Msg(format!(
+                return Err(CandleError::Msg(format!(
                     "Gemma packed tier is incomplete: missing {key}; every attention/MLP projection \
                      must carry group-{GROUP} MLX weight/scales/biases parts"
                 )));
@@ -154,26 +173,26 @@ fn validate_packed_tier(
         let scales = w.require(&scales_key)?;
         let biases = w.require(&biases_key)?;
         if weight.dtype() != DType::U32 || scales.dims2()? != biases.dims2()? {
-            return Err(candle_gen::CandleError::Msg(format!(
+            return Err(CandleError::Msg(format!(
                 "Gemma packed tier has invalid affine parts for {base}: expected U32 weight and equal rank-2 scales/biases"
             )));
         }
         let (out, packed_cols) = weight.dims2()?;
         let (scale_out, scale_cols) = scales.dims2()?;
         if out != scale_out || scale_cols == 0 {
-            return Err(candle_gen::CandleError::Msg(format!(
+            return Err(CandleError::Msg(format!(
                 "Gemma packed tier has invalid group-{GROUP} geometry for {base}"
             )));
         }
         let this_bits = candle_gen::quant::mlx_packed_bits_gs(packed_cols, scale_cols, GROUP);
         if !matches!(this_bits, 4 | 8) {
-            return Err(candle_gen::CandleError::Msg(format!(
+            return Err(CandleError::Msg(format!(
                 "Gemma packed tier has unsupported Q{this_bits} layout for {base}; expected Q4 or Q8 group-{GROUP}"
             )));
         }
         if let Some(expected) = bits {
             if expected != this_bits {
-                return Err(candle_gen::CandleError::Msg(format!(
+                return Err(CandleError::Msg(format!(
                     "Gemma packed tier mixes Q{expected} and Q{this_bits} projections; select one coherent Q4 or Q8 tier"
                 )));
             }
@@ -184,160 +203,9 @@ fn validate_packed_tier(
     Ok(bits)
 }
 
-/// `weight + 1.0` (Gemma RMSNorm scale), pre-folded at load so [`crate::nn::rms`] applies it directly.
-fn norm_alpha(w: &Weights, key: &str) -> Result<Tensor> {
-    Ok((w.require(key)? + 1.0)?)
-}
-
-/// Host `(cos, sin)` `[seq, head_dim]` (f32) for HF rotate_half RoPE: `emb = cat(freqs, freqs)`.
-fn rope_tables(head_dim: i32, seq: i32, theta: f32, device: &Device) -> Result<(Tensor, Tensor)> {
-    let half = (head_dim / 2) as usize;
-    let inv: Vec<f64> = (0..half)
-        .map(|i| 1.0 / (theta as f64).powf((2 * i) as f64 / head_dim as f64))
-        .collect();
-    let hd = head_dim as usize;
-    let s = seq as usize;
-    let mut cos = vec![0f32; s * hd];
-    let mut sin = vec![0f32; s * hd];
-    for p in 0..s {
-        for j in 0..hd {
-            let f = inv[j % half]; // emb = cat(freqs, freqs) -> index wraps at half
-            let a = p as f64 * f;
-            cos[p * hd + j] = a.cos() as f32;
-            sin[p * hd + j] = a.sin() as f32;
-        }
-    }
-    Ok((
-        Tensor::from_vec(cos, (s, hd), device)?,
-        Tensor::from_vec(sin, (s, hd), device)?,
-    ))
-}
-
-/// `x·cos + rotate_half(x)·sin` with `cos`/`sin` `[L, D]` broadcast over `[B,H,L,D]`.
-///
-/// SW-6129: the shared [`candle_gen::rope::apply_rope`] with [`GEMMA2_ROPE`] — fused on CUDA, elsewhere
-/// the shared reference chain, op for op this function's former body (`rope_route_tests`).
-fn apply_rope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
-    Ok(candle_gen::rope::apply_rope(x, cos, sin, &GEMMA2_ROPE)?)
-}
-
-struct Attention {
-    q: QLinear,
-    k: QLinear,
-    v: QLinear,
-    o: QLinear,
-    num_heads: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    scale: f64,
-    softcap: f64,
-}
-
-impl Attention {
-    fn from_weights(w: &Weights, prefix: &str, cfg: &Gemma2Config) -> Result<Self> {
-        Ok(Self {
-            q: lin(w, &format!("{prefix}.q_proj.weight"))?,
-            k: lin(w, &format!("{prefix}.k_proj.weight"))?,
-            v: lin(w, &format!("{prefix}.v_proj.weight"))?,
-            o: lin(w, &format!("{prefix}.o_proj.weight"))?,
-            num_heads: cfg.num_heads as usize,
-            num_kv_heads: cfg.num_kv_heads as usize,
-            head_dim: cfg.head_dim as usize,
-            scale: (cfg.query_pre_attn_scalar as f64).powf(-0.5),
-            softcap: cfg.attn_softcap as f64,
-        })
-    }
-
-    /// `x`: `[B,L,hidden]`; `cos`/`sin`: `[L,head_dim]`; `mask`: additive `[1,1,L,L]`.
-    fn forward(&self, x: &Tensor, cos: &Tensor, sin: &Tensor, mask: &Tensor) -> Result<Tensor> {
-        let (b, l, _) = x.dims3()?;
-        let hd = self.head_dim;
-        let to_heads = |a: Tensor, nh: usize| -> Result<Tensor> {
-            Ok(a.reshape((b, l, nh, hd))?.transpose(1, 2)?.contiguous()?)
-        };
-        let q = apply_rope(&to_heads(self.q.forward(x)?, self.num_heads)?, cos, sin)?;
-        let k = apply_rope(&to_heads(self.k.forward(x)?, self.num_kv_heads)?, cos, sin)?;
-        let v = to_heads(self.v.forward(x)?, self.num_kv_heads)?;
-        let n_rep = self.num_heads / self.num_kv_heads;
-        let k = repeat_kv(&k, n_rep)?;
-        let v = repeat_kv(&v, n_rep)?;
-
-        // explicit attention (logit soft-cap blocks fused SDPA): softcap·tanh(scores/softcap)
-        let out = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_softcap(
-            &q,
-            &k,
-            &v,
-            self.scale as f32,
-            self.softcap as f32,
-            candle_gen::attention::AttnMask::Additive(mask),
-        )?; // [B,H,L,D]
-        let out = out
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape((b, l, self.num_heads * hd))?;
-        Ok(self.o.forward(&out)?)
-    }
-}
-
-struct Mlp {
-    gate: QLinear,
-    up: QLinear,
-    down: QLinear,
-}
-
-impl Mlp {
-    fn from_weights(w: &Weights, prefix: &str) -> Result<Self> {
-        Ok(Self {
-            gate: lin(w, &format!("{prefix}.gate_proj.weight"))?,
-            up: lin(w, &format!("{prefix}.up_proj.weight"))?,
-            down: lin(w, &format!("{prefix}.down_proj.weight"))?,
-        })
-    }
-
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let g = self.gate.forward(x)?.gelu()?; // gelu-tanh
-        Ok(self.down.forward(&(g * self.up.forward(x)?)?)?)
-    }
-}
-
-struct Layer {
-    input_ln: Tensor,
-    attn: Attention,
-    post_attn_ln: Tensor,
-    pre_ff_ln: Tensor,
-    mlp: Mlp,
-    post_ff_ln: Tensor,
-    eps: f32,
-}
-
-impl Layer {
-    fn from_weights(w: &Weights, prefix: &str, cfg: &Gemma2Config) -> Result<Self> {
-        Ok(Self {
-            input_ln: norm_alpha(w, &format!("{prefix}.input_layernorm.weight"))?,
-            attn: Attention::from_weights(w, &format!("{prefix}.self_attn"), cfg)?,
-            post_attn_ln: norm_alpha(w, &format!("{prefix}.post_attention_layernorm.weight"))?,
-            pre_ff_ln: norm_alpha(w, &format!("{prefix}.pre_feedforward_layernorm.weight"))?,
-            mlp: Mlp::from_weights(w, &format!("{prefix}.mlp"))?,
-            post_ff_ln: norm_alpha(w, &format!("{prefix}.post_feedforward_layernorm.weight"))?,
-            eps: cfg.rms_eps,
-        })
-    }
-
-    fn forward(&self, x: &Tensor, cos: &Tensor, sin: &Tensor, mask: &Tensor) -> Result<Tensor> {
-        let h = self
-            .attn
-            .forward(&rms(x, &self.input_ln, self.eps)?, cos, sin, mask)?;
-        let x = (x + rms(&h, &self.post_attn_ln, self.eps)?)?;
-        let h = self.mlp.forward(&rms(&x, &self.pre_ff_ln, self.eps)?)?;
-        Ok((&x + rms(&h, &self.post_ff_ln, self.eps)?)?)
-    }
-}
-
 /// The Gemma-2 decoder (caption encoder).
 pub struct Gemma2 {
-    embed: Tensor, // [vocab, hidden]
-    layers: Vec<Layer>,
-    norm: Tensor,
+    lm: CausalLm,
     cfg: Gemma2Config,
     device: Device,
 }
@@ -358,15 +226,43 @@ impl Gemma2 {
         declared: Option<&candle_gen::quant::stored_ggml::StoredGgmlWidths>,
     ) -> Result<Self> {
         validate_packed_tier(w, prefix, cfg, declared)?;
-        let layers = (0..cfg.num_layers)
-            .map(|i| Layer::from_weights(w, &format!("{prefix}layers.{i}"), cfg))
-            .collect::<Result<Vec<_>>>()?;
-        let embed = w.require(&format!("{prefix}embed_tokens.weight"))?;
-        let device = embed.device().clone();
+        let trimmed = prefix.trim_end_matches('.');
+        let dot_prefix = if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!("{trimmed}.")
+        };
+        let embed_key = format!("{dot_prefix}embed_tokens.weight");
+        let embed = w.require(&embed_key)?;
+        let vocab_size = embed.dim(0)?;
+        let device = w
+            .host_packed_target()
+            .cloned()
+            .unwrap_or_else(|| embed.device().clone());
+
+        let mut map = HashMap::new();
+        for key in w.keys() {
+            if dot_prefix.is_empty() || key.starts_with(&dot_prefix) {
+                map.insert(key.clone(), w.require(key)?);
+            }
+        }
+        let llm_w = LlmWeights::from_map(map, device.clone());
+        let options = EncoderLoadOptions::encoder_only()
+            .with_weight_prefix(trimmed)
+            .with_prefer_dequant_forward(true);
+        let lm = CausalLm::from_weights_on_device_with_options(
+            &llm_w,
+            trimmed,
+            cfg.to_llm_config(vocab_size),
+            None,
+            DType::F32,
+            &device,
+            &options,
+        )
+        .map_err(from_llm)?;
+
         Ok(Self {
-            embed,
-            layers,
-            norm: norm_alpha(w, &format!("{prefix}norm.weight"))?,
+            lm,
             cfg: cfg.clone(),
             device,
         })
@@ -381,25 +277,40 @@ impl Gemma2 {
     /// last-hidden states `[B, L, hidden]` (f32).
     pub fn forward(&self, ids: &Tensor, pad_mask: Option<&Tensor>) -> Result<Tensor> {
         let (b, l) = ids.dims2()?;
-        let hidden = self.cfg.hidden_size as usize;
-
-        // embed + √hidden scale
-        let flat = ids.reshape((b * l,))?;
-        let emb = self.embed.index_select(&flat, 0)?.reshape((b, l, hidden))?;
-        let normalizer = (self.cfg.hidden_size as f64).sqrt();
-        let mut x = (emb * normalizer)?;
-
-        let (cos, sin) = rope_tables(
-            self.cfg.head_dim,
-            l as i32,
-            self.cfg.rope_theta,
-            &self.device,
-        )?;
-        let mask = self.causal_mask(b, l, pad_mask)?;
-        for layer in &self.layers {
-            x = layer.forward(&x, &cos, &sin, &mask)?;
+        if self.cfg.num_layers == 0 {
+            let mut cache = self.lm.new_cache();
+            let mut states = self
+                .lm
+                .hidden_states_with_mask(ids, &mut cache, 0, AttnMask::Causal)
+                .map_err(from_llm)?;
+            return states
+                .pop()
+                .ok_or_else(|| CandleError::Msg("gemma2: empty hidden-states stack".into()));
         }
-        rms(&x, &self.norm, self.cfg.rms_eps)
+
+        match pad_mask {
+            None => {
+                let policy = TapPolicy::final_hidden()
+                    .with_final_norm(FinalNormPolicy::ApplyToFinalBlock)
+                    .with_combine(TapCombine::Single)
+                    .with_mask_mode(TapMaskMode::Causal);
+                self.lm
+                    .encode_taps(ids, AttnMask::Causal, &policy)
+                    .and_then(|out| out.into_single())
+                    .map_err(from_llm)
+            }
+            Some(pm) => {
+                let mask = self.causal_mask(b, l, Some(pm))?;
+                let policy = TapPolicy::final_hidden()
+                    .with_final_norm(FinalNormPolicy::ApplyToFinalBlock)
+                    .with_combine(TapCombine::Single)
+                    .with_mask_mode(TapMaskMode::CausalWithPadding);
+                self.lm
+                    .encode_taps(ids, AttnMask::Additive(&mask), &policy)
+                    .and_then(|out| out.into_single())
+                    .map_err(from_llm)
+            }
+        }
     }
 
     /// Additive `[B,1,L,L]` causal mask (0 where a query may attend, large-negative otherwise),
@@ -437,23 +348,59 @@ mod tests {
     #[test]
     fn sana_gemma_q4_and_q8_projection_parts_never_take_the_dense_loader() {
         let dev = Device::Cpu;
-        let base = "model.layers.0.self_attn.q_proj";
+        let cfg = Gemma2Config {
+            hidden_size: 64,
+            num_layers: 1,
+            num_heads: 1,
+            num_kv_heads: 1,
+            head_dim: 64,
+            intermediate_size: 64,
+            rope_theta: 10_000.0,
+            attn_softcap: 50.0,
+            query_pre_attn_scalar: 64.0,
+            rms_eps: 1e-6,
+        };
         let dense = Tensor::from_vec(
-            (0..64).map(|index| index as f32 / 64.0).collect::<Vec<_>>(),
-            (1, 64),
+            (0..64 * 64)
+                .map(|index| (index % 64) as f32 / 64.0)
+                .collect::<Vec<_>>(),
+            (64, 64),
             &dev,
         )
         .unwrap();
+        let norm = Tensor::zeros((64,), DType::F32, &dev).unwrap();
+        let targets = [
+            "self_attn.q_proj",
+            "self_attn.k_proj",
+            "self_attn.v_proj",
+            "self_attn.o_proj",
+            "mlp.gate_proj",
+            "mlp.up_proj",
+            "mlp.down_proj",
+        ];
         for bits in [4, 8] {
-            let (wq, scales, biases) = pack_mlx_affine(&dense, bits, MLX_GROUP_SIZE).unwrap();
             let mut map = HashMap::new();
-            map.insert(format!("{base}.weight"), wq);
-            map.insert(format!("{base}.scales"), scales);
-            map.insert(format!("{base}.biases"), biases);
-            let projection = lin(&Weights::from_map(map), &format!("{base}.weight")).unwrap();
+            map.insert("model.embed_tokens.weight".into(), dense.clone());
+            map.insert("model.norm.weight".into(), norm.clone());
+            for n in [
+                "input_layernorm",
+                "post_attention_layernorm",
+                "pre_feedforward_layernorm",
+                "post_feedforward_layernorm",
+            ] {
+                map.insert(format!("model.layers.0.{n}.weight"), norm.clone());
+            }
+            for tail in targets {
+                let base = format!("model.layers.0.{tail}");
+                let (wq, scales, biases) = pack_mlx_affine(&dense, bits, MLX_GROUP_SIZE).unwrap();
+                map.insert(format!("{base}.weight"), wq);
+                map.insert(format!("{base}.scales"), scales);
+                map.insert(format!("{base}.biases"), biases);
+            }
+            let gemma = Gemma2::from_weights(&Weights::from_map(map), "model.", &cfg).unwrap();
             assert!(
-                projection.is_quantized(),
-                "SANA Gemma Q{bits} projection must load from packed parts, never dense"
+                gemma.lm.is_quantized(),
+                "SANA Gemma Q{bits} projections must load from packed parts, never dense"
             );
         }
     }
@@ -582,6 +529,42 @@ mod tests {
 mod rope_route_tests {
     use super::*;
     use candle_gen::candle_core::D;
+    use candle_gen::rope::{RopeLayout, RopeMath, RopeSpec};
+
+    const GEMMA2_ROPE: RopeSpec =
+        RopeSpec::split_half(RopeLayout::Bhsd).with_math(RopeMath::Native);
+
+    fn rope_tables(
+        head_dim: i32,
+        seq: i32,
+        theta: f32,
+        device: &Device,
+    ) -> Result<(Tensor, Tensor)> {
+        let half = (head_dim / 2) as usize;
+        let inv: Vec<f64> = (0..half)
+            .map(|i| 1.0 / (theta as f64).powf((2 * i) as f64 / head_dim as f64))
+            .collect();
+        let hd = head_dim as usize;
+        let s = seq as usize;
+        let mut cos = vec![0f32; s * hd];
+        let mut sin = vec![0f32; s * hd];
+        for p in 0..s {
+            for j in 0..hd {
+                let f = inv[j % half];
+                let a = p as f64 * f;
+                cos[p * hd + j] = a.cos() as f32;
+                sin[p * hd + j] = a.sin() as f32;
+            }
+        }
+        Ok((
+            Tensor::from_vec(cos, (s, hd), device)?,
+            Tensor::from_vec(sin, (s, hd), device)?,
+        ))
+    }
+
+    fn apply_rope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
+        Ok(candle_gen::rope::apply_rope(x, cos, sin, &GEMMA2_ROPE)?)
+    }
 
     /// `rotate_half(x) = cat(-x[..,h:], x[..,:h])` for `[B,H,L,D]` (the former private helper, kept as
     /// the oracle's).

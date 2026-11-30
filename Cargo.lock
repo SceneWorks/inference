@@ -560,6 +560,7 @@ version = "0.0.0"
 dependencies = [
  "candle-gen",
  "candle-gen-wan",
+ "candle-llm",
  "image",
  "safetensors 0.7.0",
  "sceneworks-gen-core-family",
@@ -811,6 +812,7 @@ dependencies = [
  "candle-gen-perceptual",
  "candle-gen-pid",
  "candle-gen-sdxl",
+ "candle-llm",
  "candle-transformers",
  "image",
  "rand",
@@ -938,6 +940,7 @@ name = "candle-gen-pid"
 version = "0.0.0"
 dependencies = [
  "candle-gen",
+ "candle-llm",
  "image",
  "rand",
  "sceneworks-gen-core-testkit",
@@ -968,6 +971,7 @@ version = "0.0.0"
 dependencies = [
  "candle-gen",
  "candle-gen-pid",
+ "candle-llm",
  "image",
  "rand",
  "rand_distr",
@@ -2559,6 +2563,7 @@ dependencies = [
  "image",
  "mlx-gen",
  "mlx-gen-wan",
+ "mlx-llm",
  "pmetal-mlx-rs",
  "sceneworks-gen-core-family",
  "sceneworks-gen-core-testkit",
@@ -2812,6 +2817,7 @@ dependencies = [
  "mlx-gen-perceptual",
  "mlx-gen-pid",
  "mlx-gen-sdxl",
+ "mlx-llm",
  "pmetal-mlx-rs",
  "safetensors 0.4.5",
  "sceneworks-gen-core-testkit",
@@ -2939,6 +2945,7 @@ version = "0.0.0"
 dependencies = [
  "image",
  "mlx-gen",
+ "mlx-llm",
  "pmetal-mlx-rs",
 ]
 
@@ -2963,6 +2970,7 @@ dependencies = [
  "mlx-gen",
  "mlx-gen-pid",
  "mlx-gen-wan",
+ "mlx-llm",
  "pmetal-mlx-rs",
  "sceneworks-gen-core-testkit",
  "serde_json",

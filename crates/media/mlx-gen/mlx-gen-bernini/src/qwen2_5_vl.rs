@@ -1,4 +1,5 @@
-//! sc-5132: native Qwen2.5-VL-7B planner **LLM backbone** — a stateless feature extractor.
+//! sc-5132: native Qwen2.5-VL-7B planner **LLM backbone** — a stateless feature extractor, backed
+//! by [`mlx_llm::CausalLm`] + [`mlx_llm::TapPolicy`].
 //!
 //! Port of the text decoder of `_vendor/bernini/bernini/models/modeling_qwen2_5_vl.py`
 //! (`Qwen2_5_VLModel`, architecturally stock HF Qwen2.5-VL). The Bernini planner runs this as a
@@ -7,25 +8,48 @@
 //! KV-cache, or `lm_head` here — those are dropped (the `lm_head` tensor is dropped at conversion,
 //! sc-5144).
 //!
-//! Deltas vs the sensenova Qwen3 backbone this adapts: **single path** (no dual MoT stacks), attention
-//! `q/k/v_proj` carry a **bias** while `o_proj` does not, there is **no q/k-norm**, and the rotary is
-//! the net-new **3D multimodal RoPE** (`apply_multimodal_rotary_pos_emb`) driven by externally
-//! supplied `(3, L)` position ids and an externally supplied additive 4D attention mask (the planner's
-//! flex mask — text/in-vit causal, gen-target bidirectional — not a hardcoded causal mask).
-//!
-//! f32 islands match the reference: RMSNorm reduction (via `mlx_rs::fast::rms_norm`), the rotary
-//! table, and the attention softmax (`precise = true`). Linears are [`AdaptableLinear`]s so sc-5146
-//! can quantize them Q4/Q8 at load.
+//! Deltas vs the sensenova Qwen3 backbone: **single path** (no dual MoT stacks), attention
+//! `q/k/v_proj` carry a **bias** while `o_proj` does not, there is **no q/k-norm**, and the rotary
+//! is the **3D chunked multimodal RoPE** (`TapPositions::MropeChunked`) driven by externally
+//! supplied `(3, L)` position ids and an externally supplied additive 4D attention mask (the
+//! planner's flex mask — text/in-vit causal, gen-target bidirectional — via
+//! `TapMaskMode::Explicit` + `AttnMask::Additive`).
 
-use mlx_rs::fast::rms_norm;
-use mlx_rs::ops::{add, concatenate_axis, matmul, split, split_sections};
 use mlx_rs::{Array, Dtype};
 
-use mlx_gen::adapters::AdaptableLinear;
-use mlx_gen::attention::{AttentionOp, AttnMask};
-use mlx_gen::mlp::SwiGluMlp;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
+use mlx_llm::config::{Architecture, ModelConfig};
+use mlx_llm::primitives::activation::ActivationRole;
+use mlx_llm::primitives::attention::AttnMask;
+use mlx_llm::primitives::projection::{QuantGrid, QuantSpec};
+use mlx_llm::primitives::Rope;
+use mlx_llm::{
+    CausalLm, EncoderLoadOptions, FinalNormPolicy, TapCombine, TapMaskMode, TapPolicy, TapPositions,
+};
+
+fn from_llm(e: mlx_llm::Error) -> Error {
+    match e {
+        mlx_llm::Error::Unsupported(m) => Error::Unsupported(m),
+        mlx_llm::Error::MissingTensor(k) => Error::MissingTensor(k),
+        mlx_llm::Error::Canceled => Error::Canceled,
+        mlx_llm::Error::Io(e) => Error::Io(e),
+        mlx_llm::Error::IncoherentLoad {
+            name,
+            bytes,
+            cpu,
+            gpu,
+            attempts,
+        } => Error::IncoherentLoad {
+            name,
+            bytes,
+            cpu,
+            gpu,
+            attempts,
+        },
+        other => Error::Msg(format!("bernini qwen2.5-vl: {other}")),
+    }
+}
 
 /// Text-decoder config for the Qwen2.5-VL-7B planner backbone (the LLM half of `mllm/config.json`).
 #[derive(Clone, Debug)]
@@ -116,123 +140,67 @@ path,
             }),
         })
     }
-}
 
-fn require(w: &Weights, key: &str) -> Result<Array> {
-    Ok(w.require(key)?.clone())
-}
-
-/// A Linear with optional bias from `{prefix}.weight` (+ `{prefix}.bias`), quantizable.
-///
-/// When `quant` is `Some((bits, group))` (a **pre-quantized** snapshot) AND this Linear carries packed
-/// weights on disk (`{prefix}.scales` present), build a quantized base straight from the packed
-/// `.weight`/`.scales`/`.biases` parts — mirrors `mlx_gen_wan`'s `load_linear`. Otherwise build a dense
-/// base (which the legacy load-time path can still quantize). `.scales` presence is the per-Linear
-/// signal, so a dense tensor in an otherwise-quantized snapshot (e.g. an untouched projection) still
-/// loads dense.
-fn linear(
-    w: &Weights,
-    prefix: &str,
-    bias: bool,
-    quant: Option<(i32, i32)>,
-) -> Result<AdaptableLinear> {
-    if let Some(native) = mlx_gen::quant::native_lin(w, prefix, bias)? {
-        return Ok(native);
-    }
-    let b = if bias {
-        Some(require(w, &format!("{prefix}.bias"))?)
-    } else {
-        None
-    };
-    if let (Some((bits, group)), Some(scales)) = (quant, w.get(&format!("{prefix}.scales"))) {
-        return Ok(AdaptableLinear::from_quantized_parts(
-            require(w, &format!("{prefix}.weight"))?,
-            scales.clone(),
-            require(w, &format!("{prefix}.biases"))?,
-            b,
-            group,
-            bits,
-        ));
-    }
-    let weight = require(w, &format!("{prefix}.weight"))?;
-    Ok(AdaptableLinear::dense(weight, b))
-}
-
-/// Per-layer attention: `q/k/v_proj` carry bias, `o_proj` does not (Qwen2.5-VL; no q/k-norm).
-struct Attn {
-    q: AdaptableLinear,
-    k: AdaptableLinear,
-    v: AdaptableLinear,
-    o: AdaptableLinear,
-}
-
-impl Attn {
-    fn from_weights(w: &Weights, prefix: &str, quant: Option<(i32, i32)>) -> Result<Self> {
-        Ok(Self {
-            q: linear(w, &format!("{prefix}.q_proj"), true, quant)?,
-            k: linear(w, &format!("{prefix}.k_proj"), true, quant)?,
-            v: linear(w, &format!("{prefix}.v_proj"), true, quant)?,
-            o: linear(w, &format!("{prefix}.o_proj"), false, quant)?,
-        })
-    }
-
-    fn quantize(&mut self, bits: i32) -> Result<()> {
-        self.q.quantize(bits, None)?;
-        self.k.quantize(bits, None)?;
-        self.v.quantize(bits, None)?;
-        self.o.quantize(bits, None)
+    fn to_llm_config(&self, vocab_size: i32) -> ModelConfig {
+        ModelConfig {
+            hidden_size: self.hidden_size,
+            intermediate_size: self.intermediate_size,
+            num_layers: self.num_layers.max(0) as usize,
+            num_heads: self.num_heads,
+            num_kv_heads: self.num_kv_heads,
+            head_dim: self.head_dim,
+            vocab_size,
+            rms_norm_eps: self.rms_norm_eps,
+            rope_theta: self.rope_theta,
+            rope_scaling: None,
+            tie_word_embeddings: false,
+            architecture: Architecture::Qwen25Vl,
+            max_position_embeddings: 0,
+            quantization: self.quantization.map(|(bits, group_size)| QuantSpec {
+                group_size,
+                bits,
+                grid: QuantGrid::Computed,
+            }),
+            moe: None,
+            attn_logit_softcap: None,
+            final_logit_softcap: None,
+            query_pre_attn_scalar: None,
+            partial_rotary_factor: 1.0,
+            mla: None,
+            yarn: None,
+            mrope_section: Some([
+                self.mrope_section[0] as i32,
+                self.mrope_section[1] as i32,
+                self.mrope_section[2] as i32,
+            ]),
+            gemma4: None,
+            activation_role: ActivationRole::LlmDecode,
+        }
     }
 }
 
-/// SwiGLU MLP (bias-free), the stock Qwen2 MLP.
-struct Mlp(SwiGluMlp);
-
-impl Mlp {
-    fn from_weights(w: &Weights, prefix: &str, quant: Option<(i32, i32)>) -> Result<Self> {
-        Ok(Self(SwiGluMlp::new(
-            linear(w, &format!("{prefix}.gate_proj"), false, quant)?,
-            linear(w, &format!("{prefix}.up_proj"), false, quant)?,
-            linear(w, &format!("{prefix}.down_proj"), false, quant)?,
-        )))
+/// Extract `[3, L]` MRoPE position rows as three host `Vec<i32>` slices.
+fn extract_mrope_rows(position_ids: &Array) -> Result<[Vec<i32>; 3]> {
+    let sh = position_ids.shape();
+    if sh.len() != 2 || sh[0] != 3 {
+        return Err(Error::Msg(format!(
+            "qwen2_5_vl: position_ids must be [3, L], got {sh:?}"
+        )));
     }
-
-    fn forward(&self, x: &Array) -> Result<Array> {
-        self.0.forward(x)
-    }
-
-    fn quantize(&mut self, bits: i32) -> Result<()> {
-        self.0.quantize(bits, None)
-    }
-}
-
-struct Layer {
-    input_ln: Array,
-    post_ln: Array,
-    attn: Attn,
-    mlp: Mlp,
-}
-
-impl Layer {
-    fn from_weights(w: &Weights, prefix: &str, quant: Option<(i32, i32)>) -> Result<Self> {
-        Ok(Self {
-            input_ln: require(w, &format!("{prefix}.input_layernorm.weight"))?,
-            post_ln: require(w, &format!("{prefix}.post_attention_layernorm.weight"))?,
-            attn: Attn::from_weights(w, &format!("{prefix}.self_attn"), quant)?,
-            mlp: Mlp::from_weights(w, &format!("{prefix}.mlp"), quant)?,
-        })
-    }
-
-    fn quantize(&mut self, bits: i32) -> Result<()> {
-        self.attn.quantize(bits)?;
-        self.mlp.quantize(bits)
-    }
+    let l = sh[1] as usize;
+    let flat = position_ids.reshape(&[-1])?.as_dtype(Dtype::Int32)?;
+    mlx_gen::exec_policy::materialize(&flat)?;
+    let data = flat.as_slice::<i32>();
+    Ok([
+        data[0..l].to_vec(),
+        data[l..2 * l].to_vec(),
+        data[2 * l..3 * l].to_vec(),
+    ])
 }
 
 /// The native Qwen2.5-VL-7B text decoder, run as a stateless penultimate-hidden-state extractor.
 pub struct Qwen25VlText {
-    embed_tokens: Array,
-    layers: Vec<Layer>,
-    norm: Array,
+    lm: CausalLm,
     cfg: QwenVlTextConfig,
 }
 
@@ -240,16 +208,40 @@ impl Qwen25VlText {
     /// Build from a converted planner snapshot's `qwen2_5_vl.safetensors` (keys `model.*`). `prefix`
     /// is the model namespace — `"model"` for the sc-5144 layout.
     pub fn from_weights(w: &Weights, cfg: QwenVlTextConfig, prefix: &str) -> Result<Self> {
-        let quant = cfg.quantization;
-        let layers = (0..cfg.num_layers)
-            .map(|i| Layer::from_weights(w, &format!("{prefix}.layers.{i}"), quant))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self {
-            embed_tokens: require(w, &format!("{prefix}.embed_tokens.weight"))?,
-            layers,
-            norm: require(w, &format!("{prefix}.norm.weight"))?,
-            cfg,
-        })
+        let trimmed = prefix.trim_end_matches('.');
+        let embed_key = if trimmed.is_empty() {
+            "embed_tokens.weight".to_string()
+        } else {
+            format!("{trimmed}.embed_tokens.weight")
+        };
+        let embed = w.require(&embed_key)?;
+        let vocab_size = embed.shape()[0];
+        let dtype = embed.dtype();
+        let dot_prefix = if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!("{trimmed}.")
+        };
+        let selected = w.select_renamed(|key| {
+            if dot_prefix.is_empty() {
+                (!key.starts_with("visual.")).then(|| key.to_owned())
+            } else {
+                key.starts_with(&dot_prefix).then(|| key.to_owned())
+            }
+        });
+        let llm_w = selected.into_language_weights();
+        let options = EncoderLoadOptions::encoder_only().with_weight_prefix(trimmed);
+        let lm = CausalLm::from_weights_with_dtypes(
+            &llm_w,
+            trimmed,
+            cfg.to_llm_config(vocab_size),
+            None,
+            dtype,
+            dtype,
+            &options,
+        )
+        .map_err(from_llm)?;
+        Ok(Self { lm, cfg })
     }
 
     pub fn config(&self) -> &QwenVlTextConfig {
@@ -259,119 +251,27 @@ impl Qwen25VlText {
     /// Quantize every decoder layer's attention projections + SwiGLU linears (Q4/Q8, group 64). The
     /// token embedding and RMSNorms stay dense. (sc-5146 load-time quantization.)
     pub fn quantize(&mut self, bits: i32) -> Result<()> {
-        for layer in &mut self.layers {
-            layer.quantize(bits)?;
-        }
-        Ok(())
+        let spec = QuantSpec {
+            group_size: 64,
+            bits,
+            grid: QuantGrid::Computed,
+        };
+        self.lm.quantize_projections(spec).map_err(from_llm)
     }
 
     /// Token embedding: `input_ids` `[B,L]` int32 → `[B,L,hidden]` (the reference's
     /// `get_input_embeddings()`), preserving the embedding dtype (bf16).
     pub fn embed(&self, input_ids: &Array) -> Result<Array> {
-        let sh = input_ids.shape().to_vec();
-        let flat = input_ids.reshape(&[-1])?;
-        let g = self.embed_tokens.take_axis(&flat, 0)?;
-        let h = self.embed_tokens.shape()[1];
-        Ok(g.reshape(&[sh[0], sh[1], h])?)
+        self.lm.embed(input_ids).map_err(from_llm)
     }
 
     /// Assemble the multimodal rotary `(cos, sin)` for the layer apply, each `[1, L, head_dim]` in
     /// `dtype`. `position_ids` is `[3, L]` int32 (temporal / height / width rows).
-    ///
-    /// Mirrors `Qwen2_5_VLRotaryEmbedding` + the channel interleave of
-    /// `apply_multimodal_rotary_pos_emb`: one rotary table per axis (`inv_freq[j] =
-    /// theta^(-2j/head_dim)`, `emb = cat(freqs, freqs)`), then the 128 channels are stitched from the
-    /// three axes by the doubled `mrope_section` `[16,24,24,16,24,24]`, chunk `i` taking axis `i%3`.
     pub fn mrope_cos_sin(&self, position_ids: &Array, dtype: Dtype) -> Result<(Array, Array)> {
-        let hd = self.cfg.head_dim as usize;
-        let half = hd / 2;
-        let theta = self.cfg.rope_theta;
-        let inv_freq: Vec<f32> = (0..half)
-            .map(|j| 1.0f32 / theta.powf((2 * j) as f32 / hd as f32))
-            .collect();
-        let inv = Array::from_slice(&inv_freq, &[1, half as i32]);
-
-        let l = position_ids.shape()[1];
-        let pos_f32 = position_ids.as_dtype(Dtype::Float32)?; // [3, L]
-        let rows = split(&pos_f32, 3, 0)?; // 3 × [1, L]
-
-        // Doubled-section channel split points: [16,24,24,16,24,24] → cut points [16,40,64,80,104].
-        let s = self.cfg.mrope_section;
-        let doubled = [s[0], s[1], s[2], s[0], s[1], s[2]];
-        let mut pts = Vec::with_capacity(5);
-        let mut acc = 0i32;
-        for &d in doubled.iter().take(5) {
-            acc += d as i32;
-            pts.push(acc);
-        }
-
-        // One rotary table per axis (its own position row), each split into the 6 channel pieces.
-        let mut cos_pieces: Vec<Vec<Array>> = Vec::with_capacity(3);
-        let mut sin_pieces: Vec<Vec<Array>> = Vec::with_capacity(3);
-        for row in rows.iter() {
-            let p = row.reshape(&[l, 1])?; // [L, 1]
-            let freqs = matmul(&p, &inv)?; // [L, half]
-            let emb = concatenate_axis(&[&freqs, &freqs], 1)?; // [L, head_dim]
-            let cos = emb.cos()?.expand_dims(0)?; // [1, L, head_dim]
-            let sin = emb.sin()?.expand_dims(0)?;
-            cos_pieces.push(split_sections(&cos, &pts, 2)?);
-            sin_pieces.push(split_sections(&sin, &pts, 2)?);
-        }
-        // Stitch: channel chunk `i` is taken from axis `i % 3` (`apply_multimodal_rotary_pos_emb`).
-        let cos_sel: Vec<&Array> = (0..6).map(|i| &cos_pieces[i % 3][i]).collect();
-        let sin_sel: Vec<&Array> = (0..6).map(|i| &sin_pieces[i % 3][i]).collect();
-        let cos = concatenate_axis(&cos_sel, 2)?.as_dtype(dtype)?; // [1, L, head_dim]
-        let sin = concatenate_axis(&sin_sel, 2)?.as_dtype(dtype)?;
-        Ok((cos, sin))
-    }
-
-    /// Apply MRoPE to a `[B, L, H, head_dim]` projection given assembled `cos`/`sin` `[1, L, head_dim]`
-    /// (broadcast over the head axis): `x*cos + rotate_half(x)*sin`.
-    ///
-    /// The shared [`mlx_gen::nn::apply_text_rope`] (SW-6140): the identical `expand_dims(2)` broadcast
-    /// and `x·cos + rotate_half(x)·sin` op sequence this crate's private copy ran. M-RoPE positions
-    /// are per-channel-section, so there is no fused `fast::rope` route.
-    fn apply_mrope(x: &Array, cos: &Array, sin: &Array) -> Result<Array> {
-        mlx_gen::nn::apply_text_rope(x, cos, sin)
-    }
-
-    /// Eager attention with an external additive 4D `mask` (`[*,*,L,L]`, broadcast): q/k/v project →
-    /// reshape to heads → MRoPE q,k → GQA → `softmax(q·kᵀ/√d + mask)·v` (f32 softmax) → o_proj.
-    fn attention(
-        &self,
-        x: &Array,
-        a: &Attn,
-        cos: &Array,
-        sin: &Array,
-        mask: &Array,
-    ) -> Result<Array> {
-        let sh = x.shape();
-        let (b, s) = (sh[0], sh[1]);
-        let hd = self.cfg.head_dim;
-        let (nh, nkv) = (self.cfg.num_heads, self.cfg.num_kv_heads);
-
-        let q = a.q.forward(x)?.reshape(&[b, s, nh, hd])?;
-        let k = a.k.forward(x)?.reshape(&[b, s, nkv, hd])?;
-        let v = a.v.forward(x)?.reshape(&[b, s, nkv, hd])?;
-        let q = Self::apply_mrope(&q, cos, sin)?;
-        let k = Self::apply_mrope(&k, cos, sin)?;
-
-        let q = q.transpose_axes(&[0, 2, 1, 3])?; // [B,H,L,D]
-        let k = k.transpose_axes(&[0, 2, 1, 3])?; // [B,H_kv,L,D]
-        let v = v.transpose_axes(&[0, 2, 1, 3])?; // [B,H_kv,L,D]
-
-        let scale = (hd as f32).powf(-0.5);
-        let out = AttentionOp::attend_eager_precise_f32_bhsd(
-            &q,
-            &k,
-            &v,
-            scale,
-            AttnMask::Additive(mask),
-            None,
-        )?
-        .transpose_axes(&[0, 2, 1, 3])?
-        .reshape(&[b, s, nh * hd])?;
-        a.o.forward(&out)
+        let [t, h, w] = extract_mrope_rows(position_ids)?;
+        let rope = Rope::standard(self.cfg.head_dim, self.cfg.rope_theta);
+        rope.mrope_cos_sin([&t, &h, &w], self.cfg.mrope_section, dtype)
+            .map_err(from_llm)
     }
 
     /// Full stateless forward. `embeds` `[B,L,hidden]`; `position_ids` `[3,L]` int32; `mask` an
@@ -386,29 +286,54 @@ impl Qwen25VlText {
         position_ids: &Array,
         mask: &Array,
     ) -> Result<Vec<Array>> {
-        let (cos, sin) = self.mrope_cos_sin(position_ids, embeds.dtype())?;
-        let eps = self.cfg.rms_norm_eps;
-        let mut hidden = embeds.clone();
-        let mut all = Vec::with_capacity(self.layers.len() + 1);
-        for layer in &self.layers {
-            all.push(hidden.clone()); // HF appends the pre-layer hidden state
-            let normed = rms_norm(&hidden, &layer.input_ln, eps)?;
-            hidden = add(
-                &hidden,
-                &self.attention(&normed, &layer.attn, &cos, &sin, mask)?,
-            )?;
-            let normed = rms_norm(&hidden, &layer.post_ln, eps)?;
-            hidden = add(&hidden, &layer.mlp.forward(&normed)?)?;
-        }
-        all.push(rms_norm(&hidden, &self.norm, eps)?);
-        Ok(all)
+        let [t, h, w] = extract_mrope_rows(position_ids)?;
+        let mask = mask.as_dtype(embeds.dtype())?;
+        let policy = TapPolicy::all_hidden_states()
+            .with_final_norm(FinalNormPolicy::ApplyToFinalBlock)
+            .with_combine(TapCombine::List)
+            .with_mask_mode(TapMaskMode::Explicit);
+        self.lm
+            .encode_taps_from_embeds(
+                embeds,
+                TapPositions::MropeChunked {
+                    positions: [&t, &h, &w],
+                    sections: Some(self.cfg.mrope_section),
+                },
+                AttnMask::Additive(&mask),
+                None,
+                None,
+                &policy,
+            )
+            .and_then(|out| out.into_list())
+            .map_err(from_llm)
     }
 
     /// The planner feature: the penultimate hidden state `hidden_states[-2]` (the residual stream
     /// feeding the final decoder layer, pre-final-norm) — `[B,L,hidden]`.
     pub fn penultimate(&self, embeds: &Array, position_ids: &Array, mask: &Array) -> Result<Array> {
-        let all = self.forward(embeds, position_ids, mask)?;
-        Ok(all[all.len() - 2].clone())
+        if self.cfg.num_layers <= 1 {
+            return Ok(embeds.clone());
+        }
+        let [t, h, w] = extract_mrope_rows(position_ids)?;
+        let mask = mask.as_dtype(embeds.dtype())?;
+        let policy = TapPolicy::penultimate()
+            .with_final_norm(FinalNormPolicy::None)
+            .with_combine(TapCombine::Single)
+            .with_mask_mode(TapMaskMode::Explicit);
+        self.lm
+            .encode_taps_from_embeds(
+                embeds,
+                TapPositions::MropeChunked {
+                    positions: [&t, &h, &w],
+                    sections: Some(self.cfg.mrope_section),
+                },
+                AttnMask::Additive(&mask),
+                None,
+                None,
+                &policy,
+            )
+            .and_then(|out| out.into_single())
+            .map_err(from_llm)
     }
 }
 
@@ -416,6 +341,8 @@ impl Qwen25VlText {
 mod tests {
     use super::*;
     use mlx_gen::nn::rotate_half;
+    use mlx_rs::ops::{concatenate_axis, multiply};
+    use std::collections::HashMap;
 
     /// MRoPE channel stitch: for a text segment all three position rows are equal, so the assembled
     /// cos/sin must equal a plain 1D rotary table (the reference note: "the three rotary position
@@ -423,13 +350,21 @@ mod tests {
     /// property holds, and that the table has the right shape.
     #[test]
     fn mrope_text_equals_1d() {
-        let cfg = QwenVlTextConfig::default();
-        let backbone = Qwen25VlText {
-            embed_tokens: Array::zeros::<f32>(&[8, cfg.hidden_size]).unwrap(),
-            layers: Vec::new(),
-            norm: Array::ones::<f32>(&[cfg.hidden_size]).unwrap(),
-            cfg: cfg.clone(),
+        let cfg = QwenVlTextConfig {
+            num_layers: 0,
+            ..QwenVlTextConfig::default()
         };
+        let w = Weights::from_map(HashMap::from([
+            (
+                "embed_tokens.weight".to_string(),
+                Array::zeros::<f32>(&[8, cfg.hidden_size]).unwrap(),
+            ),
+            (
+                "norm.weight".to_string(),
+                Array::ones::<f32>(&[cfg.hidden_size]).unwrap(),
+            ),
+        ]));
+        let backbone = Qwen25VlText::from_weights(&w, cfg.clone(), "").unwrap();
         let l = 5;
         // All three axes share the same positions [0..5) → a pure-text segment.
         let row: Vec<i32> = (0..l).collect();
@@ -448,7 +383,7 @@ mod tests {
             .collect();
         let inv = Array::from_slice(&inv, &[1, half as i32]);
         let p = Array::from_slice(&row.iter().map(|&x| x as f32).collect::<Vec<_>>(), &[l, 1]);
-        let freqs = matmul(&p, &inv).unwrap();
+        let freqs = multiply(&p, &inv).unwrap();
         let emb = concatenate_axis(&[&freqs, &freqs], -1).unwrap();
         let cos1d = emb.cos().unwrap().expand_dims(0).unwrap();
 
