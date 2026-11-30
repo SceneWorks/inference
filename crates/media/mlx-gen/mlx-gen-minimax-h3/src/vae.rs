@@ -909,6 +909,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
     fn latent_codec_encode_normalizes_mean_while_inherent_encode_stays_unnormalized() {
         let cfg = MiniMaxH3VaeConfig {
             latent_channels: 2,
@@ -1007,5 +1008,9 @@ mod tests {
         for (a, b) in roundtrip.as_slice::<f32>().iter().zip(&raw_vals) {
             assert!((a - b).abs() < 1e-5, "{a} != {b}");
         }
+        crate::model_inference_device::record_model_inference_device();
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED vae::tests::latent_codec_encode_normalizes_mean_while_inherent_encode_stays_unnormalized"
+        );
     }
 }

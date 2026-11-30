@@ -739,8 +739,8 @@ pub fn select_equivalent_only_admission(
     )
 }
 
-/// One R2 bounded-decode candidate evaluated against `FeatureClass::Equivalent`, [`TilingLaw`],
-/// and [`MemoryDecodeGeometryPolicy`] (`MEM-4` / `DEC-8`).
+/// One R2 bounded-decode candidate evaluated against `FeatureClass::Equivalent`, [`crate::TilingLaw`],
+/// and [`crate::MemoryDecodeGeometryPolicy`] (`MEM-4` / `DEC-8`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EquivalentR2Candidate {
     pub id: String,
@@ -914,8 +914,8 @@ fn qualify_r2_contract_domain(
     ))
 }
 
-/// Qualify one R2 tiled-decode candidate against `MEM-4`/`DEC-8`, [`TilingLaw`], and
-/// (when supplied or authoritative) [`MemoryDecodeGeometryPolicy`].
+/// Qualify one R2 tiled-decode candidate against `MEM-4`/`DEC-8`, [`crate::TilingLaw`], and
+/// (when supplied or authoritative) [`crate::MemoryDecodeGeometryPolicy`].
 pub fn qualify_r2_tile_candidate(
     law: &crate::latent_codec::TilingLaw,
     contract: Option<&MemoryProviderContract>,

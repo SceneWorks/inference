@@ -10,7 +10,7 @@
 //!   [`crate::denoise::decode_image`], and `tests/vae_decoder_parity.rs` callers exact.
 //! - [`SdxlVaeDecoder`] also implements [`candle_gen::codecs::LatentCodec`] (delegating to the
 //!   inner [`AutoencoderKl2d`]) for callers entering through the normalized codec trait.
-//! - Mid-block spatial attention inherits `crate::request_attention_budget()` via [`SdxlKl2dHooks`].
+//! - Mid-block spatial attention inherits `crate::request_attention_budget()` via `SdxlKl2dHooks`.
 
 use candle_gen::candle_core::{DType, Device, Tensor};
 use candle_gen::candle_nn::VarBuilder;

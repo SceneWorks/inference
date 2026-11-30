@@ -2,7 +2,7 @@
 //! [`mlx_gen::codecs::WanCausal3d`] codec (`ENG-10` / `COMP-2` / `MEM-1` / `DEC-7`).
 //!
 //! Preserves NCTHW I/O (z_dim=16, 4× non-causal temporal / 8× spatial, per-stage
-//! [`DeadStageBuffers::Release`], SW-6142 fused norm-silu-pad), [`LatentCodec`] and
+//! `DeadStageBuffers::Release`, SW-6142 fused norm-silu-pad), [`LatentCodec`] and
 //! [`LatentDecoder`], and re-exports [`WanVideoDecoder`], [`WanSingleFrameDecoder`], and
 //! [`OwnedWanSingleFrameDecoder`] from `mlx-gen`.
 

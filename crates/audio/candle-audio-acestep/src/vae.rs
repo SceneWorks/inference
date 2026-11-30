@@ -505,6 +505,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
     fn encode_audio_returns_channel_first_while_encode_preserves_dit_layout() {
         let dev = Device::Cpu;
         let audio_ch = 2usize;
@@ -597,5 +598,10 @@ mod tests {
 
         let decoded = dec.decode_latent(&codec_latents, None).unwrap();
         assert_eq!(decoded.dims(), &[1, audio_ch, t_frames]);
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED vae::tests::encode_audio_returns_channel_first_while_encode_preserves_dit_layout"
+        );
     }
 }

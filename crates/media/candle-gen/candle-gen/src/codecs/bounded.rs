@@ -1,7 +1,7 @@
 //! Exact operation-level launch bounds, not independently normalized spatial VAE tiles.
 //!
 //! Candle CUDA maps use u32 element counts/relative indices. A released final-upsample tensor
-//! [1,256,4096,4096] has exactly 2^32 elements. Keep every kernel/copy bounded while retaining
+//! `[1,256,4096,4096]` has exactly 2^32 elements. Keep every kernel/copy bounded while retaining
 //! usize global offsets and full-image GroupNorm statistics.
 
 use std::ops::Range;

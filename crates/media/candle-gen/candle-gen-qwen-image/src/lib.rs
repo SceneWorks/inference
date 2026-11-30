@@ -1072,8 +1072,8 @@ fn decode_final_latents(
         })
         .transpose()?;
     let output = match tiling.as_ref() {
-        Some(tiling) => decoder.decode_tiled(latents, tiling, Some(cancel)),
-        None => decoder.decode(latents),
+        Some(tiling) if !selected_pid => decoder.decode_tiled(latents, tiling, Some(cancel)),
+        _ => decoder.decode(latents),
     }?;
     if selected_pid {
         observe_component_precision("pid_decoder", output.device(), output.dtype());

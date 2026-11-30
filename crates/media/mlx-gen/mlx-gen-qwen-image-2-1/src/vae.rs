@@ -2,12 +2,15 @@
 //! [`mlx_gen::codecs::WanCausal3d`] codec (`ENG-10` / `COMP-2` / `DEC-7`).
 //!
 //! Preserves all Qwen-Image 2.1 public contracts:
-//! - 4-channel RGBA in/out NCHW `[1, 4, 16h, 16w]` via [`Self::decode_rgba`],
-//!   [`Self::decode_rgba_tiled`], [`Self::decode_head`], [`Self::decode_tail`];
-//! - Trace hooks [`Self::encode_moments_traced`] and [`Self::decode_rgba_traced`];
-//! - Trainer encoder lifetime control [`Self::drop_encoder`] / [`Self::has_encoder`];
+//! - 4-channel RGBA in/out NCHW `[1, 4, 16h, 16w]` via [`QwenImage21Vae::decode_rgba`],
+//!   [`QwenImage21Vae::decode_rgba_tiled`], [`QwenImage21Vae::decode_head`],
+//!   [`QwenImage21Vae::decode_tail`];
+//! - Trace hooks [`QwenImage21Vae::encode_moments_traced`] and
+//!   [`QwenImage21Vae::decode_rgba_traced`];
+//! - Trainer encoder lifetime control [`QwenImage21Vae::drop_encoder`] /
+//!   [`QwenImage21Vae::has_encoder`];
 //! - RGB composited [`LatentCodec`] / [`LatentDecoder`] implementations declaring
-//!   [`gen_core::latent_codec::QWEN_IMAGE_2_1_TILING_LAW`].
+//!   [`mlx_gen::gen_core::latent_codec::QWEN_IMAGE_2_1_TILING_LAW`].
 
 use mlx_gen::codecs::wan_causal3d::{WanCausal3d, WanCausal3dConfig};
 use mlx_gen::codecs::LatentCodec;

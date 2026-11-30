@@ -448,7 +448,7 @@ pub fn validate_bounded_decode_params_with_law(
         .map_err(|err| Error::Unsupported(format!("{model_id}: {err}")))
 }
 
-/// Verify an active R2 `BoundedDecode` context against both its codec [`TilingLaw`] and (when a
+/// Verify an active R2 `BoundedDecode` context against both its codec [`crate::TilingLaw`] and (when a
 /// request query or authoritative quality table is active) the sealed
 /// [`MemoryDecodeGeometryPolicy`] (`MEM-4` / `DEC-8`).
 pub fn qualify_r2_context_against_tiling_law(

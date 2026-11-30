@@ -230,13 +230,11 @@ impl Flux2Vae {
         if let Some(d) = self.codec.decoder() {
             let mut tmp = Vec::new();
             d.arrays(&mut tmp);
-            for p in [&d.mid.attn] {
-                let (q, _, _, _) = p.projections();
-                if q.dense_weight().is_none() {
-                    return Err(mlx_gen::Error::Unsupported(
-                        "frozen MOSS VAE audit requires dense attention".into(),
-                    ));
-                }
+            let (q, _, _, _) = d.mid.attn.projections();
+            if q.dense_weight().is_none() {
+                return Err(mlx_gen::Error::Unsupported(
+                    "frozen MOSS VAE audit requires dense attention".into(),
+                ));
             }
             values.extend(tmp.into_iter().cloned());
         }

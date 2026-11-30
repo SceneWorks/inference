@@ -1,6 +1,6 @@
 //! Shared Oobleck VAE building blocks (`SW-6999`, `COMP-2`).
 //!
-//! Serves both [`candle-audio-acestep`] and [`candle-audio-yue2`] without creating cross-crate
+//! Serves both `candle-audio-acestep` and `candle-audio-yue2` without creating cross-crate
 //! kernel dependencies (`candle-quant-kernels` stays inside `yue2` and plugs in via
 //! [`OobleckConvKernel`]) and without shifting floating-point operation order (`DEC-7` Class `(a)`):
 //! - `acestep` keeps log-scale runtime-exponentiated SnakeBeta (`OobleckSnakeBeta::LogScale`),

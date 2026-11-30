@@ -855,13 +855,13 @@ fn stage_count(cfg: &WanCausal3dConfig) -> Result<usize> {
 }
 
 enum CodecDecoder {
-    Video3d(Decoder3d),
-    Image2d(Decoder2d),
+    Video3d(Box<Decoder3d>),
+    Image2d(Box<Decoder2d>),
 }
 
 enum CodecEncoder {
-    Video3d(Encoder3d),
-    Image2d(Encoder2d),
+    Video3d(Box<Encoder3d>),
+    Image2d(Box<Encoder2d>),
 }
 
 /// Shared Candle implementation of the Wan-lineage causal 3-D and folded 2-D autoencoders behind
@@ -899,18 +899,18 @@ impl WanCausal3d {
         };
         let decoder = if cfg.load_decoder {
             Some(if is_video_3d {
-                CodecDecoder::Video3d(Decoder3d::load(&cfg, &vb)?)
+                CodecDecoder::Video3d(Box::new(Decoder3d::load(&cfg, &vb)?))
             } else {
-                CodecDecoder::Image2d(Decoder2d::load(&cfg, &vb)?)
+                CodecDecoder::Image2d(Box::new(Decoder2d::load(&cfg, &vb)?))
             })
         } else {
             None
         };
         let encoder = if cfg.load_encoder {
             Some(if is_video_3d {
-                CodecEncoder::Video3d(Encoder3d::load(&cfg, &vb)?)
+                CodecEncoder::Video3d(Box::new(Encoder3d::load(&cfg, &vb)?))
             } else {
-                CodecEncoder::Image2d(Encoder2d::load(&cfg, &vb)?)
+                CodecEncoder::Image2d(Box::new(Encoder2d::load(&cfg, &vb)?))
             })
         } else {
             None

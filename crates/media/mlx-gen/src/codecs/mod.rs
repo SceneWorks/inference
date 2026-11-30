@@ -44,7 +44,7 @@ pub use wan_causal3d::{
 
 /// Shared backend contract for generative latent codecs (`LatentCodec`, `ENG-10` / `COMP-2`).
 ///
-/// Mirrors [`candle_gen::codecs::LatentCodec`] (`BACK-4`). Default tensor layout across this
+/// Mirrors `candle_gen::codecs::LatentCodec` (`BACK-4`). Default tensor layout across this
 /// trait boundary is NCHW `[B, C, H/s, W/s]` for latents and NCHW `[B, 3, H, W]` for RGB images,
 /// matching [`LatentDecoder`]. Codecs also expose native NHWC fast paths where providers run
 /// channels-last end-to-end.

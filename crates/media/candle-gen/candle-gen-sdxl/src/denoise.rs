@@ -215,8 +215,10 @@ pub fn decode_image_with_tiling(
     }
     candle_gen::ensure_decoder_compatible(Some(&candle_gen::gen_core::SDXL_LATENT_SPACE), decoder)?;
     let img = match &tiling {
-        Some(tiling) => decoder.decode_tiled(latents, tiling, cancel)?,
-        None => decoder.decode(latents)?,
+        // Native SDXL VAE tiling (512/64) belongs only to the native VAE; PiD resolves its own
+        // S10 tile plan internally inside `PidDecoder::decode`.
+        Some(tiling) if pid.is_none() => decoder.decode_tiled(latents, tiling, cancel)?,
+        _ => decoder.decode(latents)?,
     };
     let img = ((img / 2.)? + 0.5)?.clamp(0f32, 1f32)?;
     let scaled = (img * 255.)?;

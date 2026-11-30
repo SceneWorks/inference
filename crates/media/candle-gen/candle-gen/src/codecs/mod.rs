@@ -41,7 +41,7 @@ pub use wan_causal3d::{ChanNormStyle, WanCausal3d, WanCausal3dConfig, WanCausal3
 
 /// Shared backend contract for generative latent codecs (`LatentCodec`, `ENG-10` / `COMP-2`).
 ///
-/// Mirrors [`mlx_gen::codecs::LatentCodec`] (`BACK-4`). Default tensor layout across this
+/// Mirrors `mlx_gen::codecs::LatentCodec` (`BACK-4`). Default tensor layout across this
 /// trait boundary is NCHW `[B, C, H/s, W/s]` for latents and NCHW `[B, 3, H, W]` for RGB images,
 /// matching [`LatentDecoder`].
 pub trait LatentCodec {

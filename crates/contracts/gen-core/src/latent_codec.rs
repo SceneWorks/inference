@@ -1,7 +1,7 @@
 //! Backend-neutral latent codec contracts, tiling laws, and bounded encode/decode plans.
 //!
 //! `L0` owns these pure geometry, quality-class, and normalization metadata definitions without
-//! tensor dependencies. Backend media crates (`mlx-gen`, `candle-gen`) implement [`LatentCodec`]
+//! tensor dependencies. Backend media crates (`mlx-gen`, `candle-gen`) implement `LatentCodec`
 //! over their array/tensor types using these laws and plans (`SW-6997` / `ENG-10`).
 
 use serde::{Deserialize, Serialize};
@@ -1241,7 +1241,7 @@ pub const H3_LEARNED_NORMALIZATION: LatentNormalization = LatentNormalization::L
     identity: "minimax-h3-per-channel-v1",
 };
 
-/// Mochi 1 AsymmVAE tiling law: attention-free causal temporal chunking via [`FrameCache3d`], no spatial split.
+/// Mochi 1 AsymmVAE tiling law: attention-free causal temporal chunking via `FrameCache3d`, no spatial split.
 pub const MOCHI_TILING_LAW: TilingLaw = TilingLaw::causal_3d(
     "mochi_asymm_causal3d",
     SpatialTilingLaw {

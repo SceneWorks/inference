@@ -139,6 +139,7 @@ pub fn load_stub(_assets: &Assets) -> gen_core::Result<Box<dyn CodecDecoder>> {
 pub struct XcodecDecoder {
     /// The first [`NUM_CODEBOOKS`] quantizers' `[CODEBOOK_SIZE, dim]` codebooks.
     codebooks: Vec<Tensor>,
+    embedding_dim: usize,
     fc_post2: Linear,
     decoder: DacDecoder,
     device: Device,
@@ -197,6 +198,7 @@ impl XcodecDecoder {
         }
         Ok(Self {
             codebooks,
+            embedding_dim: dim,
             fc_post2,
             decoder,
             device: device.clone(),
@@ -351,7 +353,7 @@ impl AudioLatentCodec for XcodecDecoder {
             kind: AudioCodecKind::XcodecVocos,
             sample_rate_hz: SAMPLE_RATE,
             output_channels: 1,
-            latent_channels: NUM_CODEBOOKS as u16,
+            latent_channels: u16::try_from(self.embedding_dim).unwrap_or(u16::MAX),
             hop_length: self.decoder.hop_length() as u32,
             causal: false,
             tiling_law: &AUDIO_BOUNDED_TILING_LAW,
@@ -598,6 +600,15 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED codec::tests::get_embed_is_the_sum_of_the_first_eight_codebook_rows");
+    }
+
+    #[test]
+    fn codec_descriptor_reports_continuous_embedding_width_not_codebook_count() {
+        let snap = tiny_snapshot();
+        let dec = XcodecDecoder::load(&snap.path().join(CHECKPOINT), &Device::Cpu).unwrap();
+        let desc = dec.codec_descriptor();
+        assert_eq!(desc.latent_channels, E as u16);
+        assert_ne!(desc.latent_channels, NUM_CODEBOOKS as u16);
     }
 
     #[test]

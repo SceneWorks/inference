@@ -748,6 +748,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
     fn chunked_decode_stops_between_chunks_when_cancelled() {
         let dev = Device::Cpu;
         let cfg = tiny_cfg();
@@ -784,6 +785,11 @@ mod tests {
         assert_eq!(
             chunks_started, 1,
             "mid-decode cancel must halt before decoding chunk 1 of 3"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED vae::tests::chunked_decode_stops_between_chunks_when_cancelled"
         );
     }
 }

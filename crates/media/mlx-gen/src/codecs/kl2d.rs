@@ -1707,7 +1707,7 @@ impl AutoencoderKl2d {
     }
 
     /// Equivalent `gen_core::tiling::VaeTiling` geometry descriptor for raw unpatchified decoder
-    /// latents (matches Candle [`AutoencoderKl2d::vae_tiling_geometry`]).
+    /// latents (matches Candle `candle_gen::codecs::AutoencoderKl2d::vae_tiling_geometry`).
     pub fn vae_tiling(&self) -> VaeTiling {
         VaeTiling {
             spatial_scale: self.vae_spatial_scale(),
