@@ -78,17 +78,18 @@ impl QwenVisionLanguageEncoder {
     /// leading template tokens. `input_ids`: `[1, s]` (u32); `vision`: `[n_vis, hidden]`. Returns the
     /// prompt embeds `[1, s-64, hidden]` (f32).
     pub fn encode_with_vision(&self, input_ids: &Tensor, vision: &Tensor) -> Result<Tensor> {
-        let embeds = self.lm.embed(input_ids)?; // [1, s, h] f32
-        let spliced = self.splice(&embeds, input_ids, vision)?;
-        let hidden = self.lm.forward_from_embeds(&spliced)?; // [1, s, h]
-        let s = hidden.dim(1)?;
+        let s = input_ids.dim(1)?;
         if s <= Self::EDIT_DROP_IDX {
             return Err(CandleError::Msg(format!(
                 "qwen edit: prompt sequence ({s}) is shorter than the {} template tokens to drop",
                 Self::EDIT_DROP_IDX
             )));
         }
-        Ok(hidden.narrow(1, Self::EDIT_DROP_IDX, s - Self::EDIT_DROP_IDX)?)
+        let embeds = self.lm.embed(input_ids)?; // [1, s, h] f32
+        let spliced = self.splice(&embeds, input_ids, vision)?;
+        Ok(self
+            .lm
+            .encode_from_embeds_drop(&spliced, Self::EDIT_DROP_IDX)?)
     }
 
     /// Convenience: [`encode_vision`](Self::encode_vision) then

@@ -30,6 +30,7 @@ candle-transformers = { workspace = true }
 candle-gen-sdxl = { path = "../candle-gen-sdxl" }
 # Epic 2123 E8: the shared auxiliary perceptual-loss builder (depth anchoring via TAESDXL + DA2).
 candle-gen-perceptual = { path = "../candle-gen-perceptual" }
+candle-llm = { workspace = true }
 # ChatGLM3 prompt tokenization. The fast `tokenizer.json` is loaded from the snapshot's `tokenizer/`
 # dir (materialized by Kolors' `tools/build_kolors_tokenizer.py`, mirroring the mlx provider), and
 # this wrapper applies the ChatGLM framing (GMASK/SOP prefix + left-pad + position_ids).
@@ -44,12 +45,12 @@ sha2 = { workspace = true }
 sceneworks-gen-core-train = { workspace = true }
 
 [features]
-model-inference-proof = ["candle-gen-perceptual/model-inference-proof", "candle-gen-pid/model-inference-proof", "candle-gen-sdxl/model-inference-proof", "candle-gen/model-inference-proof", "sceneworks-gen-core-train/model-inference-proof"]
+model-inference-proof = ["candle-gen-perceptual/model-inference-proof", "candle-gen-pid/model-inference-proof", "candle-gen-sdxl/model-inference-proof", "candle-gen/model-inference-proof", "candle-llm/model-inference-proof", "sceneworks-gen-core-train/model-inference-proof"]
 # Pass the backend selection through to the core crate AND candle-transformers so a downstream
 # `--features metal`/`cuda` on this provider crate selects the matching candle backend everywhere.
 default = []
-metal = ["candle-gen/metal", "candle-transformers/metal", "candle-gen-sdxl/metal", "candle-gen-pid/metal", "candle-gen-perceptual/metal"]
-cuda = ["candle-gen/cuda", "candle-transformers/cuda", "candle-gen-sdxl/cuda", "candle-gen-pid/cuda", "candle-gen-perceptual/cuda"]
+metal = ["candle-gen/metal", "candle-transformers/metal", "candle-gen-sdxl/metal", "candle-gen-pid/metal", "candle-gen-perceptual/metal", "candle-llm/metal"]
+cuda = ["candle-gen/cuda", "candle-transformers/cuda", "candle-gen-sdxl/cuda", "candle-gen-pid/cuda", "candle-gen-perceptual/cuda", "candle-llm/cuda"]
 
 [dev-dependencies]
 # RAII fixture roots for the test helpers (sc-17791). A `TempDir` guard removes the tree on

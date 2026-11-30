@@ -1269,9 +1269,19 @@ impl KvProjection {
         &self.k
     }
 
+    /// Mutable access to the key projection.
+    pub fn key_mut(&mut self) -> &mut Projection {
+        &mut self.k
+    }
+
     /// The value projection, or `None` when it is shared with the key's.
     pub fn value(&self) -> Option<&Projection> {
         self.v.as_ref()
+    }
+
+    /// Mutable access to the value projection, or `None` when it is shared with the key's.
+    pub fn value_mut(&mut self) -> Option<&mut Projection> {
+        self.v.as_mut()
     }
 
     /// Project `x` into the **raw** key and value tensors, before any per-head norm or RoPE.

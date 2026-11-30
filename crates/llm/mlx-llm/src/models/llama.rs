@@ -615,6 +615,58 @@ impl CausalLm {
         Ok(model)
     }
 
+    /// Build from a loaded checkpoint with explicit resident `weight_dtype` and activation
+    /// `compute_dtype` (for media encoders whose callers or fixtures need exact F32/F16/BF16
+    /// resident storage parity).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_weights_with_dtypes(
+        w: &Weights,
+        prefix: &str,
+        cfg: ModelConfig,
+        quant: Option<QuantSpec>,
+        weight_dtype: Dtype,
+        compute_dtype: Dtype,
+        options: &EncoderLoadOptions,
+    ) -> Result<Self> {
+        let model = Self::build_lazy_with_dtypes(
+            w,
+            prefix,
+            cfg,
+            quant,
+            weight_dtype,
+            compute_dtype,
+            options,
+        )?;
+        w.verify_accessed_gpu_view()?;
+        crate::primitives::weights::eval_groups(&model.param_groups())?;
+        Ok(model)
+    }
+
+    /// Build a lazy decoder with explicit resident `weight_dtype` and activation `compute_dtype`
+    /// without forcing parameter materialization (for callers that defer layer reads until a
+    /// streaming/windowed pass takes over or build header-only placeholder pricing).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_lazy_with_dtypes(
+        w: &Weights,
+        prefix: &str,
+        cfg: ModelConfig,
+        quant: Option<QuantSpec>,
+        weight_dtype: Dtype,
+        compute_dtype: Dtype,
+        options: &EncoderLoadOptions,
+    ) -> Result<Self> {
+        Self::build_with_options(
+            w,
+            prefix,
+            cfg,
+            quant,
+            None,
+            weight_dtype,
+            compute_dtype,
+            options,
+        )
+    }
+
     /// Build an encoder-only decoder loading only the weights required by `policy` (no `lm_head`,
     /// `norm` only when needed by `policy`, and only layers `0..plan.max_layers_executed`).
     pub fn from_weights_encoder(
@@ -650,55 +702,6 @@ impl CausalLm {
     ) -> Result<Self> {
         let (weight_dtype, compute_dtype) = resolve_mlx_dtypes(options.compute_precision);
         Self::build_lazy_with_dtypes(w, prefix, cfg, quant, weight_dtype, compute_dtype, options)
-    }
-
-    /// Build lazily with explicit `(weight_dtype, compute_dtype)` storage and activation dtypes
-    /// under [`EncoderLoadOptions`] (e.g. true FP32-weight reference encoders and header-only
-    /// placeholder pricing without forcing GPU views).
-    pub fn build_lazy_with_dtypes(
-        w: &Weights,
-        prefix: &str,
-        cfg: ModelConfig,
-        quant: Option<QuantSpec>,
-        weight_dtype: Dtype,
-        compute_dtype: Dtype,
-        options: &EncoderLoadOptions,
-    ) -> Result<Self> {
-        Self::build_with_options(
-            w,
-            prefix,
-            cfg,
-            quant,
-            None,
-            weight_dtype,
-            compute_dtype,
-            options,
-        )
-    }
-
-    /// Build and verify/materialize with explicit `(weight_dtype, compute_dtype)` storage and
-    /// activation dtypes under [`EncoderLoadOptions`].
-    pub fn from_weights_with_dtypes(
-        w: &Weights,
-        prefix: &str,
-        cfg: ModelConfig,
-        quant: Option<QuantSpec>,
-        weight_dtype: Dtype,
-        compute_dtype: Dtype,
-        options: &EncoderLoadOptions,
-    ) -> Result<Self> {
-        let model = Self::build_lazy_with_dtypes(
-            w,
-            prefix,
-            cfg,
-            quant,
-            weight_dtype,
-            compute_dtype,
-            options,
-        )?;
-        w.verify_accessed_gpu_view()?;
-        crate::primitives::weights::eval_groups(&model.param_groups())?;
-        Ok(model)
     }
 
     /// Evaluate every parameter group currently resident in this decoder.
@@ -1048,6 +1051,31 @@ impl CausalLm {
         options: &EncoderLoadOptions,
     ) -> Result<Self> {
         let (weight_dtype, compute_dtype) = resolve_mlx_dtypes(options.compute_precision);
+        Self::from_source_sequential_with_dtypes(
+            source,
+            prefix,
+            cfg,
+            quant,
+            window_size,
+            weight_dtype,
+            compute_dtype,
+            options,
+        )
+    }
+
+    /// [`CausalLm::from_source_sequential`] with explicit resident `weight_dtype` and activation
+    /// `compute_dtype`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_source_sequential_with_dtypes(
+        source: WeightsSource,
+        prefix: &str,
+        cfg: ModelConfig,
+        quant: Option<QuantSpec>,
+        window_size: usize,
+        weight_dtype: Dtype,
+        compute_dtype: Dtype,
+        options: &EncoderLoadOptions,
+    ) -> Result<Self> {
         let w = source.open_non_layer()?;
         let model = Self::build_with_options(
             &w,
@@ -1080,10 +1108,10 @@ impl CausalLm {
         }
     }
 
-    /// Quantize dense projections (and optionally dense token embeddings) in place at `spec`,
-    /// leaving already-quantized and native projections untouched. Under [`Stack::Sequential`],
-    /// records `spec` on the stream so layers materialized on subsequent forwards are quantized
-    /// identically to their resident twins.
+    /// Quantize dense decoder-layer projections (and optionally dense token embeddings) in place
+    /// at `spec`, leaving already-quantized and native projections untouched. Under
+    /// [`Stack::Sequential`], records `spec` on the stream so layers materialized on subsequent
+    /// forwards are quantized identically to their resident twins.
     pub fn quantize_in_place(
         &mut self,
         spec: QuantSpec,
@@ -1105,14 +1133,16 @@ impl CausalLm {
         match &mut self.stack {
             Stack::Resident(layers) => {
                 for layer in layers {
-                    layer.quantize_dense_projections(spec)?;
+                    layer.quantize_projections(spec)?;
                 }
             }
             Stack::Sequential(stream) => {
                 stream.set_quant(Some(spec));
             }
         }
-        self.load_quant = Some(spec);
+        if self.cfg.quantization.is_none() {
+            self.load_quant = Some(spec);
+        }
         Ok(())
     }
 
@@ -2732,66 +2762,13 @@ pub(crate) struct LlamaLayer {
 }
 
 impl LlamaLayer {
-    /// Quantize every dense projection in this layer in place at `spec`, leaving already-quantized
-    /// and native projections untouched.
-    fn quantize_dense_projections(&mut self, spec: QuantSpec) -> Result<()> {
-        let quantize_proj = |p: &mut Projection| -> Result<()> {
+    /// Quantize every dense attention and FFN projection of this layer in place to `spec`
+    /// (idempotent on already-quantized or native projections).
+    fn quantize_projections(&mut self, spec: QuantSpec) -> Result<()> {
+        let q_proj = |p: &mut Projection| -> Result<()> {
             if let Projection::Dense { weight, bias } = p {
-                let q =
-                    QuantizedLinear::quantize(weight, spec.group_size, spec.bits, bias.clone())?;
-                *p = Projection::Quantized(q);
-            }
-            Ok(())
-        };
-        let quantize_kv = |kv: &mut KvProjection| -> Result<()> {
-            let quantize_ref = |p: &Projection| -> Result<Option<Projection>> {
-                if let Projection::Dense { weight, bias } = p {
-                    let q = QuantizedLinear::quantize(
-                        weight,
-                        spec.group_size,
-                        spec.bits,
-                        bias.clone(),
-                    )?;
-                    Ok(Some(Projection::Quantized(q)))
-                } else {
-                    Ok(None)
-                }
-            };
-            let new_k = quantize_ref(kv.key())?;
-            let new_v = match kv.value() {
-                Some(v) => quantize_ref(v)?,
-                None => None,
-            };
-            if new_k.is_some() || new_v.is_some() {
-                let take = |opt: Option<Projection>, old: &Projection| -> Result<Projection> {
-                    if let Some(p) = opt {
-                        return Ok(p);
-                    }
-                    match old {
-                        Projection::Dense { weight, bias } => Ok(Projection::Dense {
-                            weight: weight.clone(),
-                            bias: bias.clone(),
-                        }),
-                        Projection::Quantized(q) => Ok(Projection::Quantized(QuantizedLinear {
-                            weight: q.weight.clone(),
-                            scales: q.scales.clone(),
-                            biases: q.biases.clone(),
-                            group_size: q.group_size,
-                            bits: q.bits,
-                            bias: q.bias.clone(),
-                        })),
-                        Projection::Adapted(a) => Ok(Projection::Adapted(a.clone())),
-                        Projection::Native(n) => Ok(Projection::Native(n.clone())),
-                        Projection::Prism(_) => Err(Error::Unsupported(
-                            "quantize_in_place is not supported for Prism projections".into(),
-                        )),
-                    }
-                };
-                let k = take(new_k, kv.key())?;
-                *kv = match kv.value() {
-                    Some(v) => KvProjection::separate(k, take(new_v, v)?),
-                    None => KvProjection::shared(k),
-                };
+                let w_bf16 = weight.as_dtype(Dtype::Bfloat16)?;
+                *p = Projection::load_with_bias(w_bf16, bias.take(), Some(spec))?;
             }
             Ok(())
         };
@@ -2799,31 +2776,40 @@ impl LlamaLayer {
             Attention::Gqa(a) => {
                 match &mut a.qkv {
                     QkvWeights::Separate { q, kv } => {
-                        quantize_proj(q)?;
-                        if let Some(kv) = kv {
-                            quantize_kv(kv)?;
+                        q_proj(q)?;
+                        if let Some(kv_slot) = kv {
+                            q_proj(kv_slot.key_mut())?;
+                            if let Some(v_slot) = kv_slot.value_mut() {
+                                q_proj(v_slot)?;
+                            }
                         }
                     }
-                    QkvWeights::Fused(qkv) => quantize_proj(qkv)?,
+                    QkvWeights::Fused(qkv) => q_proj(qkv)?,
                 }
-                quantize_proj(&mut a.o)?;
+                q_proj(&mut a.o)?;
             }
-            Attention::Mla(_) => {
-                return Err(Error::Unsupported(
-                    "quantize_in_place is not supported for MLA layers".into(),
-                ));
+            Attention::Mla(a) => {
+                for p in [&mut a.q_proj, &mut a.q_a_proj, &mut a.q_b_proj]
+                    .into_iter()
+                    .flatten()
+                {
+                    q_proj(p)?;
+                }
+                q_proj(&mut a.kv_a_proj)?;
+                q_proj(&mut a.kv_b_proj)?;
+                q_proj(&mut a.o_proj)?;
             }
         }
         match &mut self.ffn {
             Ffn::Dense(m) => {
                 match &mut m.gate_up {
                     GateUp::Separate { gate, up } => {
-                        quantize_proj(gate)?;
-                        quantize_proj(up)?;
+                        q_proj(gate)?;
+                        q_proj(up)?;
                     }
-                    GateUp::Fused(gu) => quantize_proj(gu)?,
+                    GateUp::Fused(gu) => q_proj(gu)?,
                 }
-                quantize_proj(&mut m.down)?;
+                q_proj(&mut m.down)?;
             }
             Ffn::Moe(_) => {
                 return Err(Error::Unsupported(
