@@ -130,6 +130,23 @@ pub fn external_global_alpha(meta: &BTreeMap<String, String>) -> Result<Option<f
     Ok(None)
 }
 
+/// Resolve external PEFT scaling per projection. Omitted alpha means an unscaled residual
+/// (alpha = that projection's rank); SVD exports may use different ranks in one file.
+/// A supplied tensor alpha wins over file metadata. Native adapters still require their stamps.
+pub fn external_lora_alpha(
+    tensor_alpha: Option<f32>,
+    global_alpha: Option<f32>,
+    rank: f32,
+) -> Result<f32> {
+    let alpha = tensor_alpha.or(global_alpha).unwrap_or(rank);
+    if !rank.is_finite() || rank <= 0.0 || !alpha.is_finite() {
+        return Err(Error::Unsupported(
+            "external MOSS LoRA rank must be positive and alpha finite".into(),
+        ));
+    }
+    Ok(alpha)
+}
+
 // Abramowitz-Stegun normal CDF (absolute error < 8e-8). The table is normalized at a=.95,
 // rescaled to all 1000 bins, then mixed with rho=.01 uniform mass; never clip a draw at .95.
 fn normal_cdf(x: f64) -> f64 {
@@ -230,6 +247,17 @@ mod tests {
             "somebody_elses_v2".into(),
         );
         assert!(is_native_format(&meta).is_err());
+    }
+    #[test]
+    fn external_alpha_defaults_to_each_targets_rank_and_preserves_overrides() {
+        for rank in [2., 3., 32.] {
+            assert_eq!(external_lora_alpha(None, None, rank).unwrap() / rank, 1.);
+            assert_eq!(external_lora_alpha(None, Some(8.), rank).unwrap(), 8.);
+            assert_eq!(external_lora_alpha(Some(0.), Some(8.), rank).unwrap(), 0.);
+        }
+        assert!(external_lora_alpha(Some(f32::NAN), Some(8.), 32.).is_err());
+        assert!(external_lora_alpha(None, Some(f32::INFINITY), 32.).is_err());
+        assert!(external_lora_alpha(None, None, 0.).is_err());
     }
     #[test]
     fn stage3_is_discrete_rescaled_truncated_mixture_not_generic_logit_normal() {
