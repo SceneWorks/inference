@@ -285,6 +285,9 @@ pub fn model_descriptor_errors(d: &ModelDescriptor) -> Vec<String> {
     // conformant.
     check_name_list(&mut errs, &ctx, "required_component", d.required_components);
     if let Some(nag) = &caps.nag {
+        if nag.workspace.is_some_and(|w| !w.is_valid()) {
+            errs.push(format!("{ctx}: invalid NAG workspace architecture"));
+        }
         if !nag.cfg_off_guidance.is_finite() || !nag.default_guidance.is_finite() {
             errs.push(format!(
                 "{ctx}: NAG requires finite default and CFG-off guidance"

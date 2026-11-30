@@ -7,6 +7,29 @@
 //! artifact resolution and seeded-output mapping. Grouped so a change to one of them rebuilds
 //! only these families, never gen-core.
 
+/// Shared across both Krea 2 providers. The grounded edit caption includes vision context and
+/// each text encoder row retains twelve Qwen3-VL hidden-state taps through fusion.
+pub const KREA_NAG_WORKSPACE: gen_core::NagWorkspace = gen_core::NagWorkspace {
+    hidden_size: 6144,
+    intermediate_size: 16384,
+    text_embedding_width: 12 * 2560,
+    max_text_tokens: 1024,
+    max_edit_text_tokens: 8192,
+    activation_element_bytes: 4,
+    image_patch_edge: 16,
+};
+
+/// Z-Image Turbo uses a single Qwen3 embedding per caption row.
+pub const Z_IMAGE_NAG_WORKSPACE: gen_core::NagWorkspace = gen_core::NagWorkspace {
+    hidden_size: 3840,
+    intermediate_size: 10240,
+    text_embedding_width: 2560,
+    max_text_tokens: 512,
+    max_edit_text_tokens: 512,
+    activation_element_bytes: 4,
+    image_patch_edge: 16,
+};
+
 pub mod bernini_plan;
 pub mod face_align;
 pub mod fx_program;
@@ -48,6 +71,26 @@ pub fn candle_round_rgb8_live_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nag_workspace_accounts_for_channels_rows_and_overflow() {
+        let w = Z_IMAGE_NAG_WORKSPACE;
+        assert!(w.is_valid() && KREA_NAG_WORKSPACE.is_valid());
+        let base = w.incremental_workspace_bytes(16, 16, 1, 1, 1, 0);
+        assert_eq!(
+            base,
+            3 * 6 * 3840 * 4 + (12 * 3840 + 3 * 10240 + 2560) * 4 + 3840 * 8 * 4
+        );
+        assert_eq!(
+            w.incremental_workspace_bytes(16, 16, 1, 1, 1, 1) - base,
+            6 * 3840 * 4
+        );
+        assert_eq!(w.incremental_workspace_bytes(16, 16, 2, 1, 1, 0), 2 * base);
+        assert_eq!(
+            w.incremental_workspace_bytes(16, 16, 1, u64::MAX, 1, 0),
+            u64::MAX
+        );
+    }
+
     #[test]
     fn candle_round_rgb8_prices_eager_branches_and_external_storage_once() {
         assert_eq!(candle_round_rgb8_live_bytes(30, 120).unwrap(), 870);

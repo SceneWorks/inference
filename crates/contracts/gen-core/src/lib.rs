@@ -442,7 +442,7 @@ pub use transform::{
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use gen_core_nag_policy::{
-    resolve_nag, NagCapability, NagConfig, NagExecutionReport, NagPolicyError,
+    resolve_nag, NagCapability, NagConfig, NagExecutionReport, NagPolicyError, NagWorkspace,
 };
 
 pub mod pag;

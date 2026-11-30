@@ -14,7 +14,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_MEMBER_COUNT = 131
+EXPECTED_MEMBER_COUNT = 132
 INTERNAL_PACKAGES = {
     "sceneworks-gen-cv",
     "candle-audio",

@@ -138,11 +138,79 @@ impl NagConfig {
     }
 }
 
+/// Per-provider geometry for reserving the extra activation memory of one shared-image NAG
+/// denoiser. The request supplies upper bounds on caption rows and total reference image rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NagWorkspace {
+    pub hidden_size: u32,
+    pub intermediate_size: u32,
+    pub text_embedding_width: u32,
+    pub max_text_tokens: u32,
+    pub max_edit_text_tokens: u32,
+    pub activation_element_bytes: u32,
+    pub image_patch_edge: u32,
+}
+
+impl NagWorkspace {
+    pub const fn is_valid(&self) -> bool {
+        self.hidden_size > 0
+            && self.intermediate_size > 0
+            && self.text_embedding_width > 0
+            && self.max_text_tokens > 0
+            && self.max_edit_text_tokens >= self.max_text_tokens
+            && self.activation_element_bytes >= 2
+            && self.image_patch_edge > 0
+    }
+
+    /// Additional live bytes, excluding already resident weights and the existing attention score
+    /// budget. Both score passes execute serially. The six packed buffers cover both retained
+    /// attention outputs and branch assembly even on the image-first backend.
+    pub fn incremental_workspace_bytes(
+        &self,
+        width: u32,
+        height: u32,
+        batch: u32,
+        positive_tokens: u64,
+        negative_tokens: u64,
+        reference_tokens: u64,
+    ) -> u64 {
+        if !self.is_valid() {
+            return u64::MAX;
+        }
+        let hidden = u64::from(self.hidden_size);
+        let bytes = u64::from(self.activation_element_bytes);
+        let target = u64::from(width.max(1).div_ceil(self.image_patch_edge))
+            * u64::from(height.max(1).div_ceil(self.image_patch_edge));
+        let joint = target
+            .saturating_add(reference_tokens)
+            .saturating_add(positive_tokens)
+            .saturating_add(negative_tokens);
+        let packed = joint
+            .saturating_mul(6)
+            .saturating_mul(hidden)
+            .saturating_mul(bytes);
+        let text_width = 12 * hidden
+            + 3 * u64::from(self.intermediate_size)
+            + u64::from(self.text_embedding_width);
+        let text = negative_tokens
+            .saturating_mul(text_width)
+            .saturating_mul(bytes);
+        let reducer = target.min(128) * hidden * 8 * 4;
+        packed
+            .saturating_add(text)
+            .saturating_add(reducer)
+            .saturating_mul(u64::from(batch.max(1)))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NagCapability {
     pub default_guidance: f32,
     pub cfg_off_guidance: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<NagWorkspace>,
 }
 
 impl NagCapability {
@@ -150,7 +218,12 @@ impl NagCapability {
         Self {
             default_guidance,
             cfg_off_guidance,
+            workspace: None,
         }
+    }
+    pub const fn with_workspace(mut self, workspace: NagWorkspace) -> Self {
+        self.workspace = Some(workspace);
+        self
     }
 }
 
