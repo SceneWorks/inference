@@ -1230,6 +1230,11 @@ fn route_gate(
             context.selection.parameters.decode_overlap,
         ));
     }
+    mlx_gen::request_scope::qualify_r2_context_with_tiling_law(
+        contract,
+        context,
+        &mlx_gen::gen_core::KL2D_SDXL_TILING_LAW,
+    )?;
     if contract.engages(context.selection.strategy, MemoryStrategy::BoundedAttention) {
         return Err(CoreError::Unsupported(format!(
             "{}: bounded attention is not selectable on this provider (rung 3 is declared \
@@ -1376,7 +1381,15 @@ fn begin_with_cleanup(
             contract.generation_memory(&context.selection),
             context.use_pid,
             widest_windowable_stack(),
-            move |_use_pid, edge, overlap| Err(refuse_decode(id, Some(edge), Some(overlap))),
+            move |use_pid, edge, overlap| {
+                let law = if use_pid {
+                    &mlx_gen::gen_core::PID_OVERRIDE_TILING_LAW
+                } else {
+                    &mlx_gen::gen_core::KL2D_SDXL_TILING_LAW
+                };
+                law.qualify_r2_decode_tiling(&[], &[], Some(edge), Some(overlap))?;
+                Err(refuse_decode(id, Some(edge), Some(overlap)))
+            },
         )?;
         config.load_shape = context.load_shape;
         mlx_gen::request_scope::authorize_selected_geometry_decode(&mut config, contract, context)?;
@@ -2607,6 +2620,142 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(attention_plan(&GenerationRequest::default()).is_ok());
+    }
+
+    #[test]
+    fn tiling_law_qualification_enforces_kl2d_sdxl_and_pid_override_domains() {
+        use mlx_gen::gen_core::{
+            standard_memory_behavior_context, MemoryBackend, MemoryBehaviorRoute,
+            MemoryDecodeArtifactIdentity, MemoryDecodeGeometryPolicy,
+            MemoryDecodeQualityDisposition, MemoryDecodeQualityFixture, MemoryGeometry, MemoryMode,
+            MemoryNumericTier, MemorySafetyDecision, Precision, MEMORY_DECODE_QUALITY_ABI,
+        };
+
+        let make_policy = |tier: MemoryNumericTier, use_pid: bool, edge: u32, overlap: u32| {
+            MemoryDecodeGeometryPolicy {
+                quality_abi: MEMORY_DECODE_QUALITY_ABI,
+                family: "kolors".to_owned(),
+                resolved_route: "kolors".to_owned(),
+                backend: MemoryBackend::Mlx,
+                tier,
+                load_shape: LoadShape::DeferredMaterialization,
+                artifact: MemoryDecodeArtifactIdentity {
+                    repository: "SceneWorks/kolors-mlx".to_owned(),
+                    revision: "a".repeat(40),
+                    variant: "bf16".to_owned(),
+                    fingerprint: format!("SceneWorks/kolors-mlx@{}:bf16", "a".repeat(40)),
+                },
+                implementation_fingerprint: "b".repeat(64),
+                mode: MemoryMode::TextToImage,
+                overlay: None,
+                geometry: MemoryGeometry {
+                    width: 1024,
+                    height: 1024,
+                    batch: 1,
+                    frames: 1,
+                    reference_count: 0,
+                },
+                use_pid,
+                tile_edge: edge,
+                overlap,
+                metric: "max_abs_rgb_u8".to_owned(),
+                maximum_error: 48,
+                fixtures: [1_u64, 2]
+                    .into_iter()
+                    .map(|seed| MemoryDecodeQualityFixture {
+                        seed,
+                        production_latent_provenance: format!("kolors@{seed}"),
+                        production_latent_sha256: "c".repeat(64),
+                        dense_output_sha256: "d".repeat(64),
+                        tiled_output_sha256: "e".repeat(64),
+                        observed_error: 12,
+                    })
+                    .collect(),
+                production_evidence_sha256: String::new(),
+                disposition: MemoryDecodeQualityDisposition::Admitted,
+            }
+            .seal()
+        };
+
+        let load_spec = spec(LoadShape::DeferredMaterialization);
+        let tier = MemoryNumericTier {
+            precision: Precision::Bf16,
+            quant: None,
+            component_precision_floors: &[],
+        };
+        let route_for = |use_pid| MemoryBehaviorRoute {
+            mode: MemoryMode::TextToImage,
+            reference_count: 0,
+            use_pid,
+            has_phases: true,
+            overlay: None,
+        };
+
+        // Valid native policy (768/256) passes KL2D_SDXL_TILING_LAW and opens request scope.
+        let mut native_contract = contract(LoadShape::DeferredMaterialization);
+        native_contract
+            .adopt_decode_geometry_policies("kolors", vec![make_policy(tier, false, 768, 256)])
+            .unwrap();
+        let native_ctx = standard_memory_behavior_context(
+            &native_contract,
+            MemoryStrategy::BoundedDecode,
+            tier,
+            route_for(false),
+        )
+        .unwrap();
+        assert_eq!(
+            safety_check(&load_spec, &native_contract, &native_ctx),
+            MemorySafetyDecision::Accept
+        );
+        let mut scope =
+            registered_begin_request(crate::MODEL_ID, &load_spec, &native_contract, &native_ctx)
+                .unwrap()
+                .unwrap();
+        scope
+            .configure_decode(768, 256, native_ctx.geometry)
+            .unwrap();
+        scope
+            .finish(mlx_gen::gen_core::MemoryRunOutcome::Complete)
+            .unwrap();
+
+        // Misaligned native edge (515/64) violates KL2D_SDXL_TILING_LAW -> refused.
+        let mut misaligned_contract = contract(LoadShape::DeferredMaterialization);
+        misaligned_contract
+            .adopt_decode_geometry_policies("kolors", vec![make_policy(tier, false, 515, 64)])
+            .unwrap();
+        let misaligned_ctx = standard_memory_behavior_context(
+            &misaligned_contract,
+            MemoryStrategy::BoundedDecode,
+            tier,
+            route_for(false),
+        )
+        .unwrap();
+        assert!(matches!(
+            safety_check(&load_spec, &misaligned_contract, &misaligned_ctx),
+            MemorySafetyDecision::Reject { .. }
+        ));
+
+        // Above-maximum native edge (8192/256) violates KL2D_SDXL_TILING_LAW max_tile_px=4096 -> refused.
+        let mut overshoot_contract = contract(LoadShape::DeferredMaterialization);
+        overshoot_contract
+            .adopt_decode_geometry_policies("kolors", vec![make_policy(tier, false, 8192, 256)])
+            .unwrap();
+        let overshoot_ctx = standard_memory_behavior_context(
+            &overshoot_contract,
+            MemoryStrategy::BoundedDecode,
+            tier,
+            route_for(false),
+        )
+        .unwrap();
+        assert!(matches!(
+            safety_check(&load_spec, &overshoot_contract, &overshoot_ctx),
+            MemorySafetyDecision::Reject { .. }
+        ));
+
+        // Non-PiD provider contract refuses use_pid policies at adopt_decode_geometry_policies.
+        assert!(contract(LoadShape::DeferredMaterialization)
+            .adopt_decode_geometry_policies("kolors", vec![make_policy(tier, true, 2048, 256)])
+            .is_err());
     }
 
     /// The rung-4 request-side resolver refuses exactly what admission refuses — the second layer a

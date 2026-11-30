@@ -909,6 +909,11 @@ pub(crate) fn safety_check(
                 )
                 .map_err(CoreError::Unsupported)?;
         }
+        mlx_gen::request_scope::qualify_r2_context_with_tiling_law(
+            contract,
+            context,
+            &mlx_gen::gen_core::KL2D_16CH_TILING_LAW,
+        )?;
         if contract.engages(
             context.selection.strategy,
             MemoryStrategy::BoundedTransformerResidency,
@@ -988,7 +993,19 @@ fn begin_request_with_cleanup(
             move |use_pid, edge, overlap| {
                 routes
                     .validate(use_pid, Some(edge), Some(overlap))
-                    .map_err(CoreError::Unsupported)
+                    .map_err(CoreError::Unsupported)?;
+                let pid_edges = mlx_gen_pid::DecodeRoutes::pid_edges();
+                mlx_gen::request_scope::qualify_r2_decode_routes_with_law(
+                    provider,
+                    &mlx_gen::gen_core::KL2D_16CH_TILING_LAW,
+                    use_pid,
+                    routes.native_edges(),
+                    DECODE_OVERLAP,
+                    &pid_edges,
+                    mlx_gen_pid::DecodeRoutes::pid_overlap(),
+                    edge,
+                    overlap,
+                )
             },
         )?;
         config.load_shape = context.load_shape;
@@ -1927,6 +1944,168 @@ mod tests {
         assert!(routes
             .validate(false, Some(pid_edge), Some(pid_overlap))
             .is_err());
+
+        mlx_gen::request_scope::qualify_r2_decode_routes_with_law(
+            crate::CHROMA1_BASE_ID,
+            &mlx_gen::gen_core::KL2D_16CH_TILING_LAW,
+            false,
+            routes.native_edges(),
+            DECODE_OVERLAP,
+            &[pid_edge],
+            pid_overlap,
+            DECODE_TILE_EDGE,
+            DECODE_OVERLAP,
+        )
+        .unwrap();
+        mlx_gen::request_scope::qualify_r2_decode_routes_with_law(
+            crate::CHROMA1_BASE_ID,
+            &mlx_gen::gen_core::KL2D_16CH_TILING_LAW,
+            true,
+            routes.native_edges(),
+            DECODE_OVERLAP,
+            &[pid_edge],
+            pid_overlap,
+            pid_edge,
+            pid_overlap,
+        )
+        .unwrap();
+        assert!(mlx_gen::request_scope::qualify_r2_decode_routes_with_law(
+            crate::CHROMA1_BASE_ID,
+            &mlx_gen::gen_core::KL2D_16CH_TILING_LAW,
+            true,
+            routes.native_edges(),
+            DECODE_OVERLAP,
+            &[pid_edge],
+            pid_overlap,
+            pid_edge,
+            DECODE_OVERLAP,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn tiling_law_qualification_enforces_kl2d_16ch_and_pid_override_domains() {
+        use mlx_gen::gen_core::{
+            standard_memory_behavior_context, MemoryBackend, MemoryBehaviorRoute,
+            MemoryDecodeArtifactIdentity, MemoryDecodeGeometryPolicy,
+            MemoryDecodeQualityDisposition, MemoryDecodeQualityFixture, MemoryGeometry,
+            MEMORY_DECODE_QUALITY_ABI,
+        };
+
+        let spec = streamable_spec();
+        let tier = loaded_tier(&spec);
+        let make_policy = |overlay: Option<String>, use_pid: bool, edge: u32, overlap: u32| {
+            MemoryDecodeGeometryPolicy {
+                quality_abi: MEMORY_DECODE_QUALITY_ABI,
+                family: "chroma".to_owned(),
+                resolved_route: crate::CHROMA1_BASE_ID.to_owned(),
+                backend: MemoryBackend::Mlx,
+                tier,
+                load_shape: LoadShape::DeferredMaterialization,
+                artifact: MemoryDecodeArtifactIdentity {
+                    repository: "SceneWorks/chroma1-base-mlx".to_owned(),
+                    revision: "a".repeat(40),
+                    variant: "bf16".to_owned(),
+                    fingerprint: format!("SceneWorks/chroma1-base-mlx@{}:bf16", "a".repeat(40)),
+                },
+                implementation_fingerprint: "b".repeat(64),
+                mode: MemoryMode::TextToImage,
+                overlay,
+                geometry: MemoryGeometry {
+                    width: 1024,
+                    height: 1024,
+                    batch: 1,
+                    frames: 1,
+                    reference_count: 0,
+                },
+                use_pid,
+                tile_edge: edge,
+                overlap,
+                metric: "max_abs_rgb_u8".to_owned(),
+                maximum_error: 48,
+                fixtures: [1_u64, 2]
+                    .into_iter()
+                    .map(|seed| MemoryDecodeQualityFixture {
+                        seed,
+                        production_latent_provenance: format!("chroma@{seed}"),
+                        production_latent_sha256: "c".repeat(64),
+                        dense_output_sha256: "d".repeat(64),
+                        tiled_output_sha256: "e".repeat(64),
+                        observed_error: 24,
+                    })
+                    .collect(),
+                production_evidence_sha256: String::new(),
+                disposition: MemoryDecodeQualityDisposition::Admitted,
+            }
+            .seal()
+        };
+        let route_for = |use_pid, overlay| MemoryBehaviorRoute {
+            mode: MemoryMode::TextToImage,
+            reference_count: 0,
+            use_pid,
+            has_phases: true,
+            overlay,
+        };
+
+        // Valid native policy (512/128) satisfies KL2D_16CH_TILING_LAW and opens request scope.
+        let mut native_contract = weights_free_contract(crate::CHROMA1_BASE_ID, &spec).unwrap();
+        native_contract
+            .adopt_decode_geometry_policies("chroma", vec![make_policy(None, false, 512, 128)])
+            .unwrap();
+        let native_ctx = standard_memory_behavior_context(
+            &native_contract,
+            MemoryStrategy::BoundedDecode,
+            tier,
+            route_for(false, None),
+        )
+        .unwrap();
+        assert_eq!(
+            safety_check(&spec, &native_contract, &native_ctx),
+            MemorySafetyDecision::Accept
+        );
+        let mut scope = registered_begin_request(&spec, &native_contract, &native_ctx)
+            .unwrap()
+            .unwrap();
+        scope
+            .configure_decode(512, 128, native_ctx.geometry)
+            .unwrap();
+        scope
+            .finish(mlx_gen::gen_core::MemoryRunOutcome::Complete)
+            .unwrap();
+
+        // Misaligned native edge (515/128) fails KL2D_16CH_TILING_LAW at safety_check.
+        let mut bad_native = weights_free_contract(crate::CHROMA1_BASE_ID, &spec).unwrap();
+        bad_native
+            .adopt_decode_geometry_policies("chroma", vec![make_policy(None, false, 515, 128)])
+            .unwrap();
+        let bad_ctx = standard_memory_behavior_context(
+            &bad_native,
+            MemoryStrategy::BoundedDecode,
+            tier,
+            route_for(false, None),
+        )
+        .unwrap();
+        assert!(matches!(
+            safety_check(&spec, &bad_native, &bad_ctx),
+            MemorySafetyDecision::Reject { .. }
+        ));
+
+        // Above-maximum native edge (8192/128) fails KL2D_16CH_TILING_LAW (max_tile_px=4096) at safety_check.
+        let mut overshoot_edge = weights_free_contract(crate::CHROMA1_BASE_ID, &spec).unwrap();
+        overshoot_edge
+            .adopt_decode_geometry_policies("chroma", vec![make_policy(None, false, 8192, 128)])
+            .unwrap();
+        let overshoot_edge_ctx = standard_memory_behavior_context(
+            &overshoot_edge,
+            MemoryStrategy::BoundedDecode,
+            tier,
+            route_for(false, None),
+        )
+        .unwrap();
+        assert!(matches!(
+            safety_check(&spec, &overshoot_edge, &overshoot_edge_ctx),
+            MemorySafetyDecision::Reject { .. }
+        ));
     }
 
     #[test]

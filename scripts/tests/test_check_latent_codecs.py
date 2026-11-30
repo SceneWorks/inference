@@ -59,6 +59,20 @@ class LatentCodecGuardTests(unittest.TestCase):
         v_z = guard.check(root_z)
         self.assertTrue(any("[deleted-duplicate-codec]" in msg for msg in v_z), v_z)
 
+        for vis in ("", "pub(crate) "):
+            root_z_priv = self.tree(
+                {
+                    "crates/media/mlx-gen/mlx-gen-z-image/src/vae/blocks.rs": (
+                        f"{vis}struct DownEncoderBlock;\n"
+                    )
+                }
+            )
+            v_z_priv = guard.check(root_z_priv)
+            self.assertTrue(
+                any("[deleted-duplicate-codec]" in msg for msg in v_z_priv),
+                (vis, v_z_priv),
+            )
+
         root_blocks = self.tree(
             {
                 "crates/media/candle-gen/candle-gen/src/codecs/wan_causal3d/blocks.rs": (
@@ -162,11 +176,102 @@ class LatentCodecGuardTests(unittest.TestCase):
                 pub fn qualify_r2_tile_candidate() {}
                 pub fn select_equivalent_r2_admission() {}
                 """,
+                "crates/contracts/gen-core/src/memory_strategy/safety.rs": """
+                pub fn qualify_r2_context_against_tiling_law() {}
+                """,
             }
         )
         v = guard.check(root)
-        self.assertGreaterEqual(len(v), 5, v)
+        self.assertGreaterEqual(len(v), 12, v)
         self.assertTrue(all("[non-equivalent-r2-admission]" in msg for msg in v), v)
+
+        # Even if `FeatureClass::Equivalent` & `qualify_r2_decode_tiling` remain present,
+        # dropping any of the strengthened pricing or safety invariants must fail closed.
+        missing_tokens_root = self.tree(
+            {
+                "crates/contracts/gen-core/src/memory_strategy/pricing.rs": """
+                pub fn validate_equivalent_admission_candidate() {
+                    let _ = FeatureClass::Equivalent;
+                }
+                pub fn select_equivalent_only_admission() {
+                    let _ = validate_equivalent_admission_candidate();
+                }
+                pub fn qualify_r2_tile_candidate() {
+                    let _ = FeatureClass::Equivalent;
+                    let _ = qualify_r2_decode_tiling();
+                    let _ = decode_geometry_policy();
+                }
+                pub fn select_equivalent_r2_admission() {
+                    let _ = qualify_r2_tile_candidate();
+                }
+                """,
+                "crates/contracts/gen-core/src/memory_strategy/safety.rs": """
+                pub fn helper_without_context_guard() {}
+                """,
+            }
+        )
+        v_tokens = guard.check(missing_tokens_root)
+        joined = "\n".join(v_tokens)
+        for expected in (
+            "changes_quantization_tier",
+            "alters_recipe_trajectory",
+            "supports_decode_quality_bound",
+            "MemoryStrategySupport::Implemented",
+            "qualify_r2_context_against_tiling_law",
+        ):
+            self.assertIn(expected, joined, v_tokens)
+
+    def test_delegate_secondary_decoder_encoder_or_conv3d_struct_fails(self) -> None:
+        kl2d_dup = self.tree(
+            {
+                "crates/media/candle-gen/candle-gen-sd3/src/vae.rs": """
+                use candle_gen::codecs::AutoencoderKl2d;
+                pub struct VaeConfig;
+                pub struct AutoEncoderKL;
+                pub struct VaeEncoder;
+                struct ShadowDuplicateDecoder;
+                """
+            }
+        )
+        v_kl2d = guard.check(kl2d_dup)
+        self.assertTrue(any("[duplicate-codec-impl]" in msg for msg in v_kl2d), v_kl2d)
+
+        wan_dup = self.tree(
+            {
+                "crates/media/mlx-gen/mlx-gen-wan/src/vae.rs": """
+                use mlx_gen::codecs::WanCausal3d;
+                pub struct WanVae;
+                struct WanVae;
+                """
+            }
+        )
+        v_wan = guard.check(wan_dup)
+        self.assertTrue(any("[duplicate-codec-impl]" in msg for msg in v_wan), v_wan)
+
+        conv3d_dup = self.tree(
+            {
+                "crates/media/candle-gen/candle-gen-mochi/src/conv3d.rs": """
+                use candle_gen::codecs::causal3d_kit;
+                pub struct CausalConv3d;
+                struct ShadowCausalConv3d;
+                """
+            }
+        )
+        v_c3 = guard.check(conv3d_dup)
+        self.assertTrue(any("[duplicate-conv3d]" in msg for msg in v_c3), v_c3)
+
+        wan_conv3d = self.tree(
+            {
+                "crates/media/candle-gen/candle-gen-wan/src/conv3d.rs": """
+                pub use candle_gen::codecs::WanCausal3d;
+                pub use candle_gen::codecs::CausalConv3d;
+                struct ReintroducedWanConv3d;
+                """
+            }
+        )
+        v_wc3 = guard.check(wan_conv3d)
+        self.assertEqual(len(v_wc3), 1, v_wc3)
+        self.assertIn("[duplicate-conv3d]", v_wc3[0])
 
 
 if __name__ == "__main__":

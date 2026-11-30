@@ -159,24 +159,25 @@ fn route_from_fingerprint(fingerprint: &str) -> Option<SdxlRoute> {
 /// cross-backend shared-declaration claim that is not one.
 pub(crate) fn decode_tiling_config(
     memory: Option<gen_core::GenerationMemory>,
-) -> gen_core::tiling::TilingConfig {
+) -> gen_core::Result<gen_core::tiling::TilingConfig> {
     let edge = memory
         .and_then(|memory| memory.decode_tile_edge)
         .unwrap_or(DECODE_TILE_EDGE);
     let overlap = memory
         .and_then(|memory| memory.decode_overlap)
         .unwrap_or(DECODE_OVERLAP);
-    let clamped =
-        gen_core::KL2D_SDXL_TILING_LAW
-            .spatial
-            .clamp_tiling(gen_core::tiling::SpatialTiling {
-                tile_px: edge as i32,
-                overlap_px: overlap as i32,
-            });
-    gen_core::tiling::TilingConfig {
-        spatial: Some(clamped),
-        temporal: None,
-    }
+    candle_gen::request_scope::validate_r2_decode_domain(
+        crate::MODEL_ID,
+        &gen_core::KL2D_SDXL_TILING_LAW,
+        DECODE_TILE_EDGES,
+        DECODE_OVERLAP,
+        Some(edge),
+        Some(overlap),
+    )?;
+    Ok(gen_core::tiling::TilingConfig::spatial_only(
+        edge as i32,
+        overlap as i32,
+    ))
 }
 
 pub(crate) fn backend() -> MemoryBackendRealization {
@@ -1362,6 +1363,12 @@ fn validate_context_axes(
             context.overlay, expected_overlay
         )));
     }
+    gen_core::qualify_r2_context_against_tiling_law(
+        contract,
+        context,
+        &gen_core::KL2D_SDXL_TILING_LAW,
+        None,
+    )?;
     Ok(())
 }
 
@@ -1396,13 +1403,14 @@ pub(crate) fn request_scope(
                     "sdxl: PiD has no admitted native-VAE tiled decode receipt".into(),
                 ));
             }
-            if DECODE_TILE_EDGES.contains(&edge) && overlap == DECODE_OVERLAP {
-                Ok(())
-            } else {
-                Err(gen_core::Error::Unsupported(format!(
-                    "sdxl: decode tile {edge}/{overlap} is outside edges {DECODE_TILE_EDGES:?} with overlap {DECODE_OVERLAP}"
-                )))
-            }
+            candle_gen::request_scope::validate_r2_decode_domain(
+                crate::MODEL_ID,
+                &gen_core::KL2D_SDXL_TILING_LAW,
+                DECODE_TILE_EDGES,
+                DECODE_OVERLAP,
+                Some(edge),
+                Some(overlap),
+            )
         },
     )?;
     config.attention_chunk_size = contract
@@ -2528,6 +2536,7 @@ mod tests {
 
         // What an unstated selection executes must be exactly what the contract advertises.
         let spatial = decode_tiling_config(None)
+            .unwrap()
             .spatial
             .expect("the SDXL decode is spatially tiled");
         assert_eq!(
@@ -2546,10 +2555,26 @@ mod tests {
             decode_overlap: Some(DECODE_OVERLAP),
             ..Default::default()
         }))
+        .unwrap()
         .spatial
         .expect("the SDXL decode is spatially tiled");
         assert_eq!(selected.tile_px, 256);
         assert_eq!(selected.overlap_px, DECODE_OVERLAP as i32);
+
+        // Out-of-domain or misaligned values fail closed via validate_r2_decode_domain +
+        // KL2D_SDXL_TILING_LAW instead of being clamped into range.
+        for (edge, overlap) in [(128, 64), (515, 64), (512, 32)] {
+            assert!(
+                decode_tiling_config(Some(gen_core::GenerationMemory {
+                    tile_vae_decode: true,
+                    decode_tile_edge: Some(edge),
+                    decode_overlap: Some(overlap),
+                    ..Default::default()
+                }))
+                .is_err(),
+                "out-of-domain {edge}/{overlap} must be rejected"
+            );
+        }
     }
 
     /// sc-20799 blocker 3. Every route must be priceable pre-load under its **own** identity; the
@@ -2854,7 +2879,10 @@ mod tests {
                     ..Default::default()
                 };
                 scope.configure_request(&mut request).unwrap();
-                let spatial = decode_tiling_config(request.memory).spatial.unwrap();
+                let spatial = decode_tiling_config(request.memory)
+                    .unwrap()
+                    .spatial
+                    .unwrap();
                 assert_eq!(spatial.tile_px, *edge as i32);
                 assert_eq!(spatial.overlap_px, DECODE_OVERLAP as i32);
                 assert_eq!(
@@ -2863,6 +2891,12 @@ mod tests {
                 );
                 assert!(scope
                     .configure_decode(128, DECODE_OVERLAP, context.geometry)
+                    .is_err());
+                assert!(scope
+                    .configure_decode(515, DECODE_OVERLAP, context.geometry)
+                    .is_err());
+                assert!(scope
+                    .configure_decode(*edge, DECODE_OVERLAP + 8, context.geometry)
                     .is_err());
                 scope.finish(gen_core::MemoryRunOutcome::Complete).unwrap();
             }

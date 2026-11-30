@@ -253,7 +253,7 @@ impl SdxlDetail {
             &conditioning,
         )?;
         on_progress(Progress::Decoding);
-        let tiling = crate::denoise::decode_tiling(memory);
+        let tiling = crate::denoise::decode_tiling(memory)?;
         decode_image_with_tiling(&self.vae, &latents, None, Some(&req.cancel), tiling)
     }
 

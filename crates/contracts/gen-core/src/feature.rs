@@ -4414,15 +4414,23 @@ impl FeatureSpec for BoundedDecodeFeature {
     }
 
     fn parameter_schema(&self, route: Option<&FeatureRouteStructure>) -> FeatureParameterSchema {
-        let (min_edge, max_edge, default_edge, default_overlap) = route
+        let (min_edge, max_edge, default_edge, min_overlap, default_overlap) = route
             .and_then(|r| r.tiling_law)
             .filter(|law| law.supports_decode_quality_bound() && law.spatial.supported)
-            .map_or((128u32, 4096u32, 512u32, 64u32), |law| {
+            .map_or((128u32, 4096u32, 512u32, 0u32, 64u32), |law| {
                 let min_e = u32::from(law.spatial.min_tile_px.max(1));
                 let max_e = u32::from(law.spatial.max_tile_px.max(law.spatial.min_tile_px).max(1));
                 let def_e = 512u32.clamp(min_e, max_e);
+                let min_o = if matches!(
+                    law.spatial.quality_class,
+                    TilingQualityClass::LocalTileOverlapBlend
+                ) {
+                    u32::from(law.spatial.overlap_px)
+                } else {
+                    0
+                };
                 let def_o = u32::from(law.spatial.overlap_px);
-                (min_e, max_e, def_e, def_o)
+                (min_e, max_e, def_e, min_o, def_o)
             });
         FeatureParameterSchema {
             version: 1,
@@ -4442,7 +4450,7 @@ impl FeatureSpec for BoundedDecodeFeature {
                     name: "overlap",
                     required: true,
                     domain: FeatureParameterDomain::IntegerRange {
-                        min: 0,
+                        min: min_overlap,
                         max: max_edge.saturating_sub(1),
                         default: Some(default_overlap),
                     },
@@ -7174,5 +7182,49 @@ mod tests {
                 }],
             )
             .is_err());
+    }
+
+    #[test]
+    fn bounded_decode_parameter_schema_enforces_overlap_floor_by_quality_class() {
+        let registry = FeatureRegistry::standard();
+        let spec = registry
+            .get(BoundedDecodeFeature::ID)
+            .expect("bounded_decode must be registered");
+
+        let overlap_min = |schema: &FeatureParameterSchema| -> u32 {
+            let overlap = schema
+                .parameters
+                .iter()
+                .find(|param| param.name == "overlap")
+                .expect("overlap parameter present");
+            match overlap.domain {
+                FeatureParameterDomain::IntegerRange { min, .. } => min,
+                ref other => panic!("expected IntegerRange for overlap, got {other:?}"),
+            }
+        };
+
+        // ExactGlobalNormHalo laws allow overlap down to 0.
+        let mut exact_route = synthetic_full_route();
+        exact_route.tiling_law = Some(crate::latent_codec::KL2D_16CH_TILING_LAW);
+        assert_eq!(overlap_min(&spec.parameter_schema(Some(&exact_route))), 0);
+
+        // LocalTileOverlapBlend laws require overlap >= law.spatial.overlap_px.
+        for law in [
+            crate::latent_codec::QWEN_IMAGE_TILING_LAW,
+            crate::latent_codec::LTX_TILING_LAW,
+            crate::latent_codec::PID_OVERRIDE_TILING_LAW,
+        ] {
+            let mut blend_route = synthetic_full_route();
+            blend_route.tiling_law = Some(law);
+            assert_eq!(
+                overlap_min(&spec.parameter_schema(Some(&blend_route))),
+                u32::from(law.spatial.overlap_px),
+                "LocalTileOverlapBlend law '{}' must publish min == overlap_px",
+                law.codec_family
+            );
+        }
+
+        // Absent route falls back to 0.
+        assert_eq!(overlap_min(&spec.parameter_schema(None)), 0);
     }
 }

@@ -504,6 +504,10 @@ impl LatentDecoder for PidDecoder {
     ) -> Result<Array> {
         self.decode_in_run_impl(latents, None, run, cancel)
     }
+
+    fn is_pid_override(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
@@ -769,5 +773,6 @@ mod tests {
             *good_scope.events.lock().unwrap(),
             vec!["enter_Decode", "leave_Decode"]
         );
+        assert!(decoder.is_pid_override());
     }
 }

@@ -53,7 +53,7 @@ FORBIDDEN_LEGACY_SYMBOLS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 FORBIDDEN_Z_IMAGE_OWNED_SHIMS = re.compile(
-    r"\bpub\s+struct\s+(DownEncoderBlock|UNetMidBlock|UpDecoderBlock)\b"
+    r"\bstruct\s+(DownEncoderBlock|UNetMidBlock|UpDecoderBlock)\b"
 )
 
 CANONICAL_SHARED_PREFIXES = (
@@ -137,11 +137,76 @@ ALLOWED_LATENT_CODEC_FILES = (
 )
 ALLOWED_CONV3D_FILES = CONV3D_KIT_DELEGATE_FILES | {"crates/media/candle-gen/candle-gen-wan/src/conv3d.rs"}
 
+# Closed allowlist of thin facade/codec structs per delegated KL-2D and Wan file so secondary
+# duplicate decoder/encoder/codec structs cannot be introduced alongside the shared import.
+EXPECTED_DELEGATE_CODEC_STRUCTS: dict[str, frozenset[str]] = {
+    "crates/media/candle-gen/candle-gen-chroma/src/vae.rs": frozenset({"Vae"}),
+    "crates/media/candle-gen/candle-gen-flux/src/vae/diffusers.rs": frozenset(
+        {"VaeConfig", "AutoEncoderKL"}
+    ),
+    "crates/media/candle-gen/candle-gen-flux/src/vae/native.rs": frozenset(
+        {"Encoder", "AutoEncoder"}
+    ),
+    "crates/media/candle-gen/candle-gen-sd3/src/vae.rs": frozenset(
+        {"VaeConfig", "AutoEncoderKL", "VaeEncoder"}
+    ),
+    "crates/media/candle-gen/candle-gen-sdxl/src/unet/vae_encode.rs": frozenset(
+        {"VaeMomentsEncoder"}
+    ),
+    "crates/media/candle-gen/candle-gen-sdxl/src/vae_decoder.rs": frozenset(
+        {"SdxlVaeDecoder"}
+    ),
+    "crates/media/candle-gen/candle-gen-z-image/src/common.rs": frozenset(
+        {"VaeConfig", "AutoEncoderKL", "VaeEncoder", "ZImageLatentDecoder"}
+    ),
+    "crates/media/mlx-gen/mlx-gen-sdxl/src/vae.rs": frozenset(
+        {"Autoencoder", "SdxlLatentDecoder"}
+    ),
+    "crates/media/mlx-gen/mlx-gen-z-image/src/vae/decoder.rs": frozenset(
+        {"VaeDecoderConfig", "DecoderRef", "Decoder", "Vae"}
+    ),
+    "crates/media/candle-gen/candle-gen-qwen-image/src/vae.rs": frozenset(
+        {"QwenVae", "QwenVaeEncoder"}
+    ),
+    "crates/media/candle-gen/candle-gen-qwen-image-2-1/src/vae.rs": frozenset(
+        {"QwenImage21Vae"}
+    ),
+    "crates/media/candle-gen/candle-gen-wan/src/vae.rs": frozenset({"WanVae"}),
+    "crates/media/candle-gen/candle-gen-wan/src/vae16.rs": frozenset({"WanVae16"}),
+    "crates/media/candle-gen/candle-gen-wan/src/conv3d.rs": frozenset(),
+    "crates/media/mlx-gen/mlx-gen-qwen-image/src/vae/mod.rs": frozenset({"QwenVae"}),
+    "crates/media/mlx-gen/mlx-gen-qwen-image-2-1/src/vae.rs": frozenset({"QwenImage21Vae"}),
+    "crates/media/mlx-gen/mlx-gen-wan/src/vae.rs": frozenset({"WanVae"}),
+    "crates/media/mlx-gen/mlx-gen-wan/src/vae22.rs": frozenset({"Wan22Vae"}),
+}
+
+EXPECTED_CONV3D_FACADES: dict[str, frozenset[str]] = {
+    "crates/media/candle-gen/candle-gen-ltx/src/conv3d.rs": frozenset(
+        {"ZeroPaddedConv3d", "CausalConv3d"}
+    ),
+    "crates/media/candle-gen/candle-gen-svd/src/conv3d.rs": frozenset({"TemporalConv3d"}),
+    "crates/media/candle-gen/candle-gen-wan/src/conv3d.rs": frozenset(),
+    **{
+        rel: frozenset({"CausalConv3d"})
+        for rel in (
+            ALLOWED_CONV3D_FILES
+            - {
+                "crates/media/candle-gen/candle-gen-ltx/src/conv3d.rs",
+                "crates/media/candle-gen/candle-gen-svd/src/conv3d.rs",
+                "crates/media/candle-gen/candle-gen-wan/src/conv3d.rs",
+            }
+        )
+    },
+}
+
 LATENT_CODEC_IMPL = re.compile(r"\bimpl(?:\s*<[^>]*>)?\s+LatentCodec\s+for\b")
 CODEC_STRUCT_DEF = re.compile(
     r"\bstruct\s+(AutoencoderKl2d|AutoEncoderKL|WanCausal3d)\b"
 )
-CONV3D_STRUCT_DEF = re.compile(r"\bstruct\s+[A-Za-z0-9_]*Conv3[dD]\b")
+DELEGATE_CODEC_STRUCT_DEF = re.compile(
+    r"\bstruct\s+([A-Za-z0-9_]*(?:Vae|Decoder|Encoder|Codec|Auto[Ee]ncoder|Causal3[dD]|Block)[A-Za-z0-9_]*)\b"
+)
+CONV3D_STRUCT_DEF = re.compile(r"\bstruct\s+([A-Za-z0-9_]*Conv3[dD])\b")
 ROW_CHUNKED_DEF = re.compile(r"\bfn\s+row_chunked_conv2d\b")
 CODEC_DECL_START = re.compile(r"\bLatentCodecDeclaration\s*\{")
 CODEC_ID_SOME = re.compile(r"\bcodec_id\s*:\s*Some\s*\(")
@@ -203,17 +268,35 @@ def _check_r2_equivalent_guard(root: Path) -> list[str]:
     if pricing_path.is_file():
         mask = rust_production_mask(pricing_path.read_text(encoding="utf-8"))
         checks: tuple[tuple[str, tuple[str, ...]], ...] = (
-            ("validate_equivalent_admission_candidate", ("FeatureClass::Equivalent",)),
+            (
+                "validate_equivalent_admission_candidate",
+                (
+                    "FeatureClass::Equivalent",
+                    "changes_quantization_tier",
+                    "alters_recipe_trajectory",
+                ),
+            ),
             ("select_equivalent_only_admission", ("validate_equivalent_admission_candidate",)),
             (
                 "qualify_r2_tile_candidate",
                 (
                     "FeatureClass::Equivalent",
+                    "changes_quantization_tier",
+                    "alters_recipe_trajectory",
+                    "supports_decode_quality_bound",
+                    "MemoryStrategySupport::Implemented",
                     "qualify_r2_decode_tiling",
                     "decode_geometry_policy",
                 ),
             ),
-            ("select_equivalent_r2_admission", ("qualify_r2_tile_candidate",)),
+            (
+                "select_equivalent_r2_admission",
+                (
+                    "supports_decode_quality_bound",
+                    "MemoryStrategySupport::Implemented",
+                    "qualify_r2_tile_candidate",
+                ),
+            ),
         )
         for fn_name, required_tokens in checks:
             fn_match = re.search(rf"\bpub\s+fn\s+{fn_name}\b", mask)
@@ -233,6 +316,31 @@ def _check_r2_equivalent_guard(root: Path) -> list[str]:
                         f"crates/contracts/gen-core/src/memory_strategy/pricing.rs: [non-equivalent-r2-admission] "
                         f"`{fn_name}` must enforce `{token}` (MEM-4 / DEC-8)"
                     )
+
+    safety_path = root / "crates/contracts/gen-core/src/memory_strategy/safety.rs"
+    if safety_path.is_file():
+        mask = rust_production_mask(safety_path.read_text(encoding="utf-8"))
+        fn_match = re.search(r"\bpub\s+fn\s+qualify_r2_context_against_tiling_law\b", mask)
+        if fn_match is None:
+            violations.append(
+                "crates/contracts/gen-core/src/memory_strategy/safety.rs: [non-equivalent-r2-admission] "
+                "missing `qualify_r2_context_against_tiling_law` guard (MEM-4 / DEC-8)"
+            )
+        else:
+            brace = mask.find("{", fn_match.end())
+            if brace >= 0:
+                body = mask[brace : matching_brace(mask, brace) + 1]
+                for token in (
+                    "MemoryStrategy::BoundedDecode",
+                    "MemoryStrategySupport::Implemented",
+                    "qualify_r2_decode_tiling",
+                    "decode_geometry_policy",
+                ):
+                    if token not in body:
+                        violations.append(
+                            f"crates/contracts/gen-core/src/memory_strategy/safety.rs: [non-equivalent-r2-admission] "
+                            f"`qualify_r2_context_against_tiling_law` must enforce `{token}` (MEM-4 / DEC-8)"
+                        )
     return violations
 
 
@@ -263,7 +371,7 @@ def check(root: Path = ROOT) -> list[str]:
             if m is not None:
                 violations.append(
                     f"{rel}:{_line_no(mask, m.start())}: [deleted-duplicate-codec] "
-                    f"dead owned shim `pub struct {m.group(1)}` must not return (`*Ref` only)"
+                    f"dead owned shim `struct {m.group(1)}` must not return (`*Ref` only)"
                 )
 
         if rel == "crates/media/candle-gen/candle-gen/src/codecs/wan_causal3d/blocks.rs":
@@ -297,19 +405,44 @@ def check(root: Path = ROOT) -> list[str]:
                 f"{rel}: [duplicate-codec-impl] migrated Wan delegate must delegate to shared `WanCausal3d` / `wan_causal3d`"
             )
 
+        if rel in EXPECTED_DELEGATE_CODEC_STRUCTS:
+            expected_structs = EXPECTED_DELEGATE_CODEC_STRUCTS[rel]
+            seen_delegate_structs: set[str] = set()
+            for m_dup in DELEGATE_CODEC_STRUCT_DEF.finditer(mask):
+                struct_name = m_dup.group(1)
+                if struct_name not in expected_structs or struct_name in seen_delegate_structs:
+                    violations.append(
+                        f"{rel}:{_line_no(mask, m_dup.start())}: [duplicate-codec-impl] "
+                        f"secondary/duplicate codec struct `struct {struct_name}` in migrated delegate file (COMP-2)"
+                    )
+                seen_delegate_structs.add(struct_name)
+
         # Single-owner check for CausalConv3d / TemporalConv3d structs.
-        m_c3 = CONV3D_STRUCT_DEF.search(mask)
-        if m_c3:
+        conv3d_matches = list(CONV3D_STRUCT_DEF.finditer(mask))
+        if conv3d_matches:
             if rel not in ALLOWED_CONV3D_FILES:
+                first_c3 = conv3d_matches[0]
                 violations.append(
-                    f"{rel}:{_line_no(mask, m_c3.start())}: [duplicate-conv3d] "
-                    f"`{m_c3.group(0)}` outside canonical shared `codecs/` and `causal3d_kit` delegate allowlist (COMP-2)"
+                    f"{rel}:{_line_no(mask, first_c3.start())}: [duplicate-conv3d] "
+                    f"`{first_c3.group(0)}` outside canonical shared `codecs/` and `causal3d_kit` delegate allowlist (COMP-2)"
                 )
-            elif rel in CONV3D_KIT_DELEGATE_FILES and "causal3d_kit" not in mask:
-                violations.append(
-                    f"{rel}:{_line_no(mask, m_c3.start())}: [duplicate-conv3d] "
-                    f"conv3d facade must delegate to shared `causal3d_kit`"
-                )
+            else:
+                if rel in CONV3D_KIT_DELEGATE_FILES and "causal3d_kit" not in mask:
+                    first_c3 = conv3d_matches[0]
+                    violations.append(
+                        f"{rel}:{_line_no(mask, first_c3.start())}: [duplicate-conv3d] "
+                        f"conv3d facade must delegate to shared `causal3d_kit`"
+                    )
+                expected_conv3d = EXPECTED_CONV3D_FACADES[rel]
+                seen_conv3d: set[str] = set()
+                for m_c3 in conv3d_matches:
+                    c3_name = m_c3.group(1)
+                    if c3_name not in expected_conv3d or c3_name in seen_conv3d:
+                        violations.append(
+                            f"{rel}:{_line_no(mask, m_c3.start())}: [duplicate-conv3d] "
+                            f"secondary/duplicate `*Conv3d` struct `struct {c3_name}` in allowlisted delegate file (COMP-2)"
+                        )
+                    seen_conv3d.add(c3_name)
 
     # Check every production `LatentCodecDeclaration` with `codec_id: Some(...)` carries `tiling_law`.
     for rel, path in _iter_rust_files(root / "crates", root):

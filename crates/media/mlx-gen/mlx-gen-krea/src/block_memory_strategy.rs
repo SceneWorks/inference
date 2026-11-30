@@ -887,6 +887,11 @@ fn route_gate(
                 context.selection.parameters.decode_overlap,
             )
             .map_err(CoreError::Unsupported)?;
+        mlx_gen::request_scope::qualify_r2_context_with_tiling_law(
+            contract,
+            context,
+            &mlx_gen::gen_core::QWEN_IMAGE_TILING_LAW,
+        )?;
     }
     Ok(())
 }
@@ -1174,7 +1179,19 @@ fn begin_request_with_cleanup(
                 move |use_pid, edge, overlap| {
                     routes
                         .validate(use_pid, Some(edge), Some(overlap))
-                        .map_err(CoreError::Unsupported)
+                        .map_err(CoreError::Unsupported)?;
+                    let pid_edges = mlx_gen_pid::DecodeRoutes::pid_edges();
+                    mlx_gen::request_scope::qualify_r2_decode_routes_with_law(
+                        provider_id,
+                        &mlx_gen::gen_core::QWEN_IMAGE_TILING_LAW,
+                        use_pid,
+                        routes.native_edges(),
+                        DECODE_OVERLAP,
+                        &pid_edges,
+                        mlx_gen_pid::DecodeRoutes::pid_overlap(),
+                        edge,
+                        overlap,
+                    )
                 },
             )?;
             config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);
@@ -2773,6 +2790,96 @@ mod tests {
             edit.asset_facts.conditioning_bytes - t2i.asset_facts.conditioning_bytes,
             vision_bytes
         );
+    }
+
+    #[test]
+    fn tiling_law_qualification_enforces_qwen_image_and_pid_override_domains() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_root, spec) = fixture(&tmp);
+        let pid_spec = spec.with_pid(
+            WeightsSource::File("/nonexistent/pid.safetensors".into()),
+            WeightsSource::Dir("/nonexistent/gemma".into()),
+        );
+        let contract =
+            weights_free_memory_strategy_contract(crate::model::KREA_2_TURBO_ID, &pid_spec)
+                .unwrap();
+
+        let mut native_ctx = resident_context(&contract, Some(Quant::Q4));
+        native_ctx.selection.strategy = MemoryStrategy::BoundedDecode;
+        native_ctx.selection.parameters = MemoryStrategyParameters {
+            decode_tile_edge: Some(DECODE_TILE_EDGE),
+            decode_overlap: Some(DECODE_OVERLAP),
+            ..Default::default()
+        };
+        assert_eq!(
+            safety_check(&contract, Precision::Bf16, Some(Quant::Q4), &native_ctx),
+            MemorySafetyDecision::Accept
+        );
+        let mut native_scope = begin_request(
+            crate::model::KREA_2_TURBO_ID,
+            &contract,
+            Precision::Bf16,
+            Some(Quant::Q4),
+            &native_ctx,
+        )
+        .unwrap()
+        .unwrap();
+        native_scope
+            .configure_decode(DECODE_TILE_EDGE, DECODE_OVERLAP, native_ctx.geometry)
+            .unwrap();
+        assert!(native_scope
+            .configure_decode(DECODE_TILE_EDGE, 0, native_ctx.geometry)
+            .is_err());
+        native_scope
+            .finish(mlx_gen::gen_core::MemoryRunOutcome::Complete)
+            .unwrap();
+
+        let pid_edge = mlx_gen_pid::DecodeRoutes::pid_edges()[0];
+        let pid_overlap = mlx_gen_pid::DecodeRoutes::pid_overlap();
+        let mut pid_ctx = resident_context(&contract, Some(Quant::Q4));
+        pid_ctx.use_pid = true;
+        pid_ctx.selection.strategy = MemoryStrategy::BoundedDecode;
+        pid_ctx.selection.parameters = MemoryStrategyParameters {
+            decode_tile_edge: Some(pid_edge),
+            decode_overlap: Some(pid_overlap),
+            ..Default::default()
+        };
+        assert_eq!(
+            safety_check(&contract, Precision::Bf16, Some(Quant::Q4), &pid_ctx),
+            MemorySafetyDecision::Accept
+        );
+        let mut pid_scope = begin_request(
+            crate::model::KREA_2_TURBO_ID,
+            &contract,
+            Precision::Bf16,
+            Some(Quant::Q4),
+            &pid_ctx,
+        )
+        .unwrap()
+        .unwrap();
+        pid_scope
+            .configure_decode(pid_edge, pid_overlap, pid_ctx.geometry)
+            .unwrap();
+        assert!(pid_scope
+            .configure_decode(pid_edge, 64, pid_ctx.geometry)
+            .is_err());
+        pid_scope
+            .finish(mlx_gen::gen_core::MemoryRunOutcome::Complete)
+            .unwrap();
+
+        let mut bad_native = native_ctx;
+        bad_native.selection.parameters.decode_overlap = Some(0);
+        assert!(matches!(
+            safety_check(&contract, Precision::Bf16, Some(Quant::Q4), &bad_native),
+            MemorySafetyDecision::Reject { .. }
+        ));
+
+        let mut bad_pid = pid_ctx;
+        bad_pid.selection.parameters.decode_overlap = Some(64);
+        assert!(matches!(
+            safety_check(&contract, Precision::Bf16, Some(Quant::Q4), &bad_pid),
+            MemorySafetyDecision::Reject { .. }
+        ));
     }
 }
 

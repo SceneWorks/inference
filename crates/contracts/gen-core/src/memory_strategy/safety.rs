@@ -462,9 +462,10 @@ pub fn qualify_r2_context_against_tiling_law(
     }
     let capability = contract
         .capability(MemoryStrategy::BoundedDecode)
+        .filter(|cap| cap.support == MemoryStrategySupport::Implemented)
         .ok_or_else(|| {
             Error::Unsupported(format!(
-                "{}: contract has no BoundedDecode capability",
+                "{}: contract has no Implemented BoundedDecode capability",
                 contract.provider_id
             ))
         })?;

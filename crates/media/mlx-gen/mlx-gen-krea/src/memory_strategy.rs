@@ -749,6 +749,11 @@ fn route_gate(
                 context.selection.parameters.decode_overlap,
             )
             .map_err(CoreError::Unsupported)?;
+        mlx_gen::request_scope::qualify_r2_context_with_tiling_law(
+            contract,
+            context,
+            &mlx_gen::gen_core::QWEN_IMAGE_TILING_LAW,
+        )?;
     }
     Ok(())
 }
@@ -856,7 +861,19 @@ fn begin_request_with_cleanup(
                 move |use_pid, edge, overlap| {
                     routes
                         .validate(use_pid, Some(edge), Some(overlap))
-                        .map_err(CoreError::Unsupported)
+                        .map_err(CoreError::Unsupported)?;
+                    let pid_edges = mlx_gen_pid::DecodeRoutes::pid_edges();
+                    mlx_gen::request_scope::qualify_r2_decode_routes_with_law(
+                        provider_id,
+                        &mlx_gen::gen_core::QWEN_IMAGE_TILING_LAW,
+                        use_pid,
+                        routes.native_edges(),
+                        DECODE_OVERLAP,
+                        &pid_edges,
+                        mlx_gen_pid::DecodeRoutes::pid_overlap(),
+                        edge,
+                        overlap,
+                    )
                 },
             )?;
             config.attention_chunk_size = Some(ATTENTION_CHUNK_SIZE);

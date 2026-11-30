@@ -697,6 +697,65 @@ pub fn validate_r2_decode_domain_with_overlaps(
     )
 }
 
+/// Qualify an active R2 `BoundedDecode` context against its codec [`TilingLaw`](crate::gen_core::TilingLaw)
+/// (`PID_OVERRIDE_TILING_LAW` when `context.use_pid`, `native_law` otherwise) and any sealed
+/// [`MemoryDecodeGeometryPolicy`] (`MEM-4` / `DEC-8`).
+pub fn qualify_r2_context_with_tiling_law(
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    native_law: &crate::gen_core::TilingLaw,
+) -> Result<()> {
+    let law = if context.use_pid {
+        &crate::gen_core::PID_OVERRIDE_TILING_LAW
+    } else {
+        native_law
+    };
+    let query = MemoryDecodePolicyQuery {
+        tier: context.selection.tier,
+        load_shape: context.load_shape,
+        mode_key: context.mode.as_key(),
+        overlay: context.overlay.as_deref(),
+        geometry: context.geometry,
+        use_pid: context.use_pid,
+    };
+    crate::gen_core::qualify_r2_context_against_tiling_law(contract, context, law, Some(query))
+}
+
+/// Qualify an explicit `(edge, overlap)` pair against `native_law` (or `PID_OVERRIDE_TILING_LAW`
+/// when `use_pid`) and the route's published domain (`MEM-1` / `MEM-4` / `DEC-8`).
+#[allow(clippy::too_many_arguments)]
+pub fn qualify_r2_decode_routes_with_law(
+    provider_id: &str,
+    native_law: &crate::gen_core::TilingLaw,
+    use_pid: bool,
+    native_edges: &[u32],
+    native_overlap: u32,
+    pid_edges: &[u32],
+    pid_overlap: u32,
+    edge: u32,
+    overlap: u32,
+) -> Result<()> {
+    if use_pid {
+        validate_r2_decode_domain(
+            provider_id,
+            &crate::gen_core::PID_OVERRIDE_TILING_LAW,
+            pid_edges,
+            pid_overlap,
+            Some(edge),
+            Some(overlap),
+        )
+    } else {
+        validate_r2_decode_domain(
+            provider_id,
+            native_law,
+            native_edges,
+            native_overlap,
+            Some(edge),
+            Some(overlap),
+        )
+    }
+}
+
 /// Rung 2: require an explicit selected `(edge, overlap)` when `tile_vae_decode` is set and
 /// qualify it against `law`, `published_edges`, and `published_overlaps` (`MEM-1` / `MEM-4`).
 pub fn explicit_decode_tiling_with_law(

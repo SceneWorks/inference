@@ -179,20 +179,26 @@ pub fn decode_image(
     pid: Option<&dyn LatentDecoder>,
     cancel: Option<&CancelFlag>,
 ) -> Result<Image> {
-    decode_image_with_tiling(vae, latents, pid, cancel, decode_tiling(None))
+    decode_image_with_tiling(vae, latents, pid, cancel, decode_tiling(None)?)
 }
 
 /// Resolve the bounded-decode geometry for one request from its selected memory plan.
 ///
 /// `None` means "decode monolithically" — either the process-global tiling gate is off, or the
 /// selection did not engage the bounded-decode rung. Otherwise the tile edge and overlap are the
-/// ones the selector chose from the contract's published ranges, so declared, validated and
-/// executed are one value (sc-20799).
-pub fn decode_tiling(memory: Option<gen_core::GenerationMemory>) -> Option<TilingConfig> {
+/// ones the selector chose from the contract's published ranges and qualified against
+/// [`KL2D_SDXL_TILING_LAW`](gen_core::KL2D_SDXL_TILING_LAW), failing closed on out-of-domain or
+/// misaligned coordinates instead of clamping (`sc-20799`, `SW-7000`).
+pub fn decode_tiling(memory: Option<gen_core::GenerationMemory>) -> Result<Option<TilingConfig>> {
     let enabled = memory
         .map(|memory| memory.tile_vae_decode)
         .unwrap_or_else(crate::vae_tiling_enabled);
-    enabled.then(|| crate::memory_strategy::decode_tiling_config(memory))
+    if !enabled {
+        return Ok(None);
+    }
+    crate::memory_strategy::decode_tiling_config(memory)
+        .map(Some)
+        .map_err(CandleError::from)
 }
 
 pub fn decode_image_with_tiling(
@@ -1344,5 +1350,48 @@ mod tests {
         assert!(report.verified_boundary_estimate_readonly_or_refusal);
         assert!(report.verified_renoise_and_resample_guards);
         assert!(report.verified_cancellation);
+    }
+
+    #[test]
+    fn decode_tiling_qualifies_kl2d_sdxl_domain_and_fails_closed_instead_of_clamping() {
+        let disabled = gen_core::GenerationMemory {
+            tile_vae_decode: false,
+            decode_tile_edge: Some(128),
+            decode_overlap: Some(64),
+            ..Default::default()
+        };
+        assert!(decode_tiling(Some(disabled)).unwrap().is_none());
+
+        for edge in [512_u32, 256] {
+            let valid = gen_core::GenerationMemory {
+                tile_vae_decode: true,
+                decode_tile_edge: Some(edge),
+                decode_overlap: Some(64),
+                ..Default::default()
+            };
+            let tiling = decode_tiling(Some(valid)).unwrap().unwrap();
+            let spatial = tiling.spatial.expect("spatial tiling");
+            assert_eq!(spatial.tile_px, edge as i32);
+            assert_eq!(spatial.overlap_px, 64);
+            assert!(tiling.temporal.is_none());
+        }
+
+        for (edge, overlap) in [
+            (Some(128), Some(64)),
+            (Some(515), Some(64)),
+            (Some(512), Some(32)),
+            (Some(512), Some(512)),
+        ] {
+            let bad = gen_core::GenerationMemory {
+                tile_vae_decode: true,
+                decode_tile_edge: edge,
+                decode_overlap: overlap,
+                ..Default::default()
+            };
+            assert!(
+                matches!(decode_tiling(Some(bad)), Err(CandleError::Unsupported(_))),
+                "out-of-domain decode tiling ({edge:?}/{overlap:?}) must fail closed rather than clamp"
+            );
+        }
     }
 }

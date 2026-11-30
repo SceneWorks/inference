@@ -328,7 +328,7 @@ impl SdxlControlGenerator {
                     latent,
                     None,
                     Some(&req.cancel),
-                    crate::denoise::decode_tiling(req.memory),
+                    crate::denoise::decode_tiling(req.memory)?,
                 )
             })
             .collect()

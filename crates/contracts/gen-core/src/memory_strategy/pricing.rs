@@ -14,7 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     Error, EstimateSource, FeatureClass, MemoryBudget, MemoryDecodePolicyQuery, MemoryGeometry,
     MemoryPhase, MemoryProviderContract, MemoryRequestScope, MemoryRunOutcome, MemoryStrategy,
-    MemoryStrategyParameters, RenderPlan, RenderRun, ResolvedLowResStartPlan, Result,
+    MemoryStrategyCapability, MemoryStrategyParameters, MemoryStrategySupport, RenderPlan,
+    RenderRun, ResolvedLowResStartPlan, Result,
 };
 
 // -------------------------------------------------------------------------------------------------
@@ -800,6 +801,8 @@ pub enum R2AdmissionRefusal {
         candidate_id: String,
         reason: String,
     },
+    /// Contract does not implement `MemoryStrategy::BoundedDecode` or publishes an empty R2 domain.
+    BoundedDecodeNotImplemented { provider_id: String, reason: String },
     /// Qualified `FeatureClass::Equivalent` candidates exist, or all candidates were refused/insufficient,
     /// leaving no admitted candidate that fits `budget`.
     InsufficientEquivalentBudget {
@@ -848,6 +851,13 @@ impl std::fmt::Display for R2AdmissionRefusal {
                 f,
                 "R2 candidate '{candidate_id}' rejected by decode_quality policy: {reason}"
             ),
+            Self::BoundedDecodeNotImplemented {
+                provider_id,
+                reason,
+            } => write!(
+                f,
+                "provider '{provider_id}' does not admit R2 bounded decode: {reason}"
+            ),
             Self::InsufficientEquivalentBudget {
                 effective_budget_bytes,
                 lowest_qualified_peak_bytes,
@@ -866,6 +876,42 @@ impl From<R2AdmissionRefusal> for Error {
     fn from(value: R2AdmissionRefusal) -> Self {
         Self::Unsupported(value.to_string())
     }
+}
+
+fn qualify_r2_contract_domain<'a>(
+    contract: &'a MemoryProviderContract,
+    is_implemented: impl FnOnce(&MemoryStrategyCapability) -> bool,
+) -> std::result::Result<(&'a [u32], &'a [u32], bool), R2AdmissionRefusal> {
+    let Some(cap) = contract.capability(MemoryStrategy::BoundedDecode) else {
+        return Err(R2AdmissionRefusal::BoundedDecodeNotImplemented {
+            provider_id: contract.provider_id.clone(),
+            reason: "contract does not declare MemoryStrategy::BoundedDecode".to_owned(),
+        });
+    };
+    if !is_implemented(cap) {
+        return Err(R2AdmissionRefusal::BoundedDecodeNotImplemented {
+            provider_id: contract.provider_id.clone(),
+            reason: format!("BoundedDecode support is {:?}", cap.support),
+        });
+    }
+    let has_policies = contract.decode_geometry_policy_authoritative
+        || !cap.parameters.decode_geometry_policies.is_empty();
+    if !has_policies
+        && (cap.parameters.decode_tile_edges.is_empty()
+            || cap.parameters.decode_overlaps.is_empty())
+    {
+        return Err(R2AdmissionRefusal::BoundedDecodeNotImplemented {
+            provider_id: contract.provider_id.clone(),
+            reason: "BoundedDecode publishes empty decode_tile_edges or decode_overlaps with no \
+                     decode_geometry_policies"
+                .to_owned(),
+        });
+    }
+    Ok((
+        cap.parameters.decode_tile_edges.as_slice(),
+        cap.parameters.decode_overlaps.as_slice(),
+        has_policies,
+    ))
 }
 
 /// Qualify one R2 tiled-decode candidate against `MEM-4`/`DEC-8`, [`TilingLaw`], and
@@ -894,14 +940,14 @@ pub fn qualify_r2_tile_candidate(
             spatial_supported: law.spatial.supported,
         });
     }
-    let (published_edges, published_overlaps): (&[u32], &[u32]) = contract
-        .and_then(|c| c.capability(MemoryStrategy::BoundedDecode))
-        .map_or((&[][..], &[][..]), |cap| {
-            (
-                cap.parameters.decode_tile_edges.as_slice(),
-                cap.parameters.decode_overlaps.as_slice(),
-            )
-        });
+    let (published_edges, published_overlaps, has_policies): (&[u32], &[u32], bool) =
+        if let Some(contract) = contract {
+            qualify_r2_contract_domain(contract, |cap| {
+                cap.support == MemoryStrategySupport::Implemented
+            })?
+        } else {
+            (&[][..], &[][..], false)
+        };
     if let Err(err) = law.qualify_r2_decode_tiling(
         published_edges,
         published_overlaps,
@@ -914,10 +960,6 @@ pub fn qualify_r2_tile_candidate(
         });
     }
     if let Some(contract) = contract {
-        let has_policies = contract.decode_geometry_policy_authoritative
-            || contract
-                .capability(MemoryStrategy::BoundedDecode)
-                .is_some_and(|cap| !cap.parameters.decode_geometry_policies.is_empty());
         if let Some(query) = query {
             let params = MemoryStrategyParameters {
                 decode_tile_edge: Some(candidate.tile_edge),
@@ -949,6 +991,9 @@ pub fn qualify_r2_tile_candidate(
 /// Enforces:
 /// - Only `FeatureClass::Equivalent` candidates without quant-tier or recipe mutations are admissible.
 /// - `SinglePassOnly` codecs refuse immediately with [`R2AdmissionRefusal::UnsupportedSinglePassCodec`].
+/// - Contracts lacking `MemoryStrategySupport::Implemented` `BoundedDecode` (or publishing empty
+///   domains when no `decode_geometry_policies` apply) refuse immediately with
+///   [`R2AdmissionRefusal::BoundedDecodeNotImplemented`].
 /// - Refused `MemoryDecodeGeometryPolicy` rows or `TilingLaw` violations fail closed.
 /// - When all candidates were individually rejected (and none qualified), surfaces the specific refusal
 ///   reason for single-candidate requests or [`R2AdmissionRefusal::InsufficientEquivalentBudget`] with
@@ -966,6 +1011,11 @@ pub fn select_equivalent_r2_admission<'a>(
             quality_class: law.spatial.quality_class,
             spatial_supported: law.spatial.supported,
         });
+    }
+    if let Some(contract) = contract {
+        qualify_r2_contract_domain(contract, |cap| {
+            cap.support == MemoryStrategySupport::Implemented
+        })?;
     }
 
     let mut lowest_qualified_peak: Option<u64> = None;
@@ -2350,5 +2400,244 @@ mod sw_6946_tests {
             7_077_888
         );
         assert!(flux2_pricing.priced_domain_peak.request_peak_bytes > 0);
+    }
+}
+
+#[cfg(test)]
+mod r2_admission_tests {
+    use super::*;
+    use crate::{
+        MemoryBackend, MemoryBackendRealization, MemoryDecodeArtifactIdentity,
+        MemoryDecodeGeometryPolicy, MemoryDecodeQualityDisposition, MemoryDecodeQualityFixture,
+        MemoryMode, MemoryNumericTier, Precision, Quant, MEMORY_DECODE_QUALITY_ABI,
+    };
+
+    fn test_contract() -> MemoryProviderContract {
+        MemoryProviderContract::compatibility_default(
+            "test-r2-provider",
+            MemoryBackendRealization::MlxMetal {
+                bounded_wired_residency: true,
+                lazy_or_mmap_materialization: true,
+                explicit_evaluation_and_synchronization: true,
+                cache_eviction: true,
+            },
+        )
+    }
+
+    fn test_budget() -> MemoryBudget {
+        MemoryBudget {
+            total_bytes: 16_000_000_000,
+            committed_bytes: 0,
+            reclaimable_bytes: 0,
+            reserved_headroom_bytes: 0,
+        }
+    }
+
+    fn refused_policy(contract: &MemoryProviderContract) -> MemoryDecodeGeometryPolicy {
+        MemoryDecodeGeometryPolicy {
+            quality_abi: MEMORY_DECODE_QUALITY_ABI,
+            family: "test-family".to_owned(),
+            resolved_route: contract.provider_id.clone(),
+            backend: MemoryBackend::Mlx,
+            tier: MemoryNumericTier {
+                precision: Precision::Bf16,
+                quant: Some(Quant::Q4),
+                component_precision_floors: &[],
+            },
+            load_shape: contract.load_shape,
+            artifact: MemoryDecodeArtifactIdentity {
+                repository: "SceneWorks/test-model".to_owned(),
+                revision: "a".repeat(40),
+                variant: "q4".to_owned(),
+                fingerprint: format!("SceneWorks/test-model@{}:q4", "a".repeat(40)),
+            },
+            implementation_fingerprint: "0".repeat(64),
+            mode: MemoryMode::TextToImage,
+            overlay: None,
+            geometry: MemoryGeometry {
+                width: 1024,
+                height: 1024,
+                batch: 1,
+                frames: 1,
+                reference_count: 0,
+            },
+            use_pid: false,
+            tile_edge: 512,
+            overlap: 64,
+            metric: "max_abs_rgb_u8".to_owned(),
+            maximum_error: 48,
+            fixtures: [7_u64, 99]
+                .into_iter()
+                .map(|seed| MemoryDecodeQualityFixture {
+                    seed,
+                    production_latent_provenance: format!("test-model@rev seed={seed}"),
+                    production_latent_sha256: "a".repeat(64),
+                    dense_output_sha256: "b".repeat(64),
+                    tiled_output_sha256: "c".repeat(64),
+                    observed_error: 99,
+                })
+                .collect(),
+            production_evidence_sha256: String::new(),
+            disposition: MemoryDecodeQualityDisposition::Refused {
+                reason: "withheld seam error".to_owned(),
+            },
+        }
+        .seal()
+    }
+
+    #[test]
+    fn r2_qualification_refuses_absent_non_implemented_withheld_and_empty_domain_contracts() {
+        let law = &crate::latent_codec::KL2D_SDXL_TILING_LAW;
+        let budget = test_budget();
+        let candidate = EquivalentR2Candidate::equivalent("tile_512_64", 512, 64, 8_000_000_000);
+        let candidates = [
+            EquivalentR2Candidate::equivalent("tile_512_64", 512, 64, 8_000_000_000),
+            EquivalentR2Candidate::equivalent("tile_256_64", 256, 64, 6_000_000_000),
+        ];
+
+        // 1. Absent BoundedDecode capability fails closed.
+        let mut absent = test_contract();
+        absent
+            .strategies
+            .retain(|cap| cap.strategy != MemoryStrategy::BoundedDecode);
+        assert!(matches!(
+            qualify_r2_tile_candidate(law, Some(&absent), None, &candidate),
+            Err(R2AdmissionRefusal::BoundedDecodeNotImplemented { .. })
+        ));
+        assert!(matches!(
+            select_equivalent_r2_admission(budget, law, Some(&absent), None, &candidates),
+            Err(R2AdmissionRefusal::BoundedDecodeNotImplemented { .. })
+        ));
+
+        // 2. Missing support (both empty domain and non-empty domain) fails closed.
+        let missing_empty = test_contract();
+        assert!(matches!(
+            qualify_r2_tile_candidate(law, Some(&missing_empty), None, &candidate),
+            Err(R2AdmissionRefusal::BoundedDecodeNotImplemented { .. })
+        ));
+        assert!(matches!(
+            select_equivalent_r2_admission(budget, law, Some(&missing_empty), None, &candidates),
+            Err(R2AdmissionRefusal::BoundedDecodeNotImplemented { .. })
+        ));
+        let mut missing_with_domain = test_contract();
+        let cap = missing_with_domain
+            .strategies
+            .iter_mut()
+            .find(|cap| cap.strategy == MemoryStrategy::BoundedDecode)
+            .unwrap();
+        cap.parameters.decode_tile_edges = vec![512];
+        cap.parameters.decode_overlaps = vec![64];
+        assert!(matches!(
+            qualify_r2_tile_candidate(law, Some(&missing_with_domain), None, &candidate),
+            Err(R2AdmissionRefusal::BoundedDecodeNotImplemented { .. })
+        ));
+
+        // 3. Withheld BoundedDecode (refused-only policies -> Missing + empty, or authoritative
+        //    with empty policies even when Implemented) fails closed.
+        let mut withheld = test_contract();
+        let policy = refused_policy(&withheld);
+        let adopted = withheld
+            .adopt_decode_geometry_policies("test-family", vec![policy.clone()])
+            .unwrap();
+        assert!(!adopted);
+        let query = MemoryDecodePolicyQuery {
+            tier: policy.tier,
+            load_shape: policy.load_shape,
+            mode_key: policy.mode.as_key(),
+            overlay: None,
+            geometry: policy.geometry,
+            use_pid: false,
+        };
+        assert!(matches!(
+            qualify_r2_tile_candidate(law, Some(&withheld), Some(query), &candidate),
+            Err(R2AdmissionRefusal::BoundedDecodeNotImplemented { .. })
+        ));
+        assert!(matches!(
+            select_equivalent_r2_admission(budget, law, Some(&withheld), Some(query), &candidates),
+            Err(R2AdmissionRefusal::BoundedDecodeNotImplemented { .. })
+        ));
+
+        let mut authoritative_empty = test_contract();
+        authoritative_empty.decode_geometry_policy_authoritative = true;
+        let cap = authoritative_empty
+            .strategies
+            .iter_mut()
+            .find(|cap| cap.strategy == MemoryStrategy::BoundedDecode)
+            .unwrap();
+        cap.support = MemoryStrategySupport::Implemented;
+        cap.parameters.decode_tile_edges = vec![512];
+        cap.parameters.decode_overlaps = vec![64];
+        assert!(matches!(
+            qualify_r2_tile_candidate(law, Some(&authoritative_empty), Some(query), &candidate),
+            Err(R2AdmissionRefusal::GeometryPolicyRefused { .. })
+        ));
+        assert!(matches!(
+            qualify_r2_tile_candidate(law, Some(&authoritative_empty), None, &candidate),
+            Err(R2AdmissionRefusal::GeometryPolicyRefused { .. })
+        ));
+
+        // 4. StructurallyNotApplicable fails closed.
+        let mut inapplicable = test_contract();
+        inapplicable
+            .strategies
+            .iter_mut()
+            .find(|cap| cap.strategy == MemoryStrategy::BoundedDecode)
+            .unwrap()
+            .support = MemoryStrategySupport::StructurallyNotApplicable {
+            reason: "single-pass only".to_owned(),
+        };
+        assert!(matches!(
+            qualify_r2_tile_candidate(law, Some(&inapplicable), None, &candidate),
+            Err(R2AdmissionRefusal::BoundedDecodeNotImplemented { .. })
+        ));
+        assert!(matches!(
+            select_equivalent_r2_admission(budget, law, Some(&inapplicable), None, &candidates),
+            Err(R2AdmissionRefusal::BoundedDecodeNotImplemented { .. })
+        ));
+
+        // 5. Implemented with empty published edges or overlaps and no policies fails closed.
+        for (edges, overlaps) in [(vec![], vec![64]), (vec![512], vec![]), (vec![], vec![])] {
+            let mut empty_domain = test_contract();
+            let cap = empty_domain
+                .strategies
+                .iter_mut()
+                .find(|cap| cap.strategy == MemoryStrategy::BoundedDecode)
+                .unwrap();
+            cap.support = MemoryStrategySupport::Implemented;
+            cap.parameters.decode_tile_edges = edges;
+            cap.parameters.decode_overlaps = overlaps;
+            assert!(matches!(
+                qualify_r2_tile_candidate(law, Some(&empty_domain), None, &candidate),
+                Err(R2AdmissionRefusal::BoundedDecodeNotImplemented { .. })
+            ));
+            assert!(matches!(
+                select_equivalent_r2_admission(budget, law, Some(&empty_domain), None, &candidates),
+                Err(R2AdmissionRefusal::BoundedDecodeNotImplemented { .. })
+            ));
+        }
+
+        // 6. Control: Implemented with published non-empty domain admits in-domain and refuses out-of-domain.
+        let mut valid = test_contract();
+        let cap = valid
+            .strategies
+            .iter_mut()
+            .find(|cap| cap.strategy == MemoryStrategy::BoundedDecode)
+            .unwrap();
+        cap.support = MemoryStrategySupport::Implemented;
+        cap.parameters.decode_tile_edges = vec![512];
+        cap.parameters.decode_overlaps = vec![64];
+        assert!(qualify_r2_tile_candidate(law, Some(&valid), None, &candidate).is_ok());
+        assert_eq!(
+            select_equivalent_r2_admission(budget, law, Some(&valid), None, &candidates)
+                .unwrap()
+                .id,
+            "tile_512_64"
+        );
+        let out_of_domain =
+            EquivalentR2Candidate::equivalent("tile_256_64", 256, 64, 6_000_000_000);
+        assert!(matches!(
+            qualify_r2_tile_candidate(law, Some(&valid), None, &out_of_domain),
+            Err(R2AdmissionRefusal::TilingLawViolation { .. })
+        ));
     }
 }
