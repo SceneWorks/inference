@@ -525,6 +525,7 @@ fn tier0_conformance_rejects_negative_fixtures_for_all_behavioural_declarations(
         supports_multiphase_denoise: false,
         supports_expert_switching: false,
         pag: None,
+        nag: None,
     });
     assert!(verify_route_conformance(&bad_model).is_err());
 

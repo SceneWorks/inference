@@ -1,0 +1,16 @@
+[package]
+name = "sceneworks-gen-core-nag-policy"
+version = "0.1.0"
+edition = "2021"
+description = "Portable serde-only Normalized Attention Guidance request and capability policy."
+license = "Apache-2.0"
+repository = "https://github.com/SceneWorks/inference"
+
+[lib]
+name = "gen_core_nag_policy"
+
+[dependencies]
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

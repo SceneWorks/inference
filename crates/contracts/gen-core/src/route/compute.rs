@@ -94,6 +94,7 @@ impl RouteRecord {
             execution: s.execution.clone(),
             approximation: s.approximation.clone(),
             pag: s.denoiser.pag().cloned(),
+            nag: s.denoiser.nag().copied(),
             supports_phases: s.denoiser.supports_multiphase_denoise(),
             supports_low_res_start,
             pass0_requirement: s.conditioning.pass0_requirement,

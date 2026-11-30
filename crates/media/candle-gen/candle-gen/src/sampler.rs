@@ -78,6 +78,21 @@ impl LatentOps for CandleLatentOps {
     }
 }
 
+impl gen_core::guidance::NagOps for CandleLatentOps {
+    fn nag_shape_matches(&self, x: &Tensor, shape: &[usize]) -> bool {
+        x.dims() == shape
+    }
+    fn float32(&self, x: &Tensor) -> gen_core::Result<Tensor> {
+        ge(x.to_dtype(candle_core::DType::F32))
+    }
+    fn cast_like(&self, x: &Tensor, like: &Tensor) -> gen_core::Result<Tensor> {
+        ge(x.to_dtype(like.dtype()))
+    }
+    fn channel_l1(&self, x: &Tensor, _: &[usize]) -> gen_core::Result<Tensor> {
+        ge(x.abs().and_then(|x| x.sum_keepdim(candle_core::D::Minus1)))
+    }
+}
+
 /// Normalize gen-core's (possibly negative) reduction `axes` to candle's `usize` dims for `x`.
 fn candle_dims(x: &Tensor, axes: &[i32]) -> Vec<usize> {
     let r = x.rank() as i32;

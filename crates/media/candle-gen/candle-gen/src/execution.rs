@@ -1196,6 +1196,7 @@ mod tests {
                     warnings: vec![],
                     prefix_kv_cache: None,
                     pag: Some(pag_report.clone()),
+                    nag: None,
                     low_res_start: None,
                     adapter_apply_reports: Vec::new(),
                     family_report: None,

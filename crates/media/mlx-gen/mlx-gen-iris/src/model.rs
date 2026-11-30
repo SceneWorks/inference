@@ -782,6 +782,7 @@ impl Iris3b {
                 .collect(),
             prefix_kv_cache: None,
             pag: None,
+            nag: None,
             low_res_start: None,
             adapter_apply_reports: Vec::new(),
             family_report: None,

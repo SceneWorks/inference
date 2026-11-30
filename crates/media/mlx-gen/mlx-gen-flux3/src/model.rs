@@ -938,6 +938,7 @@ impl Flux3Klein {
                 warnings: Vec::new(),
                 prefix_kv_cache: None,
                 pag: pag_report,
+                nag: None,
                 low_res_start: None,
                 adapter_apply_reports: Vec::new(),
                 family_report: None,

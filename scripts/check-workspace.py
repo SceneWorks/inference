@@ -46,6 +46,7 @@ INTERNAL_PACKAGES = {
     "sceneworks-gen-core-memory-wan",
     "sceneworks-gen-core-moss-image",
     "sceneworks-gen-core-moss-image-policy",
+    "sceneworks-gen-core-nag-policy",
     "sceneworks-gen-core-pag-policy",
     "sceneworks-gen-core-telemetry",
     "sceneworks-gen-core-tokenizer",
