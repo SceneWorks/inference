@@ -21,6 +21,7 @@ pub mod sampler;
 pub mod tokenizer;
 pub mod training;
 pub mod unet;
+pub mod weight_plan;
 
 pub use model::Kolors;
 pub use registry::{descriptor, KolorsGenerator, MODEL_ID, SIZE_MULTIPLE};

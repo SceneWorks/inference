@@ -109,27 +109,43 @@ impl Krea2ControlBranch {
     /// Load the branch from a control checkpoint [`WeightsSource`] (a single `.safetensors` `File`, or a
     /// `Dir` of shards), against the base DiT `cfg` (block dims must match the frozen base).
     pub fn from_source(control: &WeightsSource, cfg: &Krea2Config) -> Result<Self> {
-        let w = match control {
-            WeightsSource::File(p) => {
-                let w = Weights::from_file(p)?;
-                // File-backed MLX arrays are lazy. Keep payload evaluation inside the caller's
-                // mutation guard before the branch retains any of these arrays.
-                #[cfg(test)]
-                run_control_materialize_test_hook(ControlMaterializeTestStage::Before, &w)?;
-                w.materialize()?;
-                #[cfg(test)]
-                run_control_materialize_test_hook(ControlMaterializeTestStage::After, &w)?;
-                w
-            }
-            WeightsSource::Dir(p) => {
-                let w = Weights::from_dir(p)?;
-                // Materialize at load, like the File arm (sc-24245; see
-                // mlx_gen_qwen_image::loader::load_transformer_with).
-                w.materialize()?;
-                w
-            }
-        };
-        Self::from_weights(&w, cfg)
+        let plan = crate::weight_plan::control_branch_plan();
+        let cancel = mlx_gen::CancelFlag::new();
+        let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+            &plan,
+            "control",
+            control,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| match control {
+                WeightsSource::File(p) => {
+                    let w = Weights::from_file(p)?;
+                    // File-backed MLX arrays are lazy. Keep payload evaluation inside the caller's
+                    // mutation guard before the branch retains any of these arrays.
+                    #[cfg(test)]
+                    run_control_materialize_test_hook(ControlMaterializeTestStage::Before, &w)?;
+                    w.materialize()?;
+                    #[cfg(test)]
+                    run_control_materialize_test_hook(ControlMaterializeTestStage::After, &w)?;
+                    Ok(w)
+                }
+                WeightsSource::Dir(p) => {
+                    let w = Weights::from_dir(p)?;
+                    // Materialize at load, like the File arm (sc-24245).
+                    w.materialize()?;
+                    Ok(w)
+                }
+            },
+            |_compiled, w| Ok(w),
+            |_compiled, w| Ok(w),
+            |_compiled, w| Ok(w),
+            |_compiled, w| Self::from_weights(&w, cfg),
+            |_compiled, branch| Ok(branch),
+            |branch, _receipt| Ok(branch),
+        )
     }
 
     /// Load a File overlay through a constructor-retained pin. The guard spans MLX's lazy payload

@@ -32,6 +32,7 @@ pub mod text_encoder;
 pub mod transformer;
 pub mod vae;
 pub mod vl_tokenizer;
+pub mod weight_plan;
 
 pub const TOKENIZER_CONTRACT: mlx_gen::gen_core::EncoderTokenizerContract =
     mlx_gen::gen_core::EncoderTokenizerContract {

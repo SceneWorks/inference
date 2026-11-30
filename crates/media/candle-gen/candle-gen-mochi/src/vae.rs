@@ -285,8 +285,27 @@ impl MochiVaeDecoder {
         cfg: &MochiVaeConfig,
         device: &Device,
     ) -> Result<Self> {
-        let vb = candle_gen::component_vb(root, "vae", DType::F32, device, "mochi vae")?;
-        Self::new(vb.pp("decoder"), cfg, DType::F32, device)
+        let plan = crate::weight_plan::vae_load_plan();
+        let source = candle_gen::gen_core::WeightsSource::Dir(root.join("vae"));
+        let cancel = candle_gen::gen_core::CancelFlag::default();
+        let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        let (vae, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &plan,
+            "vae",
+            &source,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| candle_gen::component_vb(root, "vae", DType::F32, device, "mochi vae"),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Self::new(vb.pp("decoder"), cfg, DType::F32, device),
+            |_compiled, vae| Ok(vae),
+            |vae, receipt| Ok((vae, receipt)),
+        )?;
+        Ok(vae)
     }
 
     /// De-normalize a raw latent (diffusers `MochiPipeline`): `z · std / scaling + mean`, per channel.

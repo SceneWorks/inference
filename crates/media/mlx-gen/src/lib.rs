@@ -82,7 +82,7 @@ pub(crate) fn ensure_exact_epilogue_hooks() {
 // Local MLX modules (tensor ops, weights, quant, samplers' tensor application, error w/ mlx variants).
 pub use mlx_layers::{
     adaln, exec_policy, fp8::METAL_FP8_HEADER, mlp, norm, op_mode, patchify, rope,
-    source::metal_available, timestep, NativeProjection,
+    source::metal_available, timestep, weight_plan, NativeProjection,
 };
 
 pub mod adapters;

@@ -878,10 +878,10 @@ impl From<R2AdmissionRefusal> for Error {
     }
 }
 
-fn qualify_r2_contract_domain<'a>(
-    contract: &'a MemoryProviderContract,
+fn qualify_r2_contract_domain(
+    contract: &MemoryProviderContract,
     is_implemented: impl FnOnce(&MemoryStrategyCapability) -> bool,
-) -> std::result::Result<(&'a [u32], &'a [u32], bool), R2AdmissionRefusal> {
+) -> std::result::Result<(&[u32], &[u32], bool), R2AdmissionRefusal> {
     let Some(cap) = contract.capability(MemoryStrategy::BoundedDecode) else {
         return Err(R2AdmissionRefusal::BoundedDecodeNotImplemented {
             provider_id: contract.provider_id.clone(),

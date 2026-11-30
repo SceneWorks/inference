@@ -92,6 +92,7 @@ pub(crate) fn route() -> gen_core::RouteRecord {
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 required_components: &[TEXT_ENCODER_COMPONENT, VAE_COMPONENT],
+                plan: Some(crate::weight_plan::supra2_weight_plan()),
                 ..Default::default()
             },
             ..Default::default()
@@ -162,7 +163,24 @@ pub fn load_text_encoder(sources: &Supra2Sources, device: &Device) -> Result<T5E
             Error::Unsupported(format!("supra2: read {}: {e}", cfg_path.display()))
         })?)
         .map_err(|e| Error::Unsupported(format!("supra2: invalid {}: {e}", cfg_path.display())))?;
-    let vb = candle_gen::mmap_var_builder(&[sources.text_encoder_weights()], DType::F32, device)?;
+    let te_weights = sources.text_encoder_weights();
+    let te_source = WeightsSource::File(te_weights.clone());
+    let (_receipt, vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+        &crate::weight_plan::text_encoder_load_plan(),
+        "text_encoder",
+        &te_source,
+        None,
+        None,
+        &CancelFlag::new(),
+        &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+        |_compiled| candle_gen::mmap_var_builder(&[te_weights], DType::F32, device),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |v, receipt| Ok((receipt, v)),
+    )?;
     Ok(T5EncoderModel::load(vb, &cfg)?)
 }
 

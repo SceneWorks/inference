@@ -198,9 +198,28 @@ impl TierPaths {
     /// with the dense Lightricks spelling) resolves the tier's rootless remapped keys — firing the
     /// packed-detect seam on the real `.scales` siblings. Loaded at `dtype` (bf16).
     pub fn dit_vb(&self, dtype: DType, device: &Device) -> CResult<VarBuilder<'static>> {
-        let inner =
-            candle_gen::mmap_var_builder(&[self.file("transformer.safetensors")?], dtype, device)?;
-        Ok(rename_vb(inner, dtype, device, remap_transformer_key))
+        let file = self.file("transformer.safetensors")?;
+        let plan = crate::weight_plan::transformer_load_plan();
+        let source = candle_gen::gen_core::WeightsSource::File(file.clone());
+        let cancel = candle_gen::gen_core::CancelFlag::default();
+        let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        let (vb, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &plan,
+            "transformer",
+            &source,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| candle_gen::mmap_var_builder(&[file], dtype, device),
+            |_compiled, inner| Ok(rename_vb(inner, dtype, device, remap_transformer_key)),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |vb, receipt| Ok((vb, receipt)),
+        )?;
+        Ok(vb)
     }
 
     /// The connector + text-projection VarBuilder over the tier's **dense** `connector.safetensors`.
@@ -208,9 +227,28 @@ impl TierPaths {
     /// `model.diffusion_model.` prefix (which the crate prepends for the connectors) is stripped — the
     /// text projection is at the file root, the connectors too.
     pub fn connector_vb(&self, dtype: DType, device: &Device) -> CResult<VarBuilder<'static>> {
-        let inner =
-            candle_gen::mmap_var_builder(&[self.file("connector.safetensors")?], dtype, device)?;
-        Ok(rename_vb(inner, dtype, device, strip_diffusion_prefix))
+        let file = self.file("connector.safetensors")?;
+        let plan = crate::weight_plan::connector_load_plan();
+        let source = candle_gen::gen_core::WeightsSource::File(file.clone());
+        let cancel = candle_gen::gen_core::CancelFlag::default();
+        let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        let (vb, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &plan,
+            "connector",
+            &source,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| candle_gen::mmap_var_builder(&[file], dtype, device),
+            |_compiled, inner| Ok(rename_vb(inner, dtype, device, strip_diffusion_prefix)),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |vb, receipt| Ok((vb, receipt)),
+        )?;
+        Ok(vb)
     }
 
     /// The video-VAE decoder VarBuilder over the tier's **dense** `vae_decoder.safetensors`, remapped so
@@ -219,26 +257,68 @@ impl TierPaths {
     /// std}`. Conv weights are additionally **permuted** from the tier's channels-last `[O,kt,kh,kw,I]` to
     /// the crate's PyTorch `[O,I,kt,kh,kw]` on load (see `VaeRemapBackend`).
     pub fn vae_vb(&self, dtype: DType, device: &Device) -> CResult<VarBuilder<'static>> {
-        let inner =
-            candle_gen::mmap_var_builder(&[self.file("vae_decoder.safetensors")?], dtype, device)?;
-        Ok(VarBuilder::from_backend(
-            Box::new(VaeRemapBackend { inner }),
-            dtype,
-            device.clone(),
-        ))
+        let file = self.file("vae_decoder.safetensors")?;
+        let plan = crate::weight_plan::vae_load_plan();
+        let source = candle_gen::gen_core::WeightsSource::File(file.clone());
+        let cancel = candle_gen::gen_core::CancelFlag::default();
+        let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        let (vb, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &plan,
+            "vae",
+            &source,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| candle_gen::mmap_var_builder(&[file], dtype, device),
+            |_compiled, inner| {
+                Ok(VarBuilder::from_backend(
+                    Box::new(VaeRemapBackend { inner }),
+                    dtype,
+                    device.clone(),
+                ))
+            },
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |vb, receipt| Ok((vb, receipt)),
+        )?;
+        Ok(vb)
     }
 
     /// The video-VAE encoder builder over `vae_encoder.safetensors`. It presents the same synthetic
     /// `vae.encoder.*` / `vae.per_channel_statistics.{mean-of-means,std-of-means}` namespace as the
     /// unified checkpoint and transposes channels-last conv weights on demand.
     pub fn vae_encoder_vb(&self, dtype: DType, device: &Device) -> CResult<VarBuilder<'static>> {
-        let inner =
-            candle_gen::mmap_var_builder(&[self.file("vae_encoder.safetensors")?], dtype, device)?;
-        Ok(VarBuilder::from_backend(
-            Box::new(VaeEncoderRemapBackend { inner }),
-            dtype,
-            device.clone(),
-        ))
+        let file = self.file("vae_encoder.safetensors")?;
+        let plan = crate::weight_plan::vae_load_plan();
+        let source = candle_gen::gen_core::WeightsSource::File(file.clone());
+        let cancel = candle_gen::gen_core::CancelFlag::default();
+        let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        let (vb, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &plan,
+            "vae",
+            &source,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| candle_gen::mmap_var_builder(&[file], dtype, device),
+            |_compiled, inner| {
+                Ok(VarBuilder::from_backend(
+                    Box::new(VaeEncoderRemapBackend { inner }),
+                    dtype,
+                    device.clone(),
+                ))
+            },
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |vb, receipt| Ok((vb, receipt)),
+        )?;
+        Ok(vb)
     }
 
     /// Learned spatial refinement weights co-located with the packed tier,
@@ -255,8 +335,30 @@ impl TierPaths {
     /// `gemma/` shards. The tier ships Gemma **dense** with the standard `language_model.model.*` keys
     /// (matches the crate exactly), so no remap — just the sorted-shard resolve.
     pub fn gemma_vb(&self, dtype: DType, device: &Device) -> CResult<VarBuilder<'static>> {
-        let files = candle_gen::sorted_safetensors(&self.gemma_dir, "ltx tier gemma")?;
-        Ok(candle_gen::mmap_var_builder(&files, dtype, device)?.pp("language_model.model"))
+        let plan = crate::weight_plan::text_encoder_load_plan(false);
+        let source = candle_gen::gen_core::WeightsSource::Dir(self.gemma_dir.clone());
+        let cancel = candle_gen::gen_core::CancelFlag::default();
+        let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        let (vb, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &plan,
+            "text_encoder",
+            &source,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| {
+                let files = candle_gen::sorted_safetensors(&self.gemma_dir, "ltx tier gemma")?;
+                Ok(candle_gen::mmap_var_builder(&files, dtype, device)?.pp("language_model.model"))
+            },
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |vb, receipt| Ok((vb, receipt)),
+        )?;
+        Ok(vb)
     }
 
     /// The Gemma tokenizer path (`gemma/tokenizer.json`).
@@ -278,22 +380,9 @@ fn rename_vb(
 }
 
 /// Rewrite a crate DiT key (what [`crate::transformer`] asks for) to the tier's `transformer.safetensors`
-/// spelling. Strips the `model.diffusion_model.` prefix (the DiT is at the file root) and applies the
-/// four projection renames. Order matters: strip the prefix first, then the sub-key renames.
+/// spelling using the single declarative rule table in [`crate::weight_plan`].
 pub fn remap_transformer_key(key: &str) -> String {
-    let k = key
-        .strip_prefix("model.diffusion_model.")
-        .unwrap_or(key)
-        .to_string();
-    // `attn*.to_out.0.<suffix>` → `attn*.to_out.<suffix>` (candle `Linear` under a `.0` ModuleList slot).
-    let k = k.replace(".to_out.0.", ".to_out.");
-    // FeedForward: `ff.net.0.proj.<suffix>` → `ff.proj_in.<suffix>`, `ff.net.2.<suffix>` → `ff.proj_out`.
-    let k = k
-        .replace(".net.0.proj.", ".proj_in.")
-        .replace(".net.2.", ".proj_out.");
-    // AdaLayerNormSingle timestep MLP: `linear_1`/`linear_2` → `linear1`/`linear2`.
-    k.replace(".linear_1.", ".linear1.")
-        .replace(".linear_2.", ".linear2.")
+    crate::weight_plan::apply_ltx_transformer_key_rules(key)
 }
 
 /// Strip the crate's `model.diffusion_model.` connector prefix — the tier's `connector.safetensors`

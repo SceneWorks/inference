@@ -73,7 +73,7 @@ impl FrameCache3d {
 /// Replicate `frame` `n` times along `axis`.
 pub fn repeat_along(frame: &Array, axis: i32, n: i32) -> Result<Array> {
     if n <= 0 {
-        return Ok(slice_range(frame, axis, 0, 0)?);
+        return slice_range(frame, axis, 0, 0);
     }
     if n == 1 {
         return Ok(frame.clone());
@@ -291,13 +291,7 @@ impl CausalConv3d {
         };
 
         let (xp, ph, pw) = match spatial {
-            SpatialPadMode3d::ZeroSymmetric { h_pad, w_pad } => {
-                if conv_temporal_pad == 0 && (h_pad > 0 || w_pad > 0) {
-                    (xt, h_pad, w_pad)
-                } else {
-                    (xt, h_pad, w_pad)
-                }
-            }
+            SpatialPadMode3d::ZeroSymmetric { h_pad, w_pad } => (xt, h_pad, w_pad),
             SpatialPadMode3d::EdgeReplicate { h_pad, w_pad } => {
                 let padded = if h_pad > 0 || w_pad > 0 {
                     pad(

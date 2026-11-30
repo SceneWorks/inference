@@ -49,7 +49,13 @@ pub(crate) fn route_ti2v() -> gen_core::RouteRecord {
             upsamplers: gen_core::UpsamplerSurface::default(),
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::FusedMerge,
-            ),
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "wan-ti2v-mlx",
+                "transformer",
+                gen_core::adapter_routing::families::wan_mlx_native_alias_table(),
+                true,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(
@@ -161,6 +167,17 @@ pub(crate) fn route_t2v_14b() -> gen_core::RouteRecord {
         ),
     ];
     route.structure.weight_plan.component_precision_floors = &[];
+    route.structure.adapters =
+        gen_core::AdapterSurface::lora_and_lokr(gen_core::AdapterInstallPolicy::FusedMerge)
+            .with_routing(
+                gen_core::CanonicalAdapterRouting::new(
+                    "wan-a14b-mlx",
+                    "high_noise_model",
+                    gen_core::adapter_routing::families::wan_mlx_native_alias_table(),
+                    true,
+                )
+                .with_expert_order(gen_core::runtime::ExpertAdapterOrder::SharedFirst),
+            );
     route.structure.approximation = Default::default();
     route.limits.min_size = 16;
     route.defaults = gen_core::RouteDefaults {

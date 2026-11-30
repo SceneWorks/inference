@@ -173,7 +173,13 @@ pub(crate) fn route() -> candle_gen::gen_core::RouteRecord {
             },
             adapters: candle_gen::gen_core::AdapterSurface::lora_and_lokr(
                 candle_gen::gen_core::AdapterInstallPolicy::FusedMerge,
-            ),
+            )
+            .with_routing(candle_gen::gen_core::CanonicalAdapterRouting::new(
+                "scail2-candle",
+                "transformer",
+                candle_gen::gen_core::adapter_routing::families::scail2_alias_table(),
+                true,
+            )),
             residency: candle_gen::gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     candle_gen::gen_core::ResidencyPhaseNode::new(
@@ -197,6 +203,7 @@ pub(crate) fn route() -> candle_gen::gen_core::RouteRecord {
             weight_plan: candle_gen::gen_core::WeightPlanDeclaration {
                 source_kind: candle_gen::gen_core::WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[Quant::Q4, Quant::Q8],
+                plan: Some(crate::weight_plan::scail2_weight_plan()),
                 ..Default::default()
             },
             ..Default::default()
@@ -230,9 +237,34 @@ pub fn descriptor() -> ModelDescriptor {
     route().compute_descriptor()
 }
 
-/// Load all `.safetensors` in the snapshot subdir `sub` as one f32 mmapped [`VarBuilder`].
+/// Load all `.safetensors` in the snapshot subdir `sub` as one f32 mmapped [`VarBuilder`]
+/// through the declarative 10-stage [`WeightPlan`](candle_gen::gen_core::weight_plan::WeightPlan) lifecycle.
 fn component_vb(root: &Path, device: &Device, sub: &str) -> CResult<VarBuilder<'static>> {
-    candle_gen::component_vb(root, sub, DType::F32, device, "scail2")
+    let dir = root.join(sub);
+    if !dir.is_dir() {
+        return candle_gen::component_vb(root, sub, DType::F32, device, "scail2");
+    }
+    let plan = crate::weight_plan::component_load_plan(sub);
+    let source = candle_gen::gen_core::WeightsSource::Dir(dir);
+    let cancel = candle_gen::gen_core::CancelFlag::default();
+    let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    let (vb, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+        &plan,
+        sub,
+        &source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| candle_gen::component_vb(root, sub, DType::F32, device, "scail2"),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |vb, receipt| Ok((vb, receipt)),
+    )?;
+    Ok(vb)
 }
 
 /// A safetensors backend that performs precision widening on the CPU before the final device

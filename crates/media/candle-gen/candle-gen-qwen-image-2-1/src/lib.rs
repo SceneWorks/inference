@@ -121,6 +121,7 @@ pub mod text_encoder;
 pub mod training;
 pub mod transformer;
 pub mod vae;
+pub mod weight_plan;
 
 /// Hugging Face repository the production snapshot layout is frozen from.
 pub const UPSTREAM_HF_REPO: &str = "Qwen/Qwen-Image-2.1";
@@ -339,7 +340,13 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
             },
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::ForwardResidual,
-            ),
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "qwen-image-2-1-candle",
+                "transformer",
+                gen_core::adapter_routing::families::qwen_image_2_1_alias_table(),
+                true,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(
@@ -364,6 +371,7 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[Quant::Q4, Quant::Q8],
+                plan: Some(weight_plan::qwen_image_2_1_weight_plan(variant.id())),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {

@@ -38,26 +38,56 @@
 use candle_gen::candle_core::{DType, Device};
 use candle_gen::{CandleError, Result};
 
-/// Physical namespace admission runs before binding the shared checkpoint-aware builder.
+/// Physical namespace admission runs through the declarative 10-stage [`WeightPlan`](candle_gen::gen_core::weight_plan::WeightPlan) lifecycle
+/// before binding the shared checkpoint-aware builder.
 pub(crate) fn transformer_builder(
     path: &std::path::Path,
     dtype: DType,
     device: &Device,
 ) -> Result<candle_gen::candle_nn::VarBuilder<'static>> {
-    let mut count = 0;
-    let vb = candle_gen::loader::remap_file_var_builder(path, dtype, device, |key, _| {
-        if key == "scaled_fp8" {
-            return Ok(Vec::new());
-        }
-        let name=key.strip_prefix("model.diffusion_model.").filter(|n|!n.is_empty()).ok_or_else(||CandleError::Msg(format!("qwen-image ComfyUI DiT: {key} outside the required model.diffusion_model namespace")))?;
-        count += 1;
-        Ok(vec![candle_gen::loader::SourceView::Whole(name.to_owned())])
-    })?;
-    if count == 0 {
-        return Err(CandleError::Msg(
-            "qwen-image ComfyUI DiT has no prefixed tensors".into(),
-        ));
-    }
+    let plan = crate::weight_plan::comfyui_transformer_load_plan();
+    let source = candle_gen::gen_core::WeightsSource::File(path.to_path_buf());
+    let cancel = candle_gen::gen_core::CancelFlag::default();
+    let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    let (vb, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+        &plan,
+        "transformer",
+        &source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| {
+            let mut count = 0;
+            let vb = candle_gen::loader::remap_file_var_builder(path, dtype, device, |key, _| {
+                if key == "scaled_fp8" {
+                    return Ok(Vec::new());
+                }
+                let name = key
+                    .strip_prefix("model.diffusion_model.")
+                    .filter(|n| !n.is_empty())
+                    .ok_or_else(|| {
+                        CandleError::Msg(format!(
+                            "qwen-image ComfyUI DiT: {key} outside the required model.diffusion_model namespace"
+                        ))
+                    })?;
+                count += 1;
+                Ok(vec![candle_gen::loader::SourceView::Whole(name.to_owned())])
+            })?;
+            if count == 0 {
+                return Err(CandleError::Msg(
+                    "qwen-image ComfyUI DiT has no prefixed tensors".into(),
+                ));
+            }
+            Ok(vb)
+        },
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |vb, receipt| Ok((vb, receipt)),
+    )?;
     Ok(vb)
 }
 #[cfg(test)]

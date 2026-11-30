@@ -2430,7 +2430,7 @@ impl Qwen35Mtp {
             fc: proj_q("mtp.fc.weight")?,
             layers: vec![layer],
             norm: norm_w("mtp.norm.weight")?,
-            rope: Rope::partial(cfg.rotary_dim(), cfg.rope_theta, false),
+            rope: target.rope.clone(),
             mrope_section: cfg.mrope_section_resolved(),
             attn_formulation: target.attn_formulation,
             eps,
@@ -2461,6 +2461,11 @@ impl Qwen35Mtp {
         let value =
             core_llm::read_companion_mtp_config(dir).map_err(|e| Error::Config(e.to_string()))?;
         let head_cfg = Qwen35Config::from_json(&value)?;
+        if head_cfg.sensenova_loop.is_some() != target.cfg.sensenova_loop.is_some() {
+            return Err(Error::Config(
+                "companion MTP head and target model families differ".into(),
+            ));
+        }
         let geometry = head_cfg.companion_mtp_geometry();
         geometry
             .check_against(&target.cfg.companion_mtp_geometry())
@@ -2483,7 +2488,12 @@ impl Qwen35Mtp {
                 }
             })
             .transpose()?;
-        let mut raw = Weights::from_dir(dir, &target.device)?;
+        let source = core_llm::companion_head_weight_source(dir);
+        let mut raw = if source.is_file() {
+            Weights::from_shards(vec![source], &target.device)?
+        } else {
+            Weights::from_dir(&source, &target.device)?
+        };
         let prefix = core_llm::companion_mtp_prefix(|key| raw.contains(key))
             .map_err(|e| Error::Config(e.to_string()))?;
 

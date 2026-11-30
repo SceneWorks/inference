@@ -364,6 +364,7 @@ pub(crate) fn route_control() -> candle_gen::gen_core::RouteRecord {
         candle_gen::gen_core::Pass0ConditioningRequirement::RequiresControl;
     route.structure.conditioning.modules = vec!["flux_controlnet_union"];
     route.structure.weight_plan.requires_control_overlay = true;
+    route.structure.weight_plan.plan = Some(crate::weight_plan::flux1_control_weight_plan());
     route.seed_and_batch.max_count = 1;
     route.defaults.strength = Some(DEFAULT_CONTROL_SCALE);
     route.bindings =

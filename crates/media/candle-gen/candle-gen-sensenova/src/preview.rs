@@ -895,7 +895,7 @@ mod tests {
     /// live sink on CUDA.
     #[test]
     fn no_sibling_module_in_this_crate_touches_the_requests_sink() {
-        const OTHERS: [(&str, &str); 10] = [
+        const OTHERS: [(&str, &str); 11] = [
             ("config", include_str!("config.rs")),
             ("distill", include_str!("distill.rs")),
             ("fm", include_str!("fm.rs")),
@@ -909,6 +909,7 @@ mod tests {
             ("runtime", include_str!("runtime.rs")),
             ("text", include_str!("text.rs")),
             ("vision", include_str!("vision.rs")),
+            ("weight_plan", include_str!("weight_plan.rs")),
         ];
 
         // Completeness: every module `lib.rs` declares is either scanned above or is one of the three

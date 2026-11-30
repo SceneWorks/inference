@@ -39,6 +39,7 @@ pub mod quant;
 pub mod scheduler;
 pub mod text_encoder;
 pub mod transformer;
+pub mod weight_plan;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -353,7 +354,13 @@ pub(crate) fn route_quality() -> gen_core::RouteRecord {
             },
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::ForwardResidual,
-            ),
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "ideogram-candle",
+                "transformer",
+                gen_core::adapter_routing::families::ideogram_alias_table(),
+                true,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(
@@ -382,6 +389,7 @@ pub(crate) fn route_quality() -> gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::ideogram_weight_plan()),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {

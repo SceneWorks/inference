@@ -47,6 +47,7 @@ pub mod quant;
 pub mod training;
 pub mod transformer;
 pub mod vae;
+pub mod weight_plan;
 
 // SD3.5 img2img/`Reference` real-weight GPU validation (sc-11784) — env-driven, `#[ignore]`d
 // integration tests driving the REGISTERED Large/Medium (true-CFG) + Turbo (distilled) generators
@@ -583,7 +584,13 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
             },
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::FusedMerge,
-            ),
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "sd3-candle",
+                "transformer",
+                gen_core::adapter_routing::families::sd3_alias_table(),
+                false,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(
@@ -607,6 +614,7 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[Quant::Q4, Quant::Q8],
+                plan: Some(weight_plan::sd3_weight_plan(id)),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {

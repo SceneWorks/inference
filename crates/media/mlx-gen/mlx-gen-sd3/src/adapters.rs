@@ -9,16 +9,22 @@
 //! `save_lora_peft` (key_prefix `""` → bare diffusers paths + the `.alpha` tensor + `networkType`/
 //! `rank`/`alpha` `__metadata__`) reloads + applies here at `sd3_5_*` generation.
 
-use mlx_gen::adapters::loader::{apply_adapters_strict, ApplyReport};
+use mlx_gen::adapters::loader::{apply_adapters_with_policy, ApplyReport};
 use mlx_gen::adapters::AdaptableHost;
 use mlx_gen::runtime::AdapterSpec;
 use mlx_gen::Result;
 
-/// Apply every adapter in `specs` onto an SD3.5 transformer `host` (stacked, mixed LoRA/LoKr), via the
-/// core [`apply_adapters_strict`] — errors, never silently drops, on an unmatched target.
+/// Apply every adapter in `specs` onto an SD3.5 transformer `host` (stacked, mixed LoRA/LoKr/DoRA/BoRA),
+/// enforcing the SD3.5 route's [`mlx_gen::gen_core::AdapterSurface`] install policy and deterministic
+/// ordered fold (`WGT-3`, `DEC-13`).
 pub fn apply_sd3_adapters(
     host: &mut impl AdaptableHost,
     specs: &[AdapterSpec],
 ) -> Result<ApplyReport> {
-    apply_adapters_strict(host, specs, "sd3")
+    let surface = crate::config::Sd3Variant::Large
+        .route_record()
+        .structure
+        .adapters;
+    let (_plan, report) = apply_adapters_with_policy(host, &surface, "sd3", specs, false)?;
+    Ok(report)
 }

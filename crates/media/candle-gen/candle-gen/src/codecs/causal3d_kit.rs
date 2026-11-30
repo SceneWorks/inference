@@ -40,7 +40,7 @@ pub fn checked_product(values: &[usize], label: &str, what: &str) -> Result<usiz
 /// Replicate `x` `n` times along `axis`.
 pub fn repeat_along(x: &Tensor, axis: usize, n: usize) -> Result<Tensor> {
     if n == 0 {
-        return Ok(x.narrow(axis, 0, 0)?);
+        return x.narrow(axis, 0, 0);
     }
     if n == 1 {
         return Ok(x.clone());

@@ -68,6 +68,7 @@ pub mod transformer;
 pub mod upsampler;
 pub mod vae;
 pub mod vocoder;
+pub mod weight_plan;
 
 pub use adapters::{apply_ltx25_adapters, apply_ltx_adapters, LtxLoraReport};
 pub use audio_vae::AudioDecoder;

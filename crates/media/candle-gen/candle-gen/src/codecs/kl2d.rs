@@ -1249,6 +1249,19 @@ pub struct AutoencoderKl2d {
     full_res_channels: usize,
 }
 
+impl std::fmt::Debug for AutoencoderKl2d {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AutoencoderKl2d")
+            .field("variant_name", &self.config.variant_name)
+            .field("dtype", &self.dtype)
+            .field("spatial_scale", &self.spatial_scale)
+            .field("full_res_channels", &self.full_res_channels)
+            .field("has_encoder", &self.encoder.is_some())
+            .field("has_decoder", &self.decoder.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl AutoencoderKl2d {
     /// Build from a [`VarBuilder`] under `config`.
     pub fn from_var_builder(vb: &VarBuilder<'_>, config: Kl2dConfig) -> Result<Self> {

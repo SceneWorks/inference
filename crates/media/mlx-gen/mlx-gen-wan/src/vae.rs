@@ -287,7 +287,7 @@ mod tests {
             )
             .unwrap();
         let out = codec.decode_upsample_tail_with_dead(&middle, dead).unwrap();
-        let out = contiguous(&minimum(&maximum(&out, scalar(-1.0)).unwrap(), scalar(1.0)).unwrap())
+        let out = contiguous(&minimum(maximum(&out, scalar(-1.0)).unwrap(), scalar(1.0)).unwrap())
             .unwrap();
         eval(&out);
         out

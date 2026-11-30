@@ -15,8 +15,8 @@ use mlx_rs::{
     module::Param,
     nn::{Linear as MlxLinear, QuantizedLinear},
     ops::{
-        add, addmm, einsum, indexing::TryIndexOp, kron, matmul, multiply, quantized_matmul,
-        quantized_matmul_bias as quantized_matmul_bias_op,
+        add, addmm, divide, einsum, indexing::TryIndexOp, kron, matmul, multiply, quantized_matmul,
+        quantized_matmul_bias as quantized_matmul_bias_op, sqrt, subtract,
     },
     Array, Dtype,
 };
@@ -25,6 +25,15 @@ use crate::scalar;
 use crate::{Error, Result};
 
 pub mod facts;
+
+/// Canonical adapter routing re-exports shared across MLX and Candle (`WGT-3`, `SW-6994`).
+pub use gen_core::adapter_routing::{
+    AdapterAliasRule, AdapterAliasTable, AdapterCommutativity, AdapterFactorRole,
+    AdapterInstallPlan, AdapterInstallRequest, AdapterResolution, AdapterRoutingError,
+    AdapterRowSlice, AdapterWeightKind, CanonicalAdapterRouter, CanonicalAdapterRouting,
+    CanonicalAdapterSurface, CanonicalAdapterTarget, InstallPolicySwitch, OrderedAdapterFold,
+    OrderedAdapterStep, ResolvedAdapterTarget,
+};
 
 /// Canonical backend linear projection type alias on the shared `mlx-layers` spine (`BACK-1`, `BACK-4`).
 pub type Linear = AdaptableLinear;
@@ -91,6 +100,53 @@ pub enum LoraRowSlice {
 }
 
 impl LoraRowSlice {
+    /// Convert a backend-neutral [`AdapterRowSlice`] from `gen-core` into an MLX [`LoraRowSlice`].
+    pub fn from_canonical(slice: &AdapterRowSlice) -> Result<Self> {
+        match slice {
+            AdapterRowSlice::EqualChunk { count, index } => Ok(Self::Chunk {
+                n: i32::try_from(*count)
+                    .map_err(|_| Error::Msg(format!("row-slice count {count} exceeds i32")))?,
+                index: i32::try_from(*index)
+                    .map_err(|_| Error::Msg(format!("row-slice index {index} exceeds i32")))?,
+            }),
+            AdapterRowSlice::EqualChunkIfDivisible { count, index } => Ok(Self::ChunkIfDivisible {
+                n: i32::try_from(*count)
+                    .map_err(|_| Error::Msg(format!("row-slice count {count} exceeds i32")))?,
+                index: i32::try_from(*index)
+                    .map_err(|_| Error::Msg(format!("row-slice index {index} exceeds i32")))?,
+            }),
+            AdapterRowSlice::Dims { dims, index } => {
+                let dims = dims
+                    .iter()
+                    .map(|&d| {
+                        i32::try_from(d)
+                            .map_err(|_| Error::Msg(format!("row-slice dim {d} exceeds i32")))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let index = i32::try_from(*index)
+                    .map_err(|_| Error::Msg(format!("row-slice index {index} exceeds i32")))?;
+                Ok(Self::Dims { dims, index })
+            }
+            AdapterRowSlice::Range { row_start, row_len } => {
+                let start = i32::try_from(*row_start)
+                    .map_err(|_| Error::Msg(format!("row-slice start {row_start} exceeds i32")))?;
+                let len = i32::try_from(*row_len)
+                    .map_err(|_| Error::Msg(format!("row-slice len {row_len} exceeds i32")))?;
+                if start == 0 {
+                    Ok(Self::Dims {
+                        dims: vec![len],
+                        index: 0,
+                    })
+                } else {
+                    Ok(Self::Dims {
+                        dims: vec![start, len],
+                        index: 1,
+                    })
+                }
+            }
+        }
+    }
+
     /// Apply this row-slice to `t`.
     pub fn apply(&self, t: &Array) -> Result<Array> {
         let rows = t.shape()[0];
@@ -762,11 +818,21 @@ impl LinearBase {
 
 type PhaseAdapterBinding = (PhaseAdapterScale, std::ops::Range<usize>);
 
-/// Frozen inference residuals and their optional phase bindings for a re-opened projection.
+/// Frozen inference residuals, optional phase bindings, and ordered dense folds (`WGT-3`) for a
+/// re-opened projection in a block-streamed model.
 #[derive(Clone)]
 pub struct AdapterStack {
     adapters: Vec<Adapter>,
     phase_bindings: Vec<PhaseAdapterBinding>,
+    ordered_folds: Vec<OrderedFoldOp>,
+}
+
+impl AdapterStack {
+    /// Ordered weight folds (including non-commutative `DoRA` / `BoRA` stacks) recorded when this
+    /// projection was adapted, to be replayed before quantization on reopened streamed blocks.
+    pub fn ordered_folds(&self) -> &[OrderedFoldOp] {
+        &self.ordered_folds
+    }
 }
 
 fn selected_adapter_indices<'a>(
@@ -783,18 +849,30 @@ fn selected_adapter_indices<'a>(
     })
 }
 
-/// A linear base plus a stack of adapters, applied as `base(x) + Σ adapter.residual(x)`.
-/// Quantized-safe: the base weight is never mutated.
-#[derive(Clone)]
-pub struct AdaptableLinear {
-    pub base: LinearBase,
-    adapters: Vec<Adapter>,
+/// Cold optional adapter metadata (phase bindings, per-pass scales, and ordered dense folds)
+/// kept behind `Option<Box<_>>` so bare projections pay one pointer (8 bytes) instead of three
+/// empty `Vec` headers (72 bytes).
+#[derive(Clone, Default)]
+struct AdapterExtras {
     phase_bindings: Vec<PhaseAdapterBinding>,
     /// Optional per-adapter pass-scale schedule (one entry per adapter in `adapters`).
     /// When `Some(scales)` is present for an adapter, its effective base scale at the active
     /// pass (`ScaleContext::pass`, or `active_pass` when `ScaleContext` is `None`) is
     /// `scales[pass.min(scales.len() - 1)]` (`PIPE-14`, `BACK-1`, `BACK-4`, `SW-6956`).
     pass_scales: Vec<Option<Vec<f32>>>,
+    /// Ordered weight-fold operations folded into `base` via [`AdaptableLinear::fold_dense_ordered`] (`WGT-3`),
+    /// retained as small factor tensors so block-streamed loaders can replay them verbatim when
+    /// reopening a pristine checkpoint block. Empty for normal non-DoRA/BoRA loads.
+    ordered_folds: Vec<OrderedFoldOp>,
+}
+
+/// A linear base plus a stack of adapters, applied as `base(x) + Σ adapter.residual(x)`.
+/// Quantized-safe: the base weight is never mutated.
+#[derive(Clone)]
+pub struct AdaptableLinear {
+    pub base: LinearBase,
+    adapters: Vec<Adapter>,
+    extras: Option<Box<AdapterExtras>>,
     /// Active multi-pass index (e.g. distilled stage pass), consultable via `&self` when
     /// callers invoke [`Self::forward`] after [`Self::set_active_pass`] / [`Self::set_lora_pass`].
     active_pass: std::cell::Cell<usize>,
@@ -815,6 +893,7 @@ impl std::fmt::Debug for AdaptableLinear {
             .field("base_shape", &self.base_shape())
             .field("quantized", &self.is_quantized())
             .field("adapter_count", &self.adapters.len())
+            .field("ordered_fold_count", &self.ordered_folds().len())
             .field("peft_input_cast", &self.peft_input_cast)
             .finish()
     }
@@ -831,12 +910,23 @@ impl AdaptableLinear {
         Self {
             base,
             adapters: Vec::new(),
-            phase_bindings: Vec::new(),
-            pass_scales: Vec::new(),
+            extras: None,
             active_pass: std::cell::Cell::new(0),
             training_residual: false,
             peft_input_cast: false,
         }
+    }
+
+    fn extras_mut(&mut self) -> &mut AdapterExtras {
+        self.extras.get_or_insert_with(Box::default)
+    }
+
+    fn phase_bindings(&self) -> &[PhaseAdapterBinding] {
+        self.extras.as_deref().map_or(&[], |e| &e.phase_bindings)
+    }
+
+    fn pass_scales(&self) -> &[Option<Vec<f32>>] {
+        self.extras.as_deref().map_or(&[], |e| &e.pass_scales)
     }
 
     /// Build from a raw `[out, in]` weight (and optional bias) — the common path when
@@ -927,7 +1017,11 @@ impl AdaptableLinear {
     /// Stack a new adapter (LoRA or LoKr) on top of any already installed.
     pub fn push(&mut self, adapter: Adapter) {
         self.adapters.push(adapter);
-        self.pass_scales.push(None);
+        if let Some(extras) = self.extras.as_deref_mut() {
+            if !extras.pass_scales.is_empty() {
+                extras.pass_scales.push(None);
+            }
+        }
     }
 
     /// Stack a PEFT LoRA residual (`a = Aᵀ [in, rank]`, `b = Bᵀ [rank, out]`, `scale`) and cast
@@ -941,8 +1035,11 @@ impl AdaptableLinear {
     /// During forward, the active pass index (from [`ScaleContext::pass`] or [`Self::active_pass`])
     /// clamps into `pass_scales` to select that pass's effective base scale.
     pub fn push_with_pass_scales(&mut self, adapter: Adapter, pass_scales: Vec<f32>) {
+        let idx = self.adapters.len();
         self.adapters.push(adapter);
-        self.pass_scales.push(Some(pass_scales));
+        let ps = &mut self.extras_mut().pass_scales;
+        ps.resize(idx, None);
+        ps.push(Some(pass_scales));
     }
 
     /// Stack a LoRA residual with per-pass effective scales (`a = Aᵀ [in, rank]`, `b = Bᵀ [rank, out]`).
@@ -961,9 +1058,14 @@ impl AdaptableLinear {
     /// `apply_adapters`. An empty `Vec` clears the stack back to the bare
     /// frozen base, which is what every non-training caller uses this for.
     pub fn set_adapters(&mut self, adapters: Vec<Adapter>) {
-        self.pass_scales = vec![None; adapters.len()];
         self.adapters = adapters;
-        self.phase_bindings.clear();
+        if let Some(extras) = self.extras.as_deref_mut() {
+            extras.pass_scales.clear();
+            extras.phase_bindings.clear();
+            if extras.ordered_folds.is_empty() {
+                self.extras = None;
+            }
+        }
         self.active_pass.set(0);
         self.training_residual = false;
         self.peft_input_cast = false;
@@ -972,8 +1074,7 @@ impl AdaptableLinear {
     /// Clear all installed adapters and reset pass state back to the bare frozen base.
     pub fn clear_adapters(&mut self) {
         self.adapters.clear();
-        self.phase_bindings.clear();
-        self.pass_scales.clear();
+        self.extras = None;
         self.active_pass.set(0);
         self.training_residual = false;
         self.peft_input_cast = false;
@@ -997,7 +1098,7 @@ impl AdaptableLinear {
 
     /// Inspect the per-pass scale schedule for adapter at `index`, if one was attached.
     pub fn pass_scales_for(&self, index: usize) -> Option<&[f32]> {
-        self.pass_scales.get(index).and_then(|s| s.as_deref())
+        self.pass_scales().get(index).and_then(|s| s.as_deref())
     }
 
     /// Whether the current adapter stack was installed as a training residual stack.
@@ -1012,8 +1113,9 @@ impl AdaptableLinear {
 
     /// Whether any installed adapter is live (`scale != 0`, or has any non-zero pass scale).
     pub fn has_live_adapters(&self) -> bool {
+        let pass_scales = self.pass_scales();
         self.adapters.iter().enumerate().any(|(idx, a)| {
-            match self.pass_scales.get(idx).and_then(|s| s.as_ref()) {
+            match pass_scales.get(idx).and_then(|s| s.as_ref()) {
                 Some(ps) => ps.iter().any(|&s| s != 0.0),
                 None => !a.is_disabled(),
             }
@@ -1033,9 +1135,14 @@ impl AdaptableLinear {
     /// `install_training_lokr`) and every family's gradient-checkpoint recompute go through this
     /// method, so the train/recompute consistency invariant is preserved by construction.
     pub fn set_training_adapters(&mut self, adapters: Vec<Adapter>) {
-        self.pass_scales = vec![None; adapters.len()];
         self.adapters = adapters;
-        self.phase_bindings.clear();
+        if let Some(extras) = self.extras.as_deref_mut() {
+            extras.pass_scales.clear();
+            extras.phase_bindings.clear();
+            if extras.ordered_folds.is_empty() {
+                self.extras = None;
+            }
+        }
         self.active_pass.set(0);
         self.training_residual = true;
         self.peft_input_cast = false;
@@ -1045,34 +1152,68 @@ impl AdaptableLinear {
         &self.adapters
     }
 
+    /// Ordered dense folds applied to this projection via [`Self::fold_dense_ordered`].
+    pub fn ordered_folds(&self) -> &[OrderedFoldOp] {
+        self.extras.as_deref().map_or(&[], |e| &e.ordered_folds)
+    }
+
     /// Bind newly appended inference residuals to a loaded slot and exact user scale. The loader
     /// starts with an empty stack and calls this once per distinct key, even on sparse targets.
     pub fn bind_phase_adapters(&mut self, key: PhaseAdapterScale) {
-        let start = self.phase_bindings.last().map_or(0, |(_, range)| range.end);
+        let start = self
+            .phase_bindings()
+            .last()
+            .map_or(0, |(_, range)| range.end);
         let end = self.adapters.len();
         if start < end {
-            self.phase_bindings.push((key, start..end));
+            self.extras_mut().phase_bindings.push((key, start..end));
         }
     }
 
-    /// Capture immutable inference residuals without retaining base weights for windowed execution.
+    /// Capture immutable inference residuals and any ordered dense folds without retaining base
+    /// weights for windowed execution.
     pub fn snapshot_adapter_stack(&self) -> AdapterStack {
         AdapterStack {
             adapters: self.adapters.clone(),
-            phase_bindings: self.phase_bindings.clone(),
+            phase_bindings: self.phase_bindings().to_vec(),
+            ordered_folds: self.ordered_folds().to_vec(),
         }
+    }
+
+    /// Replay any ordered dense folds captured in `stack` onto a pristine reopened dense base
+    /// (must run before any load-time quantization).
+    pub fn try_restore_ordered_folds(&mut self, stack: &AdapterStack) -> Result<()> {
+        if !stack.ordered_folds.is_empty() {
+            self.fold_dense_ordered(&stack.ordered_folds)?;
+        }
+        Ok(())
     }
 
     /// Restore inference residuals on a reopened base, retaining their slot bindings.
     pub fn restore_adapter_stack(&mut self, stack: &AdapterStack) {
         self.set_adapters(stack.adapters.clone());
-        self.phase_bindings.clone_from(&stack.phase_bindings);
+        if !stack.phase_bindings.is_empty() {
+            self.extras_mut()
+                .phase_bindings
+                .clone_from(&stack.phase_bindings);
+        }
     }
 
-    /// Evaluate every adapter residual attached to this Linear without touching its base weight.
+    /// Replay any ordered dense folds and restore forward-time residuals from `stack`.
+    pub fn try_restore_adapter_stack(&mut self, stack: &AdapterStack) -> Result<()> {
+        self.try_restore_ordered_folds(stack)?;
+        self.restore_adapter_stack(stack);
+        Ok(())
+    }
+
+    /// Evaluate every adapter residual and ordered fold payload attached to this Linear without
+    /// touching its base weight.
     pub fn materialize_adapters(&self) -> Result<()> {
         for adapter in &self.adapters {
             adapter.materialize()?;
+        }
+        for op in self.ordered_folds() {
+            op.materialize()?;
         }
         Ok(())
     }
@@ -1128,6 +1269,31 @@ impl AdaptableLinear {
     /// vendored `lora.py` `module.weight += delta`) rather than stacking residuals. `delta` is cast
     /// to the base weight's dtype before the add. Native FP8/ConvRot keeps the floating delta as an
     /// original-input residual. Affine and W4A8 callers must fold before packing or install an adapter.
+    /// Fold an ordered sequence of adapter ops (including non-commutative `DoRA` / `BoRA`) into a
+    /// dense base weight in place (`WGT-3`). Refuses quantized/packed bases explicitly because
+    /// non-commutative multiplicative weight folds cannot be decomposed as forward-time additive
+    /// residuals without dequantizing the base.
+    pub fn fold_dense_ordered(&mut self, ops: &[OrderedFoldOp]) -> Result<()> {
+        match &mut self.base {
+            LinearBase::Dense(l) => {
+                let folded = fold_ordered_adapters(&l.weight.value, ops)?;
+                l.weight = Param::new(folded);
+                if !ops.is_empty() {
+                    self.extras_mut().ordered_folds.extend_from_slice(ops);
+                }
+                Ok(())
+            }
+            LinearBase::Quantized(_)
+            | LinearBase::Fp8(_)
+            | LinearBase::ConvRot(_)
+            | LinearBase::W4A8(_) => Err(Error::Msg(
+                "cannot execute dense ordered adapter fold (DoRA/BoRA) on a quantized/packed \
+                 AdaptableLinear base"
+                    .into(),
+            )),
+        }
+    }
+
     pub fn merge_dense_delta(&mut self, delta: &Array) -> Result<()> {
         match &mut self.base {
             LinearBase::Dense(l) => {
@@ -1572,7 +1738,7 @@ impl AdaptableLinear {
             //     trainer numerics than doing nothing, so it cannot be justified as conservative.
             // No before/after Wan training run was measured (a 14B run is not a CI-scale
             // experiment); this exemption is what makes that measurement unnecessary.
-            let base_scale = match self.pass_scales.get(idx).and_then(|s| s.as_ref()) {
+            let base_scale = match self.pass_scales().get(idx).and_then(|s| s.as_ref()) {
                 Some(ps) => *ps
                     .get(pass.min(ps.len().saturating_sub(1)))
                     .ok_or_else(|| {
@@ -1631,7 +1797,7 @@ impl AdaptableLinear {
             return self.forward(x);
         };
         let mut out = self.base.forward(x)?;
-        for index in selected_adapter_indices(&self.phase_bindings, selection) {
+        for index in selected_adapter_indices(self.phase_bindings(), selection) {
             let adapter = &self.adapters[index];
             out = self.accumulate_residual(x, out, adapter, adapter.default_scale())?;
         }
@@ -1821,7 +1987,7 @@ impl LinearFacts {
             is_quantized: lin.is_quantized(),
             source_packed: lin.fp8_base().is_some() || lin.convrot_base().is_some(),
             has_live_adapters: lin.has_live_adapters(),
-            adapter_count: lin.adapters().len(),
+            adapter_count: lin.adapters().len() + lin.ordered_folds().len(),
             bias_shape: lin.bias().map(|b| b.shape().to_vec()),
         }
     }
@@ -1958,6 +2124,362 @@ pub fn prefixed_paths(prefix: &str, host: &impl AdaptableHost) -> Vec<String> {
         .iter()
         .map(|p| format!("{prefix}.{p}"))
         .collect()
+}
+
+/// Apply a backend-neutral [`AdapterRowSlice`] along axis 0 of `t`, returning `t.clone()` when
+/// [`AdapterRowSlice::EqualChunkIfDivisible`] is not divisible.
+pub fn apply_adapter_row_slice(t: &Array, slice: &AdapterRowSlice) -> Result<Array> {
+    let rows = usize::try_from(t.shape()[0])
+        .map_err(|_| Error::Msg(format!("negative leading dim {:?}", t.shape())))?;
+    let Some((start, len)) = slice
+        .resolve_bounds(rows)
+        .map_err(|e| Error::Msg(e.to_string()))?
+    else {
+        return Ok(t.clone());
+    };
+    let start_i32 =
+        i32::try_from(start).map_err(|_| Error::Msg(format!("row start {start} exceeds i32")))?;
+    let end_i32 = i32::try_from(start + len)
+        .map_err(|_| Error::Msg(format!("row end {} exceeds i32", start + len)))?;
+    if t.shape().len() == 1 {
+        Ok(t.try_index(start_i32..end_i32)?)
+    } else {
+        Ok(t.try_index((start_i32..end_i32, ..))?)
+    }
+}
+
+/// Default DoRA denominator epsilon matching PEFT/LyCORIS numeric stability.
+pub const DEFAULT_DORA_EPS: f32 = 1e-6;
+
+/// Pure weight-space **DoRA** (Weight-Decomposed Low-Rank Adaptation) fold (`WGT-3`):
+///
+/// ```text
+/// W_prime = W + intrinsic_scale * (up @ down)
+/// W_dora  = magnitude * W_prime / (||W_prime||_row + eps)
+/// W_new   = W + strength * (W_dora - W)
+/// ```
+///
+/// where `intrinsic_scale` is the adapter's internal LoRA scaling (`alpha / rank`, default `1.0`),
+/// `strength` is the caller's request strength, and `||·||_row` is the per-output-channel (axis 1)
+/// L2 norm, matching PEFT's DoRA convention. Interpolating the complete update `(W_dora - W)` by
+/// `strength` scales both directional (`up @ down`) and learned magnitude shifts continuously
+/// (`strength == 0.0` yields `W` identically; `strength == 1.0` yields `W_dora`).
+/// Computed in `Float32` and cast back to `base_weight.dtype()`.
+///
+/// Non-commutative: `fold(fold(W, A), B) != fold(fold(W, B), A)`.
+pub fn apply_dora_fold(
+    base_weight: &Array,
+    down: &Array,
+    up: &Array,
+    magnitude: &Array,
+    intrinsic_scale: f32,
+    strength: f32,
+    eps: f32,
+) -> Result<Array> {
+    if !intrinsic_scale.is_finite() {
+        return Err(Error::Msg(format!(
+            "DoRA: non-finite intrinsic_scale ({intrinsic_scale})"
+        )));
+    }
+    if !strength.is_finite() {
+        return Err(Error::Msg(format!(
+            "DoRA: non-finite strength ({strength})"
+        )));
+    }
+    if !eps.is_finite() || eps <= 0.0 {
+        return Err(Error::Msg(format!("DoRA: invalid eps ({eps})")));
+    }
+    let ws = base_weight.shape();
+    let ds = down.shape();
+    let us = up.shape();
+    if ws.len() != 2 || ds.len() != 2 || us.len() != 2 {
+        return Err(Error::Msg(format!(
+            "DoRA: expected 2-D base/down/up tensors, got base {ws:?}, down {ds:?}, up {us:?}"
+        )));
+    }
+    let (out_f, in_f) = (ws[0], ws[1]);
+    if ds[1] != in_f || us[0] != out_f || ds[0] != us[1] || ds[0] <= 0 {
+        return Err(Error::Msg(format!(
+            "DoRA: incompatible shapes base {ws:?}, down {ds:?}, up {us:?}"
+        )));
+    }
+    let mag_size = magnitude.size();
+    if mag_size != usize::try_from(out_f).unwrap_or(0) {
+        return Err(Error::Msg(format!(
+            "DoRA: magnitude vector has {mag_size} elements, expected out_features={out_f}"
+        )));
+    }
+    if strength == 0.0 {
+        return Ok(base_weight.clone());
+    }
+    let orig_dtype = base_weight.dtype();
+    let w = base_weight.as_dtype(Dtype::Float32)?;
+    let a = down.as_dtype(Dtype::Float32)?;
+    let b = up.as_dtype(Dtype::Float32)?;
+    let m = magnitude.as_dtype(Dtype::Float32)?.reshape(&[out_f, 1])?;
+
+    let delta = multiply(&matmul(&b, &a)?, scalar(intrinsic_scale))?;
+    let w_prime = add(&w, &delta)?;
+    let sq = multiply(&w_prime, &w_prime)?;
+    let row_norm = sqrt(&sq.sum_axis(1, true)?)?;
+    let denom = add(&row_norm, scalar(eps))?;
+    let factor = divide(&m, &denom)?;
+    let w_dora = multiply(&w_prime, &factor)?;
+    let w_new = if strength == 1.0 {
+        w_dora
+    } else {
+        let diff = subtract(&w_dora, &w)?;
+        add(&w, &multiply(&diff, scalar(strength))?)?
+    };
+    Ok(w_new.as_dtype(orig_dtype)?)
+}
+
+/// Pure weight-space **BoRA** (Block/Orthogonal Rank-Adapted) multiplicative fold (`WGT-3`):
+///
+/// Given `base_weight` `[out, in]` and block matrices `blocks` of shape
+/// `[num_blocks, block_size, block_size]` (or `[out, out]` treated as 1 block) where
+/// `num_blocks * block_size == out`:
+///
+/// ```text
+/// R_i     = (1 - scale) * I + scale * blocks[i]
+/// W_new_i = R_i @ W_i
+/// ```
+///
+/// At `scale == 0.0`, `R_i = I` so `W_new == W` exactly.
+/// Non-commutative: for non-commuting blocks `M1, M2`, `fold(fold(W, M1), M2) != fold(fold(W, M2), M1)`.
+pub fn apply_bora_fold(base_weight: &Array, blocks: &Array, scale: f32) -> Result<Array> {
+    if !scale.is_finite() {
+        return Err(Error::Msg(format!("BoRA: non-finite scale ({scale})")));
+    }
+    let ws = base_weight.shape();
+    if ws.len() != 2 {
+        return Err(Error::Msg(format!(
+            "BoRA: expected 2-D base weight, got {ws:?}"
+        )));
+    }
+    let (out_f, in_f) = (ws[0], ws[1]);
+    let bs = blocks.shape();
+    let (num_blocks, block_size) = match bs {
+        [r, c] if *r == *c && *r == out_f => (1i32, *r),
+        [n, r, c] if *r == *c && *n > 0 && *r > 0 && (*n) * (*r) == out_f => (*n, *r),
+        _ => {
+            return Err(Error::Msg(format!(
+                "BoRA: blocks shape {bs:?} does not partition out_features={out_f}"
+            )));
+        }
+    };
+    if scale == 0.0 {
+        return Ok(base_weight.clone());
+    }
+    let orig_dtype = base_weight.dtype();
+    let w_blocks = base_weight
+        .as_dtype(Dtype::Float32)?
+        .reshape(&[num_blocks, block_size, in_f])?;
+    let m_blocks = blocks
+        .as_dtype(Dtype::Float32)?
+        .reshape(&[num_blocks, block_size, block_size])?;
+
+    let k = usize::try_from(block_size).unwrap_or(0);
+    let mut eye_data = vec![0.0f32; k * k];
+    for idx in 0..k {
+        eye_data[idx * k + idx] = 1.0;
+    }
+    let eye = Array::from_slice(&eye_data, &[1, block_size, block_size]);
+    let r_blocks = add(
+        &multiply(&eye, scalar(1.0 - scale))?,
+        &multiply(&m_blocks, scalar(scale))?,
+    )?;
+    let w_new = matmul(&r_blocks, &w_blocks)?.reshape(&[out_f, in_f])?;
+    Ok(w_new.as_dtype(orig_dtype)?)
+}
+
+/// Pure weight-space low-rank **BoRA** fold (`R_i = I + scale * (bora_b[i] @ bora_a[i])`,
+/// `W_new_i = R_i @ W_i = W_i + scale * (bora_b[i] @ (bora_a[i] @ W_i))`) (`WGT-3`).
+///
+/// Validates `bora_a` / `bora_b` against `base_weight`'s `[out_features, in_features]` shape
+/// BEFORE casting or allocating, and evaluates associatively without materializing a quadratic
+/// `[block_size, block_size]` identity matrix.
+pub fn apply_bora_low_rank_fold(
+    base_weight: &Array,
+    bora_a: &Array,
+    bora_b: &Array,
+    scale: f32,
+) -> Result<Array> {
+    if !scale.is_finite() {
+        return Err(Error::Msg(format!(
+            "BoRA low-rank: non-finite scale ({scale})"
+        )));
+    }
+    let w_shape = base_weight.shape();
+    if w_shape.len() != 2 {
+        return Err(Error::Msg(format!(
+            "BoRA low-rank: expected 2-D base weight, got {w_shape:?}"
+        )));
+    }
+    let (out_f, in_f) = (w_shape[0], w_shape[1]);
+    let (n_blocks, rank, block_size) = match (bora_a.shape(), bora_b.shape()) {
+        ([r1, k1], [k2, r2]) if *r1 > 0 && *k1 > 0 && r1 == r2 && k1 == k2 => (1i32, *r1, *k1),
+        ([n1, r1, k1], [n2, k2, r2])
+            if *n1 > 0 && *r1 > 0 && *k1 > 0 && n1 == n2 && r1 == r2 && k1 == k2 =>
+        {
+            (*n1, *r1, *k1)
+        }
+        (as_, bs_) => {
+            return Err(Error::Msg(format!(
+                "BoRA low-rank: incompatible shapes bora_a {as_:?}, bora_b {bs_:?}"
+            )));
+        }
+    };
+    if n_blocks.checked_mul(block_size) != Some(out_f) {
+        return Err(Error::Msg(format!(
+            "BoRA low-rank: n_blocks ({n_blocks}) * block_size ({block_size}) != out_features ({out_f})"
+        )));
+    }
+    let orig_dtype = base_weight.dtype();
+    if scale == 0.0 {
+        return Ok(base_weight.clone());
+    }
+    let w_blocks = base_weight
+        .as_dtype(Dtype::Float32)?
+        .reshape(&[n_blocks, block_size, in_f])?;
+    let a3 = bora_a
+        .as_dtype(Dtype::Float32)?
+        .reshape(&[n_blocks, rank, block_size])?;
+    let b3 = bora_b
+        .as_dtype(Dtype::Float32)?
+        .reshape(&[n_blocks, block_size, rank])?;
+    let aw = matmul(&a3, &w_blocks)?;
+    let delta = multiply(&matmul(&b3, &aw)?, scalar(scale))?;
+    let w_new = add(&w_blocks, &delta)?.reshape(&[out_f, in_f])?;
+    Ok(w_new.as_dtype(orig_dtype)?)
+}
+
+/// One step in a deterministic ordered weight fold (`WGT-3`).
+#[derive(Clone)]
+pub enum OrderedFoldOp {
+    /// Commutative additive full-matrix delta (`W + scale * delta`).
+    AdditiveDelta { delta: Array, scale: f32 },
+    /// Commutative additive LoRA (`W + (alpha / rank) * scale * (up @ down)`).
+    Lora {
+        down: Array,
+        up: Array,
+        alpha: f32,
+        scale: f32,
+    },
+    /// Non-commutative DoRA (`W + scale * (m * W' / (||W'||_row + eps) - W)` where
+    /// `W' = W + (alpha / rank) * (up @ down)`).
+    Dora {
+        down: Array,
+        up: Array,
+        magnitude: Array,
+        alpha: f32,
+        scale: f32,
+        eps: f32,
+    },
+    /// Non-commutative block-orthogonal BoRA (`R_block(scale) @ W`).
+    Bora { blocks: Array, scale: f32 },
+    /// Non-commutative low-rank BoRA (`(I + scale * (bora_b @ bora_a)) @ W`).
+    BoraLowRank {
+        bora_a: Array,
+        bora_b: Array,
+        scale: f32,
+    },
+}
+
+impl OrderedFoldOp {
+    /// Evaluate the small adapter arrays owned by this fold operation so streamed replay never
+    /// retains lazy source-file handles after load.
+    pub fn materialize(&self) -> Result<()> {
+        match self {
+            Self::AdditiveDelta { delta, .. } => mlx_rs::transforms::eval([delta])?,
+            Self::Lora { down, up, .. } => mlx_rs::transforms::eval([down, up])?,
+            Self::Dora {
+                down,
+                up,
+                magnitude,
+                ..
+            } => mlx_rs::transforms::eval([down, up, magnitude])?,
+            Self::Bora { blocks, .. } => mlx_rs::transforms::eval([blocks])?,
+            Self::BoraLowRank { bora_a, bora_b, .. } => mlx_rs::transforms::eval([bora_a, bora_b])?,
+        }
+        Ok(())
+    }
+}
+
+/// Apply an ordered sequence of adapter folds strictly in slice order (`0..ops.len()`), preserving
+/// exact non-commutative semantics for `DoRA` and `BoRA` (`WGT-3`).
+pub fn fold_ordered_adapters(base_weight: &Array, ops: &[OrderedFoldOp]) -> Result<Array> {
+    let mut current = base_weight.clone();
+    for op in ops {
+        current = match op {
+            OrderedFoldOp::AdditiveDelta { delta, scale } => {
+                if !scale.is_finite() {
+                    return Err(Error::Msg(format!(
+                        "OrderedFoldOp::AdditiveDelta: non-finite scale ({scale})"
+                    )));
+                }
+                if *scale == 0.0 {
+                    current
+                } else {
+                    let orig = current.dtype();
+                    let w = current.as_dtype(Dtype::Float32)?;
+                    let d = multiply(&delta.as_dtype(Dtype::Float32)?, scalar(*scale))?;
+                    add(&w, &d)?.as_dtype(orig)?
+                }
+            }
+            OrderedFoldOp::Lora {
+                down,
+                up,
+                alpha,
+                scale,
+            } => {
+                let rank = down.shape().first().copied().unwrap_or(0) as f32;
+                validate_lokr_metadata_scale(*alpha, rank)?;
+                if !scale.is_finite() {
+                    return Err(Error::Msg(format!(
+                        "OrderedFoldOp::Lora: non-finite scale ({scale})"
+                    )));
+                }
+                if *scale == 0.0 {
+                    current
+                } else {
+                    let eff = ((*alpha as f64 / rank as f64) * (*scale as f64)) as f32;
+                    let orig = current.dtype();
+                    let w = current.as_dtype(Dtype::Float32)?;
+                    let ba = matmul(
+                        &up.as_dtype(Dtype::Float32)?,
+                        &down.as_dtype(Dtype::Float32)?,
+                    )?;
+                    add(&w, &multiply(&ba, scalar(eff))?)?.as_dtype(orig)?
+                }
+            }
+            OrderedFoldOp::Dora {
+                down,
+                up,
+                magnitude,
+                alpha,
+                scale,
+                eps,
+            } => {
+                let rank = down.shape().first().copied().unwrap_or(0) as f32;
+                validate_lokr_metadata_scale(*alpha, rank)?;
+                if !scale.is_finite() {
+                    return Err(Error::Msg(format!(
+                        "OrderedFoldOp::Dora: non-finite scale ({scale})"
+                    )));
+                }
+                let intrinsic_scale = (*alpha as f64 / rank as f64) as f32;
+                apply_dora_fold(&current, down, up, magnitude, intrinsic_scale, *scale, *eps)?
+            }
+            OrderedFoldOp::Bora { blocks, scale } => apply_bora_fold(&current, blocks, *scale)?,
+            OrderedFoldOp::BoraLowRank {
+                bora_a,
+                bora_b,
+                scale,
+            } => apply_bora_low_rank_fold(&current, bora_a, bora_b, *scale)?,
+        };
+    }
+    Ok(current)
 }
 
 /// Install an adapter onto the [`AdaptableLinear`] addressed by `dotted` (e.g.
@@ -2139,5 +2661,271 @@ mod tests {
         let neg_vals: &[f32] = neg.as_slice();
         assert!(pos_vals[0] > 0.0);
         assert_eq!(neg_vals[0], -pos_vals[0]);
+    }
+
+    #[test]
+    fn dora_fold_matches_exact_formula_and_is_non_commutative() {
+        // Pure linear-algebra fold test (zero model forward compute).
+        let w = Array::from_slice(&[1.0f32, 2.0, 3.0, 4.0], &[2, 2]);
+        let down_a = Array::from_slice(&[0.5f32, -0.25], &[1, 2]);
+        let up_a = Array::from_slice(&[0.4f32, 0.8], &[2, 1]);
+        let mag_a = Array::from_slice(&[3.0f32, 5.0], &[2]);
+
+        let folded = apply_dora_fold(&w, &down_a, &up_a, &mag_a, 1.0, 1.0, 1e-6).unwrap();
+        mlx_rs::transforms::eval([&folded]).unwrap();
+        let got: &[f32] = folded.as_slice();
+
+        // Reference closed-form calculation:
+        // W' = [[1 + 0.4*0.5, 2 + 0.4*(-0.25)], [3 + 0.8*0.5, 4 + 0.8*(-0.25)]]
+        //    = [[1.2, 1.9], [3.4, 3.8]]
+        let wp = [1.2f32, 1.9, 3.4, 3.8];
+        let n0 = (wp[0] * wp[0] + wp[1] * wp[1]).sqrt() + 1e-6;
+        let n1 = (wp[2] * wp[2] + wp[3] * wp[3]).sqrt() + 1e-6;
+        let expected = [
+            3.0 * wp[0] / n0,
+            3.0 * wp[1] / n0,
+            5.0 * wp[2] / n1,
+            5.0 * wp[3] / n1,
+        ];
+        for (g, e) in got.iter().zip(expected.iter()) {
+            // Metal f32 matmul rounds operands to 10-bit mantissa (TF32), giving ~4e-5 relative error on non-dyadic 0.4.
+            assert!((g - e).abs() < 1e-4, "got {g}, expected {e}");
+        }
+
+        // Non-commutativity: fold([A, B]) != fold([B, A])
+        let down_b = Array::from_slice(&[-0.3f32, 0.7], &[1, 2]);
+        let up_b = Array::from_slice(&[0.9f32, -0.5], &[2, 1]);
+        let mag_b = Array::from_slice(&[2.0f32, 7.0], &[2]);
+        let op_a = OrderedFoldOp::Dora {
+            down: down_a,
+            up: up_a,
+            magnitude: mag_a,
+            alpha: 1.0,
+            scale: 1.0,
+            eps: 1e-6,
+        };
+        let op_b = OrderedFoldOp::Dora {
+            down: down_b,
+            up: up_b,
+            magnitude: mag_b,
+            alpha: 1.0,
+            scale: 1.0,
+            eps: 1e-6,
+        };
+        let ab = fold_ordered_adapters(&w, &[op_a.clone(), op_b.clone()]).unwrap();
+        let ba = fold_ordered_adapters(&w, &[op_b, op_a]).unwrap();
+        mlx_rs::transforms::eval([&ab, &ba]).unwrap();
+        let ab_s: &[f32] = ab.as_slice();
+        let ba_s: &[f32] = ba.as_slice();
+        let max_diff = ab_s
+            .iter()
+            .zip(ba_s.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff > 1e-2,
+            "DoRA ordered fold must be non-commutative, max_diff={max_diff}"
+        );
+    }
+
+    #[test]
+    fn bora_fold_and_mixed_ordered_fold_are_exact_and_non_commutative() {
+        let w = Array::from_slice(&[1.0f32, 2.0, 3.0, 4.0, 0.5, -1.5, 2.5, 0.25], &[4, 2]);
+        // Two 2x2 blocks (num_blocks=2, block_size=2, out=4)
+        let m1 = Array::from_slice(
+            &[
+                0.0f32, -1.0, 1.0, 0.0, // 90 deg rotation
+                2.0, 1.0, 0.0, 1.0, // upper triangular shear
+            ],
+            &[2, 2, 2],
+        );
+        let m2 = Array::from_slice(
+            &[
+                1.0f32, 0.5, 0.0, 1.0, // shear (does not commute with rotation)
+                1.0, 0.0, 0.5, 1.0, // lower triangular shear
+            ],
+            &[2, 2, 2],
+        );
+
+        // Scale 0.0 is exact identity
+        let id = apply_bora_fold(&w, &m1, 0.0).unwrap();
+        mlx_rs::transforms::eval([&id]).unwrap();
+        assert_eq!(id.as_slice::<f32>(), w.as_slice::<f32>());
+
+        // Non-commutativity: fold([M1, M2]) != fold([M2, M1])
+        let op1 = OrderedFoldOp::Bora {
+            blocks: m1.clone(),
+            scale: 1.0,
+        };
+        let op2 = OrderedFoldOp::Bora {
+            blocks: m2.clone(),
+            scale: 1.0,
+        };
+        let ab = fold_ordered_adapters(&w, &[op1.clone(), op2.clone()]).unwrap();
+        let ba = fold_ordered_adapters(&w, &[op2.clone(), op1.clone()]).unwrap();
+        mlx_rs::transforms::eval([&ab, &ba]).unwrap();
+        let max_diff = ab
+            .as_slice::<f32>()
+            .iter()
+            .zip(ba.as_slice::<f32>().iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff > 0.5,
+            "BoRA ordered fold must be non-commutative, max_diff={max_diff}"
+        );
+
+        // Mixed LoRA + BoRA + DoRA ordered fold executes deterministically
+        let lora = OrderedFoldOp::Lora {
+            down: Array::from_slice(&[0.5f32, 0.5], &[1, 2]),
+            up: Array::from_slice(&[1.0f32, -1.0, 0.5, 0.25], &[4, 1]),
+            alpha: 2.0,
+            scale: 0.5,
+        };
+        let dora = OrderedFoldOp::Dora {
+            down: Array::from_slice(&[0.2f32, -0.4], &[1, 2]),
+            up: Array::from_slice(&[0.3f32, 0.6, -0.2, 0.5], &[4, 1]),
+            magnitude: Array::from_slice(&[2.0f32, 3.0, 1.5, 4.0], &[4]),
+            alpha: 1.0,
+            scale: 1.0,
+            eps: DEFAULT_DORA_EPS,
+        };
+        let mixed_1 =
+            fold_ordered_adapters(&w, &[lora.clone(), op1.clone(), dora.clone()]).unwrap();
+        let mixed_2 = fold_ordered_adapters(&w, &[dora, op1, lora]).unwrap();
+        mlx_rs::transforms::eval([&mixed_1, &mixed_2]).unwrap();
+        let mixed_diff = mixed_1
+            .as_slice::<f32>()
+            .iter()
+            .zip(mixed_2.as_slice::<f32>().iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(mixed_diff > 1e-2);
+    }
+
+    #[test]
+    fn dora_rejects_non_positive_or_non_finite_eps_and_is_exact_noop_at_zero_scale() {
+        let w = Array::from_slice(&[1.5f32, -2.5, 0.75, 4.0], &[2, 2]);
+        let down = Array::from_slice(&[0.5f32, -0.25], &[1, 2]);
+        let up = Array::from_slice(&[0.5f32, 0.75], &[2, 1]);
+        // Deliberately pick magnitude != ||W||_row so mutating at scale==0.0 would be immediately caught.
+        let mag = Array::from_slice(&[10.0f32, 20.0], &[2]);
+
+        for bad_eps in [0.0f32, -1e-6, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                apply_dora_fold(&w, &down, &up, &mag, 1.0, 1.0, bad_eps).is_err(),
+                "apply_dora_fold must reject eps={bad_eps}"
+            );
+        }
+
+        let noop = fold_ordered_adapters(
+            &w,
+            &[OrderedFoldOp::Dora {
+                down,
+                up,
+                magnitude: mag,
+                alpha: 2.0,
+                scale: 0.0,
+                eps: DEFAULT_DORA_EPS,
+            }],
+        )
+        .unwrap();
+        mlx_rs::transforms::eval([&noop]).unwrap();
+        assert_eq!(
+            noop.as_slice::<f32>(),
+            w.as_slice::<f32>(),
+            "OrderedFoldOp::Dora at scale == 0.0 must be an exact no-op"
+        );
+    }
+
+    #[test]
+    fn dora_request_strength_scales_complete_update_including_magnitude_only() {
+        // Magnitude-only DoRA: W = [[1.0]], up @ down = 0, magnitude = [2.0].
+        // W_dora = 2.0 * 1.0 / (1.0 + eps) ≈ 2.0.
+        // Complete update interpolated by request strength: W + strength * (W_dora - W).
+        let w = Array::from_slice(&[1.0f32], &[1, 1]);
+        let down = Array::from_slice(&[0.0f32], &[1, 1]);
+        let up = Array::from_slice(&[0.0f32], &[1, 1]);
+        let mag = Array::from_slice(&[2.0f32], &[1]);
+        let eps = 1e-6f32;
+        let w_dora = 2.0f32 / (1.0 + eps);
+
+        for (strength, expected) in [
+            (0.0f32, 1.0f32),
+            (0.001f32, 1.0 + 0.001 * (w_dora - 1.0)),
+            (0.5f32, 1.0 + 0.5 * (w_dora - 1.0)),
+            (1.0f32, w_dora),
+        ] {
+            let direct = apply_dora_fold(&w, &down, &up, &mag, 1.0, strength, eps).unwrap();
+            mlx_rs::transforms::eval([&direct]).unwrap();
+            let direct_val = direct.as_slice::<f32>()[0];
+            assert!(
+                (direct_val - expected).abs() < 1e-5,
+                "direct apply_dora_fold strength={strength}: got {direct_val}, expected {expected}"
+            );
+            let ordered = fold_ordered_adapters(
+                &w,
+                &[OrderedFoldOp::Dora {
+                    down: down.clone(),
+                    up: up.clone(),
+                    magnitude: mag.clone(),
+                    alpha: 1.0,
+                    scale: strength,
+                    eps,
+                }],
+            )
+            .unwrap();
+            mlx_rs::transforms::eval([&ordered]).unwrap();
+            let ordered_val = ordered.as_slice::<f32>()[0];
+            assert!(
+                (ordered_val - expected).abs() < 1e-5,
+                "OrderedFoldOp::Dora strength={strength}: got {ordered_val}, expected {expected}"
+            );
+        }
+
+        // Non-trivial intrinsic_scale (alpha/rank = 2.0) with fractional request strength = 0.5.
+        let w2 = Array::from_slice(&[1.0f32, 2.0, 3.0, 4.0], &[2, 2]);
+        let down2 = Array::from_slice(&[0.5f32, -0.25], &[1, 2]);
+        let up2 = Array::from_slice(&[0.4f32, 0.8], &[2, 1]);
+        let mag2 = Array::from_slice(&[3.0f32, 5.0], &[2]);
+        let full = apply_dora_fold(&w2, &down2, &up2, &mag2, 2.0, 1.0, eps).unwrap();
+        let half = fold_ordered_adapters(
+            &w2,
+            &[OrderedFoldOp::Dora {
+                down: down2,
+                up: up2,
+                magnitude: mag2,
+                alpha: 2.0,
+                scale: 0.5,
+                eps,
+            }],
+        )
+        .unwrap();
+        mlx_rs::transforms::eval([&full, &half]).unwrap();
+        let full_s = full.as_slice::<f32>();
+        let half_s = half.as_slice::<f32>();
+        let base = [1.0f32, 2.0, 3.0, 4.0];
+        for i in 0..4 {
+            let expected = base[i] + 0.5 * (full_s[i] - base[i]);
+            assert!(
+                (half_s[i] - expected).abs() < 1e-4,
+                "half-strength DoRA with alpha/rank=2.0 at [{i}]: got {}, expected {expected}",
+                half_s[i]
+            );
+        }
+    }
+
+    #[test]
+    fn bora_low_rank_rejects_oversized_block_before_allocating() {
+        let w = Array::ones::<f32>(&[2, 2]).unwrap();
+        let a_huge = Array::zeros::<f32>(&[1, 65_536]).unwrap();
+        let b_huge = Array::zeros::<f32>(&[65_536, 1]).unwrap();
+        let err = apply_bora_low_rank_fold(&w, &a_huge, &b_huge, 1.0)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("out_features (2)") && err.contains("65536"),
+            "mismatched oversized BoRA factors must be refused before allocation, got: {err}"
+        );
     }
 }

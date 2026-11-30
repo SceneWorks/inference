@@ -42,6 +42,7 @@ mod rope;
 mod text;
 mod transformer;
 mod vae;
+pub mod weight_plan;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -565,7 +566,13 @@ pub(crate) fn route_for(variant: ChromaVariant) -> gen_core::RouteRecord {
             },
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::ForwardResidual,
-            ),
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "chroma-candle",
+                "transformer",
+                gen_core::adapter_routing::families::chroma_alias_table(),
+                true,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(
@@ -594,6 +601,10 @@ pub(crate) fn route_for(variant: ChromaVariant) -> gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::chroma_weight_plan(&format!(
+                    "{}_candle",
+                    variant.id()
+                ))),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {

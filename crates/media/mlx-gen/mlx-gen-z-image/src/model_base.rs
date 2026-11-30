@@ -22,7 +22,10 @@
 //! multi-component tree the Turbo loader consumes); the coordinator points the catalog entry + re-pin
 //! at that snapshot (a follow-up). Turbo and the control variant are untouched.
 
+use std::sync::{Arc, Mutex};
+
 use mlx_gen::gen_core;
+use mlx_gen::gen_core::weight_plan::WeightPlanReceipt;
 use mlx_gen::tokenizer::TextTokenizer;
 use mlx_gen::{
     GenerationOutput, GenerationRequest, Generator, LatentDecoder, LoadSpec, ModelDescriptor,
@@ -116,6 +119,19 @@ pub struct ZImage {
     /// Shared request-scoped residency. The first warm request populates the pair; staged requests
     /// evict it before loading either phase.
     residency: Residency<TextEncoder, ZImageHeavyOwned>,
+    /// Retained deterministic [`WeightPlanReceipt`]s emitted by every component load through the
+    /// 10-stage weight lifecycle (`SW-6992`, `WGT-1`, `WGT-2`).
+    weight_plan_receipts: Arc<Mutex<Vec<WeightPlanReceipt>>>,
+}
+
+impl ZImage {
+    /// Return all typed [`WeightPlanReceipt`]s emitted while loading components for this generator.
+    pub fn weight_plan_receipts(&self) -> Vec<WeightPlanReceipt> {
+        self.weight_plan_receipts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 /// Construct a [`ZImage`] from a [`LoadSpec`].
@@ -130,7 +146,7 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
     // loaders, whole-model quant order, adapter path, PiD overlay) and shares the request-scoped
     // residency builder. Only the per-id error text (precision override / single-file rejection)
     // differs.
-    let (tokenizer, residency) = crate::model::load_residency(
+    let (tokenizer, residency, weight_plan_receipts) = crate::model::load_residency_with_receipts(
         spec,
         MODEL_ID,
         "z_image: only dense bf16 is wired in the Rust port; the text encoder already runs f32 \
@@ -147,6 +163,7 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
         descriptor: descriptor(),
         tokenizer,
         residency,
+        weight_plan_receipts,
     }))
 }
 

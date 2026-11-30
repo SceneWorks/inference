@@ -177,7 +177,13 @@ pub(crate) fn route_image() -> gen_core::RouteRecord {
             upsamplers: gen_core::UpsamplerSurface::default(),
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::ForwardResidual,
-            ),
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "minimax-h3-image-candle",
+                "transformer",
+                gen_core::adapter_routing::families::minimax_h3_alias_table(),
+                true,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(
@@ -207,6 +213,7 @@ pub(crate) fn route_image() -> gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::minimax_h3_image_weight_plan()),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {
@@ -553,7 +560,27 @@ impl MiniMaxH3Image {
     /// Map the validated DiT partition onto `device` with its block stack at `dtype` — the one
     /// image DiT load site, shared by the render and the trainer (SW-7098).
     pub(crate) fn load_dit(&self, device: &Device, dtype: DType) -> Result<MiniMaxH3Dit> {
-        MiniMaxH3Dit::load_from_dir(&self.dit_dir, device, dtype)
+        let plan = crate::weight_plan::transformer_load_plan();
+        let source = WeightsSource::Dir(self.dit_dir.clone());
+        let cancel = gen_core::CancelFlag::default();
+        let mut hooks = gen_core::weight_plan::NoopLifecycleHooks;
+        let (dit, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &plan,
+            "transformer",
+            &source,
+            self.spec.quantize,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| MiniMaxH3Dit::load_from_dir(&self.dit_dir, device, dtype),
+            |_compiled, dit| Ok(dit),
+            |_compiled, dit| Ok(dit),
+            |_compiled, dit| Ok(dit),
+            |_compiled, dit| Ok(dit),
+            |_compiled, dit| Ok(dit),
+            |dit, receipt| Ok((dit, receipt)),
+        )?;
+        Ok(dit)
     }
 
     /// The DiT partition directory this load validated.

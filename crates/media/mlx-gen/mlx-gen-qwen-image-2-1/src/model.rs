@@ -293,7 +293,13 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
             upsamplers: gen_core::UpsamplerSurface::default(),
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::ForwardResidual,
-            ),
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "qwen-image-2-1-mlx",
+                "transformer",
+                gen_core::adapter_routing::families::qwen_image_2_1_alias_table(),
+                true,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(
@@ -323,6 +329,7 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::qwen_image_2_1_weight_plan(MODEL_ID)),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {
@@ -379,6 +386,9 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
 pub(crate) fn route_turbo() -> gen_core::RouteRecord {
     let mut route = route_base();
     route.route_id = TURBO_MODEL_ID;
+    route.structure.weight_plan.plan = Some(crate::weight_plan::qwen_image_2_1_weight_plan(
+        TURBO_MODEL_ID,
+    ));
     route.structure.denoiser = gen_core::ModelBinding::family_model(
         gen_core::FamilyModelSpec::new("qwen_image_2_1_dit")
             .with_low_res_start()

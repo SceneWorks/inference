@@ -40,6 +40,7 @@ pub mod scheduler;
 pub mod transformer;
 pub mod unet;
 pub mod vae;
+pub mod weight_plan;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -209,9 +210,27 @@ fn component_vb(
     device: &Device,
 ) -> CResult<VarBuilder<'static>> {
     let path = component_file(root, sub, stem, dtype)?;
-    // Shared audited unsafe-mmap surface (sc-8999 / F-019). The `{stem}.fp16`/`.safetensors`
-    // resolution is a genuine per-site variation, so only the mmap is shared.
-    candle_gen::mmap_var_builder(&[path], dtype, device)
+    let plan = crate::weight_plan::component_load_plan(sub);
+    let source = WeightsSource::File(path.clone());
+    let cancel = gen_core::CancelFlag::default();
+    let mut hooks = gen_core::weight_plan::NoopLifecycleHooks;
+    let (vb, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+        &plan,
+        sub,
+        &source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| candle_gen::mmap_var_builder(&[path], dtype, device),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |_compiled, vb| Ok(vb),
+        |vb, receipt| Ok((vb, receipt)),
+    )?;
+    Ok(vb)
 }
 
 /// The provider-owned per-component on-disk footprint (sc-12397, epic 1788) — the size of the exact
@@ -315,6 +334,7 @@ pub(crate) fn route() -> gen_core::RouteRecord {
             },
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
+                plan: Some(crate::weight_plan::svd_weight_plan()),
                 ..Default::default()
             },
             ..Default::default()

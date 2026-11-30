@@ -113,7 +113,13 @@ pub(crate) fn route_qwen_image() -> gen_core::RouteRecord {
             },
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::ForwardResidual,
-            ),
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "qwen-image-mlx",
+                "transformer",
+                gen_core::adapter_routing::families::qwen_image_alias_table(),
+                true,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(
@@ -143,6 +149,7 @@ pub(crate) fn route_qwen_image() -> gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::qwen_image_weight_plan()),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {

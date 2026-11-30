@@ -58,6 +58,7 @@ pub mod pipeline;
 pub mod pos_embed;
 pub mod preview;
 pub mod quant;
+pub mod weight_plan;
 // SC-20686 campaign observer (sc-27288): the real recorder only under the `campaign-observer`
 // feature (and in this crate's unit tests); production builds get the inert hook stub.
 #[cfg(any(test, feature = "campaign-observer"))]
@@ -443,7 +444,31 @@ impl Pipeline {
         if sub == "text_encoder" {
             return self.text_encoder_source.load_vb(self.dtype, device);
         }
-        candle_gen::component_vb(&self.root, sub, self.dtype, device, "flux2")
+        let dir = self.root.join(sub);
+        if !dir.is_dir() {
+            return candle_gen::component_vb(&self.root, sub, self.dtype, device, "flux2");
+        }
+        let plan = crate::weight_plan::component_load_plan(self.variant, sub);
+        let source = WeightsSource::Dir(dir);
+        let cancel = gen_core::CancelFlag::default();
+        let mut hooks = gen_core::weight_plan::NoopLifecycleHooks;
+        let (vb, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &plan,
+            sub,
+            &source,
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+            |_compiled| candle_gen::component_vb(&self.root, sub, self.dtype, device, "flux2"),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |_compiled, vb| Ok(vb),
+            |vb, receipt| Ok((vb, receipt)),
+        )?;
+        Ok(vb)
     }
 
     /// Whether the snapshot component `sub/` is a **pre-quantized MLX-packed tier** — its `config.json`
@@ -515,9 +540,13 @@ impl Pipeline {
             |cfg, vb| Ok(Flux2PromptEncoder::new(cfg, vb)?),
             |cfg, vb| Ok(Flux2Transformer::new(cfg, vb)?),
         )?;
-        candle_gen::quant::install_dotted_adapters(
+        let surface = route_base(self.variant).structure.adapters;
+        let (_plan, _report) = candle_gen::quant::install_dotted_adapters_with_policy(
+            &surface,
+            self.variant.id(),
             "flux2",
             &self.adapters,
+            false,
             &self.device,
             |visitor| dit.visit_adaptable_mut(visitor),
         )?;
@@ -561,9 +590,13 @@ impl Pipeline {
                 |m, q, d| Ok(m.quantize(q, d)?),
             ),
         }?;
-        candle_gen::quant::install_dotted_adapters(
+        let surface = route_base(self.variant).structure.adapters;
+        let (_plan, _report) = candle_gen::quant::install_dotted_adapters_with_policy(
+            &surface,
+            self.variant.id(),
             "flux2",
             &self.adapters,
+            false,
             &self.device,
             |visitor| dit.visit_adaptable_mut(visitor),
         )?;
@@ -749,54 +782,83 @@ impl Pipeline {
     /// Both BFL dialects use the same plan, device policy, projection constructors and receipt.
     fn load_planned_dit(&self, dit_file: &PinnedWeightsFile) -> CResult<Flux2Transformer> {
         let (dit, facts) = dit_file.read_unchanged(|path| -> CResult<_> {
-            let mapping = if self.variant.is_dev() {
-                #[cfg(test)]
-                run_comfyui_dit_load_test_hook(&candle_gen::mmap_safetensors(path)?)?;
-                single_file::Flux2BflToDiffusersMapping::for_dev(&self.cfg)
-            } else {
-                single_file::Flux2BflToDiffusersMapping::new(&self.cfg)
-            };
-            let residency = single_file::klein_import_residency(&self.device);
-            let plan =
-                candle_gen::logical_weights::plan_logical_weights(path, &mapping, &residency)?;
-            let fold = self.quant.filter(|_| !plan.has_encoded_weights());
-            let device = if fold.is_some() {
-                &Device::Cpu
-            } else {
-                &self.device
-            };
-            let ctx = if plan.tensors.iter().any(|row| {
-                row.codec_id == gen_core::checkpoint_codec::NVFP4_CODEC.codec_id
-                    && row.residency.mode == gen_core::checkpoint_codec::ResidencyMode::Packed
-            }) {
-                candle_gen::quant::Nvfp4Context::new(device)?
-            } else {
-                candle_gen::quant::Nvfp4Context::none()
-            };
-            let reader = candle_gen::logical_weights::LogicalWeightReader::open_with_capability(
-                path,
-                plan,
-                device,
-                residency.native_execution_capability(),
+            let wp = crate::weight_plan::single_file_dit_load_plan(self.variant);
+            let source = WeightsSource::File(path.to_path_buf());
+            let cancel = gen_core::CancelFlag::default();
+            let mut hooks = gen_core::weight_plan::NoopLifecycleHooks;
+            let (out, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+                &wp,
+                "transformer",
+                &source,
+                None,
+                None,
+                &cancel,
+                &mut hooks,
+                |_compiled| {
+                    let mapping = if self.variant.is_dev() {
+                        #[cfg(test)]
+                        run_comfyui_dit_load_test_hook(&candle_gen::mmap_safetensors(path)?)?;
+                        single_file::Flux2BflToDiffusersMapping::for_dev(&self.cfg)
+                    } else {
+                        single_file::Flux2BflToDiffusersMapping::new(&self.cfg)
+                    };
+                    let residency = single_file::klein_import_residency(&self.device);
+                    let plan = candle_gen::logical_weights::plan_logical_weights(
+                        path, &mapping, &residency,
+                    )?;
+                    let fold = self.quant.filter(|_| !plan.has_encoded_weights());
+                    let device = if fold.is_some() {
+                        Device::Cpu
+                    } else {
+                        self.device.clone()
+                    };
+                    let ctx = if plan.tensors.iter().any(|row| {
+                        row.codec_id == gen_core::checkpoint_codec::NVFP4_CODEC.codec_id
+                            && row.residency.mode
+                                == gen_core::checkpoint_codec::ResidencyMode::Packed
+                    }) {
+                        candle_gen::quant::Nvfp4Context::new(&device)?
+                    } else {
+                        candle_gen::quant::Nvfp4Context::none()
+                    };
+                    let reader =
+                        candle_gen::logical_weights::LogicalWeightReader::open_with_capability(
+                            path,
+                            plan,
+                            &device,
+                            residency.native_execution_capability(),
+                        )?;
+                    let src = single_file::PlannedDitWeights::new(
+                        reader,
+                        device,
+                        self.dtype,
+                        ctx,
+                        crate::nvfp4_roles::KleinRoleTable::new(&self.cfg),
+                    );
+                    Ok((src, fold))
+                },
+                |_compiled, state| Ok(state),
+                |_compiled, (src, fold)| {
+                    let mut dit = Flux2Transformer::new_planned(&self.cfg, &src)?;
+                    if let Some(quant) = fold {
+                        dit.quantize(quant, &self.device)?;
+                    }
+                    Ok((dit, src))
+                },
+                |_compiled, (dit, src)| {
+                    candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                        &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+                    )?;
+                    let facts = src
+                        .checkpoint_weight_facts()?
+                        .with_verified_source(dit_file)?;
+                    Ok((dit, facts))
+                },
+                |_compiled, out| Ok(out),
+                |_compiled, out| Ok(out),
+                |out, receipt| Ok((out, receipt)),
             )?;
-            let src = single_file::PlannedDitWeights::new(
-                reader,
-                device.clone(),
-                self.dtype,
-                ctx,
-                crate::nvfp4_roles::KleinRoleTable::new(&self.cfg),
-            );
-            let mut dit = Flux2Transformer::new_planned(&self.cfg, &src)?;
-            if let Some(quant) = fold {
-                dit.quantize(quant, &self.device)?;
-            }
-            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
-            )?;
-            let facts = src
-                .checkpoint_weight_facts()?
-                .with_verified_source(dit_file)?;
-            Ok((dit, facts))
+            Ok(out)
         })?;
         #[cfg(feature = "model-inference-proof")]
         gen_core::model_input_proof::record_inputs(
@@ -2088,7 +2150,13 @@ pub(crate) fn route_base(variant: Flux2Variant) -> gen_core::RouteRecord {
             },
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::ForwardResidual,
-            ),
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "flux2-candle",
+                "transformer",
+                gen_core::adapter_routing::families::flux2_canonical_alias_table(),
+                true,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(
@@ -2118,6 +2186,7 @@ pub(crate) fn route_base(variant: Flux2Variant) -> gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::flux2_weight_plan(variant)),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {

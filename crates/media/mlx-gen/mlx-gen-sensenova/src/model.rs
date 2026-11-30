@@ -157,6 +157,7 @@ fn route_for(id: &'static str) -> gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::sensenova_weight_plan(id)),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {

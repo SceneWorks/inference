@@ -82,3 +82,44 @@ greedy settings and one-token budget. Their `SENSENOVA_LOOP_MEMORY_ENDPOINT`
 receipts contain the expanded prompt count, sampled ID, generated count,
 synchronized device-wide usage, and CUDA primary-context pool used/reserved
 high watermarks reset separately before loading and before the request.
+
+## Optional MTP companion
+
+`LoadSpec::mtp_head_source` accepts the official SenseNova snapshot at the same
+pinned revision. The head loader and admission read only `mtp.safetensors`
+(486,582,880 bytes, SHA-256
+`3b84d5143ad5c97cbeffb4ffe9d2db9f620e3cbbfa334f987a04a3cb902d08a6`),
+never the neighboring target shards. Target-only loading and prepared Q4/Q8
+artifacts keep the existing schema and payload unchanged. The BF16 companion
+shares the loaded target's embedding and output head for every target tier.
+
+Both native backends validate model family, geometry and the complete predictor
+tensor set through the existing companion-head contract. The predictor uses
+Qwen's offset RMSNorm weights and the target's YaRN/M-RoPE, with final-normalized
+target hidden states as in the upstream training implementation. Drafts pass
+through the shared linear verifier and per-visit cache rollback. Tree verification
+remains unsupported for Loop. Missing, incompatible or unadmitted heads fall back
+to the target with the existing load report; `auto` can demote a slow proposer.
+
+The explicit `sensenova_mtp_correctness_and_benchmark` proof compares identical
+greedy text and image requests with MTP off and at depths 1, 3 and 5, checks JSON
+and cancellation reentry, and prints `SENSENOVA_MTP_BENCH` rows from three warmed,
+alternating on/off pairs at depth 3. It requires accepted and rejected proposals.
+Text and JSON tokens must match exactly. Image streams must reproduce within each
+fixed decode route; a differing stream is accepted only when both cached and fresh
+teacher-forced target logits put both first differing choices within the shared
+engine's documented 0.25-logit BF16 bound, and their centered cache drift stays
+within that bound. Every emitted token of each differing image stream is also
+teacher-forced under its own history and must stay within the same target-argmax
+bound. The proof logs these comparisons instead of assuming every
+batched greedy stream is bit-identical to single-token decoding.
+The registry selects an optimized `release` build and binds the target tier and
+official head to immutable Hub snapshots;
+the workflow records the exact source SHA, actual compute device, native timings,
+acceptance, target forwards and CUDA graph/fallback reports. Timing rows are
+measurements, not a required speedup threshold.
+
+The shared CUDA proof supervisor reports non-isolated device admission. Paired
+throughput rows are diagnostics on that recorded shared device, with no claim of
+an isolated card or a guaranteed production speedup. Preserve the claim receipt,
+source revision and native build profile with any timing comparison.

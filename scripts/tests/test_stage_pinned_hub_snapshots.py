@@ -170,6 +170,59 @@ class Staging(unittest.TestCase):
         return staging.stage({"PLAIN": self.PIN}, hub, manifest=self.manifest, fetch=self.fetcher(calls),
                              verify=self.verify, free_bytes=lambda path: free)
 
+    def test_aliased_snapshot_slots_verify_and_charge_missing_bytes_once(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            hub = Path(temporary)
+            calls, verified = [], []
+            def verify(*args):
+                verified.append(args)
+                return self.verify(*args)
+            pins = {"HEAD": dict(self.PIN), "TARGET": dict(self.PIN)}
+            needed = sum(len(data) for name, data in self.FILES.items() if name.startswith('q8/'))
+            receipt = staging.stage(pins, hub, manifest=self.manifest, fetch=self.fetcher(calls),
+                                    verify=verify, free_bytes=lambda _: staging.DISK_RESERVE_BYTES + needed)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(len(verified), 1)
+            self.assertEqual(receipt['HEAD']['files'], receipt['TARGET']['files'])
+            self.assertEqual(receipt['TARGET']['fetched'], [])
+            # This is an invocation-local optimization, never a persistent verification cache.
+            staging.stage(pins, hub, manifest=self.manifest, fetch=self.fetcher(calls),
+                          verify=verify, free_bytes=lambda _: staging.DISK_RESERVE_BYTES)
+            self.assertEqual(len(verified), 2)
+
+    def test_changed_member_between_aliases_is_reauthenticated_and_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            hub = Path(temporary)
+            version = staging.snapshot_versions
+            probes = []
+            def change_between_slots(snapshot, files):
+                probes.append(None)
+                if len(probes) == 3:
+                    path = snapshot / 'q8/model.safetensors'
+                    stamp = path.stat()
+                    path.write_bytes(b'corrupt')  # same length, different content
+                    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000_000))
+                return version(snapshot, files)
+            pins = {"HEAD": dict(self.PIN), "TARGET": dict(self.PIN)}
+            with patch.object(staging, 'snapshot_versions', side_effect=change_between_slots):
+                with self.assertRaisesRegex(ValueError, 'content mismatch'):
+                    staging.stage(pins, hub, manifest=self.manifest, fetch=self.fetcher([]),
+                                  verify=self.verify, free_bytes=lambda _: 10**15)
+
+    def test_changed_member_during_verification_is_not_cached(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            hub = Path(temporary)
+            def verify(*args):
+                result = self.verify(*args)
+                path = args[2] / 'q8/model.safetensors'
+                stamp = path.stat()
+                path.write_bytes(b'corrupt')
+                os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000_000))
+                return result
+            with self.assertRaisesRegex(ValueError, 'changed during content verification'):
+                staging.stage({"HEAD": self.PIN}, hub, manifest=self.manifest, fetch=self.fetcher([]),
+                              verify=verify, free_bytes=lambda _: 10**15)
+
     def stage_downloads(self, hub, bodies, *, manifest=None):
         def open_response(request, **_kwargs):
             data = bodies[request.full_url.split(f"/resolve/{REV}/", 1)[1]]
@@ -516,12 +569,15 @@ class Staging(unittest.TestCase):
                 raise OSError(code, os.strerror(code))
             return flock
         with tempfile.TemporaryDirectory() as temporary, open(Path(temporary) / "x.lock", "a+b") as handle:
-            for code in (errno.EWOULDBLOCK, errno.EAGAIN):
-                with self.subTest(posix_busy=code), patch("fcntl.flock", side_effect=failing(code)):
+            for code in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+                fake = SimpleNamespace(LOCK_EX=2, LOCK_NB=4, flock=failing(code))
+                with self.subTest(posix_busy=code), patch.dict(sys.modules, {"fcntl": fake}), \
+                        patch.object(staging, "os", SimpleNamespace(name="posix")):
                     self.assertFalse(staging._try_lock(handle))
             for code in (errno.ENOLCK, errno.ENOTSUP, errno.EBADF, errno.EINVAL):
-                with self.subTest(posix_error=code), patch("fcntl.flock", side_effect=failing(code)), \
-                        self.assertRaises(OSError):
+                fake = SimpleNamespace(LOCK_EX=2, LOCK_NB=4, flock=failing(code))
+                with self.subTest(posix_error=code), patch.dict(sys.modules, {"fcntl": fake}), \
+                        patch.object(staging, "os", SimpleNamespace(name="posix")), self.assertRaises(OSError):
                     staging._try_lock(handle)
             for code, busy in ((errno.EACCES, True), (errno.EDEADLK, True), (errno.ENOLCK, False),
                                (errno.EBADF, False)):
@@ -534,6 +590,18 @@ class Staging(unittest.TestCase):
                         with self.assertRaises(OSError):
                             staging._try_lock(handle)
 
+    def test_open_permission_denial_is_not_retried_as_lock_contention(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "denied.lock"
+            opener = unittest.mock.Mock(side_effect=PermissionError(errno.EACCES, "denied", str(path)))
+            attempt = unittest.mock.Mock()
+            sleep = unittest.mock.Mock()
+            with self.assertRaises(PermissionError):
+                with staging.exclusive_file_lock(path, open_persistent=opener, try_lock=attempt, sleep=sleep):
+                    self.fail("a denied open must not acquire a lock")
+            attempt.assert_not_called()
+            sleep.assert_not_called()
+
     def test_a_long_wait_on_the_staging_lock_is_logged_periodically(self):
         clock = {"now": 0.0}
         attempts = iter([False] * 7 + [True])
@@ -542,7 +610,8 @@ class Staging(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary, \
                 patch.object(staging, "_try_lock", side_effect=lambda _handle: next(attempts)), \
                 patch.object(staging.time, "monotonic", side_effect=lambda: clock["now"]), \
-                patch.object(staging.time, "sleep", side_effect=sleep), patch("builtins.print") as printed:
+                patch.object(staging.time, "sleep", side_effect=sleep), \
+                patch("scripts.ci.file_lock.unlock_handle"), patch("builtins.print") as printed:
             with staging.staging_lock(Path(temporary), self.PIN["repository"], REV, "q8/model.safetensors"):
                 pass
         lines = [call.args[0] for call in printed.call_args_list]

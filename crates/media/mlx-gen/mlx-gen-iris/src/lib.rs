@@ -54,6 +54,7 @@ pub mod stream;
 pub mod text_encoder;
 #[cfg(feature = "training")]
 pub mod train;
+pub mod weight_plan;
 
 #[cfg(all(test, target_os = "macos"))]
 mod anchor_tests;

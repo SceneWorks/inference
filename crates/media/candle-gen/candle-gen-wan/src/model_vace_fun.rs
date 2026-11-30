@@ -30,7 +30,7 @@ use crate::vace::{
 };
 use crate::vace_fun_tier::VaceFunTierPaths;
 use crate::vae16::WanVae16;
-use crate::wan14b::staged_expert_swap;
+use crate::wan14b::staged_expert_swap_cancelable;
 
 pub const MODEL_ID_VACE_FUN: &str = "wan2_2_vace_fun_14b";
 pub type ProviderVae = WanVae16;
@@ -163,13 +163,27 @@ impl Pipeline {
         )
     }
 
-    fn load_shared(&self) -> CResult<SharedComponents> {
+    fn load_shared(
+        &self,
+        cancel: &candle_gen::gen_core::runtime::CancelFlag,
+    ) -> CResult<SharedComponents> {
+        let device = self.device.clone();
+        let guard = candle_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(move || {
+            let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(device),
+            );
+        });
+        cancel.check_or(|| CandleError::Canceled)?;
         let te = Umt5Encoder::new(
             &self.text_cfg,
             self.component_vb("text_encoder", ENC_DTYPE)?,
         )?;
+        cancel.check_or(|| CandleError::Canceled)?;
         let vae = WanVae16::new_with_encoder(&self.vae_cfg, self.component_vb("vae", VAE_DTYPE)?)?;
+        cancel.check_or(|| CandleError::Canceled)?;
         let tok = self.build_tokenizer()?;
+        cancel.check_or(|| CandleError::Canceled)?;
+        guard.commit();
         Ok(SharedComponents {
             te: Arc::new(te),
             vae: Arc::new(vae),
@@ -177,20 +191,50 @@ impl Pipeline {
         })
     }
 
-    fn load_decode_vae(&self) -> CResult<WanVae16> {
-        Ok(WanVae16::new(
-            &self.vae_cfg,
-            self.component_vb("vae", VAE_DTYPE)?,
-        )?)
+    fn load_decode_vae(
+        &self,
+        cancel: &candle_gen::gen_core::runtime::CancelFlag,
+    ) -> CResult<WanVae16> {
+        cancel.check_or(|| CandleError::Canceled)?;
+        let vae = WanVae16::new(&self.vae_cfg, self.component_vb("vae", VAE_DTYPE)?)?;
+        cancel.check_or(|| CandleError::Canceled)?;
+        Ok(vae)
     }
 
-    fn build_expert(&self, expert: MoeExpert) -> CResult<WanVaceTransformer> {
+    fn build_expert(
+        &self,
+        expert: MoeExpert,
+        cancel: &candle_gen::gen_core::runtime::CancelFlag,
+    ) -> CResult<WanVaceTransformer> {
+        let device = self.device.clone();
+        let guard = candle_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(move || {
+            let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(device),
+            );
+        });
+        cancel.check_or(|| CandleError::Canceled)?;
         let sub = match expert {
             MoeExpert::High => "transformer",
             MoeExpert::Low => "transformer_2",
         };
+        let (source, selected_tier) = match &self.tier {
+            Some(tier) => (tier.expert_source(sub)?, Some(tier.bits())),
+            None => (WeightsSource::Dir(self.root.join(sub)), None),
+        };
+        let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
+        crate::weight_plan::compile_component_weight_plan(
+            &crate::weight_plan::wan_vace_fun_expert_load_plan(sub, self.vace_cfg.base.num_layers),
+            sub,
+            &source,
+            selected_tier,
+            None,
+            cancel,
+            &mut hooks,
+        )?;
+        cancel.check_or(|| CandleError::Canceled)?;
         let adapters = selected_adapters(&self.adapters, expert);
         let vb = self.component_vb(sub, DIT_DTYPE)?;
+        cancel.check_or(|| CandleError::Canceled)?;
         // A stored GGML block tier (SW-7285) is packed exactly like the affine triple.
         let packed = vb.contains_tensor("blocks.0.attn1.to_q.scales")
             || candle_gen::quant::stored_ggml::stored_ggml_vb(&vb, "blocks.0.attn1.to_q")?
@@ -202,18 +246,38 @@ impl Pipeline {
             )));
         }
         if adapters.is_empty() {
-            return Ok(WanVaceTransformer::new(&self.vace_cfg, vb)?);
+            let dit = WanVaceTransformer::new(&self.vace_cfg, vb)?;
+            cancel.check_or(|| CandleError::Canceled)?;
+            guard.commit();
+            return Ok(dit);
         }
         let files = candle_gen::sorted_safetensors(&self.root.join(sub), MODEL_ID_VACE_FUN)?;
+        cancel.check_or(|| CandleError::Canceled)?;
         let vb = crate::adapters::fold_checkpoint(vb, &files, &adapters)?;
-        Ok(WanVaceTransformer::new(&self.vace_cfg, vb)?)
+        cancel.check_or(|| CandleError::Canceled)?;
+        let dit = WanVaceTransformer::new(&self.vace_cfg, vb)?;
+        cancel.check_or(|| CandleError::Canceled)?;
+        guard.commit();
+        Ok(dit)
     }
 
-    fn load_experts(&self) -> CResult<ExpertComponents> {
-        Ok(ExpertComponents {
-            high: Arc::new(self.build_expert(MoeExpert::High)?),
-            low: Arc::new(self.build_expert(MoeExpert::Low)?),
-        })
+    fn load_experts(
+        &self,
+        cancel: &candle_gen::gen_core::runtime::CancelFlag,
+    ) -> CResult<ExpertComponents> {
+        let device = self.device.clone();
+        let guard = candle_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(move || {
+            let _ = candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                &candle_gen::exec_policy::CandleExecPolicy::new(device),
+            );
+        });
+        cancel.check_or(|| CandleError::Canceled)?;
+        let high = Arc::new(self.build_expert(MoeExpert::High, cancel)?);
+        cancel.check_or(|| CandleError::Canceled)?;
+        let low = Arc::new(self.build_expert(MoeExpert::Low, cancel)?);
+        cancel.check_or(|| CandleError::Canceled)?;
+        guard.commit();
+        Ok(ExpertComponents { high, low })
     }
 
     fn encode_text(&self, shared: &SharedComponents, prompt: &str) -> CResult<Tensor> {
@@ -443,13 +507,23 @@ pub struct WanVaceFunGenerator {
 }
 
 impl WanVaceFunGenerator {
-    fn shared(&self, pipeline: &Pipeline) -> gen_core::Result<SharedComponents> {
-        Ok(candle_gen::cached(&self.shared, || pipeline.load_shared())?)
+    fn shared(
+        &self,
+        pipeline: &Pipeline,
+        cancel: &candle_gen::gen_core::runtime::CancelFlag,
+    ) -> gen_core::Result<SharedComponents> {
+        Ok(candle_gen::cached(&self.shared, || {
+            pipeline.load_shared(cancel)
+        })?)
     }
 
-    fn experts(&self, pipeline: &Pipeline) -> gen_core::Result<ExpertComponents> {
+    fn experts(
+        &self,
+        pipeline: &Pipeline,
+        cancel: &candle_gen::gen_core::runtime::CancelFlag,
+    ) -> gen_core::Result<ExpertComponents> {
         Ok(candle_gen::cached(&self.experts, || {
-            pipeline.load_experts()
+            pipeline.load_experts(cancel)
         })?)
     }
 
@@ -641,12 +715,12 @@ impl Generator for WanVaceFunGenerator {
         // control preparation and drop before either expert loads. Resident keeps the shared cache.
         let (mut prepared, resident_shared) = match effective_offload {
             OffloadPolicy::Resident => {
-                let shared = self.shared(&pipeline)?;
+                let shared = self.shared(&pipeline, &req.cancel)?;
                 let prepared = pipeline.prepare(req, &shared, on_progress)?;
                 (prepared, Some(shared))
             }
             OffloadPolicy::Sequential => {
-                let shared = pipeline.load_shared()?;
+                let shared = pipeline.load_shared(&req.cancel)?;
                 let prepared = pipeline.prepare(req, &shared, on_progress)?;
                 candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
                     &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
@@ -659,7 +733,7 @@ impl Generator for WanVaceFunGenerator {
         let mut driver_state = candle_gen::driver::DriverRunState::new();
         match effective_offload {
             OffloadPolicy::Resident => {
-                let experts = self.experts(&pipeline)?;
+                let experts = self.experts(&pipeline, &req.cancel)?;
                 let steps = prepared.steps;
                 let guidance_high = prepared.guidance_high;
                 let guidance_low = prepared.guidance_low;
@@ -696,13 +770,15 @@ impl Generator for WanVaceFunGenerator {
                     driver_state,
                     on_progress: &mut *on_progress,
                 };
-                staged_expert_swap(
+                staged_expert_swap_cancelable(
                     crossing,
                     steps,
+                    &req.cancel,
                     &mut state,
                     |state| {
+                        req.cancel.check_or(|| CandleError::Canceled)?;
                         (state.on_progress)(Progress::Loading(LoadPhase::Renderer));
-                        pipeline.build_expert(MoeExpert::High)
+                        pipeline.build_expert(MoeExpert::High, &req.cancel)
                     },
                     |high, state| {
                         pipeline.use_expert(
@@ -717,8 +793,9 @@ impl Generator for WanVaceFunGenerator {
                         )
                     },
                     |state| {
+                        req.cancel.check_or(|| CandleError::Canceled)?;
                         (state.on_progress)(Progress::Loading(LoadPhase::Renderer));
-                        pipeline.build_expert(MoeExpert::Low)
+                        pipeline.build_expert(MoeExpert::Low, &req.cancel)
                     },
                     |low, state| {
                         pipeline.use_expert(
@@ -744,7 +821,7 @@ impl Generator for WanVaceFunGenerator {
             Some(shared) => shared.vae,
             None => {
                 on_progress(Progress::Loading(LoadPhase::Renderer));
-                Arc::new(pipeline.load_decode_vae()?)
+                Arc::new(pipeline.load_decode_vae(&req.cancel)?)
             }
         };
         on_progress(Progress::Decoding);
@@ -823,6 +900,15 @@ pub(crate) fn route() -> gen_core::RouteRecord {
             },
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::FusedMerge,
+            )
+            .with_routing(
+                gen_core::CanonicalAdapterRouting::new(
+                    "wan-vace-fun-candle",
+                    "transformer",
+                    gen_core::adapter_routing::families::wan_diffusers_alias_table(),
+                    true,
+                )
+                .with_expert_order(gen_core::ExpertAdapterOrder::SharedFirst),
             ),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
@@ -1250,7 +1336,7 @@ mod tests {
     #[test]
     fn sequential_vace_fun_never_co_resides_experts() {
         let live = LiveExperts::new();
-        staged_expert_swap(
+        crate::wan14b::staged_expert_swap(
             2,
             5,
             &mut (),
@@ -1266,6 +1352,47 @@ mod tests {
             *live.events.borrow(),
             ["load-high", "drop-high", "load-low", "drop-low"]
         );
+    }
+
+    #[test]
+    fn sequential_vace_fun_cancels_mid_expert_swap_and_recovers_on_next_request() {
+        let live = LiveExperts::new();
+        let cancel = candle_gen::gen_core::runtime::CancelFlag::new();
+        let err = staged_expert_swap_cancelable(
+            2,
+            5,
+            &cancel,
+            &mut (),
+            |_| Ok(ExpertWitness::new(&live, "load-high", "drop-high")),
+            |_, _| Ok(()),
+            |_| {
+                let _partial = ExpertWitness::new(&live, "partial-low", "drop-partial-low");
+                cancel.cancel();
+                Err::<ExpertWitness<'_>, _>(CandleError::Canceled)
+            },
+            |_, _| panic!("use_low must not run after cancelled swap"),
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, CandleError::Canceled));
+        assert_eq!(live.live.get(), 0);
+        assert_eq!(live.peak.get(), 1);
+
+        let fresh = candle_gen::gen_core::runtime::CancelFlag::new();
+        staged_expert_swap_cancelable(
+            2,
+            5,
+            &fresh,
+            &mut (),
+            |_| Ok(ExpertWitness::new(&live, "load-high-2", "drop-high-2")),
+            |_, _| Ok(()),
+            |_| Ok(ExpertWitness::new(&live, "load-low-2", "drop-low-2")),
+            |_, _| Ok(()),
+            || Ok(()),
+        )
+        .expect("subsequent VACE-Fun request after cancelled swap must succeed");
+        assert_eq!(live.live.get(), 0);
+        assert_eq!(live.peak.get(), 1);
     }
 
     #[test]
@@ -1309,5 +1436,90 @@ mod tests {
                 .expect("load-time control overlay must fail"),
             gen_core::Error::Unsupported(_)
         ));
+    }
+
+    /// Tier 0 refusal-before-payload test (`SW-6993`, `WGT-1`, `WGT-5`): Candle VACE-Fun expert
+    /// load runs declarative `WeightPlan` header preflight before `component_vb` mmaps any tensor
+    /// payload, failing closed on missing VACE keys and dialect mismatches while honoring
+    /// `CancelFlag`.
+    #[test]
+    fn vace_fun_expert_preflight_refuses_missing_keys_and_dialect_mismatch_while_honoring_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let high_dir = dir.path().join("transformer");
+        std::fs::create_dir_all(&high_dir).unwrap();
+        let mut tensors = std::collections::HashMap::new();
+        tensors.insert(
+            "patch_embedding.weight".to_owned(),
+            Tensor::zeros((64, 64), DType::BF16, &Device::Cpu).unwrap(), // 8 KiB payload
+        );
+        candle_gen::candle_core::safetensors::save(
+            &tensors,
+            high_dir.join("diffusion_pytorch_model.safetensors"),
+        )
+        .unwrap();
+
+        let pipe = Pipeline::new(dir.path(), &Device::Cpu, Vec::new(), None);
+
+        let saw_loading = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let max_bytes_read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let observed_loading = saw_loading.clone();
+        let observed_bytes = max_bytes_read.clone();
+        let _observer = gen_core::LoadActivityObserver::new(move |ev| {
+            if let Some(activity) = ev {
+                if activity.phase == gen_core::LoadActivityPhase::Loading {
+                    observed_loading.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                observed_bytes.fetch_max(activity.bytes_read, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let cancel = candle_gen::gen_core::runtime::CancelFlag::new();
+        let err = pipe
+            .build_expert(MoeExpert::High, &cancel)
+            .err()
+            .expect("missing VACE keys must fail closed before payload load");
+        assert!(
+            err.to_string().contains("vace_patch_embedding.weight"),
+            "expected missing VACE key refusal, got {err}"
+        );
+        assert!(
+            !saw_loading.load(std::sync::atomic::Ordering::SeqCst),
+            "preflight refusal must happen before entering LoadActivityPhase::Loading"
+        );
+        assert!(
+            max_bytes_read.load(std::sync::atomic::Ordering::SeqCst) < 1024,
+            "preflight refusal must only read the safetensors header, not the 8 KiB payload"
+        );
+
+        // Dialect mismatch (.gguf) fails closed before any payload load.
+        let wrong_file = dir.path().join("expert.gguf");
+        std::fs::write(&wrong_file, b"GGUF\x03\x00\x00\x00").unwrap();
+        let mut hooks = gen_core::weight_plan::RecordingLifecycleHooks::new();
+        let err_dialect = crate::weight_plan::compile_component_weight_plan(
+            &crate::weight_plan::wan_vace_fun_expert_load_plan("transformer", 40),
+            "transformer",
+            &WeightsSource::File(wrong_file),
+            None,
+            None,
+            &cancel,
+            &mut hooks,
+        )
+        .unwrap_err();
+        assert!(
+            err_dialect.to_string().contains("dialect") || err_dialect.to_string().contains("gguf"),
+            "expected dialect refusal, got {err_dialect}"
+        );
+
+        // Pre-set CancelFlag aborts immediately with CandleError::Canceled.
+        let cancelled = candle_gen::gen_core::runtime::CancelFlag::new();
+        cancelled.cancel();
+        let err_cancel = pipe
+            .build_expert(MoeExpert::High, &cancelled)
+            .err()
+            .expect("cancelled VACE-Fun expert load must abort");
+        assert!(
+            matches!(err_cancel, CandleError::Canceled),
+            "expected Canceled, got {err_cancel}"
+        );
     }
 }

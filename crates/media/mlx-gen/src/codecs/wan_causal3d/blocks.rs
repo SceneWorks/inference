@@ -1328,7 +1328,7 @@ impl WanResample {
                 let y = conv2d(&xp, &self.conv_w, self.conv_b.as_ref(), 2, 0)?;
                 let (h2, w2, c2) = (y.shape()[1], y.shape()[2], y.shape()[3]);
                 let mut x = y.reshape(&[b, t, h2, w2, c2])?;
-                if let (Some(tc), Some(cache)) = (&self.time_conv, cache.as_deref_mut()) {
+                if let (Some(tc), Some(cache)) = (&self.time_conv, cache) {
                     let idx = cache.idx;
                     if cache.slots[idx].is_none() {
                         cache.slots[idx] = Some(x.clone());

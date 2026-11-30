@@ -217,7 +217,23 @@ impl SupraDit {
     /// Load the converted bundle's `denoiser.safetensors` onto `device`, verifying the inventory.
     pub fn load(path: &std::path::Path, config: &Supra2Config, device: &Device) -> Result<Self> {
         let headers = candle_gen::gen_core::safetensors_path_tensor_headers(path)?;
-        let w = candle_gen::Weights::from_file(path, device, DType::F32)?;
+        let source = candle_gen::gen_core::WeightsSource::File(path.to_path_buf());
+        let (_receipt, w) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &crate::weight_plan::denoiser_load_plan(),
+            "denoiser",
+            &source,
+            None,
+            None,
+            &candle_gen::gen_core::CancelFlag::new(),
+            &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+            |_compiled| candle_gen::Weights::from_file(path, device, DType::F32),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |v, receipt| Ok((receipt, v)),
+        )?;
         for h in headers {
             let is_encoded = w.source_format_id(&h.name).is_some();
             if !w.is_checkpoint_companion(&h.name)

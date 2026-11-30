@@ -64,7 +64,13 @@ pub(crate) fn route_instantid() -> RouteRecord {
             },
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::BaseDenoiserOnly,
-            ),
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "instantid-candle",
+                "unet",
+                gen_core::adapter_routing::families::sdxl_alias_table(),
+                false,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(
@@ -90,6 +96,7 @@ pub(crate) fn route_instantid() -> RouteRecord {
                 required_components: REQUIRED_COMPONENTS,
                 requires_identity_overlay: true,
                 requires_control_overlay: true,
+                plan: Some(crate::weight_plan::instantid_weight_plan()),
                 ..Default::default()
             },
             ..Default::default()

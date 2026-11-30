@@ -240,6 +240,7 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[],
+                plan: Some(crate::weight_plan::sana_weight_plan(MODEL_ID)),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {
@@ -347,6 +348,7 @@ pub(crate) fn route_sprint() -> gen_core::RouteRecord {
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[],
+                plan: Some(crate::weight_plan::sana_weight_plan(SPRINT_MODEL_ID)),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {

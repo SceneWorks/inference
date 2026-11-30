@@ -32,7 +32,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use candle_gen::candle_core::{DType, Tensor};
 use candle_gen::gen_core::runtime::{select_expert_adapters, ExpertAdapterOrder};
 use candle_gen::gen_core::{AdapterKind, AdapterSpec, MoeExpert};
-use candle_gen::quant::adapters::install_dotted_adapters;
 use candle_gen::train::lora::{
     parse_lokr_metadata, reconstruct_lokr_delta, reconstruct_lora_delta,
 };
@@ -73,132 +72,50 @@ pub fn requires_additive(
     )
 }
 
-/// LoRA-key namespace prefixes a Wan adapter may carry, longest-first so the more specific peft form
-/// wins. The candle trainer writes bare keys (matched by the trailing `""`).
-const LORA_PREFIXES: [&str; 5] = [
-    "base_model.model.diffusion_model.",
-    "base_model.model.",
-    "diffusion_model.",
-    "transformer.",
-    "",
-];
-/// kohya / sd-scripts community LoRA key prefix (the flattened-module form).
-const KOHYA_PREFIX: &str = "lora_unet_";
-
-/// LoKr per-module factor suffixes, longest-first so `.lokr_w1_a` wins over `.lokr_w1`.
-const LOKR_SUFFIXES: [&str; 6] = [
-    ".lokr_w1_a",
-    ".lokr_w1_b",
-    ".lokr_w1",
-    ".lokr_w2_a",
-    ".lokr_w2_b",
-    ".lokr_w2",
-];
-
-/// Strip the longest matching [`LORA_PREFIXES`] namespace from a dotted key (or return it unchanged for
-/// a bare key).
-fn strip_lora_prefix(key: &str) -> &str {
-    for p in LORA_PREFIXES {
-        if let Some(rem) = key.strip_prefix(p) {
-            return rem;
-        }
-    }
-    key
-}
-
-/// Translate a **native-Wan** LoRA module path into the crate's **diffusers** key namespace (sc-10026).
-/// Community / distill Wan LoRAs — notably the mandatory lightx2v **Lightning** distill — are keyed on
-/// the native `WanModel` submodule names (`self_attn`/`cross_attn`, bare `q`/`k`/`v`/`o`, the FFN
-/// `Sequential` indices `ffn.0`/`ffn.2`), but the candle [`WanTransformer`](crate::transformer) is a port
-/// of the diffusers `WanTransformer3DModel` (`attn1`/`attn2`, `to_q`/`to_k`/`to_v`/`to_out.0`,
-/// `ffn.net.0.proj`/`ffn.net.2`). Without this rename a native-keyed LoRA resolves to a path no
-/// projection carries → the additive install matches nothing (the mlx Wan path needs no translation — it
-/// *is* native-keyed). A path already in the diffusers namespace passes through unchanged: none of the
-/// native tokens (`self_attn`/`cross_attn`/trailing bare `q/k/v/o`/`ffn.0`/`ffn.2`) appear in a diffusers
-/// key (its attention leaf is `to_q`…`to_out.0`, never a bare `q`).
-fn translate_wan_native_key(path: &str) -> String {
-    let mut p = path
-        .replace(".self_attn.", ".attn1.")
-        .replace(".cross_attn.", ".attn2.");
-    // Native FFN `Sequential` indices → the diffusers `FeedForward` submodule names.
-    if let Some(base) = p.strip_suffix(".ffn.0") {
-        p = format!("{base}.ffn.net.0.proj");
-    } else if let Some(base) = p.strip_suffix(".ffn.2") {
-        p = format!("{base}.ffn.net.2");
-    }
-    // Native bare attention projection names → diffusers `to_*`, matching only the trailing segment. A
-    // diffusers key's attention leaf is `to_q`/`to_k`/`to_v` or `to_out`.`0` — none ends in a bare
-    // `.q`/`.k`/`.v`/`.o`, so this can never double-map an already-diffusers key.
-    for (native, diff) in [
-        (".q", ".to_q"),
-        (".k", ".to_k"),
-        (".v", ".to_v"),
-        (".o", ".to_out.0"),
-    ] {
-        if let Some(base) = p.strip_suffix(native) {
-            p = format!("{base}{diff}");
-            break;
-        }
-    }
-    p
-}
-
-/// Map one LoRA key to `(diffusers_dotted_path, role)`, or `None` if outside the DiT merge surface.
-/// kohya (`lora_unet_<flat>…`) resolves the flattened stem via `table`; the dotted forms (bare or
-/// namespaced) resolve directly, with a native-Wan → diffusers submodule rename
-/// ([`translate_wan_native_key`]) so the lightx2v Lightning distill (native-keyed) lands on the
-/// diffusers projections.
+/// Map one LoRA key to `(diffusers_dotted_path, role)` via `gen_core::adapter_routing::families::wan_diffusers_alias_table` (`WGT-3`).
 fn classify_lora_key(key: &str, table: &BTreeMap<String, String>) -> Option<(String, Role)> {
-    // A bundled text-encoder adapter (`lora_te*` / `…text_encoder.…`) is never a DiT target — reject it
-    // up front so the permissive dotted branch below (which accepts a bare path) can't mis-route it.
-    if key.starts_with("lora_te") || key.contains("text_encoder") {
-        return None;
-    }
-    if let Some(rem) = key.strip_prefix(KOHYA_PREFIX) {
-        for (suf, role) in [
-            (".lora_down.weight", Role::Down),
-            (".lora_up.weight", Role::Up),
-            (".alpha", Role::Alpha),
-        ] {
-            if let Some(stem) = rem.strip_suffix(suf) {
-                return table.get(stem).map(|d| (d.clone(), role));
-            }
+    use candle_gen::gen_core::adapter_routing::{
+        families, split_adapter_key, AdapterFactorRole, AdapterResolution,
+    };
+    let (stem, factor_role) = split_adapter_key(key)?;
+    let role = match factor_role {
+        AdapterFactorRole::Down => Role::Down,
+        AdapterFactorRole::Up => Role::Up,
+        AdapterFactorRole::Alpha => Role::Alpha,
+        _ => return None,
+    };
+    let alias_table = families::wan_diffusers_alias_table();
+    match alias_table.resolve_stem(stem, table) {
+        AdapterResolution::Matched(mut targets) if targets.len() == 1 => {
+            Some((targets.pop()?.canonical_module, role))
         }
-        return None;
+        _ => None,
     }
-    let rem = strip_lora_prefix(key);
-    for (suf, role) in [
-        (".lora_A.default.weight", Role::Down),
-        (".lora_B.default.weight", Role::Up),
-        (".lora_A.weight", Role::Down),
-        (".lora_B.weight", Role::Up),
-        (".lora_down.weight", Role::Down),
-        (".lora_up.weight", Role::Up),
-        (".alpha", Role::Alpha),
-    ] {
-        if let Some(path) = rem.strip_suffix(suf) {
-            return Some((translate_wan_native_key(path), role));
-        }
-    }
-    None
 }
 
-/// Map one LoKr factor key to `(diffusers_dotted_path, factor_name)`, or `None` if out of surface.
+/// Map one LoKr factor key to `(diffusers_dotted_path, factor_name)` via
+/// `gen_core::adapter_routing::families::wan_diffusers_alias_table` (`WGT-3`).
 fn classify_lokr_key(
     key: &str,
     table: &BTreeMap<String, String>,
 ) -> Option<(String, &'static str)> {
-    for suf in LOKR_SUFFIXES {
-        if let Some(stem) = key.strip_suffix(suf) {
-            let factor = &suf[1..];
-            return if let Some(flat) = stem.strip_prefix(KOHYA_PREFIX) {
-                table.get(flat).map(|d| (d.clone(), factor))
-            } else {
-                Some((translate_wan_native_key(strip_lora_prefix(stem)), factor))
-            };
-        }
+    use candle_gen::gen_core::adapter_routing::{
+        families, split_adapter_key, AdapterFactorRole, AdapterResolution,
+    };
+    let (stem, factor_role) = split_adapter_key(key)?;
+    let AdapterFactorRole::LokrFactor(factor) = factor_role else {
+        return None;
+    };
+    if factor == "lokr_t2" {
+        return None;
     }
-    None
+    let alias_table = families::wan_diffusers_alias_table();
+    match alias_table.resolve_stem(stem, table) {
+        AdapterResolution::Matched(mut targets) if targets.len() == 1 => {
+            Some((targets.pop()?.canonical_module, factor))
+        }
+        _ => None,
+    }
 }
 
 /// Merge one LoRA file into `base` at `scale`: classify every key, fold complete `(down, up)` pairs
@@ -303,6 +220,32 @@ pub fn merge_adapters(
     map: &mut HashMap<String, Tensor>,
     specs: &[AdapterSpec],
 ) -> Result<MergeReport> {
+    if specs.is_empty() {
+        return Ok(MergeReport::default());
+    }
+    let surface = crate::wan14b::route_t2v_14b().structure.adapters;
+    let plan =
+        candle_gen::train::merge::enforce_adapter_install_policy(&surface, "wan", specs, false)?;
+    if plan.effective_policy == candle_gen::gen_core::AdapterInstallPolicy::ForwardResidual {
+        return Err(CandleError::Unsupported(
+            "wan: dense merge_adapters cannot execute a ForwardResidual plan (runtime pass_scales \
+             require forward-time residual installation)"
+                .into(),
+        ));
+    }
+    if plan.ordered_fold.requires_strict_order {
+        let (_plan, report) = candle_gen::train::merge::merge_adapters_with_policy(
+            map, &surface, "wan", specs, false,
+        )?;
+        if report.merged == 0 {
+            return Err(no_target_matched(
+                "wan",
+                "expected canonical Wan DoRA/BoRA/LoRA/LoKr adapter keys",
+                specs.len(),
+            ));
+        }
+        return Ok(report);
+    }
     let table = build_kohya_table(map, &[2]);
     merge_with(specs, |spec, af, report| {
         merge_file(map, &table, spec, af, report)
@@ -643,10 +586,39 @@ pub fn install_additive(
     specs: &[AdapterSpec],
     expert: MoeExpert,
 ) -> Result<AdditiveReport> {
-    let mut ordered =
-        select_expert_adapters(specs, expert, ExpertAdapterOrder::SharedFirst).peekable();
-    if ordered.peek().is_none() {
+    let ordered: Vec<(usize, &AdapterSpec)> =
+        select_expert_adapters(specs, expert, ExpertAdapterOrder::SharedFirst).collect();
+    if ordered.is_empty() {
         return Ok(AdditiveReport::default());
+    }
+    let selected_specs: Vec<AdapterSpec> = ordered.iter().map(|(_, s)| (*s).clone()).collect();
+    let surface = crate::wan14b::route_t2v_14b().structure.adapters;
+    let plan = candle_gen::train::merge::enforce_adapter_install_policy_with_moe(
+        &surface,
+        "wan",
+        &selected_specs,
+        false,
+        Some(expert),
+        Some(ExpertAdapterOrder::SharedFirst),
+    )?;
+    if plan.ordered_fold.requires_strict_order {
+        let device = dit.device().clone();
+        let (_plan, rep) = candle_gen::quant::install_dotted_adapters_with_policy_moe(
+            &surface,
+            "wan",
+            "wan",
+            &selected_specs,
+            false,
+            Some(expert),
+            Some(ExpertAdapterOrder::SharedFirst),
+            &device,
+            |visitor| dit.visit_adaptable_mut(visitor),
+        )?;
+        return Ok(AdditiveReport {
+            applied: rep.applied,
+            skipped_targets: rep.skipped_targets,
+            skipped_keys: rep.skipped_keys,
+        });
     }
     let packed = dit.is_packed();
     let table: BTreeMap<String, String> = dit
@@ -696,9 +668,15 @@ pub fn install_additive(
 
     if !lokr_specs.is_empty() {
         let device = dit.device().clone();
-        let lokr = install_dotted_adapters("wan", &lokr_specs, &device, |visitor| {
-            dit.visit_adaptable_mut(visitor)
-        })?;
+        let (_plan, lokr) = candle_gen::quant::install_dotted_adapters_with_policy(
+            &surface,
+            "wan",
+            "wan",
+            &lokr_specs,
+            false,
+            &device,
+            |visitor| dit.visit_adaptable_mut(visitor),
+        )?;
         report.applied += lokr.applied;
         report.skipped_targets.extend(lokr.skipped_targets);
         report.skipped_keys += lokr.skipped_keys;
@@ -1276,5 +1254,89 @@ mod tests {
             assert_eq!(report.applied, 2, "shared + {expert:?} LoKr must apply");
             assert!(report.skipped_targets.is_empty());
         }
+    }
+
+    #[test]
+    fn production_wan_merge_adapters_refuses_phased_forward_residual_and_executes_ordered_dora() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = Device::Cpu;
+        let lora_path = tmp.path().join("wan_lora.safetensors");
+        candle_gen::candle_core::safetensors::save(
+            &HashMap::from([
+                (
+                    "diffusion_model.blocks.0.self_attn.q.lora_down.weight".to_string(),
+                    Tensor::from_vec(vec![1.0f32, -0.5], (1, 2), &dev).unwrap(),
+                ),
+                (
+                    "diffusion_model.blocks.0.self_attn.q.lora_up.weight".to_string(),
+                    Tensor::from_vec(vec![2.0f32, -1.0], (2, 1), &dev).unwrap(),
+                ),
+            ]),
+            &lora_path,
+        )
+        .unwrap();
+        let dora_path = tmp.path().join("wan_dora.safetensors");
+        candle_gen::candle_core::safetensors::save(
+            &HashMap::from([
+                (
+                    "diffusion_model.blocks.0.self_attn.q.lora_down.weight".to_string(),
+                    Tensor::from_vec(vec![0.5f32, -0.25], (1, 2), &dev).unwrap(),
+                ),
+                (
+                    "diffusion_model.blocks.0.self_attn.q.lora_up.weight".to_string(),
+                    Tensor::from_vec(vec![0.5f32, 0.75], (2, 1), &dev).unwrap(),
+                ),
+                (
+                    "diffusion_model.blocks.0.self_attn.q.lora_magnitude_vector".to_string(),
+                    Tensor::from_vec(vec![3.0f32, 5.0], 2, &dev).unwrap(),
+                ),
+            ]),
+            &dora_path,
+        )
+        .unwrap();
+
+        let key = "blocks.0.attn1.to_q.weight".to_string();
+        let make_base = || {
+            HashMap::from([(
+                key.clone(),
+                Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], (2, 2), &dev).unwrap(),
+            )])
+        };
+
+        // Phased pass_scales switches Wan to ForwardResidual => dense merge_adapters refuses structurally!
+        let phased = AdapterSpec::new(lora_path.clone(), 1.0, AdapterKind::Lora)
+            .with_pass_scales(vec![1.0, 0.5]);
+        let err = merge_adapters(&mut make_base(), &[phased]).unwrap_err();
+        assert!(
+            matches!(err, CandleError::Unsupported(_)),
+            "Wan dense merge_adapters must refuse ForwardResidual plan, got {err:?}"
+        );
+
+        // Ordered [LoRA, DoRA] vs [DoRA, LoRA] dispatches non-commutatively!
+        let s_lora = AdapterSpec::new(lora_path, 1.0, AdapterKind::Lora);
+        let s_dora = AdapterSpec::new(dora_path, 1.0, AdapterKind::Lora);
+        let mut m1 = make_base();
+        assert_eq!(
+            merge_adapters(&mut m1, &[s_lora.clone(), s_dora.clone()])
+                .unwrap()
+                .merged,
+            2
+        );
+        let mut m2 = make_base();
+        assert_eq!(
+            merge_adapters(&mut m2, &[s_dora, s_lora]).unwrap().merged,
+            2
+        );
+        let v1 = m1[&key].flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let v2 = m2[&key].flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let diff = v1
+            .iter()
+            .zip(v2.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff > 0.25,
+            "expected non-commutative ordered fold, diff={diff}"
+        );
     }
 }

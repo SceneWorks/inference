@@ -31,6 +31,6 @@ mod tests {
         assert_eq!(vae.temporal_scale, 1);
         assert!(!vae.causal_temporal);
         assert_eq!(vae.full_res_channels, 128);
-        assert!(DCAE_TILING_LAW.spatial.requires_global_group_norm);
+        const { assert!(DCAE_TILING_LAW.spatial.requires_global_group_norm) };
     }
 }

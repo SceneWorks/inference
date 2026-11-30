@@ -38,6 +38,7 @@ pub mod stored_ggml;
 pub mod switch;
 pub mod timestep;
 pub mod w4a8_int8;
+pub mod weight_plan;
 
 pub use adapt::{AdaptLinear, Adapter, Base, Linear, LokrFactors, ScaleContext};
 pub use candle_quant_kernels::{cublaslt, nvfp4, nvfp4_linear, nvfp4_outlier};

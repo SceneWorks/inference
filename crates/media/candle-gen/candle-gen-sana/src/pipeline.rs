@@ -496,17 +496,26 @@ impl SanaPipeline {
     /// the fp32 (non-`fp16`) safetensors and tolerates both single-file and sharded checkpoints, so the
     /// raw diffusers tree loads without a curated allow-list.
     pub fn from_diffusers_snapshot(root: &Path, device: &Device) -> Result<Self> {
-        let trunk_files = resolve_component_files(&root.join("transformer"))?;
-        let trunk_w = Weights::from_files(&trunk_files, device, DType::F32)?;
+        let trunk_dir = root.join("transformer");
+        let trunk_w = load_component_weights(
+            &crate::weight_plan::transformer_load_plan(),
+            "transformer",
+            &trunk_dir,
+            device,
+        )?;
         let trunk = SanaTransformer::from_weights(
             &trunk_w,
-            SanaTransformerConfig::sana_1600m()
-                .with_stored_widths_from(&root.join("transformer"))?,
+            SanaTransformerConfig::sana_1600m().with_stored_widths_from(&trunk_dir)?,
         )?;
 
         let dcfg = DcAeConfig::sana_f32c32();
-        let vae_files = resolve_component_files(&root.join("vae"))?;
-        let vae_w = Weights::from_files(&vae_files, device, DType::F32)?;
+        let vae_dir = root.join("vae");
+        let vae_w = load_component_weights(
+            &crate::weight_plan::vae_load_plan(),
+            "vae",
+            &vae_dir,
+            device,
+        )?;
         let encoder = DcAeEncoder::from_weights(&vae_w, &dcfg)?;
         let decoder = DcAeDecoder::from_weights(&vae_w, dcfg.clone())?;
 
@@ -1259,16 +1268,26 @@ impl SanaSprintPipeline {
     /// the transformer loads the Sprint config (so the guidance embedder + qk-norm weights are
     /// required). Everything runs f32.
     pub fn from_diffusers_snapshot(root: &Path, device: &Device) -> Result<Self> {
-        let trunk_cfg = SanaTransformerConfig::sana_sprint_1600m()
-            .with_stored_widths_from(&root.join("transformer"))?;
+        let trunk_dir = root.join("transformer");
+        let trunk_cfg =
+            SanaTransformerConfig::sana_sprint_1600m().with_stored_widths_from(&trunk_dir)?;
         let guidance_embeds_scale = trunk_cfg.guidance_embeds_scale;
-        let trunk_files = resolve_component_files(&root.join("transformer"))?;
-        let trunk_w = Weights::from_files(&trunk_files, device, DType::F32)?;
+        let trunk_w = load_component_weights(
+            &crate::weight_plan::transformer_load_plan(),
+            "transformer",
+            &trunk_dir,
+            device,
+        )?;
         let trunk = SanaTransformer::from_weights(&trunk_w, trunk_cfg)?;
 
         let dcfg = DcAeConfig::sana_f32c32();
-        let vae_files = resolve_component_files(&root.join("vae"))?;
-        let vae_w = Weights::from_files(&vae_files, device, DType::F32)?;
+        let vae_dir = root.join("vae");
+        let vae_w = load_component_weights(
+            &crate::weight_plan::vae_load_plan(),
+            "vae",
+            &vae_dir,
+            device,
+        )?;
         let encoder = DcAeEncoder::from_weights(&vae_w, &dcfg)?;
         let decoder = DcAeDecoder::from_weights(&vae_w, dcfg.clone())?;
 
@@ -1770,6 +1789,35 @@ pub(crate) fn denoise_sprint_from_masked_memory(
     )
 }
 
+/// Resolve a diffusers component's canonical non-fp16 safetensors files, preflight ONLY those
+/// resolved files (ignoring any co-located `.fp16.safetensors` copies), and load them into f32.
+fn load_component_weights(
+    plan: &candle_gen::gen_core::weight_plan::WeightPlan,
+    component_id: &str,
+    dir: &Path,
+    device: &Device,
+) -> Result<Weights> {
+    let files = resolve_component_files(dir)?;
+    let (_receipt, weights) = candle_gen::weight_plan::execute_candle_weight_lifecycle_for_paths(
+        plan,
+        component_id,
+        dir,
+        &files,
+        None,
+        None,
+        &CancelFlag::new(),
+        &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+        |_compiled| Weights::from_files(&files, device, DType::F32),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |v, receipt| Ok((receipt, v)),
+    )?;
+    Ok(weights)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2195,5 +2243,54 @@ mod tests {
             chosen[0].file_name().unwrap().to_str().unwrap(),
             "diffusion_pytorch_model.safetensors"
         );
+    }
+
+    #[test]
+    fn load_component_weights_preflights_only_fp32_files_when_fp16_copy_is_colocated() {
+        fn write_st(path: &Path, key: &str, dtype: &str, bytes: &[u8]) {
+            let header = format!(
+                r#"{{"{key}":{{"dtype":"{dtype}","shape":[2],"data_offsets":[0,{}]}}}}"#,
+                bytes.len()
+            );
+            let mut out = (header.len() as u64).to_le_bytes().to_vec();
+            out.extend_from_slice(header.as_bytes());
+            out.extend_from_slice(bytes);
+            std::fs::write(path, out).unwrap();
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let f32_bytes: Vec<u8> = [1.5_f32, -2.25_f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let f16_bytes = [0u8; 4];
+        write_st(
+            &dir.join("diffusion_pytorch_model.safetensors"),
+            "conv_in.weight",
+            "F32",
+            &f32_bytes,
+        );
+        write_st(
+            &dir.join("diffusion_pytorch_model.fp16.safetensors"),
+            "conv_in.weight",
+            "F16",
+            &f16_bytes,
+        );
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"sana"}"#).unwrap();
+
+        let weights = load_component_weights(
+            &crate::weight_plan::vae_load_plan(),
+            "vae",
+            dir,
+            &Device::Cpu,
+        )
+        .expect("co-located fp16 safetensors must not cause duplicate-tensor preflight failure");
+        let got = weights
+            .require("conv_in.weight")
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert_eq!(got, vec![1.5, -2.25]);
     }
 }

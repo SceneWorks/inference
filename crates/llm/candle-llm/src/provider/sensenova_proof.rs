@@ -2,6 +2,13 @@
 //! tokenizer, image encoder, splice, positions and decoder. Manual proof only.
 use super::*;
 
+#[derive(Clone, Copy)]
+enum ProofRows {
+    All,
+    Final,
+    Cached,
+}
+
 /// Build the same U32 embedding indices as generation. An out-of-vocabulary
 /// oracle token must fail before it reaches a device gather.
 fn proof_token_indices(ids: &[i32], vocab_size: i32, device: &Device) -> crate::Result<Tensor> {
@@ -22,6 +29,56 @@ impl LlamaProvider {
         &self,
         req: &TextLlmRequest,
         forced: &[i32],
+    ) -> Result<(Vec<i32>, Vec<(Vec<f32>, Vec<f32>)>), Box<dyn std::error::Error>> {
+        self.sensenova_proof_rows(req, forced, ProofRows::All)
+    }
+
+    /// The final cached and full-prefix rows at a shared continuation, for BF16 tie checks.
+    #[doc(hidden)]
+    pub fn sensenova_proof_final_logits(
+        &self,
+        req: &TextLlmRequest,
+        forced: &[i32],
+    ) -> Result<(Vec<f32>, Vec<f32>), Box<dyn std::error::Error>> {
+        Ok(self
+            .sensenova_proof_rows(req, forced, ProofRows::Final)?
+            .1
+            .pop()
+            .expect("prefill row"))
+    }
+
+    /// Score every generated token under its own teacher-forced single-token target history.
+    #[doc(hidden)]
+    pub fn sensenova_proof_token_margins(
+        &self,
+        req: &TextLlmRequest,
+        generated: &[i32],
+    ) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+        let (_, forced) = generated.split_last().ok_or("empty generated sequence")?;
+        let (_, rows) = self.sensenova_proof_rows(req, forced, ProofRows::Cached)?;
+        if rows.len() != generated.len() {
+            return Err("missing target score rows".into());
+        }
+        rows.into_iter()
+            .zip(generated)
+            .map(|((row, _), &token)| {
+                if row.iter().any(|x| !x.is_finite()) {
+                    return Err("non-finite target logits".into());
+                }
+                let score = row
+                    .get(token as usize)
+                    .ok_or("generated token outside vocabulary")?;
+                Ok(row.iter().copied().fold(f32::NEG_INFINITY, f32::max) - score)
+            })
+            .collect()
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn sensenova_proof_rows(
+        &self,
+        req: &TextLlmRequest,
+        forced: &[i32],
+        mode: ProofRows,
     ) -> Result<(Vec<i32>, Vec<(Vec<f32>, Vec<f32>)>), Box<dyn std::error::Error>> {
         let Decoder::Qwen35(model) = &self.model else {
             return Err("SenseNova decoder required".into());
@@ -107,7 +164,7 @@ impl LlamaProvider {
         }
         let first = host(&logits)?;
         let mut rows = vec![(first.clone(), first)];
-        for &token in forced {
+        for (index, &token) in forced.iter().enumerate() {
             let offset = cache.offset() + cache.rope_delta();
             let token = input(&[token])?;
             logits = model.decode_logits(&token, &mut cache, offset)?;
@@ -115,6 +172,13 @@ impl LlamaProvider {
             positions.0.push(offset);
             positions.1.push(offset);
             positions.2.push(offset);
+            if matches!(mode, ProofRows::Cached) {
+                rows.push((host(&logits)?, Vec::new()));
+                continue;
+            }
+            if matches!(mode, ProofRows::Final) && index + 1 != forced.len() {
+                continue;
+            }
             let cold = model.decode_logits_from_embeds(
                 &embeds,
                 [&positions.0, &positions.1, &positions.2],

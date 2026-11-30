@@ -127,15 +127,34 @@ pub(crate) fn load_text_encoder_from_source(
     source: &WeightsSource,
     quant: Option<Flux2Quant>,
 ) -> Result<Qwen3TextEncoder> {
-    let w = weights_from_source(source)?;
-    let encoder = Qwen3TextEncoder::from_weights_quant(
-        &w,
-        "model",
-        &Qwen3TextEncoderConfig::klein_9b(),
-        quant,
-    )?;
-    w.materialize_accessed()?;
-    Ok(encoder)
+    let plan = crate::weight_plan::text_encoder_plan(false);
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "text_encoder",
+        source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| weights_from_source(source),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let encoder = Qwen3TextEncoder::from_weights_quant(
+                &w,
+                "model",
+                &Qwen3TextEncoderConfig::klein_9b(),
+                quant,
+            )?;
+            w.materialize_accessed()?;
+            Ok(encoder)
+        },
+        |_compiled, encoder| Ok(encoder),
+        |encoder, _receipt| Ok(encoder),
+    )
 }
 
 /// `<pad>` token id for the FLUX.2-dev Mistral tokenizer (vs klein's Qwen2 `<|endoftext|>` 151643).
@@ -297,11 +316,32 @@ fn weights_from_source(source: &WeightsSource) -> Result<Weights> {
 /// `bn.*`) map directly onto the module; conv weights are transposed `[O,I,H,W]→[O,H,W,I]` at
 /// construction.
 pub fn load_vae(root: &Path) -> Result<Flux2Vae> {
-    let w = Weights::from_dir(root.join("vae"))?;
-    let vae = Flux2Vae::from_weights(&w)?;
-    // Materialize at load (sc-24245; see mlx_gen_qwen_image::loader::load_transformer_with).
-    w.materialize_accessed()?;
-    Ok(vae)
+    let dir = root.join("vae");
+    let source = WeightsSource::Dir(dir.clone());
+    let plan = crate::weight_plan::vae_plan();
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "vae",
+        &source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_dir(&dir),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let vae = Flux2Vae::from_weights(&w)?;
+            // Materialize at load (sc-24245).
+            w.materialize_accessed()?;
+            Ok(vae)
+        },
+        |_compiled, vae| Ok(vae),
+        |vae, _receipt| Ok(vae),
+    )
 }
 
 /// Load the MMDiT transformer for `cfg`, applying the diffusers→internal renames (the fork's
@@ -321,43 +361,61 @@ pub(crate) fn load_transformer_with(
 ) -> Result<Flux2Transformer> {
     let dir = root.join("transformer");
     let quant = read_component_quant(&dir)?;
-    let mut w = Weights::from_dir(dir)?;
-    // Rename the diffusers→internal keys. For a pre-quantized snapshot (sc-5917) the renamed
-    // Linear's value lives in the packed triple `{weight (u32 codes), scales, biases}`, so alias
-    // all three (each `alias` is a no-op when its source is absent — a dense snapshot just renames
-    // `.weight`).
-    let alias_lin = |w: &mut Weights, from: &str, to: &str| {
-        for suffix in ["weight", "scales", "biases"] {
-            w.alias(&format!("{from}.{suffix}"), &format!("{to}.{suffix}"));
-        }
-    };
-    for n in ["linear_1", "linear_2"] {
-        alias_lin(
-            &mut w,
-            &format!("time_guidance_embed.timestep_embedder.{n}"),
-            &format!("time_guidance_embed.{n}"),
-        );
-    }
-    for i in 0..cfg.num_double_layers {
-        alias_transformer_double_block(&mut w, i);
-    }
-    let transformer = Flux2Transformer::from_weights_quant(&w, cfg, quant)?;
-    if streamed {
-        let resident: Vec<(String, Array)> = w
-            .accessed_entries()
-            .into_iter()
-            .filter(|(key, _)| {
-                !key.starts_with("transformer_blocks.")
-                    && !key.starts_with("single_transformer_blocks.")
-            })
-            .collect();
-        let mut named: Vec<(&str, &Array)> =
-            resident.iter().map(|(k, a)| (k.as_str(), a)).collect();
-        Weights::materialize_named(&mut named)?;
-    } else {
-        w.materialize_accessed()?;
-    }
-    Ok(transformer)
+    let source = WeightsSource::Dir(dir.clone());
+    let plan = crate::weight_plan::transformer_plan_for_config(cfg);
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "transformer",
+        &source,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_dir(&dir),
+        |_compiled, mut w| {
+            let alias_lin = |w: &mut Weights, from: &str, to: &str| {
+                for suffix in ["weight", "scales", "biases"] {
+                    w.alias(&format!("{from}.{suffix}"), &format!("{to}.{suffix}"));
+                }
+            };
+            for n in ["linear_1", "linear_2"] {
+                alias_lin(
+                    &mut w,
+                    &format!("time_guidance_embed.timestep_embedder.{n}"),
+                    &format!("time_guidance_embed.{n}"),
+                );
+            }
+            for i in 0..cfg.num_double_layers {
+                alias_transformer_double_block(&mut w, i);
+            }
+            Ok(w)
+        },
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let transformer = Flux2Transformer::from_weights_quant(&w, cfg, quant)?;
+            if streamed {
+                let resident: Vec<(String, Array)> = w
+                    .accessed_entries()
+                    .into_iter()
+                    .filter(|(key, _)| {
+                        !key.starts_with("transformer_blocks.")
+                            && !key.starts_with("single_transformer_blocks.")
+                    })
+                    .collect();
+                let mut named: Vec<(&str, &Array)> =
+                    resident.iter().map(|(k, a)| (k.as_str(), a)).collect();
+                Weights::materialize_named(&mut named)?;
+            } else {
+                w.materialize_accessed()?;
+            }
+            Ok(transformer)
+        },
+        |_compiled, transformer| Ok(transformer),
+        |transformer, _receipt| Ok(transformer),
+    )
 }
 
 /// Load the FLUX.2-klein MMDiT transformer.
@@ -384,26 +442,43 @@ pub fn load_control_transformer_dev(
 ) -> Result<Flux2ControlTransformer> {
     let cfg = Flux2Config::dev();
     let base = load_transformer_dev(root)?;
-    let mut control_weights = match control {
-        WeightsSource::File(p) => Weights::from_file(p)?,
-        WeightsSource::Dir(p) => Weights::from_dir(p)?,
-    };
-    // Each control block's attention output projection ships as the diffusers Sequential
-    // `attn.to_out.0` (`[Linear, Dropout]`), exactly like the base `transformer_blocks.{i}.attn.to_out.0`
-    // — rename it to the internal `attn.to_out` the shared `DoubleBlock` loader reads. (`alias` of
-    // `.scales`/`.biases` is a no-op for the dense bf16 control checkpoint.)
-    let n_control = cfg.control_layer_places().len();
-    for i in 0..n_control {
-        for suffix in ["weight", "scales", "biases"] {
-            control_weights.alias(
-                &format!("control_transformer_blocks.{i}.attn.to_out.0.{suffix}"),
-                &format!("control_transformer_blocks.{i}.attn.to_out.{suffix}"),
-            );
-        }
-    }
-    let branch = Flux2ControlBranch::from_weights(&control_weights, "", &cfg)?;
-    // Materialize at load, before `load_dev_control`'s quantize (sc-24245).
-    control_weights.materialize_accessed()?;
+    let plan = crate::weight_plan::control_plan();
+    let cancel = mlx_gen::CancelFlag::new();
+    let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+    let branch = mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "control",
+        control,
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| match control {
+            WeightsSource::File(p) => Weights::from_file(p),
+            WeightsSource::Dir(p) => Weights::from_dir(p),
+        },
+        |_compiled, mut control_weights| {
+            let n_control = cfg.control_layer_places().len();
+            for i in 0..n_control {
+                for suffix in ["weight", "scales", "biases"] {
+                    control_weights.alias(
+                        &format!("control_transformer_blocks.{i}.attn.to_out.0.{suffix}"),
+                        &format!("control_transformer_blocks.{i}.attn.to_out.{suffix}"),
+                    );
+                }
+            }
+            Ok(control_weights)
+        },
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let branch = Flux2ControlBranch::from_weights(&w, "", &cfg)?;
+            w.materialize_accessed()?;
+            Ok(branch)
+        },
+        |_compiled, branch| Ok(branch),
+        |branch, _receipt| Ok(branch),
+    )?;
     Ok(Flux2ControlTransformer::new(base, branch))
 }
 

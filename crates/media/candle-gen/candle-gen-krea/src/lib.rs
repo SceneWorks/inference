@@ -62,6 +62,7 @@ pub mod transformer;
 pub mod vae;
 pub mod vision;
 pub mod w4a8_tier;
+pub mod weight_plan;
 
 // The candle Krea LoRA/LoKr trainer (sc-7577), running directly on the unified `Krea2Transformer`.
 // Private (reached through the explicit family registry by id, like the SDXL/Z-Image trainers).
@@ -1604,7 +1605,13 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
             upsamplers: gen_core::UpsamplerSurface::default(),
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::FusedMerge,
-            ),
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "krea-candle",
+                "transformer",
+                gen_core::adapter_routing::families::krea_alias_table(),
+                true,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(
@@ -1634,6 +1641,7 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::krea_weight_plan()),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {

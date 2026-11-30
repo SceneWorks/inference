@@ -72,12 +72,30 @@ pub struct ZImageBaseGenerator {
     /// is unchanged. Accel-independent (the encoder has no attention-dispatch toggle), so a single
     /// cached instance serves every request.
     vae_encoder: Mutex<Option<Arc<VaeEncoder>>>,
+    /// Retained deterministic [`gen_core::weight_plan::WeightPlanReceipt`]s emitted by every
+    /// component load (`SW-6992`, `WGT-1`, `WGT-2`).
+    weight_plan_receipts: Mutex<Vec<gen_core::weight_plan::WeightPlanReceipt>>,
 }
 
 impl ZImageBaseGenerator {
+    /// Return all typed [`gen_core::weight_plan::WeightPlanReceipt`]s emitted while loading
+    /// components for this generator.
+    pub fn weight_plan_receipts(&self) -> Vec<gen_core::weight_plan::WeightPlanReceipt> {
+        candle_gen::lock_recover(&self.weight_plan_receipts).clone()
+    }
+
+    fn record_pipeline_receipts(&self, pipe: &Pipeline) {
+        let mut guard = candle_gen::lock_recover(&self.weight_plan_receipts);
+        guard.extend(pipe.weight_plan_receipts());
+    }
+
     /// Get the cached components, loading (and caching) them on a miss. Keyed by the effective
     /// accel-attn setting (baked into the DiT config at build), identical to the Turbo generator.
-    fn components(&self, pipe: &Pipeline) -> gen_core::Result<Components> {
+    fn components(
+        &self,
+        pipe: &Pipeline,
+        cancel: &gen_core::CancelFlag,
+    ) -> gen_core::Result<Components> {
         // sc-9032: no-op `flash-attn` feature removed; flash path is never wired, so `false` is
         // byte-identical to the old `cfg!(feature = "flash-attn") && accel_attn_enabled()`.
         let accel = false;
@@ -87,7 +105,9 @@ impl ZImageBaseGenerator {
                 return Ok(comps.clone());
             }
         }
-        let comps = pipe.load_components(accel)?;
+        let comps = pipe.load_components_cancelable(accel, cancel)?;
+        candle_gen::lock_recover(&self.weight_plan_receipts)
+            .extend(comps.weight_plan_receipts().iter().cloned());
         *guard = Some((accel, comps.clone()));
         Ok(comps)
     }
@@ -97,7 +117,11 @@ impl ZImageBaseGenerator {
     /// denoise (`start_step > 0`), so a txt2img-only workload never builds it.
     fn vae_encoder(&self, pipe: &Pipeline) -> gen_core::Result<Arc<VaeEncoder>> {
         // The inner `?` bridges the candle-side `load_vae_encoder` error into `gen_core::Error`.
-        candle_gen::cached(&self.vae_encoder, || Ok(Arc::new(pipe.load_vae_encoder()?)))
+        candle_gen::cached(&self.vae_encoder, || {
+            let encoder = pipe.load_vae_encoder()?;
+            self.record_pipeline_receipts(pipe);
+            Ok(Arc::new(encoder))
+        })
     }
 }
 
@@ -227,6 +251,7 @@ impl Generator for ZImageBaseGenerator {
         let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
         let resolved_pag = self.descriptor.capabilities.resolve_pag(MODEL_ID, req)?;
         let _lifecycle = candle_gen::lock_recover(&self.lifecycle);
+        let selected_tier = self.loaded_spec.quantize.or(self.loaded_quant);
         let pipe = Pipeline::load_with_text_encoder(
             &self.root,
             self.text_encoder_source.clone(),
@@ -234,7 +259,9 @@ impl Generator for ZImageBaseGenerator {
             self.dtype,
             &self.adapters,
             self.pid_spec.clone(),
-        );
+        )
+        .with_selected_tier(selected_tier)
+        .with_prepared_pins(self.loaded_spec.prepared_file_pins().clone());
 
         if let Some(memory) = req.memory.as_ref().filter(|memory| {
             memory.stage_residency
@@ -261,8 +288,10 @@ impl Generator for ZImageBaseGenerator {
             )?;
             drop(candle_gen::lock_recover(&self.components).take());
             drop(candle_gen::lock_recover(&self.vae_encoder).take());
-            let (images, actual_steps) =
-                pipe.render_base_sequential(req, Some(&run), resolved_pag.as_ref(), on_progress)?;
+            let sequential_result =
+                pipe.render_base_sequential(req, Some(&run), resolved_pag.as_ref(), on_progress);
+            self.record_pipeline_receipts(&pipe);
+            let (images, actual_steps) = sequential_result?;
             let mut report =
                 gen_core::GenerationReport::from_output(GenerationOutput::Images(images));
             report.pag = resolved_pag
@@ -271,7 +300,7 @@ impl Generator for ZImageBaseGenerator {
             report.low_res_start = plan.low_res_start_execution_report("bf16", 2, "base_dit")?;
             return Ok(report);
         }
-        let components = self.components(&pipe)?;
+        let components = self.components(&pipe, &req.cancel)?;
 
         // img2img / `Reference` (sc-8646): resolve the single reference + its effective strength, and —
         // when the strength yields a non-empty structure-preserving denoise (`start_step > 0`) —
@@ -376,7 +405,13 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
             },
             adapters: gen_core::AdapterSurface::lora_and_lokr(
                 gen_core::AdapterInstallPolicy::FusedMerge,
-            ),
+            )
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "z-image-base-candle",
+                "transformer",
+                gen_core::adapter_routing::families::z_image_alias_table(),
+                true,
+            )),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     gen_core::ResidencyPhaseNode::new(
@@ -401,6 +436,7 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[],
+                plan: Some(crate::weight_plan::z_image_weight_plan()),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {
@@ -505,6 +541,7 @@ pub fn load(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
         memory_strategy,
         components: Mutex::new(None),
         vae_encoder: Mutex::new(None),
+        weight_plan_receipts: Mutex::new(Vec::new()),
     }))
 }
 

@@ -497,8 +497,26 @@ impl Flux3Dit {
                 )))
             }
         };
-        let vb = candle_gen::mmap_var_builder(&[path.to_path_buf()], compute, device)
-            .map_err(|e| Error::Msg(format!("flux3: loading {}: {e}", path.display())))?;
+        let dit_source = candle_gen::gen_core::WeightsSource::File(path.to_path_buf());
+        let (_receipt, vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &crate::weight_plan::dit_load_plan(),
+            "transformer",
+            &dit_source,
+            None,
+            None,
+            &candle_gen::gen_core::CancelFlag::new(),
+            &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+            |_compiled| {
+                candle_gen::mmap_var_builder(&[path.to_path_buf()], compute, device)
+                    .map_err(|e| Error::Msg(format!("flux3: loading {}: {e}", path.display())))
+            },
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |v, receipt| Ok((receipt, v)),
+        )?;
         Self::from_var_builder_packed(
             &vb,
             cfg,

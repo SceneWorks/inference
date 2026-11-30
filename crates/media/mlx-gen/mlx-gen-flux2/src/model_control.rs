@@ -64,6 +64,7 @@ pub fn route_dev_control() -> gen_core::RouteRecord {
     route.structure.upsamplers.components.clear();
     route.structure.adapters.install_policy = gen_core::AdapterInstallPolicy::BaseDenoiserOnly;
     route.structure.weight_plan.requires_control_overlay = true;
+    route.structure.weight_plan.plan = Some(crate::weight_plan::flux2_dev_control_weight_plan());
     route.bindings = gen_core::RouteBindings::generator(descriptor_dev_control, |spec| {
         load_dev_control(spec).map_err(Into::into)
     })

@@ -33,6 +33,7 @@ pub mod pipeline;
 pub mod registry;
 pub mod vae;
 pub mod video;
+pub mod weight_plan;
 
 pub use pipeline::{Seedvr2Driver, Seedvr2Forward, Seedvr2Pipeline, TIMESTEP};
 pub use video::{Seedvr2OutputLifecycle, Seedvr2RenderPlan, Seedvr2Route};

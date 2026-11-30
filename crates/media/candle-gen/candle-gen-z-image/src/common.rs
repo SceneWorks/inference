@@ -104,6 +104,7 @@ impl Kl2dHooks for ZImageKl2dHooks {
 }
 
 /// Z-Image VAE decoder/codec backed by shared [`AutoencoderKl2d`] (`SW-6997` / `ENG-10`).
+#[derive(Debug)]
 pub struct AutoEncoderKL {
     codec: AutoencoderKl2d,
 }
@@ -210,6 +211,7 @@ impl LatentDecoder for AutoEncoderKL {
 }
 
 /// Standalone f32 Z-Image VAE encoder subtree (`encoder.*`), backed by [`AutoencoderKl2d`].
+#[derive(Debug)]
 pub struct VaeEncoder {
     codec: AutoencoderKl2d,
 }

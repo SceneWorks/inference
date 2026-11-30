@@ -37,64 +37,46 @@ use crate::adapt::{AdaptLinear, LokrFactors};
 use crate::conditioner::AnimaTextConditioner;
 use crate::transformer::CosmosDiT;
 
-/// LoRA-key namespace prefixes an Anima adapter may carry, longest-first so the more specific PEFT form
-/// wins (the trained files use `diffusion_model.`; a bare-key candle-trained adapter matches `""`).
-const LORA_PREFIXES: [&str; 5] = [
-    "base_model.model.diffusion_model.",
-    "base_model.model.",
-    "diffusion_model.",
-    "transformer.",
-    "",
-];
-
-/// LoKr per-module factor suffixes, longest-first so `.lokr_w1_a` wins over `.lokr_w1`.
-const LOKR_SUFFIXES: [&str; 6] = [
-    ".lokr_w1_a",
-    ".lokr_w1_b",
-    ".lokr_w1",
-    ".lokr_w2_a",
-    ".lokr_w2_b",
-    ".lokr_w2",
-];
-
-fn strip_lora_prefix(key: &str) -> &str {
-    for p in LORA_PREFIXES {
-        if let Some(rem) = key.strip_prefix(p) {
-            return rem;
-        }
-    }
-    key
-}
-
-/// Map one LoRA key to `(module_path, role)` (path is namespace-stripped, e.g. `blocks.0.self_attn.q_proj`
-/// or `llm_adapter.blocks.0.cross_attn.k_proj`). Splits on the `.lora_{A,B,down,up}.weight` / `.alpha`
-/// suffix so `adaln_modulation_self_attn.1`'s trailing `.1` (a real path segment) survives.
+/// Map one LoRA key to `(module_path, role)` via `gen_core::adapter_routing::families::anima_alias_table` (`WGT-3`).
 fn classify_lora_key(key: &str) -> Option<(String, Role)> {
-    let rem = strip_lora_prefix(key);
-    for (suf, role) in [
-        (".lora_A.weight", Role::Down),
-        (".lora_B.weight", Role::Up),
-        (".lora_A.default.weight", Role::Down),
-        (".lora_B.default.weight", Role::Up),
-        (".lora_down.weight", Role::Down),
-        (".lora_up.weight", Role::Up),
-        (".alpha", Role::Alpha),
-    ] {
-        if let Some(path) = rem.strip_suffix(suf) {
-            return Some((path.to_string(), role));
+    use candle_gen::gen_core::adapter_routing::{
+        families, split_adapter_key, AdapterFactorRole, AdapterResolution,
+    };
+    let (stem, factor_role) = split_adapter_key(key)?;
+    let role = match factor_role {
+        AdapterFactorRole::Down => Role::Down,
+        AdapterFactorRole::Up => Role::Up,
+        AdapterFactorRole::Alpha => Role::Alpha,
+        _ => return None,
+    };
+    let table = families::anima_alias_table();
+    match table.resolve_stem(stem, &BTreeMap::new()) {
+        AdapterResolution::Matched(mut targets) if targets.len() == 1 => {
+            Some((targets.pop()?.canonical_module, role))
         }
+        _ => None,
     }
-    None
 }
 
-/// Map one LoKr factor key to `(module_path, factor_name)`.
+/// Map one LoKr factor key to `(module_path, factor_name)` via `gen_core::adapter_routing::families::anima_alias_table` (`WGT-3`).
 fn classify_lokr_key(key: &str) -> Option<(String, &'static str)> {
-    for suf in LOKR_SUFFIXES {
-        if let Some(stem) = key.strip_suffix(suf) {
-            return Some((strip_lora_prefix(stem).to_string(), &suf[1..]));
-        }
+    use candle_gen::gen_core::adapter_routing::{
+        families, split_adapter_key, AdapterFactorRole, AdapterResolution,
+    };
+    let (stem, factor_role) = split_adapter_key(key)?;
+    let AdapterFactorRole::LokrFactor(factor) = factor_role else {
+        return None;
+    };
+    if factor == "lokr_t2" {
+        return None;
     }
-    None
+    let table = families::anima_alias_table();
+    match table.resolve_stem(stem, &BTreeMap::new()) {
+        AdapterResolution::Matched(mut targets) if targets.len() == 1 => {
+            Some((targets.pop()?.canonical_module, factor))
+        }
+        _ => None,
+    }
 }
 
 /// Fold one LoRA file into `base` (keys `{prefix}.{path}.weight`) at `scale`. Every complete `(A,B)`

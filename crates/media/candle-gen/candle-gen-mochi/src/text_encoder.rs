@@ -109,7 +109,24 @@ pub fn load_indexed_var_builder(
                 .map_err(|e| CandleError::Msg(format!("mochi t5: {e}")))?,
         };
     let files: Vec<_> = files.into_iter().map(|path| path.canonical_path).collect();
-    candle_gen::mmap_var_builder(&files, dtype, device)
+    let (_receipt, vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle_for_paths(
+        &crate::weight_plan::text_encoder_load_plan(),
+        "text_encoder",
+        dir,
+        &files,
+        None,
+        None,
+        &candle_gen::gen_core::CancelFlag::new(),
+        &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+        |_compiled| candle_gen::mmap_var_builder(&files, dtype, device),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |v, receipt| Ok((receipt, v)),
+    )?;
+    Ok(vb)
 }
 
 /// Tokenize `prompt` (`padding="max_length"`, `max_length=256`, `truncation`, `add_special_tokens`) →
@@ -310,5 +327,55 @@ mod tests {
         assert_eq!(m.dims(), &[1, 6]);
         let v = m.flatten_all().unwrap().to_vec1::<f32>().unwrap();
         assert_eq!(v, vec![1.0, 1.0, 1.0, 1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn indexed_text_encoder_preflights_only_index_shards_when_overlapping_sets_coexist() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        // Overlapping shard sets (real Mochi T5 ships both *-of-00002 and *-of-00004 with
+        // duplicate tensor names; the index selects only the 4-shard set).
+        shard(
+            &dir.join("model-00001-of-00002.safetensors"),
+            "shared.weight",
+            9.0,
+        );
+        shard(
+            &dir.join("model-00002-of-00002.safetensors"),
+            "encoder.final_layer_norm.weight",
+            8.0,
+        );
+        shard(
+            &dir.join("model-00001-of-00004.safetensors"),
+            "shared.weight",
+            1.0,
+        );
+        shard(
+            &dir.join("model-00002-of-00004.safetensors"),
+            "encoder.final_layer_norm.weight",
+            2.0,
+        );
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"shared.weight":"model-00001-of-00004.safetensors","encoder.final_layer_norm.weight":"model-00002-of-00004.safetensors"}}"#,
+        )
+        .unwrap();
+
+        let vb = load_indexed_var_builder(dir, DType::F32, &Device::Cpu)
+            .expect("indexed loader must ignore unreferenced overlapping shard set");
+        assert_eq!(
+            vb.get((1,), "shared.weight")
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap(),
+            vec![1.0]
+        );
+        assert_eq!(
+            vb.get((1,), "encoder.final_layer_norm.weight")
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap(),
+            vec![2.0]
+        );
     }
 }

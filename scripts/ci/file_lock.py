@@ -20,7 +20,9 @@ import time
 
 # Only these mean "another holder has it"; any other lock error (ENOLCK, EBADF, EINVAL, or
 # ENOTSUP when fallback is disabled) is raised instead of spinning forever.
-POSIX_LOCK_BUSY = frozenset((errno.EWOULDBLOCK, errno.EAGAIN))
+# Nonblocking POSIX locks may report EACCES too (notably on shared/network caches).
+# Only the lock operation is retried; permission failures opening a lock still propagate.
+POSIX_LOCK_BUSY = frozenset((errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES))
 POSIX_LOCK_UNSUPPORTED = frozenset((errno.ENOTSUP, errno.EOPNOTSUPP))
 MSVCRT_LOCK_BUSY = frozenset((errno.EACCES, errno.EDEADLK))
 # Grace period before treating an empty/unparseable `O_CREAT | O_EXCL` fallback lockfile as stale

@@ -312,7 +312,8 @@ pub mod testkit;
 pub extern crate candle_layers;
 pub use candle_layers::{
     adaln, exec_policy, mlp, norm, op_mode, patchify, qkv, quantization_cache, timestep,
-    CandleError, CandleWeightSource, Linear, OpMode, OpModeGuard, Result, ScaleContext,
+    weight_plan, CandleError, CandleWeightSource, Linear, OpMode, OpModeGuard, Result,
+    ScaleContext,
 };
 
 /// Install `candle-gen`'s first-order training SDPA hook (streaming candidate + bounded

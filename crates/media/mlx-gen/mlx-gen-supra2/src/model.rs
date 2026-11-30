@@ -109,6 +109,7 @@ pub(crate) fn route_supra2() -> gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::supra2_weight_plan()),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {
@@ -190,43 +191,105 @@ pub(crate) fn rename_legacy_vae_attention(w: &mut Weights) {
 
 /// Load the shared AutoencoderKL from an sd-vae-ft-mse snapshot, f32.
 pub fn load_vae(dir: &Path) -> Result<Autoencoder> {
-    let mut w = Weights::from_file(dir.join("diffusion_pytorch_model.safetensors"))?;
-    rename_legacy_vae_attention(&mut w);
-    w.cast_all(mlx_rs::Dtype::Float32)?;
-    let vae = Autoencoder::from_weights(&w, &vae_config())?;
-    w.materialize_accessed()?;
-    let unused = w.unused_keys();
-    if !unused.is_empty() {
-        return Err(Error::Unsupported(format!(
-            "supra2: unconsumed VAE tensors {unused:?}"
-        )));
-    }
-    Ok(vae)
+    let path = dir.join("diffusion_pytorch_model.safetensors");
+    let plan = crate::weight_plan::supra2_vae_plan();
+    let cancel = CancelFlag::new();
+    let mut hooks = gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "vae",
+        &WeightsSource::File(path.clone()),
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_file(&path),
+        |_compiled, mut w| {
+            rename_legacy_vae_attention(&mut w);
+            w.cast_all(mlx_rs::Dtype::Float32)?;
+            Ok(w)
+        },
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let vae = Autoencoder::from_weights(&w, &vae_config())?;
+            w.materialize_accessed()?;
+            let unused = w.unused_keys();
+            if !unused.is_empty() {
+                return Err(Error::Unsupported(format!(
+                    "supra2: unconsumed VAE tensors {unused:?}"
+                )));
+            }
+            Ok(vae)
+        },
+        |_compiled, vae| Ok(vae),
+        |vae, _receipt| Ok(vae),
+    )
 }
 
 /// Load the Flan-T5-Base encoder (12 blocks × 12 heads), f32.
 pub fn load_text_encoder(dir: &Path) -> Result<T5TextEncoder> {
-    let w = Weights::from_file(dir.join("model.safetensors"))?;
-    let t5 = T5TextEncoder::from_weights_with_geometry(
-        &w,
-        "",
-        // Affine group size is only read for packed checkpoints; Flan-T5 loads dense f32.
-        64,
-        T5Geometry {
-            blocks: s2::T5_LAYERS,
-            heads: s2::T5_HEADS as i32,
+    let path = dir.join("model.safetensors");
+    let plan = crate::weight_plan::supra2_text_encoder_plan();
+    let cancel = CancelFlag::new();
+    let mut hooks = gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "text_encoder",
+        &WeightsSource::File(path.clone()),
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_file(&path),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let t5 = T5TextEncoder::from_weights_with_geometry(
+                &w,
+                "",
+                // Affine group size is only read for packed checkpoints; Flan-T5 loads dense f32.
+                64,
+                T5Geometry {
+                    blocks: s2::T5_LAYERS,
+                    heads: s2::T5_HEADS as i32,
+                },
+            )?;
+            w.materialize_accessed()?;
+            Ok(t5)
         },
-    )?;
-    w.materialize_accessed()?;
-    Ok(t5)
+        |_compiled, t5| Ok(t5),
+        |t5, _receipt| Ok(t5),
+    )
 }
 
 /// Load the converted denoiser, verifying the exact tensor inventory.
 pub fn load_denoiser(bundle: &Supra2Bundle) -> Result<SupraDit> {
-    let w = Weights::from_file(bundle.denoiser_path())?;
-    let dit = SupraDit::from_weights(&w, &bundle.manifest.config)?;
-    w.materialize_accessed()?;
-    Ok(dit)
+    let path = bundle.denoiser_path();
+    let plan = crate::weight_plan::supra2_transformer_plan();
+    let cancel = CancelFlag::new();
+    let mut hooks = gen_core::weight_plan::NoopLifecycleHooks;
+    mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
+        &plan,
+        "transformer",
+        &WeightsSource::File(path.clone()),
+        None,
+        None,
+        &cancel,
+        &mut hooks,
+        |_compiled| Weights::from_file(&path),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| Ok(w),
+        |_compiled, w| {
+            let dit = SupraDit::from_weights(&w, &bundle.manifest.config)?;
+            w.materialize_accessed()?;
+            Ok(dit)
+        },
+        |_compiled, dit| Ok(dit),
+        |dit, _receipt| Ok(dit),
+    )
 }
 
 /// Host text conditioning for one prompt: `[1, ctx_len, ctx_dim]` f32 + its 0/1 mask.

@@ -60,6 +60,7 @@ mod runtime;
 mod t2i;
 mod text;
 mod vision;
+pub mod weight_plan;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -191,6 +192,7 @@ pub(crate) fn route_for(id: &'static str) -> gen_core::RouteRecord {
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[Quant::Q4, Quant::Q8],
+                plan: Some(weight_plan::sensenova_weight_plan(id)),
                 ..Default::default()
             },
             output: gen_core::OutputSurface {
@@ -649,9 +651,24 @@ fn backbone_files(root: &Path) -> Result<Vec<PathBuf>> {
 fn backbone_vb(root: &Path, device: &Device) -> Result<VarBuilder<'static>> {
     let files = backbone_files(root)?;
     let dtype = crate::quant::store_dtype_for(checkpoint_dtype(&files));
-    // Shared audited unsafe-mmap surface (sc-8999 / F-019). The distill-LoRA exclusion filter above
-    // is a genuine per-site variation, so the read_dir/sort stays local; only the mmap is shared.
-    candle_gen::mmap_var_builder(&files, dtype, device)
+    let (_receipt, vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle_for_paths(
+        &crate::weight_plan::sensenova_weight_plan("sensenova_backbone_candle"),
+        "backbone",
+        root,
+        &files,
+        None,
+        None,
+        &CancelFlag::new(),
+        &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+        |_compiled| candle_gen::mmap_var_builder(&files, dtype, device),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |_compiled, v| Ok(v),
+        |v, receipt| Ok((receipt, v)),
+    )?;
+    Ok(vb)
 }
 
 /// The dtype the checkpoint stores its weights in, probed from one small always-dense tensor.
@@ -2094,5 +2111,52 @@ mod tests {
             load_fast(&spec).err().expect("err"),
             gen_core::Error::Unsupported(_)
         ));
+    }
+
+    #[test]
+    fn backbone_vb_preflights_only_backbone_files_and_ignores_colocated_distill_lora() {
+        fn write_st(path: &Path, key: &str, dtype: &str, bytes: &[u8]) {
+            let header = format!(
+                r#"{{"{key}":{{"dtype":"{dtype}","shape":[2],"data_offsets":[0,{}]}}}}"#,
+                bytes.len()
+            );
+            let mut out = (header.len() as u64).to_le_bytes().to_vec();
+            out.extend_from_slice(header.as_bytes());
+            out.extend_from_slice(bytes);
+            std::fs::write(path, out).unwrap();
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let f32_bytes: Vec<u8> = [1.0_f32, 2.0_f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        write_st(
+            &root.join("model-00001-of-00001.safetensors"),
+            "language_model.model.norm.weight",
+            "F32",
+            &f32_bytes,
+        );
+        // Co-located DISTILL_LORA_FILE carrying both a duplicate key and an unsupported raw U8
+        // tensor; if `backbone_vb` globbed the directory instead of inspecting `backbone_files`,
+        // preflight would fail closed.
+        write_st(
+            &root.join(DISTILL_LORA_FILE),
+            "language_model.model.norm.weight",
+            "U8",
+            &[0u8; 2],
+        );
+        std::fs::write(root.join("config.json"), r#"{"model_type":"sensenova"}"#).unwrap();
+
+        let vb = backbone_vb(root, &Device::Cpu)
+            .expect("backbone_vb must ignore co-located DISTILL_LORA_FILE during preflight");
+        assert_eq!(
+            vb.get((2,), "language_model.model.norm.weight")
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap(),
+            vec![1.0, 2.0]
+        );
     }
 }

@@ -6,6 +6,28 @@
 //! the dual-expert CFG `denoise_moe` replaced by `denoise_bernini` (per-step
 //! [`crate::forward::guided_velocity`] over the resolved [`Mode`]).
 
+/// Load both Bernini experts with cooperative cancellation checkpoints and guaranteed drop-before-evict
+/// cleanup (`WGT-5`, `PIPE-15`).
+///
+/// If cancellation or an error occurs before, during, or right after either expert loads, every
+/// acquired expert drops FIRST and `evict()` flushes the backend buffer cache before returning so
+/// no partial weights remain resident and a subsequent request can run cleanly.
+pub(crate) fn stage_dual_experts_cancelable<E>(
+    cancel: &CancelFlag,
+    load_low: impl FnOnce() -> Result<E>,
+    load_high: impl FnOnce() -> Result<E>,
+    evict: impl FnOnce(),
+) -> Result<(E, E)> {
+    let guard = mlx_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(evict);
+    cancel.check_or(|| Error::Canceled)?;
+    let low = load_low()?;
+    cancel.check_or(|| Error::Canceled)?;
+    let high = load_high()?;
+    cancel.check_or(|| Error::Canceled)?;
+    guard.commit();
+    Ok((low, high))
+}
+
 /// Metadata from the same stored configuration and quantizer passed to expert construction.
 pub(crate) fn expert_weight_policy(
     config: &WanModelConfig,
@@ -164,6 +186,7 @@ pub fn route_renderer() -> RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::bernini_renderer_weight_plan()),
                 ..Default::default()
             },
             output: OutputSurface {
@@ -1144,7 +1167,18 @@ impl BerniniRenderer {
         // --- Stage 1: UMT5 text encode (loaded → used → freed) ---
         let tokenizer = load_tokenizer(self.root.join("tokenizer.json"), cfg.text_len)?;
         let (context, context_null) = {
-            let w = Weights::from_file(self.root.join("t5_encoder.safetensors"))?;
+            let t5_path = self.root.join("t5_encoder.safetensors");
+            let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+            crate::weight_plan::compile_component_weight_plan(
+                &crate::weight_plan::component_preflight_plan("text_encoder"),
+                "text_encoder",
+                &WeightsSource::File(t5_path.clone()),
+                self.quant,
+                None,
+                &req.cancel,
+                &mut hooks,
+            )?;
+            let w = Weights::from_file(t5_path)?;
             let enc = Umt5Encoder::from_weights(&w, cfg)?;
             let (context, context_null) = mlx_gen::gen_core::with_prompt_encoding(
                 on_progress,
@@ -1172,7 +1206,18 @@ impl BerniniRenderer {
 
         // --- Stage 1b: VAE-encode source media → conditioning latents (→ encoder freed) ---
         let (videos, images) = if has_video || has_image {
-            let w = Weights::from_file(self.root.join("vae.safetensors"))?;
+            let vae_path = self.root.join("vae.safetensors");
+            let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+            crate::weight_plan::compile_component_weight_plan(
+                &crate::weight_plan::component_preflight_plan("vae"),
+                "vae",
+                &WeightsSource::File(vae_path.clone()),
+                self.quant,
+                None,
+                &req.cancel,
+                &mut hooks,
+            )?;
+            let w = Weights::from_file(vae_path)?;
             let vae = ProviderVae::from_weights(&w)?;
             let mut videos = Vec::new();
             let mut images = Vec::new();
@@ -1238,14 +1283,34 @@ impl BerniniRenderer {
             .map(|size| BlockPlan::new(cfg.num_layers, size))
             .transpose()?;
         let load_expert = |name: &str| -> Result<(WanTransformer, Option<WanBlockStream>)> {
+            let guard = mlx_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(clear_cache);
+            req.cancel.check_or(|| Error::Canceled)?;
+            let component_id = if name.starts_with("low_") {
+                "low_noise_model"
+            } else {
+                "high_noise_model"
+            };
             let path = self.root.join(name);
-            let w = Weights::from_file(&path)?;
+            let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+            crate::weight_plan::compile_component_weight_plan(
+                &crate::weight_plan::expert_preflight_plan(component_id, cfg.num_layers),
+                component_id,
+                &WeightsSource::File(path.clone()),
+                self.quant,
+                None,
+                &req.cancel,
+                &mut hooks,
+            )?;
+            req.cancel.check_or(|| Error::Canceled)?;
+            let w = Weights::from_file_cancelable(&path, &req.cancel)?;
+            req.cancel.check_or(|| Error::Canceled)?;
             mlx_gen::video_execution::policy(
                 "bernini_expert_weights",
                 expert_weight_policy(cfg, self.quant),
             );
-            if window.is_some() {
+            let loaded = if window.is_some() {
                 let dit = WanTransformer::from_weights_deferred(&w, cfg)?;
+                req.cancel.check_or(|| Error::Canceled)?;
                 // No adapters can reach here (`supports_lora: false`), and the stream refuses an
                 // adapted load anyway -- Wan MERGES deltas at load, so a streamed block re-read from
                 // the snapshot would silently carry none of them.
@@ -1257,35 +1322,42 @@ impl BerniniRenderer {
                     stream.set_quant_bits(q.bits());
                 }
                 stream.set_attention_budget(attn_budget);
-                Ok((dit, Some(stream)))
+                (dit, Some(stream))
             } else {
                 let mut dit = WanTransformer::from_weights(&w, cfg)?;
+                drop(w);
+                req.cancel.check_or(|| Error::Canceled)?;
                 if let Some(q) = self.quant {
                     dit.quantize(q.bits(), None)?;
+                    req.cancel.check_or(|| Error::Canceled)?;
                 }
                 dit.set_attention_budget(attn_budget);
-                Ok((dit, None))
-            }
+                (dit, None)
+            };
+            guard.commit();
+            Ok(loaded)
         };
         let latents = {
-            let (low_dit, low_stream) = load_expert("low_noise_model.safetensors")?;
-            if req.cancel.is_cancelled() {
-                return Err(Error::Canceled);
-            }
-            let (high_dit, high_stream) = load_expert("high_noise_model.safetensors")?;
-            if req.cancel.is_cancelled() {
-                return Err(Error::Canceled);
-            }
+            let _denoise_cleanup =
+                mlx_gen::gen_core::weight_plan::SlotSwapGuard::with_cleanup(clear_cache);
+            let ((low_dit, low_stream), (high_dit, high_stream)) = stage_dual_experts_cancelable(
+                &req.cancel,
+                || load_expert("low_noise_model.safetensors"),
+                || load_expert("high_noise_model.safetensors"),
+                clear_cache,
+            )?;
             let low = BExpert::build(
                 Trunk::for_load(&low_dit, low_stream.as_ref(), plan.as_ref(), &req.cancel),
                 &context,
                 &context_null,
             )?;
+            req.cancel.check_or(|| Error::Canceled)?;
             let high = BExpert::build(
                 Trunk::for_load(&high_dit, high_stream.as_ref(), plan.as_ref(), &req.cancel),
                 &context,
                 &context_null,
             )?;
+            req.cancel.check_or(|| Error::Canceled)?;
             let pf = PackedForward::new(
                 cfg.dim / cfg.num_heads,
                 cfg.out_dim,
@@ -1331,7 +1403,18 @@ impl BerniniRenderer {
             None => TilingConfig::auto(out_height, out_width, out_frames),
         };
         let frames_u8 = {
-            let w = Weights::from_file(self.root.join("vae.safetensors"))?;
+            let vae_path = self.root.join("vae.safetensors");
+            let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
+            crate::weight_plan::compile_component_weight_plan(
+                &crate::weight_plan::component_preflight_plan("vae"),
+                "vae",
+                &WeightsSource::File(vae_path.clone()),
+                self.quant,
+                None,
+                &req.cancel,
+                &mut hooks,
+            )?;
+            let w = Weights::from_file(vae_path)?;
             let vae = ProviderVae::from_weights(&w)?;
             decode_to_frames(&vae, &latents, tiling.as_ref(), Some(&req.cancel))?
         };
@@ -1835,5 +1918,171 @@ mod driver_tests {
             ..still_req
         };
         assert!(g.validate(&bad_shift).is_err());
+    }
+
+    #[test]
+    fn mlx_bernini_dual_expert_cancel_releases_partial_state_and_recovers_on_next_request() {
+        use std::cell::{Cell, RefCell};
+
+        let live = Cell::new(0usize);
+        let peak = Cell::new(0usize);
+        let log = RefCell::new(Vec::<&'static str>::new());
+
+        struct Witness<'a> {
+            live: &'a Cell<usize>,
+            peak: &'a Cell<usize>,
+            log: &'a RefCell<Vec<&'static str>>,
+            drop_tag: &'static str,
+        }
+        impl<'a> Witness<'a> {
+            fn new(
+                live: &'a Cell<usize>,
+                peak: &'a Cell<usize>,
+                log: &'a RefCell<Vec<&'static str>>,
+                born: &'static str,
+                died: &'static str,
+            ) -> Self {
+                let now = live.get() + 1;
+                live.set(now);
+                if now > peak.get() {
+                    peak.set(now);
+                }
+                log.borrow_mut().push(born);
+                Self {
+                    live,
+                    peak,
+                    log,
+                    drop_tag: died,
+                }
+            }
+        }
+        impl Drop for Witness<'_> {
+            fn drop(&mut self) {
+                self.live.set(self.live.get() - 1);
+                self.log.borrow_mut().push(self.drop_tag);
+                let _ = self.peak.get();
+            }
+        }
+
+        // Request 1: low loads, then cancel triggers during high load -> low + partial high drop
+        // FIRST, then evict runs!
+        let cancel1 = CancelFlag::new();
+        let err = stage_dual_experts_cancelable(
+            &cancel1,
+            || Ok(Witness::new(&live, &peak, &log, "load-low", "drop-low")),
+            || {
+                let _partial =
+                    Witness::new(&live, &peak, &log, "partial-high", "drop-partial-high");
+                cancel1.cancel();
+                Err::<Witness<'_>, _>(Error::Canceled)
+            },
+            || log.borrow_mut().push("clear-cache"),
+        )
+        .err()
+        .expect("mid-high cancel must fail");
+        assert!(matches!(err, Error::Canceled));
+        assert_eq!(live.get(), 0, "all acquired experts must drop on cancel");
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                "load-low",
+                "partial-high",
+                "drop-partial-high",
+                "drop-low",
+                "clear-cache",
+            ]
+        );
+
+        // Request 2: fresh CancelFlag immediately succeeds cleanly.
+        log.borrow_mut().clear();
+        let fresh = CancelFlag::new();
+        let (low, high) = stage_dual_experts_cancelable(
+            &fresh,
+            || Ok(Witness::new(&live, &peak, &log, "load-low-2", "drop-low-2")),
+            || {
+                Ok(Witness::new(
+                    &live,
+                    &peak,
+                    &log,
+                    "load-high-2",
+                    "drop-high-2",
+                ))
+            },
+            || log.borrow_mut().push("clear-cache"),
+        )
+        .expect("subsequent Bernini load must succeed");
+        assert_eq!(live.get(), 2);
+        drop((low, high));
+        assert_eq!(live.get(), 0);
+        assert!(
+            !log.borrow().contains(&"clear-cache"),
+            "committed load must not fire abort cleanup"
+        );
+
+        // Slot-swap cancellation via CancellableSlot (High -> Low) enforces never-co-resident + recovery.
+        let slot_live = Cell::new(0usize);
+        let slot_peak = Cell::new(0usize);
+        let slot_log = RefCell::new(Vec::<&'static str>::new());
+        let mut slot =
+            mlx_gen::gen_core::weight_plan::CancellableSlot::<BerniniExpert, Witness<'_>>::new();
+        let cancel_swap = CancelFlag::new();
+        slot.swap_to(
+            BerniniExpert::High,
+            &cancel_swap,
+            || Error::Canceled,
+            || {
+                slot_log.borrow_mut().push("evict");
+                Ok(())
+            },
+            |_| {
+                Ok(Witness::new(
+                    &slot_live,
+                    &slot_peak,
+                    &slot_log,
+                    "load-high",
+                    "drop-high",
+                ))
+            },
+        )
+        .unwrap();
+        let swap_err = slot
+            .swap_to(
+                BerniniExpert::Low,
+                &cancel_swap,
+                || Error::Canceled,
+                || {
+                    slot_log.borrow_mut().push("evict");
+                    Ok(())
+                },
+                |_| {
+                    let w = Witness::new(&slot_live, &slot_peak, &slot_log, "load-low", "drop-low");
+                    cancel_swap.cancel();
+                    Ok(w)
+                },
+            )
+            .err();
+        assert!(matches!(swap_err, Some(Error::Canceled)));
+        assert!(slot.is_empty());
+        assert_eq!(slot_live.get(), 0);
+        assert_eq!(slot_peak.get(), 1);
+        slot.swap_to(
+            BerniniExpert::Low,
+            &fresh,
+            || Error::Canceled,
+            || Ok(()),
+            |_| {
+                Ok(Witness::new(
+                    &slot_live,
+                    &slot_peak,
+                    &slot_log,
+                    "load-low-ok",
+                    "drop-low-ok",
+                ))
+            },
+        )
+        .expect("subsequent Bernini slot swap must succeed");
+        slot.clear::<Error>(|| Ok(())).unwrap();
+        assert_eq!(slot_live.get(), 0);
+        assert_eq!(slot_peak.get(), 1);
     }
 }

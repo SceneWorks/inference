@@ -448,7 +448,24 @@ impl Pipeline {
     /// projection weights never land on the GPU.
     fn component_vb_on(&self, sub: &str, device: &Device) -> Result<VarBuilder<'static>> {
         let files = self.component_files(sub)?;
-        candle_gen::mmap_var_builder(&files, self.dtype, device)
+        let source = candle_gen::gen_core::WeightsSource::Dir(self.root.join(sub));
+        let (_receipt, vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &crate::weight_plan::component_load_plan(sub),
+            sub,
+            &source,
+            None,
+            None,
+            &candle_gen::gen_core::CancelFlag::new(),
+            &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+            |_compiled| candle_gen::mmap_var_builder(&files, self.dtype, device),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |v, receipt| Ok((receipt, v)),
+        )?;
+        Ok(vb)
     }
 
     /// Build the raw f32 VAE **encoder** for the img2img / `Reference` path (sc-11784) from the `vae/`
@@ -458,7 +475,23 @@ impl Pipeline {
     /// so a txt2img-only workload never pays for it.
     pub(crate) fn load_vae_encoder(&self) -> Result<VaeEncoder> {
         let files = self.component_files("vae")?;
-        let vb = candle_gen::mmap_var_builder(&files, ENC_DTYPE, &self.device)?;
+        let source = candle_gen::gen_core::WeightsSource::Dir(self.root.join("vae"));
+        let (_receipt, vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
+            &crate::weight_plan::component_load_plan("vae"),
+            "vae",
+            &source,
+            None,
+            None,
+            &candle_gen::gen_core::CancelFlag::new(),
+            &mut candle_gen::gen_core::weight_plan::NoopLifecycleHooks,
+            |_compiled| candle_gen::mmap_var_builder(&files, ENC_DTYPE, &self.device),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |_compiled, v| Ok(v),
+            |v, receipt| Ok((receipt, v)),
+        )?;
         load_vae_encoder(vb)
     }
 

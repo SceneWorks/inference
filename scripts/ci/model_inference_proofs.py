@@ -204,6 +204,14 @@ def lane(row: dict) -> str:
     return 'candle-cpu'
 
 
+def cargo_profile(row: dict) -> str:
+    """Fixed source-owned build profile; performance proofs opt into optimized release builds."""
+    profile = row.get('cargo_profile', 'debug')
+    if profile not in ('debug', 'release'):
+        raise ValueError('cargo_profile must be debug or release')
+    return profile
+
+
 def features(row: dict) -> list[str]:
     value = row.get('cargo_features', [])
     if not isinstance(value, list) or any(not isinstance(v, str) or not re.fullmatch(
@@ -543,6 +551,7 @@ def load_registry(path: Path = REGISTRY_PATH, *, root: Path = ROOT) -> tuple[dic
             raise ValueError('unverified execution role')
         if row['execution_role'].startswith('nested_rank_') and 'expected_successful_summaries' not in row:
             raise ValueError('nested rank proof requires exact source-declared successful summary cardinality')
+        cargo_profile(row)
         if type(row.get('no_default_features', False)) is not bool:
             raise ValueError('default-feature selection must be an explicit boolean')
         if 'expected_successful_summaries' in row and (type(row['expected_successful_summaries']) is not int or row['expected_successful_summaries'] <= 0):
@@ -735,6 +744,8 @@ def executed_policy(receipt: dict, value: dict, rows=()) -> dict:
 def command(row: dict, discover: bool) -> list[str]:
     kind = row.get('target_kind', 'lib' if row['target'] == 'lib' else 'test')
     args = ['cargo', 'test', '--locked']
+    if cargo_profile(row) == 'release':
+        args.append('--release')
     manifest = row.get('manifest_path')
     if manifest is None and row['package'] == 'ios-smoke':
         manifest = 'ios-host/smoke/Cargo.toml'
@@ -1414,7 +1425,7 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
                       'source_file_sha256': hashlib.sha256((ROOT / row['source']).read_bytes()).hexdigest(),
                       'configuration_environment': configuration_bindings(row, env),
                       'cargo_configuration': {'features': features(row), 'default_features': not row.get('no_default_features', False),
-                                              'profile': 'debug', 'target_selector': row.get('target_kind', 'lib' if row['target'] == 'lib' else 'test'),
+                                              'profile': cargo_profile(row), 'target_selector': row.get('target_kind', 'lib' if row['target'] == 'lib' else 'test'),
                                               'registered_cargo_target_metadata': row.get('cargo_target_metadata')},
                       'accepted': False, 'body_proof_accepted': False, 'resource_verification_pending': True,
                       'commands': [], 'outputs': []}
@@ -1731,21 +1742,22 @@ def prepare_build(row: dict, env: dict[str, str]) -> dict:
     if not any(device.startswith('mlx-') for device in device_set(row)) and row.get('backend') != 'mlx':
         return {'prebuilt': 'not applicable'}
     deployment = mlx_build_deployment(row)
+    build_type = 'Release' if cargo_profile(row) == 'release' else 'Debug'
     env['MACOSX_DEPLOYMENT_TARGET'] = deployment
     env.pop('PMETAL_MLX_PREBUILT_DIR', None)
     env.pop('PMETAL_METALLIB_PATH', None)
     result = subprocess.run([str(ROOT / 'scripts/fetch-prebuilt-mlx.sh'), '--deployment-target', deployment,
-                             '--build-type', 'Debug'], cwd=ROOT, env=env, capture_output=True,
+                             '--build-type', build_type], cwd=ROOT, env=env, capture_output=True,
                             text=True, encoding='utf-8')
     if result.returncode not in (0, 1):
         raise ValueError('native prebuilt integrity/preparation failed: ' + result.stderr[-2000:])
     if result.returncode == 1:
-        return {'prebuilt': 'source fallback', 'deployment_target': deployment, 'diagnostic': redact(result.stderr[-2000:], env)}
+        return {'prebuilt': 'source fallback', 'deployment_target': deployment, 'build_type': build_type, 'diagnostic': redact(result.stderr[-2000:], env)}
     values = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
     if set(values) != {'PMETAL_MLX_PREBUILT_DIR', 'PMETAL_METALLIB_PATH'}:
         raise ValueError('native helper did not provide both verified prebuilt paths')
     env.update(values)
-    return {'prebuilt': 'verified existing archive', 'deployment_target': deployment,
+    return {'prebuilt': 'verified existing archive', 'deployment_target': deployment, 'build_type': build_type,
             'metallib_path': values['PMETAL_METALLIB_PATH']}
 
 

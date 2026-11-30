@@ -94,6 +94,35 @@ impl ComfyuiSources {
         }
     }
 
+    /// Lexical file source and fused-checkpoint flag for one ComfyUI component (`SW-6992`, `M1`),
+    /// preserving the symlink extension for header-only `WeightPlan` compilation before `builder()`.
+    pub(crate) fn component_source(
+        &self,
+        component: CombinedComponent,
+    ) -> Result<(candle_gen::gen_core::WeightsSource, bool)> {
+        match &self.weights {
+            ComfyuiWeights::Combined(file) => Ok((
+                candle_gen::gen_core::WeightsSource::File(file.loader_path().to_path_buf()),
+                true,
+            )),
+            ComfyuiWeights::Separate(files) => {
+                let pin = match component {
+                    CombinedComponent::Transformer => &files.transformer_file,
+                    CombinedComponent::TextEncoder => {
+                        files.text_encoder_file.as_ref().ok_or_else(|| {
+                            CandleError::Msg("Z-Image text encoder provided externally".into())
+                        })?
+                    }
+                    CombinedComponent::Vae => &files.vae_file,
+                };
+                Ok((
+                    candle_gen::gen_core::WeightsSource::File(pin.loader_path().to_path_buf()),
+                    false,
+                ))
+            }
+        }
+    }
+
     pub(crate) fn builder(
         &self,
         component: CombinedComponent,

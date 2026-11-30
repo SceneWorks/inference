@@ -36,6 +36,7 @@ pub mod pipeline;
 pub mod quant;
 pub mod vae;
 pub mod video;
+pub mod weight_plan;
 pub mod weights;
 
 use std::path::PathBuf;
@@ -135,6 +136,9 @@ pub(crate) fn route_for(id: &'static str) -> gen_core::RouteRecord {
                 supported_quants: &[Quant::Q4, Quant::Q8],
                 component_precision_floors: &[],
                 required_components: &[],
+                plan: Some(crate::weight_plan::seedvr2_weight_plan(&format!(
+                    "{id}_candle"
+                ))),
                 ..Default::default()
             },
             ..Default::default()

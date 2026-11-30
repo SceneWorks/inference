@@ -253,7 +253,13 @@ pub(crate) fn route_sdxl() -> mlx_gen::gen_core::RouteRecord {
             },
             adapters: mlx_gen::gen_core::AdapterSurface::lora_and_lokr(
                 mlx_gen::gen_core::AdapterInstallPolicy::ForwardResidual,
-            ),
+            )
+            .with_routing(mlx_gen::gen_core::CanonicalAdapterRouting::new(
+                "sdxl-mlx",
+                "unet",
+                mlx_gen::gen_core::adapter_routing::families::sdxl_alias_table(),
+                true,
+            )),
             residency: mlx_gen::gen_core::ResidencySurface {
                 lifetime_graph: vec![
                     mlx_gen::gen_core::ResidencyPhaseNode::new(
@@ -283,6 +289,7 @@ pub(crate) fn route_sdxl() -> mlx_gen::gen_core::RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::sdxl_weight_plan()),
                 ..Default::default()
             },
             output: mlx_gen::gen_core::OutputSurface {

@@ -244,6 +244,7 @@ pub(crate) fn route_sdxl_detail() -> gen_core::RouteRecord {
         ..Default::default()
     };
     route.structure.weight_plan.requires_control_overlay = true;
+    route.structure.weight_plan.plan = Some(crate::weight_plan::sdxl_control_weight_plan());
     route.structure.denoiser =
         gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new("sdxl_unet"));
     route.defaults.steps = Some(24);
@@ -427,6 +428,7 @@ pub(crate) fn route_sdxl_control() -> gen_core::RouteRecord {
     route.structure.conditioning.pass0_requirement =
         gen_core::Pass0ConditioningRequirement::RequiresControl;
     route.structure.weight_plan.requires_control_overlay = true;
+    route.structure.weight_plan.plan = Some(crate::weight_plan::sdxl_control_weight_plan());
     route.structure.denoiser =
         gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new("sdxl_unet"));
     route.bindings = gen_core::RouteBindings::generator(control_route_descriptor, load_control)
@@ -475,6 +477,7 @@ pub(crate) fn route_sdxl_ip_adapter() -> gen_core::RouteRecord {
     route.structure.conditioning.modules = vec!["sdxl_ip_adapter_plus"];
     route.structure.sampling.guidance_methods = vec!["cfg"];
     route.structure.weight_plan.requires_ip_adapter_overlay = true;
+    route.structure.weight_plan.plan = Some(crate::weight_plan::sdxl_ip_adapter_weight_plan());
     route.structure.denoiser =
         gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new("sdxl_unet"));
     route.defaults.guidance = Some(5.0);

@@ -50,6 +50,7 @@ pub fn route_control() -> gen_core::RouteRecord {
         gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new("krea2_dit_control"));
     route.structure.adapters.install_policy = gen_core::AdapterInstallPolicy::BaseDenoiserOnly;
     route.structure.weight_plan.requires_control_overlay = true;
+    route.structure.weight_plan.plan = Some(crate::weight_plan::krea_control_weight_plan());
     route.bindings =
         gen_core::RouteBindings::generator(descriptor, |spec| load(spec).map_err(Into::into))
             .with_footprint(crate::model::control_component_footprint)

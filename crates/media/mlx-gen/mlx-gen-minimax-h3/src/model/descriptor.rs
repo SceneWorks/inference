@@ -63,7 +63,13 @@ pub fn route() -> RouteRecord {
                 tiling_law: Some(&mlx_gen::codecs::H3_VIDEO_TILING_LAW),
                 normalization: Some(mlx_gen::codecs::H3_LEARNED_NORMALIZATION),
             },
-            adapters: AdapterSurface::lora_and_lokr(AdapterInstallPolicy::ForwardResidual),
+            adapters: AdapterSurface::lora_and_lokr(AdapterInstallPolicy::ForwardResidual)
+                .with_routing(mlx_gen::gen_core::CanonicalAdapterRouting::new(
+                    "minimax-h3-mlx",
+                    "transformer",
+                    mlx_gen::gen_core::adapter_routing::families::minimax_h3_alias_table(),
+                    true,
+                )),
             residency: ResidencySurface {
                 lifetime_graph: vec![
                     ResidencyPhaseNode::new(
@@ -90,6 +96,7 @@ pub fn route() -> RouteRecord {
                 requires_control_overlay: false,
                 requires_ip_adapter_overlay: false,
                 requires_identity_overlay: false,
+                plan: Some(crate::weight_plan::minimax_h3_weight_plan()),
                 ..Default::default()
             },
             output: OutputSurface {

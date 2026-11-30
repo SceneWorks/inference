@@ -1106,7 +1106,7 @@ impl DecodeOverrideSpec {
         edge_px >= self.min_tile_edge_px
             && edge_px <= self.max_tile_edge_px
             && self.tile_align_px > 0
-            && edge_px % self.tile_align_px == 0
+            && edge_px.is_multiple_of(self.tile_align_px)
     }
 
     /// Whether a provider's native decode tile edges remain strictly disjoint from this override's domain.
@@ -1624,7 +1624,7 @@ mod tests {
         assert!(H3_VIDEO_TILING_LAW
             .check_quality_bound(TilingQualityClass::LocalTileOverlapBlend, 512, 64)
             .is_err());
-        assert!(!H3_IMAGE_TILING_LAW.temporal.supported);
+        const { assert!(!H3_IMAGE_TILING_LAW.temporal.supported) };
         assert_eq!(H3_IMAGE_TILING_LAW.spatial.spatial_scale, 16);
 
         assert_eq!(SEEDVR2_TILING_LAW.spatial.max_tile_px, 1536);
@@ -1635,7 +1635,7 @@ mod tests {
         assert!(DCAE_TILING_LAW
             .check_quality_bound(TilingQualityClass::LocalTileOverlapBlend, 192, 48)
             .is_ok());
-        assert!(DCAE_TILING_LAW.spatial.requires_global_group_norm);
+        const { assert!(DCAE_TILING_LAW.spatial.requires_global_group_norm) };
 
         assert_eq!(
             PID_OVERRIDE_TILING_LAW.decode_override,
@@ -1672,8 +1672,8 @@ mod tests {
     fn single_pass_audio_1d_laws_never_tile_and_preserve_temporal_scale() {
         let preset = TilingConfig::default_preset();
 
-        assert!(!LTX_AUDIO_VAE_TILING_LAW.temporal.supported);
-        assert!(!LTX_AUDIO_VAE_TILING_LAW.spatial.supported);
+        const { assert!(!LTX_AUDIO_VAE_TILING_LAW.temporal.supported) };
+        const { assert!(!LTX_AUDIO_VAE_TILING_LAW.spatial.supported) };
         assert!(LTX_AUDIO_VAE_TILING_LAW.to_vae_tiling().is_none());
         let ltx_plan = LTX_AUDIO_VAE_TILING_LAW
             .plan_decode(1, 25, 16, 1, Some(&preset), false)
@@ -1687,8 +1687,8 @@ mod tests {
         assert!(!ltx_enc.tiled);
         assert_eq!(ltx_enc.latent_frames, 25);
 
-        assert!(!H3_AUDIO_VAE_TILING_LAW.temporal.supported);
-        assert!(!H3_AUDIO_VAE_TILING_LAW.spatial.supported);
+        const { assert!(!H3_AUDIO_VAE_TILING_LAW.temporal.supported) };
+        const { assert!(!H3_AUDIO_VAE_TILING_LAW.spatial.supported) };
         assert!(H3_AUDIO_VAE_TILING_LAW.to_vae_tiling().is_none());
         let h3_plan = H3_AUDIO_VAE_TILING_LAW
             .plan_decode(1, 200, 1, 1, Some(&preset), false)
@@ -1702,8 +1702,8 @@ mod tests {
         assert!(!h3_enc.tiled);
         assert_eq!(h3_enc.latent_frames, 200);
 
-        assert!(AUDIO_BOUNDED_TILING_LAW.temporal.supported);
-        assert!(!AUDIO_BOUNDED_TILING_LAW.spatial.supported);
+        const { assert!(AUDIO_BOUNDED_TILING_LAW.temporal.supported) };
+        const { assert!(!AUDIO_BOUNDED_TILING_LAW.spatial.supported) };
     }
 
     #[test]
@@ -1806,7 +1806,7 @@ mod tests {
 
     #[test]
     fn svd_tiling_law_never_plans_temporal_tiling() {
-        assert!(!SVD_TILING_LAW.temporal.supported);
+        const { assert!(!SVD_TILING_LAW.temporal.supported) };
         assert_eq!(SVD_TILING_LAW.temporal.temporal_scale, 1);
         assert_eq!(
             SVD_TILING_LAW.temporal.quality_class,
