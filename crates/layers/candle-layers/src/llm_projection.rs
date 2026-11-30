@@ -385,6 +385,74 @@ pub fn mlx_affine_in_dim(
     .then_some(in_dim)
 }
 
+/// Supported MLX affine quantization group sizes for shape-based inference.
+pub const MLX_AFFINE_GROUP_SIZES: [usize; 3] = [64, 32, 128];
+
+/// Infer `(bits, group_size)` (`bits ∈ {4, 8}`, `group_size ∈ {32, 64, 128}`) for an MLX affine
+/// packed triple from its `(weight, scales, biases)` shapes.
+///
+/// - When `hint` is `Some((bits, group_size))`, validates that exact geometry (and `expected_in_dim`
+///   when provided) and fails closed (`None`) on mismatch.
+/// - Otherwise, when `expected_in_dim` is `Some(in_dim)`, solves `group_size = in_dim / scales.1`
+///   and `bits = weight.1 * 32 / in_dim` uniquely without ambiguity.
+/// - Otherwise, searches `group_size ∈ [64, 32, 128]` (MLX default first) and `bits ∈ [4, 8]`.
+pub fn infer_mlx_affine_geometry(
+    weight_is_u32: bool,
+    weight: (usize, usize),
+    scales: (usize, usize),
+    biases: (usize, usize),
+    expected_in_dim: Option<usize>,
+    hint: Option<(usize, usize)>,
+) -> Option<(usize, usize)> {
+    if !weight_is_u32 || weight.0 != scales.0 || biases != scales || scales.1 == 0 || weight.1 == 0
+    {
+        return None;
+    }
+    if let Some((bits, gs)) = hint {
+        let in_dim = mlx_affine_in_dim(bits, weight_is_u32, weight, scales, biases, gs)?;
+        return match expected_in_dim {
+            Some(expected) if expected != in_dim => None,
+            _ => Some((bits, gs)),
+        };
+    }
+    if let Some(in_dim) = expected_in_dim {
+        if in_dim == 0 || !in_dim.is_multiple_of(scales.1) {
+            return None;
+        }
+        let gs = in_dim / scales.1;
+        if !MLX_AFFINE_GROUP_SIZES.contains(&gs) {
+            return None;
+        }
+        let total_bits = weight.1.checked_mul(32)?;
+        if !total_bits.is_multiple_of(in_dim) {
+            return None;
+        }
+        let bits = total_bits / in_dim;
+        mlx_affine_in_dim(bits, weight_is_u32, weight, scales, biases, gs)?;
+        return Some((bits, gs));
+    }
+    for gs in MLX_AFFINE_GROUP_SIZES {
+        for bits in [4, 8] {
+            if mlx_affine_in_dim(bits, weight_is_u32, weight, scales, biases, gs).is_some() {
+                return Some((bits, gs));
+            }
+        }
+    }
+    None
+}
+
+/// Execution mode for a GGML block-quantized [`QuantizedLinear`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QuantizedMode {
+    /// Run through `QMatMul` (quantizes activations to per-block `q8_1` on CUDA; LLM decode
+    /// default).
+    #[default]
+    Matmul,
+    /// Dequantize the resident GGML weight to the activation dtype per forward and run a dense
+    /// matmul (preserves full-precision activations for conditioning / media text encoders).
+    Dequant,
+}
+
 /// The GGML block types a prepared snapshot persists (sc-19375). Their block byte sizes are
 /// pairwise distinct — Q4_0 18 B / 32 weights, Q4_1 20 B / 32, Q8_0 34 B / 32, Q4_K 144 B / 256 —
 /// which is what makes a stored block tensor self-describing.
@@ -612,10 +680,107 @@ impl QuantizedLinear {
     /// the compact resident payload and lets [`QMatMul`] dispatch the matching CPU/CUDA kernel;
     /// loading a Q8 projector must not materialize a second dense copy of the matrix.
     pub fn from_qtensor(weight: QTensor, bias: Option<Tensor>) -> Result<Self> {
+        Self::from_qtensor_with_mode(weight, bias, QuantizedMode::Matmul)
+    }
+
+    /// Wrap a [`QTensor`] served weight-only ([`QuantizedMode::Dequant`]): the resident GGML
+    /// blocks are dequantized to the activation dtype per forward and multiplied densely so
+    /// activations are never quantized.
+    pub fn from_qtensor_dequant(weight: QTensor, bias: Option<Tensor>) -> Result<Self> {
+        Self::from_qtensor_with_mode(weight, bias, QuantizedMode::Dequant)
+    }
+
+    /// Wrap a [`QTensor`] under an explicit [`QuantizedMode`].
+    pub fn from_qtensor_with_mode(
+        weight: QTensor,
+        bias: Option<Tensor>,
+        mode: QuantizedMode,
+    ) -> Result<Self> {
+        let inner = match mode {
+            QuantizedMode::Matmul => QuantizedWeight::Matmul(QMatMul::from_qtensor(weight)?),
+            QuantizedMode::Dequant => QuantizedWeight::Dequant(std::sync::Arc::new(weight)),
+        };
+        Ok(Self { inner, bias })
+    }
+
+    /// Repack an MLX affine packed triple (`4-bit` → lossless GGML `Q4_1` at group size 32/64/128,
+    /// `8-bit` → `Q8_0`) served weight-only ([`QuantizedWeight::Dequant`]), inferring `(bits,
+    /// group_size)` from the tensor shapes when `quant` is `None`.
+    pub fn from_mlx_packed(
+        weight: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        bias: Option<Tensor>,
+        quant: Option<QuantSpec>,
+        expected_in_dim: Option<usize>,
+        device: &Device,
+    ) -> Result<Self> {
+        let w_dims = weight.dims2()?;
+        let s_dims = scales.dims2()?;
+        let b_dims = biases.dims2()?;
+        let hint = quant.map(|q| (q.bits() as usize, q.group_size()));
+        let Some((_bits, group_size)) = infer_mlx_affine_geometry(
+            weight.dtype() == DType::U32,
+            w_dims,
+            s_dims,
+            b_dims,
+            expected_in_dim,
+            hint,
+        ) else {
+            return Err(Error::Config(format!(
+                "invalid MLX affine packed triple: weight {:?} {:?}, scales {:?}, biases {:?}, expected_in_dim={expected_in_dim:?}, hint={hint:?}",
+                weight.dtype(),
+                weight.shape(),
+                scales.shape(),
+                biases.shape()
+            )));
+        };
+        let qt = crate::quant::repack_packed_weight(weight, scales, biases, group_size, device)?;
         Ok(Self {
-            inner: QuantizedWeight::Matmul(QMatMul::from_qtensor(weight)?),
+            inner: QuantizedWeight::Dequant(std::sync::Arc::new(qt)),
             bias,
         })
+    }
+
+    /// Copy the resident quantized blocks and optional bias to `device` without repacking or
+    /// dequantizing — used by host-streamed decoder stacks (`Stack::HostStreamed`).
+    pub fn copy_to_device(&self, device: &Device) -> Result<Self> {
+        let transfer = |source: &QTensor| -> Result<std::sync::Arc<QTensor>> {
+            Ok(std::sync::Arc::new(QTensor::new(
+                candle_core::quantized::QStorage::from_data(
+                    source.data()?,
+                    device,
+                    source.dtype(),
+                )?,
+                source.shape().clone(),
+            )?))
+        };
+        let inner = match &self.inner {
+            QuantizedWeight::Dequant(source) if !source.device().same_device(device) => {
+                QuantizedWeight::Dequant(transfer(source)?)
+            }
+            QuantizedWeight::Dequant(source) => QuantizedWeight::Dequant(source.clone()),
+            QuantizedWeight::Matmul(QMatMul::QTensor(source))
+                if !source.device().same_device(device) =>
+            {
+                QuantizedWeight::Matmul(QMatMul::QTensor(transfer(source)?))
+            }
+            QuantizedWeight::Matmul(QMatMul::QTensor(source)) => {
+                QuantizedWeight::Matmul(QMatMul::QTensor(source.clone()))
+            }
+            QuantizedWeight::Matmul(QMatMul::Tensor(source)) => {
+                QuantizedWeight::Matmul(QMatMul::Tensor(source.to_device(device)?))
+            }
+            QuantizedWeight::Matmul(QMatMul::TensorF16(source)) => {
+                QuantizedWeight::Matmul(QMatMul::TensorF16(source.to_device(device)?))
+            }
+        };
+        let bias = self
+            .bias
+            .as_ref()
+            .map(|b| b.to_device(device))
+            .transpose()?;
+        Ok(Self { inner, bias })
     }
 
     /// Quantize a dense `[out, in]` weight (the input dim must be a multiple of `dtype`'s block
@@ -843,6 +1008,12 @@ impl QuantizedLinear {
             )?),
             None => Ok(y),
         }
+    }
+
+    /// Upcasting forward: dequantizes resident blocks to `x`'s dtype (e.g. `F32`) and preserves
+    /// `x`'s dtype across the bias add without altering resident storage.
+    pub fn forward_upcast(&self, x: &Tensor) -> Result<Tensor> {
+        self.forward(x)
     }
 }
 
@@ -1331,15 +1502,35 @@ impl Projection {
     /// blocks hold (a prepared Q4 / Q8 snapshot, sc-19375), rebuilt on `device` exactly as stored.
     /// `stem` names the projection in a refusal.
     ///
-    /// The blocks already are the lossy code, so `format` must be the GGML format of their bit
-    /// width: any other request would re-quantize a quantized weight, and is refused rather than
-    /// silently served at the stored precision. Every loader that reads a projection — the
-    /// separate, fused-part and stacked-expert sites of both decoders — comes through here.
+    /// When `format` is `None`, the stored tensor's self-describing header `GgmlDType` is used
+    /// directly. When `format` is `Some(ProjectionFormat::Ggml(quant))`, its bit width must match
+    /// the stored blocks (no silent re-quantization), and `quant.dequantizes_forward()` selects
+    /// [`QuantizedMode::Dequant`]. NVFP4 is refused because it requires dense weights.
     pub fn load_stored_blocks(
         stem: &str,
         source: &Tensor,
         bias: Option<Tensor>,
         format: Option<&ProjectionFormat>,
+        device: &Device,
+    ) -> Result<Self> {
+        Self::load_stored_blocks_with_mode(
+            stem,
+            source,
+            bias,
+            format,
+            QuantizedMode::Matmul,
+            device,
+        )
+    }
+
+    /// [`Self::load_stored_blocks`] with an explicit [`QuantizedMode`] (e.g.
+    /// [`QuantizedMode::Dequant`] for conditioning / media text encoders).
+    pub fn load_stored_blocks_with_mode(
+        stem: &str,
+        source: &Tensor,
+        bias: Option<Tensor>,
+        format: Option<&ProjectionFormat>,
+        mode: QuantizedMode,
         device: &Device,
     ) -> Result<Self> {
         let Some((stored, _, _)) =
@@ -1350,8 +1541,14 @@ impl Projection {
             )));
         };
         let bits = if stored == GgmlDType::Q8_0 { 8 } else { 4 };
-        match format {
-            Some(ProjectionFormat::Ggml(quant)) if quant.bits() == bits => {}
+        let effective_mode = match format {
+            Some(ProjectionFormat::Ggml(quant)) if quant.bits() == bits => {
+                if mode == QuantizedMode::Dequant || quant.dequantizes_forward() {
+                    QuantizedMode::Dequant
+                } else {
+                    QuantizedMode::Matmul
+                }
+            }
             Some(ProjectionFormat::Ggml(quant)) => {
                 return Err(Error::Unsupported(format!(
                     "projection `{stem}` is stored {stored:?} (a prepared Q{bits} snapshot); it \
@@ -1365,15 +1562,37 @@ impl Projection {
                      snapshot); NVFP4 projections are quantized from a dense snapshot"
                 )))
             }
-            None => {
-                return Err(Error::Config(format!(
-                    "projection `{stem}` is stored {stored:?} but the model config has no \
-                     quantization block"
-                )))
-            }
-        }
+            None => mode,
+        };
         let qt = from_ggml_block_tensor(source, device)?;
-        Self::load_qtensor(qt, bias)
+        Ok(Self::Quantized(QuantizedLinear::from_qtensor_with_mode(
+            qt,
+            bias,
+            effective_mode,
+        )?))
+    }
+
+    /// Load an MLX affine packed triple (`4-bit` → lossless GGML `Q4_1` at group size 32/64/128,
+    /// `8-bit` → `Q8_0`), served weight-only ([`QuantizedWeight::Dequant`]), inferring `(bits,
+    /// group_size)` from the tensor shapes when `quant` is `None`.
+    pub fn load_mlx_packed(
+        weight: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        bias: Option<Tensor>,
+        quant: Option<QuantSpec>,
+        expected_in_dim: Option<usize>,
+        device: &Device,
+    ) -> Result<Self> {
+        Ok(Self::Quantized(QuantizedLinear::from_mlx_packed(
+            weight,
+            scales,
+            biases,
+            bias,
+            quant,
+            expected_in_dim,
+            device,
+        )?))
     }
 
     /// Load a pre-quantized MLX affine Q8 triple without interpreting its shortened U32 code
@@ -1618,6 +1837,56 @@ impl Projection {
         }
     }
 
+    /// Weight-preserving upcasting forward: casts a dense weight/bias or dequantizes a `QTensor`
+    /// to `x.dtype()` per matmul without doubling resident weight memory. When `x.dtype()` already
+    /// matches a dense weight's dtype, runs [`Self::forward`] with zero extra copies.
+    pub fn forward_upcast(&self, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Projection::Checkpoint(p, _) => Ok(__model_proof_output!(p.layer.forward_upcast(x))?),
+            Projection::Dense(l) => {
+                let dt = x.dtype();
+                if l.weight().dtype() == dt && l.bias().is_none_or(|b| b.dtype() == dt) {
+                    Ok(__model_proof_output!(l.forward(x))?)
+                } else {
+                    let w = l.weight().to_dtype(dt)?;
+                    let b = l.bias().map(|b| b.to_dtype(dt)).transpose()?;
+                    Ok(__model_proof_output!(Linear::new(w, b).forward(x))?)
+                }
+            }
+            Projection::Adapted(a) => Ok(__model_proof_output!(a.forward_upcast(x))?),
+            Projection::Quantized(q) => __model_proof_output!(q.forward_upcast(x)),
+            Projection::Prism(weight) => __model_proof_output!(weight.forward(x)),
+            Projection::Nvfp4(weight) => super::nvfp4_path::forward(weight, x),
+        }
+    }
+
+    /// Copy this projection onto `device` without repacking quantized blocks — used by
+    /// host-streamed decoder stacks (`Stack::HostStreamed`).
+    pub fn copy_to_device(&self, device: &Device) -> Result<Self> {
+        match self {
+            Projection::Dense(l) => {
+                let w = l.weight().to_device(device)?;
+                let b = l.bias().map(|b| b.to_device(device)).transpose()?;
+                Ok(Projection::Dense(Linear::new(w, b)))
+            }
+            Projection::Adapted(a) => Ok(Projection::Adapted(Box::new(a.copy_to_device(device)?))),
+            Projection::Checkpoint(p, kind) => Ok(Projection::Checkpoint(
+                Box::new(CheckpointProjection {
+                    layer: p.layer.copy_to_device(device)?,
+                    dims: p.dims,
+                }),
+                *kind,
+            )),
+            Projection::Quantized(q) => Ok(Projection::Quantized(q.copy_to_device(device)?)),
+            Projection::Prism(_) => Err(Error::Unsupported(
+                "host-streamed copy_to_device is not supported for Prism projections".into(),
+            )),
+            Projection::Nvfp4(_) => Err(Error::Unsupported(
+                "host-streamed copy_to_device is not supported for NVFP4 projections".into(),
+            )),
+        }
+    }
+
     /// Evaluate `x @ weightᵀ (+ bias)` under the shared `candle-layers` spine's request-scoped
     /// [`ScaleContext`] signature (`BACK-1`, `BACK-4`), preserving `Projection`'s exact operation
     /// order (`AP13 class (a)`).
@@ -1788,6 +2057,29 @@ impl KvProjection {
         }
     }
 
+    /// Weight-preserving upcasting form of [`Self::forward`].
+    pub fn forward_upcast(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
+        let k = self.k.forward_upcast(x)?;
+        match &self.v {
+            Some(v) => {
+                let v = v.forward_upcast(x)?;
+                Ok((k, v))
+            }
+            None => Ok((k.clone(), k)),
+        }
+    }
+
+    /// Copy the key (and optional value) projection onto `device`.
+    pub fn copy_to_device(&self, device: &Device) -> Result<Self> {
+        let k = self.k.copy_to_device(device)?;
+        let v = self
+            .v
+            .as_ref()
+            .map(|v| v.copy_to_device(device))
+            .transpose()?;
+        Ok(Self { k, v })
+    }
+
     /// Whether either half is quantized.
     pub fn is_quantized(&self) -> bool {
         self.k.is_quantized() || self.v.as_ref().is_some_and(Projection::is_quantized)
@@ -1908,6 +2200,49 @@ mod tests {
             None
         );
         assert_eq!(Q8RowEmbedding::device_bytes(6, 64), Some(6 * 64 + 12 * 2));
+
+        // Shape-based MLX affine geometry inference across all (4|8) x (32|64|128) combinations.
+        for bits in [4usize, 8] {
+            for gs in [32usize, 64, 128] {
+                let in_dim = 256;
+                let w = (16, in_dim * bits / 32);
+                let s = (16, in_dim / gs);
+                assert_eq!(
+                    infer_mlx_affine_geometry(true, w, s, s, Some(in_dim), None),
+                    Some((bits, gs)),
+                    "bits={bits}, gs={gs} with expected_in_dim"
+                );
+                assert_eq!(
+                    infer_mlx_affine_geometry(true, w, s, s, None, Some((bits, gs))),
+                    Some((bits, gs)),
+                    "bits={bits}, gs={gs} with hint"
+                );
+            }
+        }
+        // Without expected_in_dim or hint, MLX default gs=64 wins for ambiguous ratios.
+        assert_eq!(
+            infer_mlx_affine_geometry(true, (16, 32), (16, 4), (16, 4), None, None),
+            Some((4, 64))
+        );
+        // Unique ratio for (4, 32) and (8, 128) resolve unambiguously even without expected_in_dim.
+        assert_eq!(
+            infer_mlx_affine_geometry(true, (16, 32), (16, 8), (16, 8), None, None),
+            Some((4, 32))
+        );
+        assert_eq!(
+            infer_mlx_affine_geometry(true, (16, 64), (16, 2), (16, 2), None, None),
+            Some((8, 128))
+        );
+        // Wrong hint or non-U32 weight fails closed.
+        assert_eq!(
+            infer_mlx_affine_geometry(false, (16, 32), (16, 4), (16, 4), Some(256), None),
+            None
+        );
+        assert_eq!(
+            infer_mlx_affine_geometry(true, (16, 32), (16, 4), (16, 4), Some(256), Some((8, 64))),
+            None
+        );
+        assert_eq!(QuantizedMode::default(), QuantizedMode::Matmul);
     }
 
     #[test]
