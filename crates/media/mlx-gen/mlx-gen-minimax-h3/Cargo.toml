@@ -19,6 +19,7 @@ sceneworks-gen-core-h3 = { workspace = true }
 sceneworks-gen-core-train = { workspace = true }
 # Must match the core crate's MLX binding exactly (shared `Array` type). See root Cargo.toml.
 mlx-rs = { workspace = true }
+mlx-llm = { workspace = true }
 # `RgbImage` for the vision-reference hand-off to `boogu::vision::preprocess::preprocess_image`.
 image = { workspace = true }
 # The condition tokenizer loads `tokenizer.json` DIRECTLY rather than through

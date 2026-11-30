@@ -13,27 +13,16 @@
 //! are no image tokens, so it reduces exactly to standard RoPE. Weights live under `language_model.*`.
 
 pub mod encoder;
-pub mod layer;
 pub mod tokenizer;
 
-// The attention and SwiGLU MLP halves of the decoder block are the shared core modules (sc-27326).
 pub use encoder::KreaTextEncoder;
-pub use layer::Qwen3DecoderLayer;
-pub use mlx_gen::nn::SwiGluMlp as Qwen3Mlp;
-pub use mlx_gen::text_decoder::Qwen3TextAttention as Qwen3Attention;
 pub use tokenizer::KreaTokenizer;
-
-// The HF half-split text RoPE is identical across families and lives in core.
-pub use mlx_gen::nn::TextRope;
 
 use std::path::Path;
 
 use mlx_rs::Array;
 
-use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::media::Image;
-use mlx_gen::nn::TokenEmbedding;
-use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 use mlx_llm::core_llm::vision_preprocess::{Qwen35ImageProcessor, ResampleFilter};
 use mlx_llm::models::{Qwen3VLVisionConfig as VisionConfig, Qwen3VLVisionModel as VisionTower};
@@ -319,20 +308,6 @@ impl KreaTeConfig {
         Ok(cfg)
     }
 }
-
-/// Load a bias-less Qwen3 projection from its `{base}.weight` `key`, auto-detecting a packed snapshot.
-pub(crate) fn lin(w: &Weights, key: &str) -> Result<AdaptableLinear> {
-    let base = key.strip_suffix(".weight").unwrap_or(key);
-    crate::quant::lin(w, base, false)
-}
-
-/// Load a token embedding, auto-detecting a packed snapshot.
-pub(crate) fn embedding(w: &Weights, base: &str) -> Result<TokenEmbedding> {
-    crate::quant::embedding(w, base)
-}
-
-// The `{prefix}.{leaf}` key builder is the shared core helper (sc-27429).
-pub(crate) use mlx_gen::weights::join;
 
 #[cfg(test)]
 mod vision_contract_tests {

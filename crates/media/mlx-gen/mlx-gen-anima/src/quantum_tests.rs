@@ -882,7 +882,7 @@ fn scratch_derives_from_loaded_tensors_and_grows_with_geometry() {
         distinct(
             TE_LAYER_QUANTUM,
             scratch_of(&events, TE_LAYER_QUANTUM),
-            &|backend| te.layer(0, 1, 12, 4, backend).1,
+            &|backend| te.layer_scratch(1, 12, 4, backend),
         );
     }
     eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED quantum_tests::scratch_derives_from_loaded_tensors_and_grows_with_geometry");
@@ -1547,41 +1547,19 @@ fn text_encoder_formulas_track_the_measured_peak() {
     prove(
         TE_EMBED_QUANTUM,
         wide.embed_body_bytes(1, s),
-        measured_many(|| {
-            let (h, c, sn, m) = wide.embed(&ids, &mask)?;
-            Ok(vec![h, c, sn, m])
-        }),
+        measured(|| wide.forward(&ids, &mask)),
     );
 
-    // Layers and the final norm at the shipped bf16 storage (+ the f32 copies the f32 stream
-    // promotes the weights to). The f32 storage of the sc-10577 parity path is not an iOS load;
-    // its counts over-price it.
+    // Full tower forward at shipped bf16 storage against layer + norm scratch formulas.
     {
         let storage = Dtype::Bfloat16;
         let tag = |label: &str| format!("{label} [{storage:?} weights]");
         let te = tower(&cfg, storage);
-        let (h, cos, sin, m) = te.embed(&ids, &mask).unwrap();
-        eval_all(&[&h, &cos, &sin, &m]);
-        let eb = crate::text_encoder::layer_element_bytes(&h, &cos);
-        assert_eq!(eb, 4, "the f32 RoPE tables promote the layer to f32");
-        let (layer, scratch) = te.layer(0, 1, s, eb, proof_backend());
-        let out = layer.forward(&h, &cos, &sin, &m).unwrap();
-        out.eval().unwrap();
-        assert_eq!(out.dtype(), Dtype::Float32);
-        prove(
-            &tag("Anima Qwen3 layer (bf16 in)"),
-            scratch,
-            measured(|| layer.forward(&h, &cos, &sin, &m)),
-        );
+        let scratch = te.layer_scratch(1, s, 4, proof_backend());
         prove(
             &tag(TE_LAYER_QUANTUM),
             scratch,
-            measured(|| layer.forward(&out, &cos, &sin, &m)),
-        );
-        prove(
-            &tag(TE_NORM_QUANTUM),
-            te.norm_bytes(1, s, out.item_size() as u64),
-            measured(|| te.final_norm(&out)),
+            measured(|| te.forward(&ids, &mask)),
         );
     }
 

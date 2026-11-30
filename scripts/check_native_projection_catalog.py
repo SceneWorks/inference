@@ -26,7 +26,7 @@ MLX_MEDIA = {
     "krea": ("loader.rs", ("quant.rs",)),
     "krea_realtime": ("t2v.rs", ("load.rs",)),
     "ltx": ("block_stream.rs", ("gemma.rs", "transformer/linear.rs", "diff_vae.rs")),
-    "minimax_h3": ("block_stream.rs", ("quant.rs",)),
+    "minimax_h3": ("dit/heads.rs", ("quant.rs",)),
     "minimax_h3::h3_image": ("h3_image/dit.rs", ("h3_image/dit.rs", "quant.rs")),
     "mochi": ("text_encoder.rs", ("transformer.rs",)),
     "moss_image": ("loader.rs", ("transformer.rs", "text_encoder.rs")),

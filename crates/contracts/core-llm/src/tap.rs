@@ -402,6 +402,22 @@ impl ResolvedTapPlan {
     }
 }
 
+/// Requested activation compute precision for [`EncoderLoadOptions`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ComputePrecision {
+    /// Keep the backend's default compute dtype (e.g. BF16 on GPU, F32 on CPU).
+    #[default]
+    Default,
+    /// Run activations, norms (`input_layernorm` / `q_norm` / `k_norm` / `norm`), RoPE, and SDPA
+    /// in `F32` while keeping resident projection weights in their compact storage dtype (upcasting
+    /// per matmul without doubling resident weight memory).
+    F32,
+    /// Run compute in `BF16`.
+    BF16,
+    /// Run compute in `F16`.
+    F16,
+}
+
 /// Partial / encoder-only loading options for `CausalLm`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncoderLoadOptions {
@@ -416,6 +432,15 @@ pub struct EncoderLoadOptions {
     /// `"text_encoder"`, or `""`). When `None`, the loader uses the caller-provided prefix and
     /// standard architecture probing.
     pub weight_prefix: Option<String>,
+    /// Activation compute precision override. [`ComputePrecision::F32`] preserves compact weight
+    /// storage (BF16 / packed) while upcasting per matmul and keeping norms/RoPE/SDPA in F32.
+    pub compute_precision: ComputePrecision,
+    /// When `true`, stored GGML block projections load in weight-only `Dequant` mode (keeping
+    /// activations full-precision for conditioning parity) instead of `QMatMul`.
+    pub prefer_dequant_forward: bool,
+    /// When `true`, keep token embeddings pinned to the CPU stream/host and transfer only gathered
+    /// rows to the accelerator (e.g. 32B text encoders like MiniMax-H3).
+    pub cpu_pinned_embeddings: bool,
 }
 
 impl Default for EncoderLoadOptions {
@@ -432,6 +457,9 @@ impl EncoderLoadOptions {
             load_final_norm: true,
             max_layers: None,
             weight_prefix: None,
+            compute_precision: ComputePrecision::Default,
+            prefer_dequant_forward: false,
+            cpu_pinned_embeddings: false,
         }
     }
 
@@ -442,6 +470,9 @@ impl EncoderLoadOptions {
             load_final_norm: true,
             max_layers: None,
             weight_prefix: None,
+            compute_precision: ComputePrecision::Default,
+            prefer_dequant_forward: false,
+            cpu_pinned_embeddings: false,
         }
     }
 
@@ -458,6 +489,9 @@ impl EncoderLoadOptions {
             load_final_norm: plan.needs_final_norm(),
             max_layers: Some(plan.max_layers_executed),
             weight_prefix: None,
+            compute_precision: ComputePrecision::Default,
+            prefer_dequant_forward: false,
+            cpu_pinned_embeddings: false,
         })
     }
 
@@ -482,6 +516,24 @@ impl EncoderLoadOptions {
     /// Override the weight-key prefix.
     pub fn with_weight_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.weight_prefix = Some(prefix.into());
+        self
+    }
+
+    /// Override activation compute precision while preserving resident weight storage.
+    pub const fn with_compute_precision(mut self, precision: ComputePrecision) -> Self {
+        self.compute_precision = precision;
+        self
+    }
+
+    /// Prefer weight-only `Dequant` forward for stored GGML block projections.
+    pub const fn with_prefer_dequant_forward(mut self, prefer: bool) -> Self {
+        self.prefer_dequant_forward = prefer;
+        self
+    }
+
+    /// Pin token embeddings to the CPU stream / host memory and move only gathered rows.
+    pub const fn with_cpu_pinned_embeddings(mut self, pinned: bool) -> Self {
+        self.cpu_pinned_embeddings = pinned;
         self
     }
 
@@ -838,14 +890,23 @@ mod tests {
         assert!(full.load_final_norm);
         assert_eq!(full.max_layers, None);
         assert_eq!(full.weight_prefix, None);
+        assert_eq!(full.compute_precision, ComputePrecision::Default);
+        assert!(!full.prefer_dequant_forward);
+        assert!(!full.cpu_pinned_embeddings);
 
         let custom = EncoderLoadOptions::encoder_only()
             .with_load_final_norm(false)
             .with_max_layers(Some(6))
-            .with_weight_prefix("text_encoder");
+            .with_weight_prefix("text_encoder")
+            .with_compute_precision(ComputePrecision::F32)
+            .with_prefer_dequant_forward(true)
+            .with_cpu_pinned_embeddings(true);
         assert!(!custom.load_lm_head);
         assert!(!custom.load_final_norm);
         assert_eq!(custom.max_layers, Some(6));
         assert_eq!(custom.weight_prefix.as_deref(), Some("text_encoder"));
+        assert_eq!(custom.compute_precision, ComputePrecision::F32);
+        assert!(custom.prefer_dequant_forward);
+        assert!(custom.cpu_pinned_embeddings);
     }
 }

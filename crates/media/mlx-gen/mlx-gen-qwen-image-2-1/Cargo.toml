@@ -18,17 +18,10 @@ mlx-gen-perceptual = { path = "../mlx-gen-perceptual" }
 mlx-gen = { path = ".." }
 # Must match the core crate's MLX binding exactly (shared `Array` type). See root Cargo.toml.
 mlx-rs = { workspace = true }
-# The Qwen3-VL-8B text encoder's language tower is a plain Qwen3 decoder for text-only prompts
-# (identical mRoPE positions on all three axes collapse to 1-D RoPE), so the pre-norm decoder
-# block is REUSED from Z-Image's parity-proven Qwen3 port (`text_encoder::EncoderLayer`) rather
-# than ported a third time. Same lane, dimension-parametric, packed-detect Q4/Q8 for free.
-mlx-gen-z-image = { path = "../mlx-gen-z-image" }
-# sc-24110: the reference/edit route runs condition images through the Qwen3-VL VISION tower and
-# DeepStack, which the worker graph already carries — `models::Qwen3VLVisionModel`, the shared
-# `models::deepstack` splice/M-RoPE helpers and `image::Qwen35ImageProcessor` (the same
-# patch-16/merge-2 processor geometry `Qwen/Qwen-Image-2.1`'s `processor/` declares). The
-# `mlx-gen-* -> mlx-llm` direction is the documented one (see `mlx-gen-ltx`); the pin lives in the
-# root workspace so cargo unifies ONE mlx-llm across the worker graph.
+# sc-24110: the Qwen3-VL language tower (`CausalLm` + `TapPolicy`) and the vision tower/DeepStack
+# (`models::Qwen3VLVisionModel`, `models::deepstack`, `image::Qwen35ImageProcessor`) all come from
+# `mlx-llm`. The `mlx-gen-* -> mlx-llm` direction is the documented one (see `mlx-gen-ltx`); the
+# pin lives in the root workspace so cargo unifies ONE mlx-llm across the worker graph.
 mlx-llm = { workspace = true }
 # `config.json` readers for the four snapshot components (transformer / text_encoder / vae /
 # scheduler): the loader is config-driven so the tiny parity snapshot and the production snapshot
@@ -65,4 +58,4 @@ name = "integration"
 path = "tests/main.rs"
 
 [features]
-model-inference-proof = ["mlx-gen-perceptual/model-inference-proof", "mlx-gen/model-inference-proof", "mlx-gen-z-image/model-inference-proof", "mlx-llm/model-inference-proof", "sceneworks-gen-core-family/model-inference-proof", "sceneworks-gen-core-train/model-inference-proof"]
+model-inference-proof = ["mlx-gen-perceptual/model-inference-proof", "mlx-gen/model-inference-proof", "mlx-llm/model-inference-proof", "sceneworks-gen-core-family/model-inference-proof", "sceneworks-gen-core-train/model-inference-proof"]

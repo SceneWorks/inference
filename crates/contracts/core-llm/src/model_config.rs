@@ -77,6 +77,23 @@ pub enum Architecture {
     /// table as [`Architecture::Gemma4Unified`]; LTX-2.5 uses it only as a prompt *enhancer*, never
     /// as the encoder (the packed TE always carries the unified config).
     Gemma4,
+    /// Gemma-3 (`model_type` `gemma3` / `gemma3_text`, nested under `text_config` or flat):
+    /// `(1 + weight)` RMSNorm on all 4 sandwich block norms, final norm, and per-head `q_norm` /
+    /// `k_norm`; 6-layer `sliding_window_pattern` (local sliding window `1024` with
+    /// `rope_local_base_freq = 10_000.0`, global every 6th layer with `rope_theta = 1_000_000.0`);
+    /// attention scale `query_pre_attn_scalar^(-0.5)` (`256^-0.5`); no logit soft-capping;
+    /// `√hidden` embedding scale; GeGLU MLP.
+    Gemma3,
+    /// Qwen2.5-VL (`model_type` `qwen2_5_vl` / `qwen2_5_vl_text`,
+    /// `Qwen2_5_VLForConditionalGeneration`): Qwen2 GQA decoder with `q`/`k`/`v` bias, no `q`/`k`
+    /// norm, SwiGLU MLP, and non-interleaved (chunked) 3-D M-RoPE (`mrope_section`, typically
+    /// `[16, 24, 24]`). Accepts both VLM-nested `text_config` and flat configs.
+    Qwen25Vl,
+    /// ChatGLM3 (`model_type` `chatglm` / `ChatGLMModel`, e.g. Kolors' 6B text encoder): 2-norm
+    /// pre-norm residual (NOT GLM-4's 4-norm sandwich), fused biased MQA `query_key_value`, fused
+    /// SwiGLU `dense_h_to_4h` (`silu(h0) * h1`), and half-dim adjacent-pair interleaved RoPE
+    /// (`rotary_dim = head_dim / 2`, `theta = 10_000.0`).
+    ChatGlm3,
 }
 
 /// Which attention flavour a decoder layer runs — Gemma 4's `layer_types` entries.
@@ -453,6 +470,147 @@ impl Gemma4Config {
     }
 }
 
+/// Gemma-3's per-layer-type attention table: local `sliding_attention` layers (`rope_local_base_freq`,
+/// default `10_000.0`, `sliding_window` default `1024`) interleaved with global `full_attention`
+/// layers (`rope_theta`, default `1_000_000.0`) every `sliding_window_pattern` layers (default `6`,
+/// global iff `(i + 1) % pattern == 0`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gemma3Config {
+    /// One entry per decoder layer (length `num_layers`).
+    pub layer_types: Vec<LayerAttentionType>,
+    /// The local `sliding_attention` layers' descriptor.
+    pub sliding: LayerAttention,
+    /// The global `full_attention` layers' descriptor.
+    pub full: LayerAttention,
+    /// Period of global attention layers (`(i + 1) % pattern == 0` is global). Default `6`.
+    pub sliding_window_pattern: usize,
+}
+
+/// Gemma-3 default sliding/global period: every 6th layer is global (5:1).
+const GEMMA3_SLIDING_WINDOW_PATTERN: usize = 6;
+
+impl Gemma3Config {
+    /// The layer type of decoder layer `i` (clamps out-of-range to the last entry).
+    pub fn layer_type(&self, layer_idx: usize) -> LayerAttentionType {
+        self.layer_types
+            .get(layer_idx)
+            .copied()
+            .or_else(|| self.layer_types.last().copied())
+            .unwrap_or(LayerAttentionType::Full)
+    }
+
+    /// The attention descriptor of decoder layer `i`.
+    pub fn layer(&self, layer_idx: usize) -> LayerAttention {
+        match self.layer_type(layer_idx) {
+            LayerAttentionType::Sliding => self.sliding,
+            LayerAttentionType::Full => self.full,
+        }
+    }
+
+    /// The descriptor for a layer *type*.
+    pub fn for_type(&self, kind: LayerAttentionType) -> LayerAttention {
+        match kind {
+            LayerAttentionType::Sliding => self.sliding,
+            LayerAttentionType::Full => self.full,
+        }
+    }
+
+    /// Resolve `layer_types`: explicit `layer_types` array if present, else global iff
+    /// `(i + 1) % pattern == 0` (when `pattern > 0`, otherwise all full).
+    pub fn resolve_layer_types(
+        num_layers: usize,
+        pattern: usize,
+        explicit: Option<&Value>,
+    ) -> Vec<LayerAttentionType> {
+        match explicit.and_then(|v| v.as_array()) {
+            Some(a) if a.len() >= num_layers => a
+                .iter()
+                .take(num_layers)
+                .map(|e| {
+                    e.as_str()
+                        .and_then(LayerAttentionType::parse)
+                        .unwrap_or(LayerAttentionType::Full)
+                })
+                .collect(),
+            _ => (0..num_layers)
+                .map(|i| {
+                    if pattern == 0 || (i + 1).is_multiple_of(pattern) {
+                        LayerAttentionType::Full
+                    } else {
+                        LayerAttentionType::Sliding
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// Parse the Gemma-3 per-layer attention block from an (already `text_config`-descended)
+    /// config value.
+    pub fn from_json(
+        v: &Value,
+        num_layers: usize,
+        num_kv_heads: i32,
+        head_dim: i32,
+        global_rope_theta: f32,
+    ) -> Self {
+        let pattern = v
+            .get("sliding_window_pattern")
+            .or_else(|| v.get("_sliding_window_pattern"))
+            .and_then(|x| x.as_u64())
+            .map(|x| x as usize)
+            .unwrap_or(GEMMA3_SLIDING_WINDOW_PATTERN);
+        let sliding_window = v
+            .get("sliding_window")
+            .and_then(|x| x.as_i64())
+            .map(|x| x as i32)
+            .unwrap_or(1024);
+        let local_theta = v
+            .get("rope_local_base_freq")
+            .and_then(|x| x.as_f64())
+            .map(|x| x as f32)
+            .unwrap_or(10_000.0);
+        Self {
+            layer_types: Self::resolve_layer_types(num_layers, pattern, v.get("layer_types")),
+            sliding: LayerAttention {
+                head_dim,
+                num_kv_heads,
+                rope_type: RopeType::Default,
+                rope_theta: local_theta,
+                partial_rotary_factor: 1.0,
+                rope_factor: 1.0,
+                sliding_window: Some(sliding_window),
+                k_eq_v: false,
+            },
+            full: LayerAttention {
+                head_dim,
+                num_kv_heads,
+                rope_type: RopeType::Default,
+                rope_theta: global_rope_theta,
+                partial_rotary_factor: 1.0,
+                rope_factor: 1.0,
+                sliding_window: None,
+                k_eq_v: false,
+            },
+            sliding_window_pattern: pattern,
+        }
+    }
+
+    /// Convert into the per-layer-type attention table ([`Gemma4Config`]) that `ModelConfig`
+    /// threads into `layer_attention` / `layer_type` / `layer_rope` without adding a second
+    /// per-layer table field. Gemma-3 carries no bidirectional override, no KV sharing, and no
+    /// double-wide MLP.
+    pub fn into_layer_table(self) -> Gemma4Config {
+        Gemma4Config {
+            layer_types: self.layer_types,
+            sliding: self.sliding,
+            full: self.full,
+            bidirectional: None,
+            num_kv_shared_layers: 0,
+            use_double_wide_mlp: false,
+        }
+    }
+}
+
 impl Architecture {
     /// Determine the architecture from a parsed `config.json`. A config with no `architectures` /
     /// `model_type` (e.g. a minimal synthetic config) defaults to [`Architecture::Llama`]; a config
@@ -495,6 +653,13 @@ impl Architecture {
             Ok(Architecture::Qwen35)
         } else if hay.contains("qwen3") {
             Ok(Architecture::Qwen3)
+        } else if hay.contains("qwen2_5_vl")
+            || hay.contains("qwen25_vl")
+            || hay.contains("qwen25vl")
+        {
+            // Qwen2.5-VL (`qwen2_5_vl` / `qwen2_5_vl_text` / `Qwen2_5_VLForConditionalGeneration`):
+            // checked before `qwen2`, which is a substring of it.
+            Ok(Architecture::Qwen25Vl)
         } else if hay.contains("qwen2_moe") || hay.contains("qwen2moe") {
             Ok(Architecture::Qwen2Moe)
         } else if hay.contains("gemma4_unified") || hay.contains("gemma4unified") {
@@ -502,8 +667,12 @@ impl Architecture {
             Ok(Architecture::Gemma4Unified)
         } else if hay.contains("gemma4") {
             Ok(Architecture::Gemma4)
+        } else if hay.contains("gemma3") {
+            Ok(Architecture::Gemma3)
         } else if hay.contains("gemma2") {
             Ok(Architecture::Gemma2)
+        } else if hay.contains("chatglm") {
+            Ok(Architecture::ChatGlm3)
         } else if hay.contains("glm4") {
             Ok(Architecture::Glm4)
         } else if hay.contains("deepseek") {
@@ -540,6 +709,9 @@ impl Architecture {
             Architecture::Qwen3Vl => "qwen3_vl",
             Architecture::Gemma4Unified => "gemma4_unified",
             Architecture::Gemma4 => "gemma4",
+            Architecture::Gemma3 => "gemma3",
+            Architecture::Qwen25Vl => "qwen2_5_vl",
+            Architecture::ChatGlm3 => "chatglm3",
         }
     }
 
@@ -549,10 +721,28 @@ impl Architecture {
         matches!(self, Architecture::Qwen3Vl)
     }
 
+    /// Whether this is a Qwen2.5-VL decoder (q/k/v bias, no q/k norm, non-interleaved 3-D M-RoPE,
+    /// `text_config` or flat config, `model.language_model.*` vs `model.*` probing).
+    pub fn is_qwen25_vl(self) -> bool {
+        matches!(self, Architecture::Qwen25Vl)
+    }
+
+    /// Whether this is a ChatGLM3 decoder (2 pre-norms, fused biased MQA `query_key_value`, fused
+    /// `dense_h_to_4h` SwiGLU, half-dim adjacent-pair interleaved RoPE).
+    pub fn is_chatglm3(self) -> bool {
+        matches!(self, Architecture::ChatGlm3)
+    }
+
     /// Whether this is a Gemma-2 decoder (drives `(1+weight)` norms, embedding scaling, GeGLU, the
     /// sandwich-norm block, and logit soft-capping).
     pub fn is_gemma2(self) -> bool {
         matches!(self, Architecture::Gemma2)
+    }
+
+    /// Whether this is a Gemma-3 decoder (`(1+weight)` norms including q/k norm, 4-norm sandwich,
+    /// 6-layer sliding/global RoPE alternation, no logit soft-capping, GeGLU).
+    pub fn is_gemma3(self) -> bool {
+        matches!(self, Architecture::Gemma3)
     }
 
     /// Whether this is a Gemma 4 decoder — unified (encode-capable) or dense (enhance-only). Drives
@@ -567,16 +757,16 @@ impl Architecture {
     /// `tie_word_embeddings` default. Deliberately distinct from [`Architecture::norm_unit_offset`]
     /// — Gemma 4 shares the scale and the activation but **not** the `(1 + weight)` norm fold.
     pub fn is_gemma(self) -> bool {
-        self.is_gemma2() || self.is_gemma4()
+        self.is_gemma2() || self.is_gemma3() || self.is_gemma4()
     }
 
     /// Whether RMSNorm weights are stored offset by one, so the norm is `(1 + weight) · x̂`.
     ///
-    /// **Gemma-2 only.** Gemma 4's `Gemma4UnifiedRMSNorm` multiplies by the stored `weight`
+    /// **Gemma-2 and Gemma-3.** Gemma 4's `Gemma4UnifiedRMSNorm` multiplies by the stored `weight`
     /// directly (its weights initialize to ones, not zeros), so folding `+1` into a Gemma 4
     /// checkpoint would corrupt every norm in the model.
     pub fn norm_unit_offset(self) -> bool {
-        matches!(self, Architecture::Gemma2)
+        matches!(self, Architecture::Gemma2 | Architecture::Gemma3)
     }
 
     /// Whether attention applies a **scale-free** per-head RMSNorm to the value heads (Gemma 4's
@@ -585,29 +775,33 @@ impl Architecture {
         self.is_gemma4()
     }
 
-    /// Whether the decoder fields live under a `text_config` VLM wrapper rather than at the top
-    /// level (Qwen3-VL, and both Gemma 4 variants).
+    /// Whether the decoder fields live under a `text_config` VLM wrapper when nested (Qwen3-VL,
+    /// Qwen2.5-VL, Gemma-3, and both Gemma 4 variants; flat configs fall back to top-level).
     pub fn nests_text_config(self) -> bool {
-        self.is_qwen3_vl() || self.is_gemma4()
+        self.is_qwen3_vl() || self.is_qwen25_vl() || self.is_gemma3() || self.is_gemma4()
     }
 
-    /// Whether the block uses the 4-norm "sandwich" residual (Gemma-2, Gemma 4, GLM-4) rather than
-    /// the plain Llama pre-norm.
+    /// Whether the block uses the 4-norm "sandwich" residual (Gemma-2, Gemma-3, Gemma 4, GLM-4)
+    /// rather than the plain Llama/ChatGLM3 2-norm pre-norm.
     pub fn is_sandwich(self) -> bool {
         matches!(
             self,
             Architecture::Gemma2
+                | Architecture::Gemma3
                 | Architecture::Glm4
                 | Architecture::Gemma4Unified
                 | Architecture::Gemma4
         )
     }
 
-    /// Whether RoPE uses the interleaved (GPT-J-style) pairing rather than NeoX half-split (GLM-4,
-    /// and the DeepSeek MLA rope sub-vector — DeepSeek's de-interleave-then-rotate is equivalent to
-    /// the interleaved convention applied to the raw projection).
+    /// Whether RoPE uses the interleaved (GPT-J-style) pairing rather than NeoX half-split
+    /// (GLM-4, ChatGLM3, and the DeepSeek MLA rope sub-vector — DeepSeek's de-interleave-then-rotate
+    /// is equivalent to the interleaved convention applied to the raw projection).
     pub fn rope_interleaved(self) -> bool {
-        matches!(self, Architecture::Glm4 | Architecture::DeepseekV2)
+        matches!(
+            self,
+            Architecture::Glm4 | Architecture::ChatGlm3 | Architecture::DeepseekV2
+        )
     }
 
     /// Whether attention uses Multi-head Latent Attention (DeepSeek-V2) rather than GQA.
@@ -615,12 +809,25 @@ impl Architecture {
         matches!(self, Architecture::DeepseekV2)
     }
 
-    /// Whether attention applies per-head q/k RMSNorm (Qwen3 / Qwen3-VL / Gemma 4).
+    /// Whether attention projections carry Q/K/V bias by architecture convention (Qwen2.5-VL,
+    /// Qwen2-MoE, GLM-4, ChatGLM3). Note: loaders also auto-detect `.bias` keys on Llama/Qwen2.
+    pub fn has_qkv_bias(self) -> bool {
+        matches!(
+            self,
+            Architecture::Qwen25Vl
+                | Architecture::Qwen2Moe
+                | Architecture::Glm4
+                | Architecture::ChatGlm3
+        )
+    }
+
+    /// Whether attention applies per-head q/k RMSNorm (Qwen3 / Qwen3-VL / Gemma-3 / Gemma 4).
     pub fn has_qk_norm(self) -> bool {
         matches!(
             self,
             Architecture::Qwen3
                 | Architecture::Qwen3Vl
+                | Architecture::Gemma3
                 | Architecture::Gemma4Unified
                 | Architecture::Gemma4
         )
@@ -827,16 +1034,20 @@ impl YarnConfig {
 
 impl RopeScaling {
     /// The Llama-3 NTK-by-parts `rope_scaling` block. Only the `"llama3"` schedule is parsed (a bare
-    /// factor block with no type counts as llama3); absent / other types (e.g. yarn) are `None`.
+    /// factor block with no type and no `mrope_section` counts as llama3); absent / other types
+    /// (e.g. yarn, linear, mrope) are `None`.
     pub fn from_json(v: &Value) -> Option<Self> {
         let rs = v.get("rope_scaling")?;
         let f = |key: &str, default: f32| f32_opt(rs, key).unwrap_or(default);
-        let is_llama3 = rs
+        let ty = rs
             .get("rope_type")
             .or_else(|| rs.get("type"))
-            .and_then(|x| x.as_str())
-            .map(|s| s == "llama3")
-            .unwrap_or(true);
+            .and_then(|x| x.as_str());
+        let is_llama3 = match ty {
+            Some("llama3") => true,
+            Some(_) => false,
+            None => rs.get("mrope_section").is_none() && rs.get("factor").is_some(),
+        };
         is_llama3.then(|| RopeScaling {
             factor: f("factor", 1.0),
             low_freq_factor: f("low_freq_factor", 1.0),
@@ -1033,5 +1244,103 @@ mod tests {
         assert_eq!(YarnConfig::from_json(&llama3), None);
         let mrope = json!({ "rope_scaling": { "mrope_section": [24, 20, 20] } });
         assert_eq!(mrope_section(&mrope), Some([24, 20, 20]));
+        assert_eq!(
+            RopeScaling::from_json(&mrope),
+            None,
+            "mrope_section block must not be misread as Llama-3 NTK rope_scaling"
+        );
+    }
+
+    #[test]
+    fn dispatches_gemma3_qwen25vl_and_chatglm3_with_expected_traits() {
+        // Gemma-3: nested or flat, (1+w) norms, 4-norm sandwich, q/k norm, no v_norm.
+        for v in [
+            json!({
+                "architectures": ["Gemma3ForConditionalGeneration"],
+                "model_type": "gemma3",
+                "text_config": { "model_type": "gemma3_text" }
+            }),
+            json!({
+                "architectures": ["Gemma3ForCausalLM"],
+                "model_type": "gemma3_text"
+            }),
+        ] {
+            let a = Architecture::from_config(&v).unwrap();
+            assert_eq!(a, Architecture::Gemma3);
+            assert_eq!(a.family(), "gemma3");
+            assert!(a.is_gemma3() && a.is_gemma());
+            assert!(a.norm_unit_offset());
+            assert!(a.is_sandwich());
+            assert!(a.has_qk_norm());
+            assert!(!a.has_v_norm());
+            assert!(a.nests_text_config());
+        }
+
+        let g3 = Gemma3Config::from_json(
+            &json!({
+                "sliding_window": 1024,
+                "sliding_window_pattern": 6,
+                "rope_local_base_freq": 10000.0
+            }),
+            12,
+            8,
+            256,
+            1_000_000.0,
+        );
+        assert_eq!(g3.sliding_window_pattern, 6);
+        assert_eq!(g3.sliding.sliding_window, Some(1024));
+        assert_eq!(g3.sliding.rope_theta, 10_000.0);
+        assert_eq!(g3.full.sliding_window, None);
+        assert_eq!(g3.full.rope_theta, 1_000_000.0);
+        for i in 0..12 {
+            let expected = if (i + 1) % 6 == 0 {
+                LayerAttentionType::Full
+            } else {
+                LayerAttentionType::Sliding
+            };
+            assert_eq!(g3.layer_type(i), expected, "layer {i}");
+        }
+
+        // Qwen2.5-VL: must dispatch BEFORE qwen2; qkv bias, no q/k norm, non-interleaved M-RoPE.
+        for v in [
+            json!({
+                "architectures": ["Qwen2_5_VLForConditionalGeneration"],
+                "model_type": "qwen2_5_vl"
+            }),
+            json!({
+                "model_type": "qwen2_5_vl",
+                "text_config": { "model_type": "qwen2_5_vl_text" }
+            }),
+        ] {
+            let a = Architecture::from_config(&v).unwrap();
+            assert_eq!(a, Architecture::Qwen25Vl);
+            assert_eq!(a.family(), "qwen2_5_vl");
+            assert!(a.is_qwen25_vl());
+            assert!(a.has_qkv_bias());
+            assert!(!a.has_qk_norm());
+            assert!(!a.rope_interleaved());
+            assert!(a.nests_text_config());
+        }
+        // Plain Qwen2 still routes to Llama.
+        assert_eq!(
+            Architecture::from_config(&json!({ "model_type": "qwen2" })).unwrap(),
+            Architecture::Llama
+        );
+
+        // ChatGLM3: 2 pre-norms (NOT sandwich), interleaved partial RoPE, qkv bias.
+        for v in [
+            json!({ "architectures": ["ChatGLMModel"], "model_type": "chatglm" }),
+            json!({ "model_type": "chatglm" }),
+        ] {
+            let a = Architecture::from_config(&v).unwrap();
+            assert_eq!(a, Architecture::ChatGlm3);
+            assert_eq!(a.family(), "chatglm3");
+            assert!(a.is_chatglm3());
+            assert!(!a.is_sandwich());
+            assert!(a.rope_interleaved());
+            assert!(a.has_qkv_bias());
+            assert!(!a.has_qk_norm());
+            assert!(!a.norm_unit_offset());
+        }
     }
 }

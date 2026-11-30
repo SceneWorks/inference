@@ -245,6 +245,84 @@ impl QuantSpec {
     }
 }
 
+/// Supported MLX affine group sizes for shape-based quant inference.
+pub const MLX_AFFINE_GROUP_SIZES: [i32; 3] = [64, 32, 128];
+
+/// Infer [`QuantSpec`] (`bits ∈ {4, 8}`, `group_size ∈ {32, 64, 128}`) from an MLX affine packed
+/// triple's shapes when `config.json` omits a `quantization` block.
+///
+/// - When `hint` is `Some(spec)`, validates that exact geometry (and `expected_in_dim` when
+///   supplied) and returns `None` on mismatch.
+/// - Otherwise, when `expected_in_dim` is `Some(in_dim)`, solves `group_size = in_dim / scales[1]`
+///   and `bits = weight[1] * 32 / in_dim` uniquely across `{32, 64, 128}` and `{4, 8}`.
+/// - Otherwise, searches `group_size ∈ [64, 32, 128]` (MLX default first) and `bits ∈ [4, 8]`.
+pub fn infer_mlx_affine_geometry(
+    weight_shape: &[i32],
+    scales_shape: &[i32],
+    biases_shape: &[i32],
+    expected_in_dim: Option<i32>,
+    hint: Option<QuantSpec>,
+) -> Option<QuantSpec> {
+    if weight_shape.len() != 2
+        || scales_shape.len() != 2
+        || biases_shape != scales_shape
+        || weight_shape[0] != scales_shape[0]
+        || weight_shape[1] <= 0
+        || scales_shape[1] <= 0
+    {
+        return None;
+    }
+    let w_cols = weight_shape[1];
+    let s_cols = scales_shape[1];
+    let matches_spec = |bits: i32, group_size: i32| -> Option<i32> {
+        if !matches!(bits, 4 | 8) || group_size <= 0 {
+            return None;
+        }
+        let in_dim = s_cols.checked_mul(group_size)?;
+        let per_word = 32 / bits;
+        (w_cols.checked_mul(per_word) == Some(in_dim)).then_some(in_dim)
+    };
+    if let Some(spec) = hint {
+        let in_dim = matches_spec(spec.bits, spec.group_size)?;
+        return match expected_in_dim {
+            Some(expected) if expected != in_dim => None,
+            _ => Some(spec),
+        };
+    }
+    if let Some(in_dim) = expected_in_dim {
+        if in_dim <= 0 || in_dim % s_cols != 0 {
+            return None;
+        }
+        let group_size = in_dim / s_cols;
+        if !MLX_AFFINE_GROUP_SIZES.contains(&group_size) {
+            return None;
+        }
+        let total_bits = w_cols.checked_mul(32)?;
+        if total_bits % in_dim != 0 {
+            return None;
+        }
+        let bits = total_bits / in_dim;
+        matches_spec(bits, group_size)?;
+        return Some(QuantSpec {
+            group_size,
+            bits,
+            grid: QuantGrid::Computed,
+        });
+    }
+    for group_size in MLX_AFFINE_GROUP_SIZES {
+        for bits in [4, 8] {
+            if matches_spec(bits, group_size).is_some() {
+                return Some(QuantSpec {
+                    group_size,
+                    bits,
+                    grid: QuantGrid::Computed,
+                });
+            }
+        }
+    }
+    None
+}
+
 /// A token embedding table stored in MLX's group-wise packed affine format.
 ///
 /// Unlike a linear projection, embedding lookup selects packed rows first and dequantizes only the
@@ -327,6 +405,31 @@ impl QuantizedEmbedding {
         let scales = self.scales.take_axis(&flat, 0)?;
         let biases = self.biases.take_axis(&flat, 0)?;
         let rows = dequantize(&weight, &scales, Some(&biases), self.group_size, self.bits)?;
+        Ok(rows.reshape(&[ids_shape[0], ids_shape[1], self.hidden_size])?)
+    }
+
+    /// Gather packed vocabulary rows and dequantize on the MLX CPU stream so a large vocabulary
+    /// table (e.g. 32B text encoder) stays CPU-pinned and only the gathered rows cross to GPU.
+    pub fn forward_on_cpu(&self, ids: &Array) -> Result<Array> {
+        let ids_shape = ids.shape();
+        if ids_shape.len() != 2 {
+            return Err(Error::Msg(format!(
+                "quantized embedding ids must be [batch, sequence], got {ids_shape:?}"
+            )));
+        }
+        let cpu = mlx_rs::StreamOrDevice::cpu();
+        let flat = ids.reshape(&[-1])?;
+        let weight = self.weight.take_axis_device(&flat, 0, &cpu)?;
+        let scales = self.scales.take_axis_device(&flat, 0, &cpu)?;
+        let biases = self.biases.take_axis_device(&flat, 0, &cpu)?;
+        let rows = mlx_rs::ops::dequantize_device(
+            &weight,
+            &scales,
+            Some(&biases),
+            self.group_size,
+            self.bits,
+            &cpu,
+        )?;
         Ok(rows.reshape(&[ids_shape[0], ids_shape[1], self.hidden_size])?)
     }
 
@@ -518,6 +621,43 @@ impl QuantizedLinear {
         }
     }
 
+    /// Weight-preserving upcasting forward: promotes `scales`/`biases` (and optional additive
+    /// `bias`) transiently to `x.dtype()` when `x` is wider (e.g. `Float32` compute over `Bfloat16`
+    /// stored parameters) without altering resident storage.
+    pub fn forward_upcast(&self, x: &Array) -> Result<Array> {
+        let dt = x.dtype();
+        let scales = if self.scales.dtype() == dt {
+            self.scales.clone()
+        } else {
+            self.scales.as_dtype(dt)?
+        };
+        let biases = if self.biases.dtype() == dt {
+            self.biases.clone()
+        } else {
+            self.biases.as_dtype(dt)?
+        };
+        let y = quantized_matmul(
+            x,
+            &self.weight,
+            &scales,
+            Some(&biases),
+            true,
+            self.group_size,
+            self.bits,
+        )?;
+        match &self.bias {
+            Some(b) => {
+                let b = if b.dtype() == y.dtype() {
+                    b.clone()
+                } else {
+                    b.as_dtype(y.dtype())?
+                };
+                Ok(add(&y, &b)?)
+            }
+            None => Ok(y),
+        }
+    }
+
     /// Reconstruct the dense weight (mostly for parity tests / inspection).
     pub fn dequantize_weight(&self) -> Result<Array> {
         Ok(dequantize(
@@ -646,8 +786,9 @@ impl Projection {
         }
     }
 
-    /// Unpack a fused QKV or gate/up projection along its output axis. Native subprojections
-    /// retain their own matching slices of codes and scales and share the source rotation.
+    /// Unpack a fused QKV or gate/up projection along its output axis. Supports dense weights,
+    /// native packed weights, MLX affine packed triples (`.scales`/`.biases`), and optional
+    /// additive `.bias`.
     pub fn load_split(
         w: &(impl crate::MlxWeightSource + ?Sized),
         key: &str,
@@ -655,23 +796,89 @@ impl Projection {
         dtype: Dtype,
         quant: Option<QuantSpec>,
     ) -> Result<Vec<Self>> {
+        Self::load_split_with_stored(w, key, ends, dtype, quant, None, None)
+    }
+
+    /// [`Self::load_split`] with optional pre-quantized snapshot hint (`stored_quant`) and
+    /// `expected_in_dim` for unambiguous shape-based `(bits, group_size)` inference when `.scales`
+    /// is present without a config `quantization` block.
+    pub fn load_split_with_stored(
+        w: &(impl crate::MlxWeightSource + ?Sized),
+        key: &str,
+        ends: &[i32],
+        dtype: Dtype,
+        quant: Option<QuantSpec>,
+        stored_quant: Option<QuantSpec>,
+        expected_in_dim: Option<i32>,
+    ) -> Result<Vec<Self>> {
+        let base = key.strip_suffix(".weight").unwrap_or(key);
+        let bias_key = format!("{base}.bias");
+        let split_bias = if w.peek(&bias_key).is_some() {
+            let bias = w.require(&bias_key)?.as_dtype(dtype)?;
+            Some(mlx_rs::ops::split_sections(&bias, ends, 0)?)
+        } else {
+            None
+        };
         if let Some(Self::Native(native)) = Self::native(w, key, false)? {
             let mut start = 0;
             return ends
                 .iter()
                 .copied()
                 .chain(std::iter::once(native.shape()[0]))
-                .map(|end| {
-                    let part = native.slice_rows(start, end)?;
+                .enumerate()
+                .map(|(idx, end)| {
+                    let mut part = native.slice_rows(start, end)?;
+                    if let Some(biases) = &split_bias {
+                        part.set_bias(biases[idx].clone())?;
+                    }
                     start = end;
                     Ok(Self::Native(part))
+                })
+                .collect();
+        }
+        let scales_key = format!("{base}.scales");
+        if w.peek(&scales_key).is_some() {
+            let weight = w.require(key)?;
+            let scales = w.require(&scales_key)?;
+            let biases = w.require(&format!("{base}.biases"))?;
+            let spec = infer_mlx_affine_geometry(
+                weight.shape(),
+                scales.shape(),
+                biases.shape(),
+                expected_in_dim,
+                stored_quant,
+            )
+            .ok_or_else(|| {
+                Error::Config(format!(
+                    "cannot infer MLX affine quantization geometry for fused projection `{key}`: \
+                     weight={:?}, scales={:?}, biases={:?}, expected_in_dim={expected_in_dim:?}",
+                    weight.shape(),
+                    scales.shape(),
+                    biases.shape()
+                ))
+            })?;
+            let w_parts = mlx_rs::ops::split_sections(weight, ends, 0)?;
+            let s_parts = mlx_rs::ops::split_sections(scales, ends, 0)?;
+            let b_parts = mlx_rs::ops::split_sections(biases, ends, 0)?;
+            return w_parts
+                .into_iter()
+                .zip(s_parts)
+                .zip(b_parts)
+                .enumerate()
+                .map(|(idx, ((wp, sp), bp))| {
+                    let lin_bias = split_bias.as_ref().map(|bs| bs[idx].clone());
+                    Self::from_quantized_with_bias(wp, sp, bp, lin_bias, spec, dtype)
                 })
                 .collect();
         }
         let weight = w.require(key)?.as_dtype(dtype)?;
         mlx_rs::ops::split_sections(&weight, ends, 0)?
             .into_iter()
-            .map(|part| Self::load(part, quant))
+            .enumerate()
+            .map(|(idx, part)| {
+                let lin_bias = split_bias.as_ref().map(|bs| bs[idx].clone());
+                Self::load_with_bias(part, lin_bias, quant)
+            })
             .collect()
     }
 
@@ -712,13 +919,26 @@ impl Projection {
         spec: QuantSpec,
         compute: Dtype,
     ) -> Result<Self> {
+        Self::from_quantized_with_bias(weight, scales, biases, None, spec, compute)
+    }
+
+    /// [`Self::from_quantized`] with an optional dense additive `bias` (e.g. Qwen2 / Qwen2.5-VL /
+    /// ChatGLM3 attention bias).
+    pub fn from_quantized_with_bias(
+        weight: Array,
+        scales: Array,
+        biases: Array,
+        bias: Option<Array>,
+        spec: QuantSpec,
+        compute: Dtype,
+    ) -> Result<Self> {
         Ok(Projection::Quantized(QuantizedLinear::from_stored(
             weight,
             scales,
             biases,
             spec.group_size,
             spec.bits,
-            None,
+            bias,
             compute,
         )?))
     }
@@ -856,6 +1076,40 @@ impl Projection {
         match self {
             Projection::Dense { weight, bias } => linear(x, weight, bias.as_ref()),
             Projection::Quantized(q) => q.forward(x),
+            Projection::Prism(p) => p.forward(x),
+            Projection::Native(p) => Ok(p.forward(x)?),
+            Projection::Adapted(a) => Ok(a.forward(x)?),
+        }
+    }
+
+    /// Weight-preserving upcasting forward: casts a dense weight/bias or quantized scales/biases
+    /// transiently to `x.dtype()` per matmul without doubling resident weight storage.
+    pub fn forward_upcast(&self, x: &Array) -> Result<Array> {
+        let dt = x.dtype();
+        match self {
+            Projection::Dense { weight, bias } => {
+                if weight.dtype() == dt && bias.as_ref().is_none_or(|b| b.dtype() == dt) {
+                    linear(x, weight, bias.as_ref())
+                } else {
+                    let w = if weight.dtype() == dt {
+                        weight.clone()
+                    } else {
+                        weight.as_dtype(dt)?
+                    };
+                    let b = bias
+                        .as_ref()
+                        .map(|b| {
+                            if b.dtype() == dt {
+                                Ok(b.clone())
+                            } else {
+                                b.as_dtype(dt)
+                            }
+                        })
+                        .transpose()?;
+                    linear(x, &w, b.as_ref())
+                }
+            }
+            Projection::Quantized(q) => q.forward_upcast(x),
             Projection::Prism(p) => p.forward(x),
             Projection::Native(p) => Ok(p.forward(x)?),
             Projection::Adapted(a) => Ok(a.forward(x)?),
@@ -1035,6 +1289,18 @@ impl KvProjection {
         }
     }
 
+    /// Weight-preserving upcasting form of [`Self::forward`].
+    pub fn forward_upcast(&self, x: &Array) -> Result<(Array, Array)> {
+        let k = self.k.forward_upcast(x)?;
+        match &self.v {
+            Some(v) => {
+                let v = v.forward_upcast(x)?;
+                Ok((k, v))
+            }
+            None => Ok((k.clone(), k)),
+        }
+    }
+
     /// Whether either half is quantized.
     pub fn is_quantized(&self) -> bool {
         self.k.is_quantized() || self.v.as_ref().is_some_and(Projection::is_quantized)
@@ -1065,6 +1331,67 @@ mod tests {
         assert_eq!(q8.bits, 8);
         assert_eq!(q8.grid, QuantGrid::Computed);
         assert_eq!(QuantGrid::default(), QuantGrid::Computed);
+
+        // Shape-based MLX affine geometry inference across all (4|8) x (32|64|128).
+        for bits in [4i32, 8] {
+            for group_size in [32i32, 64, 128] {
+                let in_dim = 256;
+                let w = [16, in_dim * bits / 32];
+                let s = [16, in_dim / group_size];
+                let expected = QuantSpec {
+                    group_size,
+                    bits,
+                    grid: QuantGrid::Computed,
+                };
+                assert_eq!(
+                    infer_mlx_affine_geometry(&w, &s, &s, Some(in_dim), None),
+                    Some(expected),
+                    "bits={bits}, gs={group_size} with expected_in_dim"
+                );
+                assert_eq!(
+                    infer_mlx_affine_geometry(&w, &s, &s, None, Some(expected)),
+                    Some(expected),
+                    "bits={bits}, gs={group_size} with hint"
+                );
+            }
+        }
+        // Without expected_in_dim or hint, MLX default gs=64 wins for ambiguous ratios,
+        // and unique ratios (4-bit gs=32, 8-bit gs=128) resolve unambiguously.
+        assert_eq!(
+            infer_mlx_affine_geometry(&[16, 32], &[16, 4], &[16, 4], None, None),
+            Some(QuantSpec::q4())
+        );
+        assert_eq!(
+            infer_mlx_affine_geometry(&[16, 32], &[16, 8], &[16, 8], None, None),
+            Some(QuantSpec {
+                group_size: 32,
+                bits: 4,
+                grid: QuantGrid::Computed,
+            })
+        );
+        assert_eq!(
+            infer_mlx_affine_geometry(&[16, 64], &[16, 2], &[16, 2], None, None),
+            Some(QuantSpec {
+                group_size: 128,
+                bits: 8,
+                grid: QuantGrid::Computed,
+            })
+        );
+        // Mismatched hint or shape fails closed.
+        assert_eq!(
+            infer_mlx_affine_geometry(
+                &[16, 32],
+                &[16, 4],
+                &[16, 4],
+                Some(256),
+                Some(QuantSpec::q8())
+            ),
+            None
+        );
+        assert_eq!(
+            infer_mlx_affine_geometry(&[16, 32], &[16, 4], &[16, 5], Some(256), None),
+            None
+        );
     }
 
     #[test]

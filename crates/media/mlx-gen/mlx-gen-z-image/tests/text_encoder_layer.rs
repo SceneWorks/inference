@@ -6,7 +6,15 @@
 //! Metal runs fp32 matmul in reduced precision.
 
 use mlx_gen::weights::Weights;
-use mlx_gen_z_image::text_encoder::{EncoderLayer, TextRope};
+use mlx_gen_z_image::text_encoder::TextRope;
+use mlx_llm::config::Architecture;
+use mlx_llm::core_llm::ComputePrecision;
+use mlx_llm::primitives::activation::ActivationRole;
+use mlx_llm::primitives::attention::AttnMask;
+use mlx_llm::{
+    CausalLm, EncoderLoadOptions, FinalNormPolicy, ModelConfig, TapCombine, TapLayers, TapMaskMode,
+    TapPolicy, TapPositions,
+};
 use mlx_rs::ops::all_close;
 use mlx_rs::Array;
 
@@ -48,22 +56,78 @@ fn rope_cos_sin_matches_fork() {
 #[ignore = "model inference; explicit model-proof workflow"]
 fn encoder_layer_matches_fork() {
     let w = Weights::from_file(FIXTURE).unwrap();
-    let (_h, nh, nkv, hd, _i, _seq, eps, _theta) = cfg(&w);
+    let (h, nh, nkv, hd, inter, _seq, eps, theta) = cfg(&w);
 
-    // Flat fixture keys (empty prefix).
-    let layer = EncoderLayer::from_weights(&w, "", nh, nkv, hd, eps).unwrap();
-    let out = layer
-        .forward(
+    // Remap the flat single-layer fixture under `layers.0.*` plus a dummy embedding for CausalLm.
+    let mut llm_w = w.select_renamed(|k| {
+        if matches!(k, "in" | "out" | "cos" | "sin" | "mask") {
+            None
+        } else {
+            Some(format!("layers.0.{k}"))
+        }
+    });
+    llm_w.insert(
+        "embed_tokens.weight".to_owned(),
+        mlx_rs::ops::zeros::<f32>(&[1, h]).unwrap(),
+    );
+    let model_cfg = ModelConfig {
+        hidden_size: h,
+        intermediate_size: inter,
+        num_layers: 1,
+        num_heads: nh,
+        num_kv_heads: nkv,
+        head_dim: hd,
+        vocab_size: 1,
+        rms_norm_eps: eps,
+        rope_theta: theta,
+        rope_scaling: None,
+        tie_word_embeddings: true,
+        architecture: Architecture::Qwen3,
+        max_position_embeddings: 4096,
+        quantization: None,
+        moe: None,
+        attn_logit_softcap: None,
+        final_logit_softcap: None,
+        query_pre_attn_scalar: None,
+        partial_rotary_factor: 1.0,
+        mla: None,
+        yarn: None,
+        mrope_section: None,
+        gemma4: None,
+        activation_role: ActivationRole::LlmDecode,
+    };
+    let policy = TapPolicy::new(TapLayers::Final)
+        .with_final_norm(FinalNormPolicy::None)
+        .with_combine(TapCombine::Single)
+        .with_mask_mode(TapMaskMode::CausalWithPadding);
+    let options = EncoderLoadOptions::for_tap_policy(&policy, 1)
+        .unwrap()
+        .with_weight_prefix("")
+        .with_compute_precision(ComputePrecision::F32);
+    let lm = CausalLm::from_weights_with_options(
+        &llm_w.into_language_weights(),
+        "",
+        model_cfg,
+        None,
+        &options,
+    )
+    .unwrap();
+    let out = lm
+        .encode_taps_from_embeds(
             w.require("in").unwrap(),
-            w.require("cos").unwrap(),
-            w.require("sin").unwrap(),
-            w.require("mask").unwrap(),
+            TapPositions::Contiguous { offset: 0 },
+            AttnMask::Additive(w.require("mask").unwrap()),
+            None,
+            None,
+            &policy,
         )
+        .unwrap()
+        .into_single()
         .unwrap();
 
     assert!(
         close(&out, w.require("out").unwrap()),
-        "EncoderLayer forward diverged from the fork"
+        "CausalLm Qwen3 layer forward diverged from the fork"
     );
     #[cfg(target_os = "macos")]
     crate::common::metal_guard::record_model_inference_device();

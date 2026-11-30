@@ -31,7 +31,10 @@
 use std::collections::HashMap;
 
 use candle_core::{DType, Device, Tensor};
-use core_llm::{CancelFlag, EncoderLoadOptions, TapCombine, TapMaskMode, TapPolicy, TapSlot};
+use candle_layers::quant::QEmbedding;
+use core_llm::{
+    CancelFlag, ComputePrecision, EncoderLoadOptions, TapCombine, TapMaskMode, TapPolicy, TapSlot,
+};
 
 use crate::config::{
     Architecture, BidirectionalAttention, LayerAttentionType, LayerRope, ModelConfig,
@@ -55,9 +58,10 @@ use crate::primitives::nn::{
     embed, gelu, rms_norm, rms_norm_residual, rms_norm_unscaled, soft_cap, swiglu,
 };
 use crate::primitives::projection::{
-    KvProjection, Projection, ProjectionFormat, QuantSpec, WeightCensus,
+    infer_mlx_affine_geometry, KvProjection, Projection, ProjectionFormat, QuantSpec,
+    QuantizedMode, WeightCensus,
 };
-use crate::primitives::quant::is_ggml_block_tensor;
+use crate::primitives::quant::{from_ggml_block_tensor, is_ggml_block_tensor};
 use crate::primitives::rope::{apply_rope, rms_norm_rope, Rope};
 use crate::primitives::step_kv_cache::{KvLayout, LayerKvShape, StepKvCache};
 use crate::primitives::{repeat_kv, ContiguousKvCache, PagedKvCache, Weights};
@@ -99,7 +103,7 @@ fn dense_tensor(
 /// that quantizes a layer tensor debug-asserts it, so the pricing and the loader cannot drift
 /// apart unnoticed.
 pub(crate) fn quantizes_layer_tensor(suffix: &str) -> bool {
-    const PROJECTIONS: [&str; 19] = [
+    const PROJECTIONS: [&str; 23] = [
         "self_attn.q_proj.weight",
         "self_attn.k_proj.weight",
         "self_attn.v_proj.weight",
@@ -109,10 +113,14 @@ pub(crate) fn quantizes_layer_tensor(suffix: &str) -> bool {
         "self_attn.q_b_proj.weight",
         "self_attn.kv_a_proj_with_mqa.weight",
         "self_attn.kv_b_proj.weight",
+        "self_attention.query_key_value.weight",
+        "self_attention.dense.weight",
         "mlp.gate_proj.weight",
         "mlp.up_proj.weight",
         "mlp.down_proj.weight",
         "mlp.gate_up_proj.weight",
+        "mlp.dense_h_to_4h.weight",
+        "mlp.dense_4h_to_h.weight",
         "mlp.shared_expert.gate_proj.weight",
         "mlp.shared_expert.up_proj.weight",
         "mlp.shared_expert.down_proj.weight",
@@ -147,25 +155,165 @@ fn debug_assert_priced(key: &str, format: Option<&ProjectionFormat>) {
     );
 }
 
-/// Whether the checkpoint nests the decoder under `model.language_model` (the Qwen3-VL wrapper,
-/// and a wrapped Gemma 4, probed by `has_key`) rather than `[{prefix}.]model`.
-fn vlm_nested(cfg: &ModelConfig, has_key: impl Fn(&str) -> bool) -> bool {
-    cfg.architecture.is_qwen3_vl()
-        || (cfg.architecture.is_gemma4() && has_key("model.language_model.embed_tokens.weight"))
+/// Resolved checkpoint key layout for embeddings, layer stack, optional final norm, and LM head.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CheckpointLayout {
+    embed_key: String,
+    layers_root: String,
+    final_norm_key: String,
+    final_norm_optional: bool,
+    head_key: String,
 }
 
-/// The root the decoder's keys hang off (`{root}.embed_tokens.weight`, `{root}.layers.{i}.…`) —
-/// `model.language_model` for a wrapped VLM, `[{prefix}.]model` otherwise. Shared by the loader
+fn resolve_checkpoint_layout_from_keys(
+    has_key: impl Fn(&str) -> bool,
+    prefix: &str,
+    cfg: &ModelConfig,
+    options: &EncoderLoadOptions,
+) -> CheckpointLayout {
+    if cfg.architecture.is_chatglm3() {
+        let root = if let Some(wp) = &options.weight_prefix {
+            if has_key(&join(wp, "embedding.word_embeddings.weight"))
+                || has_key(&join(wp, "encoder.layers.0.input_layernorm.weight"))
+            {
+                wp.clone()
+            } else {
+                join(wp, "transformer")
+            }
+        } else {
+            let tf_root = join(prefix, "transformer");
+            if has_key(&join(&tf_root, "embedding.word_embeddings.weight"))
+                || has_key(&join(&tf_root, "encoder.layers.0.input_layernorm.weight"))
+            {
+                tf_root
+            } else {
+                prefix.to_string()
+            }
+        };
+        let layers_root = join(&root, "encoder");
+        let final_norm_key = join(&layers_root, "final_layernorm.weight");
+        let head_key = {
+            let candidate = join(&root, "output_layer.weight");
+            if has_key(&candidate) {
+                candidate
+            } else if has_key("output_layer.weight") {
+                "output_layer.weight".to_string()
+            } else {
+                candidate
+            }
+        };
+        return CheckpointLayout {
+            embed_key: join(&root, "embedding.word_embeddings.weight"),
+            layers_root,
+            final_norm_key,
+            final_norm_optional: true,
+            head_key,
+        };
+    }
+
+    let (decoder_root, head_key) = if let Some(wp) = &options.weight_prefix {
+        let resolve_head = |wp: &str| {
+            let prefixed = join(wp, "lm_head.weight");
+            if has_key(&prefixed) {
+                return prefixed;
+            }
+            if let Some(stripped) = wp
+                .strip_suffix(".model.language_model")
+                .or_else(|| wp.strip_suffix(".language_model.model"))
+                .or_else(|| wp.strip_suffix(".language_model"))
+                .or_else(|| wp.strip_suffix(".model"))
+            {
+                let parent_head = join(stripped, "lm_head.weight");
+                if has_key(&parent_head) {
+                    return parent_head;
+                }
+            }
+            if has_key("lm_head.weight") {
+                "lm_head.weight".to_owned()
+            } else {
+                prefixed
+            }
+        };
+        let head = resolve_head(wp);
+        if has_key(&join(wp, "embed_tokens.weight")) {
+            (wp.clone(), head)
+        } else if has_key(&join(wp, "model.language_model.embed_tokens.weight")) {
+            (join(wp, "model.language_model"), head)
+        } else if has_key(&join(wp, "language_model.model.embed_tokens.weight")) {
+            (join(wp, "language_model.model"), head)
+        } else {
+            (join(wp, "model"), head)
+        }
+    } else if cfg.architecture.is_gemma3() {
+        let lm_model = join(prefix, "language_model.model");
+        let model_lm = join(prefix, "model.language_model");
+        if has_key(&join(&lm_model, "embed_tokens.weight")) {
+            let lm_head = join(prefix, "language_model.lm_head.weight");
+            let head = if has_key(&lm_head) {
+                lm_head
+            } else {
+                join(prefix, "lm_head.weight")
+            };
+            (lm_model, head)
+        } else if has_key(&join(&model_lm, "embed_tokens.weight")) {
+            (model_lm, join(prefix, "lm_head.weight"))
+        } else {
+            (join(prefix, "model"), join(prefix, "lm_head.weight"))
+        }
+    } else if cfg.architecture.is_qwen25_vl() {
+        let model_lm = join(prefix, "model.language_model");
+        if has_key(&join(&model_lm, "embed_tokens.weight")) {
+            (model_lm, join(prefix, "lm_head.weight"))
+        } else {
+            (join(prefix, "model"), join(prefix, "lm_head.weight"))
+        }
+    } else {
+        let gemma4_nested =
+            cfg.architecture.is_gemma4() && has_key("model.language_model.embed_tokens.weight");
+        let vlm_nested = cfg.architecture.is_qwen3_vl() || gemma4_nested;
+        let root = if vlm_nested {
+            "model.language_model".to_string()
+        } else {
+            join(prefix, "model")
+        };
+        let head = if vlm_nested {
+            "lm_head.weight".to_owned()
+        } else {
+            join(prefix, "lm_head.weight")
+        };
+        (root, head)
+    };
+    CheckpointLayout {
+        embed_key: join(&decoder_root, "embed_tokens.weight"),
+        final_norm_key: join(&decoder_root, "norm.weight"),
+        final_norm_optional: false,
+        layers_root: decoder_root,
+        head_key,
+    }
+}
+
+/// The root the decoder's layer keys hang off (`{root}.layers.{i}.…`) — shared by the loader
 /// and load admission (sc-24140).
 pub(crate) fn decoder_root(
     cfg: &ModelConfig,
     prefix: &str,
     has_key: impl Fn(&str) -> bool,
 ) -> String {
-    if vlm_nested(cfg, has_key) {
-        "model.language_model".to_string()
-    } else {
-        join(prefix, "model")
+    resolve_checkpoint_layout_from_keys(has_key, prefix, cfg, &EncoderLoadOptions::full())
+        .layers_root
+}
+
+/// Resolve `(weight_dtype, compute_dtype)` from `base_dtype` and [`ComputePrecision`].
+///
+/// `ComputePrecision::F32` preserves compact `base_dtype` weights (e.g. BF16 on GPU) and runs
+/// activations, norms, RoPE, and SDPA in F32 with per-matmul projection upcasting
+/// (`Projection::forward_upcast`).
+fn resolve_candle_dtypes(base_dtype: DType, precision: ComputePrecision) -> (DType, DType) {
+    match precision {
+        ComputePrecision::Default => (base_dtype, base_dtype),
+        ComputePrecision::F32 => (base_dtype, DType::F32),
+        ComputePrecision::BF16 => (DType::BF16, DType::BF16),
+        ComputePrecision::F16 => (DType::F16, DType::F16),
     }
 }
 
@@ -194,12 +342,15 @@ fn load_target<'a>(w: &'a Weights, source: &'a Tensor, target: Option<&'a Device
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn projection_from_weights(
     w: &Weights,
     wkey: &str,
     with_bias: bool,
     dtype: DType,
     format: Option<&ProjectionFormat>,
+    quant_mode: QuantizedMode,
+    expected_in_dim: Option<usize>,
     target_device: Option<&Device>,
 ) -> Result<Projection> {
     debug_assert_priced(wkey, format);
@@ -223,41 +374,41 @@ fn projection_from_weights(
     }
     let source = w.require(wkey)?;
 
-    // A prepared Q4 / Q8 snapshot's stored GGML blocks (sc-19375), used exactly as stored.
+    // A prepared Q4 / Q8 snapshot's stored GGML blocks (sc-19375), used as stored (allowing
+    // `format == None` and honoring `QuantizedMode::Dequant` for media text encoders).
     if is_ggml_block_tensor(source) {
-        return Projection::load_stored_blocks(stem, source, bias, format, target);
+        return Projection::load_stored_blocks_with_mode(
+            stem, source, bias, format, quant_mode, target,
+        );
     }
     if w.contains(&scales_key) {
-        let quant = match format {
-            Some(ProjectionFormat::Ggml(quant)) => *quant,
-            // An MLX affine triple is already quantized; NVFP4 quantizes from a dense weight, so
-            // re-packing it would mean dequantizing a lossy code into another lossy code.
-            Some(ProjectionFormat::Nvfp4(_)) => {
-                return Err(Error::Unsupported(format!(
-                    "nvfp4: packed projection `{stem}` is an MLX affine triple; NVFP4 projections \
-                     are quantized from a dense snapshot"
-                )))
-            }
-            None => {
-                return Err(Error::Config(format!(
-                    "packed projection `{stem}` has affine sidecars but the model config has no quantization block"
-                )))
-            }
-        };
+        if matches!(format, Some(ProjectionFormat::Nvfp4(_))) {
+            return Err(Error::Unsupported(format!(
+                "nvfp4: packed projection `{stem}` is an MLX affine triple; NVFP4 projections \
+                 are quantized from a dense snapshot"
+            )));
+        }
         let biases_key = format!("{stem}.biases");
-        Projection::load_mlx_affine_q8(
+        return Projection::load_mlx_packed(
             source,
             w.require(&scales_key)?,
             w.require(&biases_key)?,
             bias,
-            quant,
+            format.and_then(ProjectionFormat::ggml),
+            expected_in_dim,
             target,
-        )
-    } else {
-        // Dense (none), GGML Q4/Q8, or NVFP4 — where a shape the FP4 GEMM cannot serve stays
-        // dense and is counted under `dense` by the load census (sc-24140).
-        Projection::load_eligible(dense_tensor(w, wkey, dtype, Some(target))?, bias, format)
+        );
     }
+    // Dense (none), GGML Q4/Q8, or NVFP4 — where a shape the FP4 GEMM cannot serve stays dense and
+    // is counted under `dense` by the load census (sc-24140).
+    let dense = dense_tensor(w, wkey, dtype, Some(target))?;
+    if quant_mode == QuantizedMode::Dequant {
+        if let Some(ProjectionFormat::Ggml(q)) = format {
+            let deq = ProjectionFormat::Ggml(q.with_dequantized_forward());
+            return Projection::load_eligible(dense, bias, Some(&deq));
+        }
+    }
+    Projection::load_eligible(dense, bias, format)
 }
 
 /// Output produced by [`CausalLm::encode_taps`](CausalLm::encode_taps) and its siblings according
@@ -351,22 +502,124 @@ enum MaskNarrowing {
     Explicit,
 }
 
+/// Token embeddings held either dense (resident on device or CPU-pinned) or quantized on the host
+/// via [`QEmbedding`] (gathering and dequantizing only unique requested rows per forward).
+enum TokenEmbedding {
+    Dense(Tensor),
+    Quantized { inner: QEmbedding, params: u64 },
+}
+
+impl TokenEmbedding {
+    fn forward(
+        &self,
+        input_ids: &Tensor,
+        compute_dtype: DType,
+        target_device: &Device,
+    ) -> Result<Tensor> {
+        match self {
+            Self::Dense(weight) => {
+                let mut e = if input_ids.device().same_device(weight.device()) {
+                    __model_proof_output!(embed(weight, input_ids))?
+                } else {
+                    let ids_on_w = input_ids.to_device(weight.device())?;
+                    embed(weight, &ids_on_w)?
+                };
+                if !e.device().same_device(target_device) {
+                    e = e.to_device(target_device)?;
+                }
+                if e.dtype() != compute_dtype {
+                    e = e.to_dtype(compute_dtype)?;
+                }
+                Ok(e)
+            }
+            Self::Quantized { inner, .. } => {
+                let mut e = inner.forward(input_ids)?;
+                if !e.device().same_device(target_device) {
+                    e = e.to_device(target_device)?;
+                }
+                if e.dtype() != compute_dtype {
+                    e = e.to_dtype(compute_dtype)?;
+                }
+                Ok(e)
+            }
+        }
+    }
+
+    fn device(&self, fallback: &Device) -> Device {
+        match self {
+            Self::Dense(t) => t.device().clone(),
+            Self::Quantized { .. } => fallback.clone(),
+        }
+    }
+
+    fn record_census(&self, census: &mut WeightCensus) {
+        match self {
+            Self::Dense(t) => census.record_tensor(t),
+            Self::Quantized { inner, params } => {
+                if let Some(st) = inner.resident_storage() {
+                    census.record_packed(*params, st.host_packed_bytes as u64);
+                } else {
+                    census.record_unmeasured(*params);
+                }
+            }
+        }
+    }
+}
+
+/// Decoder layer residency mode: all layers resident on device(s), or kept on CPU and streamed to
+/// the execution device in bounded windows (`window` layers per transfer, followed by one teardown
+/// `device.synchronize()` at the end of each forward).
+enum Stack {
+    Resident(Vec<LlamaLayer>),
+    HostStreamed {
+        layers: Vec<LlamaLayer>,
+        window: usize,
+    },
+}
+
+impl Stack {
+    fn layers(&self) -> &[LlamaLayer] {
+        match self {
+            Self::Resident(layers) | Self::HostStreamed { layers, .. } => layers,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.layers().len()
+    }
+
+    fn is_host_streamed(&self) -> bool {
+        matches!(self, Self::HostStreamed { .. })
+    }
+
+    fn window(&self) -> Option<usize> {
+        match self {
+            Self::Resident(_) => None,
+            Self::HostStreamed { window, .. } => Some(*window),
+        }
+    }
+}
+
 /// A loaded causal decoder.
 pub struct CausalLm {
-    embed_tokens: Tensor,
-    layers: Vec<LlamaLayer>,
+    embed_tokens: TokenEmbedding,
+    stack: Stack,
     norm: Option<Tensor>,
     /// The LM head (dense, or NVFP4 under an NVFP4 load — sc-24140) and the device its weight
     /// lives on. Boxed: a projection plus a CUDA device handle would otherwise grow the provider's
     /// decoder enum past its other variant. `None` for encoder-only loads.
     lm_head: Option<Box<LmHead>>,
-    /// The RoPE every layer uses on a uniform model — and Gemma 4's `sliding_attention` schedule.
+    /// The RoPE every layer uses on a uniform model — and Gemma 3 / Gemma 4's `sliding_attention`
+    /// schedule.
     rope: Rope,
-    /// Gemma 4's `full_attention` RoPE (`proportional`, its own theta and head dim); `None` for
-    /// every uniform architecture, whose layers all share [`CausalLm::rope`].
+    /// Gemma 3 / Gemma 4's `full_attention` RoPE; `None` for every uniform architecture, whose
+    /// layers all share [`CausalLm::rope`].
     rope_full: Option<Rope>,
     cfg: ModelConfig,
     dtype: DType,
+    /// When `true` (`compute_dtype != weight_dtype`), projections preserve compact resident weight
+    /// storage and upcast transiently per matmul via [`Projection::forward_upcast`].
+    upcast_projections: bool,
     /// Explicit HF training buffer rounding; None preserves generation's F32 frequencies.
     training_frequency_storage: Option<DType>,
     device: Device,
@@ -461,6 +714,7 @@ impl CausalLm {
             format,
             compute_dtype(w.device()),
             None,
+            None,
             &EncoderLoadOptions::full(),
         )
     }
@@ -486,6 +740,7 @@ impl CausalLm {
             format.as_ref(),
             compute_dtype(device),
             Some(device),
+            None,
             &EncoderLoadOptions::full(),
         )
     }
@@ -510,6 +765,7 @@ impl CausalLm {
             format.as_ref(),
             dtype,
             Some(device),
+            None,
             &EncoderLoadOptions::full(),
         )
     }
@@ -531,6 +787,7 @@ impl CausalLm {
             cfg,
             format.as_ref(),
             dtype,
+            None,
             None,
             &EncoderLoadOptions::full(),
         )
@@ -565,7 +822,7 @@ impl CausalLm {
         options: &EncoderLoadOptions,
     ) -> Result<Self> {
         let format = quant.map(ProjectionFormat::from);
-        Self::from_weights_dtype_impl(w, prefix, cfg, format.as_ref(), dtype, None, options)
+        Self::from_weights_dtype_impl(w, prefix, cfg, format.as_ref(), dtype, None, None, options)
     }
 
     /// [`CausalLm::from_weights_on_device_dtype`] under explicit [`EncoderLoadOptions`].
@@ -586,8 +843,118 @@ impl CausalLm {
             format.as_ref(),
             dtype,
             Some(device),
+            None,
             options,
         )
+    }
+
+    /// Build a host-streamed decoder for large text encoders (e.g. 32B MiniMax-H3, Z-Image) on
+    /// memory-constrained GPUs: decoder layers stay on `Device::Cpu` (including packed `QTensor`
+    /// blocks), embeddings stay host-resident (dense CPU or host-row [`QEmbedding`]), and each
+    /// forward streams `window.max(1)` layers at a time to `device` via
+    /// `LlamaLayer::copy_to_device`, drops the GPU copy after each window, and runs one teardown
+    /// `device.synchronize()` at the end of the forward.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_weights_host_streamed(
+        w: &Weights,
+        prefix: &str,
+        cfg: ModelConfig,
+        quant: Option<QuantSpec>,
+        dtype: DType,
+        device: &Device,
+        window: usize,
+        options: &EncoderLoadOptions,
+    ) -> Result<Self> {
+        if cfg.moe.is_some() {
+            return Err(Error::Unsupported(
+                "from_weights_host_streamed is not supported for Mixture-of-Experts models".into(),
+            ));
+        }
+        let format = quant.map(ProjectionFormat::from);
+        Self::from_weights_dtype_impl(
+            w,
+            prefix,
+            cfg,
+            format.as_ref(),
+            dtype,
+            Some(device),
+            Some(window.max(1)),
+            options,
+        )
+    }
+
+    /// The layer streaming window size when loaded via [`CausalLm::from_weights_host_streamed`],
+    /// or `None` when layers are resident on device(s).
+    pub fn host_stream_window(&self) -> Option<usize> {
+        self.stack.window()
+    }
+
+    /// Update the layer streaming window size when loaded via
+    /// [`CausalLm::from_weights_host_streamed`]. No-op on a resident stack.
+    pub fn set_host_stream_window(&mut self, window: usize) {
+        if let Stack::HostStreamed { window: w, .. } = &mut self.stack {
+            *w = window.max(1);
+        }
+    }
+
+    /// Transition a CPU-loaded stack into host-streamed mode targeting `device` with the given
+    /// layer window, rebuilding device RoPE caches on `device` while keeping layers host-resident.
+    pub fn prepare_host_streamed(&mut self, device: &Device, window: usize) -> Result<()> {
+        let layers = match std::mem::replace(&mut self.stack, Stack::Resident(Vec::new())) {
+            Stack::Resident(layers) | Stack::HostStreamed { layers, .. } => layers,
+        };
+        let n = layers.len();
+        self.stack = Stack::HostStreamed {
+            layers,
+            window: window.max(1),
+        };
+        self.device = device.clone();
+        self.layer_devices = vec![device.clone(); n];
+        self.device_rope = DeviceRope::new(&self.rope, device)?;
+        self.device_rope_full = self
+            .rope_full
+            .as_ref()
+            .map(|r| DeviceRope::new(r, device))
+            .transpose()?;
+        self.device_positions = false;
+        Ok(())
+    }
+
+    /// `true` when the token embedding table is stored quantized (host-row `QEmbedding`).
+    pub fn is_embedding_quantized(&self) -> bool {
+        matches!(self.embed_tokens, TokenEmbedding::Quantized { .. })
+    }
+
+    /// Quantize every dense decoder-layer projection to `quant` (GGML `Q4_0`/`Q8_0`) onto
+    /// `device` and move embeddings, norms, already-quantized projections, and optional `lm_head`
+    /// onto `device` (CPU-staged quantize-onto-GPU path, e.g. FLUX.2).
+    pub fn quantize_onto(&mut self, quant: QuantSpec, device: &Device) -> Result<()> {
+        if let TokenEmbedding::Dense(w) = &mut self.embed_tokens {
+            *w = w.to_device(device)?;
+        }
+        if let Some(norm) = &mut self.norm {
+            *norm = norm.to_device(device)?;
+        }
+        if let Some(head) = &mut self.lm_head {
+            head.projection = head.projection.copy_to_device(device)?;
+            head.device = device.clone();
+        }
+        let format = ProjectionFormat::from(quant);
+        let layers = match &mut self.stack {
+            Stack::Resident(layers) => layers,
+            Stack::HostStreamed { .. } => {
+                return Err(Error::Unsupported(
+                    "quantize_onto is not supported for host-streamed stacks".into(),
+                ));
+            }
+        };
+        for layer in layers.iter_mut() {
+            layer.quantize_onto(&format, device)?;
+        }
+        self.device = device.clone();
+        self.layer_devices.fill(device.clone());
+        self.quantized = true;
+        Ok(())
     }
 
     /// Build an encoder-only decoder loading only the weights required by `policy` (no `lm_head`,
@@ -616,129 +983,219 @@ impl CausalLm {
         Self::from_weights_dtype_with_options(w, "", cfg, quant, dtype, &options)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_weights_dtype_impl(
         w: &Weights,
         prefix: &str,
         cfg: ModelConfig,
         format: Option<&ProjectionFormat>,
-        dtype: DType,
+        base_dtype: DType,
         target_device: Option<&Device>,
+        host_stream_window: Option<usize>,
         options: &EncoderLoadOptions,
     ) -> Result<Self> {
         let num_layers_to_load = options
             .resolve_num_layers(cfg.num_layers)
             .map_err(|e| Error::Config(e.to_string()))?;
 
+        let (weight_dtype, dtype) = resolve_candle_dtypes(base_dtype, options.compute_precision);
+        let upcast_projections = dtype != weight_dtype;
+        let quant_mode = if options.prefer_dequant_forward {
+            QuantizedMode::Dequant
+        } else {
+            QuantizedMode::Matmul
+        };
+        let host_streamed = host_stream_window.is_some();
+
         // NVFP4 also quantizes the LM head (sc-24140); a GGML format keeps it dense, as before.
         let nvfp4 = format.filter(|f| f.is_nvfp4());
         let device = target_device.cloned().unwrap_or_else(|| w.device().clone());
-        // The Qwen3-VL VLM wrapper nests the decoder under `model.language_model.*` (embeddings,
-        // norm, `layers.{i}.*`) with the untied `lm_head.weight` at the checkpoint root; a plain
-        // `*ForCausalLM` keeps the historical `[{prefix}.]model.*` / `[{prefix}.]lm_head.weight`
-        // layout. `decoder_root` carries the right stem so the per-key suffixes below are uniform.
-        //
-        // Gemma 4 unified ships **both** ways — `Gemma4UnifiedForConditionalGeneration` nests the
-        // text decoder under `model.language_model.*`, while a text-only export (and the LTX-2.5
-        // packed encoder, whose weights are re-rooted on unpack) keeps the plain `model.*` layout.
-        // Probe rather than guess: the nesting is a checkpoint fact, not a config one, and picking
-        // the wrong stem fails on the very first weight lookup with a key the caller never wrote.
-        let (decoder_root, head_key) = if let Some(wp) = &options.weight_prefix {
-            let resolve_head = |wp: &str| {
-                let prefixed = join(wp, "lm_head.weight");
-                if w.contains(&prefixed) {
-                    return prefixed;
-                }
-                if let Some(stripped) = wp
-                    .strip_suffix(".model.language_model")
-                    .or_else(|| wp.strip_suffix(".language_model"))
-                    .or_else(|| wp.strip_suffix(".model"))
-                {
-                    let parent_head = join(stripped, "lm_head.weight");
-                    if w.contains(&parent_head) {
-                        return parent_head;
-                    }
-                }
-                if w.contains("lm_head.weight") {
-                    "lm_head.weight".to_owned()
-                } else {
-                    prefixed
-                }
-            };
-            let head = resolve_head(wp);
-            if w.contains(&join(wp, "embed_tokens.weight")) {
-                (wp.clone(), head)
-            } else if w.contains(&join(wp, "model.language_model.embed_tokens.weight")) {
-                (join(wp, "model.language_model"), head)
-            } else {
-                (join(wp, "model"), head)
-            }
+        // Host-streamed layers are built on CPU (including packed `QTensor` blocks) and copied onto
+        // `device` per window during forward; resident layers target `target_device`.
+        let layer_target: Option<&Device> = if host_streamed {
+            Some(&Device::Cpu)
         } else {
-            let nested = vlm_nested(&cfg, |key| w.contains(key));
-            let root = decoder_root(&cfg, prefix, |key| w.contains(key));
-            let head = if nested {
-                "lm_head.weight".to_owned()
-            } else {
-                join(prefix, "lm_head.weight")
-            };
-            (root, head)
+            target_device
         };
-        let p = |suffix: &str| join(&decoder_root, suffix);
-        let req = |key: String| -> Result<Tensor> { dense_tensor(w, &key, dtype, target_device) };
-        let proj = |key: String| -> Result<Projection> {
-            projection_from_weights(w, &key, false, dtype, format, target_device)
+
+        let layout = resolve_checkpoint_layout_from_keys(|k| w.contains(k), prefix, &cfg, options);
+        let decoder_root = layout.layers_root.clone();
+        let head_key = layout.head_key.clone();
+        let req_compute = |key: &str, dev: Option<&Device>| -> Result<Tensor> {
+            dense_tensor(w, key, dtype, dev)
         };
-        // Like `proj`, but also loads a sibling `.bias` when present (Qwen2 attention carries q/k/v
-        // bias; Llama / Qwen3 / Phi-3 do not).
-        let proj_b = |key: String| -> Result<Projection> {
-            projection_from_weights(w, &key, true, dtype, format, target_device)
+        let req_layer_compute =
+            |key: String| -> Result<Tensor> { dense_tensor(w, &key, dtype, layer_target) };
+        let req_layer_weight =
+            |key: String| -> Result<Tensor> { dense_tensor(w, &key, weight_dtype, layer_target) };
+        let proj = |key: String, expected_in_dim: Option<usize>| -> Result<Projection> {
+            projection_from_weights(
+                w,
+                &key,
+                false,
+                weight_dtype,
+                format,
+                quant_mode,
+                expected_in_dim,
+                layer_target,
+            )
         };
-        // **Gemma-2's** norms are `(1 + weight)`; fold the +1 into the stored weight so the standard
-        // `rms_norm` applies it. (Llama / Qwen3 norm weights are used verbatim — and so are
-        // **Gemma 4's**: `Gemma4UnifiedRMSNorm` multiplies by the stored weight, whose initializer
-        // is ones, so folding +1 in would corrupt every norm. Hence `norm_unit_offset` rather than
-        // the broader `is_gemma`.)
+        // Like `proj`, but also loads a sibling `.bias` when present (Qwen2 / Qwen2.5-VL / GLM-4 /
+        // ChatGLM3 attention).
+        let proj_b = |key: String, expected_in_dim: Option<usize>| -> Result<Projection> {
+            projection_from_weights(
+                w,
+                &key,
+                true,
+                weight_dtype,
+                format,
+                quant_mode,
+                expected_in_dim,
+                layer_target,
+            )
+        };
+        // **Gemma-2 / Gemma-3** norms are `(1 + weight)`; fold the +1 into the stored weight so the
+        // standard `rms_norm` applies it. (Llama / Qwen3 / Qwen2.5-VL / GLM-4 / ChatGLM3 and
+        // **Gemma 4** norm weights are standard RMSNorm — used verbatim.)
         let norm_offset = cfg.architecture.norm_unit_offset();
-        // The two things every Gemma generation shares: the sqrt(hidden) embedding scale and the
-        // GeGLU (`gelu_pytorch_tanh`) MLP.
+        // Every Gemma generation shares the sqrt(hidden) embedding scale and the GeGLU MLP.
         let gemma = cfg.architecture.is_gemma();
-        let norm_w = |key: String| -> Result<Tensor> {
-            let t = req(key)?;
+        let norm_w_dev = |key: &str, dev: Option<&Device>| -> Result<Tensor> {
+            let t = req_compute(key, dev)?;
             if norm_offset {
                 Ok(t.affine(1.0, 1.0)?)
             } else {
                 Ok(t)
             }
         };
+        let norm_w = |key: String| -> Result<Tensor> { norm_w_dev(&key, layer_target) };
 
-        let embed_tokens = req(p("embed_tokens.weight"))?;
-        let norm = if options.load_final_norm {
-            Some(norm_w(p("norm.weight"))?)
+        let embed_key = &layout.embed_key;
+        let embed_base = embed_key.strip_suffix(".weight").unwrap_or(embed_key);
+        let embed_scales_key = format!("{embed_base}.scales");
+        let embed_device = if options.cpu_pinned_embeddings || host_streamed {
+            Some(&Device::Cpu)
         } else {
+            target_device
+        };
+        let embed_params =
+            (cfg.vocab_size.max(0) as u64).saturating_mul(cfg.hidden_size.max(0) as u64);
+        let mut loaded_any_quantized = format.is_some();
+        let embed_tokens = if let Some(source) = w.plain(embed_key) {
+            if is_ggml_block_tensor(source) {
+                loaded_any_quantized = true;
+                let qt = from_ggml_block_tensor(source, &Device::Cpu)?;
+                TokenEmbedding::Quantized {
+                    inner: QEmbedding::from_qtensor(qt, dtype)?,
+                    params: embed_params,
+                }
+            } else if w.contains(&embed_scales_key) {
+                loaded_any_quantized = true;
+                let scales = w.require(&embed_scales_key)?;
+                let biases = w.require(&format!("{embed_base}.biases"))?;
+                let Some((_, group_size)) = infer_mlx_affine_geometry(
+                    source.dtype() == DType::U32,
+                    source.dims2()?,
+                    scales.dims2()?,
+                    biases.dims2()?,
+                    Some(cfg.hidden_size as usize),
+                    format
+                        .and_then(ProjectionFormat::ggml)
+                        .map(|q| (q.bits() as usize, q.group_size())),
+                ) else {
+                    return Err(Error::Config(format!(
+                        "cannot infer MLX affine geometry for embedding `{embed_key}`: \
+                         weight={:?}, scales={:?}, biases={:?}",
+                        source.shape(),
+                        scales.shape(),
+                        biases.shape()
+                    )));
+                };
+                TokenEmbedding::Quantized {
+                    inner: QEmbedding::from_packed_dtype_gs(
+                        source,
+                        scales,
+                        biases,
+                        &Device::Cpu,
+                        dtype,
+                        group_size,
+                    )?,
+                    params: embed_params,
+                }
+            } else {
+                TokenEmbedding::Dense(dense_tensor(w, embed_key, weight_dtype, embed_device)?)
+            }
+        } else {
+            TokenEmbedding::Dense(dense_tensor(w, embed_key, weight_dtype, embed_device)?)
+        };
+
+        let norm = if !options.load_final_norm
+            || (layout.final_norm_optional && !w.contains(&layout.final_norm_key))
+        {
             None
+        } else {
+            Some(norm_w_dev(&layout.final_norm_key, target_device)?)
         };
         let lm_head = if !options.load_lm_head {
             None
         } else {
             let (head_projection, head_device) = if cfg.tie_word_embeddings {
-                (
-                    match w.native_projection(
-                        &p("embed_tokens.weight"),
-                        dtype,
-                        embed_tokens.device(),
-                        None,
-                    )? {
+                let head_dev = embed_tokens.device(&device);
+                let proj_head =
+                    match w.native_projection(embed_key, weight_dtype, &head_dev, None)? {
                         Some(op) => op,
-                        None => Projection::load_eligible(embed_tokens.clone(), None, nvfp4)?,
-                    },
-                    embed_tokens.device().clone(),
-                )
-            } else {
-                let device = target_device.unwrap_or(w.tensor_device(&head_key)?);
-                let projection = match w.checkpoint_projection(&head_key, dtype, device, None)? {
-                    Some(p) => p,
-                    None => Projection::load_eligible(req(head_key)?, None, nvfp4)?,
+                        None => match &embed_tokens {
+                            TokenEmbedding::Dense(t) => {
+                                Projection::load_eligible(t.clone(), None, nvfp4)?
+                            }
+                            TokenEmbedding::Quantized { .. } => projection_from_weights(
+                                w,
+                                embed_key,
+                                false,
+                                weight_dtype,
+                                format,
+                                quant_mode,
+                                Some(cfg.hidden_size as usize),
+                                Some(&device),
+                            )?,
+                        },
+                    };
+                let dev = if matches!(embed_tokens, TokenEmbedding::Quantized { .. }) {
+                    device.clone()
+                } else {
+                    head_dev
                 };
-                (projection, device.clone())
+                (proj_head, dev)
+            } else {
+                let head_dev = target_device.unwrap_or(w.tensor_device(&head_key)?);
+                let head_base = head_key.strip_suffix(".weight").unwrap_or(&head_key);
+                let head_scales = format!("{head_base}.scales");
+                let head_is_quant = w.contains(&head_scales)
+                    || w.plain(&head_key).is_some_and(is_ggml_block_tensor);
+                let projection = if head_is_quant {
+                    loaded_any_quantized = true;
+                    projection_from_weights(
+                        w,
+                        &head_key,
+                        false,
+                        weight_dtype,
+                        format,
+                        quant_mode,
+                        Some(cfg.hidden_size as usize),
+                        Some(head_dev),
+                    )?
+                } else if let Some(p) =
+                    w.checkpoint_projection(&head_key, weight_dtype, head_dev, None)?
+                {
+                    p
+                } else {
+                    Projection::load_eligible(
+                        dense_tensor(w, &head_key, weight_dtype, Some(head_dev))?,
+                        None,
+                        nvfp4,
+                    )?
+                };
+                (projection, head_dev.clone())
             };
             Some(Box::new(LmHead {
                 device: head_device,
@@ -751,30 +1208,18 @@ impl CausalLm {
         let scale = cfg.attn_scale();
         let eps = cfg.rms_norm_eps as f64;
         let inter = cfg.intermediate_size as usize;
-        // Gemma 4's scale-free per-head value norm, applied to the **raw** value projection output
-        // on every layer (shared with K or not). Off for every other architecture.
         let v_norm = cfg.architecture.has_v_norm();
 
         let mut layers = Vec::with_capacity(num_layers_to_load);
         for i in 0..num_layers_to_load {
             let lp = |suffix: &str| join(&decoder_root, &format!("layers.{i}.{suffix}"));
 
-            // **Per layer**, not per model: Gemma 4's two layer types disagree on head dim, KV-head
-            // count, GQA group count, RoPE schedule, mask and whether K/V share a projection. Every
-            // uniform architecture resolves each layer to the same descriptor built from the scalar
-            // `head_dim` / `num_kv_heads` it always read, so its projections are unchanged.
             let la = cfg.layer_attention(i);
             let head_dim = la.head_dim as usize;
             let num_kv_heads = la.num_kv_heads as usize;
             let groups = la.groups(cfg.num_heads) as usize;
-            // Phi-3 fuses q‖k‖v into one `qkv_proj` and gate‖up into one `gate_up_proj`; the row
-            // spans the split slices below carve out (each `[out, hidden]`, so the split is along
-            // axis 0).
             let qd = num_heads * head_dim;
             let kvd = num_kv_heads * head_dim;
-            // Gemma 4's `num_kv_shared_layers` tail: these layers carry **no** `k_proj` / `v_proj` /
-            // `k_norm` at all and attend the keys/values published by `kv_donor` — the last earlier
-            // layer of their own type (never the other type's: the head dims do not even match).
             let kv_share = cfg.gemma4.as_deref().and_then(|g| {
                 g.kv_donor(i).map(|donor| KvShare {
                     donor_kind: g.layer_type(donor),
@@ -782,37 +1227,64 @@ impl CausalLm {
             });
             let stores_shared_kv = cfg.gemma4.as_deref().is_some_and(|g| g.stores_shared_kv(i));
 
-            // Attention: Multi-head Latent Attention (DeepSeek-V2) or grouped-query attention. MLA's
-            // low-rank q/kv projections are wholly distinct from GQA's q/k/v, so it is its own path.
+            // Attention: Multi-head Latent Attention (DeepSeek-V2), ChatGLM3 fused MQA, or GQA.
             let attn = if cfg.architecture.is_mla() {
                 Attention::Mla(MlaAttention::load(
                     w,
                     lp,
                     &cfg,
+                    weight_dtype,
                     dtype,
                     format,
-                    target_device,
+                    quant_mode,
+                    layer_target,
+                    upcast_projections,
                 )?)
+            } else if cfg.architecture.is_chatglm3() {
+                let qkv = QkvWeights::Fused(proj_b(
+                    lp("self_attention.query_key_value.weight"),
+                    Some(cfg.hidden_size as usize),
+                )?);
+                let o = proj_b(lp("self_attention.dense.weight"), Some(qd))?;
+                if matches!(&qkv, QkvWeights::Fused(Projection::Quantized(_))) {
+                    loaded_any_quantized = true;
+                }
+                Attention::Gqa(LlamaAttention {
+                    qkv,
+                    o,
+                    q_norm: None,
+                    k_norm: None,
+                    v_norm: false,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    scale,
+                    groups,
+                    eps,
+                    softcap: None,
+                    rope_interleaved: cfg.architecture.rope_interleaved(),
+                    sliding_window: None,
+                    bidirectional_sliding: false,
+                    kv_share: None,
+                    stores_shared_kv: false,
+                    layer_kind: cfg.layer_type(i),
+                    upcast: upcast_projections,
+                })
             } else {
+                // Use `norm_w` so Gemma-3 applies its `(1 + w)` offset on `q_norm` and `k_norm`
+                // while Qwen3 / Qwen3-VL / Gemma 4 stay verbatim (`norm_unit_offset == false`).
                 let q_norm = qk_norm
-                    .then(|| req(lp("self_attn.q_norm.weight")))
+                    .then(|| norm_w(lp("self_attn.q_norm.weight")))
                     .transpose()?;
-                // A KV-sharing layer normalizes nothing on the key path — it has no key to project.
                 let k_norm = (qk_norm && kv_share.is_none())
-                    .then(|| req(lp("self_attn.k_norm.weight")))
+                    .then(|| norm_w(lp("self_attn.k_norm.weight")))
                     .transpose()?;
-                // A packed `qkv_proj` (Phi-3, no bias) is split into q/k/v, else the separate
-                // `q_proj`/`k_proj`/`v_proj` are loaded directly (with q/k/v bias for Qwen2).
-                // Gemma 4's `attention_k_eq_v` layers have **no** `v_proj` in the checkpoint at all:
-                // the key projection feeds both, so it is loaded once and shared (see
-                // [`KvProjection`] — running one weight through two projections would give the same
-                // numbers at twice the matmul and twice the quantized footprint).
                 let qkv = {
                     let packed = lp("self_attn.qkv_proj.weight");
                     if let Some(fused) = w.checkpoint_projection(
                         &packed,
-                        dtype,
-                        target_device
+                        weight_dtype,
+                        layer_target
                             .or_else(|| w.encoded_device(&packed))
                             .unwrap_or(w.device()),
                         None,
@@ -827,49 +1299,76 @@ impl CausalLm {
                     } else if w.contains(&packed) {
                         debug_assert_priced(&packed, format);
                         let stem = packed.strip_suffix(".weight").unwrap_or(&packed);
-                        if w.contains(&format!("{stem}.scales")) {
-                            return Err(Error::Config(format!(
-                                "packed fused projection `{stem}` cannot be split safely; provide separate q_proj/k_proj/v_proj tensors"
-                            )));
-                        }
-                        let source = w.require(&packed)?;
-                        // Stored GGML blocks (a prepared tier, sc-19375) split by rows exactly
-                        // like the dense weight: each row is whole blocks, so every part is the
-                        // blocks its own quantization would have written.
-                        let stored = is_ggml_block_tensor(source);
-                        let target = load_target(w, source, target_device);
-                        let qkv = match stored {
-                            true => source.clone(),
-                            false => req(packed.clone())?, // [qd + 2*kvd, hidden]
-                        };
-                        let split = |start: usize, len: usize| -> Result<Projection> {
-                            let part = qkv.narrow(0, start, len)?;
-                            if stored {
-                                return Projection::load_stored_blocks(
-                                    stem, &part, None, format, target,
-                                );
+                        let has_scales = w.contains(&format!("{stem}.scales"));
+                        let has_bias = w.contains(&format!("{stem}.bias"));
+                        if has_scales || has_bias {
+                            if has_scales {
+                                loaded_any_quantized = true;
                             }
-                            Projection::load_eligible(part.contiguous()?, None, format)
-                        };
-                        QkvWeights::Separate(
-                            split(0, qd)?,
-                            Some(KvProjection::separate(
-                                split(qd, kvd)?,
-                                split(qd + kvd, kvd)?,
-                            )),
-                        )
+                            QkvWeights::Fused(proj_b(packed, Some(cfg.hidden_size as usize))?)
+                        } else {
+                            let source = w.require(&packed)?;
+                            let stored = is_ggml_block_tensor(source);
+                            if stored {
+                                loaded_any_quantized = true;
+                            }
+                            let target = load_target(w, source, layer_target);
+                            let qkv = match stored {
+                                true => source.clone(),
+                                false => req_layer_weight(packed.clone())?, // [qd + 2*kvd, hidden]
+                            };
+                            let split = |start: usize, len: usize| -> Result<Projection> {
+                                let part = qkv.narrow(0, start, len)?;
+                                if stored {
+                                    return Projection::load_stored_blocks_with_mode(
+                                        stem, &part, None, format, quant_mode, target,
+                                    );
+                                }
+                                if quant_mode == QuantizedMode::Dequant {
+                                    if let Some(ProjectionFormat::Ggml(q)) = format {
+                                        let deq =
+                                            ProjectionFormat::Ggml(q.with_dequantized_forward());
+                                        return Projection::load_eligible(
+                                            part.contiguous()?,
+                                            None,
+                                            Some(&deq),
+                                        );
+                                    }
+                                }
+                                Projection::load_eligible(part.contiguous()?, None, format)
+                            };
+                            QkvWeights::Separate(
+                                split(0, qd)?,
+                                Some(KvProjection::separate(
+                                    split(qd, kvd)?,
+                                    split(qd + kvd, kvd)?,
+                                )),
+                            )
+                        }
                     } else {
-                        let q = proj_b(lp("self_attn.q_proj.weight"))?;
+                        let q = proj_b(
+                            lp("self_attn.q_proj.weight"),
+                            Some(cfg.hidden_size as usize),
+                        )?;
+                        if matches!(q, Projection::Quantized(_)) {
+                            loaded_any_quantized = true;
+                        }
                         let kv = match kv_share.is_some() {
                             true => None,
                             false => {
-                                let k = proj_b(lp("self_attn.k_proj.weight"))?;
+                                let k = proj_b(
+                                    lp("self_attn.k_proj.weight"),
+                                    Some(cfg.hidden_size as usize),
+                                )?;
                                 Some(if la.k_eq_v {
                                     KvProjection::shared(k)
                                 } else {
                                     KvProjection::separate(
                                         k,
-                                        proj_b(lp("self_attn.v_proj.weight"))?,
+                                        proj_b(
+                                            lp("self_attn.v_proj.weight"),
+                                            Some(cfg.hidden_size as usize),
+                                        )?,
                                     )
                                 })
                             }
@@ -879,7 +1378,7 @@ impl CausalLm {
                 };
                 Attention::Gqa(LlamaAttention {
                     qkv,
-                    o: proj_b(lp("self_attn.o_proj.weight"))?,
+                    o: proj_b(lp("self_attn.o_proj.weight"), Some(qd))?,
                     q_norm,
                     k_norm,
                     v_norm,
@@ -899,25 +1398,22 @@ impl CausalLm {
                     kv_share,
                     stores_shared_kv,
                     layer_kind: cfg.layer_type(i),
+                    upcast: upcast_projections,
                 })
             };
 
-            // Feed-forward: a sparse Mixture-of-Experts bank or a dense MLP. DeepSeek keeps its leading
-            // `first_k_dense_replace` layers dense even though the model is MoE. Gemma uses GeGLU
-            // (gelu); everything else SwiGLU (silu).
+            // Feed-forward: sparse MoE, ChatGLM3 fused SwiGLU, or dense MLP.
             let moe_layer = cfg.moe.filter(|m| i >= m.first_k_dense_replace);
             let ffn = if let Some(moe) = moe_layer {
                 let mut experts = Vec::with_capacity(moe.num_experts);
                 for e in 0..moe.num_experts {
                     let ep = |s: &str| lp(&format!("mlp.experts.{e}.{s}"));
                     experts.push(SwiGlu {
-                        gate: proj(ep("gate_proj.weight"))?,
-                        up: proj(ep("up_proj.weight"))?,
-                        down: proj(ep("down_proj.weight"))?,
+                        gate: proj(ep("gate_proj.weight"), Some(cfg.hidden_size as usize))?,
+                        up: proj(ep("up_proj.weight"), Some(cfg.hidden_size as usize))?,
+                        down: proj(ep("down_proj.weight"), None)?,
                     });
                 }
-                // Shared expert key stem: DeepSeek packs `n_shared_experts` into `mlp.shared_experts`
-                // (plural, ungated); Qwen2-MoE has a single `mlp.shared_expert` gated by a sigmoid.
                 let shared_stem = if w.contains(&lp("mlp.shared_experts.gate_proj.weight")) {
                     "mlp.shared_experts"
                 } else {
@@ -929,9 +1425,15 @@ impl CausalLm {
                     dtype, // [num_experts, hidden]
                     experts,
                     SwiGlu {
-                        gate: proj(lp(&format!("{shared_stem}.gate_proj.weight")))?,
-                        up: proj(lp(&format!("{shared_stem}.up_proj.weight")))?,
-                        down: proj(lp(&format!("{shared_stem}.down_proj.weight")))?,
+                        gate: proj(
+                            lp(&format!("{shared_stem}.gate_proj.weight")),
+                            Some(cfg.hidden_size as usize),
+                        )?,
+                        up: proj(
+                            lp(&format!("{shared_stem}.up_proj.weight")),
+                            Some(cfg.hidden_size as usize),
+                        )?,
+                        down: proj(lp(&format!("{shared_stem}.down_proj.weight")), None)?,
                     },
                     if w.contains(&shared_gate_key) {
                         Some(w.linear(&shared_gate_key, dtype, None)?) // [1, hidden]
@@ -944,11 +1446,19 @@ impl CausalLm {
                         routed_scaling_factor: moe.routed_scaling_factor,
                     },
                 )?)
+            } else if cfg.architecture.is_chatglm3() {
+                let gate_up = GateUp::Fused(proj_b(
+                    lp("mlp.dense_h_to_4h.weight"),
+                    Some(cfg.hidden_size as usize),
+                )?);
+                let down = proj_b(lp("mlp.dense_4h_to_h.weight"), Some(inter))?;
+                Ffn::Dense(LlamaMlp {
+                    gate_up,
+                    down,
+                    gelu: false,
+                    upcast: upcast_projections,
+                })
             } else {
-                // Dense MLP; Phi-3 fuses gate‖up into one weight, split along axis 0.
-                // `use_double_wide_mlp` doubles this layer's inner width on Gemma 4's KV-sharing
-                // tail (the layers that saved a K/V projection spend it on a wider MLP instead);
-                // every other layer, and every other architecture, keeps `intermediate_size`.
                 let inter = match cfg.gemma4.as_deref() {
                     Some(g) => g.layer_intermediate_size(i, cfg.intermediate_size) as usize,
                     None => inter,
@@ -957,8 +1467,8 @@ impl CausalLm {
                     let packed = lp("mlp.gate_up_proj.weight");
                     if let Some(fused) = w.checkpoint_projection(
                         &packed,
-                        dtype,
-                        target_device
+                        weight_dtype,
+                        layer_target
                             .or_else(|| w.encoded_device(&packed))
                             .unwrap_or(w.device()),
                         None,
@@ -973,52 +1483,69 @@ impl CausalLm {
                     } else if w.contains(&packed) {
                         debug_assert_priced(&packed, format);
                         let stem = packed.strip_suffix(".weight").unwrap_or(&packed);
-                        if w.contains(&format!("{stem}.scales")) {
-                            return Err(Error::Config(format!(
-                                "packed fused projection `{stem}` cannot be split safely; provide separate gate_proj/up_proj tensors"
-                            )));
-                        }
-                        let source = w.require(&packed)?;
-                        // Stored GGML blocks split by rows, as for `qkv_proj` above.
-                        let stored = is_ggml_block_tensor(source);
-                        let target = load_target(w, source, target_device);
-                        let gu = match stored {
-                            true => source.clone(),
-                            false => req(packed.clone())?, // [2*inter, hidden]
-                        };
-                        let split = |start: usize| -> Result<Projection> {
-                            let part = gu.narrow(0, start, inter)?;
-                            if stored {
-                                return Projection::load_stored_blocks(
-                                    stem, &part, None, format, target,
-                                );
+                        let has_scales = w.contains(&format!("{stem}.scales"));
+                        let has_bias = w.contains(&format!("{stem}.bias"));
+                        if has_scales || has_bias {
+                            if has_scales {
+                                loaded_any_quantized = true;
                             }
-                            Projection::load_eligible(part.contiguous()?, None, format)
-                        };
-                        GateUp::Separate(split(0)?, split(inter)?)
+                            GateUp::Fused(proj_b(packed, Some(cfg.hidden_size as usize))?)
+                        } else {
+                            let source = w.require(&packed)?;
+                            let stored = is_ggml_block_tensor(source);
+                            if stored {
+                                loaded_any_quantized = true;
+                            }
+                            let target = load_target(w, source, layer_target);
+                            let gu = match stored {
+                                true => source.clone(),
+                                false => req_layer_weight(packed.clone())?, // [2*inter, hidden]
+                            };
+                            let split = |start: usize| -> Result<Projection> {
+                                let part = gu.narrow(0, start, inter)?;
+                                if stored {
+                                    return Projection::load_stored_blocks_with_mode(
+                                        stem, &part, None, format, quant_mode, target,
+                                    );
+                                }
+                                if quant_mode == QuantizedMode::Dequant {
+                                    if let Some(ProjectionFormat::Ggml(q)) = format {
+                                        let deq =
+                                            ProjectionFormat::Ggml(q.with_dequantized_forward());
+                                        return Projection::load_eligible(
+                                            part.contiguous()?,
+                                            None,
+                                            Some(&deq),
+                                        );
+                                    }
+                                }
+                                Projection::load_eligible(part.contiguous()?, None, format)
+                            };
+                            GateUp::Separate(split(0)?, split(inter)?)
+                        }
                     } else {
                         GateUp::Separate(
-                            proj(lp("mlp.gate_proj.weight"))?,
-                            proj(lp("mlp.up_proj.weight"))?,
+                            proj(lp("mlp.gate_proj.weight"), Some(cfg.hidden_size as usize))?,
+                            proj(lp("mlp.up_proj.weight"), Some(cfg.hidden_size as usize))?,
                         )
                     }
                 };
                 Ffn::Dense(LlamaMlp {
                     gate_up,
-                    down: proj(lp("mlp.down_proj.weight"))?,
+                    down: proj(lp("mlp.down_proj.weight"), Some(inter))?,
                     gelu: gemma,
+                    upcast: upcast_projections,
                 })
             };
 
-            // Gemma-2 / GLM-4 wrap the block in a 4-norm "sandwich" (pre+post for both attn and MLP);
-            // the Llama shape has only the two pre-norms. The norm key names differ per family.
+            // Gemma-2 / Gemma-3 / GLM-4 / Gemma 4 wrap the block in a 4-norm "sandwich";
+            // Llama / Qwen / ChatGLM3 have only the two pre-norms.
             let (post_attn_key, pre_ff_key, post_ff_key) = match cfg.architecture {
                 Architecture::Glm4 => (
                     "post_self_attn_layernorm",
                     "post_attention_layernorm",
                     "post_mlp_layernorm",
                 ),
-                // Gemma-2 (and the default fallback for the post-attention norm name).
                 _ => (
                     "post_attention_layernorm",
                     "pre_feedforward_layernorm",
@@ -1034,14 +1561,9 @@ impl CausalLm {
                 (None, None)
             };
 
-            // Gemma 4's `layer_scalar`: a learned per-layer scalar that multiplies the block's
-            // whole output — residual stream included — after both residual adds. Its initializer
-            // is ones, which is exactly why a port that never reads it looks correct against any
-            // fixture that left it at the initializer; the shared goldens set it to 0.9/1.1/... so
-            // skipping it cannot pass. Only Gemma 4 has it.
             let layer_scalar = cfg
                 .is_gemma4()
-                .then(|| req(lp("layer_scalar")))
+                .then(|| req_layer_compute(lp("layer_scalar")))
                 .transpose()?;
 
             layers.push(LlamaLayer {
@@ -1056,11 +1578,6 @@ impl CausalLm {
             });
         }
 
-        // One RoPE per layer *type*. A uniform model has a single type, so `rope` is exactly
-        // `cfg.build_rope()` as before and `rope_full` is `None`; Gemma 4 gets its `default`
-        // (sliding, θ=10 000, head_dim 256) and `proportional` (full, θ=1 000 000,
-        // partial_rotary_factor 0.25, head_dim 512) schedules, whose tables are not even the same
-        // width.
         let (rope, rope_full) = match cfg.gemma4.as_deref() {
             Some(g) => (
                 g.for_type(LayerAttentionType::Sliding).build_rope(),
@@ -1068,28 +1585,35 @@ impl CausalLm {
             ),
             None => (cfg.build_rope(), None),
         };
-        // The per-layer device is wherever that layer's weights landed — equal to `device` for a
-        // normal load, distinct blocks when the `Weights` were placed by a sharded loader.
-        let layer_devices: Vec<Device> =
-            layers.iter().map(|l| l.input_ln.device().clone()).collect();
+        let layer_devices: Vec<Device> = if host_streamed {
+            vec![device.clone(); layers.len()]
+        } else {
+            layers.iter().map(|l| l.input_ln.device().clone()).collect()
+        };
+        let stack = match host_stream_window {
+            Some(window) => Stack::HostStreamed { layers, window },
+            None => Stack::Resident(layers),
+        };
         let device_rope = DeviceRope::new(&rope, &device)?;
         let device_rope_full = rope_full
             .as_ref()
             .map(|r| DeviceRope::new(r, &device))
             .transpose()?;
-        let device_positions = crate::primitives::device_positions_default(&device);
+        let device_positions =
+            !host_streamed && crate::primitives::device_positions_default(&device);
         Ok(Self {
             embed_tokens,
-            layers,
+            stack,
             norm,
             lm_head,
             rope,
             rope_full,
             dtype,
+            upcast_projections,
             training_frequency_storage: None,
             device,
             layer_devices,
-            quantized: format.is_some(),
+            quantized: loaded_any_quantized,
             embed_scale: gemma.then(|| (cfg.hidden_size as f64).sqrt()),
             final_softcap: cfg.final_logit_softcap,
             kv_sharing: cfg
@@ -1152,12 +1676,13 @@ impl CausalLm {
     pub fn weight_census(&self) -> WeightCensus {
         let mut census = WeightCensus::default();
         let head_is_embedding = self.cfg.tie_word_embeddings
+            && matches!(self.embed_tokens, TokenEmbedding::Dense(_))
             && self
                 .lm_head
                 .as_ref()
                 .is_some_and(|head| matches!(head.projection, Projection::Dense(_)));
         if !head_is_embedding {
-            census.record_tensor(&self.embed_tokens);
+            self.embed_tokens.record_census(&mut census);
         }
         if let Some(lm_head) = &self.lm_head {
             census.projections.record(&lm_head.projection);
@@ -1165,7 +1690,7 @@ impl CausalLm {
         if let Some(norm) = &self.norm {
             census.record_tensor(norm);
         }
-        for layer in &self.layers {
+        for layer in self.stack.layers() {
             layer.record(&mut census);
         }
         census
@@ -1174,7 +1699,7 @@ impl CausalLm {
     /// Number of decoder layers actually loaded (`cfg.num_layers` for a full load, or `max_layers`
     /// for a partial encoder load).
     pub fn loaded_layers(&self) -> usize {
-        self.layers.len()
+        self.stack.len()
     }
 
     /// Whether the final RMSNorm (`model.norm`) was loaded.
@@ -1272,7 +1797,8 @@ impl CausalLm {
     /// over every MoE layer; sc-24440) — `0` for a dense model. Admission prices it per token row
     /// on top of the dense step working set.
     pub fn moe_step_bytes_per_token(&self) -> u64 {
-        self.layers
+        self.stack
+            .layers()
             .iter()
             .filter_map(|l| match &l.ffn {
                 Ffn::Moe(m) => Some(m.step_bytes_per_token()),
@@ -1332,6 +1858,9 @@ impl CausalLm {
     /// than [`candle_quant_kernels::DECODE_ATTN_MAX_HEAD_DIM`] and must compile on the device
     /// (`decode_attention_dtype`, `decode_attention_head_dim`, `decode_attention_unavailable`).
     pub fn device_positions_support(&self) -> std::result::Result<(), &'static str> {
+        if self.stack.is_host_streamed() {
+            return Err("host_streamed");
+        }
         if self.kv_sharing {
             return Err("kv_shared_layers");
         }
@@ -1421,7 +1950,9 @@ impl CausalLm {
     /// arithmetic, and one such layer makes the request's label [`AttnFormulation::Expanded`].
     pub fn effective_attn_formulation(&self, requested: AttnFormulation) -> AttnFormulation {
         match requested.selector() {
-            AttnFormulation::Gqa if self.layers.iter().all(|l| l.attn.gqa_expressible()) => {
+            AttnFormulation::Gqa
+                if self.stack.layers().iter().all(|l| l.attn.gqa_expressible()) =>
+            {
                 AttnFormulation::Gqa
             }
             _ => AttnFormulation::Expanded,
@@ -1601,7 +2132,9 @@ impl CausalLm {
     /// Embed token ids `[batch, seq]` (u32) → `[batch, seq, hidden]`. Gemma scales the embeddings by
     /// √hidden.
     pub fn embed(&self, input_ids: &Tensor) -> Result<Tensor> {
-        let e = __model_proof_output!(embed(&self.embed_tokens, input_ids))?;
+        let e = self
+            .embed_tokens
+            .forward(input_ids, self.dtype, &self.device)?;
         match self.embed_scale {
             Some(s) => Ok(e.affine(s, 0.0)?),
             None => Ok(e),
@@ -1710,7 +2243,7 @@ impl CausalLm {
         let norm = self.require_norm()?;
         let embeds = self.embed(input_ids)?;
         let tables = self.rope_tables(positions, b as i32, s as i32)?;
-        let mut out = Vec::with_capacity(self.layers.len() + 1);
+        let mut out = Vec::with_capacity(self.loaded_layers() + 1);
         self.run_decoder_stack_collecting(
             &embeds,
             cache,
@@ -1770,7 +2303,7 @@ impl CausalLm {
         let norm = self.require_norm()?;
         let s = input_embeds.dim(1)? as i32;
         let tables = self.rope_tables_seq(s, offset)?;
-        let mut out = Vec::with_capacity(self.layers.len() + 1);
+        let mut out = Vec::with_capacity(self.loaded_layers() + 1);
         self.run_decoder_stack_collecting(
             input_embeds,
             cache,
@@ -1977,18 +2510,26 @@ impl CausalLm {
                 _ => None,
             };
 
-            for (i, layer) in self.layers.iter().enumerate().take(deepest + 1) {
+            let run_one = |i: usize,
+                           layer: &LlamaLayer,
+                           h: &mut Tensor,
+                           cur: &mut Device,
+                           tables_d: &mut RopeTables,
+                           mask_d: &mut Option<Tensor>,
+                           shared_kv: &mut SharedKv,
+                           captured_blocks: &mut HashMap<usize, Tensor>|
+             -> Result<()> {
                 if let Some(flag) = cancel {
                     flag.check_or(|| Error::Canceled)?;
                 }
                 let dev = &self.layer_devices[i];
                 if !cur.same_device(dev) {
-                    h = h.to_device(dev)?;
-                    tables_d = tables.to_device(dev)?;
-                    if let Some(m) = &mask_d {
-                        mask_d = Some(m.to_device(dev)?);
+                    *h = h.to_device(dev)?;
+                    *tables_d = tables.to_device(dev)?;
+                    if let Some(m) = mask_d.as_ref() {
+                        *mask_d = Some(m.to_device(dev)?);
                     }
-                    cur = dev.clone();
+                    *cur = dev.clone();
                 }
                 let layer_mask = match mask {
                     AttnMask::Causal => AttnMask::Causal,
@@ -2004,20 +2545,71 @@ impl CausalLm {
                 let mut state = LayerState {
                     cache: None,
                     layer_idx: i,
-                    shared_kv: &mut shared_kv,
+                    shared_kv,
                     formulation: self.attn_formulation,
                     additive_gqa: false,
                     step: StepAttention::Reference,
                     narrowing,
                 };
-                h = layer.forward(&h, cos_d, sin_d, layer_mask, &mut state)?;
+                *h = layer.forward(h, cos_d, sin_d, layer_mask, &mut state)?;
                 if let Some(ds) = deepstack {
                     if let Some(feat) = ds.features.get(i) {
-                        h = add_visual_features(&h, ds.visual_pos_mask, feat)?;
+                        *h = add_visual_features(h, ds.visual_pos_mask, feat)?;
                     }
                 }
                 if plan.captures_block(i) {
                     captured_blocks.insert(i, h.clone());
+                }
+                Ok(())
+            };
+
+            match &self.stack {
+                Stack::Resident(layers) => {
+                    for (i, layer) in layers.iter().enumerate().take(deepest + 1) {
+                        run_one(
+                            i,
+                            layer,
+                            &mut h,
+                            &mut cur,
+                            &mut tables_d,
+                            &mut mask_d,
+                            &mut shared_kv,
+                            &mut captured_blocks,
+                        )?;
+                    }
+                }
+                Stack::HostStreamed { layers, window } => {
+                    let teardown = StreamTeardown::new(&self.device);
+                    let total = deepest + 1;
+                    let mut start = 0;
+                    while start < total {
+                        let end = (start + *window).min(total);
+                        let mut staged = Vec::with_capacity(end - start);
+                        for (layer, dev) in layers[start..end]
+                            .iter()
+                            .zip(&self.layer_devices[start..end])
+                        {
+                            if let Some(flag) = cancel {
+                                flag.check_or(|| Error::Canceled)?;
+                            }
+                            staged.push(layer.copy_to_device(dev)?);
+                        }
+                        for (offset, layer) in staged.iter().enumerate() {
+                            run_one(
+                                start + offset,
+                                layer,
+                                &mut h,
+                                &mut cur,
+                                &mut tables_d,
+                                &mut mask_d,
+                                &mut shared_kv,
+                                &mut captured_blocks,
+                            )?;
+                        }
+                        drop(staged);
+                        start = end;
+                    }
+                    teardown.finish()?;
                 }
             }
         }
@@ -2273,33 +2865,34 @@ impl CausalLm {
         let mut sin_d = sin.clone();
         // Qwen3-VL only (Gemma 4 is refused above), so no layer ever reads or writes this.
         let mut shared_kv = SharedKv::default();
-        deepstack_fused_decoder_layers(
-            &h0,
-            visual_pos_mask,
-            deepstack,
-            self.layers.len(),
-            |i, h| {
-                let dev = &self.layer_devices[i];
-                let h = if cur.same_device(dev) {
-                    h.clone()
-                } else {
-                    cos_d = cos.to_device(dev)?;
-                    sin_d = sin.to_device(dev)?;
-                    cur = dev.clone();
-                    h.to_device(dev)?
-                };
-                let mut state = LayerState {
-                    cache: Some(&mut *cache),
-                    layer_idx: i,
-                    shared_kv: &mut shared_kv,
-                    formulation,
-                    additive_gqa: false,
-                    step: StepAttention::Reference,
-                    narrowing: MaskNarrowing::Causal,
-                };
-                self.layers[i].forward(&h, &cos_d, &sin_d, AttnMask::Causal, &mut state)
-            },
-        )
+        let Stack::Resident(layers) = &self.stack else {
+            return Err(Error::Unsupported(
+                "mrope_deepstack_hidden requires resident layers; use encode_taps_from_embeds for \
+                 host-streamed encoders"
+                    .into(),
+            ));
+        };
+        deepstack_fused_decoder_layers(&h0, visual_pos_mask, deepstack, layers.len(), |i, h| {
+            let dev = &self.layer_devices[i];
+            let h = if cur.same_device(dev) {
+                h.clone()
+            } else {
+                cos_d = cos.to_device(dev)?;
+                sin_d = sin.to_device(dev)?;
+                cur = dev.clone();
+                h.to_device(dev)?
+            };
+            let mut state = LayerState {
+                cache: Some(&mut *cache),
+                layer_idx: i,
+                shared_kv: &mut shared_kv,
+                formulation,
+                additive_gqa: false,
+                step: StepAttention::Reference,
+                narrowing: MaskNarrowing::Causal,
+            };
+            layers[i].forward(&h, &cos_d, &sin_d, AttnMask::Causal, &mut state)
+        })
     }
 
     /// Batched forward over a **left-padded** `[batch, seq]` step with **per-sequence** RoPE positions
@@ -2419,8 +3012,15 @@ impl CausalLm {
         )?;
         let tables = self.rope_tables(positions, b as i32, s as i32)?;
         let (cos, sin) = tables.uniform();
+        let Stack::Resident(layers) = &self.stack else {
+            return Err(Error::Unsupported(
+                "decode_logits_per_seq requires resident layers; host-streamed models do not \
+                 support continuous-batching Throughput mode"
+                    .into(),
+            ));
+        };
         let mut h = self.embed(input_ids)?;
-        for (i, layer) in self.layers.iter().enumerate() {
+        for (i, layer) in layers.iter().enumerate() {
             h = layer.forward_per_seq(&h, cos, sin, caches, &plan, i)?;
         }
         let last_h = h.narrow(1, s - 1, 1)?.contiguous()?; // [b, 1, hidden]
@@ -2558,7 +3158,7 @@ impl CausalLm {
             }
             _ => None,
         };
-        for (i, layer) in self.layers.iter().enumerate() {
+        let mut run_one = |i: usize, layer: &LlamaLayer| -> Result<()> {
             let dev = &self.layer_devices[i];
             if !cur.same_device(dev) {
                 h = h.to_device(dev)?;
@@ -2576,12 +3176,8 @@ impl CausalLm {
                     additive: mask_d.as_ref().unwrap(),
                     window,
                 },
-                // Rebuilt per layer from `(q_len, k_len)` on whichever device the layer sits on,
-                // so there is nothing to carry across the device hop.
                 AttnMask::SlidingCausal { window } => AttnMask::SlidingCausal { window },
             };
-            // The layer's *type* picks its RoPE table: a uniform model has one, Gemma 4 has one per
-            // type. The window that narrows the mask lives on the attention itself.
             let (cos_d, sin_d) = tables_d.for_type(self.cfg.layer_type(i));
             let mut state = LayerState {
                 cache: Some(&mut *cache),
@@ -2595,6 +3191,35 @@ impl CausalLm {
             h = layer.forward(&h, cos_d, sin_d, layer_mask, &mut state)?;
             if let Some(sink) = collect.as_deref_mut() {
                 sink.push(h.clone());
+            }
+            Ok(())
+        };
+        match &self.stack {
+            Stack::Resident(layers) => {
+                for (i, layer) in layers.iter().enumerate() {
+                    run_one(i, layer)?;
+                }
+            }
+            Stack::HostStreamed { layers, window } => {
+                let teardown = StreamTeardown::new(&self.device);
+                let total = layers.len();
+                let mut start = 0;
+                while start < total {
+                    let end = (start + *window).min(total);
+                    let mut staged = Vec::with_capacity(end - start);
+                    for (layer, dev) in layers[start..end]
+                        .iter()
+                        .zip(&self.layer_devices[start..end])
+                    {
+                        staged.push(layer.copy_to_device(dev)?);
+                    }
+                    for (offset, layer) in staged.iter().enumerate() {
+                        run_one(start + offset, layer)?;
+                    }
+                    drop(staged);
+                    start = end;
+                }
+                teardown.finish()?;
             }
         }
         Ok(h)
@@ -2610,11 +3235,50 @@ impl CausalLm {
         // When sharded, the final norm sits on the last shard but the LM head may live elsewhere
         // (tied embeddings stay on the first shard); move the small hidden state to the head's device.
         let normed = normed.to_device(&lm_head.device)?;
-        let logits = lm_head.projection.forward(&normed)?;
+        let logits = if self.upcast_projections {
+            lm_head.projection.forward_upcast(&normed)?
+        } else {
+            lm_head.projection.forward(&normed)?
+        };
         // Gemma-2 soft-caps the final logits.
         match self.final_softcap {
             Some(c) => Ok(soft_cap(&logits, c)?),
             None => Ok(logits),
+        }
+    }
+}
+
+/// Ensures one teardown `device.synchronize()` executes at the end of a host-streamed forward
+/// (propagating errors on normal exit, and still synchronizing on early cancellation or error).
+struct StreamTeardown<'a> {
+    device: &'a Device,
+    done: bool,
+}
+
+impl<'a> StreamTeardown<'a> {
+    fn new(device: &'a Device) -> Self {
+        Self {
+            device,
+            done: false,
+        }
+    }
+
+    fn finish(mut self) -> Result<()> {
+        use candle_layers::gen_core::exec_policy::ExecPolicy as _;
+        self.done = true;
+        candle_layers::exec_policy::CandleExecPolicy::new(self.device.clone())
+            .synchronize()
+            .map_err(|e| Error::Msg(e.to_string()))?;
+        Ok(())
+    }
+}
+
+impl Drop for StreamTeardown<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            use candle_layers::gen_core::exec_policy::ExecPolicy as _;
+            let _ = candle_layers::exec_policy::CandleExecPolicy::new(self.device.clone())
+                .synchronize();
         }
     }
 }
@@ -2810,7 +3474,10 @@ impl StepModel for CausalLm {
     /// and a stack the device path does not serve says why
     /// ([`CausalLm::device_positions_support`]).
     fn graph_support(&self) -> std::result::Result<(), &'static str> {
-        if let Some(reason) = self.layers.iter().find_map(|l| match &l.ffn {
+        if self.stack.is_host_streamed() {
+            return Err("host_streamed");
+        }
+        if let Some(reason) = self.stack.layers().iter().find_map(|l| match &l.ffn {
             Ffn::Moe(m) => m.graph_refusal(),
             Ffn::Dense(_) => None,
         }) {
@@ -2919,7 +3586,8 @@ impl CausalLm {
         if self.kv_sharing {
             return Some("KV-sharing layers cannot verify a tree exactly");
         }
-        self.layers
+        self.stack
+            .layers()
             .iter()
             .any(|l| matches!(&l.attn, Attention::Gqa(a) if a.sliding_window.is_some()))
             .then_some("sliding-window attention layers cannot verify a tree exactly")
@@ -3148,6 +3816,106 @@ enum StepAttention<'a> {
 }
 
 impl LlamaLayer {
+    fn quantize_onto(&mut self, format: &ProjectionFormat, device: &Device) -> Result<()> {
+        let q_proj = |p: &Projection| -> Result<Projection> {
+            match p {
+                Projection::Dense(l) => {
+                    let w = l.weight().to_device(device)?;
+                    let b = l.bias().map(|b| b.to_device(device)).transpose()?;
+                    Projection::load_eligible(w, b, Some(format))
+                }
+                other => other.copy_to_device(device),
+            }
+        };
+        self.input_ln = self.input_ln.to_device(device)?;
+        self.post_ln = self.post_ln.to_device(device)?;
+        if let Some(t) = &mut self.pre_ff_ln {
+            *t = t.to_device(device)?;
+        }
+        if let Some(t) = &mut self.post_ff_ln {
+            *t = t.to_device(device)?;
+        }
+        if let Some(t) = &mut self.layer_scalar {
+            *t = t.to_device(device)?;
+        }
+        match &mut self.attn {
+            Attention::Gqa(a) => {
+                a.qkv = match &a.qkv {
+                    QkvWeights::Separate(q, kv) => {
+                        let new_q = q_proj(q)?;
+                        let new_kv = match kv {
+                            Some(kv) => {
+                                let k = q_proj(kv.key())?;
+                                Some(match kv.value() {
+                                    Some(v) => KvProjection::separate(k, q_proj(v)?),
+                                    None => KvProjection::shared(k),
+                                })
+                            }
+                            None => None,
+                        };
+                        QkvWeights::Separate(new_q, new_kv)
+                    }
+                    QkvWeights::Fused(qkv) => QkvWeights::Fused(q_proj(qkv)?),
+                };
+                a.o = q_proj(&a.o)?;
+                if let Some(t) = &mut a.q_norm {
+                    *t = t.to_device(device)?;
+                }
+                if let Some(t) = &mut a.k_norm {
+                    *t = t.to_device(device)?;
+                }
+            }
+            Attention::Mla(_) => {
+                return Err(Error::Unsupported(
+                    "quantize_onto is not supported for MLA layers".into(),
+                ));
+            }
+        }
+        match &mut self.ffn {
+            Ffn::Dense(m) => {
+                m.gate_up = match &m.gate_up {
+                    GateUp::Separate(g, u) => GateUp::Separate(q_proj(g)?, q_proj(u)?),
+                    GateUp::Fused(gu) => GateUp::Fused(q_proj(gu)?),
+                };
+                m.down = q_proj(&m.down)?;
+            }
+            Ffn::Moe(_) => {
+                return Err(Error::Unsupported(
+                    "quantize_onto is not supported for MoE layers".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy all tensors and quantized projections of this layer to `device` — used by
+    /// [`Stack::HostStreamed`] to stage a bounded window of CPU-resident layers onto the execution
+    /// device without repacking or dequantizing `QTensor` blocks.
+    fn copy_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            input_ln: self.input_ln.to_device(device)?,
+            post_ln: self.post_ln.to_device(device)?,
+            pre_ff_ln: self
+                .pre_ff_ln
+                .as_ref()
+                .map(|t| t.to_device(device))
+                .transpose()?,
+            post_ff_ln: self
+                .post_ff_ln
+                .as_ref()
+                .map(|t| t.to_device(device))
+                .transpose()?,
+            attn: self.attn.copy_to_device(device)?,
+            ffn: self.ffn.copy_to_device(device)?,
+            eps: self.eps,
+            layer_scalar: self
+                .layer_scalar
+                .as_ref()
+                .map(|t| t.to_device(device))
+                .transpose()?,
+        })
+    }
+
     /// Add this layer's projections and weight tensors to a load census.
     fn record(&self, census: &mut WeightCensus) {
         for t in [&self.input_ln, &self.post_ln]
@@ -3270,6 +4038,15 @@ enum Ffn {
 }
 
 impl Ffn {
+    fn copy_to_device(&self, device: &Device) -> Result<Self> {
+        match self {
+            Ffn::Dense(m) => Ok(Ffn::Dense(m.copy_to_device(device)?)),
+            Ffn::Moe(_) => Err(Error::Unsupported(
+                "host-streamed copy_to_device is not supported for MoE layers".into(),
+            )),
+        }
+    }
+
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         match self {
             Ffn::Dense(m) => m.forward(x),
@@ -3287,6 +4064,12 @@ enum Attention {
 }
 
 impl Attention {
+    fn copy_to_device(&self, device: &Device) -> Result<Self> {
+        match self {
+            Attention::Gqa(a) => Ok(Attention::Gqa(a.copy_to_device(device)?)),
+            Attention::Mla(a) => Ok(Attention::Mla(a.copy_to_device(device)?)),
+        }
+    }
     /// Whether this layer can attend through [`sdpa_gqa_causal`] (see
     /// [`CausalLm::effective_attn_formulation`]).
     fn gqa_expressible(&self) -> bool {
@@ -3350,6 +4133,21 @@ enum QkvWeights {
     Separate(Projection, Option<KvProjection>),
     Fused(Projection),
 }
+
+impl QkvWeights {
+    fn copy_to_device(&self, device: &Device) -> Result<Self> {
+        match self {
+            Self::Separate(q, kv) => Ok(Self::Separate(
+                q.copy_to_device(device)?,
+                kv.as_ref()
+                    .map(|kv| kv.copy_to_device(device))
+                    .transpose()?,
+            )),
+            Self::Fused(qkv) => Ok(Self::Fused(qkv.copy_to_device(device)?)),
+        }
+    }
+}
+
 struct LlamaAttention {
     qkv: QkvWeights,
     o: Projection,
@@ -3366,10 +4164,11 @@ struct LlamaAttention {
     eps: f64,
     /// Gemma-2 attention-score soft-cap; `None` ⇒ no cap.
     softcap: Option<f32>,
-    /// Whether RoPE uses the interleaved (GPT-J) pairing (GLM-4).
+    /// Whether RoPE uses the interleaved (GPT-J) pairing (GLM-4 / ChatGLM3).
     rope_interleaved: bool,
-    /// `Some(w)` ⇒ this layer attends only the `w` most recent keys (Gemma 4 `sliding_attention`,
-    /// or symmetric `|q - j| < w` when `bidirectional_sliding`); `None` ⇒ the full prefix.
+    /// `Some(w)` ⇒ this layer attends only the `w` most recent keys (Gemma 3 / Gemma 4
+    /// `sliding_attention`, or symmetric `|q - j| < w` when `bidirectional_sliding`); `None` ⇒ the
+    /// full prefix.
     sliding_window: Option<i32>,
     /// Gemma 4 `use_bidirectional_attention: "all"` — sliding windows are symmetric
     /// (`|q - j| < window`) rather than causal.
@@ -3382,31 +4181,78 @@ struct LlamaAttention {
     stores_shared_kv: bool,
     /// This layer's type — the [`SharedKv`] slot it publishes into.
     layer_kind: LayerAttentionType,
+    /// When `true`, upcast compact weights/dequantized blocks transiently to `x.dtype()` per matmul.
+    upcast: bool,
 }
 
 impl LlamaAttention {
+    fn copy_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            qkv: self.qkv.copy_to_device(device)?,
+            o: self.o.copy_to_device(device)?,
+            q_norm: self
+                .q_norm
+                .as_ref()
+                .map(|t| t.to_device(device))
+                .transpose()?,
+            k_norm: self
+                .k_norm
+                .as_ref()
+                .map(|t| t.to_device(device))
+                .transpose()?,
+            v_norm: self.v_norm,
+            num_heads: self.num_heads,
+            num_kv_heads: self.num_kv_heads,
+            head_dim: self.head_dim,
+            scale: self.scale,
+            groups: self.groups,
+            eps: self.eps,
+            softcap: self.softcap,
+            rope_interleaved: self.rope_interleaved,
+            sliding_window: self.sliding_window,
+            bidirectional_sliding: self.bidirectional_sliding,
+            kv_share: self.kv_share,
+            stores_shared_kv: self.stores_shared_kv,
+            layer_kind: self.layer_kind,
+            upcast: self.upcast,
+        })
+    }
+
+    fn proj_forward(&self, p: &Projection, x: &Tensor) -> Result<Tensor> {
+        if self.upcast {
+            p.forward_upcast(x)
+        } else {
+            p.forward(x)
+        }
+    }
+
+    fn kv_forward(&self, kv: &KvProjection, x: &Tensor) -> Result<(Tensor, Tensor)> {
+        if self.upcast {
+            kv.forward_upcast(x)
+        } else {
+            kv.forward(x)
+        }
+    }
+
     /// Project `x` `[b, s, hidden]` into attention-layout `(q, k, v)` — `q` `[b, heads, s, head_dim]`,
-    /// `k`/`v` `[b, kv_heads, s, head_dim]` — applying the qkv projections, optional Qwen3 per-head
-    /// q/k RMSNorm, RoPE, and the transpose into head-major layout. The shared front half of both the
-    /// masked (batched) and per-sequence attention paths; nothing here touches the cache or attends.
+    /// `k`/`v` `[b, kv_heads, s, head_dim]` — applying the qkv projections, optional Qwen3 / Gemma-3 /
+    /// Gemma-4 per-head q/k RMSNorm, RoPE, and the transpose into head-major layout. The shared front
+    /// half of both the masked (batched) and per-sequence attention paths; nothing here touches the
+    /// cache or attends.
     fn project(&self, x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
         let (b, s, _) = x.dims3()?;
         let (nh, nkv, hd) = (self.num_heads, self.num_kv_heads, self.head_dim);
 
-        // Project, then split into heads in [b, s, heads, head_dim] layout. On a shared-projection
-        // layer (`attention_k_eq_v`) the key matmul runs **once** and the value path takes its raw
-        // output — K and V still end up different tensors, because only K takes `k_norm` + RoPE and
-        // only V takes the scale-free `v_norm`.
         let (q, raw_k, raw_v) = match &self.qkv {
             QkvWeights::Separate(q, kv) => {
                 let kv = kv.as_ref().ok_or_else(|| {
                     Error::Msg("attention layer has no key/value projection to run".into())
                 })?;
-                let (k, v) = kv.forward(x)?;
-                (q.forward(x)?, k, v)
+                let (k, v) = self.kv_forward(kv, x)?;
+                (self.proj_forward(q, x)?, k, v)
             }
             QkvWeights::Fused(qkv) => {
-                let values = qkv.forward(x)?;
+                let values = self.proj_forward(qkv, x)?;
                 let (q, k) = (nh * hd, nkv * hd);
                 (
                     values.narrow(2, 0, q)?,
@@ -3419,17 +4265,12 @@ impl LlamaAttention {
         let mut k = raw_k.reshape((b, s, nkv, hd))?;
         let v = raw_v.reshape((b, s, nkv, hd))?;
 
-        // Gemma 4's `v_norm`: parameterless, and on the **raw** projection output — never on the
-        // k_norm'd or RoPE'd key, even when the projection is shared.
         let v = if self.v_norm {
             rms_norm_unscaled(&v, self.eps)?
         } else {
             v
         };
 
-        // Qwen3 / Gemma 4 per-head q/k RMSNorm over the head_dim axis, then RoPE on q,k (cos/sin
-        // broadcast over the head axis) — one fused launch per side on the fused path (sc-24137),
-        // bit-identical to the two ops — then -> [b, heads, s, head_dim].
         q = self.norm_rope(&q, self.q_norm.as_ref(), cos, sin)?;
         k = self.norm_rope(&k, self.k_norm.as_ref(), cos, sin)?;
         let q = q.transpose(1, 2)?.contiguous()?;
@@ -3447,8 +4288,8 @@ impl LlamaAttention {
                 "a shared-KV tail layer cannot use a fused QKV projection".into(),
             ));
         };
-        let q = q
-            .forward(x)?
+        let q = self
+            .proj_forward(q, x)?
             .reshape((b, s, self.num_heads, self.head_dim))?;
         Ok(self
             .norm_rope(&q, self.q_norm.as_ref(), cos, sin)?
@@ -3542,7 +4383,7 @@ impl LlamaAttention {
             attn.transpose(1, 2)?
                 .contiguous()?
                 .reshape((b, s, self.num_heads * self.head_dim))?;
-        self.o.forward(&out)
+        self.proj_forward(&self.o, &out)
     }
 
     fn forward(
@@ -3792,23 +4633,83 @@ struct MlaAttention {
     kv_lora_rank: usize,
     scale: f32,
     eps: f64,
+    upcast: bool,
 }
 
 impl MlaAttention {
+    fn copy_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            q_proj: self
+                .q_proj
+                .as_ref()
+                .map(|p| p.copy_to_device(device))
+                .transpose()?,
+            q_a_proj: self
+                .q_a_proj
+                .as_ref()
+                .map(|p| p.copy_to_device(device))
+                .transpose()?,
+            q_a_layernorm: self
+                .q_a_layernorm
+                .as_ref()
+                .map(|t| t.to_device(device))
+                .transpose()?,
+            q_b_proj: self
+                .q_b_proj
+                .as_ref()
+                .map(|p| p.copy_to_device(device))
+                .transpose()?,
+            kv_a_proj: self.kv_a_proj.copy_to_device(device)?,
+            kv_a_layernorm: self.kv_a_layernorm.to_device(device)?,
+            kv_b_proj: self.kv_b_proj.copy_to_device(device)?,
+            o_proj: self.o_proj.copy_to_device(device)?,
+            num_heads: self.num_heads,
+            qk_nope_head_dim: self.qk_nope_head_dim,
+            qk_rope_head_dim: self.qk_rope_head_dim,
+            v_head_dim: self.v_head_dim,
+            kv_lora_rank: self.kv_lora_rank,
+            scale: self.scale,
+            eps: self.eps,
+            upcast: self.upcast,
+        })
+    }
+
+    fn proj_forward(&self, p: &Projection, x: &Tensor) -> Result<Tensor> {
+        if self.upcast {
+            p.forward_upcast(x)
+        } else {
+            p.forward(x)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn load(
         w: &Weights,
         lp: impl Fn(&str) -> String,
         cfg: &ModelConfig,
-        dtype: DType,
+        weight_dtype: DType,
+        compute_dtype: DType,
         format: Option<&ProjectionFormat>,
+        quant_mode: QuantizedMode,
         target_device: Option<&Device>,
+        upcast: bool,
     ) -> Result<Self> {
         let mla = cfg.mla.ok_or_else(|| {
             Error::Config("DeepSeek-V2 config missing integer `kv_lora_rank`".into())
         })?;
-        let req = |key: String| -> Result<Tensor> { dense_tensor(w, &key, dtype, target_device) };
-        let proj = |key: String| -> Result<Projection> {
-            projection_from_weights(w, &key, false, dtype, format, target_device)
+        let req =
+            |key: String| -> Result<Tensor> { dense_tensor(w, &key, compute_dtype, target_device) };
+        let proj = |key: String, expected_in_dim: Option<usize>| -> Result<Projection> {
+            projection_from_weights(
+                w,
+                &key,
+                false,
+                weight_dtype,
+                format,
+                quant_mode,
+                expected_in_dim,
+                target_device,
+            )
         };
 
         // Query: a low-rank `q_a → norm → q_b` when the model has a query LoRA, else a full `q_proj`.
@@ -3816,12 +4717,26 @@ impl MlaAttention {
             if w.contains(&lp("self_attn.q_a_proj.weight")) {
                 (
                     None,
-                    Some(proj(lp("self_attn.q_a_proj.weight"))?),
+                    Some(proj(
+                        lp("self_attn.q_a_proj.weight"),
+                        Some(cfg.hidden_size as usize),
+                    )?),
                     Some(req(lp("self_attn.q_a_layernorm.weight"))?),
-                    Some(proj(lp("self_attn.q_b_proj.weight"))?),
+                    Some(proj(
+                        lp("self_attn.q_b_proj.weight"),
+                        mla.q_lora_rank.map(|r| r as usize),
+                    )?),
                 )
             } else {
-                (Some(proj(lp("self_attn.q_proj.weight"))?), None, None, None)
+                (
+                    Some(proj(
+                        lp("self_attn.q_proj.weight"),
+                        Some(cfg.hidden_size as usize),
+                    )?),
+                    None,
+                    None,
+                    None,
+                )
             };
 
         Ok(Self {
@@ -3829,10 +4744,19 @@ impl MlaAttention {
             q_a_proj,
             q_a_layernorm,
             q_b_proj,
-            kv_a_proj: proj(lp("self_attn.kv_a_proj_with_mqa.weight"))?,
+            kv_a_proj: proj(
+                lp("self_attn.kv_a_proj_with_mqa.weight"),
+                Some(cfg.hidden_size as usize),
+            )?,
             kv_a_layernorm: req(lp("self_attn.kv_a_layernorm.weight"))?,
-            kv_b_proj: proj(lp("self_attn.kv_b_proj.weight"))?,
-            o_proj: proj(lp("self_attn.o_proj.weight"))?,
+            kv_b_proj: proj(
+                lp("self_attn.kv_b_proj.weight"),
+                Some(mla.kv_lora_rank as usize),
+            )?,
+            o_proj: proj(
+                lp("self_attn.o_proj.weight"),
+                Some((cfg.num_heads * mla.v_head_dim) as usize),
+            )?,
             num_heads: cfg.num_heads as usize,
             qk_nope_head_dim: mla.qk_nope_head_dim as usize,
             qk_rope_head_dim: mla.qk_rope_head_dim as usize,
@@ -3840,6 +4764,7 @@ impl MlaAttention {
             kv_lora_rank: mla.kv_lora_rank as usize,
             scale: cfg.attn_scale(),
             eps: cfg.rms_norm_eps as f64,
+            upcast,
         })
     }
 
@@ -3863,11 +4788,11 @@ impl MlaAttention {
 
         // Query → [b, s, nh, qhd], split into content (nope) and rotary (rope) parts.
         let q = match (&self.q_proj, &self.q_a_proj) {
-            (Some(qp), _) => qp.forward(x)?,
+            (Some(qp), _) => self.proj_forward(qp, x)?,
             (None, Some(qa)) => {
-                let c = qa.forward(x)?;
+                let c = self.proj_forward(qa, x)?;
                 let c = rms_norm(&c, self.q_a_layernorm.as_ref().unwrap(), self.eps)?;
-                self.q_b_proj.as_ref().unwrap().forward(&c)?
+                self.proj_forward(self.q_b_proj.as_ref().unwrap(), &c)?
             }
             _ => unreachable!("MLA query has either q_proj or q_a/q_b"),
         };
@@ -3876,7 +4801,7 @@ impl MlaAttention {
         let q_pe = q.narrow(3, nope, rope)?.contiguous()?;
 
         // Shared KV latent + the single MQA rotary key.
-        let kv = self.kv_a_proj.forward(x)?; // [b, s, kv_lora_rank + rope]
+        let kv = self.proj_forward(&self.kv_a_proj, x)?; // [b, s, kv_lora_rank + rope]
         let compressed = kv.narrow(2, 0, self.kv_lora_rank)?.contiguous()?;
         let k_pe = kv
             .narrow(2, self.kv_lora_rank, rope)?
@@ -3884,10 +4809,9 @@ impl MlaAttention {
             .contiguous()?; // shared across heads
         let compressed = rms_norm(&compressed, &self.kv_a_layernorm, self.eps)?;
         // Up-project to per-head content keys and values: [b, s, nh, nope + vhd].
-        let kv = self
-            .kv_b_proj
-            .forward(&compressed)?
-            .reshape((b, s, nh, nope + vhd))?;
+        let kv =
+            self.proj_forward(&self.kv_b_proj, &compressed)?
+                .reshape((b, s, nh, nope + vhd))?;
         let k_nope = kv.narrow(3, 0, nope)?.contiguous()?;
         let value = kv.narrow(3, nope, vhd)?.contiguous()?;
 
@@ -3949,7 +4873,7 @@ impl MlaAttention {
             .transpose(1, 2)?
             .contiguous()?
             .reshape((b, s, nh * vhd))?;
-        self.o_proj.forward(&out)
+        self.proj_forward(&self.o_proj, &out)
     }
 }
 
@@ -3958,13 +4882,44 @@ enum GateUp {
     Separate(Projection, Projection),
     Fused(Projection),
 }
+
+impl GateUp {
+    fn copy_to_device(&self, device: &Device) -> Result<Self> {
+        match self {
+            Self::Separate(gate, up) => Ok(Self::Separate(
+                gate.copy_to_device(device)?,
+                up.copy_to_device(device)?,
+            )),
+            Self::Fused(gu) => Ok(Self::Fused(gu.copy_to_device(device)?)),
+        }
+    }
+}
+
 struct LlamaMlp {
     gate_up: GateUp,
     down: Projection,
     gelu: bool,
+    upcast: bool,
 }
 
 impl LlamaMlp {
+    fn copy_to_device(&self, device: &Device) -> Result<Self> {
+        Ok(Self {
+            gate_up: self.gate_up.copy_to_device(device)?,
+            down: self.down.copy_to_device(device)?,
+            gelu: self.gelu,
+            upcast: self.upcast,
+        })
+    }
+
+    fn proj_forward(&self, p: &Projection, x: &Tensor) -> Result<Tensor> {
+        if self.upcast {
+            p.forward_upcast(x)
+        } else {
+            p.forward(x)
+        }
+    }
+
     fn record(&self, census: &mut WeightCensus) {
         match &self.gate_up {
             GateUp::Separate(gate, up) => {
@@ -3978,9 +4933,9 @@ impl LlamaMlp {
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let (g, up) = match &self.gate_up {
-            GateUp::Separate(gate, up) => (gate.forward(x)?, up.forward(x)?),
+            GateUp::Separate(gate, up) => (self.proj_forward(gate, x)?, self.proj_forward(up, x)?),
             GateUp::Fused(gu) => {
-                let values = gu.forward(x)?;
+                let values = self.proj_forward(gu, x)?;
                 let k = gu.dims().0 / 2;
                 (
                     values.narrow(candle_core::D::Minus1, 0, k)?,
@@ -3995,7 +4950,7 @@ impl LlamaMlp {
         } else {
             swiglu(&g, &up)?
         };
-        self.down.forward(&gated)
+        self.proj_forward(&self.down, &gated)
     }
 }
 
@@ -4489,7 +5444,7 @@ pub(crate) mod tests {
         };
         let parts = |m: &CausalLm| -> Vec<Tensor> {
             let mut out = Vec::new();
-            for layer in &m.layers {
+            for layer in m.stack.layers() {
                 let Attention::Gqa(a) = &layer.attn else {
                     panic!("GQA")
                 };
@@ -5092,5 +6047,125 @@ pub(crate) mod tests {
         assert!(
             validate_tap_mask(&cfg, TapMaskMode::Explicit, AttnMask::Additive(&dummy_mask)).is_ok()
         );
+    }
+
+    #[test]
+    fn quantizes_layer_tensor_covers_chatglm3_projections() {
+        for key in [
+            "self_attention.query_key_value.weight",
+            "self_attention.dense.weight",
+            "mlp.dense_h_to_4h.weight",
+            "mlp.dense_4h_to_h.weight",
+        ] {
+            assert!(quantizes_layer_tensor(key), "{key} should quantize");
+        }
+        assert!(!quantizes_layer_tensor("input_layernorm.weight"));
+        assert!(!quantizes_layer_tensor("post_attention_layernorm.weight"));
+    }
+
+    #[test]
+    fn resolve_candle_dtypes_preserves_compact_weights_for_f32_compute() {
+        assert_eq!(
+            resolve_candle_dtypes(DType::BF16, ComputePrecision::Default),
+            (DType::BF16, DType::BF16)
+        );
+        assert_eq!(
+            resolve_candle_dtypes(DType::BF16, ComputePrecision::F32),
+            (DType::BF16, DType::F32)
+        );
+        assert_eq!(
+            resolve_candle_dtypes(DType::F32, ComputePrecision::F32),
+            (DType::F32, DType::F32)
+        );
+        assert_eq!(
+            resolve_candle_dtypes(DType::F32, ComputePrecision::BF16),
+            (DType::BF16, DType::BF16)
+        );
+        assert_eq!(
+            resolve_candle_dtypes(DType::BF16, ComputePrecision::F16),
+            (DType::F16, DType::F16)
+        );
+    }
+
+    #[test]
+    fn checkpoint_layout_and_decoder_root_cover_gemma3_qwen25vl_and_chatglm3() {
+        let gemma3_cfg = ModelConfig::from_json(&serde_json::json!({
+            "model_type": "gemma3",
+            "text_config": {
+                "model_type": "gemma3_text",
+                "hidden_size": 3840,
+                "intermediate_size": 15360,
+                "num_hidden_layers": 48,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 8,
+                "head_dim": 256,
+                "vocab_size": 262208
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            decoder_root(&gemma3_cfg, "", |k| {
+                k == "language_model.model.embed_tokens.weight"
+            }),
+            "language_model.model"
+        );
+        assert_eq!(
+            decoder_root(&gemma3_cfg, "", |k| {
+                k == "model.language_model.embed_tokens.weight"
+            }),
+            "model.language_model"
+        );
+        assert_eq!(
+            decoder_root(&gemma3_cfg, "", |k| k == "model.embed_tokens.weight"),
+            "model"
+        );
+
+        let qwen25_cfg = ModelConfig::from_json(&serde_json::json!({
+            "model_type": "qwen2_5_vl",
+            "hidden_size": 3584,
+            "intermediate_size": 18944,
+            "num_hidden_layers": 28,
+            "num_attention_heads": 28,
+            "num_key_value_heads": 4,
+            "vocab_size": 152064
+        }))
+        .unwrap();
+        assert_eq!(
+            decoder_root(&qwen25_cfg, "", |k| k == "model.embed_tokens.weight"),
+            "model"
+        );
+        assert_eq!(
+            decoder_root(&qwen25_cfg, "", |k| {
+                k == "model.language_model.embed_tokens.weight"
+            }),
+            "model.language_model"
+        );
+
+        let glm3_cfg = ModelConfig::from_json(&serde_json::json!({
+            "model_type": "chatglm",
+            "architectures": ["ChatGLMModel"],
+            "hidden_size": 4096,
+            "ffn_hidden_size": 13696,
+            "num_layers": 28,
+            "num_attention_heads": 32,
+            "multi_query_group_num": 2,
+            "padded_vocab_size": 65024
+        }))
+        .unwrap();
+        assert_eq!(
+            decoder_root(&glm3_cfg, "", |k| {
+                k == "transformer.embedding.word_embeddings.weight"
+            }),
+            "transformer.encoder"
+        );
+        assert_eq!(
+            decoder_root(&glm3_cfg, "", |k| k == "embedding.word_embeddings.weight"),
+            "encoder"
+        );
+        assert!(loads_quantized(
+            &glm3_cfg,
+            "transformer.encoder",
+            "transformer.encoder.layers.0.self_attention.query_key_value.weight"
+        ));
     }
 }

@@ -63,7 +63,8 @@
 //! construction, which is the point — so the claim "the streamed loader ran" has to be observed on
 //! the loader.
 
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -72,10 +73,113 @@ use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
 use mlx_rs::Array;
 
 use crate::config::ModelConfig;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::models::llama::{LayerPlan, MaskNarrowing, RopeTables, SharedKv};
 use crate::primitives::projection::QuantSpec;
 use crate::primitives::{AttnMask, KvCache, Weights};
+
+/// Where a sequential decoder stack re-reads layers from: a single `.safetensors` file or a
+/// sharded snapshot directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WeightsSource {
+    /// A single `.safetensors` file (`Weights::from_file`).
+    File(PathBuf),
+    /// A directory containing one or more `*.safetensors` shards (honoring
+    /// `model.safetensors.index.json` when present to avoid opening shards past `max_layers`).
+    Dir(PathBuf),
+}
+
+/// Extract the 0-based decoder layer index from a checkpoint tensor key such as
+/// `model.layers.12.self_attn.q_proj.weight`, `model.language_model.layers.3.mlp.down_proj.weight`,
+/// or `transformer.encoder.layers.0.self_attention.dense.weight`. Returns `None` for non-layer keys
+/// (`embed_tokens`, `norm`, `lm_head`, vision towers, etc.).
+pub(crate) fn layer_index_of(key: &str) -> Option<usize> {
+    let rest = key
+        .split_once(".layers.")
+        .map(|(_, r)| r)
+        .or_else(|| key.strip_prefix("layers."))?;
+    let idx = rest.split('.').next()?;
+    idx.parse::<usize>().ok()
+}
+
+impl WeightsSource {
+    /// Classify `path` as [`Self::Dir`] when it is a directory, else [`Self::File`].
+    pub fn from_path(path: impl AsRef<Path>) -> Self {
+        let path = path.as_ref().to_path_buf();
+        if path.is_dir() {
+            Self::Dir(path)
+        } else {
+            Self::File(path)
+        }
+    }
+
+    /// Open the full source as a lazy [`Weights`] view.
+    pub fn open(&self) -> Result<Weights> {
+        match self {
+            Self::File(p) => Weights::from_file(p),
+            Self::Dir(d) => Weights::from_dir(d),
+        }
+    }
+
+    /// Open only the shards/keys required for non-layer tensors (embeddings, final norm, LM head).
+    /// When `self` is a sharded directory carrying `model.safetensors.index.json`, shards that hold
+    /// only decoder layers are never opened.
+    pub(crate) fn open_non_layer(&self) -> Result<Weights> {
+        match self {
+            Self::File(p) => Weights::from_file(p),
+            Self::Dir(dir) => Self::open_dir_filtered(dir, |k| layer_index_of(k).is_none()),
+        }
+    }
+
+    /// Open only the shards/keys needed to execute decoder layers `0..max_layers`.
+    /// When `max_layers == 0`, returns an empty [`Weights`] map without touching disk.
+    pub(crate) fn open_for_layers(&self, max_layers: usize) -> Result<Weights> {
+        if max_layers == 0 {
+            return Ok(Weights::default());
+        }
+        match self {
+            Self::File(p) => Weights::from_file(p),
+            Self::Dir(dir) => Self::open_dir_filtered(dir, |k| {
+                layer_index_of(k).is_some_and(|idx| idx < max_layers)
+            }),
+        }
+    }
+
+    fn open_dir_filtered(dir: &Path, selected: impl Fn(&str) -> bool) -> Result<Weights> {
+        let index_path = dir.join("model.safetensors.index.json");
+        if index_path.is_file() {
+            let text = std::fs::read_to_string(&index_path)?;
+            let parsed: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| Error::Config(format!("parse {}: {e}", index_path.display())))?;
+            if let Some(weight_map) = parsed.get("weight_map").and_then(|v| v.as_object()) {
+                let mut shards = BTreeSet::new();
+                for (key, shard_val) in weight_map {
+                    if selected(key) {
+                        if let Some(file) = shard_val.as_str() {
+                            shards.insert(dir.join(file));
+                        }
+                    }
+                }
+                if !shards.is_empty() {
+                    let shard_vec: Vec<PathBuf> = shards.into_iter().collect();
+                    return Weights::from_selected_shards(&shard_vec, selected);
+                }
+            }
+        }
+        let mut shards: Vec<PathBuf> = std::fs::read_dir(dir)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
+            .collect();
+        if shards.is_empty() {
+            return Err(Error::Msg(format!(
+                "no .safetensors files in {}",
+                dir.display()
+            )));
+        }
+        shards.sort();
+        Weights::from_selected_shards(&shards, selected)
+    }
+}
 
 /// Where a decoder's layers live for the lifetime of the model.
 ///
@@ -156,16 +260,19 @@ impl StreamObservation {
     }
 }
 
-/// A decoder layer stack materialized one layer at a time from a re-openable source.
+/// A decoder layer stack materialized in bounded windows from a re-openable source (single
+/// `.safetensors` file or sharded directory).
 pub(crate) struct SequentialStack {
-    /// The single `.safetensors` file the layers are re-read from. Must stay readable for the
-    /// model's lifetime — the stream reopens it on every forward.
-    source: PathBuf,
+    /// The single file or sharded directory layers are re-read from. Must stay readable for the
+    /// model's lifetime — the stream reopens only the shards needed per pass.
+    source: WeightsSource,
     plan: LayerPlan,
     /// Replayed per materialized layer so a streamed layer is byte-identical to its resident twin.
     quant: Option<QuantSpec>,
     /// Maximum number of layers available to stream (respects `EncoderLoadOptions::max_layers`).
     max_layers: usize,
+    /// Number of layers executed per evaluation / cache-clear window (`>= 1`).
+    window_size: AtomicUsize,
     observation: Arc<StreamObservation>,
 }
 
@@ -174,6 +281,7 @@ impl std::fmt::Debug for SequentialStack {
         f.debug_struct("SequentialStack")
             .field("source", &self.source)
             .field("max_layers", &self.max_layers)
+            .field("window_size", &self.window_size())
             .field(
                 "layers_materialized",
                 &self.observation.layers_materialized(),
@@ -184,16 +292,18 @@ impl std::fmt::Debug for SequentialStack {
 
 impl SequentialStack {
     pub(crate) fn new(
-        source: PathBuf,
+        source: WeightsSource,
         plan: LayerPlan,
         quant: Option<QuantSpec>,
         max_layers: usize,
+        window_size: usize,
     ) -> Self {
         Self {
             source,
             plan,
             quant,
             max_layers,
+            window_size: AtomicUsize::new(window_size.max(1)),
             observation: Arc::new(StreamObservation::default()),
         }
     }
@@ -202,35 +312,35 @@ impl SequentialStack {
         self.max_layers
     }
 
+    pub(crate) fn window_size(&self) -> usize {
+        self.window_size.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_window_size(&self, window_size: usize) {
+        self.window_size
+            .store(window_size.max(1), Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_quant(&mut self, quant: Option<QuantSpec>) {
+        self.quant = quant;
+    }
+
     pub(crate) fn observation(&self) -> &Arc<StreamObservation> {
         &self.observation
     }
 
-    /// Open a fresh lazy view of the source. Called once per stack pass.
-    pub(crate) fn open(&self) -> Result<Weights> {
-        Weights::from_file(&self.source)
+    /// Open a fresh lazy view of the source covering only layers `0..layers_executed` (capped at
+    /// `max_layers`). Called once per stack pass.
+    pub(crate) fn open_for(&self, layers_executed: usize) -> Result<Weights> {
+        let limit = layers_executed.min(self.max_layers);
+        self.source.open_for_layers(limit)
     }
 
-    /// Materialize layer `i` out of `view`, run it over `h`, force the result, then release the
-    /// layer and drain the view of exactly the tensors it read.
-    ///
-    /// The ordering is the contract, and every step of it is load-bearing:
-    ///
-    /// 1. build the layer (lazy graph nodes over `view`'s tensors);
-    /// 2. forward (more lazy graph);
-    /// 3. `eval` the carry — this is what actually reads the layer's bytes and, crucially, what
-    ///    leaves `out` independent of the layer. Skip it and the drop below frees nothing, because
-    ///    the unevaluated result still references the weights (hazard 1);
-    /// 4. drop the layer;
-    /// 5. `remove_accessed` — the view is still holding its own refcount on every tensor the layer
-    ///    read, so without this the drop in (4) frees nothing either (hazard 2).
-    ///
-    /// Evaluating the carry also covers the K/V this layer pushed into `cache` and any shared K/V
-    /// it stored: both are ancestors of `out` in the same graph, so one `eval` materializes them
-    /// all. That matters — a cache entry left lazy would pin this layer's projections for the rest
-    /// of the pass.
+    /// Materialize layer `i` out of `view`, run it over `h`, drop the layer, and drain the view of
+    /// the tensors it read. When `flush_window` is `true` (at the end of each `window_size`-layer
+    /// window), forces the carry via `MlxExecPolicy::materialize` and clears MLX's allocator cache.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn run_layer(
+    pub(crate) fn run_layer_in_window(
         &self,
         view: &mut Weights,
         cfg: &ModelConfig,
@@ -241,6 +351,7 @@ impl SequentialStack {
         narrowing: MaskNarrowing,
         cache: Option<&mut dyn KvCache>,
         shared: &mut SharedKv,
+        flush_window: bool,
     ) -> Result<Array> {
         let out = {
             let layer = self.plan.load(view, cfg, self.quant, i)?;
@@ -250,12 +361,70 @@ impl SequentialStack {
             view.verify_accessed_gpu_view()?;
             self.observation.record_layer();
             let out = layer.forward(h, ropes, mask, narrowing, cache, i, shared)?;
-            MlxExecPolicy::new().materialize(&out)?;
+            if flush_window {
+                MlxExecPolicy::new().materialize(&out)?;
+            }
             out
-            // `layer` drops here, after its output is materialized.
+            // `layer` drops here.
         };
         view.remove_accessed();
         self.observation.record_drain();
+        if flush_window {
+            mlx_rs::memory::clear_cache();
+        }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_index_of_extracts_standard_vlm_and_chatglm_layer_keys() {
+        assert_eq!(
+            layer_index_of("model.layers.0.self_attn.q_proj.weight"),
+            Some(0)
+        );
+        assert_eq!(
+            layer_index_of("model.language_model.layers.49.mlp.down_proj.scales"),
+            Some(49)
+        );
+        assert_eq!(
+            layer_index_of("language_model.model.layers.47.input_layernorm.weight"),
+            Some(47)
+        );
+        assert_eq!(
+            layer_index_of("transformer.encoder.layers.27.self_attention.query_key_value.bias"),
+            Some(27)
+        );
+        assert_eq!(
+            layer_index_of("encoder.layers.5.mlp.dense_h_to_4h.weight"),
+            Some(5)
+        );
+        assert_eq!(layer_index_of("model.embed_tokens.weight"), None);
+        assert_eq!(layer_index_of("model.norm.weight"), None);
+        assert_eq!(layer_index_of("lm_head.weight"), None);
+        assert_eq!(layer_index_of("embedding.word_embeddings.weight"), None);
+        assert_eq!(layer_index_of("encoder.final_layernorm.weight"), None);
+    }
+
+    #[test]
+    fn weights_source_classifies_file_and_dir_and_empty_layers_is_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            WeightsSource::from_path(dir.path()),
+            WeightsSource::Dir(dir.path().to_path_buf())
+        );
+        let file = dir.path().join("model.safetensors");
+        assert_eq!(
+            WeightsSource::from_path(&file),
+            WeightsSource::File(file.clone())
+        );
+        // Zero executed layers opens no shards even on an empty directory.
+        let w = WeightsSource::Dir(dir.path().to_path_buf())
+            .open_for_layers(0)
+            .unwrap();
+        assert!(w.is_empty());
     }
 }
