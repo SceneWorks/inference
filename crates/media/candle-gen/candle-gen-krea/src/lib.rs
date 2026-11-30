@@ -8685,6 +8685,26 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
         println!("\nMODEL_INFERENCE_BODY_COMPLETED tests::krea_probed_generate_for_offload_ab");
     }
 
+    #[cfg(all(feature = "cuda", feature = "model-inference-proof"))]
+    #[test]
+    #[ignore = "requires the pinned Krea Turbo Q4 snapshot and the dedicated CUDA lane"]
+    fn krea_nag_q4_bounded_cuda() {
+        let root =
+            std::env::var_os("KREA_TURBO_DIR").expect("select pinned Krea Turbo Q4 snapshot");
+        let output = std::path::PathBuf::from(
+            std::env::var_os("MODEL_PROOF_OUTPUT_DIR").expect("select proof artifact directory"),
+        );
+        let spec = LoadSpec::new(WeightsSource::Dir(root.into()));
+        let generator = load(&spec).expect("load Krea Turbo Q4");
+        candle_gen::testkit::run_bounded_nag_proof(
+            generator.as_ref(),
+            "krea",
+            pipeline::CONSTRAINED_ATTN_SCORES_BUDGET as u64,
+            &output,
+        );
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED tests::krea_nag_q4_bounded_cuda");
+    }
+
     /// Test helper: attach a ConvRot DiT single-file selector on `text_encoder` (sc-9300).
     trait WithConvRot {
         fn with_convrot_text_encoder(self) -> Self;

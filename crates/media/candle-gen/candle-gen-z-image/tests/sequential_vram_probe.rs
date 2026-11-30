@@ -329,3 +329,26 @@ fn measure_z_image_tier() {
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED sequential_vram_probe::measure_z_image_tier");
 }
+
+#[cfg(feature = "model-inference-proof")]
+#[test]
+#[ignore = "requires the pinned Z-Image Turbo Q4 snapshot and the dedicated CUDA lane"]
+fn z_image_nag_q4_bounded_cuda() {
+    let root =
+        std::env::var_os("Z_IMAGE_TIER_DIR").expect("select pinned Z-Image Turbo Q4 snapshot");
+    let output = PathBuf::from(
+        std::env::var_os("MODEL_PROOF_OUTPUT_DIR").expect("select proof artifact directory"),
+    );
+    let spec = LoadSpec::new(WeightsSource::Dir(root.into()));
+    let generator = candle_gen_z_image::provider_registry()
+        .expect("registry")
+        .load("z_image_turbo", &spec)
+        .expect("load Z-Image Turbo Q4");
+    candle_gen::testkit::run_bounded_nag_proof(
+        generator.as_ref(),
+        "z-image",
+        candle_gen::attention::CONSTRAINED_ATTN_SCORES_BUDGET,
+        &output,
+    );
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED sequential_vram_probe::z_image_nag_q4_bounded_cuda");
+}

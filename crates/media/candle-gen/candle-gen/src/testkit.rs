@@ -47,12 +47,41 @@ pub fn generate_with_nag_probe(
     family: &str,
     bounded_budget: u64,
 ) -> gen_core::Result<gen_core::GenerationOutput> {
-    let Some(config) = req.features.nag.as_ref() else {
+    if req.features.nag.is_none() {
         return generator.generate(req, progress);
-    };
+    }
+    generate_nag_probe_report(generator, req, progress, family, bounded_budget)?
+        .output
+        .ok_or_else(|| gen_core::Error::Msg("missing generated image".into()))
+}
+
+fn generate_nag_probe_report(
+    generator: &dyn gen_core::Generator,
+    req: &gen_core::GenerationRequest,
+    progress: &mut dyn FnMut(gen_core::Progress),
+    family: &str,
+    bounded_budget: u64,
+) -> gen_core::Result<gen_core::GenerationReport> {
     let attempt = crate::execution::Attempt::begin();
     let completed = generator.generate_with_report(req, progress)?;
     let operations = attempt.finish_probe_policies();
+    let target_rows = format!("{family}/nag/shared_image_target_rows");
+    let Some(config) = req
+        .features
+        .nag
+        .as_ref()
+        .filter(|config| config.is_active())
+    else {
+        assert!(
+            completed.nag.is_none(),
+            "inactive NAG emitted an execution receipt"
+        );
+        assert!(
+            !operations.contains_key(&target_rows),
+            "inactive NAG ran the attention branch"
+        );
+        return Ok(completed);
+    };
     let receipt = completed
         .nag
         .as_ref()
@@ -62,7 +91,7 @@ pub fn generate_with_nag_probe(
     if req.conditioning.is_empty() {
         assert_eq!(Some(receipt.active_steps), req.steps);
     }
-    let observed = &operations[&format!("{family}/nag/shared_image_target_rows")];
+    let observed = &operations[&target_rows];
     assert!(observed.as_array().is_some_and(|rows| rows
         .iter()
         .any(|r| r["value"].as_u64().is_some_and(|n| n > 0))));
@@ -75,9 +104,181 @@ pub fn generate_with_nag_probe(
             )));
     }
     eprintln!("NAG_PROBE family={family} receipt={receipt:?} operations={operations:?}");
-    completed
-        .output
-        .ok_or_else(|| gen_core::Error::Msg("missing generated image".into()))
+    Ok(completed)
+}
+
+/// Run fixed-seed bounded CUDA generations and retain the native output and per-arm observations.
+#[cfg(all(feature = "cuda", feature = "model-inference-proof"))]
+pub fn run_bounded_nag_proof(
+    generator: &dyn gen_core::Generator,
+    family: &str,
+    bounded_budget: u64,
+    output: &Path,
+) {
+    const EDGE: u32 = 512;
+    const STEPS: u32 = 4;
+    let mut request = gen_core::GenerationRequest {
+        prompt: "Studio photograph of a single red apple on a vivid blue background.".into(),
+        width: EDGE,
+        height: EDGE,
+        guidance: Some(0.0),
+        steps: Some(STEPS),
+        seed: Some(1234),
+        count: 1,
+        memory: Some(gen_core::GenerationMemory {
+            stage_residency: true,
+            tile_vae_decode: true,
+            chunk_attention: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let default = gen_core::NagConfig {
+        negative_prompt: "Vivid blue background, deep cobalt blue wall and blue tabletop, saturated azure hues and blue reflected light behind the subject.".into(),
+        ..Default::default()
+    };
+    let custom = gen_core::NagConfig {
+        phi: 7.0,
+        tau: 3.0,
+        alpha: 0.40,
+        ..default.clone()
+    };
+    let zero_phi = gen_core::NagConfig {
+        phi: 0.0,
+        ..default.clone()
+    };
+    let zero_alpha = gen_core::NagConfig {
+        alpha: 0.0,
+        ..default.clone()
+    };
+
+    let mut off_pixels = Vec::new();
+    let mut default_pixels = Vec::new();
+    let mut metrics = Vec::new();
+    for (name, config) in [
+        ("off", None),
+        ("zero-phi", Some(zero_phi)),
+        ("zero-alpha", Some(zero_alpha)),
+        ("default", Some(default)),
+        ("custom", Some(custom)),
+    ] {
+        request.features.nag = config;
+        let mut probe = VramProbe::start_rendered();
+        let phase = probe.phase();
+        assert!(
+            reset_cuda_mempool_high_water(0),
+            "reset CUDA live-allocation peak"
+        );
+        let mut progress_steps = Vec::new();
+        let mut stage_loads = 0;
+        let started = std::time::Instant::now();
+        let report = generate_nag_probe_report(
+            generator,
+            &request,
+            &mut |progress| match progress {
+                gen_core::Progress::Step { current, total } => {
+                    assert_eq!(total, STEPS);
+                    progress_steps.push(current);
+                }
+                gen_core::Progress::Loading(
+                    gen_core::LoadPhase::TextEncoder | gen_core::LoadPhase::Renderer,
+                ) => stage_loads += 1,
+                _ => {}
+            },
+            family,
+            bounded_budget,
+        )
+        .expect("complete a bounded native render");
+        let seconds = started.elapsed().as_secs_f64();
+        let peak_live_bytes =
+            cuda_mempool_used_high_bytes(0).expect("read CUDA live-allocation peak");
+        assert!(peak_live_bytes > 0);
+        probe.end_gen(phase);
+        let vram = probe.report().assert_trustworthy(1.0);
+
+        assert!(
+            stage_loads >= 2,
+            "expected staged text and denoise lifecycles"
+        );
+        assert!(progress_steps.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!((1..=STEPS).all(|step| progress_steps.contains(&step)));
+        let Some(gen_core::GenerationOutput::Images(images)) = report.output else {
+            panic!("expected generated images");
+        };
+        let [image] = images.as_slice() else {
+            panic!("expected one image");
+        };
+        assert_eq!((image.width, image.height), (EDGE, EDGE));
+        assert_eq!(image.pixels.len(), (EDGE * EDGE * 3) as usize);
+        let (min, max) = image
+            .pixels
+            .iter()
+            .fold((u8::MAX, u8::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        assert!(max - min > 16, "{name}: degenerate render");
+        match name {
+            "off" => off_pixels.clone_from(&image.pixels),
+            "zero-phi" | "zero-alpha" => assert_eq!(
+                image.pixels, off_pixels,
+                "{name}: bypass changed RGB output"
+            ),
+            "default" => {
+                assert_ne!(image.pixels, off_pixels, "default NAG left RGB unchanged");
+                default_pixels.clone_from(&image.pixels);
+            }
+            "custom" => {
+                assert_ne!(image.pixels, off_pixels, "custom NAG left RGB unchanged");
+                assert_ne!(
+                    image.pixels, default_pixels,
+                    "custom NAG matched the default RGB"
+                );
+            }
+            _ => unreachable!("fixed proof arm"),
+        }
+        let blue = image
+            .pixels
+            .chunks_exact(3)
+            .map(|p| f64::from(p[2].saturating_sub(p[0].max(p[1]))))
+            .sum::<f64>()
+            / f64::from(EDGE * EDGE);
+        image::save_buffer(
+            output.join(format!("{name}.png")),
+            &image.pixels,
+            EDGE,
+            EDGE,
+            image::ColorType::Rgb8,
+        )
+        .expect("retain comparison image");
+        metrics.push(serde_json::json!({
+            "arm": name,
+            "requested": request.features.nag,
+            "receipt": report.nag,
+            "progress_steps": progress_steps,
+            "stage_loads": stage_loads,
+            "seconds": seconds,
+            "cuda_pool_peak_live_bytes": peak_live_bytes,
+            "sampled_device_peak_over_baseline_gb": vram.peak_gb,
+            "sampled_device_baseline_gb": vram.baseline_gb,
+            "mean_blue_dominance": blue,
+        }));
+    }
+    let evidence = serde_json::json!({
+        "provider": generator.descriptor().id,
+        "prompt": request.prompt,
+        "seed": request.seed,
+        "width": EDGE,
+        "height": EDGE,
+        "steps": STEPS,
+        "guidance": 0.0,
+        "tier": "q4",
+        "physical_gpu_index": probe_gpu(),
+        "attention_scores_budget": bounded_budget,
+        "arms": metrics,
+    });
+    std::fs::write(
+        output.join("metrics.json"),
+        serde_json::to_vec_pretty(&evidence).unwrap(),
+    )
+    .expect("retain NAG comparison metrics");
 }
 
 /// Typed inputs for one real-weight calibration observation.

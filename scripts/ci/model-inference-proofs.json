@@ -305212,5 +305212,191 @@
         "mlx-gen::Weights::from_paths": "model-weights"
       }
     }
+  },
+  {
+    "package": "candle-gen-krea",
+    "target": "candle_gen_krea",
+    "target_kind": "lib",
+    "source": "crates/media/candle-gen/candle-gen-krea/src/lib.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_krea",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "fqn": "tests::krea_nag_q4_bounded_cuda",
+    "backend": "candle-cuda",
+    "required_cuda_physical_index": 1,
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "SceneWorks/krea-2-turbo-candle@fcbf32a0956b5c7d3e4785e537177c7519be20b1/q4, seeded 512x512 Turbo text-to-image fixture",
+    "configuration_source": "crates/media/candle-gen/candle-gen-krea/src/lib.rs::tests::krea_nag_q4_bounded_cuda plus candle-gen::testkit::run_bounded_nag_proof",
+    "required_environment": [
+      "KREA_TURBO_DIR"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "KREA_TURBO_DIR",
+        "pin": "SceneWorks/krea-2-turbo-candle@fcbf32a0956b5c7d3e4785e537177c7519be20b1/q4"
+      }
+    ],
+    "device_witness": "Actual learned CUDA tensor boundaries; also CPU decoder for bounded Z-Image.",
+    "output_contract": "Complete five staged, tiled-decode and bounded-attention renders with CFG off. Require exact bypass RGB, active attention and receipts, progress, retained PNGs and per-arm latency and CUDA memory.",
+    "output_artifacts": [
+      "off.png",
+      "zero-phi.png",
+      "zero-alpha.png",
+      "default.png",
+      "custom.png",
+      "metrics.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-krea/src/lib.rs::tests::krea_nag_q4_bounded_cuda",
+      "requirements": [
+        {
+          "slot": "krea-model-source-tensors",
+          "role": "tensor-input",
+          "readers": [
+            "candle-core::safetensors::MmapedSafetensors::multi",
+            "candle-core::safetensors::MmapedSafetensors::new"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "krea-vae-component",
+          "role": "model-weights",
+          "readers": [
+            "candle-gen::loader::mmap_var_builder"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "krea-retained-runtime-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "gen-core::ValidatedTokenizerSource::read_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "content",
+          "scope": "case"
+        },
+        {
+          "slot": "krea-retained-runtime-encoder",
+          "role": "artifact-input",
+          "readers": [
+            "gen-core::ValidatedEncoderSource::read_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "content",
+          "scope": "case"
+        },
+        {
+          "slot": "actual-retained-file-batch-postchecked",
+          "role": "artifact-input",
+          "readers": [
+            "gen-core::LoadSpec::read_files_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "validated-content",
+          "scope": "case",
+          "when": "external-present"
+        }
+      ]
+    }
+  },
+  {
+    "package": "candle-gen-z-image",
+    "target": "integration",
+    "target_kind": "test",
+    "source": "crates/media/candle-gen/candle-gen-z-image/tests/sequential_vram_probe.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "fqn": "sequential_vram_probe::z_image_nag_q4_bounded_cuda",
+    "backend": "candle-cuda",
+    "required_cuda_physical_index": 1,
+    "expected_devices": [
+      "candle-cpu",
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "SceneWorks/z-image-turbo-mlx@bb2bc9893b3c49ae96c813350775f791a2e8bc80/q4, seeded 512x512 Turbo text-to-image fixture",
+    "configuration_source": "crates/media/candle-gen/candle-gen-z-image/tests/sequential_vram_probe.rs::sequential_vram_probe::z_image_nag_q4_bounded_cuda plus candle-gen::testkit::run_bounded_nag_proof",
+    "required_environment": [
+      "Z_IMAGE_TIER_DIR"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "Z_IMAGE_TIER_DIR",
+        "pin": "SceneWorks/z-image-turbo-mlx@bb2bc9893b3c49ae96c813350775f791a2e8bc80/q4"
+      }
+    ],
+    "device_witness": "Actual learned CUDA tensor boundaries; also CPU decoder for bounded Z-Image.",
+    "output_contract": "Complete five staged, tiled-decode and bounded-attention renders with CFG off. Require exact bypass RGB, active attention and receipts, progress, retained PNGs and per-arm latency and CUDA memory.",
+    "output_artifacts": [
+      "off.png",
+      "zero-phi.png",
+      "zero-alpha.png",
+      "default.png",
+      "custom.png",
+      "metrics.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-z-image/tests/sequential_vram_probe.rs::sequential_vram_probe::z_image_nag_q4_bounded_cuda",
+      "requirements": [
+        {
+          "slot": "zimage-selected-directory-model-weights",
+          "role": "model-weights",
+          "readers": [
+            "candle-gen::loader::mmap_var_builder"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "zimage-retained-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "gen-core::ValidatedTokenizerSource::read_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "content",
+          "scope": "case"
+        }
+      ]
+    }
   }
 ]
