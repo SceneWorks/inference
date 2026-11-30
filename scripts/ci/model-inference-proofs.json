@@ -304974,5 +304974,243 @@
       }
     ],
     "cargo_profile": "release"
+  },
+  {
+    "package": "mlx-gen-krea",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "nag_real_weights::krea_nag_steering",
+    "source": "crates/media/mlx-gen/mlx-gen-krea/tests/nag_real_weights.rs",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "fixture_identity": "SceneWorks/krea-2-turbo-mlx@d009674080cc1bccf2b629d834c34bf5eccdb723/q4, deterministic rank-one main block query adapter and fixed seed 1234",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-krea/tests/nag_real_weights.rs::nag_real_weights::krea_nag_steering plus crates/media/mlx-gen/src/testing/nag.rs",
+    "required_environment": [
+      "KREA_TURBO_DIR"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "KREA_TURBO_DIR",
+        "pin": "SceneWorks/krea-2-turbo-mlx@d009674080cc1bccf2b629d834c34bf5eccdb723/q4"
+      }
+    ],
+    "device_witness": "Actual selected MLX execution stream readback after all completed renders.",
+    "output_contract": "Complete three 528x528 eight-step CFG-off Q4 staged/window-one renders; full native receipts, per-step progress, images, peak active bytes and latency; exact BODY and selected stream DEVICE.",
+    "output_artifacts": [
+      "off.png",
+      "default.png",
+      "custom.png",
+      "metrics.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "requirements": [
+        {
+          "minimum_collections": 3,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "krea-all-directory-model-components"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-krea/src/config.rs::from_snapshot::std::fs::read_to_string@4411"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-transformer-config"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-krea/src/config.rs::from_snapshot::std::fs::read_to_string@4898"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-optional-pipeline-manifest",
+          "when": "external-present"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::ValidatedEncoderSource::read_unchanged"
+          ],
+          "required_grade": "validated-content",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-finalized-retained-text-source"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::ValidatedTokenizerSource::read_unchanged"
+          ],
+          "required_grade": "validated-content",
+          "role": "tokenizer",
+          "scope": "case",
+          "slot": "krea-finalized-retained-tokenizer"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/src/quant.rs::packed_quant_bits_at::std::fs::read@3186"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-optional-packed-tier-config-probe",
+          "when": "external-present"
+        }
+      ],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/tests/nag_real_weights.rs::nag_real_weights::krea_nag_steering@db74c285f7486fc58ca3f22d9da1d821dc2acfdb30261342e23ba51149acd280"
+    }
+  },
+  {
+    "package": "mlx-gen-z-image",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "nag_real_weights::z_image_nag_steering",
+    "source": "crates/media/mlx-gen/mlx-gen-z-image/tests/nag_real_weights.rs",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "fixture_identity": "SceneWorks/z-image-turbo-mlx@bb2bc9893b3c49ae96c813350775f791a2e8bc80/q4, deterministic rank-one main block query adapter and fixed seed 1234",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-z-image/tests/nag_real_weights.rs::nag_real_weights::z_image_nag_steering plus crates/media/mlx-gen/src/testing/nag.rs",
+    "required_environment": [
+      "MLX_GEN_ZIMAGE_SNAPSHOT"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "MLX_GEN_ZIMAGE_SNAPSHOT",
+        "pin": "SceneWorks/z-image-turbo-mlx@bb2bc9893b3c49ae96c813350775f791a2e8bc80/q4"
+      }
+    ],
+    "device_witness": "Actual selected MLX execution stream readback after all completed renders.",
+    "output_contract": "Complete three 528x528 eight-step CFG-off Q4 staged/window-one renders; full native receipts, per-step progress, images, peak active bytes and latency; exact BODY and selected stream DEVICE.",
+    "output_artifacts": [
+      "off.png",
+      "default.png",
+      "custom.png",
+      "metrics.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-z-image/tests/nag_real_weights.rs::nag_real_weights::z_image_nag_steering@917c38e597257a61af60a4638d9657571e1de05d2778aedac1a7eaf4349e2c72",
+      "requirements": [
+        {
+          "slot": "tokenizer-retained-source",
+          "role": "tokenizer",
+          "readers": [
+            "gen-core::ValidatedTokenizerSource::read_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "validated-content",
+          "scope": "case"
+        },
+        {
+          "slot": "tokenizer-parse",
+          "role": "tokenizer",
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "text-encoder-retained-source",
+          "role": "artifact-input",
+          "readers": [
+            "gen-core::ValidatedEncoderSource::read_unchanged"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "validated-content",
+          "scope": "case"
+        },
+        {
+          "slot": "text-encoder-weight-collections",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "transformer-weight-collections",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "vae-weight-collections",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ],
+      "reader_roles": {
+        "gen-core::ValidatedTokenizerSource::read_unchanged": "tokenizer",
+        "gen-core::tokenizer::TextTokenizer::from_file": "tokenizer",
+        "gen-core::ValidatedEncoderSource::read_unchanged": "artifact-input",
+        "mlx-gen::Weights::from_paths": "model-weights"
+      }
+    }
   }
 ]
