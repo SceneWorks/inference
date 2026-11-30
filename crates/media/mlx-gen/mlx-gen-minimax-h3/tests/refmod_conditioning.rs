@@ -9,9 +9,10 @@
 //! | the model is handed native rows then RefMod rows, and never denoises them | `the_model_sees_refmod_rows_after_native_references_and_never_denoises_them` |
 //! | extraction stores the VAE posterior **mean**, normalized, matching the reference encode | `refmod_extraction_encodes_the_reference_posterior_mean` |
 //! | extraction runs end to end with progress and stops on cancellation | `refmod_extraction_reports_progress_and_honors_cancellation` |
+//! | SW-6057: ordered stills, videos, GIFs and one-frame videos extract in encode, pooled, refined and masked modes exactly as planned; refinement matches upstream's Adam vectors and lowers the reconstruction error | `refmod_extraction_runs_every_mode_over_mixed_media_exactly_as_planned` |
 //!
-//! The first three drive only raw noise/patchify/layout operations. The last three execute the
-//! committed tiny VAE encoder or the denoise loop, so they are model-proof cases.
+//! The first three drive only raw noise/patchify/layout operations. The rest execute the committed
+//! tiny VAE encoder, the refinement optimiser or the denoise loop, so they are model-proof cases.
 
 use crate::common;
 
@@ -20,7 +21,8 @@ use common::{encode_fixture_config, rel, ENCODE_FIXTURE};
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::gen_core::refmod::{
-    RefModArtifact, RefModExtractRequest, RefModLatentTensor, RefModRecipe, RefModSourceDtype,
+    math::trilinear_resize, refine_latent, RefModArtifact, RefModExtractRequest,
+    RefModLatentTensor, RefModMask, RefModMaskInput, RefModRecipe, RefModSource, RefModSourceDtype,
 };
 use mlx_gen::gen_core::Progress;
 use mlx_gen::media::Image;
@@ -378,11 +380,10 @@ fn refmod_extraction_encodes_the_reference_posterior_mean() {
 #[test]
 fn refmod_extraction_reports_progress_and_honors_cancellation() {
     let v = vae();
-    let req = RefModExtractRequest {
-        images: vec![probe_image(48, 0), probe_image(64, 1)],
-        recipe: RefModRecipe::identity("two"),
-        cancel: CancelFlag::default(),
-    };
+    let req = RefModExtractRequest::from_images(
+        vec![probe_image(48, 0), probe_image(64, 1)],
+        RefModRecipe::identity("two"),
+    );
     let mut events = Vec::new();
     let a =
         mlx_gen_minimax_h3::refmod::extract_with_vae(&v, &req, &mut |p| events.push(p)).unwrap();
@@ -427,4 +428,199 @@ fn refmod_extraction_reports_progress_and_honors_cancellation() {
     assert_eq!(steps, 1);
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED refmod_conditioning::refmod_extraction_reports_progress_and_honors_cancellation");
+}
+
+fn video(label: &str, frames: u32, edge: u32, fps: f32) -> RefModSource {
+    RefModSource::video(
+        label,
+        (0..frames).map(|i| probe_image(edge, i)).collect(),
+        fps,
+    )
+}
+
+/// Latent frame 0 of an artifact as `([24, 1, H, W], data)` — the first source's stored latent.
+fn first_frame(a: &RefModArtifact) -> ([usize; 4], Vec<f32>) {
+    let [c, t, h, w] = a.latent.shape();
+    let plane = h * w;
+    let data = (0..c)
+        .flat_map(|ci| a.latent.data()[ci * t * plane..ci * t * plane + plane].to_vec())
+        .collect();
+    ([c, 1, h, w], data)
+}
+
+/// `mean((trilinear(small → full) − full)²)` — upstream's refinement loss.
+fn reconstruction_mse(small: &([usize; 4], Vec<f32>), full: &[f32], full_shape: [usize; 4]) -> f64 {
+    let up = trilinear_resize(
+        &small.1,
+        small.0,
+        [full_shape[1], full_shape[2], full_shape[3]],
+    );
+    up.iter()
+        .zip(full)
+        .map(|(a, b)| f64::from(a - b).powi(2))
+        .sum::<f64>()
+        / full.len() as f64
+}
+
+#[ignore = "model inference; explicit model-proof workflow"]
+#[test]
+fn refmod_extraction_runs_every_mode_over_mixed_media_exactly_as_planned() {
+    // 1. The refinement optimiser reproduces upstream's Adam on the `optimize_latent` vectors
+    //    (`test_vectors.json`: a 2x2 pooled latent against a 4x4 target, lr 0.02).
+    let full = [
+        2.25, 0.75, -0.75, -2.25, 0.75, 0.25, -0.25, -0.75, -0.75, -0.25, 0.25, 0.75, -2.25, -0.75,
+        0.75, 2.25,
+    ];
+    let small = [1.0, -1.0, -1.0, 1.0];
+    for (steps, want) in [(1, 1.019_999_998_933_333_5), (3, 1.059_955_361_577_620_3)] {
+        let got = refine_latent(
+            &small,
+            [1, 1, 2, 2],
+            &full,
+            [1, 1, 4, 4],
+            steps,
+            0.02,
+            &CancelFlag::default(),
+        )
+        .unwrap();
+        let want = [want, -want, -want, want].map(|v: f64| v as f32);
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 1e-5, "{steps} steps: {got:?} vs {want:?}");
+        }
+    }
+    let cancelled = CancelFlag::default();
+    cancelled.cancel();
+    assert!(matches!(
+        refine_latent(
+            &small,
+            [1, 1, 2, 2],
+            &full,
+            [1, 1, 4, 4],
+            5,
+            0.02,
+            &cancelled
+        ),
+        Err(mlx_gen::gen_core::Error::Canceled)
+    ));
+
+    let v = vae();
+    let geometry = mlx_gen_minimax_h3::refmod::encoder_geometry(&v);
+    let extract = |req: &RefModExtractRequest| {
+        let plan = req.plan(geometry).unwrap();
+        let mut steps = 0;
+        let a = mlx_gen_minimax_h3::refmod::extract_with_vae(&v, req, &mut |p| {
+            if matches!(p, Progress::Step { .. }) {
+                steps += 1;
+            }
+        })
+        .unwrap();
+        assert_eq!(steps, plan.sources.len());
+        // The plan is the artifact: geometry, tokens and metadata agree exactly.
+        assert!(plan.exact, "{plan:?}");
+        assert_eq!(a.latent.shape(), plan.latent_shape);
+        assert_eq!(a.token_count(), plan.estimated_tokens);
+        assert_eq!(a.meta.source_shape, plan.source_shape);
+        assert_eq!(a.meta.tags, plan.tags);
+        assert_eq!(a.meta.kind, plan.kind);
+        assert_eq!(a.meta.pool, plan.pool_note(plan.latent_shape[1]));
+        let record = a.meta.provenance.as_ref().unwrap();
+        assert_eq!(record.backend.as_deref(), Some("mlx"));
+        assert_eq!(
+            record.recipe.as_ref().unwrap(),
+            &serde_json::to_value(&plan.recipe).unwrap()
+        );
+        assert_eq!(
+            record.extraction.as_ref().unwrap().latent_shape,
+            plan.latent_shape.to_vec()
+        );
+        let back =
+            RefModArtifact::read_safetensors_bytes(&a.to_safetensors_bytes(), None, "x").unwrap();
+        assert_eq!(back, a);
+        (plan, a)
+    };
+
+    // 2. encode: a still, a 20-frame video (16 sampled, snapped to 13), a 6-frame GIF (snapped to
+    //    5) and a one-frame video (a still), all on source 0's canvas.
+    let mut recipe = RefModRecipe::identity("mixed");
+    recipe.max_tokens = 0;
+    let mixed = RefModExtractRequest {
+        sources: vec![
+            RefModSource::image("still", probe_image(48, 0)),
+            video("clip", 20, 40, 24.0),
+            video("anim.gif", 6, 32, 10.0),
+            video("one-frame", 1, 56, 30.0),
+        ],
+        mask: None,
+        recipe,
+        cancel: CancelFlag::default(),
+    };
+    let (plan, encoded) = extract(&mixed);
+    assert_eq!(plan.sources[1].frame_indices.len(), 13);
+    assert_eq!(plan.sources[2].frame_indices.len(), 5);
+    assert_eq!(plan.image_count, 2);
+    assert_eq!(plan.video_count, 2);
+    assert_eq!(encoded.meta.source, "stack");
+    let t0 = plan.sources[0].encoded_latent[0];
+    let plane = 80 * 80;
+    assert_ne!(
+        encoded.latent.data()[..plane],
+        encoded.latent.data()[t0 * plane..(t0 + 1) * plane],
+        "the still and the video's first frame are different latents"
+    );
+
+    // 3. masked encode: everything right of centre blurs toward its low-pass copy.
+    let still = || RefModSource::image("still", probe_image(48, 0));
+    let mut masked = RefModExtractRequest::from_images(vec![], RefModRecipe::identity("masked"));
+    masked.sources = vec![still()];
+    let (_, plain) = extract(&masked);
+    masked.recipe.background_retention = 0.0;
+    masked.mask = Some(RefModMaskInput::Broadcast(RefModMask {
+        width: 4,
+        height: 1,
+        values: vec![1.0, 1.0, 0.0, 0.0],
+    }));
+    let (_, mk) = extract(&masked);
+    assert_eq!(mk.meta.tags[1], "masked (bg_retention=0.0)");
+    assert_eq!(
+        mk.latent.data()[0],
+        plain.latent.data()[0],
+        "the kept corner is the encode"
+    );
+    assert_ne!(mk.latent.data(), plain.latent.data());
+
+    // 4. pooled and refined over a still and a GIF: one aspect grid, refinement moves the pooled
+    //    latent toward the full encode.
+    let pair = |recipe: RefModRecipe| RefModExtractRequest {
+        sources: vec![still(), video("anim.gif", 6, 32, 10.0)],
+        mask: None,
+        recipe,
+        cancel: CancelFlag::default(),
+    };
+    let (pplan, pooled) = extract(&pair(RefModRecipe::pooled("pooled")));
+    let mut refined_recipe = RefModRecipe::refined("refined");
+    refined_recipe.refine_steps = 100;
+    let (_, refined) = extract(&pair(refined_recipe));
+    assert_eq!(pooled.latent.shape()[2..], [16, 16]);
+    assert_eq!(pooled.meta.optimize_steps, 0);
+    assert_eq!(refined.meta.optimize_steps, 100);
+    assert_ne!(pooled.latent.data(), refined.latent.data());
+    let source = pair(RefModRecipe::pooled("x"));
+    let full = mlx_gen_minimax_h3::refmod::encode_planned_source(
+        &v,
+        &pplan.sources[0],
+        &source.sources[0],
+    )
+    .unwrap();
+    let (mse_pooled, mse_refined) = (
+        reconstruction_mse(&first_frame(&pooled), &full.data, full.shape),
+        reconstruction_mse(&first_frame(&refined), &full.data, full.shape),
+    );
+    println!("refmod still reconstruction mse: pooled {mse_pooled:.4e} refined {mse_refined:.4e}");
+    assert!(
+        mse_refined < mse_pooled,
+        "refinement must lower upstream's loss: {mse_refined} vs {mse_pooled}"
+    );
+
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED refmod_conditioning::refmod_extraction_runs_every_mode_over_mixed_media_exactly_as_planned");
 }

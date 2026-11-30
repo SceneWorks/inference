@@ -178,6 +178,7 @@ fn round_trip_preserves_values_unknown_keys_and_provenance() {
         }),
         engine_revision: Some("d2ca5c690f14".into()),
         backend: Some("mlx".into()),
+        extraction: None,
         extra: [("job".to_string(), json!("j1"))].into_iter().collect(),
     });
     let a = RefModArtifact::new(latent, meta).unwrap();
@@ -586,12 +587,50 @@ fn recipe_validation_names_what_to_fix() {
             crate::Error::Unsupported(_)
         ));
     };
-    bad(|r| r.mode = RefModMode::Training, "not implemented yet");
     bad(|r| r.short_edge = 1000, "multiple of 64");
     bad(|r| r.short_edge = 4096, "256..=2048");
     bad(|r| r.max_tokens = 70_000, "token RefMod bound");
-    bad(|r| r.concept_type = "general".into(), "not one of");
     bad(|r| r.name = "   ".into(), "name");
+    bad(|r| r.pool_h = 15, "poolH 15 must be an even number");
+    bad(|r| r.pool_w = 66, "poolW 66");
+    bad(|r| r.latent_frames = 0, "latentFrames 0");
+    bad(|r| r.latent_frames = 17, "latentFrames 17");
+    bad(|r| r.refine_steps = 2001, "refineSteps 2001");
+    bad(|r| r.refine_lr = 0.0, "refineLr");
+    bad(|r| r.refine_lr = f64::NAN, "refineLr");
+    bad(|r| r.multiplier = 0, "multiplier 0");
+    bad(|r| r.multiplier = 11, "multiplier 11");
+    bad(|r| r.dedup_threshold = 1.5, "dedupThreshold");
+    bad(|r| r.background_retention = -0.1, "backgroundRetention");
+    bad(
+        |r| {
+            r.canvas = RefModCanvas::Fixed {
+                width: 1000,
+                height: 1024,
+            }
+        },
+        "canvas width 1000",
+    );
+    bad(
+        |r| {
+            r.mode = RefModMode::Training;
+            r.canvas = RefModCanvas::Fixed {
+                width: 1024,
+                height: 1024,
+            }
+        },
+        "a fixed canvas applies to mode \"encode\"",
+    );
+    bad(|r| r.tags = vec!["t".into(); 33], "33 tags");
+    bad(|r| r.tags = vec!["x".repeat(65)], "longer than 64");
+    assert!("general"
+        .parse::<RefModConcept>()
+        .unwrap_err()
+        .to_string()
+        .contains("not one of"));
+    // Training mode (pooled and refined) is a supported mode now.
+    RefModRecipe::pooled("p").validate().unwrap();
+    RefModRecipe::refined("r").validate().unwrap();
     assert_eq!("full".parse::<RefModMode>().unwrap(), RefModMode::Encode);
     assert_eq!(
         "pooled".parse::<RefModMode>().unwrap(),
@@ -614,11 +653,7 @@ fn extract_request_validation_rejects_empty_and_malformed_sources() {
         height: h,
         pixels: vec![0; (w * h * 3) as usize],
     };
-    let req = |images| RefModExtractRequest {
-        images,
-        recipe: RefModRecipe::identity("x"),
-        cancel: Default::default(),
-    };
+    let req = |images| RefModExtractRequest::from_images(images, RefModRecipe::identity("x"));
     req(vec![img(64, 32)]).validate().unwrap();
     assert!(req(vec![])
         .validate()
@@ -631,7 +666,7 @@ fn extract_request_validation_rejects_empty_and_malformed_sources() {
         .validate()
         .unwrap_err()
         .to_string()
-        .contains("source image 0"));
+        .contains("source 0 (\"image 0\") frame 0"));
     assert!(req(vec![img(2, 2); REFMOD_MAX_SOURCES + 1])
         .validate()
         .is_err());
@@ -667,7 +702,21 @@ fn assembly_reproduces_the_adele_identity_preset_artifact() {
     let header: Value = serde_json::from_str(ADELE).unwrap();
     let upstream: Value =
         serde_json::from_str(header["__metadata__"]["refmod_meta"].as_str().unwrap()).unwrap();
-    let ours: Value = serde_json::from_str(&a.meta.to_json_string()).unwrap();
+    let mut ours: Value = serde_json::from_str(&a.meta.to_json_string()).unwrap();
+    // The extractor's record rides under the namespaced key upstream's loader ignores; every
+    // upstream key is byte-for-byte the community file's.
+    let record = ours
+        .as_object_mut()
+        .unwrap()
+        .remove(SCENEWORKS_PROVENANCE_KEY)
+        .unwrap();
+    assert_eq!(record["extraction"]["tokens"], json!(8192));
+    assert_eq!(record["extraction"]["stacked_frames"], json!(26));
+    assert_eq!(
+        record["extraction"]["kept_frames"],
+        json!([0, 4, 7, 11, 14, 18, 21, 25])
+    );
+    assert_eq!(record["recipe"]["conceptType"], json!("identity"));
     assert_eq!(ours, upstream, "byte-for-byte the same metadata object");
     // And the written file reads back as the same artifact.
     assert_eq!(read(&a.to_safetensors_bytes()).unwrap(), a);

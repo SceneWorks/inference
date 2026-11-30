@@ -17,11 +17,18 @@
 //!   provenance block, with validation that turns every untrusted-file defect into a typed,
 //!   actionable [`RefModError`].
 //! * [`math`] — the pure arithmetic upstream runs on a latent: the factor-8 blur that a fractional
-//!   strength mixes toward, the token-budget fit (near-duplicate drop then even resample), and the
-//!   extraction resize targets. All of it is checked against the upstream-derived test vectors.
+//!   strength mixes toward, the token-budget fit (near-duplicate drop then even resample), the
+//!   extraction resize targets, pooling, the subject-mask blend and the model-free refinement
+//!   (Adam on a trilinear reconstruction loss). It is checked against the upstream-derived vectors.
+//! * [`recipe`] — the extraction recipe (SW-6057): every upstream extraction control as one serde
+//!   type with stable camelCase field names, the typed concept list and the identity preset.
+//! * [`media`] — extraction inputs: ordered stills / decoded videos / decoded GIFs, subject masks,
+//!   and upstream's folder expansion as a pure helper over a directory listing.
+//! * [`plan`] — the pure extraction plan: resolved and excluded inputs, every per-source
+//!   frame/crop/resize decision, the latent geometry and token estimate. Extractors execute it.
 //! * [`extract`] — the `RefModExtractor` provider contract (a VAE-only encode, no DiT and no text
-//!   encoder), its recipe/request types and the backend-neutral artifact assembly both H3 engines
-//!   share.
+//!   encoder), the request type, and the backend-neutral pipeline both H3 engines share (masking,
+//!   pooling, refinement, stacking, the token budget, metadata).
 //!
 //! # Why the contract lives in gen-core rather than gen-core-h3
 //!
@@ -33,20 +40,42 @@
 pub mod artifact;
 pub mod extract;
 pub mod math;
+pub mod media;
+pub mod plan;
+pub mod recipe;
 
 pub use artifact::{
-    RefModArtifact, RefModKind, RefModMeta, RefModProvenance, RefModVaeIdentity, CONCEPT_TYPES,
-    REFMOD_FORMAT_VERSION, REFMOD_MAX_FILE_BYTES, REFMOD_MAX_HEADER_BYTES, REFMOD_META_KEY,
-    REFMOD_TENSOR_NAME, SCENEWORKS_PROVENANCE_KEY,
+    RefModArtifact, RefModExtractionRecord, RefModKind, RefModMeta, RefModProvenance,
+    RefModVaeIdentity, CONCEPT_TYPES, REFMOD_FORMAT_VERSION, REFMOD_MAX_FILE_BYTES,
+    REFMOD_MAX_HEADER_BYTES, REFMOD_META_KEY, REFMOD_TENSOR_NAME, SCENEWORKS_PROVENANCE_KEY,
 };
 pub use extract::{
-    assemble_encode_artifact, RefModExtractRequest, RefModExtractor, RefModExtractorDescriptor,
-    RefModMode, RefModRecipe, RefModSourceShape, IDENTITY_PRESET_MAX_TOKENS,
-    IDENTITY_PRESET_SHORT_EDGE, REFMOD_MAX_SOURCES, REFMOD_MIN_SOURCE_EDGE,
+    assemble_encode_artifact, run_extraction, RefModAssembler, RefModExtractRequest,
+    RefModExtractor, RefModExtractorDescriptor, RefModRawLatent,
 };
 pub use math::{
-    apply_strength, blur_latent, dedup_frame_indices, ensure_min_size, fit_token_budget_indices,
-    linspace_f32, resize_target_short_edge, token_count, BLUR_FACTOR, DEDUP_THRESHOLD,
+    apply_strength, aspect_grid, blur_latent, dedup_frame_indices, ensure_min_size,
+    fit_token_budget_indices, fit_token_budget_indices_with, linspace_f32, linspace_indices,
+    mask_latent, mask_to_latent_grid, pool_latent, refine_latent, resize_target_short_edge,
+    snap_causal_4k1, snap_clip_17k5, token_count, BLUR_FACTOR, DEDUP_THRESHOLD,
+};
+pub use media::{
+    folder_image_size, folder_video_frame_indices, plan_folder, RefModFolderEntry,
+    RefModFolderItem, RefModFolderListing, RefModFolderOptions, RefModFolderSkip,
+    RefModFolderSkipReason, RefModGifFrames, RefModMask, RefModMaskInput, RefModMaskLayout,
+    RefModMedia, RefModMediaKind, RefModSource, RefModSourceInfo, REFMOD_FOLDER_IMAGE_EXTENSIONS,
+    REFMOD_FOLDER_VIDEO_EXTENSIONS, REFMOD_MAX_SOURCES, REFMOD_MAX_VIDEO_FRAMES,
+};
+pub use plan::{
+    center_crop_box, plan_extraction, RefModCropBox, RefModEncoderGeometry, RefModExclusion,
+    RefModFit, RefModPlan, RefModPlanInput, RefModPlannedSource, REFMOD_MIN_SOURCE_EDGE,
+};
+pub use recipe::{
+    auto_tags, RefModCanvas, RefModConcept, RefModCrop, RefModFrameSnap, RefModMode, RefModRecipe,
+    IDENTITY_PRESET_MAX_TOKENS, IDENTITY_PRESET_SHORT_EDGE, REFMOD_CANVAS_RANGE,
+    REFMOD_DEFAULT_DEDUP_THRESHOLD, REFMOD_DEFAULT_REFINE_LR, REFMOD_LATENT_FRAMES_RANGE,
+    REFMOD_MAX_REFINE_LR, REFMOD_MAX_REFINE_STEPS, REFMOD_MAX_TAG_CHARS, REFMOD_MAX_USER_TAGS,
+    REFMOD_MULTIPLIER_RANGE, REFMOD_POOL_RANGE, REFMOD_SHORT_EDGE_RANGE, REFMOD_SHORT_EDGE_STEP,
 };
 
 use std::sync::Arc;
@@ -328,7 +357,7 @@ impl RefModLatentTensor {
     /// validated like any latent, so it is subject to [`REFMOD_MAX_TOKENS`]; extraction stacks
     /// through an unchecked raw stack instead and validates only the budget-fitted result.
     pub fn concat_frames(parts: &[Self]) -> Result<Self, RefModError> {
-        let (shape, out) = stack_frames_raw(parts)?;
+        let (shape, out) = stack_frames_raw(parts.iter().map(|p| (p.shape, p.data())))?;
         Self::new(shape, out, parts[0].source_dtype)
     }
 
@@ -355,33 +384,32 @@ impl RefModLatentTensor {
 /// Stack latents along `T` into a raw `[C, ΣT, H, W]` buffer **without** the per-artifact token
 /// bound — the intermediate upstream's extractor builds before it fits the token budget (a stack of
 /// 256 stills legitimately exceeds the bound until it is fitted). Every part must share `C x H x W`.
-pub(crate) fn stack_frames_raw(
-    parts: &[RefModLatentTensor],
+pub(crate) fn stack_frames_raw<'a>(
+    parts: impl IntoIterator<Item = ([usize; 4], &'a [f32])>,
 ) -> Result<([usize; 4], Vec<f32>), RefModError> {
-    let Some(first) = parts.first() else {
+    let parts: Vec<([usize; 4], &[f32])> = parts.into_iter().collect();
+    let Some(&([c, _, h, w], _)) = parts.first() else {
         return Err(RefModError::BadAxis {
             axis: "frame concatenation",
             value: 0,
         });
     };
-    let [c, _, h, w] = first.shape;
-    for p in parts {
-        if p.channels() != c || p.height() != h || p.width() != w {
+    for &([pc, _, ph, pw], _) in &parts {
+        if pc != c || ph != h || pw != w {
             return Err(RefModError::GeometryMismatch {
                 field: "stacked source H x W",
                 meta: h * w,
-                tensor: p.height() * p.width(),
+                tensor: ph * pw,
             });
         }
     }
-    let t: usize = parts.iter().map(RefModLatentTensor::frames).sum();
+    let t: usize = parts.iter().map(|(s, _)| s[1]).sum();
     let plane = h * w;
     let mut out = Vec::with_capacity(c * t * plane);
     for ci in 0..c {
-        for p in parts {
-            let pt = p.frames();
+        for &([_, pt, _, _], data) in &parts {
             let start = ci * pt * plane;
-            out.extend_from_slice(&p.data[start..start + pt * plane]);
+            out.extend_from_slice(&data[start..start + pt * plane]);
         }
     }
     Ok(([c, t, h, w], out))
@@ -450,5 +478,7 @@ pub fn validate_strength(strength: f32) -> Result<(), RefModError> {
     Ok(())
 }
 
+#[cfg(test)]
+mod plan_tests;
 #[cfg(test)]
 mod tests;

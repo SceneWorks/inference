@@ -7,9 +7,10 @@
 //! * **request resolution** — [`request_refmods`] turns a request's
 //!   [`Conditioning::RefModLatent`] entries into validated [`RefModReference`] blocks, dropping a
 //!   zero-strength block and refusing a combination this engine does not implement;
-//! * **extraction source preparation** — [`prepare_encode_sources`] resizes the ordered source
-//!   images exactly as upstream's `encode` mode does before the VAE sees them (it needs the `image`
-//!   crate, which gen-core deliberately does not depend on).
+//! * **extraction source preparation** — [`prepare_planned_frames`] executes the pixel half of an
+//!   extraction plan (frame selection, centre crop, resize, minimum size) for one source before the
+//!   VAE sees it (it needs the `image` crate, which gen-core deliberately does not depend on); every
+//!   decision itself is made by [`gen_core::refmod::plan_extraction`].
 //!
 //! # Task resolution
 //!
@@ -22,7 +23,10 @@
 //! upstream applies RefMods on the fl2va checkpoint too, but that packing (keyframe anchor rows plus
 //! reference rows on `transformer/`) is not implemented by this engine.
 
-use gen_core::refmod::{validate_strength, RefModLatentTensor, REFMOD_LATENT_CHANNELS};
+use gen_core::refmod::{
+    validate_strength, RefModCropBox, RefModLatentTensor, RefModPlannedSource, RefModSource,
+    REFMOD_LATENT_CHANNELS,
+};
 use gen_core::{Conditioning, Error, Image, Result};
 
 pub use crate::h3_reference::RefModReference;
@@ -109,33 +113,22 @@ pub fn check_refmod_patch(
     Ok(())
 }
 
-/// ComfyUI `common_upscale(..., crop="center")`'s crop: trim the source to the target aspect,
-/// centred (Python `round`, half to even), before resizing.
-fn center_crop_to_aspect(image: &Image, width: u32, height: u32) -> Result<Image> {
-    let (ow, oh) = (f64::from(image.width), f64::from(image.height));
-    let old_aspect = ow / oh;
-    let new_aspect = f64::from(width) / f64::from(height);
-    let (mut x, mut y) = (0u32, 0u32);
-    if old_aspect > new_aspect {
-        x = ((ow - ow * (new_aspect / old_aspect)) / 2.0).round_ties_even() as u32;
-    } else if old_aspect < new_aspect {
-        y = ((oh - oh * (old_aspect / new_aspect)) / 2.0).round_ties_even() as u32;
+/// Cut `crop` (source pixels) out of `image`.
+fn crop_to(image: &Image, crop: RefModCropBox) -> Result<Image> {
+    if crop.x + crop.width > image.width || crop.y + crop.height > image.height {
+        return Err(Error::Msg(format!(
+            "refmod: crop {crop:?} lies outside a {}x{} source",
+            image.width, image.height
+        )));
     }
-    if x == 0 && y == 0 {
-        return Ok(image.clone());
-    }
-    let (cw, ch) = (
-        image.width.saturating_sub(2 * x).max(1),
-        image.height.saturating_sub(2 * y).max(1),
-    );
-    let mut pixels = Vec::with_capacity((cw * ch * 3) as usize);
-    for row in y..y + ch {
-        let start = ((row * image.width + x) * 3) as usize;
-        pixels.extend_from_slice(&image.pixels[start..start + (cw * 3) as usize]);
+    let mut pixels = Vec::with_capacity((crop.width * crop.height * 3) as usize);
+    for row in crop.y..crop.y + crop.height {
+        let start = ((row * image.width + crop.x) * 3) as usize;
+        pixels.extend_from_slice(&image.pixels[start..start + (crop.width * 3) as usize]);
     }
     Ok(Image {
-        width: cw,
-        height: ch,
+        width: crop.width,
+        height: crop.height,
         pixels,
     })
 }
@@ -149,75 +142,79 @@ fn lanczos_to(image: &Image, width: u32, height: u32) -> Result<Image> {
     )
 }
 
-/// Upstream `encode`-mode source preparation (`nodes:1336-1405`), in source order:
-///
-/// 1. **Resize** ([`gen_core::refmod::resize_target_short_edge`]): downscale only to `short_edge`,
-///    sides onto 32. With more than one source every source is centre-cropped and resized onto
-///    **source 0's** canvas, so all latents share `H x W` and stack along time; a single source is
-///    resized onto its own target without a crop.
-/// 2. **Minimum size** ([`gen_core::refmod::ensure_min_size`], 320): a source smaller than the floor
-///    is upscaled so the VAE's tiled encode never sees a sliver tile.
+/// Execute a plan's pixel decisions for one source ([`gen_core::refmod::plan_extraction`],
+/// `nodes:1377-1405`): take the planned frames in order, centre-crop each when the plan crops,
+/// resize it onto the planned target, then onto the 320 px floor when the plan upscales. The result
+/// is exactly `planned.pixel_width x planned.pixel_height`, one image per encoded frame.
 ///
 /// Lanczos-3 stands in for ComfyUI's PIL Lanczos; pixel-level drift from upstream is expected and
 /// accepted (SPEC §2.4).
-pub fn prepare_encode_sources(images: &[Image], short_edge: u32) -> Result<Vec<Image>> {
-    let canvas = encode_canvas(images, short_edge)?;
-    images
+pub fn prepare_planned_frames(
+    source: &RefModSource,
+    planned: &RefModPlannedSource,
+) -> Result<Vec<Image>> {
+    let frames = source.frames();
+    let Some(first) = frames.first() else {
+        return Err(Error::Msg(format!(
+            "refmod: source {:?} has no frames",
+            source.label
+        )));
+    };
+    if (first.width, first.height, frames.len())
+        != (
+            planned.source_width,
+            planned.source_height,
+            planned.source_frames,
+        )
+    {
+        return Err(Error::Msg(format!(
+            "refmod: source {:?} is {}x{} with {} frames but was planned as {}x{} with {} — plan \
+             the decoded media you extract",
+            source.label,
+            first.width,
+            first.height,
+            frames.len(),
+            planned.source_width,
+            planned.source_height,
+            planned.source_frames
+        )));
+    }
+    planned
+        .frame_indices
         .iter()
-        .map(|img| prepare_encode_source(img, canvas, short_edge))
+        .map(|&i| {
+            let frame = frames.get(i).ok_or_else(|| {
+                Error::Msg(format!(
+                    "refmod: planned frame {i} is beyond source {:?}'s {} frames",
+                    source.label,
+                    frames.len()
+                ))
+            })?;
+            let cropped;
+            let base = match planned.crop {
+                Some(c) => {
+                    cropped = crop_to(frame, c)?;
+                    &cropped
+                }
+                None => frame,
+            };
+            let resized = lanczos_to(base, planned.resize_width, planned.resize_height)?;
+            if planned.min_size_upscaled {
+                lanczos_to(&resized, planned.pixel_width, planned.pixel_height)
+            } else {
+                Ok(resized)
+            }
+        })
         .collect()
-}
-
-/// The shared canvas every source is fitted onto: source 0's resize target when there is more than
-/// one source, `None` (each source on its own target) for a single source. Validates that there is
-/// at least one source and that none is empty.
-pub fn encode_canvas(images: &[Image], short_edge: u32) -> Result<Option<(u32, u32)>> {
-    let Some(first) = images.first() else {
-        return Err(Error::Msg("refmod: no source images to prepare".into()));
-    };
-    if images.iter().any(|i| i.width == 0 || i.height == 0) {
-        return Err(Error::Msg(
-            "refmod: a source image has an empty extent".into(),
-        ));
-    }
-    Ok((images.len() > 1)
-        .then(|| gen_core::refmod::resize_target_short_edge(first.width, first.height, short_edge)))
-}
-
-/// Prepare **one** source onto `canvas` (from [`encode_canvas`]) — so an extractor can resize,
-/// encode and drop each source in turn instead of holding every prepared copy at once.
-pub fn prepare_encode_source(
-    img: &Image,
-    canvas: Option<(u32, u32)>,
-    short_edge: u32,
-) -> Result<Image> {
-    let resized = match canvas {
-        Some((cw, ch)) => {
-            let cropped = center_crop_to_aspect(img, cw, ch)?;
-            lanczos_to(&cropped, cw, ch)?
-        }
-        None => {
-            let (tw, th) =
-                gen_core::refmod::resize_target_short_edge(img.width, img.height, short_edge);
-            lanczos_to(img, tw, th)?
-        }
-    };
-    let (mw, mh) = gen_core::refmod::ensure_min_size(
-        resized.width,
-        resized.height,
-        gen_core::refmod::REFMOD_MIN_SOURCE_EDGE,
-    );
-    if (mw, mh) == (resized.width, resized.height) {
-        Ok(resized)
-    } else {
-        lanczos_to(&resized, mw, mh)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gen_core::refmod::RefModSourceDtype;
+    use gen_core::refmod::{
+        center_crop_box, RefModEncoderGeometry, RefModExtractRequest, RefModPlan, RefModRecipe,
+        RefModSourceDtype,
+    };
 
     fn latent(t: usize, h: usize, w: usize) -> RefModLatentTensor {
         RefModLatentTensor::new(
@@ -309,41 +306,110 @@ mod tests {
             .contains("re-extract"));
     }
 
-    #[test]
-    fn source_preparation_follows_upstream_encode_geometry() {
-        // One source: downscale-only onto its own /32 target, no crop.
-        let one = prepare_encode_sources(&[image(1920, 1080)], 1024).unwrap();
-        assert_eq!((one[0].width, one[0].height), (1824, 1024));
-        // Small sources are never upscaled by the resize, only by the 320 floor.
-        let small = prepare_encode_sources(&[image(200, 100)], 1024).unwrap();
-        assert_eq!((small[0].width, small[0].height), (640, 320));
-        // Several sources share source 0's canvas (cover-cropped), so their latents stack.
-        let many = prepare_encode_sources(
-            &[image(1024, 1536), image(2000, 1000), image(512, 512)],
-            1024,
-        )
-        .unwrap();
-        for m in &many {
-            assert_eq!((m.width, m.height), (1024, 1536));
-            assert_eq!(m.pixels.len(), 1024 * 1536 * 3);
+    fn plan_for(sources: &[RefModSource], recipe: RefModRecipe) -> RefModPlan {
+        RefModExtractRequest {
+            sources: sources.to_vec(),
+            mask: None,
+            recipe,
+            cancel: Default::default(),
         }
-        assert!(prepare_encode_sources(&[], 1024).is_err());
+        .plan(RefModEncoderGeometry::MINIMAX_H3)
+        .unwrap()
+    }
+
+    fn flat(w: u32, h: u32, v: u8) -> Image {
+        Image {
+            width: w,
+            height: h,
+            pixels: vec![v; (w * h * 3) as usize],
+        }
     }
 
     #[test]
-    fn center_crop_matches_comfyui_arithmetic() {
-        // 2000x1000 onto a 1:1 canvas: x = round((2000 - 2000·0.5)/2) = 500.
-        let c = center_crop_to_aspect(&image(2000, 1000), 64, 64).unwrap();
-        assert_eq!((c.width, c.height), (1000, 1000));
-        let src = image(2000, 1000);
-        assert_eq!(c.pixels[..3], src.pixels[500 * 3..500 * 3 + 3]);
-        // A taller source crops rows instead.
-        let r = center_crop_to_aspect(&image(100, 300), 64, 64).unwrap();
-        assert_eq!((r.width, r.height), (100, 100));
-        // Same aspect: untouched.
+    fn planned_frames_follow_upstream_encode_geometry() {
+        // One source: downscale-only onto its own /32 target, no crop.
+        let one = RefModSource::image("one", image(1920, 1080));
+        let p = plan_for(std::slice::from_ref(&one), RefModRecipe::identity("x"));
+        let f = prepare_planned_frames(&one, &p.sources[0]).unwrap();
+        assert_eq!((f.len(), f[0].width, f[0].height), (1, 1824, 1024));
+        // Small sources are never upscaled by the resize, only by the 320 floor.
+        let small = RefModSource::image("small", image(200, 100));
+        let p = plan_for(std::slice::from_ref(&small), RefModRecipe::identity("x"));
+        let f = prepare_planned_frames(&small, &p.sources[0]).unwrap();
+        assert_eq!((f[0].width, f[0].height), (640, 320));
+        // Several sources share source 0's canvas (cover-cropped), so their latents stack.
+        let many = [
+            RefModSource::image("a", image(1024, 1536)),
+            RefModSource::image("b", image(2000, 1000)),
+            RefModSource::image("c", image(512, 512)),
+        ];
+        let p = plan_for(&many, RefModRecipe::identity("x"));
+        for (s, ps) in many.iter().zip(&p.sources) {
+            let f = prepare_planned_frames(s, ps).unwrap();
+            assert_eq!((f[0].width, f[0].height), (1024, 1536));
+            assert_eq!(f[0].pixels.len(), 1024 * 1536 * 3);
+            assert_eq!((ps.pixel_width, ps.pixel_height), (1024, 1536));
+        }
+    }
+
+    #[test]
+    fn planned_video_frames_are_the_sampled_and_snapped_frames_in_order() {
+        // 30 frames whose value is their index: encode mode samples 16, the 4k+1 snap keeps 13.
+        let frames: Vec<Image> = (0..30).map(|i| flat(64, 48, i as u8 * 8)).collect();
+        let video = RefModSource::video("clip", frames, 24.0);
+        let p = plan_for(std::slice::from_ref(&video), RefModRecipe::identity("v"));
+        let ps = &p.sources[0];
         assert_eq!(
-            center_crop_to_aspect(&image(64, 32), 128, 64).unwrap(),
-            image(64, 32)
+            ps.frame_indices,
+            vec![0, 2, 4, 6, 8, 10, 12, 14, 15, 17, 19, 21, 23]
         );
+        let f = prepare_planned_frames(&video, ps).unwrap();
+        assert_eq!(f.len(), 13);
+        for (img, &i) in f.iter().zip(&ps.frame_indices) {
+            assert_eq!((img.width, img.height), (ps.pixel_width, ps.pixel_height));
+            let want = i as i32 * 8;
+            assert!(
+                img.pixels.iter().all(|&v| (i32::from(v) - want).abs() <= 1),
+                "frame {i} carries its own content"
+            );
+        }
+    }
+
+    #[test]
+    fn the_planned_crop_box_is_cut_from_the_source() {
+        // 2000x1000 onto a 1:1 canvas: x = round((2000 - 2000·0.5)/2) = 500.
+        let src = image(2000, 1000);
+        let b = center_crop_box(2000, 1000, 64, 64).unwrap();
+        assert_eq!(
+            b,
+            RefModCropBox {
+                x: 500,
+                y: 0,
+                width: 1000,
+                height: 1000
+            }
+        );
+        let c = crop_to(&src, b).unwrap();
+        assert_eq!((c.width, c.height), (1000, 1000));
+        assert_eq!(c.pixels[..3], src.pixels[500 * 3..500 * 3 + 3]);
+        assert!(crop_to(
+            &image(10, 10),
+            RefModCropBox {
+                x: 5,
+                y: 0,
+                width: 6,
+                height: 2
+            }
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn media_that_disagrees_with_its_plan_is_refused() {
+        let a = RefModSource::image("a", image(64, 64));
+        let p = plan_for(std::slice::from_ref(&a), RefModRecipe::identity("x"));
+        let b = RefModSource::image("b", image(96, 64));
+        let e = prepare_planned_frames(&b, &p.sources[0]).unwrap_err();
+        assert!(e.to_string().contains("planned as 64x64"), "{e}");
     }
 }

@@ -1,192 +1,116 @@
-//! The `RefModExtractor` provider contract and the backend-neutral artifact assembly.
+//! The `RefModExtractor` provider contract and the backend-neutral extraction pipeline.
 //!
 //! An extractor is a **VAE-only** provider: it loads the H3 video VAE's encode half (no DiT, no
-//! text encoder), encodes each prepared source image to its normalized latent and hands the
-//! per-source latents to [`assemble_encode_artifact`], which stacks them, applies the token budget
-//! and writes upstream's metadata. Both H3 engines share that assembly, so the two backends cannot
-//! disagree about anything but the VAE arithmetic itself.
+//! text encoder) and encodes each source's prepared pixels to its normalized latent. Everything
+//! else is shared here, so the two backends cannot disagree about anything but the VAE arithmetic:
 //!
-//! SW-6056 scope is upstream's **`encode`** mode over ordered images. `training` (pooled / refined)
-//! mode, video and GIF sources and masks are SW-6057; a request for them is refused as
-//! [`crate::Error::Unsupported`] rather than approximated.
+//! * [`RefModExtractRequest::plan`] / [`super::plan_extraction`] — every geometric decision;
+//! * [`run_extraction`] — the per-source loop (cancellation, progress), driving an engine's
+//!   `encode_source` callback in plan order;
+//! * [`RefModAssembler`] — per source: check the encoder's latent against the plan, apply the
+//!   subject mask, then store the encode (`encode`) or pool and refine it (`training`), each
+//!   rounded through F16 as upstream stores it; then stack, repeat, fit the token budget and write
+//!   upstream's metadata plus the extraction record.
 
-use super::artifact::{RefModArtifact, RefModKind, RefModMeta, CONCEPT_TYPES};
-use super::math::{fit_token_budget_indices, token_count};
-use super::{RefModError, RefModLatentTensor, RefModSourceDtype, REFMOD_MAX_TOKENS};
+use super::artifact::{
+    RefModArtifact, RefModExtractionRecord, RefModKind, RefModMeta, RefModProvenance,
+};
+use super::math::{
+    fit_token_budget_indices_with, mask_latent, mask_to_latent_grid, pool_latent, refine_latent,
+    token_count,
+};
+use super::media::{
+    RefModMask, RefModMaskInput, RefModMaskLayout, RefModSource, REFMOD_MAX_SOURCES,
+};
+use super::plan::{
+    plan_extraction, RefModEncoderGeometry, RefModPlan, RefModPlanInput, RefModPlannedSource,
+};
+use super::recipe::auto_tags;
+use super::{
+    RefModError, RefModLatentTensor, RefModMode, RefModRecipe, RefModSourceDtype,
+    REFMOD_LATENT_CHANNELS,
+};
 use crate::media::Image;
 use crate::runtime::{CancelFlag, Progress};
 use crate::Result;
 
-/// The community identity preset's short edge (`cguide:15-23`).
-pub const IDENTITY_PRESET_SHORT_EDGE: u32 = 1024;
-/// The community identity preset's token budget (`cguide:98-105`; adele's 26 stills fit to 8 frames).
-pub const IDENTITY_PRESET_MAX_TOKENS: u32 = 8192;
-/// Port decision: the most source images one extraction accepts (upstream's folder loader tops out
-/// at 256 items).
-pub const REFMOD_MAX_SOURCES: usize = 256;
-/// `nodes._ensure_min_size`'s floor: a source below it is upscaled so the VAE's tiled encode never
-/// sees a sliver tile.
-pub const REFMOD_MIN_SOURCE_EDGE: u32 = 320;
-/// Upstream's `ref_resolution` widget range (`nodes:1153-1249`): 256..=2048 in steps of 64.
-const SHORT_EDGE_RANGE: std::ops::RangeInclusive<u32> = 256..=2048;
-const SHORT_EDGE_STEP: u32 = 64;
-
-/// Extraction mode — upstream's `mode` (`full` / `pooled` are its legacy aliases).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum RefModMode {
-    /// Store the full-resolution normalized encode unchanged.
-    Encode,
-    /// Pool to a small grid and refine (SW-6057; not implemented by SW-6056 extractors).
-    Training,
-}
-
-impl RefModMode {
-    /// The metadata spelling.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Encode => "encode",
-            Self::Training => "training",
-        }
-    }
-}
-
-impl std::str::FromStr for RefModMode {
-    type Err = RefModError;
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        match s.trim() {
-            "encode" | "full" => Ok(Self::Encode),
-            "training" | "pooled" => Ok(Self::Training),
-            other => Err(RefModError::Recipe(format!(
-                "unknown mode {other:?}; expected \"encode\" or \"training\""
-            ))),
-        }
-    }
-}
-
-/// How to build a RefMod. [`RefModRecipe::identity`] is the community identity preset.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RefModRecipe {
-    /// Extraction mode.
-    pub mode: RefModMode,
-    /// Target short edge in pixels — downscale only (256..=2048, multiple of 64).
-    pub short_edge: u32,
-    /// Token budget (`0` = upstream's "off", bounded here by [`REFMOD_MAX_TOKENS`]).
-    pub max_tokens: u32,
-    /// Mod name (sanitized as upstream does: trimmed, `/` and `\` → `_`, non-empty).
-    pub name: String,
-    /// Free-text description.
-    pub description: String,
-    /// One of [`CONCEPT_TYPES`].
-    pub concept_type: String,
-}
-
-impl RefModRecipe {
-    /// The identity preset: `encode`, short edge 1024, 8192 tokens, concept `identity`.
-    pub fn identity(name: impl Into<String>) -> Self {
-        Self {
-            mode: RefModMode::Encode,
-            short_edge: IDENTITY_PRESET_SHORT_EDGE,
-            max_tokens: IDENTITY_PRESET_MAX_TOKENS,
-            name: name.into(),
-            description: String::new(),
-            concept_type: "identity".to_string(),
-        }
-    }
-
-    /// The token budget actually applied: `max_tokens`, or the artifact bound when it is `0`.
-    pub fn token_budget(&self) -> usize {
-        match self.max_tokens {
-            0 => REFMOD_MAX_TOKENS,
-            n => (n as usize).min(REFMOD_MAX_TOKENS),
-        }
-    }
-
-    /// Upstream's `_sanitize_name`.
-    pub fn sanitized_name(&self) -> std::result::Result<String, RefModError> {
-        let name = self.name.trim().replace(['/', '\\'], "_");
-        if name.is_empty() {
-            return Err(RefModError::Recipe(
-                "the RefMod name is empty; give it a name".into(),
-            ));
-        }
-        Ok(name)
-    }
-
-    /// Validate every recipe field. `training` mode is refused as not yet implemented.
-    pub fn validate(&self) -> std::result::Result<(), RefModError> {
-        if self.mode != RefModMode::Encode {
-            return Err(RefModError::Recipe(format!(
-                "mode {:?} is not implemented yet — this engine extracts `encode` RefMods (the \
-                 pooled/refined `training` mode is a separate capability); use mode \"encode\"",
-                self.mode.as_str()
-            )));
-        }
-        if !SHORT_EDGE_RANGE.contains(&self.short_edge)
-            || !self.short_edge.is_multiple_of(SHORT_EDGE_STEP)
-        {
-            return Err(RefModError::Recipe(format!(
-                "short edge {} must be within {}..={} and a multiple of {SHORT_EDGE_STEP}",
-                self.short_edge,
-                SHORT_EDGE_RANGE.start(),
-                SHORT_EDGE_RANGE.end()
-            )));
-        }
-        if self.max_tokens as usize > REFMOD_MAX_TOKENS {
-            return Err(RefModError::Recipe(format!(
-                "max tokens {} exceeds the {REFMOD_MAX_TOKENS}-token RefMod bound",
-                self.max_tokens
-            )));
-        }
-        if !CONCEPT_TYPES.contains(&self.concept_type.as_str()) {
-            return Err(RefModError::Recipe(format!(
-                "concept type {:?} is not one of {CONCEPT_TYPES:?}",
-                self.concept_type
-            )));
-        }
-        self.sanitized_name()?;
-        Ok(())
-    }
-}
-
-/// One extraction job: ordered source images plus the recipe.
+/// One extraction job: ordered sources, an optional subject mask, the recipe.
 #[derive(Clone, Debug)]
 pub struct RefModExtractRequest {
-    /// Source images, in the order their latent frames are stacked.
-    pub images: Vec<Image>,
+    /// Sources, in the order their latent frames are stacked.
+    pub sources: Vec<RefModSource>,
+    /// Subject mask(s); `None` extracts unmasked.
+    pub mask: Option<RefModMaskInput>,
     /// How to build the RefMod.
     pub recipe: RefModRecipe,
-    /// Cooperative cancellation, checked before the VAE loads and between sources.
+    /// Cooperative cancellation, checked before the VAE loads, between sources and between
+    /// refinement steps.
     pub cancel: CancelFlag,
 }
 
 impl RefModExtractRequest {
-    /// The checks every extractor runs before reading a weight.
-    pub fn validate(&self) -> std::result::Result<(), RefModError> {
+    /// Ordered stills, unmasked.
+    pub fn from_images(images: Vec<Image>, recipe: RefModRecipe) -> Self {
+        Self {
+            sources: images
+                .into_iter()
+                .enumerate()
+                .map(|(i, img)| RefModSource::image(format!("image {i}"), img))
+                .collect(),
+            mask: None,
+            recipe,
+            cancel: CancelFlag::default(),
+        }
+    }
+
+    /// The mask layout.
+    pub fn mask_layout(&self) -> RefModMaskLayout {
+        self.mask
+            .as_ref()
+            .map_or(RefModMaskLayout::None, RefModMaskInput::layout)
+    }
+
+    /// Check the decoded media and masks, then plan against `encoder`.
+    pub fn plan(
+        &self,
+        encoder: RefModEncoderGeometry,
+    ) -> std::result::Result<RefModPlan, RefModError> {
         self.recipe.validate()?;
-        if self.images.is_empty() {
+        if self.sources.is_empty() {
             return Err(RefModError::Recipe(
-                "a RefMod needs at least one source image".into(),
+                "a RefMod needs at least one source image or video".into(),
             ));
         }
-        if self.images.len() > REFMOD_MAX_SOURCES {
+        if self.sources.len() > REFMOD_MAX_SOURCES {
             return Err(RefModError::Recipe(format!(
-                "{} source images exceeds the {REFMOD_MAX_SOURCES}-image bound",
-                self.images.len()
+                "{} sources exceeds the {REFMOD_MAX_SOURCES}-source bound",
+                self.sources.len()
             )));
         }
-        for (i, img) in self.images.iter().enumerate() {
-            let expected = img.width as usize * img.height as usize * 3;
-            if img.width == 0 || img.height == 0 || img.pixels.len() != expected {
-                return Err(RefModError::Recipe(format!(
-                    "source image {i} is {}x{} with {} bytes; an RGB8 source needs a positive \
-                     extent and {expected} bytes",
-                    img.width,
-                    img.height,
-                    img.pixels.len()
-                )));
+        for (i, s) in self.sources.iter().enumerate() {
+            s.validate(i)?;
+        }
+        match &self.mask {
+            None => {}
+            Some(RefModMaskInput::Broadcast(m)) => m.validate("the mask")?,
+            Some(RefModMaskInput::PerSource(ms)) => {
+                for (i, m) in ms.iter().enumerate() {
+                    m.validate(&format!("mask {i}"))?;
+                }
             }
         }
-        Ok(())
+        let inputs: Vec<RefModPlanInput> = self
+            .sources
+            .iter()
+            .map(|s| RefModPlanInput::Media(s.info()))
+            .collect();
+        plan_extraction(&inputs, self.mask_layout(), &self.recipe, encoder)
+    }
+
+    /// The checks every extractor runs before reading a weight: the media, the masks and a plan
+    /// against the shipped H3 encoder geometry.
+    pub fn validate(&self) -> std::result::Result<(), RefModError> {
+        self.plan(RefModEncoderGeometry::MINIMAX_H3).map(drop)
     }
 }
 
@@ -203,7 +127,7 @@ pub struct RefModExtractorDescriptor {
     pub modes: &'static [RefModMode],
     /// Latent channels produced.
     pub latent_channels: usize,
-    /// Most source images per extraction.
+    /// Most sources per extraction.
     pub max_sources: usize,
     /// Whether this extractor only runs on macOS.
     pub mac_only: bool,
@@ -232,10 +156,10 @@ pub trait RefModExtractor {
         req.validate().map_err(Into::into)
     }
 
-    /// Encode `req.images` into a validated RefMod artifact. Emits `Progress::Loading(Renderer)`
-    /// while the VAE loads, `Progress::Step { current, total }` per encoded source and
-    /// `Progress::PostProcessing` while the token budget is applied; returns
-    /// [`crate::Error::Canceled`] once `req.cancel` is set.
+    /// Extract a validated RefMod artifact from `req.sources`. Emits `Progress::Loading(Renderer)`
+    /// while the VAE loads, `Progress::Step { current, total }` per finished source and
+    /// `Progress::PostProcessing` while the stack is assembled; returns [`crate::Error::Canceled`]
+    /// once `req.cancel` is set.
     fn extract(
         &self,
         req: &RefModExtractRequest,
@@ -243,86 +167,370 @@ pub trait RefModExtractor {
     ) -> Result<RefModArtifact>;
 }
 
-/// One encoded source's pre-stack latent dims, for `source_shape`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RefModSourceShape {
-    /// Latent frames.
-    pub frames: usize,
-    /// Latent height.
-    pub height: usize,
-    /// Latent width.
-    pub width: usize,
+/// A latent as an encoder or a pipeline stage hands it over: `[C, T, H, W]` row-major `f32`, not
+/// yet subject to the per-artifact token bound (a long video's full encode exceeds it before it is
+/// pooled or fitted).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RefModRawLatent {
+    /// `[C, T, H, W]`.
+    pub shape: [usize; 4],
+    /// Values.
+    pub data: Vec<f32>,
 }
 
-/// Build an `encode`-mode artifact from per-source **normalized** latents, in source order — the
-/// tail of upstream's extract node (`nodes:1441-1511`), shared by both engines:
-///
-/// 1. round each latent through F16 (upstream stores `z.to(float16)` before fitting);
-/// 2. concatenate along `T` (sources share `H x W` by construction — the encode canvas);
-/// 3. fit the token budget ([`fit_token_budget_indices`]);
-/// 4. write upstream's metadata: `kind`, `source` (`image` / `stack`), `source_shape`, the
-///    `full-res` pool note, `optimize_steps: 0`, the `"N img, 0 vid"` tag.
+impl RefModRawLatent {
+    /// Wrap, checking the payload length.
+    pub fn new(shape: [usize; 4], data: Vec<f32>) -> std::result::Result<Self, RefModError> {
+        let expected = shape.iter().product::<usize>();
+        if data.len() != expected {
+            return Err(RefModError::PayloadSize {
+                bytes: data.len() * 4,
+                expected: expected * 4,
+            });
+        }
+        Ok(Self { shape, data })
+    }
+
+    fn rounded_f16(mut self) -> Self {
+        self.data
+            .iter_mut()
+            .for_each(|v| *v = crate::numeric::round_f16(*v));
+        self
+    }
+}
+
+impl From<RefModLatentTensor> for RefModRawLatent {
+    fn from(l: RefModLatentTensor) -> Self {
+        Self {
+            shape: l.shape(),
+            data: l.data().to_vec(),
+        }
+    }
+}
+
+/// Runs the per-source half of upstream's extract node (`nodes:1436-1452`) against a plan and
+/// assembles the artifact (`nodes:1473-1511`).
+pub struct RefModAssembler<'a> {
+    plan: &'a RefModPlan,
+    backend: &'static str,
+    stored: Vec<RefModRawLatent>,
+}
+
+impl<'a> RefModAssembler<'a> {
+    /// An assembler for `plan`; `backend` is recorded in the provenance.
+    pub fn new(plan: &'a RefModPlan, backend: &'static str) -> Self {
+        Self {
+            plan,
+            backend,
+            stored: Vec::with_capacity(plan.sources.len()),
+        }
+    }
+
+    /// Take the next source's **normalized** encoder latent (`[24, T, H, W]` exactly as planned):
+    /// apply its mask, then keep the F16 encode (`encode`) or pool it to the planned grid and refine
+    /// it against the full encode (`training`). `mask` is this source's mask when the plan is
+    /// masked.
+    pub fn push_source(
+        &mut self,
+        latent: RefModRawLatent,
+        mask: Option<&RefModMask>,
+        cancel: &CancelFlag,
+    ) -> Result<()> {
+        let i = self.stored.len();
+        let Some(ps) = self.plan.sources.get(i) else {
+            return Err(crate::Error::Msg(format!(
+                "refmod: source {i} pushed but the plan has {} sources",
+                self.plan.sources.len()
+            )));
+        };
+        let [t, h, w] = ps.encoded_latent;
+        let want = [REFMOD_LATENT_CHANNELS, t, h, w];
+        if latent.shape != want || latent.data.len() != want.iter().product::<usize>() {
+            return Err(crate::Error::Msg(format!(
+                "refmod: the encoder produced a {:?} latent for source {i} ({:?}) but the plan \
+                 predicted {want:?} — the VAE does not match the encoder geometry it was planned with",
+                latent.shape, ps.label
+            )));
+        }
+        if let Some(j) = latent.data.iter().position(|v| !v.is_finite()) {
+            return Err(crate::Error::Msg(format!(
+                "refmod: the encoder produced a non-finite value ({}) at {j} for source {i} ({:?})",
+                latent.data[j], ps.label
+            )));
+        }
+        let recipe = &self.plan.recipe;
+        let full = if ps.masked {
+            let m = mask.ok_or_else(|| {
+                crate::Error::Msg(format!(
+                    "refmod: the plan masks source {i} ({:?}) but no mask was supplied",
+                    ps.label
+                ))
+            })?;
+            m.validate(&format!("mask for source {i}"))?;
+            let grid = mask_to_latent_grid(
+                &m.values,
+                (m.height as usize, m.width as usize),
+                (ps.pixel_height as usize, ps.pixel_width as usize),
+                (h, w),
+            );
+            RefModRawLatent {
+                shape: want,
+                data: mask_latent(
+                    &latent.data,
+                    want,
+                    &grid,
+                    recipe.background_retention as f32,
+                ),
+            }
+        } else {
+            latent
+        };
+        let stored = match recipe.mode {
+            RefModMode::Encode => full.rounded_f16(),
+            RefModMode::Training => {
+                let [pt, gh, gw] = ps.stored_latent;
+                let small_shape = [REFMOD_LATENT_CHANNELS, pt, gh, gw];
+                let pooled = RefModRawLatent {
+                    shape: small_shape,
+                    data: pool_latent(&full.data, want, ps.stored_latent)?,
+                }
+                .rounded_f16();
+                match recipe.effective_refine_steps() {
+                    0 => pooled,
+                    steps => RefModRawLatent {
+                        shape: small_shape,
+                        data: refine_latent(
+                            &pooled.data,
+                            small_shape,
+                            &full.data,
+                            want,
+                            steps,
+                            recipe.refine_lr as f32,
+                            cancel,
+                        )?,
+                    }
+                    .rounded_f16(),
+                }
+            }
+        };
+        self.stored.push(stored);
+        Ok(())
+    }
+
+    /// Stack every pushed source, repeat, fit the budget and write the artifact. Emits
+    /// `Progress::PostProcessing`.
+    pub fn finish(self, on_progress: &mut dyn FnMut(Progress)) -> Result<RefModArtifact> {
+        let plan = self.plan;
+        if self.stored.len() != plan.sources.len() {
+            return Err(crate::Error::Msg(format!(
+                "refmod: {} of the plan's {} sources were encoded",
+                self.stored.len(),
+                plan.sources.len()
+            )));
+        }
+        let artifact = finish_artifact(
+            &plan.recipe,
+            self.stored,
+            FinishMeta {
+                source: plan.source.clone(),
+                source_shape: plan.source_shape.clone(),
+                tags: plan.tags.clone(),
+                pool_note: &|t| plan.pool_note(t),
+                backend: Some(self.backend),
+            },
+            on_progress,
+        )?;
+        let shape = artifact.latent.shape();
+        let agrees = if plan.exact {
+            shape == plan.latent_shape
+        } else {
+            shape[0] == plan.latent_shape[0]
+                && shape[2..] == plan.latent_shape[2..]
+                && shape[1] <= plan.latent_shape[1]
+        };
+        if !agrees {
+            return Err(crate::Error::Msg(format!(
+                "refmod: assembled a {shape:?} latent but the plan predicted {:?}{}",
+                plan.latent_shape,
+                if plan.exact { "" } else { " (at most)" }
+            )));
+        }
+        Ok(artifact)
+    }
+}
+
+/// The metadata the stack tail needs beyond the recipe.
+struct FinishMeta<'a> {
+    source: String,
+    source_shape: String,
+    tags: Vec<String>,
+    pool_note: &'a dyn Fn(usize) -> String,
+    backend: Option<&'static str>,
+}
+
+/// Stack (`torch.cat(dim=2)`), repeat the whole stack `multiplier` times along time
+/// (`[a, b, a, b, …]`), fit the token budget, then validate and describe the result. Every input is
+/// already rounded through F16.
+fn finish_artifact(
+    recipe: &RefModRecipe,
+    stored: Vec<RefModRawLatent>,
+    meta: FinishMeta<'_>,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<RefModArtifact> {
+    on_progress(Progress::PostProcessing);
+    let sources = stored.len();
+    let (stacked_shape, stacked) =
+        super::stack_frames_raw(stored.iter().map(|l| (l.shape, l.data.as_slice())))?;
+    drop(stored);
+    let [c, t, h, w] = stacked_shape;
+    let plane = h * w;
+    let m = recipe.multiplier.max(1) as usize;
+    let (rep_shape, repeated) = if m == 1 {
+        (stacked_shape, stacked)
+    } else {
+        let mut out = Vec::with_capacity(stacked.len() * m);
+        for ci in 0..c {
+            let block = &stacked[ci * t * plane..(ci + 1) * t * plane];
+            for _ in 0..m {
+                out.extend_from_slice(block);
+            }
+        }
+        ([c, t * m, h, w], out)
+    };
+    let kept = fit_token_budget_indices_with(
+        &repeated,
+        rep_shape,
+        recipe.token_budget(),
+        recipe.dedup_threshold as f32,
+    );
+    let data = if kept.len() == rep_shape[1] {
+        repeated
+    } else {
+        super::select_frames_raw(&repeated, rep_shape, &kept)?
+    };
+    let latent = RefModLatentTensor::new([c, kept.len(), h, w], data, RefModSourceDtype::F16)?;
+    let frames = latent.frames();
+    let record = RefModExtractionRecord {
+        latent_shape: latent.shape().to_vec(),
+        tokens: latent.token_count(),
+        sources,
+        stacked_frames: rep_shape[1],
+        kept_frames: kept,
+    };
+    let meta = RefModMeta {
+        name: recipe.sanitized_name()?,
+        kind: RefModKind::for_frames(frames),
+        latent_h: h,
+        latent_w: w,
+        latent_t: frames,
+        mode: recipe.mode.as_str().to_string(),
+        source: meta.source,
+        source_shape: meta.source_shape,
+        pool: (meta.pool_note)(frames),
+        optimize_steps: u64::from(recipe.effective_refine_steps()),
+        tags: meta.tags,
+        description: recipe.description.trim().to_string(),
+        concept_type: recipe.concept_type.as_str().to_string(),
+        format_version: Some(super::REFMOD_FORMAT_VERSION),
+        provenance: Some(RefModProvenance {
+            recipe: Some(serde_json::to_value(recipe).map_err(|e| {
+                crate::Error::Msg(format!("refmod: the recipe does not serialize: {e}"))
+            })?),
+            backend: meta.backend.map(str::to_string),
+            extraction: Some(record),
+            ..Default::default()
+        }),
+        extra: Default::default(),
+    };
+    debug_assert_eq!(meta.token_count(), token_count(frames, h, w));
+    Ok(RefModArtifact::new(latent, meta)?)
+}
+
+/// The shared extraction loop: plan `req` against `encoder`, then for each planned source in order
+/// check cancellation, call `encode_source` (the engine prepares that source's pixels per the plan
+/// and returns its normalized VAE latent), hand it to the [`RefModAssembler`] and report
+/// `Progress::Step`; finally assemble.
+pub fn run_extraction(
+    req: &RefModExtractRequest,
+    encoder: RefModEncoderGeometry,
+    backend: &'static str,
+    encode_source: &mut dyn FnMut(&RefModPlannedSource, &RefModSource) -> Result<RefModRawLatent>,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<RefModArtifact> {
+    let plan = req.plan(encoder)?;
+    let mut assembler = RefModAssembler::new(&plan, backend);
+    let total = plan.sources.len() as u32;
+    for (i, ps) in plan.sources.iter().enumerate() {
+        if req.cancel.is_cancelled() {
+            return Err(crate::Error::Canceled);
+        }
+        let latent = encode_source(ps, &req.sources[ps.input_index])?;
+        let mask = req.mask.as_ref().and_then(|m| m.mask_for(i));
+        assembler.push_source(latent, mask, &req.cancel)?;
+        on_progress(Progress::Step {
+            current: i as u32 + 1,
+            total,
+        });
+    }
+    if req.cancel.is_cancelled() {
+        return Err(crate::Error::Canceled);
+    }
+    assembler.finish(on_progress)
+}
+
+/// Assemble an `encode`-mode artifact from already-encoded, **normalized** single-source latents
+/// (stills, in order) without a pixel plan: round each through F16, stack, repeat, fit the budget
+/// and write upstream's metadata — the same tail [`RefModAssembler::finish`] runs.
 pub fn assemble_encode_artifact(
     recipe: &RefModRecipe,
     per_source: &[RefModLatentTensor],
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<RefModArtifact> {
     recipe.validate()?;
-    if per_source.is_empty() {
-        return Err(RefModError::Recipe("no encoded sources to assemble".into()).into());
+    if recipe.mode != RefModMode::Encode {
+        return Err(RefModError::Recipe(
+            "assembling pre-encoded latents is an \"encode\"-mode operation".into(),
+        )
+        .into());
     }
-    on_progress(Progress::PostProcessing);
-    let rounded = per_source
+    let Some(first) = per_source.first() else {
+        return Err(RefModError::Recipe("no encoded sources to assemble".into()).into());
+    };
+    let (h, w) = (first.height(), first.width());
+    let stored: Vec<RefModRawLatent> = per_source
         .iter()
-        .map(|l| l.rounded_to(RefModSourceDtype::F16))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let source_shape = rounded
+        .map(|l| RefModRawLatent::from(l.clone()).rounded_f16())
+        .collect();
+    let source_shape = per_source
         .iter()
         .map(|l| format!("{}x{}x{}", l.frames(), l.height(), l.width()))
         .collect::<Vec<_>>()
         .join(" +");
-    // Stack WITHOUT the per-artifact token bound, fit the budget, then validate the fitted
-    // latent: upstream stacks every source first, and a large stack only fits after the budget.
-    let (stacked_shape, stacked) = super::stack_frames_raw(&rounded)?;
-    drop(rounded);
-    let budget = recipe.token_budget();
-    let kept = fit_token_budget_indices(&stacked, stacked_shape, budget);
-    let [c, t, h, w] = stacked_shape;
-    let data = if kept.len() == t {
-        stacked
-    } else {
-        super::select_frames_raw(&stacked, stacked_shape, &kept)?
-    };
-    let latent = RefModLatentTensor::new([c, kept.len(), h, w], data, RefModSourceDtype::F16)?;
-    let (h, w) = (latent.height(), latent.width());
-    let meta = RefModMeta {
-        name: recipe.sanitized_name()?,
-        kind: RefModKind::for_frames(latent.frames()),
-        latent_h: h,
-        latent_w: w,
-        latent_t: latent.frames(),
-        mode: recipe.mode.as_str().to_string(),
-        source: if per_source.len() > 1 {
-            "stack"
-        } else {
-            "image"
-        }
-        .to_string(),
-        source_shape,
-        pool: format!(
-            "full-res {}x{}px (short-edge cap {}px)",
-            w * super::REFMOD_PIXELS_PER_LATENT as usize,
-            h * super::REFMOD_PIXELS_PER_LATENT as usize,
-            recipe.short_edge
-        ),
-        optimize_steps: 0,
-        tags: vec![format!("{} img, 0 vid", per_source.len())],
-        description: recipe.description.trim().to_string(),
-        concept_type: recipe.concept_type.clone(),
-        format_version: Some(super::REFMOD_FORMAT_VERSION),
-        provenance: None,
-        extra: Default::default(),
-    };
-    debug_assert_eq!(meta.token_count(), token_count(latent.frames(), h, w));
-    Ok(RefModArtifact::new(latent, meta)?)
+    let mut tags = auto_tags(per_source.len(), 0, recipe.multiplier, None);
+    tags.extend(recipe.user_tags());
+    let px = super::REFMOD_PIXELS_PER_LATENT as usize;
+    finish_artifact(
+        recipe,
+        stored,
+        FinishMeta {
+            source: if per_source.len() > 1 {
+                "stack"
+            } else {
+                "image"
+            }
+            .to_string(),
+            source_shape,
+            tags,
+            pool_note: &|_| {
+                format!(
+                    "full-res {}x{}px (short-edge cap {}px)",
+                    w * px,
+                    h * px,
+                    recipe.short_edge
+                )
+            },
+            backend: None,
+        },
+        on_progress,
+    )
 }

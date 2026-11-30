@@ -1,24 +1,26 @@
-//! The MLX **RefMod extractor** (SW-6056): a VAE-only provider that encodes ordered source images
-//! into a stored MiniMax-H3 RefMod.
+//! The MLX **RefMod extractor** (SW-6056 / SW-6057): a VAE-only provider that turns ordered stills,
+//! videos and GIFs into a stored MiniMax-H3 RefMod.
 //!
 //! It loads the H3 video VAE's **encode half only** ([`MiniMaxH3VideoVae::load_encode_only`]) — no
-//! DiT, no text encoder — and runs upstream's `encode` mode: each source is resized
-//! ([`gen_core_h3::h3_refmod::prepare_encode_sources`]), encoded as a single frame to its
-//! posterior **mean**, normalized by the VAE's per-channel statistics (the
-//! [`LatentCodec::encode`] contract, `(mean − latents_mean) / latents_std`) and handed to the shared
-//! [`assemble_encode_artifact`] for stacking, the token budget and metadata. Upstream stores the raw
-//! output of ComfyUI's `vae.encode`, which is exactly that normalized mean (SPEC §1.2).
+//! DiT, no text encoder. Everything but the VAE arithmetic is the shared gen-core pipeline
+//! ([`run_extraction`]): the request is planned against this VAE's geometry
+//! ([`encoder_geometry`]), and each planned source is prepared
+//! ([`gen_core_h3::h3_refmod::prepare_planned_frames`]), encoded as one clip to its posterior
+//! **mean**, normalized by the VAE's per-channel statistics (the [`LatentCodec::encode`] contract,
+//! [`encode_planned_source`]) and handed back for masking, pooling/refinement, stacking, the token
+//! budget and metadata. Upstream stores the raw output of ComfyUI's `vae.encode`, which is exactly
+//! that normalized mean (SPEC §1.2).
 //!
 //! The VAE runs at the generator's dtype (bf16 unless the spec asks for fp32), the same numerics a
-//! native image reference is encoded with at render time.
+//! native reference is encoded with at render time.
 
 use std::path::PathBuf;
 
 use mlx_gen::codecs::LatentCodec;
 use mlx_gen::gen_core::refmod::{
-    assemble_encode_artifact, RefModArtifact, RefModExtractRequest, RefModExtractor,
-    RefModExtractorDescriptor, RefModLatentTensor, RefModMode, RefModSourceDtype,
-    REFMOD_LATENT_CHANNELS, REFMOD_MAX_SOURCES,
+    run_extraction, RefModArtifact, RefModEncoderGeometry, RefModExtractRequest, RefModExtractor,
+    RefModExtractorDescriptor, RefModLatentTensor, RefModMode, RefModPlannedSource,
+    RefModRawLatent, RefModSource, RefModSourceDtype, REFMOD_LATENT_CHANNELS, REFMOD_MAX_SOURCES,
 };
 use mlx_gen::gen_core::Error as GenCoreError;
 use mlx_gen::gen_core::{LoadPhase, LoadSpec, Precision, Progress, WeightsSource};
@@ -31,7 +33,7 @@ use crate::vae::MiniMaxH3VideoVae;
 pub const REFMOD_EXTRACTOR_ID: &str = "minimax_h3_refmod";
 
 /// Modes this build implements.
-const MODES: &[RefModMode] = &[RefModMode::Encode];
+const MODES: &[RefModMode] = &[RefModMode::Encode, RefModMode::Training];
 
 /// The weights-free descriptor.
 pub fn refmod_extractor_descriptor() -> RefModExtractorDescriptor {
@@ -95,59 +97,63 @@ pub fn load_refmod_extractor(spec: &LoadSpec) -> Result<Box<dyn RefModExtractor>
     }))
 }
 
-/// Encode already-prepared VAE pixels (`[1, 3, 1, H, W]` each) into normalized latents, one per
-/// source, in order: posterior **mean**, normalized ([`LatentCodec::encode`]). Checks `cancel`
-/// before each source and reports `Progress::Step` after it.
+/// The geometry a plan for `vae` must use: its spatial factor (`patch_size`) and temporal clip grid
+/// (`clip_length`, latent frames per clip, `token_drop`).
+pub fn encoder_geometry(vae: &MiniMaxH3VideoVae) -> RefModEncoderGeometry {
+    let cfg = vae.config();
+    RefModEncoderGeometry {
+        spatial_factor: cfg.patch_size.max(0) as u32,
+        clip_length: cfg.clip_length.max(0) as u32,
+        latents_per_clip: vae.geometry().tokens_chunk_size.max(0) as u32,
+        token_drop: cfg.token_drop.max(0) as u32,
+    }
+}
+
+/// Encode prepared VAE pixels (`[1, 3, T, H, W]`) to the normalized posterior **mean**
+/// ([`LatentCodec::encode`]), read back to the host.
+pub fn encode_pixels(vae: &MiniMaxH3VideoVae, pixels: &Array) -> Result<RefModRawLatent> {
+    let s = pixels.shape();
+    if s.len() != 5 || s[0] != 1 {
+        return Err(Error::Msg(format!(
+            "{REFMOD_EXTRACTOR_ID}: a source must be [1, 3, T, H, W]; got {s:?}"
+        )));
+    }
+    let z = LatentCodec::encode(vae, pixels)?.as_dtype(Dtype::Float32)?;
+    mlx_gen::exec_policy::materialize(&z)?;
+    let zs = z.shape();
+    if zs.len() != 5 {
+        return Err(Error::Msg(format!(
+            "{REFMOD_EXTRACTOR_ID}: the VAE returned a rank-{} latent",
+            zs.len()
+        )));
+    }
+    let shape = [
+        zs[1] as usize,
+        zs[2] as usize,
+        zs[3] as usize,
+        zs[4] as usize,
+    ];
+    Ok(RefModRawLatent::new(shape, z.as_slice::<f32>().to_vec()).map_err(GenCoreError::from)?)
+}
+
+/// Encode already-prepared VAE pixels (`[1, 3, T, H, W]` each) into normalized latents, one per
+/// source, in order ([`encode_pixels`]). Checks `cancel` before each source and reports
+/// `Progress::Step` after it.
 pub fn encode_sources(
     vae: &MiniMaxH3VideoVae,
     pixels: &[Array],
     cancel: &mlx_gen::gen_core::CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Vec<RefModLatentTensor>> {
-    encode_sources_with(
-        vae,
-        pixels.len(),
-        &mut |i| Ok(pixels[i].clone()),
-        cancel,
-        on_progress,
-    )
-}
-
-/// [`encode_sources`] over `count` sources produced **one at a time** by `pixels_for(i)`: each
-/// source's VAE pixels exist only while it is encoded, so a 256-image extraction never holds more
-/// than one prepared source on the device.
-pub fn encode_sources_with(
-    vae: &MiniMaxH3VideoVae,
-    count: usize,
-    pixels_for: &mut dyn FnMut(usize) -> Result<Array>,
-    cancel: &mlx_gen::gen_core::CancelFlag,
-    on_progress: &mut dyn FnMut(Progress),
-) -> Result<Vec<RefModLatentTensor>> {
-    let total = count as u32;
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
+    let total = pixels.len() as u32;
+    let mut out = Vec::with_capacity(pixels.len());
+    for (i, p) in pixels.iter().enumerate() {
         if cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
-        let p = pixels_for(i)?;
-        let s = p.shape();
-        if s.len() != 5 || s[0] != 1 || s[2] != 1 {
-            return Err(Error::Msg(format!(
-                "{REFMOD_EXTRACTOR_ID}: source {i} must be one frame, [1, 3, 1, H, W]; got {s:?}"
-            )));
-        }
-        let z = LatentCodec::encode(vae, &p)?.as_dtype(Dtype::Float32)?;
-        mlx_gen::exec_policy::materialize(&z)?;
-        drop(p);
-        let zs = z.shape();
-        let shape = [
-            zs[1] as usize,
-            zs[2] as usize,
-            zs[3] as usize,
-            zs[4] as usize,
-        ];
+        let z = encode_pixels(vae, p)?;
         out.push(
-            RefModLatentTensor::new(shape, z.as_slice::<f32>().to_vec(), RefModSourceDtype::F32)
+            RefModLatentTensor::new(z.shape, z.data, RefModSourceDtype::F32)
                 .map_err(|e| Error::Msg(format!("{REFMOD_EXTRACTOR_ID}: source {i}: {e}")))?,
         );
         on_progress(Progress::Step {
@@ -158,33 +164,31 @@ pub fn encode_sources_with(
     Ok(out)
 }
 
-/// The whole extraction against an already-loaded VAE: each source is resized, converted to VAE
-/// pixels, encoded and dropped in turn, then the latents are assembled.
+/// One planned source: prepare its frames exactly as the plan decided, convert them to VAE pixels
+/// (`[1, 3, T, H, W]`), encode, and drop the pixels.
+pub fn encode_planned_source(
+    vae: &MiniMaxH3VideoVae,
+    planned: &RefModPlannedSource,
+    source: &RefModSource,
+) -> Result<RefModRawLatent> {
+    let frames = gen_core_h3::h3_refmod::prepare_planned_frames(source, planned)?;
+    let pixels = crate::conditioning::reference_clip_to_vae_pixels(&frames)?;
+    drop(frames);
+    encode_pixels(vae, &pixels)
+}
+
+/// The whole extraction against an already-loaded VAE: plan against this VAE, then encode each
+/// planned source in turn through the shared pipeline.
 pub fn extract_with_vae(
     vae: &MiniMaxH3VideoVae,
     req: &RefModExtractRequest,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<RefModArtifact> {
-    req.validate().map_err(GenCoreError::from)?;
-    let short_edge = req.recipe.short_edge;
-    let canvas = gen_core_h3::h3_refmod::encode_canvas(&req.images, short_edge)?;
-    let latents = encode_sources_with(
-        vae,
-        req.images.len(),
-        &mut |i| {
-            let prepared =
-                gen_core_h3::h3_refmod::prepare_encode_source(&req.images[i], canvas, short_edge)?;
-            crate::keyframe::keyframe_to_vae_pixels(&prepared)
-        },
-        &req.cancel,
-        on_progress,
-    )?;
-    if req.cancel.is_cancelled() {
-        return Err(Error::Canceled);
-    }
-    Ok(assemble_encode_artifact(
-        &req.recipe,
-        &latents,
+    Ok(run_extraction(
+        req,
+        encoder_geometry(vae),
+        "mlx",
+        &mut |planned, source| Ok(encode_planned_source(vae, planned, source)?),
         on_progress,
     )?)
 }
@@ -216,11 +220,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn descriptor_advertises_encode_on_mlx() {
+    fn descriptor_advertises_every_mode_on_mlx() {
         let d = refmod_extractor_descriptor();
         assert_eq!(d.id, "minimax_h3_refmod");
         assert_eq!(d.backend, "mlx");
-        assert_eq!(d.modes, &[RefModMode::Encode]);
+        assert_eq!(d.modes, &[RefModMode::Encode, RefModMode::Training]);
         assert_eq!(d.latent_channels, 24);
         assert!(d.mac_only);
     }
@@ -248,23 +252,25 @@ mod tests {
             root: tmp.path().to_path_buf(),
             dtype: Dtype::Float32,
         };
-        let mut req = RefModExtractRequest {
-            images: Vec::new(),
-            recipe: mlx_gen::gen_core::refmod::RefModRecipe::identity("x"),
-            cancel: Default::default(),
-        };
+        let mut req = RefModExtractRequest::from_images(
+            Vec::new(),
+            mlx_gen::gen_core::refmod::RefModRecipe::identity("x"),
+        );
         let mut events = Vec::new();
         let e = x.extract(&req, &mut |p| events.push(p)).err().unwrap();
         assert!(e.to_string().contains("at least one"), "{e}");
-        req.images.push(mlx_gen::gen_core::Image {
-            width: 32,
-            height: 32,
-            pixels: vec![0; 32 * 32 * 3],
-        });
-        req.recipe.mode = RefModMode::Training;
+        req.sources.push(RefModSource::image(
+            "a",
+            mlx_gen::gen_core::Image {
+                width: 32,
+                height: 32,
+                pixels: vec![0; 32 * 32 * 3],
+            },
+        ));
+        req.recipe.pool_h = 3;
         let e = x.extract(&req, &mut |p| events.push(p)).err().unwrap();
         assert!(matches!(e, GenCoreError::Unsupported(_)), "{e}");
-        req.recipe.mode = RefModMode::Encode;
+        req.recipe.pool_h = 16;
         req.cancel.cancel();
         assert!(matches!(
             x.extract(&req, &mut |p| events.push(p)),

@@ -75,7 +75,8 @@ const UPSTREAM_KEYS: [&str; 14] = [
 ];
 
 /// Upstream's `kind`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum RefModKind {
     /// One latent frame.
     Image,
@@ -126,9 +127,30 @@ pub struct RefModProvenance {
     pub engine_revision: Option<String>,
     /// The tensor backend that extracted it (`mlx` / `candle`).
     pub backend: Option<String>,
+    /// What the extraction actually produced (written by the extractor).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extraction: Option<RefModExtractionRecord>,
     /// Fields this version does not model, preserved verbatim.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+/// The extractor's record of what it produced, stored in [`RefModProvenance::extraction`]: the
+/// actual latent geometry and token count, and which stacked frames the budget fit kept. The
+/// effective recipe is [`RefModProvenance::recipe`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RefModExtractionRecord {
+    /// The stored latent `[24, T, H, W]`.
+    pub latent_shape: Vec<usize>,
+    /// Tokens it injects.
+    pub tokens: usize,
+    /// Sources encoded.
+    pub sources: usize,
+    /// Latent frames after stacking and the multiplier, before the budget fit.
+    pub stacked_frames: usize,
+    /// Indices (into those stacked frames) the budget fit kept, in order.
+    pub kept_frames: Vec<usize>,
 }
 
 /// `refmod_meta`, with upstream's defaults applied and everything else preserved.
