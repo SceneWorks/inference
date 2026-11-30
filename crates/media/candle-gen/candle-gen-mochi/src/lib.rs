@@ -127,6 +127,7 @@ pub(crate) fn route() -> gen_core::RouteRecord {
                 pixel_stride: Some(SIZE_MULTIPLE),
                 token_width: None,
                 supports_diffusion_decoder: false,
+                tiling_law: Some(&candle_gen::codecs::MOCHI_TILING_LAW),
                 ..Default::default()
             },
             upsamplers: gen_core::UpsamplerSurface::default(),

@@ -58,6 +58,7 @@ pub fn route() -> RouteRecord {
                 pixel_stride: Some(SIZE_MULTIPLE),
                 token_width: None,
                 supports_diffusion_decoder: false,
+                tiling_law: Some(&mlx_gen::codecs::LTX_TILING_LAW),
                 ..Default::default()
             },
             upsamplers: UpsamplerSurface {
@@ -155,6 +156,7 @@ pub fn route_25() -> RouteRecord {
         crate::drivers::ltx_driver_support("ltx_2_5"),
     ));
     out.structure.latent_codec.supports_diffusion_decoder = true;
+    out.structure.latent_codec.tiling_law = Some(&mlx_gen::codecs::LTX_DIFF_VAE_TILING_LAW);
     out.structure.upsamplers.components = vec!["ltx_spatial_upsampler", "ltx_temporal_upsampler"];
     out.structure.upsamplers.max_temporal_upsample_rounds =
         gen_core_ltx::ltx_dfr::MAX_TEMPORAL_UPSAMPLE_ROUNDS;

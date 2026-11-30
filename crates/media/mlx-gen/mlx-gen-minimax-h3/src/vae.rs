@@ -21,6 +21,11 @@ use std::path::Path;
 use mlx_rs::ops::{add, concatenate_axis, multiply};
 use mlx_rs::{Array, Dtype};
 
+use mlx_gen::codecs::{
+    LatentCodec, LatentDecoder, LatentNormalization, H3_LEARNED_NORMALIZATION, H3_VIDEO_TILING_LAW,
+};
+use mlx_gen::gen_core::tiling::TilingConfig;
+use mlx_gen::gen_core::{CancelFlag, LatentSpace, TilingLaw};
 use mlx_gen::nn::linear;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
@@ -716,6 +721,64 @@ impl MiniMaxH3VideoVae {
     pub fn decode(&self, latents: &Array) -> Result<Array> {
         let z = self.denormalize(latents)?;
         self.decode_temporal(&z)
+    }
+}
+
+impl LatentCodec for MiniMaxH3VideoVae {
+    fn latent_space(&self) -> Option<&LatentSpace> {
+        None
+    }
+
+    fn normalization(&self) -> Option<&LatentNormalization> {
+        Some(&H3_LEARNED_NORMALIZATION)
+    }
+
+    fn tiling_law(&self) -> &TilingLaw {
+        &H3_VIDEO_TILING_LAW
+    }
+
+    fn supports_encode(&self) -> bool {
+        self.can_encode()
+    }
+
+    fn decode(&self, latents: &Array) -> Result<Array> {
+        MiniMaxH3VideoVae::decode(self, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Array,
+        _tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(Error::Canceled);
+        }
+        // Preserves M5 fixed 256/64 spatial tiling ON by default (output semantics).
+        MiniMaxH3VideoVae::decode(self, latents)
+    }
+
+    fn encode(&self, image: &Array) -> Result<Array> {
+        Ok(self.encode(image)?.mean().clone())
+    }
+}
+
+impl LatentDecoder for MiniMaxH3VideoVae {
+    fn input_latent_space(&self) -> Option<&LatentSpace> {
+        self.latent_space()
+    }
+
+    fn decode(&self, latents: &Array) -> Result<Array> {
+        LatentCodec::decode(self, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Array,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        LatentCodec::decode_tiled(self, latents, tiling, cancel)
     }
 }
 

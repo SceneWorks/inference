@@ -13,10 +13,16 @@
 //!   * GroupNorm (32 groups, eps 1e-6) runs in f32 (channels-last), pytorch-compatible.
 
 use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
-use mlx_gen::nn::{conv3d, group_norm, silu};
+use mlx_gen::codecs::causal3d_kit::{
+    CausalConv3d as KitCausalConv3d, SpatialPadMode3d, TemporalPadMode3d,
+};
+use mlx_gen::codecs::{LatentCodec, LatentDecoder, SEEDVR2_TILING_LAW};
+use mlx_gen::gen_core::tiling::TilingConfig;
+use mlx_gen::gen_core::{LatentSpace, TilingLaw, SEEDVR2_VIDEO_LATENT_SPACE};
+use mlx_gen::nn::{group_norm, silu};
 use mlx_gen::weights::Weights;
-use mlx_gen::Result;
-use mlx_rs::ops::{add, concatenate_axis, matmul, multiply, pad, split};
+use mlx_gen::{CancelFlag, Error, Result};
+use mlx_rs::ops::{add, matmul, multiply, pad, split};
 use mlx_rs::{Array, Dtype};
 
 use crate::config::VaeConfig;
@@ -66,13 +72,9 @@ fn gn(x_ncthw: &Array, w: &Array, b: &Array, groups: i32, eps: f32) -> Result<Ar
 }
 
 /// Causal 3-D convolution. NCTHW in/out. Generalises every conv in the VAE via `(stride, padding,
-/// use_padding_causal)`; the kernel sizes come from the loaded weight `[out,kT,kH,kW,in]`.
+/// use_padding_causal)` on top of [`KitCausalConv3d`].
 struct CausalConv3d {
-    w: Array,
-    b: Array,
-    st: i32,
-    sh: i32,
-    sw: i32,
+    inner: KitCausalConv3d,
     pt: i32,
     ph: i32,
     pw: i32,
@@ -86,12 +88,14 @@ impl CausalConv3d {
         padding: (i32, i32, i32),
         use_padding_causal: bool,
     ) -> Result<Self> {
+        let inner = KitCausalConv3d::from_mlx_parts(
+            w.require(&format!("{prefix}.weight"))?.clone(),
+            Some(w.require(&format!("{prefix}.bias"))?.clone()),
+            stride,
+            "seedvr2 vae",
+        )?;
         Ok(Self {
-            w: w.require(&format!("{prefix}.weight"))?.clone(),
-            b: w.require(&format!("{prefix}.bias"))?.clone(),
-            st: stride.0,
-            sh: stride.1,
-            sw: stride.2,
+            inner,
             pt: padding.0,
             ph: padding.1,
             pw: padding.2,
@@ -100,34 +104,18 @@ impl CausalConv3d {
     }
 
     fn forward(&self, x: &Array) -> Result<Array> {
-        let kt = self.w.shape()[1];
-        let (x, temporal_padding) = if kt > 1 {
-            let causal_pad = if self.use_padding_causal {
-                2 * self.pt
-            } else {
-                kt - 1
-            };
-            if causal_pad > 0 {
-                let first = first_t(x)?;
-                let mut parts: Vec<Array> = (0..causal_pad).map(|_| first.clone()).collect();
-                parts.push(x.clone());
-                let refs: Vec<&Array> = parts.iter().collect();
-                (concatenate_axis(&refs, 2)?, 0)
-            } else {
-                (x.clone(), 0)
-            }
-        } else {
-            (x.clone(), self.pt)
-        };
-        let xl = x.transpose_axes(&[0, 2, 3, 4, 1])?; // NDHWC
-        let y = conv3d(
-            &xl,
-            &self.w,
-            Some(&self.b),
-            (self.st, self.sh, self.sw),
-            (temporal_padding, self.ph, self.pw),
-        )?;
-        Ok(y.transpose_axes(&[0, 4, 1, 2, 3])?) // NCTHW
+        self.inner.forward_ncthw(
+            x,
+            TemporalPadMode3d::SeedVr2 {
+                pt: self.pt,
+                use_padding_causal: self.use_padding_causal,
+            },
+            SpatialPadMode3d::ZeroSymmetric {
+                h_pad: self.ph,
+                w_pad: self.pw,
+            },
+            None,
+        )
     }
 }
 
@@ -536,6 +524,90 @@ impl Seedvr2Vae {
         };
         let z = multiply(&z, Array::from_f32(1.0 / self.scaling_factor))?;
         self.decoder.forward(&z)
+    }
+}
+
+impl LatentCodec for Seedvr2Vae {
+    fn latent_space(&self) -> Option<&LatentSpace> {
+        Some(&SEEDVR2_VIDEO_LATENT_SPACE)
+    }
+
+    fn tiling_law(&self) -> &TilingLaw {
+        &SEEDVR2_TILING_LAW
+    }
+
+    fn supports_encode(&self) -> bool {
+        true
+    }
+
+    fn decode(&self, latents: &Array) -> Result<Array> {
+        let was_4d = latents.ndim() == 4;
+        let out = Seedvr2Vae::decode(self, latents)?;
+        if was_4d && out.shape()[2] == 1 {
+            Ok(out.squeeze_axes(&[2])?)
+        } else {
+            Ok(out)
+        }
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Array,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(Error::Canceled);
+        }
+        let was_4d = latents.ndim() == 4;
+        let z5 = if was_4d {
+            latents.expand_dims(2)?
+        } else {
+            latents.clone()
+        };
+        let vae_tiling = self
+            .tiling_law()
+            .to_vae_tiling()
+            .expect("seedvr2 tiling law exposes VaeTiling");
+        let sh = z5.shape();
+        let plan = tiling.plan(vae_tiling, sh[2], sh[3], sh[4]);
+        let out = mlx_gen::vae_tiling::tiled_decode(&z5, &plan, [2, 3, 4], cancel, |tile| {
+            Seedvr2Vae::decode(self, tile)
+        })?;
+        if was_4d && out.shape()[2] == 1 {
+            Ok(out.squeeze_axes(&[2])?)
+        } else {
+            Ok(out)
+        }
+    }
+
+    fn encode(&self, image: &Array) -> Result<Array> {
+        let was_4d = image.ndim() == 4;
+        let out = Seedvr2Vae::encode(self, image)?;
+        if was_4d && out.shape()[2] == 1 {
+            Ok(out.squeeze_axes(&[2])?)
+        } else {
+            Ok(out)
+        }
+    }
+}
+
+impl LatentDecoder for Seedvr2Vae {
+    fn input_latent_space(&self) -> Option<&LatentSpace> {
+        self.latent_space()
+    }
+
+    fn decode(&self, latents: &Array) -> Result<Array> {
+        LatentCodec::decode(self, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Array,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        LatentCodec::decode_tiled(self, latents, tiling, cancel)
     }
 }
 

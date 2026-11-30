@@ -518,6 +518,20 @@ impl MiniMaxH3AudioVae {
         &self.cfg
     }
 
+    /// Shared `AudioCodecDescriptor` contract for the MiniMax-H3 audio VAE decoder.
+    pub fn codec_descriptor(&self) -> mlx_gen::codecs::AudioCodecDescriptor {
+        mlx_gen::codecs::AudioCodecDescriptor {
+            codec_id: "minimax_h3_audio_vae",
+            kind: mlx_gen::codecs::AudioCodecKind::DacBigVgan,
+            sample_rate_hz: self.cfg.sample_rate,
+            output_channels: self.cfg.output_channels,
+            latent_channels: self.cfg.latent_channels as u16,
+            hop_length: self.cfg.hop_length() as u32,
+            causal: false,
+            tiling_law: &mlx_gen::codecs::H3_AUDIO_VAE_TILING_LAW,
+        }
+    }
+
     /// Per-channel latent de-normalization, `z · latents_std + latents_mean`.
     ///
     /// Applies over the **channel** axis, which is the second-to-last for both the mono

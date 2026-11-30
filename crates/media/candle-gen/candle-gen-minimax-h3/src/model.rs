@@ -568,7 +568,8 @@ pub(crate) fn route_video() -> gen_core::RouteRecord {
                 pixel_stride: Some(SPATIAL_STRIDE),
                 token_width: None,
                 supports_diffusion_decoder: false,
-                ..Default::default()
+                tiling_law: Some(&candle_gen::codecs::H3_VIDEO_TILING_LAW),
+                normalization: Some(candle_gen::codecs::H3_LEARNED_NORMALIZATION),
             },
             upsamplers: gen_core::UpsamplerSurface::default(),
             adapters: gen_core::AdapterSurface::lora_and_lokr(

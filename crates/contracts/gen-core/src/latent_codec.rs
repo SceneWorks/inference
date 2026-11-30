@@ -558,6 +558,384 @@ pub const FLUX3_BATCHNORM_NORMALIZATION: LatentNormalization =
         identity: "flux3-batchnorm-v1",
     };
 
+impl TemporalTilingLaw {
+    /// Non-causal 3D / frame-preserving video or 1D audio temporal law (`SW-6999`).
+    pub const fn non_causal(
+        temporal_scale: u16,
+        min_latent_frames: u16,
+        min_latent_overlap: u16,
+        quality_class: TilingQualityClass,
+    ) -> Self {
+        Self {
+            supported: true,
+            temporal_scale,
+            causal: false,
+            min_latent_frames,
+            min_latent_overlap,
+            quality_class,
+        }
+    }
+}
+
+impl TilingLaw {
+    /// Construct a custom `TilingLaw` with an explicit [`DecodeOverrideKind`] (`SW-6999`).
+    pub const fn with_override(
+        codec_family: &'static str,
+        spatial: SpatialTilingLaw,
+        temporal: TemporalTilingLaw,
+        decode_override: DecodeOverrideKind,
+        full_res_channels: u32,
+    ) -> Self {
+        Self {
+            codec_family,
+            spatial,
+            temporal,
+            decode_override,
+            full_res_channels,
+            max_writable_elements: MAX_WRITABLE_ELEMS as u64,
+        }
+    }
+
+    /// 1D audio waveform/spectrogram codec law with no spatial grid (`SW-6999`).
+    pub const fn audio_1d(
+        codec_family: &'static str,
+        temporal_scale: u16,
+        min_latent_frames: u16,
+        min_latent_overlap: u16,
+        causal: bool,
+        quality_class: TilingQualityClass,
+    ) -> Self {
+        let temporal = if matches!(quality_class, TilingQualityClass::SinglePassOnly)
+            && !causal
+            && temporal_scale <= 1
+            && min_latent_overlap == 0
+        {
+            TemporalTilingLaw::none()
+        } else if causal {
+            TemporalTilingLaw::causal(
+                temporal_scale,
+                min_latent_frames,
+                min_latent_overlap,
+                quality_class,
+            )
+        } else {
+            TemporalTilingLaw::non_causal(
+                temporal_scale,
+                min_latent_frames,
+                min_latent_overlap,
+                quality_class,
+            )
+        };
+        Self {
+            codec_family,
+            spatial: SpatialTilingLaw {
+                supported: false,
+                spatial_scale: 1,
+                min_tile_px: 0,
+                max_tile_px: 0,
+                tile_step_px: 0,
+                halo_px: 0,
+                overlap_px: 0,
+                requires_global_group_norm: false,
+                quality_class,
+            },
+            temporal,
+            decode_override: DecodeOverrideKind::NativeCodec,
+            full_res_channels: 1,
+            max_writable_elements: MAX_WRITABLE_ELEMS as u64,
+        }
+    }
+}
+
+/// Pure domain specification for a super-resolving / override decoder such as PiD (`SW-6999`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct DecodeOverrideSpec {
+    pub override_kind: DecodeOverrideKind,
+    pub tile_align_px: u32,
+    pub min_tile_edge_px: u32,
+    pub max_tile_edge_px: u32,
+    pub default_overlap_px: u32,
+    pub preferred_tile_edge_px: u32,
+    pub requires_render_run_s10: bool,
+}
+
+impl DecodeOverrideSpec {
+    /// Whether `edge_px` lies on the legal override tile ladder.
+    pub const fn is_tile_edge_candidate(&self, edge_px: u32) -> bool {
+        edge_px >= self.min_tile_edge_px
+            && edge_px <= self.max_tile_edge_px
+            && self.tile_align_px > 0
+            && edge_px % self.tile_align_px == 0
+    }
+
+    /// Whether a provider's native decode tile edges remain strictly disjoint from this override's domain.
+    pub fn is_disjoint_from_native_edges(&self, native_edges: &[u32]) -> bool {
+        !native_edges
+            .iter()
+            .any(|&edge| self.is_tile_edge_candidate(edge))
+    }
+}
+
+/// Canonical PiD super-resolving pixel-diffusion S10 override specification (`SW-6999`, `sc-15775`).
+pub const PID_DECODE_OVERRIDE_SPEC: DecodeOverrideSpec = DecodeOverrideSpec {
+    override_kind: DecodeOverrideKind::PiDPixelDiffusion,
+    tile_align_px: 512,
+    min_tile_edge_px: 1024,
+    max_tile_edge_px: 4096,
+    default_overlap_px: 256,
+    preferred_tile_edge_px: 2048,
+    requires_render_run_s10: true,
+};
+
+/// LTX-2.x convolutional causal-3D VAE tiling law (`x32` spatial, `x8` causal temporal, `full_res_channels=8`).
+/// Matches [`VaeTiling::LTX`]. Note the budgeted temporal selector floors at
+/// [`crate::tiling::MIN_TEMPORAL_TILE_LATENT_FRAMES`] (`8`, e.g. `64/16`), while explicit LTX causal
+/// tiling also clears `(24, 8)` (`3` latent frames, `1` overlap).
+pub const LTX_TILING_LAW: TilingLaw = TilingLaw::causal_3d(
+    "ltx_causal3d",
+    SpatialTilingLaw {
+        supported: true,
+        spatial_scale: 32,
+        min_tile_px: 192,
+        max_tile_px: 4096,
+        tile_step_px: 32,
+        halo_px: 0,
+        overlap_px: 64,
+        requires_global_group_norm: false,
+        quality_class: TilingQualityClass::LocalTileOverlapBlend,
+    },
+    TemporalTilingLaw::causal(
+        8,
+        crate::tiling::MIN_TEMPORAL_TILE_LATENT_FRAMES as u16,
+        1,
+        TilingQualityClass::LocalTileOverlapBlend,
+    ),
+    8,
+);
+
+/// LTX-2.5 diffusion decoder (`CausalDiffusionVAE` / `NaDiffusionDecoder`) tiling law.
+/// R2 `BoundedDecode` stays disabled when `supports_diffusion_decoder == true`; tiling uses stage-4/5 halos.
+pub const LTX_DIFF_VAE_TILING_LAW: TilingLaw = TilingLaw::causal_3d(
+    "ltx_diff_vae",
+    SpatialTilingLaw {
+        supported: true,
+        spatial_scale: 32,
+        min_tile_px: 192,
+        max_tile_px: 4096,
+        tile_step_px: 32,
+        halo_px: 0,
+        overlap_px: 32,
+        requires_global_group_norm: false,
+        quality_class: TilingQualityClass::LocalTileOverlapBlend,
+    },
+    TemporalTilingLaw::causal(8, 2, 1, TilingQualityClass::LocalTileOverlapBlend),
+    8,
+);
+
+/// LTX-2.x causal audio VAE (`x4` temporal, single-pass before BigVGAN vocoder).
+pub const LTX_AUDIO_VAE_TILING_LAW: TilingLaw = TilingLaw::audio_1d(
+    "ltx_audio_vae",
+    4,
+    1,
+    0,
+    true,
+    TilingQualityClass::SinglePassOnly,
+);
+
+/// MiniMax-H3 video ViT VAE tiling law: fixed `256/64` spatial tiling ON by default (`M5`) + 17-frame temporal overlap.
+pub const H3_VIDEO_TILING_LAW: TilingLaw = TilingLaw::causal_3d(
+    "minimax_h3_video_vit",
+    SpatialTilingLaw {
+        supported: true,
+        spatial_scale: 16,
+        min_tile_px: 256,
+        max_tile_px: 256,
+        tile_step_px: 16,
+        halo_px: 0,
+        overlap_px: 64,
+        requires_global_group_norm: false,
+        quality_class: TilingQualityClass::LocalTileOverlapBlend,
+    },
+    TemporalTilingLaw::causal(4, 5, 1, TilingQualityClass::LocalTileOverlapBlend),
+    24,
+);
+
+/// MiniMax-H3-Image ViT VAE tiling law: fixed `256/64` spatial tiling ON by default.
+pub const H3_IMAGE_TILING_LAW: TilingLaw = TilingLaw::causal_3d(
+    "minimax_h3_image_vit",
+    SpatialTilingLaw {
+        supported: true,
+        spatial_scale: 16,
+        min_tile_px: 256,
+        max_tile_px: 256,
+        tile_step_px: 16,
+        halo_px: 0,
+        overlap_px: 64,
+        requires_global_group_norm: false,
+        quality_class: TilingQualityClass::LocalTileOverlapBlend,
+    },
+    TemporalTilingLaw::none(),
+    24,
+);
+
+/// MiniMax-H3 DAC/BigVGAN audio VAE tiling law (32 kHz / 40 Hz = 800 samples per latent frame).
+pub const H3_AUDIO_VAE_TILING_LAW: TilingLaw = TilingLaw::audio_1d(
+    "minimax_h3_audio_dac_bigvgan",
+    800,
+    1,
+    0,
+    false,
+    TilingQualityClass::SinglePassOnly,
+);
+
+/// Learned 24-channel per-channel latent normalization identity for MiniMax-H3 video & image VAEs.
+pub const H3_LEARNED_NORMALIZATION: LatentNormalization = LatentNormalization::LearnedPerChannel {
+    identity: "minimax-h3-per-channel-v1",
+};
+
+/// Mochi 1 AsymmVAE tiling law: attention-free causal temporal chunking via [`FrameCache3d`], no spatial split.
+pub const MOCHI_TILING_LAW: TilingLaw = TilingLaw::causal_3d(
+    "mochi_asymm_causal3d",
+    SpatialTilingLaw {
+        supported: false,
+        spatial_scale: 8,
+        min_tile_px: 0,
+        max_tile_px: 0,
+        tile_step_px: 0,
+        halo_px: 0,
+        overlap_px: 0,
+        requires_global_group_norm: false,
+        quality_class: TilingQualityClass::ExactGlobalNormHalo,
+    },
+    TemporalTilingLaw::causal(6, 1, 0, TilingQualityClass::ExactGlobalNormHalo),
+    128,
+);
+
+/// SeedVR2 3D causal VAE tiling law (`x8` spatial capped at safe 1536 px single-pass edge, `x4` causal temporal).
+pub const SEEDVR2_TILING_LAW: TilingLaw = TilingLaw::causal_3d(
+    "seedvr2_causal3d",
+    SpatialTilingLaw {
+        supported: true,
+        spatial_scale: 8,
+        min_tile_px: 256,
+        max_tile_px: 1536,
+        tile_step_px: 16,
+        halo_px: 0,
+        overlap_px: 64,
+        requires_global_group_norm: true,
+        quality_class: TilingQualityClass::LocalTileOverlapBlend,
+    },
+    TemporalTilingLaw::causal(4, 2, 1, TilingQualityClass::LocalTileOverlapBlend),
+    128,
+);
+
+/// Stable Video Diffusion temporal VAE tiling law (`x8` spatial, non-causal `1x` frame axis, `256` ch).
+pub const SVD_TILING_LAW: TilingLaw = TilingLaw::causal_3d(
+    "svd_temporal_vae",
+    SpatialTilingLaw {
+        supported: true,
+        spatial_scale: 8,
+        min_tile_px: 256,
+        max_tile_px: 4096,
+        tile_step_px: 8,
+        halo_px: 0,
+        overlap_px: 128,
+        requires_global_group_norm: true,
+        quality_class: TilingQualityClass::LocalTileOverlapBlend,
+    },
+    TemporalTilingLaw::non_causal(1, 1, 0, TilingQualityClass::ExactGlobalNormHalo),
+    256,
+);
+
+/// SANA DC-AE f32c32 singleton tiling law: whole global-linear-attention head + tiled attention-free Res tail.
+pub const DCAE_TILING_LAW: TilingLaw = TilingLaw::causal_3d(
+    "sana_dc_ae",
+    SpatialTilingLaw {
+        supported: true,
+        spatial_scale: 32,
+        min_tile_px: 192,
+        max_tile_px: 4096,
+        tile_step_px: 32,
+        halo_px: 0,
+        overlap_px: 48,
+        requires_global_group_norm: true,
+        quality_class: TilingQualityClass::LocalTileOverlapBlend,
+    },
+    TemporalTilingLaw::none(),
+    128,
+);
+
+/// PiD super-resolving pixel-diffusion S10 override tiling law (`1024..=4096` step `512`, overlap `256`).
+pub const PID_OVERRIDE_TILING_LAW: TilingLaw = TilingLaw::with_override(
+    "pid_pixel_diffusion_s10",
+    SpatialTilingLaw {
+        supported: true,
+        spatial_scale: 32,
+        min_tile_px: 1024,
+        max_tile_px: 4096,
+        tile_step_px: 512,
+        halo_px: 0,
+        overlap_px: 256,
+        requires_global_group_norm: true,
+        quality_class: TilingQualityClass::LocalTileOverlapBlend,
+    },
+    TemporalTilingLaw::none(),
+    DecodeOverrideKind::PiDPixelDiffusion,
+    256,
+);
+
+/// Default single-pass tiling law for monolithic 1D audio codecs and vocoders.
+pub const AUDIO_CODEC_TILING_LAW: TilingLaw = TilingLaw::audio_1d(
+    "audio_codec_single_pass",
+    1,
+    1,
+    0,
+    false,
+    TilingQualityClass::SinglePassOnly,
+);
+
+/// Exact-receptive-field halo chunking law for bounded 1D audio codecs (e.g. YuE2 Oobleck, YuE xcodec).
+pub const AUDIO_BOUNDED_TILING_LAW: TilingLaw = TilingLaw::audio_1d(
+    "audio_codec_bounded_halo",
+    1,
+    1,
+    16,
+    false,
+    TilingQualityClass::ExactGlobalNormHalo,
+);
+
+/// Classification of audio latent codecs and neural vocoders behind [`AudioCodecDescriptor`] (`SW-6999`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioCodecKind {
+    OobleckVae,
+    DacContinuous,
+    BigVganVocoder,
+    DacBigVgan,
+    MelVaeBigVgan,
+    Causal2dAudioVae,
+    SameTransformerAe,
+    HiftVocoder,
+    IstftNetVocoder,
+    XyTokenizer,
+    MossAudioTokenizer,
+    XcodecVocos,
+}
+
+/// Weights-free static metadata descriptor for one audio codec / vocoder implementation (`SW-6999`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct AudioCodecDescriptor {
+    pub codec_id: &'static str,
+    pub kind: AudioCodecKind,
+    pub sample_rate_hz: u32,
+    pub output_channels: u16,
+    pub latent_channels: u16,
+    pub hop_length: u32,
+    pub causal: bool,
+    #[serde(skip)]
+    pub tiling_law: &'static TilingLaw,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -757,5 +1135,88 @@ mod tests {
         assert!(KL2D_SDXL_TILING_LAW
             .plan_encode(1, 1, 250, 256, Some(&cfg))
             .is_err());
+    }
+
+    #[test]
+    fn sw6999_causal3d_singleton_and_override_tiling_laws_match_family_contracts() {
+        assert_eq!(LTX_TILING_LAW.to_vae_tiling(), Some(VaeTiling::LTX));
+        assert_eq!(
+            i32::from(LTX_TILING_LAW.temporal.min_latent_frames),
+            crate::tiling::MIN_TEMPORAL_TILE_LATENT_FRAMES
+        );
+        assert!(LTX_TILING_LAW
+            .check_quality_bound(TilingQualityClass::LocalTileOverlapBlend, 512, 64)
+            .is_ok());
+
+        let ltx_diff_vae = LTX_DIFF_VAE_TILING_LAW
+            .to_vae_tiling()
+            .expect("diff_vae tiling law");
+        assert_eq!(ltx_diff_vae.spatial_scale, 32);
+        assert_eq!(ltx_diff_vae.temporal_scale, 8);
+        assert!(ltx_diff_vae.causal_temporal);
+
+        let svd_vae = SVD_TILING_LAW.to_vae_tiling().expect("svd tiling law");
+        assert_eq!(svd_vae.spatial_scale, 8);
+        assert_eq!(svd_vae.temporal_scale, 1);
+        assert!(!svd_vae.causal_temporal);
+        assert_eq!(svd_vae.full_res_channels, 256);
+        assert_eq!(svd_vae.writable_frame_cap(576, 1024), 14);
+
+        let mochi_plan = MOCHI_TILING_LAW
+            .plan_decode(1, 24, 60, 106, Some(&TilingConfig::default_preset()), false)
+            .unwrap();
+        assert!(mochi_plan.tiled);
+        let mochi_tp = mochi_plan.tile_plan.unwrap();
+        assert_eq!((mochi_tp.h.len(), mochi_tp.w.len()), (1, 1));
+        assert!(mochi_tp.t.len() > 1);
+
+        assert!(H3_VIDEO_TILING_LAW
+            .check_quality_bound(TilingQualityClass::LocalTileOverlapBlend, 256, 64)
+            .is_ok());
+        assert!(H3_VIDEO_TILING_LAW
+            .check_quality_bound(TilingQualityClass::LocalTileOverlapBlend, 512, 64)
+            .is_err());
+        assert!(!H3_IMAGE_TILING_LAW.temporal.supported);
+        assert_eq!(H3_IMAGE_TILING_LAW.spatial.spatial_scale, 16);
+
+        assert_eq!(SEEDVR2_TILING_LAW.spatial.max_tile_px, 1536);
+        assert!(SEEDVR2_TILING_LAW
+            .check_quality_bound(TilingQualityClass::LocalTileOverlapBlend, 512, 64)
+            .is_ok());
+
+        assert!(DCAE_TILING_LAW
+            .check_quality_bound(TilingQualityClass::LocalTileOverlapBlend, 192, 48)
+            .is_ok());
+        assert!(DCAE_TILING_LAW.spatial.requires_global_group_norm);
+
+        assert_eq!(
+            PID_OVERRIDE_TILING_LAW.decode_override,
+            DecodeOverrideKind::PiDPixelDiffusion
+        );
+        assert!(PID_DECODE_OVERRIDE_SPEC.is_tile_edge_candidate(2048));
+        assert!(!PID_DECODE_OVERRIDE_SPEC.is_tile_edge_candidate(768));
+        assert!(PID_DECODE_OVERRIDE_SPEC.is_disjoint_from_native_edges(&[768, 640, 512, 192]));
+        assert!(!PID_DECODE_OVERRIDE_SPEC.is_disjoint_from_native_edges(&[2048, 768]));
+
+        let pid_plan = PID_OVERRIDE_TILING_LAW
+            .plan_decode(1, 1, 128, 128, None, true)
+            .unwrap();
+        assert_eq!(
+            pid_plan.decode_override,
+            DecodeOverrideKind::PiDPixelDiffusion
+        );
+        let fallback_plan = PID_OVERRIDE_TILING_LAW
+            .plan_decode(1, 1, 128, 128, None, false)
+            .unwrap();
+        assert_eq!(
+            fallback_plan.decode_override,
+            DecodeOverrideKind::NativeCodec
+        );
+
+        assert!(!AUDIO_CODEC_TILING_LAW.supports_decode_quality_bound());
+        assert!(AUDIO_BOUNDED_TILING_LAW.supports_decode_quality_bound());
+        assert_eq!(AUDIO_BOUNDED_TILING_LAW.temporal.min_latent_overlap, 16);
+        assert_eq!(H3_AUDIO_VAE_TILING_LAW.temporal.temporal_scale, 800);
+        assert_eq!(LTX_AUDIO_VAE_TILING_LAW.temporal.temporal_scale, 4);
     }
 }

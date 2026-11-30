@@ -9,11 +9,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mlx_rs::{Array, Dtype};
 
+use mlx_gen::codecs::pid_override::{
+    resolve_pid_tiling, PidOverrideCodec, PID_OVERRIDE_TILING_LAW,
+};
+use mlx_gen::codecs::LatentCodec;
 use mlx_gen::decoder::LatentDecoder;
 use mlx_gen::driver::DriverRunState;
 use mlx_gen::exec_policy::MlxExecPolicy;
 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
-use mlx_gen::gen_core::{LatentSpace, RenderRun};
+use mlx_gen::gen_core::tiling::TilingConfig;
+use mlx_gen::gen_core::{LatentSpace, RenderRun, TilingLaw};
 use mlx_gen::{CancelFlag, Error, Result};
 
 use crate::lq::PidNet;
@@ -331,6 +336,15 @@ impl PidDecoder {
         Ok(())
     }
 
+    /// Decodes a normalized VAE latent `[B, C, zH, zW]` into super-resolved pixels
+    /// `[B, 3, zH·vae_compression·scale, zW·vae_compression·scale]` in `[-1, 1]`.
+    ///
+    /// Exposed as an inherent method so callers importing both [`LatentCodec`] and
+    /// [`LatentDecoder`] can keep calling `pid.decode(latents)` unambiguously.
+    pub fn decode(&self, latents: &Array) -> Result<Array> {
+        self.decode_in_run_impl(latents, None, None, None)
+    }
+
     /// Spatially-tiled decode (sc-10087): same result geometry + seeded noise as [`LatentDecoder::decode`],
     /// but the per-step velocity forward runs on overlapping `tile`-px pixel windows (feather-blended) so
     /// the whole-image `PidNet::forward` peak / long Metal command buffer never materializes. `tile` /
@@ -433,6 +447,35 @@ impl PidDecoder {
     }
 }
 
+impl LatentCodec for PidDecoder {
+    fn latent_space(&self) -> Option<&LatentSpace> {
+        self.input_latent_space.as_ref()
+    }
+
+    fn tiling_law(&self) -> &TilingLaw {
+        &PID_OVERRIDE_TILING_LAW
+    }
+
+    fn decode(&self, latents: &Array) -> Result<Array> {
+        Self::decode(self, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Array,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(Error::Canceled);
+        }
+        let tile_override = resolve_pid_tiling(tiling)?;
+        self.decode_in_run_impl(latents, tile_override, None, cancel)
+    }
+}
+
+impl PidOverrideCodec for PidDecoder {}
+
 impl LatentDecoder for PidDecoder {
     fn input_latent_space(&self) -> Option<&LatentSpace> {
         self.input_latent_space.as_ref()
@@ -441,7 +484,16 @@ impl LatentDecoder for PidDecoder {
     /// `latents`: the normalized VAE latent `[B, C, zH, zW]`. Returns super-resolved pixels
     /// `[B, 3, zH·vae_compression·scale, zW·vae_compression·scale]` in `[-1, 1]`.
     fn decode(&self, latents: &Array) -> Result<Array> {
-        self.decode_in_run_impl(latents, None, None, None)
+        Self::decode(self, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Array,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        <Self as LatentCodec>::decode_tiled(self, latents, tiling, cancel)
     }
 
     fn decode_in_run(

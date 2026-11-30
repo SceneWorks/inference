@@ -16,7 +16,6 @@
 //! cargo test -p mlx-gen-pid --release --test integration from_ldm_decode:: -- --ignored --nocapture
 //! ```
 
-use mlx_gen::decoder::LatentDecoder;
 use mlx_gen::testing::{env_or, save_nchw_signed_unit_png};
 use mlx_gen::weights::Weights;
 use mlx_gen_pid::{

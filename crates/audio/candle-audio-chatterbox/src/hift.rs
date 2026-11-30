@@ -37,6 +37,9 @@
 //! reproducibility law: same mel + seed ⇒ byte-identical waveform), rather than torch's global RNG.
 
 use candle_audio::candle_core::{DType, Device, Result as CandleResult, Tensor, D};
+use candle_audio::codec::{
+    AudioCodecDescriptor, AudioCodecKind, AudioLatentCodec, CancelFlag, AUDIO_CODEC_TILING_LAW,
+};
 use candle_audio::{dsp, neural_codec, AudioError, Result};
 use candle_nn::{
     Conv1d, Conv1dConfig, ConvTranspose1d, ConvTranspose1dConfig, Linear, Module, VarBuilder,
@@ -593,6 +596,30 @@ impl HiftGenerator {
     /// of length `480 · t_mel`. Split out so the NSF math is unit-testable without weights.
     fn source_excitation(&self, f0_frames: &[f32], seed: u64) -> Vec<f32> {
         source_excitation_inner(f0_frames, &self.l_linear_weight, self.l_linear_bias, seed)
+    }
+}
+
+impl AudioLatentCodec for HiftGenerator {
+    fn codec_descriptor(&self) -> AudioCodecDescriptor {
+        AudioCodecDescriptor {
+            codec_id: "s3gen_hift",
+            kind: AudioCodecKind::HiftVocoder,
+            sample_rate_hz: S3GEN_SR,
+            output_channels: 1,
+            latent_channels: MEL_DIM as u16,
+            hop_length: SAMPLES_PER_FRAME as u32,
+            causal: false,
+            tiling_law: &AUDIO_CODEC_TILING_LAW,
+        }
+    }
+
+    fn decode_latent(&self, latents: &Tensor, cancel: Option<&CancelFlag>) -> Result<Tensor> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(AudioError::Canceled);
+        }
+        let wav = self.decode(latents, 0)?;
+        let n = wav.dim(0)?;
+        Ok(wav.reshape((1, 1, n))?)
     }
 }
 

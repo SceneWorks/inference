@@ -23,7 +23,10 @@ use std::path::Path;
 
 use candle_gen::candle_core::{DType, Device, Tensor};
 use candle_gen::candle_nn::{GroupNorm, Module, VarBuilder};
-use candle_gen::{CandleError, Result};
+use candle_gen::codecs::LatentCodec;
+use candle_gen::gen_core::tiling::TilingConfig;
+use candle_gen::gen_core::{CancelFlag, LatentSpace, TilingLaw, MOCHI_VIDEO_LATENT_SPACE};
+use candle_gen::{CandleError, LatentDecoder, Result};
 
 use crate::config::MochiVaeConfig;
 use crate::conv3d::{CausalConv3d, FrameCache};
@@ -398,6 +401,54 @@ impl MochiVaeDecoder {
         } else {
             Ok(x.clone())
         }
+    }
+}
+
+impl LatentCodec for MochiVaeDecoder {
+    fn latent_space(&self) -> Option<&LatentSpace> {
+        Some(&MOCHI_VIDEO_LATENT_SPACE)
+    }
+
+    fn tiling_law(&self) -> &TilingLaw {
+        &candle_gen::codecs::MOCHI_TILING_LAW
+    }
+
+    fn decode(&self, latents: &Tensor) -> Result<Tensor> {
+        MochiVaeDecoder::decode(self, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Tensor> {
+        if cancel.is_some_and(CancelFlag::is_cancelled) {
+            return Err(CandleError::Canceled);
+        }
+        let chunk_frames = tiling.temporal.map_or(DEFAULT_DECODE_CHUNK_FRAMES, |t| {
+            (t.tile_frames / 6).max(1) as usize
+        });
+        self.decode_chunked(latents, chunk_frames)
+    }
+}
+
+impl LatentDecoder for MochiVaeDecoder {
+    fn input_latent_space(&self) -> Option<&LatentSpace> {
+        self.latent_space()
+    }
+
+    fn decode(&self, latents: &Tensor) -> Result<Tensor> {
+        LatentCodec::decode(self, latents)
+    }
+
+    fn decode_tiled(
+        &self,
+        latents: &Tensor,
+        tiling: &TilingConfig,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Tensor> {
+        LatentCodec::decode_tiled(self, latents, tiling, cancel)
     }
 }
 

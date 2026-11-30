@@ -124,7 +124,8 @@ pub fn route_for(variant: Variant) -> gen_core::RouteRecord {
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("xcodec_vocos"),
                 ..Default::default()
-            },
+            }
+            .with_tiling_law(&candle_audio::codec::AUDIO_BOUNDED_TILING_LAW),
             adapters: gen_core::AdapterSurface::unsupported(),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: phases,

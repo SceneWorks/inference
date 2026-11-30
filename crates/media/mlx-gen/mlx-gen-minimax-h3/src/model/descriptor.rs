@@ -60,7 +60,8 @@ pub fn route() -> RouteRecord {
                 pixel_stride: Some(SPATIAL_STRIDE),
                 token_width: None,
                 supports_diffusion_decoder: false,
-                ..Default::default()
+                tiling_law: Some(&mlx_gen::codecs::H3_VIDEO_TILING_LAW),
+                normalization: Some(mlx_gen::codecs::H3_LEARNED_NORMALIZATION),
             },
             adapters: AdapterSurface::lora_and_lokr(AdapterInstallPolicy::ForwardResidual),
             residency: ResidencySurface {

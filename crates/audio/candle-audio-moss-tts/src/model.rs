@@ -129,7 +129,8 @@ pub fn route() -> gen_core::RouteRecord {
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("xy_tokenizer_codec"),
                 ..Default::default()
-            },
+            }
+            .with_tiling_law(&candle_audio::codec::AUDIO_CODEC_TILING_LAW),
             adapters: gen_core::AdapterSurface::unsupported(),
             residency: gen_core::ResidencySurface {
                 lifetime_graph: vec![
