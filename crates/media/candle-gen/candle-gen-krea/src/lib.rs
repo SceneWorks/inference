@@ -1194,6 +1194,7 @@ impl KreaGenerator {
         // Loud-reject a multi-phase request on a diff-patch model (sc-13887): its baked `.diff` delta
         // can't be toggled off per phase, so it would silently corrupt "base-only" phases.
         ensure_multiphase_allowed_for(self.descriptor.id, self.has_diff_patch, req)?;
+        let resolved_nag = self.descriptor.capabilities.resolve_nag(req)?;
         let resolved_pag = self
             .descriptor
             .capabilities
@@ -1297,6 +1298,9 @@ impl KreaGenerator {
                 .map(|pag| pag.execution_report(run.plan().executed_steps() as u32));
             let mut report =
                 gen_core::GenerationReport::from_output(GenerationOutput::Images(images));
+            report.nag = resolved_nag
+                .filter(|_| run.plan().executed_steps() > 0)
+                .map(|nag| nag.execution_report(run.plan().executed_steps() as u32));
             report.pag = pag_report;
             return Ok(report);
         }
@@ -1487,28 +1491,31 @@ impl KreaGenerator {
                 _ => unreachable!("residency phase variants are constructed in matching pairs"),
             },
         )?;
-        let pag_report = match (&resolved_pag, plan) {
-            (Some(pag), Some(plan)) if !plan.adapter_phases().is_empty() => {
-                Some(pag.execution_report_for_prefix(
-                    plan.executed_steps() as u32,
-                    plan.sigmas().len().saturating_sub(1) as u32,
-                ))
-            }
-            (Some(pag), Some(plan)) => Some(pag.execution_report(plan.executed_steps() as u32)),
-            (Some(pag), None) => {
-                let raw_schedule = raw || (edit && !turbo_edit);
-                let img2img_strength = if edit {
+        let executed_steps = if resolved_pag.is_some() || resolved_nag.is_some() {
+            if let Some(plan) = plan {
+                plan.executed_steps() as u32
+            } else {
+                let strength = if edit {
                     None
                 } else {
                     reference.map(|(_, strength)| strength)
                 };
-                let executed_steps =
-                    pipeline::executed_steps_for_request(raw_schedule, img2img_strength, req)?;
-                Some(pag.execution_report(executed_steps))
+                pipeline::executed_steps_for_request(raw || (edit && !turbo_edit), strength, req)?
             }
-            (None, _) => None,
+        } else {
+            0
         };
+        let pag_report = resolved_pag.as_ref().map(|pag| match plan {
+            Some(plan) if !plan.adapter_phases().is_empty() => pag.execution_report_for_prefix(
+                executed_steps,
+                plan.sigmas().len().saturating_sub(1) as u32,
+            ),
+            _ => pag.execution_report(executed_steps),
+        });
         let mut report = gen_core::GenerationReport::from_output(GenerationOutput::Images(images));
+        report.nag = resolved_nag
+            .filter(|_| executed_steps > 0)
+            .map(|nag| nag.execution_report(executed_steps));
         report.pag = pag_report;
         Ok(report)
     }
@@ -1592,7 +1599,9 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
                 supports_h3_image_sampler: false,
             },
             denoiser: gen_core::ModelBinding::family_model(
-                gen_core::FamilyModelSpec::new("krea2_dit").with_pag(turbo_pag_capability()),
+                gen_core::FamilyModelSpec::new("krea2_dit")
+                    .with_pag(turbo_pag_capability())
+                    .with_nag(gen_core::NagCapability::new(0.0, 0.0)),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("qwen_vae"),
@@ -1683,7 +1692,8 @@ pub(crate) fn route_raw() -> gen_core::RouteRecord {
     route.structure.denoiser = gen_core::ModelBinding::family_model(
         gen_core::FamilyModelSpec::new("krea2_dit")
             .with_multiphase_denoise()
-            .with_pag(raw_pag_capability()),
+            .with_pag(raw_pag_capability())
+            .with_nag(gen_core::NagCapability::new(pipeline::RAW_GUIDANCE, 0.0)),
     );
     route.defaults.steps = Some(pipeline::RAW_STEPS as u32);
     route.defaults.guidance = Some(pipeline::RAW_GUIDANCE);
@@ -1716,7 +1726,9 @@ pub(crate) fn route_edit() -> gen_core::RouteRecord {
     route.structure.conditioning.pass0_requirement =
         gen_core::Pass0ConditioningRequirement::RequiresEdit;
     route.structure.denoiser = gen_core::ModelBinding::family_model(
-        gen_core::FamilyModelSpec::new("krea2_dit").with_pag(raw_pag_capability()),
+        gen_core::FamilyModelSpec::new("krea2_dit")
+            .with_pag(raw_pag_capability())
+            .with_nag(gen_core::NagCapability::new(pipeline::RAW_GUIDANCE, 0.0)),
     );
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
     let mut bindings = gen_core::RouteBindings::generator(edit_descriptor, load_edit);
@@ -1739,7 +1751,9 @@ pub(crate) fn route_turbo_edit() -> gen_core::RouteRecord {
     let mut route = route_edit();
     route.route_id = KREA_2_TURBO_EDIT_ID;
     route.structure.denoiser = gen_core::ModelBinding::family_model(
-        gen_core::FamilyModelSpec::new("krea2_dit").with_pag(turbo_pag_capability()),
+        gen_core::FamilyModelSpec::new("krea2_dit")
+            .with_pag(turbo_pag_capability())
+            .with_nag(gen_core::NagCapability::new(0.0, 0.0)),
     );
     route.defaults.steps = Some(TURBO_STEPS as u32);
     route.defaults.guidance = Some(0.0);
@@ -9360,6 +9374,10 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
         }
 
         for desc in [descriptor(), turbo_edit_descriptor()] {
+            assert_eq!(
+                desc.capabilities.nag,
+                Some(gen_core::NagCapability::new(0.0, 0.0))
+            );
             let pag = desc
                 .capabilities
                 .pag
@@ -9375,6 +9393,10 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
         }
 
         for desc in [raw_descriptor(), edit_descriptor()] {
+            assert_eq!(
+                desc.capabilities.nag,
+                Some(gen_core::NagCapability::new(pipeline::RAW_GUIDANCE, 0.0))
+            );
             let pag = desc.capabilities.pag.as_ref().expect("Raw PAG advertised");
             assert_eq!(pag.num_blocks, 28);
             assert_eq!(pag.block_domain, "single_stream_blocks");
@@ -9386,6 +9408,20 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
         }
 
         let ctrl = crate::control_registry::descriptor();
+        assert!(ctrl.capabilities.nag.is_none());
+        let nag_request = GenerationRequest {
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "blur".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            matches!(ctrl.capabilities.validate_request(ctrl.id,&nag_request), Err(gen_core::Error::Unsupported(message)) if message.contains("NAG"))
+        );
         assert!(ctrl.capabilities.pag.is_none());
         let ctrl_req = GenerationRequest {
             prompt: "a pose".into(),

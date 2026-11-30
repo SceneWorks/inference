@@ -1465,6 +1465,17 @@ pub(crate) fn render_three_stage_with_native(
         format!("{transformer_window:?}").into(),
     );
     let pag = resolve_pag_for_id(crate::KREA_2_TURBO_ID, req)?;
+    let nag_prepared = active_nag(req)
+        .map(|config| -> Result<_> {
+            let positive = dit.prepare_conditioning(&context.positive, req.width, req.height)?;
+            let negative = context
+                .negative
+                .as_ref()
+                .map(|text| dit.prepare_conditioning(text, req.width, req.height))
+                .transpose()?;
+            Ok(positive.bind_negative(negative, Some(config))?.0)
+        })
+        .transpose()?;
     let total_steps = plan.executed_steps();
     let sampler = Some(plan.sampler());
     let canonical_solver = gen_core::sampling::canonical_solver_or_euler(sampler);
@@ -1490,6 +1501,17 @@ pub(crate) fn render_three_stage_with_native(
                     current_eval,
                     total_steps,
                 );
+                if let Some(prepared) = nag_prepared.as_ref() {
+                    let velocity = dit.forward_prepared_with_memory(
+                        x,
+                        &t,
+                        prepared,
+                        attention_budget,
+                        transformer_window,
+                        &req.cancel,
+                    )?;
+                    return Ok(velocity.to_dtype(DType::F32)?);
+                }
                 let pag_step = PagStep::for_step(pag.as_ref(), step_idx, total_steps);
                 let cond = dit.forward_with_memory(
                     x,
@@ -1794,6 +1816,7 @@ fn render_turbo_from_context(
                         .prepare_conditioning(negative, req.width, req.height)
                 })
                 .transpose()?;
+            let (prepared, prepared_neg) = prepared.bind_negative(prepared_neg, active_nag(req))?;
 
             let clean = reference
                 .map(|source| {
@@ -2020,6 +2043,33 @@ pub fn render_base(
 /// The unconditional branch is built ONLY when CFG is active (reference `cfg = guidance > 0`); an
 /// absent / empty negative prompt defaults to `""` (reference `negative_prompts = [""] * n`). `guidance
 /// ≤ 0` returns `None` and the uncond context is never encoded.
+fn negative_conditioning_prompt(
+    req: &GenerationRequest,
+    guidance: f32,
+    cfg: bool,
+) -> Result<Option<&str>> {
+    if req.features.nag.is_some() {
+        let capabilities = gen_core::Capabilities {
+            nag: Some(gen_core::NagCapability::new(guidance, 0.0)),
+            ..Default::default()
+        };
+        if let Some(nag) = capabilities
+            .resolve_nag(req)
+            .map_err(|error| CandleError::Msg(error.to_string()))?
+        {
+            return Ok(Some(&nag.negative_prompt));
+        }
+    }
+    Ok(cfg.then(|| req.negative_prompt.as_deref().unwrap_or_default()))
+}
+
+fn active_nag(req: &GenerationRequest) -> Option<&gen_core::NagConfig> {
+    req.features
+        .nag
+        .as_ref()
+        .filter(|config| config.is_active())
+}
+
 fn encode_base_contexts(
     text: &KreaText,
     req: &GenerationRequest,
@@ -2027,14 +2077,11 @@ fn encode_base_contexts(
 ) -> Result<(Tensor, Option<Tensor>)> {
     // Positive (conditional) condition encoding (seed-independent): the 12 selected Qwen3-VL hidden
     // layers → the DiT's text_fusion context [1, n_tok, 12, 2560].
+    let negative = negative_conditioning_prompt(req, guidance, krea_uses_cfg(guidance))?;
     let context = encode_prompt_context(text, req)?;
-
-    let neg_context = if krea_uses_cfg(guidance) {
-        let negative = req.negative_prompt.as_deref().unwrap_or_default();
-        Some(encode_negative_context(text, negative)?)
-    } else {
-        None
-    };
+    let neg_context = negative
+        .map(|prompt| encode_negative_context(text, prompt))
+        .transpose()?;
 
     Ok((context, neg_context))
 }
@@ -2068,6 +2115,7 @@ fn render_base_from_contexts(
                 .prepare_conditioning(context, req.width, req.height)
         })
         .transpose()?;
+    let (prepared, prepared_neg) = prepared.bind_negative(prepared_neg, active_nag(req))?;
 
     // Resolution-dynamic Raw sigma schedule (mu from the image-token count); a curated scheduler
     // reshapes over the same dynamic mu. Raw sigma → DiT timestep, raw velocity → Euler
@@ -2130,14 +2178,12 @@ fn render_base_from_contexts(
                 )?;
                 // Two-forward CFG when a negative context was prepared; else the bare
                 // conditional velocity. Combined by the shared reference formula (`krea_cfg_combine`).
-                let v_base = match neg_context {
-                    Some(_) => {
+                let v_base = match &prepared_neg {
+                    Some(negative) => {
                         let uncond = comps.dit.forward_prepared_with_memory(
                             x,
                             &t,
-                            prepared_neg
-                                .as_ref()
-                                .expect("negative context has prepared state"),
+                            negative,
                             candle_gen::ATTN_SCORES_BUDGET,
                             crate::transformer::DEFAULT_TRANSFORMER_WINDOW,
                             &req.cancel,
@@ -2195,13 +2241,12 @@ pub(crate) fn encode_multiphase_contexts(
     req: &GenerationRequest,
     need_neg: bool,
 ) -> Result<(Tensor, Option<Tensor>)> {
+    let negative =
+        negative_conditioning_prompt(req, req.guidance.unwrap_or(RAW_GUIDANCE), need_neg)?;
     let context = encode_prompt_context(text, req)?;
-    let neg = if need_neg {
-        let negative = req.negative_prompt.as_deref().unwrap_or_default();
-        Some(encode_negative_context(text, negative)?)
-    } else {
-        None
-    };
+    let neg = negative
+        .map(|prompt| encode_negative_context(text, prompt))
+        .transpose()?;
     Ok((context, neg))
 }
 
@@ -2284,7 +2329,7 @@ fn render_multiphase_driver<T>(
                 // The installed factors stay immutable. Prepare only the active phase's text
                 // fusion and hold it with that phase's alternate factors for its solver evaluations.
                 let positive = dit.prepare_phase_conditioning(context, req.width, req.height, &selection)?;
-                let negative = if args.uses_classifier_free_guidance() {
+                let negative = if args.uses_classifier_free_guidance() || active_nag(req).is_some() {
                     let negative = neg_context.ok_or_else(|| {
                         CandleError::Msg("krea_2 multi-phase: a CFG phase requires the unconditional context, but none was encoded".into())
                     })?;
@@ -2292,6 +2337,7 @@ fn render_multiphase_driver<T>(
                 } else {
                     None
                 };
+                let (positive, negative) = positive.bind_negative(negative, active_nag(req))?;
                 observe(phase.index(), &selection, dit);
                 let mut eval_idx = 0;
                 let start = phase.span().start;
@@ -2460,6 +2506,7 @@ fn render_base_img2img_from_contexts(
                 .prepare_conditioning(context, req.width, req.height)
         })
         .transpose()?;
+    let (prepared, prepared_neg) = prepared.bind_negative(prepared_neg, active_nag(req))?;
 
     // Resolution-dynamic Raw sigma schedule (mu from the image-token count), identical to `render_base`.
     let sigmas = base_schedule(steps, req.width, req.height, req.scheduler.as_deref());
@@ -2539,14 +2586,12 @@ fn render_base_img2img_from_contexts(
                     // Two-forward CFG when a negative context was prepared; else the bare
                     // conditional velocity. Combined by the shared reference formula (`krea_cfg_combine`),
                     // exactly as `render_base`.
-                    let v_base = match neg_context {
-                        Some(_) => {
+                    let v_base = match &prepared_neg {
+                        Some(negative) => {
                             let uncond = comps.dit.forward_prepared_with_memory(
                                 x,
                                 &t,
-                                prepared_neg
-                                    .as_ref()
-                                    .expect("negative context has prepared state"),
+                                negative,
                                 candle_gen::ATTN_SCORES_BUDGET,
                                 crate::transformer::DEFAULT_TRANSFORMER_WINDOW,
                                 &req.cancel,
@@ -2677,6 +2722,8 @@ pub(crate) fn encode_edit_context(
         .unwrap_or(if distilled { 0.0 } else { RAW_GUIDANCE });
     candle_gen::execution::policy("krea/pipeline/guidance", format!("{guidance:?}").into());
 
+    let negative = negative_conditioning_prompt(req, guidance, krea_uses_cfg(guidance))?;
+
     // Wire (b): run the vision tower ONCE per reference (shared across the pos/neg instruction encodings).
     let vision = text.vision()?;
     let grounding = encode_vision(&vision, references, device)?;
@@ -2693,12 +2740,9 @@ pub(crate) fn encode_edit_context(
             .as_ref()
             .and_then(|ext| ext.text_style_gain),
     )?;
-    let neg_context = if krea_uses_cfg(guidance) {
-        let negative = req.negative_prompt.as_deref().unwrap_or_default();
-        Some(grounding.condition(&text.tok, &text.te, negative)?)
-    } else {
-        None
-    };
+    let neg_context = negative
+        .map(|prompt| grounding.condition(&text.tok, &text.te, prompt))
+        .transpose()?;
 
     Ok(EditContext {
         context,
@@ -2761,11 +2805,19 @@ fn render_edit_from_context(
     let prepared_neg = neg_context
         .as_ref()
         .map(|context| {
-            heavy
-                .dit
-                .prepare_edit_conditioning(context, &ref_latents, req.width, req.height)
+            if active_nag(req).is_some() {
+                // The negative branch shares the positive reference tokens and their RoPE.
+                heavy
+                    .dit
+                    .prepare_conditioning(context, req.width, req.height)
+            } else {
+                heavy
+                    .dit
+                    .prepare_edit_conditioning(context, &ref_latents, req.width, req.height)
+            }
         })
         .transpose()?;
+    let (prepared, prepared_neg) = prepared.bind_negative(prepared_neg, active_nag(req))?;
 
     // Turbo edit runs the distilled few-step `turbo_schedule` (fixed mu) the CFG-free student expects;
     // Raw edit runs the resolution-dynamic `base_schedule` (undistilled, like `render_base`).

@@ -111,6 +111,19 @@ fn main() {
     let started = std::time::Instant::now();
     let load_phase = probe.phase();
     let mut spec = LoadSpec::new(WeightsSource::Dir(tier_dir.clone()));
+    let bounded = env_or("KREA_TIER_BOUNDED", 0u8);
+    assert!(bounded <= 1, "KREA_TIER_BOUNDED must be 0 or 1");
+    if bounded == 1 {
+        assert_eq!(
+            id, "krea_2_turbo",
+            "bounded attention is advertised on ordinary Turbo"
+        );
+        spec.offload_policy = candle_gen::gen_core::OffloadPolicy::Sequential;
+    }
+    let nag = env("KREA_TIER_NAG").map(|negative_prompt| candle_gen::gen_core::NagConfig {
+        negative_prompt,
+        ..Default::default()
+    });
     if let Some(quant) = quant {
         spec = spec.with_quant(quant);
     }
@@ -149,13 +162,24 @@ fn main() {
         width,
         height,
         count: 1,
+        guidance: nag.as_ref().map(|_| 0.0),
+        features: candle_gen::gen_core::FeatureParams {
+            nag: nag.clone(),
+            ..Default::default()
+        },
+        memory: (bounded == 1).then_some(candle_gen::gen_core::GenerationMemory {
+            stage_residency: true,
+            tile_vae_decode: true,
+            chunk_attention: true,
+            ..Default::default()
+        }),
         seed: Some(seed),
         steps,
         ..Default::default()
     };
     let gen_phase = probe.phase();
-    let output = generator
-        .generate(&req, &mut on_progress)
+    let completed = generator
+        .generate_with_execution_report(&req, &mut on_progress)
         .unwrap_or_else(|e| panic!("generate: {e}"));
     probe.end_gen(gen_phase);
     let total_secs = started.elapsed().as_secs_f64();
@@ -164,7 +188,26 @@ fn main() {
         "afterGenerate".into(),
         cache.requests.load(Ordering::SeqCst),
     ));
-    let GenerationOutput::Images(images) = output else {
+    let output = completed.generation;
+    let observed_nag = output.nag;
+    if let Some(config) = &nag {
+        let active_steps = steps_total.or(steps).expect("guided steps observed");
+        assert!(active_steps > 0);
+        assert_eq!(observed_nag, Some(config.execution_report(active_steps)));
+        let execution =
+            serde_json::to_string(&completed.execution).expect("serialize observed execution");
+        assert!(
+            execution.contains("krea/nag/shared_image_target_rows"),
+            "attention must have guided target queries"
+        );
+        if bounded == 1 {
+            assert!(
+                execution.contains("krea/pipeline/attention_budget"),
+                "bounded renderer must have executed"
+            );
+        }
+    }
+    let Some(GenerationOutput::Images(images)) = output.output else {
         panic!("{id} must produce images");
     };
     let image = &images[0];
@@ -178,6 +221,11 @@ fn main() {
     let vram = probe.report();
     let report = serde_json::json!({
         "id": id,
+        "nag": observed_nag,
+        "boundedAttention": bounded==1,
+        "execution": completed.execution,
+        "peakGb": vram.peak_gb,
+        "baselineGb": vram.baseline_gb,
         "tier": tier,
         "tierDir": tier_dir,
         "prompt": prompt,

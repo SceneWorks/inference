@@ -236,6 +236,61 @@ pub(crate) struct PreparedConditioning {
     rcos: Tensor,
     rsin: Tensor,
     refs: Vec<Tensor>,
+    nag: Option<(candle_gen::gen_core::NagConfig, Tensor)>,
+}
+
+impl PreparedConditioning {
+    /// Bind the negative caption to the same target trajectory; CFG alone retains a second prep.
+    pub(crate) fn bind_negative(
+        mut self,
+        negative: Option<Self>,
+        nag: Option<&candle_gen::gen_core::NagConfig>,
+    ) -> candle_gen::Result<(Self, Option<Self>)> {
+        let Some(config) = nag else {
+            return Ok((self, negative));
+        };
+        let negative = negative.ok_or_else(|| {
+            candle_gen::CandleError::Msg("active NAG requires prepared negative text".into())
+        })?;
+        self.rcos = Tensor::cat(
+            &[&self.rcos, &negative.rcos.narrow(1, 0, negative.cap_len)?],
+            1,
+        )?;
+        self.rsin = Tensor::cat(
+            &[&self.rsin, &negative.rsin.narrow(1, 0, negative.cap_len)?],
+            1,
+        )?;
+        self.nag = Some((config.clone(), negative.context));
+        Ok((self, None))
+    }
+
+    fn block_guidance(&self, perturb: Option<usize>) -> block::BlockGuidance<'_> {
+        if let Some((config, _)) = &self.nag {
+            let target_start = self.cap_len + self.refs.len() * self.img_len;
+            block::BlockGuidance::Nag(block::NagTokenLayout {
+                config,
+                image_start: self.cap_len,
+                target_start,
+                negative_start: target_start + self.img_len,
+            })
+        } else {
+            block::BlockGuidance::Ordinary(perturb)
+        }
+    }
+
+    fn joint_tokens(&self, target: &Tensor) -> Result<Tensor> {
+        if self.nag.is_none() && self.refs.is_empty() {
+            return Tensor::cat(&[&self.context, target], 1);
+        }
+        let mut parts = Vec::with_capacity(self.refs.len() + 3);
+        parts.push(&self.context);
+        parts.extend(&self.refs);
+        parts.push(target);
+        if let Some((_, text)) = &self.nag {
+            parts.push(text);
+        }
+        Tensor::cat(&parts, 1)
+    }
 }
 
 #[cfg(test)]
@@ -1241,6 +1296,7 @@ impl Krea2Transformer {
             rcos,
             rsin,
             refs: ref_tokens,
+            nag: None,
         })
     }
 
@@ -1444,7 +1500,7 @@ impl Krea2Transformer {
         let (t, tvec) = self.phase_time_front_end(timestep, phase)?;
 
         // Fuse to the joint sequence and run the single-stream stack under the joint RoPE.
-        let mut combined = Tensor::cat(&[&prepared.context, &img], 1)?; // [b, cap+img_len, hidden]
+        let mut combined = prepared.joint_tokens(&img)?; // [b, cap+img_len, hidden]
         match &self.blocks {
             TransformerBlocks::Resident(blocks) => {
                 for (index, blk) in blocks.iter().enumerate() {
@@ -1455,7 +1511,7 @@ impl Krea2Transformer {
                         &prepared.rcos,
                         &prepared.rsin,
                         attention_plan,
-                        perturb(index),
+                        prepared.block_guidance(perturb(index)),
                         phase,
                     )?;
                 }
@@ -1508,7 +1564,7 @@ impl Krea2Transformer {
                                 &prepared.rcos,
                                 &prepared.rsin,
                                 attention_plan,
-                                perturb(window_start + offset),
+                                prepared.block_guidance(perturb(window_start + offset)),
                                 phase,
                             )?;
                         }
@@ -1645,11 +1701,7 @@ impl Krea2Transformer {
         let (t, tvec) = self.prepared_time_front_end(timestep)?;
 
         // Joint sequence `[ctx, refs…, target]` (references BEFORE the noise — the Krea2Edit contract).
-        let mut parts: Vec<&Tensor> = Vec::with_capacity(2 + prepared.refs.len());
-        parts.push(&prepared.context);
-        parts.extend(prepared.refs.iter());
-        parts.push(&img);
-        let mut combined = Tensor::cat(&parts, 1)?;
+        let mut combined = prepared.joint_tokens(&img)?;
 
         let TransformerBlocks::Resident(blocks) = &self.blocks else {
             return Err(candle_gen::CandleError::Msg(
@@ -1661,13 +1713,14 @@ impl Krea2Transformer {
                 .binary_search(&(i as u32))
                 .is_ok()
                 .then_some(target_offset);
-            blocks[i].forward_with_attention_plan_and_pag(
+            blocks[i].forward_with_attention_and_phase(
                 &combined,
                 &tvec,
                 &prepared.rcos,
                 &prepared.rsin,
                 attention_plan,
-                perturb,
+                prepared.block_guidance(perturb),
+                None,
             )
         })?;
 
@@ -2107,7 +2160,7 @@ mod tests {
     fn prepared_conditioning_is_once_per_request_and_matches_unprepared_for_every_storage_variant()
     {
         let tmp = tempfile::tempdir().unwrap();
-        let (resident, streamed, latent, _timestep, context) = streamed_pair(&tmp);
+        let (resident, streamed, latent, timestep, context) = streamed_pair(&tmp);
         let cancel = candle_gen::gen_core::CancelFlag::default();
         for (name, dit) in [("resident", &resident), ("streamed", &streamed)] {
             reset_prepared_conditioning_builds();
@@ -2160,6 +2213,43 @@ mod tests {
                 assert_eq!(max, 0.0, "{name}: prepared output parity at t={time}");
             }
         }
+
+        let negative = context.narrow(1, 0, 1).unwrap();
+        let config = candle_gen::gen_core::NagConfig {
+            negative_prompt: "blur".into(),
+            ..Default::default()
+        };
+        let guided = |dit: &Krea2Transformer| {
+            let positive = dit.prepare_conditioning(&context, 32, 32).unwrap();
+            let negative = dit.prepare_conditioning(&negative, 32, 32).unwrap();
+            let (joint, separate) = positive
+                .bind_negative(Some(negative), Some(&config))
+                .unwrap();
+            assert!(
+                separate.is_none(),
+                "the negative caption must share the denoiser"
+            );
+            dit.forward_prepared_with_memory(&latent, &timestep, &joint, 128, 1, &cancel)
+                .unwrap()
+        };
+        let reference = guided(&resident);
+        let bounded = guided(&streamed);
+        let baseline = resident
+            .forward_with_memory(&latent, &timestep, &context, 128, 1, &cancel)
+            .unwrap();
+        let values = |t: Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let reference = values(reference);
+        assert!(reference.iter().all(|x| x.is_finite()));
+        assert_eq!(
+            reference,
+            values(bounded),
+            "staging must preserve every guided value"
+        );
+        assert_ne!(
+            reference,
+            values(baseline),
+            "changing the caption must steer the fixture"
+        );
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::prepared_conditioning_is_once_per_request_and_matches_unprepared_for_every_storage_variant");
