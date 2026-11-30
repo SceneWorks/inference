@@ -4449,6 +4449,9 @@ fn compile_raw_render_plan(
     spec: &LoadSpec,
     req: &GenerationRequest,
 ) -> gen_core::Result<Option<gen_core::RenderPlan>> {
+    if req.features.nag.is_some() {
+        raw_descriptor().capabilities.resolve_nag(req)?;
+    }
     if req.features.phases.is_none() {
         return Ok(None);
     }

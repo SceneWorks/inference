@@ -50,9 +50,10 @@ pub fn generate_with_nag_probe(
     let Some(config) = req.features.nag.as_ref() else {
         return generator.generate(req, progress);
     };
-    let completed = generator.generate_with_execution_report(req, progress)?;
+    let attempt = crate::execution::Attempt::begin();
+    let completed = generator.generate_with_report(req, progress)?;
+    let operations = attempt.finish_probe_policies();
     let receipt = completed
-        .generation
         .nag
         .as_ref()
         .expect("active NAG execution receipt");
@@ -61,26 +62,20 @@ pub fn generate_with_nag_probe(
     if req.conditioning.is_empty() {
         assert_eq!(Some(receipt.active_steps), req.steps);
     }
-    let identity = completed.execution.resolved().expect("resolved execution");
-    let gen_core::generator::ExecutionFact::Resolved { value } = &identity.quality_policy else {
-        panic!("expected operation observations")
-    };
-    let operations = &value["operations"];
-    let observed = &operations[format!("{family}/nag/shared_image_target_rows")];
+    let observed = &operations[&format!("{family}/nag/shared_image_target_rows")];
     assert!(observed.as_array().is_some_and(|rows| rows
         .iter()
         .any(|r| r["value"].as_u64().is_some_and(|n| n > 0))));
     if req.memory.as_ref().is_some_and(|m| m.chunk_attention) {
-        let budgets = &operations[format!("{family}/pipeline/attention_budget")];
+        let budgets = &operations[&format!("{family}/pipeline/attention_budget")];
         assert!(budgets.as_array().is_some_and(|b| b
             .iter()
             .any(
                 |v| v["value"].as_str().and_then(|s| s.parse::<u64>().ok()) == Some(bounded_budget)
             )));
     }
-    eprintln!("NAG_PROBE family={family} receipt={receipt:?} operations={operations}");
+    eprintln!("NAG_PROBE family={family} receipt={receipt:?} operations={operations:?}");
     completed
-        .generation
         .output
         .ok_or_else(|| gen_core::Error::Msg("missing generated image".into()))
 }

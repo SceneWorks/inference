@@ -2036,13 +2036,8 @@ pub fn render_base(
     )
 }
 
-/// Encode the Raw path's conditional + unconditional contexts from one text phase (sc-12089) — the
-/// single seam both residency modes share, so the `Sequential` path
-/// cannot drift from the resident encode.
-///
-/// The unconditional branch is built ONLY when CFG is active (reference `cfg = guidance > 0`); an
-/// absent / empty negative prompt defaults to `""` (reference `negative_prompts = [""] * n`). `guidance
-/// ≤ 0` returns `None` and the uncond context is never encoded.
+/// Select one negative caption under the actual route/phase guidance. NAG and CFG have
+/// independent prompt fields; a disabled NAG request leaves the ordinary CFG decision intact.
 fn negative_conditioning_prompt(
     req: &GenerationRequest,
     guidance: f32,

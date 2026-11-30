@@ -77,6 +77,13 @@ impl Attempt {
         self.disarm();
         result
     }
+    /// A focused model proof can inspect actual operation observations even when the full
+    /// replay identity is unavailable (for example, a model with an installed LoRA).
+    #[cfg(feature = "testkit")]
+    pub(crate) fn finish_probe_policies(self) -> BTreeMap<String, Value> {
+        self.finish().policies
+    }
+
     fn disarm(&mut self) {
         self.active = false;
     }
