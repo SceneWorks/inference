@@ -272,7 +272,7 @@ pub(crate) struct SequentialStack {
     /// Maximum number of layers available to stream (respects `EncoderLoadOptions::max_layers`).
     max_layers: usize,
     /// Number of layers executed per evaluation / cache-clear window (`>= 1`).
-    window_size: usize,
+    window_size: AtomicUsize,
     observation: Arc<StreamObservation>,
 }
 
@@ -281,7 +281,7 @@ impl std::fmt::Debug for SequentialStack {
         f.debug_struct("SequentialStack")
             .field("source", &self.source)
             .field("max_layers", &self.max_layers)
-            .field("window_size", &self.window_size)
+            .field("window_size", &self.window_size())
             .field(
                 "layers_materialized",
                 &self.observation.layers_materialized(),
@@ -303,7 +303,7 @@ impl SequentialStack {
             plan,
             quant,
             max_layers,
-            window_size: window_size.max(1),
+            window_size: AtomicUsize::new(window_size.max(1)),
             observation: Arc::new(StreamObservation::default()),
         }
     }
@@ -313,7 +313,16 @@ impl SequentialStack {
     }
 
     pub(crate) fn window_size(&self) -> usize {
+        self.window_size.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_window_size(&self, window_size: usize) {
         self.window_size
+            .store(window_size.max(1), Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_quant(&mut self, quant: Option<QuantSpec>) {
+        self.quant = quant;
     }
 
     pub(crate) fn observation(&self) -> &Arc<StreamObservation> {

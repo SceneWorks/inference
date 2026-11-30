@@ -889,6 +889,74 @@ impl CausalLm {
         self.stack.window()
     }
 
+    /// Update the layer streaming window size when loaded via
+    /// [`CausalLm::from_weights_host_streamed`]. No-op on a resident stack.
+    pub fn set_host_stream_window(&mut self, window: usize) {
+        if let Stack::HostStreamed { window: w, .. } = &mut self.stack {
+            *w = window.max(1);
+        }
+    }
+
+    /// Transition a CPU-loaded stack into host-streamed mode targeting `device` with the given
+    /// layer window, rebuilding device RoPE caches on `device` while keeping layers host-resident.
+    pub fn prepare_host_streamed(&mut self, device: &Device, window: usize) -> Result<()> {
+        let layers = match std::mem::replace(&mut self.stack, Stack::Resident(Vec::new())) {
+            Stack::Resident(layers) | Stack::HostStreamed { layers, .. } => layers,
+        };
+        let n = layers.len();
+        self.stack = Stack::HostStreamed {
+            layers,
+            window: window.max(1),
+        };
+        self.device = device.clone();
+        self.layer_devices = vec![device.clone(); n];
+        self.device_rope = DeviceRope::new(&self.rope, device)?;
+        self.device_rope_full = self
+            .rope_full
+            .as_ref()
+            .map(|r| DeviceRope::new(r, device))
+            .transpose()?;
+        self.device_positions = false;
+        Ok(())
+    }
+
+    /// `true` when the token embedding table is stored quantized (host-row `QEmbedding`).
+    pub fn is_embedding_quantized(&self) -> bool {
+        matches!(self.embed_tokens, TokenEmbedding::Quantized { .. })
+    }
+
+    /// Quantize every dense decoder-layer projection to `quant` (GGML `Q4_0`/`Q8_0`) onto
+    /// `device` and move embeddings, norms, already-quantized projections, and optional `lm_head`
+    /// onto `device` (CPU-staged quantize-onto-GPU path, e.g. FLUX.2).
+    pub fn quantize_onto(&mut self, quant: QuantSpec, device: &Device) -> Result<()> {
+        if let TokenEmbedding::Dense(w) = &mut self.embed_tokens {
+            *w = w.to_device(device)?;
+        }
+        if let Some(norm) = &mut self.norm {
+            *norm = norm.to_device(device)?;
+        }
+        if let Some(head) = &mut self.lm_head {
+            head.projection = head.projection.copy_to_device(device)?;
+            head.device = device.clone();
+        }
+        let format = ProjectionFormat::from(quant);
+        let layers = match &mut self.stack {
+            Stack::Resident(layers) => layers,
+            Stack::HostStreamed { .. } => {
+                return Err(Error::Unsupported(
+                    "quantize_onto is not supported for host-streamed stacks".into(),
+                ));
+            }
+        };
+        for layer in layers.iter_mut() {
+            layer.quantize_onto(&format, device)?;
+        }
+        self.device = device.clone();
+        self.layer_devices.fill(device.clone());
+        self.quantized = true;
+        Ok(())
+    }
+
     /// Build an encoder-only decoder loading only the weights required by `policy` (no `lm_head`,
     /// `norm` only when needed by `policy`, and only layers `0..plan.max_layers_executed`).
     pub fn from_weights_encoder(
@@ -3748,6 +3816,78 @@ enum StepAttention<'a> {
 }
 
 impl LlamaLayer {
+    fn quantize_onto(&mut self, format: &ProjectionFormat, device: &Device) -> Result<()> {
+        let q_proj = |p: &Projection| -> Result<Projection> {
+            match p {
+                Projection::Dense(l) => {
+                    let w = l.weight().to_device(device)?;
+                    let b = l.bias().map(|b| b.to_device(device)).transpose()?;
+                    Projection::load_eligible(w, b, Some(format))
+                }
+                other => other.copy_to_device(device),
+            }
+        };
+        self.input_ln = self.input_ln.to_device(device)?;
+        self.post_ln = self.post_ln.to_device(device)?;
+        if let Some(t) = &mut self.pre_ff_ln {
+            *t = t.to_device(device)?;
+        }
+        if let Some(t) = &mut self.post_ff_ln {
+            *t = t.to_device(device)?;
+        }
+        if let Some(t) = &mut self.layer_scalar {
+            *t = t.to_device(device)?;
+        }
+        match &mut self.attn {
+            Attention::Gqa(a) => {
+                a.qkv = match &a.qkv {
+                    QkvWeights::Separate(q, kv) => {
+                        let new_q = q_proj(q)?;
+                        let new_kv = match kv {
+                            Some(kv) => {
+                                let k = q_proj(kv.key())?;
+                                Some(match kv.value() {
+                                    Some(v) => KvProjection::separate(k, q_proj(v)?),
+                                    None => KvProjection::shared(k),
+                                })
+                            }
+                            None => None,
+                        };
+                        QkvWeights::Separate(new_q, new_kv)
+                    }
+                    QkvWeights::Fused(qkv) => QkvWeights::Fused(q_proj(qkv)?),
+                };
+                a.o = q_proj(&a.o)?;
+                if let Some(t) = &mut a.q_norm {
+                    *t = t.to_device(device)?;
+                }
+                if let Some(t) = &mut a.k_norm {
+                    *t = t.to_device(device)?;
+                }
+            }
+            Attention::Mla(_) => {
+                return Err(Error::Unsupported(
+                    "quantize_onto is not supported for MLA layers".into(),
+                ));
+            }
+        }
+        match &mut self.ffn {
+            Ffn::Dense(m) => {
+                m.gate_up = match &m.gate_up {
+                    GateUp::Separate(g, u) => GateUp::Separate(q_proj(g)?, q_proj(u)?),
+                    GateUp::Fused(gu) => GateUp::Fused(q_proj(gu)?),
+                };
+                m.down = q_proj(&m.down)?;
+            }
+            Ffn::Moe(_) => {
+                return Err(Error::Unsupported(
+                    "quantize_onto is not supported for MoE layers".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Copy all tensors and quantized projections of this layer to `device` — used by
     /// [`Stack::HostStreamed`] to stage a bounded window of CPU-resident layers onto the execution
     /// device without repacking or dequantizing `QTensor` blocks.

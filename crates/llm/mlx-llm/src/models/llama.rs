@@ -169,6 +169,82 @@ impl TokenEmbedding {
             Self::Quantized { inner: weight, .. } => Projection::Quantized(weight.tied_linear()),
         }
     }
+
+    fn forward_on_cpu_f32(&self, input_ids: &Array) -> Result<Array> {
+        let cpu = mlx_rs::StreamOrDevice::cpu();
+        let rows = match self {
+            Self::Dense { weight, .. } => {
+                let ids_shape = input_ids.shape();
+                let hidden = weight.shape()[1];
+                let flat = input_ids.reshape(&[-1])?;
+                let r = weight.take_axis_device(&flat, 0, &cpu)?;
+                let mut out_shape = ids_shape.to_vec();
+                out_shape.push(hidden);
+                r.reshape(&out_shape)?
+            }
+            Self::Native(p) => {
+                mlx_rs::with_new_default_stream(mlx_rs::Stream::cpu(), || p.rows(input_ids))?
+            }
+            Self::Quantized { inner, .. } => inner.forward_on_cpu(input_ids)?,
+        };
+        Ok(rows.as_dtype_device(Dtype::Float32, &cpu)?)
+    }
+
+    fn sources(&self) -> Vec<(&'static str, &Array)> {
+        match self {
+            Self::Dense { weight, .. } => vec![("embed_tokens.weight", weight)],
+            Self::Native(_) => Vec::new(),
+            Self::Quantized { inner, .. } => vec![
+                ("embed_tokens.weight", &inner.weight),
+                ("embed_tokens.scales", &inner.scales),
+                ("embed_tokens.biases", &inner.biases),
+            ],
+        }
+    }
+
+    fn probe_quant(&self) -> Option<(&Array, &Array, &Array, i32, i32)> {
+        match self {
+            Self::Quantized { inner, .. } => Some((
+                &inner.weight,
+                &inner.scales,
+                &inner.biases,
+                inner.group_size,
+                inner.bits,
+            )),
+            Self::Dense { .. } | Self::Native(_) => None,
+        }
+    }
+
+    fn quantize(&mut self, spec: QuantSpec, cast_to_bf16: bool, scale_dtype: Dtype) -> Result<()> {
+        if let Self::Dense { weight, cpu_pinned } = self {
+            let src = if cast_to_bf16 {
+                weight.as_dtype(Dtype::Bfloat16)?
+            } else {
+                weight.clone()
+            };
+            let (wq, scales, biases) =
+                mlx_rs::ops::quantize(&src, Some(spec.group_size), Some(spec.bits))?;
+            let inner = QuantizedEmbedding::from_quantized(
+                wq,
+                scales,
+                biases,
+                spec.group_size,
+                spec.bits,
+                scale_dtype,
+            )?;
+            *self = Self::Quantized {
+                inner,
+                cpu_pinned: *cpu_pinned,
+            };
+        }
+        Ok(())
+    }
+
+    fn nbytes(&self) -> usize {
+        let mut out = Vec::new();
+        self.push_arrays(&mut out);
+        out.iter().map(|a| a.nbytes()).sum()
+    }
 }
 
 /// Output produced by [`CausalLm::encode_taps*`](CausalLm::encode_taps) according to
@@ -573,6 +649,21 @@ impl CausalLm {
         options: &EncoderLoadOptions,
     ) -> Result<Self> {
         let (weight_dtype, compute_dtype) = resolve_mlx_dtypes(options.compute_precision);
+        Self::build_lazy_with_dtypes(w, prefix, cfg, quant, weight_dtype, compute_dtype, options)
+    }
+
+    /// Build lazily with explicit `(weight_dtype, compute_dtype)` storage and activation dtypes
+    /// under [`EncoderLoadOptions`] (e.g. true FP32-weight reference encoders and header-only
+    /// placeholder pricing without forcing GPU views).
+    pub fn build_lazy_with_dtypes(
+        w: &Weights,
+        prefix: &str,
+        cfg: ModelConfig,
+        quant: Option<QuantSpec>,
+        weight_dtype: Dtype,
+        compute_dtype: Dtype,
+        options: &EncoderLoadOptions,
+    ) -> Result<Self> {
         Self::build_with_options(
             w,
             prefix,
@@ -583,6 +674,36 @@ impl CausalLm {
             compute_dtype,
             options,
         )
+    }
+
+    /// Build and verify/materialize with explicit `(weight_dtype, compute_dtype)` storage and
+    /// activation dtypes under [`EncoderLoadOptions`].
+    pub fn from_weights_with_dtypes(
+        w: &Weights,
+        prefix: &str,
+        cfg: ModelConfig,
+        quant: Option<QuantSpec>,
+        weight_dtype: Dtype,
+        compute_dtype: Dtype,
+        options: &EncoderLoadOptions,
+    ) -> Result<Self> {
+        let model = Self::build_lazy_with_dtypes(
+            w,
+            prefix,
+            cfg,
+            quant,
+            weight_dtype,
+            compute_dtype,
+            options,
+        )?;
+        w.verify_accessed_gpu_view()?;
+        crate::primitives::weights::eval_groups(&model.param_groups())?;
+        Ok(model)
+    }
+
+    /// Evaluate every parameter group currently resident in this decoder.
+    pub fn materialize_weights(&self) -> Result<()> {
+        crate::primitives::weights::eval_groups(&self.param_groups())
     }
 
     /// Whether a forward's activations are wider than its weights: a Gemma GeGLU whose role the
@@ -948,6 +1069,163 @@ impl CausalLm {
         match &self.stack {
             Stack::Resident(_) => None,
             Stack::Sequential(s) => Some(s.window_size()),
+        }
+    }
+
+    /// Update the layer streaming window size when loaded under [`Stack::Sequential`]. No-op on a
+    /// resident stack.
+    pub fn set_stream_window_size(&self, window: usize) {
+        if let Stack::Sequential(s) = &self.stack {
+            s.set_window_size(window);
+        }
+    }
+
+    /// Quantize dense projections (and optionally dense token embeddings) in place at `spec`,
+    /// leaving already-quantized and native projections untouched. Under [`Stack::Sequential`],
+    /// records `spec` on the stream so layers materialized on subsequent forwards are quantized
+    /// identically to their resident twins.
+    pub fn quantize_in_place(
+        &mut self,
+        spec: QuantSpec,
+        quantize_embeddings: bool,
+        cast_embed_to_bf16: bool,
+    ) -> Result<()> {
+        if quantize_embeddings {
+            let scale_dtype = if cast_embed_to_bf16 {
+                Dtype::Bfloat16
+            } else {
+                match &self.embed_tokens {
+                    TokenEmbedding::Dense { weight, .. } => weight.dtype(),
+                    _ => self.compute_dtype,
+                }
+            };
+            self.embed_tokens
+                .quantize(spec, cast_embed_to_bf16, scale_dtype)?;
+        }
+        match &mut self.stack {
+            Stack::Resident(layers) => {
+                for layer in layers {
+                    layer.quantize_dense_projections(spec)?;
+                }
+            }
+            Stack::Sequential(stream) => {
+                stream.set_quant(Some(spec));
+            }
+        }
+        self.load_quant = Some(spec);
+        Ok(())
+    }
+
+    /// Attach or reload the final RMSNorm (`{parent_prefix}.model.norm.weight`) and output head
+    /// (`{parent_prefix}.lm_head.weight`) onto an encoder-only decoder so it can also drive
+    /// autoregressive KV-cached decode (e.g. FLUX.2-dev caption upsampling).
+    pub fn attach_generation_head(
+        &mut self,
+        w: &Weights,
+        parent_prefix: &str,
+        quant: Option<QuantSpec>,
+    ) -> Result<()> {
+        let join_p = |suffix: &str| {
+            if parent_prefix.is_empty() {
+                suffix.to_string()
+            } else {
+                format!("{parent_prefix}.{suffix}")
+            }
+        };
+        let norm_key = join_p("model.norm.weight");
+        let norm = w.require(&norm_key)?.as_dtype(self.compute_dtype)?;
+        let norm = if self.cfg.architecture.norm_unit_offset() {
+            add(&norm, &Array::from_f32(1.0).as_dtype(norm.dtype())?)?
+        } else {
+            norm
+        };
+        let head_key = join_p("lm_head.weight");
+        let head_base = head_key.strip_suffix(".weight").unwrap_or(&head_key);
+        let head_scales_key = format!("{head_base}.scales");
+        let weight_dtype = if self.upcast_projections {
+            COMPUTE_DTYPE
+        } else {
+            self.compute_dtype
+        };
+        let lm_head = if let Some(native) = Projection::native(w, &head_key, false)? {
+            native
+        } else if w.contains(&head_scales_key) {
+            let weight = w.require(&head_key)?;
+            let scales = w.require(&head_scales_key)?;
+            let biases = w.require(&format!("{head_base}.biases"))?;
+            let spec = resolve_mlx_quant_spec(
+                &head_key,
+                weight,
+                scales,
+                biases,
+                Some(self.cfg.hidden_size),
+                quant.or(self.cfg.quantization),
+            )?;
+            Projection::from_quantized(
+                weight.clone(),
+                scales.clone(),
+                biases.clone(),
+                spec,
+                weight_dtype,
+            )?
+        } else {
+            Projection::Dense {
+                weight: w.require(&head_key)?.as_dtype(weight_dtype)?,
+                bias: None,
+            }
+        };
+        w.verify_accessed_gpu_view()?;
+        let mut group = vec![norm.clone()];
+        lm_head.push_arrays(&mut group);
+        crate::primitives::weights::eval_groups(&[group])?;
+        self.norm = Some(norm);
+        self.lm_head = Some(lm_head);
+        Ok(())
+    }
+
+    /// Gather token embeddings for `input_ids` on the MLX CPU stream as `Float32` (for host-side
+    /// conditioning degeneracy screening without depending on GPU weight visibility).
+    pub fn embed_on_cpu(&self, input_ids: &Array) -> Result<Array> {
+        self.embed_tokens.forward_on_cpu_f32(input_ids)
+    }
+
+    /// Source weight arrays backing the token embedding table (for GPU coherence verification).
+    pub fn token_embedding_sources(&self) -> Vec<(&'static str, &Array)> {
+        self.embed_tokens.sources()
+    }
+
+    /// Inspect packed `(wq, scales, biases, group_size, bits)` of the token embedding table, or
+    /// `None` if dense or native.
+    pub fn probe_quant_embed(&self) -> Option<(&Array, &Array, &Array, i32, i32)> {
+        self.embed_tokens.probe_quant()
+    }
+
+    /// Total byte size of currently resident arrays (embeddings, optional norm/lm_head, and any
+    /// resident layers; streamed stacks contribute only their non-layer resident tensors).
+    pub fn resident_nbytes(&self) -> usize {
+        let mut total = self.embed_tokens.nbytes();
+        if let Some(norm) = &self.norm {
+            total += norm.nbytes();
+        }
+        if let Some(head) = &self.lm_head {
+            let mut out = Vec::new();
+            head.push_arrays(&mut out);
+            total += out.iter().map(|a| a.nbytes()).sum::<usize>();
+        }
+        if let Stack::Resident(layers) = &self.stack {
+            for layer in layers {
+                total += layer.arrays().iter().map(|a| a.nbytes()).sum::<usize>();
+            }
+        }
+        total
+    }
+
+    /// References to each resident layer's `input_layernorm.weight` array, for storage-identity
+    /// witnesses in iOS residency proofs (empty when streamed).
+    pub fn layer_input_norm_witnesses(&self) -> Vec<&Array> {
+        match &self.stack {
+            Stack::Resident(layers) => layers.iter().map(|layer| &layer.input_ln).collect(),
+            Stack::Sequential(_) => Vec::new(),
         }
     }
 
@@ -2454,6 +2732,108 @@ pub(crate) struct LlamaLayer {
 }
 
 impl LlamaLayer {
+    /// Quantize every dense projection in this layer in place at `spec`, leaving already-quantized
+    /// and native projections untouched.
+    fn quantize_dense_projections(&mut self, spec: QuantSpec) -> Result<()> {
+        let quantize_proj = |p: &mut Projection| -> Result<()> {
+            if let Projection::Dense { weight, bias } = p {
+                let q =
+                    QuantizedLinear::quantize(weight, spec.group_size, spec.bits, bias.clone())?;
+                *p = Projection::Quantized(q);
+            }
+            Ok(())
+        };
+        let quantize_kv = |kv: &mut KvProjection| -> Result<()> {
+            let quantize_ref = |p: &Projection| -> Result<Option<Projection>> {
+                if let Projection::Dense { weight, bias } = p {
+                    let q = QuantizedLinear::quantize(
+                        weight,
+                        spec.group_size,
+                        spec.bits,
+                        bias.clone(),
+                    )?;
+                    Ok(Some(Projection::Quantized(q)))
+                } else {
+                    Ok(None)
+                }
+            };
+            let new_k = quantize_ref(kv.key())?;
+            let new_v = match kv.value() {
+                Some(v) => quantize_ref(v)?,
+                None => None,
+            };
+            if new_k.is_some() || new_v.is_some() {
+                let take = |opt: Option<Projection>, old: &Projection| -> Result<Projection> {
+                    if let Some(p) = opt {
+                        return Ok(p);
+                    }
+                    match old {
+                        Projection::Dense { weight, bias } => Ok(Projection::Dense {
+                            weight: weight.clone(),
+                            bias: bias.clone(),
+                        }),
+                        Projection::Quantized(q) => Ok(Projection::Quantized(QuantizedLinear {
+                            weight: q.weight.clone(),
+                            scales: q.scales.clone(),
+                            biases: q.biases.clone(),
+                            group_size: q.group_size,
+                            bits: q.bits,
+                            bias: q.bias.clone(),
+                        })),
+                        Projection::Adapted(a) => Ok(Projection::Adapted(a.clone())),
+                        Projection::Native(n) => Ok(Projection::Native(n.clone())),
+                        Projection::Prism(_) => Err(Error::Unsupported(
+                            "quantize_in_place is not supported for Prism projections".into(),
+                        )),
+                    }
+                };
+                let k = take(new_k, kv.key())?;
+                *kv = match kv.value() {
+                    Some(v) => KvProjection::separate(k, take(new_v, v)?),
+                    None => KvProjection::shared(k),
+                };
+            }
+            Ok(())
+        };
+        match &mut self.attn {
+            Attention::Gqa(a) => {
+                match &mut a.qkv {
+                    QkvWeights::Separate { q, kv } => {
+                        quantize_proj(q)?;
+                        if let Some(kv) = kv {
+                            quantize_kv(kv)?;
+                        }
+                    }
+                    QkvWeights::Fused(qkv) => quantize_proj(qkv)?,
+                }
+                quantize_proj(&mut a.o)?;
+            }
+            Attention::Mla(_) => {
+                return Err(Error::Unsupported(
+                    "quantize_in_place is not supported for MLA layers".into(),
+                ));
+            }
+        }
+        match &mut self.ffn {
+            Ffn::Dense(m) => {
+                match &mut m.gate_up {
+                    GateUp::Separate { gate, up } => {
+                        quantize_proj(gate)?;
+                        quantize_proj(up)?;
+                    }
+                    GateUp::Fused(gu) => quantize_proj(gu)?,
+                }
+                quantize_proj(&mut m.down)?;
+            }
+            Ffn::Moe(_) => {
+                return Err(Error::Unsupported(
+                    "quantize_in_place is not supported for MoE layers".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Every projection of the layer (attention and FFN; a sparse-MoE block's shared expert).
     fn for_each_projection(&self, f: &mut dyn FnMut(&Projection)) {
         match &self.attn {
