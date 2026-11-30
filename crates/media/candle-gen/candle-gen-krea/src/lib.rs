@@ -5484,7 +5484,7 @@ mod tests {
     ///   subtree separated from the `post_quant_conv` / `decoder.*` decode path, and charged on the
     ///   routes whose heavy loaders materialize it (`vae_encoder_materialized` — every route, see
     ///   its doc for the four loader sites);
-    /// * the Edit-only Qwen3-VL vision tower is priced at `candle_gen::qwen3_vl::VISION_DTYPE` (f32), not at the
+    /// * the Edit-only Qwen3-VL vision tower is priced at `crate::vision::VISION_DTYPE` (f32), not at the
     ///   TE's probed store width: the Edit delta over Turbo is exactly 4 bytes per stored element.
     ///
     /// Mutations that fail this: charging the vision headers at `te_width` (the Edit delta halves
@@ -5495,7 +5495,7 @@ mod tests {
     fn the_vision_tower_is_priced_f32_and_the_autoencoder_by_name() {
         assert_eq!(
             VISION_WIDTH,
-            candle_gen::qwen3_vl::VISION_DTYPE.size_in_bytes() as u64,
+            crate::vision::VISION_DTYPE.size_in_bytes() as u64,
             "VISION_WIDTH must be the vision loader's own dtype"
         );
 

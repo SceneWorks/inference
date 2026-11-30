@@ -276,7 +276,7 @@ pub(crate) fn window_stack_depth() -> usize {
     let cfg = ChromaTransformerConfig::default();
     cfg.num_layers
         .max(cfg.num_single_layers)
-        .max(mlx_gen_flux::T5_BLOCKS)
+        .max(mlx_gen::towers::t5::T5_BLOCKS)
 }
 
 /// The native VAE decode ladder, declared through the checked shared constructor so it can never
@@ -2265,7 +2265,7 @@ mod tests {
         let cfg = ChromaTransformerConfig::default();
         assert_eq!(window_stack_depth(), cfg.num_single_layers);
         assert!(window_stack_depth() >= cfg.num_layers);
-        assert!(window_stack_depth() >= mlx_gen_flux::T5_BLOCKS);
+        assert!(window_stack_depth() >= mlx_gen::towers::t5::T5_BLOCKS);
     }
 }
 

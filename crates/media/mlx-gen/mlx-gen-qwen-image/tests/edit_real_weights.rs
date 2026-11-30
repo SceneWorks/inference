@@ -295,7 +295,7 @@ fn edit_vision_stages_debug() {
     let g = Weights::from_file(VISION_STAGES_DEBUG_GOLDEN).unwrap();
     let vt = loader::load_vision_encoder(&edit_snapshot()).unwrap();
     let pixel = tok.require("pixel_values").unwrap();
-    let caps = vt.forward_capture(pixel, &[[1, 28, 28]]).unwrap();
+    let (_out, caps) = vt.forward_with_capture(pixel, &[[1, 28, 28]]).unwrap();
     for (name, got) in &caps {
         let want = g.require(name).unwrap();
         assert_eq!(got.shape(), want.shape(), "{name} shape");

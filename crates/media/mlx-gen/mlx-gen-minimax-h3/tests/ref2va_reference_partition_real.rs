@@ -46,13 +46,13 @@ use mlx_gen::gen_core::{
     WeightsSource,
 };
 use mlx_gen::media::Image;
-use mlx_gen::qwen3_vl::VisionTower;
 use mlx_gen::testing::env_or_nonempty;
 use mlx_gen_minimax_h3::model::{load, DIT_COMPONENT, TEXT_ENCODER_COMPONENT};
 use mlx_gen_minimax_h3::pipeline::{resolve_geometry, PATCH_SIZE, SPATIAL_STRIDE};
 use mlx_gen_minimax_h3::reference::{
     normalize_reference_image, ReferencePresentation, REFERENCE_IMAGE_SHORT_EDGE,
 };
+use mlx_gen_minimax_h3::text_encoder::load_vision_tower_from_weights;
 use mlx_gen_minimax_h3::text_encoder::{
     self as te, ConditioningDefect, MiniMaxH3TeConfig, MiniMaxH3TextEncoder, MiniMaxH3Tokenizer,
     GROUP_SIZE, LM_PREFIX, VISION_PREFIX,
@@ -163,8 +163,7 @@ fn cold_second_load_token_embedding_incidence_probe() {
 
     // --- the FIRST big load: the vision tower ------------------------------------------------
     let t = Instant::now();
-    let tower = VisionTower::from_weights(&w, te::minimax_h3_vision_config(), VISION_PREFIX, 64)
-        .expect("vision tower");
+    let tower = load_vision_tower_from_weights(&w, VISION_PREFIX, 64).expect("vision tower");
     let r0 = retries();
     if mode == "screened" {
         w.materialize_accessed().expect("tower read set verified");

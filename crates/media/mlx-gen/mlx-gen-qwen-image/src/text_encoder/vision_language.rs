@@ -17,10 +17,35 @@ use mlx_rs::Array;
 
 use mlx_gen::array::host_i32;
 use mlx_gen::{Error, Result};
+pub use mlx_llm::models::qwen25_vision::{
+    CuSeqlensMode, Qwen25VisionConfig as VisionConfig, Qwen25VisionModel as VisionTransformer,
+    VisionGrid as Grid,
+};
 
-use super::vision::grid::Grid;
-use super::vision::VisionTransformer;
 use super::QwenTextEncoder;
+
+/// Build the Qwen-Image-Edit-2511 [`VisionConfig`] from [`crate::VISION_ENCODER_CONTRACT`].
+pub fn qwen_image_edit_vision_config() -> VisionConfig {
+    let contract = crate::VISION_ENCODER_CONTRACT;
+    VisionConfig {
+        hidden_size: contract.hidden_size as i32,
+        num_heads: contract.num_attention_heads as i32,
+        intermediate_size: contract.intermediate_size as i32,
+        depth: contract.num_hidden_layers,
+        fullatt_block_indexes: contract.full_attention_block_indexes.to_vec(),
+        spatial_merge_size: contract.spatial_merge_size as i32,
+        window_size: contract
+            .window_size
+            .expect("Qwen2.5-VL contract requires windowed attention") as i32,
+        patch_size: contract.patch_size as i32,
+        temporal_patch_size: contract.temporal_patch_size as i32,
+        in_channels: contract.in_channels as i32,
+        out_hidden_size: contract.output_width as i32,
+        rope_theta: contract.rope_theta.get() as f32,
+        norm_eps: contract.normalization_eps.get() as f32,
+        cu_seqlens_mode: CuSeqlensMode::PerGridEntry,
+    }
+}
 
 pub struct QwenVisionLanguageEncoder {
     lm: QwenTextEncoder,
@@ -41,7 +66,9 @@ impl QwenVisionLanguageEncoder {
     /// Depends only on the image (`pixel_values` + `grids`), so the caller computes it **once** and
     /// reuses it for the positive + negative prompts instead of re-running the 32-block tower (F-004).
     pub fn encode_vision(&self, pixel_values: &Array, grids: &[Grid]) -> Result<Array> {
-        self.visual.forward(pixel_values, grids)
+        self.visual
+            .forward(pixel_values, grids)
+            .map_err(Error::from)
     }
 
     /// Splice precomputed `vision` embeds into the prompt token stream, run the 28 LM layers, and
@@ -139,5 +166,13 @@ mod tests {
         let ids = [151655, 151655, 7];
         let got = image_gather_index(&ids, 151655, 1, 3);
         assert_eq!(got, vec![3, 1, 2]);
+    }
+
+    #[test]
+    fn runtime_config_consumes_the_provider_behavior_contract() {
+        let config = super::qwen_image_edit_vision_config();
+        let contract = crate::VISION_ENCODER_CONTRACT;
+        assert_eq!(config.rope_theta, contract.rope_theta.get() as f32);
+        assert_eq!(config.norm_eps, contract.normalization_eps.get() as f32);
     }
 }

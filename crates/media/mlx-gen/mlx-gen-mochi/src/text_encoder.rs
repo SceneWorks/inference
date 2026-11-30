@@ -17,9 +17,9 @@ use mlx_gen::gen_core::safetensors_shards::{
     resolve_directory_safetensors_shards, resolve_indexed_safetensors_shards, snapshot_shard_roots,
 };
 use mlx_gen::tokenizer::to_arrays;
+use mlx_gen::towers::t5::T5TextEncoder;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
-use mlx_gen_flux::T5TextEncoder;
 use mlx_rs::{Array, Dtype};
 
 use crate::tokenizer::{MochiTokenizer, PAD_TOKEN_ID};

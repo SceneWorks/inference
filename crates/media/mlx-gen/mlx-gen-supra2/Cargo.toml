@@ -10,8 +10,6 @@ autotests = false
 mlx-gen = { path = ".." }
 # Must match the core crate's MLX binding exactly (shared `Array` type). See root Cargo.toml.
 mlx-rs = { workspace = true }
-# The T5 v1.1 encoder (Flan-T5-Base is the same block structure at 12 layers / 12 heads).
-mlx-gen-flux = { path = "../mlx-gen-flux" }
 # The SD AutoencoderKL (sd-vae-ft-mse shares SDXL's VAE block structure; scaling 0.18215).
 mlx-gen-sdxl = { path = "../mlx-gen-sdxl" }
 # Component config.json geometry checks.

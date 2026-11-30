@@ -18,9 +18,9 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use gen_core_checkpoint::supra2::Supra2Config;
+use mlx_gen::towers::t5::{T5Geometry, T5TextEncoder};
 use mlx_gen::weights::Weights;
 use mlx_gen::CancelFlag;
-use mlx_gen_flux::text_encoder::{T5Geometry, T5TextEncoder};
 use mlx_gen_supra2::sampling::{self, ContextBatch};
 use mlx_gen_supra2::SupraDit;
 use mlx_rs::Array;

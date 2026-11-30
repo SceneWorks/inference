@@ -80,8 +80,8 @@ use gen_core_train::subject_mask::PreparedSubjectMask;
 
 use candle_transformers::models::stable_diffusion::ddim::DDIMSchedulerConfig;
 use candle_transformers::models::stable_diffusion::schedulers::{Scheduler, SchedulerConfig};
-use candle_transformers::models::stable_diffusion::{clip, StableDiffusionConfig};
 
+use crate::clip;
 use crate::SdxlVaeDecoder;
 
 use crate::denoise::decode_image;
@@ -152,12 +152,8 @@ impl DualClip {
         tokenizer_clip_l: &WeightsSource,
         tokenizer_clip_bigg: &WeightsSource,
     ) -> Result<Self> {
-        let cfg = StableDiffusionConfig::sdxl(None, None, None);
-        let l_cfg = &cfg.clip;
-        let g_cfg = cfg
-            .clip2
-            .as_ref()
-            .ok_or_else(|| CandleError::Msg("sdxl config missing clip2".into()))?;
+        let l_cfg = clip::Config::sdxl();
+        let g_cfg = clip::Config::sdxl2();
         let (_l_tok_repo, l_weights) = Clip::L.sources();
         let (_g_tok_repo, g_weights) = Clip::BigG.sources();
         let l_tok_file = resolve_tokenizer_file(tokenizer_clip_l);
@@ -180,18 +176,10 @@ impl DualClip {
             candle_gen::gen_core::model_input_proof::InputRole::Tokenizer,
             &[&l_tok_file, &g_tok_file],
         );
-        let l = crate::loaders::load_stock_clip(
-            l_cfg,
-            snapshot_file(root, l_weights)?,
-            device,
-            DType::F32,
-        )?;
-        let g = crate::loaders::load_stock_clip(
-            g_cfg,
-            snapshot_file(root, g_weights)?,
-            device,
-            DType::F32,
-        )?;
+        let l =
+            crate::loaders::load_clip(&l_cfg, snapshot_file(root, l_weights)?, device, DType::F32)?;
+        let g =
+            crate::loaders::load_clip(&g_cfg, snapshot_file(root, g_weights)?, device, DType::F32)?;
         let plan_l = ChunkPlan::new(
             &tok_l,
             l_cfg.pad_with.as_deref(),

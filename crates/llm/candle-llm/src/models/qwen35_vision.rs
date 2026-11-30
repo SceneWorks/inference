@@ -27,24 +27,34 @@
 //! the tower runs in f32 against the f32-preprocessed patches.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use candle_checkpoint::MappedWeights;
 use candle_core::quantized::QTensor;
+use candle_core::safetensors::MmapedSafetensors;
 use candle_core::{DType, Device, Tensor};
+use candle_layers::attention::{
+    attention_budget_from_usize, AttentionOp, AttentionPlan, ATTN_SCORES_BUDGET,
+};
+use candle_layers::quant::{DenseLinear, PackedConfig, QLinear};
+use candle_layers::stored_ggml::{
+    qtensor_from_stored, stored_block_tensor, stored_ggml_mmap_geometry, stored_ggml_mmap_host,
+};
+use candle_nn::ops::softmax_last_dim;
 
 use crate::error::{Error, Result};
-use crate::primitives::attention::{sdpa, AttnMask};
 use crate::primitives::nn::{gelu, gelu_erf, layer_norm};
 use crate::primitives::projection::Projection;
 use crate::primitives::rope::apply_rope;
 use crate::primitives::Weights;
 
-/// LayerNorm epsilon — fixed in the reference (`nn.LayerNorm(..., eps=1e-6)`), not a config field.
-const LN_EPS: f64 = 1e-6;
-/// Vision rotary base — fixed in the reference (`Qwen3_5VisionRotaryEmbedding(theta=10000.0)`).
-const ROPE_THETA: f32 = 10000.0;
-/// Disallowed-attention fill for the block-diagonal mask (a large finite negative; matches the
-/// attention primitive's convention — avoids `-inf` through the softmax).
-const MASK_NEG: f32 = -1e30;
+/// Compute precision of the Qwen3-VL / Qwen3.5 vision tower on the dense f32 path.
+pub const VISION_DTYPE: DType = DType::F32;
+/// Default LayerNorm epsilon (`nn.LayerNorm(..., eps=1e-6)`).
+pub const DEFAULT_NORM_EPS: f32 = 1e-6;
+/// Default vision rotary base (`Qwen3_5VisionRotaryEmbedding(theta=10000.0)`).
+pub const DEFAULT_ROPE_THETA: f32 = 10_000.0;
 
 #[derive(Clone, Copy)]
 enum PatchWeightLayout {
@@ -54,7 +64,7 @@ enum PatchWeightLayout {
 
 /// Geometry of the Qwen-VL vision tower (`vision_config`). Shared by Qwen3.6 (`qwen3_5`) and
 /// Qwen3-VL (`qwen3_vl`); the latter additionally taps intermediate encoder layers for DeepStack.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Qwen35VisionConfig {
     pub depth: usize,
     pub hidden_size: i32,
@@ -69,15 +79,46 @@ pub struct Qwen35VisionConfig {
     /// Encoder layer indices whose hidden states are tapped, merged, and fed into the first decoder
     /// layers (Qwen3-VL DeepStack — e.g. `[8, 16, 24]`); empty ⇒ no DeepStack (plain Qwen3.6 tower).
     pub deepstack_visual_indexes: Vec<usize>,
+    /// LayerNorm epsilon (defaults to `1e-6`).
+    pub norm_eps: f32,
+    /// Vision 2-D RoPE base theta (defaults to `10000.0`).
+    pub rope_theta: f32,
+}
+
+impl Default for Qwen35VisionConfig {
+    fn default() -> Self {
+        Self::qwen3_vl()
+    }
 }
 
 impl Qwen35VisionConfig {
+    /// Reference Qwen3-VL-8B vision geometry.
+    pub fn qwen3_vl() -> Self {
+        Self {
+            depth: 27,
+            hidden_size: 1152,
+            num_heads: 16,
+            intermediate_size: 4304,
+            in_channels: 3,
+            patch_size: 16,
+            temporal_patch_size: 2,
+            spatial_merge_size: 2,
+            out_hidden_size: 4096,
+            num_position_embeddings: 2304,
+            deepstack_visual_indexes: vec![8, 16, 24],
+            norm_eps: DEFAULT_NORM_EPS,
+            rope_theta: DEFAULT_ROPE_THETA,
+        }
+    }
+
     /// Parse from a `config.json` value, descending into the `vision_config` sub-object.
     pub fn from_json(v: &serde_json::Value) -> Result<Self> {
         let c = v
             .get("vision_config")
             .ok_or_else(|| Error::Config("qwen3_5 config.json missing `vision_config`".into()))?;
         let int = |k: &str| -> Option<i32> { c.get(k).and_then(|x| x.as_i64()).map(|x| x as i32) };
+        let float =
+            |k: &str| -> Option<f32> { c.get(k).and_then(|x| x.as_f64()).map(|x| x as f32) };
         let req = |k: &str| -> Result<i32> {
             int(k).ok_or_else(|| Error::Config(format!("qwen3_5 vision_config missing `{k}`")))
         };
@@ -102,6 +143,10 @@ impl Qwen35VisionConfig {
             out_hidden_size: req("out_hidden_size")?,
             num_position_embeddings: req("num_position_embeddings")?,
             deepstack_visual_indexes,
+            norm_eps: float("layer_norm_eps")
+                .or_else(|| float("norm_eps"))
+                .unwrap_or(DEFAULT_NORM_EPS),
+            rope_theta: float("rope_theta").unwrap_or(DEFAULT_ROPE_THETA),
         })
     }
 
@@ -124,6 +169,215 @@ impl Qwen35VisionConfig {
     pub fn merge_dim(&self) -> i32 {
         self.hidden_size * self.spatial_merge_size * self.spatial_merge_size
     }
+}
+
+/// Lazy mmap checkpoint reader for the Qwen3-VL / Qwen3.5 vision tower. Only requested vision
+/// tensors materialize, so a multi-shard VLM snapshot (e.g. MiniMax-H3's 66.7 GB 14-shard text
+/// encoder where all 351 vision tensors sit in shard 14) never stages unused language shards.
+pub struct Qwen35VisionWeights {
+    mapped: MappedWeights,
+    device: Device,
+    packed: Option<PackedConfig>,
+}
+
+fn read_packed_config(dir: &Path) -> Result<Option<PackedConfig>> {
+    let path = dir.join("config.json");
+    let text = match crate::__model_input_reader!(
+        std::fs::read_to_string(&path),
+        "crates/llm/candle-llm/src/models/qwen35_vision.rs::read_packed_config::std::fs::read_to_string",
+        ArtifactInput,
+        &path,
+        |__model_input_path| std::fs::read_to_string(__model_input_path)
+    ) {
+        Ok(t) => t,
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(Error::Msg(format!("read {}: {e}", path.display())));
+        }
+    };
+    let v: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| Error::Config(format!("parse {} (corrupt snapshot?): {e}", path.display())))?;
+    Ok(PackedConfig::from_config(&v))
+}
+
+fn sorted_safetensors(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension().and_then(|s| s.to_str()) == Some("safetensors")
+                && !p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with('.'))
+        })
+        .collect();
+    if files.is_empty() {
+        return Err(Error::Msg(format!(
+            "Qwen3-VL vision: no .safetensors files in {}",
+            dir.display()
+        )));
+    }
+    files.sort();
+    Ok(files)
+}
+
+impl Qwen35VisionWeights {
+    /// Open all `*.safetensors` shards in `dir` via lazy mmap (headers only; tensors load on demand).
+    pub fn from_dir(dir: impl AsRef<Path>, device: &Device) -> Result<Self> {
+        let dir = dir.as_ref();
+        let files = sorted_safetensors(dir)?;
+        Self::open(&files, dir, device)
+    }
+
+    /// Open a single `.safetensors` file via lazy mmap.
+    pub fn from_file(file: impl AsRef<Path>, device: &Device) -> Result<Self> {
+        let file = file.as_ref();
+        Self::open(
+            &[file.to_owned()],
+            file.parent().unwrap_or_else(|| Path::new(".")),
+            device,
+        )
+    }
+
+    fn open(files: &[PathBuf], dir: &Path, device: &Device) -> Result<Self> {
+        let mapped = match Weights::checkpoint_source(files, device)? {
+            Ok(source) => MappedWeights::Checkpoint(source),
+            Err(plain) => MappedWeights::Plain(plain),
+        };
+        #[cfg(feature = "model-inference-proof")]
+        crate::model_input_proof::record_reader_paths(
+            "candle-llm::models::qwen35_vision::Qwen35VisionWeights::open",
+            crate::model_input_proof::InputRole::ModelWeights,
+            files,
+        );
+        Ok(Self {
+            mapped,
+            device: device.clone(),
+            packed: read_packed_config(dir)?,
+        })
+    }
+
+    fn device(&self) -> &Device {
+        &self.device
+    }
+
+    fn packed(&self) -> Option<PackedConfig> {
+        self.packed
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.mapped.mmap().get(name).is_ok()
+    }
+
+    fn get_native(&self, name: &str) -> Result<Tensor> {
+        Ok(self.mapped.mmap().load(name, &self.device)?)
+    }
+
+    fn get_f32(&self, name: &str) -> Result<Tensor> {
+        Ok(self.mapped.read(name, VISION_DTYPE, &self.device)?)
+    }
+
+    fn mmap(&self) -> &MmapedSafetensors {
+        self.mapped.mmap()
+    }
+
+    fn vector_len(&self, name: &str) -> Result<usize> {
+        match self.mapped.mmap().get(name)?.shape() {
+            [n] => Ok(*n),
+            shape => Err(Error::Config(format!(
+                "{name}: expected a vector, got {shape:?}"
+            ))),
+        }
+    }
+
+    fn vision_projection(
+        &self,
+        base: &str,
+        bias: bool,
+        shape: Option<&[usize]>,
+    ) -> Result<candle_nn::Linear> {
+        Ok(self
+            .mapped
+            .linear_shaped(base, bias, VISION_DTYPE, &self.device, shape)?)
+    }
+}
+
+/// Refuse a packed or stored-GGML tensor at a loader that has no packed path (sc-14980).
+fn require_dense(w: &Qwen35VisionWeights, base: &str, why: &str) -> Result<()> {
+    if w.packed().is_some() && stored_ggml_mmap_geometry(w.mmap(), base).is_some() {
+        return Err(Error::Msg(format!(
+            "Qwen3-VL: `{base}.weight` is a stored GGML block tensor, but it is loaded by a \
+             dense-only path ({why}). Reading GGML blocks as floats is silent garbage (sc-14980), \
+             so this snapshot is refused rather than rendered."
+        )));
+    }
+    if w.packed().is_some() && w.contains(&format!("{base}.scales")) {
+        return Err(Error::Msg(format!(
+            "Qwen3-VL: `{base}` has a `.scales` sibling in a packed component, but it is loaded by a \
+             dense-only path — the MLX converter's `TE_DENSE_BY_POLICY` keeps `patch_embed.proj`, \
+             `pos_embed` and every norm dense in EVERY tier ({why}). Reading its u32 codes as floats \
+             is silent garbage (sc-14980), so this snapshot is refused rather than rendered."
+        )));
+    }
+    Ok(())
+}
+
+/// Load one vision projection from a lazy mapped snapshot: stored GGML block tensor, MLX affine
+/// packed triple (`{base}.scales` + `.biases` + U32 `.weight`), or dense f32.
+fn mapped_vision_projection(
+    w: &Qwen35VisionWeights,
+    base: &str,
+    bias: bool,
+    shape: Option<[usize; 2]>,
+) -> Result<Projection> {
+    let weight_key = format!("{base}.weight");
+    let scales_key = format!("{base}.scales");
+    if w.packed().is_some() {
+        if let Some(stored) = stored_ggml_mmap_host(w.mmap(), "Qwen3-VL vision", base)? {
+            if let Some([out, inp]) = shape {
+                let decoded = stored_block_tensor(&stored).map(|(_, rows, cols)| [rows, cols]);
+                if decoded != Some([out, inp]) {
+                    return Err(Error::Msg(format!(
+                        "Qwen3-VL vision `{base}`: stored GGML blocks decode to {decoded:?}, \
+                         expected [{out}, {inp}]"
+                    )));
+                }
+            }
+            let dense_bias = bias
+                .then(|| w.get_f32(&format!("{base}.bias")))
+                .transpose()?;
+            let qt = qtensor_from_stored(&stored, w.device())?;
+            let ql = QLinear::from_qtensor_dequant(Arc::new(qt), dense_bias);
+            return Projection::from_qlinear(&ql);
+        }
+    }
+    if let (Some(cfg), true) = (w.packed(), w.contains(&scales_key)) {
+        let wq = w.get_native(&weight_key)?;
+        if wq.dtype() != DType::U32 {
+            return Err(Error::Msg(format!(
+                "Qwen3-VL vision `{base}`: `{scales_key}` marks this projection packed, but \
+                 `{weight_key}` loaded as {:?} rather than U32 — the packed code stream must reach \
+                 the repack at its native width, and a float cast has already destroyed it",
+                wq.dtype()
+            )));
+        }
+        let scales = w.get_f32(&scales_key)?;
+        let biases = w.get_f32(&format!("{base}.biases"))?;
+        let dense_bias = bias
+            .then(|| w.get_f32(&format!("{base}.bias")))
+            .transpose()?;
+        let ql = QLinear::from_packed_gs(
+            &wq,
+            &scales,
+            &biases,
+            dense_bias,
+            cfg.group_size as usize,
+            w.device(),
+        )?;
+        return Projection::from_qlinear(&ql);
+    }
+    let lin = w.vision_projection(base, bias, shape.as_ref().map(|s| s.as_slice()))?;
+    Projection::from_qlinear(&QLinear::Dense(DenseLinear::Linear(lin)))
 }
 
 /// The `Conv3d` patch embedding, loaded as a reshaped `[hidden, C·T·P·P]` linear (kernel == stride ==
@@ -150,6 +404,7 @@ struct VisionBlock {
 }
 
 impl VisionBlock {
+    #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
         x: &Tensor,
@@ -157,11 +412,12 @@ impl VisionBlock {
         sin: &Tensor,
         num_heads: usize,
         head_dim: usize,
-        mask: AttnMask<'_>,
+        norm_eps: f64,
+        cu_seqlens: &[usize],
     ) -> Result<Tensor> {
-        let y = __model_proof_output!(layer_norm(x, &self.n1_w, &self.n1_b, LN_EPS))?;
-        let x = x.broadcast_add(&self.attn(&y, cos, sin, num_heads, head_dim, mask)?)?;
-        let y = __model_proof_output!(layer_norm(&x, &self.n2_w, &self.n2_b, LN_EPS))?;
+        let y = __model_proof_output!(layer_norm(x, &self.n1_w, &self.n1_b, norm_eps))?;
+        let x = x.broadcast_add(&self.attn(&y, cos, sin, num_heads, head_dim, cu_seqlens)?)?;
+        let y = __model_proof_output!(layer_norm(&x, &self.n2_w, &self.n2_b, norm_eps))?;
         Ok(x.broadcast_add(&self.mlp(&y)?)?)
     }
 
@@ -172,7 +428,7 @@ impl VisionBlock {
         sin: &Tensor,
         num_heads: usize,
         head_dim: usize,
-        mask: AttnMask<'_>,
+        cu_seqlens: &[usize],
     ) -> Result<Tensor> {
         let n = x.dim(0)?;
         let hidden = num_heads * head_dim;
@@ -190,13 +446,22 @@ impl VisionBlock {
         let k =
             apply_rope(&pick(1)?.to_dtype(DType::F32)?, cos, sin, false)?.to_dtype(x.dtype())?;
         let v = pick(2)?;
-        // → [1, heads, n, head_dim] for SDPA (MHA, no GQA expand needed).
-        let q = q.transpose(1, 2)?.contiguous()?;
-        let k = k.transpose(1, 2)?.contiguous()?;
-        let v = v.transpose(1, 2)?.contiguous()?;
-        let scale = (head_dim as f32).powf(-0.5);
-        let out = sdpa(&q, &k, &v, scale, None, mask)?;
-        let out = out.transpose(1, 2)?.contiguous()?.reshape((n, hidden))?;
+        // → [heads, n, head_dim] for windowed-slice budgeted SDPA (O(N·w) memory + sc-11154
+        // query-row chunking guard on high-resolution inputs).
+        let q = q.transpose(1, 2)?.squeeze(0)?.contiguous()?;
+        let k = k.transpose(1, 2)?.squeeze(0)?.contiguous()?;
+        let v = v.transpose(1, 2)?.squeeze(0)?.contiguous()?;
+        let scale = (head_dim as f64).powf(-0.5);
+        let out = AttentionOp::attend_windowed_cu_seqlens(
+            &q,
+            &k,
+            &v,
+            cu_seqlens,
+            scale,
+            softmax_last_dim,
+            AttentionPlan::budgeted(attention_budget_from_usize(ATTN_SCORES_BUDGET)),
+        )?;
+        let out = out.transpose(0, 1)?.contiguous()?.reshape((n, hidden))?;
         self.proj.forward(&out)
     }
 
@@ -223,12 +488,12 @@ impl PatchMerger {
     /// `[num_patches, hidden]` → `[num_patches / merge², out_hidden]`. With `use_postshuffle_norm`,
     /// adjacent `merge²` patches are concatenated first and the LayerNorm runs over `merge_dim`;
     /// otherwise the per-patch LayerNorm over `hidden` runs first, then the reshape.
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+    fn forward(&self, x: &Tensor, norm_eps: f64) -> Result<Tensor> {
         let m = if self.use_postshuffle_norm {
             let grouped = x.reshape(((), self.merge_dim))?;
-            __model_proof_output!(layer_norm(&grouped, &self.norm_w, &self.norm_b, LN_EPS))?
+            __model_proof_output!(layer_norm(&grouped, &self.norm_w, &self.norm_b, norm_eps))?
         } else {
-            __model_proof_output!(layer_norm(x, &self.norm_w, &self.norm_b, LN_EPS))?
+            __model_proof_output!(layer_norm(x, &self.norm_w, &self.norm_b, norm_eps))?
                 .reshape(((), self.merge_dim))?
         };
         // `nn.GELU()` default = exact erf — candle's `gelu_erf`.
@@ -245,6 +510,10 @@ pub struct Qwen35VisionOutput {
     pub pooler_output: Tensor,
     pub deepstack_features: Vec<Tensor>,
 }
+
+pub type Qwen3VLVisionConfig = Qwen35VisionConfig;
+pub type Qwen3VLVisionOutput = Qwen35VisionOutput;
+pub type Qwen3VLVisionModel = Qwen35VisionModel;
 
 /// A loaded Qwen-VL vision tower (Qwen3.6 / Qwen3-VL — identical architecture; Qwen3-VL adds the
 /// DeepStack tap mergers).
@@ -319,6 +588,137 @@ impl Qwen35VisionModel {
             )));
         }
         Ok(model)
+    }
+
+    /// Build from a lazy-mmapped [`Qwen35VisionWeights`] set (`{prefix}.*`, e.g. `"model.visual"`
+    /// or `"visual"`), supporting dense f32, MLX affine packed triples, and stored GGML block
+    /// tensors while enforcing `require_dense` on `patch_embed.proj`, `pos_embed`, and every norm
+    /// (`sc-14980`).
+    pub fn from_mapped_weights(
+        w: &Qwen35VisionWeights,
+        prefix: &str,
+        cfg: Qwen35VisionConfig,
+    ) -> Result<Self> {
+        let p = |leaf: &str| join(prefix, leaf);
+        let load_ln = |base: &str| -> Result<(Tensor, Tensor)> {
+            require_dense(
+                w,
+                base,
+                "a LayerNorm is a 1-D affine pair, not a projection",
+            )?;
+            Ok((
+                w.get_f32(&format!("{base}.weight"))?,
+                w.get_f32(&format!("{base}.bias"))?,
+            ))
+        };
+
+        let patch_base = p("patch_embed.proj");
+        require_dense(
+            w,
+            &patch_base,
+            "this 5-D conv fold cannot read a packed code stream anyway, sc-9410",
+        )?;
+        let patch_lin = w.vision_projection(
+            &patch_base,
+            true,
+            Some(&[
+                cfg.hidden_size as usize,
+                cfg.in_channels as usize,
+                cfg.temporal_patch_size as usize,
+                cfg.patch_size as usize,
+                cfg.patch_size as usize,
+            ]),
+        )?;
+        let patch_embed = PatchEmbed(Projection::from_qlinear(&QLinear::Dense(
+            DenseLinear::Linear(patch_lin),
+        ))?);
+
+        let hidden = cfg.hidden_size as usize;
+        let blocks = (0..cfg.depth)
+            .map(|i| {
+                let b = |leaf: &str| p(&format!("blocks.{i}.{leaf}"));
+                let inner = w.vector_len(&b("mlp.linear_fc1.bias"))?;
+                let (n1_w, n1_b) = load_ln(&b("norm1"))?;
+                let (n2_w, n2_b) = load_ln(&b("norm2"))?;
+                Ok(VisionBlock {
+                    n1_w,
+                    n1_b,
+                    n2_w,
+                    n2_b,
+                    qkv: mapped_vision_projection(
+                        w,
+                        &b("attn.qkv"),
+                        true,
+                        Some([3 * hidden, hidden]),
+                    )?,
+                    proj: mapped_vision_projection(
+                        w,
+                        &b("attn.proj"),
+                        true,
+                        Some([hidden, hidden]),
+                    )?,
+                    fc1: mapped_vision_projection(
+                        w,
+                        &b("mlp.linear_fc1"),
+                        true,
+                        Some([inner, hidden]),
+                    )?,
+                    fc2: mapped_vision_projection(
+                        w,
+                        &b("mlp.linear_fc2"),
+                        true,
+                        Some([hidden, inner]),
+                    )?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let merge_dim = cfg.merge_dim() as usize;
+        let out_hidden = cfg.out_hidden_size as usize;
+        let load_merger = |stem: String, use_postshuffle_norm: bool| -> Result<PatchMerger> {
+            let m = |leaf: &str| format!("{stem}.{leaf}");
+            let (norm_w, norm_b) = load_ln(&m("norm"))?;
+            Ok(PatchMerger {
+                norm_w,
+                norm_b,
+                fc1: mapped_vision_projection(
+                    w,
+                    &m("linear_fc1"),
+                    true,
+                    Some([merge_dim, merge_dim]),
+                )?,
+                fc2: mapped_vision_projection(
+                    w,
+                    &m("linear_fc2"),
+                    true,
+                    Some([out_hidden, merge_dim]),
+                )?,
+                merge_dim,
+                use_postshuffle_norm,
+            })
+        };
+
+        let merger = load_merger(p("merger"), false)?;
+        let deepstack_mergers = (0..cfg.deepstack_visual_indexes.len())
+            .map(|i| load_merger(p(&format!("deepstack_merger_list.{i}")), true))
+            .collect::<Result<Vec<_>>>()?;
+
+        let pos_base = p("pos_embed");
+        require_dense(
+            w,
+            &pos_base,
+            "it is an interpolated position table, read densely and never projected",
+        )?;
+        let pos_embed = w.get_f32(&format!("{pos_base}.weight"))?;
+
+        Ok(Self {
+            patch_embed,
+            pos_embed,
+            blocks,
+            merger,
+            deepstack_mergers,
+            cfg,
+        })
     }
 
     fn from_weights_layout(
@@ -478,30 +878,35 @@ impl Qwen35VisionModel {
         let pos = self.position_embeds(grid_thw, n)?.to_dtype(hs.dtype())?;
         hs = hs.broadcast_add(&pos)?;
 
-        // 2-D rotary tables and the per-frame block-diagonal attention mask.
+        // 2-D rotary tables and per-frame cumulative sequence lengths.
         let pos_ids = vision_position_ids(grid_thw, merge);
-        let (cos, sin) = vision_rotary(&pos_ids, cfg.head_dim(), ROPE_THETA, device)?;
-        let cu = vision_cu_seqlens(grid_thw);
-        let mask_arr = block_diag_mask(&cu, n, device)?
-            .map(|mask| mask.to_dtype(hs.dtype()))
-            .transpose()?;
-        let mask = match &mask_arr {
-            Some(a) => AttnMask::Additive(a),
-            None => AttnMask::None,
-        };
+        let (cos, sin) = vision_rotary(&pos_ids, cfg.head_dim(), cfg.rope_theta, device)?;
+        let cu: Vec<usize> = vision_cu_seqlens(grid_thw)
+            .into_iter()
+            .map(|x| x as usize)
+            .collect();
+        let norm_eps = cfg.norm_eps as f64;
 
         let mut deepstack_features = Vec::with_capacity(self.deepstack_mergers.len());
         for (layer_num, blk) in self.blocks.iter().enumerate() {
-            hs = blk.forward(&hs, &cos, &sin, cfg.num_heads as usize, head_dim, mask)?;
+            hs = blk.forward(
+                &hs,
+                &cos,
+                &sin,
+                cfg.num_heads as usize,
+                head_dim,
+                norm_eps,
+                &cu,
+            )?;
             if let Some(tap) = cfg
                 .deepstack_visual_indexes
                 .iter()
                 .position(|&idx| idx == layer_num)
             {
-                deepstack_features.push(self.deepstack_mergers[tap].forward(&hs)?);
+                deepstack_features.push(self.deepstack_mergers[tap].forward(&hs, norm_eps)?);
             }
         }
-        let pooler_output = self.merger.forward(&hs)?;
+        let pooler_output = self.merger.forward(&hs, norm_eps)?;
         Ok(Qwen35VisionOutput {
             last_hidden_state: hs,
             pooler_output,
@@ -691,31 +1096,6 @@ fn vision_rotary(
     ))
 }
 
-/// Block-diagonal additive attention mask `[1, 1, n, n]` from per-frame `cu_seqlens` — `0` within a
-/// frame, [`MASK_NEG`] across frames. `None` when there is a single frame (fully bidirectional, the
-/// fast unmasked path).
-fn block_diag_mask(cu: &[i32], n: i32, device: &Device) -> Result<Option<Tensor>> {
-    if cu.len() <= 2 {
-        return Ok(None);
-    }
-    let n = n as usize;
-    let mut block_of = vec![0usize; n];
-    for b in 0..cu.len() - 1 {
-        for j in cu[b]..cu[b + 1] {
-            block_of[j as usize] = b;
-        }
-    }
-    let mut data = vec![0f32; n * n];
-    for i in 0..n {
-        for j in 0..n {
-            if block_of[i] != block_of[j] {
-                data[i * n + j] = MASK_NEG;
-            }
-        }
-    }
-    Ok(Some(Tensor::from_vec(data, (1, 1, n, n), device)?))
-}
-
 /// Join a weight-key `prefix` and `leaf` with `.` (no leading dot when empty).
 fn join(prefix: &str, leaf: &str) -> String {
     if prefix.is_empty() {
@@ -764,6 +1144,8 @@ mod tests {
             out_hidden_size: 48,
             num_position_embeddings: 36,
             deepstack_visual_indexes: Vec::new(),
+            norm_eps: DEFAULT_NORM_EPS,
+            rope_theta: DEFAULT_ROPE_THETA,
         }
     }
 
@@ -1018,5 +1400,112 @@ mod tests {
             md < 1e-6,
             "qwen3-vl bilinear weights vs oracle: max abs diff {md}"
         );
+
+        let custom = Qwen35VisionConfig::from_json(&serde_json::json!({
+            "vision_config": {
+                "depth": 24, "hidden_size": 1024, "num_heads": 16, "intermediate_size": 4096,
+                "out_hidden_size": 2560, "num_position_embeddings": 2304,
+                "layer_norm_eps": 1e-5, "rope_theta": 20000.0
+            }
+        }))
+        .unwrap();
+        assert_eq!(custom.norm_eps, 1e-5);
+        assert_eq!(custom.rope_theta, 20_000.0);
+    }
+
+    #[test]
+    fn mapped_loader_require_dense_guards_refuse_packed_non_projections() {
+        let dev = Device::Cpu;
+        let prefix = "visual";
+        let cfg = Qwen35VisionConfig {
+            depth: 1,
+            hidden_size: 4,
+            num_heads: 2,
+            intermediate_size: 4,
+            in_channels: 3,
+            patch_size: 2,
+            temporal_patch_size: 2,
+            spatial_merge_size: 2,
+            out_hidden_size: 4,
+            num_position_embeddings: 4,
+            deepstack_visual_indexes: vec![],
+            norm_eps: DEFAULT_NORM_EPS,
+            rope_theta: DEFAULT_ROPE_THETA,
+        };
+        let make_dense = || -> HashMap<String, Tensor> {
+            let z = |s: &[usize]| Tensor::zeros(s, DType::F32, &dev).unwrap();
+            let mut m = HashMap::new();
+            m.insert(
+                format!("{prefix}.patch_embed.proj.weight"),
+                z(&[4, 3, 2, 2, 2]),
+            );
+            m.insert(format!("{prefix}.patch_embed.proj.bias"), z(&[4]));
+            m.insert(format!("{prefix}.pos_embed.weight"), z(&[4, 4]));
+            m.insert(format!("{prefix}.blocks.0.norm1.weight"), z(&[4]));
+            m.insert(format!("{prefix}.blocks.0.norm1.bias"), z(&[4]));
+            m.insert(format!("{prefix}.blocks.0.norm2.weight"), z(&[4]));
+            m.insert(format!("{prefix}.blocks.0.norm2.bias"), z(&[4]));
+            m.insert(format!("{prefix}.blocks.0.attn.qkv.weight"), z(&[12, 4]));
+            m.insert(format!("{prefix}.blocks.0.attn.qkv.bias"), z(&[12]));
+            m.insert(format!("{prefix}.blocks.0.attn.proj.weight"), z(&[4, 4]));
+            m.insert(format!("{prefix}.blocks.0.attn.proj.bias"), z(&[4]));
+            m.insert(
+                format!("{prefix}.blocks.0.mlp.linear_fc1.weight"),
+                z(&[4, 4]),
+            );
+            m.insert(format!("{prefix}.blocks.0.mlp.linear_fc1.bias"), z(&[4]));
+            m.insert(
+                format!("{prefix}.blocks.0.mlp.linear_fc2.weight"),
+                z(&[4, 4]),
+            );
+            m.insert(format!("{prefix}.blocks.0.mlp.linear_fc2.bias"), z(&[4]));
+            m.insert(format!("{prefix}.merger.norm.weight"), z(&[4]));
+            m.insert(format!("{prefix}.merger.norm.bias"), z(&[4]));
+            m.insert(format!("{prefix}.merger.linear_fc1.weight"), z(&[16, 16]));
+            m.insert(format!("{prefix}.merger.linear_fc1.bias"), z(&[16]));
+            m.insert(format!("{prefix}.merger.linear_fc2.weight"), z(&[4, 16]));
+            m.insert(format!("{prefix}.merger.linear_fc2.bias"), z(&[4]));
+            m
+        };
+        let open = |map: &HashMap<String, Tensor>, packed: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            candle_core::safetensors::save(map, dir.path().join("model.safetensors")).unwrap();
+            if packed {
+                std::fs::write(
+                    dir.path().join("config.json"),
+                    r#"{"quantization":{"bits":4,"group_size":32}}"#,
+                )
+                .unwrap();
+            }
+            let w = Qwen35VisionWeights::from_dir(dir.path(), &dev).unwrap();
+            (dir, w)
+        };
+
+        // Dense unmarked control loads cleanly.
+        let (_d, w) = open(&make_dense(), false);
+        Qwen35VisionModel::from_mapped_weights(&w, prefix, cfg.clone()).unwrap();
+
+        // Each dense-by-policy key is refused when a quantization marker is present.
+        for key in ["patch_embed.proj", "blocks.0.norm1", "pos_embed"] {
+            let mut m = make_dense();
+            m.insert(
+                format!("{prefix}.{key}.scales"),
+                Tensor::zeros(&[4, 1], DType::F32, &dev).unwrap(),
+            );
+            m.insert(
+                format!("{prefix}.{key}.biases"),
+                Tensor::zeros(&[4, 1], DType::F32, &dev).unwrap(),
+            );
+            let (_d, w) = open(&m, true);
+            let err = Qwen35VisionModel::from_mapped_weights(&w, prefix, cfg.clone())
+                .err()
+                .expect("packed dense-by-policy key must be refused");
+            assert!(err.to_string().contains(key), "{err}");
+            assert!(err.to_string().contains("sc-14980"), "{err}");
+
+            // Unmarked component ignores stray `.scales` siblings.
+            let (_d2, w2) = open(&m, false);
+            Qwen35VisionModel::from_mapped_weights(&w2, prefix, cfg.clone()).unwrap();
+        }
     }
 }

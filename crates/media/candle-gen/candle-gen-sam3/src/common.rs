@@ -59,6 +59,9 @@ impl Weights {
             .then(|| self.require(key).ok())
             .flatten()
     }
+    pub(crate) fn inner(&self) -> &candle_gen::Weights {
+        &self.0
+    }
 }
 
 /// `"{prefix}.{leaf}"` (or just `leaf` when `prefix` is empty) — the empty-prefix-aware key join

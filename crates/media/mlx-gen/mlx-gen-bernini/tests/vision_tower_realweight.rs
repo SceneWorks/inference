@@ -8,7 +8,9 @@
 use std::path::PathBuf;
 
 use mlx_gen::weights::Weights;
-use mlx_gen_bernini::vision::{VisionConfig, VisionTower};
+use mlx_llm::models::qwen25_vision::{
+    Qwen25VisionConfig as VisionConfig, Qwen25VisionModel as VisionTower,
+};
 use mlx_rs::{random, Array, Dtype};
 
 /// The converted-snapshot store these tests assemble into.
@@ -49,7 +51,9 @@ fn vision_tower_real_weight_smoke() {
     let visual_keys = w.keys().filter(|k| k.starts_with("visual.")).count();
     assert_eq!(visual_keys, 390, "expected 390 visual.* tensors");
 
-    let tower = VisionTower::from_weights(&w, cfg.clone(), "visual").expect("vision tower");
+    let visual = w.select_renamed(|key| key.starts_with("visual.").then(|| key.to_owned()));
+    let tower = VisionTower::from_weights(&visual.into_language_weights(), "visual", cfg.clone())
+        .expect("vision tower");
 
     // One 8×8-patch frame → 4×4 merged tokens = 16 tokens; in_dim = in·t·ph·pw = 3·2·14·14 = 1176.
     let grid = [[1i32, 8, 8]];

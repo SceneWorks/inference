@@ -1168,12 +1168,6 @@
         "reader-binding"
       ]
     },
-    "crates/media/mlx-gen/mlx-gen-bernini/src/vision.rs::from_config_json::std::fs::read@3534": {
-      "role": "artifact-input",
-      "grades": [
-        "reader-binding"
-      ]
-    },
     "crates/media/mlx-gen/mlx-gen-flux/src/artifact_inventory.rs::quant_marker_at::std::fs::read@16685": {
       "role": "artifact-input",
       "grades": [
@@ -3831,6 +3825,30 @@
       "role": "artifact-input",
       "grades": [
         "validated-content"
+      ]
+    },
+    "crates/llm/mlx-llm/src/models/qwen25_vision.rs::from_config_json::std::fs::read": {
+      "role": "artifact-input",
+      "grades": [
+        "reader-binding"
+      ]
+    },
+    "crates/llm/candle-llm/src/models/qwen25_vision.rs::from_config_json::std::fs::read": {
+      "role": "artifact-input",
+      "grades": [
+        "reader-binding"
+      ]
+    },
+    "crates/llm/candle-llm/src/models/qwen35_vision.rs::read_packed_config::std::fs::read_to_string": {
+      "role": "artifact-input",
+      "grades": [
+        "reader-binding"
+      ]
+    },
+    "candle-llm::models::qwen35_vision::Qwen35VisionWeights::open": {
+      "role": "model-weights",
+      "grades": [
+        "reader-binding"
       ]
     }
   },
