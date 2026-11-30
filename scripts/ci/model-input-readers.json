@@ -3840,7 +3840,7 @@
       ]
     },
     "crates/llm/candle-llm/src/models/qwen35_vision.rs::read_packed_config::std::fs::read_to_string": {
-      "role": "configuration",
+      "role": "artifact-input",
       "grades": [
         "reader-binding"
       ]

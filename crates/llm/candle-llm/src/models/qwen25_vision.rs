@@ -388,10 +388,12 @@ fn vision_rope(t: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
 }
 
 fn vb_linear_bias(vb: &VarBuilder, name: &str) -> Result<Projection> {
-    let sub = vb.pp(name);
-    let w = sub.get_unchecked("weight")?;
-    let b = sub.get_unchecked("bias")?;
-    Projection::load_with_bias(w, Some(b), None)
+    let lin = Linear::from_var_builder(&vb.pp(name), true)?;
+    if lin.is_native() {
+        Projection::from_native(lin)
+    } else {
+        Ok(Projection::Dense(lin))
+    }
 }
 
 struct PatchEmbed(Projection);
@@ -541,7 +543,14 @@ impl PatchMerger {
     }
 
     fn from_var_builder(vb: &VarBuilder, merge_dim: usize) -> Result<Self> {
-        let (mlp0, mlp2) = if vb.contains_tensor("mlp.0.weight") {
+        let has_mlp_dot = vb.contains_tensor("mlp.0.weight")
+            || vb.contains_tensor("mlp.0.bias")
+            || vb
+                .pp("mlp")
+                .pp("0")
+                .native_linear_weight("weight")?
+                .is_some();
+        let (mlp0, mlp2) = if has_mlp_dot {
             let mlp = vb.pp("mlp");
             (vb_linear_bias(&mlp, "0")?, vb_linear_bias(&mlp, "2")?)
         } else {
@@ -862,6 +871,216 @@ mod tests {
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].dims(), &[6, 8]);
         assert_eq!(chunks[1].dims(), &[4, 8]);
+    }
+
+    #[test]
+    fn from_var_builder_preserves_native_projections_on_blocks_and_merger_aliases() {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        use candle_core::{Device, Shape};
+        use candle_layers::llm_projection::ProjectionKind;
+        use candle_nn::linear::NativeLinearWeight;
+        use candle_nn::var_builder::SimpleBackend;
+        use candle_nn::Init;
+
+        #[derive(Clone)]
+        struct MockNative {
+            dims: (usize, usize),
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl NativeLinearWeight for MockNative {
+            fn forward(&self, x: &Tensor, bias: Option<&Tensor>) -> candle_core::Result<Tensor> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let (rows, cols) = self.dims;
+                let w = Tensor::zeros((rows, cols), DType::F32, x.device())?;
+                let mut y = x.matmul(&w.t()?)?;
+                if let Some(b) = bias {
+                    y = y.broadcast_add(b)?;
+                }
+                Ok(y)
+            }
+            fn dense_weight(&self) -> candle_core::Result<Tensor> {
+                panic!("native projection must not materialize dense_weight during forward");
+            }
+            fn compute_dtype(&self) -> DType {
+                DType::F32
+            }
+            fn format_id(&self) -> &'static str {
+                "fp8-e4m3-scalar-v1"
+            }
+            fn resident_bytes(&self) -> u64 {
+                (self.dims.0 * self.dims.1) as u64
+            }
+            fn dims(&self) -> (usize, usize) {
+                self.dims
+            }
+            fn device(&self) -> &Device {
+                &Device::Cpu
+            }
+        }
+
+        struct MockBackend {
+            dense: HashMap<String, Tensor>,
+            native: HashMap<String, Arc<MockNative>>,
+            flattened: HashMap<String, Arc<MockNative>>,
+        }
+
+        impl SimpleBackend for MockBackend {
+            fn get(
+                &self,
+                _s: Shape,
+                name: &str,
+                _h: Init,
+                dtype: DType,
+                dev: &Device,
+            ) -> candle_core::Result<Tensor> {
+                self.get_unchecked(name, dtype, dev)
+            }
+            fn get_unchecked(
+                &self,
+                name: &str,
+                dtype: DType,
+                dev: &Device,
+            ) -> candle_core::Result<Tensor> {
+                assert!(
+                    !self.native.contains_key(name) && !self.flattened.contains_key(name),
+                    "native projection `{name}` bypassed native_linear_weight via get_unchecked"
+                );
+                let t = self
+                    .dense
+                    .get(name)
+                    .ok_or_else(|| candle_core::Error::Msg(format!("missing {name}")))?;
+                t.to_dtype(dtype)?.to_device(dev)
+            }
+            fn native_linear_weight(
+                &self,
+                name: &str,
+                _shape: Option<(usize, usize)>,
+                _dtype: DType,
+                _dev: &Device,
+            ) -> candle_core::Result<Option<Arc<dyn NativeLinearWeight>>> {
+                Ok(self
+                    .native
+                    .get(name)
+                    .map(|n| Arc::clone(n) as Arc<dyn NativeLinearWeight>))
+            }
+            fn native_linear_weight_flattened(
+                &self,
+                name: &str,
+                _shape: &[usize],
+                _dtype: DType,
+                _dev: &Device,
+            ) -> candle_core::Result<Option<Arc<dyn NativeLinearWeight>>> {
+                Ok(self
+                    .flattened
+                    .get(name)
+                    .map(|n| Arc::clone(n) as Arc<dyn NativeLinearWeight>))
+            }
+            fn contains_tensor(&self, name: &str) -> bool {
+                self.dense.contains_key(name)
+            }
+        }
+
+        let cfg = Qwen25VisionConfig {
+            hidden_size: 4,
+            num_heads: 1,
+            intermediate_size: 4,
+            out_hidden_size: 4,
+            depth: 1,
+            in_channels: 1,
+            temporal_patch_size: 1,
+            patch_size: 2,
+            spatial_merge_size: 2,
+            window_size: 4,
+            fullatt_block_indexes: vec![0],
+            ..Qwen25VisionConfig::default()
+        };
+
+        for use_dot_merger in [true, false] {
+            let dev = Device::Cpu;
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut dense = HashMap::new();
+            let mut native = HashMap::new();
+            let mut flattened = HashMap::new();
+
+            let mk_native = |rows: usize, cols: usize| {
+                Arc::new(MockNative {
+                    dims: (rows, cols),
+                    calls: Arc::clone(&calls),
+                })
+            };
+
+            flattened.insert("patch_embed.proj.weight".to_owned(), mk_native(4, 4));
+            dense.insert(
+                "blocks.0.norm1.weight".to_owned(),
+                Tensor::ones((4,), DType::F32, &dev).unwrap(),
+            );
+            dense.insert(
+                "blocks.0.norm2.weight".to_owned(),
+                Tensor::ones((4,), DType::F32, &dev).unwrap(),
+            );
+            for (stem, rows, cols) in [
+                ("blocks.0.attn.qkv", 12, 4),
+                ("blocks.0.attn.proj", 4, 4),
+                ("blocks.0.mlp.gate_proj", 4, 4),
+                ("blocks.0.mlp.up_proj", 4, 4),
+                ("blocks.0.mlp.down_proj", 4, 4),
+            ] {
+                native.insert(format!("{stem}.weight"), mk_native(rows, cols));
+                dense.insert(
+                    format!("{stem}.bias"),
+                    Tensor::zeros((rows,), DType::F32, &dev).unwrap(),
+                );
+            }
+
+            dense.insert(
+                "merger.ln_q.weight".to_owned(),
+                Tensor::ones((4,), DType::F32, &dev).unwrap(),
+            );
+            let (m0, m2) = if use_dot_merger {
+                ("merger.mlp.0", "merger.mlp.2")
+            } else {
+                ("merger.mlp_0", "merger.mlp_1")
+            };
+            // Deliberately omit `merger.mlp.0.weight` from `dense` so `contains_tensor` is false
+            // and `PatchMerger::from_var_builder` must still recognize the native `mlp.0` arm.
+            native.insert(format!("{m0}.weight"), mk_native(4, 16));
+            dense.insert(
+                format!("{m0}.bias"),
+                Tensor::zeros((4,), DType::F32, &dev).unwrap(),
+            );
+            native.insert(format!("{m2}.weight"), mk_native(4, 4));
+            dense.insert(
+                format!("{m2}.bias"),
+                Tensor::zeros((4,), DType::F32, &dev).unwrap(),
+            );
+
+            let backend: Box<dyn SimpleBackend> = Box::new(MockBackend {
+                dense,
+                native,
+                flattened,
+            });
+            let vb = VarBuilder::from_backend(backend, DType::F32, dev.clone());
+            let model = Qwen25VisionModel::from_var_builder(vb, cfg.clone()).unwrap();
+
+            assert_eq!(model.patch_embed.0.kind(), ProjectionKind::Fp8E4m3);
+            let b = &model.blocks[0];
+            assert_eq!(b.qkv.kind(), ProjectionKind::Fp8E4m3);
+            assert_eq!(b.proj.kind(), ProjectionKind::Fp8E4m3);
+            assert_eq!(b.gate.kind(), ProjectionKind::Fp8E4m3);
+            assert_eq!(b.up.kind(), ProjectionKind::Fp8E4m3);
+            assert_eq!(b.down.kind(), ProjectionKind::Fp8E4m3);
+            assert_eq!(model.merger.mlp0.kind(), ProjectionKind::Fp8E4m3);
+            assert_eq!(model.merger.mlp2.kind(), ProjectionKind::Fp8E4m3);
+
+            let patches = Tensor::ones((4, 4), DType::F32, &dev).unwrap();
+            let out = model.forward(&patches, &[[1, 2, 2]]).unwrap();
+            assert_eq!(out.dims(), &[1, 4]);
+            assert_eq!(calls.load(Ordering::Relaxed), 8);
+        }
     }
 
     /// CUDA bf16 smoke: the vision RoPE route takes the fused kernel, bit-identical to the shared
