@@ -8,9 +8,7 @@
 //! `sigmoid(to_gate(x))` before `to_out`. Block gates (`pregate`/`postgate`) are raw (no activation).
 
 use mlx_rs::fast::rms_norm;
-#[cfg(test)]
-use mlx_rs::ops::concatenate_axis;
-use mlx_rs::ops::{add, multiply, sigmoid, split};
+use mlx_rs::ops::{add, concatenate_axis, multiply, sigmoid, split};
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
