@@ -1420,3 +1420,75 @@ fn a_long_video_reports_progress_and_honours_cancel_per_encoder_clip() {
     .unwrap();
     assert_eq!(steps(&events), vec![(clips[0], total), (total, total)]);
 }
+
+/// SW-6062: training-mode refinement reports progress — the bar never stalls on a long refine.
+/// Steps count clips plus refinement steps, grow monotonically, report every source boundary,
+/// stay near the event bound, end at the total, and a cancel during refinement stops it.
+#[test]
+fn refinement_reports_progress_between_source_boundaries_and_cancels() {
+    let mut recipe = RefModRecipe::refined("r");
+    recipe.refine_steps = 600;
+    let req = request(
+        vec![
+            RefModSource::image("a", image(64, 64)),
+            RefModSource::image("b", image(64, 64)),
+        ],
+        recipe,
+    );
+    let plan = req.plan(RefModEncoderGeometry::MINIMAX_H3).unwrap();
+    assert_eq!(planned_work(&plan), vec![(1, 600), (1, 600)]);
+    let total = 1202;
+    let latent = |ps: &RefModPlannedSource| {
+        let [t, h, w] = ps.encoded_latent;
+        synthetic([24, t, h, w], ps.input_index)
+    };
+    let mut steps = Vec::new();
+    run_extraction(
+        &req,
+        RefModEncoderGeometry::MINIMAX_H3,
+        "test",
+        &mut |ps, _, p| {
+            p.begin_clip()?;
+            p.clip_done();
+            Ok(latent(ps))
+        },
+        &mut |e| {
+            if let Progress::Step { current, total } = e {
+                steps.push((current, total));
+            }
+        },
+    )
+    .unwrap();
+    assert!(steps.iter().all(|&(_, t)| t == total));
+    let currents: Vec<u32> = steps.iter().map(|&(c, _)| c).collect();
+    assert!(currents.windows(2).all(|w| w[0] < w[1]), "{currents:?}");
+    for boundary in [1, 601, 602, total] {
+        assert!(
+            currents.contains(&boundary),
+            "boundary {boundary}: {currents:?}"
+        );
+    }
+    let inside_refine = currents.iter().filter(|&&c| c > 1 && c < 601).count();
+    assert!(
+        inside_refine > 100,
+        "refinement reports progress: {inside_refine}"
+    );
+    assert!(
+        steps.len() <= REFMOD_PROGRESS_MAX_STEPS as usize + 4,
+        "bounded: {} events",
+        steps.len()
+    );
+
+    let r = run_extraction(
+        &req,
+        RefModEncoderGeometry::MINIMAX_H3,
+        "test",
+        &mut |ps, _, _| Ok(latent(ps)),
+        &mut |e| {
+            if matches!(e, Progress::Step { current, .. } if current > 100) {
+                req.cancel.cancel();
+            }
+        },
+    );
+    assert!(matches!(r, Err(crate::Error::Canceled)), "{r:?}");
+}

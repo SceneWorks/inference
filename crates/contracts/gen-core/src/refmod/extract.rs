@@ -18,7 +18,7 @@ use super::artifact::{
 };
 use super::math::{
     fit_token_budget_indices_repeated, mask_latent, mask_to_latent_grid, pool_latent,
-    refine_latent, token_count,
+    refine_latent_observed, token_count,
 };
 use super::media::{
     RefModMask, RefModMaskInput, RefModMaskLayout, RefModSource, REFMOD_MAX_SOURCES,
@@ -171,9 +171,12 @@ pub trait RefModExtractor {
 
     /// Extract a validated RefMod artifact from `req.sources`. Emits `Progress::Loading(Renderer)`
     /// while the VAE loads (only on a call that loads it; see the trait docs),
-    /// `Progress::Step { current, total }` per finished encoder clip (counted over the whole plan;
-    /// see [`run_extraction`]) and `Progress::PostProcessing` while the stack is assembled; returns
-    /// [`crate::Error::Canceled`] once `req.cancel` is set, checked before every clip.
+    /// `Progress::Step { current, total }` over the plan's work units — one per encoder clip plus,
+    /// in `training` mode, one per refinement step, at most about [`REFMOD_PROGRESS_MAX_STEPS`]
+    /// events between source boundaries, `current` ending at `total` (see [`RefModClipProgress`])
+    /// — and `Progress::PostProcessing` while the stack is assembled; returns
+    /// [`crate::Error::Canceled`] once `req.cancel` is set, checked before every clip and every
+    /// refinement step.
     fn extract(
         &self,
         req: &RefModExtractRequest,
@@ -279,6 +282,17 @@ impl<'a> RefModAssembler<'a> {
         mask: Option<&RefModMask>,
         cancel: &CancelFlag,
     ) -> Result<()> {
+        self.push_source_observed(latent, mask, cancel, &mut || {})
+    }
+
+    /// [`Self::push_source`], calling `on_refine_step` after every refinement step (SW-6062).
+    pub fn push_source_observed(
+        &mut self,
+        latent: RefModRawLatent,
+        mask: Option<&RefModMask>,
+        cancel: &CancelFlag,
+        on_refine_step: &mut dyn FnMut(),
+    ) -> Result<()> {
         let i = self.stored.len();
         let Some(ps) = self.plan.sources.get(i) else {
             return Err(crate::Error::Msg(format!(
@@ -342,7 +356,7 @@ impl<'a> RefModAssembler<'a> {
                     0 => pooled,
                     steps => RefModRawLatent {
                         shape: small_shape,
-                        data: refine_latent(
+                        data: refine_latent_observed(
                             &pooled.data,
                             small_shape,
                             &full.data,
@@ -350,6 +364,7 @@ impl<'a> RefModAssembler<'a> {
                             steps,
                             recipe.refine_lr,
                             cancel,
+                            on_refine_step,
                         )?,
                     }
                     .rounded_f16(),
@@ -481,22 +496,34 @@ fn finish_artifact(
     Ok(RefModArtifact::new(latent, meta)?)
 }
 
-/// Per-clip cancellation and progress for an engine's `encode_source` callback (SW-6062).
+/// The most `Progress::Step` events one extraction emits between source boundaries: a long
+/// refinement reports at most about this many steps, not one per Adam step.
+pub const REFMOD_PROGRESS_MAX_STEPS: u32 = 256;
+
+/// Cancellation and progress for an extraction (SW-6062), handed to an engine's `encode_source`
+/// callback and driven by the shared pipeline.
 ///
-/// An extraction's unit of work is one **encoder clip** ([`RefModEncoderGeometry::clip_spans`]): a
-/// still is one clip, a training-mode video of 4 800 frames is 283. The engine calls
-/// [`Self::begin_clip`] before each clip — it returns [`crate::Error::Canceled`] once the request's
-/// cancel flag is set, so a long video stops within one clip — and [`Self::clip_done`] after it,
-/// which reports `Progress::Step { current, total }` counted in clips over the whole plan.
+/// **Step semantics.** `Progress::Step { current, total }` counts **work units over the whole
+/// plan** ([`planned_work`]): one per **encoder clip** ([`RefModEncoderGeometry::clip_spans`]; a
+/// still is one clip, a training-mode video of 4 800 frames is 283) plus, in `training` mode, one per
+/// **refinement step** of every source. `current` only grows and ends at `total`. Every source
+/// ends on a step; otherwise a step is emitted every `ceil(total / 256)` units
+/// ([`REFMOD_PROGRESS_MAX_STEPS`]), so a short plan reports every unit and a long refinement does
+/// not flood the caller.
+///
+/// The engine calls [`Self::begin_clip`] before each clip — it returns [`crate::Error::Canceled`]
+/// once the request's cancel flag is set, so a long video stops within one clip — and
+/// [`Self::clip_done`] after it. Refinement reports itself through the pipeline.
 pub struct RefModClipProgress<'a> {
     cancel: &'a CancelFlag,
     on_progress: &'a mut dyn FnMut(Progress),
     done: u32,
+    reported: u32,
     total: u32,
 }
 
 impl<'a> RefModClipProgress<'a> {
-    /// Progress over `total` clips, cancelled by `cancel`.
+    /// Progress over `total` work units, cancelled by `cancel`.
     pub fn new(
         cancel: &'a CancelFlag,
         total: u32,
@@ -506,6 +533,7 @@ impl<'a> RefModClipProgress<'a> {
             cancel,
             on_progress,
             done: 0,
+            reported: 0,
             total,
         }
     }
@@ -518,52 +546,80 @@ impl<'a> RefModClipProgress<'a> {
         Ok(())
     }
 
-    /// One clip finished: report `Progress::Step`.
+    /// One clip finished.
     pub fn clip_done(&mut self) {
-        if self.done < self.total {
-            self.done += 1;
-            (self.on_progress)(Progress::Step {
-                current: self.done,
-                total: self.total,
-            });
-        }
+        self.advance();
     }
 
-    /// Clips reported so far.
+    /// Units finished so far (reported or not yet).
     pub fn done(&self) -> u32 {
         self.done
     }
 
-    /// Advance to `through` clips (a source boundary) when the engine reported fewer, with one
-    /// `Progress::Step`, so a source always ends on a step.
+    /// One unit finished: report it when the stride is reached or it is the last unit.
+    fn advance(&mut self) {
+        if self.done >= self.total {
+            return;
+        }
+        self.done += 1;
+        let stride = self.total.div_ceil(REFMOD_PROGRESS_MAX_STEPS).max(1);
+        if self.done - self.reported >= stride || self.done == self.total {
+            self.report();
+        }
+    }
+
+    fn report(&mut self) {
+        self.reported = self.done;
+        (self.on_progress)(Progress::Step {
+            current: self.done,
+            total: self.total,
+        });
+    }
+
+    /// A source boundary at `through` units: advance there if the engine reported fewer, and make
+    /// sure the boundary is reported, so a source always ends on a step.
     fn complete_through(&mut self, through: u32) {
         let through = through.min(self.total);
         if self.done < through {
             self.done = through;
-            (self.on_progress)(Progress::Step {
-                current: self.done,
-                total: self.total,
-            });
+        }
+        if self.reported < self.done {
+            self.report();
         }
     }
 }
 
-/// The encoder clips `plan` runs, per source in plan order.
-pub fn planned_clips(plan: &RefModPlan) -> Vec<u32> {
+/// The work units `plan` runs, per source in plan order: `(encoder clips, refinement steps)`.
+pub fn planned_work(plan: &RefModPlan) -> Vec<(u32, u32)> {
+    let refine = match plan.recipe.mode {
+        RefModMode::Training => plan.recipe.effective_refine_steps(),
+        RefModMode::Encode => 0,
+    };
     plan.sources
         .iter()
-        .map(|ps| plan.encoder.clip_spans(ps.frame_indices.len()).len() as u32)
+        .map(|ps| {
+            (
+                plan.encoder.clip_spans(ps.frame_indices.len()).len() as u32,
+                refine,
+            )
+        })
         .collect()
+}
+
+/// The encoder clips `plan` runs, per source in plan order.
+pub fn planned_clips(plan: &RefModPlan) -> Vec<u32> {
+    planned_work(plan).into_iter().map(|(c, _)| c).collect()
 }
 
 /// The shared extraction loop: plan `req` against `encoder`, then for each planned source in order
 /// check cancellation, call `encode_source` (the engine prepares that source's pixels per the plan,
 /// clip by clip through the [`RefModClipProgress`] it is handed, and returns its normalized VAE
-/// latent), and hand the latent to the [`RefModAssembler`]; finally assemble.
+/// latent), and hand the latent to the [`RefModAssembler`] (masking, pooling and refinement);
+/// finally assemble.
 ///
-/// `Progress::Step { current, total }` counts **encoder clips** over the whole plan (a still is one
-/// clip, so a stills-only extraction still reports one step per source). An engine reports each
-/// clip as it finishes; a source always ends on a step at its cumulative clip count.
+/// `Progress::Step { current, total }` counts work units — encoder clips plus training-mode
+/// refinement steps — over the whole plan (see [`RefModClipProgress`]); a stills-only `encode`
+/// extraction still reports one step per source.
 pub fn run_extraction(
     req: &RefModExtractRequest,
     encoder: RefModEncoderGeometry,
@@ -577,8 +633,10 @@ pub fn run_extraction(
 ) -> Result<RefModArtifact> {
     let plan = req.plan(encoder)?;
     let mut assembler = RefModAssembler::new(&plan, backend);
-    let clips = planned_clips(&plan);
-    let total = clips.iter().fold(0u32, |n, &c| n.saturating_add(c));
+    let work = planned_work(&plan);
+    let total = work
+        .iter()
+        .fold(0u32, |n, &(c, r)| n.saturating_add(c).saturating_add(r));
     let mut through = 0u32;
     {
         let mut progress = RefModClipProgress::new(&req.cancel, total, on_progress);
@@ -587,9 +645,11 @@ pub fn run_extraction(
                 return Err(crate::Error::Canceled);
             }
             let latent = encode_source(ps, &req.sources[ps.input_index], &mut progress)?;
+            progress.complete_through(through.saturating_add(work[i].0));
             let mask = req.mask.as_ref().and_then(|m| m.mask_for(i));
-            assembler.push_source(latent, mask, &req.cancel)?;
-            through = through.saturating_add(clips[i]);
+            assembler
+                .push_source_observed(latent, mask, &req.cancel, &mut || progress.advance())?;
+            through = through.saturating_add(work[i].0).saturating_add(work[i].1);
             progress.complete_through(through);
         }
     }

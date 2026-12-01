@@ -25,7 +25,7 @@
 //!
 //! **Admission (SW-6062).** While the VAE is resident the extractor reports its checkpoint weight
 //! facts ([`RefModExtractor::checkpoint_weight_facts_by_source`]): the `vae/` shards as the source
-//! and the encode half, at the load dtype, as resident ([`encoder_weight_facts`]). Nothing is
+//! and the encode half, at the load dtype, as resident ([`snapshot_weight_facts`]). Nothing is
 //! reported while the VAE is not resident.
 //!
 //! **Cancellation (SW-6062).** A source is encoded one 17-frame clip at a time; cancellation is
@@ -68,8 +68,7 @@ pub fn refmod_extractor_descriptor() -> RefModExtractorDescriptor {
     }
 }
 
-/// The tensor prefixes the encode half loads ([`MiniMaxH3VideoVae::load_encode_only`]).
-pub const ENCODE_HALF_PREFIXES: [&str; 2] = ["encoder.", "quant_conv."];
+pub use crate::vae::ENCODE_HALF_PREFIXES;
 
 /// Loads the VAE's encode half onto the given device, with its checkpoint weight facts; called on
 /// the first extraction and after a release. `Send`, so the extractor itself stays `Send`.
@@ -92,13 +91,7 @@ impl MiniMaxH3RefModExtractor {
     pub fn from_snapshot(root: PathBuf, device: Device, dtype: DType) -> Self {
         Self::with_vae_and_facts_loader(device, move |device| {
             let vae = MiniMaxH3VideoVae::load_encode_only(&root, device, dtype)?;
-            // `load_encode_only` loads every `ENCODE_HALF_PREFIXES` tensor at `dtype`.
-            let facts = encoder_weight_facts(
-                &component_shards(&root.join("vae"))?,
-                &ENCODE_HALF_PREFIXES,
-                dtype.size_in_bytes(),
-            )?;
-            Ok((vae, facts))
+            Ok((vae, snapshot_weight_facts(&root, dtype)))
         })
     }
 
@@ -175,6 +168,23 @@ impl Drop for MiniMaxH3RefModExtractor {
     fn drop(&mut self) {
         self.release_vae();
     }
+}
+
+/// The weight facts of the encode half [`MiniMaxH3VideoVae::load_encode_only`] loads from snapshot
+/// `root` at `dtype`: every [`ENCODE_HALF_PREFIXES`] tensor at `dtype`'s width. The facts are a
+/// report, not part of the load: if they cannot be computed (an unreadable shard header) this logs
+/// a warning and returns none, so admission falls back rather than the extraction failing.
+pub fn snapshot_weight_facts(root: &std::path::Path, dtype: DType) -> Vec<CheckpointWeightFacts> {
+    let facts = component_shards(&root.join("vae")).and_then(|shards| {
+        encoder_weight_facts(&shards, &ENCODE_HALF_PREFIXES, dtype.size_in_bytes())
+    });
+    facts.unwrap_or_else(|e| {
+        tracing::warn!(
+            "{REFMOD_EXTRACTOR_ID}: the resident VAE's weight facts are unavailable ({e}); \
+             admission falls back to its estimate"
+        );
+        Vec::new()
+    })
 }
 
 /// Load from the same `MiniMaxAI/MiniMax-H3` snapshot root the generator uses. Only `vae/` is
@@ -393,6 +403,75 @@ impl RefModExtractor for MiniMaxH3RefModExtractor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Write a zero-valued F32 safetensors shard holding `tensors` (header-only test fixture).
+    fn write_shard(path: &std::path::Path, tensors: &[(String, Vec<usize>)]) {
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        for (key, shape) in tensors {
+            let bytes = shape.iter().product::<usize>() * 4;
+            header.insert(
+                key.clone(),
+                serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [offset, offset + bytes]}),
+            );
+            offset += bytes;
+        }
+        let header = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend(header);
+        file.extend(std::iter::repeat_n(0u8, offset));
+        std::fs::write(path, file).unwrap();
+    }
+
+    /// SW-6062: the reported facts cover exactly the tensors `load_encode_only` loads (its
+    /// `ENCODE_HALF_PREFIXES` filter, read here through the same `Weights` loader on a synthetic
+    /// shard) at the load dtype's width (`DType::size_in_bytes`); an unreadable shard yields no
+    /// facts instead of failing the extraction.
+    #[test]
+    fn snapshot_facts_cover_exactly_the_loaded_encode_half_at_the_load_width() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vae = tmp.path().join("vae");
+        std::fs::create_dir_all(&vae).unwrap();
+        let tensors: Vec<(String, Vec<usize>)> = vec![
+            ("encoder.conv_in.weight".into(), vec![4, 3]),
+            ("encoder.conv_in.bias".into(), vec![4]),
+            ("quant_conv.weight".into(), vec![6, 6]),
+            ("decoder.conv_out.weight".into(), vec![3, 4]),
+            ("post_quant_conv.weight".into(), vec![2, 2]),
+        ];
+        let shard = vae.join("diffusion_pytorch_model.safetensors");
+        write_shard(&shard, &tensors);
+        let loaded = candle_gen::Weights::from_files_filtered(
+            std::slice::from_ref(&shard),
+            &Device::Cpu,
+            DType::F32,
+            &ENCODE_HALF_PREFIXES,
+        )
+        .unwrap();
+        let mut loaded_keys: Vec<&String> = loaded.keys().collect();
+        loaded_keys.sort();
+        assert_eq!(
+            loaded_keys,
+            [
+                "encoder.conv_in.bias",
+                "encoder.conv_in.weight",
+                "quant_conv.weight"
+            ]
+        );
+        let elements = 4 * 3 + 4 + 6 * 6;
+        for (dtype, width) in [(DType::BF16, 2u64), (DType::F16, 2), (DType::F32, 4)] {
+            assert_eq!(dtype.size_in_bytes() as u64, width);
+            let facts = snapshot_weight_facts(tmp.path(), dtype);
+            assert_eq!(facts.len(), 1);
+            assert_eq!(facts[0].receipt().tensor_count, loaded_keys.len());
+            assert_eq!(facts[0].resident_bytes(), elements * width, "{dtype:?}");
+            assert_eq!(facts[0].source().tensor_count, tensors.len());
+        }
+
+        std::fs::write(vae.join("z_broken.safetensors"), b"not a safetensors file").unwrap();
+        assert!(snapshot_weight_facts(tmp.path(), DType::BF16).is_empty());
+        assert!(snapshot_weight_facts(&tmp.path().join("missing"), DType::BF16).is_empty());
+    }
 
     #[test]
     fn descriptor_advertises_every_mode_on_candle() {

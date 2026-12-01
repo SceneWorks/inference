@@ -2478,10 +2478,7 @@ impl MiniMaxH3 {
             sample_video_condition_frames, ReferencePresentation, VIDEO_SAMPLE_FPS,
             VISION_TEMPORAL_PATCH,
         };
-        let audio_only = !references.is_empty()
-            && references
-                .iter()
-                .all(|r| matches!(r, Ref2VaReference::Audio(_)));
+        let audio_only = crate::reference::references_are_audio_only(references);
         #[cfg(test)]
         if self.fixture {
             if audio_only {

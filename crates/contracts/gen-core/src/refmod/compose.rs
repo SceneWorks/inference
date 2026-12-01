@@ -77,7 +77,10 @@ const H3_MAX_NATIVE_VIDEO_REFERENCES: usize = 3;
 /// reference conditioning H3 admits is 3 reference clips (its native video-reference cap), each
 /// as long as the longest output (142 latent frames) on the full canvas (1 008 tokens per frame) —
 /// 3 x 142 x 1 008 = **429 408** condition tokens. RefMods ride the same condition rows, so they may
-/// add at most that much again. Without it, 16 rows x 10 copies x the 65 536-token per-file bound
+/// add at most that much again. **By design the ceiling is the three-video envelope alone**, not
+/// the full native reference envelope: a native set that adds images to the three videos (up to
+/// 12 references, 9 of them images) prices larger, and that larger figure is deliberately not the
+/// RefMod bound. Without it, 16 rows x 10 copies x the 65 536-token per-file bound
 /// would ask for 10.5 M rows, which no admission budget can serve and no error explains.
 pub const REFMOD_MAX_EXPANDED_TOKENS: usize =
     H3_MAX_NATIVE_VIDEO_REFERENCES * H3_MAX_OUTPUT_LATENT_FRAMES * H3_FULL_CANVAS_TOKENS_PER_FRAME;

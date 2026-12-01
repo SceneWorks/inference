@@ -472,6 +472,31 @@ pub fn refine_latent(
     lr: f64,
     cancel: &crate::runtime::CancelFlag,
 ) -> crate::Result<Vec<f32>> {
+    refine_latent_observed(
+        small,
+        small_shape,
+        full,
+        full_shape,
+        steps,
+        lr,
+        cancel,
+        &mut || {},
+    )
+}
+
+/// [`refine_latent`] calling `on_step` after every finished Adam step (SW-6062: the extraction
+/// pipeline reports refinement progress through it).
+#[allow(clippy::too_many_arguments)]
+pub fn refine_latent_observed(
+    small: &[f32],
+    small_shape: [usize; 4],
+    full: &[f32],
+    full_shape: [usize; 4],
+    steps: u32,
+    lr: f64,
+    cancel: &crate::runtime::CancelFlag,
+    on_step: &mut dyn FnMut(),
+) -> crate::Result<Vec<f32>> {
     let [c, t, h, w] = small_shape;
     let [fc, ft, fh, fw] = full_shape;
     if c != fc || small.len() != c * t * h * w || full.len() != fc * ft * fh * fw {
@@ -550,6 +575,7 @@ pub fn refine_latent(
             let denom = v[i].sqrt() / bc2_sqrt + eps;
             p[i] -= step_size * (m[i] / denom);
         }
+        on_step();
     }
     Ok(p)
 }

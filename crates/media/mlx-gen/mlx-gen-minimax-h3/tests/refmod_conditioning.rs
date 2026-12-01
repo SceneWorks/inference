@@ -532,7 +532,7 @@ fn one_refmod_extractor_loads_its_vae_once_and_reuses_it_across_extractions() {
 #[ignore = "model inference; explicit model-proof workflow"]
 #[test]
 fn refmod_extraction_cancels_a_long_video_between_encoder_clips() {
-    use mlx_gen::gen_core::refmod::{planned_clips, RefModExtractor, RefModMode};
+    use mlx_gen::gen_core::refmod::{planned_work, RefModExtractor, RefModMode};
     use mlx_gen_minimax_h3::refmod::MiniMaxH3RefModExtractor;
 
     let mut recipe = RefModRecipe::identity("long");
@@ -561,7 +561,12 @@ fn refmod_extraction_cancels_a_long_video_between_encoder_clips() {
     let plan = req
         .plan(mlx_gen_minimax_h3::refmod::encoder_geometry(&vae()))
         .unwrap();
-    let total: u32 = planned_clips(&plan).iter().sum();
+    let work = planned_work(&plan);
+    assert!(
+        work.iter().all(|&(_, refine)| refine == 0),
+        "identity: no refinement"
+    );
+    let total: u32 = work.iter().map(|&(clips, _)| clips).sum();
     assert!(total >= 4, "the video spans {total} clips");
     assert_eq!(
         steps,
@@ -621,13 +626,17 @@ fn fake_vae_shard(path: &std::path::Path) {
 #[test]
 fn refmod_extractor_reports_resident_weight_facts_and_honours_a_release_during_extraction() {
     use mlx_gen::gen_core::refmod::{encoder_weight_facts, RefModExtractor};
-    use mlx_gen_minimax_h3::refmod::{MiniMaxH3RefModExtractor, ENCODE_HALF_PREFIXES};
+    use mlx_gen_minimax_h3::refmod::MiniMaxH3RefModExtractor;
 
     let tmp = tempfile::tempdir().unwrap();
     let shard = tmp.path().join("diffusion_pytorch_model.safetensors");
     fake_vae_shard(&shard);
-    let expected =
-        encoder_weight_facts(std::slice::from_ref(&shard), &ENCODE_HALF_PREFIXES, 4).unwrap();
+    let expected = encoder_weight_facts(
+        std::slice::from_ref(&shard),
+        &["encoder.", "quant_conv."],
+        4,
+    )
+    .unwrap();
     assert_eq!(expected.len(), 1);
     assert_eq!(
         expected[0].resident_bytes(),

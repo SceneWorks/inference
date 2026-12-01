@@ -73,17 +73,18 @@ pub use curve::{
     RefModCurveEnvelope, RefModCurvePoint, RefModCurveShape, RefModFrameCurve, LEGACY_CURVE_NAMES,
     REFMOD_MAX_CURVE_POINTS,
 };
-pub use encoder_facts::{component_shards, encoder_weight_facts};
+pub use encoder_facts::{component_shards, encoder_weight_facts, encoder_weight_facts_matching};
 pub use extract::{
-    assemble_encode_artifact, planned_clips, run_extraction, RefModAssembler, RefModClipProgress,
-    RefModExtractRequest, RefModExtractor, RefModExtractorDescriptor, RefModRawLatent,
+    assemble_encode_artifact, planned_clips, planned_work, run_extraction, RefModAssembler,
+    RefModClipProgress, RefModExtractRequest, RefModExtractor, RefModExtractorDescriptor,
+    RefModRawLatent, REFMOD_PROGRESS_MAX_STEPS,
 };
 pub use math::{
     apply_strength, aspect_grid, blur_latent, dedup_frame_indices, ensure_min_size,
     fit_token_budget_indices, fit_token_budget_indices_repeated, fit_token_budget_indices_with,
     linspace_f32, linspace_indices, mask_latent, mask_to_latent_grid, pool_latent, refine_latent,
-    resize_target_short_edge, snap_causal_4k1, snap_clip_17k5, token_count, BLUR_FACTOR,
-    DEDUP_THRESHOLD,
+    refine_latent_observed, resize_target_short_edge, snap_causal_4k1, snap_clip_17k5, token_count,
+    BLUR_FACTOR, DEDUP_THRESHOLD,
 };
 pub use media::{
     folder_image_size, folder_video_frame_indices, plan_folder, RefModFolderEntry,

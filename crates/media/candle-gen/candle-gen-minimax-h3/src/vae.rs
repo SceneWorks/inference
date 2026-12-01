@@ -197,6 +197,10 @@ pub struct MiniMaxH3VideoVae {
     tiling: SpatialTiling,
 }
 
+/// The tensor prefixes [`MiniMaxH3VideoVae::load_encode_only`] loads — the encode half. The RefMod
+/// extractor reports its weight facts over exactly this set.
+pub const ENCODE_HALF_PREFIXES: [&str; 2] = ["encoder.", "quant_conv."];
+
 impl MiniMaxH3VideoVae {
     /// Build from an already-populated [`Weights`] map (the parity fixtures take this path).
     pub fn from_weights(
@@ -434,7 +438,7 @@ impl MiniMaxH3VideoVae {
         })?;
         let cfg = MiniMaxH3VaeConfig::from_diffusers_json(&text)?;
         let files = sorted_safetensors(&dir, "minimax-h3 vae")?;
-        let w = Weights::from_files_filtered(&files, device, dtype, &["encoder.", "quant_conv."])?;
+        let w = Weights::from_files_filtered(&files, device, dtype, &ENCODE_HALF_PREFIXES)?;
         let vae = Self::from_weights(&w, &cfg, device, dtype)?;
         if !vae.can_encode() {
             return Err(CandleError::Msg(format!(

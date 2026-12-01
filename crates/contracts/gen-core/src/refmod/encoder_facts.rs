@@ -49,6 +49,20 @@ pub fn encoder_weight_facts(
     prefixes: &[&str],
     element_bytes: usize,
 ) -> Result<Vec<CheckpointWeightFacts>> {
+    encoder_weight_facts_matching(
+        shards,
+        &|key| prefixes.iter().any(|p| key.starts_with(p)),
+        element_bytes,
+    )
+}
+
+/// [`encoder_weight_facts`] for an encoder that loads an exact tensor set: every tensor whose key
+/// `loaded` accepts is resident at `element_bytes` per element.
+pub fn encoder_weight_facts_matching(
+    shards: &[PathBuf],
+    loaded: &dyn Fn(&str) -> bool,
+    element_bytes: usize,
+) -> Result<Vec<CheckpointWeightFacts>> {
     let codecs = CheckpointCodecRegistry::weight_plan_default();
     let mut facts = Vec::new();
     for shard in shards {
@@ -56,7 +70,7 @@ pub fn encoder_weight_facts(
         let selected: Vec<(String, Vec<usize>)> = plan
             .tensors
             .iter()
-            .filter(|t| prefixes.iter().any(|p| t.logical_key.starts_with(p)))
+            .filter(|t| loaded(&t.logical_key))
             .map(|t| (t.logical_key.clone(), t.shape.clone()))
             .collect();
         if selected.is_empty() {

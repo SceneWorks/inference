@@ -636,6 +636,17 @@ pub struct AudioReference {
     pub audio: AudioTrack,
 }
 
+/// Whether a native reference list gives the conditioner nothing to see: it is non-empty and every
+/// reference is an audio reference (valid only beside RefMods, SW-6062). Both engines present such
+/// a list as its `<Audio j>` labels plus the prompt, through the text-only conditioner pass; this
+/// is the one place that decides it.
+pub fn references_are_audio_only(references: &[Ref2VaReference]) -> bool {
+    !references.is_empty()
+        && references
+            .iter()
+            .all(|r| matches!(r, Ref2VaReference::Audio(_)))
+}
+
 /// One `ref2va` reference. The list of these is **ordered**, and the order is semantic — see the
 /// module docs.
 #[derive(Debug, Clone)]
@@ -999,15 +1010,9 @@ impl Ref2VaReferences {
         Self::validate_native(references, !refmod_strengths.is_empty())
     }
 
-    /// Whether the native list gives the conditioner nothing to see: every native reference is an
-    /// audio reference (only valid beside RefMods). Such a request is presented as its `<Audio j>`
-    /// labels plus the prompt, through the text-only conditioner pass.
+    /// Whether the native list gives the conditioner nothing to see ([`references_are_audio_only`]).
     pub fn is_audio_only(&self) -> bool {
-        !self.references.is_empty()
-            && self
-                .references
-                .iter()
-                .all(|r| matches!(r, Ref2VaReference::Audio(_)))
+        references_are_audio_only(&self.references)
     }
 
     fn check_image(index: usize, image: &Image) -> Result<()> {
