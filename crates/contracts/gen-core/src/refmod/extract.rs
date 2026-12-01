@@ -137,6 +137,15 @@ pub struct RefModExtractorDescriptor {
 ///
 /// No `Send`/`Sync` bound, matching [`crate::image_embed::ImageEmbedder`]: an MLX implementation
 /// holds non-`Send` arrays.
+///
+/// # Encoder residency (SW-6061)
+///
+/// A loaded extractor loads its encoder on the first [`Self::extract`] (emitting
+/// `Progress::Loading(Renderer)` then) and keeps it resident for every later call, so a caller
+/// running several compatible extractions holds one extractor and pays one load. A failed load
+/// leaves nothing resident and the next call loads again; a cancelled or failed extraction keeps
+/// the encoder resident for the next call. Dropping the extractor releases the encoder and its
+/// device memory. Implementations hold it in a [`super::ResidentEncoder`].
 pub trait RefModExtractor {
     /// Checkpoint execution and measured resident bytes for the primary source, when available.
     fn checkpoint_weight_facts(&self) -> Option<crate::CheckpointWeightFacts> {
@@ -157,7 +166,7 @@ pub trait RefModExtractor {
     }
 
     /// Extract a validated RefMod artifact from `req.sources`. Emits `Progress::Loading(Renderer)`
-    /// while the VAE loads, `Progress::Step { current, total }` per finished source and
+    /// while the VAE loads (only on a call that loads it; see the trait docs), `Progress::Step { current, total }` per finished source and
     /// `Progress::PostProcessing` while the stack is assembled; returns [`crate::Error::Canceled`]
     /// once `req.cancel` is set.
     fn extract(

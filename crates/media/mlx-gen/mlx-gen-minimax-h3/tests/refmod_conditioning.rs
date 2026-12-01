@@ -9,6 +9,7 @@
 //! | the model is handed native rows then RefMod rows, and never denoises them | `the_model_sees_refmod_rows_after_native_references_and_never_denoises_them` |
 //! | extraction stores the VAE posterior **mean**, normalized, matching the reference encode | `refmod_extraction_encodes_the_reference_posterior_mean` |
 //! | extraction runs end to end with progress and stops on cancellation | `refmod_extraction_reports_progress_and_honors_cancellation` |
+//! | SW-6061: one extractor loads its VAE once across three extractions, each identical to a fresh extractor's; a cancelled extraction leaves the VAE resident and the next one reuses it; a release drops it and the next extraction reloads | `one_refmod_extractor_loads_its_vae_once_and_reuses_it_across_extractions` |
 //! | SW-6057: ordered stills, videos, GIFs and one-frame videos extract in encode, pooled, refined and masked modes exactly as planned; refinement lowers the reconstruction error against the real encode; clip-by-clip encoding equals one whole-clip encode bit for bit | `refmod_extraction_runs_every_mode_over_mixed_media_exactly_as_planned` |
 //! | SW-6059: the step curve re-mixes every condition row (native + RefMod) per evaluation at `1 − σ`, matching upstream's latent mix | `step_curve_remixes_every_condition_row_per_denoise_step` |
 //! | SW-6059: the fl2va keyframe rows are built blurred and re-mixed per step through the render wiring | `step_curve_remixes_fl2va_keyframe_rows_through_the_render_wiring` |
@@ -427,6 +428,94 @@ fn refmod_extraction_reports_progress_and_honors_cancellation() {
     assert_eq!(steps, 1);
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED refmod_conditioning::refmod_extraction_reports_progress_and_honors_cancellation");
+}
+
+/// SW-6061 (AC3): a batch of compatible items reuses one loaded VAE. Three sequential extractions
+/// on one extractor load the VAE once and each equals a fresh extractor's output; a cancellation
+/// mid-extraction leaves the VAE resident and the next extraction reuses it; a release drops it
+/// and the next extraction reloads.
+#[ignore = "model inference; explicit model-proof workflow"]
+#[test]
+fn one_refmod_extractor_loads_its_vae_once_and_reuses_it_across_extractions() {
+    use mlx_gen::gen_core::refmod::RefModExtractor;
+    use mlx_gen::gen_core::LoadPhase;
+    use mlx_gen_minimax_h3::refmod::MiniMaxH3RefModExtractor;
+
+    let fresh = |req: &RefModExtractRequest| {
+        MiniMaxH3RefModExtractor::with_vae_loader(|| Ok(vae()))
+            .extract(req, &mut |_| {})
+            .unwrap()
+    };
+    let single = |seed: u32| {
+        RefModExtractRequest::from_images(
+            vec![probe_image(48, seed)],
+            RefModRecipe::identity("batch"),
+        )
+    };
+    let pair = || {
+        RefModExtractRequest::from_images(
+            vec![probe_image(48, 0), probe_image(64, 1)],
+            RefModRecipe::identity("two"),
+        )
+    };
+
+    let x = MiniMaxH3RefModExtractor::with_vae_loader(|| Ok(vae()));
+    assert!(
+        !x.is_vae_resident(),
+        "weights-free until the first extraction"
+    );
+    for seed in 0..3 {
+        let req = single(seed);
+        let mut events = Vec::new();
+        let got = x.extract(&req, &mut |p| events.push(p)).unwrap();
+        assert_eq!(
+            events.contains(&Progress::Loading(LoadPhase::Renderer)),
+            seed == 0,
+            "only the first extraction loads: {events:?}"
+        );
+        assert_eq!(
+            got,
+            fresh(&req),
+            "extraction {seed} on the resident VAE equals a fresh extractor's"
+        );
+        assert_eq!(x.vae_loads(), 1);
+        assert!(x.is_vae_resident());
+    }
+
+    // Cancelled after its first source, the extraction stops and the VAE stays resident.
+    let cancel = CancelFlag::default();
+    let cancelled = RefModExtractRequest {
+        cancel: cancel.clone(),
+        ..pair()
+    };
+    let r = x.extract(&cancelled, &mut |p| {
+        if matches!(p, Progress::Step { .. }) {
+            cancel.cancel();
+        }
+    });
+    assert!(
+        matches!(r, Err(mlx_gen::gen_core::Error::Canceled)),
+        "{r:?}"
+    );
+    assert!(x.is_vae_resident());
+    assert_eq!(x.vae_loads(), 1);
+    let req = pair();
+    assert_eq!(
+        x.extract(&req, &mut |_| {}).unwrap(),
+        fresh(&req),
+        "the extraction after a cancellation reuses a consistent VAE"
+    );
+    assert_eq!(x.vae_loads(), 1);
+
+    // A release drops the VAE; the next extraction loads it again and still matches.
+    assert!(x.release_vae());
+    assert!(!x.is_vae_resident());
+    let req = single(5);
+    assert_eq!(x.extract(&req, &mut |_| {}).unwrap(), fresh(&req));
+    assert_eq!(x.vae_loads(), 2);
+    drop(x);
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED refmod_conditioning::one_refmod_extractor_loads_its_vae_once_and_reuses_it_across_extractions");
 }
 
 fn video(label: &str, frames: u32, edge: u32, fps: f32) -> RefModSource {

@@ -33,6 +33,8 @@
 //! * [`extract`] — the `RefModExtractor` provider contract (a VAE-only encode, no DiT and no text
 //!   encoder), the request type, and the backend-neutral pipeline both H3 engines share (masking,
 //!   pooling, refinement, stacking, the token budget, metadata).
+//! * [`resident`] (SW-6061) — [`ResidentEncoder`], the encoder a loaded extractor keeps resident
+//!   across `extract` calls and releases when it is dropped.
 //!
 //! # Why the contract lives in gen-core rather than gen-core-h3
 //!
@@ -50,6 +52,7 @@ pub mod media;
 pub mod plan;
 pub mod preset;
 pub mod recipe;
+pub mod resident;
 
 pub use artifact::{
     RefModArtifact, RefModExtractionRecord, RefModKind, RefModMeta, RefModProvenance,
@@ -104,6 +107,7 @@ pub use recipe::{
     REFMOD_MAX_REFINE_LR, REFMOD_MAX_REFINE_STEPS, REFMOD_MAX_TAG_CHARS, REFMOD_MAX_USER_TAGS,
     REFMOD_MULTIPLIER_RANGE, REFMOD_POOL_RANGE, REFMOD_SHORT_EDGE_RANGE, REFMOD_SHORT_EDGE_STEP,
 };
+pub use resident::ResidentEncoder;
 
 use std::sync::Arc;
 

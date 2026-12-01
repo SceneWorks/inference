@@ -13,6 +13,11 @@
 //!
 //! The VAE runs at the generator's dtype (bf16 unless the spec asks for fp32), the same numerics a
 //! native reference is encoded with at render time.
+//!
+//! **Residency (SW-6061).** The extractor loads the encode half on its first extraction and keeps
+//! it resident ([`ResidentEncoder`]) for every later one, so a batch of compatible jobs run through
+//! one extractor pays one load. Dropping the extractor (or [`MiniMaxH3RefModExtractor::release_vae`])
+//! drops the VAE and drains MLX's allocator cache so its buffers return to the system.
 
 use std::path::PathBuf;
 
@@ -20,7 +25,8 @@ use mlx_gen::codecs::LatentCodec;
 use mlx_gen::gen_core::refmod::{
     run_extraction, RefModArtifact, RefModEncoderGeometry, RefModExtractRequest, RefModExtractor,
     RefModExtractorDescriptor, RefModLatentTensor, RefModMode, RefModPlannedSource,
-    RefModRawLatent, RefModSource, RefModSourceDtype, REFMOD_LATENT_CHANNELS, REFMOD_MAX_SOURCES,
+    RefModRawLatent, RefModSource, RefModSourceDtype, ResidentEncoder, REFMOD_LATENT_CHANNELS,
+    REFMOD_MAX_SOURCES,
 };
 use mlx_gen::gen_core::Error as GenCoreError;
 use mlx_gen::gen_core::{LoadPhase, LoadSpec, Precision, Progress, WeightsSource};
@@ -48,12 +54,62 @@ pub fn refmod_extractor_descriptor() -> RefModExtractorDescriptor {
     }
 }
 
-/// The loaded extractor — a snapshot root and a dtype; the VAE is mapped per extraction and
-/// released after it, like every other H3 component.
+/// Loads the VAE's encode half; called on the first extraction and after a release.
+type VaeLoader = Box<dyn Fn() -> Result<MiniMaxH3VideoVae>>;
+
+/// The loaded extractor: how to load the VAE's encode half, and the VAE once loaded. The VAE stays
+/// resident across extractions and is released when the extractor drops (see the module docs).
 pub struct MiniMaxH3RefModExtractor {
     descriptor: RefModExtractorDescriptor,
-    root: PathBuf,
-    dtype: Dtype,
+    load_vae: VaeLoader,
+    vae: ResidentEncoder<MiniMaxH3VideoVae>,
+}
+
+impl MiniMaxH3RefModExtractor {
+    /// An extractor reading the encode half from snapshot `root`'s `vae/` at `dtype`
+    /// ([`MiniMaxH3VideoVae::load_encode_only`]). Weights-free until the first extraction.
+    pub fn from_snapshot(root: PathBuf, dtype: Dtype) -> Self {
+        Self::with_vae_loader(move || MiniMaxH3VideoVae::load_encode_only(&root, dtype))
+    }
+
+    /// An extractor whose VAE comes from `load` — for a caller that builds the VAE itself (the
+    /// committed fixture VAE in the model proofs). `load` runs on the first extraction and again
+    /// only after a release.
+    pub fn with_vae_loader(load: impl Fn() -> Result<MiniMaxH3VideoVae> + 'static) -> Self {
+        Self {
+            descriptor: refmod_extractor_descriptor(),
+            load_vae: Box::new(load),
+            vae: ResidentEncoder::new(),
+        }
+    }
+
+    /// Whether the VAE is resident now.
+    pub fn is_vae_resident(&self) -> bool {
+        self.vae.is_resident()
+    }
+
+    /// How many times this extractor has loaded the VAE.
+    pub fn vae_loads(&self) -> usize {
+        self.vae.loads()
+    }
+
+    /// Drop the resident VAE, if any, and drain MLX's allocator cache so its buffers return to the
+    /// system; the next extraction loads it again. Returns whether a VAE was resident. Dropping
+    /// the extractor does this.
+    pub fn release_vae(&self) -> bool {
+        let Some(vae) = self.vae.release() else {
+            return false;
+        };
+        drop(vae);
+        mlx_gen::residency::drain_allocator_cache();
+        true
+    }
+}
+
+impl Drop for MiniMaxH3RefModExtractor {
+    fn drop(&mut self) {
+        self.release_vae();
+    }
 }
 
 /// Load from the same `MiniMaxAI/MiniMax-H3` snapshot root the generator uses. Only `vae/` is
@@ -90,11 +146,9 @@ pub fn load_refmod_extractor(spec: &LoadSpec) -> Result<Box<dyn RefModExtractor>
         Precision::Fp32 => Dtype::Float32,
         _ => Dtype::Bfloat16,
     };
-    Ok(Box::new(MiniMaxH3RefModExtractor {
-        descriptor: refmod_extractor_descriptor(),
-        root,
-        dtype,
-    }))
+    Ok(Box::new(MiniMaxH3RefModExtractor::from_snapshot(
+        root, dtype,
+    )))
 }
 
 /// The geometry a plan for `vae` must use: its spatial factor (`patch_size`) and temporal clip grid
@@ -230,11 +284,14 @@ impl RefModExtractor for MiniMaxH3RefModExtractor {
         if req.cancel.is_cancelled() {
             return Err(GenCoreError::Canceled);
         }
-        on_progress(Progress::Loading(LoadPhase::Renderer));
-        let vae = MiniMaxH3VideoVae::load_encode_only(&self.root, self.dtype)?;
-        let artifact = extract_with_vae(&vae, req, on_progress);
-        drop(vae);
-        Ok(artifact?)
+        self.vae.run(
+            on_progress,
+            |on_progress| {
+                on_progress(Progress::Loading(LoadPhase::Renderer));
+                Ok((self.load_vae)()?)
+            },
+            |vae, on_progress| Ok(extract_with_vae(vae, req, on_progress)?),
+        )
     }
 }
 
@@ -262,7 +319,7 @@ mod tests {
         assert!(load_refmod_extractor(&file).is_err());
         std::fs::create_dir_all(tmp.path().join("vae")).unwrap();
         std::fs::write(tmp.path().join("vae/config.json"), "{}").unwrap();
-        // Loading is weights-free: the VAE is mapped per extraction, not here.
+        // Loading is weights-free: the VAE loads on the first extraction, not here.
         let x = load_refmod_extractor(&spec).unwrap();
         assert_eq!(x.descriptor().id, REFMOD_EXTRACTOR_ID);
     }
@@ -270,11 +327,7 @@ mod tests {
     #[test]
     fn invalid_requests_are_refused_before_the_vae_loads() {
         let tmp = tempfile::tempdir().unwrap();
-        let x = MiniMaxH3RefModExtractor {
-            descriptor: refmod_extractor_descriptor(),
-            root: tmp.path().to_path_buf(),
-            dtype: Dtype::Float32,
-        };
+        let x = MiniMaxH3RefModExtractor::from_snapshot(tmp.path().to_path_buf(), Dtype::Float32);
         let mut req = RefModExtractRequest::from_images(
             Vec::new(),
             mlx_gen::gen_core::refmod::RefModRecipe::identity("x"),
@@ -300,5 +353,36 @@ mod tests {
             Err(GenCoreError::Canceled)
         ));
         assert!(events.is_empty(), "nothing loaded: {events:?}");
+        assert_eq!(x.vae_loads(), 0);
+    }
+
+    /// SW-6061: a failed VAE load leaves nothing resident, and the next extraction calls the loader
+    /// again from a clean state. Weights-free: the loader fails before any tensor exists.
+    #[test]
+    fn a_failed_vae_load_leaves_the_extractor_clean_and_reusable() {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = calls.clone();
+        let x = MiniMaxH3RefModExtractor::with_vae_loader(move || {
+            seen.set(seen.get() + 1);
+            Err(Error::Msg("vae shard missing".into()))
+        });
+        let req = RefModExtractRequest::from_images(
+            vec![mlx_gen::gen_core::Image {
+                width: 32,
+                height: 32,
+                pixels: vec![0; 32 * 32 * 3],
+            }],
+            mlx_gen::gen_core::refmod::RefModRecipe::identity("x"),
+        );
+        for attempt in 1..=2 {
+            let mut events = Vec::new();
+            let e = x.extract(&req, &mut |p| events.push(p)).err().unwrap();
+            assert!(e.to_string().contains("vae shard missing"), "{e}");
+            assert_eq!(events, vec![Progress::Loading(LoadPhase::Renderer)]);
+            assert_eq!(calls.get(), attempt, "each extraction retries the load");
+            assert!(!x.is_vae_resident());
+            assert_eq!(x.vae_loads(), 0);
+        }
+        assert!(!x.release_vae(), "nothing to release");
     }
 }
