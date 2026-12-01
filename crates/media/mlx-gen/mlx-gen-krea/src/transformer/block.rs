@@ -8,9 +8,7 @@
 //! `sigmoid(to_gate(x))` before `to_out`. Block gates (`pregate`/`postgate`) are raw (no activation).
 
 use mlx_rs::fast::rms_norm;
-#[cfg(test)]
-use mlx_rs::ops::concatenate_axis;
-use mlx_rs::ops::{add, multiply, sigmoid, split};
+use mlx_rs::ops::{add, concatenate_axis, multiply, sigmoid, split};
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
@@ -202,6 +200,18 @@ impl GatedAttention {
         perturb_after_prefix: Option<i32>,
         adapters: Option<&[PhaseAdapterScale]>,
     ) -> Result<Array> {
+        self.forward_guided(x, rope, attention, perturb_after_prefix, adapters, None)
+    }
+
+    fn forward_guided(
+        &self,
+        x: &Array,
+        rope: Option<(&Array, &Array)>,
+        attention: AttentionPlan<'_>,
+        perturb_after_prefix: Option<i32>,
+        adapters: Option<&[PhaseAdapterScale]>,
+        nag: Option<NagLayout<'_>>,
+    ) -> Result<Array> {
         let sh = x.shape();
         let (b, s) = (sh[0], sh[1]);
         let q =
@@ -242,7 +252,9 @@ impl GatedAttention {
         // SDPA — optionally inside an `mlx::checkpoint` segment (training memory hardening): the
         // backward recomputes the attention rather than retaining the seq² probability matrix.
         // Numerically identical to the retained path; off in inference.
-        let o = if let Some(prefix_len) = perturb_after_prefix {
+        let o = if let Some(nag) = nag {
+            nag.attend(&q, &k, &v, self.scale, attention)?
+        } else if let Some(prefix_len) = perturb_after_prefix {
             pag_attention_bhsd(&q, &k, &v, self.scale, prefix_len, attention)?
         } else if self.sdpa_checkpoint {
             AttentionOp::attend_checkpointed(&q, &k, &v, self.scale, AttnMask::None, true)?
@@ -521,6 +533,59 @@ pub(crate) fn pag_attention_bhsd(
     )
 }
 
+/// Packed rows are [positive text, reference images, target image, negative text].
+#[derive(Clone, Copy)]
+pub(super) struct NagLayout<'a> {
+    pub pos_text: i32,
+    pub target_start: i32,
+    pub target_end: i32,
+    pub config: &'a mlx_gen::gen_core::NagConfig,
+}
+
+impl NagLayout<'_> {
+    fn attend(
+        self,
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        scale: f32,
+        plan: AttentionPlan<'_>,
+    ) -> Result<Array> {
+        use mlx_gen::attention::slice_axis;
+        let total = q.shape()[2];
+        let rows = |a: &Array, start, end| slice_axis(a, 2, start, end - start);
+        let pos = (rows(k, 0, self.target_end)?, rows(v, 0, self.target_end)?);
+        let neg = (
+            rows(k, self.pos_text, total)?,
+            rows(v, self.pos_text, total)?,
+        );
+        let prefix = sdpa_budgeted_bhsd(
+            &rows(q, 0, self.target_start)?,
+            &pos.0,
+            &pos.1,
+            scale,
+            None,
+            plan,
+        )?;
+        let target = mlx_gen::nag::guided_target(
+            &rows(q, self.target_start, self.target_end)?,
+            (&pos.0, &pos.1),
+            (&neg.0, &neg.1),
+            scale,
+            plan,
+            self.config,
+        )?;
+        let negative = sdpa_budgeted_bhsd(
+            &rows(q, self.target_end, total)?,
+            &neg.0,
+            &neg.1,
+            scale,
+            None,
+            plan,
+        )?;
+        Ok(concatenate_axis(&[&prefix, &target, &negative], 2)?)
+    }
+}
 impl SingleStreamBlock {
     pub fn from_weights(
         w: &Weights,
@@ -592,6 +657,30 @@ impl SingleStreamBlock {
         perturb_after_prefix: Option<i32>,
         adapters: Option<&[PhaseAdapterScale]>,
     ) -> Result<Array> {
+        self.forward_guided(
+            x,
+            tvec,
+            cos,
+            sin,
+            attention,
+            perturb_after_prefix,
+            adapters,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_guided(
+        &self,
+        x: &Array,
+        tvec: &Array,
+        cos: &Array,
+        sin: &Array,
+        attention: AttentionPlan<'_>,
+        perturb_after_prefix: Option<i32>,
+        adapters: Option<&[PhaseAdapterScale]>,
+        nag: Option<NagLayout<'_>>,
+    ) -> Result<Array> {
         let m = add(tvec, &self.scale_shift_table)?; // [b, 1, 6·hidden]
         let m = split(&m, 6, 2)?; // 6 × [b, 1, hidden]
         let (prescale, preshift, pregate) = (&m[0], &m[1], &m[2]);
@@ -601,12 +690,13 @@ impl SingleStreamBlock {
             &multiply(&self.prenorm.forward(x)?, &plus1(prescale)?)?,
             preshift,
         )?;
-        let attn = self.attn.forward_with_phase(
+        let attn = self.attn.forward_guided(
             &pre,
             Some((cos, sin)),
             attention,
             perturb_after_prefix,
             adapters,
+            nag,
         )?;
         let x = add(x, &multiply(pregate, &attn)?)?;
 

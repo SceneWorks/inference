@@ -411,6 +411,24 @@ impl LatentOps for MlxLatentOps {
     }
 }
 
+impl gen_core::guidance::NagOps for MlxLatentOps {
+    fn nag_shape_matches(&self, x: &Array, shape: &[usize]) -> bool {
+        x.shape()
+            .iter()
+            .map(|&n| n as usize)
+            .eq(shape.iter().copied())
+    }
+    fn float32(&self, x: &Array) -> gen_core::Result<Array> {
+        ge(x.as_dtype(Dtype::Float32))
+    }
+    fn cast_like(&self, x: &Array, like: &Array) -> gen_core::Result<Array> {
+        ge(x.as_dtype(like.dtype()))
+    }
+    fn channel_l1(&self, x: &Array, _: &[usize]) -> gen_core::Result<Array> {
+        ge(sum_axes(&ge(x.abs())?, &[-1], true))
+    }
+}
+
 /// The guidance-axis op extension (epic 7434 P2, sc-7439) over `mlx_rs::Array` — the twin of the
 /// [`LatentOps`] impl above, backing the backend-neutral [`gen_core::guidance`] library (cfg /
 /// cfg_rescale / full APG) on the MLX backend. These are the exact `mlx_rs::ops` Lens `cfg_rescale`

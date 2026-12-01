@@ -650,6 +650,7 @@ impl ExportedRouteV2 {
                 requires_sigma_shift: capabilities.requires_sigma_shift,
                 supports_h3_image_sampler: capabilities.supports_h3_image_sampler,
                 pag: capabilities.pag.clone(),
+                nag: capabilities.nag,
             },
             conditioning: ExportedConditioningSurfaceV2 {
                 kinds: capabilities
@@ -873,6 +874,7 @@ impl ExportedRouteV2 {
                 supports_multiphase_denoise: capabilities.supports_phases,
                 supports_expert_switching: false,
                 pag: capabilities.pag.clone(),
+                nag: capabilities.nag,
             },
             defaults: ExportedRouteDefaultsV2::default(),
             limits: ExportedProductLimitsV2 {
@@ -906,6 +908,7 @@ impl ExportedRouteV2 {
                 requires_sigma_shift: capabilities.requires_sigma_shift,
                 supports_h3_image_sampler: capabilities.supports_h3_image_sampler,
                 pag: capabilities.pag.clone(),
+                nag: capabilities.nag,
             },
             conditioning: ExportedConditioningSurfaceV2 {
                 kinds: capabilities
@@ -1055,6 +1058,8 @@ pub struct ExportedModelBindingV2 {
     pub supports_multiphase_denoise: bool,
     pub supports_expert_switching: bool,
     pub pag: Option<PagCapability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nag: Option<crate::NagCapability>,
 }
 
 impl ExportedModelBindingV2 {
@@ -1073,6 +1078,7 @@ impl ExportedModelBindingV2 {
             supports_multiphase_denoise: binding.supports_multiphase_denoise(),
             supports_expert_switching: binding.supports_expert_switching(),
             pag: binding.pag().cloned(),
+            nag: binding.nag().copied(),
         }
     }
 }
@@ -1196,6 +1202,8 @@ pub struct ExportedGuidanceSurfaceV2 {
     pub requires_sigma_shift: bool,
     pub supports_h3_image_sampler: bool,
     pub pag: Option<PagCapability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nag: Option<crate::NagCapability>,
 }
 
 /// Whether a route's conditioning requires pixel-grid alignment with pass-0 geometry or is
@@ -1659,6 +1667,8 @@ pub struct ExportedCapabilitiesV2 {
     pub execution: ExportedExecutionSurfaceV2,
     pub approximation: ExportedApproximationSurfaceV2,
     pub pag: Option<PagCapability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nag: Option<crate::NagCapability>,
     pub supports_phases: bool,
     pub supports_low_res_start: bool,
     pub pass0_requirement: String,
@@ -1727,6 +1737,7 @@ impl ExportedCapabilitiesV2 {
             execution,
             approximation,
             pag,
+            nag,
             supports_phases,
             supports_low_res_start,
             pass0_requirement,
@@ -1820,6 +1831,7 @@ impl ExportedCapabilitiesV2 {
             execution: ExportedExecutionSurfaceV2::from_surface(execution),
             approximation: ExportedApproximationSurfaceV2::from_surface(approximation),
             pag: pag.clone(),
+            nag: *nag,
             supports_phases: *supports_phases,
             supports_low_res_start: *supports_low_res_start,
             pass0_requirement: pass0_requirement_name(*pass0_requirement).to_string(),

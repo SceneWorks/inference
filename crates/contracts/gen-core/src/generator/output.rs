@@ -241,6 +241,8 @@ pub struct GenerationReport {
     /// `total_steps`, `scale`, `adaptive_scale`, `start`, `stop`), when PAG ran or was reported
     /// (SW-7173). `None` for non-PAG renders and providers without PAG reporting.
     pub pag: Option<crate::PagExecutionReport>,
+    /// Attention guidance applied on the completed trajectory.
+    pub nag: Option<crate::NagExecutionReport>,
     /// Persisted execution receipt for the two-phase low-resolution start recipe (`recipe_id`,
     /// `version`, `k`, `executed_steps`, `scale`, `(low_w, low_h) -> (full_w, full_h)`,
     /// `estimator`, `estimate_provenance`, `transition_arithmetic_id`, `transition_seed_derivation_id`,
@@ -264,6 +266,7 @@ impl GenerationReport {
             warnings: Vec::new(),
             prefix_kv_cache: None,
             pag: None,
+            nag: None,
             low_res_start: None,
             adapter_apply_reports: Vec::new(),
             family_report: None,

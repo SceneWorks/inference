@@ -571,6 +571,7 @@ impl Generator for ZImageGenerator {
         }
         let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
         let resolved_pag = self.descriptor.capabilities.resolve_pag(MODEL_ID, req)?;
+        let resolved_nag = self.descriptor.capabilities.resolve_nag(req)?;
         let _lifecycle = candle_gen::lock_recover(&self.lifecycle);
         // The rich-`CandleError` tail — including the typed `Canceled` — bridges into
         // `gen_core::Error` via `?`. The light `Pipeline` handle carries the snapshot/device; the
@@ -636,7 +637,7 @@ impl Generator for ZImageGenerator {
                     )?;
                     drop(candle_gen::lock_recover(&self.components).take());
                     drop(candle_gen::lock_recover(&self.vae_encoder).take());
-                    let sequential_result = if req.guidance.unwrap_or(0.0) != 0.0 || req.scheduler_shift.is_some() {
+                    let sequential_result = if resolved_nag.is_some() || req.guidance.unwrap_or(0.0) != 0.0 || req.scheduler_shift.is_some() {
                         pipe.render_base_sequential(&experimental_cfg_request(req), Some(&run), resolved_pag.as_ref(), on_progress)
                     } else {
                         pipe.render_sequential(req, Some(&run), resolved_pag.as_ref(), on_progress)
@@ -645,6 +646,7 @@ impl Generator for ZImageGenerator {
                     let (images, actual_steps) = sequential_result?;
                     let mut report = gen_core::GenerationReport::from_output(GenerationOutput::Images(images));
                     report.pag = resolved_pag.as_ref().map(|resolved| resolved.execution_report(actual_steps));
+                    report.nag = resolved_nag.filter(|_| actual_steps > 0).map(|n| n.execution_report(actual_steps));
                     report.low_res_start = plan.low_res_start_execution_report("bf16", 2, "base_dit")?;
                     return Ok(report);
                 }
@@ -677,7 +679,7 @@ impl Generator for ZImageGenerator {
                     None
                 };
 
-                let (images, actual_steps) = if req.guidance.unwrap_or(0.0) != 0.0 || req.scheduler_shift.is_some() {
+                let (images, actual_steps) = if resolved_nag.is_some() || req.guidance.unwrap_or(0.0) != 0.0 || req.scheduler_shift.is_some() {
                     let request = experimental_cfg_request(req);
                     pipe.render_base(&request, Some(&run), &components, clean.as_ref(), start_step, resolved_pag.as_ref(), on_progress)?
                 } else {
@@ -685,6 +687,7 @@ impl Generator for ZImageGenerator {
                 };
                 let mut report = gen_core::GenerationReport::from_output(GenerationOutput::Images(images));
                 report.pag = resolved_pag.as_ref().map(|resolved| resolved.execution_report(actual_steps));
+                    report.nag = resolved_nag.filter(|_| actual_steps > 0).map(|n| n.execution_report(actual_steps));
                 report.low_res_start = plan.low_res_start_execution_report("bf16", 2, "base_dit")?;
                 Ok(report)
             },
@@ -905,6 +908,9 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
 pub(crate) fn route_turbo_control() -> gen_core::RouteRecord {
     let mut route = route_turbo();
     route.route_id = "z_image_turbo_control";
+    if let gen_core::ModelBinding::FamilyModel(spec) = &mut route.structure.denoiser {
+        spec.nag = None;
+    }
     route.structure.conditioning.kinds = vec![ConditioningKind::Control];
     route.structure.conditioning.control_kinds =
         Some(gen_core::AcceptedControlKinds::Only(CONTROL_KINDS.to_vec()));
@@ -1131,7 +1137,11 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
             denoiser: gen_core::ModelBinding::family_model(
                 gen_core::FamilyModelSpec::new("z_image_turbo_dit")
                     .with_low_res_start()
-                    .with_pag(turbo_pag_capability()),
+                    .with_pag(turbo_pag_capability())
+                    .with_nag(
+                        gen_core::NagCapability::new(0.0, 0.0)
+                            .with_workspace(gen_core_family::Z_IMAGE_NAG_WORKSPACE),
+                    ),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("flux1_ae"),
@@ -2240,6 +2250,34 @@ mod tests {
     fn turbo_pag_capability_and_validation_match_contract() {
         use candle_gen::gen_core::PagConfig;
 
+        assert_eq!(
+            descriptor().capabilities.nag,
+            Some(
+                gen_core::NagCapability::new(0.0, 0.0)
+                    .with_workspace(gen_core_family::Z_IMAGE_NAG_WORKSPACE)
+            )
+        );
+        assert!(base::descriptor().capabilities.nag.is_none());
+        assert!(turbo_control_descriptor().capabilities.nag.is_none());
+        assert!(base_control_descriptor().capabilities.nag.is_none());
+        assert_eq!(route_turbo().defaults.guidance, Some(0.0));
+        let authored = GenerationRequest {
+            prompt: "robot".into(),
+            seed: Some(42),
+            ..Default::default()
+        };
+        let explicit = GenerationRequest {
+            guidance: Some(0.0),
+            ..authored.clone()
+        };
+        assert_eq!(
+            compile_turbo_trajectory(&authored)
+                .unwrap()
+                .denoise_sigmas(),
+            compile_turbo_trajectory(&explicit)
+                .unwrap()
+                .denoise_sigmas()
+        );
         let cap = turbo_pag_capability();
         assert_eq!(cap.num_blocks, 30);
         assert_eq!(cap.block_domain, "layers");
