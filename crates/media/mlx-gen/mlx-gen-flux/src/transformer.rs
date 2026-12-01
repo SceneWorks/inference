@@ -6,6 +6,10 @@ use mlx_gen::adapters::loader::BflTarget;
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
 use mlx_gen::array::scalar;
 use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionPlan};
+use mlx_gen::block_stack::{
+    BlockPerturbationPolicy, BlockStackConfig, BlockStackLayout, BranchKind, BranchSet,
+    MlxBlockStack, MlxPostBlockHook, NoopBlockHooks,
+};
 use mlx_gen::nn::{gelu_tanh, gelu_tanh_ffn_impl, silu};
 use mlx_gen::weights::{join, Weights};
 use mlx_gen::Result;
@@ -106,6 +110,19 @@ impl FluxTransformerConfig {
             num_single_layers: 38,
             supports_guidance: variant.supports_guidance(),
         }
+    }
+
+    /// Declarative MMDiT [`BlockStackLayout`] for this FLUX.1 configuration (19 double + 38 single
+    /// blocks for standard variants).
+    pub fn block_stack_layout(&self) -> BlockStackLayout {
+        BlockStackLayout::mmdit(
+            "flux1",
+            "transformer_blocks.",
+            self.num_layers,
+            "single_transformer_blocks.",
+            self.num_single_layers,
+            true,
+        )
     }
 }
 
@@ -241,6 +258,25 @@ impl FluxTransformer {
     /// interval `ceil(num_double_blocks / num_residuals)` in the control branch (sc-8238).
     pub fn num_double_blocks(&self) -> usize {
         self.blocks.len()
+    }
+
+    /// Declarative [`BlockStackLayout`] describing this transformer's joint (double) and single
+    /// block stacks (`SW-7007` / `COMP-3`).
+    pub fn block_stack_layout(&self) -> BlockStackLayout {
+        let (double_count, single_count) = self
+            .block_stream
+            .as_ref()
+            .map_or((self.blocks.len(), self.single_blocks.len()), |s| {
+                (s.joint_blocks(), s.single_blocks())
+            });
+        BlockStackLayout::mmdit(
+            "flux1",
+            "transformer_blocks.",
+            double_count,
+            "single_transformer_blocks.",
+            single_count,
+            self.block_stream.is_some(),
+        )
     }
 
     /// Quantize every transformer Linear to Q4/Q8 in place (group_size 64), matching the
@@ -507,10 +543,6 @@ impl FluxTransformer {
             (width / 16) as usize,
         )?;
         let scaled_control = self.scale_control(control)?;
-        let num_double = self
-            .block_stream
-            .as_ref()
-            .map_or(self.blocks.len(), |s| s.joint_blocks());
         let stage = BlockStage {
             text_embeddings: &text_embeddings,
             rope: &rope,
@@ -518,7 +550,6 @@ impl FluxTransformer {
             attention,
             pag_layers,
             txt_seq: encoder.shape()[1],
-            num_double,
         };
 
         let (encoder, hidden) = match window {
@@ -589,12 +620,13 @@ impl FluxTransformer {
     }
 
     /// The resident joint (double) blocks, with the per-block identity seam and the
-    /// Fun-Controlnet-Union residual (sc-8238).
+    /// Fun-Controlnet-Union residual (sc-8238), executed through the shared [`MlxBlockStack`]
+    /// driver (`SW-7007` / `COMP-3`).
     fn joint_blocks_resident(
         &self,
         stage: &BlockStage<'_>,
-        mut encoder: Array,
-        mut hidden: Array,
+        encoder: Array,
+        hidden: Array,
         scaled_control: Option<&(Vec<Array>, usize)>,
     ) -> Result<(Array, Array)> {
         if self.block_stream.is_some() && self.blocks.is_empty() {
@@ -602,32 +634,67 @@ impl FluxTransformer {
                 "flux1: a deferred transformer requires an explicit block window".to_owned(),
             ));
         }
-        for (i, block) in self.blocks.iter().enumerate() {
+        if self.blocks.is_empty() {
+            return Ok((encoder, hidden));
+        }
+        let stack = MlxBlockStack::new(self.block_stack_layout())?;
+        let config = stage.stack_config(None);
+        let cancel = mlx_gen::CancelFlag::default();
+        let run_block = |block: &JointBlock,
+                         (encoder, hidden): (Array, Array),
+                         _kv: Option<mlx_gen::block_stack::ExtraKvPayload<()>>,
+                         ctx: &mlx_gen::block_stack::BlockHookContext<'_>|
+         -> Result<(Array, Array)> {
+            let i = ctx.local_index;
             // The image-query (XLabs IP-Adapter) seam is consulted inside the block's attention;
-            // the post-block residual seam (PuLID) is consulted just below. With `injector = None`
-            // both are inert and this is byte-identical to the plain path.
-            let (e, h) = block.forward_with_ip(
+            // the post-block residual seam (PuLID) + ControlNet residual run in post_block.
+            block.forward_with_ip(
                 &hidden,
                 &encoder,
                 stage.text_embeddings,
                 stage.rope,
                 stage.injector.map(|inj| (inj, i)),
                 stage.attention,
-                stage.perturbs_double(i),
-            )?;
-            encoder = e;
-            hidden = inject_after_double(stage.injector, i, h)?;
-            // Fun-Controlnet-Union residual (sc-8238), added AFTER the identity injector so the two
-            // compose.
-            if let Some((res, interval)) = scaled_control {
-                let idx = (i / interval).min(res.len() - 1);
-                hidden = add(&hidden, &res[idx])?;
-            }
-        }
-        Ok((encoder, hidden))
+                ctx.perturbation.is_active(),
+            )
+        };
+        let (out, _) = if stage.injector.is_none() && scaled_control.is_none() {
+            stack.run_resident(
+                0,
+                &self.blocks,
+                &config,
+                &cancel,
+                (encoder, hidden),
+                &mut NoopBlockHooks,
+                run_block,
+            )?
+        } else {
+            let mut hook = MlxPostBlockHook::new(|(encoder, mut hidden): (Array, Array), ctx| {
+                let i = ctx.local_index;
+                hidden = inject_after_double(stage.injector, i, hidden)?;
+                // Fun-Controlnet-Union residual (sc-8238), added AFTER the identity injector so the
+                // two compose.
+                if let Some((res, interval)) = scaled_control {
+                    let idx = (i / interval).min(res.len() - 1);
+                    hidden = add(&hidden, &res[idx])?;
+                }
+                Ok((encoder, hidden))
+            });
+            stack.run_resident(
+                0,
+                &self.blocks,
+                &config,
+                &cancel,
+                (encoder, hidden),
+                &mut hook,
+                run_block,
+            )?
+        };
+        Ok(out)
     }
 
-    /// The joint (double) blocks streamed from the verified snapshot one window at a time.
+    /// The joint (double) blocks streamed from the verified snapshot one window at a time via
+    /// [`MlxBlockStack::run_streamed`].
     fn joint_blocks_streamed(
         &self,
         stage: &BlockStage<'_>,
@@ -648,22 +715,45 @@ impl FluxTransformer {
                 "flux1: joint/single block plan depth mismatch".to_owned(),
             ));
         }
+        let stack = MlxBlockStack::new(self.block_stack_layout())?;
+        let config = stage
+            .stack_config(Some(window.joint.window()))
+            .with_cancel_per_block(false);
         let active_joint_window = Cell::new((0usize, 0usize));
-        let result = mlx_gen::block_residency::run_windowed(
-            &window.joint,
-            window.cancel,
-            (encoder, hidden),
-            || source.open(),
-            |(mut encoder, mut hidden), view, range| {
-                let (start, end) = (range.start, range.end);
-                active_joint_window.set((start, end));
-                for i in range {
+        let mut hook = MlxPostBlockHook::new(|(encoder, hidden): (Array, Array), ctx| {
+            let hidden = inject_after_double(stage.injector, ctx.local_index, hidden)?;
+            Ok((encoder, hidden))
+        });
+        let result = stack
+            .run_streamed(
+                0,
+                &config,
+                window.cancel,
+                (encoder, hidden),
+                &mut hook,
+                || source.open(),
+                |view, i| {
                     let block = source.materialize_joint(view, i)?;
                     crate::block_stream::calibration_stream_fault(
                         window.calibration_stream_fault,
                         i,
                     )?;
-                    (encoder, hidden) = block
+                    Ok(block)
+                },
+                |(encoder, hidden)| {
+                    let (start, end) = active_joint_window.get();
+                    mlx_gen::exec_policy::materialize_all([encoder, hidden]).map_err(|error| {
+                        mlx_gen::Error::Msg(format!(
+                            "flux1 block stream: joint window {start}..{end} eval: {error}"
+                        ))
+                    })?;
+                    source.verify_materialized_window()
+                },
+                |block, (encoder, hidden), _kv, ctx| {
+                    let (start, end) = ctx.window_range.unwrap_or((0, 0));
+                    active_joint_window.set((start, end));
+                    let i = ctx.local_index;
+                    block
                         .forward_with_ip(
                             &hidden,
                             &encoder,
@@ -671,55 +761,79 @@ impl FluxTransformer {
                             stage.rope,
                             stage.injector.map(|inj| (inj, i)),
                             stage.attention,
-                            stage.perturbs_double(i),
+                            ctx.perturbation.is_active(),
                         )
                         .map_err(|error| {
                             mlx_gen::Error::Msg(format!(
                                 "flux1 block stream: joint window {start}..{end} block {i} forward: {error}"
                             ))
-                        })?;
-                    hidden = inject_after_double(stage.injector, i, hidden)?;
-                }
-                Ok((encoder, hidden))
-            },
-            |(encoder, hidden)| {
-                let (start, end) = active_joint_window.get();
-                mlx_gen::exec_policy::materialize_all([encoder, hidden]).map_err(|error| {
-                    mlx_gen::Error::Msg(format!(
-                        "flux1 block stream: joint window {start}..{end} eval: {error}"
-                    ))
-                })?;
-                source.verify_materialized_window()
-            },
-        );
-        // `run_windowed` has already released the active view and cleared MLX's allocator cache on
+                        })
+                },
+            )
+            .map(|(state, _)| state);
+        // `run_streamed` has already released the active view and cleared MLX's allocator cache on
         // every success/error/cancel edge before this final integrity check.
         source.verify_materialized_window()?;
         result
     }
 
-    /// The resident single-stream blocks over the joint `[txt, img]` sequence.
+    /// The resident single-stream blocks over the joint `[txt, img]` sequence, executed through
+    /// [`MlxBlockStack`].
     fn single_blocks_resident(
         &self,
         stage: &BlockStage<'_>,
-        mut joint: Array,
+        joint: Array,
         idx: (&Array, &Array),
     ) -> Result<Array> {
-        for (i, block) in self.single_blocks.iter().enumerate() {
-            let pag_txt_seq = stage.perturbs_single(i).then_some(stage.txt_seq);
-            joint = block.forward_pag(
+        if self.single_blocks.is_empty() {
+            return Ok(joint);
+        }
+        let stack = MlxBlockStack::new(self.block_stack_layout())?;
+        let config = stage.stack_config(None);
+        let cancel = mlx_gen::CancelFlag::default();
+        let run_block = |block: &SingleBlock,
+                         joint: Array,
+                         _kv: Option<mlx_gen::block_stack::ExtraKvPayload<()>>,
+                         ctx: &mlx_gen::block_stack::BlockHookContext<'_>|
+         -> Result<Array> {
+            let pag_txt_seq = ctx.perturbation.is_active().then_some(stage.txt_seq);
+            block.forward_pag(
                 &joint,
                 stage.text_embeddings,
                 stage.rope,
                 stage.attention,
                 pag_txt_seq,
-            )?;
-            joint = inject_after_single(stage.injector, i, joint, idx)?;
-        }
-        Ok(joint)
+            )
+        };
+        let (out, _) = if stage.injector.is_none() {
+            stack.run_resident(
+                1,
+                &self.single_blocks,
+                &config,
+                &cancel,
+                joint,
+                &mut NoopBlockHooks,
+                run_block,
+            )?
+        } else {
+            let mut hook = MlxPostBlockHook::new(|joint: Array, ctx| {
+                inject_after_single(stage.injector, ctx.local_index, joint, idx)
+            });
+            stack.run_resident(
+                1,
+                &self.single_blocks,
+                &config,
+                &cancel,
+                joint,
+                &mut hook,
+                run_block,
+            )?
+        };
+        Ok(out)
     }
 
-    /// The single-stream blocks streamed from the verified snapshot one window at a time.
+    /// The single-stream blocks streamed from the verified snapshot one window at a time via
+    /// [`MlxBlockStack::run_streamed`].
     fn single_blocks_streamed(
         &self,
         stage: &BlockStage<'_>,
@@ -728,19 +842,38 @@ impl FluxTransformer {
         idx: (&Array, &Array),
     ) -> Result<Array> {
         let source = self.verified_block_stream()?;
+        let stack = MlxBlockStack::new(self.block_stack_layout())?;
+        let config = stage
+            .stack_config(Some(window.single.window()))
+            .with_cancel_per_block(false);
         let active_single_window = Cell::new((0usize, 0usize));
-        let result = mlx_gen::block_residency::run_windowed(
-            &window.single,
-            window.cancel,
-            joint,
-            || source.open(),
-            |mut joint, view, range| {
-                let (start, end) = (range.start, range.end);
-                active_single_window.set((start, end));
-                for i in range {
-                    let block = source.materialize_single(view, i)?;
-                    let pag_txt_seq = stage.perturbs_single(i).then_some(stage.txt_seq);
-                    joint = block
+        let mut hook = MlxPostBlockHook::new(|joint: Array, ctx| {
+            inject_after_single(stage.injector, ctx.local_index, joint, idx)
+        });
+        let result = stack
+            .run_streamed(
+                1,
+                &config,
+                window.cancel,
+                joint,
+                &mut hook,
+                || source.open(),
+                |view, i| source.materialize_single(view, i),
+                |joint: &Array| {
+                    let (start, end) = active_single_window.get();
+                    mlx_gen::exec_policy::materialize(joint).map_err(|error| {
+                        mlx_gen::Error::Msg(format!(
+                            "flux1 block stream: single window {start}..{end} eval: {error}"
+                        ))
+                    })?;
+                    source.verify_materialized_window()
+                },
+                |block, joint, _kv, ctx| {
+                    let (start, end) = ctx.window_range.unwrap_or((0, 0));
+                    active_single_window.set((start, end));
+                    let i = ctx.local_index;
+                    let pag_txt_seq = ctx.perturbation.is_active().then_some(stage.txt_seq);
+                    block
                         .forward_pag(
                             &joint,
                             stage.text_embeddings,
@@ -752,21 +885,10 @@ impl FluxTransformer {
                             mlx_gen::Error::Msg(format!(
                                 "flux1 block stream: single window {start}..{end} block {i} forward: {error}"
                             ))
-                        })?;
-                    joint = inject_after_single(stage.injector, i, joint, idx)?;
-                }
-                Ok(joint)
-            },
-            |joint: &Array| {
-                let (start, end) = active_single_window.get();
-                mlx_gen::exec_policy::materialize(joint).map_err(|error| {
-                    mlx_gen::Error::Msg(format!(
-                        "flux1 block stream: single window {start}..{end} eval: {error}"
-                    ))
-                })?;
-                source.verify_materialized_window()
-            },
-        );
+                        })
+                },
+            )
+            .map(|(state, _)| state);
         source.verify_materialized_window()?;
         result
     }
@@ -1792,19 +1914,23 @@ struct BlockStage<'a> {
     attention: AttentionPlan<'a>,
     pag_layers: Option<&'a [u32]>,
     txt_seq: i32,
-    num_double: usize,
 }
 
 impl BlockStage<'_> {
-    fn perturbs_double(&self, block_idx: usize) -> bool {
-        self.pag_layers
-            .is_some_and(|layers| layers.binary_search(&(block_idx as u32)).is_ok())
-    }
-
-    fn perturbs_single(&self, single_idx: usize) -> bool {
-        let global = (self.num_double + single_idx) as u32;
-        self.pag_layers
-            .is_some_and(|layers| layers.binary_search(&global).is_ok())
+    fn stack_config(&self, window: Option<usize>) -> BlockStackConfig {
+        let mut cfg = BlockStackConfig::resident_default().with_window(window);
+        if let Some(layers) = self.pag_layers {
+            if !layers.is_empty() {
+                cfg = cfg.with_branch(BranchKind::Pag).with_perturbation(
+                    BlockPerturbationPolicy::pag_layers(
+                        layers,
+                        self.txt_seq.max(0) as usize,
+                        BranchSet::PAG,
+                    ),
+                );
+            }
+        }
+        cfg
     }
 }
 
@@ -2732,5 +2858,24 @@ mod tests {
                 .item::<bool>(),
             "Q_img must equal V_img exactly"
         );
+    }
+
+    #[test]
+    fn block_stack_layout_declares_flux1_mmdit_groups() {
+        let layout = FluxTransformerConfig::for_variant(FluxVariant::Dev).block_stack_layout();
+        layout.validate().expect("valid FLUX.1 MMDiT layout");
+        assert_eq!(layout.architecture_id, "flux1");
+        assert_eq!(layout.total_blocks(), 57);
+        assert_eq!(layout.groups.len(), 2);
+        assert_eq!(layout.groups[0].group_id, "double_blocks");
+        assert_eq!(layout.groups[0].weight_prefix, "transformer_blocks.");
+        assert_eq!(layout.groups[0].count, 19);
+        assert_eq!(layout.groups[1].group_id, "single_blocks");
+        assert_eq!(layout.groups[1].weight_prefix, "single_transformer_blocks.");
+        assert_eq!(layout.groups[1].count, 38);
+        assert!(layout.is_streamable());
+        let loc = layout.locate(20).unwrap();
+        assert_eq!(loc.group_id, "single_blocks");
+        assert_eq!(loc.local_index, 1);
     }
 }

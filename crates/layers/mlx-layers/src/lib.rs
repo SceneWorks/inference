@@ -15,6 +15,7 @@ mod model_proof;
 pub mod adaln;
 pub mod adapters;
 pub mod attention;
+pub mod block_stack;
 pub mod convrot_int8;
 pub mod error;
 pub mod exec_policy;

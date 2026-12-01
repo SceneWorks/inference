@@ -9,7 +9,10 @@
 use std::sync::Arc;
 
 use candle_core::{DType, Device, Module, Result, Tensor, TensorId, D};
-use candle_gen::block_window::BlockPlan;
+use candle_gen::block_stack::{
+    BlockGroupKind, BlockGroupLayout, BlockHookContext, BlockPostResult, BlockStackConfig,
+    BlockStackHooks, BlockStackLayout, CandleBlockStack, CandlePostBlockHook,
+};
 use candle_gen::gen_core;
 #[cfg(test)]
 use candle_gen::gen_core::attention_budget::AttentionBudget;
@@ -1522,10 +1525,56 @@ impl ZImageTransformer2DModel {
         )
     }
 
+    /// Declarative [`BlockStackLayout`] for Z-Image given a [`Config`] and streamability.
+    pub fn block_stack_layout_for(cfg: &Config, streamable: bool) -> BlockStackLayout {
+        let mut groups = Vec::with_capacity(3);
+        if cfg.n_refiner_layers > 0 {
+            groups.push(
+                BlockGroupLayout::new(
+                    "noise_refiner",
+                    "noise_refiner.",
+                    BlockGroupKind::Refiner,
+                    cfg.n_refiner_layers,
+                )
+                .with_checkpoint(true),
+            );
+            groups.push(
+                BlockGroupLayout::new(
+                    "context_refiner",
+                    "context_refiner.",
+                    BlockGroupKind::Refiner,
+                    cfg.n_refiner_layers,
+                )
+                .with_checkpoint(true),
+            );
+        }
+        groups.push(
+            BlockGroupLayout::new(
+                "layers",
+                "layers.",
+                BlockGroupKind::SingleStream,
+                cfg.n_layers,
+            )
+            .with_streamable(streamable)
+            .with_checkpoint(true)
+            .with_perturbation(true),
+        );
+        BlockStackLayout::new("z_image", groups)
+    }
+
+    /// Declarative [`BlockStackLayout`] describing Z-Image's refiner and main transformer stacks
+    /// (`SW-7007` / `COMP-3`).
+    pub fn block_stack_layout(&self) -> BlockStackLayout {
+        Self::block_stack_layout_for(
+            &self.cfg,
+            matches!(self.layers, TransformerLayers::Streamed { .. }),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_layers<'a>(
         &self,
-        mut hidden: Tensor,
+        hidden: Tensor,
         attention_mask: Option<&Tensor>,
         cos: &Tensor,
         sin: &Tensor,
@@ -1535,90 +1584,144 @@ impl ZImageTransformer2DModel {
         guidance_for_layer: impl Fn(usize) -> BlockGuidance<'a>,
         mut after_layer: impl FnMut(usize, Tensor) -> candle_gen::Result<Tensor>,
     ) -> candle_gen::Result<Tensor> {
-        match &self.layers {
+        if self.cfg.n_layers == 0 {
+            return Ok(hidden);
+        }
+        let stack = CandleBlockStack::new(self.block_stack_layout())?;
+        let main_group = stack
+            .layout()
+            .group_index("layers")
+            .expect("z_image layout declares layers group");
+        let uncancelled = candle_gen::gen_core::CancelFlag::default();
+        let cancel = attention_plan.cancel.unwrap_or(&uncancelled);
+        let hidden = match &self.layers {
             TransformerLayers::Resident(layers) => {
-                for (index, layer) in layers.iter().enumerate() {
-                    hidden = layer.forward_with_guidance(
-                        &hidden,
-                        attention_mask,
-                        cos,
-                        sin,
-                        Some(adaln),
-                        attention_plan,
-                        guidance_for_layer(index),
-                    )?;
-                    hidden = after_layer(index, hidden)?;
-                }
+                let config = BlockStackConfig::resident_default();
+                let mut hook = CandlePostBlockHook::new(|state: Tensor, ctx| {
+                    after_layer(ctx.local_index, state)
+                });
+                let (out, _) = stack.run_resident(
+                    main_group,
+                    layers,
+                    &config,
+                    cancel,
+                    hidden,
+                    &mut hook,
+                    |layer, state, _kv, ctx| {
+                        layer.forward_with_guidance(
+                            &state,
+                            attention_mask,
+                            cos,
+                            sin,
+                            Some(adaln),
+                            attention_plan,
+                            guidance_for_layer(ctx.local_index),
+                        )
+                    },
+                )?;
+                out
             }
             TransformerLayers::Streamed {
                 weights,
                 sidecars,
                 adapters,
             } => {
-                let block_plan = BlockPlan::new(self.cfg.n_layers, transformer_window)?;
-                let uncancelled = candle_gen::gen_core::CancelFlag::default();
-                let cancel = attention_plan.cancel.unwrap_or(&uncancelled);
-                hidden = candle_gen::block_window::run_windowed(
+                struct ZImageStreamHooks<'s, F> {
+                    #[cfg(test)]
+                    trace: &'s std::sync::Mutex<Vec<(usize, usize)>>,
+                    #[cfg(not(test))]
+                    _marker: std::marker::PhantomData<&'s ()>,
+                    after_layer: F,
+                }
+                impl<F> BlockStackHooks<Tensor> for ZImageStreamHooks<'_, F>
+                where
+                    F: FnMut(usize, Tensor) -> candle_gen::Result<Tensor>,
+                {
+                    type ExtraKv = ();
+
+                    fn on_window_open(
+                        &mut self,
+                        _group_index: usize,
+                        range: std::ops::Range<usize>,
+                    ) -> gen_core::Result<()> {
+                        #[cfg(test)]
+                        candle_gen::lock_recover(self.trace).push((range.start, range.end));
+                        #[cfg(not(test))]
+                        let _ = range;
+                        Ok(())
+                    }
+
+                    fn post_block(
+                        &mut self,
+                        state: Tensor,
+                        ctx: &BlockHookContext<'_>,
+                    ) -> gen_core::Result<BlockPostResult<Tensor>> {
+                        let next = (self.after_layer)(ctx.local_index, state)
+                            .map_err(gen_core::Error::from)?;
+                        Ok(BlockPostResult::Continue(next))
+                    }
+                }
+
+                let config =
+                    BlockStackConfig::windowed(transformer_window).with_cancel_per_block(true);
+                let mut hooks = ZImageStreamHooks {
+                    #[cfg(test)]
+                    trace: &self.streamed_window_trace,
+                    #[cfg(not(test))]
+                    _marker: std::marker::PhantomData,
+                    after_layer: &mut after_layer,
+                };
+                let (out, _) = candle_gen::block_stack::run_streamed(
+                    &stack,
                     self.device(),
-                    &block_plan,
+                    main_group,
+                    &config,
                     cancel,
                     hidden,
+                    &mut hooks,
                     || Ok(weights.clone()),
-                    |mut state, view, range| {
-                        #[cfg(test)]
-                        candle_gen::lock_recover(&self.streamed_window_trace)
-                            .push((range.start, range.end));
-                        let first = range.start;
-                        let mut blocks = range
-                            .map(|index| {
-                                match sidecars.as_deref() {
-                                    Some(sidecars) => ZImageTransformerBlock::new_streamed(
-                                        &self.cfg,
-                                        true,
-                                        view.pp("layers").pp(index),
-                                        sidecars,
-                                        index,
-                                    ),
-                                    None => ZImageTransformerBlock::new_inference(
-                                        &self.cfg,
-                                        true,
-                                        view.pp("layers").pp(index),
-                                    ),
-                                }
-                                .map_err(candle_gen::CandleError::from)
-                            })
-                            .collect::<candle_gen::Result<Vec<_>>>()?;
+                    |view, index| {
+                        let mut block = match sidecars.as_deref() {
+                            Some(sidecars) => ZImageTransformerBlock::new_streamed(
+                                &self.cfg,
+                                true,
+                                view.pp("layers").pp(index),
+                                sidecars,
+                                index,
+                            ),
+                            None => ZImageTransformerBlock::new_inference(
+                                &self.cfg,
+                                true,
+                                view.pp("layers").pp(index),
+                            ),
+                        }
+                        .map_err(candle_gen::CandleError::from)?;
                         if let Some(plan) = adapters {
-                            for (offset, block) in blocks.iter_mut().enumerate() {
-                                let index = first + offset;
-                                block.visit_adaptable_mut(
-                                    &format!("layers.{index}"),
-                                    &mut |path, linear| {
-                                        plan.apply_projection(path, linear, self.device())?;
-                                        Ok(())
-                                    },
-                                )?;
-                            }
-                        }
-                        for (offset, block) in blocks.iter().enumerate() {
-                            candle_gen::check_cancel(cancel)?;
-                            let index = first + offset;
-                            state = block.forward_with_guidance(
-                                &state,
-                                attention_mask,
-                                cos,
-                                sin,
-                                Some(adaln),
-                                attention_plan,
-                                guidance_for_layer(index),
+                            block.visit_adaptable_mut(
+                                &format!("layers.{index}"),
+                                &mut |path, linear| {
+                                    plan.apply_projection(path, linear, self.device())?;
+                                    Ok(())
+                                },
                             )?;
-                            state = after_layer(index, state)?;
                         }
-                        Ok(state)
+                        Ok(block)
+                    },
+                    |block, state, _kv, ctx| {
+                        block.forward_with_guidance(
+                            &state,
+                            attention_mask,
+                            cos,
+                            sin,
+                            Some(adaln),
+                            attention_plan,
+                            guidance_for_layer(ctx.local_index),
+                        )
                     },
                 )?;
+                out
             }
-        }
+        };
         Ok(hidden)
     }
 
@@ -3467,5 +3570,21 @@ mod adaln_route_tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED dit::adaln_route_tests::cuda_bf16_adaln_route_is_fused_and_bit_identical");
+    }
+
+    #[test]
+    fn block_stack_layout_declares_z_image_refiner_and_main_groups() {
+        let layout = super::ZImageTransformer2DModel::block_stack_layout_for(
+            &super::Config::z_image_turbo(),
+            true,
+        );
+        layout.validate().expect("valid Z-Image layout");
+        assert_eq!(layout.architecture_id, "z_image");
+        assert_eq!(layout.groups.len(), 3);
+        assert_eq!(layout.groups[0].group_id, "noise_refiner");
+        assert_eq!(layout.groups[1].group_id, "context_refiner");
+        assert_eq!(layout.groups[2].group_id, "layers");
+        assert!(layout.groups[2].streamable);
+        assert!(layout.groups[2].supports_perturbation);
     }
 }

@@ -230,6 +230,39 @@ impl AvDiT {
         self.blocks.n_blocks()
     }
 
+    /// Declarative [`mlx_gen::block_stack::BlockStackLayout`] for LTX given depth, window, and
+    /// streamability.
+    pub fn block_stack_layout_for(
+        num_blocks: usize,
+        window: usize,
+        streamable: bool,
+    ) -> mlx_gen::block_stack::BlockStackLayout {
+        use mlx_gen::block_stack::{BlockGroupKind, BlockGroupLayout, BlockStackLayout};
+        BlockStackLayout::single_group(
+            "ltx_av",
+            BlockGroupLayout::new(
+                "transformer_blocks",
+                "transformer_blocks.",
+                BlockGroupKind::CrossAttention,
+                num_blocks,
+            )
+            .with_streamable(streamable)
+            .with_default_window_size(Some(window))
+            .with_checkpoint(true)
+            .with_perturbation(true),
+        )
+    }
+
+    /// Declarative [`mlx_gen::block_stack::BlockStackLayout`] describing LTX's Audio-Video DiT
+    /// block stack (`SW-7007` / `COMP-3`).
+    pub fn block_stack_layout(&self) -> mlx_gen::block_stack::BlockStackLayout {
+        Self::block_stack_layout_for(
+            self.num_blocks(),
+            self.block_plan.get().window(),
+            self.is_block_streamed(),
+        )
+    }
+
     /// Issue a fresh per-stage RoPE epoch token (sc-7141). Call once at the top of a joint denoise loop
     /// and pass the returned token as `Some(epoch)` to every [`Self::forward`] in that loop, so all four
     /// stream RoPE tables compute on the first step and hit the `RopeMemo`s for the rest. Monotonic
@@ -424,57 +457,60 @@ impl AvDiT {
         )?;
         let (vx0, ax0) = (vp.x.clone(), ap.x.clone());
         let (va, aa) = (vp.args(video_mask), ap.args(audio_mask));
+        let stack = mlx_gen::block_stack::MlxBlockStack::new(self.block_stack_layout())?;
+        let (branch, policy) = perturbation.to_block_stack_policy();
         let (vx, ax) = match &self.blocks {
             AvBlocks::Resident(blocks) => {
-                let (mut vx, mut ax) = (vx0, ax0);
-                for (index, block) in blocks.iter().enumerate() {
-                    let (nv, na) = block.forward_controlled(
-                        &vx,
-                        &ax,
-                        &va,
-                        &aa,
-                        perturbation.attention_plan(index),
-                        adapter_scales,
-                    )?;
-                    vx = nv;
-                    ax = na;
-                }
-                (vx, ax)
-            }
-            AvBlocks::Streamed(stream) => {
-                // Rung 4. The schedule is the SHARED driver — window arithmetic, loop order,
-                // release discipline and the cancellation contract all live in
-                // `gen_core::block_window` via MLX's binding. Only the "rebuild AvBlock n" step is
-                // this family's, and it lives in `crate::block_stream`.
-                let plan = self.block_plan.get();
-                mlx_gen::block_residency::run_windowed(
-                    &plan,
+                let cfg = mlx_gen::block_stack::BlockStackConfig::resident_default()
+                    .with_branch(branch)
+                    .with_perturbation(policy);
+                let (out, _) = stack.run_resident(
+                    0,
+                    blocks,
+                    &cfg,
                     &self.cancel,
                     (vx0, ax0),
-                    || stream.open(),
-                    |(mut vx, mut ax), view, range| {
-                        for index in range {
-                            let block = stream.materialize(view, index)?;
-                            let (nv, na) = block.forward_controlled(
-                                &vx,
-                                &ax,
-                                &va,
-                                &aa,
-                                perturbation.attention_plan(index),
-                                adapter_scales,
-                            )?;
-                            vx = nv;
-                            ax = na;
-                            // `block` drops here: a window holds `window_size` blocks, never the
-                            // whole range's worth.
-                        }
-                        Ok((vx, ax))
+                    &mut mlx_gen::block_stack::NoopBlockHooks,
+                    |block, (vx, ax), _kv, ctx| {
+                        let index = ctx.local_index;
+                        let base = perturbation.attention_plan(index);
+                        let plan = AvAttentionPlan {
+                            run_self: base.run_self && ctx.perturbation.run_self_attention(),
+                            run_cross_modal: base.run_cross_modal
+                                && ctx.perturbation.run_cross_modal_attention(),
+                        };
+                        block.forward_controlled(&vx, &ax, &va, &aa, plan, adapter_scales)
                     },
-                    // LOAD-BEARING on MLX: the carried activations are unevaluated graph nodes that
-                    // still reference this window's weights, so dropping before forcing evaluation
-                    // frees nothing — identical output, zero saving, silently.
-                    |(vx, ax): &(Array, Array)| mlx_gen::exec_policy::materialize_all([vx, ax]),
-                )?
+                )?;
+                out
+            }
+            AvBlocks::Streamed(stream) => {
+                // Rung 4 via the shared MlxBlockStack driver (`SW-7007` / `COMP-3`).
+                let plan = self.block_plan.get();
+                let cfg = mlx_gen::block_stack::BlockStackConfig::windowed(plan.window())
+                    .with_branch(branch)
+                    .with_perturbation(policy)
+                    .with_cancel_per_block(false);
+                let (out, _) = stack.run_streamed_state(
+                    0,
+                    &cfg,
+                    &self.cancel,
+                    (vx0, ax0),
+                    &mut mlx_gen::block_stack::NoopBlockHooks,
+                    || stream.open(),
+                    |view, index| stream.materialize(view, index),
+                    |block, (vx, ax), _kv, ctx| {
+                        let index = ctx.local_index;
+                        let base = perturbation.attention_plan(index);
+                        let attn_plan = AvAttentionPlan {
+                            run_self: base.run_self && ctx.perturbation.run_self_attention(),
+                            run_cross_modal: base.run_cross_modal
+                                && ctx.perturbation.run_cross_modal_attention(),
+                        };
+                        block.forward_controlled(&vx, &ax, &va, &aa, attn_plan, adapter_scales)
+                    },
+                )?;
+                out
             }
         };
         let v_vel = self.video.output_head(&vx, &vp.emb_ts, adapter_scales)?;
@@ -560,40 +596,51 @@ impl AvDiT {
             adapter_scales,
         )?;
         let va = vp.args(video_mask);
+        let stack = mlx_gen::block_stack::MlxBlockStack::new(self.block_stack_layout())?;
+        let (branch, policy) = perturbation.to_block_stack_policy();
         let vx = match &self.blocks {
             AvBlocks::Resident(blocks) => {
-                let mut vx = vp.x.clone();
-                for (index, block) in blocks.iter().enumerate() {
-                    vx = block.forward_video_only_controlled(
-                        &vx,
-                        &va,
-                        perturbation.attention_plan(index).run_self,
-                        adapter_scales,
-                    )?;
-                }
-                vx
+                let cfg = mlx_gen::block_stack::BlockStackConfig::resident_default()
+                    .with_branch(branch)
+                    .with_perturbation(policy);
+                let (out, _) = stack.run_resident(
+                    0,
+                    blocks,
+                    &cfg,
+                    &self.cancel,
+                    vp.x.clone(),
+                    &mut mlx_gen::block_stack::NoopBlockHooks,
+                    |block, vx, _kv, ctx| {
+                        let index = ctx.local_index;
+                        let run_self = perturbation.attention_plan(index).run_self
+                            && ctx.perturbation.run_self_attention();
+                        block.forward_video_only_controlled(&vx, &va, run_self, adapter_scales)
+                    },
+                )?;
+                out
             }
             AvBlocks::Streamed(stream) => {
                 let plan = self.block_plan.get();
-                mlx_gen::block_residency::run_windowed(
-                    &plan,
+                let cfg = mlx_gen::block_stack::BlockStackConfig::windowed(plan.window())
+                    .with_branch(branch)
+                    .with_perturbation(policy)
+                    .with_cancel_per_block(false);
+                let (out, _) = stack.run_streamed_state(
+                    0,
+                    &cfg,
                     &self.cancel,
                     vp.x.clone(),
+                    &mut mlx_gen::block_stack::NoopBlockHooks,
                     || stream.open(),
-                    |mut vx, view, range| {
-                        for index in range {
-                            let block = stream.materialize(view, index)?;
-                            vx = block.forward_video_only_controlled(
-                                &vx,
-                                &va,
-                                perturbation.attention_plan(index).run_self,
-                                adapter_scales,
-                            )?;
-                        }
-                        Ok(vx)
+                    |view, index| stream.materialize(view, index),
+                    |block, vx, _kv, ctx| {
+                        let index = ctx.local_index;
+                        let run_self = perturbation.attention_plan(index).run_self
+                            && ctx.perturbation.run_self_attention();
+                        block.forward_video_only_controlled(&vx, &va, run_self, adapter_scales)
                     },
-                    |vx: &Array| mlx_gen::exec_policy::materialize(vx),
-                )?
+                )?;
+                out
             }
         };
         self.video.output_head(&vx, &vp.emb_ts, adapter_scales)
@@ -621,32 +668,78 @@ impl AvDiT {
             None,
         )?;
         let aa = ap.args(audio_mask);
+        let stack = mlx_gen::block_stack::MlxBlockStack::new(self.block_stack_layout())?;
         let ax = match &self.blocks {
             AvBlocks::Resident(blocks) => {
-                let mut ax = ap.x.clone();
-                for block in blocks {
-                    ax = block.forward_audio_only(&ax, &aa, None)?;
-                }
-                ax
+                let cfg = mlx_gen::block_stack::BlockStackConfig::resident_default();
+                let (out, _) = stack.run_resident(
+                    0,
+                    blocks,
+                    &cfg,
+                    &self.cancel,
+                    ap.x.clone(),
+                    &mut mlx_gen::block_stack::NoopBlockHooks,
+                    |block, ax, _kv, _ctx| block.forward_audio_only(&ax, &aa, None),
+                )?;
+                out
             }
             AvBlocks::Streamed(stream) => {
                 let plan = self.block_plan.get();
-                mlx_gen::block_residency::run_windowed(
-                    &plan,
+                let cfg = mlx_gen::block_stack::BlockStackConfig::windowed(plan.window())
+                    .with_cancel_per_block(false);
+                let (out, _) = stack.run_streamed_state(
+                    0,
+                    &cfg,
                     &self.cancel,
                     ap.x.clone(),
+                    &mut mlx_gen::block_stack::NoopBlockHooks,
                     || stream.open(),
-                    |mut ax, view, range| {
-                        for index in range {
-                            let block = stream.materialize(view, index)?;
-                            ax = block.forward_audio_only(&ax, &aa, None)?;
-                        }
-                        Ok(ax)
-                    },
-                    |ax: &Array| mlx_gen::exec_policy::materialize(ax),
-                )?
+                    |view, index| stream.materialize(view, index),
+                    |block, ax, _kv, _ctx| block.forward_audio_only(&ax, &aa, None),
+                )?;
+                out
             }
         };
         self.audio.output_head(&ax, &ap.emb_ts, None)
+    }
+}
+
+#[cfg(test)]
+mod block_stack_tests {
+    use super::AvDiT;
+    use crate::transformer::av_block::AvPerturbation;
+    use mlx_gen::block_stack::{BlockGroupKind, BlockPerturbationAction};
+
+    #[test]
+    fn block_stack_layout_declares_ltx_av_cross_attention_group() {
+        let layout = AvDiT::block_stack_layout_for(48, 4, true);
+        layout.validate().expect("valid LTX AV layout");
+        assert_eq!(layout.architecture_id, "ltx_av");
+        assert_eq!(layout.total_blocks(), 48);
+        assert_eq!(layout.groups[0].kind, BlockGroupKind::CrossAttention);
+        assert_eq!(layout.groups[0].default_window_size, Some(4));
+        assert!(layout.groups[0].supports_perturbation);
+        assert!(layout.is_streamable());
+    }
+
+    #[test]
+    fn av_perturbation_bridges_to_block_stack_policy() {
+        let (stg_branch, policy) = AvPerturbation::stg_blocks(&[3, 17])
+            .unwrap()
+            .to_block_stack_policy();
+        assert_eq!(
+            policy.action_for(3, stg_branch),
+            BlockPerturbationAction::SkipSelfAttention
+        );
+        assert_eq!(
+            policy.action_for(4, stg_branch),
+            BlockPerturbationAction::None
+        );
+
+        let (iso_branch, iso_policy) = AvPerturbation::modality_isolated().to_block_stack_policy();
+        assert_eq!(
+            iso_policy.action_for(0, iso_branch),
+            BlockPerturbationAction::IsolateModality
+        );
     }
 }

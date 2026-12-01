@@ -19,6 +19,10 @@ use mlx_gen::adapters::loader::BflTarget;
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
 use mlx_gen::array::scalar;
 use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionPlan};
+use mlx_gen::block_stack::{
+    BlockPerturbationPolicy, BlockStackConfig, BlockStackLayout, BranchKind, BranchSet,
+    MlxBlockStack, MlxPostBlockHook, NoopBlockHooks,
+};
 use mlx_gen::nn::silu;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
@@ -900,6 +904,34 @@ impl Flux2Transformer {
         mlx_gen::nn::modulate_eager(&normed, &scale, &shift, false)
     }
 
+    /// Declarative MMDiT [`BlockStackLayout`] for FLUX.2 given block counts and streamability.
+    pub fn block_stack_layout_for(
+        double_blocks: usize,
+        single_blocks: usize,
+        streamable: bool,
+    ) -> BlockStackLayout {
+        BlockStackLayout::mmdit(
+            "flux2",
+            "transformer_blocks.",
+            double_blocks,
+            "single_transformer_blocks.",
+            single_blocks,
+            streamable,
+        )
+    }
+
+    /// Declarative MMDiT [`BlockStackLayout`] describing FLUX.2's double and single block stacks
+    /// (`SW-7007` / `COMP-3`).
+    pub fn block_stack_layout(&self) -> BlockStackLayout {
+        let (double_count, single_count) = self
+            .block_stream
+            .as_ref()
+            .map_or((self.double_blocks.len(), self.single_blocks.len()), |s| {
+                (s.double_blocks(), s.single_blocks())
+            });
+        Self::block_stack_layout_for(double_count, single_count, self.block_stream.is_some())
+    }
+
     /// `hidden_states`: `[B, seq_img, in_channels]`; `encoder_hidden_states`: `[B, seq_txt,
     /// joint_attention_dim]`; `img_ids`/`txt_ids`: `[seq, 4]` (or `[1, seq, 4]`). `timestep` is the
     /// scaled sigma (×1000). Returns the velocity `[B, seq_img, out_channels]`. Dense path: no cache,
@@ -1074,10 +1106,10 @@ impl Flux2Transformer {
         pag: Option<(&[u32], i32)>,
     ) -> Result<Array> {
         let temb = self.temb(timestep, guidance)?;
-        let mut img = self
+        let img = self
             .x_embedder
             .forward(&require_f32_input(hidden_states)?)?;
-        let mut txt = self
+        let txt = self
             .context_embedder
             .forward(&require_f32_input(encoder_hidden_states)?)?;
 
@@ -1115,25 +1147,22 @@ impl Flux2Transformer {
             None => None,
         };
 
-        let num_double = self
-            .block_stream
-            .as_ref()
-            .map_or(self.double_blocks.len(), |s| s.double_blocks());
-        let perturbs_double = |idx: usize| -> Option<i32> {
-            pag.and_then(|(layers, target_seq)| {
-                layers.binary_search(&(idx as u32)).ok().map(|_| target_seq)
-            })
-        };
-        let perturbs_single = |idx: usize, txt_seq: i32| -> Option<(i32, i32)> {
-            pag.and_then(|(layers, target_seq)| {
-                layers
-                    .binary_search(&((num_double + idx) as u32))
-                    .ok()
-                    .map(|_| (txt_seq, target_seq))
-            })
-        };
+        let stack = MlxBlockStack::new(self.block_stack_layout())?;
+        let target_seq = pag.map_or(0, |(_, ts)| ts);
+        let mut stack_config = BlockStackConfig::resident_default();
+        if let Some((layers, _)) = pag {
+            if !layers.is_empty() {
+                stack_config = stack_config.with_branch(BranchKind::Pag).with_perturbation(
+                    BlockPerturbationPolicy::pag_layers(
+                        layers,
+                        target_seq.max(0) as usize,
+                        BranchSet::PAG,
+                    ),
+                );
+            }
+        }
 
-        match block_window {
+        let (txt, img) = match block_window {
             None => {
                 if self.block_stream.is_some() {
                     return Err(Error::Unsupported(
@@ -1141,8 +1170,14 @@ impl Flux2Transformer {
                             .to_owned(),
                     ));
                 }
-                for (idx, block) in self.double_blocks.iter().enumerate() {
-                    (txt, img) = block.forward(
+                let cancel = mlx_gen::CancelFlag::default();
+                let run_double = |block: &DoubleBlock,
+                                  (txt, img): (Array, Array),
+                                  _kv: Option<mlx_gen::block_stack::ExtraKvPayload<()>>,
+                                  ctx: &mlx_gen::block_stack::BlockHookContext<'_>|
+                 -> Result<(Array, Array)> {
+                    let idx = ctx.local_index;
+                    block.forward(
                         img,
                         txt,
                         &img_mod,
@@ -1152,16 +1187,45 @@ impl Flux2Transformer {
                         cache.map(|c| (c, idx)),
                         mem.ffn_chunk_rows(),
                         attention_plan,
-                        perturbs_double(idx),
+                        ctx.perturbation.is_active().then_some(target_seq),
+                    )
+                };
+                if hints.is_none() && mem.eval_cadence.is_none() {
+                    let (out, _) = stack.run_resident(
+                        0,
+                        &self.double_blocks,
+                        &stack_config,
+                        &cancel,
+                        (txt, img),
+                        &mut NoopBlockHooks,
+                        run_double,
                     )?;
-                    if let (Some(hints), Some((branch, _, scale))) = (&hints, &control) {
-                        if let Some(n) = branch.hint_index(idx) {
-                            img = add(&img, &multiply(&hints[n], scalar(*scale))?)?;
-                        }
-                    }
-                    if mem.evaluates_after_block(idx) {
-                        mlx_gen::exec_policy::materialize_all([&img, &txt])?;
-                    }
+                    out
+                } else {
+                    let mut post_hook = MlxPostBlockHook::new(
+                        |(txt, mut img): (Array, Array), ctx| -> Result<(Array, Array)> {
+                            let idx = ctx.local_index;
+                            if let (Some(hints), Some((branch, _, scale))) = (&hints, &control) {
+                                if let Some(n) = branch.hint_index(idx) {
+                                    img = add(&img, &multiply(&hints[n], scalar(*scale))?)?;
+                                }
+                            }
+                            if mem.evaluates_after_block(idx) {
+                                mlx_gen::exec_policy::materialize_all([&img, &txt])?;
+                            }
+                            Ok((txt, img))
+                        },
+                    );
+                    let (out, _) = stack.run_resident(
+                        0,
+                        &self.double_blocks,
+                        &stack_config,
+                        &cancel,
+                        (txt, img),
+                        &mut post_hook,
+                        run_double,
+                    )?;
+                    out
                 }
             }
             Some((size, cancel)) => {
@@ -1176,90 +1240,133 @@ impl Flux2Transformer {
                 let source = self.block_stream.as_ref().ok_or_else(|| {
                     Error::Unsupported("flux2: no snapshot-backed block stream".to_owned())
                 })?;
-                let plan = mlx_gen::block_residency::BlockPlan::new(source.double_blocks(), size)?;
-                (txt, img) = mlx_gen::block_residency::run_windowed(
-                    &plan,
+                let streamed_cfg = stack_config
+                    .clone()
+                    .with_window(Some(size))
+                    .with_cancel_per_block(false);
+                let (out, _) = stack.run_streamed(
+                    0,
+                    &streamed_cfg,
                     cancel,
                     (txt, img),
+                    &mut NoopBlockHooks,
                     || source.open(),
-                    |(mut txt, mut img), view, range| {
-                        for idx in range {
-                            let block = source.materialize_double(view, idx)?;
-                            (txt, img) = block.forward(
-                                img,
-                                txt,
-                                &img_mod,
-                                &txt_mod,
-                                &cos,
-                                &sin,
-                                cache.map(|c| (c, idx)),
-                                mem.ffn_chunk_rows(),
-                                attention_plan,
-                                perturbs_double(idx),
-                            )?;
-                        }
-                        Ok((txt, img))
-                    },
+                    |view, idx| source.materialize_double(view, idx),
                     |(txt, img)| {
                         mlx_gen::exec_policy::materialize_all([txt, img])?;
                         source.verify_materialized_window()
                     },
+                    |block, (txt, img), _kv, ctx| {
+                        let idx = ctx.local_index;
+                        block.forward(
+                            img,
+                            txt,
+                            &img_mod,
+                            &txt_mod,
+                            &cos,
+                            &sin,
+                            cache.map(|c| (c, idx)),
+                            mem.ffn_chunk_rows(),
+                            attention_plan,
+                            ctx.perturbation.is_active().then_some(target_seq),
+                        )
+                    },
                 )?;
+                out
             }
-        }
+        };
 
         let txt_seq = txt.shape()[1];
-        let mut hidden = concatenate_axis(&[&txt, &img], 1)?;
+        let hidden = concatenate_axis(&[&txt, &img], 1)?;
         let ms = self.mod_single.forward(&temb)?;
-        match block_window {
+        let hidden = match block_window {
             None => {
-                for (idx, block) in self.single_blocks.iter().enumerate() {
-                    hidden = block.forward(
+                let cancel = mlx_gen::CancelFlag::default();
+                let run_single = |block: &SingleBlock,
+                                  hidden: Array,
+                                  _kv: Option<mlx_gen::block_stack::ExtraKvPayload<()>>,
+                                  ctx: &mlx_gen::block_stack::BlockHookContext<'_>|
+                 -> Result<Array> {
+                    let idx = ctx.local_index;
+                    block.forward(
                         &hidden,
                         &ms[0],
                         &cos,
                         &sin,
                         cache.map(|c| (c, idx)),
                         attention_plan,
-                        perturbs_single(idx, txt_seq),
+                        ctx.perturbation
+                            .is_active()
+                            .then_some((txt_seq, target_seq)),
+                    )
+                };
+                if mem.eval_cadence.is_none() {
+                    let (out, _) = stack.run_resident(
+                        1,
+                        &self.single_blocks,
+                        &stack_config,
+                        &cancel,
+                        hidden,
+                        &mut NoopBlockHooks,
+                        run_single,
                     )?;
-                    if mem.evaluates_after_block(idx) {
-                        mlx_gen::exec_policy::materialize(&hidden)?;
-                    }
+                    out
+                } else {
+                    let mut post_hook = MlxPostBlockHook::new(|hidden: Array, ctx| {
+                        if mem.evaluates_after_block(ctx.local_index) {
+                            mlx_gen::exec_policy::materialize(&hidden)?;
+                        }
+                        Ok(hidden)
+                    });
+                    let (out, _) = stack.run_resident(
+                        1,
+                        &self.single_blocks,
+                        &stack_config,
+                        &cancel,
+                        hidden,
+                        &mut post_hook,
+                        run_single,
+                    )?;
+                    out
                 }
             }
             Some((size, cancel)) => {
                 let source = self.block_stream.as_ref().ok_or_else(|| {
                     Error::Unsupported("flux2: no snapshot-backed block stream".to_owned())
                 })?;
-                let plan = mlx_gen::block_residency::BlockPlan::new(source.single_blocks(), size)?;
-                hidden = mlx_gen::block_residency::run_windowed(
-                    &plan,
+                let streamed_cfg = stack_config
+                    .with_window(Some(size))
+                    .with_cancel_per_block(false);
+                let (out, _) = stack.run_streamed(
+                    1,
+                    &streamed_cfg,
                     cancel,
                     hidden,
+                    &mut NoopBlockHooks,
                     || source.open(),
-                    |mut hidden, view, range| {
-                        for idx in range {
-                            let block = source.materialize_single(view, idx)?;
-                            hidden = block.forward(
-                                &hidden,
-                                &ms[0],
-                                &cos,
-                                &sin,
-                                cache.map(|c| (c, idx)),
-                                attention_plan,
-                                perturbs_single(idx, txt_seq),
-                            )?;
-                        }
-                        Ok(hidden)
-                    },
+                    |view, idx| source.materialize_single(view, idx),
                     |hidden| {
                         mlx_gen::exec_policy::materialize(hidden)?;
                         source.verify_materialized_window()
                     },
+                    |block, hidden, _kv, ctx| {
+                        let idx = ctx.local_index;
+                        block.forward(
+                            &hidden,
+                            &ms[0],
+                            &cos,
+                            &sin,
+                            cache.map(|c| (c, idx)),
+                            attention_plan,
+                            ctx.perturbation
+                                .is_active()
+                                .then_some((txt_seq, target_seq)),
+                        )
+                    },
                 )?;
+                out
             }
-        }
+        };
 
         // Keep only the image tokens.
         let total_seq = hidden.shape()[1];
@@ -2831,5 +2938,19 @@ mod tests {
         assert!(mlx_rs::ops::array_eq(&cached_parts[1], &want_target, false)
             .unwrap()
             .item::<bool>());
+    }
+
+    #[test]
+    fn block_stack_layout_declares_flux2_mmdit_groups() {
+        let layout = Flux2Transformer::block_stack_layout_for(8, 48, true);
+        layout.validate().expect("valid FLUX.2 MMDiT layout");
+        assert_eq!(layout.architecture_id, "flux2");
+        assert_eq!(layout.total_blocks(), 56);
+        assert_eq!(layout.groups[0].group_id, "double_blocks");
+        assert_eq!(layout.groups[0].count, 8);
+        assert_eq!(layout.groups[1].group_id, "single_blocks");
+        assert_eq!(layout.groups[1].count, 48);
+        assert!(layout.is_streamable());
+        assert_eq!(layout.locate(8).unwrap().group_id, "single_blocks");
     }
 }

@@ -27,6 +27,10 @@ use super::transformer_block::{ZImageBlockConfig, ZImageTransformerBlock};
 use mlx_gen::adapters::Adapter;
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
 use mlx_gen::attention::AttentionPlan;
+use mlx_gen::block_stack::{
+    BlockGroupKind, BlockGroupLayout, BlockStackConfig, BlockStackLayout, MlxBlockStack,
+    NoopBlockHooks,
+};
 #[cfg(feature = "training")]
 use mlx_gen::train::lora::LoraParams;
 use mlx_gen::weights::Weights;
@@ -81,6 +85,44 @@ impl ZImageTransformerConfig {
     }
     pub(crate) fn embed_key(&self) -> String {
         format!("{}-{}", self.patch_size, self.f_patch_size)
+    }
+
+    /// Declarative [`BlockStackLayout`] describing Z-Image's refiner and unified main stacks
+    /// (`SW-7007` / `COMP-3`).
+    pub fn block_stack_layout(&self, streamable: bool) -> BlockStackLayout {
+        let mut groups = Vec::with_capacity(3);
+        if self.n_refiner_layers > 0 {
+            groups.push(
+                BlockGroupLayout::new(
+                    "noise_refiner",
+                    "noise_refiner.",
+                    BlockGroupKind::Refiner,
+                    self.n_refiner_layers,
+                )
+                .with_checkpoint(true),
+            );
+            groups.push(
+                BlockGroupLayout::new(
+                    "context_refiner",
+                    "context_refiner.",
+                    BlockGroupKind::Refiner,
+                    self.n_refiner_layers,
+                )
+                .with_checkpoint(true),
+            );
+        }
+        groups.push(
+            BlockGroupLayout::new(
+                "layers",
+                "layers.",
+                BlockGroupKind::SingleStream,
+                self.n_layers,
+            )
+            .with_streamable(streamable)
+            .with_checkpoint(true)
+            .with_perturbation(true),
+        );
+        BlockStackLayout::new("z_image", groups)
     }
 }
 
@@ -212,6 +254,11 @@ impl ZImageTransformer {
     /// Whether rung 4 can execute on this transformer (a re-openable weights source was recorded).
     pub(crate) fn can_stream_blocks(&self) -> bool {
         self.block_stream.is_some()
+    }
+
+    /// Declarative [`BlockStackLayout`] for this Z-Image transformer (`SW-7007` / `COMP-3`).
+    pub fn block_stack_layout(&self) -> BlockStackLayout {
+        self.cfg.block_stack_layout(self.can_stream_blocks())
     }
 
     /// Turn a request's window size into the plan the windowed forward runs under, or `None` for the
@@ -607,14 +654,32 @@ impl ZImageTransformer {
         });
         let unified = match window {
             None => {
-                let mut unified = unified;
-                for (i, layer) in self.layers.iter().enumerate() {
-                    let pag_x_len = pag.and_then(|ctx| ctx.layer_x_len(i, x_len));
-                    unified = layer.forward_quantum_guided(
-                        &unified, freqs, &t_emb, plan, pag_x_len, layout, 0, Ok,
+                if self.layers.is_empty() {
+                    unified
+                } else {
+                    let stack = MlxBlockStack::new(self.block_stack_layout())?;
+                    let main_group = stack
+                        .layout()
+                        .group_index("layers")
+                        .expect("z_image layout declares layers group");
+                    let config = BlockStackConfig::resident_default();
+                    let cancel = mlx_gen::CancelFlag::default();
+                    let (out, _) = stack.run_resident(
+                        main_group,
+                        &self.layers,
+                        &config,
+                        &cancel,
+                        unified,
+                        &mut NoopBlockHooks,
+                        |layer, state, _kv, ctx| {
+                            let pag_x_len = pag.and_then(|p| p.layer_x_len(ctx.local_index, x_len));
+                            layer.forward_quantum_guided(
+                                &state, freqs, &t_emb, plan, pag_x_len, layout, 0, Ok,
+                            )
+                        },
                     )?;
+                    out
                 }
-                unified
             }
             Some(window) => self.run_windowed_layers_guided(
                 unified,
@@ -915,37 +980,37 @@ impl ZImageTransformer {
                 self.layers.len()
             )));
         }
-        mlx_gen::block_residency::run_windowed(
-            &window.plan,
+        let stack = MlxBlockStack::new(self.block_stack_layout())?;
+        let main_group = stack
+            .layout()
+            .group_index("layers")
+            .expect("z_image layout declares layers group");
+        let config = BlockStackConfig::windowed(window.plan.window()).with_cancel_per_block(false);
+        let (out, _) = stack.run_streamed_state(
+            main_group,
+            &config,
             window.cancel,
             unified,
+            &mut NoopBlockHooks,
             || stream.open(),
-            |state, view, range| {
-                let mut cur = state;
-                for i in range {
-                    // Materializing builds lazy weight handles only: the block's stored bytes (and
-                    // any replayed packing) are read INSIDE its quantum, which is priced with them.
-                    let (block, read_bytes) = stream.materialize_counted(view, i)?;
-                    let extra = read_bytes.saturating_add(after_bytes(i, &cur));
-                    let pag_x_len = pag.and_then(|ctx| ctx.layer_x_len(i, x_len));
-                    cur = block.forward_quantum_guided(
-                        &cur,
-                        unified_freqs,
-                        t_emb,
-                        plan,
-                        pag_x_len,
-                        nag,
-                        extra,
-                        |out| after_block(&out, i),
-                    )?;
-                }
-                Ok(cur)
+            |view, i| stream.materialize_counted(view, i),
+            |(block, read_bytes), cur, _kv, ctx| {
+                let i = ctx.local_index;
+                let extra = read_bytes.saturating_add(after_bytes(i, &cur));
+                let pag_x_len = pag.and_then(|p| p.layer_x_len(i, x_len));
+                block.forward_quantum_guided(
+                    &cur,
+                    unified_freqs,
+                    t_emb,
+                    plan,
+                    pag_x_len,
+                    nag,
+                    extra,
+                    |out| after_block(&out, i),
+                )
             },
-            |state: &Array| {
-                use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
-                mlx_gen::exec_policy::MlxExecPolicy::new().materialize(state)
-            },
-        )
+        )?;
+        Ok(out)
     }
 
     /// Training forward with **per-main-block gradient checkpointing** (sc-4874). Identical compute
@@ -1534,5 +1599,20 @@ mod patch_meta_tests {
         assert_eq!(&pos[12..15], &[0, 0, 0]); // first padding row -> zeroed pos id
         assert_eq!(keep[3], 1.0);
         assert_eq!(keep[4], 0.0);
+    }
+
+    #[test]
+    fn block_stack_layout_declares_z_image_refiner_and_main_groups() {
+        let layout = super::ZImageTransformerConfig::turbo().block_stack_layout(true);
+        layout.validate().expect("valid Z-Image layout");
+        assert_eq!(layout.architecture_id, "z_image");
+        assert_eq!(layout.groups.len(), 3);
+        assert_eq!(layout.groups[0].group_id, "noise_refiner");
+        assert!(!layout.groups[0].streamable);
+        assert_eq!(layout.groups[1].group_id, "context_refiner");
+        assert!(!layout.groups[1].streamable);
+        assert_eq!(layout.groups[2].group_id, "layers");
+        assert!(layout.groups[2].streamable);
+        assert!(layout.groups[2].supports_perturbation);
     }
 }

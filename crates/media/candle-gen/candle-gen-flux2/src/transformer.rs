@@ -11,6 +11,10 @@
 //! a stream); the RoPE is interleaved (see [`crate::pos_embed`]); the timestep fed in is the **scaled
 //! sigma `σ·1000`** and the velocity is applied with a negative `dt` (no negation, in the pipeline).
 
+use candle_gen::block_stack::{
+    BlockPerturbationPolicy, BlockStackConfig, BlockStackLayout, BranchKind, BranchSet,
+    CandleBlockStack, CandlePostBlockHook, NoopBlockHooks,
+};
 use candle_gen::candle_core::{DType, Device, Result, Tensor, D};
 use candle_gen::candle_nn::{ops::softmax_last_dim, rms_norm, Module, RmsNorm, VarBuilder};
 use candle_gen::gen_core::attention_budget::{AttentionBudget, AttentionPlan};
@@ -932,6 +936,34 @@ impl Flux2Transformer {
         Ok(())
     }
 
+    /// Declarative MMDiT [`BlockStackLayout`] for FLUX.2 given block counts and streamability.
+    pub fn block_stack_layout_for(
+        double_blocks: usize,
+        single_blocks: usize,
+        streamable: bool,
+    ) -> BlockStackLayout {
+        BlockStackLayout::mmdit(
+            "flux2",
+            "transformer_blocks.",
+            double_blocks,
+            "single_transformer_blocks.",
+            single_blocks,
+            streamable,
+        )
+    }
+
+    /// Declarative MMDiT [`BlockStackLayout`] describing FLUX.2's double and single block stacks
+    /// (`SW-7007` / `COMP-3`).
+    pub fn block_stack_layout(&self) -> BlockStackLayout {
+        let (double_count, single_count, streamable) = match &self.blocks {
+            Flux2Blocks::Resident { double, single } => (double.len(), single.len(), false),
+            Flux2Blocks::Streamed { config, .. } => {
+                (config.num_double_layers, config.num_single_layers, true)
+            }
+        };
+        Self::block_stack_layout_for(double_count, single_count, streamable)
+    }
+
     /// Predict velocity. `hidden_states` `[B, seq_img, 128]`, `encoder_hidden_states`
     /// `[B, seq_txt, joint]`, `img_ids`/`txt_ids` the 4-axis position ids, `timestep` = `σ·1000`.
     /// `guidance` is the raw embedded-guidance scale for the guidance-distilled **dev** path (e.g.
@@ -1148,10 +1180,10 @@ impl Flux2Transformer {
             );
         }
         let temb = self.time_embed.forward(timestep, guidance, &self.device)?;
-        let mut img = self
+        let img = self
             .x_embedder
             .forward(&hidden_states.to_dtype(DType::F32)?)?;
-        let mut txt = self
+        let txt = self
             .context_embedder
             .forward(&encoder_hidden_states.to_dtype(DType::F32)?)?;
 
@@ -1183,23 +1215,22 @@ impl Flux2Transformer {
                 "flux2 streamed blocks are not yet driven".to_owned(),
             ));
         };
-        let num_double = double.len();
-        let perturbs_double = |idx: usize| -> Option<usize> {
-            pag.and_then(|(layers, target_seq)| {
-                layers.binary_search(&(idx as u32)).ok().map(|_| target_seq)
-            })
-        };
-        let perturbs_single = |idx: usize, txt_seq: usize| -> Option<(usize, usize)> {
-            pag.and_then(|(layers, target_seq)| {
-                layers
-                    .binary_search(&((num_double + idx) as u32))
-                    .ok()
-                    .map(|_| (txt_seq, target_seq))
-            })
-        };
-        for (idx, block) in double.iter().enumerate() {
-            candle_gen::check_cancel(cancel)?;
-            let (t, i) = block.forward(
+        let stack = CandleBlockStack::new(self.block_stack_layout())?;
+        let target_seq = pag.map_or(0, |(_, ts)| ts);
+        let mut stack_config = BlockStackConfig::resident_default().with_cancel_per_block(true);
+        if let Some((layers, _)) = pag {
+            if !layers.is_empty() {
+                stack_config = stack_config.with_branch(BranchKind::Pag).with_perturbation(
+                    BlockPerturbationPolicy::pag_layers(layers, target_seq, BranchSet::PAG),
+                );
+            }
+        }
+        let run_double = |block: &DoubleBlock,
+                          (txt, img): (Tensor, Tensor),
+                          _kv: Option<candle_gen::block_stack::ExtraKvPayload<()>>,
+                          ctx: &candle_gen::block_stack::BlockHookContext<'_>|
+         -> GenResult<(Tensor, Tensor)> {
+            block.forward(
                 &img,
                 &txt,
                 &img_mod,
@@ -1207,33 +1238,68 @@ impl Flux2Transformer {
                 &cos,
                 &sin,
                 attention_plan,
-                perturbs_double(idx),
+                ctx.perturbation.is_active().then_some(target_seq),
+            )
+        };
+        let (txt, img) = if hints.is_none() {
+            let (out, _) = stack.run_resident(
+                0,
+                double,
+                &stack_config,
+                cancel,
+                (txt, img),
+                &mut NoopBlockHooks,
+                run_double,
             )?;
-            txt = t;
-            img = i;
-            // Add the control hint into the base image stream (`img + hints[n]·scale`) at the mapped
-            // base double blocks. `scale = 0` → `+0` → byte-identical to the base forward.
-            if let (Some(hints), Some((branch, _, scale))) = (&hints, &control) {
-                if let Some(n) = branch.hint_index(idx) {
-                    img = (&img + (&hints[n] * (*scale as f64))?)?;
-                }
-            }
-        }
+            out
+        } else {
+            let mut post_hook = CandlePostBlockHook::new(
+                |(txt, mut img): (Tensor, Tensor), ctx| -> GenResult<(Tensor, Tensor)> {
+                    // Add the control hint into the base image stream (`img + hints[n]·scale`) at
+                    // the mapped base double blocks. `scale = 0` → `+0` → byte-identical to base.
+                    if let (Some(hints), Some((branch, _, scale))) = (&hints, &control) {
+                        if let Some(n) = branch.hint_index(ctx.local_index) {
+                            img = (&img + (&hints[n] * (*scale as f64))?)?;
+                        }
+                    }
+                    Ok((txt, img))
+                },
+            );
+            let (out, _) = stack.run_resident(
+                0,
+                double,
+                &stack_config,
+                cancel,
+                (txt, img),
+                &mut post_hook,
+                run_double,
+            )?;
+            out
+        };
 
         let txt_seq = txt.dim(1)?;
-        let mut hidden = Tensor::cat(&[&txt, &img], 1)?;
+        let hidden = Tensor::cat(&[&txt, &img], 1)?;
         let single_mod = self.mod_single.forward(&temb)?;
-        for (idx, block) in single.iter().enumerate() {
-            candle_gen::check_cancel(cancel)?;
-            hidden = block.forward(
-                &hidden,
-                &single_mod[0],
-                &cos,
-                &sin,
-                attention_plan,
-                perturbs_single(idx, txt_seq),
-            )?;
-        }
+        let (hidden, _) = stack.run_resident(
+            1,
+            single,
+            &stack_config,
+            cancel,
+            hidden,
+            &mut NoopBlockHooks,
+            |block, hidden, _kv, ctx| {
+                block.forward(
+                    &hidden,
+                    &single_mod[0],
+                    &cos,
+                    &sin,
+                    attention_plan,
+                    ctx.perturbation
+                        .is_active()
+                        .then_some((txt_seq, target_seq)),
+                )
+            },
+        )?;
 
         let img_seq = hidden.dim(1)? - txt_seq;
         let img_out = hidden.narrow(1, txt_seq, img_seq)?;
@@ -1289,104 +1355,94 @@ impl Flux2Transformer {
             None => None,
         };
 
-        let num_double = config.num_double_layers;
-        let perturbs_double = |idx: usize| -> Option<usize> {
-            pag.and_then(|(layers, target_seq)| {
-                layers.binary_search(&(idx as u32)).ok().map(|_| target_seq)
-            })
-        };
-        let perturbs_single = |idx: usize, txt_seq: usize| -> Option<(usize, usize)> {
-            pag.and_then(|(layers, target_seq)| {
-                layers
-                    .binary_search(&((num_double + idx) as u32))
-                    .ok()
-                    .map(|_| (txt_seq, target_seq))
-            })
-        };
+        let stack = CandleBlockStack::new(self.block_stack_layout())?;
+        let target_seq = pag.map_or(0, |(_, ts)| ts);
+        let mut stack_config =
+            BlockStackConfig::windowed(transformer_window.max(1)).with_cancel_per_block(true);
+        if let Some((layers, _)) = pag {
+            if !layers.is_empty() {
+                stack_config = stack_config.with_branch(BranchKind::Pag).with_perturbation(
+                    BlockPerturbationPolicy::pag_layers(layers, target_seq, BranchSet::PAG),
+                );
+            }
+        }
 
-        let double_plan = candle_gen::block_window::BlockPlan::new(
-            config.num_double_layers,
-            transformer_window.max(1),
-        )?;
-        let (txt, img) = candle_gen::block_window::run_windowed(
-            target_device,
-            &double_plan,
-            cancel,
-            (txt, img),
-            || Ok(weights.clone()),
-            |(mut txt, mut img), view, range| {
-                let blocks = range
-                    .map(|idx| {
-                        let mut block = DoubleBlock::new(
-                            config,
-                            DitWeights::Vb(view.pp("transformer_blocks").pp(idx)),
-                        )?;
-                        if let Some(quant) = quant {
-                            block.quantize_onto(*quant, target_device)?;
-                        }
-                        Ok::<_, candle_gen::CandleError>((idx, block))
-                    })
-                    .collect::<GenResult<Vec<_>>>()?;
-                for (idx, block) in &blocks {
-                    candle_gen::check_cancel(cancel)?;
-                    (txt, img) = block.forward(
-                        &img,
-                        &txt,
-                        &img_mod,
-                        &txt_mod,
-                        &cos,
-                        &sin,
-                        attention_plan,
-                        perturbs_double(*idx),
-                    )?;
-                    if let (Some(hints), Some((branch, _, scale))) = (&hints, &control) {
-                        if let Some(n) = branch.hint_index(*idx) {
-                            img = (&img + (&hints[n] * (*scale as f64))?)?;
-                        }
+        let mut double_post_hook = CandlePostBlockHook::new(
+            |(txt, mut img): (Tensor, Tensor), ctx| -> GenResult<(Tensor, Tensor)> {
+                if let (Some(hints), Some((branch, _, scale))) = (&hints, &control) {
+                    if let Some(n) = branch.hint_index(ctx.local_index) {
+                        img = (&img + (&hints[n] * (*scale as f64))?)?;
                     }
                 }
                 Ok((txt, img))
+            },
+        );
+        let ((txt, img), _) = candle_gen::block_stack::run_streamed(
+            &stack,
+            target_device,
+            0,
+            &stack_config,
+            cancel,
+            (txt, img),
+            &mut double_post_hook,
+            || Ok(weights.clone()),
+            |view, idx| {
+                let mut block = DoubleBlock::new(
+                    config,
+                    DitWeights::Vb(view.pp("transformer_blocks").pp(idx)),
+                )?;
+                if let Some(quant) = quant {
+                    block.quantize_onto(*quant, target_device)?;
+                }
+                Ok(block)
+            },
+            |block, (txt, img), _kv, ctx| {
+                block.forward(
+                    &img,
+                    &txt,
+                    &img_mod,
+                    &txt_mod,
+                    &cos,
+                    &sin,
+                    attention_plan,
+                    ctx.perturbation.is_active().then_some(target_seq),
+                )
             },
         )?;
 
         let txt_seq = txt.dim(1)?;
         let hidden = Tensor::cat(&[&txt, &img], 1)?;
         let single_mod = self.mod_single.forward(&temb)?;
-        let single_plan = candle_gen::block_window::BlockPlan::new(
-            config.num_single_layers,
-            transformer_window.max(1),
-        )?;
-        let hidden = candle_gen::block_window::run_windowed(
+        let (hidden, _) = candle_gen::block_stack::run_streamed(
+            &stack,
             target_device,
-            &single_plan,
+            1,
+            &stack_config,
             cancel,
             hidden,
+            &mut NoopBlockHooks,
             || Ok(weights.clone()),
-            |mut hidden, view, range| {
-                let blocks = range
-                    .map(|idx| {
-                        let mut block = SingleBlock::new(
-                            config,
-                            DitWeights::Vb(view.pp("single_transformer_blocks").pp(idx)),
-                        )?;
-                        if let Some(quant) = quant {
-                            block.quantize_onto(*quant, target_device)?;
-                        }
-                        Ok::<_, candle_gen::CandleError>((idx, block))
-                    })
-                    .collect::<GenResult<Vec<_>>>()?;
-                for (idx, block) in &blocks {
-                    candle_gen::check_cancel(cancel)?;
-                    hidden = block.forward(
-                        &hidden,
-                        &single_mod[0],
-                        &cos,
-                        &sin,
-                        attention_plan,
-                        perturbs_single(*idx, txt_seq),
-                    )?;
+            |view, idx| {
+                let mut block = SingleBlock::new(
+                    config,
+                    DitWeights::Vb(view.pp("single_transformer_blocks").pp(idx)),
+                )?;
+                if let Some(quant) = quant {
+                    block.quantize_onto(*quant, target_device)?;
                 }
-                Ok(hidden)
+                Ok(block)
+            },
+            |block, hidden, _kv, ctx| {
+                block.forward(
+                    &hidden,
+                    &single_mod[0],
+                    &cos,
+                    &sin,
+                    attention_plan,
+                    ctx.perturbation
+                        .is_active()
+                        .then_some((txt_seq, target_seq)),
+                )
             },
         )?;
         let img_seq = hidden.dim(1)? - txt_seq;
@@ -1889,5 +1945,16 @@ mod sw6129_adaln_route_tests {
             f.len()
         );
         assert_eq!(mismatches, 0);
+    }
+
+    #[test]
+    fn block_stack_layout_declares_flux2_mmdit_groups() {
+        let layout = super::Flux2Transformer::block_stack_layout_for(8, 48, true);
+        layout.validate().expect("valid FLUX.2 MMDiT layout");
+        assert_eq!(layout.architecture_id, "flux2");
+        assert_eq!(layout.total_blocks(), 56);
+        assert_eq!(layout.groups[0].group_id, "double_blocks");
+        assert_eq!(layout.groups[1].group_id, "single_blocks");
+        assert!(layout.is_streamable());
     }
 }

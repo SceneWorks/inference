@@ -14,8 +14,10 @@ use mlx_rs::Array;
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
 use mlx_gen::array::host_i32;
 use mlx_gen::attention::AttentionPlan;
-use mlx_gen::exec_policy::MlxExecPolicy;
-use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+use mlx_gen::block_stack::{
+    BlockGroupKind, BlockGroupLayout, BlockPerturbationPolicy, BlockStackConfig, BlockStackLayout,
+    BranchKind, BranchSet, MlxBlockStack, MlxPostBlockHook, NoopBlockHooks,
+};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 
@@ -191,6 +193,27 @@ impl QwenTransformer {
 
     pub(crate) fn num_blocks(&self) -> usize {
         self.blocks.len()
+    }
+
+    /// Declarative [`BlockStackLayout`] for Qwen-Image given block count and streamability.
+    pub fn block_stack_layout_for(num_blocks: usize, streamable: bool) -> BlockStackLayout {
+        BlockStackLayout::single_group(
+            "qwen_image",
+            BlockGroupLayout::new(
+                "transformer_blocks",
+                "transformer_blocks.",
+                BlockGroupKind::DoubleStream,
+                num_blocks,
+            )
+            .with_streamable(streamable)
+            .with_perturbation(true),
+        )
+    }
+
+    /// Declarative [`BlockStackLayout`] describing Qwen-Image's dual-stream MMDiT stack
+    /// (`SW-7007` / `COMP-3`).
+    pub fn block_stack_layout(&self) -> BlockStackLayout {
+        Self::block_stack_layout_for(self.blocks.len(), self.block_stream.is_some())
     }
 
     /// Quantize every transformer Linear to Q4/Q8 in place (group_size 64), the mlx-rs equivalent
@@ -395,12 +418,14 @@ impl QwenTransformer {
             }
         }
         let target_tokens = latent_h * latent_w;
-        let perturb_for_block = |i: usize| -> Option<usize> {
-            pag_perturb
-                .and_then(|mask| mask.get(i).copied())
-                .filter(|&perturb| perturb)
-                .map(|_| target_tokens)
-        };
+        let pag_layers_vec: Vec<u32> = pag_perturb
+            .map(|mask| {
+                mask.iter()
+                    .enumerate()
+                    .filter_map(|(i, &p)| p.then_some(i as u32))
+                    .collect()
+            })
+            .unwrap_or_default();
         let b = hidden_states.shape()[0];
         let img_seq = hidden_states.shape()[1];
         let txt_seq = encoder_hidden_states.shape()[1];
@@ -472,73 +497,103 @@ impl QwenTransformer {
                 _ => Ok(h),
             }
         };
-        let (_, hidden) = match window {
-            None => {
-                let mut encoder = encoder;
-                let mut hidden = hidden;
-                for (i, block) in self.blocks.iter().enumerate() {
-                    let (e, h) = block.forward_budgeted_pag(
-                        &hidden,
-                        &encoder,
-                        &text_emb,
-                        &img_cos,
-                        &img_sin,
-                        &txt_cos,
-                        &txt_sin,
-                        mask.as_ref(),
-                        modulate_index.as_ref(),
-                        attention,
-                        perturb_for_block(i),
+        let mut stack_config = BlockStackConfig::resident_default();
+        if !pag_layers_vec.is_empty() {
+            stack_config = stack_config.with_branch(BranchKind::Pag).with_perturbation(
+                BlockPerturbationPolicy::pag_layers(&pag_layers_vec, target_tokens, BranchSet::PAG),
+            );
+        }
+        let (_, hidden) = if self.blocks.is_empty() {
+            (encoder, hidden)
+        } else {
+            let stack = MlxBlockStack::new(self.block_stack_layout())?;
+            let run_block = |block: &QwenTransformerBlock,
+                             (encoder, hidden): (Array, Array),
+                             _kv: Option<mlx_gen::block_stack::ExtraKvPayload<()>>,
+                             ctx: &mlx_gen::block_stack::BlockHookContext<'_>|
+             -> Result<(Array, Array)> {
+                block.forward_budgeted_pag(
+                    &hidden,
+                    &encoder,
+                    &text_emb,
+                    &img_cos,
+                    &img_sin,
+                    &txt_cos,
+                    &txt_sin,
+                    mask.as_ref(),
+                    modulate_index.as_ref(),
+                    attention,
+                    ctx.perturbation.is_active().then_some(target_tokens),
+                )
+            };
+            match window {
+                None => {
+                    let cancel = mlx_gen::CancelFlag::default();
+                    let (out, _) = if scaled_hints.is_none() {
+                        stack.run_resident(
+                            0,
+                            &self.blocks,
+                            &stack_config,
+                            &cancel,
+                            (encoder, hidden),
+                            &mut NoopBlockHooks,
+                            run_block,
+                        )?
+                    } else {
+                        let mut post_hook =
+                            MlxPostBlockHook::new(|(encoder, hidden): (Array, Array), ctx| {
+                                let hidden = apply_hint(hidden, ctx.local_index)?;
+                                Ok((encoder, hidden))
+                            });
+                        stack.run_resident(
+                            0,
+                            &self.blocks,
+                            &stack_config,
+                            &cancel,
+                            (encoder, hidden),
+                            &mut post_hook,
+                            run_block,
+                        )?
+                    };
+                    out
+                }
+                Some(window) => {
+                    let stream = self.block_stream.as_ref().ok_or_else(|| {
+                        Error::Unsupported(
+                            "qwen-image: window requested without a re-openable block stream"
+                                .into(),
+                        )
+                    })?;
+                    if window.plan.n_blocks() != self.blocks.len()
+                        || stream.n_blocks() != self.blocks.len()
+                    {
+                        return Err(Error::Msg(format!(
+                            "qwen-image: block plan covers {}, stream {}, resident stack {}",
+                            window.plan.n_blocks(),
+                            stream.n_blocks(),
+                            self.blocks.len()
+                        )));
+                    }
+                    let streamed_cfg = stack_config
+                        .with_window(Some(window.plan.window()))
+                        .with_cancel_per_block(false);
+                    let mut post_hook =
+                        MlxPostBlockHook::new(|(encoder, hidden): (Array, Array), ctx| {
+                            let hidden = apply_hint(hidden, ctx.local_index)?;
+                            Ok((encoder, hidden))
+                        });
+                    let (out, _) = stack.run_streamed_state(
+                        0,
+                        &streamed_cfg,
+                        window.cancel,
+                        (encoder, hidden),
+                        &mut post_hook,
+                        || stream.open(),
+                        |view, i| stream.materialize(view, i),
+                        run_block,
                     )?;
-                    encoder = e;
-                    hidden = apply_hint(h, i)?;
+                    out
                 }
-                (encoder, hidden)
-            }
-            Some(window) => {
-                let stream = self.block_stream.as_ref().ok_or_else(|| {
-                    Error::Unsupported(
-                        "qwen-image: window requested without a re-openable block stream".into(),
-                    )
-                })?;
-                if window.plan.n_blocks() != self.blocks.len()
-                    || stream.n_blocks() != self.blocks.len()
-                {
-                    return Err(Error::Msg(format!(
-                        "qwen-image: block plan covers {}, stream {}, resident stack {}",
-                        window.plan.n_blocks(),
-                        stream.n_blocks(),
-                        self.blocks.len()
-                    )));
-                }
-                mlx_gen::block_residency::run_windowed(
-                    &window.plan,
-                    window.cancel,
-                    (encoder, hidden),
-                    || stream.open(),
-                    |(mut encoder, mut hidden), view, range| {
-                        for i in range {
-                            let block = stream.materialize(view, i)?;
-                            let (e, h) = block.forward_budgeted_pag(
-                                &hidden,
-                                &encoder,
-                                &text_emb,
-                                &img_cos,
-                                &img_sin,
-                                &txt_cos,
-                                &txt_sin,
-                                mask.as_ref(),
-                                modulate_index.as_ref(),
-                                attention,
-                                perturb_for_block(i),
-                            )?;
-                            encoder = e;
-                            hidden = apply_hint(h, i)?;
-                        }
-                        Ok((encoder, hidden))
-                    },
-                    |(encoder, hidden)| MlxExecPolicy::new().materialize_all([encoder, hidden]),
-                )?
             }
         };
 
@@ -637,5 +692,16 @@ mod tests {
     fn build_joint_mask_none_is_none() {
         // The shipped-path case: no text mask at all → None.
         assert!(build_joint_mask(None, 1, 2).unwrap().is_none());
+    }
+
+    #[test]
+    fn block_stack_layout_declares_qwen_double_stream_group() {
+        let layout = QwenTransformer::block_stack_layout_for(60, true);
+        layout.validate().expect("valid Qwen-Image layout");
+        assert_eq!(layout.architecture_id, "qwen_image");
+        assert_eq!(layout.total_blocks(), 60);
+        assert_eq!(layout.groups[0].kind, BlockGroupKind::DoubleStream);
+        assert!(layout.is_streamable());
+        assert!(layout.groups[0].supports_perturbation);
     }
 }

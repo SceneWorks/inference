@@ -2213,6 +2213,38 @@ impl AvPerturbation {
             run_cross_modal: !self.isolate_modalities,
         }
     }
+
+    fn to_block_stack_policy(
+        &self,
+    ) -> (
+        candle_gen::block_stack::BranchKind,
+        candle_gen::block_stack::BlockPerturbationPolicy,
+    ) {
+        use candle_gen::block_stack::{BlockPerturbationPolicy, BranchKind, BranchSet};
+        match (self.skip_self_blocks.is_empty(), self.isolate_modalities) {
+            (true, false) => (BranchKind::Cond, BlockPerturbationPolicy::Disabled),
+            (false, false) => (
+                BranchKind::Stg,
+                BlockPerturbationPolicy::StgSkipSelf {
+                    layers: self.skip_self_blocks.clone(),
+                    branches: BranchSet::STG,
+                },
+            ),
+            (true, true) => (
+                BranchKind::ModalityIsolated,
+                BlockPerturbationPolicy::ModalityIsolated {
+                    branches: BranchSet::MODALITY_ISOLATED,
+                },
+            ),
+            (false, true) => (
+                BranchKind::Stg,
+                BlockPerturbationPolicy::StgAndModalityIsolated {
+                    layers: self.skip_self_blocks.clone(),
+                    branches: BranchSet::STG,
+                },
+            ),
+        }
+    }
 }
 
 /// The two attention families the dev path is allowed to bypass.  Text cross-attention and
@@ -3083,6 +3115,36 @@ impl AvDiT {
         self.blocks.n_blocks()
     }
 
+    /// Declarative [`candle_gen::block_stack::BlockStackLayout`] for LTX given depth, window, and
+    /// streamability.
+    pub fn block_stack_layout_for(
+        num_blocks: usize,
+        window: usize,
+        streamable: bool,
+    ) -> candle_gen::block_stack::BlockStackLayout {
+        use candle_gen::block_stack::{BlockGroupKind, BlockGroupLayout, BlockStackLayout};
+        BlockStackLayout::single_group(
+            "ltx_av",
+            BlockGroupLayout::new(
+                "transformer_blocks",
+                "transformer_blocks.",
+                BlockGroupKind::CrossAttention,
+                num_blocks,
+            )
+            .with_streamable(streamable)
+            .with_default_window_size(Some(window))
+            .with_checkpoint(true)
+            .with_perturbation(true),
+        )
+    }
+
+    /// Declarative [`candle_gen::block_stack::BlockStackLayout`] describing LTX's Audio-Video DiT
+    /// block stack (`SW-7007` / `COMP-3`).
+    pub fn block_stack_layout(&self) -> candle_gen::block_stack::BlockStackLayout {
+        let window = candle_gen::lock_recover(&self.block_plan).window();
+        Self::block_stack_layout_for(self.blocks.n_blocks(), window, self.is_block_streamed())
+    }
+
     /// Select rung 4's window size for the requests that follow.
     ///
     /// Rejected on a resident stack rather than ignored: silently accepting a window on a stack that
@@ -3591,53 +3653,66 @@ impl AvDiT {
             cross_gate_ts: a_ts.cross_gate_ts.as_ref(),
         };
 
+        let stack = candle_gen::block_stack::CandleBlockStack::new(self.block_stack_layout())
+            .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?;
+        let (branch, policy) = perturbation.to_block_stack_policy();
         let (vx, ax) = match &self.blocks {
             AvBlocks::Resident(blocks) => {
-                let (mut vx, mut ax) = (vx, ax);
-                for (index, block) in blocks.iter().enumerate() {
-                    let (nv, na) = block.forward_controlled(
-                        &vx,
-                        &ax,
-                        &va,
-                        &aa,
-                        perturbation.attention_plan(index),
-                    )?;
-                    vx = nv;
-                    ax = na;
-                }
-                (vx, ax)
-            }
-            AvBlocks::Streamed(stream) => {
-                // Rung 4. The schedule is the SHARED driver — window arithmetic, loop order,
-                // release discipline, the teardown synchronize and the cancellation contract all
-                // live in `gen_core::block_window` via Candle's binding. Only the "rebuild AvBlock
-                // n" step is this family's, and it lives in `crate::block_stream`.
-                let plan = *candle_gen::lock_recover(&self.block_plan);
-                candle_gen::block_window::run_windowed(
-                    &self.device,
-                    &plan,
-                    &self.cancel,
-                    (vx, ax),
-                    || stream.open(),
-                    |(mut vx, mut ax), view: &mut VarBuilder<'static>, range| {
-                        for index in range {
-                            let block = stream.materialize(view, index)?;
-                            let (nv, na) = block.forward_controlled(
+                let cfg = candle_gen::block_stack::BlockStackConfig::resident_default()
+                    .with_branch(branch)
+                    .with_perturbation(policy);
+                let (out, _) = stack
+                    .run_resident(
+                        0,
+                        blocks,
+                        &cfg,
+                        &self.cancel,
+                        (vx, ax),
+                        &mut candle_gen::block_stack::NoopBlockHooks,
+                        |block, (vx, ax), _kv, ctx| {
+                            let index = ctx.local_index;
+                            Ok(block.forward_controlled(
                                 &vx,
                                 &ax,
                                 &va,
                                 &aa,
                                 perturbation.attention_plan(index),
-                            )?;
-                            vx = nv;
-                            ax = na;
-                            // `block` drops here: a window holds `window_size` blocks, never the
-                            // whole range's worth.
-                        }
-                        Ok((vx, ax))
+                            )?)
+                        },
+                    )
+                    .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?;
+                out
+            }
+            AvBlocks::Streamed(stream) => {
+                // Rung 4 via the shared CandleBlockStack driver (`SW-7007` / `COMP-3`).
+                let plan = *candle_gen::lock_recover(&self.block_plan);
+                let cfg = candle_gen::block_stack::BlockStackConfig::windowed(plan.window())
+                    .with_branch(branch)
+                    .with_perturbation(policy)
+                    .with_cancel_per_block(false);
+                let (out, _) = candle_gen::block_stack::run_streamed(
+                    &stack,
+                    &self.device,
+                    0,
+                    &cfg,
+                    &self.cancel,
+                    (vx, ax),
+                    &mut candle_gen::block_stack::NoopBlockHooks,
+                    || stream.open(),
+                    |view: &mut VarBuilder<'static>, index| stream.materialize(view, index),
+                    |block, (vx, ax), _kv, ctx| {
+                        let index = ctx.local_index;
+                        Ok(block.forward_controlled(
+                            &vx,
+                            &ax,
+                            &va,
+                            &aa,
+                            perturbation.attention_plan(index),
+                        )?)
                     },
                 )
-                .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?
+                .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?;
+                out
             }
         };
         let v_vel = self.video.output_head(&vx, &v_ts.emb_ts, scales)?;
@@ -4011,34 +4086,25 @@ impl AvDiT {
             cross_ss_ts: None,
             cross_gate_ts: None,
         };
+        let stack = candle_gen::block_stack::CandleBlockStack::new(self.block_stack_layout())
+            .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?;
+        let (branch, policy) = perturbation.to_block_stack_policy();
         vx = match &self.blocks {
             AvBlocks::Resident(blocks) => {
-                for (index, block) in blocks.iter().enumerate() {
-                    vx = block.self_and_text(
-                        &vx,
-                        &block.attn1,
-                        &block.attn2,
-                        &block.v_sst,
-                        &block.v_pst,
-                        &va,
-                        perturbation.attention_plan(index).run_self,
-                    )?;
-                    vx = block.feed_forward(&vx, &block.ff, &block.v_sst, &va)?;
-                }
-                vx
-            }
-            AvBlocks::Streamed(stream) => {
-                let plan = *candle_gen::lock_recover(&self.block_plan);
-                candle_gen::block_window::run_windowed(
-                    &self.device,
-                    &plan,
-                    &self.cancel,
-                    vx,
-                    || stream.open(),
-                    |mut vx, view: &mut VarBuilder<'static>, range| {
-                        for index in range {
-                            let block = stream.materialize(view, index)?;
-                            vx = block.self_and_text(
+                let cfg = candle_gen::block_stack::BlockStackConfig::resident_default()
+                    .with_branch(branch)
+                    .with_perturbation(policy);
+                let (out, _) = stack
+                    .run_resident(
+                        0,
+                        blocks,
+                        &cfg,
+                        &self.cancel,
+                        vx,
+                        &mut candle_gen::block_stack::NoopBlockHooks,
+                        |block, vx, _kv, ctx| {
+                            let index = ctx.local_index;
+                            let vx = block.self_and_text(
                                 &vx,
                                 &block.attn1,
                                 &block.attn2,
@@ -4047,12 +4113,44 @@ impl AvDiT {
                                 &va,
                                 perturbation.attention_plan(index).run_self,
                             )?;
-                            vx = block.feed_forward(&vx, &block.ff, &block.v_sst, &va)?;
-                        }
-                        Ok(vx)
+                            Ok(block.feed_forward(&vx, &block.ff, &block.v_sst, &va)?)
+                        },
+                    )
+                    .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?;
+                out
+            }
+            AvBlocks::Streamed(stream) => {
+                let plan = *candle_gen::lock_recover(&self.block_plan);
+                let cfg = candle_gen::block_stack::BlockStackConfig::windowed(plan.window())
+                    .with_branch(branch)
+                    .with_perturbation(policy)
+                    .with_cancel_per_block(false);
+                let (out, _) = candle_gen::block_stack::run_streamed(
+                    &stack,
+                    &self.device,
+                    0,
+                    &cfg,
+                    &self.cancel,
+                    vx,
+                    &mut candle_gen::block_stack::NoopBlockHooks,
+                    || stream.open(),
+                    |view: &mut VarBuilder<'static>, index| stream.materialize(view, index),
+                    |block, vx, _kv, ctx| {
+                        let index = ctx.local_index;
+                        let vx = block.self_and_text(
+                            &vx,
+                            &block.attn1,
+                            &block.attn2,
+                            &block.v_sst,
+                            &block.v_pst,
+                            &va,
+                            perturbation.attention_plan(index).run_self,
+                        )?;
+                        Ok(block.feed_forward(&vx, &block.ff, &block.v_sst, &va)?)
                     },
                 )
-                .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?
+                .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?;
+                out
             }
         };
         self.video.output_head(&vx, &v_ts.emb_ts, scales)
@@ -4187,5 +4285,34 @@ mod ltx_adaln_route_tests {
             f.len()
         );
         assert_eq!(mismatches, 0);
+    }
+
+    #[test]
+    fn block_stack_layout_and_perturbation_policy_contract() {
+        use candle_gen::block_stack::{BlockGroupKind, BlockPerturbationAction};
+
+        let layout = super::AvDiT::block_stack_layout_for(48, 4, true);
+        layout.validate().expect("valid LTX AV layout");
+        assert_eq!(layout.architecture_id, "ltx_av");
+        assert_eq!(layout.total_blocks(), 48);
+        assert_eq!(layout.groups[0].kind, BlockGroupKind::CrossAttention);
+        assert!(layout.is_streamable());
+
+        let (stg_branch, stg_policy) = super::AvPerturbation::stg([7]).to_block_stack_policy();
+        assert_eq!(
+            stg_policy.action_for(7, stg_branch),
+            BlockPerturbationAction::SkipSelfAttention
+        );
+        assert_eq!(
+            stg_policy.action_for(8, stg_branch),
+            BlockPerturbationAction::None
+        );
+
+        let (iso_branch, iso_policy) =
+            super::AvPerturbation::modality_isolated().to_block_stack_policy();
+        assert_eq!(
+            iso_policy.action_for(0, iso_branch),
+            BlockPerturbationAction::IsolateModality
+        );
     }
 }
