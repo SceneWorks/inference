@@ -128,7 +128,12 @@ pub enum AttnKernelPreference {
     Materialized,
     /// Materialized query-chunked path computing scores and softmax in `f32` for half-dtype
     /// operands before rounding probabilities to value dtype (MiniMax-H3 fallback parity, SW-7091).
+    /// Explicitly forces materialized execution (`FlashRefusal::Materialized`).
     MaterializedF32Scores,
+    /// Prefer eligible fused kernels; when auto-routing refuses fused execution on half-dtype
+    /// unmasked operands, fall back to query-chunked `f32`-score attention (`SW-7091`) while
+    /// preserving the router's actual refusal attribution (`NotCuda`, `NotCompiled`, etc.).
+    AutoF32Scores,
     /// MOSS-Image edit parity: `f32` dot/scale/exp with `bf16`-rounded unnormalized exponentials
     /// and `f32` value numerator / normalization.
     Bf16RoundedEager,
@@ -497,7 +502,7 @@ pub const fn default_score_bytes_per_element(
     element_bytes: u64,
 ) -> u64 {
     match kernel {
-        AttnKernelPreference::MaterializedF32Scores => 16,
+        AttnKernelPreference::MaterializedF32Scores | AttnKernelPreference::AutoF32Scores => 16,
         AttnKernelPreference::EagerPreciseF32 | AttnKernelPreference::Differentiable => 12,
         AttnKernelPreference::Auto
         | AttnKernelPreference::FusedOnly

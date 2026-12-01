@@ -2195,7 +2195,9 @@ impl AttentionOp {
                     policy.plan,
                 )
             }
-            AttnKernelPreference::Auto | AttnKernelPreference::FusedOnly => match inputs.mask {
+            AttnKernelPreference::Auto
+            | AttnKernelPreference::FusedOnly
+            | AttnKernelPreference::AutoF32Scores => match inputs.mask {
                 AttnMask::None => {
                     if let Some(out) = try_training_sdpa_hook(
                         inputs.q,
@@ -2206,6 +2208,22 @@ impl AttentionOp {
                         policy.plan,
                     )? {
                         return Ok(out);
+                    }
+                    if policy.kernel == AttnKernelPreference::AutoF32Scores
+                        && inputs.q.dtype() != DType::F32
+                    {
+                        if let AttentionKernel::Budgeted(refusal) =
+                            route_attention_kernel(inputs.q, inputs.k, inputs.v, None)
+                        {
+                            return Self::attend_bhsd_f32_scores(
+                                inputs.q,
+                                inputs.k,
+                                inputs.v,
+                                scale,
+                                policy.plan,
+                                Some(refusal),
+                            );
+                        }
                     }
                     Self::attend_bhsd(
                         inputs.q,
@@ -2625,11 +2643,22 @@ impl AttentionOp {
         }
         match policy.kernel {
             AttnKernelPreference::MaterializedF32Scores if mask.is_none() => {
-                let refusal = match route_attention_kernel(q, k, v, None) {
-                    AttentionKernel::Budgeted(r) => r,
-                    _ => FlashRefusal::Materialized,
-                };
-                Self::attend_bhsd_f32_scores(q, k, v, scale, policy.plan, Some(refusal))
+                Self::attend_bhsd_f32_scores(
+                    q,
+                    k,
+                    v,
+                    scale,
+                    policy.plan,
+                    Some(FlashRefusal::Materialized),
+                )
+            }
+            AttnKernelPreference::AutoF32Scores if mask.is_none() => {
+                match route_attention_kernel(q, k, v, None) {
+                    AttentionKernel::Budgeted(refusal) if q.dtype() != DType::F32 => {
+                        Self::attend_bhsd_f32_scores(q, k, v, scale, policy.plan, Some(refusal))
+                    }
+                    _ => Self::attend_bhsd(q, k, v, scale, None, softmax, policy.plan),
+                }
             }
             AttnKernelPreference::Materialized => {
                 Self::attend_bhsd_materialized(q, k, v, scale, mask, softmax, policy.plan)
@@ -2653,6 +2682,17 @@ impl AttentionOp {
     ) -> Result<Tensor> {
         let composable = crate::op_mode::any_composable(&[q, k, v]);
         if q.dtype() == DType::F32 {
+            if refusal_for_counting == Some(FlashRefusal::Materialized) {
+                return Self::attend_bhsd_materialized(
+                    q,
+                    k,
+                    v,
+                    scale,
+                    None,
+                    |s| select_softmax(s, composable),
+                    plan,
+                );
+            }
             return Self::attend_bhsd(
                 q,
                 k,
@@ -3488,5 +3528,70 @@ mod gqa_fallback_tests {
             .to_scalar::<f32>()
             .unwrap();
         assert_eq!(diff, 0.0);
+    }
+
+    #[test]
+    fn attend_sparse_preserves_forced_materialized_f32_scores_refusal() {
+        let dev = Device::Cpu;
+        let q = Tensor::from_vec(
+            (0..(2 * 4 * 8))
+                .map(|i| ((i * 5 % 19) as f32 - 9.0) / 10.0)
+                .collect::<Vec<_>>(),
+            (1, 2, 4, 8),
+            &dev,
+        )
+        .unwrap()
+        .to_dtype(DType::F16)
+        .unwrap();
+        let k = q.clone();
+        let v = Tensor::ones((1, 2, 4, 8), DType::F16, &dev).unwrap();
+        let scale = 1.0 / (8.0f64).sqrt();
+
+        // Explicit `MaterializedF32Scores` must record `FlashRefusal::Materialized`, never
+        // `NotCuda` or `NotCompiled`, even on half-dtype CPU tensors.
+        let before = attention_path_counts();
+        let forced = AttentionOp::attend_sparse(
+            &q,
+            &k,
+            &v,
+            scale,
+            None,
+            AttnPolicy::dense().with_kernel(AttnKernelPreference::MaterializedF32Scores),
+            candle_nn::ops::softmax_last_dim,
+            |_q, _k, _v, _s| Ok(None),
+        )
+        .unwrap();
+        let forced_delta = attention_path_counts().since(&before);
+        assert_eq!(forced.dtype(), DType::F16);
+        assert_eq!(forced_delta.materialized, 1, "{forced_delta:?}");
+        assert_eq!(
+            (forced_delta.not_cuda, forced_delta.not_compiled),
+            (0, 0),
+            "{forced_delta:?}"
+        );
+
+        // Auto-routed `AutoF32Scores` preserves the router's actual refusal (`NotCompiled` on
+        // non-flash builds, `NotCuda` on flash-compiled CPU builds) rather than `Materialized`.
+        let before = attention_path_counts();
+        let auto = AttentionOp::attend_sparse(
+            &q,
+            &k,
+            &v,
+            scale,
+            None,
+            AttnPolicy::dense().with_kernel(AttnKernelPreference::AutoF32Scores),
+            candle_nn::ops::softmax_last_dim,
+            |_q, _k, _v, _s| Ok(None),
+        )
+        .unwrap();
+        let auto_delta = attention_path_counts().since(&before);
+        assert_eq!(auto.dtype(), DType::F16);
+        assert_eq!(auto_delta.materialized, 0, "{auto_delta:?}");
+        let expected_refusal = if FLASH_ATTN_COMPILED {
+            auto_delta.not_cuda
+        } else {
+            auto_delta.not_compiled
+        };
+        assert_eq!(expected_refusal, 1, "{auto_delta:?}");
     }
 }

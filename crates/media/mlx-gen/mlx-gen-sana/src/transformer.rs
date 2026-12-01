@@ -1226,7 +1226,10 @@ impl SanaTransformer {
             || stream.open(),
             |view, index| stream.materialize(view, index),
             |state| MlxExecPolicy::new().materialize(state),
-            |block, cur, _kv, _ctx| block.forward(&cur, caption, caption_mask, temb, h, w, budget),
+            |block, cur, _kv, _ctx| {
+                let next = block.forward(&cur, caption, caption_mask, temb, h, w, budget)?;
+                Ok(next)
+            },
         )?;
         Ok(hidden)
     }

@@ -75,6 +75,8 @@ impl Prepared {
 /// Selected rows of sparse calls as `(sample, head, rows)`.
 #[cfg(test)]
 pub(crate) type Masks = Vec<(usize, usize, Vec<Vec<usize>>)>;
+#[cfg(test)]
+type SparseOverrideFn = fn(&Tensor) -> Result<(Tensor, u64, u64)>;
 pub struct VedaRuntime {
     request: VedaRequest,
     report: ReportSink,
@@ -88,6 +90,10 @@ pub struct VedaRuntime {
     /// Every executed head's selected rows as `(sample, head, rows)`, in execution order.
     #[cfg(test)]
     pub(crate) masks: RefCell<Masks>,
+    /// Test-only sparse kernel hook so CPU unit tests can exercise an actual VEDA sparse hit
+    /// through `VedaRuntime::attention_with_cancel` -> `AttentionOp::attend_sparse`.
+    #[cfg(test)]
+    sparse_override: Option<SparseOverrideFn>,
 }
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
@@ -180,6 +186,8 @@ impl VedaRuntime {
             calls: Default::default(),
             #[cfg(test)]
             masks: Default::default(),
+            #[cfg(test)]
+            sparse_override: None,
         })
     }
     fn build(
@@ -274,7 +282,15 @@ impl VedaRuntime {
             shape: q.dims().to_vec(),
         });
         if !self.request.full_attention(layer, step) && self.failure.borrow().is_none() {
-            match self.execute(layer, q, k, v, scale as f32, cancel) {
+            #[cfg(test)]
+            let sparse_result = if let Some(override_fn) = self.sparse_override {
+                override_fn(q)
+            } else {
+                self.execute(layer, q, k, v, scale as f32, cancel)
+            };
+            #[cfg(not(test))]
+            let sparse_result = self.execute(layer, q, k, v, scale as f32, cancel);
+            match sparse_result {
                 Ok((out, pairs, workspace)) => {
                     let (b, h, n, _) = q.dims4()?;
                     let mut r = self.report.borrow_mut();
@@ -331,9 +347,15 @@ impl VedaRuntime {
         scale: f64,
         cancel: Option<&candle_gen::gen_core::CancelFlag>,
     ) -> Result<Tensor> {
-        let (policy, accounting) = crate::nn::prepare_dit_attention_policy(q, k, v, cancel)?;
-        let policy = policy.with_sparse(candle_gen::candle_layers::attention::AttnSparseMode::Veda);
-        let mut took_sparse = false;
+        check_cancel(cancel)?;
+        if crate::nn::is_differentiable_attention() {
+            let out = crate::nn::sdpa_planned(q, k, v, scale, cancel)?;
+            self.record_dense_fallback(q)?;
+            return Ok(out);
+        }
+        let policy = crate::nn::dit_attention_policy(q, cancel)
+            .with_sparse(candle_gen::candle_layers::attention::AttnSparseMode::Veda);
+        let mut dense_accounting: Option<crate::nn::DitAttentionAccounting> = None;
         let out = candle_gen::candle_layers::attention::AttentionOp::attend_sparse(
             q,
             k,
@@ -343,12 +365,16 @@ impl VedaRuntime {
             policy,
             candle_gen::candle_nn::ops::softmax_last_dim,
             |q, k, v, scale| {
-                let sparse = self.try_sparse(layer, step, q, k, v, scale, cancel)?;
-                took_sparse = sparse.is_some();
-                Ok(sparse)
+                if let Some(out) = self.try_sparse(layer, step, q, k, v, scale, cancel)? {
+                    return Ok(Some(out));
+                }
+                // Validate dense row budget and prepare accounting ONLY when dense fallback is
+                // actually entered, so sparse VEDA hits are never blocked by dense chunking limits.
+                dense_accounting = Some(crate::nn::prepare_dit_dense_accounting(q, k, v, cancel)?);
+                Ok(None)
             },
         )?;
-        if !took_sparse {
+        if let Some(accounting) = dense_accounting {
             self.record_dense_fallback(q)?;
             accounting.record()?;
         }
@@ -1006,6 +1032,7 @@ mod tests {
             self_test: device_self_test,
             calls: Default::default(),
             masks: Default::default(),
+            sparse_override: None,
         }
     }
     /// Host values of `x` and, per sample and head, its token-order rows gathered into the head's
@@ -2113,5 +2140,111 @@ mod tests {
     #[test]
     fn actual_device_self_test_cannot_pass_on_cpu() {
         assert!(device_self_test(&Device::Cpu, DType::BF16, 128).is_err());
+    }
+
+    fn sentinel_sparse_hit(q: &Tensor) -> Result<(Tensor, u64, u64)> {
+        let out = Tensor::full(7.25f32, q.dims(), q.device())?.to_dtype(q.dtype())?;
+        Ok((out, 16, 1024))
+    }
+
+    #[test]
+    fn attention_with_cancel_checks_cancel_before_dense_budget_validation() {
+        let dev = Device::Cpu;
+        let report = ReportSink::default();
+        let rt = runtime_for(&dev, report.clone(), &[], VedaBudget::SparsityPercent(0.));
+        let q = tensor(8, &dev, DType::F32, 1);
+        let k = tensor(8, &dev, DType::F32, 2);
+        let v = tensor(8, &dev, DType::F32, 3);
+        let cancel = candle_gen::gen_core::CancelFlag::new();
+        cancel.cancel();
+
+        // Tight dense budget (1 score element < b * h * sk) would fail `materializing_chunk_shape`,
+        // but a pre-cancelled call MUST return `CandleError::Canceled` first.
+        let tight = candle_gen::attention::AttentionBudget::from_score_elements(1, false);
+        let err = crate::nn::with_attention_budget(tight, || {
+            rt.attention_with_cancel(0, 0, &q, &k, &v, 0.25, Some(&cancel))
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, CandleError::Canceled),
+            "expected Canceled before dense budget validation, got {err:?}"
+        );
+        assert_eq!(report.borrow().sparse_calls, 0);
+        assert_eq!(report.borrow().dense_calls, 0);
+    }
+
+    #[test]
+    fn attention_with_cancel_sparse_hit_succeeds_under_tight_dense_budget() {
+        let dev = Device::Cpu;
+        let report = ReportSink::default();
+        let mut rt = runtime_for(&dev, report.clone(), &[], VedaBudget::SparsityPercent(0.));
+        rt.request.full_attention_steps = vec![0]; // step 0 = full/dense, step 1 = sparse-eligible
+        rt.sparse_override = Some(sentinel_sparse_hit);
+        let q = tensor(8, &dev, DType::F32, 1);
+        let k = tensor(8, &dev, DType::F32, 2);
+        let v = tensor(8, &dev, DType::F32, 3);
+
+        // Tight dense budget (1 score element < b * h * sk = 1 * 2 * 8 = 16).
+        let tight = candle_gen::attention::AttentionBudget::from_score_elements(1, false);
+        crate::nn::with_attention_budget(tight, || {
+            // 1. Sparse hit (step 1) must succeed without triggering dense budget rejection.
+            let out = rt
+                .attention_with_cancel(0, 1, &q, &k, &v, 0.25, None)
+                .expect("VEDA sparse hit must not fail on dense materializing_chunk_shape budget");
+            let vals = out.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            assert!(vals.iter().all(|&x| (x - 7.25).abs() < 1e-6));
+            assert_eq!(report.borrow().sparse_calls, 1);
+            assert_eq!(report.borrow().dense_calls, 0);
+
+            // 2. Dense fallback (step 0, full_attention) MUST still validate the dense budget.
+            let err = rt
+                .attention_with_cancel(0, 0, &q, &k, &v, 0.25, None)
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("minimum materializing attention row exceeds"),
+                "expected dense budget rejection on sparse miss, got {err:?}"
+            );
+            assert_eq!(report.borrow().dense_calls, 0);
+        });
+    }
+
+    #[test]
+    fn attention_with_cancel_honors_differentiable_attention_guard() {
+        let dev = Device::Cpu;
+        let report = ReportSink::default();
+        let mut rt = runtime_for(&dev, report.clone(), &[], VedaBudget::SparsityPercent(0.));
+        rt.sparse_override = Some(sentinel_sparse_hit);
+        let q = tensor(8, &dev, DType::F32, 1);
+        let k = tensor(8, &dev, DType::F32, 2);
+        let v = tensor(8, &dev, DType::F32, 3);
+
+        let expected = crate::nn::with_differentiable_attention(|| {
+            crate::nn::sdpa_planned(&q, &k, &v, 0.25, None).unwrap()
+        });
+        let got = crate::nn::with_differentiable_attention(|| {
+            rt.attention_with_cancel(0, 0, &q, &k, &v, 0.25, None)
+                .unwrap()
+        });
+
+        // Must bypass the non-differentiable sparse hook and match differentiable dense SDPA.
+        assert_eq!(report.borrow().sparse_calls, 0);
+        assert_eq!(report.borrow().dense_calls, 1);
+        let max_diff = (&got - &expected)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert_eq!(max_diff, 0.0);
+        let sentinel_diff = (got.flatten_all().unwrap().to_vec1::<f32>().unwrap()[0] - 7.25).abs();
+        assert!(
+            sentinel_diff > 1e-2,
+            "differentiable guard must not return sparse sentinel"
+        );
     }
 }

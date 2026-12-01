@@ -822,40 +822,11 @@ impl DitAttention {
         let kh = k.transpose(1, 2)?;
         let vh = v.transpose(1, 2)?;
         let scale = 1.0 / (d as f64).sqrt();
-        let out = if crate::nn::is_differentiable_attention() {
-            sdpa_planned(&qh, &kh, &vh, scale, cancel)?
-        } else {
-            let (mut policy, accounting) =
-                crate::nn::prepare_dit_attention_policy(&qh, &kh, &vh, cancel)?;
-            if veda.is_some() {
-                policy =
-                    policy.with_sparse(candle_gen::candle_layers::attention::AttnSparseMode::Veda);
+        let out = match veda {
+            Some((runtime, layer, step)) => {
+                runtime.attention_with_cancel(layer, step, &qh, &kh, &vh, scale, cancel)?
             }
-            let mut took_sparse = false;
-            let out = candle_gen::candle_layers::attention::AttentionOp::attend_sparse(
-                &qh,
-                &kh,
-                &vh,
-                scale,
-                None,
-                policy,
-                candle_gen::candle_nn::ops::softmax_last_dim,
-                |q, k, v, scale| match veda {
-                    Some((runtime, layer, step)) => {
-                        let sparse = runtime.try_sparse(layer, step, q, k, v, scale, cancel)?;
-                        took_sparse = sparse.is_some();
-                        Ok(sparse)
-                    }
-                    None => Ok(None),
-                },
-            )?;
-            if !took_sparse {
-                if let Some((runtime, _, _)) = veda {
-                    runtime.record_dense_fallback(&qh)?;
-                }
-                accounting.record()?;
-            }
-            out
+            None => sdpa_planned(&qh, &kh, &vh, scale, cancel)?,
         };
 
         let out = out
