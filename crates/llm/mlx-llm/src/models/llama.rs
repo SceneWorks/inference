@@ -2973,6 +2973,57 @@ impl LlamaLayer {
     }
 }
 
+/// Single cache-free decoder layer loaded from any [`mlx_layers::MlxWeightSource`], for callers
+/// that drive their own windowed layer streaming (e.g. iOS quantum-priced streaming in
+/// `mlx-gen-iris`) without duplicating transformer block math.
+#[derive(Debug)]
+pub struct DecoderLayer(LlamaLayer);
+
+impl DecoderLayer {
+    /// Load decoder layer `layer_idx` at `decoder_root` (e.g. `"model.language_model"`) from `w`.
+    pub fn load_from_source(
+        w: &(impl mlx_layers::MlxWeightSource + ?Sized),
+        decoder_root: &str,
+        cfg: &ModelConfig,
+        layer_idx: usize,
+    ) -> Result<Self> {
+        let plan = LayerPlan::new(
+            cfg,
+            decoder_root.to_owned(),
+            Dtype::Bfloat16,
+            Dtype::Bfloat16,
+            false,
+        );
+        Ok(Self(plan.load(w, cfg, None, layer_idx)?))
+    }
+
+    /// Run a cache-free causal forward pass with precomputed uniform RoPE `(cos, sin)` tables.
+    pub fn forward_causal_stateless(
+        &self,
+        x: &Array,
+        cos: &Array,
+        sin: &Array,
+        layer_idx: usize,
+    ) -> Result<Array> {
+        let ropes = RopeTables::uniform(cos.clone(), sin.clone());
+        let mut shared = SharedKv::default();
+        self.0.forward(
+            x,
+            &ropes,
+            AttnMask::Causal,
+            MaskNarrowing::Causal,
+            None,
+            layer_idx,
+            &mut shared,
+        )
+    }
+
+    /// Every array owned by this layer (for load-time materialization and memory inspection).
+    pub fn arrays(&self) -> Vec<Array> {
+        self.0.arrays()
+    }
+}
+
 /// A layer's self-attention: grouped-query attention (Llama family) or Multi-head Latent Attention
 /// (DeepSeek-V2).
 #[derive(Debug)]
@@ -3494,7 +3545,7 @@ impl MlaAttention {
     }
 
     fn load(
-        w: &Weights,
+        w: &(impl mlx_layers::MlxWeightSource + ?Sized),
         lp: &dyn Fn(&str) -> String,
         cfg: &ModelConfig,
         load_proj: &LoadProjFn<'_>,
@@ -3506,7 +3557,7 @@ impl MlaAttention {
             .expect("MLA config present for a DeepSeek-V2 decoder");
         // Query: a low-rank `q_a → norm → q_b` when the model has a query LoRA, else a full `q_proj`.
         let (q_proj, q_a_proj, q_a_layernorm, q_b_proj) =
-            if w.contains(&lp("self_attn.q_a_proj.weight")) {
+            if w.peek(&lp("self_attn.q_a_proj.weight")).is_some() {
                 (
                     None,
                     Some(load_proj(
@@ -3794,7 +3845,7 @@ impl LayerPlan {
     /// streamed layer is byte-identical to its resident twin.
     pub(crate) fn load(
         &self,
-        w: &Weights,
+        w: &(impl mlx_layers::MlxWeightSource + ?Sized),
         cfg: &ModelConfig,
         quant: Option<QuantSpec>,
         i: usize,
@@ -3812,47 +3863,60 @@ impl LayerPlan {
         let weight_dtype = self.weight_dtype;
         let compute_dtype = self.compute_dtype;
         let upcast = self.upcast;
+        let req = |key: &str| -> Result<&Array> {
+            w.get(key)
+                .ok_or_else(|| Error::MissingTensor(key.to_owned()))
+        };
+        let cast_if_needed = |a: &Array, target: Dtype| -> Result<Array> {
+            if a.dtype() == target {
+                Ok(a.clone())
+            } else {
+                Ok(a.as_dtype(target)?)
+            }
+        };
         let req_weight =
-            |key: String| -> Result<Array> { Ok(w.require(&key)?.as_dtype(weight_dtype)?) };
+            |key: String| -> Result<Array> { cast_if_needed(req(&key)?, weight_dtype) };
         let req_compute =
-            |key: String| -> Result<Array> { Ok(w.require(&key)?.as_dtype(compute_dtype)?) };
+            |key: String| -> Result<Array> { cast_if_needed(req(&key)?, compute_dtype) };
 
         // A snapshot may store pre-quantized projections (MLX affine packed triples); those are
         // loaded from `weight`/`scales`/`biases` as-is (inferring `(bits, group_size)` from tensor
         // shapes whenever `config.json` omits `quantization`). Otherwise the dense weight is loaded
         // in `weight_dtype` (and quantized on the fly if a load-time `quant` was requested).
-        let load_proj =
-            |key: &str, bias: Option<Array>, expected_in_dim: Option<i32>| -> Result<Projection> {
-                if let Some(native) = Projection::native(w, key, bias.is_some())? {
-                    return Ok(native);
-                }
-                let base = key.strip_suffix(".weight").unwrap_or(key);
-                let scales_key = format!("{base}.scales");
-                if w.contains(&scales_key) {
-                    let weight = w.require(key)?;
-                    let scales = w.require(&scales_key)?;
-                    let biases = w.require(&format!("{base}.biases"))?;
-                    let spec = resolve_mlx_quant_spec(
-                        key,
-                        weight,
-                        scales,
-                        biases,
-                        expected_in_dim,
-                        stored_quant,
-                    )?;
-                    Ok(Projection::Quantized(QuantizedLinear::from_stored(
-                        weight.clone(),
-                        scales.clone(),
-                        biases.clone(),
-                        spec.group_size,
-                        spec.bits,
-                        bias,
-                        weight_dtype,
-                    )?))
-                } else {
-                    Projection::load_with_bias(w.require(key)?.as_dtype(weight_dtype)?, bias, quant)
-                }
-            };
+        let load_proj = |key: &str,
+                         bias: Option<Array>,
+                         expected_in_dim: Option<i32>|
+         -> Result<Projection> {
+            if let Some(native) = Projection::native(w, key, bias.is_some())? {
+                return Ok(native);
+            }
+            let base = key.strip_suffix(".weight").unwrap_or(key);
+            let scales_key = format!("{base}.scales");
+            if w.peek(&scales_key).is_some() {
+                let weight = req(key)?;
+                let scales = req(&scales_key)?;
+                let biases = req(&format!("{base}.biases"))?;
+                let spec = resolve_mlx_quant_spec(
+                    key,
+                    weight,
+                    scales,
+                    biases,
+                    expected_in_dim,
+                    stored_quant,
+                )?;
+                Ok(Projection::Quantized(QuantizedLinear::from_stored(
+                    weight.clone(),
+                    scales.clone(),
+                    biases.clone(),
+                    spec.group_size,
+                    spec.bits,
+                    bias,
+                    weight_dtype,
+                )?))
+            } else {
+                Projection::load_with_bias(cast_if_needed(req(key)?, weight_dtype)?, bias, quant)
+            }
+        };
         let proj = |key: String, expected_in_dim: Option<i32>| -> Result<Projection> {
             load_proj(&key, None, expected_in_dim)
         };
@@ -3861,7 +3925,7 @@ impl LayerPlan {
         let proj_b = |wkey: String, expected_in_dim: Option<i32>| -> Result<Projection> {
             let base = wkey.strip_suffix(".weight").unwrap_or(&wkey);
             let bkey = format!("{base}.bias");
-            let bias = if w.contains(&bkey) {
+            let bias = if w.peek(&bkey).is_some() {
                 Some(req_weight(bkey)?)
             } else {
                 None
@@ -3946,7 +4010,7 @@ impl LayerPlan {
             // A packed `qkv_proj` (Phi-3, dense or MLX-quantized, with optional bias) is split
             // into q/k/v along axis 0; otherwise separate q/k/v projections are loaded.
             let packed = lp("self_attn.qkv_proj.weight");
-            let qkv = if w.contains(&packed) {
+            let qkv = if w.peek(&packed).is_some() {
                 let parts = Projection::load_split_with_stored(
                     w,
                     &packed,
@@ -4013,7 +4077,7 @@ impl LayerPlan {
                 up.push(proj(ep("up_proj.weight"), Some(cfg.hidden_size))?);
                 down.push(proj(ep("down_proj.weight"), None)?);
             }
-            let shared_stem = if w.contains(&lp("mlp.shared_experts.gate_proj.weight")) {
+            let shared_stem = if w.peek(&lp("mlp.shared_experts.gate_proj.weight")).is_some() {
                 "mlp.shared_experts"
             } else {
                 "mlp.shared_expert"
@@ -4035,7 +4099,7 @@ impl LayerPlan {
                     )?,
                     down: proj(lp(&format!("{shared_stem}.down_proj.weight")), None)?,
                 },
-                if w.contains(&shared_gate_key) {
+                if w.peek(&shared_gate_key).is_some() {
                     Some(req_compute(shared_gate_key)?) // [1, hidden]
                 } else {
                     None
@@ -4062,7 +4126,7 @@ impl LayerPlan {
             // Dense MLP; Phi-3 fuses gate‖up into one weight, split along axis 0.
             let gate_up = {
                 let packed = lp("mlp.gate_up_proj.weight");
-                if w.contains(&packed) {
+                if w.peek(&packed).is_some() {
                     let parts = Projection::load_split_with_stored(
                         w,
                         &packed,
@@ -4125,7 +4189,8 @@ impl LayerPlan {
 
         let scalar_key = lp("layer_scalar");
         let layer_scalar = w
-            .contains(&scalar_key)
+            .peek(&scalar_key)
+            .is_some()
             .then(|| req_compute(scalar_key))
             .transpose()?;
 

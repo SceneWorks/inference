@@ -27,7 +27,7 @@ pub use gemma4_mm::{
     Gemma4VisionConfig, Gemma4VisionEmbedder,
 };
 pub use gpt_bigcode::{GptBigCode, GptBigCodeConfig};
-pub use llama::{CausalLm, DeepStackFeatures, TapOutput, TapPositions};
+pub use llama::{CausalLm, DecoderLayer, DeepStackFeatures, TapOutput, TapPositions};
 pub use qwen25_vision::{
     split_vit_features as split_qwen25_vit_features, CuSeqlensMode, Qwen25VisionConfig,
     Qwen25VisionModel, VisionGrid,
