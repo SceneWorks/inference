@@ -16,8 +16,8 @@ use super::artifact::{
     RefModArtifact, RefModExtractionRecord, RefModKind, RefModMeta, RefModProvenance,
 };
 use super::math::{
-    fit_token_budget_indices_with, mask_latent, mask_to_latent_grid, pool_latent, refine_latent,
-    token_count,
+    fit_token_budget_indices_repeated, mask_latent, mask_to_latent_grid, pool_latent,
+    refine_latent, token_count,
 };
 use super::media::{
     RefModMask, RefModMaskInput, RefModMaskLayout, RefModSource, REFMOD_MAX_SOURCES,
@@ -191,6 +191,35 @@ impl RefModRawLatent {
         Ok(Self { shape, data })
     }
 
+    /// Concatenate latents along `T` (every part shares `C x H x W`) — how a clip-by-clip encode
+    /// is reassembled.
+    pub fn concat_frames(parts: &[Self]) -> std::result::Result<Self, RefModError> {
+        let (shape, data) =
+            super::stack_frames_raw(parts.iter().map(|p| (p.shape, p.data.as_slice())))?;
+        Ok(Self { shape, data })
+    }
+
+    /// Drop the last `frames` latent frames (the VAE's encoded-tail `token_drop`); refuses to
+    /// drop every frame.
+    pub fn drop_tail_frames(self, frames: usize) -> std::result::Result<Self, RefModError> {
+        if frames == 0 {
+            return Ok(self);
+        }
+        let [c, t, h, w] = self.shape;
+        if t <= frames {
+            return Err(RefModError::BadAxis {
+                axis: "encoded latent frames (not more than the tail drop)",
+                value: t,
+            });
+        }
+        let keep: Vec<usize> = (0..t - frames).collect();
+        let data = super::select_frames_raw(&self.data, self.shape, &keep)?;
+        Ok(Self {
+            shape: [c, t - frames, h, w],
+            data,
+        })
+    }
+
     fn rounded_f16(mut self) -> Self {
         self.data
             .iter_mut()
@@ -305,7 +334,7 @@ impl<'a> RefModAssembler<'a> {
                             &full.data,
                             want,
                             steps,
-                            recipe.refine_lr as f32,
+                            recipe.refine_lr,
                             cancel,
                         )?,
                     }
@@ -383,31 +412,23 @@ fn finish_artifact(
         super::stack_frames_raw(stored.iter().map(|l| (l.shape, l.data.as_slice())))?;
     drop(stored);
     let [c, t, h, w] = stacked_shape;
-    let plane = h * w;
     let m = recipe.multiplier.max(1) as usize;
-    let (rep_shape, repeated) = if m == 1 {
-        (stacked_shape, stacked)
-    } else {
-        let mut out = Vec::with_capacity(stacked.len() * m);
-        for ci in 0..c {
-            let block = &stacked[ci * t * plane..(ci + 1) * t * plane];
-            for _ in 0..m {
-                out.extend_from_slice(block);
-            }
-        }
-        ([c, t * m, h, w], out)
-    };
-    let kept = fit_token_budget_indices_with(
-        &repeated,
-        rep_shape,
+    // The fit runs over the stack repeated `m` times (`[a, b, a, b, …]`) without materializing
+    // it: kept index `k` is stored frame `k % t`, and only kept frames are copied.
+    let kept = fit_token_budget_indices_repeated(
+        &stacked,
+        stacked_shape,
+        m,
         recipe.token_budget(),
         recipe.dedup_threshold as f32,
     );
-    let data = if kept.len() == rep_shape[1] {
-        repeated
+    let data = if m == 1 && kept.len() == t {
+        stacked
     } else {
-        super::select_frames_raw(&repeated, rep_shape, &kept)?
+        let stored: Vec<usize> = kept.iter().map(|&k| k % t).collect();
+        super::select_frames_raw(&stacked, stacked_shape, &stored)?
     };
+    let rep_shape = [c, t * m, h, w];
     let latent = RefModLatentTensor::new([c, kept.len(), h, w], data, RefModSourceDtype::F16)?;
     let frames = latent.frames();
     let record = RefModExtractionRecord {

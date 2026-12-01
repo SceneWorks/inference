@@ -27,7 +27,9 @@ thiserror = { workspace = true }
 # dep — exposes keys/dtypes/shapes/raw bytes only.
 safetensors = { workspace = true }
 # JSON parse for the PEFT/diffusers `lora_adapter_metadata` header blob in weightsmeta (sc-5513).
-serde_json = { workspace = true }
+# `float_roundtrip`: RefMod recipes persist f64 controls as JSON and must read back bit-exact
+# (mlx-llm already enables the same feature, so macOS bundles were unified onto it).
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 serde = { workspace = true }
 # The stored-GGML marker's `quantization.overrides` patterns (SW-7285, `stored_ggml`): the one
 # parser the Candle tier builder writes for and every header validator reads with.

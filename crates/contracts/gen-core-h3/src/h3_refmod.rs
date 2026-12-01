@@ -115,16 +115,24 @@ pub fn check_refmod_patch(
 
 /// Cut `crop` (source pixels) out of `image`.
 fn crop_to(image: &Image, crop: RefModCropBox) -> Result<Image> {
-    if crop.x + crop.width > image.width || crop.y + crop.height > image.height {
+    // usize throughout: a u32 `width · height · 3` overflows above ~1.4 G pixels.
+    let (iw, ih) = (image.width as usize, image.height as usize);
+    let (x, y, cw, ch) = (
+        crop.x as usize,
+        crop.y as usize,
+        crop.width as usize,
+        crop.height as usize,
+    );
+    if x + cw > iw || y + ch > ih || image.pixels.len() != iw * ih * 3 {
         return Err(Error::Msg(format!(
             "refmod: crop {crop:?} lies outside a {}x{} source",
             image.width, image.height
         )));
     }
-    let mut pixels = Vec::with_capacity((crop.width * crop.height * 3) as usize);
-    for row in crop.y..crop.y + crop.height {
-        let start = ((row * image.width + crop.x) * 3) as usize;
-        pixels.extend_from_slice(&image.pixels[start..start + (crop.width * 3) as usize]);
+    let mut pixels = Vec::with_capacity(cw * ch * 3);
+    for row in y..y + ch {
+        let start = (row * iw + x) * 3;
+        pixels.extend_from_slice(&image.pixels[start..start + cw * 3]);
     }
     Ok(Image {
         width: crop.width,
@@ -142,16 +150,20 @@ fn lanczos_to(image: &Image, width: u32, height: u32) -> Result<Image> {
     )
 }
 
-/// Execute a plan's pixel decisions for one source ([`gen_core::refmod::plan_extraction`],
-/// `nodes:1377-1405`): take the planned frames in order, centre-crop each when the plan crops,
-/// resize it onto the planned target, then onto the 320 px floor when the plan upscales. The result
-/// is exactly `planned.pixel_width x planned.pixel_height`, one image per encoded frame.
+/// Execute a plan's pixel decisions for positions `positions` of one source's planned frames
+/// ([`gen_core::refmod::plan_extraction`], `nodes:1377-1405`): take those planned frames in order,
+/// centre-crop each when the plan crops, resize it onto the planned target, then onto the 320 px
+/// floor when the plan upscales. Each result is exactly `planned.pixel_width x
+/// planned.pixel_height`. Extractors prepare one encoder clip
+/// ([`gen_core::refmod::RefModEncoderGeometry::clip_spans`]) at a time, so a long video never has
+/// more than one clip of prepared frames in memory.
 ///
 /// Lanczos-3 stands in for ComfyUI's PIL Lanczos; pixel-level drift from upstream is expected and
 /// accepted (SPEC §2.4).
 pub fn prepare_planned_frames(
     source: &RefModSource,
     planned: &RefModPlannedSource,
+    positions: std::ops::Range<usize>,
 ) -> Result<Vec<Image>> {
     let frames = source.frames();
     let Some(first) = frames.first() else {
@@ -179,8 +191,15 @@ pub fn prepare_planned_frames(
             planned.source_frames
         )));
     }
-    planned
-        .frame_indices
+    let Some(selected) = planned.frame_indices.get(positions.clone()) else {
+        return Err(Error::Msg(format!(
+            "refmod: planned frame positions {positions:?} lie beyond source {:?}'s {} planned \
+             frames",
+            source.label,
+            planned.frame_indices.len()
+        )));
+    };
+    selected
         .iter()
         .map(|&i| {
             let frame = frames.get(i).ok_or_else(|| {
@@ -330,12 +349,12 @@ mod tests {
         // One source: downscale-only onto its own /32 target, no crop.
         let one = RefModSource::image("one", image(1920, 1080));
         let p = plan_for(std::slice::from_ref(&one), RefModRecipe::identity("x"));
-        let f = prepare_planned_frames(&one, &p.sources[0]).unwrap();
+        let f = prepare_planned_frames(&one, &p.sources[0], 0..1).unwrap();
         assert_eq!((f.len(), f[0].width, f[0].height), (1, 1824, 1024));
         // Small sources are never upscaled by the resize, only by the 320 floor.
         let small = RefModSource::image("small", image(200, 100));
         let p = plan_for(std::slice::from_ref(&small), RefModRecipe::identity("x"));
-        let f = prepare_planned_frames(&small, &p.sources[0]).unwrap();
+        let f = prepare_planned_frames(&small, &p.sources[0], 0..1).unwrap();
         assert_eq!((f[0].width, f[0].height), (640, 320));
         // Several sources share source 0's canvas (cover-cropped), so their latents stack.
         let many = [
@@ -345,7 +364,7 @@ mod tests {
         ];
         let p = plan_for(&many, RefModRecipe::identity("x"));
         for (s, ps) in many.iter().zip(&p.sources) {
-            let f = prepare_planned_frames(s, ps).unwrap();
+            let f = prepare_planned_frames(s, ps, 0..1).unwrap();
             assert_eq!((f[0].width, f[0].height), (1024, 1536));
             assert_eq!(f[0].pixels.len(), 1024 * 1536 * 3);
             assert_eq!((ps.pixel_width, ps.pixel_height), (1024, 1536));
@@ -363,8 +382,12 @@ mod tests {
             ps.frame_indices,
             vec![0, 2, 4, 6, 8, 10, 12, 14, 15, 17, 19, 21, 23]
         );
-        let f = prepare_planned_frames(&video, ps).unwrap();
+        let f = prepare_planned_frames(&video, ps, 0..ps.frame_indices.len()).unwrap();
         assert_eq!(f.len(), 13);
+        // A clip's worth at a time selects the same frames.
+        let tail = prepare_planned_frames(&video, ps, 10..13).unwrap();
+        assert_eq!(tail, f[10..13].to_vec());
+        assert!(prepare_planned_frames(&video, ps, 12..14).is_err());
         for (img, &i) in f.iter().zip(&ps.frame_indices) {
             assert_eq!((img.width, img.height), (ps.pixel_width, ps.pixel_height));
             let want = i as i32 * 8;
@@ -409,7 +432,7 @@ mod tests {
         let a = RefModSource::image("a", image(64, 64));
         let p = plan_for(std::slice::from_ref(&a), RefModRecipe::identity("x"));
         let b = RefModSource::image("b", image(96, 64));
-        let e = prepare_planned_frames(&b, &p.sources[0]).unwrap_err();
+        let e = prepare_planned_frames(&b, &p.sources[0], 0..1).unwrap_err();
         assert!(e.to_string().contains("planned as 64x64"), "{e}");
     }
 }

@@ -142,12 +142,25 @@ pub fn apply_strength(
 /// `core.dedup_frame_indices`: keep frame 0, then every frame whose mean-abs difference from the
 /// **last kept** frame, relative to their mean magnitudes, is at least `threshold`.
 pub fn dedup_frame_indices(data: &[f32], shape: [usize; 4], threshold: f32) -> Vec<usize> {
+    dedup_repeated(data, shape, 1, threshold)
+}
+
+/// [`dedup_frame_indices`] over the stack repeated `multiplier` times along time — indices are into
+/// that virtual `T · multiplier` stack, and frame `i` is stored frame `i % T`; nothing is copied.
+fn dedup_repeated(
+    data: &[f32],
+    shape: [usize; 4],
+    multiplier: usize,
+    threshold: f32,
+) -> Vec<usize> {
     let [c, t, h, w] = shape;
-    if t <= 1 {
-        return (0..t).collect();
+    let total = t * multiplier;
+    if total <= 1 {
+        return (0..total).collect();
     }
     let plane = h * w;
-    let frame = |ti: usize| -> Vec<f32> {
+    let frame = |vi: usize| -> Vec<f32> {
+        let ti = vi % t;
         let mut v = Vec::with_capacity(c * plane);
         for ci in 0..c {
             let start = (ci * t + ti) * plane;
@@ -159,7 +172,7 @@ pub fn dedup_frame_indices(data: &[f32], shape: [usize; 4], threshold: f32) -> V
         |v: &[f32]| (v.iter().map(|x| f64::from(x.abs())).sum::<f64>() / v.len() as f64) as f32;
     let mut kept = vec![0];
     let mut prev = frame(0);
-    for i in 1..t {
+    for i in 1..total {
         let cur = frame(i);
         let denom = (mean_abs(&cur) + mean_abs(&prev)) / 2.0 + 1e-6;
         let diff = (cur
@@ -215,12 +228,27 @@ pub fn fit_token_budget_indices_with(
     budget: usize,
     threshold: f32,
 ) -> Vec<usize> {
+    fit_token_budget_indices_repeated(data, shape, 1, budget, threshold)
+}
+
+/// [`fit_token_budget_indices_with`] over the stack repeated `multiplier` times along time
+/// (upstream's `latent.repeat(1, 1, multiplier, 1, 1)` before the fit), without materializing the
+/// repeat: the returned indices are into the virtual `T · multiplier` stack, whose frame `i` is
+/// stored frame `i % T`.
+pub fn fit_token_budget_indices_repeated(
+    data: &[f32],
+    shape: [usize; 4],
+    multiplier: usize,
+    budget: usize,
+    threshold: f32,
+) -> Vec<usize> {
     let [_, t, h, w] = shape;
+    let t = t * multiplier.max(1);
     let per_frame = (h / 2) * (w / 2);
     if per_frame.saturating_mul(t) <= budget {
         return (0..t).collect();
     }
-    let mut idx = dedup_frame_indices(data, shape, threshold);
+    let mut idx = dedup_repeated(data, shape, multiplier.max(1), threshold);
     let kept_t = idx.len();
     if per_frame.saturating_mul(kept_t) > budget {
         let fit_t = (budget / per_frame.max(1)).max(1);
@@ -443,7 +471,7 @@ pub fn refine_latent(
     full: &[f32],
     full_shape: [usize; 4],
     steps: u32,
-    lr: f32,
+    lr: f64,
     cancel: &crate::runtime::CancelFlag,
 ) -> crate::Result<Vec<f32>> {
     let [c, t, h, w] = small_shape;
@@ -476,7 +504,17 @@ pub fn refine_latent(
         b_shape = s;
     }
     let scale = 2.0 / (fc * ft * fh * fw) as f64;
-    let (beta1, beta2, eps) = (0.9f32, 0.999f32, 1e-8f32);
+    // torch's Adam keeps β, ε and lr as Python floats (f64): the bias corrections and step size
+    // are f64 scalars, applied to the f32 state as f32 multipliers.
+    const BETA1: f64 = 0.9;
+    const BETA2: f64 = 0.999;
+    const EPS: f64 = 1e-8;
+    let (one_minus_b1, b2, one_minus_b2, eps) = (
+        (1.0 - BETA1) as f32,
+        BETA2 as f32,
+        (1.0 - BETA2) as f32,
+        EPS as f32,
+    );
     let mut p = small.to_vec();
     let mut m = vec![0f32; p.len()];
     let mut v = vec![0f32; p.len()];
@@ -503,14 +541,14 @@ pub fn refine_latent(
             });
             gp = next;
         }
-        let bc1 = 1.0 - f64::from(beta1).powi(step as i32);
-        let bc2 = 1.0 - f64::from(beta2).powi(step as i32);
-        let step_size = (f64::from(lr) / bc1) as f32;
+        let bc1 = 1.0 - BETA1.powi(step as i32);
+        let bc2 = 1.0 - BETA2.powi(step as i32);
+        let step_size = (lr / bc1) as f32;
         let bc2_sqrt = bc2.sqrt() as f32;
         for i in 0..p.len() {
             let g = (scale * (gp[i] - b[i])) as f32;
-            m[i] += (1.0 - beta1) * (g - m[i]);
-            v[i] = v[i] * beta2 + (1.0 - beta2) * g * g;
+            m[i] += one_minus_b1 * (g - m[i]);
+            v[i] = v[i] * b2 + one_minus_b2 * g * g;
             let denom = v[i].sqrt() / bc2_sqrt + eps;
             p[i] -= step_size * (m[i] / denom);
         }

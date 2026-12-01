@@ -112,8 +112,8 @@ pub fn encoder_geometry(vae: &MiniMaxH3VideoVae) -> RefModEncoderGeometry {
     }
 }
 
-/// Encode prepared VAE pixels (`[1, 3, T, H, W]`) to the normalized posterior **mean**
-/// ([`LatentCodec::encode`]), read back to the host.
+/// Encode prepared VAE pixels (`[1, 3, T, H, W]`) in one call to the normalized posterior
+/// **mean** (the [`LatentCodec::encode`] contract), read back to the host.
 pub fn encode_pixels(vae: &MiniMaxH3VideoVae, pixels: &Tensor) -> Result<RefModRawLatent> {
     let s = pixels.dims();
     if s.len() != 5 || s[0] != 1 {
@@ -121,16 +121,7 @@ pub fn encode_pixels(vae: &MiniMaxH3VideoVae, pixels: &Tensor) -> Result<RefModR
             "{REFMOD_EXTRACTOR_ID}: a source must be [1, 3, T, H, W]; got {s:?}"
         )));
     }
-    let z = LatentCodec::encode(vae, pixels)?.to_dtype(DType::F32)?;
-    let zs = z.dims().to_vec();
-    if zs.len() != 5 {
-        return Err(CandleError::Msg(format!(
-            "{REFMOD_EXTRACTOR_ID}: the VAE returned a rank-{} latent",
-            zs.len()
-        )));
-    }
-    let data = z.flatten_all()?.to_vec1::<f32>()?;
-    Ok(RefModRawLatent::new([zs[1], zs[2], zs[3], zs[4]], data).map_err(GenCoreError::from)?)
+    to_host(&LatentCodec::encode(vae, pixels)?)
 }
 
 /// Encode already-prepared VAE pixels (`[1, 3, T, H, W]` each) into normalized latents, one per
@@ -161,18 +152,50 @@ pub fn encode_sources(
     Ok(out)
 }
 
-/// One planned source: prepare its frames exactly as the plan decided, convert them to VAE pixels
-/// (`[1, 3, T, H, W]`), encode, and drop the pixels.
+/// One planned source, **one encoder clip at a time**: for each
+/// [`RefModEncoderGeometry::clip_spans`] span, prepare just that clip's frames as the plan
+/// decided, pad it by repeating its last frame, encode it ([`MiniMaxH3VideoVae::encode_clip_posterior`]),
+/// normalize the posterior mean and read it back; then concatenate the clips and drop the VAE's
+/// encoded tail. This is the whole-clip [`LatentCodec::encode`] of the source, computed without ever
+/// holding more than one clip of pixels (host or device).
 pub fn encode_planned_source(
     vae: &MiniMaxH3VideoVae,
     planned: &RefModPlannedSource,
     source: &RefModSource,
     device: &Device,
 ) -> Result<RefModRawLatent> {
-    let frames = gen_core_h3::h3_refmod::prepare_planned_frames(source, planned)?;
-    let pixels = crate::conditioning::reference_clip_to_vae_pixels(&frames, device)?;
-    drop(frames);
-    encode_pixels(vae, &pixels)
+    let geometry = encoder_geometry(vae);
+    let n = planned.frame_indices.len();
+    let mut clips = Vec::new();
+    for span in geometry.clip_spans(n) {
+        let mut frames =
+            gen_core_h3::h3_refmod::prepare_planned_frames(source, planned, span.start..span.end)?;
+        if let Some(last) = frames.last().cloned() {
+            frames.extend(std::iter::repeat_n(last, span.pad));
+        }
+        let pixels = crate::conditioning::reference_clip_to_vae_pixels(&frames, device)?;
+        drop(frames);
+        let posterior = vae.encode_clip_posterior(&pixels)?;
+        drop(pixels);
+        clips.push(to_host(&vae.normalize(posterior.mean())?)?);
+    }
+    Ok(RefModRawLatent::concat_frames(&clips)
+        .and_then(|z| z.drop_tail_frames(geometry.tail_drop(n)))
+        .map_err(GenCoreError::from)?)
+}
+
+/// Read a normalized latent (`[1, C, T, H, W]`) back to the host as `f32`.
+fn to_host(z: &Tensor) -> Result<RefModRawLatent> {
+    let z = z.to_dtype(DType::F32)?;
+    let zs = z.dims().to_vec();
+    if zs.len() != 5 {
+        return Err(CandleError::Msg(format!(
+            "{REFMOD_EXTRACTOR_ID}: the VAE returned a rank-{} latent",
+            zs.len()
+        )));
+    }
+    let data = z.flatten_all()?.to_vec1::<f32>()?;
+    Ok(RefModRawLatent::new([zs[1], zs[2], zs[3], zs[4]], data).map_err(GenCoreError::from)?)
 }
 
 /// The whole extraction against an already-loaded VAE: plan against this VAE, then encode each
@@ -210,7 +233,13 @@ impl RefModExtractor for MiniMaxH3RefModExtractor {
         let vae = MiniMaxH3VideoVae::load_encode_only(&self.root, &self.device, self.dtype)?;
         let artifact = extract_with_vae(&vae, req, &self.device, on_progress);
         drop(vae);
-        crate::dit::release_device_memory(&self.device)?;
+        // The extraction's own outcome wins: a failed cache release after it is logged, never
+        // allowed to replace a finished artifact or the extraction's error.
+        if let Err(e) = crate::dit::release_device_memory(&self.device) {
+            tracing::warn!(
+                "{REFMOD_EXTRACTOR_ID}: releasing device memory after extraction failed: {e}"
+            );
+        }
         Ok(artifact?)
     }
 }

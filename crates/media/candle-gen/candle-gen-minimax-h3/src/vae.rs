@@ -579,6 +579,18 @@ impl MiniMaxH3VideoVae {
         )
     }
 
+    /// One clip of [`Self::encode`], on its own: cast `pixels` (`[B, 3, F, H, W]`, `F <=
+    /// clip_length`) to the VAE dtype, run [`Self::encode_clip`] and split the posterior. For a
+    /// single frame this *is* `encode`; for a longer input, `encode` runs exactly this on each
+    /// `clip_length`-frame slice of the input padded (by repeating its last frame) to whole clips,
+    /// concatenates the posteriors along time and drops `token_drop` latent frames from the tail —
+    /// so a caller that streams those slices through here reproduces `encode` without holding the
+    /// whole input on the device.
+    pub fn encode_clip_posterior(&self, pixels: &Tensor) -> Result<DiagonalGaussian> {
+        self.encode_half()?;
+        DiagonalGaussian::from_parameters(&self.encode_clip(&pixels.to_dtype(self.dtype)?)?)
+    }
+
     /// Encode normalized pixels `[B, 3, T, H, W]` into a posterior — the reference's `encode`.
     ///
     /// **A single frame takes a different path.** `T == 1` short-circuits straight to

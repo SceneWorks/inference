@@ -183,15 +183,22 @@ fn concept_types_are_upstreams_verbatim_list() {
         assert_eq!(c.as_str().parse::<RefModConcept>().unwrap(), c);
         assert_eq!(serde_json::to_value(c).unwrap(), json!(c.as_str()));
     }
+    // Verbatim `core:59-66` comments, for all six.
+    let glosses: Vec<&str> = RefModConcept::ALL
+        .iter()
+        .map(|c| c.upstream_description())
+        .collect();
     assert_eq!(
-        RefModConcept::Identity.upstream_description(),
-        Some("a specific person/character")
+        glosses,
+        vec![
+            "unspecified / mixed",
+            "a specific person/character — use mode=\"encode\" for this",
+            "a pose, dance, gesture, camera move",
+            "an outfit / garment, decoupled from who's wearing it",
+            "environment / set / location plate",
+            "look/grade/animation style, not a concrete subject",
+        ]
     );
-    assert_eq!(
-        RefModConcept::PoseMotion.upstream_description(),
-        Some("a pose/dance/gesture/camera move")
-    );
-    assert_eq!(RefModConcept::Style.upstream_description(), None);
     assert_eq!(
         auto_tags(2, 1, 3, Some(0.25)),
         vec!["2 img, 1 vid", "x3 repeat", "masked (bg_retention=0.25)"]
@@ -640,12 +647,16 @@ fn plan_refusals_are_typed_and_actionable() {
     assert!(e.to_string().contains("empty source"), "{e}");
     let mut big = RefModRecipe::identity("x");
     big.short_edge = 2048;
-    // 2048 x 40000 keeps a 128 x 2500 latent: 64 · 1250 = 80 000 tokens in one frame.
+    // Through a 4x encoder, 2048 x 16000 keeps a 512 x 4000 latent: 256 · 2000 = 512 000 tokens
+    // in one frame (the shipped 16x VAE cannot reach the bound within the 16384 px edge cap).
     let e = plan_extraction(
-        &[info("a", I, 2048, 40_000, 1)],
+        &[info("a", I, 2048, 16_000, 1)],
         RefModMaskLayout::None,
         &big,
-        geo,
+        RefModEncoderGeometry {
+            spatial_factor: 4,
+            ..geo
+        },
     )
     .unwrap_err();
     assert!(e.to_string().contains("lower shortEdge"), "{e}");
@@ -899,4 +910,420 @@ fn an_image_slot_given_several_frames_keeps_frame_zero() {
     assert_eq!(p.sources[0].kind, RefModMediaKind::Image);
     assert_eq!(p.sources[0].frame_indices, vec![0]);
     assert_eq!(p.latent_shape, [24, 1, 20, 20]);
+}
+
+// --- review round 1 ---------------------------------------------------------------------------------
+
+/// A small deterministic generator for property-style cases.
+fn lcg(seed: &mut u64) -> f64 {
+    *seed = seed
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    (*seed >> 11) as f64 / (1u64 << 53) as f64
+}
+
+#[test]
+fn recipe_floats_round_trip_bit_exactly_through_json() {
+    let mut seed = 99u64;
+    for _ in 0..2000 {
+        let r = RefModRecipe {
+            refine_lr: lcg(&mut seed).max(1e-12),
+            dedup_threshold: lcg(&mut seed),
+            background_retention: lcg(&mut seed),
+            ..RefModRecipe::refined("p")
+        };
+        let text = serde_json::to_string(&r).unwrap();
+        let back: RefModRecipe = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            (
+                back.refine_lr.to_bits(),
+                back.dedup_threshold.to_bits(),
+                back.background_retention.to_bits()
+            ),
+            (
+                r.refine_lr.to_bits(),
+                r.dedup_threshold.to_bits(),
+                r.background_retention.to_bits()
+            ),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn refinement_matches_upstreams_adam_vectors() {
+    let v = &vectors()["optimize_latent"];
+    let (fs, full) = latent4(&v["z_full"]);
+    let (ss, small) = latent4(&v["z_small_pooled"]);
+    let lr = v["lr"].as_f64().unwrap();
+    for (steps, key) in [(1, "after_1_step"), (3, "after_3_steps")] {
+        let got = refine_latent(&small, ss, &full, fs, steps, lr, &CancelFlag::default()).unwrap();
+        close(&got, &latent4(&v[key]).1, 1e-5);
+    }
+    // Zero steps is upstream's early return: the pooled latent unchanged.
+    assert_eq!(
+        refine_latent(&small, ss, &full, fs, 0, lr, &CancelFlag::default()).unwrap(),
+        small
+    );
+}
+
+/// Explicit-operator Adam: `U` built column by column from the trilinear resize of basis vectors,
+/// the gradient `(2/N)·Uᵀ(U·p − z)` formed directly — independent of the tridiagonal-Gram path.
+fn brute_refine(
+    small: &[f32],
+    ss: [usize; 4],
+    full: &[f32],
+    fs: [usize; 4],
+    steps: u32,
+    lr: f64,
+) -> Vec<f32> {
+    let n = small.len();
+    let cols: Vec<Vec<f64>> = (0..n)
+        .map(|j| {
+            let mut e = vec![0f32; n];
+            e[j] = 1.0;
+            math::trilinear_resize(&e, ss, [fs[1], fs[2], fs[3]])
+                .into_iter()
+                .map(f64::from)
+                .collect()
+        })
+        .collect();
+    let nf = full.len() as f64;
+    let (mut p, mut m, mut v) = (small.to_vec(), vec![0f32; n], vec![0f32; n]);
+    for step in 1..=steps {
+        let mut up = vec![0f64; full.len()];
+        for (j, c) in cols.iter().enumerate() {
+            for (k, &cv) in c.iter().enumerate() {
+                up[k] += cv * f64::from(p[j]);
+            }
+        }
+        let r: Vec<f64> = up
+            .iter()
+            .zip(full)
+            .map(|(a, &b)| a - f64::from(b))
+            .collect();
+        let g: Vec<f32> = cols
+            .iter()
+            .map(|c| (2.0 / nf * c.iter().zip(&r).map(|(a, b)| a * b).sum::<f64>()) as f32)
+            .collect();
+        let bc1 = 1.0 - 0.9f64.powi(step as i32);
+        let bc2 = 1.0 - 0.999f64.powi(step as i32);
+        for i in 0..n {
+            m[i] += 0.1f32 * (g[i] - m[i]);
+            v[i] = v[i] * 0.999 + 0.001f32 * g[i] * g[i];
+            let denom = v[i].sqrt() / (bc2.sqrt() as f32) + 1e-8;
+            p[i] -= (lr / bc1) as f32 * (m[i] / denom);
+        }
+    }
+    p
+}
+
+/// Asymmetric grids, a temporal upsample (`T` 2 → 9), a downsampling "pool" larger than the
+/// encode, and channel counts above one: the Gram-factored refinement equals the explicit one.
+#[test]
+fn refinement_matches_an_explicit_operator_on_asymmetric_and_temporal_grids() {
+    let mut seed = 7u64;
+    for (ss, fs) in [
+        ([2, 3, 4, 6], [2, 7, 13, 17]),
+        ([3, 1, 4, 4], [3, 1, 20, 30]),
+        ([2, 4, 8, 8], [2, 2, 5, 6]),
+        ([1, 2, 2, 2], [1, 9, 2, 2]),
+    ] {
+        let small: Vec<f32> = (0..ss.iter().product::<usize>())
+            .map(|_| (lcg(&mut seed) * 2.0 - 1.0) as f32)
+            .collect();
+        let full: Vec<f32> = (0..fs.iter().product::<usize>())
+            .map(|_| (lcg(&mut seed) * 6.0 - 3.0) as f32)
+            .collect();
+        for steps in [1u32, 7, 40] {
+            let got =
+                refine_latent(&small, ss, &full, fs, steps, 0.02, &CancelFlag::default()).unwrap();
+            let want = brute_refine(&small, ss, &full, fs, steps, 0.02);
+            let worst = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                worst < 1e-4,
+                "{ss:?} -> {fs:?}, {steps} steps: max |diff| {worst:e}"
+            );
+        }
+    }
+}
+
+fn mse_upsampled(small: &[f32], ss: [usize; 4], full: &[f32], fs: [usize; 4]) -> f64 {
+    math::trilinear_resize(small, ss, [fs[1], fs[2], fs[3]])
+        .iter()
+        .zip(full)
+        .map(|(a, b)| f64::from(a - b).powi(2))
+        .sum::<f64>()
+        / full.len() as f64
+}
+
+#[test]
+fn refinement_lowers_upstreams_loss_and_stops_on_cancel() {
+    let fs = [24, 3, 20, 30];
+    let full = synthetic(fs, 3).data;
+    let ss = [24, 3, 8, 10];
+    let pooled = pool_latent(&full, fs, [3, 8, 10]).unwrap();
+    let refined = refine_latent(&pooled, ss, &full, fs, 200, 0.02, &CancelFlag::default()).unwrap();
+    let (before, after) = (
+        mse_upsampled(&pooled, ss, &full, fs),
+        mse_upsampled(&refined, ss, &full, fs),
+    );
+    assert!(
+        after < before * 0.95,
+        "refinement must lower the loss: {after} vs {before}"
+    );
+    let cancelled = CancelFlag::default();
+    cancelled.cancel();
+    assert!(matches!(
+        refine_latent(&pooled, ss, &full, fs, 5, 0.02, &cancelled),
+        Err(crate::Error::Canceled)
+    ));
+    // Pairing errors are refused, not mis-indexed.
+    assert!(refine_latent(
+        &pooled,
+        [23, 3, 8, 10],
+        &full,
+        fs,
+        1,
+        0.02,
+        &CancelFlag::default()
+    )
+    .is_err());
+}
+
+/// Refined mode through the shared pipeline: each source pooled, rounded through F16, refined
+/// against its own encode and rounded again — exactly the planned geometry.
+#[test]
+fn refined_extraction_produces_exactly_the_planned_artifact() {
+    let mut recipe = RefModRecipe::refined("r");
+    recipe.refine_steps = 30;
+    let req = request(
+        vec![
+            RefModSource::image("portrait", image(1024, 1536)),
+            video("clip", 640, 360, 40, 24.0),
+        ],
+        recipe,
+    );
+    let plan = req.plan(RefModEncoderGeometry::MINIMAX_H3).unwrap();
+    let (a, handed, _) = run_synthetic(&req);
+    let a = a.unwrap();
+    assert_eq!(a.latent.shape(), plan.latent_shape);
+    assert_eq!(a.meta.optimize_steps, 30);
+    let parts: Vec<RefModRawLatent> = handed
+        .iter()
+        .zip(&plan.sources)
+        .map(|(l, ps)| {
+            let [t, h, w] = ps.stored_latent;
+            let small = [24, t, h, w];
+            let pooled = f16(&pool_latent(&l.data, l.shape, ps.stored_latent).unwrap());
+            let refined = refine_latent(
+                &pooled,
+                small,
+                &l.data,
+                l.shape,
+                30,
+                0.02,
+                &CancelFlag::default(),
+            )
+            .unwrap();
+            RefModRawLatent::new(small, f16(&refined)).unwrap()
+        })
+        .collect();
+    let want = stack_frames_raw(parts.iter().map(|l| (l.shape, l.data.as_slice())))
+        .unwrap()
+        .1;
+    assert_eq!(a.latent.data(), want.as_slice());
+    // And it differs from plain pooling.
+    let mut pooled = req.clone();
+    pooled.recipe.refine_steps = 0;
+    let (p, _, _) = run_synthetic(&pooled);
+    assert_ne!(p.unwrap().latent.data(), a.latent.data());
+}
+
+#[test]
+fn clip_spans_reproduce_the_vae_clip_grid_and_tail_drop() {
+    let g = RefModEncoderGeometry::MINIMAX_H3;
+    let spans = |n| {
+        g.clip_spans(n)
+            .iter()
+            .map(|s| (s.start, s.end, s.pad))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        spans(1),
+        vec![(0, 1, 0)],
+        "a still is the unpadded T == 1 path"
+    );
+    assert_eq!(g.tail_drop(1), 0);
+    assert_eq!(spans(2), vec![(0, 2, 15)]);
+    assert_eq!(spans(17), vec![(0, 17, 0)]);
+    assert_eq!(spans(20), vec![(0, 17, 0), (17, 20, 14)]);
+    assert_eq!(spans(34), vec![(0, 17, 0), (17, 34, 0)]);
+    // On the 17n + 5 lattice the streamed latent count is the 5n + 2 the VAE produces.
+    for n in 1..=12usize {
+        let frames = 17 * n + 5;
+        let clips = g.clip_spans(frames).len();
+        assert_eq!(
+            clips * 5 - g.tail_drop(frames),
+            5 * n + 2,
+            "{frames} frames"
+        );
+        assert_eq!(g.latent_frames(frames), 5 * n + 2);
+    }
+    assert_eq!(g.latent_frames(1), 1);
+    for n in 2..=100usize {
+        let clips = g.clip_spans(n);
+        assert_eq!(clips.first().unwrap().start, 0);
+        assert_eq!(clips.last().unwrap().end, n);
+        assert!(
+            clips.iter().rev().skip(1).all(|s| s.pad == 0),
+            "only the last clip pads"
+        );
+        assert_eq!(
+            clips.len() * 5 - g.tail_drop(n),
+            g.latent_frames(n),
+            "{n} frames"
+        );
+    }
+    // Streamed clips reassemble, and the tail drop takes the last latent frames.
+    let parts = [synthetic([24, 5, 2, 2], 0), synthetic([24, 5, 2, 2], 1)];
+    let joined = RefModRawLatent::concat_frames(&parts).unwrap();
+    assert_eq!(joined.shape, [24, 10, 2, 2]);
+    let dropped = joined.clone().drop_tail_frames(3).unwrap();
+    assert_eq!(dropped.shape, [24, 7, 2, 2]);
+    assert_eq!(dropped.data[..4], joined.data[..4]);
+    assert_eq!(
+        dropped.data[7 * 4..7 * 4 + 4],
+        joined.data[10 * 4..10 * 4 + 4]
+    );
+    assert!(synthetic([24, 3, 2, 2], 0).drop_tail_frames(3).is_err());
+}
+
+#[test]
+fn the_budget_fit_over_a_virtual_repeat_equals_the_materialized_repeat() {
+    for (t, m, budget) in [
+        (3usize, 4usize, 1000usize),
+        (5, 3, 400),
+        (2, 10, 64 * 7),
+        (4, 1, 64),
+    ] {
+        let shape = [24, t, 16, 16];
+        let base = synthetic(shape, t).data;
+        let plane = 256;
+        let mut repeated = Vec::new();
+        for c in 0..24 {
+            for _ in 0..m {
+                repeated.extend_from_slice(&base[c * t * plane..(c + 1) * t * plane]);
+            }
+        }
+        let materialized =
+            fit_token_budget_indices_with(&repeated, [24, t * m, 16, 16], budget, DEDUP_THRESHOLD);
+        let virtual_ = fit_token_budget_indices_repeated(&base, shape, m, budget, DEDUP_THRESHOLD);
+        assert_eq!(virtual_, materialized, "t={t} m={m} budget={budget}");
+    }
+}
+
+#[test]
+fn oversized_sources_and_requests_are_refused_before_decode() {
+    use RefModMediaKind::{Image as I, Video as V};
+    let r = RefModRecipe::pooled("x");
+    let geo = RefModEncoderGeometry::MINIMAX_H3;
+    let plan =
+        |inputs: &[RefModPlanInput]| plan_extraction(inputs, RefModMaskLayout::None, &r, geo);
+    // 4800 frames of 1824 x 1024: the reviewer's ~27 GB RGB8 case.
+    let e = plan(&[info("long", V, 1824, 1024, 4800)]).unwrap_err();
+    assert!(
+        matches!(&e, RefModError::PixelBudget { scope, max, .. }
+            if scope.contains("as decoded") && *max == REFMOD_MAX_SOURCE_PIXELS),
+        "{e}"
+    );
+    assert!(matches!(
+        crate::Error::from(e),
+        crate::Error::Unsupported(_)
+    ));
+    // Each source under its bound, the request over its own.
+    let many: Vec<RefModPlanInput> = (0..5)
+        .map(|i| info(&format!("v{i}"), V, 1920, 1080, 500))
+        .collect();
+    let e = plan(&many).unwrap_err().to_string();
+    assert!(e.contains("the request's sources as decoded"), "{e}");
+    // The encoded volume is bounded too: small decoded frames upscaled past it by the floor.
+    // 32 x 320 frames are floored to 320 x 3200: 49 M decoded pixel-frames, 4.9 G encoded.
+    let e = plan(&[info("thin", V, 32, 320, 4800)])
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("as encoded"), "{e}");
+    // Sides past the edge cap.
+    let e = plan(&[info("tall", I, 64, 20_000, 1)])
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("16384"), "{e}");
+    let bad = request(
+        vec![RefModSource::image(
+            "wide",
+            Image {
+                width: 16_385,
+                height: 1,
+                pixels: vec![0; 16_385 * 3],
+            },
+        )],
+        RefModRecipe::identity("x"),
+    );
+    assert!(bad.validate().unwrap_err().to_string().contains("16384"));
+    // The upstream default folder load (240 frames at a 1024 edge) is comfortably inside.
+    plan(&[info("ok", V, 1024, 576, 240)]).unwrap();
+}
+
+#[test]
+fn ineffective_settings_and_the_uncapped_budget_are_named_in_warnings() {
+    use RefModMediaKind::Image as I;
+    let geo = RefModEncoderGeometry::MINIMAX_H3;
+    let mut r = RefModRecipe::identity("x");
+    r.crop = RefModCrop::Stretch;
+    let w = plan_extraction(&[info("a", I, 64, 64, 1)], RefModMaskLayout::None, &r, geo)
+        .unwrap()
+        .warnings;
+    assert!(
+        w.iter().any(|w| w.contains("crop Stretch has no effect")),
+        "{w:?}"
+    );
+    // With a shared canvas the crop applies and nothing is said.
+    let w = plan_extraction(
+        &[info("a", I, 64, 64, 1), info("b", I, 64, 32, 1)],
+        RefModMaskLayout::None,
+        &r,
+        geo,
+    )
+    .unwrap()
+    .warnings;
+    assert!(!w.iter().any(|w| w.contains("no effect")), "{w:?}");
+    // maxTokens 0 names the RefMod token bound it falls back to.
+    let mut r = RefModRecipe::identity("x");
+    r.max_tokens = 0;
+    r.short_edge = 2048;
+    let inputs: Vec<RefModPlanInput> = (0..20)
+        .map(|i| info(&format!("s{i}"), I, 2048, 2048, 1))
+        .collect();
+    let p = plan_extraction(&inputs, RefModMaskLayout::None, &r, geo).unwrap();
+    assert!(p.budget_fit);
+    assert!(
+        p.warnings
+            .iter()
+            .any(|w| w.contains("the 65536-token RefMod bound (maxTokens 0 = no cap of its own)")),
+        "{:?}",
+        p.warnings
+    );
+    // Folder maxEdge follows upstream's 64-px widget step.
+    let e = RefModFolderOptions {
+        max_edge: 1000,
+        ..Default::default()
+    }
+    .validate()
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("multiple of 64"), "{e}");
 }

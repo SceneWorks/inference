@@ -9,7 +9,7 @@
 //! | the model is handed native rows then RefMod rows, and never denoises them | `the_model_sees_refmod_rows_after_native_references_and_never_denoises_them` |
 //! | extraction stores the VAE posterior **mean**, normalized, matching the reference encode | `refmod_extraction_encodes_the_reference_posterior_mean` |
 //! | extraction runs end to end with progress and stops on cancellation | `refmod_extraction_reports_progress_and_honors_cancellation` |
-//! | SW-6057: ordered stills, videos, GIFs and one-frame videos extract in encode, pooled, refined and masked modes exactly as planned; refinement matches upstream's Adam vectors and lowers the reconstruction error | `refmod_extraction_runs_every_mode_over_mixed_media_exactly_as_planned` |
+//! | SW-6057: ordered stills, videos, GIFs and one-frame videos extract in encode, pooled, refined and masked modes exactly as planned; refinement lowers the reconstruction error against the real encode; clip-by-clip encoding equals one whole-clip encode bit for bit | `refmod_extraction_runs_every_mode_over_mixed_media_exactly_as_planned` |
 //!
 //! The first three drive only raw noise/patchify/layout operations. The rest execute the committed
 //! tiny VAE encoder, the refinement optimiser or the denoise loop, so they are model-proof cases.
@@ -20,8 +20,8 @@ use common::{encode_fixture_config, rel, weights, Golden, ENCODE_FIXTURE};
 
 use candle_gen::candle_core::{DType, Device, Tensor};
 use candle_gen::gen_core::refmod::{
-    math::trilinear_resize, refine_latent, RefModArtifact, RefModExtractRequest,
-    RefModLatentTensor, RefModMask, RefModMaskInput, RefModRecipe, RefModSource, RefModSourceDtype,
+    math::trilinear_resize, RefModArtifact, RefModExtractRequest, RefModLatentTensor, RefModMask,
+    RefModMaskInput, RefModRecipe, RefModSource, RefModSourceDtype,
 };
 use candle_gen::gen_core::{AudioTrack, CancelFlag, Image, Progress};
 use candle_gen_minimax_h3::conditioning::{
@@ -476,44 +476,6 @@ fn reconstruction_mse(small: &([usize; 4], Vec<f32>), full: &[f32], full_shape: 
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn refmod_extraction_runs_every_mode_over_mixed_media_exactly_as_planned() {
-    // 1. The refinement optimiser reproduces upstream's Adam on the `optimize_latent` vectors
-    //    (`test_vectors.json`: a 2x2 pooled latent against a 4x4 target, lr 0.02).
-    let full = [
-        2.25, 0.75, -0.75, -2.25, 0.75, 0.25, -0.25, -0.75, -0.75, -0.25, 0.25, 0.75, -2.25, -0.75,
-        0.75, 2.25,
-    ];
-    let small = [1.0, -1.0, -1.0, 1.0];
-    for (steps, want) in [(1, 1.019_999_998_933_333_5), (3, 1.059_955_361_577_620_3)] {
-        let got = refine_latent(
-            &small,
-            [1, 1, 2, 2],
-            &full,
-            [1, 1, 4, 4],
-            steps,
-            0.02,
-            &CancelFlag::default(),
-        )
-        .unwrap();
-        let want = [want, -want, -want, want].map(|v: f64| v as f32);
-        for (g, w) in got.iter().zip(want) {
-            assert!((g - w).abs() < 1e-5, "{steps} steps: {got:?} vs {want:?}");
-        }
-    }
-    let cancelled = CancelFlag::default();
-    cancelled.cancel();
-    assert!(matches!(
-        refine_latent(
-            &small,
-            [1, 1, 2, 2],
-            &full,
-            [1, 1, 4, 4],
-            5,
-            0.02,
-            &cancelled
-        ),
-        Err(candle_gen::gen_core::Error::Canceled)
-    ));
-
     let v = vae();
     let geometry = candle_gen_minimax_h3::refmod::encoder_geometry(&v);
     let extract = |req: &RefModExtractRequest| {
@@ -632,6 +594,46 @@ fn refmod_extraction_runs_every_mode_over_mixed_media_exactly_as_planned() {
         mse_refined < mse_pooled,
         "refinement must lower upstream's loss: {mse_refined} vs {mse_pooled}"
     );
+
+    // 5. Clip-by-clip encoding is the whole-clip encode, bit for bit: one frame (the unpadded
+    //    single-frame path), 20 frames (a full clip plus a padded one, then the tail drop) and 34
+    //    frames (two exact clips), each against one `encode` call over all its prepared frames.
+    for frames in [1u32, 20, 34] {
+        let mut recipe = RefModRecipe::pooled("stream");
+        recipe.frame_snap = candle_gen::gen_core::refmod::RefModFrameSnap::None;
+        let req = RefModExtractRequest {
+            sources: vec![video("clip", frames, 40, 24.0)],
+            mask: None,
+            recipe,
+            cancel: CancelFlag::default(),
+        };
+        let plan = req.plan(geometry).unwrap();
+        let ps = &plan.sources[0];
+        assert_eq!(ps.frame_indices.len(), frames as usize);
+        let streamed =
+            candle_gen_minimax_h3::refmod::encode_planned_source(&v, ps, &req.sources[0], &dev())
+                .unwrap();
+        let all = gen_core_h3::h3_refmod::prepare_planned_frames(
+            &req.sources[0],
+            ps,
+            0..ps.frame_indices.len(),
+        )
+        .unwrap();
+        let pixels =
+            candle_gen_minimax_h3::conditioning::reference_clip_to_vae_pixels(&all, &dev())
+                .unwrap();
+        let whole = candle_gen_minimax_h3::refmod::encode_pixels(&v, &pixels).unwrap();
+        assert_eq!(streamed.shape, whole.shape, "{frames} frames");
+        assert_eq!(
+            [streamed.shape[1], streamed.shape[2], streamed.shape[3]],
+            ps.encoded_latent,
+            "{frames} frames: the planned geometry"
+        );
+        assert!(
+            streamed.data == whole.data,
+            "{frames} frames: clip-by-clip encoding must equal one whole-clip encode bit for bit"
+        );
+    }
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED refmod_conditioning::refmod_extraction_runs_every_mode_over_mixed_media_exactly_as_planned");

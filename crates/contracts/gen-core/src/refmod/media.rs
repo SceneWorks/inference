@@ -48,6 +48,15 @@ pub const REFMOD_MAX_SOURCES: usize = 256;
 /// Port decision: the most decoded frames one video source may carry (upstream's folder loader
 /// `max_frames` widget tops out at 4800, `nodes:1052`).
 pub const REFMOD_MAX_VIDEO_FRAMES: usize = 4800;
+/// Port decision: the longest source side, in pixels, an extraction accepts.
+pub const REFMOD_MAX_SOURCE_EDGE: u32 = 16_384;
+/// Port decision: the most pixel-frames (`frames · width · height`) one source may carry — both as
+/// decoded (what the caller holds in memory) and as handed to the VAE after resizing. 2^30 is 240
+/// frames of 2048 x 2048, ~3 GiB of RGB8; the encoded latent of that volume is ~120 MB of f32.
+pub const REFMOD_MAX_SOURCE_PIXELS: u64 = 1 << 30;
+/// Port decision: the most pixel-frames one extraction may carry over all its sources, decoded and
+/// as encoded.
+pub const REFMOD_MAX_REQUEST_PIXELS: u64 = 1 << 32;
 /// Upstream's folder image extensions (`common:10`).
 pub const REFMOD_FOLDER_IMAGE_EXTENSIONS: [&str; 6] =
     [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"];
@@ -166,6 +175,13 @@ impl RefModSource {
                     img.width,
                     img.height,
                     img.pixels.len()
+                )));
+            }
+            if img.width > REFMOD_MAX_SOURCE_EDGE || img.height > REFMOD_MAX_SOURCE_EDGE {
+                return Err(RefModError::Recipe(format!(
+                    "source {index} ({label:?}) frame {f} is {}x{}; sides above \
+                     {REFMOD_MAX_SOURCE_EDGE} px are refused — downscale it first",
+                    img.width, img.height
                 )));
             }
             if (img.width, img.height) != (first.width, first.height) {
@@ -295,7 +311,7 @@ pub struct RefModFolderOptions {
     pub max_items: usize,
     /// Most frames decoded per video (2..=4800, default 240).
     pub max_frames: usize,
-    /// Longest edge after the load-time downscale (256..=4096, default 1024).
+    /// Longest edge after the load-time downscale (256..=4096 in steps of 64, default 1024).
     pub max_edge: u32,
     /// GIF handling.
     pub gif_frames: RefModGifFrames,
@@ -328,6 +344,12 @@ impl RefModFolderOptions {
                     range.end()
                 )));
             }
+        }
+        if !self.max_edge.is_multiple_of(64) {
+            return Err(RefModError::Recipe(format!(
+                "folder maxEdge {} must be a multiple of 64 (upstream's widget step)",
+                self.max_edge
+            )));
         }
         Ok(())
     }

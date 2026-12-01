@@ -31,8 +31,8 @@ use super::math::{
     snap_clip_17k5, token_count,
 };
 use super::media::{
-    RefModMaskLayout, RefModMediaKind, RefModSourceInfo, REFMOD_MAX_SOURCES,
-    REFMOD_MAX_VIDEO_FRAMES,
+    RefModMaskLayout, RefModMediaKind, RefModSourceInfo, REFMOD_MAX_REQUEST_PIXELS,
+    REFMOD_MAX_SOURCES, REFMOD_MAX_SOURCE_EDGE, REFMOD_MAX_SOURCE_PIXELS, REFMOD_MAX_VIDEO_FRAMES,
 };
 use super::recipe::{auto_tags, RefModCanvas, RefModConcept, RefModCrop, RefModFrameSnap};
 use super::{
@@ -80,6 +80,46 @@ impl RefModEncoderGeometry {
             - self.token_drop as usize
     }
 
+    /// How the VAE encodes `pixel_frames` frames, clip by clip: one span per clip of
+    /// `clip_length` frames, the last one padded by repeating its final frame (`pad` copies), and
+    /// [`Self::token_drop`] latent frames dropped from the encoded tail. A single frame is one
+    /// unpadded span with no drop (the VAE's `T == 1` path). Encoding the spans one at a time and
+    /// concatenating their latents is identical to one whole-clip encode: the H3 VAE pads the
+    /// whole input to whole clips by repeating its last frame and encodes each clip independently
+    /// (`encode` / `encode_clip`), so only the last clip ever carries padding.
+    ///
+    /// [`Self::token_drop`]: RefModEncoderGeometry::token_drop
+    pub fn clip_spans(&self, pixel_frames: usize) -> Vec<RefModClipSpan> {
+        if pixel_frames <= 1 {
+            return vec![RefModClipSpan {
+                start: 0,
+                end: pixel_frames,
+                pad: 0,
+            }];
+        }
+        let clip = self.clip_length as usize;
+        (0..pixel_frames.div_ceil(clip))
+            .map(|i| {
+                let start = i * clip;
+                let end = (start + clip).min(pixel_frames);
+                RefModClipSpan {
+                    start,
+                    end,
+                    pad: clip - (end - start),
+                }
+            })
+            .collect()
+    }
+
+    /// Latent frames dropped from the encoded tail of `pixel_frames` frames (`0` for one frame).
+    pub fn tail_drop(&self, pixel_frames: usize) -> usize {
+        if pixel_frames <= 1 {
+            0
+        } else {
+            self.token_drop as usize
+        }
+    }
+
     /// Check the geometry is usable.
     pub fn validate(&self) -> Result<(), RefModError> {
         if self.spatial_factor == 0
@@ -94,6 +134,19 @@ impl RefModEncoderGeometry {
         }
         Ok(())
     }
+}
+
+/// One encoder clip of a source's planned frames: positions `start..end` of
+/// [`RefModPlannedSource::frame_indices`], then `pad` repeats of the last of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefModClipSpan {
+    /// First planned-frame position.
+    pub start: usize,
+    /// One past the last planned-frame position.
+    pub end: usize,
+    /// Repeats of the last frame appended to fill the clip.
+    pub pad: usize,
 }
 
 /// One ordered plan input: a probed source, or one the caller could not read.
@@ -301,6 +354,7 @@ pub fn plan_extraction(
     let recipe = effective;
 
     let mut excluded = Vec::new();
+    let mut decoded_total = 0u64;
     let mut infos: Vec<(usize, &RefModSourceInfo)> = Vec::new();
     for (i, input) in inputs.iter().enumerate() {
         match input {
@@ -317,6 +371,22 @@ pub fn plan_extraction(
                         info.label, info.width, info.height, info.frames
                     )));
                 }
+                if info.width > REFMOD_MAX_SOURCE_EDGE || info.height > REFMOD_MAX_SOURCE_EDGE {
+                    return Err(RefModError::Recipe(format!(
+                        "source {i} ({:?}) is {}x{}; sides above {REFMOD_MAX_SOURCE_EDGE} px are \
+                         refused — downscale it first",
+                        info.label, info.width, info.height
+                    )));
+                }
+                let decoded = info.frames as u64 * u64::from(info.width) * u64::from(info.height);
+                if decoded > REFMOD_MAX_SOURCE_PIXELS {
+                    return Err(RefModError::PixelBudget {
+                        scope: format!("source {i} ({:?}) as decoded", info.label),
+                        pixels: decoded,
+                        max: REFMOD_MAX_SOURCE_PIXELS,
+                    });
+                }
+                decoded_total += decoded;
                 if info.frames > REFMOD_MAX_VIDEO_FRAMES {
                     return Err(RefModError::Recipe(format!(
                         "source {i} ({:?}) has {} frames, above the {REFMOD_MAX_VIDEO_FRAMES}-frame \
@@ -347,6 +417,13 @@ pub fn plan_extraction(
                 excluded.len()
             )
         }));
+    }
+    if decoded_total > REFMOD_MAX_REQUEST_PIXELS {
+        return Err(RefModError::PixelBudget {
+            scope: "the request's sources as decoded".into(),
+            pixels: decoded_total,
+            max: REFMOD_MAX_REQUEST_PIXELS,
+        });
     }
     if infos.len() > REFMOD_MAX_SOURCES {
         return Err(RefModError::Recipe(format!(
@@ -410,6 +487,7 @@ pub fn plan_extraction(
 
     let spatial = encoder.spatial_factor;
     let mut sources = Vec::with_capacity(infos.len());
+    let mut encoded_total = 0u64;
     for (input_index, info) in infos {
         // A video is a video iff it has more than one frame (`nodes:1330`); an image slot keeps
         // only frame 0 of whatever it was given (`nodes:1331`).
@@ -495,6 +573,15 @@ pub fn plan_extraction(
                 2 * spatial
             )));
         }
+        let encoded = frame_indices.len() as u64 * u64::from(pw) * u64::from(ph);
+        if encoded > REFMOD_MAX_SOURCE_PIXELS {
+            return Err(RefModError::PixelBudget {
+                scope: format!("source {input_index} ({label:?}) as encoded"),
+                pixels: encoded,
+                max: REFMOD_MAX_SOURCE_PIXELS,
+            });
+        }
+        encoded_total += encoded;
         sources.push(RefModPlannedSource {
             input_index,
             label: label.clone(),
@@ -518,6 +605,13 @@ pub fn plan_extraction(
         });
     }
 
+    if encoded_total > REFMOD_MAX_REQUEST_PIXELS {
+        return Err(RefModError::PixelBudget {
+            scope: "the request's sources as encoded".into(),
+            pixels: encoded_total,
+            max: REFMOD_MAX_REQUEST_PIXELS,
+        });
+    }
     let [_, h, w] = sources[0].stored_latent;
     if let Some(s) = sources
         .iter()
@@ -545,14 +639,33 @@ pub fn plan_extraction(
     } else {
         repeated
     };
+    // Name the budget that applies: the recipe's cap, or — for upstream's "0 = no cap" — the
+    // per-RefMod token bound this engine validates every artifact against.
+    let budget_name = if recipe.max_tokens == 0 {
+        format!("the {REFMOD_MAX_TOKENS}-token RefMod bound (maxTokens 0 = no cap of its own)")
+    } else {
+        format!("maxTokens {budget}")
+    };
     if per_frame > budget {
         warnings.push(format!(
-            "one latent frame ({per_frame} tokens) exceeds maxTokens {budget}; one frame is kept"
+            "one latent frame ({per_frame} tokens) exceeds {budget_name}; one frame is kept"
         ));
     } else if budget_fit {
         warnings.push(format!(
-            "{repeated} frames x {per_frame} tokens exceeds maxTokens {budget}: near-duplicate \
-             frames are dropped, then at most {final_t} frames are kept"
+            "{repeated} frames x {per_frame} tokens exceeds {budget_name}: near-duplicate frames \
+             are dropped, then at most {final_t} frames are kept"
+        ));
+    }
+    if canvas.is_none() && recipe.crop != RefModCrop::Center {
+        warnings.push(format!(
+            "crop {:?} has no effect: no shared canvas applies ({}), so every source is resized \
+             onto its own short-edge target",
+            recipe.crop,
+            if encode {
+                "a single source with canvas firstSource"
+            } else {
+                "training mode"
+            }
         ));
     }
     let image_count = sources

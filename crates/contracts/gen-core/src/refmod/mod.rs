@@ -55,20 +55,23 @@ pub use extract::{
 };
 pub use math::{
     apply_strength, aspect_grid, blur_latent, dedup_frame_indices, ensure_min_size,
-    fit_token_budget_indices, fit_token_budget_indices_with, linspace_f32, linspace_indices,
-    mask_latent, mask_to_latent_grid, pool_latent, refine_latent, resize_target_short_edge,
-    snap_causal_4k1, snap_clip_17k5, token_count, BLUR_FACTOR, DEDUP_THRESHOLD,
+    fit_token_budget_indices, fit_token_budget_indices_repeated, fit_token_budget_indices_with,
+    linspace_f32, linspace_indices, mask_latent, mask_to_latent_grid, pool_latent, refine_latent,
+    resize_target_short_edge, snap_causal_4k1, snap_clip_17k5, token_count, BLUR_FACTOR,
+    DEDUP_THRESHOLD,
 };
 pub use media::{
     folder_image_size, folder_video_frame_indices, plan_folder, RefModFolderEntry,
     RefModFolderItem, RefModFolderListing, RefModFolderOptions, RefModFolderSkip,
     RefModFolderSkipReason, RefModGifFrames, RefModMask, RefModMaskInput, RefModMaskLayout,
     RefModMedia, RefModMediaKind, RefModSource, RefModSourceInfo, REFMOD_FOLDER_IMAGE_EXTENSIONS,
-    REFMOD_FOLDER_VIDEO_EXTENSIONS, REFMOD_MAX_SOURCES, REFMOD_MAX_VIDEO_FRAMES,
+    REFMOD_FOLDER_VIDEO_EXTENSIONS, REFMOD_MAX_REQUEST_PIXELS, REFMOD_MAX_SOURCES,
+    REFMOD_MAX_SOURCE_EDGE, REFMOD_MAX_SOURCE_PIXELS, REFMOD_MAX_VIDEO_FRAMES,
 };
 pub use plan::{
-    center_crop_box, plan_extraction, RefModCropBox, RefModEncoderGeometry, RefModExclusion,
-    RefModFit, RefModPlan, RefModPlanInput, RefModPlannedSource, REFMOD_MIN_SOURCE_EDGE,
+    center_crop_box, plan_extraction, RefModClipSpan, RefModCropBox, RefModEncoderGeometry,
+    RefModExclusion, RefModFit, RefModPlan, RefModPlanInput, RefModPlannedSource,
+    REFMOD_MIN_SOURCE_EDGE,
 };
 pub use recipe::{
     auto_tags, RefModCanvas, RefModConcept, RefModCrop, RefModFrameSnap, RefModMode, RefModRecipe,
@@ -222,6 +225,20 @@ pub enum RefModError {
     /// An extraction recipe value is out of range or unsupported.
     #[error("refmod recipe: {0}")]
     Recipe(String),
+    /// A source or the whole request carries more pixel-frames than an extraction admits.
+    #[error(
+        "refmod: {scope} is {pixels} pixel-frames (frames x width x height), above the {max} bound \
+         — use fewer or shorter videos, decode them at a smaller size, or lower shortEdge / \
+         latentFrames"
+    )]
+    PixelBudget {
+        /// What was measured (a named source, decoded or encoded; or the request).
+        scope: String,
+        /// Pixel-frames measured.
+        pixels: u64,
+        /// The bound.
+        max: u64,
+    },
     /// A conditioning strength is out of range.
     #[error(
         "refmod: strength {0} is outside 0..=1 — 1 applies the RefMod fully, 0 removes it, and a \
@@ -233,7 +250,9 @@ pub enum RefModError {
 impl From<RefModError> for crate::Error {
     fn from(e: RefModError) -> Self {
         match e {
-            RefModError::Recipe(_) => crate::Error::Unsupported(e.to_string()),
+            RefModError::Recipe(_) | RefModError::PixelBudget { .. } => {
+                crate::Error::Unsupported(e.to_string())
+            }
             other => crate::Error::Msg(other.to_string()),
         }
     }

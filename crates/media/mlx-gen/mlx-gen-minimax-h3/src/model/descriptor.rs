@@ -68,7 +68,9 @@ pub fn route() -> RouteRecord {
             adapters: AdapterSurface::lora_and_lokr(AdapterInstallPolicy::ForwardResidual)
                 .with_routing(mlx_gen::gen_core::CanonicalAdapterRouting::new(
                     "minimax-h3-mlx",
-                    "transformer",
+                    // The adapter target is the DiT component; the partition literal stays a
+                    // named constant (`ref2va_checkpoint::every_dit_load_site_is_driven_by_the_task`).
+                    super::DIT_COMPONENT,
                     mlx_gen::gen_core::adapter_routing::families::minimax_h3_alias_table(),
                     true,
                 )),

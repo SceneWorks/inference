@@ -278,7 +278,8 @@ mod tests {
 
     /// **The correctness gate.** On the default 768×1344 canvas the feed-forward projection crosses
     /// `i32::MAX` between 243 and 260 frames — inside the advertised duration envelope — while the
-    /// gating 576×320 canvas never gets within a quarter of the bound.
+    /// gating 576×320 canvas stays under half the bound at every rung of the 481-frame lattice
+    /// (753 M elements at 481 frames, against 2 147 M).
     ///
     /// This is the number sc-17152's `hardMaxDuration` is derived from, so it is pinned as an exact
     /// lattice rung rather than as an inequality.
@@ -294,7 +295,8 @@ mod tests {
         // The default canvas: 243 frames (10.125 s) is under, 260 frames (10.833 s) is over.
         assert!(!over(1344, 768, 243), "243 frames must be writable");
         assert!(over(1344, 768, 260), "260 frames must cross the bound");
-        assert!(over(1344, 768, 345), "the lattice top is well over");
+        assert!(over(1344, 768, 345), "345 frames is well over");
+        assert!(over(1344, 768, 481), "the lattice top is well over");
 
         // ...and the largest writable lattice rung is exactly 243.
         assert_eq!(
@@ -308,14 +310,14 @@ mod tests {
             let c = DitSequenceCost::new(seq_at(576, 320, frames), &cfg).unwrap();
             assert!(!c.over_writable_bound(), "{frames} frames at 576x320");
             assert!(
-                c.widest_materialized_elements() * 3 < MAX_WRITABLE_ELEMS,
+                c.widest_materialized_elements() * 2 < MAX_WRITABLE_ELEMS,
                 "{frames} frames at 576x320 is {} elements, closer to the bound than expected",
                 c.widest_materialized_elements()
             );
         }
         assert_eq!(
             largest_writable_frame_count(20, 36, PATCH_SIZE, TEXT_TOKENS, 0, 2, &cfg).unwrap(),
-            Some(345),
+            Some(481),
             "every legal duration is writable at the gating canvas"
         );
     }

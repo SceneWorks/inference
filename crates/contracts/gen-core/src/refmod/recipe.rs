@@ -107,13 +107,16 @@ impl RefModConcept {
         }
     }
 
-    /// Upstream's own gloss for the concept, verbatim from the `concept_type` tooltip
-    /// (`nodes:1169-1170`); upstream glosses only these two.
-    pub fn upstream_description(self) -> Option<&'static str> {
+    /// Upstream's gloss for the concept, verbatim from the `CONCEPT_TYPES` comments
+    /// (`core:59-66`).
+    pub fn upstream_description(self) -> &'static str {
         match self {
-            Self::Identity => Some("a specific person/character"),
-            Self::PoseMotion => Some("a pose/dance/gesture/camera move"),
-            _ => None,
+            Self::Generic => "unspecified / mixed",
+            Self::Identity => "a specific person/character — use mode=\"encode\" for this",
+            Self::PoseMotion => "a pose, dance, gesture, camera move",
+            Self::Clothing => "an outfit / garment, decoupled from who's wearing it",
+            Self::Background => "environment / set / location plate",
+            Self::Style => "look/grade/animation style, not a concrete subject",
         }
     }
 }
