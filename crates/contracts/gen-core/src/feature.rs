@@ -2502,6 +2502,27 @@ pub struct FeatureMemoryEffect {
     pub retains_single_pass_schedule: bool,
 }
 
+/// Equivalent-class memory measure contract declared by a shared-layer [`FeatureSpec`]
+/// (`SW-7011` / `PAT-2` / `MEM-1` / `MEM-4` / `DEC-8`).
+///
+/// Enables registry-driven admission discovery to price and select any newly added
+/// `FeatureClass::Equivalent` shared-layer measure across every route using that shared layer
+/// with zero edits to family crates or admission code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EquivalentMemoryMeasureSpec {
+    /// Underlying [`crate::MemoryStrategy`] rung bridged into existing `MemoryProviderContract`
+    /// and SceneWorks admission without admission edits.
+    pub strategy: crate::MemoryStrategy,
+    /// Shared layer owning this measure (e.g. `"AttentionOp"`, `"BlockStack"`, `"LatentCodec"`).
+    pub shared_layer: &'static str,
+    /// Declared quality-preservation bound for this equivalent-class measure.
+    pub quality_bound: &'static str,
+    /// Machine/human-readable memory-reduction law when the measure is active.
+    pub memory_reduction_law: &'static str,
+    /// Whether activating this measure reduces activation or weight residency peak memory.
+    pub reduces_activation_or_residency_peak: bool,
+}
+
 /// What pass 0 of a route requires on its conditioning axis.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -2549,6 +2570,12 @@ pub struct FeatureRouteStructure {
 }
 
 impl FeatureRouteStructure {
+    /// Whether this route structurally executes attention through the shared `AttentionOp`
+    /// (`HOOK-4` / `PAT-2` / `BACK-2`).
+    pub const fn supports_attention_op(&self) -> bool {
+        self.supports_bounded_attention
+    }
+
     /// Derive structural route facts purely from a primary [`crate::RouteRecord`] declaration
     /// without any hardcoded model-ID table or string-matching heuristics (`HOOK-4`, `AP5`, `REG-2`).
     pub fn from_route_record(record: &crate::RouteRecord) -> Self {
@@ -3008,6 +3035,13 @@ pub struct ComposedBoundedAttentionConfig {
     pub chunk_axis: AttnChunkAxis,
 }
 
+/// Resolved R3 equivalent head-chunked attention configuration carried on a [`ComposedPassPlan`]
+/// (`SW-7011` / `PAT-2` / `MEM-1` / `MEM-4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ComposedHeadChunkedAttentionConfig {
+    pub head_chunk_size: u32,
+}
+
 /// Resolved R4 equivalent block-residency configuration carried on a [`ComposedPassPlan`]
 /// (`SW-7009` / `MEM-1` / `MEM-4`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -3037,6 +3071,8 @@ pub struct ComposedPassPlan {
     pub bounded_decode: Option<ComposedBoundedDecodeConfig>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub bounded_attention: Option<ComposedBoundedAttentionConfig>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub head_chunked_attention: Option<ComposedHeadChunkedAttentionConfig>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub block_residency: Option<ComposedBlockResidencyConfig>,
     pub diagnostic_observers: Vec<String>,
@@ -3111,6 +3147,7 @@ impl ComposedPassPlan {
             pag: None,
             bounded_decode: None,
             bounded_attention: None,
+            head_chunked_attention: None,
             block_residency: None,
             diagnostic_observers: Vec::new(),
         })
@@ -3309,6 +3346,9 @@ pub enum FeatureParameters {
         max_score_elements: u64,
         chunk_axis: AttnChunkAxis,
     },
+    HeadChunkedAttention {
+        head_chunk_size: u32,
+    },
     BlockResidency {
         window_size: u32,
     },
@@ -3346,6 +3386,14 @@ pub trait FeatureSpec: Send + Sync {
 
     /// Memory and transition-residency effect of activating this feature.
     fn memory_effect(&self) -> FeatureMemoryEffect;
+
+    /// Optional equivalent-class memory measure contract for registry-driven PAT-2 admission
+    /// discovery (`SW-7011` / `PAT-2` / `MEM-4` / `DEC-8`).
+    ///
+    /// Only `FeatureClass::Equivalent` memory-reducing measures return `Some(...)`.
+    fn equivalent_memory_measure(&self) -> Option<EquivalentMemoryMeasureSpec> {
+        None
+    }
 
     /// Structural applicability predicate over `route` (computed weights-free, never a table).
     fn applicability(&self, route: &FeatureRouteStructure) -> FeatureApplicability {
@@ -4540,6 +4588,16 @@ impl FeatureSpec for BoundedDecodeFeature {
         }
     }
 
+    fn equivalent_memory_measure(&self) -> Option<EquivalentMemoryMeasureSpec> {
+        Some(EquivalentMemoryMeasureSpec {
+            strategy: crate::MemoryStrategy::BoundedDecode,
+            shared_layer: "LatentCodec",
+            quality_bound: "tiling_law_bounded_decode_quality",
+            memory_reduction_law: "peak_decode_workspace_scaled_by_tile_area",
+            reduces_activation_or_residency_peak: true,
+        })
+    }
+
     fn inapplicability_reasons(
         &self,
         route: &FeatureRouteStructure,
@@ -4674,6 +4732,16 @@ impl FeatureSpec for BoundedAttentionFeature {
         }
     }
 
+    fn equivalent_memory_measure(&self) -> Option<EquivalentMemoryMeasureSpec> {
+        Some(EquivalentMemoryMeasureSpec {
+            strategy: crate::MemoryStrategy::BoundedAttention,
+            shared_layer: "AttentionOp",
+            quality_bound: "fp_reduction_tolerance_query_or_head_chunked",
+            memory_reduction_law: "peak_score_bytes_bounded_by_max_score_elements",
+            reduces_activation_or_residency_peak: true,
+        })
+    }
+
     fn inapplicability_reasons(
         &self,
         route: &FeatureRouteStructure,
@@ -4798,6 +4866,16 @@ impl FeatureSpec for BlockResidencyFeature {
         }
     }
 
+    fn equivalent_memory_measure(&self) -> Option<EquivalentMemoryMeasureSpec> {
+        Some(EquivalentMemoryMeasureSpec {
+            strategy: crate::MemoryStrategy::BoundedTransformerResidency,
+            shared_layer: "BlockStack",
+            quality_bound: "bit_exact_streaming_block_residency",
+            memory_reduction_law: "resident_block_bytes_scaled_by_window_over_blocks",
+            reduces_activation_or_residency_peak: true,
+        })
+    }
+
     fn inapplicability_reasons(
         &self,
         route: &FeatureRouteStructure,
@@ -4841,6 +4919,140 @@ impl FeatureSpec for BlockResidencyFeature {
         for pass in &mut plan.passes {
             pass.block_residency = Some(ComposedBlockResidencyConfig {
                 window_size: *window_size,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// `"head_chunked_attention"` (`FeatureClass::Equivalent`, version 1):
+/// Quality-preserving R3 head-partitioned attention chunking owned by the shared backend
+/// `AttentionOp` (`SW-7011` / `PAT-2` / `MEM-1` / `MEM-4` / `HOOK-4` / `AP3`).
+///
+/// Evaluates complete attention heads in chunks of `head_chunk_size`, reducing peak attention
+/// score and workspace memory proportionally to `1 / ceil(heads / head_chunk_size)` while
+/// preserving mathematical output equivalence across independent attention heads (within
+/// floating-point summation/rounding tolerance). Automatically applies to every route backed by
+/// the shared `AttentionOp` with zero edits to family crates or SceneWorks admission.
+pub struct HeadChunkedAttentionFeature;
+
+impl HeadChunkedAttentionFeature {
+    pub const ID: &'static str = "head_chunked_attention";
+    pub const VERSION: u32 = 1;
+    pub const DEFAULT_HEAD_CHUNK_SIZE: u32 = 8;
+    pub const QUALITY_BOUND: &'static str =
+        "mathematical_head_partition_equivalence_within_fp_summation_tol";
+    pub const MEMORY_REDUCTION_LAW: &'static str =
+        "peak_attention_score_workspace_scaled_by_1_over_head_chunks";
+}
+
+impl FeatureSpec for HeadChunkedAttentionFeature {
+    fn id(&self) -> &'static str {
+        Self::ID
+    }
+
+    fn version(&self) -> u32 {
+        Self::VERSION
+    }
+
+    fn class(&self) -> FeatureClass {
+        FeatureClass::Equivalent
+    }
+
+    fn parameter_schema(&self, _route: Option<&FeatureRouteStructure>) -> FeatureParameterSchema {
+        FeatureParameterSchema {
+            version: 1,
+            parameters: vec![FeatureParameterSpec {
+                name: "head_chunk_size",
+                required: true,
+                domain: FeatureParameterDomain::IntegerRange {
+                    min: 1,
+                    max: 256,
+                    default: Some(Self::DEFAULT_HEAD_CHUNK_SIZE),
+                },
+                description: "Complete attention heads evaluated per AttentionOp chunk (reduces peak score/workspace memory by ~1 / head_chunks)",
+            }],
+        }
+    }
+
+    fn relations(&self) -> FeatureRelations {
+        FeatureRelations {
+            conflicts_with_features: Vec::new(),
+            conflicts_with_axes: Vec::new(),
+            requires_features: Vec::new(),
+            requires_capabilities: vec!["attention_op"],
+            before: vec![TrajectoryObserverFeature::ID],
+            after: vec![HiresFixFeature::ID],
+        }
+    }
+
+    fn hook_bindings(&self) -> Vec<FeatureHookBinding> {
+        vec![FeatureHookBinding {
+            hook_point: HookPoint::AttentionBlock,
+            stage: RenderStage::Denoise,
+            timing: HookTiming::Observe,
+            pass_scope: None,
+            result_changing: false,
+        }]
+    }
+
+    fn memory_effect(&self) -> FeatureMemoryEffect {
+        FeatureMemoryEffect {
+            extra_resident_weight_bytes: 0,
+            transition_residency: TransitionResidency::None,
+            introduces_denoise_phase_boundary: false,
+            introduces_pass_boundary: false,
+            retains_single_pass_schedule: true,
+        }
+    }
+
+    fn equivalent_memory_measure(&self) -> Option<EquivalentMemoryMeasureSpec> {
+        Some(EquivalentMemoryMeasureSpec {
+            strategy: crate::MemoryStrategy::BoundedAttention,
+            shared_layer: "AttentionOp",
+            quality_bound: Self::QUALITY_BOUND,
+            memory_reduction_law: Self::MEMORY_REDUCTION_LAW,
+            reduces_activation_or_residency_peak: true,
+        })
+    }
+
+    fn inapplicability_reasons(
+        &self,
+        route: &FeatureRouteStructure,
+    ) -> Vec<FeatureInapplicabilityReason> {
+        let mut reasons = Vec::new();
+        if !route.supports_attention_op() {
+            reasons.push(FeatureInapplicabilityReason {
+                code: FeatureInapplicabilityCode::MissingBoundedAttentionSupport,
+                message: format!(
+                    "route '{}' does not declare an AttentionOp-backed denoiser for head-chunked attention",
+                    route.route_id
+                ),
+            });
+        }
+        reasons
+    }
+
+    fn rewrite_plan(
+        &self,
+        route: &FeatureRouteStructure,
+        plan: &mut ComposedRenderPlan,
+        parameters: &FeatureParameters,
+    ) -> Result<()> {
+        let FeatureParameters::HeadChunkedAttention { head_chunk_size } = parameters else {
+            return Err(Error::Unsupported(
+                "head_chunked_attention requires FeatureParameters::HeadChunkedAttention".into(),
+            ));
+        };
+        if *head_chunk_size == 0 || *head_chunk_size > 256 {
+            return Err(Error::Unsupported(format!(
+                "{}: head_chunked_attention head_chunk_size {} outside legal range 1..=256",
+                route.route_id, head_chunk_size
+            )));
+        }
+        for pass in &mut plan.passes {
+            pass.head_chunked_attention = Some(ComposedHeadChunkedAttentionConfig {
+                head_chunk_size: *head_chunk_size,
             });
         }
         Ok(())
@@ -4892,6 +5104,7 @@ impl FeatureSpec for TrajectoryObserverFeature {
                 InertPhaseSplitFeature::ID,
                 BoundedDecodeFeature::ID,
                 BoundedAttentionFeature::ID,
+                HeadChunkedAttentionFeature::ID,
                 BlockResidencyFeature::ID,
             ],
         }
@@ -4991,6 +5204,7 @@ impl FeatureRegistry {
                 Box::new(InertPhaseSplitFeature),
                 Box::new(BoundedDecodeFeature),
                 Box::new(BoundedAttentionFeature),
+                Box::new(HeadChunkedAttentionFeature),
                 Box::new(BlockResidencyFeature),
                 Box::new(TrajectoryObserverFeature),
             ],
@@ -5414,6 +5628,9 @@ mod tests {
             BoundedAttentionFeature::ID => FeatureParameters::BoundedAttention {
                 max_score_elements: CONSTRAINED_ATTN_SCORES_BUDGET,
                 chunk_axis: AttnChunkAxis::QueryRows,
+            },
+            HeadChunkedAttentionFeature::ID => FeatureParameters::HeadChunkedAttention {
+                head_chunk_size: HeadChunkedAttentionFeature::DEFAULT_HEAD_CHUNK_SIZE,
             },
             BlockResidencyFeature::ID => FeatureParameters::BlockResidency { window_size: 1 },
             TrajectoryObserverFeature::ID => FeatureParameters::TrajectoryObserver {
@@ -5847,6 +6064,7 @@ mod tests {
         let reversed_registry = FeatureRegistry::with_specs(vec![
             Box::new(TrajectoryObserverFeature),
             Box::new(BlockResidencyFeature),
+            Box::new(HeadChunkedAttentionFeature),
             Box::new(BoundedAttentionFeature),
             Box::new(BoundedDecodeFeature),
             Box::new(InertPhaseSplitFeature),
@@ -5861,6 +6079,7 @@ mod tests {
             Box::new(WanExpertSwitchFeature),
             Box::new(HiresFixFeature),
             Box::new(BlockResidencyFeature),
+            Box::new(HeadChunkedAttentionFeature),
             Box::new(TrajectoryObserverFeature),
             Box::new(LowResStartFeature),
             Box::new(BoundedAttentionFeature),

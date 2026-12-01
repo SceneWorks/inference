@@ -204,6 +204,7 @@ pub mod chunk_probe {
 
     static LAST_CHUNK_COUNT: AtomicUsize = AtomicUsize::new(0);
     static MAX_CHUNK_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static LAST_HEAD_CHUNK_COUNT: AtomicUsize = AtomicUsize::new(0);
 
     /// Chunks run by the most recent bounded attention call (`1` = unchunked fast path).
     pub fn last_chunk_count() -> usize {
@@ -215,16 +216,27 @@ pub mod chunk_probe {
         MAX_CHUNK_COUNT.load(Ordering::Relaxed)
     }
 
+    /// Head chunks run by the most recent head-bounded attention call (`1` = did not split heads).
+    pub fn last_head_chunk_count() -> usize {
+        LAST_HEAD_CHUNK_COUNT.load(Ordering::Relaxed)
+    }
+
     /// Reset before a call so a stale value cannot satisfy an assertion.
     pub fn reset() {
         LAST_CHUNK_COUNT.store(0, Ordering::Relaxed);
         MAX_CHUNK_COUNT.store(0, Ordering::Relaxed);
+        LAST_HEAD_CHUNK_COUNT.store(0, Ordering::Relaxed);
     }
 
     #[inline]
     pub(crate) fn record_chunk_count(n: usize) {
         LAST_CHUNK_COUNT.store(n, Ordering::Relaxed);
         MAX_CHUNK_COUNT.fetch_max(n, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_head_chunk_count(n: usize) {
+        LAST_HEAD_CHUNK_COUNT.store(n, Ordering::Relaxed);
     }
 }
 
@@ -2131,6 +2143,22 @@ impl AttentionOp {
             );
         }
 
+        if matches!(
+            policy.chunk_axis,
+            AttnChunkAxis::Heads | AttnChunkAxis::HeadsRecomputed
+        ) && matches!(inputs.mask, AttnMask::None | AttnMask::Additive(_))
+            && policy.kernel != AttnKernelPreference::Bf16RoundedEager
+        {
+            let (b, h, sq, _d) = inputs.q.dims4()?;
+            let sk = inputs.k.dim(2)?;
+            let (per_chunk, chunks_heads) =
+                policy.effective_head_chunks(b as u64, h as u64, sq as u64, sk as u64);
+            if chunks_heads {
+                return Self::attend_head_chunked(inputs, policy, (per_chunk as usize).max(1));
+            }
+            chunk_probe::record_head_chunk_count(1);
+        }
+
         match policy.kernel {
             AttnKernelPreference::Bf16RoundedEager => {
                 if !matches!(inputs.mask, AttnMask::None) {
@@ -2268,6 +2296,54 @@ impl AttentionOp {
                 ),
             },
         }
+    }
+
+    /// Execute 4-D `[B, H, Sq, D]` attention partitioned across complete heads (`SW-7011` / `PAT-2`).
+    ///
+    /// Preserves mathematical output equivalence across independent attention heads while bounding
+    /// each chunk's score and workspace peak by `per_chunk / H`, checking `policy.is_cancelled()`
+    /// between head chunks.
+    fn attend_head_chunked(
+        inputs: AttnInputs<'_>,
+        policy: AttnPolicy<'_>,
+        per_chunk: usize,
+    ) -> Result<Tensor> {
+        let (_b, h, _sq, _d) = inputs.q.dims4()?;
+        let (k_full, v_full) = expand_kv_bhsd_if_grouped(inputs.q, inputs.k, inputs.v)?;
+        let mask_head_axis = inputs.mask.as_additive().and_then(|m| {
+            let dims = m.dims();
+            (dims.len() >= 3 && dims[dims.len() - 3] == h).then_some(dims.len() - 3)
+        });
+        let inner_policy = policy
+            .with_chunk_axis(AttnChunkAxis::QueryRows)
+            .with_head_chunked_r3(0);
+
+        let mut outs = Vec::with_capacity(h.div_ceil(per_chunk));
+        let mut start = 0;
+        while start < h {
+            if policy.is_cancelled() {
+                return Err(CandleError::Canceled);
+            }
+            let len = per_chunk.min(h - start);
+            let q_chunk = inputs.q.narrow(1, start, len)?;
+            let k_chunk = k_full.narrow(1, start, len)?;
+            let v_chunk = v_full.narrow(1, start, len)?;
+            let chunk_mask_tensor = match (inputs.mask.as_additive(), mask_head_axis) {
+                (Some(m), Some(axis)) => Some(m.narrow(axis, start, len)?),
+                (Some(m), None) => Some(m.clone()),
+                (None, _) => None,
+            };
+            let chunk_inputs = match chunk_mask_tensor.as_ref() {
+                Some(m) => {
+                    AttnInputs::new(&q_chunk, &k_chunk, &v_chunk).with_mask(AttnMask::Additive(m))
+                }
+                None => AttnInputs::new(&q_chunk, &k_chunk, &v_chunk),
+            };
+            outs.push(Self::attend(chunk_inputs, inner_policy)?);
+            start += len;
+        }
+        chunk_probe::record_head_chunk_count(outs.len());
+        Ok(Tensor::cat(&outs, 1)?)
     }
 
     /// Flash-eligible, request-planned 4-D `[B, H, Sq, D]` SDPA.
@@ -3593,5 +3669,65 @@ mod gqa_fallback_tests {
             auto_delta.not_compiled
         };
         assert_eq!(expected_refusal, 1, "{auto_delta:?}");
+    }
+
+    #[test]
+    fn head_chunked_r3_policy_matches_dense_and_respects_ap3_inertness() {
+        let dev = Device::Cpu;
+        let data: Vec<f32> = (0..(8 * 12 * 16))
+            .map(|i| (((i * 7) % 23) as f32 - 11.0) / 13.0)
+            .collect();
+        let q = Tensor::from_vec(data.clone(), (1, 8, 12, 16), &dev).unwrap();
+        let k = Tensor::from_vec(
+            data.iter().map(|v| v * 0.75 + 0.1).collect(),
+            (1, 8, 12, 16),
+            &dev,
+        )
+        .unwrap();
+        let v = Tensor::from_vec(
+            data.iter().map(|v| v * -0.5 + 0.25).collect(),
+            (1, 8, 12, 16),
+            &dev,
+        )
+        .unwrap();
+
+        chunk_probe::reset();
+        let dense = AttentionOp::attend(AttnInputs::new(&q, &k, &v), AttnPolicy::dense()).unwrap();
+        assert_eq!(chunk_probe::last_chunk_count(), 1);
+        assert_eq!(chunk_probe::last_head_chunk_count(), 0);
+
+        chunk_probe::reset();
+        let chunked = AttentionOp::attend(
+            AttnInputs::new(&q, &k, &v),
+            AttnPolicy::dense().with_head_chunked_r3(2),
+        )
+        .unwrap();
+        assert_eq!(chunk_probe::last_head_chunk_count(), 4);
+
+        let max_diff = (dense - chunked)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert!(
+            max_diff <= 1e-5,
+            "head-chunked Candle AttentionOp must preserve equivalence (max_diff={max_diff})"
+        );
+
+        // Cooperative cancellation between head chunks fails closed with CandleError::Canceled.
+        let cancel = gen_core::CancelFlag::new();
+        cancel.cancel();
+        let cancelled = AttentionOp::attend(
+            AttnInputs::new(&q, &k, &v),
+            AttnPolicy::dense()
+                .with_head_chunked_r3(2)
+                .with_cancel(&cancel),
+        );
+        assert!(matches!(cancelled, Err(CandleError::Canceled)));
     }
 }

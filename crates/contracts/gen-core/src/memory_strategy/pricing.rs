@@ -1543,6 +1543,302 @@ pub fn select_equivalent_r4_admission<'a>(
 }
 
 // -------------------------------------------------------------------------------------------------
+// SW-7011 (PAT-2 / MEM-1 / MEM-4 / DEC-8 / AP3):
+// Generic FeatureRegistry-Driven Equivalent-Rung Admission Discovery & Selection
+// -------------------------------------------------------------------------------------------------
+
+/// One applicable `FeatureClass::Equivalent` memory measure discovered structurally from a
+/// [`crate::FeatureRegistry`] for a route (`SW-7011` / `PAT-2` / `MEM-4` / `DEC-8`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredEquivalentMeasure {
+    pub feature_id: &'static str,
+    pub version: u32,
+    pub feature_class: FeatureClass,
+    pub measure: crate::feature::EquivalentMemoryMeasureSpec,
+    pub hook_points: Vec<crate::feature::HookPoint>,
+    pub memory_effect: crate::feature::FeatureMemoryEffect,
+}
+
+/// One priced candidate produced by evaluating a discovered [`DiscoveredEquivalentMeasure`]
+/// against a request's memory geometry (`SW-7011` / `PAT-2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PricedEquivalentMeasureCandidate {
+    /// Feature ID from [`crate::FeatureSpec::id`] (discovered dynamically; never hardcoded).
+    pub feature_id: &'static str,
+    /// Shared layer owning this equivalent measure (e.g. `"AttentionOp"`, `"BlockStack"`).
+    pub shared_layer: &'static str,
+    /// Underlying [`MemoryStrategy`] rung bridged into existing `MemoryProviderContract` /
+    /// SceneWorks admission without admission edits.
+    pub strategy: MemoryStrategy,
+    /// Declared quality-preservation bound for this equivalent measure.
+    pub quality_bound: &'static str,
+    /// Declared memory-reduction law for this equivalent measure.
+    pub memory_reduction_law: &'static str,
+    /// Resulting priced peak bytes if this measure is activated.
+    pub priced_peak_bytes: u64,
+    /// Bytes saved relative to `baseline_peak_bytes`.
+    pub bytes_saved: u64,
+    /// Parameter summary describing the chosen configuration (e.g. `"head_chunk_size=8"`).
+    pub parameter_summary: String,
+}
+
+/// Admitted decision returned by [`select_equivalent_feature_admission`] (`SW-7011` / `PAT-2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EquivalentFeatureAdmissionDecision {
+    pub route_id: String,
+    pub effective_budget_bytes: u64,
+    pub baseline_peak_bytes: u64,
+    /// Selected equivalent measure, or `None` when `baseline_peak_bytes` already fits `budget`
+    /// (`AP3`: disabled measures remain byte-for-byte inert with zero overhead).
+    pub selected: Option<PricedEquivalentMeasureCandidate>,
+    /// Bridged [`MemoryStrategy`] rung for existing SceneWorks admission contracts
+    /// (`MemoryStrategy::Resident` when baseline fits; `selected.strategy` otherwise).
+    pub bridged_strategy: MemoryStrategy,
+    /// All applicable equivalent memory measures discovered from `FeatureRegistry` for `route`.
+    pub discovered_measures: Vec<DiscoveredEquivalentMeasure>,
+    /// Non-equivalent (`Recipe` / `Diagnostic`) features observed in the registry and explicitly
+    /// excluded from admission selection (`MEM-4` / `DEC-8`).
+    pub skipped_non_equivalent_features: Vec<&'static str>,
+}
+
+/// Typed refusal returned when registry-driven equivalent-feature admission cannot fit a request
+/// (`SW-7011` / `PAT-2` / `MEM-4` / `DEC-8`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EquivalentFeatureAdmissionRefusal {
+    /// No applicable `FeatureClass::Equivalent` memory measure brought `baseline_peak_bytes`
+    /// within `effective_budget_bytes`.
+    InsufficientEquivalentMeasures {
+        route_id: String,
+        effective_budget_bytes: u64,
+        baseline_peak_bytes: u64,
+        lowest_equivalent_peak_bytes: Option<u64>,
+        evaluated_measures: Vec<PricedEquivalentMeasureCandidate>,
+        skipped_non_equivalent_features: Vec<&'static str>,
+    },
+}
+
+impl std::fmt::Display for EquivalentFeatureAdmissionRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InsufficientEquivalentMeasures {
+                route_id,
+                effective_budget_bytes,
+                baseline_peak_bytes,
+                lowest_equivalent_peak_bytes,
+                evaluated_measures,
+                skipped_non_equivalent_features,
+            } => write!(
+                f,
+                "route '{route_id}': no applicable FeatureClass::Equivalent measure fits effective budget \
+                 {effective_budget_bytes} B (baseline={baseline_peak_bytes} B, \
+                 lowest_equivalent_peak={lowest_equivalent_peak_bytes:?}, \
+                 evaluated={}, skipped_non_equivalent={skipped_non_equivalent_features:?})",
+                evaluated_measures.len()
+            ),
+        }
+    }
+}
+
+impl From<EquivalentFeatureAdmissionRefusal> for Error {
+    fn from(value: EquivalentFeatureAdmissionRefusal) -> Self {
+        Self::Unsupported(value.to_string())
+    }
+}
+
+/// Structurally discover every applicable `FeatureClass::Equivalent` memory measure registered in
+/// `registry` for `route` (`SW-7011` / `PAT-2` / `MEM-4` / `DEC-8`).
+///
+/// Guarantees:
+/// - **Zero hardcoded feature IDs**: any newly registered `FeatureSpec` with
+///   `class() == FeatureClass::Equivalent`, `equivalent_memory_measure() == Some(...)`, and
+///   structural applicability on `route` is discovered automatically.
+/// - **`MEM-4` / `DEC-8`**: `FeatureClass::Recipe` and `FeatureClass::Diagnostic` features are
+///   unconditionally excluded even if applicable or declaring a measure spec.
+/// - **Deterministic order**: sorted by `(measure.strategy, feature_id)`, independent of
+///   registration order in `registry`.
+pub fn discover_equivalent_feature_measures(
+    registry: &crate::FeatureRegistry,
+    route: &crate::FeatureRouteStructure,
+) -> Vec<DiscoveredEquivalentMeasure> {
+    let mut discovered = Vec::new();
+    for spec in registry.specs() {
+        if spec.class() != FeatureClass::Equivalent {
+            continue;
+        }
+        let Some(measure) = spec.equivalent_memory_measure() else {
+            continue;
+        };
+        if !measure.reduces_activation_or_residency_peak {
+            continue;
+        }
+        let app = spec.applicability(route);
+        if !app.applicable {
+            continue;
+        }
+        discovered.push(DiscoveredEquivalentMeasure {
+            feature_id: spec.id(),
+            version: spec.version(),
+            feature_class: spec.class(),
+            measure,
+            hook_points: app.hook_points,
+            memory_effect: app.memory_effect,
+        });
+    }
+    discovered.sort_by_key(|entry| (entry.measure.strategy, entry.feature_id));
+    discovered
+}
+
+/// Generic, `FeatureRegistry`-driven equivalent-rung admission discovery and selection
+/// (`SW-7011` / `PAT-2` / `MEM-1` / `MEM-4` / `DEC-8` / `AP3`).
+///
+/// Discovers all applicable `FeatureClass::Equivalent` memory measures from `registry` for
+/// `route` without hardcoding feature IDs, skips all `Recipe` and `Diagnostic` specs (`MEM-4`),
+/// prices each discovered measure via `price_measure`, and selects the minimal sufficient
+/// equivalent adjustment in least-cost rung order (`MemoryStrategy` ascending, minimal reduction
+/// that still fits `budget` within a rung, deterministic `feature_id` tie-break).
+///
+/// - When `budget.fits(baseline_peak_bytes)`, returns `selected: None` and
+///   `bridged_strategy: MemoryStrategy::Resident` (`AP3`: disabled measures are inert).
+/// - When `contract` is `Some(...)`, only measures whose bridged `MemoryStrategy` rung is
+///   `MemoryStrategySupport::Implemented` on `contract` are admissible.
+/// - Fails closed with [`EquivalentFeatureAdmissionRefusal::InsufficientEquivalentMeasures`] when
+///   no applicable equivalent measure brings peak demand within `budget`.
+pub fn select_equivalent_feature_admission<F>(
+    registry: &crate::FeatureRegistry,
+    route: &crate::FeatureRouteStructure,
+    budget: MemoryBudget,
+    baseline_peak_bytes: u64,
+    contract: Option<&MemoryProviderContract>,
+    mut price_measure: F,
+) -> std::result::Result<EquivalentFeatureAdmissionDecision, EquivalentFeatureAdmissionRefusal>
+where
+    F: FnMut(&DiscoveredEquivalentMeasure, u64) -> Option<(u64, String)>,
+{
+    let mut skipped_non_equivalent_features: Vec<&'static str> = registry
+        .specs()
+        .iter()
+        .filter(|spec| spec.class() != FeatureClass::Equivalent)
+        .map(|spec| spec.id())
+        .collect();
+    skipped_non_equivalent_features.sort_unstable();
+
+    let discovered_measures = discover_equivalent_feature_measures(registry, route);
+
+    if budget.fits(baseline_peak_bytes) {
+        return Ok(EquivalentFeatureAdmissionDecision {
+            route_id: route.route_id.clone(),
+            effective_budget_bytes: budget.effective_bytes(),
+            baseline_peak_bytes,
+            selected: None,
+            bridged_strategy: MemoryStrategy::Resident,
+            discovered_measures,
+            skipped_non_equivalent_features,
+        });
+    }
+
+    let mut evaluated = Vec::new();
+    for entry in &discovered_measures {
+        if let Some(provider_contract) = contract {
+            let implemented = provider_contract
+                .capability(entry.measure.strategy)
+                .is_some_and(|cap| cap.support == MemoryStrategySupport::Implemented);
+            if !implemented {
+                continue;
+            }
+        }
+        let Some((priced_peak_bytes, parameter_summary)) =
+            price_measure(entry, baseline_peak_bytes)
+        else {
+            continue;
+        };
+        evaluated.push(PricedEquivalentMeasureCandidate {
+            feature_id: entry.feature_id,
+            shared_layer: entry.measure.shared_layer,
+            strategy: entry.measure.strategy,
+            quality_bound: entry.measure.quality_bound,
+            memory_reduction_law: entry.measure.memory_reduction_law,
+            priced_peak_bytes,
+            bytes_saved: baseline_peak_bytes.saturating_sub(priced_peak_bytes),
+            parameter_summary,
+        });
+    }
+
+    // Least-cost strategy rung first; within the same rung, prefer the minimal sufficient
+    // intervention (highest priced_peak_bytes that still fits budget), deterministic by feature_id.
+    evaluated.sort_by_key(|cand| {
+        (
+            cand.strategy,
+            std::cmp::Reverse(cand.priced_peak_bytes),
+            cand.feature_id,
+        )
+    });
+
+    let lowest_equivalent_peak_bytes = evaluated.iter().map(|c| c.priced_peak_bytes).min();
+
+    if let Some(chosen) = evaluated
+        .iter()
+        .find(|cand| budget.fits(cand.priced_peak_bytes))
+        .cloned()
+    {
+        let bridged_strategy = chosen.strategy;
+        return Ok(EquivalentFeatureAdmissionDecision {
+            route_id: route.route_id.clone(),
+            effective_budget_bytes: budget.effective_bytes(),
+            baseline_peak_bytes,
+            selected: Some(chosen),
+            bridged_strategy,
+            discovered_measures,
+            skipped_non_equivalent_features,
+        });
+    }
+
+    Err(
+        EquivalentFeatureAdmissionRefusal::InsufficientEquivalentMeasures {
+            route_id: route.route_id.clone(),
+            effective_budget_bytes: budget.effective_bytes(),
+            baseline_peak_bytes,
+            lowest_equivalent_peak_bytes,
+            evaluated_measures: evaluated,
+            skipped_non_equivalent_features,
+        },
+    )
+}
+
+/// Bridge [`crate::HeadChunkedAttentionFeature`] directly into the existing R3
+/// [`EquivalentR3Candidate`] / [`MemoryStrategy::BoundedAttention`] contract (`SW-7011` / `PAT-2`).
+///
+/// Prices the head-partitioned score and workspace footprint through `AttentionOp`'s
+/// [`crate::attention::price_head_chunked_r3_attention`] so SceneWorks' existing R3 admission
+/// (`select_equivalent_r3_admission` and `MemoryProviderContract`) prices and selects head-chunked
+/// attention with zero edits to SceneWorks admission.
+pub fn price_head_chunked_r3_candidate(
+    id: impl Into<String>,
+    non_attention_peak_bytes: u64,
+    shape: crate::attention::R3AttentionShape,
+    head_chunk_size: u32,
+    base_policy: crate::attention::AttnPolicy<'_>,
+    score_bytes_per_element: Option<u64>,
+    cublas_workspace_bytes: u64,
+) -> Result<EquivalentR3Candidate> {
+    let priced = crate::attention::price_head_chunked_r3_attention(
+        shape,
+        Some(head_chunk_size),
+        base_policy,
+        score_bytes_per_element,
+        cublas_workspace_bytes,
+    )?;
+    let incremental_peak_bytes = non_attention_peak_bytes
+        .checked_add(priced.retained_workspace_bytes)
+        .ok_or_else(|| Error::Msg("head-chunked R3 candidate peak byte overflow".into()))?;
+    Ok(EquivalentR3Candidate::equivalent(
+        id,
+        priced.active_score_elements.max(1),
+        crate::attention::AttnChunkAxis::Heads,
+        incremental_peak_bytes,
+    ))
+}
+
+// -------------------------------------------------------------------------------------------------
 // B4 Closure Witness (§6.12, E4, SW-6941): Six-Buffer Transition Ceiling, Exact-Fit / One-Byte-Under
 // Fixture, and Fail-Closed Real-Evidence Posture
 // -------------------------------------------------------------------------------------------------

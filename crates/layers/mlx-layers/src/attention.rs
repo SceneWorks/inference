@@ -592,11 +592,9 @@ impl AttentionOp {
     ) -> Result<Array> {
         match policy.chunk_axis {
             AttnChunkAxis::QueryRows => sdpa_budgeted_bhsd_impl(q, k, v, scale, mask, policy.plan),
-            AttnChunkAxis::Heads => {
-                head_budgeted_bhsd_impl(q, k, v, scale, mask, policy.plan, false)
-            }
+            AttnChunkAxis::Heads => head_budgeted_bhsd_impl(q, k, v, scale, mask, policy, false),
             AttnChunkAxis::HeadsRecomputed => {
-                head_budgeted_bhsd_impl(q, k, v, scale, mask, policy.plan, true)
+                head_budgeted_bhsd_impl(q, k, v, scale, mask, policy, true)
             }
         }
     }
@@ -1316,9 +1314,10 @@ fn head_budgeted_bhsd_impl(
     v: &Array,
     scale: f32,
     mask: Option<&Array>,
-    plan: AttentionPlan<'_>,
+    policy: AttnPolicy<'_>,
     recompute: bool,
 ) -> Result<Array> {
+    let plan = policy.plan;
     let qs = q.shape();
     if qs.len() != 4 {
         return Err(Error::Msg(format!(
@@ -1344,20 +1343,20 @@ fn head_budgeted_bhsd_impl(
         }
     }
 
-    let heads = plan.budget.head_chunks(
+    let (heads_per_chunk, chunks_heads) = policy.effective_head_chunks(
         b.max(0) as u64,
         h.max(0) as u64,
         sq.max(0) as u64,
         sk.max(0) as u64,
     );
-    if !heads.chunks_heads() {
+    if !chunks_heads {
         chunk_probe::record_head_chunk_count(1);
         if recompute {
             return sdpa_unfused_bhsd(q, k, v, scale, mask);
         }
         return sdpa_budgeted_bhsd_impl(q, k, v, scale, mask, plan);
     }
-    let per_chunk = (heads.heads_per_chunk().max(1) as i32).min(h);
+    let per_chunk = (heads_per_chunk.max(1) as i32).min(h);
 
     let mask_head_axis = mask.and_then(|m| {
         let ms = m.shape();
@@ -1618,4 +1617,64 @@ fn sdpa_eager_impl(
     let weights = softmax_axis(&scores, last_axis, None)?;
     let out = matmul(&weights, &v)?;
     Ok(out.as_dtype(out_dtype)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn head_chunked_r3_policy_matches_dense_and_respects_ap3_inertness() {
+        let data: Vec<f32> = (0..(8 * 12 * 16))
+            .map(|i| (((i * 7) % 23) as f32 - 11.0) / 13.0)
+            .collect();
+        let q = Array::from_slice(&data, &[1, 8, 12, 16]);
+        let k = Array::from_slice(
+            &data.iter().map(|v| v * 0.75 + 0.1).collect::<Vec<_>>(),
+            &[1, 8, 12, 16],
+        );
+        let v = Array::from_slice(
+            &data.iter().map(|v| v * -0.5 + 0.25).collect::<Vec<_>>(),
+            &[1, 8, 12, 16],
+        );
+
+        chunk_probe::reset();
+        let dense = AttentionOp::attend(AttnInputs::new(&q, &k, &v), AttnPolicy::dense()).unwrap();
+        dense.eval().unwrap();
+        assert_eq!(chunk_probe::last_chunk_count(), 1);
+        assert_eq!(chunk_probe::last_head_chunk_count(), 0);
+
+        chunk_probe::reset();
+        let chunked = AttentionOp::attend(
+            AttnInputs::new(&q, &k, &v),
+            AttnPolicy::dense().with_head_chunked_r3(2),
+        )
+        .unwrap();
+        chunked.eval().unwrap();
+        assert_eq!(chunk_probe::last_head_chunk_count(), 4);
+
+        let dense_vals: Vec<f32> = dense.as_slice::<f32>().to_vec();
+        let chunked_vals: Vec<f32> = chunked.as_slice::<f32>().to_vec();
+        assert_eq!(dense_vals.len(), chunked_vals.len());
+        let max_diff = dense_vals
+            .iter()
+            .zip(chunked_vals.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff <= 1e-5,
+            "head-chunked MLX AttentionOp must preserve equivalence (max_diff={max_diff})"
+        );
+
+        // Cooperative cancellation between head chunks fails closed with Error::Canceled.
+        let cancel = CancelFlag::new();
+        cancel.cancel();
+        let cancelled = AttentionOp::attend(
+            AttnInputs::new(&q, &k, &v),
+            AttnPolicy::dense()
+                .with_head_chunked_r3(2)
+                .with_cancel(&cancel),
+        );
+        assert!(matches!(cancelled, Err(Error::Canceled)));
+    }
 }
