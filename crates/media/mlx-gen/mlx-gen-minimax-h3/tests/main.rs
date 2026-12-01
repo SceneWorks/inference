@@ -132,6 +132,9 @@ mod ref2va_reference_partition_real;
 #[path = "refmod_conditioning.rs"]
 mod refmod_conditioning;
 
+#[path = "refmod_real.rs"]
+mod refmod_real;
+
 #[path = "sequence_cost_real.rs"]
 mod sequence_cost_real;
 

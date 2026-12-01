@@ -306436,5 +306436,341 @@
       "requirements": [],
       "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::one_refmod_extractor_loads_its_vae_once_and_reuses_it_across_extractions"
     }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_real::real_weight_refmod_identity_extraction_is_deterministic_and_portable",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "real f32/bf16 vae/ encode half of MiniMaxAI/MiniMax-H3@939557dc (minimax-h3 row); three identity-preset stills (operator subject_a or synthetic) extracted twice",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; SW6062_REFMOD summary line; minimax-h3 / minimax-h3-refmod real-weights profiles (SW-6062 acceptance)",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "required_environment": [
+      "MINIMAX_H3_SNAPSHOT"
+    ],
+    "optional_environment": [
+      "MINIMAX_H3_DIT",
+      "MINIMAX_H3_TE",
+      "MINIMAX_H3_REFMOD_ASSETS",
+      "MINIMAX_H3_REFMOD_OUT",
+      "MINIMAX_H3_REFMOD_STEPS"
+    ],
+    "route_metadata": {
+      "ignore_reason": "SW-6062: needs MINIMAX_H3_SNAPSHOT (the minimax-h3 slice: vae/); real VAE encode",
+      "env_gates": [],
+      "route": "preexisting #[ignore] manual workflow (env-gated); run by the minimax-h3 / minimax-h3-refmod real-weights profiles with --ignored --exact --nocapture"
+    },
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_real.rs"
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_real::real_weight_refmod_identity_extraction_is_deterministic_and_portable",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": null,
+    "expected_devices": [],
+    "cargo_features": [],
+    "fixture_identity": "real f32/bf16 vae/ encode half of MiniMaxAI/MiniMax-H3@939557dc (minimax-h3 row); three identity-preset stills (operator subject_a or synthetic) extracted twice; crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs::refmod_real::real_weight_refmod_identity_extraction_is_deterministic_and_portable",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs::refmod_real::real_weight_refmod_identity_extraction_is_deterministic_and_portable",
+    "required_environment": [
+      "MINIMAX_H3_SNAPSHOT"
+    ],
+    "optional_environment": [
+      "MINIMAX_H3_DIT",
+      "MINIMAX_H3_TE",
+      "MINIMAX_H3_REFMOD_ASSETS",
+      "MINIMAX_H3_REFMOD_OUT",
+      "MINIMAX_H3_REFMOD_STEPS"
+    ],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": null,
+    "configurations": {
+      "admitted_resident_cuda": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs::refmod_real::real_weight_refmod_identity_extraction_is_deterministic_and_portable/admitted_resident_cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "whole selected source case: every learned boundary runs on CUDA",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      },
+      "admitted_streamed_cuda": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs::refmod_real::real_weight_refmod_identity_extraction_is_deterministic_and_portable/admitted_streamed_cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cpu",
+          "candle-cuda"
+        ],
+        "scope": "whole selected source case when admission streams the text encoder: its dense token-embedding gather runs on the host (candle-cpu); every other learned boundary runs on CUDA",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only"
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_real::real_weight_refmod_mixed_media_pooled_and_refined_extraction",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "real vae/ encode half of MiniMaxAI/MiniMax-H3@939557dc (minimax-h3 row); synthetic still + 17-frame clip + 9-frame animated image with per-source masks, pooled and refined",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; SW6062_REFMOD summary line; minimax-h3 / minimax-h3-refmod real-weights profiles (SW-6062 acceptance)",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "required_environment": [
+      "MINIMAX_H3_SNAPSHOT"
+    ],
+    "optional_environment": [
+      "MINIMAX_H3_DIT",
+      "MINIMAX_H3_TE",
+      "MINIMAX_H3_REFMOD_ASSETS",
+      "MINIMAX_H3_REFMOD_OUT",
+      "MINIMAX_H3_REFMOD_STEPS"
+    ],
+    "route_metadata": {
+      "ignore_reason": "SW-6062: needs MINIMAX_H3_SNAPSHOT (the minimax-h3 slice: vae/); real VAE encode + refinement",
+      "env_gates": [],
+      "route": "preexisting #[ignore] manual workflow (env-gated); run by the minimax-h3 / minimax-h3-refmod real-weights profiles with --ignored --exact --nocapture"
+    },
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_real.rs"
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_real::real_weight_refmod_mixed_media_pooled_and_refined_extraction",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": null,
+    "expected_devices": [],
+    "cargo_features": [],
+    "fixture_identity": "real vae/ encode half of MiniMaxAI/MiniMax-H3@939557dc (minimax-h3 row); synthetic still + 17-frame clip + 9-frame animated image with per-source masks, pooled and refined; crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs::refmod_real::real_weight_refmod_mixed_media_pooled_and_refined_extraction",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs::refmod_real::real_weight_refmod_mixed_media_pooled_and_refined_extraction",
+    "required_environment": [
+      "MINIMAX_H3_SNAPSHOT"
+    ],
+    "optional_environment": [
+      "MINIMAX_H3_DIT",
+      "MINIMAX_H3_TE",
+      "MINIMAX_H3_REFMOD_ASSETS",
+      "MINIMAX_H3_REFMOD_OUT",
+      "MINIMAX_H3_REFMOD_STEPS"
+    ],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": null,
+    "configurations": {
+      "admitted_resident_cuda": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs::refmod_real::real_weight_refmod_mixed_media_pooled_and_refined_extraction/admitted_resident_cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "whole selected source case: every learned boundary runs on CUDA",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      },
+      "admitted_streamed_cuda": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs::refmod_real::real_weight_refmod_mixed_media_pooled_and_refined_extraction/admitted_streamed_cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cpu",
+          "candle-cuda"
+        ],
+        "scope": "whole selected source case when admission streams the text encoder: its dense token-embedding gather runs on the host (candle-cpu); every other learned boundary runs on CUDA",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only"
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_real::real_weight_refmod_conditions_seeded_renders",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "real MiniMaxAI/MiniMax-H3@939557dc vae/, audio_vae/, tokenizer/, transformer/ + transformer_ref/ (minimax-h3-dit row) and text_encoder/ shards 1-12 (minimax-h3-text-encoder row); six seeded 576x320x124 renders with and without an extracted identity RefMod",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; SW6062_REFMOD summary line; minimax-h3 / minimax-h3-refmod real-weights profiles (SW-6062 acceptance)",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "required_environment": [
+      "MINIMAX_H3_SNAPSHOT"
+    ],
+    "optional_environment": [
+      "MINIMAX_H3_DIT",
+      "MINIMAX_H3_TE",
+      "MINIMAX_H3_REFMOD_ASSETS",
+      "MINIMAX_H3_REFMOD_OUT",
+      "MINIMAX_H3_REFMOD_STEPS"
+    ],
+    "route_metadata": {
+      "ignore_reason": "SW-6062: needs MINIMAX_H3_SNAPSHOT + transformer/ + text_encoder/ (minimax-h3-dit and minimax-h3-text-encoder rows); six seeded renders",
+      "env_gates": [],
+      "route": "preexisting #[ignore] manual workflow (env-gated); run by the minimax-h3 / minimax-h3-refmod real-weights profiles with --ignored --exact --nocapture"
+    },
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_real.rs"
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_real::real_weight_refmod_conditions_seeded_renders",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": null,
+    "expected_devices": [],
+    "cargo_features": [],
+    "fixture_identity": "real MiniMaxAI/MiniMax-H3@939557dc vae/, audio_vae/, tokenizer/, transformer/ + transformer_ref/ (minimax-h3-dit row) and text_encoder/ shards 1-12 (minimax-h3-text-encoder row); six seeded 576x320x124 renders with and without an extracted identity RefMod; crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs::refmod_real::real_weight_refmod_conditions_seeded_renders",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs::refmod_real::real_weight_refmod_conditions_seeded_renders",
+    "required_environment": [
+      "MINIMAX_H3_SNAPSHOT"
+    ],
+    "optional_environment": [
+      "MINIMAX_H3_DIT",
+      "MINIMAX_H3_TE",
+      "MINIMAX_H3_REFMOD_ASSETS",
+      "MINIMAX_H3_REFMOD_OUT",
+      "MINIMAX_H3_REFMOD_STEPS"
+    ],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": null,
+    "configurations": {
+      "admitted_resident_cuda": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs::refmod_real::real_weight_refmod_conditions_seeded_renders/admitted_resident_cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "whole selected source case: every learned boundary runs on CUDA",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      },
+      "admitted_streamed_cuda": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs::refmod_real::real_weight_refmod_conditions_seeded_renders/admitted_streamed_cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cpu",
+          "candle-cuda"
+        ],
+        "scope": "whole selected source case when admission streams the text encoder: its dense token-embedding gather runs on the host (candle-cpu); every other learned boundary runs on CUDA",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only"
   }
 ]
