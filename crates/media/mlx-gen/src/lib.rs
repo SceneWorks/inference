@@ -105,6 +105,8 @@ pub mod capability;
 // Shared backend latent codec contract & parametric KL-2D implementation (ENG-10 / COMP-2).
 pub mod codecs;
 pub mod coherence;
+// Shared grid-aligned & geometry-free conditioning modules (SW-7008 / ENG-12 / COMP-5).
+pub mod conditioning;
 pub mod convrot_int8;
 pub mod driver;
 pub mod error;

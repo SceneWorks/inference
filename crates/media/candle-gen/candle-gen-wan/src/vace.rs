@@ -15,8 +15,15 @@
 //! (`wan2_2_t2v_14b`), not the mlx f32-residual stream (the candle base keeps the inter-block stream in
 //! bf16; VACE follows it).
 
+use candle_gen::block_stack::{
+    BlockGroupKind, BlockGroupLayout, BlockStackConfig, BlockStackLayout, CandleBlockStack,
+};
 use candle_gen::candle_core::{DType, Device, Error as CoreError, Result, Tensor};
 use candle_gen::candle_nn::VarBuilder;
+use candle_gen::conditioning::{
+    BackendRefBundle, BoundaryRebuildSupport, ConditioningModuleKind, ConditioningModuleSpec,
+    GridAlignedEntry, PhaseGeometry, VaceHintInjector,
+};
 use candle_gen::gen_core::{CancelFlag, GenerationRequest};
 use candle_gen::{CandleError, Result as CResult};
 
@@ -382,34 +389,51 @@ impl WanVaceTransformer {
         )?;
         let (temb, temb6) = self.time_embed(t, b)?;
 
-        // VACE hint prep: thread the control stream through every vace block, collect (hint, scale).
+        // VACE hint prep: thread the control stream through every vace block, collect hints.
         let mut control_hs = control_emb.clone();
-        let mut hints: Vec<(Tensor, f32)> = Vec::with_capacity(self.vace_blocks.len());
-        for ((vb, kv), &scale) in self
-            .vace_blocks
-            .iter()
-            .zip(&cross_kv.vace_blocks)
-            .zip(scales.iter())
-        {
+        let mut hints: Vec<Tensor> = Vec::with_capacity(self.vace_blocks.len());
+        for (vb, kv) in self.vace_blocks.iter().zip(&cross_kv.vace_blocks) {
             let (hint, new_control) =
                 vb.forward_prepared(&control_hs, &x_tokens, &temb6, kv, cos, sin)?;
-            hints.push((hint, scale));
+            hints.push(hint);
             control_hs = new_control;
         }
-        hints.reverse();
 
-        // Main blocks with hint injection at each layer in vace_layers.
-        let mut x = x_tokens;
-        for (i, (blk, kv)) in self.blocks.iter().zip(&cross_kv.main_blocks).enumerate() {
-            x = blk.forward_prepared(&x, &temb6, kv, cos, sin)?;
-            if self.cfg.vace_layers.contains(&i) {
-                let (hint, scale) = hints
-                    .pop()
-                    .expect("one hint per vace layer (vace_layers.len() == vace_blocks.len())");
-                x = (x + hint.affine(scale as f64, 0.0)?)?;
-            }
-        }
+        // Main blocks driven by shared CandleBlockStack + VaceHintInjector (`SW-7007` / `SW-7008`).
+        let mut vace_hook =
+            VaceHintInjector::new(self.cfg.vace_layers.clone(), hints, scales.to_vec())
+                .map_err(|e| CoreError::Msg(e.to_string()))?;
+        let stack = CandleBlockStack::new(self.block_stack_layout())
+            .map_err(|e| CoreError::Msg(e.to_string()))?;
+        let cancel = CancelFlag::default();
+        let (x, _) = stack
+            .run_resident(
+                0,
+                &self.blocks,
+                &BlockStackConfig::resident_default(),
+                &cancel,
+                x_tokens,
+                &mut vace_hook,
+                |blk, state, _kv, ctx| {
+                    let kv = &cross_kv.main_blocks[ctx.local_index];
+                    Ok(blk.forward_prepared(&state, &temb6, kv, cos, sin)?)
+                },
+            )
+            .map_err(|e| CoreError::Msg(e.to_string()))?;
         self.head(&x, &temb, grid)
+    }
+
+    /// Declarative [`BlockStackLayout`] for this Wan-VACE transformer (`SW-7007` / `SW-7008`).
+    pub fn block_stack_layout(&self) -> BlockStackLayout {
+        BlockStackLayout::single_group(
+            "wan_vace",
+            BlockGroupLayout::new(
+                "blocks",
+                "blocks.",
+                BlockGroupKind::CrossAttention,
+                self.blocks.len(),
+            ),
+        )
     }
 
     #[cfg(test)]
@@ -519,6 +543,28 @@ pub fn prepare_video_latents(
         latents = Tensor::cat(&[&ref_lat, &latents], 2)?; // prepend along frames
     }
     Ok(latents)
+}
+
+/// Shared conditioning module specification for Wan-VACE (`COMP-5` / `SW-7008`).
+pub fn wan_vace_module_spec() -> ConditioningModuleSpec {
+    ConditioningModuleSpec::vace("wan_vace", BoundaryRebuildSupport::Supported)
+}
+
+/// Package a grid-aligned 96-ch VACE control latent into a shared [`BackendRefBundle`] at
+/// `geometry`, enabling deterministic spatio-temporal boundary rebuilds (`SW-7008`).
+pub fn build_vace_ref_bundle(
+    control: Tensor,
+    geometry: PhaseGeometry,
+) -> BackendRefBundle<Tensor, ()> {
+    let mut bundle = BackendRefBundle::new();
+    bundle.inner_mut().push_grid_aligned(GridAlignedEntry::new(
+        "wan_vace_control",
+        ConditioningModuleKind::Vace,
+        geometry,
+        BoundaryRebuildSupport::Supported,
+        control,
+    ));
+    bundle
 }
 
 /// Assemble the 96-ch `control = cat([video_latents(32), mask_latents(64)], C)` (diffusers `__call__`'s
@@ -1131,5 +1177,33 @@ mod tests {
         let m = Tensor::ones((1, 64, 2, 4, 4), DType::F32, &dev()).unwrap();
         let c = build_vace_control(&v, &m).unwrap();
         assert_eq!(c.dims(), &[1, 96, 2, 4, 4]);
+    }
+
+    #[test]
+    fn wan_vace_conditioning_ref_bundle_rebuilds_grid_aligned_control_at_boundary() {
+        let spec = wan_vace_module_spec();
+        assert_eq!(
+            spec.geometry_class(),
+            candle_gen::conditioning::ConditioningGeometryClass::GridAligned
+        );
+        let low = PhaseGeometry::video(64, 64, 5, 8, 4, 2);
+        let full = PhaseGeometry::video(128, 128, 9, 8, 4, 2);
+        let ctrl = Tensor::ones((1, 4, 2, 8, 8), DType::F32, &dev()).unwrap();
+        let bundle = build_vace_ref_bundle(ctrl, low);
+        let (rebuilt, plan) = bundle
+            .execute_boundary_transition(low, full, |entry, target| {
+                candle_gen::conditioning::rebuild_vace_control_grid(
+                    &entry.data,
+                    target.latent_frames() as usize,
+                    target.latent_height() as usize,
+                    target.latent_width() as usize,
+                )
+            })
+            .unwrap();
+        assert_eq!(plan.rebuilds_required(), 1);
+        assert_eq!(
+            rebuilt.inner().grid_aligned()[0].data.dims(),
+            &[1, 4, 3, 16, 16]
+        );
     }
 }

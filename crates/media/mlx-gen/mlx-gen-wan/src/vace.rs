@@ -29,6 +29,13 @@
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::array::scalar;
 use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
+use mlx_gen::block_stack::{
+    BlockGroupKind, BlockGroupLayout, BlockStackConfig, BlockStackLayout, MlxBlockStack,
+};
+use mlx_gen::conditioning::{
+    BackendRefBundle, BoundaryRebuildSupport, ConditioningModuleKind, ConditioningModuleSpec,
+    GridAlignedEntry, PhaseGeometry, VaceHintInjector,
+};
 use mlx_gen::exec_policy::MlxExecPolicy;
 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::nn::silu;
@@ -563,6 +570,19 @@ impl WanVaceTransformer {
         arrays
     }
 
+    /// Declarative [`BlockStackLayout`] for this Wan-VACE transformer (`SW-7007` / `SW-7008`).
+    pub fn block_stack_layout(&self) -> BlockStackLayout {
+        BlockStackLayout::single_group(
+            "wan_vace",
+            BlockGroupLayout::new(
+                "blocks",
+                "blocks.",
+                BlockGroupKind::CrossAttention,
+                self.blocks.len(),
+            ),
+        )
+    }
+
     /// Patchify grid `(f, h, w)` for a latent `[C, F, H, W]`.
     fn patch_grid(&self, latent: &Array) -> (usize, usize, usize) {
         let sh = latent.shape();
@@ -739,26 +759,28 @@ impl WanVaceTransformer {
         // VACE hint prep: thread the control stream through every vace block; collect hints.
         let rope = (&cache.cos_t, &cache.sin_t);
         let mut control_hs = cache.control_emb.clone();
-        let mut hints: Vec<(Array, f32)> = Vec::with_capacity(self.vace_blocks.len());
-        for (j, vb) in self.vace_blocks.iter().enumerate() {
+        let mut hints: Vec<Array> = Vec::with_capacity(self.vace_blocks.len());
+        for vb in &self.vace_blocks {
             let (hint, new_control) =
                 vb.forward(&control_hs, &x_tokens, &e0, context_emb, rope, dt)?;
-            hints.push((hint, scales[j]));
+            hints.push(hint);
             control_hs = new_control;
         }
-        hints.reverse();
 
-        // Main blocks with hint injection at each layer in vace_layers.
-        let mut x = x_tokens;
-        for (i, block) in self.blocks.iter().enumerate() {
-            x = block.forward(&x, &e0, context_emb, rope, dt)?;
-            if self.cfg.vace_layers.contains(&i) {
-                let (hint, scale) = hints
-                    .pop()
-                    .expect("one hint per vace layer (vace_layers.len() == vace_blocks.len())");
-                x = add(&x, &multiply(&hint, scalar(scale))?)?;
-            }
-        }
+        // Main blocks driven by shared MlxBlockStack + VaceHintInjector (`SW-7007` / `SW-7008`).
+        let mut vace_hook =
+            VaceHintInjector::new(self.cfg.vace_layers.clone(), hints, scales.to_vec())?;
+        let stack = MlxBlockStack::new(self.block_stack_layout())?;
+        let cancel = CancelFlag::default();
+        let (x, _) = stack.run_resident(
+            0,
+            &self.blocks,
+            &BlockStackConfig::resident_default(),
+            &cancel,
+            x_tokens,
+            &mut vace_hook,
+            |block, state, _kv, _ctx| block.forward(&state, &e0, context_emb, rope, dt),
+        )?;
 
         // Output norm, projection & unpatchify.
         let x = self.apply_head(&x, &e)?; // [1, L, out·∏patch]
@@ -878,6 +900,28 @@ impl WanVaceTransformer {
 // mask 8×8-unfold + nearest-exact temporal resample, the inactive/reactive masking, and the
 // reference-frame prepend — all byte-validated as pure host ops in `tests/wanvace_cond_parity.rs`.
 // ============================================================================================
+
+/// Shared conditioning module specification for Wan-VACE (`COMP-5` / `SW-7008`).
+pub fn wan_vace_module_spec() -> ConditioningModuleSpec {
+    ConditioningModuleSpec::vace("wan_vace", BoundaryRebuildSupport::Supported)
+}
+
+/// Package a grid-aligned 96-ch VACE control latent into a shared [`BackendRefBundle`] at
+/// `geometry`, enabling deterministic spatio-temporal boundary rebuilds (`SW-7008`).
+pub fn build_vace_ref_bundle(
+    control: Array,
+    geometry: PhaseGeometry,
+) -> BackendRefBundle<Array, ()> {
+    let mut bundle = BackendRefBundle::new();
+    bundle.inner_mut().push_grid_aligned(GridAlignedEntry::new(
+        "wan_vace_control",
+        ConditioningModuleKind::Vace,
+        geometry,
+        BoundaryRebuildSupport::Supported,
+        control,
+    ));
+    bundle
+}
 
 /// Binarize a soft control mask: `where(mask > 0.5, 1.0, 0.0)` (diffusers `prepare_video_latents`).
 pub fn binarize_mask(mask: &Array) -> Result<Array> {
@@ -1563,5 +1607,33 @@ mod tests {
         let err = check_vace_scales_len(3, 8).unwrap_err().to_string();
         assert!(err.contains("len 3 != vace_layers len 8"), "got: {err}");
         assert!(check_vace_scales_len(9, 8).is_err());
+    }
+
+    #[test]
+    fn wan_vace_conditioning_ref_bundle_rebuilds_grid_aligned_control_at_boundary() {
+        let spec = wan_vace_module_spec();
+        assert_eq!(
+            spec.geometry_class(),
+            mlx_gen::conditioning::ConditioningGeometryClass::GridAligned
+        );
+        let low = PhaseGeometry::video(64, 64, 5, 8, 4, 2);
+        let full = PhaseGeometry::video(128, 128, 9, 8, 4, 2);
+        let ctrl = Array::from_slice(&vec![1.0f32; 4 * 2 * 8 * 8], &[4, 2, 8, 8]);
+        let bundle = build_vace_ref_bundle(ctrl, low);
+        let (rebuilt, plan) = bundle
+            .execute_boundary_transition(low, full, |entry, target| {
+                mlx_gen::conditioning::rebuild_vace_control_grid(
+                    &entry.data,
+                    target.latent_frames() as usize,
+                    target.latent_height() as usize,
+                    target.latent_width() as usize,
+                )
+            })
+            .unwrap();
+        assert_eq!(plan.rebuilds_required(), 1);
+        assert_eq!(
+            rebuilt.inner().grid_aligned()[0].data.shape(),
+            &[4, 3, 16, 16]
+        );
     }
 }

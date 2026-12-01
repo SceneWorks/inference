@@ -25,6 +25,27 @@ use candle_gen::{CandleError, Result};
 use crate::vision_encoder::ClipVisionEncoder;
 use crate::weights::Weights;
 
+/// Shared conditioning module specification for SDXL IP-Adapter (`COMP-5` / `SW-7008`).
+pub fn sdxl_ip_adapter_module_spec() -> candle_gen::conditioning::ConditioningModuleSpec {
+    candle_gen::conditioning::ConditioningModuleSpec::ip_adapter("sdxl_ip_adapter")
+}
+
+/// Wrap precomputed SDXL IP-Adapter image tokens as a geometry-free entry inside a shared
+/// [`candle_gen::conditioning::BackendRefBundle`].
+pub fn build_ip_adapter_ref_bundle(
+    tokens: Tensor,
+) -> candle_gen::conditioning::BackendRefBundle<(), Tensor> {
+    let mut bundle = candle_gen::conditioning::BackendRefBundle::new();
+    bundle
+        .inner_mut()
+        .push_geometry_free(candle_gen::conditioning::GeometryFreeEntry::new(
+            "sdxl_ip_adapter",
+            candle_gen::conditioning::ConditioningModuleKind::IpAdapter,
+            tokens,
+        ));
+    bundle
+}
+
 /// LayerNorm epsilon — the Tencent Resampler's `nn.LayerNorm` default (matches mlx-gen-sdxl).
 const LN_EPS: f64 = 1e-5;
 

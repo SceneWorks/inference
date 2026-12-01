@@ -18,9 +18,12 @@
 use std::cell::RefCell;
 
 use candle_core::{Result, Tensor};
-use candle_nn::ops::softmax_last_dim;
 use candle_nn::{LayerNorm, Linear, Module};
 
+use candle_gen::conditioning::{
+    attend_decoupled_bhsd, BackendRefBundle, ConditioningModuleKind, ConditioningModuleSpec,
+    GeometryFreeEntry,
+};
 use candle_gen::weights::Weights;
 use candle_gen::CandleError;
 use candle_gen::Result as GenResult;
@@ -158,6 +161,11 @@ impl FluxIpAdapter {
     }
 }
 
+/// Shared conditioning module specification for the XLabs FLUX IP-Adapter (`COMP-5` / `SW-7008`).
+pub fn flux_ip_adapter_module_spec() -> ConditioningModuleSpec {
+    ConditioningModuleSpec::ip_adapter("xlabs_ip_adapter")
+}
+
 /// A bound IP injector for one render: the adapter + the precomputed image tokens `[B, 4, 4096]` + the
 /// `ip_adapter_scale`. The forked DiT calls [`double_block_residual`](Self::double_block_residual) per
 /// double block. The tokens are computed once (they do not change across the denoise), so the per-block
@@ -215,7 +223,7 @@ impl<'a> FluxIpInjector<'a> {
         if self.scale == 0.0 || block_idx >= self.adapter.blocks.len() {
             return Ok(None);
         }
-        let (b, heads, img_seq, head_dim) = img_q.dims4()?;
+        let (_b, heads, _img_seq, head_dim) = img_q.dims4()?;
         // The image tokens' K/V for this block are step-invariant (sc-9038 / F-054): the tokens and the
         // block's projection weights never change across the denoise, and the head geometry is fixed per
         // render. Project + head-shape ONCE per block, then reuse the cached `[B, heads, num_tokens,
@@ -223,23 +231,29 @@ impl<'a> FluxIpInjector<'a> {
         let (k, v) = self.block_kv(block_idx, heads, head_dim)?;
         // Decoupled cross-attention (no RoPE, no mask): scale = 1/√head_dim, matching the FLUX heads.
         let scale = 1.0 / (head_dim as f64).sqrt();
-        let o = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+        let o = attend_decoupled_bhsd(
             img_q,
             &k,
             &v,
             scale,
-            None,
-            softmax_last_dim,
+            self.scale,
             candle_gen::ATTN_SCORES_BUDGET,
         )?;
-        // `[B, heads, img_seq, head_dim]` → `[B, img_seq, hidden]`. `transpose` makes the layout
-        // non-contiguous; `contiguous` before `reshape` matches the SDXL vision-encoder pattern (GPU
-        // layout strictness — sc-5488).
-        let o = o
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape((b, img_seq, heads * head_dim))?;
-        Ok(Some((o * self.scale)?))
+        Ok(Some(o))
+    }
+
+    /// Wrap this injector's pre-computed image-prompt tokens as a geometry-free entry inside a
+    /// shared [`BackendRefBundle`] (`COMP-5`), carrying forward untouched across phase boundaries.
+    pub fn as_ref_bundle(&self) -> BackendRefBundle<(), Tensor> {
+        let mut bundle = BackendRefBundle::new();
+        bundle
+            .inner_mut()
+            .push_geometry_free(GeometryFreeEntry::new(
+                "xlabs_ip_adapter",
+                ConditioningModuleKind::IpAdapter,
+                self.tokens.clone(),
+            ));
+        bundle
     }
 
     /// The head-shaped image-token K/V for `block_idx` — `[B, heads, num_tokens, head_dim]` each —

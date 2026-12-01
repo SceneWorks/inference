@@ -4,19 +4,19 @@
 
 use mlx_gen::adapters::loader::BflTarget;
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
-use mlx_gen::array::scalar;
 use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionPlan};
 use mlx_gen::block_stack::{
     BlockPerturbationPolicy, BlockStackConfig, BlockStackLayout, BranchKind, BranchSet,
     MlxBlockStack, MlxPostBlockHook, NoopBlockHooks,
 };
+use mlx_gen::conditioning::{ControlNetResidualInjector, ControlResidualSchedule};
 use mlx_gen::nn::{gelu_tanh, gelu_tanh_ffn_impl, silu};
 use mlx_gen::weights::{join, Weights};
 use mlx_gen::Result;
 use mlx_rs::error::Exception;
 use mlx_rs::fast::{layer_norm, rms_norm};
 use mlx_rs::nn::gelu;
-use mlx_rs::ops::{add, concatenate_axis, multiply};
+use mlx_rs::ops::{add, concatenate_axis};
 use mlx_rs::transforms::compile::{compile, compile_retained};
 use mlx_rs::{Array, Dtype};
 use std::cell::Cell;
@@ -591,43 +591,42 @@ impl FluxTransformer {
 
     /// ControlNet residual injection interval (diffusers `FluxTransformer2DModel`):
     /// `interval = ceil(num_double_blocks / num_control_residuals)`, and after base double block `i`
-    /// we add `controlnet_block_samples[i / interval]` (scaled). The Shakker Union-Pro-2.0 ships 6
+    /// we add `controlnet_block_samples[i / interval]` (scaled) via the shared
+    /// [`ControlNetResidualInjector`] (`SW-7008` / `COMP-5`). The Shakker Union-Pro-2.0 ships 6
     /// control double blocks → interval `ceil(19/6) = 4`. An empty residual slice is treated as "no
-    /// control" (the `pub` entry guards against `len()-1` underflow). The few residuals are
-    /// pre-scaled once before the 19-block loop rather than per block.
+    /// control".
     fn scale_control(
         &self,
         control: Option<(&[Array], f32)>,
-    ) -> Result<Option<(Vec<Array>, usize)>> {
+    ) -> Result<Option<ControlNetResidualInjector>> {
         let control = control.filter(|(res, _)| !res.is_empty());
-        Ok(match control {
+        match control {
             Some((res, scale)) => {
-                let s = scalar(scale);
                 let num_double = self
                     .block_stream
                     .as_ref()
                     .map_or(self.blocks.len(), |st| st.joint_blocks());
-                let interval = control_residual_interval(num_double, res.len());
-                Some((
-                    res.iter()
-                        .map(|r| Ok(multiply(r, &s)?))
-                        .collect::<Result<Vec<_>>>()?,
-                    interval,
-                ))
+                let schedule = ControlResidualSchedule::Interval {
+                    num_blocks: num_double,
+                    num_residuals: res.len(),
+                };
+                Ok(Some(ControlNetResidualInjector::pre_scale(
+                    res, schedule, scale,
+                )?))
             }
-            None => None,
-        })
+            None => Ok(None),
+        }
     }
 
     /// The resident joint (double) blocks, with the per-block identity seam and the
     /// Fun-Controlnet-Union residual (sc-8238), executed through the shared [`MlxBlockStack`]
-    /// driver (`SW-7007` / `COMP-3`).
+    /// driver (`SW-7007` / `COMP-3`) and [`ControlNetResidualInjector`] (`SW-7008` / `COMP-5`).
     fn joint_blocks_resident(
         &self,
         stage: &BlockStage<'_>,
         encoder: Array,
         hidden: Array,
-        scaled_control: Option<&(Vec<Array>, usize)>,
+        scaled_control: Option<&ControlNetResidualInjector>,
     ) -> Result<(Array, Array)> {
         if self.block_stream.is_some() && self.blocks.is_empty() {
             return Err(mlx_gen::Error::Unsupported(
@@ -672,7 +671,8 @@ impl FluxTransformer {
                 ctx.perturbation.is_active(),
             )
         };
-        let (out, _) = if stage.injector.is_none() && scaled_control.is_none() {
+        let has_active_control = scaled_control.is_some_and(|ctrl| !ctrl.is_inert());
+        let (out, _) = if stage.injector.is_none() && !has_active_control {
             stack.run_resident(
                 0,
                 &self.blocks,
@@ -682,15 +682,27 @@ impl FluxTransformer {
                 &mut NoopBlockHooks,
                 run_block,
             )?
+        } else if stage.injector.is_none() {
+            let mut ctrl_hook = scaled_control
+                .expect("checked has_active_control above")
+                .clone();
+            stack.run_resident(
+                0,
+                &self.blocks,
+                &config,
+                &cancel,
+                (encoder, hidden),
+                &mut ctrl_hook,
+                run_block,
+            )?
         } else {
             let mut hook = MlxPostBlockHook::new(|(encoder, mut hidden): (Array, Array), ctx| {
                 let i = ctx.local_index;
                 hidden = inject_after_double(stage.injector, i, hidden)?;
                 // Fun-Controlnet-Union residual (sc-8238), added AFTER the identity injector so the
                 // two compose.
-                if let Some((res, interval)) = scaled_control {
-                    let idx = (i / interval).min(res.len() - 1);
-                    hidden = add(&hidden, &res[idx])?;
+                if let Some(ctrl) = scaled_control {
+                    hidden = ctrl.apply_to_hidden(i, hidden)?;
                 }
                 Ok((encoder, hidden))
             });
@@ -1760,6 +1772,7 @@ pub(crate) fn linear_from(w: &Weights, prefix: &str, has_bias: bool) -> Result<A
 /// residual `controlnet_block_samples[i / interval]` is added. For FLUX.1 (19 double blocks) and the
 /// Shakker Union-Pro-2.0 (6 control residuals) this is `ceil(19/6) = 4` (sc-8238). `num_residuals = 0`
 /// would never reach here (the caller filters an empty residual slice), so it is clamped to 1.
+#[cfg(test)]
 pub(crate) fn control_residual_interval(num_double_blocks: usize, num_residuals: usize) -> usize {
     num_double_blocks.div_ceil(num_residuals.max(1))
 }

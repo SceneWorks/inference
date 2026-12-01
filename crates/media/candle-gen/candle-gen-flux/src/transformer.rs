@@ -1877,12 +1877,21 @@ impl FluxDit {
         let scaled_control = control
             .filter(|(residuals, _)| !residuals.is_empty())
             .map(|(residuals, scale)| -> Result<_> {
-                let interval = control_residual_interval(self.num_double_blocks(), residuals.len());
+                let schedule = candle_gen::conditioning::ControlResidualSchedule::Interval {
+                    num_blocks: self.num_double_blocks(),
+                    num_residuals: residuals.len(),
+                };
                 let scaled = residuals
                     .iter()
                     .map(|residual| residual.to_dtype(control_dtype)? * scale)
                     .collect::<Result<Vec<_>>>()?;
-                Ok((scaled, interval))
+                Ok(
+                    candle_gen::conditioning::ControlNetResidualInjector::from_pre_scaled(
+                        scaled,
+                        schedule,
+                        scale as f32,
+                    ),
+                )
             })
             .transpose()?;
 
@@ -1928,7 +1937,7 @@ impl FluxDit {
                     ctx.perturbation.is_active(),
                 )
             };
-            if injector.is_none() && scaled_control.is_none() {
+            if injector.is_none() && scaled_control.as_ref().is_none_or(|c| c.is_inert()) {
                 self.double.run_with_stack(
                     &stack,
                     0,
@@ -1953,9 +1962,8 @@ impl FluxDit {
                                 image = (&image + residual.to_dtype(image.dtype())?)?;
                             }
                         }
-                        if let Some((residuals, interval)) = &scaled_control {
-                            let control_index = (index / interval).min(residuals.len() - 1);
-                            image = (&image + &residuals[control_index])?;
+                        if let Some(ctrl) = &scaled_control {
+                            image = ctrl.apply_to_hidden(index, image)?;
                         }
                         Ok((image, text))
                     },

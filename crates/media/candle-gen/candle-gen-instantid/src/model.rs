@@ -66,6 +66,73 @@ const FACE_KP_COUNT: usize = 5;
 
 /// Default `ip_adapter_scale` (the vendored pipeline's `set_ip_adapter_scale(0.8)`).
 pub const DEFAULT_IP_SCALE: f32 = 0.8;
+
+/// Shared composite conditioning module specification for InstantID (`COMP-5` / `SW-7008`).
+pub fn instantid_module_spec() -> candle_gen::conditioning::ConditioningModuleSpec {
+    candle_gen::conditioning::ConditioningModuleSpec::instantid(
+        "instantid_composite",
+        candle_gen::conditioning::BoundaryRebuildSupport::Supported,
+    )
+}
+
+/// Grid-aligned InstantID IdentityNet keypoint hint carried inside
+/// [`candle_gen::conditioning::BackendRefBundle`].
+#[derive(Clone, Debug)]
+pub struct InstantIdKeypointHint {
+    /// 5 face landmarks in pixel coordinates of the active [`PhaseGeometry`](candle_gen::conditioning::PhaseGeometry).
+    pub kps: Vec<(f32, f32)>,
+    /// Rendered `draw_kps` RGB control image at the active phase geometry.
+    pub image: Image,
+}
+
+/// Assemble a composite InstantID [`candle_gen::conditioning::BackendRefBundle`] holding the
+/// geometry-free face IP tokens alongside the grid-aligned 5-keypoint IdentityNet hint.
+pub fn build_instantid_ref_bundle<F>(
+    face_ip: F,
+    kps: Vec<(f32, f32)>,
+    geometry: candle_gen::conditioning::PhaseGeometry,
+) -> Result<candle_gen::conditioning::BackendRefBundle<InstantIdKeypointHint, F>> {
+    validate_kps(&kps)?;
+    let image = kps::draw_kps(geometry.width, geometry.height, &kps)?;
+    let mut bundle = candle_gen::conditioning::BackendRefBundle::new();
+    bundle.inner_mut().push_instantid_composite(
+        "instantid.face_ip",
+        face_ip,
+        "instantid.identitynet_kps",
+        geometry,
+        candle_gen::conditioning::BoundaryRebuildSupport::Supported,
+        InstantIdKeypointHint { kps, image },
+    );
+    Ok(bundle)
+}
+
+/// Transition a composite InstantID [`candle_gen::conditioning::BackendRefBundle`] across a phase
+/// geometry boundary: carries the face IP tokens untouched (`GeometryFree`) while rescaling the 5
+/// landmarks and re-rendering the IdentityNet control map via [`kps::draw_kps`] (`GridAligned`).
+pub fn transition_instantid_ref_bundle<F>(
+    bundle: candle_gen::conditioning::BackendRefBundle<InstantIdKeypointHint, F>,
+    from: candle_gen::conditioning::PhaseGeometry,
+    to: candle_gen::conditioning::PhaseGeometry,
+) -> Result<(
+    candle_gen::conditioning::BackendRefBundle<InstantIdKeypointHint, F>,
+    candle_gen::conditioning::BoundaryTransitionPlan,
+)> {
+    bundle.execute_boundary_transition(from, to, |entry, target| {
+        let sx = target.width as f32 / entry.geometry.width as f32;
+        let sy = target.height as f32 / entry.geometry.height as f32;
+        let scaled_kps: Vec<(f32, f32)> = entry
+            .data
+            .kps
+            .iter()
+            .map(|&(x, y)| (x * sx, y * sy))
+            .collect();
+        let image = kps::draw_kps(target.width, target.height, &scaled_kps)?;
+        Ok(InstantIdKeypointHint {
+            kps: scaled_kps,
+            image,
+        })
+    })
+}
 /// Default IdentityNet `controlnet_conditioning_scale` (the vendored default 0.8).
 pub const DEFAULT_CONTROLNET_SCALE: f32 = 0.8;
 /// Default OpenPose `controlnet_conditioning_scale` in pose mode (the worker's `openPoseScale` 0.7).
@@ -2310,5 +2377,35 @@ mod tests {
             err.contains("bogus_component"),
             "error must name the unknown component key: {err}"
         );
+    }
+
+    #[test]
+    fn instantid_composite_ref_bundle_rebuilds_kps_and_preserves_face_ip_at_boundary() {
+        let spec = instantid_module_spec();
+        assert!(spec.kind.is_composite());
+        assert!(spec.supports_geometry_transition());
+
+        let low = candle_gen::conditioning::PhaseGeometry::image(512, 512, 8, 1);
+        let full = candle_gen::conditioning::PhaseGeometry::image(1024, 1024, 8, 1);
+        let kps_512 = vec![
+            (180.0, 200.0),
+            (330.0, 200.0),
+            (256.0, 270.0),
+            (200.0, 350.0),
+            (310.0, 350.0),
+        ];
+        let face_ip = vec![0.125f32; 16];
+        let bundle = build_instantid_ref_bundle(face_ip.clone(), kps_512, low).unwrap();
+        assert_eq!(bundle.inner().grid_aligned()[0].data.image.width, 512);
+
+        let (rebuilt, plan) = transition_instantid_ref_bundle(bundle, low, full).unwrap();
+        assert_eq!(plan.rebuilds_required(), 1);
+        assert_eq!(plan.carried_forward_count(), 1);
+        assert_eq!(rebuilt.inner().geometry_free()[0].data, face_ip);
+        let hint = &rebuilt.inner().grid_aligned()[0].data;
+        assert_eq!(hint.image.width, 1024);
+        assert_eq!(hint.image.height, 1024);
+        assert_eq!(hint.kps[0], (360.0, 400.0));
+        assert_eq!(hint.kps[2], (512.0, 540.0));
     }
 }

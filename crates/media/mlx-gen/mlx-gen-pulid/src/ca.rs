@@ -18,6 +18,10 @@ use std::sync::Arc;
 
 use mlx_gen::array::scalar;
 use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionBudget, AttentionPlan};
+use mlx_gen::conditioning::{
+    BackendRefBundle, ConditioningModuleKind, ConditioningModuleSpec, ExtraKvSchedule,
+    GeometryFreeEntry,
+};
 use mlx_gen::weights::{join, Weights};
 use mlx_gen::{CancelFlag, Result};
 use mlx_gen_flux::transformer::DitImageInjector;
@@ -156,6 +160,14 @@ impl PerceiverAttentionCA {
     }
 }
 
+/// Shared conditioning module specification for PuLID-FLUX (`COMP-5` / `SW-7008`).
+///
+/// PuLID IDFormer embeddings are strictly [`ConditioningGeometryClass::GeometryFree`] and carry
+/// forward untouched across phase geometry transitions.
+pub fn pulid_module_spec() -> ConditioningModuleSpec {
+    ConditioningModuleSpec::pulid("pulid_flux")
+}
+
 /// The 20 CA modules + the bound `id_embedding`/`id_weight`, implementing the FLUX DiT injection
 /// schedule. Build it for a given id_embedding (from the IDFormer) and inject during the denoise
 /// forward via [`mlx_gen_flux::transformer::FluxTransformer::forward_injected`].
@@ -163,9 +175,8 @@ pub struct PulidCa {
     ca: Vec<PerceiverAttentionCA>,
     id_embedding: Array,
     id_weight: f32,
-    double_interval: usize,
-    single_interval: usize,
-    n_double_inject: usize,
+    double_schedule: ExtraKvSchedule,
+    single_schedule: ExtraKvSchedule,
     bounded_attention: bool,
     cancel: CancelFlag,
     activity: Option<Arc<CaActivity>>,
@@ -182,11 +193,18 @@ impl PulidCa {
         num_double_blocks: usize,
         num_single_blocks: usize,
     ) -> Result<Self> {
-        let double_interval = 2usize;
-        let single_interval = 4usize;
-        let n_double_inject = num_double_blocks.div_ceil(double_interval);
-        let n_single_inject = num_single_blocks.div_ceil(single_interval);
-        let num_ca = n_double_inject + n_single_inject;
+        let double_schedule = ExtraKvSchedule::EveryN {
+            stride: 2,
+            max_blocks: num_double_blocks,
+            slot_offset: 0,
+        };
+        let n_double_inject = double_schedule.num_slots();
+        let single_schedule = ExtraKvSchedule::EveryN {
+            stride: 4,
+            max_blocks: num_single_blocks,
+            slot_offset: n_double_inject,
+        };
+        let num_ca = n_double_inject + single_schedule.num_slots();
         let ca = (0..num_ca)
             .map(|i| PerceiverAttentionCA::from_weights(w, &join(prefix, &i.to_string()), 16, 128))
             .collect::<Result<Vec<_>>>()?;
@@ -194,9 +212,8 @@ impl PulidCa {
             ca,
             id_embedding,
             id_weight,
-            double_interval,
-            single_interval,
-            n_double_inject,
+            double_schedule,
+            single_schedule,
             bounded_attention: false,
             cancel: CancelFlag::default(),
             activity: None,
@@ -226,17 +243,29 @@ impl PulidCa {
         self.ca.len()
     }
 
+    /// Wrap this PuLID identity embedding as a geometry-free entry inside a shared
+    /// [`BackendRefBundle`] (`COMP-5`).
+    pub fn as_ref_bundle(&self) -> BackendRefBundle<(), Array> {
+        let mut bundle = BackendRefBundle::new();
+        bundle
+            .inner_mut()
+            .push_geometry_free(GeometryFreeEntry::new(
+                "pulid_flux",
+                ConditioningModuleKind::Pulid,
+                self.id_embedding.clone(),
+            ));
+        bundle
+    }
+
     /// The CA module index injected after double block `idx` (when `idx % double_interval == 0`).
     fn double_ca_idx(&self, idx: usize) -> Option<usize> {
-        idx.is_multiple_of(self.double_interval)
-            .then(|| idx / self.double_interval)
+        self.double_schedule.slot_index(idx)
     }
 
     /// The CA module index injected after single block `idx` (when `idx % single_interval == 0`),
     /// continuing the shared counter after the double injections.
     fn single_ca_idx(&self, idx: usize) -> Option<usize> {
-        idx.is_multiple_of(self.single_interval)
-            .then(|| self.n_double_inject + idx / self.single_interval)
+        self.single_schedule.slot_index(idx)
     }
 
     fn scaled(&self, r: Array) -> Result<Array> {
@@ -268,7 +297,7 @@ impl DitImageInjector for PulidCa {
     }
 
     fn injects_after_single(&self, block_idx: usize) -> bool {
-        self.id_weight != 0.0 && block_idx.is_multiple_of(self.single_interval)
+        self.id_weight != 0.0 && self.single_ca_idx(block_idx).is_some()
     }
 
     fn after_single(&self, block_idx: usize, img_tokens: &Array) -> Result<Option<Array>> {
@@ -331,5 +360,33 @@ mod activity_tests {
 
         activity.record_attention(1.0, AttentionBudget::CONSTRAINED, 1, 16, 1_000_000, 32);
         assert!(activity.attention_chunked());
+    }
+
+    #[test]
+    fn pulid_conditioning_module_spec_is_geometry_free_and_schedule_matches_flux() {
+        let spec = pulid_module_spec();
+        assert_eq!(
+            spec.geometry_class(),
+            mlx_gen::conditioning::ConditioningGeometryClass::GeometryFree
+        );
+        assert!(spec.supports_geometry_transition());
+
+        let double_sched = ExtraKvSchedule::EveryN {
+            stride: 2,
+            max_blocks: 19,
+            slot_offset: 0,
+        };
+        let single_sched = ExtraKvSchedule::EveryN {
+            stride: 4,
+            max_blocks: 38,
+            slot_offset: double_sched.num_slots(),
+        };
+        assert_eq!(double_sched.num_slots(), 10);
+        assert_eq!(single_sched.num_slots(), 10);
+        assert_eq!(double_sched.slot_index(0), Some(0));
+        assert_eq!(double_sched.slot_index(1), None);
+        assert_eq!(double_sched.slot_index(18), Some(9));
+        assert_eq!(single_sched.slot_index(0), Some(10));
+        assert_eq!(single_sched.slot_index(36), Some(19));
     }
 }

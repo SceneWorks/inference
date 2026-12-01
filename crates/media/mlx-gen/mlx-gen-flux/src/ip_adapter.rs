@@ -22,11 +22,14 @@
 //! [`FluxIpInjector`] (`double_block_ip`); the plain txt2img path is untouched.
 
 use mlx_rs::fast::layer_norm;
-use mlx_rs::ops::multiply;
 use mlx_rs::Array;
 
 use mlx_gen::adapters::AdaptableLinear;
-use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
+use mlx_gen::attention::AttnPolicy;
+use mlx_gen::conditioning::{
+    attend_decoupled_bhsd, BackendRefBundle, ConditioningModuleKind, ConditioningModuleSpec,
+    GeometryFreeEntry,
+};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 
@@ -158,19 +161,23 @@ impl FluxIpAdapter {
         let k = to_heads(k_proj.forward(tokens)?)?;
         let v = to_heads(v_proj.forward(tokens)?)?;
         // ip_query has no positional rope (the image tokens carry no spatial position).
-        let o = AttentionOp::attend_bhsd(
+        attend_decoupled_bhsd(
             img_q,
             &k,
             &v,
             (HEAD_DIM as f32).powf(-0.5),
-            AttnMask::None,
+            scale,
             AttnPolicy::dense(),
-        )?;
-        let o = o
-            .transpose_axes(&[0, 2, 1, 3])? // [B, img_seq, HEADS, HEAD_DIM]
-            .reshape(&[b, -1, HEADS * HEAD_DIM])?; // [B, img_seq, 3072]
-        Ok(multiply(&o, &Array::from(scale).as_dtype(dtype)?)?)
+        )
     }
+}
+
+/// Shared conditioning module specification for the XLabs FLUX IP-Adapter (`COMP-5` / `SW-7008`).
+///
+/// IP-Adapter image-prompt tokens are strictly [`ConditioningGeometryClass::GeometryFree`] and
+/// carry forward untouched across phase geometry transitions.
+pub fn flux_ip_adapter_module_spec() -> ConditioningModuleSpec {
+    ConditioningModuleSpec::ip_adapter("xlabs_ip_adapter")
 }
 
 /// A [`DitImageInjector`] that drives the FLUX IP-Adapter: it owns the adapter and the
@@ -202,6 +209,20 @@ impl<'a> FluxIpInjector<'a> {
     /// txt2img because `double_block_ip` short-circuits on `scale == 0` and draws no RNG.
     pub fn disabled(adapter: &'a FluxIpAdapter, image_embeds: &Array) -> Result<Self> {
         Self::new(adapter, image_embeds, 0.0)
+    }
+
+    /// Wrap this injector's pre-computed image-prompt tokens as a geometry-free entry inside a
+    /// shared [`BackendRefBundle`] (`COMP-5`), carrying forward untouched across phase boundaries.
+    pub fn as_ref_bundle(&self) -> BackendRefBundle<(), Array> {
+        let mut bundle = BackendRefBundle::new();
+        bundle
+            .inner_mut()
+            .push_geometry_free(GeometryFreeEntry::new(
+                "xlabs_ip_adapter",
+                ConditioningModuleKind::IpAdapter,
+                self.tokens.clone(),
+            ));
+        bundle
     }
 }
 
