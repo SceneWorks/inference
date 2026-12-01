@@ -5,8 +5,12 @@ rem hardlink- or copy-staged q8 directories - CANDLE_MINIMAX_H3_Q8_DIT_DIR and _
 rem vramGbByTier probe uses - because candle cannot memmap the HF cache's reparse-point blobs, and
 rem validate_h3_vram_staging.py refuses any reparse point before Cargo creates a CUDA context. The
 rem card is bound by UUID - CANDLE_MINIMAX_H3_REFMOD_CUDA_UUID, set by the operator so a card in use
-rem for training is never taken - and recorded. Each test is name-selected with --exact, run-count
-rem asserted, built with the registered cuda,model-inference-proof features, run with
+rem for training is never taken - and recorded. The integration binary is built once with the
+rem registered cuda,model-inference-proof features; each test then runs through
+rem the refmod_real_cuda_run script, the shared CUDA resource guard: the UUID lock and headroom
+rem admission of the model_proof_resources module - queueing on the card's free memory, never refusing for
+rem another process on it - and the owned-Job supervisor with live device and host caps. Each test is
+rem name-selected with --exact, run-count asserted, run with
 rem MODEL_INFERENCE_CASE_FQN set and checked by verify_model_inference_log.py against the
 rem configuration the run's own DEVICE lines show: admitted_streamed_cuda when the text encoder's
 rem token gather ran on candle-cpu, admitted_resident_cuda otherwise. Outputs go to minimax-h3-refmod.
@@ -30,6 +34,8 @@ set "CUDA_VISIBLE_DEVICES=%RM_CUDA_UUID%"
 > "%MINIMAX_H3_REFMOD_OUT%\runner.txt" echo runner=%RUNNER_NAME% tier=%MINIMAX_H3_REFMOD_TIER% cuda_uuid=%RM_CUDA_UUID%
 
 call "%VCVARS%"
+set "RM_ARTIFACTS=%MINIMAX_H3_REFMOD_OUT%\integration-build.jsonl"
+cargo test --locked -p candle-gen-minimax-h3 --features cuda,model-inference-proof --release --test integration --no-run --message-format=json-render-diagnostics > "%RM_ARTIFACTS%" || exit /b 1
 set "RM_FAILED="
 call :run_gate real_weight_refmod_identity_extraction_is_deterministic_and_portable
 call :run_gate real_weight_refmod_mixed_media_pooled_and_refined_extraction
@@ -55,10 +61,8 @@ rem %1 the refmod_real test
 :run_gate
 set "RM_FQN=refmod_real::%~1"
 set "log=%MINIMAX_H3_REFMOD_OUT%\%~1.log"
-set "MODEL_INFERENCE_CASE_FQN=%RM_FQN%"
-cargo test --locked -p candle-gen-minimax-h3 --features cuda,model-inference-proof --release --test integration %RM_FQN% -- --ignored --exact --nocapture > "%log%" 2>&1
+"%REVIEWED_PYTHON%" -I scripts\ci\refmod_real_cuda_run.py --artifacts "%RM_ARTIFACTS%" --selected "%MINIMAX_H3_REFMOD_OUT%\cuda-selected-device.json" --tier %MINIMAX_H3_REFMOD_TIER% --fqn %RM_FQN% --log "%log%" --output "%MINIMAX_H3_REFMOD_OUT%"
 set "RM_STATUS=%ERRORLEVEL%"
-set "MODEL_INFERENCE_CASE_FQN="
 type "%log%"
 if not "%RM_STATUS%"=="0" goto :fail_gate
 findstr /C:"test result: ok. 1 passed" "%log%" >nul || goto :fail_gate
