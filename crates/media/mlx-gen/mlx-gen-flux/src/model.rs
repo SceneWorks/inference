@@ -281,7 +281,7 @@ fn load_flux_heavy(
     if let Some(q) = spec.quantize {
         let bits = q.bits();
         if stream_inventory.is_some() {
-            crate::block_stream::ensure_prepacked(&mut transformer, "transformer")?;
+            crate::residency::ensure_prepacked(&mut transformer, "transformer")?;
         }
         transformer.quantize(bits)?;
         vae.quantize(bits)?;
@@ -1676,6 +1676,9 @@ pub(crate) fn route_schnell_ip_adapter() -> gen_core::RouteRecord {
     route.route_id = "flux1_schnell_ip_adapter";
     route.structure.conditioning.pass0_requirement =
         gen_core::Pass0ConditioningRequirement::RequiresReference;
+    route.structure.conditioning.modules = vec!["xlabs_ip_adapter"];
+    route.structure.conditioning.module_specs =
+        vec![crate::ip_adapter::flux_ip_adapter_module_spec()];
     route.structure.weight_plan.requires_ip_adapter_overlay = true;
     route.defaults.strength = Some(DEFAULT_IP_SCALE);
     route.bindings = gen_core::RouteBindings::feature_route(
@@ -1691,6 +1694,9 @@ pub(crate) fn route_dev_ip_adapter() -> gen_core::RouteRecord {
     route.route_id = "flux1_dev_ip_adapter";
     route.structure.conditioning.pass0_requirement =
         gen_core::Pass0ConditioningRequirement::RequiresReference;
+    route.structure.conditioning.modules = vec!["xlabs_ip_adapter"];
+    route.structure.conditioning.module_specs =
+        vec![crate::ip_adapter::flux_ip_adapter_module_spec()];
     route.structure.weight_plan.requires_ip_adapter_overlay = true;
     route.defaults.strength = Some(DEFAULT_IP_SCALE);
     route.bindings = gen_core::RouteBindings::feature_route(
@@ -1720,13 +1726,30 @@ pub(crate) fn compile_ip_adapter(
             variant.id()
         )));
     }
-    if req.features.low_res_start.is_some() {
+    let desc = match variant {
+        FluxVariant::Schnell => descriptor_schnell_ip_adapter(),
+        FluxVariant::Dev => descriptor_dev_ip_adapter(),
+    };
+    validate_request(&desc, req)?;
+    crate::memory_strategy::validate_load_contract(variant.id(), spec)?;
+    if spec.ip_adapter.is_none() {
         return Err(gen_core::Error::Unsupported(format!(
-            "{}_ip_adapter: low_res_start is not supported by this model route",
-            variant.id()
+            "{}: reference image needs an IP-adapter",
+            desc.id
         )));
     }
-    compile_base(variant, spec, req)
+    if req.cancel.is_cancelled() {
+        return Err(gen_core::Error::Canceled);
+    }
+    if req.use_pid() && spec.pid.is_none() {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{}: PiD decode needs a loaded overlay",
+            desc.id
+        )));
+    }
+    Ok(Some(
+        compile_trajectory_for(variant, &desc, req)?.bind_load(spec),
+    ))
 }
 
 pub(crate) fn compile_base(
@@ -1954,12 +1977,13 @@ fn validate_request(desc: &ModelDescriptor, req: &GenerationRequest) -> Result<(
                 desc.id
             )));
         }
-        if has_reference || !req.conditioning.is_empty() {
-            return Err(Error::Unsupported(format!(
-                "{}: low_res_start conflicts with pass-0 edit/reference/control conditioning",
-                desc.id
-            )));
-        }
+        mlx_gen::gen_core::validate_low_res_start_conditioning(
+            desc.id,
+            desc.capabilities.pass0_requirement,
+            &desc.capabilities.conditioning_modules,
+            desc.capabilities.allows_low_res_start_single_ref_img2img,
+            req,
+        )?;
         let variant = if desc.id.contains("schnell") {
             FluxVariant::Schnell
         } else {
@@ -3552,7 +3576,7 @@ mod tests {
         use mlx_gen::gen_core::{Conditioning, Image, LowResStartSpec};
 
         let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()))
-            .with_ip_adapter(WeightsSource::File("/nonexistent/ip.safetensors".into()));
+            .with_ip_adapter(WeightsSource::Dir("/nonexistent/ip_adapter".into()));
         let req = GenerationRequest {
             prompt: "a portrait".into(),
             width: 1024,
@@ -3585,18 +3609,22 @@ mod tests {
                 descriptor_schnell_ip_adapter(),
             ),
         ] {
+            // Base FLUX.1 routes still refuse `Conditioning::Reference` with `low_res_start`
+            // (plain img2img uses `req.source_image`).
             assert!(base_desc
                 .capabilities
                 .validate_request(base_desc.id, &req)
                 .is_err());
+            assert!(validate_request(&base_desc, &req).is_err());
+            assert!(compile_base(variant, &spec, &req).is_err());
+            // SW-7010: Qualified GeometryFree IP-Adapter routes now accept `Conditioning::Reference`
+            // with `low_res_start` consistently across capabilities, request validation, and plan compile.
             assert!(ip_desc
                 .capabilities
                 .validate_request(ip_desc.id, &req)
-                .is_err());
-            assert!(validate_request(&base_desc, &req).is_err());
-            assert!(validate_request(&ip_desc, &req).is_err());
-            assert!(compile_base(variant, &spec, &req).is_err());
-            assert!(compile_ip_adapter(variant, &spec, &req).is_err());
+                .is_ok());
+            assert!(validate_request(&ip_desc, &req).is_ok());
+            assert!(compile_ip_adapter(variant, &spec, &req).is_ok());
         }
     }
 }

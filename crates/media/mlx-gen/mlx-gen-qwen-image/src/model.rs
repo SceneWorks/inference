@@ -1463,7 +1463,7 @@ mod tests {
 
     #[test]
     fn tier0_render_plan_and_low_res_start_conformance() {
-        use mlx_gen::gen_core::{FeatureInapplicabilityCode, LowResStartSpec};
+        use mlx_gen::gen_core::LowResStartSpec;
 
         let mut builder = mlx_gen::gen_core::ProviderRegistryBuilder::new();
         builder = crate::register_providers(builder);
@@ -1527,19 +1527,19 @@ mod tests {
         let edit_app = registry
             .route_feature_applicability(crate::model_edit::MODEL_ID)
             .expect("qwen_image_edit applicability");
-        assert!(!edit_app["low_res_start"].applicable);
-        assert!(edit_app["low_res_start"]
-            .reasons
-            .iter()
-            .any(|r| r.code == FeatureInapplicabilityCode::ConflictsWithPass0EditConditioning));
+        assert!(
+            edit_app["low_res_start"].applicable,
+            "qwen_image_edit has OwnGeometry proof-qualified ref concat (SW-7010): {:?}",
+            edit_app["low_res_start"].reasons
+        );
 
         let control_app = registry
             .route_feature_applicability(crate::model_control::MODEL_ID)
             .expect("qwen_image_control applicability");
-        assert!(!control_app["low_res_start"].applicable);
-        assert!(control_app["low_res_start"]
-            .reasons
-            .iter()
-            .any(|r| r.code == FeatureInapplicabilityCode::ConflictsWithPass0ControlConditioning));
+        assert!(
+            control_app["low_res_start"].applicable,
+            "qwen_image_control has boundary-rebuildable proof-qualified ControlNet (SW-7010): {:?}",
+            control_app["low_res_start"].reasons
+        );
     }
 }

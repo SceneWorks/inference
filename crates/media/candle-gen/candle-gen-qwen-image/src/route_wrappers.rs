@@ -466,6 +466,9 @@ fn route_edit_alias(
     ];
     route.structure.conditioning.pass0_requirement =
         gen_core::Pass0ConditioningRequirement::RequiresEdit;
+    route.structure.conditioning.modules = vec!["qwen2_5_vl_vision"];
+    route.structure.conditioning.module_specs =
+        vec![crate::transformer::QwenTransformer::edit_ref_concat_module_spec()];
     if lightning {
         route.defaults.steps = Some(LIGHTNING_DEFAULT_STEPS as u32);
         route.defaults.guidance = Some(LIGHTNING_DEFAULT_GUIDANCE);

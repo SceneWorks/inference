@@ -235,7 +235,7 @@ pub struct FluxTransformer {
     norm_out: AdaLayerNormContinuous,
     proj_out: AdaptableLinear,
     pos_embed: FluxRope,
-    block_stream: Option<crate::block_stream::FluxBlockStream>,
+    block_stream: Option<crate::residency::FluxBlockStream>,
 }
 
 impl FluxTransformer {
@@ -279,7 +279,7 @@ impl FluxTransformer {
         inventory: crate::artifact_inventory::PackedArtifactInventory,
         quant_bits: Option<i32>,
     ) -> Self {
-        self.block_stream = Some(crate::block_stream::FluxBlockStream::new(
+        self.block_stream = Some(crate::residency::FluxBlockStream::new(
             inventory,
             self.blocks.len(),
             self.single_blocks.len(),
@@ -294,7 +294,7 @@ impl FluxTransformer {
         let Some(stream) = self.block_stream.as_ref() else {
             return Ok(());
         };
-        crate::block_stream::evict_resident_blocks(
+        crate::residency::evict_resident_blocks(
             &mut self.blocks,
             &mut self.single_blocks,
             stream.joint_blocks(),
@@ -311,14 +311,14 @@ impl FluxTransformer {
         size: Option<usize>,
         cancel: &'a mlx_gen::CancelFlag,
         calibration_stream_fault: bool,
-    ) -> Result<Option<crate::block_stream::FluxBlockWindow<'a>>> {
+    ) -> Result<Option<crate::residency::FluxBlockWindow<'a>>> {
         let Some(size) = size else { return Ok(None) };
         let stream = self.block_stream.as_ref().ok_or_else(|| {
             mlx_gen::Error::Unsupported(
                 "flux1: bounded transformer residency needs a verified packed stream".to_owned(),
             )
         })?;
-        Ok(Some(crate::block_stream::FluxBlockWindow::new(
+        Ok(Some(crate::residency::FluxBlockWindow::new(
             stream.joint_blocks(),
             stream.single_blocks(),
             size,
@@ -465,7 +465,7 @@ impl FluxTransformer {
         height: u32,
         injector: Option<&dyn DitImageInjector>,
         attention: AttentionPlan<'_>,
-        window: Option<crate::block_stream::FluxBlockWindow<'_>>,
+        window: Option<crate::residency::FluxBlockWindow<'_>>,
     ) -> Result<Array> {
         self.forward_injected_memory_windowed_pag(
             hidden_states,
@@ -495,7 +495,7 @@ impl FluxTransformer {
         height: u32,
         injector: Option<&dyn DitImageInjector>,
         attention: AttentionPlan<'_>,
-        window: Option<crate::block_stream::FluxBlockWindow<'_>>,
+        window: Option<crate::residency::FluxBlockWindow<'_>>,
         pag_layers: Option<&[u32]>,
     ) -> Result<Array> {
         self.forward_inner(
@@ -600,7 +600,7 @@ impl FluxTransformer {
         injector: Option<&dyn DitImageInjector>,
         control: Option<(&[Array], f32)>,
         attention: AttentionPlan<'_>,
-        window: Option<crate::block_stream::FluxBlockWindow<'_>>,
+        window: Option<crate::residency::FluxBlockWindow<'_>>,
         pag_layers: Option<&[u32]>,
     ) -> Result<Array> {
         let hidden = self.x_embedder.forward(hidden_states)?;
@@ -818,7 +818,7 @@ impl FluxTransformer {
     fn joint_blocks_streamed(
         &self,
         stage: &BlockStage<'_>,
-        window: crate::block_stream::FluxBlockWindow<'_>,
+        window: crate::residency::FluxBlockWindow<'_>,
         encoder: Array,
         hidden: Array,
     ) -> Result<(Array, Array)> {
@@ -861,7 +861,7 @@ impl FluxTransformer {
                 || source.open(),
                 |view, i| {
                     let block = source.materialize_joint(view, i)?;
-                    crate::block_stream::calibration_stream_fault(
+                    crate::residency::calibration_stream_fault(
                         window.calibration_stream_fault,
                         i,
                     )?;
@@ -988,7 +988,7 @@ impl FluxTransformer {
     fn single_blocks_streamed(
         &self,
         stage: &BlockStage<'_>,
-        window: crate::block_stream::FluxBlockWindow<'_>,
+        window: crate::residency::FluxBlockWindow<'_>,
         joint: Array,
         idx: (&Array, &Array),
     ) -> Result<Array> {
@@ -1045,7 +1045,7 @@ impl FluxTransformer {
     }
 
     /// The snapshot-backed block stream a windowed forward reads, or the typed refusal.
-    fn verified_block_stream(&self) -> Result<&crate::block_stream::FluxBlockStream> {
+    fn verified_block_stream(&self) -> Result<&crate::residency::FluxBlockStream> {
         self.block_stream.as_ref().ok_or_else(|| {
             mlx_gen::Error::Unsupported(
                 "flux1: no verified snapshot-backed block stream".to_owned(),

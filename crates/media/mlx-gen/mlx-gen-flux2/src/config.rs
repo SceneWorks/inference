@@ -428,10 +428,9 @@ impl Flux2Variant {
         } else {
             ("qwen3_8b", "flux2_klein_mmdit")
         };
-        let mut model_spec = FamilyModelSpec::new(dit_name).with_pag(self.pag_capability());
-        if !self.is_edit() {
-            model_spec = model_spec.with_low_res_start();
-        }
+        let model_spec = FamilyModelSpec::new(dit_name)
+            .with_pag(self.pag_capability())
+            .with_low_res_start();
 
         RouteRecord {
             route_id: self.id(),
@@ -459,6 +458,11 @@ impl Flux2Variant {
                     supports_negative_prompt: !self.uses_embedded_guidance(),
                     modules: if self.is_edit() {
                         vec!["flux2_ref_token_concat"]
+                    } else {
+                        vec![]
+                    },
+                    module_specs: if self.is_edit() {
+                        vec![crate::transformer::flux2_ref_concat_module_spec()]
                     } else {
                         vec![]
                     },

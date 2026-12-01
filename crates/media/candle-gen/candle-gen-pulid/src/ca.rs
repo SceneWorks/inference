@@ -113,7 +113,7 @@ impl PerceiverAttentionCA {
 
 /// Shared conditioning module specification for PuLID-FLUX (`COMP-5` / `SW-7008`).
 pub fn pulid_module_spec() -> ConditioningModuleSpec {
-    ConditioningModuleSpec::pulid("pulid_flux")
+    ConditioningModuleSpec::pulid("pulid_flux").with_proof_qualified()
 }
 
 /// The 20 CA modules + the bound `id_embedding`/`id_weight`, implementing the FLUX DiT injection

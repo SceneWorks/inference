@@ -66,7 +66,7 @@ pub struct Krea2Transformer {
     text_fusion: TextFusionTransformer,
     blocks: Vec<SingleStreamBlock>,
     /// Re-openable description of `transformer_blocks`, present only for deferred snapshot loads.
-    block_stream: Option<crate::block_stream::KreaBlockStream>,
+    block_stream: Option<crate::residency::KreaBlockStream>,
     final_norm: RmsScale,
     final_linear: AdaptableLinear,
     final_sstable: Array, // [1, 2, hidden]
@@ -172,7 +172,7 @@ impl Krea2Transformer {
 
     /// Arm bounded transformer residency for a re-openable transformer snapshot.
     pub(crate) fn with_block_stream(mut self, source: mlx_gen::WeightsSource) -> Self {
-        self.block_stream = Some(crate::block_stream::KreaBlockStream::new(
+        self.block_stream = Some(crate::residency::KreaBlockStream::new(
             source,
             self.cfg.clone(),
         ));
@@ -183,7 +183,7 @@ impl Krea2Transformer {
     /// and native-key-normalized for every block window; the extension-bearing loader path is kept
     /// verbatim rather than canonicalized to an extensionless cache blob.
     pub(crate) fn with_native_block_stream(mut self, source: mlx_gen::PinnedWeightsFile) -> Self {
-        self.block_stream = Some(crate::block_stream::KreaBlockStream::new_native(
+        self.block_stream = Some(crate::residency::KreaBlockStream::new_native(
             source,
             self.cfg.clone(),
         ));
@@ -195,7 +195,7 @@ impl Krea2Transformer {
         mut self,
         materializations: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) -> Self {
-        self.block_stream = Some(crate::block_stream::KreaBlockStream::for_test(
+        self.block_stream = Some(crate::residency::KreaBlockStream::for_test(
             self.cfg.clone(),
             self.blocks.clone(),
             materializations,
@@ -207,7 +207,7 @@ impl Krea2Transformer {
         &self,
         window_size: Option<usize>,
         cancel: &'a mlx_gen::CancelFlag,
-    ) -> Result<Option<crate::block_stream::BlockWindow<'a>>> {
+    ) -> Result<Option<crate::residency::BlockWindow<'a>>> {
         let size = match window_size {
             Some(size) => size,
             // A genuinely deferred transformer has no resident block fallback. Even when an older
@@ -227,7 +227,7 @@ impl Krea2Transformer {
                     .to_owned(),
             ));
         }
-        Ok(Some(crate::block_stream::BlockWindow {
+        Ok(Some(crate::residency::BlockWindow {
             plan: mlx_gen::block_residency::BlockPlan::new(self.cfg.num_layers, size)?,
             cancel,
         }))
@@ -710,7 +710,7 @@ impl Krea2Transformer {
         latent: &Array,
         timestep: &Array,
         prep: &JointPrep,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
     ) -> Result<Array> {
         self.forward_prepared_windowed_budgeted(
             latent,
@@ -726,7 +726,7 @@ impl Krea2Transformer {
         latent: &Array,
         timestep: &Array,
         prep: &JointPrep,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: AttentionPlan<'_>,
     ) -> Result<Array> {
         let j = self.joint_inputs(latent, timestep, prep)?;
@@ -753,7 +753,7 @@ impl Krea2Transformer {
         pos_text: i32,
         target_len: i32,
         config: &mlx_gen::gen_core::NagConfig,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: AttentionPlan<'_>,
         adapters: Option<&[PhaseAdapterScale]>,
     ) -> Result<Array> {
@@ -790,7 +790,7 @@ impl Krea2Transformer {
         positive: &JointPrep,
         negative: &JointPrep,
         config: &mlx_gen::gen_core::NagConfig,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: AttentionPlan<'_>,
     ) -> Result<Array> {
         let j = self.joint_inputs(latent, timestep, positive)?;
@@ -818,7 +818,7 @@ impl Krea2Transformer {
         positive: &EditPrep,
         negative: &EditPrep,
         config: &mlx_gen::gen_core::NagConfig,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: AttentionPlan<'_>,
     ) -> Result<Array> {
         let (combined, t, tvec) = self.edit_joint_inputs(latent, timestep, positive)?;
@@ -861,7 +861,7 @@ impl Krea2Transformer {
         timestep: &Array,
         positive: &JointPrep,
         negative: &JointPrep,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
     ) -> Result<(Array, Array)> {
         self.forward_prepared_pair_windowed_budgeted(
             latent,
@@ -879,7 +879,7 @@ impl Krea2Transformer {
         timestep: &Array,
         positive: &JointPrep,
         negative: &JointPrep,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: AttentionPlan<'_>,
     ) -> Result<(Array, Array)> {
         if positive.adapters != negative.adapters {
@@ -912,7 +912,7 @@ impl Krea2Transformer {
         timestep: &Array,
         positive: &JointPrep,
         perturbed_layers: &[u32],
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: AttentionPlan<'_>,
     ) -> Result<(Array, Array)> {
         let positive = self.joint_inputs(latent, timestep, positive)?;
@@ -941,7 +941,7 @@ impl Krea2Transformer {
         positive: &JointPrep,
         negative: &JointPrep,
         perturbed_layers: &[u32],
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: AttentionPlan<'_>,
     ) -> Result<(Array, Array, Array)> {
         if positive.adapters != negative.adapters {
@@ -979,7 +979,7 @@ impl Krea2Transformer {
         latent: &Array,
         timestep: &Array,
         prep: &EditPrep,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
     ) -> Result<Array> {
         self.forward_prepared_edit_windowed_budgeted(
             latent,
@@ -995,7 +995,7 @@ impl Krea2Transformer {
         latent: &Array,
         timestep: &Array,
         prep: &EditPrep,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: AttentionPlan<'_>,
     ) -> Result<Array> {
         let (mut combined, t, tvec) = self.edit_joint_inputs(latent, timestep, prep)?;
@@ -1017,7 +1017,7 @@ impl Krea2Transformer {
         timestep: &Array,
         positive: &EditPrep,
         negative: &EditPrep,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
     ) -> Result<(Array, Array)> {
         self.forward_prepared_edit_pair_windowed_budgeted(
             latent,
@@ -1035,7 +1035,7 @@ impl Krea2Transformer {
         timestep: &Array,
         positive: &EditPrep,
         negative: &EditPrep,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: AttentionPlan<'_>,
     ) -> Result<(Array, Array)> {
         let (positive_combined, positive_t, positive_tvec) =
@@ -1072,7 +1072,7 @@ impl Krea2Transformer {
         timestep: &Array,
         positive: &EditPrep,
         perturbed_layers: &[u32],
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: AttentionPlan<'_>,
     ) -> Result<(Array, Array)> {
         let (positive_combined, positive_t, positive_tvec) =
@@ -1112,7 +1112,7 @@ impl Krea2Transformer {
         positive: &EditPrep,
         negative: &EditPrep,
         perturbed_layers: &[u32],
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: AttentionPlan<'_>,
     ) -> Result<(Array, Array, Array)> {
         let (positive_combined, positive_t, positive_tvec) =
@@ -1156,7 +1156,7 @@ impl Krea2Transformer {
         latent: &Array,
         timestep: &Array,
         prep: &JointPrep,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: AttentionPlan<'_>,
         mut inject: impl FnMut(usize, Array, i32) -> Result<Array>,
     ) -> Result<Array> {
@@ -1205,7 +1205,7 @@ impl Krea2Transformer {
         states: (Array, Array),
         positive: (&Array, &Array, &Array),
         negative: (&Array, &Array, &Array),
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: AttentionPlan<'_>,
         adapters: Option<&[PhaseAdapterScale]>,
     ) -> Result<(Array, Array)> {
@@ -1279,7 +1279,7 @@ impl Krea2Transformer {
         positive: (&Array, &Array, &Array),
         prefix_len: i32,
         perturbed_layers: &[u32],
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: AttentionPlan<'_>,
         adapters: Option<&[PhaseAdapterScale]>,
     ) -> Result<(Array, Array)> {
@@ -1390,7 +1390,7 @@ impl Krea2Transformer {
         negative: (&Array, &Array, &Array),
         prefix_len: i32,
         perturbed_layers: &[u32],
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: AttentionPlan<'_>,
         adapters: Option<&[PhaseAdapterScale]>,
     ) -> Result<(Array, Array, Array)> {
@@ -1519,7 +1519,7 @@ impl Krea2Transformer {
         tvec: &Array,
         rcos: &Array,
         rsin: &Array,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: AttentionPlan<'_>,
         adapters: Option<&[PhaseAdapterScale]>,
     ) -> Result<Array> {
@@ -1535,7 +1535,7 @@ impl Krea2Transformer {
         tvec: &Array,
         rcos: &Array,
         rsin: &Array,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: AttentionPlan<'_>,
         adapters: Option<&[PhaseAdapterScale]>,
         nag: Option<block::NagLayout<'_>>,
@@ -1565,7 +1565,7 @@ impl Krea2Transformer {
         tvec: &Array,
         rcos: &Array,
         rsin: &Array,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: AttentionPlan<'_>,
         adapters: Option<&[PhaseAdapterScale]>,
         nag: Option<block::NagLayout<'_>>,
@@ -1632,7 +1632,7 @@ impl Krea2Transformer {
         tvec: &Array,
         rcos: &Array,
         rsin: &Array,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: AttentionPlan<'_>,
         cap_len: i32,
         inject: &mut impl FnMut(usize, Array, i32) -> Result<Array>,
@@ -2443,7 +2443,7 @@ mod tests {
 
         let materializations = Arc::new(AtomicUsize::new(0));
         let mut deferred = Krea2Transformer::from_weights_deferred(&weights, &cfg).unwrap();
-        deferred.block_stream = Some(crate::block_stream::KreaBlockStream::for_test(
+        deferred.block_stream = Some(crate::residency::KreaBlockStream::for_test(
             cfg.clone(),
             source_blocks,
             Arc::clone(&materializations),
@@ -2476,7 +2476,7 @@ mod tests {
         let resident = Krea2Transformer::from_weights(&weights, &cfg).unwrap();
         let materializations = Arc::new(AtomicUsize::new(0));
         let mut deferred = Krea2Transformer::from_weights_deferred(&weights, &cfg).unwrap();
-        deferred.block_stream = Some(crate::block_stream::KreaBlockStream::for_test(
+        deferred.block_stream = Some(crate::residency::KreaBlockStream::for_test(
             cfg.clone(),
             resident.blocks.clone(),
             Arc::clone(&materializations),
@@ -2572,7 +2572,7 @@ mod tests {
         let mut resident_dl = Krea2Transformer::from_weights(&weights, &cfg).unwrap();
         let materializations = Arc::new(AtomicUsize::new(0));
         let mut deferred_ld = Krea2Transformer::from_weights_deferred(&weights, &cfg).unwrap();
-        deferred_ld.block_stream = Some(crate::block_stream::KreaBlockStream::for_test(
+        deferred_ld.block_stream = Some(crate::residency::KreaBlockStream::for_test(
             cfg.clone(),
             pristine.blocks.clone(),
             Arc::clone(&materializations),

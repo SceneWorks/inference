@@ -186,7 +186,7 @@ impl FluxIpAdapter {
 /// IP-Adapter image-prompt tokens are strictly [`ConditioningGeometryClass::GeometryFree`] and
 /// carry forward untouched across phase geometry transitions.
 pub fn flux_ip_adapter_module_spec() -> ConditioningModuleSpec {
-    ConditioningModuleSpec::ip_adapter("xlabs_ip_adapter")
+    ConditioningModuleSpec::ip_adapter("xlabs_ip_adapter").with_proof_qualified()
 }
 
 /// A [`DitImageInjector`] that drives the FLUX IP-Adapter: it owns the adapter and the

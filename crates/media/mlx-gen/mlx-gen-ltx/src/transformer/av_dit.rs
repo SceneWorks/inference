@@ -121,7 +121,7 @@ impl AvDiT {
         w: &Weights,
         cfg: &LtxConfig,
         prec: Precision,
-        stream: crate::block_stream::LtxBlockStream,
+        stream: crate::residency::LtxBlockStream,
     ) -> Result<Self> {
         if stream.n_blocks() != cfg.num_layers as usize {
             return Err(Error::Msg(format!(

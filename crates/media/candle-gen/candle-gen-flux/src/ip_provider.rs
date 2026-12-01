@@ -269,6 +269,8 @@ pub(crate) fn route_ip(variant: Variant) -> candle_gen::gen_core::RouteRecord {
     route.structure.conditioning.pass0_requirement =
         candle_gen::gen_core::Pass0ConditioningRequirement::RequiresReference;
     route.structure.conditioning.modules = vec!["xlabs_ip_adapter"];
+    route.structure.conditioning.module_specs =
+        vec![crate::ip_adapter::flux_ip_adapter_module_spec()];
     route.structure.weight_plan.requires_ip_adapter_overlay = true;
     route.structure.weight_plan.plan =
         Some(crate::weight_plan::flux1_ip_weight_plan(match variant {

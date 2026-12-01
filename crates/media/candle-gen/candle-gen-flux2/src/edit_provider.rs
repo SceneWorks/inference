@@ -161,8 +161,12 @@ pub(crate) fn route_edit(variant: Flux2Variant) -> candle_gen::gen_core::RouteRe
     ];
     route.structure.conditioning.pass0_requirement =
         candle_gen::gen_core::Pass0ConditioningRequirement::RequiresEdit;
+    route.structure.conditioning.modules = vec!["flux2_ref_token_concat"];
+    route.structure.conditioning.module_specs =
+        vec![crate::transformer::flux2_ref_concat_module_spec()];
     route.structure.denoiser = candle_gen::gen_core::ModelBinding::family_model(
         candle_gen::gen_core::FamilyModelSpec::new("flux2_mmdit")
+            .with_low_res_start()
             .with_pag(variant.pag_capability()),
     );
     route.bindings = match variant {

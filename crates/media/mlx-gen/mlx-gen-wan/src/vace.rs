@@ -905,6 +905,7 @@ impl WanVaceTransformer {
 /// Shared conditioning module specification for Wan-VACE (`COMP-5` / `SW-7008`).
 pub fn wan_vace_module_spec() -> ConditioningModuleSpec {
     ConditioningModuleSpec::vace("wan_vace", BoundaryRebuildSupport::Supported)
+        .with_proof_qualified()
 }
 
 /// Grid-aligned 96-ch Wan-VACE control latent paired with its channel and reference-frame layout.

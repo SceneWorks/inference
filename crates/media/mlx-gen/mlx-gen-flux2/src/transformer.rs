@@ -718,7 +718,7 @@ pub struct Flux2Transformer {
     norm_out_linear: AdaptableLinear,
     proj_out: AdaptableLinear,
     time_channels: usize,
-    block_stream: Option<crate::block_stream::Flux2BlockStream>,
+    block_stream: Option<crate::residency::Flux2BlockStream>,
 }
 
 /// The conditioning inputs every [`Flux2Transformer`] forward shares, grouped so the four entry
@@ -818,7 +818,7 @@ impl Flux2Transformer {
         cfg: Flux2Config,
         quant: Option<Flux2Quant>,
     ) -> Self {
-        self.block_stream = Some(crate::block_stream::Flux2BlockStream::new(
+        self.block_stream = Some(crate::residency::Flux2BlockStream::new(
             inventory, cfg, quant,
         ));
         self
@@ -828,7 +828,7 @@ impl Flux2Transformer {
         let Some(stream) = self.block_stream.as_ref() else {
             return Ok(());
         };
-        crate::block_stream::evict_resident_blocks(
+        crate::residency::evict_resident_blocks(
             &mut self.double_blocks,
             &mut self.single_blocks,
             stream.double_blocks(),
@@ -1538,6 +1538,7 @@ pub struct Flux2ControlBranch {
 /// Shared conditioning module specification for FLUX.2 ControlNet-Union (`COMP-5` / `SW-7008`).
 pub fn flux2_controlnet_module_spec() -> ConditioningModuleSpec {
     ConditioningModuleSpec::controlnet("flux2_controlnet_union", BoundaryRebuildSupport::Supported)
+        .with_proof_qualified()
 }
 
 /// Shared conditioning module specification for FLUX.2 own-geometry reference-token concatenation
@@ -1553,6 +1554,7 @@ pub fn flux2_ref_concat_module_spec() -> ConditioningModuleSpec {
             mlx_gen::ConditioningKind::MultiReference,
         ],
     )
+    .with_proof_qualified()
 }
 
 impl Flux2ControlBranch {

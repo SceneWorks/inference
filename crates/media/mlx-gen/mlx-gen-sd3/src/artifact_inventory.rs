@@ -14,7 +14,7 @@
 //!   has its own measured evidence.
 //!
 //! Before SC-18606 the exact admission was the *only* one, which made rung 4 structurally
-//! unreachable for Large-Turbo and Medium even though [`crate::block_stream::Sd3BlockStream`] is
+//! unreachable for Large-Turbo and Medium even though [`crate::residency::Sd3BlockStream`] is
 //! arch-parametric and materializes each variant's own topology.
 
 use std::collections::{BTreeMap, BTreeSet};

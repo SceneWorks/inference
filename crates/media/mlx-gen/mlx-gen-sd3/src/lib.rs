@@ -63,7 +63,6 @@
 
 pub mod adapters;
 mod artifact_inventory;
-mod block_stream;
 pub mod config;
 pub mod convert;
 pub mod loader;
@@ -71,6 +70,7 @@ pub mod memory_strategy;
 pub mod model;
 pub mod pipeline;
 pub mod preview;
+mod residency;
 pub mod text;
 pub mod training;
 pub mod transformer;

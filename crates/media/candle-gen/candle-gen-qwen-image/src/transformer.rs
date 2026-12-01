@@ -1159,6 +1159,7 @@ impl QwenTransformer {
             "qwen_image_controlnet_union",
             BoundaryRebuildSupport::Supported,
         )
+        .with_proof_qualified()
     }
 
     /// Shared conditioning module specification for Qwen-Image-Edit own-geometry reference-token
@@ -1173,6 +1174,7 @@ impl QwenTransformer {
                 candle_gen::gen_core::ConditioningKind::MultiReference,
             ],
         )
+        .with_proof_qualified()
     }
 
     /// Qwen-Image-**Edit** dual-latent forward (sc-5487). `hidden_states` `[1, noise_seq + ref_seq, 64]`

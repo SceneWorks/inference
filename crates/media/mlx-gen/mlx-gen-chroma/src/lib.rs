@@ -10,13 +10,13 @@
 
 pub mod adapters;
 pub mod beta;
-pub(crate) mod block_stream;
 pub mod config;
 pub mod convert;
 pub mod loader;
 pub mod memory_strategy;
 pub mod model;
 pub mod quant;
+pub(crate) mod residency;
 pub mod text;
 pub mod transformer;
 pub mod weight_plan;

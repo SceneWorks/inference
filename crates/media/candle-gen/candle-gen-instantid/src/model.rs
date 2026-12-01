@@ -73,6 +73,7 @@ pub fn instantid_module_spec() -> candle_gen::conditioning::ConditioningModuleSp
         "instantid_composite",
         candle_gen::conditioning::BoundaryRebuildSupport::Supported,
     )
+    .with_proof_qualified()
 }
 
 /// Grid-aligned InstantID IdentityNet keypoint hint carried inside

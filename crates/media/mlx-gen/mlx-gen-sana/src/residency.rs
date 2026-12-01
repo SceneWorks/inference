@@ -256,7 +256,7 @@ mod tests {
 
         #[cfg(target_os = "macos")]
         crate::test_metal_guard::record_model_inference_device();
-        eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED block_stream::tests::a_block_forward_threads_the_attention_budget_to_attn2");
+        eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED residency::tests::a_block_forward_threads_the_attention_budget_to_attn2");
     }
 
     fn run(block: &SanaBlock, cfg: &SanaTransformerConfig) -> Vec<f32> {
@@ -363,7 +363,7 @@ mod tests {
 
         #[cfg(target_os = "macos")]
         crate::test_metal_guard::record_model_inference_device();
-        eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED block_stream::tests::a_materialized_block_matches_its_resident_twin");
+        eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED residency::tests::a_materialized_block_matches_its_resident_twin");
     }
 
     /// **The present-but-wrong class.** A stream carrying the wrong config over Sprint weights
@@ -393,7 +393,7 @@ mod tests {
 
         #[cfg(target_os = "macos")]
         crate::test_metal_guard::record_model_inference_device();
-        eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED block_stream::tests::a_base_config_stream_over_sprint_weights_is_present_but_wrong");
+        eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED residency::tests::a_base_config_stream_over_sprint_weights_is_present_but_wrong");
     }
 
     /// A MISSING tensor fails loudly rather than defaulting.

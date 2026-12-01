@@ -60,8 +60,12 @@ pub(crate) fn route_qwen_image_edit() -> gen_core::RouteRecord {
     route.structure.conditioning.pass0_requirement =
         gen_core::Pass0ConditioningRequirement::RequiresEdit;
     route.structure.conditioning.modules = vec!["qwen2_5_vl_vision"];
+    route.structure.conditioning.module_specs =
+        vec![crate::transformer::transformer::qwen_image_edit_ref_concat_module_spec()];
     route.structure.denoiser = gen_core::ModelBinding::family_model(
-        gen_core::FamilyModelSpec::new("qwen_image_mmdit_edit").with_pag(pag_capability()),
+        gen_core::FamilyModelSpec::new("qwen_image_mmdit_edit")
+            .with_low_res_start()
+            .with_pag(pag_capability()),
     );
     route.bindings =
         gen_core::RouteBindings::generator(descriptor, |spec| load(spec).map_err(Into::into))

@@ -143,10 +143,13 @@ pub(crate) fn route_control() -> candle_gen::gen_core::RouteRecord {
     route.structure.conditioning.pass0_requirement =
         candle_gen::gen_core::Pass0ConditioningRequirement::RequiresControl;
     route.structure.conditioning.modules = vec!["flux2_controlnet_union"];
+    route.structure.conditioning.module_specs =
+        vec![crate::transformer::flux2_controlnet_module_spec()];
     route.structure.weight_plan.requires_control_overlay = true;
     route.structure.weight_plan.plan = Some(crate::weight_plan::flux2_control_weight_plan());
     route.structure.denoiser = candle_gen::gen_core::ModelBinding::family_model(
         candle_gen::gen_core::FamilyModelSpec::new("flux2_mmdit")
+            .with_low_res_start()
             .with_pag(Flux2Variant::Dev.pag_capability()),
     );
     route.bindings =

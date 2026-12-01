@@ -98,7 +98,7 @@ impl Ltx {
             let window = execution
                 .window_size
                 .expect("validated streamed execution has a window");
-            let stream = crate::block_stream::LtxBlockStream::new(
+            let stream = crate::residency::LtxBlockStream::new(
                 &self.transformer_path,
                 self.config.clone(),
                 self.dit_prec,

@@ -47,20 +47,19 @@ mod explicit_registry_tests {
     #[test]
     fn pulid_routes_export_inapplicability_and_refuse_phases() {
         use mlx_gen::gen_core::{
-            Conditioning, Error, FeatureInapplicabilityCode, GenerationPhase, GenerationRequest,
-            IdentityWeights, Image, LoadSpec, OffloadPolicy, WeightsSource,
+            Conditioning, Error, GenerationPhase, GenerationRequest, IdentityWeights, Image,
+            LoadSpec, OffloadPolicy, WeightsSource,
         };
 
         let registry = super::provider_registry().unwrap();
         let all = registry.all_route_feature_applicability();
         for route_id in ["pulid_flux", "flux1_dev_pulid"] {
             let app = &all[route_id]["low_res_start"];
-            assert!(!app.applicable, "{route_id} requires pass-0 reference");
-            assert!(app
-                .reasons
-                .iter()
-                .any(|r| r.code
-                    == FeatureInapplicabilityCode::ConflictsWithPass0ReferenceConditioning));
+            assert!(
+                app.applicable,
+                "{route_id} has GeometryFree proof-qualified PuLID (SW-7010): {:?}",
+                app.reasons
+            );
         }
 
         let mut spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()))

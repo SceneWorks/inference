@@ -10,7 +10,7 @@
 //!
 //! # Rung 4 (SW-7094)
 //!
-//! The DiT streams through H3's [`crate::block_stream::DitBlockStream`]
+//! The DiT streams through H3's [`crate::residency::DitBlockStream`]
 //! ([`crate::h3_image::MiniMaxH3ImageDit::load_dir_deferred`],
 //! [`crate::h3_image::ImageDenoiser::new_windowed`]): each step rebuilds the 50 block bodies one
 //! window at a time, and the AdaLN projections are read once per request, also one window at a

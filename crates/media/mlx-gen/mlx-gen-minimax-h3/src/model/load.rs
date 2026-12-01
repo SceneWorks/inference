@@ -350,7 +350,7 @@ impl MiniMaxH3 {
     ///   rung is `Missing` and streaming is a typed refusal, not a fallback.
     /// * Adapters are **admitted** (SW-7096). A window rebuilds each block from the staged
     ///   directory per step, and the block stream re-applies the configured residuals to every
-    ///   rebuilt block ([`crate::block_stream::DitBlockStream::materialize`]), so the windowed
+    ///   rebuilt block ([`crate::residency::DitBlockStream::materialize`]), so the windowed
     ///   render carries the same LoRA the resident one does. Mirrored by
     ///   [`crate::memory_strategy::streamable`], which no longer reads the adapter list.
     /// * The component scope must be [`TransformerComponent::Both`] — the only declared arm.

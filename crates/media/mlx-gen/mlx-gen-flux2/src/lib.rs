@@ -20,7 +20,6 @@
 pub mod adapters;
 pub mod admission_estimate;
 mod artifact_inventory;
-mod block_stream;
 pub mod caption_upsample;
 pub mod chunk;
 pub mod config;
@@ -34,6 +33,7 @@ pub mod pipeline;
 pub mod pos_embed;
 pub mod preview;
 pub mod product_load;
+mod residency;
 pub mod text_encoder;
 pub mod transformer;
 pub mod vae;
@@ -214,8 +214,7 @@ mod explicit_registry_tests {
     #[test]
     fn sw6945_flux2_render_plan_and_low_res_start_conformance() {
         use mlx_gen::gen_core::{
-            Conditioning, FeatureInapplicabilityCode, GenerationRequest, Image, LoadSpec,
-            LowResStartSpec, WeightsSource,
+            Conditioning, GenerationRequest, Image, LoadSpec, LowResStartSpec, WeightsSource,
         };
 
         let registry = super::provider_registry().unwrap();
@@ -230,16 +229,18 @@ mod explicit_registry_tests {
             super::FLUX2_DEV_EDIT_ID,
         ] {
             let app = &all_features[edit_id]["low_res_start"];
-            assert!(!app.applicable, "mlx {edit_id} must refuse low_res_start");
-            assert!(app.reasons.iter().any(|r| {
-                r.code == FeatureInapplicabilityCode::ConflictsWithPass0EditConditioning
-            }));
+            assert!(
+                app.applicable,
+                "mlx {edit_id} has OwnGeometry proof-qualified ref concat (SW-7010): {:?}",
+                app.reasons
+            );
         }
         let ctrl_app = &all_features[super::FLUX2_DEV_CONTROL_ID]["low_res_start"];
-        assert!(!ctrl_app.applicable);
-        assert!(ctrl_app.reasons.iter().any(|r| {
-            r.code == FeatureInapplicabilityCode::ConflictsWithPass0ControlConditioning
-        }));
+        assert!(
+            ctrl_app.applicable,
+            "mlx flux2_dev_control has boundary-rebuildable proof-qualified ControlNet (SW-7010): {:?}",
+            ctrl_app.reasons
+        );
 
         let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
         let req = GenerationRequest {
@@ -287,7 +288,7 @@ mod explicit_registry_tests {
         assert_eq!(img2img_plan.executed_steps(), 4);
         assert_eq!(img2img_plan.denoise_spans(), vec![0..3, 3..4]);
 
-        // Edit routes refuse low_res_start with a typed error.
+        // SW-7010: Qualified OwnGeometry edit routes now compile low_res_start plans cleanly.
         let edit_req = GenerationRequest {
             conditioning: vec![Conditioning::Reference {
                 image: src_img,
@@ -295,9 +296,13 @@ mod explicit_registry_tests {
             }],
             ..req
         };
-        assert!(registry
+        let edit_plan = registry
             .compile_render_plan(super::FLUX2_KLEIN_9B_EDIT_ID, &spec, &edit_req)
-            .is_err());
+            .unwrap()
+            .expect("flux2_klein_9b_edit low_res_start plan");
+        assert_eq!(edit_plan.denoise_spans(), vec![0..2, 2..4]);
+        assert_eq!(edit_plan.phase_output_size(0), (256, 256));
+        assert_eq!(edit_plan.phase_output_size(1), (512, 512));
     }
 
     #[test]

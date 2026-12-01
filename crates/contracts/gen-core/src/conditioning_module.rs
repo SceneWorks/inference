@@ -884,6 +884,11 @@ pub struct ConditioningModuleSpec {
     /// Whether grid-aligned inputs carried by this module support rebuilding at geometry changes.
     /// Ignored (always compatible) for purely [`ConditioningGeometryClass::GeometryFree`] modules.
     pub boundary_rebuild: BoundaryRebuildSupport,
+    /// Whether this conditioning module has verified phase-boundary rebuild or carry-forward
+    /// proof coverage qualifying it for `low_res_start` (`SW-7010` / `COMP-5` / `DEC-13`).
+    /// Defaults to `false` (fail closed).
+    #[serde(default)]
+    pub proof_qualified: bool,
     /// Request-level [`ConditioningKind`] variants handled by this module.
     #[serde(skip)]
     pub accepted_kinds: Vec<ConditioningKind>,
@@ -902,8 +907,16 @@ impl ConditioningModuleSpec {
             kind,
             hook_seams,
             boundary_rebuild,
+            proof_qualified: false,
             accepted_kinds,
         }
+    }
+
+    /// Mark this conditioning module as having verified phase-boundary rebuild or carry-forward
+    /// proof coverage (`SW-7010` / `COMP-5` / `DEC-13`).
+    pub const fn with_proof_qualified(mut self) -> Self {
+        self.proof_qualified = true;
+        self
     }
 
     /// Geometry class of this module.
@@ -917,6 +930,12 @@ impl ConditioningModuleSpec {
             ConditioningGeometryClass::GeometryFree => true,
             ConditioningGeometryClass::GridAligned => self.boundary_rebuild.is_supported(),
         }
+    }
+
+    /// Whether this module is both structurally able to cross a phase geometry transition and
+    /// backed by verified boundary proof coverage (`SW-7010` / `COMP-5` / `DEC-13`).
+    pub fn is_geometry_transition_qualified(&self) -> bool {
+        self.supports_geometry_transition() && self.proof_qualified
     }
 
     /// Standard ControlNet declaration (`GridAligned`, `PostBlock`, rebuildable or unsupported).
@@ -1065,6 +1084,17 @@ impl RouteConditioningDeclaration {
             }
         }
         bundle
+    }
+
+    /// Whether every declared conditioning module on this route is qualified to cross a
+    /// `low_res_start` phase geometry boundary (non-empty, every module either `GeometryFree` or
+    /// `GridAligned` with `BoundaryRebuildSupport::Supported`, AND `proof_qualified == true`).
+    pub fn is_low_res_start_qualified(&self) -> bool {
+        !self.modules.is_empty()
+            && self
+                .modules
+                .iter()
+                .all(ConditioningModuleSpec::is_geometry_transition_qualified)
     }
 
     /// Plan a phase geometry transition across all declared conditioning modules on this route.

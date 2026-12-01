@@ -19,8 +19,7 @@ impl RouteRecord {
         let supports_low_res_start = self.modality == Modality::Image
             && s.denoiser.supports_low_res_transition()
             && s.latent_codec.supports_spatial_unpack_repack()
-            && s.conditioning.pass0_requirement
-                == Pass0ConditioningRequirement::NoiseStartSupported;
+            && s.conditioning.is_pass0_low_res_start_qualified();
         let allows_low_res_start_single_ref_img2img = supports_low_res_start
             && s.conditioning.pass0_requirement
                 == Pass0ConditioningRequirement::NoiseStartSupported
@@ -98,6 +97,7 @@ impl RouteRecord {
             supports_phases: s.denoiser.supports_multiphase_denoise(),
             supports_low_res_start,
             pass0_requirement: s.conditioning.pass0_requirement,
+            conditioning_modules: s.conditioning.module_specs.clone(),
             allows_low_res_start_single_ref_img2img,
             supported_family_extensions,
         }
@@ -180,6 +180,7 @@ impl RouteRecord {
             supports_spatial_unpack_repack,
             supports_clean_estimate_renoise_transition,
             pass0_conditioning: s.conditioning.pass0_requirement,
+            conditioning_modules: s.conditioning.module_specs.clone(),
             supports_multiphase_denoise,
             supports_produced_reference_multipass,
             supports_expert_switching,

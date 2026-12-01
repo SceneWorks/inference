@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::attention::{AttnChunkAxis, CONSTRAINED_ATTN_SCORES_BUDGET};
+use crate::conditioning_module::{BoundaryRebuildSupport, ConditioningModuleSpec};
 use crate::latent_codec::{TilingLaw, TilingQualityClass};
 use crate::sampling::{ModelSampling, Solver};
 use crate::{
@@ -336,26 +337,15 @@ impl LowResStartSpec {
             )));
         }
         let pass0_conditioning = classify_descriptor_pass0_conditioning(descriptor);
-        let is_plain_single_reference_img2img = pass0_conditioning
-            == Pass0ConditioningRequirement::NoiseStartSupported
-            && descriptor
+        validate_low_res_start_conditioning(
+            descriptor.id,
+            pass0_conditioning,
+            &descriptor.capabilities.conditioning_modules,
+            descriptor
                 .capabilities
-                .allows_low_res_start_single_ref_img2img
-            && req.source_image.is_none()
-            && req.conditioning.len() == 1
-            && matches!(req.conditioning[0], Conditioning::Reference { .. });
-        if !req.conditioning.is_empty() && !is_plain_single_reference_img2img {
-            return Err(Error::Unsupported(format!(
-                "{}: low_res_start conflicts with pass-0 edit/reference/control conditioning",
-                descriptor.id
-            )));
-        }
-        if pass0_conditioning != Pass0ConditioningRequirement::NoiseStartSupported {
-            return Err(Error::Unsupported(format!(
-                "{}: route requires pass-0 conditioning and does not support low_res_start",
-                descriptor.id
-            )));
-        }
+                .allows_low_res_start_single_ref_img2img,
+            req,
+        )?;
         self.estimate_source.validate_sampler_name(
             descriptor.id,
             req.sampler.as_deref(),
@@ -2530,6 +2520,9 @@ pub struct FeatureRouteStructure {
     pub supports_spatial_unpack_repack: bool,
     pub supports_clean_estimate_renoise_transition: bool,
     pub pass0_conditioning: Pass0ConditioningRequirement,
+    /// Shared conditioning module specifications wired on this route carrying geometry class,
+    /// boundary-rebuild support, and proof qualification (`COMP-5` / `SW-7010` / `HOOK-4`).
+    pub conditioning_modules: Vec<ConditioningModuleSpec>,
     pub supports_multiphase_denoise: bool,
     pub supports_produced_reference_multipass: bool,
     pub supports_expert_switching: bool,
@@ -2743,6 +2736,7 @@ impl FeatureRouteStructure {
             supports_spatial_unpack_repack,
             supports_clean_estimate_renoise_transition,
             pass0_conditioning,
+            conditioning_modules: descriptor.capabilities.conditioning_modules.clone(),
             supports_multiphase_denoise,
             supports_produced_reference_multipass,
             supports_expert_switching: false,
@@ -2803,6 +2797,8 @@ pub enum FeatureInapplicabilityCode {
     ConflictsWithPass0ReferenceConditioning,
     ConflictsWithPass0ControlConditioning,
     ConflictsWithPass0EditConditioning,
+    ConditioningBoundaryRebuildUnsupported,
+    ConditioningBoundaryProofMissing,
     ConflictsWithMultiphaseDenoise,
     InsufficientExecutedSteps,
     MissingMultiphaseDenoiseSupport,
@@ -2832,6 +2828,10 @@ impl FeatureInapplicabilityCode {
                 "conflicts_with_pass0_control_conditioning"
             }
             Self::ConflictsWithPass0EditConditioning => "conflicts_with_pass0_edit_conditioning",
+            Self::ConditioningBoundaryRebuildUnsupported => {
+                "conditioning_boundary_rebuild_unsupported"
+            }
+            Self::ConditioningBoundaryProofMissing => "conditioning_boundary_proof_missing",
             Self::ConflictsWithMultiphaseDenoise => "conflicts_with_multiphase_denoise",
             Self::InsufficientExecutedSteps => "insufficient_executed_steps",
             Self::MissingMultiphaseDenoiseSupport => "missing_multiphase_denoise_support",
@@ -3562,32 +3562,57 @@ impl FeatureSpec for LowResStartFeature {
         }
         match route.pass0_conditioning {
             Pass0ConditioningRequirement::NoiseStartSupported => {}
-            Pass0ConditioningRequirement::RequiresReference => {
-                reasons.push(FeatureInapplicabilityReason {
-                    code: FeatureInapplicabilityCode::ConflictsWithPass0ReferenceConditioning,
-                    message: format!(
-                        "route '{}' requires pass-0 reference/identity conditioning, which conflicts with noise-start low_res_start",
-                        route.route_id
-                    ),
-                });
-            }
-            Pass0ConditioningRequirement::RequiresControl => {
-                reasons.push(FeatureInapplicabilityReason {
-                    code: FeatureInapplicabilityCode::ConflictsWithPass0ControlConditioning,
-                    message: format!(
-                        "route '{}' requires pass-0 control conditioning, which conflicts with noise-start low_res_start",
-                        route.route_id
-                    ),
-                });
-            }
-            Pass0ConditioningRequirement::RequiresEdit => {
-                reasons.push(FeatureInapplicabilityReason {
-                    code: FeatureInapplicabilityCode::ConflictsWithPass0EditConditioning,
-                    message: format!(
-                        "route '{}' requires pass-0 edit conditioning, which conflicts with noise-start low_res_start",
-                        route.route_id
-                    ),
-                });
+            requirement => {
+                if route.conditioning_modules.is_empty() {
+                    let (code, label) = match requirement {
+                        Pass0ConditioningRequirement::RequiresReference => (
+                            FeatureInapplicabilityCode::ConflictsWithPass0ReferenceConditioning,
+                            "reference/identity",
+                        ),
+                        Pass0ConditioningRequirement::RequiresControl => (
+                            FeatureInapplicabilityCode::ConflictsWithPass0ControlConditioning,
+                            "control",
+                        ),
+                        Pass0ConditioningRequirement::RequiresEdit => (
+                            FeatureInapplicabilityCode::ConflictsWithPass0EditConditioning,
+                            "edit",
+                        ),
+                        Pass0ConditioningRequirement::NoiseStartSupported => unreachable!(),
+                    };
+                    reasons.push(FeatureInapplicabilityReason {
+                        code,
+                        message: format!(
+                            "route '{}' requires pass-0 {label} conditioning without a declared shared ConditioningModuleSpec boundary contract",
+                            route.route_id
+                        ),
+                    });
+                } else {
+                    for module in &route.conditioning_modules {
+                        if !module.supports_geometry_transition() {
+                            let reason = match &module.boundary_rebuild {
+                                BoundaryRebuildSupport::Unsupported { reason } => reason.as_str(),
+                                BoundaryRebuildSupport::Supported => {
+                                    "unsupported geometry transition"
+                                }
+                            };
+                            reasons.push(FeatureInapplicabilityReason {
+                                code: FeatureInapplicabilityCode::ConditioningBoundaryRebuildUnsupported,
+                                message: format!(
+                                    "route '{}' conditioning module '{}' ({}) is grid-aligned and cannot rebuild across low_res_start phase boundaries: {reason}",
+                                    route.route_id, module.module_id, module.kind
+                                ),
+                            });
+                        } else if !module.proof_qualified {
+                            reasons.push(FeatureInapplicabilityReason {
+                                code: FeatureInapplicabilityCode::ConditioningBoundaryProofMissing,
+                                message: format!(
+                                    "route '{}' conditioning module '{}' ({}) lacks verified phase-boundary proof qualification for low_res_start",
+                                    route.route_id, module.module_id, module.kind
+                                ),
+                            });
+                        }
+                    }
+                }
             }
         }
         if route.supports_multiphase_denoise {
@@ -3624,10 +3649,17 @@ impl FeatureSpec for LowResStartFeature {
             )));
         }
         if plan.pass0_has_conditioning {
-            return Err(Error::Unsupported(format!(
-                "{}: low_res_start requires a noise-start pass 0 and conflicts with pass-0 edit/reference/control conditioning",
-                route.route_id
-            )));
+            let conditioning_qualified = !route.conditioning_modules.is_empty()
+                && route
+                    .conditioning_modules
+                    .iter()
+                    .all(ConditioningModuleSpec::is_geometry_transition_qualified);
+            if !conditioning_qualified {
+                return Err(Error::Unsupported(format!(
+                    "{}: low_res_start conflicts with unqualified pass-0 edit/reference/control conditioning",
+                    route.route_id
+                )));
+            }
         }
         let FeatureParameters::LowResStart { k, scale } = parameters else {
             return Err(Error::Unsupported(
@@ -5233,13 +5265,91 @@ impl FeatureRegistry {
     }
 }
 
+/// Unified structural conditioning check for `"low_res_start"` across descriptor resolution,
+/// `Capabilities::validate_request`, and `validate_low_res_start_request` (`SW-7010` / `COMP-5` /
+/// `DEC-13`).
+///
+/// Refuses with a typed [`Error::Unsupported`] unless:
+/// - the route is `NoiseStartSupported` with empty `req.conditioning` or plain single-reference
+///   img2img (when `allows_single_ref_img2img == true`), OR
+/// - the route declares shared [`ConditioningModuleSpec`]s where EVERY declared module is either
+///   `GeometryFree` or `GridAligned` with [`BoundaryRebuildSupport::Supported`], AND has
+///   `proof_qualified == true`, AND every conditioning input on `req` is accepted by at least one
+///   qualified module.
+pub fn validate_low_res_start_conditioning(
+    route_id: &str,
+    pass0_requirement: Pass0ConditioningRequirement,
+    conditioning_modules: &[ConditioningModuleSpec],
+    allows_single_ref_img2img: bool,
+    req: &GenerationRequest,
+) -> Result<()> {
+    let is_plain_single_reference_img2img = pass0_requirement
+        == Pass0ConditioningRequirement::NoiseStartSupported
+        && allows_single_ref_img2img
+        && req.source_image.is_none()
+        && req.conditioning.len() == 1
+        && matches!(req.conditioning[0], Conditioning::Reference { .. });
+
+    if pass0_requirement == Pass0ConditioningRequirement::NoiseStartSupported
+        && (req.conditioning.is_empty() || is_plain_single_reference_img2img)
+    {
+        return Ok(());
+    }
+
+    if conditioning_modules.is_empty() {
+        return Err(Error::Unsupported(if !req.conditioning.is_empty() {
+            format!("{route_id}: low_res_start conflicts with pass-0 edit/reference/control conditioning")
+        } else {
+            format!(
+                "{route_id}: route requires pass-0 conditioning without a boundary-qualified ConditioningModuleSpec and does not support low_res_start"
+            )
+        }));
+    }
+
+    for module in conditioning_modules {
+        if !module.supports_geometry_transition() {
+            let reason = match &module.boundary_rebuild {
+                BoundaryRebuildSupport::Unsupported { reason } => reason.as_str(),
+                BoundaryRebuildSupport::Supported => "unsupported geometry transition",
+            };
+            return Err(Error::Unsupported(format!(
+                "{route_id}: low_res_start refused for grid-aligned conditioning module '{}' ({}): {reason}",
+                module.module_id, module.kind
+            )));
+        }
+        if !module.proof_qualified {
+            return Err(Error::Unsupported(format!(
+                "{route_id}: low_res_start refused for conditioning module '{}' ({}): missing verified phase-boundary proof qualification",
+                module.module_id, module.kind
+            )));
+        }
+    }
+
+    for cond in &req.conditioning {
+        let kind = cond.kind();
+        let covered = conditioning_modules
+            .iter()
+            .any(|m| m.accepted_kinds.contains(&kind));
+        if !covered {
+            return Err(Error::Unsupported(format!(
+                "{route_id}: low_res_start refused for conditioning kind {kind:?}: no boundary-qualified conditioning module handles it"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 /// Validate a request attempting to use `"low_res_start"` on `descriptor` / `render_plan` (HOOK-5).
 ///
-/// Refuses with a typed [`Error::Unsupported`] when:
-/// - the route is structurally inapplicable (e.g. `flux1_dev_control`, `flux1_dev_ip_adapter`,
-///   `flux1_schnell_ip_adapter`, `flux1_dev_pulid` / `pulid_flux`, or an unmigrated route);
+/// Shares the exact same structural conditioning qualification rule as
+/// [`LowResStartSpec::resolve_for_descriptor`] and [`Capabilities::validate_request`] (`SW-7010` /
+/// `COMP-5` / `DEC-13`), refusing with a typed [`Error::Unsupported`] when:
+/// - the route is structurally inapplicable (missing render plan, unpack/repack, low-res denoiser
+///   support, or unqualified pass-0 conditioning);
 /// - `req.phases` is `Some(...)`;
-/// - `req.conditioning` is non-empty on pass 0 (reference, control, or edit conditioning);
+/// - `req.conditioning` carries any conditioning not covered by a boundary-qualified
+///   [`ConditioningModuleSpec`] (or plain single-reference img2img on a supporting noise-start route);
 /// - `k` is outside `1..executed_steps` or `scale` is outside `0.25..=0.9`.
 pub fn validate_low_res_start_request(
     descriptor: &ModelDescriptor,
@@ -5255,18 +5365,18 @@ pub fn validate_low_res_start_request(
             descriptor.id
         )));
     }
-    if !req.conditioning.is_empty() {
-        return Err(Error::Unsupported(format!(
-            "{}: low_res_start requires a noise-start pass and conflicts with pass-0 conditioning",
-            descriptor.id
-        )));
-    }
     let route = FeatureRouteStructure::from_descriptor_and_plan(descriptor, render_plan);
     let stride = route.pixel_stride.unwrap_or(16);
-    if route.pass0_conditioning == Pass0ConditioningRequirement::NoiseStartSupported
-        && descriptor.denoiser_output_latent_space.is_some()
-        && render_plan.is_some()
-    {
+    validate_low_res_start_conditioning(
+        descriptor.id,
+        route.pass0_conditioning,
+        &route.conditioning_modules,
+        descriptor
+            .capabilities
+            .allows_low_res_start_single_ref_img2img,
+        req,
+    )?;
+    if descriptor.denoiser_output_latent_space.is_some() && render_plan.is_some() {
         LowResStartSpec::new(k, scale).resolve_for_descriptor(
             descriptor,
             req,
@@ -5289,11 +5399,19 @@ pub fn validate_low_res_start_request(
         sigmas,
         None,
     )?;
+    let is_plain_single_reference_img2img = route.pass0_conditioning
+        == Pass0ConditioningRequirement::NoiseStartSupported
+        && descriptor
+            .capabilities
+            .allows_low_res_start_single_ref_img2img
+        && req.source_image.is_none()
+        && req.conditioning.len() == 1
+        && matches!(req.conditioning[0], Conditioning::Reference { .. });
     let base_plan = ComposedRenderPlan {
         route_id: route.route_id.clone(),
         backend: route.backend.clone(),
         request_has_phases: req.features.phases.is_some(),
-        pass0_has_conditioning: !req.conditioning.is_empty(),
+        pass0_has_conditioning: !req.conditioning.is_empty() && !is_plain_single_reference_img2img,
         resolved_feature_order: Vec::new(),
         passes: vec![pass0],
     };
@@ -5326,6 +5444,7 @@ mod tests {
             supports_spatial_unpack_repack: true,
             supports_clean_estimate_renoise_transition: true,
             pass0_conditioning: Pass0ConditioningRequirement::NoiseStartSupported,
+            conditioning_modules: Vec::new(),
             supports_multiphase_denoise: false,
             supports_produced_reference_multipass: true,
             supports_expert_switching: true,
@@ -7628,5 +7747,261 @@ mod tests {
                 }],
             )
             .is_err());
+    }
+
+    /// SW-7010 (COMP-5 / FEAT-1 / DEC-13 / HOOK-4): Conditioned routes become eligible for
+    /// `low_res_start` ONLY when EVERY conditioning module is either `GeometryFree` or
+    /// `GridAligned` with `BoundaryRebuildSupport::Supported`, AND `proof_qualified == true`.
+    /// Unsupported rebuilds, missing proofs, and unmigrated conditioned routes fail closed with
+    /// typed reasons consistently across `LowResStartFeature`, `LowResStartSpec::resolve_for_descriptor`,
+    /// `Capabilities::validate_request`, and `validate_low_res_start_request`.
+    #[test]
+    fn sw7010_low_res_start_qualifies_rebuilt_and_geometry_free_conditioning_and_refuses_unqualified(
+    ) {
+        use crate::conditioning_module::{
+            BoundaryRebuildSupport, ConditioningModuleSpec, ReferenceConcatMode,
+        };
+
+        let probe_img = Image {
+            width: 64,
+            height: 64,
+            pixels: vec![0; 64 * 64 * 3],
+        };
+        let control_req = GenerationRequest {
+            prompt: "a lighthouse".into(),
+            width: 512,
+            height: 512,
+            count: 1,
+            conditioning: vec![Conditioning::Control {
+                image: probe_img.clone(),
+                kind: ControlKind::Pose,
+                scale: Some(0.7),
+            }],
+            features: crate::FeatureParams {
+                low_res_start: Some(LowResStartSpec::new(2, Some(0.5))),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ref_req = GenerationRequest {
+            prompt: "a portrait".into(),
+            width: 512,
+            height: 512,
+            count: 1,
+            conditioning: vec![Conditioning::Reference {
+                image: probe_img.clone(),
+                strength: Some(0.7),
+            }],
+            features: crate::FeatureParams {
+                low_res_start: Some(LowResStartSpec::new(2, Some(0.5))),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 1. Qualified GridAligned ControlNet (`BoundaryRebuildSupport::Supported` + `proof_qualified`).
+        let mut ctrl_route = synthetic_full_route();
+        ctrl_route.route_id = "qualified_control".into();
+        ctrl_route.pass0_conditioning = Pass0ConditioningRequirement::RequiresControl;
+        ctrl_route.conditioning_modules = vec![ConditioningModuleSpec::controlnet(
+            "flux_controlnet_union",
+            BoundaryRebuildSupport::Supported,
+        )
+        .with_proof_qualified()];
+        let ctrl_app = LowResStartFeature.applicability(&ctrl_route);
+        assert!(ctrl_app.applicable, "reasons: {:?}", ctrl_app.reasons);
+
+        // 2. Qualified GeometryFree IP-Adapter and OwnGeometry reference concat.
+        let mut ip_route = synthetic_full_route();
+        ip_route.route_id = "qualified_ip".into();
+        ip_route.pass0_conditioning = Pass0ConditioningRequirement::RequiresReference;
+        ip_route.conditioning_modules =
+            vec![ConditioningModuleSpec::ip_adapter("xlabs_ip_adapter").with_proof_qualified()];
+        assert!(LowResStartFeature.applicability(&ip_route).applicable);
+
+        let mut edit_route = synthetic_full_route();
+        edit_route.route_id = "qualified_edit".into();
+        edit_route.pass0_conditioning = Pass0ConditioningRequirement::RequiresEdit;
+        edit_route.conditioning_modules = vec![ConditioningModuleSpec::reference_concat(
+            "flux2_ref_token_concat",
+            ReferenceConcatMode::OwnGeometry,
+            BoundaryRebuildSupport::Supported,
+            vec![
+                ConditioningKind::Reference,
+                ConditioningKind::MultiReference,
+            ],
+        )
+        .with_proof_qualified()];
+        assert!(LowResStartFeature.applicability(&edit_route).applicable);
+
+        // 3. Unqualified proof (`proof_qualified: false`) -> refused with ConditioningBoundaryProofMissing.
+        let mut unproved_ctrl = ctrl_route.clone();
+        unproved_ctrl.conditioning_modules[0].proof_qualified = false;
+        let unproved_app = LowResStartFeature.applicability(&unproved_ctrl);
+        assert!(!unproved_app.applicable);
+        assert!(unproved_app
+            .reasons
+            .iter()
+            .any(|r| r.code == FeatureInapplicabilityCode::ConditioningBoundaryProofMissing));
+
+        // 4. Unsupported grid-aligned rebuild -> refused with ConditioningBoundaryRebuildUnsupported.
+        let mut unrebuildable = ctrl_route.clone();
+        unrebuildable.conditioning_modules[0].boundary_rebuild =
+            BoundaryRebuildSupport::unsupported("legacy fixed-grid control residuals");
+        let unrebuildable_app = LowResStartFeature.applicability(&unrebuildable);
+        assert!(!unrebuildable_app.applicable);
+        assert!(unrebuildable_app
+            .reasons
+            .iter()
+            .any(|r| r.code == FeatureInapplicabilityCode::ConditioningBoundaryRebuildUnsupported));
+
+        // 5. Unmigrated conditioned route (empty `conditioning_modules`) -> ConflictsWithPass0ControlConditioning.
+        let mut unmigrated = ctrl_route.clone();
+        unmigrated.conditioning_modules.clear();
+        let unmigrated_app = LowResStartFeature.applicability(&unmigrated);
+        assert!(!unmigrated_app.applicable);
+        assert!(unmigrated_app
+            .reasons
+            .iter()
+            .any(|r| r.code == FeatureInapplicabilityCode::ConflictsWithPass0ControlConditioning));
+
+        // 6. Unified request validation across `resolve_for_descriptor`, `Capabilities::validate_request`,
+        //    and `validate_low_res_start_request`.
+        let qualified_ctrl_desc = ModelDescriptor {
+            encoder_contract: None,
+            denoiser_output_latent_space: Some(&FLUX1_LATENT_SPACE),
+            control_kinds: Some(AcceptedControlKinds::Only(vec![ControlKind::Pose])),
+            required_components: &[],
+            id: "qualified_control",
+            family: "flux",
+            backend: "mlx",
+            modality: Modality::Image,
+            capabilities: Capabilities {
+                conditioning: vec![ConditioningKind::Control],
+                min_size: 256,
+                max_size: 2048,
+                max_count: 1,
+                supports_low_res_start: true,
+                pass0_requirement: Pass0ConditioningRequirement::RequiresControl,
+                conditioning_modules: ctrl_route.conditioning_modules.clone(),
+                ..Default::default()
+            },
+        };
+        let planner = RenderPlanRegistration {
+            provider_id: "qualified_control",
+            compile: |spec, req| {
+                if !matches!(req.conditioning.as_slice(), [Conditioning::Control { .. }]) {
+                    return Err(Error::Unsupported("control required".into()));
+                }
+                let desc = ModelDescriptor {
+                    encoder_contract: None,
+                    denoiser_output_latent_space: Some(&FLUX1_LATENT_SPACE),
+                    control_kinds: Some(AcceptedControlKinds::Only(vec![ControlKind::Pose])),
+                    required_components: &[],
+                    id: "qualified_control",
+                    family: "flux",
+                    backend: "mlx",
+                    modality: Modality::Image,
+                    capabilities: Capabilities {
+                        conditioning: vec![ConditioningKind::Control],
+                        min_size: 256,
+                        max_size: 2048,
+                        max_count: 1,
+                        supports_low_res_start: true,
+                        pass0_requirement: Pass0ConditioningRequirement::RequiresControl,
+                        conditioning_modules: vec![ConditioningModuleSpec::controlnet(
+                            "flux_controlnet_union",
+                            BoundaryRebuildSupport::Supported,
+                        )
+                        .with_proof_qualified()],
+                        ..Default::default()
+                    },
+                };
+                RenderPlan::packed_image_trajectory(
+                    &desc,
+                    req,
+                    crate::render::PackedImagePass {
+                        pixel_stride: 16,
+                        token_width: 64,
+                        sampler: "euler",
+                        guidance: 3.5,
+                        sigmas: vec![1.0, 0.75, 0.5, 0.25, 0.0],
+                        executed_steps: 4,
+                        capture_sigma: 0.0,
+                    },
+                )
+                .map(|p| Some(p.bind_load(spec)))
+            },
+        };
+
+        assert!(qualified_ctrl_desc
+            .capabilities
+            .validate_request(qualified_ctrl_desc.id, &control_req)
+            .is_ok());
+        assert!(LowResStartSpec::new(2, Some(0.5))
+            .resolve_for_descriptor(&qualified_ctrl_desc, &control_req, 4, 16)
+            .is_ok());
+        let composed = validate_low_res_start_request(
+            &qualified_ctrl_desc,
+            Some(&planner),
+            &control_req,
+            4,
+            2,
+            Some(0.5),
+        )
+        .expect("qualified control route must compose with low_res_start");
+        assert_eq!(composed.passes[0].phases.len(), 2);
+
+        // Sending an uncovered conditioning kind (`Reference` on a ControlNet-only route) fails closed.
+        assert!(matches!(
+            LowResStartSpec::new(2, Some(0.5)).resolve_for_descriptor(
+                &qualified_ctrl_desc,
+                &ref_req,
+                4,
+                16
+            ),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            validate_low_res_start_request(
+                &qualified_ctrl_desc,
+                Some(&planner),
+                &ref_req,
+                4,
+                2,
+                Some(0.5),
+            ),
+            Err(Error::Unsupported(_))
+        ));
+
+        // Dropping `proof_qualified` refuses across all entry points.
+        let mut unproved_desc = qualified_ctrl_desc.clone();
+        unproved_desc.capabilities.conditioning_modules[0].proof_qualified = false;
+        assert!(matches!(
+            unproved_desc
+                .capabilities
+                .validate_request(unproved_desc.id, &control_req),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            LowResStartSpec::new(2, Some(0.5)).resolve_for_descriptor(
+                &unproved_desc,
+                &control_req,
+                4,
+                16
+            ),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            validate_low_res_start_request(
+                &unproved_desc,
+                Some(&planner),
+                &control_req,
+                4,
+                2,
+                Some(0.5),
+            ),
+            Err(Error::Unsupported(_))
+        ));
     }
 }

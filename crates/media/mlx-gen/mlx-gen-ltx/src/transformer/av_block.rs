@@ -703,7 +703,7 @@ pub(crate) enum AvBlocks {
     /// The historical fast path: all `num_layers` blocks materialized and retained.
     Resident(Vec<AvBlock>),
     /// Rung 4: no blocks retained; each window rebuilds its own out of a fresh component view.
-    Streamed(crate::block_stream::LtxBlockStream),
+    Streamed(crate::residency::LtxBlockStream),
 }
 
 impl AvBlocks {

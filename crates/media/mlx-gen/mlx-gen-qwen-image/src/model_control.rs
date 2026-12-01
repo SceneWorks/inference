@@ -61,8 +61,12 @@ pub(crate) fn route_qwen_image_control() -> gen_core::RouteRecord {
     route.structure.conditioning.pass0_requirement =
         gen_core::Pass0ConditioningRequirement::RequiresControl;
     route.structure.conditioning.modules = vec!["qwen_fun_controlnet_union"];
+    route.structure.conditioning.module_specs =
+        vec![crate::transformer::transformer::qwen_image_controlnet_module_spec()];
     route.structure.denoiser = gen_core::ModelBinding::family_model(
-        gen_core::FamilyModelSpec::new("qwen_image_mmdit_control").with_pag(pag_capability()),
+        gen_core::FamilyModelSpec::new("qwen_image_mmdit_control")
+            .with_low_res_start()
+            .with_pag(pag_capability()),
     );
     route.structure.adapters.install_policy = gen_core::AdapterInstallPolicy::BaseDenoiserOnly;
     route.structure.weight_plan.requires_control_overlay = true;

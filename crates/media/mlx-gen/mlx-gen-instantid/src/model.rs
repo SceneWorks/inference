@@ -127,6 +127,7 @@ pub fn instantid_module_spec() -> mlx_gen::conditioning::ConditioningModuleSpec 
         "instantid_composite",
         mlx_gen::conditioning::BoundaryRebuildSupport::Supported,
     )
+    .with_proof_qualified()
 }
 
 /// Grid-aligned InstantID IdentityNet keypoint hint carried inside [`mlx_gen::conditioning::BackendRefBundle`].

@@ -26,7 +26,6 @@
 //! EOS) for the conditioner's query tokens ([`tokenizer`]).
 
 pub mod adapters;
-mod block_stream;
 pub mod conditioner;
 pub mod config;
 pub mod convert;
@@ -38,6 +37,7 @@ pub mod pipeline;
 pub mod prompt_weight;
 #[cfg(all(test, target_os = "macos"))]
 mod quantum_tests;
+mod residency;
 pub mod rope;
 pub mod sampling;
 #[cfg(all(test, target_os = "macos"))]

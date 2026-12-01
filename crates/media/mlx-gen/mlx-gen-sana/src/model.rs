@@ -494,10 +494,10 @@ pub(crate) fn load_heavy_with_config(
     vae_w.materialize_accessed()?;
     // The stream carries the SAME config the trunk was built with, so a windowed block cannot be
     // built under a different config than its resident twin — the silent "present but wrong" class
-    // SANA-Sprint's `qk_norm` gate would otherwise expose (see `crate::block_stream`).
+    // SANA-Sprint's `qk_norm` gate would otherwise expose (see `crate::residency`).
     let with_stream = |trunk: SanaTransformer, cfg: &SanaTransformerConfig| {
         if streamable {
-            trunk.with_block_stream(crate::block_stream::SanaBlockStream::new(
+            trunk.with_block_stream(crate::residency::SanaBlockStream::new(
                 &transformer_dir,
                 cfg.clone(),
             ))

@@ -674,6 +674,7 @@ pub(crate) fn route_base(variant: Variant) -> gen_core::RouteRecord {
                 pass0_requirement: gen_core::Pass0ConditioningRequirement::NoiseStartSupported,
                 supports_negative_prompt: false,
                 modules: vec![],
+                module_specs: vec![],
                 low_res_start_forbids_reference_conditioning: true,
             },
             sampling: gen_core::SamplingSurface {
@@ -904,6 +905,8 @@ fn route_pulid_feature() -> gen_core::RouteRecord {
     route.route_id = "flux1_dev_pulid";
     route.family = "pulid";
     route.structure.conditioning.modules = vec!["pulid_idformer"];
+    route.structure.conditioning.module_specs =
+        vec![gen_core::ConditioningModuleSpec::pulid("pulid_flux").with_proof_qualified()];
     route.structure.weight_plan.requires_ip_adapter_overlay = false;
     route.structure.weight_plan.requires_identity_overlay = true;
     route.bindings =
@@ -1044,8 +1047,8 @@ mod explicit_registry_tests {
     #[test]
     fn route_records_preserve_exact_pre_migration_descriptor_and_capability_parity() {
         use candle_gen::gen_core::{
-            AcceptedControlKinds, ConditioningKind, ControlKind, FeatureInapplicabilityCode,
-            Modality, SizeFloor, StepSupport, FLUX1_LATENT_SPACE,
+            AcceptedControlKinds, ConditioningKind, ControlKind, Modality, SizeFloor, StepSupport,
+            FLUX1_LATENT_SPACE,
         };
 
         let registry = super::provider_registry().unwrap();
@@ -1145,27 +1148,26 @@ mod explicit_registry_tests {
         assert_eq!(ctrl_desc.capabilities.min_size, super::SIZE_MULTIPLE);
         assert_eq!(ctrl_desc.capabilities.max_size, u32::MAX);
         assert_eq!(ctrl_desc.capabilities.max_count, 1);
-        assert!(!ctrl_desc.capabilities.supports_low_res_start);
+        assert!(ctrl_desc.capabilities.supports_low_res_start);
 
         let all = registry.all_route_feature_applicability();
         assert!(all["flux1_dev"]["low_res_start"].applicable);
         assert!(all["flux1_schnell"]["low_res_start"].applicable);
-        assert!(!all["flux1_dev_control"]["low_res_start"].applicable);
-        assert!(all["flux1_dev_control"]["low_res_start"]
-            .reasons
-            .iter()
-            .any(|r| r.code == FeatureInapplicabilityCode::ConflictsWithPass0ControlConditioning));
+        assert!(
+            all["flux1_dev_control"]["low_res_start"].applicable,
+            "candle flux1_dev_control has boundary-rebuildable proof-qualified ControlNet (SW-7010): {:?}",
+            all["flux1_dev_control"]["low_res_start"].reasons
+        );
         for ref_route in [
             "flux1_dev_ip_adapter",
             "flux1_schnell_ip_adapter",
             "flux1_dev_pulid",
         ] {
-            assert!(!all[ref_route]["low_res_start"].applicable);
-            assert!(all[ref_route]["low_res_start"]
-                .reasons
-                .iter()
-                .any(|r| r.code
-                    == FeatureInapplicabilityCode::ConflictsWithPass0ReferenceConditioning));
+            assert!(
+                all[ref_route]["low_res_start"].applicable,
+                "candle {ref_route} has GeometryFree proof-qualified conditioning (SW-7010): {:?}",
+                all[ref_route]["low_res_start"].reasons
+            );
         }
     }
 }
@@ -1200,12 +1202,11 @@ mod tests {
             );
             assert_eq!(json["parameter_schema"]["k"]["max"], expected_max_k);
         }
-        assert!(!all_features["flux1_dev_control"]["low_res_start"].applicable);
-        assert!(all_features["flux1_dev_control"]["low_res_start"]
-            .reasons
-            .iter()
-            .any(|r| r.code
-                == gen_core::FeatureInapplicabilityCode::ConflictsWithPass0ControlConditioning));
+        assert!(
+            all_features["flux1_dev_control"]["low_res_start"].applicable,
+            "candle flux1_dev_control qualified (SW-7010): {:?}",
+            all_features["flux1_dev_control"]["low_res_start"].reasons
+        );
         for ref_route in [
             "flux1_dev_ip_adapter",
             "flux1_schnell_ip_adapter",
@@ -1213,11 +1214,10 @@ mod tests {
         ] {
             let app = &all_features[ref_route]["low_res_start"];
             assert!(
-                !app.applicable,
-                "candle {ref_route} must refuse low_res_start"
+                app.applicable,
+                "candle {ref_route} qualified (SW-7010): {:?}",
+                app.reasons
             );
-            assert!(app.reasons.iter().any(|r| r.code
-                == gen_core::FeatureInapplicabilityCode::ConflictsWithPass0ReferenceConditioning));
         }
 
         // Unsupported `phases` on every migrated Candle FLUX.1 route returns a typed Error::Unsupported.

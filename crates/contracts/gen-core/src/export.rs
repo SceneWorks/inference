@@ -24,6 +24,9 @@ use crate::approximation::{
 use crate::audio_embed::AudioEmbedderDescriptor;
 use crate::audio_transform::{AudioTransformDescriptor, AudioTransformKind};
 use crate::caption::CaptionerDescriptor;
+use crate::conditioning_module::{
+    BoundaryRebuildSupport, ConditioningGeometryClass, ConditioningModuleSpec,
+};
 use crate::control::AcceptedControlKinds;
 use crate::core_llm::{self, ConstraintKind, TextLlmDescriptor};
 use crate::execution_domains::{
@@ -674,9 +677,10 @@ impl ExportedRouteV2 {
                     .structure
                     .conditioning
                     .low_res_start_forbids_reference_conditioning,
-                aligned: derive_conditioning_alignment(
+                aligned: derive_conditioning_alignment_for_modules(
                     &capabilities.conditioning,
                     record.structure.conditioning.pass0_requirement,
+                    &record.structure.conditioning.module_specs,
                 ),
                 supports_negative_prompt: capabilities.supports_negative_prompt,
                 modules: record
@@ -685,6 +689,13 @@ impl ExportedRouteV2 {
                     .modules
                     .iter()
                     .map(|m| (*m).to_string())
+                    .collect(),
+                module_specs: record
+                    .structure
+                    .conditioning
+                    .module_specs
+                    .iter()
+                    .map(ExportedConditioningModuleSpecV2::from_spec)
                     .collect(),
             },
             adapters: ExportedAdapterSurfaceV2 {
@@ -929,12 +940,18 @@ impl ExportedRouteV2 {
                         .conditioning
                         .contains(&ConditioningKind::Reference)
                     && !capabilities.allows_low_res_start_single_ref_img2img,
-                aligned: derive_conditioning_alignment(
+                aligned: derive_conditioning_alignment_for_modules(
                     &capabilities.conditioning,
                     capabilities.pass0_requirement,
+                    &capabilities.conditioning_modules,
                 ),
                 supports_negative_prompt: capabilities.supports_negative_prompt,
                 modules: Vec::new(),
+                module_specs: capabilities
+                    .conditioning_modules
+                    .iter()
+                    .map(ExportedConditioningModuleSpecV2::from_spec)
+                    .collect(),
             },
             adapters: ExportedAdapterSurfaceV2 {
                 supports_lora: capabilities.supports_lora,
@@ -1234,6 +1251,40 @@ impl ExportedControlKindsV2 {
     }
 }
 
+/// Exported shared conditioning module metadata (`COMP-5` / `SW-7010` / `HOOK-4`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedConditioningModuleSpecV2 {
+    pub module_id: String,
+    pub kind: String,
+    pub geometry_class: String,
+    pub boundary_rebuild_supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_rebuild_refusal_reason: Option<String>,
+    pub proof_qualified: bool,
+}
+
+impl ExportedConditioningModuleSpecV2 {
+    pub fn from_spec(spec: &ConditioningModuleSpec) -> Self {
+        let geometry_class = match spec.geometry_class() {
+            ConditioningGeometryClass::GridAligned => "grid_aligned",
+            ConditioningGeometryClass::GeometryFree => "geometry_free",
+        };
+        let (boundary_rebuild_supported, boundary_rebuild_refusal_reason) =
+            match &spec.boundary_rebuild {
+                BoundaryRebuildSupport::Supported => (true, None),
+                BoundaryRebuildSupport::Unsupported { reason } => (false, Some(reason.clone())),
+            };
+        Self {
+            module_id: spec.module_id.to_string(),
+            kind: spec.kind.as_str().to_string(),
+            geometry_class: geometry_class.to_string(),
+            boundary_rebuild_supported,
+            boundary_rebuild_refusal_reason,
+            proof_qualified: spec.proof_qualified,
+        }
+    }
+}
+
 /// Exported conditioning surface for a route.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportedConditioningSurfaceV2 {
@@ -1244,6 +1295,8 @@ pub struct ExportedConditioningSurfaceV2 {
     pub aligned: ConditioningAlignment,
     pub supports_negative_prompt: bool,
     pub modules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub module_specs: Vec<ExportedConditioningModuleSpecV2>,
 }
 
 /// Exported runtime adapter surface for a route.
@@ -1672,6 +1725,8 @@ pub struct ExportedCapabilitiesV2 {
     pub supports_phases: bool,
     pub supports_low_res_start: bool,
     pub pass0_requirement: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditioning_modules: Vec<ExportedConditioningModuleSpecV2>,
     pub allows_low_res_start_single_ref_img2img: bool,
     pub supported_family_extensions: Vec<FamilyExtensionKind>,
 }
@@ -1741,6 +1796,7 @@ impl ExportedCapabilitiesV2 {
             supports_phases,
             supports_low_res_start,
             pass0_requirement,
+            conditioning_modules,
             allows_low_res_start_single_ref_img2img,
             supported_family_extensions,
         } = caps;
@@ -1835,6 +1891,10 @@ impl ExportedCapabilitiesV2 {
             supports_phases: *supports_phases,
             supports_low_res_start: *supports_low_res_start,
             pass0_requirement: pass0_requirement_name(*pass0_requirement).to_string(),
+            conditioning_modules: conditioning_modules
+                .iter()
+                .map(ExportedConditioningModuleSpecV2::from_spec)
+                .collect(),
             allows_low_res_start_single_ref_img2img: *allows_low_res_start_single_ref_img2img,
             supported_family_extensions: supported_family_extensions.clone(),
         }
@@ -2534,6 +2594,24 @@ pub struct ExportedBespokeMemoryWaiverV2 {
 // -------------------------------------------------------------------------------------------------
 // Pure Derivation & Name Helpers
 // -------------------------------------------------------------------------------------------------
+
+fn derive_conditioning_alignment_for_modules(
+    kinds: &[ConditioningKind],
+    pass0: Pass0ConditioningRequirement,
+    module_specs: &[ConditioningModuleSpec],
+) -> ConditioningAlignment {
+    if !module_specs.is_empty() {
+        return if module_specs
+            .iter()
+            .any(|m| m.geometry_class() == ConditioningGeometryClass::GridAligned)
+        {
+            ConditioningAlignment::GridAligned
+        } else {
+            ConditioningAlignment::GeometryFree
+        };
+    }
+    derive_conditioning_alignment(kinds, pass0)
+}
 
 fn derive_conditioning_alignment(
     kinds: &[ConditioningKind],
@@ -3364,5 +3442,87 @@ mod tests {
         let decoded: ExportedTilingLawV2 = serde_json::from_str(legacy_json).unwrap();
         assert!(!decoded.causal);
         assert!(!decoded.encode_causal);
+    }
+
+    /// HOOK-4 / SW-7010: Stripping conditioning rebuild support or boundary proof qualification
+    /// from a conditioned `RouteRecord` flips `low_res_start` availability in `sga.capabilities/2`
+    /// from `true` to `false` with typed `DEC-13` refusal reasons and zero table edits.
+    #[test]
+    fn sw7010_hook4_stripping_conditioning_rebuild_or_proof_flips_export_applicability() {
+        let mut ctrl = sample_low_res_route();
+        ctrl.route_id = "sample_flux_control";
+        ctrl.structure.conditioning.kinds = vec![ConditioningKind::Control];
+        ctrl.structure.conditioning.pass0_requirement =
+            Pass0ConditioningRequirement::RequiresControl;
+        ctrl.structure.conditioning.modules = vec!["flux_controlnet_union"];
+        ctrl.structure.conditioning.module_specs = vec![ConditioningModuleSpec::controlnet(
+            "flux_controlnet_union",
+            BoundaryRebuildSupport::Supported,
+        )
+        .with_proof_qualified()];
+
+        let qualified_export = ExportedRouteV2::from_route_record(&ctrl, None, false);
+        let lrs_qualified = qualified_export
+            .features
+            .iter()
+            .find(|f| f.feature_id == "low_res_start")
+            .unwrap();
+        assert!(
+            lrs_qualified.applicable,
+            "qualified control route must export low_res_start applicable=true: {:?}",
+            lrs_qualified.reasons
+        );
+        assert!(qualified_export.capabilities.supports_low_res_start);
+        assert_eq!(qualified_export.conditioning.module_specs.len(), 1);
+        assert!(qualified_export.conditioning.module_specs[0].proof_qualified);
+        assert!(qualified_export.conditioning.module_specs[0].boundary_rebuild_supported);
+
+        // 1. Strip `proof_qualified` -> flips to `applicable: false` with `conditioning_boundary_proof_missing`.
+        let mut no_proof = ctrl.clone();
+        no_proof.structure.conditioning.module_specs[0].proof_qualified = false;
+        let no_proof_export = ExportedRouteV2::from_route_record(&no_proof, None, false);
+        let lrs_no_proof = no_proof_export
+            .features
+            .iter()
+            .find(|f| f.feature_id == "low_res_start")
+            .unwrap();
+        assert!(!lrs_no_proof.applicable);
+        assert!(!no_proof_export.capabilities.supports_low_res_start);
+        assert!(lrs_no_proof
+            .reasons
+            .iter()
+            .any(|r| r.code == "conditioning_boundary_proof_missing"));
+
+        // 2. Strip `boundary_rebuild` -> flips to `applicable: false` with `conditioning_boundary_rebuild_unsupported`.
+        let mut no_rebuild = ctrl.clone();
+        no_rebuild.structure.conditioning.module_specs[0].boundary_rebuild =
+            BoundaryRebuildSupport::unsupported("legacy fixed-grid controlnet");
+        let no_rebuild_export = ExportedRouteV2::from_route_record(&no_rebuild, None, false);
+        let lrs_no_rebuild = no_rebuild_export
+            .features
+            .iter()
+            .find(|f| f.feature_id == "low_res_start")
+            .unwrap();
+        assert!(!lrs_no_rebuild.applicable);
+        assert!(!no_rebuild_export.capabilities.supports_low_res_start);
+        assert!(lrs_no_rebuild
+            .reasons
+            .iter()
+            .any(|r| r.code == "conditioning_boundary_rebuild_unsupported"));
+
+        // 3. Strip `module_specs` completely -> flips to `applicable: false` with `conflicts_with_pass0_control_conditioning`.
+        let mut unmigrated = ctrl.clone();
+        unmigrated.structure.conditioning.module_specs.clear();
+        let unmigrated_export = ExportedRouteV2::from_route_record(&unmigrated, None, false);
+        let lrs_unmigrated = unmigrated_export
+            .features
+            .iter()
+            .find(|f| f.feature_id == "low_res_start")
+            .unwrap();
+        assert!(!lrs_unmigrated.applicable);
+        assert!(lrs_unmigrated
+            .reasons
+            .iter()
+            .any(|r| r.code == "conflicts_with_pass0_control_conditioning"));
     }
 }

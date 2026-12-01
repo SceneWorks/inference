@@ -144,7 +144,7 @@ pub struct ChatGlmModel {
     quant: Option<ChatGlmQuant>,
     /// Ladder rung 4's `TransformerComponent::TextEncoder` scope (SC-15521): where the 28 GLM
     /// blocks are streamed from, or `None` for a resident load.
-    block_stream: Option<crate::block_stream::GlmBlockStream>,
+    block_stream: Option<crate::residency::GlmBlockStream>,
 }
 
 impl ChatGlmModel {
@@ -237,7 +237,7 @@ impl ChatGlmModel {
     /// Arm ladder rung 4's `TransformerComponent::TextEncoder` scope (SC-15521): record where the
     /// 28 GLM blocks can be streamed from and release the lazy resident `CausalLm` handles.
     pub fn arm_block_stream(&mut self, source: &mlx_gen::WeightsSource, quant_bits: Option<i32>) {
-        self.block_stream = Some(crate::block_stream::GlmBlockStream::new(
+        self.block_stream = Some(crate::residency::GlmBlockStream::new(
             source.clone(),
             self.cfg.num_layers,
             self.dtype,

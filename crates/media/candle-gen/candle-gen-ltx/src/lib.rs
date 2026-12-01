@@ -52,7 +52,6 @@ const _: fn() = || {
 pub mod adapters;
 mod advanced_quant;
 pub mod audio_vae;
-pub mod block_stream;
 pub mod bundle;
 pub mod conditioning;
 pub mod config;
@@ -74,6 +73,7 @@ pub mod quant;
 pub mod quant_eval;
 #[cfg(feature = "terminal-quant-measurement")]
 pub mod quant_measurement;
+pub mod residency;
 pub mod rope;
 pub mod text_encoder;
 pub mod tier;
@@ -102,7 +102,6 @@ use gen_core_ltx::ltx_checkpoint::LtxBundleBuilder;
 use gen_core_ltx::ltx_checkpoint::{LtxBundle, LtxCheckpointLayout, LtxComponent};
 
 use audio_vae::AudioDecoder;
-use block_stream::LtxBlockStream;
 use config::{
     compute_audio_frames, AudioVaeConfig, AvConfig, ConnectorConfig, GemmaConfig, VocoderConfig,
     DEFAULT_FPS, DEFAULT_FRAMES, MODEL_ID, NATIVE_STEPS, STAGE1_SIGMAS, STAGE2_SIGMAS,
@@ -113,6 +112,7 @@ use diff_vae::{DiffVaeMode, NaDiffusionDecoder, NaDiffusionDecoderConfig};
 use duration_head::DurationHead;
 use gemma4_te::Ltx25TextEncoder;
 use quant_eval::{Ltx25GpuGeneration, Ltx25QuantAdmission, Ltx25QuantMode};
+use residency::LtxBlockStream;
 use text_encoder::LtxTextEncoder;
 use tokenizer::{ensure_single_leading_bos_u32, gemma_bos_id, Ltx25Tokenizer};
 use transformer::AvDiT;

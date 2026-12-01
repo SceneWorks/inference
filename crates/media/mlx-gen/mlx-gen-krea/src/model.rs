@@ -944,7 +944,7 @@ fn build_native_krea_from_spec(spec: &LoadSpec, descriptor: ModelDescriptor) -> 
 /// Whether a registered primary-File provider can physically execute bounded transformer residency.
 ///
 /// This is an execution predicate, not an evidence claim: File contracts deliberately keep rung 4
-/// `Missing`. Low-rank adapters are replayed by [`crate::block_stream::KreaBlockStream`], while a
+/// `Missing`. Low-rank adapters are replayed by [`crate::residency::KreaBlockStream`], while a
 /// dense diff-patch is excluded because it irreversibly mutates the eager base and cannot be rebuilt
 /// from a pristine per-window reopen. Header inspection runs beneath the caller-prepared File tokens.
 pub(crate) fn native_file_streamable(spec: &LoadSpec) -> Result<bool> {

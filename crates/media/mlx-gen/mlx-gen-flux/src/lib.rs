@@ -7,7 +7,6 @@
 
 pub mod adapters;
 pub(crate) mod artifact_inventory;
-pub(crate) mod block_stream;
 pub mod config;
 pub mod control_transformer;
 pub mod convert;
@@ -19,6 +18,7 @@ pub mod model;
 pub mod model_control;
 pub mod pipeline;
 pub mod preview;
+pub(crate) mod residency;
 pub mod text_encoder;
 pub mod transformer;
 pub mod weight_plan;
@@ -97,8 +97,8 @@ mod explicit_registry_tests {
     #[test]
     fn migrated_flux1_routes_export_feature_applicability_and_refuse_phases() {
         use mlx_gen::gen_core::{
-            Conditioning, ControlKind, Error, FeatureInapplicabilityCode, GenerationPhase,
-            GenerationRequest, Image, LoadSpec, OffloadPolicy, WeightsSource,
+            Conditioning, ControlKind, Error, GenerationPhase, GenerationRequest, Image, LoadSpec,
+            OffloadPolicy, WeightsSource,
         };
 
         let registry = super::provider_registry().unwrap();
@@ -125,20 +125,19 @@ mod explicit_registry_tests {
         }
 
         let control_app = &all["flux1_dev_control"]["low_res_start"];
-        assert!(!control_app.applicable);
-        assert!(control_app
-            .reasons
-            .iter()
-            .any(|r| r.code == FeatureInapplicabilityCode::ConflictsWithPass0ControlConditioning));
+        assert!(
+            control_app.applicable,
+            "flux1_dev_control has boundary-rebuildable proof-qualified ControlNet (SW-7010): {:?}",
+            control_app.reasons
+        );
 
         for ip_route in ["flux1_dev_ip_adapter", "flux1_schnell_ip_adapter"] {
             let ip_app = &all[ip_route]["low_res_start"];
-            assert!(!ip_app.applicable, "{ip_route} must refuse low_res_start");
-            assert!(ip_app
-                .reasons
-                .iter()
-                .any(|r| r.code
-                    == FeatureInapplicabilityCode::ConflictsWithPass0ReferenceConditioning));
+            assert!(
+                ip_app.applicable,
+                "{ip_route} has GeometryFree proof-qualified IP-Adapter (SW-7010): {:?}",
+                ip_app.reasons
+            );
         }
 
         // Unsupported `phases` must return a typed refusal (`Error::Unsupported`) on every migrated route.
@@ -300,11 +299,11 @@ mod explicit_registry_tests {
         );
         assert!(ctrl.capabilities.supports_guidance);
         assert!(ctrl.capabilities.supports_preview);
-        assert!(!ctrl.capabilities.supports_low_res_start);
+        assert!(ctrl.capabilities.supports_low_res_start);
 
         for ip_id in ["flux1_schnell_ip_adapter", "flux1_dev_ip_adapter"] {
             let ip_route = registry.route_record(ip_id).unwrap();
-            assert!(!ip_route.compute_capabilities().supports_low_res_start);
+            assert!(ip_route.compute_capabilities().supports_low_res_start);
         }
     }
 }

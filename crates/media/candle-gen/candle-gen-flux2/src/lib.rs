@@ -2639,8 +2639,8 @@ mod explicit_registry_tests {
     #[test]
     fn sw6945_candle_flux2_render_plan_and_low_res_start_conformance() {
         use candle_gen::gen_core::{
-            Conditioning, ControlKind, FeatureInapplicabilityCode, GenerationRequest, Image,
-            LoadSpec, LowResStartSpec, WeightsSource,
+            Conditioning, ControlKind, GenerationRequest, Image, LoadSpec, LowResStartSpec,
+            WeightsSource,
         };
 
         let registry = super::provider_registry().unwrap();
@@ -2658,18 +2658,17 @@ mod explicit_registry_tests {
         ] {
             let app = &all_features[edit_id]["low_res_start"];
             assert!(
-                !app.applicable,
-                "candle {edit_id} must refuse low_res_start"
+                app.applicable,
+                "candle {edit_id} has OwnGeometry proof-qualified ref concat (SW-7010): {:?}",
+                app.reasons
             );
-            assert!(app.reasons.iter().any(|r| {
-                r.code == FeatureInapplicabilityCode::ConflictsWithPass0EditConditioning
-            }));
         }
         let ctrl_app = &all_features[super::config::FLUX2_DEV_CONTROL_ID]["low_res_start"];
-        assert!(!ctrl_app.applicable);
-        assert!(ctrl_app.reasons.iter().any(|r| {
-            r.code == FeatureInapplicabilityCode::ConflictsWithPass0ControlConditioning
-        }));
+        assert!(
+            ctrl_app.applicable,
+            "candle flux2_dev_control has boundary-rebuildable proof-qualified ControlNet (SW-7010): {:?}",
+            ctrl_app.reasons
+        );
 
         let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
         let req = GenerationRequest {
@@ -2704,12 +2703,14 @@ mod explicit_registry_tests {
             }],
             ..req.clone()
         };
-        assert!(super::edit_provider::compile_edit_feature_route(
+        let edit_plan = super::edit_provider::compile_edit_feature_route(
             super::Flux2Variant::Klein9b,
             &spec,
-            &edit_req
+            &edit_req,
         )
-        .is_err());
+        .unwrap()
+        .expect("flux2_klein_9b_edit low_res_start plan");
+        assert_eq!(edit_plan.denoise_spans(), vec![0..2, 2..4]);
 
         let ctrl_spec = spec
             .clone()
@@ -2722,9 +2723,11 @@ mod explicit_registry_tests {
             }],
             ..req
         };
-        assert!(
-            super::control_provider::compile_control_feature_route(&ctrl_spec, &ctrl_req).is_err()
-        );
+        let ctrl_plan =
+            super::control_provider::compile_control_feature_route(&ctrl_spec, &ctrl_req)
+                .unwrap()
+                .expect("flux2_dev_control low_res_start plan");
+        assert_eq!(ctrl_plan.denoise_spans(), vec![0..2, 2..4]);
     }
 }
 

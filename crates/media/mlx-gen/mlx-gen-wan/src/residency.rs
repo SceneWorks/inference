@@ -402,7 +402,7 @@ mod tests {
             );
         }
         crate::model_inference_device::record_model_inference_device();
-        println!("MODEL_INFERENCE_BODY_COMPLETED block_stream::tests::a_windowed_forward_is_bit_identical_to_the_resident_one");
+        println!("MODEL_INFERENCE_BODY_COMPLETED residency::tests::a_windowed_forward_is_bit_identical_to_the_resident_one");
     }
 
     /// A plan or a stream sized for a different stack is refused rather than silently walking a

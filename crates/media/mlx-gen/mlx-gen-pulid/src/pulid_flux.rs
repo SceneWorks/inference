@@ -79,6 +79,7 @@ pub(crate) fn route_pulid_flux() -> gen_core::RouteRecord {
                 pass0_requirement: gen_core::Pass0ConditioningRequirement::RequiresReference,
                 supports_negative_prompt: true,
                 modules: vec!["pulid_idformer", "eva_clip", "arcface"],
+                module_specs: vec![crate::ca::pulid_module_spec()],
                 ..Default::default()
             },
             sampling: gen_core::SamplingSurface {
@@ -93,6 +94,7 @@ pub(crate) fn route_pulid_flux() -> gen_core::RouteRecord {
             },
             denoiser: gen_core::ModelBinding::family_model(
                 gen_core::FamilyModelSpec::new("flux1_mmdit_pulid")
+                    .with_low_res_start()
                     .with_pag(FluxVariant::Dev.pag_capability()),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {

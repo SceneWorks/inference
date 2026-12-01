@@ -163,7 +163,7 @@ impl FluxIpAdapter {
 
 /// Shared conditioning module specification for the XLabs FLUX IP-Adapter (`COMP-5` / `SW-7008`).
 pub fn flux_ip_adapter_module_spec() -> ConditioningModuleSpec {
-    ConditioningModuleSpec::ip_adapter("xlabs_ip_adapter")
+    ConditioningModuleSpec::ip_adapter("xlabs_ip_adapter").with_proof_qualified()
 }
 
 /// A bound IP injector for one render: the adapter + the precomputed image tokens `[B, 4, 4096]` + the

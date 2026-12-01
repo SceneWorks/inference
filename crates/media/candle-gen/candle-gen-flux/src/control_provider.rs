@@ -56,6 +56,7 @@ pub fn flux_controlnet_module_spec() -> candle_gen::conditioning::ConditioningMo
         "flux_controlnet_union",
         candle_gen::conditioning::BoundaryRebuildSupport::Supported,
     )
+    .with_proof_qualified()
 }
 
 /// Complete route conditioning declaration for `flux1_dev_control` (`COMP-5`).
@@ -380,6 +381,7 @@ pub(crate) fn route_control() -> candle_gen::gen_core::RouteRecord {
     route.structure.conditioning.pass0_requirement =
         candle_gen::gen_core::Pass0ConditioningRequirement::RequiresControl;
     route.structure.conditioning.modules = vec!["flux_controlnet_union"];
+    route.structure.conditioning.module_specs = vec![flux_controlnet_module_spec()];
     route.structure.weight_plan.requires_control_overlay = true;
     route.structure.weight_plan.plan = Some(crate::weight_plan::flux1_control_weight_plan());
     route.seed_and_batch.max_count = 1;

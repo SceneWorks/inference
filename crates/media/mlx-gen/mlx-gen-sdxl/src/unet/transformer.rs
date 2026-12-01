@@ -243,7 +243,7 @@ impl AttentionMHA {
 /// One spatial-transformer block: pre-norm self-attn, pre-norm cross-attn to the text memory, and a
 /// pre-norm GEGLU FFN (`linear1(y) * gelu(linear2(y)) → linear3`). All residual.
 ///
-/// `pub(crate)` for ladder rung 4 (SC-16355): [`crate::block_stream`] rebuilds one of these from the
+/// `pub(crate)` for ladder rung 4 (SC-16355): [`crate::residency`] rebuilds one of these from the
 /// snapshot with the **same** constructor the resident stack used. A second, stream-local block
 /// constructor would be a divergence hazard — two ways to build a block that can silently drift
 /// apart — which is exactly what the shared-ladder epic exists to remove.
@@ -396,7 +396,7 @@ impl TransformerBlock {
     }
 
     /// The **already-built** IP-Adapter K/V projections on this block's cross-attention, for rung-4
-    /// replay ([`crate::block_stream`]).
+    /// replay ([`crate::residency`]).
     ///
     /// This captures the `AdaptableLinear`s rather than the raw `[hidden, cross_attention_dim]`
     /// arrays deliberately. `install_ip_adapter` runs BEFORE `unet.quantize` in
@@ -614,13 +614,13 @@ pub struct Transformer2D {
     /// Ladder rung 4 (SC-15525 / SC-16355): how to rebuild **this sub-stack's** blocks from the
     /// snapshot one window at a time. `None` when the load did not arm streaming, so a rung-4
     /// request on an eagerly materialized generator is a typed rejection rather than a silent
-    /// resident execution. See [`crate::block_stream`].
+    /// resident execution. See [`crate::residency`].
     ///
     /// One stream per `Transformer2D` rather than one per model: the eleven sub-stacks have two
     /// different depths and eleven different key prefixes, and each one's window bounds only its own
     /// blocks. The conv/resnet trunk, the samplers, `norm`/`proj_in`/`proj_out` and the down→up skip
     /// stack are the resident remainder and are *not* bounded by this rung.
-    block_stream: Option<crate::block_stream::SdxlBlockStream>,
+    block_stream: Option<crate::residency::SdxlBlockStream>,
 }
 
 impl Transformer2D {
@@ -684,7 +684,7 @@ impl Transformer2D {
         dtype: mlx_rs::Dtype,
         quant_bits: Option<i32>,
     ) {
-        let mut stream = crate::block_stream::SdxlBlockStream::new(
+        let mut stream = crate::residency::SdxlBlockStream::new(
             source,
             prefix,
             self.model_dims,
@@ -935,7 +935,7 @@ impl Transformer2D {
     /// The counted price of block `index`'s quantum over the hidden tokens `y` `[B, N, C]`: its
     /// activations ([`TransformerBlock::quantum_scratch`]) and — on a sub-stack armed for rung 4,
     /// where the block is read from the snapshot INSIDE its quantum — the block's streamed weight
-    /// bytes ([`crate::block_stream::SdxlBlockStream::streamed_bytes`]). A resident block's weights
+    /// bytes ([`crate::residency::SdxlBlockStream::streamed_bytes`]). A resident block's weights
     /// are already resident. Shared by the guard and header-only pricing.
     pub(crate) fn block_price(
         &self,
@@ -1244,7 +1244,7 @@ impl AdaptableHost for AttentionMHA {
 ///
 /// This is the complete surface of [`AdaptableHost::adaptable_mut`] below, and it exists because
 /// ladder rung 4 needs to *enumerate* a block's installed adapters in order to replay them onto a
-/// re-materialized block ([`crate::block_stream::SdxlBlockStream::capture_from`]). Before SC-15525
+/// re-materialized block ([`crate::residency::SdxlBlockStream::capture_from`]). Before SC-15525
 /// nothing enumerated at this level — SDXL's kohya surface is built at the U-Net level by
 /// `lora_target_paths`, which returns absolute paths — so the trait's `adaptable_paths` defaulted to
 /// empty here and a capture would have silently found nothing.
