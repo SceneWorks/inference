@@ -396,6 +396,22 @@ fn price_head_chunked_r3_attention_reduces_workspace_and_bridges_existing_r3_adm
     let dual = price_head_chunked_r3_attention(shape, Some(16), dual_policy, None, 0).unwrap();
     assert!(dual.active_heads <= 16);
     assert!(dual.active_score_elements <= AttentionBudget::CONSTRAINED.max_score_elements());
+
+    // `Bf16RoundedEager` is excluded from head chunking on both backends, so candidate pricing
+    // fails closed with `Error::Unsupported` rather than claiming a head-chunked reduction.
+    let bf16_policy = AttnPolicy::dense()
+        .with_kernel(gen_core::attention::AttnKernelPreference::Bf16RoundedEager);
+    let bf16_err = price_head_chunked_r3_candidate(
+        "bf16_head_chunk_4",
+        non_attn_bytes,
+        shape,
+        4,
+        bf16_policy,
+        None,
+        H3_CUDA_CUBLAS_WORKSPACE_BYTES,
+    )
+    .unwrap_err();
+    assert!(matches!(bf16_err, gen_core::Error::Unsupported(_)));
 }
 
 /// Synthetic PAT-2 proof: a brand-new shared-layer `FeatureSpec` registered ONLY in the

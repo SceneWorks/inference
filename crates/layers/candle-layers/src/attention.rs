@@ -3929,4 +3929,85 @@ mod gqa_fallback_tests {
         )
         .is_err());
     }
+
+    #[test]
+    fn bf16_rounded_eager_pricing_agrees_with_unchunked_dispatch() {
+        let dev = Device::Cpu;
+        let (b, h, sq, sk, d) = (1usize, 8usize, 10usize, 12usize, 16usize);
+        let q = Tensor::from_vec(
+            (0..(b * h * sq * d))
+                .map(|i| (((i * 7 + 3) % 29) as f32 - 14.0) / 13.0)
+                .collect::<Vec<_>>(),
+            (b, h, sq, d),
+            &dev,
+        )
+        .unwrap();
+        let k = Tensor::from_vec(
+            (0..(b * h * sk * d))
+                .map(|i| (((i * 11 + 5) % 31) as f32 - 15.0) / 14.0)
+                .collect::<Vec<_>>(),
+            (b, h, sk, d),
+            &dev,
+        )
+        .unwrap();
+        let v = Tensor::from_vec(
+            (0..(b * h * sk * d))
+                .map(|i| (((i * 13 + 7) % 37) as f32 - 18.0) / 17.0)
+                .collect::<Vec<_>>(),
+            (b, h, sk, d),
+            &dev,
+        )
+        .unwrap();
+
+        let shape = gen_core::attention::R3AttentionShape {
+            batch: b as u64,
+            heads: h as u64,
+            q_len: sq as u64,
+            k_len: sk as u64,
+            head_dim: d as u64,
+            element_bytes: 2,
+        };
+        let bf16_base = AttnPolicy::dense().with_kernel(AttnKernelPreference::Bf16RoundedEager);
+        let bf16_head_cap = bf16_base.with_head_chunked_r3(2);
+
+        // Pricing and planner agree with dispatch: Bf16RoundedEager never head-chunks.
+        assert_eq!(
+            bf16_head_cap.effective_head_chunks(b as u64, h as u64, sq as u64, sk as u64),
+            (h as u64, false)
+        );
+        let priced =
+            gen_core::attention::price_r3_attention(shape, bf16_head_cap, None, 0).unwrap();
+        assert_eq!(priced.active_heads, h as u64);
+        assert_eq!(priced.active_query_rows, sq as u64);
+        assert_eq!(priced.num_chunks, 1);
+        assert_eq!(priced.retained_score_bytes, priced.unchunked_score_bytes);
+        assert!(matches!(
+            gen_core::attention::price_head_chunked_r3_attention(
+                shape,
+                Some(2),
+                bf16_base,
+                None,
+                0
+            ),
+            Err(gen_core::Error::Unsupported(_))
+        ));
+
+        // Dispatch skips head chunking and matches the unchunked Bf16RoundedEager baseline.
+        let dense = AttentionOp::attend(AttnInputs::new(&q, &k, &v), bf16_base).unwrap();
+        chunk_probe::reset();
+        let requested_chunked =
+            AttentionOp::attend(AttnInputs::new(&q, &k, &v), bf16_head_cap).unwrap();
+        assert_eq!(chunk_probe::last_head_chunk_count(), 0);
+        let diff = (&dense - &requested_chunked)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert_eq!(diff, 0.0);
+    }
 }

@@ -1827,7 +1827,8 @@ where
 /// Prices the head-partitioned score and workspace footprint through `AttentionOp`'s
 /// [`crate::attention::price_head_chunked_r3_attention`] so SceneWorks' existing R3 admission
 /// (`select_equivalent_r3_admission` and `MemoryProviderContract`) prices and selects head-chunked
-/// attention with zero edits to SceneWorks admission.
+/// attention with zero edits to SceneWorks admission. Fails closed with [`Error::Unsupported`]
+/// when `base_policy.kernel` is [`crate::attention::AttnKernelPreference::Bf16RoundedEager`].
 pub fn price_head_chunked_r3_candidate(
     id: impl Into<String>,
     non_attention_peak_bytes: u64,

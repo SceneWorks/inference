@@ -41,12 +41,33 @@ use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear, Adapter}
 use mlx_gen::attention::AttentionPlan;
 use mlx_gen::block_stack::{
     BlockCheckpointPolicy, BlockGroupKind, BlockGroupLayout, BlockHookContext,
-    BlockPerturbationPolicy, BlockStackConfig, BlockStackDiagnostics, BlockStackHooks,
-    BlockStackLayout, BranchKind, BranchSet, MlxBlockStack, MlxPreBlockHook, NoopBlockHooks,
+    BlockPerturbationAction, BlockPerturbationPolicy, BlockStackConfig, BlockStackDiagnostics,
+    BlockStackHooks, BlockStackLayout, BranchKind, BranchSet, MlxBlockStack, MlxPreBlockHook,
+    NoopBlockHooks,
 };
+use mlx_gen::gen_core::attention::AttnPerturbation;
 use mlx_gen::gen_core::phase::{PhaseAdapterScale, PhaseArguments};
 use mlx_gen::train::lora::LoraParams;
 use rope::RopeTables;
+
+/// Extract the Krea `perturb_after_prefix` token offset from a resolved [`BlockPerturbationAction`].
+///
+/// Honors [`AttnPerturbation::PagPrefix`] (returning `Some(prefix_len)`) and
+/// [`AttnPerturbation::StgBypass`] (returning `Some(0)`, identity bypass for all tokens), while
+/// leaving unperturbed or non-attention actions as `None`.
+fn krea_perturb_after_prefix(action: BlockPerturbationAction) -> Result<Option<i32>> {
+    match action.attn_perturbation() {
+        AttnPerturbation::PagPrefix { prefix_len } => {
+            i32::try_from(prefix_len).map(Some).map_err(|_| {
+                mlx_gen::Error::Msg(format!(
+                    "krea: PAG prefix_len {prefix_len} exceeds i32::MAX"
+                ))
+            })
+        }
+        AttnPerturbation::StgBypass => Ok(Some(0)),
+        AttnPerturbation::None => Ok(None),
+    }
+}
 
 /// The Krea 2 single-stream DiT.
 ///
@@ -1321,14 +1342,9 @@ impl Krea2Transformer {
                 states.1,
                 &mut NoopBlockHooks,
                 |block, s, _kv, ctx| {
+                    let perturb = krea_perturb_after_prefix(ctx.perturbation)?;
                     block.forward_with_phase(
-                        &s,
-                        positive.0,
-                        positive.1,
-                        positive.2,
-                        attention,
-                        ctx.perturbation.is_active().then_some(prefix_len),
-                        adapters,
+                        &s, positive.0, positive.1, positive.2, attention, perturb, adapters,
                     )
                 },
             )?;
@@ -1367,14 +1383,9 @@ impl Krea2Transformer {
                 states.0 = block.forward_with_phase(
                     &states.0, positive.0, positive.1, positive.2, attention, None, adapters,
                 )?;
+                let perturb = krea_perturb_after_prefix(ctx.perturbation)?;
                 states.1 = block.forward_with_phase(
-                    &states.1,
-                    positive.0,
-                    positive.1,
-                    positive.2,
-                    attention,
-                    ctx.perturbation.is_active().then_some(prefix_len),
-                    adapters,
+                    &states.1, positive.0, positive.1, positive.2, attention, perturb, adapters,
                 )?;
                 Ok(states)
             },
@@ -1448,14 +1459,9 @@ impl Krea2Transformer {
                 states.2,
                 &mut NoopBlockHooks,
                 |block, s, _kv, ctx| {
+                    let perturb = krea_perturb_after_prefix(ctx.perturbation)?;
                     block.forward_with_phase(
-                        &s,
-                        positive.0,
-                        positive.1,
-                        positive.2,
-                        attention,
-                        ctx.perturbation.is_active().then_some(prefix_len),
-                        adapters,
+                        &s, positive.0, positive.1, positive.2, attention, perturb, adapters,
                     )
                 },
             )?;
@@ -1497,14 +1503,9 @@ impl Krea2Transformer {
                 states.1 = block.forward_with_phase(
                     &states.1, negative.0, negative.1, negative.2, attention, None, adapters,
                 )?;
+                let perturb = krea_perturb_after_prefix(ctx.perturbation)?;
                 states.2 = block.forward_with_phase(
-                    &states.2,
-                    positive.0,
-                    positive.1,
-                    positive.2,
-                    attention,
-                    ctx.perturbation.is_active().then_some(prefix_len),
-                    adapters,
+                    &states.2, positive.0, positive.1, positive.2, attention, perturb, adapters,
                 )?;
                 Ok(states)
             },
@@ -1587,8 +1588,11 @@ impl Krea2Transformer {
                 &cancel,
                 combined,
                 hooks,
-                |block, current, _kv, _ctx| {
-                    block.forward_guided(&current, tvec, rcos, rsin, attention, None, adapters, nag)
+                |block, current, _kv, ctx| {
+                    let perturb = krea_perturb_after_prefix(ctx.perturbation)?;
+                    block.forward_guided(
+                        &current, tvec, rcos, rsin, attention, perturb, adapters, nag,
+                    )
                 },
             );
         };
@@ -1619,8 +1623,11 @@ impl Krea2Transformer {
             hooks,
             || stream.open(),
             |view, index| stream.materialize(view, index),
-            |block, current, _kv, _ctx| {
-                block.forward_guided(&current, tvec, rcos, rsin, attention, None, adapters, nag)
+            |block, current, _kv, ctx| {
+                let perturb = krea_perturb_after_prefix(ctx.perturbation)?;
+                block.forward_guided(
+                    &current, tvec, rcos, rsin, attention, perturb, adapters, nag,
+                )
             },
         )
     }
@@ -3372,5 +3379,102 @@ mod tests {
         assert!(hooks.events.contains(&"evict:2..4".to_string()));
         assert!(hooks.events.contains(&"observe:0:1".to_string()));
         assert!(hooks.events.contains(&"observe:3:22".to_string()));
+    }
+
+    #[test]
+    fn block_stack_krea_mlx_perturbation_extracts_pag_prefix_for_resident_and_streamed_hooks() {
+        use mlx_gen::CancelFlag;
+
+        assert_eq!(
+            krea_perturb_after_prefix(BlockPerturbationAction::None).unwrap(),
+            None
+        );
+        assert_eq!(
+            krea_perturb_after_prefix(BlockPerturbationAction::pag_prefix(42)).unwrap(),
+            Some(42)
+        );
+        assert_eq!(
+            krea_perturb_after_prefix(BlockPerturbationAction::stg_bypass()).unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            krea_perturb_after_prefix(BlockPerturbationAction::SkipSelfAttention).unwrap(),
+            None
+        );
+        assert_eq!(
+            krea_perturb_after_prefix(BlockPerturbationAction::SkipBlock).unwrap(),
+            None
+        );
+        assert!(
+            krea_perturb_after_prefix(BlockPerturbationAction::pag_prefix(usize::MAX)).is_err()
+        );
+
+        struct DynamicPagHook;
+
+        impl BlockStackHooks<usize> for DynamicPagHook {
+            type ExtraKv = ();
+
+            fn perturb(
+                &mut self,
+                ctx: &BlockHookContext<'_>,
+                policy_action: BlockPerturbationAction,
+            ) -> BlockPerturbationAction {
+                if ctx.local_index == 2 {
+                    BlockPerturbationAction::pag_prefix(37)
+                } else {
+                    policy_action
+                }
+            }
+        }
+
+        let stack = MlxBlockStack::new(Krea2Transformer::block_stack_layout_for(4, true)).unwrap();
+        let cfg = BlockStackConfig::resident_default()
+            .with_branch(BranchKind::Pag)
+            .with_perturbation(BlockPerturbationPolicy::pag_layers(
+                &[1],
+                19,
+                BranchSet::PAG,
+            ));
+
+        let blocks = [0usize, 1, 2, 3];
+        let mut resident_prefixes = Vec::new();
+        let (_, resident_diag) = stack
+            .run_resident(
+                0,
+                &blocks,
+                &cfg,
+                &CancelFlag::default(),
+                0usize,
+                &mut DynamicPagHook,
+                |_blk, state, _kv, ctx| {
+                    resident_prefixes.push(krea_perturb_after_prefix(ctx.perturbation)?);
+                    Ok(state + 1)
+                },
+            )
+            .unwrap();
+        assert_eq!(resident_prefixes, vec![None, Some(19), Some(37), None]);
+        assert_eq!(resident_diag.perturbations_applied, 2);
+
+        let streamed_cfg = cfg.with_window(Some(2));
+        let mut streamed_prefixes = Vec::new();
+        let (_, streamed_diag) = stack
+            .run_streamed_with_release(
+                0,
+                &streamed_cfg,
+                &CancelFlag::default(),
+                0usize,
+                &mut DynamicPagHook,
+                || Ok(()),
+                |_view, idx| Ok(idx),
+                |_| Ok(()),
+                || {},
+                |_blk, state, _kv, ctx| {
+                    streamed_prefixes.push(krea_perturb_after_prefix(ctx.perturbation)?);
+                    Ok(state + 1)
+                },
+            )
+            .unwrap();
+        assert_eq!(streamed_prefixes, vec![None, Some(19), Some(37), None]);
+        assert_eq!(streamed_diag.perturbations_applied, 2);
     }
 }

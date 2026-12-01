@@ -24,11 +24,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use candle_gen::block_stack::{
-    BlockGroupKind, BlockGroupLayout, BlockPerturbationPolicy, BlockStackConfig,
-    BlockStackDiagnostics, BlockStackHooks, BlockStackLayout, BranchKind, BranchSet,
-    CandleBlockStack, NoopBlockHooks,
+    BlockGroupKind, BlockGroupLayout, BlockPerturbationAction, BlockPerturbationPolicy,
+    BlockStackConfig, BlockStackDiagnostics, BlockStackHooks, BlockStackLayout, BranchKind,
+    BranchSet, CandleBlockStack, NoopBlockHooks,
 };
 use candle_gen::candle_core::{DType, Device, Result, Tensor};
+use candle_gen::gen_core::attention::AttnPerturbation;
 use candle_gen::gen_core::attention_budget::AttentionPlan;
 use candle_gen::quant::{AdaptLinear, Nvfp4Context};
 use candle_gen::train::gradient_checkpoint::Segment;
@@ -44,6 +45,19 @@ use crate::quant::QLinear;
 use block::{RmsScale, SingleStreamBlock, TextFusionTransformer};
 use candle_gen::fused_attention::PvPrecision;
 use rope::RopeTables;
+
+/// Extract the Krea `perturb_after_prefix` token offset from a resolved [`BlockPerturbationAction`].
+///
+/// Honors [`AttnPerturbation::PagPrefix`] (returning `Some(prefix_len)`) and
+/// [`AttnPerturbation::StgBypass`] (returning `Some(0)`, identity bypass for all tokens), while
+/// leaving unperturbed or non-attention actions as `None`.
+fn krea_perturb_after_prefix(action: BlockPerturbationAction) -> Option<usize> {
+    match action.attn_perturbation() {
+        AttnPerturbation::PagPrefix { prefix_len } => Some(prefix_len),
+        AttnPerturbation::StgBypass => Some(0),
+        AttnPerturbation::None => None,
+    }
+}
 
 /// Default LoRA target suffixes — the single-stream blocks' attention projections (`to_out.0` is the
 /// first element of diffusers' `to_out` `ModuleList`, so the suffix literally carries the `.0`). With
@@ -1653,7 +1667,7 @@ impl Krea2Transformer {
                 combined,
                 hooks,
                 |blk, state, _kv, ctx| {
-                    let perturb = ctx.perturbation.is_active().then_some(prepared.cap_len);
+                    let perturb = krea_perturb_after_prefix(ctx.perturbation);
                     blk.forward_with_attention_and_phase(
                         &state,
                         &tvec,
@@ -1710,7 +1724,7 @@ impl Krea2Transformer {
                         Ok(blocks)
                     },
                     |block, state, _kv, ctx| {
-                        let perturb = ctx.perturbation.is_active().then_some(prepared.cap_len);
+                        let perturb = krea_perturb_after_prefix(ctx.perturbation);
                         block.forward_with_attention_and_phase(
                             &state,
                             &tvec,
@@ -1875,7 +1889,7 @@ impl Krea2Transformer {
             combined,
             &mut NoopBlockHooks,
             |blk, state, _kv, ctx| {
-                let perturb = ctx.perturbation.is_active().then_some(target_offset);
+                let perturb = krea_perturb_after_prefix(ctx.perturbation);
                 blk.forward_with_attention_and_phase(
                     &state,
                     &tvec,
@@ -3668,5 +3682,100 @@ mod tests {
         assert!(hooks.events.contains(&"evict:2..4".to_string()));
         assert!(hooks.events.contains(&"observe:0:1".to_string()));
         assert!(hooks.events.contains(&"observe:3:20".to_string()));
+    }
+
+    #[test]
+    fn block_stack_krea_candle_perturbation_extracts_pag_prefix_for_resident_and_streamed_hooks() {
+        use candle_gen::block_stack::{BlockHookContext, BlockPerturbationAction, BlockStackHooks};
+        use candle_gen::gen_core::CancelFlag;
+
+        assert_eq!(
+            krea_perturb_after_prefix(BlockPerturbationAction::None),
+            None
+        );
+        assert_eq!(
+            krea_perturb_after_prefix(BlockPerturbationAction::pag_prefix(42)),
+            Some(42)
+        );
+        assert_eq!(
+            krea_perturb_after_prefix(BlockPerturbationAction::stg_bypass()),
+            Some(0)
+        );
+        assert_eq!(
+            krea_perturb_after_prefix(BlockPerturbationAction::SkipSelfAttention),
+            None
+        );
+        assert_eq!(
+            krea_perturb_after_prefix(BlockPerturbationAction::SkipBlock),
+            None
+        );
+
+        struct DynamicPagHook;
+
+        impl BlockStackHooks<usize> for DynamicPagHook {
+            type ExtraKv = ();
+
+            fn perturb(
+                &mut self,
+                ctx: &BlockHookContext<'_>,
+                policy_action: BlockPerturbationAction,
+            ) -> BlockPerturbationAction {
+                if ctx.local_index == 2 {
+                    BlockPerturbationAction::pag_prefix(37)
+                } else {
+                    policy_action
+                }
+            }
+        }
+
+        let stack = CandleBlockStack::new(Krea2Transformer::block_stack_layout_for(4, true))
+            .expect("valid 4-block Krea stack");
+        let cfg = BlockStackConfig::resident_default()
+            .with_branch(BranchKind::Pag)
+            .with_perturbation(BlockPerturbationPolicy::pag_layers(
+                &[1],
+                19,
+                BranchSet::PAG,
+            ));
+
+        let blocks = [0usize, 1, 2, 3];
+        let mut resident_prefixes = Vec::new();
+        let (_, resident_diag) = stack
+            .run_resident(
+                0,
+                &blocks,
+                &cfg,
+                &CancelFlag::default(),
+                0usize,
+                &mut DynamicPagHook,
+                |_blk, state, _kv, ctx| {
+                    resident_prefixes.push(krea_perturb_after_prefix(ctx.perturbation));
+                    Ok(state + 1)
+                },
+            )
+            .unwrap();
+        assert_eq!(resident_prefixes, vec![None, Some(19), Some(37), None]);
+        assert_eq!(resident_diag.perturbations_applied, 2);
+
+        let streamed_cfg = cfg.with_window(Some(2));
+        let mut streamed_prefixes = Vec::new();
+        let (_, streamed_diag) = candle_gen::block_stack::run_streamed_windows(
+            &stack,
+            &Device::Cpu,
+            0,
+            &streamed_cfg,
+            &CancelFlag::default(),
+            0usize,
+            &mut DynamicPagHook,
+            || Ok(()),
+            |_view, range| Ok(range.collect()),
+            |_blk, state, _kv, ctx| {
+                streamed_prefixes.push(krea_perturb_after_prefix(ctx.perturbation));
+                Ok(state + 1)
+            },
+        )
+        .unwrap();
+        assert_eq!(streamed_prefixes, vec![None, Some(19), Some(37), None]);
+        assert_eq!(streamed_diag.perturbations_applied, 2);
     }
 }

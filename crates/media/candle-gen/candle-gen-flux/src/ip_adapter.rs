@@ -308,8 +308,8 @@ impl<'a> FluxIpInjector<'a> {
                 .transpose(1, 2)?
                 .contiguous()
         };
-        let k = to_heads(k_proj.forward(&self.tokens)?)?;
-        let v = to_heads(v_proj.forward(&self.tokens)?)?;
+        let k = to_heads(__model_proof_output!(k_proj.forward(&self.tokens))?)?;
+        let v = to_heads(__model_proof_output!(v_proj.forward(&self.tokens))?)?;
         self.block_kv.borrow_mut()[block_idx] = Some((k.clone(), v.clone()));
         Ok((k, v))
     }
