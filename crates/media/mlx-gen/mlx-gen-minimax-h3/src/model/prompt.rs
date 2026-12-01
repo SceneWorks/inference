@@ -48,7 +48,20 @@ impl MiniMaxH3 {
         }
         let tok = MiniMaxH3Tokenizer::from_snapshot(&self.root)?;
         let (ids, mask) = tok.encode_prompt(prompt)?;
+        self.encode_text_ids(&ids, &mask, window, cancel, on_progress)
+    }
 
+    /// The text-only conditioner pass over an already-tokenized presentation (no vision block):
+    /// the plain prompt, or SW-6062's audio-label presentation. Releases the text encoder before
+    /// returning.
+    fn encode_text_ids(
+        &self,
+        ids: &mlx_rs::Array,
+        mask: &mlx_rs::Array,
+        window: Option<u32>,
+        cancel: &mlx_gen::gen_core::CancelFlag,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<mlx_rs::Array> {
         // Under a deferred load the map is skipped entirely: `from_dir_deferred` reads only
         // `embed_tokens`, and a retained shard map would keep every layer tensor reachable —
         // the retained-view hazard `block_stream`'s docs name.
@@ -59,7 +72,7 @@ impl MiniMaxH3 {
         let cfg = MiniMaxH3TeConfig::qwen3_vl_32b();
         let te = self.build_te(w.as_ref(), &cfg, window, cancel)?;
         let context =
-            mlx_gen::gen_core::with_prompt_encoding(on_progress, || te.forward(&ids, &mask))?;
+            mlx_gen::gen_core::with_prompt_encoding(on_progress, || te.forward(ids, mask))?;
         // Force it BEFORE the encoder is dropped: under lazy evaluation the context is a graph node
         // holding every weight it was computed from, so dropping first would free nothing and the
         // first denoise step would re-materialize 66.7 GB.
@@ -157,6 +170,11 @@ impl MiniMaxH3 {
     /// A waveform never reaches the tower — a standalone audio reference contributes its label and
     /// nothing else, which is why the tower's sources and the presentation entries are built in one
     /// pass rather than zipped afterwards.
+    ///
+    /// **Audio beside RefMods (SW-6062).** When every native reference is audio (valid only beside
+    /// RefMods, `Ref2VaReferences::with_refmods`), there is nothing for the tower: the presentation
+    /// is the `<Audio j>` labels then the prompt, all text rows, encoded by the text-only pass —
+    /// what upstream's `MiniMaxH3ReferenceToVideo` hands its tokenizer for a lone `ref_audio`.
     pub(super) fn encode_prompt_ref2va(
         &self,
         prompt: &str,
@@ -169,12 +187,31 @@ impl MiniMaxH3 {
             sample_video_condition_frames, ReferencePresentation, VIDEO_SAMPLE_FPS,
             VISION_TEMPORAL_PATCH,
         };
+        let audio_only = crate::reference::references_are_audio_only(references);
         #[cfg(test)]
         if self.fixture.is_some() {
+            if audio_only {
+                let context = crate::veda_fixture::context();
+                let tags = vec![crate::denoise::TEXT_TAG; context.shape()[1] as usize];
+                return Ok((context, tags));
+            }
             return Ok(crate::veda_fixture::grounded_context());
         }
 
         let tok = MiniMaxH3Tokenizer::from_snapshot(&self.root)?;
+        if audio_only {
+            let presentation = vec![ReferencePresentation::Audio; references.len()];
+            let (ids, mask, tags) = tok.encode_ref2va(prompt, &presentation)?;
+            let context = self.encode_text_ids(&ids, &mask, window, cancel, on_progress)?;
+            if context.shape()[1] != tags.len() as i32 {
+                return Err(Error::Msg(format!(
+                    "{MODEL_ID}: the audio-label context has {} rows but {} modality tags",
+                    context.shape()[1],
+                    tags.len()
+                )));
+            }
+            return Ok((context, tags));
+        }
         let mut w = self.map_te_shards(true)?;
 
         // The tower's sources, in **sequence order** — the order the pad runs appear in, which is

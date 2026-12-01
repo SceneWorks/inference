@@ -389,6 +389,36 @@ mod tests {
         assert!(e.contains("at most 160 RefMod blocks"), "{e}");
     }
 
+    /// SW-6062 (E7): the shared expanded-token ceiling is exactly the native reference envelope
+    /// the H3 planner prices — the video-reference cap x the longest output's latent frames x the
+    /// full canvas's patch tokens — and every engine and pricer reaches it through
+    /// `request_refmods`.
+    #[test]
+    fn the_expanded_token_ceiling_is_the_native_reference_video_envelope() {
+        use gen_core::refmod::{RefModEntryOptions, REFMOD_MAX_EXPANDED_TOKENS};
+        let longest = crate::h3_memory::MAX_FRAMES as usize;
+        let latent_frames = (longest - 5) / 17 * 5 + 2;
+        let canvas_tokens = crate::h3_memory::CANVAS_MAX_PIXELS as usize / (32 * 32);
+        assert_eq!(
+            REFMOD_MAX_EXPANDED_TOKENS,
+            crate::h3_reference::MAX_VIDEO_REFERENCES * latent_frames * canvas_tokens
+        );
+        // 7 copies of a 65 536-token RefMod are refused with the total and the limit.
+        let big = Conditioning::RefModLatent {
+            latent: latent(16, 128, 128),
+            strength: 1.0,
+            options: RefModEntryOptions {
+                copies: 7,
+                ..Default::default()
+            },
+        };
+        let e = request_refmods(&[big], None).unwrap_err().to_string();
+        assert!(
+            e.contains("458752 tokens") && e.contains("429408-token ceiling"),
+            "{e}"
+        );
+    }
+
     /// SW-6059: the shared resolver expands copies, applies retention and per-frame curves, and the
     /// step curve is read from the request (a flat one is none).
     #[test]

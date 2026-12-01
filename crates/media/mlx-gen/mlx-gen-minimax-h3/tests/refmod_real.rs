@@ -35,8 +35,9 @@
 use std::path::{Path, PathBuf};
 
 use mlx_gen::gen_core::refmod::{
-    RefModArtifact, RefModEntryOptions, RefModExtractRequest, RefModExtractor, RefModMask,
-    RefModMaskInput, RefModRecipe, RefModSource,
+    RefModArtifact, RefModEntryOptions, RefModExtractRequest, RefModExtractor, RefModLatentTensor,
+    RefModMask, RefModMaskInput, RefModRecipe, RefModSource, RefModSourceDtype,
+    REFMOD_MAX_EXPANDED_TOKENS, REFMOD_PROGRESS_MAX_STEPS,
 };
 use mlx_gen::gen_core::{
     CancelFlag, Conditioning, GenerationOutput, GenerationRequest, LoadSpec, Progress,
@@ -255,17 +256,34 @@ fn extract(
     extractor
         .validate(&req)
         .expect("the extractor accepts the request");
-    let mut steps = 0usize;
+    // Progress: `Step { current, total }` over work units (encoder clips plus refinement steps),
+    // one fixed total, `current` never decreasing and ending at `total`, every source ending on a
+    // step and the rest thinned to at most REFMOD_PROGRESS_MAX_STEPS events.
+    let mut steps: Vec<(u32, u32)> = Vec::new();
     let artifact = extractor
         .extract(&req, &mut |p| {
-            if matches!(p, Progress::Step { .. }) {
-                steps += 1;
+            if let Progress::Step { current, total } = p {
+                steps.push((current, total));
             }
         })
         .expect("real-weight extraction");
+    let total = steps
+        .first()
+        .map(|s| s.1)
+        .expect("extraction reports Step progress");
+    assert!(steps.iter().all(|s| s.1 == total), "one fixed Step total");
     assert!(
-        steps >= req.sources.len(),
-        "every source must report a Step"
+        steps.windows(2).all(|w| w[0].0 <= w[1].0),
+        "Step current never decreases"
+    );
+    assert_eq!(steps.last().unwrap().0, total, "Step current ends at total");
+    assert!(
+        total as usize >= req.sources.len(),
+        "at least one work unit per source"
+    );
+    assert!(
+        steps.len() <= REFMOD_PROGRESS_MAX_STEPS as usize + req.sources.len(),
+        "progress is thinned to at most {REFMOD_PROGRESS_MAX_STEPS} events plus one per source"
     );
     artifact
 }
@@ -518,20 +536,20 @@ fn real_weight_refmod_conditions_seeded_renders() {
         if tier.is_empty() { "bf16" } else { &tier }
     );
     let generator = mlx_gen_minimax_h3::load(&spec).expect("load MiniMax-H3");
+    let request = |conditioning: Vec<Conditioning>| GenerationRequest {
+        prompt: PROMPT.into(),
+        width: WIDTH,
+        height: HEIGHT,
+        frames: Some(FRAMES),
+        steps: Some(steps),
+        seed: Some(SEED),
+        conditioning,
+        ..Default::default()
+    };
     let render = |conditioning: Vec<Conditioning>| -> Vec<Image> {
-        let req = GenerationRequest {
-            prompt: PROMPT.into(),
-            width: WIDTH,
-            height: HEIGHT,
-            frames: Some(FRAMES),
-            steps: Some(steps),
-            seed: Some(SEED),
-            conditioning,
-            ..Default::default()
-        };
         frames_of(
             generator
-                .generate(&req, &mut |_p: Progress| {})
+                .generate(&request(conditioning), &mut |_p: Progress| {})
                 .expect("seeded render"),
         )
     };
@@ -551,6 +569,39 @@ fn real_weight_refmod_conditions_seeded_renders() {
     let base_zero = render(vec![with_refmod(0.0)]);
     let ref_only = render(vec![reference.clone()]);
     let ref_refmod = render(vec![reference, with_refmod(1.0)]);
+
+    // The expanded-token ceiling: one [24, 16, 128, 128] RefMod (65,536 tokens) at 7 copies is
+    // 458,752 tokens, above REFMOD_MAX_EXPANDED_TOKENS (429,408), and is refused with the
+    // engine's actionable TooManyTokens message rather than rendered.
+    let oversized = RefModLatentTensor::new(
+        [24, 16, 128, 128],
+        (0..24 * 16 * 128 * 128)
+            .map(|i| ((i % 97) as f32) / 97.0 - 0.5)
+            .collect(),
+        RefModSourceDtype::F16,
+    )
+    .expect("oversized latent");
+    let seven_copies = RefModEntryOptions {
+        copies: 7,
+        ..RefModEntryOptions::default()
+    };
+    let refusal = match generator.generate(
+        &request(vec![Conditioning::RefModLatent {
+            latent: oversized,
+            strength: 1.0,
+            options: seven_copies,
+        }]),
+        &mut |_p: Progress| {},
+    ) {
+        Ok(_) => panic!("a stack above the token ceiling must be refused"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        refusal.contains(&(7 * 65_536).to_string())
+            && refusal.contains(&REFMOD_MAX_EXPANDED_TOKENS.to_string())
+            && refusal.contains("copies"),
+        "the refusal must name the total, the ceiling and the remedy: {refusal}"
+    );
 
     let repeat_floor = mean_abs_delta(&base_refmod, &base_refmod_again);
     let gate = MIN_CONDITIONING_DELTA.max(3.0 * repeat_floor);
@@ -590,7 +641,7 @@ fn real_weight_refmod_conditions_seeded_renders() {
             "frames": FRAMES, "steps": steps, "seed": SEED, "prompt": PROMPT,
             "refmod_shape": refmod.latent.shape(), "refmod_tokens": refmod.token_count(),
             "repeat_floor": repeat_floor, "gate": gate, "base_delta": base_delta,
-            "zero_strength_delta": zero_delta, "reference_delta": reference_delta,
+            "zero_strength_delta": zero_delta, "token_ceiling_refusal": refusal, "reference_delta": reference_delta,
             "frames_sha256": {
                 "base": frames_sha256(&base), "base_refmod": frames_sha256(&base_refmod),
                 "base_refmod_repeat": frames_sha256(&base_refmod_again),

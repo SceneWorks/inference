@@ -2202,10 +2202,30 @@ mod tests {
             },
             strength: None,
         };
-        let e = plan(&request(vec![audio, refmod(1.0)]))
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("RefMods do not count"), "{e}");
+        // SW-6062: audio whose only visual partner is a RefMod is priced as upstream packs it — the
+        // audio rows, then the RefMod's stored tokens — while audio alone is still refused.
+        let audio_and_refmod = plan(&request(vec![audio.clone(), refmod(1.0)])).unwrap();
+        assert_eq!(audio_and_refmod.route, H3RouteKind::Ref2va);
+        assert_eq!(audio_and_refmod.condition_video_tokens, 8 * 32 * 32);
+        // The audio rows are priced at the generated duration's cap (one channel).
+        assert_eq!(
+            audio_and_refmod.condition_audio_rows,
+            reference_audio_max_samples_per_channel(124, f64::from(H3_FPS), 32_000).div_ceil(800)
+        );
+        assert_eq!(audio_and_refmod.reference_count, 2);
+        let e = plan(&request(vec![audio.clone()])).unwrap_err().to_string();
+        assert!(e.contains("paired with at least one image or video"), "{e}");
+        let both = request(vec![audio, refmod(1.0)]);
+        let rows = crate::h3_memory::request_rows((&both).into(), 8).unwrap();
+        assert_eq!(rows.task, NativeTaskSelection::Reference);
+        let only_refmod = request(vec![refmod(1.0)]);
+        let refmod_rows = crate::h3_memory::request_rows((&only_refmod).into(), 8).unwrap();
+        assert!(
+            rows.packed > refmod_rows.packed,
+            "the audio reference adds its rows: {} vs {}",
+            rows.packed,
+            refmod_rows.packed
+        );
         assert!(plan(&request(vec![refmod(1.5)])).is_err());
 
         // The packed-row and workspace pricers agree: the RefMod is one trailing latent-only span

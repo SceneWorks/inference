@@ -2291,6 +2291,76 @@ pub struct ExportedRefModExtractorEntry {
     pub latent_channels: usize,
     pub max_sources: usize,
     pub mac_only: bool,
+    /// What an extraction accepts (SW-6062), so the published inventory matches behaviour. Absent
+    /// in exports that predate it.
+    #[serde(default)]
+    pub inputs: ExportedRefModExtractorInputs,
+}
+
+/// The inputs every RefMod extractor accepts — one shared pipeline
+/// ([`crate::refmod::run_extraction`]) on both backends, so these are the same for each.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedRefModExtractorInputs {
+    /// Ordered source kinds (`image`, `video`); a GIF arrives as either (see `gif_frames`).
+    pub source_kinds: Vec<String>,
+    /// Still/animated-image extensions a folder listing selects (upstream's list, `.gif` included).
+    pub image_extensions: Vec<String>,
+    /// Video extensions a folder listing selects.
+    pub video_extensions: Vec<String>,
+    /// How an animated GIF is read: `first` (a still, upstream) or `all` (a video).
+    pub gif_frames: Vec<String>,
+    /// Subject-mask layouts: none, one broadcast mask, or one mask per source.
+    pub mask_layouts: Vec<String>,
+    /// Most decoded frames one video source may carry.
+    pub max_video_frames: usize,
+}
+
+impl ExportedRefModExtractorInputs {
+    /// The shared pipeline's accepted inputs.
+    pub fn shared() -> Self {
+        use crate::refmod::media::{
+            RefModGifFrames, RefModMaskLayout, RefModMediaKind, REFMOD_FOLDER_IMAGE_EXTENSIONS,
+            REFMOD_FOLDER_VIDEO_EXTENSIONS, REFMOD_MAX_VIDEO_FRAMES,
+        };
+        fn wire<T: Serialize>(v: T) -> String {
+            match serde_json::to_value(v) {
+                Ok(serde_json::Value::String(s)) => s,
+                Ok(serde_json::Value::Object(o)) => o
+                    .get("kind")
+                    .and_then(|k| k.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                _ => String::new(),
+            }
+        }
+        Self {
+            source_kinds: [RefModMediaKind::Image, RefModMediaKind::Video]
+                .into_iter()
+                .map(wire)
+                .collect(),
+            image_extensions: REFMOD_FOLDER_IMAGE_EXTENSIONS
+                .iter()
+                .map(|e| e.to_string())
+                .collect(),
+            video_extensions: REFMOD_FOLDER_VIDEO_EXTENSIONS
+                .iter()
+                .map(|e| e.to_string())
+                .collect(),
+            gif_frames: [RefModGifFrames::First, RefModGifFrames::All]
+                .into_iter()
+                .map(wire)
+                .collect(),
+            mask_layouts: [
+                RefModMaskLayout::None,
+                RefModMaskLayout::Broadcast,
+                RefModMaskLayout::PerSource { count: 0 },
+            ]
+            .into_iter()
+            .map(wire)
+            .collect(),
+            max_video_frames: REFMOD_MAX_VIDEO_FRAMES,
+        }
+    }
 }
 
 impl ExportedRefModExtractorEntry {
@@ -2303,6 +2373,7 @@ impl ExportedRefModExtractorEntry {
             latent_channels: d.latent_channels,
             max_sources: d.max_sources,
             mac_only: d.mac_only,
+            inputs: ExportedRefModExtractorInputs::shared(),
         }
     }
 }
@@ -3400,5 +3471,30 @@ mod tests {
         let decoded: ExportedTilingLawV2 = serde_json::from_str(legacy_json).unwrap();
         assert!(!decoded.causal);
         assert!(!decoded.encode_causal);
+    }
+}
+
+#[cfg(test)]
+mod refmod_extractor_inputs_tests {
+    use super::*;
+
+    /// SW-6062: the published RefMod extractor inventory lists what extraction accepts.
+    #[test]
+    fn the_refmod_extractor_entry_lists_its_accepted_inputs() {
+        let i = ExportedRefModExtractorInputs::shared();
+        assert_eq!(i.source_kinds, ["image", "video"]);
+        assert!(i.image_extensions.contains(&".gif".to_string()));
+        assert!(i.video_extensions.contains(&".mp4".to_string()));
+        assert_eq!(i.gif_frames, ["first", "all"]);
+        assert_eq!(i.mask_layouts, ["none", "broadcast", "perSource"]);
+        assert_eq!(i.max_video_frames, 4800);
+        // An export that predates the field still reads.
+        let old = serde_json::json!({
+            "id": "minimax_h3_refmod", "family": "minimax_h3", "backend": "mlx",
+            "modes": ["encode", "training"], "latent_channels": 24, "max_sources": 256,
+            "mac_only": true
+        });
+        let e: ExportedRefModExtractorEntry = serde_json::from_value(old).unwrap();
+        assert_eq!(e.inputs, ExportedRefModExtractorInputs::default());
     }
 }

@@ -636,6 +636,17 @@ pub struct AudioReference {
     pub audio: AudioTrack,
 }
 
+/// Whether a native reference list gives the conditioner nothing to see: it is non-empty and every
+/// reference is an audio reference (valid only beside RefMods, SW-6062). Both engines present such
+/// a list as its `<Audio j>` labels plus the prompt, through the text-only conditioner pass; this
+/// is the one place that decides it.
+pub fn references_are_audio_only(references: &[Ref2VaReference]) -> bool {
+    !references.is_empty()
+        && references
+            .iter()
+            .all(|r| matches!(r, Ref2VaReference::Audio(_)))
+}
+
 /// One `ref2va` reference. The list of these is **ordered**, and the order is semantic — see the
 /// module docs.
 #[derive(Debug, Clone)]
@@ -832,6 +843,13 @@ impl Ref2VaReferences {
     /// Rules checked in order match [`Ref2VaReferences::new`]: non-empty, per-modality caps,
     /// combined cap, no audio-only requests, and non-degenerate media extents/rates.
     pub fn validate_borrowed(references: &[Ref2VaReferenceRef<'_>]) -> Result<()> {
+        Self::validate_native(references, false)
+    }
+
+    /// The native rules; `refmod_partner` is whether RefMod blocks condition the visual stream
+    /// beside these references (then an audio-only native list is valid; see
+    /// [`Self::validate_borrowed_with_refmods`]).
+    fn validate_native(references: &[Ref2VaReferenceRef<'_>], refmod_partner: bool) -> Result<()> {
         if references.is_empty() {
             return Err(Error::Msg(
                 "minimax-h3 ref2va: needs at least one reference; a text-only request is t2va, \
@@ -862,7 +880,7 @@ impl Ref2VaReferences {
             )));
         }
 
-        if references.iter().all(|r| r.kind() == ReferenceKind::Audio) {
+        if !refmod_partner && references.iter().all(|r| r.kind() == ReferenceKind::Audio) {
             return Err(Error::Msg(
                 "minimax-h3 ref2va: an audio reference must be paired with at least one image or \
                  video reference and cannot be used on its own — a waveform never reaches the \
@@ -928,8 +946,9 @@ impl Ref2VaReferences {
     }
 
     /// [`Self::new`] plus RefMod blocks (SW-6056). The native list may be **empty** when at least one
-    /// RefMod is present — a RefMod-only request is still `ref2va`. Every native rule applies to the
-    /// native references unchanged; the RefMods are checked by [`Self::validate_refmods`].
+    /// RefMod is present — a RefMod-only request is still `ref2va` — and may be **audio only**
+    /// (SW-6062): the RefMods are its visual partner. Every other native rule applies to the native
+    /// references unchanged; the RefMods are checked by [`Self::validate_refmods`].
     pub fn with_refmods(
         references: Vec<Ref2VaReference>,
         refmods: Vec<RefModReference>,
@@ -971,6 +990,15 @@ impl Ref2VaReferences {
     }
 
     /// [`Self::validate_borrowed`] for a request that may also carry RefMods (their strengths).
+    ///
+    /// **Audio beside RefMods (SW-6062).** The audio-is-never-alone rule exists because an
+    /// audio-only request leaves the visual stream unconditioned. RefMod rows condition the visual
+    /// stream, so with at least one RefMod an audio-only native list is accepted — as upstream does:
+    /// ComfyUI's `MiniMaxH3ReferenceToVideo` takes a lone `ref_audio` (its presentation is the
+    /// `<Audio j>` label with no vision block, its block the audio rows) and
+    /// `MiniMaxH3RefModApply` appends the RefMod blocks after it. The engines present such a
+    /// request as the labels plus the prompt through the text-only conditioner pass (no vision
+    /// tower), and pack the audio rows then the RefMod rows.
     pub fn validate_borrowed_with_refmods(
         references: &[Ref2VaReferenceRef<'_>],
         refmod_strengths: &[f32],
@@ -979,18 +1007,12 @@ impl Ref2VaReferences {
         if references.is_empty() && !refmod_strengths.is_empty() {
             return Ok(());
         }
-        Self::validate_borrowed(references).map_err(|e| {
-            // The audio-is-never-alone rule still binds with RefMods present: a RefMod never reaches
-            // the conditioner, so it cannot carry the vision block an audio label is presented with.
-            if refmod_strengths.is_empty() {
-                e
-            } else {
-                Error::Msg(format!(
-                    "{e} (RefMods do not count here: they are latent-only and never reach the \
-                     conditioner — add an image or video reference, or remove the audio reference)"
-                ))
-            }
-        })
+        Self::validate_native(references, !refmod_strengths.is_empty())
+    }
+
+    /// Whether the native list gives the conditioner nothing to see ([`references_are_audio_only`]).
+    pub fn is_audio_only(&self) -> bool {
+        references_are_audio_only(&self.references)
     }
 
     fn check_image(index: usize, image: &Image) -> Result<()> {

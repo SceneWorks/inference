@@ -59,6 +59,31 @@ pub const REFMOD_MAX_COPIES: u32 = 10;
 pub const REFMOD_MAX_AXES: usize = 16;
 /// Upstream's scramble-seed widget ceiling (`2147483647`).
 pub const REFMOD_MAX_SCRAMBLE_SEED: u32 = 2_147_483_647;
+/// Latent frames of H3's longest legal output: [`crate::h3_memory::MAX_FRAMES`] (481) on the
+/// `17n + 5` lattice encodes to `5n + 2` = 142 latent frames.
+const H3_MAX_OUTPUT_LATENT_FRAMES: usize = (crate::h3_memory::MAX_FRAMES as usize - 5) / 17 * 5 + 2;
+/// DiT patch tokens per latent frame on H3's full canvas: the 768 x 1344 px canvas budget
+/// (`gen_core_h3::h3_memory::CANVAS_MAX_PIXELS`) at 32 px per token (16x VAE, 2x2 patch) = 1 008.
+const H3_FULL_CANVAS_TOKENS_PER_FRAME: usize = (768 / 32) * (1344 / 32);
+/// Native H3 video references a request may carry (`gen_core_h3::h3_reference::MAX_VIDEO_REFERENCES`).
+const H3_MAX_NATIVE_VIDEO_REFERENCES: usize = 3;
+
+/// **The expanded RefMod token ceiling** (SW-6062, E7): the most RefMod tokens one request may pack
+/// after copies, axes, scrambling and zero-strength removal — [`RefModResolution::total_tokens`].
+/// [`resolve_composition`] refuses more with [`RefModComposeError::TooManyTokens`]; SceneWorks'
+/// API, compose preview and UI read this constant rather than a copy.
+///
+/// Derived from the limits the H3 planner already prices, not a guess: the largest native
+/// reference conditioning H3 admits is 3 reference clips (its native video-reference cap), each
+/// as long as the longest output (142 latent frames) on the full canvas (1 008 tokens per frame) —
+/// 3 x 142 x 1 008 = **429 408** condition tokens. RefMods ride the same condition rows, so they may
+/// add at most that much again. **By design the ceiling is the three-video envelope alone**, not
+/// the full native reference envelope: a native set that adds images to the three videos (up to
+/// 12 references, 9 of them images) prices larger, and that larger figure is deliberately not the
+/// RefMod bound. Without it, 16 rows x 10 copies x the 65 536-token per-file bound
+/// would ask for 10.5 M rows, which no admission budget can serve and no error explains.
+pub const REFMOD_MAX_EXPANDED_TOKENS: usize =
+    H3_MAX_NATIVE_VIDEO_REFERENCES * H3_MAX_OUTPUT_LATENT_FRAMES * H3_FULL_CANVAS_TOKENS_PER_FRAME;
 /// Upstream's axis dead zone: `|value| < 1e-6` skips the row.
 pub const REFMOD_AXIS_DEAD_ZONE: f32 = 1e-6;
 /// Upstream's retention presets (`nodes:91-96`), in its order.
@@ -136,6 +161,12 @@ pub enum RefModComposeError {
          concepts into fewer RefMods"
     )]
     TooManyEntries { count: usize, max: usize },
+    #[error(
+        "refmod composition: the composed RefMods inject {total} tokens (copies included), above \
+         the {max}-token ceiling for one request — lower `copies`, remove a RefMod, or re-extract \
+         with a lower max-token budget"
+    )]
+    TooManyTokens { total: usize, max: usize },
 }
 
 impl From<RefModComposeError> for crate::Error {
@@ -508,7 +539,8 @@ pub fn prompt_hint<'a>(rows: impl IntoIterator<Item = (&'a str, &'a str)>) -> St
 }
 
 /// **The resolver**: an ordered stack plus the request-level composition → the effective ordered
-/// blocks and their expanded token total. Pure: geometry only, no latent values.
+/// blocks and their expanded token total. Pure: geometry only, no latent values. Refuses a total
+/// above [`REFMOD_MAX_EXPANDED_TOKENS`].
 pub fn resolve_composition(
     entries: &[RefModStackEntry<'_>],
     composition: &RefModComposition,
@@ -613,6 +645,12 @@ pub fn resolve_composition(
             strength: eff as f32,
             mix,
             tokens,
+        });
+    }
+    if total_tokens > REFMOD_MAX_EXPANDED_TOKENS {
+        return Err(RefModComposeError::TooManyTokens {
+            total: total_tokens,
+            max: REFMOD_MAX_EXPANDED_TOKENS,
         });
     }
     Ok(RefModResolution {

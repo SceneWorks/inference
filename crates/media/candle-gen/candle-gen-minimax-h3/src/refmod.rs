@@ -19,18 +19,30 @@
 //! it resident ([`ResidentEncoder`]) for every later one, so a batch of compatible jobs run through
 //! one extractor pays one load. Each extraction still synchronizes the device afterwards so its
 //! transient activations are freed; dropping the extractor (or
-//! [`MiniMaxH3RefModExtractor::release_vae`]) drops the VAE and releases its device memory.
+//! [`MiniMaxH3RefModExtractor::release_vae`]) drops the VAE and releases its device memory. A
+//! release requested while an extraction runs is pending and honoured as that extraction ends
+//! (SW-6062).
+//!
+//! **Admission (SW-6062).** While the VAE is resident the extractor reports its checkpoint weight
+//! facts ([`RefModExtractor::checkpoint_weight_facts_by_source`]): the `vae/` shards as the source
+//! and the encode half, at the load dtype, as resident ([`snapshot_weight_facts`]). Nothing is
+//! reported while the VAE is not resident.
+//!
+//! **Cancellation (SW-6062).** A source is encoded one 17-frame clip at a time; cancellation is
+//! checked before every clip and `Progress::Step` reports every finished clip
+//! ([`RefModClipProgress`]), so a 4 800-frame training video stops within one clip.
 
 use std::path::PathBuf;
 
 use candle_gen::candle_core::{DType, Device, Tensor};
 use candle_gen::codecs::LatentCodec;
 use candle_gen::gen_core::refmod::{
-    run_extraction, RefModArtifact, RefModEncoderGeometry, RefModExtractRequest, RefModExtractor,
-    RefModExtractorDescriptor, RefModLatentTensor, RefModMode, RefModPlannedSource,
-    RefModRawLatent, RefModSource, RefModSourceDtype, ResidentEncoder, REFMOD_LATENT_CHANNELS,
-    REFMOD_MAX_SOURCES,
+    component_shards, encoder_weight_facts, run_extraction, RefModArtifact, RefModClipProgress,
+    RefModEncoderGeometry, RefModExtractRequest, RefModExtractor, RefModExtractorDescriptor,
+    RefModLatentTensor, RefModMode, RefModPlannedSource, RefModRawLatent, RefModSource,
+    RefModSourceDtype, ResidentEncoder, REFMOD_LATENT_CHANNELS, REFMOD_MAX_SOURCES,
 };
+use candle_gen::gen_core::CheckpointWeightFacts;
 use candle_gen::gen_core::Error as GenCoreError;
 use candle_gen::gen_core::{LoadPhase, LoadSpec, Precision, Progress, WeightsSource};
 use candle_gen::{CandleError, Result};
@@ -56,9 +68,12 @@ pub fn refmod_extractor_descriptor() -> RefModExtractorDescriptor {
     }
 }
 
-/// Loads the VAE's encode half onto the given device; called on the first extraction and after a
-/// release. `Send`, so the extractor itself stays `Send`.
-type VaeLoader = Box<dyn Fn(&Device) -> Result<MiniMaxH3VideoVae> + Send>;
+pub use crate::vae::ENCODE_HALF_PREFIXES;
+
+/// Loads the VAE's encode half onto the given device, with its checkpoint weight facts; called on
+/// the first extraction and after a release. `Send`, so the extractor itself stays `Send`.
+type VaeLoader =
+    Box<dyn Fn(&Device) -> Result<(MiniMaxH3VideoVae, Vec<CheckpointWeightFacts>)> + Send>;
 
 /// The loaded extractor: the device, how to load the VAE's encode half onto it, and the VAE once
 /// loaded. The VAE stays resident across extractions and is released when the extractor drops
@@ -74,8 +89,9 @@ impl MiniMaxH3RefModExtractor {
     /// An extractor reading the encode half from snapshot `root`'s `vae/` onto `device` at
     /// `dtype` ([`MiniMaxH3VideoVae::load_encode_only`]). Weights-free until the first extraction.
     pub fn from_snapshot(root: PathBuf, device: Device, dtype: DType) -> Self {
-        Self::with_vae_loader(device, move |device| {
-            MiniMaxH3VideoVae::load_encode_only(&root, device, dtype)
+        Self::with_vae_and_facts_loader(device, move |device| {
+            let vae = MiniMaxH3VideoVae::load_encode_only(&root, device, dtype)?;
+            Ok((vae, snapshot_weight_facts(&root, dtype)))
         })
     }
 
@@ -83,11 +99,23 @@ impl MiniMaxH3RefModExtractor {
     /// in the committed fixture VAE; production builds extractors with [`Self::from_snapshot`].
     /// `load` receives `device` and must place the VAE on it: an extraction whose loaded VAE is on
     /// another device fails with a typed error and leaves nothing resident. It runs on the first
-    /// extraction and again only after a release.
+    /// extraction and again only after a release. It reports no weight facts.
     #[doc(hidden)]
     pub fn with_vae_loader(
         device: Device,
         load: impl Fn(&Device) -> Result<MiniMaxH3VideoVae> + Send + 'static,
+    ) -> Self {
+        Self::with_vae_and_facts_loader(device, move |device| Ok((load(device)?, Vec::new())))
+    }
+
+    /// [`Self::with_vae_loader`] whose `load` also returns the loaded VAE's checkpoint weight facts
+    /// (what [`Self::from_snapshot`] computes from the snapshot's `vae/` shards).
+    #[doc(hidden)]
+    pub fn with_vae_and_facts_loader(
+        device: Device,
+        load: impl Fn(&Device) -> Result<(MiniMaxH3VideoVae, Vec<CheckpointWeightFacts>)>
+            + Send
+            + 'static,
     ) -> Self {
         Self {
             descriptor: refmod_extractor_descriptor(),
@@ -107,10 +135,17 @@ impl MiniMaxH3RefModExtractor {
         self.vae.loads()
     }
 
+    /// Whether a [`Self::release_vae`] is waiting for the extraction in progress to end.
+    pub fn is_vae_release_pending(&self) -> bool {
+        self.vae.is_release_pending()
+    }
+
     /// Drop the resident VAE, if any, and release the device memory it held
     /// ([`crate::dit::release_device_memory`]); the next extraction loads it again. Returns whether
-    /// a VAE was released. Dropping the extractor does this. Called from an extraction's own
-    /// progress callback it releases nothing and returns `false` ([`ResidentEncoder::release`]).
+    /// a VAE was released now. Dropping the extractor does this. Called while an extraction runs
+    /// (from its own progress callback) it returns `false` and the release is **pending**: the
+    /// extraction drops the VAE and releases the device memory as it ends
+    /// ([`ResidentEncoder::release`], [`Self::is_vae_release_pending`]).
     pub fn release_vae(&self) -> bool {
         let Some(vae) = self.vae.release() else {
             return false;
@@ -133,6 +168,23 @@ impl Drop for MiniMaxH3RefModExtractor {
     fn drop(&mut self) {
         self.release_vae();
     }
+}
+
+/// The weight facts of the encode half [`MiniMaxH3VideoVae::load_encode_only`] loads from snapshot
+/// `root` at `dtype`: every [`ENCODE_HALF_PREFIXES`] tensor at `dtype`'s width. The facts are a
+/// report, not part of the load: if they cannot be computed (an unreadable shard header) this logs
+/// a warning and returns none, so admission falls back rather than the extraction failing.
+pub fn snapshot_weight_facts(root: &std::path::Path, dtype: DType) -> Vec<CheckpointWeightFacts> {
+    let facts = component_shards(&root.join("vae")).and_then(|shards| {
+        encoder_weight_facts(&shards, &ENCODE_HALF_PREFIXES, dtype.size_in_bytes())
+    });
+    facts.unwrap_or_else(|e| {
+        tracing::warn!(
+            "{REFMOD_EXTRACTOR_ID}: the resident VAE's weight facts are unavailable ({e}); \
+             admission falls back to its estimate"
+        );
+        Vec::new()
+    })
 }
 
 /// Load from the same `MiniMaxAI/MiniMax-H3` snapshot root the generator uses. Only `vae/` is
@@ -233,17 +285,20 @@ pub fn encode_sources(
 /// decided, pad it by repeating its last frame, encode it ([`MiniMaxH3VideoVae::encode_clip_posterior`]),
 /// normalize the posterior mean and read it back; then concatenate the clips and drop the VAE's
 /// encoded tail. This is the whole-clip [`LatentCodec::encode`] of the source, computed without ever
-/// holding more than one clip of pixels (host or device).
+/// holding more than one clip of pixels (host or device). `progress` checks cancellation before
+/// every clip and reports every finished clip.
 pub fn encode_planned_source(
     vae: &MiniMaxH3VideoVae,
     planned: &RefModPlannedSource,
     source: &RefModSource,
     device: &Device,
+    progress: &mut RefModClipProgress<'_>,
 ) -> Result<RefModRawLatent> {
     let geometry = encoder_geometry(vae);
     let n = planned.frame_indices.len();
     let mut clips = Vec::new();
     for span in geometry.clip_spans(n) {
+        progress.begin_clip()?;
         let mut frames =
             gen_core_h3::h3_refmod::prepare_planned_frames(source, planned, span.start..span.end)?;
         if let Some(last) = frames.last().cloned() {
@@ -254,6 +309,7 @@ pub fn encode_planned_source(
         let posterior = vae.encode_clip_posterior(&pixels)?;
         drop(pixels);
         clips.push(to_host(&vae.normalize(posterior.mean())?)?);
+        progress.clip_done();
     }
     Ok(RefModRawLatent::concat_frames(&clips)
         .and_then(|z| z.drop_tail_frames(geometry.tail_drop(n)))
@@ -286,12 +342,26 @@ pub fn extract_with_vae(
         req,
         encoder_geometry(vae),
         "candle",
-        &mut |planned, source| Ok(encode_planned_source(vae, planned, source, device)?),
+        &mut |planned, source, progress| {
+            Ok(encode_planned_source(
+                vae, planned, source, device, progress,
+            )?)
+        },
         on_progress,
     )?)
 }
 
 impl RefModExtractor for MiniMaxH3RefModExtractor {
+    /// The resident VAE's facts when it lives in one shard; `None` while nothing is resident.
+    fn checkpoint_weight_facts(&self) -> Option<CheckpointWeightFacts> {
+        self.vae.primary_weight_facts()
+    }
+
+    /// One entry per `vae/` shard holding encode-half tensors, while the VAE is resident.
+    fn checkpoint_weight_facts_by_source(&self) -> Vec<CheckpointWeightFacts> {
+        self.vae.weight_facts()
+    }
+
     fn descriptor(&self) -> &RefModExtractorDescriptor {
         &self.descriptor
     }
@@ -312,7 +382,7 @@ impl RefModExtractor for MiniMaxH3RefModExtractor {
             on_progress,
             |on_progress| {
                 on_progress(Progress::Loading(LoadPhase::Renderer));
-                let vae = (self.load_vae)(&self.device)?;
+                let (vae, facts) = (self.load_vae)(&self.device)?;
                 if !vae.device().same_device(&self.device) {
                     return Err(GenCoreError::Msg(format!(
                         "{REFMOD_EXTRACTOR_ID}: the VAE loader placed the VAE on {:?}, not the \
@@ -321,6 +391,7 @@ impl RefModExtractor for MiniMaxH3RefModExtractor {
                         self.device.location()
                     )));
                 }
+                self.vae.publish_facts(facts);
                 Ok(vae)
             },
             |vae, on_progress| Ok(extract_with_vae(vae, req, &self.device, on_progress)?),
@@ -332,6 +403,75 @@ impl RefModExtractor for MiniMaxH3RefModExtractor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Write a zero-valued F32 safetensors shard holding `tensors` (header-only test fixture).
+    fn write_shard(path: &std::path::Path, tensors: &[(String, Vec<usize>)]) {
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        for (key, shape) in tensors {
+            let bytes = shape.iter().product::<usize>() * 4;
+            header.insert(
+                key.clone(),
+                serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [offset, offset + bytes]}),
+            );
+            offset += bytes;
+        }
+        let header = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend(header);
+        file.extend(std::iter::repeat_n(0u8, offset));
+        std::fs::write(path, file).unwrap();
+    }
+
+    /// SW-6062: the reported facts cover exactly the tensors `load_encode_only` loads (its
+    /// `ENCODE_HALF_PREFIXES` filter, read here through the same `Weights` loader on a synthetic
+    /// shard) at the load dtype's width (`DType::size_in_bytes`); an unreadable shard yields no
+    /// facts instead of failing the extraction.
+    #[test]
+    fn snapshot_facts_cover_exactly_the_loaded_encode_half_at_the_load_width() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vae = tmp.path().join("vae");
+        std::fs::create_dir_all(&vae).unwrap();
+        let tensors: Vec<(String, Vec<usize>)> = vec![
+            ("encoder.conv_in.weight".into(), vec![4, 3]),
+            ("encoder.conv_in.bias".into(), vec![4]),
+            ("quant_conv.weight".into(), vec![6, 6]),
+            ("decoder.conv_out.weight".into(), vec![3, 4]),
+            ("post_quant_conv.weight".into(), vec![2, 2]),
+        ];
+        let shard = vae.join("diffusion_pytorch_model.safetensors");
+        write_shard(&shard, &tensors);
+        let loaded = candle_gen::Weights::from_files_filtered(
+            std::slice::from_ref(&shard),
+            &Device::Cpu,
+            DType::F32,
+            &ENCODE_HALF_PREFIXES,
+        )
+        .unwrap();
+        let mut loaded_keys: Vec<&String> = loaded.keys().collect();
+        loaded_keys.sort();
+        assert_eq!(
+            loaded_keys,
+            [
+                "encoder.conv_in.bias",
+                "encoder.conv_in.weight",
+                "quant_conv.weight"
+            ]
+        );
+        let elements = 4 * 3 + 4 + 6 * 6;
+        for (dtype, width) in [(DType::BF16, 2u64), (DType::F16, 2), (DType::F32, 4)] {
+            assert_eq!(dtype.size_in_bytes() as u64, width);
+            let facts = snapshot_weight_facts(tmp.path(), dtype);
+            assert_eq!(facts.len(), 1);
+            assert_eq!(facts[0].receipt().tensor_count, loaded_keys.len());
+            assert_eq!(facts[0].resident_bytes(), elements * width, "{dtype:?}");
+            assert_eq!(facts[0].source().tensor_count, tensors.len());
+        }
+
+        std::fs::write(vae.join("z_broken.safetensors"), b"not a safetensors file").unwrap();
+        assert!(snapshot_weight_facts(tmp.path(), DType::BF16).is_empty());
+        assert!(snapshot_weight_facts(&tmp.path().join("missing"), DType::BF16).is_empty());
+    }
 
     #[test]
     fn descriptor_advertises_every_mode_on_candle() {

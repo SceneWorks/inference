@@ -340,6 +340,14 @@ impl RefModPlan {
 }
 
 /// Plan an extraction (see the module docs). Pure: reads no file, loads no weight.
+///
+/// **Source order is the caller's order** (SW-6062): `inputs` are stacked along time exactly as
+/// listed, so an explicit ordered list (SceneWorks' sources) keeps the order the user chose.
+/// Upstream's extract node concatenates its image slots before its video slots, then a folder
+/// bundle (`nodes:1296-1318`), and its folder loader lists a directory's images before its videos,
+/// each group sorted by name (`nodes:1055`, `nodes:1068`). This port applies that ordering only to
+/// a folder listing ([`super::media::plan_folder`]), where it is upstream's behaviour for the same
+/// input; an explicit list is never reordered.
 pub fn plan_extraction(
     inputs: &[RefModPlanInput],
     mask: RefModMaskLayout,

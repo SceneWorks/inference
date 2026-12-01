@@ -802,3 +802,72 @@ fn metadata_is_as_lenient_as_upstream_where_upstream_is() {
     assert!(read_meta(json!({"kind": "image", "optimize_steps": 2.5})).is_err());
     assert!(read_meta(json!({"kind": "image", "latent_h": -2})).is_err());
 }
+
+/// SW-6062: a legacy file whose metadata has no `kind` key infers it from the latent — more than
+/// one frame is a video (upstream's "image" default would refuse it) — whether the metadata is in
+/// the header or a sidecar; an explicit `kind` still wins.
+#[test]
+fn a_legacy_file_without_kind_infers_it_from_the_latent_frames() {
+    let latent = |t: usize| {
+        (
+            "latent",
+            "F16",
+            vec![1, 24, t, 2, 2],
+            f16_bytes(&vec![0.25; 24 * t * 4]),
+        )
+    };
+    let legacy = json!({"name": "old", "latent_h": 2, "latent_w": 2}).to_string();
+    let video = file_with(Some(&legacy), &[latent(3)]);
+    let a = read(&video).unwrap();
+    assert_eq!(a.meta.kind, RefModKind::Video);
+    assert_eq!(a.meta.latent_t, 3);
+    let still = file_with(Some(&legacy), &[latent(1)]);
+    assert_eq!(read(&still).unwrap().meta.kind, RefModKind::Image);
+    let bare = file_with(None, &[latent(4)]);
+    let a = RefModArtifact::read_safetensors_bytes(&bare, Some(legacy.as_bytes()), "s").unwrap();
+    assert_eq!(a.meta.kind, RefModKind::Video, "a legacy sidecar too");
+    let explicit = json!({"kind": "image"}).to_string();
+    assert!(
+        read(&file_with(Some(&explicit), &[latent(3)])).is_err(),
+        "an explicit image kind with three frames still disagrees"
+    );
+}
+
+/// SW-6062: an oversized legacy sidecar is named with its size and the bound, and a malformed one
+/// says why it was unusable — never an empty reason.
+#[test]
+fn an_oversized_or_malformed_sidecar_is_reported_with_its_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.safetensors");
+    std::fs::write(
+        &path,
+        file_with(
+            None,
+            &[("latent", "F16", vec![1, 24, 1, 2, 2], f16_bytes(&[0.5; 96]))],
+        ),
+    )
+    .unwrap();
+    let sidecar = dir.path().join("old.json");
+    let big = REFMOD_MAX_HEADER_BYTES + 10;
+    std::fs::write(&sidecar, vec![b' '; big as usize]).unwrap();
+    let e = RefModArtifact::read_path(&path).unwrap_err();
+    assert!(
+        matches!(e, RefModError::SidecarTooLarge { bytes, max, .. } if bytes == big && max == REFMOD_MAX_HEADER_BYTES),
+        "{e:?}"
+    );
+    let message = e.to_string();
+    assert!(
+        message.contains(&format!(
+            "sidecar too large ({big} bytes > {REFMOD_MAX_HEADER_BYTES})"
+        )),
+        "{message}"
+    );
+    std::fs::write(&sidecar, b"[1, 2]").unwrap();
+    let e = RefModArtifact::read_path(&path).unwrap_err().to_string();
+    assert!(e.contains("not a JSON object"), "{e}");
+    std::fs::write(&sidecar, b"{broken").unwrap();
+    let e = RefModArtifact::read_path(&path).unwrap_err().to_string();
+    assert!(e.contains("sidecar JSON"), "{e}");
+    std::fs::write(&sidecar, meta_json("image", 1, 2, 2)).unwrap();
+    assert!(RefModArtifact::read_path(&path).is_ok());
+}
