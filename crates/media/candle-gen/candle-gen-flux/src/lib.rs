@@ -1205,20 +1205,22 @@ mod tests {
             );
             assert_eq!(json["parameter_schema"]["k"]["max"], expected_max_k);
         }
-        assert!(
-            all_features["flux1_dev_control"]["low_res_start"].applicable,
-            "candle flux1_dev_control qualified (SW-7010): {:?}",
-            all_features["flux1_dev_control"]["low_res_start"].reasons
-        );
-        for ref_route in [
+        for cond_route in [
+            "flux1_dev_control",
             "flux1_dev_ip_adapter",
             "flux1_schnell_ip_adapter",
             "flux1_dev_pulid",
         ] {
-            let app = &all_features[ref_route]["low_res_start"];
+            let app = &all_features[cond_route]["low_res_start"];
             assert!(
-                app.applicable,
-                "candle {ref_route} qualified (SW-7010): {:?}",
+                !app.applicable,
+                "candle {cond_route} must fail closed until runtime low_res_start is proven"
+            );
+            assert!(
+                app.reasons.iter().any(|r| {
+                    r.code == gen_core::FeatureInapplicabilityCode::ConditioningBoundaryProofMissing
+                }),
+                "candle {cond_route} must report ConditioningBoundaryProofMissing: {:?}",
                 app.reasons
             );
         }

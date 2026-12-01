@@ -62,6 +62,7 @@ fn attention_backed_route(route_id: &str, modality: Modality) -> FeatureRouteStr
         tiling_law: Some(KL2D_16CH_TILING_LAW),
         supports_bounded_attention: true,
         streamable_block_count: Some(32),
+        conditioning_modules: Vec::new(),
     }
 }
 

@@ -5557,7 +5557,7 @@ pub fn validate_low_res_start_conditioning(
 /// Validate a request attempting to use `"low_res_start"` on `descriptor` / `render_plan` (HOOK-5).
 ///
 /// Shares the exact same structural conditioning qualification rule as
-/// [`LowResStartSpec::resolve_for_descriptor`] and [`Capabilities::validate_request`] (`SW-7010` /
+/// [`LowResStartSpec::resolve_for_descriptor`] and [`crate::Capabilities::validate_request`] (`SW-7010` /
 /// `COMP-5` / `DEC-13`), refusing with a typed [`Error::Unsupported`] when:
 /// - the route is structurally inapplicable (missing render plan, unpack/repack, low-res denoiser
 ///   support, or unqualified pass-0 conditioning);

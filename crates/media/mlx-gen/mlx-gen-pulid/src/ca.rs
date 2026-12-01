@@ -162,7 +162,7 @@ impl PerceiverAttentionCA {
 
 /// Shared conditioning module specification for PuLID-FLUX (`COMP-5` / `SW-7008`).
 ///
-/// PuLID IDFormer embeddings are strictly [`ConditioningGeometryClass::GeometryFree`] and carry
+/// PuLID IDFormer embeddings are strictly [`mlx_gen::conditioning::ConditioningGeometryClass::GeometryFree`] and carry
 /// forward untouched across phase geometry transitions.
 pub fn pulid_module_spec() -> ConditioningModuleSpec {
     ConditioningModuleSpec::pulid("pulid_flux").with_proof_qualified()

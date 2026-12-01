@@ -1,13 +1,13 @@
 //! Shared MLX conditioning modules (`SW-7008` / `ENG-12` / `COMP-5` / `COMP-3` / `DEC-13`).
 //!
-//! Single MLX home for the six shared conditioning mechanisms wired through [`MlxBlockStack`] and
-//! [`RefBundle`]:
+//! Single MLX home for the six shared conditioning mechanisms wired through
+//! [`crate::block_stack::MlxBlockStack`] and [`RefBundle`]:
 //!
 //! - [`ControlNetResidualInjector`] — grid-aligned `post_block` scaled residual addition +
 //!   spatial boundary rebuild helper (`resize_grid_aligned_spatial_nchw`).
 //! - [`VaceHintInjector`] — grid-aligned VACE hint `post_block` injection + spatio-temporal
 //!   control grid rebuild helper (`rebuild_vace_control_grid`).
-//! - [`DecoupledExtraKvInjector`] & [`attend_decoupled`] — geometry-free IP-Adapter / PuLID /
+//! - [`DecoupledExtraKvInjector`] & [`attend_decoupled_bhsd`] — geometry-free IP-Adapter / PuLID /
 //!   InstantID decoupled cross-attention `extra_kv` injection routed through [`AttentionOp`].
 //! - [`ReferenceTokenConcatenator`] — sequence-axis reference-token concatenation, RoPE position
 //!   offset assembly, and target/reference unconcat slicing distinguishing
