@@ -187,8 +187,24 @@ pub enum ResampleFilter {
     CatmullRom,
 }
 
+/// Catmull-Rom (`B = 0, C = 0.5`) cubic spline matching `image 0.25.10`'s
+/// `imageops::sample::bc_cubic_spline(x, 0.0, 0.5)` bit-for-bit in `f32`.
+fn catmull_rom_kernel(x: f32) -> f32 {
+    let a = x.abs();
+    let k = if a < 1.0 {
+        9.0 * a.powi(3) - 15.0 * a.powi(2) + 6.0
+    } else if a < 2.0 {
+        -3.0 * a.powi(3) + 15.0 * a.powi(2) - 24.0 * a + 12.0
+    } else {
+        0.0
+    };
+    k / 6.0
+}
+
 /// Separable Catmull-Rom (`B = 0, C = 0.5`, support 2.0) resize of a uint8 RGB HWC image, matching
-/// `image::imageops::FilterType::CatmullRom`. Returns f32 HWC, integer-valued in `[0, 255]`.
+/// `image::imageops::resize(..., FilterType::CatmullRom)` (`image 0.25.10`) bit-for-bit: vertical
+/// pass into an unclamped floating-point (`f32`) intermediate, followed by the horizontal pass
+/// which clamps to `[0, 255]` and rounds once. Returns f32 HWC, integer-valued in `[0, 255]`.
 pub fn resize_catmull_rom_u8(
     src: &[u8],
     in_h: usize,
@@ -202,66 +218,79 @@ pub fn resize_catmull_rom_u8(
             "resize: zero dimension {in_w}x{in_h} -> {out_w}x{out_h}"
         )));
     }
-    if src.len() < in_h * in_w * C {
+    let expected = in_h * in_w * C;
+    if src.len() < expected {
         return Err(PreprocessError(format!(
-            "resize: pixel buffer too small ({} bytes for {in_w}x{in_h} RGB, need {})",
+            "resize: pixel buffer too small ({} bytes for {in_w}x{in_h} RGB, need {expected})",
             src.len(),
-            in_h * in_w * C
         )));
+    }
+    if out_h == in_h && out_w == in_w {
+        return Ok(src[..expected].iter().map(|&p| p as f32).collect());
     }
 
     let build_weights = |in_size: usize, out_size: usize| -> Vec<(usize, Vec<f32>)> {
         let ratio = in_size as f32 / out_size as f32;
-        let s = ratio.max(1.0);
-        let support = 2.0 * s;
+        let sratio = if ratio < 1.0 { 1.0 } else { ratio };
+        let src_support = 2.0 * sratio;
+        let max_left = in_size as i64 - 1;
+        let max_right = in_size as i64;
         let mut table = Vec::with_capacity(out_size);
         for out_i in 0..out_size {
-            let center = (out_i as f32 + 0.5) * ratio;
-            let left = ((center - support).floor() as isize).max(0) as usize;
-            let right = ((center + support).ceil() as isize).min(in_size as isize) as usize;
-            let mut weights = Vec::with_capacity(right.saturating_sub(left));
-            let mut total = 0.0f32;
-            for x in left..right {
-                let w = cubic(((x as f32 + 0.5 - center) / s) as f64) as f32;
+            let input = (out_i as f32 + 0.5) * ratio;
+            let left = ((input - src_support).floor() as i64).clamp(0, max_left) as usize;
+            let right =
+                ((input + src_support).ceil() as i64).clamp(left as i64 + 1, max_right) as usize;
+            let input = input - 0.5;
+            let mut weights = Vec::with_capacity(right - left);
+            let mut sum = 0.0f32;
+            for i in left..right {
+                let w = catmull_rom_kernel((i as f32 - input) / sratio);
                 weights.push(w);
-                total += w;
+                sum += w;
             }
-            if total != 0.0 {
-                for w in &mut weights {
-                    *w /= total;
-                }
+            for w in &mut weights {
+                *w /= sum;
             }
             table.push((left, weights));
         }
         table
     };
 
-    // Horizontal pass: (in_h, in_w) -> (in_h, out_w), rounded to integer u8 values like `image`.
-    let hweights = build_weights(in_w, out_w);
-    let mut horiz = vec![0f32; in_h * out_w * C];
-    for y in 0..in_h {
-        for (xx, (xmin, w)) in hweights.iter().enumerate() {
-            for ch in 0..C {
-                let mut acc = 0.0f32;
-                for (k, &wk) in w.iter().enumerate() {
-                    acc += src[(y * in_w + xmin + k) * C + ch] as f32 * wk;
+    // Vertical pass: (in_h, in_w) -> (out_h, in_w) into an unclamped, unrounded f32 intermediate
+    // (matching `image::imageops::sample::vertical_sample`).
+    let vweights = build_weights(in_h, out_h);
+    let mut vert = vec![0f32; out_h * in_w * C];
+    for (yy, (ymin, w)) in vweights.iter().enumerate() {
+        for x in 0..in_w {
+            let mut acc = [0.0f32; C];
+            for (k, &wk) in w.iter().enumerate() {
+                let base = ((ymin + k) * in_w + x) * C;
+                for ch in 0..C {
+                    acc[ch] += src[base + ch] as f32 * wk;
                 }
-                horiz[(y * out_w + xx) * C + ch] = acc.round().clamp(0.0, 255.0);
             }
+            let out_base = (yy * in_w + x) * C;
+            vert[out_base..out_base + C].copy_from_slice(&acc);
         }
     }
 
-    // Vertical pass: (in_h, out_w) -> (out_h, out_w).
-    let vweights = build_weights(in_h, out_h);
+    // Horizontal pass: (out_h, in_w) -> (out_h, out_w), clamping and rounding only once at the end
+    // (matching `image::imageops::sample::horizontal_sample`).
+    let hweights = build_weights(in_w, out_w);
     let mut out = vec![0f32; out_h * out_w * C];
-    for (yy, (ymin, w)) in vweights.iter().enumerate() {
-        for x in 0..out_w {
-            for ch in 0..C {
-                let mut acc = 0.0f32;
-                for (k, &wk) in w.iter().enumerate() {
-                    acc += horiz[((ymin + k) * out_w + x) * C + ch] * wk;
+    for (xx, (xmin, w)) in hweights.iter().enumerate() {
+        for y in 0..out_h {
+            let mut acc = [0.0f32; C];
+            for (k, &wk) in w.iter().enumerate() {
+                let base = (y * in_w + xmin + k) * C;
+                for ch in 0..C {
+                    acc[ch] += vert[base + ch] * wk;
                 }
-                out[(yy * out_w + x) * C + ch] = acc.round().clamp(0.0, 255.0);
+            }
+            let out_base = (y * out_w + xx) * C;
+            for ch in 0..C {
+                out[out_base + ch] = acc[ch].clamp(0.0, 255.0).round();
             }
         }
     }
@@ -752,6 +781,89 @@ mod tests {
         }
         assert!(resize_catmull_rom_u8(&[0u8; 12], 0, 2, 4, 4).is_err());
         assert!(resize_catmull_rom_u8(&[0u8; 3], 2, 2, 4, 4).is_err());
+    }
+
+    #[test]
+    fn catmull_rom_preserves_unrounded_unclamped_vertical_intermediate() {
+        // 4x4 high-contrast image whose vertical step triggers cubic overshoot (< 0 and > 255)
+        // in the intermediate buffer before the horizontal pass mixes columns.
+        // Rows 0..2 are [0, 255, 0, 255]; rows 2..4 are [255, 0, 255, 0] (sharp checkerboard).
+        let mut src = vec![0u8; 4 * 4 * 3];
+        for y in 0..4 {
+            for x in 0..4 {
+                let v = if (y < 2) ^ (x % 2 == 1) { 0u8 } else { 255u8 };
+                let i = (y * 4 + x) * 3;
+                src[i] = v;
+                src[i + 1] = v;
+                src[i + 2] = v;
+            }
+        }
+        // Resize 4x4 -> 8x8. At yy=1 (inputy = 0.75 - 0.5 = 0.25), vertical Catmull-Rom weights
+        // over rows [0, 1, 2] have a negative lobe at row 2, so column 0 overshoots below 0 and
+        // column 1 overshoots above 255. Keeping the intermediate unclamped/unrounded changes
+        // horizontal mixing compared to clamping+rounding after the vertical pass.
+        let out = resize_catmull_rom_u8(&src, 4, 4, 8, 8).unwrap();
+        assert_eq!(out.len(), 8 * 8 * 3);
+        // Verify exact outputs match an independent vertical-f32-then-horizontal-u8 reference
+        // AND differ from a clamped/rounded intermediate at overshoot pixels.
+        let ratio = 4.0f32 / 8.0f32;
+        let weights_for = |out_i: usize| -> (usize, Vec<f32>) {
+            let input = (out_i as f32 + 0.5) * ratio;
+            let left = ((input - 2.0).floor() as i64).clamp(0, 3) as usize;
+            let right = ((input + 2.0).ceil() as i64).clamp(left as i64 + 1, 4) as usize;
+            let input = input - 0.5;
+            let mut ws: Vec<f32> = (left..right)
+                .map(|i| catmull_rom_kernel(i as f32 - input))
+                .collect();
+            let sum: f32 = ws.iter().sum();
+            for w in &mut ws {
+                *w /= sum;
+            }
+            (left, ws)
+        };
+        let mut saw_intermediate_overshoot = false;
+        let mut saw_clamped_intermediate_diff = false;
+        let mut vert_raw = [0.0f32; 8 * 4];
+        let mut vert_clamped = [0.0f32; 8 * 4];
+        for yy in 0..8 {
+            let (ymin, ws) = weights_for(yy);
+            for x in 0..4 {
+                let mut acc = 0.0f32;
+                for (k, &wk) in ws.iter().enumerate() {
+                    acc += src[((ymin + k) * 4 + x) * 3] as f32 * wk;
+                }
+                if !(0.0..=255.0).contains(&acc) {
+                    saw_intermediate_overshoot = true;
+                }
+                vert_raw[yy * 4 + x] = acc;
+                vert_clamped[yy * 4 + x] = acc.clamp(0.0, 255.0).round();
+            }
+        }
+        assert!(
+            saw_intermediate_overshoot,
+            "fixture must exercise cubic overshoot in vertical intermediate"
+        );
+        for xx in 0..8 {
+            let (xmin, ws) = weights_for(xx);
+            for yy in 0..8 {
+                let mut acc_raw = 0.0f32;
+                let mut acc_clamped = 0.0f32;
+                for (k, &wk) in ws.iter().enumerate() {
+                    acc_raw += vert_raw[yy * 4 + xmin + k] * wk;
+                    acc_clamped += vert_clamped[yy * 4 + xmin + k] * wk;
+                }
+                let expected = acc_raw.clamp(0.0, 255.0).round();
+                let wrong = acc_clamped.clamp(0.0, 255.0).round();
+                if expected != wrong {
+                    saw_clamped_intermediate_diff = true;
+                }
+                assert_eq!(out[(yy * 8 + xx) * 3], expected);
+            }
+        }
+        assert!(
+            saw_clamped_intermediate_diff,
+            "fixture must distinguish unclamped f32 intermediate from rounded/clamped intermediate"
+        );
     }
 
     #[test]

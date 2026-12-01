@@ -477,7 +477,7 @@ impl ClipVisionTower {
     pub fn dtype(&self) -> DType {
         match &self.patch_embed {
             PatchEmbed::HfConv2d { weight, .. } => weight.dtype(),
-            PatchEmbed::OpenClipLinear { linear, .. } => linear.weight().dtype(),
+            PatchEmbed::OpenClipLinear { linear, .. } => linear.weight_dtype(),
         }
     }
 

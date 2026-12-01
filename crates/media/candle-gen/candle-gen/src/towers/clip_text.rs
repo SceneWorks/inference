@@ -189,7 +189,7 @@ fn layer_norm_to_device(norm: &mut LayerNorm, device: &Device) -> Result<()> {
     Ok(())
 }
 
-fn weights_f32_tensor(w: &Weights, key: &str) -> Result<Tensor> {
+fn weights_f32_tensor(w: &impl candle_layers::CandleWeightSource, key: &str) -> Result<Tensor> {
     let tensor = w
         .require(key)
         .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
@@ -202,13 +202,16 @@ fn weights_f32_tensor(w: &Weights, key: &str) -> Result<Tensor> {
         .to_device(tensor.device())
 }
 
-fn weights_linear_transposed(w: &Weights, name: &str) -> Result<AdaptLinear> {
+fn weights_linear_transposed(
+    w: &impl candle_layers::CandleWeightSource,
+    name: &str,
+) -> Result<AdaptLinear> {
     let has_bias = w.contains(&format!("{name}.bias"));
     if let Some(layer) = w
         .native_linear(name, has_bias)
         .map_err(|e| candle_core::Error::Msg(e.to_string()))?
     {
-        let (out_dim, in_dim) = layer.weight().dims2()?;
+        let (out_dim, in_dim) = layer.weight_dims()?;
         return Ok(AdaptLinear::from_qlinear(
             QLinear::from_dense(DenseLinear::Linear(layer)),
             in_dim,
@@ -924,5 +927,104 @@ mod tests {
         assert_eq!(v[2], -1e9);
         assert_eq!(v[8], -1e9);
         assert_eq!(v[6], 0.0);
+    }
+
+    #[test]
+    fn weights_linear_transposed_inspects_native_dims_without_decoding() {
+        struct RefusingDenseNative {
+            dims: (usize, usize),
+            device: Device,
+        }
+
+        impl nn::linear::NativeLinearWeight for RefusingDenseNative {
+            fn forward(&self, _x: &Tensor, _bias: Option<&Tensor>) -> Result<Tensor> {
+                unreachable!("constructor-only test never runs forward")
+            }
+
+            fn dense_weight(&self) -> Result<Tensor> {
+                panic!("CLIP native projection must not materialize dense_weight during load");
+            }
+
+            fn format_id(&self) -> &'static str {
+                "fp8-e4m3-scalar-v1"
+            }
+
+            fn resident_bytes(&self) -> u64 {
+                (self.dims.0 * self.dims.1) as u64
+            }
+
+            fn dims(&self) -> (usize, usize) {
+                self.dims
+            }
+
+            fn device(&self) -> &Device {
+                &self.device
+            }
+        }
+
+        struct NativeClipWeightSource {
+            bias: Tensor,
+            resources: crate::weights::ProjectionResources,
+        }
+
+        impl candle_layers::CandleWeightSource for NativeClipWeightSource {
+            fn contains(&self, key: &str) -> bool {
+                key == "proj.bias"
+            }
+
+            fn require(&self, key: &str) -> candle_layers::Result<Tensor> {
+                panic!("unexpected dense require for `{key}` on native CLIP projection");
+            }
+
+            fn native_linear(
+                &self,
+                base: &str,
+                bias: bool,
+            ) -> candle_layers::Result<Option<nn::Linear>> {
+                assert_eq!(base, "proj");
+                assert!(bias);
+                Ok(Some(nn::Linear::from_native(
+                    std::sync::Arc::new(RefusingDenseNative {
+                        dims: (16, 8),
+                        device: Device::Cpu,
+                    }),
+                    Some(self.bias.clone()),
+                )))
+            }
+
+            fn projection_resources(&self) -> &crate::weights::ProjectionResources {
+                &self.resources
+            }
+
+            fn host_packed_target(&self) -> Option<&Device> {
+                None
+            }
+
+            fn int8_context(
+                &self,
+                _device: &Device,
+            ) -> candle_layers::Result<candle_quant_kernels::Int8Context> {
+                unreachable!("not used by native CLIP linear test")
+            }
+
+            fn convrot_rotation(
+                &self,
+                _group: usize,
+                _device: &Device,
+            ) -> candle_layers::Result<Tensor> {
+                unreachable!("not used by native CLIP linear test")
+            }
+        }
+
+        let source = NativeClipWeightSource {
+            bias: Tensor::zeros(16, DType::F32, &Device::Cpu).unwrap(),
+            resources: crate::weights::ProjectionResources::default(),
+        };
+        let adapted = weights_linear_transposed(&source, "proj").unwrap();
+        assert_eq!(adapted.base_shape(), (16, 8));
+        assert_eq!(
+            adapted.base_qlinear().and_then(|q| q.native_format_id()),
+            Some("fp8-e4m3-scalar-v1")
+        );
     }
 }

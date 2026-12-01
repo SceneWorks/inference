@@ -10,8 +10,10 @@
 //! **f32** (the fork rounds only the final embeds to bf16); the LM prefix is `model.`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use candle_gen::candle_core::{DType, Error as CandleCoreError, Result, Tensor};
+use candle_gen::candle_nn::linear::NativeLinearWeight;
 use candle_gen::candle_nn::VarBuilder;
 use candle_llm::config::{Architecture, ModelConfig};
 use candle_llm::primitives::attention::AttnMask;
@@ -82,74 +84,120 @@ impl QwenTextEncoder {
         let (nh, nkv, hd) = (cfg.n_heads, cfg.n_kv_heads, cfg.head_dim);
         let inter = cfg.intermediate_size;
         let mut map = HashMap::with_capacity(cfg.n_layers * 12 + 2);
-        let mut insert_f32 = |key: String, t: Tensor| -> Result<()> {
-            map.insert(key, t.to_dtype(DType::F32)?);
+        let mut native: HashMap<String, Arc<dyn NativeLinearWeight>> = HashMap::new();
+        let insert_f32 =
+            |map: &mut HashMap<String, Tensor>, key: String, t: Tensor| -> Result<()> {
+                map.insert(key, t.to_dtype(DType::F32)?);
+                Ok(())
+            };
+        let collect_proj = |map: &mut HashMap<String, Tensor>,
+                            native: &mut HashMap<String, Arc<dyn NativeLinearWeight>>,
+                            vb_proj: &VarBuilder<'_>,
+                            key: String,
+                            shape: (usize, usize)|
+         -> Result<()> {
+            if let Some(op) = vb_proj.native_linear_weight_with_shape("weight", Some(shape))? {
+                native.insert(key, op);
+                return Ok(());
+            }
+            map.insert(key, vb_proj.get(shape, "weight")?.to_dtype(DType::F32)?);
             Ok(())
         };
 
         insert_f32(
+            &mut map,
             "model.embed_tokens.weight".into(),
             model.get((cfg.vocab_size, h), "embed_tokens.weight")?,
         )?;
-        insert_f32("model.norm.weight".into(), model.get((h,), "norm.weight")?)?;
+        insert_f32(
+            &mut map,
+            "model.norm.weight".into(),
+            model.get((h,), "norm.weight")?,
+        )?;
 
         let vb_layers = model.pp("layers");
         for i in 0..cfg.n_layers {
             let lb = vb_layers.pp(i);
             let p = format!("model.layers.{i}");
             insert_f32(
+                &mut map,
                 format!("{p}.input_layernorm.weight"),
                 lb.get((h,), "input_layernorm.weight")?,
             )?;
             insert_f32(
+                &mut map,
                 format!("{p}.post_attention_layernorm.weight"),
                 lb.get((h,), "post_attention_layernorm.weight")?,
             )?;
             let attn = lb.pp("self_attn");
-            insert_f32(
+            collect_proj(
+                &mut map,
+                &mut native,
+                &attn.pp("q_proj"),
                 format!("{p}.self_attn.q_proj.weight"),
-                attn.get((nh * hd, h), "q_proj.weight")?,
+                (nh * hd, h),
             )?;
             insert_f32(
+                &mut map,
                 format!("{p}.self_attn.q_proj.bias"),
                 attn.get((nh * hd,), "q_proj.bias")?,
             )?;
-            insert_f32(
+            collect_proj(
+                &mut map,
+                &mut native,
+                &attn.pp("k_proj"),
                 format!("{p}.self_attn.k_proj.weight"),
-                attn.get((nkv * hd, h), "k_proj.weight")?,
+                (nkv * hd, h),
             )?;
             insert_f32(
+                &mut map,
                 format!("{p}.self_attn.k_proj.bias"),
                 attn.get((nkv * hd,), "k_proj.bias")?,
             )?;
-            insert_f32(
+            collect_proj(
+                &mut map,
+                &mut native,
+                &attn.pp("v_proj"),
                 format!("{p}.self_attn.v_proj.weight"),
-                attn.get((nkv * hd, h), "v_proj.weight")?,
+                (nkv * hd, h),
             )?;
             insert_f32(
+                &mut map,
                 format!("{p}.self_attn.v_proj.bias"),
                 attn.get((nkv * hd,), "v_proj.bias")?,
             )?;
-            insert_f32(
+            collect_proj(
+                &mut map,
+                &mut native,
+                &attn.pp("o_proj"),
                 format!("{p}.self_attn.o_proj.weight"),
-                attn.get((h, nh * hd), "o_proj.weight")?,
+                (h, nh * hd),
             )?;
             let mlp = lb.pp("mlp");
-            insert_f32(
+            collect_proj(
+                &mut map,
+                &mut native,
+                &mlp.pp("gate_proj"),
                 format!("{p}.mlp.gate_proj.weight"),
-                mlp.get((inter, h), "gate_proj.weight")?,
+                (inter, h),
             )?;
-            insert_f32(
+            collect_proj(
+                &mut map,
+                &mut native,
+                &mlp.pp("up_proj"),
                 format!("{p}.mlp.up_proj.weight"),
-                mlp.get((inter, h), "up_proj.weight")?,
+                (inter, h),
             )?;
-            insert_f32(
+            collect_proj(
+                &mut map,
+                &mut native,
+                &mlp.pp("down_proj"),
                 format!("{p}.mlp.down_proj.weight"),
-                mlp.get((h, inter), "down_proj.weight")?,
+                (h, inter),
             )?;
         }
 
-        let llm_w = LlmWeights::from_map(map, device.clone());
+        let llm_w = LlmWeights::from_map_with_native(map, native, device.clone());
         let options = EncoderLoadOptions::encoder_only().with_weight_prefix("model");
         let lm = CausalLm::from_weights_on_device_with_options(
             &llm_w,
@@ -219,5 +267,173 @@ impl QwenTextEncoder {
     pub fn prompt_embeds(&self, input_ids: &Tensor) -> Result<Tensor> {
         let embeds = self.embed(input_ids)?;
         self.encode_from_embeds_drop(&embeds, self.drop_idx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_projections_construct_without_dense_coefficient_reads() -> Result<()> {
+        use candle_gen::candle_core::{Device, Shape};
+        use candle_gen::candle_nn::var_builder::SimpleBackend;
+        use candle_gen::candle_nn::Init;
+
+        struct RefusingDenseNative {
+            dims: (usize, usize),
+            device: Device,
+        }
+
+        impl NativeLinearWeight for RefusingDenseNative {
+            fn forward(&self, _x: &Tensor, _bias: Option<&Tensor>) -> Result<Tensor> {
+                unreachable!("constructor-only test never executes forward")
+            }
+            fn dense_weight(&self) -> Result<Tensor> {
+                panic!("native Qwen-Image projection must not materialize dense_weight");
+            }
+            fn compute_dtype(&self) -> DType {
+                DType::F32
+            }
+            fn format_id(&self) -> &'static str {
+                "fp8-e4m3-scalar-v1"
+            }
+            fn resident_bytes(&self) -> u64 {
+                (self.dims.0 * self.dims.1) as u64
+            }
+            fn dims(&self) -> (usize, usize) {
+                self.dims
+            }
+            fn device(&self) -> &Device {
+                &self.device
+            }
+        }
+
+        struct NativeOnlyBackend {
+            dense: HashMap<String, Tensor>,
+            native: HashMap<String, Arc<RefusingDenseNative>>,
+        }
+
+        impl SimpleBackend for NativeOnlyBackend {
+            fn get(
+                &self,
+                _s: Shape,
+                name: &str,
+                _h: Init,
+                dtype: DType,
+                dev: &Device,
+            ) -> Result<Tensor> {
+                self.get_unchecked(name, dtype, dev)
+            }
+            fn get_unchecked(&self, name: &str, dtype: DType, dev: &Device) -> Result<Tensor> {
+                assert!(
+                    !self.native.contains_key(name),
+                    "native Qwen-Image projection `{name}` bypassed native_linear_weight_with_shape"
+                );
+                let t = self
+                    .dense
+                    .get(name)
+                    .ok_or_else(|| CandleCoreError::Msg(format!("missing {name}")))?;
+                t.to_dtype(dtype)?.to_device(dev)
+            }
+            fn native_linear_weight(
+                &self,
+                name: &str,
+                shape: Option<(usize, usize)>,
+                _dtype: DType,
+                _dev: &Device,
+            ) -> Result<Option<Arc<dyn NativeLinearWeight>>> {
+                Ok(self.native.get(name).map(|op| {
+                    if let Some(expected) = shape {
+                        assert_eq!(op.dims, expected);
+                    }
+                    Arc::clone(op) as Arc<dyn NativeLinearWeight>
+                }))
+            }
+            fn contains_tensor(&self, name: &str) -> bool {
+                self.dense.contains_key(name) || self.native.contains_key(name)
+            }
+        }
+
+        let cfg = TextEncoderConfig {
+            vocab_size: 16,
+            hidden_size: 8,
+            intermediate_size: 16,
+            n_layers: 1,
+            n_heads: 2,
+            n_kv_heads: 1,
+            head_dim: 4,
+            rms_norm_eps: 1e-6,
+            rope_theta: 1_000_000.0,
+            prompt_drop_idx: 1,
+            max_length: 64,
+            pad_token_id: 0,
+        };
+        let dev = Device::Cpu;
+        let (h, nh, nkv, hd, inter) = (
+            cfg.hidden_size,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            cfg.intermediate_size,
+        );
+        let mut dense = HashMap::new();
+        let mut native = HashMap::new();
+        dense.insert(
+            "model.embed_tokens.weight".to_string(),
+            Tensor::zeros((cfg.vocab_size, h), DType::F32, &dev)?,
+        );
+        dense.insert(
+            "model.norm.weight".to_string(),
+            Tensor::ones(h, DType::F32, &dev)?,
+        );
+        dense.insert(
+            "model.layers.0.input_layernorm.weight".to_string(),
+            Tensor::ones(h, DType::F32, &dev)?,
+        );
+        dense.insert(
+            "model.layers.0.post_attention_layernorm.weight".to_string(),
+            Tensor::ones(h, DType::F32, &dev)?,
+        );
+        dense.insert(
+            "model.layers.0.self_attn.q_proj.bias".to_string(),
+            Tensor::zeros(nh * hd, DType::F32, &dev)?,
+        );
+        dense.insert(
+            "model.layers.0.self_attn.k_proj.bias".to_string(),
+            Tensor::zeros(nkv * hd, DType::F32, &dev)?,
+        );
+        dense.insert(
+            "model.layers.0.self_attn.v_proj.bias".to_string(),
+            Tensor::zeros(nkv * hd, DType::F32, &dev)?,
+        );
+        for (proj, dims) in [
+            ("self_attn.q_proj", (nh * hd, h)),
+            ("self_attn.k_proj", (nkv * hd, h)),
+            ("self_attn.v_proj", (nkv * hd, h)),
+            ("self_attn.o_proj", (h, nh * hd)),
+            ("mlp.gate_proj", (inter, h)),
+            ("mlp.up_proj", (inter, h)),
+            ("mlp.down_proj", (h, inter)),
+        ] {
+            native.insert(
+                format!("model.layers.0.{proj}.weight"),
+                Arc::new(RefusingDenseNative {
+                    dims,
+                    device: dev.clone(),
+                }),
+            );
+        }
+
+        let vb = VarBuilder::from_backend(
+            Box::new(NativeOnlyBackend { dense, native }),
+            DType::F32,
+            dev,
+        );
+        let enc = QwenTextEncoder::new(&cfg, vb)?;
+        let census = enc.lm.weight_census().projections;
+        assert_eq!(census.fp8_e4m3.count, 7);
+        assert_eq!(census.dense.count, 0);
+        Ok(())
     }
 }

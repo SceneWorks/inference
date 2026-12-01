@@ -13,9 +13,13 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
+use candle_gen::candle_core::quantized::QTensor;
 use candle_gen::candle_core::{DType, Device, Error as CandleCoreError, IndexOp, Result, Tensor};
+use candle_gen::candle_nn::linear::NativeLinearWeight;
 use candle_gen::grounding::{image_blocks, mrope_positions, replace_seq};
+use candle_gen::quant::PackedConfig;
 use candle_llm::core_llm::ComputePrecision;
 use candle_llm::primitives::attention::AttnMask;
 use candle_llm::primitives::projection::QuantSpec;
@@ -214,8 +218,66 @@ fn read_mrope_section(a: &[serde_json::Value]) -> Option<[usize; 3]> {
     Some(out)
 }
 
-fn collect_krea_weight(w: &Weights, base: &str, out: &mut HashMap<String, Tensor>) -> Result<()> {
+trait KreaTeWeightSource {
+    fn native_projection_weight(&self, base: &str) -> Result<Option<Arc<dyn NativeLinearWeight>>>;
+    fn load_stored_ggml(&self, base: &str, device: &Device) -> Result<Option<QTensor>>;
+    fn contains(&self, name: &str) -> bool;
+    fn get(&self, name: &str) -> Result<Tensor>;
+    fn get_cpu(&self, name: &str) -> Result<Tensor>;
+    fn get_f32(&self, name: &str) -> Result<Tensor>;
+    fn shape(&self, name: &str) -> Option<Vec<usize>>;
+    fn packed(&self) -> Option<PackedConfig>;
+    fn device(&self) -> &Device;
+    fn dtype(&self) -> DType;
+}
+
+impl KreaTeWeightSource for Weights {
+    fn native_projection_weight(&self, base: &str) -> Result<Option<Arc<dyn NativeLinearWeight>>> {
+        Weights::native_projection_weight(self, base)
+    }
+    fn load_stored_ggml(&self, base: &str, device: &Device) -> Result<Option<QTensor>> {
+        Weights::load_stored_ggml(self, base, device)
+    }
+    fn contains(&self, name: &str) -> bool {
+        Weights::contains(self, name)
+    }
+    fn get(&self, name: &str) -> Result<Tensor> {
+        Weights::get(self, name)
+    }
+    fn get_cpu(&self, name: &str) -> Result<Tensor> {
+        Weights::get_cpu(self, name)
+    }
+    fn get_f32(&self, name: &str) -> Result<Tensor> {
+        Weights::get_f32(self, name)
+    }
+    fn shape(&self, name: &str) -> Option<Vec<usize>> {
+        Weights::shape(self, name)
+    }
+    fn packed(&self) -> Option<PackedConfig> {
+        Weights::packed(self)
+    }
+    fn device(&self) -> &Device {
+        Weights::device(self)
+    }
+    fn dtype(&self) -> DType {
+        Weights::dtype(self)
+    }
+}
+
+fn collect_krea_weight(
+    w: &impl KreaTeWeightSource,
+    base: &str,
+    allow_native: bool,
+    out: &mut HashMap<String, Tensor>,
+    native: &mut HashMap<String, Arc<dyn NativeLinearWeight>>,
+) -> Result<()> {
     let w_key = format!("{base}.weight");
+    if allow_native {
+        if let Some(op) = w.native_projection_weight(base)? {
+            native.insert(w_key, op);
+            return Ok(());
+        }
+    }
     if let Some(qt) = w.load_stored_ggml(base, &Device::Cpu)? {
         let block = candle_llm::candle_layers::llm_projection::to_ggml_block_tensor(&qt)
             .map_err(|e| CandleCoreError::Msg(format!("krea te: {e}")))?;
@@ -253,6 +315,14 @@ impl KreaTextEncoder {
     /// `{prefix}.norm.weight` is intentionally not loaded. `_max_seq` is accepted for call-site
     /// compatibility (CausalLm computes RoPE tables dynamically per sequence length).
     pub fn load(w: &Weights, prefix: &str, cfg: &KreaTeConfig, _max_seq: usize) -> Result<Self> {
+        Self::load_from_source(w, prefix, cfg)
+    }
+
+    fn load_from_source(
+        w: &impl KreaTeWeightSource,
+        prefix: &str,
+        cfg: &KreaTeConfig,
+    ) -> Result<Self> {
         let out_layers: Vec<usize> = cfg
             .select_hidden
             .iter()
@@ -284,8 +354,9 @@ impl KreaTextEncoder {
             .with_prefer_dequant_forward(true);
 
         let mut tensors = HashMap::new();
+        let mut native = HashMap::new();
         let embed_base = format!("{prefix}.embed_tokens");
-        collect_krea_weight(w, &embed_base, &mut tensors)?;
+        collect_krea_weight(w, &embed_base, false, &mut tensors, &mut native)?;
         let embed_shape = w
             .shape(&format!("{embed_base}.weight"))
             .ok_or_else(|| CandleCoreError::Msg(format!("krea te: missing {embed_base}.weight")))?;
@@ -341,12 +412,15 @@ impl KreaTextEncoder {
                 "mlp.down_proj",
             ] {
                 let full = format!("{lp}.{proj}");
+                collect_krea_weight(w, &full, true, &mut tensors, &mut native)?;
                 if i == 0 && proj == "mlp.gate_proj" {
-                    if let Some(sh) = w.shape(&format!("{full}.weight")) {
+                    let w_key = format!("{full}.weight");
+                    if let Some(op) = native.get(&w_key) {
+                        intermediate_size = op.dims().0;
+                    } else if let Some(sh) = w.shape(&w_key) {
                         intermediate_size = sh[0];
                     }
                 }
-                collect_krea_weight(w, &full, &mut tensors)?;
             }
         }
         let quantization = w.packed().and_then(|p| {
@@ -381,7 +455,7 @@ impl KreaTextEncoder {
             ]),
             gemma4: None,
         };
-        let llm_weights = LlmWeights::from_map(tensors, w.device().clone());
+        let llm_weights = LlmWeights::from_map_with_native(tensors, native, w.device().clone());
         let lm = CausalLm::from_weights_on_device_with_options(
             &llm_weights,
             prefix,
@@ -418,9 +492,11 @@ impl KreaTextEncoder {
                 )))
             }
         };
-        let spec = QuantSpec::from_bits(bits).ok_or_else(|| {
-            CandleCoreError::Msg(format!("krea te: unsupported quantization bits {bits}"))
-        })?;
+        let spec = QuantSpec::from_bits(bits)
+            .ok_or_else(|| {
+                CandleCoreError::Msg(format!("krea te: unsupported quantization bits {bits}"))
+            })?
+            .with_dequantized_forward();
         self.lm.quantize_onto(spec, device).map_err(from_llm)
     }
 
@@ -816,5 +892,292 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED text_encoder::tests::bf16_store_grounded_is_bit_identical_to_f32_store");
+    }
+
+    #[test]
+    fn runtime_quantize_onto_preserves_weight_only_projections() {
+        let cfg = KreaTeConfig {
+            num_layers: 2,
+            num_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 8,
+            rms_norm_eps: 1e-6,
+            rope_theta: 5_000_000.0,
+            select_hidden: vec![1, 2],
+            prefix_tokens: 1,
+            image_token_id: IMG,
+            mrope_section: [24, 20, 20],
+        };
+        let (hidden, inter, vocab) = (32usize, 64usize, 12usize);
+        let (nh, nkv, hd) = (cfg.num_heads, cfg.num_kv_heads, cfg.head_dim);
+        let bf16 = |shape: &[usize]| {
+            Tensor::randn(0f32, 0.25f32, shape, &Device::Cpu)
+                .unwrap()
+                .to_dtype(DType::BF16)
+                .unwrap()
+        };
+        let mut map = HashMap::new();
+        map.insert(
+            "language_model.embed_tokens.weight".to_string(),
+            bf16(&[vocab, hidden]),
+        );
+        for i in 0..cfg.num_layers {
+            let p = format!("language_model.layers.{i}");
+            map.insert(format!("{p}.input_layernorm.weight"), bf16(&[hidden]));
+            map.insert(
+                format!("{p}.post_attention_layernorm.weight"),
+                bf16(&[hidden]),
+            );
+            map.insert(
+                format!("{p}.self_attn.q_proj.weight"),
+                bf16(&[nh * hd, hidden]),
+            );
+            map.insert(
+                format!("{p}.self_attn.k_proj.weight"),
+                bf16(&[nkv * hd, hidden]),
+            );
+            map.insert(
+                format!("{p}.self_attn.v_proj.weight"),
+                bf16(&[nkv * hd, hidden]),
+            );
+            map.insert(
+                format!("{p}.self_attn.o_proj.weight"),
+                bf16(&[hidden, nh * hd]),
+            );
+            map.insert(format!("{p}.self_attn.q_norm.weight"), bf16(&[hd]));
+            map.insert(format!("{p}.self_attn.k_norm.weight"), bf16(&[hd]));
+            map.insert(format!("{p}.mlp.gate_proj.weight"), bf16(&[inter, hidden]));
+            map.insert(format!("{p}.mlp.up_proj.weight"), bf16(&[inter, hidden]));
+            map.insert(format!("{p}.mlp.down_proj.weight"), bf16(&[hidden, inter]));
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = save_tiny_te(&tmp, &map, "quant_weight_only");
+        for quant in [
+            candle_gen::gen_core::Quant::Q4,
+            candle_gen::gen_core::Quant::Q8,
+        ] {
+            let w = Weights::from_file(&path, &Device::Cpu, DType::BF16).unwrap();
+            let mut te = KreaTextEncoder::load(&w, "language_model", &cfg, 64).unwrap();
+            te.quantize_onto(quant, &Device::Cpu).unwrap();
+            let census = te.lm.weight_census().projections;
+            let expected = (cfg.num_layers * 7) as u64;
+            assert_eq!(census.ggml.count, expected, "{quant:?}");
+            assert_eq!(
+                census.ggml_weight_only, expected,
+                "runtime quantization ({quant:?}) must install weight-only dequantized projections"
+            );
+            assert_eq!(census.dense.count, 0, "{quant:?}");
+        }
+    }
+
+    #[test]
+    fn native_projections_construct_without_dense_coefficient_reads() {
+        struct RefusingDenseNative {
+            dims: (usize, usize),
+            device: Device,
+        }
+
+        impl NativeLinearWeight for RefusingDenseNative {
+            fn forward(&self, _x: &Tensor, _bias: Option<&Tensor>) -> Result<Tensor> {
+                unreachable!("constructor-only test never executes forward")
+            }
+            fn dense_weight(&self) -> Result<Tensor> {
+                panic!("native Krea projection must not materialize dense_weight during load");
+            }
+            fn compute_dtype(&self) -> DType {
+                DType::F32
+            }
+            fn format_id(&self) -> &'static str {
+                "fp8-e4m3-scalar-v1"
+            }
+            fn resident_bytes(&self) -> u64 {
+                (self.dims.0 * self.dims.1) as u64
+            }
+            fn dims(&self) -> (usize, usize) {
+                self.dims
+            }
+            fn device(&self) -> &Device {
+                &self.device
+            }
+        }
+
+        struct RefusingDenseKreaSource {
+            dense: HashMap<String, Tensor>,
+            native: HashMap<String, Arc<RefusingDenseNative>>,
+            device: Device,
+        }
+
+        impl KreaTeWeightSource for RefusingDenseKreaSource {
+            fn native_projection_weight(
+                &self,
+                base: &str,
+            ) -> Result<Option<Arc<dyn NativeLinearWeight>>> {
+                Ok(self
+                    .native
+                    .get(&format!("{base}.weight"))
+                    .map(|op| Arc::clone(op) as Arc<dyn NativeLinearWeight>))
+            }
+            fn load_stored_ggml(&self, _base: &str, _device: &Device) -> Result<Option<QTensor>> {
+                Ok(None)
+            }
+            fn contains(&self, name: &str) -> bool {
+                self.dense.contains_key(name) || self.native.contains_key(name)
+            }
+            fn get(&self, name: &str) -> Result<Tensor> {
+                assert!(
+                    !self.native.contains_key(name),
+                    "native Krea projection `{name}` bypassed native_projection_weight via get()"
+                );
+                self.dense
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| CandleCoreError::Msg(format!("missing {name}")))
+            }
+            fn get_cpu(&self, name: &str) -> Result<Tensor> {
+                self.get(name)
+            }
+            fn get_f32(&self, name: &str) -> Result<Tensor> {
+                self.get(name)?.to_dtype(DType::F32)
+            }
+            fn shape(&self, name: &str) -> Option<Vec<usize>> {
+                if let Some(op) = self.native.get(name) {
+                    return Some(vec![op.dims.0, op.dims.1]);
+                }
+                self.dense.get(name).map(|t| t.dims().to_vec())
+            }
+            fn packed(&self) -> Option<PackedConfig> {
+                None
+            }
+            fn device(&self) -> &Device {
+                &self.device
+            }
+            fn dtype(&self) -> DType {
+                DType::BF16
+            }
+        }
+
+        let cfg = KreaTeConfig {
+            num_layers: 2,
+            num_heads: 2,
+            num_kv_heads: 1,
+            head_dim: 4,
+            rms_norm_eps: 1e-6,
+            rope_theta: 5_000_000.0,
+            select_hidden: vec![1, 2],
+            prefix_tokens: 1,
+            image_token_id: IMG,
+            mrope_section: [24, 20, 20],
+        };
+        let (hidden, inter, vocab) = (6usize, 8usize, 12usize);
+        let (nh, nkv, hd) = (cfg.num_heads, cfg.num_kv_heads, cfg.head_dim);
+        let dev = Device::Cpu;
+        let mut dense = HashMap::new();
+        let mut native = HashMap::new();
+        dense.insert(
+            "language_model.embed_tokens.weight".to_string(),
+            Tensor::zeros((vocab, hidden), DType::BF16, &dev).unwrap(),
+        );
+        for i in 0..cfg.num_layers {
+            let p = format!("language_model.layers.{i}");
+            dense.insert(
+                format!("{p}.input_layernorm.weight"),
+                Tensor::ones(hidden, DType::F32, &dev).unwrap(),
+            );
+            dense.insert(
+                format!("{p}.post_attention_layernorm.weight"),
+                Tensor::ones(hidden, DType::F32, &dev).unwrap(),
+            );
+            dense.insert(
+                format!("{p}.self_attn.q_norm.weight"),
+                Tensor::ones(hd, DType::F32, &dev).unwrap(),
+            );
+            dense.insert(
+                format!("{p}.self_attn.k_norm.weight"),
+                Tensor::ones(hd, DType::F32, &dev).unwrap(),
+            );
+            for (proj, dims) in [
+                ("self_attn.q_proj", (nh * hd, hidden)),
+                ("self_attn.k_proj", (nkv * hd, hidden)),
+                ("self_attn.v_proj", (nkv * hd, hidden)),
+                ("self_attn.o_proj", (hidden, nh * hd)),
+                ("mlp.gate_proj", (inter, hidden)),
+                ("mlp.up_proj", (inter, hidden)),
+                ("mlp.down_proj", (hidden, inter)),
+            ] {
+                native.insert(
+                    format!("{p}.{proj}.weight"),
+                    Arc::new(RefusingDenseNative {
+                        dims,
+                        device: dev.clone(),
+                    }),
+                );
+            }
+        }
+
+        let source = RefusingDenseKreaSource {
+            dense,
+            native,
+            device: dev,
+        };
+        let te = KreaTextEncoder::load_from_source(&source, "language_model", &cfg).unwrap();
+        let census = te.lm.weight_census().projections;
+        assert_eq!(census.fp8_e4m3.count, (cfg.num_layers * 7) as u64);
+        assert_eq!(census.dense.count, 0);
+    }
+
+    #[test]
+    fn catmull_rom_resize_matches_image_crate_bit_for_bit() {
+        use candle_llm::core_llm::vision_preprocess::resize_catmull_rom_u8;
+        use image::{imageops::FilterType, RgbImage};
+
+        // High-contrast nonuniform fixture: sharp 0/255 step edges, diagonal checkerboard, and
+        // smooth gradients designed to trigger cubic overshoot (< 0 and > 255) in the vertical
+        // intermediate pass.
+        let make_fixture = |h: usize, w: usize| -> Vec<u8> {
+            let mut buf = vec![0u8; h * w * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 3;
+                    buf[i] = if (x + y) % 2 == 0 { 255 } else { 0 };
+                    buf[i + 1] = if y < h / 2 {
+                        if x % 3 == 0 {
+                            255
+                        } else {
+                            4
+                        }
+                    } else {
+                        ((x * 17 + y * 31) % 256) as u8
+                    };
+                    buf[i + 2] = if x * 3 < w {
+                        255
+                    } else if x * 3 < 2 * w {
+                        0
+                    } else {
+                        250
+                    };
+                }
+            }
+            buf
+        };
+
+        for (in_h, in_w, out_h, out_w) in [
+            (17usize, 23usize, 35usize, 41usize), // upscale both
+            (37, 29, 13, 19),                     // downscale both
+            (19, 31, 32, 14),                     // upscale vertical, downscale horizontal
+            (24, 15, 11, 28),                     // downscale vertical, upscale horizontal
+            (12, 12, 12, 12),                     // identity
+        ] {
+            let src = make_fixture(in_h, in_w);
+            let actual = resize_catmull_rom_u8(&src, in_h, in_w, out_h, out_w).unwrap();
+            let img = RgbImage::from_raw(in_w as u32, in_h as u32, src).unwrap();
+            let expected =
+                image::imageops::resize(&img, out_w as u32, out_h as u32, FilterType::CatmullRom);
+            let expected_f32: Vec<f32> = expected.as_raw().iter().map(|&b| b as f32).collect();
+            assert_eq!(
+                actual, expected_f32,
+                "Catmull-Rom resize mismatch for {in_w}x{in_h} -> {out_w}x{out_h}"
+            );
+        }
     }
 }

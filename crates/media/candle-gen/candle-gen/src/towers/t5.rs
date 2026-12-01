@@ -338,20 +338,16 @@ impl T5Projection {
     }
 
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let T5Storage::Dense = self.storage else {
-            return self.linear.forward_upcast(xs);
-        };
-        let dense = self
-            .linear
-            .dense_base()
-            .ok_or_else(|| candle_core::Error::Msg("native T5 projection is not dense".into()))?;
-        let weight = dense.weight().to_dtype(xs.dtype())?;
-        let weight = match *xs.dims() {
-            [b1, b2, _, _] => weight.broadcast_left((b1, b2))?,
-            [batch, _, _] => weight.broadcast_left(batch)?,
-            _ => weight,
-        };
-        xs.matmul(&weight.t()?)
+        if let (T5Storage::Dense, Some(dense)) = (self.storage, self.linear.dense_base()) {
+            let weight = dense.weight().to_dtype(xs.dtype())?;
+            let weight = match *xs.dims() {
+                [b1, b2, _, _] => weight.broadcast_left((b1, b2))?,
+                [batch, _, _] => weight.broadcast_left(batch)?,
+                _ => weight,
+            };
+            return xs.matmul(&weight.t()?);
+        }
+        self.linear.forward_upcast(xs)
     }
 }
 
@@ -892,5 +888,260 @@ mod tests {
         )
         .unwrap();
         assert_eq!(legacy.ffn, T5FfnSpec::Ungated(Activation::Relu));
+    }
+
+    struct NativeT5Fixture {
+        dense: std::collections::HashMap<String, Tensor>,
+        native: std::collections::HashMap<String, std::sync::Arc<CountingNativeLinear>>,
+    }
+
+    struct CountingNativeLinear {
+        weight: Tensor,
+        dims: (usize, usize),
+        device: Device,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl candle_nn::linear::NativeLinearWeight for CountingNativeLinear {
+        fn forward(&self, x: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let w = self.weight.to_dtype(x.dtype())?;
+            let w = match *x.dims() {
+                [b1, b2, _, _] => w.broadcast_left((b1, b2))?,
+                [batch, _, _] => w.broadcast_left(batch)?,
+                _ => w,
+            };
+            let y = x.matmul(&w.t()?)?;
+            match bias {
+                Some(b) => y.broadcast_add(&b.to_dtype(y.dtype())?),
+                None => Ok(y),
+            }
+        }
+
+        fn dense_weight(&self) -> Result<Tensor> {
+            panic!("native T5 projection must not materialize dense_weight");
+        }
+
+        fn compute_dtype(&self) -> DType {
+            DType::F32
+        }
+
+        fn format_id(&self) -> &'static str {
+            "fp8-e4m3-scalar-v1"
+        }
+
+        fn resident_bytes(&self) -> u64 {
+            (self.dims.0 * self.dims.1) as u64
+        }
+
+        fn dims(&self) -> (usize, usize) {
+            self.dims
+        }
+
+        fn device(&self) -> &Device {
+            &self.device
+        }
+    }
+
+    impl candle_nn::var_builder::SimpleBackend for NativeT5Fixture {
+        fn get(
+            &self,
+            _s: candle_core::Shape,
+            name: &str,
+            _h: candle_nn::Init,
+            dtype: DType,
+            dev: &Device,
+        ) -> Result<Tensor> {
+            self.get_unchecked(name, dtype, dev)
+        }
+
+        fn get_unchecked(&self, name: &str, dtype: DType, dev: &Device) -> Result<Tensor> {
+            assert!(
+                !self.native.contains_key(name),
+                "native T5 projection `{name}` bypassed native_linear_weight via dense read"
+            );
+            let t = self
+                .dense
+                .get(name)
+                .ok_or_else(|| candle_core::Error::Msg(format!("missing {name}")))?;
+            t.to_dtype(dtype)?.to_device(dev)
+        }
+
+        fn native_linear_weight(
+            &self,
+            name: &str,
+            shape: Option<(usize, usize)>,
+            _dtype: DType,
+            _dev: &Device,
+        ) -> Result<Option<std::sync::Arc<dyn candle_nn::linear::NativeLinearWeight>>> {
+            Ok(self.native.get(name).map(|op| {
+                if let Some(expected) = shape {
+                    assert_eq!(op.dims, expected, "unexpected shape for `{name}`");
+                }
+                std::sync::Arc::clone(op)
+                    as std::sync::Arc<dyn candle_nn::linear::NativeLinearWeight>
+            }))
+        }
+
+        fn contains_tensor(&self, name: &str) -> bool {
+            self.dense.contains_key(name) || self.native.contains_key(name)
+        }
+    }
+
+    fn tiny_native_t5_fixture() -> (
+        T5Config,
+        VarBuilder<'static>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let cfg = T5Config {
+            vocab_size: 8,
+            d_model: 4,
+            d_kv: 2,
+            d_ff: 6,
+            num_layers: 1,
+            num_heads: 2,
+            relative_attention_num_buckets: 8,
+            relative_attention_max_distance: 16,
+            layer_norm_epsilon: 1e-6,
+        };
+        let dev = Device::Cpu;
+        let mut dense = std::collections::HashMap::new();
+        let mut native = std::collections::HashMap::new();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let ramp = |rows: usize, cols: usize, scale: f32| {
+            let data: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i % 7) as f32 - 3.0) * scale)
+                .collect();
+            Tensor::from_vec(data, (rows, cols), &dev).unwrap()
+        };
+        dense.insert(
+            "shared.weight".to_string(),
+            ramp(cfg.vocab_size, cfg.d_model, 0.25),
+        );
+        dense.insert(
+            "encoder.block.0.layer.0.layer_norm.weight".to_string(),
+            Tensor::ones(cfg.d_model, DType::F32, &dev).unwrap(),
+        );
+        dense.insert(
+            "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight".to_string(),
+            Tensor::zeros(
+                (cfg.relative_attention_num_buckets, cfg.num_heads),
+                DType::F32,
+                &dev,
+            )
+            .unwrap(),
+        );
+        dense.insert(
+            "encoder.block.0.layer.1.layer_norm.weight".to_string(),
+            Tensor::ones(cfg.d_model, DType::F32, &dev).unwrap(),
+        );
+        dense.insert(
+            "encoder.final_layer_norm.weight".to_string(),
+            Tensor::ones(cfg.d_model, DType::F32, &dev).unwrap(),
+        );
+
+        let inner = cfg.num_heads * cfg.d_kv;
+        for (key, out_dim, in_dim) in [
+            (
+                "encoder.block.0.layer.0.SelfAttention.q.weight",
+                inner,
+                cfg.d_model,
+            ),
+            (
+                "encoder.block.0.layer.0.SelfAttention.k.weight",
+                inner,
+                cfg.d_model,
+            ),
+            (
+                "encoder.block.0.layer.0.SelfAttention.v.weight",
+                inner,
+                cfg.d_model,
+            ),
+            (
+                "encoder.block.0.layer.0.SelfAttention.o.weight",
+                cfg.d_model,
+                inner,
+            ),
+            (
+                "encoder.block.0.layer.1.DenseReluDense.wi_0.weight",
+                cfg.d_ff,
+                cfg.d_model,
+            ),
+            (
+                "encoder.block.0.layer.1.DenseReluDense.wi_1.weight",
+                cfg.d_ff,
+                cfg.d_model,
+            ),
+            (
+                "encoder.block.0.layer.1.DenseReluDense.wo.weight",
+                cfg.d_model,
+                cfg.d_ff,
+            ),
+        ] {
+            native.insert(
+                key.to_string(),
+                std::sync::Arc::new(CountingNativeLinear {
+                    weight: ramp(out_dim, in_dim, 0.125),
+                    dims: (out_dim, in_dim),
+                    device: dev.clone(),
+                    calls: std::sync::Arc::clone(&calls),
+                }),
+            );
+        }
+
+        let vb =
+            VarBuilder::from_backend(Box::new(NativeT5Fixture { dense, native }), DType::F32, dev);
+        (cfg, vb, calls)
+    }
+
+    #[test]
+    fn dense_storage_retains_native_projection_without_dense_read() {
+        let (cfg, vb, calls) = tiny_native_t5_fixture();
+        let enc = T5Encoder::new_bfl(&cfg, vb, Some(Activation::NewGelu)).unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // Every projection under T5Storage::Dense was routed into the packed/native base
+        // rather than decoded densely.
+        assert!(enc.blocks[0]
+            .self_attn
+            .self_attention
+            .q
+            .linear
+            .dense_base()
+            .is_none());
+        assert_eq!(
+            enc.blocks[0]
+                .self_attn
+                .self_attention
+                .q
+                .linear
+                .base_qlinear()
+                .and_then(|q| q.native_format_id()),
+            Some("fp8-e4m3-scalar-v1")
+        );
+        let expected_proj_bytes = 4 * (4 * 4) + 3 * (6 * 4);
+        let expected_embed_bytes = cfg.vocab_size * cfg.d_model * DType::F32.size_in_bytes();
+        assert_eq!(
+            enc.resident_weight_bytes(),
+            expected_embed_bytes + expected_proj_bytes
+        );
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn native_t5_projection_routes_dense_storage_through_shared_forward() {
+        let (cfg, vb, calls) = tiny_native_t5_fixture();
+        let enc = T5Encoder::new_bfl(&cfg, vb, Some(Activation::NewGelu)).unwrap();
+        let ids = Tensor::new(&[[1u32, 2, 3]], &Device::Cpu).unwrap();
+        let out = enc.forward(&ids, DType::F32).unwrap();
+        assert_eq!(out.dims(), &[1, 3, cfg.d_model]);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 7);
+        let vals = out.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        assert!(vals.iter().all(|v| v.is_finite()));
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED towers::t5::tests::native_t5_projection_routes_dense_storage_through_shared_forward"
+        );
     }
 }

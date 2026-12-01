@@ -343,12 +343,21 @@ impl TextEncoder {
             None
         };
 
-        let llm_source = source.read_unchanged(|s| {
-            let path = match s {
-                WeightsSource::Dir(dir) => dir.as_path(),
-                WeightsSource::File(file) => file.as_path(),
-            };
-            Ok::<_, Error>(mlx_llm::residency::WeightsSource::from_path(path))
+        let llm_source = source.read_unchanged(|s| match s {
+            WeightsSource::Dir(dir) => {
+                let mut shards: Vec<std::path::PathBuf> = std::fs::read_dir(dir)?
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
+                    .collect();
+                shards.sort();
+                Ok::<_, Error>(mlx_llm::residency::WeightsSource::validated_dir(
+                    dir.clone(),
+                    shards,
+                ))
+            }
+            WeightsSource::File(file) => {
+                Ok::<_, Error>(mlx_llm::residency::WeightsSource::File(file.clone()))
+            }
         })?;
         let lm = CausalLm::from_source_sequential(llm_source, prefix, model_cfg, None, 1, &options)
             .map_err(from_llm)?;
@@ -526,7 +535,7 @@ impl TextEncoder {
             } else {
                 Vec::new()
             };
-            mlx_llm::layer_gate::with_layer_gate(
+            mlx_llm::layer_gate::with_layer_hooks(
                 move |layer_idx| {
                     let extra = per_layer_extras.get(layer_idx).copied().unwrap_or(0);
                     mlx_gen::ios_quantum::before(
@@ -534,6 +543,10 @@ impl TextEncoder {
                         base_scratch.saturating_add(extra),
                     )
                     .map_err(|e| e.to_string())
+                },
+                |_layer_idx, hidden| {
+                    mlx_gen::ios_quantum::finish(crate::quantum::TE_LAYER, &[hidden])
+                        .map_err(|e| e.to_string())
                 },
                 run,
             )?
@@ -644,5 +657,66 @@ mod tests {
         assert_eq!(v[6], 0.0);
         assert_eq!(v[7], 0.0);
         assert_eq!(v[8], neg);
+    }
+
+    #[test]
+    fn validated_stream_refuses_post_validation_index_redirection_before_load() {
+        let root = tempfile::tempdir().unwrap();
+        let te = root.path().join("text_encoder");
+        let other = root.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        // Deliberately invalid bytes at the traversal target so any attempt to read it would
+        // surface as a safetensors parse error rather than a pre-load index refusal.
+        std::fs::write(other.join("model.safetensors"), b"not-a-safetensors-file").unwrap();
+
+        let contract = mlx_gen::gen_core::EncoderContract {
+            num_hidden_layers: 2,
+            loaded_hidden_layers: 2,
+            selected_hidden_layers: &[1],
+            ..crate::bounded_encoder_contract()
+        };
+        gen_core_testkit::write_encoder_contract_fixture(&te, contract).unwrap();
+        let source = contract
+            .validate_source(&WeightsSource::Dir(te.clone()))
+            .unwrap();
+        let w = Weights::from_dir(&te).unwrap();
+        let cfg = ZTextEncoderConfig {
+            vocab_size: contract.vocab_size as i32,
+            hidden_size: contract.hidden_size as i32,
+            n_layers: contract.num_hidden_layers,
+            n_heads: contract.num_attention_heads as i32,
+            n_kv_heads: contract.num_key_value_heads as i32,
+            head_dim: contract.head_dim as i32,
+            intermediate_size: contract.intermediate_size as i32,
+            rope_theta: contract.rope_theta.get() as f32,
+            rms_norm_eps: contract.rms_norm_eps.get() as f32,
+        };
+
+        // After validation seals the direct shard and config, plant a malicious index redirecting
+        // a layer outside the validated inventory.
+        let index = serde_json::json!({
+            "weight_map": {
+                "model.embed_tokens.weight": "model.safetensors",
+                "model.layers.0.self_attn.q_proj.weight": "../other/model.safetensors",
+            }
+        });
+        std::fs::write(te.join("model.safetensors.index.json"), index.to_string()).unwrap();
+
+        // The sealed shard + config are untouched, so `ensure_source_unchanged` still passes...
+        ValidatedStreamGuard::new(source.clone(), cfg)
+            .ensure_source_unchanged()
+            .unwrap();
+
+        // ...yet the validated streamed loader MUST refuse the out-of-inventory index target
+        // before opening or loading any redirected shard payload.
+        let err = match TextEncoder::from_validated_streamable_source(&w, source, "model", &cfg) {
+            Ok(_) => panic!("redirected model.safetensors.index.json must be refused"),
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("invalid shard path"),
+            "expected pre-load invalid shard path refusal, got: {msg}"
+        );
     }
 }

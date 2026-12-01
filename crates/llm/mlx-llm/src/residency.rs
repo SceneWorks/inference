@@ -63,8 +63,9 @@
 //! construction, which is the point — so the claim "the streamed loader ran" has to be observed on
 //! the loader.
 
-use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -78,15 +79,21 @@ use crate::models::llama::{LayerPlan, MaskNarrowing, RopeTables, SharedKv};
 use crate::primitives::projection::QuantSpec;
 use crate::primitives::{AttnMask, KvCache, Weights};
 
-/// Where a sequential decoder stack re-reads layers from: a single `.safetensors` file or a
-/// sharded snapshot directory.
+/// Where a sequential decoder stack re-reads layers from: a single `.safetensors` file, a sharded
+/// snapshot directory, or a directory paired with a pre-validated direct-shard inventory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WeightsSource {
     /// A single `.safetensors` file (`Weights::from_file`).
     File(PathBuf),
     /// A directory containing one or more `*.safetensors` shards (honoring
-    /// `model.safetensors.index.json` when present to avoid opening shards past `max_layers`).
+    /// `model.safetensors.index.json` when present to avoid opening shards past `max_layers`,
+    /// restricted strictly to the directory's direct `*.safetensors` inventory).
     Dir(PathBuf),
+    /// A directory paired with an explicit pre-validated direct-shard inventory (e.g. captured
+    /// inside `ValidatedEncoderSource::read_unchanged`). Only shards in `shards` may ever be
+    /// opened; any `model.safetensors.index.json` entry outside `shards` or using path traversal
+    /// is refused before payload loading.
+    ValidatedDir { dir: PathBuf, shards: Vec<PathBuf> },
 }
 
 /// Extract the 0-based decoder layer index from a checkpoint tensor key such as
@@ -102,6 +109,48 @@ pub(crate) fn layer_index_of(key: &str) -> Option<usize> {
     idx.parse::<usize>().ok()
 }
 
+fn direct_safetensors_shards(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut shards: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
+        .collect();
+    if shards.is_empty() {
+        return Err(Error::Msg(format!(
+            "no .safetensors files in {}",
+            dir.display()
+        )));
+    }
+    shards.sort();
+    Ok(shards)
+}
+
+fn validate_direct_shard_filename<'a>(index_path: &Path, raw: &'a str) -> Result<&'a OsStr> {
+    if raw.is_empty() || raw.contains('/') || raw.contains('\\') {
+        return Err(Error::Config(format!(
+            "invalid shard path `{raw}` in {}",
+            index_path.display()
+        )));
+    }
+    let rel = Path::new(raw);
+    let mut comps = rel.components();
+    let name = match (comps.next(), comps.next()) {
+        (Some(Component::Normal(name)), None) => name,
+        _ => {
+            return Err(Error::Config(format!(
+                "invalid shard path `{raw}` in {}",
+                index_path.display()
+            )));
+        }
+    };
+    if rel.extension().and_then(|s| s.to_str()) != Some("safetensors") {
+        return Err(Error::Config(format!(
+            "non-safetensors shard `{raw}` in {}",
+            index_path.display()
+        )));
+    }
+    Ok(name)
+}
+
 impl WeightsSource {
     /// Classify `path` as [`Self::Dir`] when it is a directory, else [`Self::File`].
     pub fn from_path(path: impl AsRef<Path>) -> Self {
@@ -113,11 +162,27 @@ impl WeightsSource {
         }
     }
 
+    /// Construct a [`Self::ValidatedDir`] restricting shard selection strictly to `shards`.
+    pub fn validated_dir(dir: impl Into<PathBuf>, mut shards: Vec<PathBuf>) -> Self {
+        shards.sort();
+        shards.dedup();
+        Self::ValidatedDir {
+            dir: dir.into(),
+            shards,
+        }
+    }
+
     /// Open the full source as a lazy [`Weights`] view.
     pub fn open(&self) -> Result<Weights> {
         match self {
             Self::File(p) => Weights::from_file(p),
             Self::Dir(d) => Weights::from_dir(d),
+            Self::ValidatedDir { shards, .. } => {
+                if shards.is_empty() {
+                    return Err(Error::Msg("validated shard inventory is empty".into()));
+                }
+                Weights::from_selected_shards(shards, |_| true)
+            }
         }
     }
 
@@ -127,7 +192,17 @@ impl WeightsSource {
     pub(crate) fn open_non_layer(&self) -> Result<Weights> {
         match self {
             Self::File(p) => Weights::from_file(p),
-            Self::Dir(dir) => Self::open_dir_filtered(dir, |k| layer_index_of(k).is_none()),
+            Self::Dir(dir) => {
+                let allowed = direct_safetensors_shards(dir)?;
+                Self::open_dir_filtered_with_inventory(dir, &allowed, false, |k| {
+                    layer_index_of(k).is_none()
+                })
+            }
+            Self::ValidatedDir { dir, shards } => {
+                Self::open_dir_filtered_with_inventory(dir, shards, true, |k| {
+                    layer_index_of(k).is_none()
+                })
+            }
         }
     }
 
@@ -139,45 +214,97 @@ impl WeightsSource {
         }
         match self {
             Self::File(p) => Weights::from_file(p),
-            Self::Dir(dir) => Self::open_dir_filtered(dir, |k| {
-                layer_index_of(k).is_some_and(|idx| idx < max_layers)
-            }),
+            Self::Dir(dir) => {
+                let allowed = direct_safetensors_shards(dir)?;
+                Self::open_dir_filtered_with_inventory(dir, &allowed, false, |k| {
+                    layer_index_of(k).is_some_and(|idx| idx < max_layers)
+                })
+            }
+            Self::ValidatedDir { dir, shards } => {
+                Self::open_dir_filtered_with_inventory(dir, shards, true, |k| {
+                    layer_index_of(k).is_some_and(|idx| idx < max_layers)
+                })
+            }
         }
     }
 
-    fn open_dir_filtered(dir: &Path, selected: impl Fn(&str) -> bool) -> Result<Weights> {
-        let index_path = dir.join("model.safetensors.index.json");
-        if index_path.is_file() {
-            let text = std::fs::read_to_string(&index_path)?;
-            let parsed: serde_json::Value = serde_json::from_str(&text)
-                .map_err(|e| Error::Config(format!("parse {}: {e}", index_path.display())))?;
-            if let Some(weight_map) = parsed.get("weight_map").and_then(|v| v.as_object()) {
-                let mut shards = BTreeSet::new();
-                for (key, shard_val) in weight_map {
-                    if selected(key) {
-                        if let Some(file) = shard_val.as_str() {
-                            shards.insert(dir.join(file));
-                        }
-                    }
-                }
-                if !shards.is_empty() {
-                    let shard_vec: Vec<PathBuf> = shards.into_iter().collect();
-                    return Weights::from_selected_shards(&shard_vec, selected);
-                }
-            }
-        }
-        let mut shards: Vec<PathBuf> = std::fs::read_dir(dir)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
-            .collect();
-        if shards.is_empty() {
+    fn open_dir_filtered_with_inventory(
+        dir: &Path,
+        allowed_shards: &[PathBuf],
+        strict_inventory: bool,
+        selected: impl Fn(&str) -> bool,
+    ) -> Result<Weights> {
+        if allowed_shards.is_empty() {
             return Err(Error::Msg(format!(
                 "no .safetensors files in {}",
                 dir.display()
             )));
         }
-        shards.sort();
-        Weights::from_selected_shards(&shards, selected)
+        let mut allowed_by_name: BTreeMap<OsString, PathBuf> = BTreeMap::new();
+        for shard in allowed_shards {
+            let Some(file_name) = shard.file_name() else {
+                return Err(Error::Config(format!(
+                    "invalid shard path `{}` in inventory",
+                    shard.display()
+                )));
+            };
+            if shard.parent() != Some(dir)
+                || shard.extension().and_then(|s| s.to_str()) != Some("safetensors")
+            {
+                return Err(Error::Config(format!(
+                    "shard `{}` is not a direct .safetensors file in {}",
+                    shard.display(),
+                    dir.display()
+                )));
+            }
+            allowed_by_name.insert(file_name.to_os_string(), shard.clone());
+        }
+
+        let index_path = dir.join("model.safetensors.index.json");
+        if index_path.symlink_metadata().is_ok() {
+            let text = std::fs::read_to_string(&index_path)?;
+            let parsed: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| Error::Config(format!("parse {}: {e}", index_path.display())))?;
+            let weight_map = parsed
+                .get("weight_map")
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| {
+                    Error::Config(format!(
+                        "{}: missing or non-object `weight_map`",
+                        index_path.display()
+                    ))
+                })?;
+            let mut shards = BTreeSet::new();
+            for (key, shard_val) in weight_map {
+                let file = shard_val.as_str().ok_or_else(|| {
+                    Error::Config(format!(
+                        "{}: non-string shard entry for `{key}`",
+                        index_path.display()
+                    ))
+                })?;
+                let file_name = validate_direct_shard_filename(&index_path, file)?;
+                let resolved = allowed_by_name.get(file_name);
+                if selected(key) {
+                    let allowed = resolved.ok_or_else(|| {
+                        Error::Config(format!(
+                            "{}: shard `{file}` for `{key}` is outside the validated shard inventory",
+                            index_path.display()
+                        ))
+                    })?;
+                    shards.insert(allowed.clone());
+                } else if strict_inventory && resolved.is_none() {
+                    return Err(Error::Config(format!(
+                        "{}: shard `{file}` for `{key}` is outside the validated shard inventory",
+                        index_path.display()
+                    )));
+                }
+            }
+            if !shards.is_empty() {
+                let shard_vec: Vec<PathBuf> = shards.into_iter().collect();
+                return Weights::from_selected_shards(&shard_vec, selected);
+            }
+        }
+        Weights::from_selected_shards(allowed_shards, selected)
     }
 }
 
@@ -426,5 +553,83 @@ mod tests {
             .open_for_layers(0)
             .unwrap();
         assert!(w.is_empty());
+    }
+
+    #[test]
+    fn streamed_index_refuses_path_traversal_absolute_and_unvalidated_shards_before_load() {
+        let root = tempfile::tempdir().unwrap();
+        let enc_dir = root.path().join("text_encoder");
+        let other_dir = root.path().join("other");
+        std::fs::create_dir_all(&enc_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        // Deliberately write non-safetensors garbage into both the validated shard and the
+        // attacker target so any payload read would fail with a safetensors parse error rather
+        // than our pre-load index refusal (`Error::Config`).
+        let valid_shard = enc_dir.join("model.safetensors");
+        let extra_shard = enc_dir.join("extra.safetensors");
+        let other_shard = other_dir.join("model.safetensors");
+        std::fs::write(&valid_shard, b"not-a-safetensors-file").unwrap();
+        std::fs::write(&extra_shard, b"not-a-safetensors-file").unwrap();
+        std::fs::write(&other_shard, b"not-a-safetensors-file").unwrap();
+
+        let validated = WeightsSource::validated_dir(&enc_dir, vec![valid_shard.clone()]);
+        let unvalidated = WeightsSource::Dir(enc_dir.clone());
+        let index_path = enc_dir.join("model.safetensors.index.json");
+
+        // 1. Relative traversal (`../other/model.safetensors`) refused before payload load.
+        let cases = [
+            "../other/model.safetensors".to_string(),
+            other_shard.display().to_string(),
+            "sub/model.safetensors".to_string(),
+            "model.bin".to_string(),
+        ];
+        for bad_target in &cases {
+            let index = serde_json::json!({
+                "weight_map": {
+                    "model.embed_tokens.weight": "model.safetensors",
+                    "model.layers.0.self_attn.q_proj.weight": bad_target,
+                }
+            });
+            std::fs::write(&index_path, index.to_string()).unwrap();
+            for source in [&validated, &unvalidated] {
+                let err = source
+                    .open_for_layers(1)
+                    .expect_err("malicious index path must be refused");
+                assert!(
+                    matches!(err, Error::Config(_)),
+                    "expected pre-load Error::Config for `{bad_target}`, got {err:?}"
+                );
+                let err_non_layer = source
+                    .open_non_layer()
+                    .expect_err("malicious index path must be refused even on non-layer open");
+                assert!(
+                    matches!(err_non_layer, Error::Config(_)),
+                    "expected pre-load Error::Config for `{bad_target}`, got {err_non_layer:?}"
+                );
+            }
+        }
+
+        // 2. A direct sibling shard outside `ValidatedDir`'s sealed inventory is refused.
+        let extra_index = serde_json::json!({
+            "weight_map": {
+                "model.embed_tokens.weight": "model.safetensors",
+                "model.layers.0.self_attn.q_proj.weight": "extra.safetensors",
+            }
+        });
+        std::fs::write(&index_path, extra_index.to_string()).unwrap();
+        let err = validated
+            .open_for_layers(1)
+            .expect_err("shard outside validated inventory must be refused");
+        assert!(
+            matches!(err, Error::Config(_)),
+            "expected pre-load Error::Config for unvalidated sibling shard, got {err:?}"
+        );
+        let err_non_layer = validated
+            .open_non_layer()
+            .expect_err("strict validated inventory refuses unvalidated sibling in index");
+        assert!(
+            matches!(err_non_layer, Error::Config(_)),
+            "expected pre-load Error::Config for unvalidated sibling shard, got {err_non_layer:?}"
+        );
     }
 }

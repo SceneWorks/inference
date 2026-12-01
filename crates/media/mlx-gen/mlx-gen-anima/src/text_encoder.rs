@@ -274,7 +274,7 @@ impl AnimaQwen3 {
         let sh = input_ids.shape();
         let (b, s) = (sh[0], sh[1]);
         let _quantum_scope = mlx_gen::ios_quantum::Scope::try_new()?;
-        let policy = anima_tap_policy();
+        let policy = anima_tap_policy().with_final_norm(FinalNormPolicy::None);
 
         mlx_gen::ios_quantum::before(TE_EMBED_QUANTUM, self.embed_body_bytes(b, s))?;
         let embeds = self.lm.embed(input_ids).map_err(from_llm)?;
@@ -284,9 +284,13 @@ impl AnimaQwen3 {
         let eb = crate::transformer::dtype_bytes(self.compute_dtype).max(4);
         let layer_scratch = self.layer_scratch(b, s, eb, crate::transformer::Backend::current());
         let out = if mlx_gen::ios_quantum::enabled() {
-            mlx_llm::layer_gate::with_layer_gate(
+            mlx_llm::layer_gate::with_layer_hooks(
                 move |_layer| {
                     mlx_gen::ios_quantum::before(TE_LAYER_QUANTUM, layer_scratch)
+                        .map_err(|e| e.to_string())
+                },
+                |_layer, hidden| {
+                    mlx_gen::ios_quantum::finish(TE_LAYER_QUANTUM, &[hidden])
                         .map_err(|e| e.to_string())
                 },
                 || {
@@ -314,11 +318,10 @@ impl AnimaQwen3 {
         .into_single()
         .map_err(from_llm)?;
 
-        mlx_gen::ios_quantum::before(
+        mlx_gen::ios_quantum::run(
             TE_NORM_QUANTUM,
             self.norm_bytes(b, s, out.item_size() as u64),
-        )?;
-        mlx_gen::ios_quantum::finish(TE_NORM_QUANTUM, &[&out])?;
-        Ok(out)
+            || self.lm.apply_final_norm(&out).map_err(from_llm),
+        )
     }
 }
