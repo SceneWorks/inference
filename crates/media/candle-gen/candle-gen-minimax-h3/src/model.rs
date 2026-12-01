@@ -1734,6 +1734,23 @@ impl MiniMaxH3 {
         if req.cancel.is_cancelled() {
             return Err(CandleError::Canceled);
         }
+        // The provider-render fixture's decoders (SW-6060: the plain t2va / fl2va body is a
+        // provider proof target too, e.g. text-only on the reference checkpoint).
+        #[cfg(test)]
+        if self.fixture {
+            let frames = geometry.joint.num_frames;
+            return Ok(GenerationOutput::Video {
+                frames: crate::render_fixture::decode_video(frames, &rendered.video)?,
+                fps: MINIMAX_H3_FPS as u32,
+                audio: Some(finish_audio(
+                    crate::render_fixture::decode_audio(
+                        &rendered.audio,
+                        frames * AUDIO_SAMPLE_RATE as usize / MINIMAX_H3_FPS as usize,
+                    )?,
+                    &geometry,
+                )?),
+            });
+        }
         let phase = PhaseLog::start("video_vae_decode");
         let frames = {
             // A warm VAE carrying both halves decodes exactly as the decode half alone does.
@@ -1864,7 +1881,14 @@ impl MiniMaxH3 {
             Some(slots) => {
                 let images: Vec<&Image> =
                     slots.order().iter().map(|&i| keyframes[i].image).collect();
-                crate::keyframe::fit_keyframes(&images, geometry.width, geometry.height)?
+                // Beside native references every keyframe is a cover-cropped guide (upstream
+                // AddGuide); otherwise the fl2va fit.
+                gen_core_h3::h3_task::fit_anchor_keyframes(
+                    &images,
+                    geometry.width,
+                    geometry.height,
+                    resolution.presentation,
+                )?
             }
         };
         let keyframe_frames: Vec<usize> = slots.as_ref().map_or_else(Vec::new, |slots| {
@@ -2108,7 +2132,10 @@ impl MiniMaxH3 {
             }
             let (channels, latents) = match clip.audio {
                 Some(track) => {
-                    let t = encode_audio(track, plan.max_audio_latents)?;
+                    // Truncated to the samples the clip's remaining track can use before it
+                    // is encoded (what admission prices); the latent crop below stays as the
+                    // exact upstream bound.
+                    let t = encode_audio(&plan.truncate_audio(track), plan.max_audio_latents)?;
                     let (c, l) = (t.dims()[0], t.dims()[1]);
                     condition_audio_rows.push(reference_audio_rows(&t)?);
                     (c, l)
@@ -4117,6 +4144,193 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::ref2va_native_references_with_refmods_and_a_lora_through_the_provider");
+    }
+
+    /// SW-6060: guide clips validate against the resolved clip before any weight is read — a
+    /// continuation fits; a guide past the end, an interior trim and an audio-only trim are
+    /// refused; an audio-only guide composes on the base checkpoint; text-only on an explicit
+    /// reference checkpoint validates.
+    #[test]
+    fn guide_clips_are_validated_at_the_boundary() {
+        use candle_gen::gen_core::{AudioTrack, Conditioning};
+        let generator = validator();
+        let guide = |n: usize, frame_idx: i32, trim: bool| Conditioning::GuideClip {
+            frames: vec![ref_image(576, 320); n],
+            audio: Some(AudioTrack {
+                samples: vec![0.0; 32_000 * 2],
+                sample_rate: AUDIO_SAMPLE_RATE,
+                channels: 2,
+                stems: Vec::new(),
+            }),
+            frame_idx,
+            trim_overlap: trim,
+        };
+        let with = |c: Vec<Conditioning>| GenerationRequest {
+            frames: Some(124),
+            conditioning: c,
+            ..request(576, 320)
+        };
+        generator.validate(&with(vec![guide(22, 0, true)])).unwrap();
+        let e = generator
+            .validate(&with(vec![guide(22, 110, false)]))
+            .unwrap_err();
+        assert!(e.to_string().contains("does not fit"), "{e}");
+        let e = generator
+            .validate(&with(vec![guide(1, 50, true)]))
+            .unwrap_err();
+        assert!(e.to_string().contains("inside the clip"), "{e}");
+        let audio_only = with(vec![guide(0, 0, false)]);
+        generator.validate(&audio_only).unwrap();
+        let (task, resolution) = MiniMaxH3Task::resolve_request(&audio_only).unwrap();
+        assert_eq!(task, MiniMaxH3Task::Fl2va);
+        assert!(resolution.is_composed());
+        let e = generator
+            .validate(&with(vec![guide(0, 0, true)]))
+            .unwrap_err();
+        assert!(e.to_string().contains("carries no frames"), "{e}");
+        let mut text_on_ref = with(Vec::new());
+        text_on_ref.extensions.h3_mut().checkpoint = Some(gen_core::H3Checkpoint::Reference);
+        assert_eq!(
+            MiniMaxH3Task::resolve_request(&text_on_ref).unwrap().0,
+            MiniMaxH3Task::Ref2va
+        );
+    }
+
+    /// SW-6060 (disabled comparison on the reference checkpoint): only zero-strength RefMods on an
+    /// explicit reference checkpoint render **identically** to the same request with no RefMods,
+    /// through the real provider render (the plain text-to-video body on `transformer_ref`).
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn zero_strength_refmods_on_the_reference_checkpoint_render_as_none_through_the_provider() {
+        use candle_gen::gen_core::Conditioning;
+        use sw6060::*;
+        let (_root, generator) = fixture_generator();
+        let on_reference = |conditioning: Vec<Conditioning>| {
+            let mut r = request(conditioning);
+            r.extensions.h3_mut().checkpoint = Some(gen_core::H3Checkpoint::Reference);
+            r
+        };
+        let mut zero = refmod(2, 0.0);
+        if let Conditioning::RefModLatent { strength, .. } = &mut zero {
+            *strength = 0.0;
+        }
+        let disabled = on_reference(vec![zero]);
+        let none = on_reference(Vec::new());
+        for r in [&disabled, &none] {
+            let (task, _, resolution) = generator.resolve_task_with_resolution(r).unwrap();
+            assert_eq!(task, MiniMaxH3Task::Ref2va);
+            assert!(!resolution.is_composed());
+        }
+        let (a, a_audio) = render(&generator, &disabled);
+        let (b, b_audio) = render(&generator, &none);
+        assert_eq!(a.len(), 124);
+        assert_eq!(a, b, "zero strength renders exactly as no RefMod");
+        assert_eq!(a_audio, b_audio);
+        let enabled = render(&generator, &on_reference(vec![refmod(2, 0.0)])).0;
+        assert_ne!(
+            enabled[0].pixels, a[0].pixels,
+            "a non-zero RefMod does change it"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::zero_strength_refmods_on_the_reference_checkpoint_render_as_none_through_the_provider");
+    }
+
+    /// SW-6060: RefMods beside first/last keyframes on the **base** checkpoint with an H3 LoRA,
+    /// through the real provider render — the adapter folds onto the base DiT on the composed path.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn refmods_and_keyframes_on_base_with_a_lora_through_the_provider() {
+        use candle_gen::gen_core::Conditioning;
+        use sw6060::*;
+        let (root, generator) = fixture_generator();
+        let r = request(vec![
+            Conditioning::Keyframe {
+                image: picture(256, 256, 2),
+                frame_idx: 0,
+                strength: 1.0,
+            },
+            Conditioning::Keyframe {
+                image: picture(256, 256, 11),
+                frame_idx: -1,
+                strength: 1.0,
+            },
+            refmod(2, 0.0),
+        ]);
+        let (task, _, resolution) = generator.resolve_task_with_resolution(&r).unwrap();
+        assert_eq!(task, MiniMaxH3Task::Fl2va);
+        assert_eq!(resolution.checkpoint, gen_core::H3Checkpoint::Base);
+        let plain = render(&generator, &r).0;
+        let mut lora = generator;
+        lora.adapters = vec![adapter_spec(
+            tiny_lora(root.path()),
+            candle_gen::gen_core::AdapterKind::Lora,
+            None,
+            None,
+        )];
+        let adapted = render(&lora, &r).0;
+        assert_eq!(adapted.len(), 124);
+        assert_ne!(
+            adapted[0].pixels, plain[0].pixels,
+            "the LoRA folds onto the base DiT"
+        );
+        assert_eq!(render(&lora, &r).0, adapted);
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::refmods_and_keyframes_on_base_with_a_lora_through_the_provider");
+    }
+
+    /// SW-6060: a **Turbo-shaped** request — a distillation adapter, a reduced step count and the
+    /// turbo video shift — with RefMods and a first-frame keyframe, through the real provider
+    /// render. Each Turbo knob reaches the render beside the RefMods.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn turbo_shaped_refmod_request_through_the_provider() {
+        use candle_gen::gen_core::Conditioning;
+        use sw6060::*;
+        let (root, mut generator) = fixture_generator();
+        generator.adapters = vec![adapter_spec(
+            tiny_lora(root.path()),
+            candle_gen::gen_core::AdapterKind::Lora,
+            None,
+            None,
+        )];
+        let turbo = |steps: u32, shift: Option<f32>| {
+            let mut r = request(vec![
+                Conditioning::Keyframe {
+                    image: picture(256, 256, 4),
+                    frame_idx: 0,
+                    strength: 1.0,
+                },
+                refmod(2, 0.5),
+                refmod(1, 1.5),
+            ]);
+            r.steps = Some(steps);
+            r.scheduler_shift = shift;
+            r
+        };
+        let fast = render(&generator, &turbo(4, Some(6.0))).0;
+        assert_eq!(fast.len(), 124);
+        assert_ne!(
+            render(&generator, &turbo(4, None)).0[0].pixels,
+            fast[0].pixels,
+            "the turbo shift reaches the schedule"
+        );
+        assert_ne!(
+            render(&generator, &turbo(2, Some(6.0))).0[0].pixels,
+            fast[0].pixels,
+            "the step count reaches the schedule"
+        );
+        let mut bare = generator;
+        bare.adapters.clear();
+        assert_ne!(
+            render(&bare, &turbo(4, Some(6.0))).0[0].pixels,
+            fast[0].pixels,
+            "the adapter reaches the DiT"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::turbo_shaped_refmod_request_through_the_provider");
     }
 
     fn request(width: u32, height: u32) -> GenerationRequest {

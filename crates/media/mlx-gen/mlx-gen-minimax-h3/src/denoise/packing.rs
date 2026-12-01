@@ -727,8 +727,9 @@ impl PackedLayout {
         self.num_condition_video_rows
     }
 
-    /// Leading rows of [`Self::audio_indices`] that are `ref2va` reference audio — always 0 for
-    /// `t2va` / `fl2va`.
+    /// Leading rows of [`Self::audio_indices`] that are condition audio — reference soundtracks
+    /// and guide-clip soundtracks (SW-6060). 0 for a plain `t2va` / `fl2va` layout
+    /// ([`Self::build`]); any composed layout may carry them.
     pub fn num_condition_audio_rows(&self) -> i32 {
         self.num_condition_audio_rows
     }

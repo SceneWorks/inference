@@ -815,11 +815,16 @@ impl H3RenderPlan {
             }
         }
         // The plan route is the packed-sequence shape on its checkpoint: `Ref2va` on the reference
-        // checkpoint, `Fl2va` for the base checkpoint carrying condition rows (keyframes, guide
-        // clips or RefMods composed on it), `T2va` for the base checkpoint with none.
+        // checkpoint, `Fl2va` for the base checkpoint carrying any condition rows (keyframes,
+        // guide clips — an audio-only guide included — or RefMods composed on it; every such row
+        // needs the per-token time mask), `T2va` for the base checkpoint with none.
         let route = match task.checkpoint {
             gen_core::H3Checkpoint::Reference => H3RouteKind::Ref2va,
-            gen_core::H3Checkpoint::Base if condition_video_tokens > 0 => H3RouteKind::Fl2va,
+            gen_core::H3Checkpoint::Base
+                if condition_video_tokens > 0 || condition_audio_rows > 0 || task.is_composed() =>
+            {
+                H3RouteKind::Fl2va
+            }
             gen_core::H3Checkpoint::Base => H3RouteKind::T2va,
         };
 
@@ -2408,6 +2413,67 @@ mod tests {
         assert_eq!(p.condition_audio_rows, 80);
         let p = plan(&request(vec![guide.clone()], None)).unwrap();
         assert_eq!(p.condition_video_tokens, 7 * grid);
+
+        // An audio-only guide (a soundtrack continuation) has condition audio rows and no video
+        // tokens: still the composed base route, never t2va.
+        let audio_only = Conditioning::GuideClip {
+            frames: Vec::new(),
+            audio: Some(gen_core::AudioTrack {
+                sample_rate: 32_000,
+                channels: 2,
+                samples: vec![0.0; 32_000 * 2],
+                stems: Vec::new(),
+            }),
+            frame_idx: 0,
+            trim_overlap: false,
+        };
+        let p = plan(&request(vec![audio_only.clone()], None)).unwrap();
+        assert_eq!(p.route, H3RouteKind::Fl2va);
+        assert_eq!((p.condition_video_tokens, p.condition_audio_rows), (0, 80));
+        let p = plan(&request(vec![audio_only, refmod.clone()], None)).unwrap();
+        assert_eq!(p.route, H3RouteKind::Fl2va);
+        assert_eq!(p.condition_video_tokens, refmod_tokens);
+        // A long guide soundtrack is priced at the clip's remaining track, not its own length:
+        // 10 s anchored at frame 100 of 124 keeps floor(207 - 5/3 * 100) = 40 latents x 2.
+        let late_audio = Conditioning::GuideClip {
+            frames: vec![solid(w, h)],
+            audio: Some(gen_core::AudioTrack {
+                sample_rate: 32_000,
+                channels: 2,
+                samples: vec![0.0; 32_000 * 2 * 10],
+                stems: Vec::new(),
+            }),
+            frame_idx: 100,
+            trim_overlap: false,
+        };
+        assert_eq!(
+            plan(&request(vec![late_audio], None))
+                .unwrap()
+                .condition_audio_rows,
+            80
+        );
+        // Text-only on an explicit reference checkpoint renders (upstream runs it), as does a
+        // zero-strength RefMod there, at the same price.
+        let text_on_ref = plan(&request(
+            Vec::new(),
+            Some(gen_core::H3Checkpoint::Reference),
+        ))
+        .unwrap();
+        assert_eq!(text_on_ref.route, H3RouteKind::Ref2va);
+        assert_eq!(text_on_ref.condition_video_tokens, 0);
+        let mut zero = refmod.clone();
+        if let Conditioning::RefModLatent { strength, .. } = &mut zero {
+            *strength = 0.0;
+        }
+        let zero_on_ref = plan(&request(
+            vec![zero],
+            Some(gen_core::H3Checkpoint::Reference),
+        ))
+        .unwrap();
+        assert_eq!(
+            (zero_on_ref.route, zero_on_ref.condition_video_tokens),
+            (text_on_ref.route, text_on_ref.condition_video_tokens)
+        );
 
         // Native references + a keyframe + a RefMod: the reference checkpoint.
         let p = plan(&request(

@@ -35,8 +35,11 @@
 //! | nothing | `Base` (t2va) |
 //!
 //! Refused, with the reason: native references on an explicit `Base` (their `<Picture i>` /
-//! `<Video k>` presentation is the reference checkpoint's training), and an explicit `Reference`
-//! carrying no conditioning at all.
+//! `<Video k>` presentation is the reference checkpoint's training). An explicit `Reference` with
+//! no conditioning at all — or only zero-strength RefMods, which inject nothing — is a plain
+//! text-to-video render on the reference checkpoint, as upstream can run it; that is what makes a
+//! zero-strength comparison on the reference checkpoint render identically to the same request
+//! with no RefMods.
 //!
 //! # The prompt presentation
 //!
@@ -180,28 +183,15 @@ pub fn resolve_task(
         H3Checkpoint::Base
     };
     let checkpoint = requested.unwrap_or(derived);
-    match checkpoint {
-        H3Checkpoint::Base if shape.native_references > 0 => {
-            return Err(Error::Unsupported(format!(
-                "minimax-h3: the request asks for the base checkpoint (`transformer/`) but carries \
+    if checkpoint == H3Checkpoint::Base && shape.native_references > 0 {
+        return Err(Error::Unsupported(format!(
+            "minimax-h3: the request asks for the base checkpoint (`transformer/`) but carries \
                  {} native image/video/audio reference(s) — their `<Picture i>` / `<Video k>` / \
                  `<Audio j>` presentation is what the reference checkpoint (`transformer_ref/`) is \
                  trained on. Request checkpoint `reference`, or send the identity as a RefMod, \
                  which is latent-only and composes on either checkpoint",
-                shape.native_references
-            )));
-        }
-        H3Checkpoint::Reference
-            if shape.native_references == 0 && shape.refmods == 0 && !shape.has_anchors() =>
-        {
-            return Err(Error::Msg(
-                "minimax-h3: the request asks for the reference checkpoint (`transformer_ref/`) \
-                 but carries no reference, RefMod, keyframe or guide clip — add the conditioning \
-                 or request checkpoint `base` for text-to-video"
-                    .into(),
-            ));
-        }
-        _ => {}
+            shape.native_references
+        )));
     }
     let task = match checkpoint {
         H3Checkpoint::Reference => H3Task::Ref2va,
@@ -316,6 +306,30 @@ impl GuidePlan {
     /// The rotary time offset of the anchor from the target timeline's origin.
     pub fn time_offset(&self) -> f64 {
         FRAME_RESCALE * self.frame_idx as f64
+    }
+
+    /// The most samples per channel of the guide's soundtrack the render can use: the
+    /// [`Self::max_audio_latents`] it may keep, at one latent per `sample_rate / 40` samples (800
+    /// at the audio VAE's 32 kHz). `None` when it carries no soundtrack.
+    pub fn max_audio_samples_per_channel(&self, sample_rate: u32) -> Option<usize> {
+        self.max_audio_latents
+            .map(|l| l.saturating_mul(sample_rate as usize / 40))
+    }
+
+    /// The guide's soundtrack truncated to [`Self::max_audio_samples_per_channel`] **before** it
+    /// is encoded, on a whole sample frame (as [`crate::truncate_reference_audio`] cuts a
+    /// reference soundtrack), so the encoder never processes audio past the clip and the
+    /// admission pricer's bound is the executed one. Stems are cut the same way.
+    pub fn truncate_audio(&self, track: &AudioTrack) -> AudioTrack {
+        let mut out = track.clone();
+        if let Some(per_channel) = self.max_audio_samples_per_channel(track.sample_rate) {
+            let keep = per_channel.saturating_mul(usize::from(track.channels.max(1)));
+            out.samples.truncate(keep);
+            for stem in &mut out.stems {
+                stem.samples.truncate(keep);
+            }
+        }
+        out
     }
 
     /// Price a guide's soundtrack: audio latents per channel the encoder yields for `audio`
@@ -471,6 +485,39 @@ pub fn fit_guide_frames(
             )
         })
         .collect()
+}
+
+/// The first/last keyframes fitted onto the `width x height` target canvas for the request's
+/// prompt presentation.
+///
+/// * fl2va (grounded or text presentation): the reference fl2va fit — the first keyframe, the
+///   canvas' geometry anchor, stretched; the last cover-cropped ([`crate::h3_keyframe::fit_keyframes`]).
+/// * Beside native references ([`H3Presentation::References`]): every keyframe is a latent-only
+///   guide, as upstream's `MiniMaxH3ReferenceToVideo -> MiniMaxH3AddGuide` anchors it, and
+///   `AddGuide` cover-crops every guide (`_resize(..., "center")`) — so every keyframe is
+///   cover-cropped.
+pub fn fit_anchor_keyframes(
+    images: &[&Image],
+    width: u32,
+    height: u32,
+    presentation: H3Presentation,
+) -> Result<Vec<Image>> {
+    match presentation {
+        H3Presentation::References => images
+            .iter()
+            .map(|img| {
+                crate::h3_keyframe::fit_keyframe(
+                    img,
+                    width,
+                    height,
+                    crate::h3_keyframe::KeyframeFit::CoverCrop,
+                )
+            })
+            .collect(),
+        H3Presentation::GroundedKeyframes | H3Presentation::Text => {
+            crate::h3_keyframe::fit_keyframes(images, width, height)
+        }
+    }
 }
 
 /// The output frames dropped by the guides' overlap trims.
@@ -649,8 +696,13 @@ mod tests {
         let e = resolve_task(shape(0, 0, 1, 1), Some(Base)).unwrap_err();
         assert!(matches!(e, Error::Unsupported(_)), "{e}");
         assert!(e.to_string().contains("checkpoint `reference`"), "{e}");
-        let e = resolve_task(shape(0, 0, 0, 0), Some(Reference)).unwrap_err();
-        assert!(e.to_string().contains("carries no reference"), "{e}");
+        // A text-only render on the explicit reference checkpoint (upstream can run it): t2va
+        // shape, plain prompt, not composed.
+        let r = resolve_task(shape(0, 0, 0, 0), Some(Reference)).unwrap();
+        assert_eq!(
+            (r.task, r.checkpoint, r.presentation, r.is_composed()),
+            (H3Task::Ref2va, Reference, H3Presentation::Text, false)
+        );
         assert_eq!(
             resolve_task(shape(0, 0, 0, 0), Some(Base)).unwrap().task,
             H3Task::T2va
@@ -670,6 +722,11 @@ mod tests {
         assert_eq!((r.task, r.shape.refmods), (H3Task::T2va, 0));
         let r = conditioning_task(&[rm(1.0)], None, None).unwrap();
         assert_eq!((r.task, r.shape.refmods), (H3Task::Ref2va, 1));
+        // On an explicit reference checkpoint a zero-strength RefMod resolves exactly as no RefMod.
+        assert_eq!(
+            conditioning_task(&[rm(0.0)], None, Some(H3Checkpoint::Reference)).unwrap(),
+            conditioning_task(&[], None, Some(H3Checkpoint::Reference)).unwrap()
+        );
     }
 
     fn frame(w: u32, h: u32) -> Image {
@@ -818,5 +875,73 @@ mod tests {
         }];
         assert!(output_trim(&whole, 22).is_err());
         assert_eq!(output_trim(&[], 22).unwrap(), OutputTrim::default());
+    }
+
+    #[test]
+    fn guide_audio_is_truncated_to_the_priced_latents_before_encoding() {
+        let frames: Vec<Image> = (0..5).map(|_| frame(64, 32)).collect();
+        // 3 s of stereo audio anchored at frame 100 of 124: floor(207 - 5/3 * 100) = 40 latents.
+        let long = track(3.0);
+        let plans = plan_guides(
+            &[GuideClipRef {
+                frames: &frames,
+                audio: Some(&long),
+                frame_idx: 100,
+                trim_overlap: false,
+            }],
+            124,
+        )
+        .unwrap();
+        let p = plans[0];
+        assert_eq!(p.max_audio_latents, Some(40));
+        assert_eq!(p.max_audio_samples_per_channel(32_000), Some(32_000));
+        let cut = p.truncate_audio(&long);
+        assert_eq!(cut.samples.len(), 32_000 * 2, "1 s of stereo survives");
+        assert_eq!(&cut.samples[..], &long.samples[..32_000 * 2]);
+        // The pricer's latent count is the one the truncated waveform yields.
+        assert_eq!(p.audio_latents(&long), p.audio_latents(&cut));
+        assert_eq!(p.audio_latents(&cut), 40);
+        // A soundtrack already inside the bound is untouched.
+        let short = track(0.25);
+        assert_eq!(p.truncate_audio(&short), short);
+    }
+
+    #[test]
+    fn keyframes_beside_native_references_are_cover_cropped_like_add_guide() {
+        // A 2:1 frame on a 64x64 canvas: the fl2va first keyframe stretches, a guide cover-crops.
+        let wide = Image {
+            width: 128,
+            height: 64,
+            pixels: (0..128 * 64)
+                .flat_map(|i| {
+                    let x = (i % 128) as u8;
+                    [x, x, x]
+                })
+                .collect(),
+        };
+        let fl2va =
+            fit_anchor_keyframes(&[&wide], 64, 64, H3Presentation::GroundedKeyframes).unwrap();
+        let guided = fit_anchor_keyframes(&[&wide], 64, 64, H3Presentation::References).unwrap();
+        let stretch = crate::h3_keyframe::fit_keyframe(
+            &wide,
+            64,
+            64,
+            crate::h3_keyframe::KeyframeFit::Stretch,
+        )
+        .unwrap();
+        let cover = crate::h3_keyframe::fit_keyframe(
+            &wide,
+            64,
+            64,
+            crate::h3_keyframe::KeyframeFit::CoverCrop,
+        )
+        .unwrap();
+        assert_eq!(fl2va[0], stretch);
+        assert_eq!(guided[0], cover);
+        assert_ne!(stretch, cover, "the two fits differ on a non-canvas aspect");
+        // The cover crop keeps the centre: its left edge is source column 32, not 0.
+        assert!(guided[0].pixels[0] >= 30, "{}", guided[0].pixels[0]);
+        assert!(fl2va[0].pixels[0] <= 2, "{}", fl2va[0].pixels[0]);
+        assert!(guided.iter().all(|g| (g.width, g.height) == (64, 64)));
     }
 }

@@ -492,12 +492,26 @@ pub fn workspace_with_patch(
         transient = transient.max(peak - keep);
         retained = add(&[retained, keep])?;
     }
+    // SW-6060: a guide clip's soundtrack is truncated to the latents it may keep before it is
+    // encoded, so it is priced at that bound rather than the reference duration bound.
+    let guide_plans = crate::h3_task::plan_guides(
+        &crate::h3_task::request_guides(req.conditioning),
+        req.frames as usize,
+    )?;
+    let mut guides = guide_plans.iter();
     for c in req.conditioning {
+        let mut guide_bound = None;
         let audio = match c {
             Conditioning::ReferenceAudio { audio, .. } => Some(audio),
             Conditioning::ReferenceVideo { audio, .. } => audio.as_ref(),
-            // A guide clip's soundtrack (SW-6060) goes through the same audio encoder.
-            Conditioning::GuideClip { audio, .. } => audio.as_ref(),
+            // A guide clip's soundtrack goes through the same audio encoder.
+            Conditioning::GuideClip { audio, .. } => {
+                let plan = guides.next().ok_or_else(bad)?;
+                guide_bound = audio
+                    .as_ref()
+                    .and_then(|a| plan.max_audio_samples_per_channel(a.sample_rate));
+                audio.as_ref()
+            }
             _ => None,
         };
         if let Some(a) = audio {
@@ -510,13 +524,13 @@ pub fn workspace_with_patch(
                 return Err(bad());
             }
             // sc-26691: the engine truncates a reference soundtrack to the generated duration.
-            let per_channel = (a.samples.len() / a.channels as usize).min(
+            let per_channel = (a.samples.len() / a.channels as usize).min(guide_bound.unwrap_or(
                 crate::h3_reference::reference_audio_max_samples_per_channel(
                     req.frames as usize,
                     24.0,
                     a.sample_rate,
                 ),
-            );
+            ));
             let (peak, keep) = audio_encode(per_channel as u64, a.channels as u64, f)?;
             transient = transient.max(peak - keep);
             retained = add(&[retained, keep])?;

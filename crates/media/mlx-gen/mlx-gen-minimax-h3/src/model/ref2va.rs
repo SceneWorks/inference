@@ -68,7 +68,14 @@ impl MiniMaxH3 {
             Some(slots) => {
                 let images: Vec<&mlx_gen::media::Image> =
                     slots.order().iter().map(|&i| keyframes[i].image).collect();
-                crate::keyframe::fit_keyframes(&images, geometry.width, geometry.height)?
+                // Beside native references every keyframe is a cover-cropped guide (upstream
+                // AddGuide); otherwise the fl2va fit.
+                gen_core_h3::h3_task::fit_anchor_keyframes(
+                    &images,
+                    geometry.width,
+                    geometry.height,
+                    resolution.presentation,
+                )?
             }
         };
         let keyframe_frames: Vec<usize> = slots.as_ref().map_or_else(Vec::new, |slots| {
@@ -303,7 +310,10 @@ impl MiniMaxH3 {
             };
             let (audio, channels, latents) = match clip.audio {
                 Some(track) => {
-                    let t = encode_audio(track, plan.max_audio_latents)?;
+                    // Truncated to the samples the clip's remaining track can use before it
+                    // is encoded (what admission prices); the latent crop below stays as the
+                    // exact upstream bound.
+                    let t = encode_audio(&plan.truncate_audio(track), plan.max_audio_latents)?;
                     let (c, l) = (t.shape()[0], t.shape()[1]);
                     (Some(reference_audio_rows(&t)?), c, l)
                 }

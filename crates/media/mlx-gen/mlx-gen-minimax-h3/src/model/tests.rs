@@ -1498,6 +1498,23 @@ fn guide_clips_are_validated_at_the_boundary() {
     assert!(e.to_string().contains("does not fit"), "{e}");
     let e = validate_request(&caps, &with(vec![guide(1, 50, true)])).unwrap_err();
     assert!(e.to_string().contains("inside the clip"), "{e}");
+    // An audio-only guide (a soundtrack continuation) validates on the composed base route; it
+    // has no frames, so it cannot trim an overlap.
+    validate_request(&caps, &with(vec![guide(0, 0, false)])).unwrap();
+    let (task, resolution) =
+        MiniMaxH3Task::resolve_request(&with(vec![guide(0, 0, false)])).unwrap();
+    assert_eq!(task, MiniMaxH3Task::Fl2va);
+    assert!(resolution.is_composed());
+    let e = validate_request(&caps, &with(vec![guide(0, 0, true)])).unwrap_err();
+    assert!(e.to_string().contains("carries no frames"), "{e}");
+    // Text-only on an explicit reference checkpoint validates (SW-6060 decision).
+    let mut text_on_ref = with(Vec::new());
+    text_on_ref.extensions.h3_mut().checkpoint = Some(mlx_gen::gen_core::H3Checkpoint::Reference);
+    validate_request(&caps, &text_on_ref).unwrap();
+    assert_eq!(
+        MiniMaxH3Task::resolve_request(&text_on_ref).unwrap().0,
+        MiniMaxH3Task::Ref2va
+    );
 }
 
 /// sc-19571 — **refuse, do not ignore.** MiniMax-H3 anchors at the checkpoint's trained-in
@@ -2223,4 +2240,134 @@ fn ref2va_native_references_with_refmods_and_a_lora_through_the_provider() {
     assert_ne!(keyed_frames[0].pixels, adapted[0].pixels);
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED model::tests::ref2va_native_references_with_refmods_and_a_lora_through_the_provider");
+}
+
+/// SW-6060 (disabled comparison on the reference checkpoint): a request carrying only
+/// zero-strength RefMods on an explicit reference checkpoint renders **identically** to the same
+/// request with no RefMods — zero strength removes the contribution — through the real provider
+/// render (the plain text-to-video body on `transformer_ref`).
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn zero_strength_refmods_on_the_reference_checkpoint_render_as_none_through_the_provider() {
+    use sw6060::*;
+    let (_root, generator) = fixture_generator();
+    let on_reference = |conditioning: Vec<Conditioning>| {
+        let mut r = request(conditioning);
+        r.extensions.h3_mut().checkpoint = Some(mlx_gen::gen_core::H3Checkpoint::Reference);
+        r
+    };
+    let mut zero = refmod(2, 0.0);
+    if let Conditioning::RefModLatent { strength, .. } = &mut zero {
+        *strength = 0.0;
+    }
+    let disabled = on_reference(vec![zero]);
+    let none = on_reference(Vec::new());
+    for r in [&disabled, &none] {
+        let (task, resolution) = MiniMaxH3Task::resolve_request(r).unwrap();
+        assert_eq!(task, MiniMaxH3Task::Ref2va);
+        assert!(!resolution.is_composed());
+    }
+    let (a, a_audio) = render(&generator, &disabled);
+    let (b, b_audio) = render(&generator, &none);
+    assert_eq!(a.len(), 124);
+    assert_eq!(a, b, "zero strength renders exactly as no RefMod");
+    assert_eq!(a_audio, b_audio);
+    let enabled = render(&generator, &on_reference(vec![refmod(2, 0.0)])).0;
+    assert_ne!(
+        enabled[0].pixels, a[0].pixels,
+        "a non-zero RefMod does change it"
+    );
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED model::tests::zero_strength_refmods_on_the_reference_checkpoint_render_as_none_through_the_provider");
+}
+
+/// SW-6060: RefMods beside first/last keyframes on the **base** checkpoint with an H3 LoRA,
+/// through the real provider render — the adapter folds onto the base DiT on the composed path.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn refmods_and_keyframes_on_base_with_a_lora_through_the_provider() {
+    use sw6060::*;
+    let (root, generator) = fixture_generator();
+    let r = request(vec![
+        Conditioning::Keyframe {
+            image: picture(256, 256, 2),
+            frame_idx: 0,
+            strength: 1.0,
+        },
+        Conditioning::Keyframe {
+            image: picture(256, 256, 11),
+            frame_idx: -1,
+            strength: 1.0,
+        },
+        refmod(2, 0.0),
+    ]);
+    let (task, resolution) = MiniMaxH3Task::resolve_request(&r).unwrap();
+    assert_eq!(task, MiniMaxH3Task::Fl2va);
+    assert_eq!(resolution.checkpoint, mlx_gen::gen_core::H3Checkpoint::Base);
+    let plain = render(&generator, &r).0;
+    let mut lora = generator;
+    lora.adapters = vec![AdapterSpec::new(
+        tiny_lora(root.path()),
+        1.0,
+        AdapterKind::Lora,
+    )];
+    let adapted = render(&lora, &r).0;
+    assert_eq!(adapted.len(), 124);
+    assert_ne!(
+        adapted[0].pixels, plain[0].pixels,
+        "the LoRA folds onto the base DiT"
+    );
+    assert_eq!(render(&lora, &r).0, adapted);
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED model::tests::refmods_and_keyframes_on_base_with_a_lora_through_the_provider");
+}
+
+/// SW-6060: a **Turbo-shaped** request — a distillation adapter, a reduced step count and the
+/// turbo video shift — with RefMods and a first-frame keyframe, through the real provider render.
+/// Each Turbo knob reaches the render beside the RefMods.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn turbo_shaped_refmod_request_through_the_provider() {
+    use sw6060::*;
+    let (root, mut generator) = fixture_generator();
+    generator.adapters = vec![AdapterSpec::new(
+        tiny_lora(root.path()),
+        1.0,
+        AdapterKind::Lora,
+    )];
+    let turbo = |steps: u32, shift: Option<f32>| {
+        let mut r = request(vec![
+            Conditioning::Keyframe {
+                image: picture(256, 256, 4),
+                frame_idx: 0,
+                strength: 1.0,
+            },
+            refmod(2, 0.5),
+            refmod(1, 1.5),
+        ]);
+        r.steps = Some(steps);
+        r.scheduler_shift = shift;
+        r
+    };
+    let fast = render(&generator, &turbo(4, Some(6.0))).0;
+    assert_eq!(fast.len(), 124);
+    assert_ne!(
+        render(&generator, &turbo(4, None)).0[0].pixels,
+        fast[0].pixels,
+        "the turbo shift reaches the schedule"
+    );
+    assert_ne!(
+        render(&generator, &turbo(2, Some(6.0))).0[0].pixels,
+        fast[0].pixels,
+        "the step count reaches the schedule"
+    );
+    let mut bare = generator;
+    bare.adapters.clear();
+    assert_ne!(
+        render(&bare, &turbo(4, Some(6.0))).0[0].pixels,
+        fast[0].pixels,
+        "the adapter reaches the DiT"
+    );
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED model::tests::turbo_shaped_refmod_request_through_the_provider");
 }
