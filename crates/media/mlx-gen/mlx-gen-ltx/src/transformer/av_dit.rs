@@ -437,6 +437,53 @@ impl AvDiT {
         perturbation: AvPerturbation,
         adapter_scales: Option<&ScaleContext<'_>>,
     ) -> Result<(Array, Array)> {
+        let (v_vel, a_vel, _) = self.forward_controlled_with_hooks(
+            video_latent,
+            video_timestep,
+            video_context,
+            video_mask,
+            video_positions,
+            audio_latent,
+            audio_timestep,
+            audio_context,
+            audio_mask,
+            audio_positions,
+            video_keyframes_mask,
+            rope_epoch,
+            perturbation,
+            adapter_scales,
+            None,
+            &mut mlx_gen::block_stack::NoopBlockHooks,
+        )?;
+        Ok((v_vel, a_vel))
+    }
+
+    /// Hook-accepting AV forward through [`mlx_gen::block_stack::MlxBlockStack`] so callers can
+    /// attach observation, perturbation-override, checkpoint, extra-KV, and window-lifecycle hooks
+    /// to both resident and streamed LTX trunks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_controlled_with_hooks<H>(
+        &self,
+        video_latent: &Array,
+        video_timestep: &Array,
+        video_context: &Array,
+        video_mask: Option<&Array>,
+        video_positions: &Array,
+        audio_latent: &Array,
+        audio_timestep: &Array,
+        audio_context: &Array,
+        audio_mask: Option<&Array>,
+        audio_positions: &Array,
+        video_keyframes_mask: Option<&Array>,
+        rope_epoch: Option<u64>,
+        perturbation: AvPerturbation,
+        adapter_scales: Option<&ScaleContext<'_>>,
+        stack_config: Option<mlx_gen::block_stack::BlockStackConfig>,
+        hooks: &mut H,
+    ) -> Result<(Array, Array, mlx_gen::block_stack::BlockStackDiagnostics)>
+    where
+        H: mlx_gen::block_stack::BlockStackHooks<(Array, Array)>,
+    {
         let vp = self.video.prepare(
             video_latent,
             video_timestep,
@@ -459,63 +506,61 @@ impl AvDiT {
         let (va, aa) = (vp.args(video_mask), ap.args(audio_mask));
         let stack = mlx_gen::block_stack::MlxBlockStack::new(self.block_stack_layout())?;
         let (branch, policy) = perturbation.to_block_stack_policy();
-        let (vx, ax) = match &self.blocks {
+        let ((vx, ax), diag) = match &self.blocks {
             AvBlocks::Resident(blocks) => {
-                let cfg = mlx_gen::block_stack::BlockStackConfig::resident_default()
-                    .with_branch(branch)
-                    .with_perturbation(policy);
-                let (out, _) = stack.run_resident(
+                let cfg = stack_config.unwrap_or_else(|| {
+                    mlx_gen::block_stack::BlockStackConfig::resident_default()
+                        .with_branch(branch)
+                        .with_perturbation(policy)
+                });
+                stack.run_resident(
                     0,
                     blocks,
                     &cfg,
                     &self.cancel,
                     (vx0, ax0),
-                    &mut mlx_gen::block_stack::NoopBlockHooks,
+                    hooks,
                     |block, (vx, ax), _kv, ctx| {
-                        let index = ctx.local_index;
-                        let base = perturbation.attention_plan(index);
                         let plan = AvAttentionPlan {
-                            run_self: base.run_self && ctx.perturbation.run_self_attention(),
-                            run_cross_modal: base.run_cross_modal
-                                && ctx.perturbation.run_cross_modal_attention(),
+                            run_self: ctx.perturbation.run_self_attention(),
+                            run_cross_modal: ctx.perturbation.run_cross_modal_attention(),
                         };
                         block.forward_controlled(&vx, &ax, &va, &aa, plan, adapter_scales)
                     },
-                )?;
-                out
+                )?
             }
             AvBlocks::Streamed(stream) => {
                 // Rung 4 via the shared MlxBlockStack driver (`SW-7007` / `COMP-3`).
                 let plan = self.block_plan.get();
-                let cfg = mlx_gen::block_stack::BlockStackConfig::windowed(plan.window())
-                    .with_branch(branch)
-                    .with_perturbation(policy)
+                let cfg = stack_config
+                    .unwrap_or_else(|| {
+                        mlx_gen::block_stack::BlockStackConfig::windowed(plan.window())
+                            .with_branch(branch)
+                            .with_perturbation(policy)
+                    })
+                    .with_window(Some(plan.window()))
                     .with_cancel_per_block(false);
-                let (out, _) = stack.run_streamed_state(
+                stack.run_streamed_state(
                     0,
                     &cfg,
                     &self.cancel,
                     (vx0, ax0),
-                    &mut mlx_gen::block_stack::NoopBlockHooks,
+                    hooks,
                     || stream.open(),
                     |view, index| stream.materialize(view, index),
                     |block, (vx, ax), _kv, ctx| {
-                        let index = ctx.local_index;
-                        let base = perturbation.attention_plan(index);
                         let attn_plan = AvAttentionPlan {
-                            run_self: base.run_self && ctx.perturbation.run_self_attention(),
-                            run_cross_modal: base.run_cross_modal
-                                && ctx.perturbation.run_cross_modal_attention(),
+                            run_self: ctx.perturbation.run_self_attention(),
+                            run_cross_modal: ctx.perturbation.run_cross_modal_attention(),
                         };
                         block.forward_controlled(&vx, &ax, &va, &aa, attn_plan, adapter_scales)
                     },
-                )?;
-                out
+                )?
             }
         };
         let v_vel = self.video.output_head(&vx, &vp.emb_ts, adapter_scales)?;
         let a_vel = self.audio.output_head(&ax, &ap.emb_ts, adapter_scales)?;
-        Ok((v_vel, a_vel))
+        Ok((v_vel, a_vel, diag))
     }
 
     /// **Video-only** forward through the AV stack — the reference `LTXModel` called with
@@ -611,9 +656,7 @@ impl AvDiT {
                     vp.x.clone(),
                     &mut mlx_gen::block_stack::NoopBlockHooks,
                     |block, vx, _kv, ctx| {
-                        let index = ctx.local_index;
-                        let run_self = perturbation.attention_plan(index).run_self
-                            && ctx.perturbation.run_self_attention();
+                        let run_self = ctx.perturbation.run_self_attention();
                         block.forward_video_only_controlled(&vx, &va, run_self, adapter_scales)
                     },
                 )?;
@@ -634,9 +677,7 @@ impl AvDiT {
                     || stream.open(),
                     |view, index| stream.materialize(view, index),
                     |block, vx, _kv, ctx| {
-                        let index = ctx.local_index;
-                        let run_self = perturbation.attention_plan(index).run_self
-                            && ctx.perturbation.run_self_attention();
+                        let run_self = ctx.perturbation.run_self_attention();
                         block.forward_video_only_controlled(&vx, &va, run_self, adapter_scales)
                     },
                 )?;

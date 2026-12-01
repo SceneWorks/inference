@@ -303,6 +303,7 @@ impl AvPerturbation {
     }
 
     #[must_use]
+    #[cfg(test)]
     pub(super) const fn attention_plan(self, block_index: usize) -> AvAttentionPlan {
         AvAttentionPlan {
             run_self: block_index >= u64::BITS as usize

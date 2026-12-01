@@ -28,7 +28,7 @@ pub fn run_streamed<V, Block, S, H>(
     run_block: impl FnMut(
         &Block,
         S,
-        Option<ExtraKvPayload<H::ExtraKv>>,
+        Option<&ExtraKvPayload<H::ExtraKv>>,
         &BlockHookContext<'_>,
     ) -> Result<S>,
 ) -> Result<(S, BlockStackDiagnostics)>
@@ -37,7 +37,7 @@ where
 {
     let window_size = match config.residency.mode {
         BlockStreamMode::Windowed { window_size } => Some(window_size),
-        BlockStreamMode::Resident => None,
+        BlockStreamMode::Resident => stack.layout().groups.get(group_index).map(|g| g.count),
     };
     if let Ok(plan) = stack
         .layout()
@@ -54,6 +54,53 @@ where
         hooks,
         open_view,
         load_block,
+        run_block,
+    )
+}
+
+/// Execute a streamed block group on Candle with window-level batch materialization (loading and
+/// validating an entire `Range<usize>` window at once, e.g. SC-15792), execution-policy telemetry,
+/// and mandatory per-forward teardown `Device::synchronize()`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_streamed_windows<V, Block, S, H>(
+    stack: &CandleBlockStack,
+    device: &Device,
+    group_index: usize,
+    config: &BlockStackConfig,
+    cancel: &CancelFlag,
+    init: S,
+    hooks: &mut H,
+    open_view: impl FnMut() -> Result<V>,
+    load_window: impl FnMut(&mut V, std::ops::Range<usize>) -> Result<Vec<Block>>,
+    run_block: impl FnMut(
+        &Block,
+        S,
+        Option<&ExtraKvPayload<H::ExtraKv>>,
+        &BlockHookContext<'_>,
+    ) -> Result<S>,
+) -> Result<(S, BlockStackDiagnostics)>
+where
+    H: BlockStackHooks<S>,
+{
+    let window_size = match config.residency.mode {
+        BlockStreamMode::Windowed { window_size } => Some(window_size),
+        BlockStreamMode::Resident => stack.layout().groups.get(group_index).map(|g| g.count),
+    };
+    if let Ok(plan) = stack
+        .layout()
+        .block_plan_for_group(group_index, window_size)
+    {
+        crate::execution::policy("transformer_block_plan", format!("{plan:?}").into());
+    }
+    stack.run_streamed_windows(
+        device,
+        group_index,
+        config,
+        cancel,
+        init,
+        hooks,
+        open_view,
+        load_window,
         run_block,
     )
 }

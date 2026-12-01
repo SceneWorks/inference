@@ -228,7 +228,7 @@ impl MlxBlockStack {
         mut run_block: impl FnMut(
             &Block,
             S,
-            Option<ExtraKvPayload<H::ExtraKv>>,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
             &BlockHookContext<'_>,
         ) -> Result<S>,
     ) -> Result<(S, BlockStackDiagnostics)>
@@ -264,7 +264,7 @@ impl MlxBlockStack {
         mut run_block: impl FnMut(
             &Block,
             S,
-            Option<ExtraKvPayload<H::ExtraKv>>,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
             &BlockHookContext<'_>,
         ) -> Result<S>,
     ) -> Result<S>
@@ -303,7 +303,7 @@ impl MlxBlockStack {
         run_block: impl FnMut(
             &Block,
             S,
-            Option<ExtraKvPayload<H::ExtraKv>>,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
             &BlockHookContext<'_>,
         ) -> Result<S>,
     ) -> Result<(S, BlockStackDiagnostics)>
@@ -339,7 +339,7 @@ impl MlxBlockStack {
         run_block: impl FnMut(
             &Block,
             S,
-            Option<ExtraKvPayload<H::ExtraKv>>,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
             &BlockHookContext<'_>,
         ) -> Result<S>,
     ) -> Result<(S, BlockStackDiagnostics)>
@@ -377,7 +377,7 @@ impl MlxBlockStack {
         mut run_block: impl FnMut(
             &Block,
             S,
-            Option<ExtraKvPayload<H::ExtraKv>>,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
             &BlockHookContext<'_>,
         ) -> Result<S>,
     ) -> Result<(S, BlockStackDiagnostics)>

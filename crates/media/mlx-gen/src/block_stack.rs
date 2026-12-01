@@ -32,7 +32,7 @@ pub fn run_weights_streamed<Block, S, H>(
     run_block: impl FnMut(
         &Block,
         S,
-        Option<ExtraKvPayload<H::ExtraKv>>,
+        Option<&ExtraKvPayload<H::ExtraKv>>,
         &BlockHookContext<'_>,
     ) -> Result<S>,
 ) -> Result<(S, BlockStackDiagnostics)>

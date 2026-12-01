@@ -177,7 +177,7 @@ impl CandleBlockStack {
         mut run_block: impl FnMut(
             &Block,
             S,
-            Option<ExtraKvPayload<H::ExtraKv>>,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
             &BlockHookContext<'_>,
         ) -> Result<S>,
     ) -> Result<(S, BlockStackDiagnostics)>
@@ -213,7 +213,7 @@ impl CandleBlockStack {
         mut run_block: impl FnMut(
             &Block,
             S,
-            Option<ExtraKvPayload<H::ExtraKv>>,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
             &BlockHookContext<'_>,
         ) -> Result<S>,
     ) -> Result<S>
@@ -253,7 +253,7 @@ impl CandleBlockStack {
         run_block: impl FnMut(
             &Block,
             S,
-            Option<ExtraKvPayload<H::ExtraKv>>,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
             &BlockHookContext<'_>,
         ) -> Result<S>,
     ) -> Result<(S, BlockStackDiagnostics)>
@@ -293,7 +293,7 @@ impl CandleBlockStack {
         mut run_block: impl FnMut(
             &Block,
             S,
-            Option<ExtraKvPayload<H::ExtraKv>>,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
             &BlockHookContext<'_>,
         ) -> Result<S>,
     ) -> Result<S>
@@ -321,6 +321,91 @@ impl CandleBlockStack {
         crate::exec_policy::synchronize_result(device, outcome)
     }
 
+    /// Execute a streamed block group over Candle weights with window-level batch materialization
+    /// (`load_window` runs once per window `Range<usize>`, keeping all blocks in the window live
+    /// together, followed by mandatory per-forward teardown `Device::synchronize()`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_streamed_windows<V, Block, S, H>(
+        &self,
+        device: &Device,
+        group_index: usize,
+        config: &BlockStackConfig,
+        cancel: &CancelFlag,
+        init: S,
+        hooks: &mut H,
+        open_view: impl FnMut() -> Result<V>,
+        load_window: impl FnMut(&mut V, std::ops::Range<usize>) -> Result<Vec<Block>>,
+        run_block: impl FnMut(
+            &Block,
+            S,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
+            &BlockHookContext<'_>,
+        ) -> Result<S>,
+    ) -> Result<(S, BlockStackDiagnostics)>
+    where
+        H: BlockStackHooks<S>,
+    {
+        let mut diag = BlockStackDiagnostics::default();
+        let state = self.run_streamed_windows_into(
+            device,
+            group_index,
+            config,
+            cancel,
+            init,
+            hooks,
+            &mut diag,
+            open_view,
+            load_window,
+            run_block,
+        )?;
+        Ok((state, diag))
+    }
+
+    /// Execute a streamed block group with window-level batch materialization, accumulating
+    /// diagnostics into `diag` and synchronizing `device` once at teardown on every exit path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_streamed_windows_into<V, Block, S, H>(
+        &self,
+        device: &Device,
+        group_index: usize,
+        config: &BlockStackConfig,
+        cancel: &CancelFlag,
+        init: S,
+        hooks: &mut H,
+        diag: &mut BlockStackDiagnostics,
+        open_view: impl FnMut() -> Result<V>,
+        mut load_window: impl FnMut(&mut V, std::ops::Range<usize>) -> Result<Vec<Block>>,
+        mut run_block: impl FnMut(
+            &Block,
+            S,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
+            &BlockHookContext<'_>,
+        ) -> Result<S>,
+    ) -> Result<S>
+    where
+        H: BlockStackHooks<S>,
+    {
+        let mut backend = CandleBlockWindowBackend::new(open_view);
+        let outcome = self
+            .inner
+            .run_streamed_windows_into(
+                group_index,
+                &mut backend,
+                config,
+                cancel,
+                init,
+                hooks,
+                diag,
+                |view, range| load_window(view, range).map_err(gen_core::Error::from),
+                |_state| Ok(()),
+                |block, state, kv, ctx| {
+                    run_block(block, state, kv, ctx).map_err(gen_core::Error::from)
+                },
+            )
+            .map_err(CandleError::from);
+        crate::exec_policy::synchronize_result(device, outcome)
+    }
+
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn run_streamed_with_sync<V, Block, S, H>(
@@ -335,7 +420,7 @@ impl CandleBlockStack {
         mut run_block: impl FnMut(
             &Block,
             S,
-            Option<ExtraKvPayload<H::ExtraKv>>,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
             &BlockHookContext<'_>,
         ) -> Result<S>,
         teardown_sync: impl FnOnce() -> Result<()>,
@@ -512,5 +597,38 @@ mod tests {
         // block 0: 0 + 1 + 5 = 6; block 1: 6 + 2 + 6 = 14
         assert_eq!(out, 14);
         assert_eq!(diag.blocks_executed, 2);
+    }
+
+    #[test]
+    fn candle_block_stack_run_streamed_windows_materializes_once_per_window() {
+        let layout = BlockStackLayout::single_group(
+            "candle_windows",
+            BlockGroupLayout::new("blocks", "blocks.", BlockGroupKind::SingleStream, 4)
+                .with_streamable(true),
+        );
+        let stack = CandleBlockStack::new(layout).unwrap();
+        let mut loaded_ranges = Vec::new();
+        let (out, diag) = stack
+            .run_streamed_windows(
+                &Device::Cpu,
+                0,
+                &BlockStackConfig::windowed(2),
+                &CancelFlag::default(),
+                0usize,
+                &mut NoopBlockHooks,
+                || Ok(()),
+                |_v, range| {
+                    loaded_ranges.push(range.clone());
+                    Ok(range.map(|i| i + 1).collect())
+                },
+                |b, s, _kv, _ctx| Ok(s + *b),
+            )
+            .unwrap();
+        assert_eq!(out, 10);
+        assert_eq!(loaded_ranges, vec![0..2, 2..4]);
+        assert_eq!(diag.windows_opened, 2);
+        assert_eq!(diag.blocks_materialized, 4);
+        assert_eq!(diag.blocks_executed, 4);
+        assert_eq!(diag.evictions, 2);
     }
 }

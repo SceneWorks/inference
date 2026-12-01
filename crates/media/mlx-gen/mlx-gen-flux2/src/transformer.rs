@@ -20,8 +20,8 @@ use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
 use mlx_gen::array::scalar;
 use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionPlan};
 use mlx_gen::block_stack::{
-    BlockPerturbationPolicy, BlockStackConfig, BlockStackLayout, BranchKind, BranchSet,
-    MlxBlockStack, MlxPostBlockHook, NoopBlockHooks,
+    BlockGroupKind, BlockGroupLayout, BlockPerturbationPolicy, BlockStackConfig, BlockStackLayout,
+    BranchKind, BranchSet, MlxBlockStack, MlxPostBlockHook, NoopBlockHooks,
 };
 use mlx_gen::nn::silu;
 use mlx_gen::weights::Weights;
@@ -905,19 +905,54 @@ impl Flux2Transformer {
     }
 
     /// Declarative MMDiT [`BlockStackLayout`] for FLUX.2 given block counts and streamability.
+    ///
+    /// Falls back to a single-group layout when either sibling group has count `0` (mirroring
+    /// `candle-gen-flux`'s single-group fallback).
     pub fn block_stack_layout_for(
         double_blocks: usize,
         single_blocks: usize,
         streamable: bool,
     ) -> BlockStackLayout {
-        BlockStackLayout::mmdit(
-            "flux2",
-            "transformer_blocks.",
-            double_blocks,
-            "single_transformer_blocks.",
-            single_blocks,
-            streamable,
-        )
+        match (double_blocks, single_blocks) {
+            (d, s) if d > 0 && s > 0 => BlockStackLayout::mmdit(
+                "flux2",
+                "transformer_blocks.",
+                d,
+                "single_transformer_blocks.",
+                s,
+                streamable,
+            ),
+            (d, 0) if d > 0 => BlockStackLayout::single_group(
+                "flux2",
+                BlockGroupLayout::new(
+                    "double_blocks",
+                    "transformer_blocks.",
+                    BlockGroupKind::DoubleStream,
+                    d,
+                )
+                .with_streamable(streamable)
+                .with_perturbation(true),
+            ),
+            (0, s) if s > 0 => BlockStackLayout::single_group(
+                "flux2",
+                BlockGroupLayout::new(
+                    "single_blocks",
+                    "single_transformer_blocks.",
+                    BlockGroupKind::SingleStream,
+                    s,
+                )
+                .with_streamable(streamable)
+                .with_perturbation(true),
+            ),
+            _ => BlockStackLayout::mmdit(
+                "flux2",
+                "transformer_blocks.",
+                double_blocks,
+                "single_transformer_blocks.",
+                single_blocks,
+                streamable,
+            ),
+        }
     }
 
     /// Declarative MMDiT [`BlockStackLayout`] describing FLUX.2's double and single block stacks
@@ -1147,7 +1182,16 @@ impl Flux2Transformer {
             None => None,
         };
 
-        let stack = MlxBlockStack::new(self.block_stack_layout())?;
+        let stack_layout = self.block_stack_layout();
+        let stack = (stack_layout.total_blocks() > 0)
+            .then(|| MlxBlockStack::new(stack_layout))
+            .transpose()?;
+        let double_group = stack
+            .as_ref()
+            .and_then(|s| s.layout().group_index("double_blocks"));
+        let single_group = stack
+            .as_ref()
+            .and_then(|s| s.layout().group_index("single_blocks"));
         let target_seq = pag.map_or(0, |(_, ts)| ts);
         let mut stack_config = BlockStackConfig::resident_default();
         if let Some((layers, _)) = pag {
@@ -1162,8 +1206,9 @@ impl Flux2Transformer {
             }
         }
 
-        let (txt, img) = match block_window {
-            None => {
+        let (txt, img) = match (block_window, &stack, double_group) {
+            (_, None, _) | (_, _, None) => (txt, img),
+            (None, Some(stack), Some(double_group)) => {
                 if self.block_stream.is_some() {
                     return Err(Error::Unsupported(
                         "flux2: a deferred transformer requires an explicit block window"
@@ -1173,7 +1218,7 @@ impl Flux2Transformer {
                 let cancel = mlx_gen::CancelFlag::default();
                 let run_double = |block: &DoubleBlock,
                                   (txt, img): (Array, Array),
-                                  _kv: Option<mlx_gen::block_stack::ExtraKvPayload<()>>,
+                                  _kv: Option<&mlx_gen::block_stack::ExtraKvPayload<()>>,
                                   ctx: &mlx_gen::block_stack::BlockHookContext<'_>|
                  -> Result<(Array, Array)> {
                     let idx = ctx.local_index;
@@ -1192,7 +1237,7 @@ impl Flux2Transformer {
                 };
                 if hints.is_none() && mem.eval_cadence.is_none() {
                     let (out, _) = stack.run_resident(
-                        0,
+                        double_group,
                         &self.double_blocks,
                         &stack_config,
                         &cancel,
@@ -1217,7 +1262,7 @@ impl Flux2Transformer {
                         },
                     );
                     let (out, _) = stack.run_resident(
-                        0,
+                        double_group,
                         &self.double_blocks,
                         &stack_config,
                         &cancel,
@@ -1228,7 +1273,7 @@ impl Flux2Transformer {
                     out
                 }
             }
-            Some((size, cancel)) => {
+            (Some((size, cancel)), Some(stack), Some(double_group)) => {
                 if control.is_some()
                     || !self.double_blocks.is_empty()
                     || !self.single_blocks.is_empty()
@@ -1245,7 +1290,7 @@ impl Flux2Transformer {
                     .with_window(Some(size))
                     .with_cancel_per_block(false);
                 let (out, _) = stack.run_streamed(
-                    0,
+                    double_group,
                     &streamed_cfg,
                     cancel,
                     (txt, img),
@@ -1279,12 +1324,13 @@ impl Flux2Transformer {
         let txt_seq = txt.shape()[1];
         let hidden = concatenate_axis(&[&txt, &img], 1)?;
         let ms = self.mod_single.forward(&temb)?;
-        let hidden = match block_window {
-            None => {
+        let hidden = match (block_window, &stack, single_group) {
+            (_, None, _) | (_, _, None) => hidden,
+            (None, Some(stack), Some(single_group)) => {
                 let cancel = mlx_gen::CancelFlag::default();
                 let run_single = |block: &SingleBlock,
                                   hidden: Array,
-                                  _kv: Option<mlx_gen::block_stack::ExtraKvPayload<()>>,
+                                  _kv: Option<&mlx_gen::block_stack::ExtraKvPayload<()>>,
                                   ctx: &mlx_gen::block_stack::BlockHookContext<'_>|
                  -> Result<Array> {
                     let idx = ctx.local_index;
@@ -1302,7 +1348,7 @@ impl Flux2Transformer {
                 };
                 if mem.eval_cadence.is_none() {
                     let (out, _) = stack.run_resident(
-                        1,
+                        single_group,
                         &self.single_blocks,
                         &stack_config,
                         &cancel,
@@ -1319,7 +1365,7 @@ impl Flux2Transformer {
                         Ok(hidden)
                     });
                     let (out, _) = stack.run_resident(
-                        1,
+                        single_group,
                         &self.single_blocks,
                         &stack_config,
                         &cancel,
@@ -1330,7 +1376,7 @@ impl Flux2Transformer {
                     out
                 }
             }
-            Some((size, cancel)) => {
+            (Some((size, cancel)), Some(stack), Some(single_group)) => {
                 let source = self.block_stream.as_ref().ok_or_else(|| {
                     Error::Unsupported("flux2: no snapshot-backed block stream".to_owned())
                 })?;
@@ -1338,7 +1384,7 @@ impl Flux2Transformer {
                     .with_window(Some(size))
                     .with_cancel_per_block(false);
                 let (out, _) = stack.run_streamed(
-                    1,
+                    single_group,
                     &streamed_cfg,
                     cancel,
                     hidden,
@@ -2952,5 +2998,18 @@ mod tests {
         assert_eq!(layout.groups[1].count, 48);
         assert!(layout.is_streamable());
         assert_eq!(layout.locate(8).unwrap().group_id, "single_blocks");
+
+        // Single-group fallback when either sibling group has count 0.
+        let double_only = Flux2Transformer::block_stack_layout_for(4, 0, false);
+        double_only.validate().expect("double-only fallback valid");
+        assert_eq!(double_only.groups.len(), 1);
+        assert_eq!(double_only.group_index("double_blocks"), Some(0));
+        assert_eq!(double_only.group_index("single_blocks"), None);
+
+        let single_only = Flux2Transformer::block_stack_layout_for(0, 6, false);
+        single_only.validate().expect("single-only fallback valid");
+        assert_eq!(single_only.groups.len(), 1);
+        assert_eq!(single_only.group_index("double_blocks"), None);
+        assert_eq!(single_only.group_index("single_blocks"), Some(0));
     }
 }

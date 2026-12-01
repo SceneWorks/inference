@@ -10,8 +10,10 @@ use std::sync::Arc;
 
 use candle_core::{DType, Device, Module, Result, Tensor, TensorId, D};
 use candle_gen::block_stack::{
-    BlockGroupKind, BlockGroupLayout, BlockHookContext, BlockPostResult, BlockStackConfig,
-    BlockStackHooks, BlockStackLayout, CandleBlockStack, CandlePostBlockHook,
+    AttnPerturbationSerde, BlockGroupKind, BlockGroupLayout, BlockHookContext,
+    BlockPerturbationAction, BlockPostResult, BlockStackConfig, BlockStackDiagnostics,
+    BlockStackHooks, BlockStackLayout, CandleBlockStack, CandlePostBlockHook, CompositeBlockHooks,
+    NoopBlockHooks,
 };
 use candle_gen::gen_core;
 #[cfg(test)]
@@ -1446,7 +1448,7 @@ impl ZImageTransformer2DModel {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn refine_image<F>(
         &self,
-        mut hidden: Tensor,
+        hidden: Tensor,
         attention_mask: Option<&Tensor>,
         cos: &Tensor,
         sin: &Tensor,
@@ -1457,18 +1459,38 @@ impl ZImageTransformer2DModel {
     where
         F: FnMut(usize, Tensor) -> candle_gen::Result<Tensor>,
     {
-        for (index, layer) in self.noise_refiner.iter().enumerate() {
-            hidden = layer.forward_with_attention_plan(
-                &hidden,
-                attention_mask,
-                cos,
-                sin,
-                Some(adaln),
-                attention_plan,
-            )?;
-            hidden = after_layer(index, hidden)?;
+        if self.noise_refiner.is_empty() {
+            return Ok(hidden);
         }
-        Ok(hidden)
+        let stack = CandleBlockStack::new(self.block_stack_layout())?;
+        let group_idx = stack
+            .layout()
+            .group_index("noise_refiner")
+            .expect("z_image layout declares noise_refiner group");
+        let uncancelled = candle_gen::gen_core::CancelFlag::default();
+        let cancel = attention_plan.cancel.unwrap_or(&uncancelled);
+        let config = BlockStackConfig::resident_default();
+        let mut hook =
+            CandlePostBlockHook::new(|state: Tensor, ctx| after_layer(ctx.local_index, state));
+        let (out, _) = stack.run_resident(
+            group_idx,
+            &self.noise_refiner,
+            &config,
+            cancel,
+            hidden,
+            &mut hook,
+            |layer, state, _kv, _ctx| {
+                layer.forward_with_attention_plan(
+                    &state,
+                    attention_mask,
+                    cos,
+                    sin,
+                    Some(adaln),
+                    attention_plan,
+                )
+            },
+        )?;
+        Ok(out)
     }
 
     pub(crate) fn embed_caption(&self, cap_feats: &Tensor) -> Result<Tensor> {
@@ -1478,23 +1500,42 @@ impl ZImageTransformer2DModel {
 
     pub(crate) fn refine_caption(
         &self,
-        mut hidden: Tensor,
+        hidden: Tensor,
         attention_mask: Option<&Tensor>,
         cos: &Tensor,
         sin: &Tensor,
         attention_plan: AttentionPlan<'_>,
     ) -> candle_gen::Result<Tensor> {
-        for layer in &self.context_refiner {
-            hidden = layer.forward_with_attention_plan(
-                &hidden,
-                attention_mask,
-                cos,
-                sin,
-                None,
-                attention_plan,
-            )?;
+        if self.context_refiner.is_empty() {
+            return Ok(hidden);
         }
-        Ok(hidden)
+        let stack = CandleBlockStack::new(self.block_stack_layout())?;
+        let group_idx = stack
+            .layout()
+            .group_index("context_refiner")
+            .expect("z_image layout declares context_refiner group");
+        let uncancelled = candle_gen::gen_core::CancelFlag::default();
+        let cancel = attention_plan.cancel.unwrap_or(&uncancelled);
+        let config = BlockStackConfig::resident_default();
+        let (out, _) = stack.run_resident(
+            group_idx,
+            &self.context_refiner,
+            &config,
+            cancel,
+            hidden,
+            &mut NoopBlockHooks,
+            |layer, state, _kv, _ctx| {
+                layer.forward_with_attention_plan(
+                    &state,
+                    attention_mask,
+                    cos,
+                    sin,
+                    None,
+                    attention_plan,
+                )
+            },
+        )?;
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1520,7 +1561,8 @@ impl ZImageTransformer2DModel {
             adaln,
             attention_plan,
             transformer_window,
-            |_| BlockGuidance::Ordinary(None),
+            None,
+            None,
             after_layer,
         )
     }
@@ -1548,17 +1590,19 @@ impl ZImageTransformer2DModel {
                 .with_checkpoint(true),
             );
         }
-        groups.push(
-            BlockGroupLayout::new(
-                "layers",
-                "layers.",
-                BlockGroupKind::SingleStream,
-                cfg.n_layers,
-            )
-            .with_streamable(streamable)
-            .with_checkpoint(true)
-            .with_perturbation(true),
-        );
+        if cfg.n_layers > 0 {
+            groups.push(
+                BlockGroupLayout::new(
+                    "layers",
+                    "layers.",
+                    BlockGroupKind::SingleStream,
+                    cfg.n_layers,
+                )
+                .with_streamable(streamable)
+                .with_checkpoint(true)
+                .with_perturbation(true),
+            );
+        }
         BlockStackLayout::new("z_image", groups)
     }
 
@@ -1572,7 +1616,7 @@ impl ZImageTransformer2DModel {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_layers<'a>(
+    fn run_layers(
         &self,
         hidden: Tensor,
         attention_mask: Option<&Tensor>,
@@ -1581,32 +1625,137 @@ impl ZImageTransformer2DModel {
         adaln: &Tensor,
         attention_plan: AttentionPlan<'_>,
         transformer_window: usize,
-        guidance_for_layer: impl Fn(usize) -> BlockGuidance<'a>,
-        mut after_layer: impl FnMut(usize, Tensor) -> candle_gen::Result<Tensor>,
+        nag: Option<&PreparedNag>,
+        pag: Option<(crate::common::PagStepContext<'_>, usize)>,
+        after_layer: impl FnMut(usize, Tensor) -> candle_gen::Result<Tensor>,
     ) -> candle_gen::Result<Tensor> {
+        let (out, _) = self.run_layers_with_hooks_inner(
+            hidden,
+            attention_mask,
+            cos,
+            sin,
+            adaln,
+            attention_plan,
+            transformer_window,
+            nag,
+            pag,
+            None,
+            after_layer,
+            &mut NoopBlockHooks,
+        )?;
+        Ok(out)
+    }
+
+    /// Hook-accepting main-layer traversal through [`CandleBlockStack`] so callers can attach
+    /// `observe`, `perturb`, `checkpoint`, `extra_kv`, and window lifecycle hooks to both resident
+    /// and streamed Z-Image trunks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_layers_with_hooks<H>(
+        &self,
+        hidden: Tensor,
+        attention_mask: Option<&Tensor>,
+        cos: &Tensor,
+        sin: &Tensor,
+        adaln: &Tensor,
+        attention_plan: AttentionPlan<'_>,
+        transformer_window: usize,
+        stack_config: Option<BlockStackConfig>,
+        hooks: &mut H,
+    ) -> candle_gen::Result<(Tensor, BlockStackDiagnostics)>
+    where
+        H: BlockStackHooks<Tensor>,
+    {
+        self.run_layers_with_hooks_inner(
+            hidden,
+            attention_mask,
+            cos,
+            sin,
+            adaln,
+            attention_plan,
+            transformer_window,
+            None,
+            None,
+            stack_config,
+            |_, state| Ok(state),
+            hooks,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_layers_with_hooks_inner<H>(
+        &self,
+        hidden: Tensor,
+        attention_mask: Option<&Tensor>,
+        cos: &Tensor,
+        sin: &Tensor,
+        adaln: &Tensor,
+        attention_plan: AttentionPlan<'_>,
+        transformer_window: usize,
+        nag: Option<&PreparedNag>,
+        pag: Option<(crate::common::PagStepContext<'_>, usize)>,
+        stack_config: Option<BlockStackConfig>,
+        mut after_layer: impl FnMut(usize, Tensor) -> candle_gen::Result<Tensor>,
+        caller_hooks: &mut H,
+    ) -> candle_gen::Result<(Tensor, BlockStackDiagnostics)>
+    where
+        H: BlockStackHooks<Tensor>,
+    {
         if self.cfg.n_layers == 0 {
-            return Ok(hidden);
+            return Ok((hidden, BlockStackDiagnostics::default()));
         }
         let stack = CandleBlockStack::new(self.block_stack_layout())?;
         let main_group = stack
             .layout()
             .group_index("layers")
             .expect("z_image layout declares layers group");
+        let main_offset = stack
+            .layout()
+            .group_offset(main_group)
+            .expect("layers group offset");
         let uncancelled = candle_gen::gen_core::CancelFlag::default();
         let cancel = attention_plan.cancel.unwrap_or(&uncancelled);
-        let hidden = match &self.layers {
+        let base_config = match stack_config {
+            Some(cfg) => cfg,
+            None => {
+                let mut cfg = BlockStackConfig::resident_default();
+                if nag.is_none() {
+                    if let Some((pag_ctx, img_seq_len)) = pag {
+                        if let Some((branch, policy)) = pag_ctx.to_block_stack_policy(
+                            self.cfg.n_layers,
+                            main_offset,
+                            img_seq_len,
+                        ) {
+                            cfg = cfg.with_branch(branch).with_perturbation(policy);
+                        }
+                    }
+                }
+                cfg
+            }
+        };
+        let guidance_from_ctx = |ctx: &BlockHookContext<'_>| -> BlockGuidance<'_> {
+            match nag {
+                Some(nag) => BlockGuidance::Nag(nag),
+                None => BlockGuidance::Ordinary(match ctx.perturbation {
+                    BlockPerturbationAction::Attention(AttnPerturbationSerde::PagPrefix {
+                        prefix_len,
+                    }) => Some(prefix_len),
+                    _ => None,
+                }),
+            }
+        };
+        match &self.layers {
             TransformerLayers::Resident(layers) => {
-                let config = BlockStackConfig::resident_default();
-                let mut hook = CandlePostBlockHook::new(|state: Tensor, ctx| {
+                let post_hook = CandlePostBlockHook::new(|state: Tensor, ctx| {
                     after_layer(ctx.local_index, state)
                 });
-                let (out, _) = stack.run_resident(
+                let mut composed = CompositeBlockHooks::new(post_hook, caller_hooks);
+                stack.run_resident(
                     main_group,
                     layers,
-                    &config,
+                    &base_config,
                     cancel,
                     hidden,
-                    &mut hook,
+                    &mut composed,
                     |layer, state, _kv, ctx| {
                         layer.forward_with_guidance(
                             &state,
@@ -1615,11 +1764,10 @@ impl ZImageTransformer2DModel {
                             sin,
                             Some(adaln),
                             attention_plan,
-                            guidance_for_layer(ctx.local_index),
+                            guidance_from_ctx(ctx),
                         )
                     },
-                )?;
-                out
+                )
             }
             TransformerLayers::Streamed {
                 weights,
@@ -1662,23 +1810,25 @@ impl ZImageTransformer2DModel {
                     }
                 }
 
-                let config =
-                    BlockStackConfig::windowed(transformer_window).with_cancel_per_block(true);
-                let mut hooks = ZImageStreamHooks {
+                let config = base_config
+                    .with_window(Some(transformer_window))
+                    .with_cancel_per_block(true);
+                let stream_hooks = ZImageStreamHooks {
                     #[cfg(test)]
                     trace: &self.streamed_window_trace,
                     #[cfg(not(test))]
                     _marker: std::marker::PhantomData,
                     after_layer: &mut after_layer,
                 };
-                let (out, _) = candle_gen::block_stack::run_streamed(
+                let mut composed = CompositeBlockHooks::new(stream_hooks, caller_hooks);
+                candle_gen::block_stack::run_streamed(
                     &stack,
                     self.device(),
                     main_group,
                     &config,
                     cancel,
                     hidden,
-                    &mut hooks,
+                    &mut composed,
                     || Ok(weights.clone()),
                     |view, index| {
                         let mut block = match sidecars.as_deref() {
@@ -1715,14 +1865,12 @@ impl ZImageTransformer2DModel {
                             sin,
                             Some(adaln),
                             attention_plan,
-                            guidance_for_layer(ctx.local_index),
+                            guidance_from_ctx(ctx),
                         )
                     },
-                )?;
-                out
+                )
             }
-        };
-        Ok(hidden)
+        }
     }
 
     pub(crate) fn control_finish(&self, hidden: &Tensor, adaln: &Tensor) -> Result<Tensor> {
@@ -1749,7 +1897,8 @@ impl ZImageTransformer2DModel {
                     &ctx.adaln_input,
                     default_attention_plan(),
                     self.plain_forward_transformer_window(),
-                    |_| BlockGuidance::Ordinary(None),
+                    None,
+                    None,
                     |_, hidden| Ok(hidden),
                 ))?;
                 self.velocity_out(&unified, &ctx)
@@ -2040,12 +2189,8 @@ impl ZImageTransformer2DModel {
             &adaln_input,
             attention_plan,
             transformer_window,
-            |i| match &prepared.nag {
-                Some(nag) => BlockGuidance::Nag(nag),
-                None => BlockGuidance::Ordinary(
-                    pag.and_then(|ctx| ctx.layer_x_len(i, prepared.img_seq_len)),
-                ),
-            },
+            prepared.nag.as_ref(),
+            pag.map(|ctx| (ctx, prepared.img_seq_len)),
             |_, hidden| Ok(hidden),
         )?;
         Ok(self.output_velocity(
@@ -3586,5 +3731,184 @@ mod adaln_route_tests {
         assert_eq!(layout.groups[2].group_id, "layers");
         assert!(layout.groups[2].streamable);
         assert!(layout.groups[2].supports_perturbation);
+    }
+
+    #[test]
+    fn block_stack_z_image_routes_refiners_pag_and_all_hooks() {
+        use candle_gen::block_stack::{
+            AttnPerturbationSerde, BlockCheckpointPolicy, BlockHookContext, BlockObservationPolicy,
+            BlockObservationTap, BlockPerturbationAction, BlockStackConfig, BlockStackHooks,
+            CandleBlockStack, ExtraKvPayload,
+        };
+        use candle_gen::gen_core::{CancelFlag, PagResolved};
+
+        struct ZImageContractHooks {
+            events: Vec<String>,
+            recomputes: usize,
+        }
+
+        impl BlockStackHooks<usize> for ZImageContractHooks {
+            type ExtraKv = usize;
+
+            fn handles_checkpoint(&self) -> bool {
+                true
+            }
+
+            fn on_window_open(
+                &mut self,
+                _group_index: usize,
+                range: std::ops::Range<usize>,
+            ) -> candle_gen::gen_core::Result<()> {
+                self.events
+                    .push(format!("open:{}..{}", range.start, range.end));
+                Ok(())
+            }
+
+            fn on_window_evict(&mut self, _group_index: usize, range: std::ops::Range<usize>) {
+                self.events
+                    .push(format!("evict:{}..{}", range.start, range.end));
+            }
+
+            fn extra_kv(
+                &mut self,
+                _state: &usize,
+                ctx: &BlockHookContext<'_>,
+            ) -> candle_gen::gen_core::Result<Option<ExtraKvPayload<usize>>> {
+                Ok((ctx.local_index == 2).then(|| ExtraKvPayload::new(ctx.global_index, 5)))
+            }
+
+            fn checkpoint<F>(
+                &mut self,
+                state: usize,
+                _ctx: &BlockHookContext<'_>,
+                mut run_block: F,
+            ) -> candle_gen::gen_core::Result<usize>
+            where
+                F: FnMut(usize) -> candle_gen::gen_core::Result<usize>,
+            {
+                let _ = run_block(state)?;
+                self.recomputes += 1;
+                run_block(state)
+            }
+
+            fn observe(
+                &mut self,
+                tap: BlockObservationTap<'_, usize>,
+            ) -> candle_gen::gen_core::Result<()> {
+                self.events.push(format!(
+                    "observe:{}:{}:{}",
+                    tap.ctx.group_id, tap.ctx.local_index, tap.state
+                ));
+                Ok(())
+            }
+        }
+
+        let mut cfg = super::Config::z_image_turbo();
+        cfg.n_refiner_layers = 2;
+        cfg.n_layers = 4;
+        let layout = super::ZImageTransformer2DModel::block_stack_layout_for(&cfg, true);
+        let stack = CandleBlockStack::new(layout).unwrap();
+        let main_group = stack.layout().group_index("layers").unwrap();
+        let main_offset = stack.layout().group_offset(main_group).unwrap();
+        assert_eq!(main_offset, 4); // 2 noise_refiner + 2 context_refiner
+
+        let resolved = PagResolved {
+            scale: 1.5,
+            adaptive_scale: 0.0,
+            layers: vec![1, 3],
+            start: 0.0,
+            stop: 1.0,
+        };
+        let pag_ctx = crate::common::PagStepContext {
+            resolved: &resolved,
+            step_idx: 0,
+            total_steps: 4,
+        };
+        let (branch, policy) = pag_ctx
+            .to_block_stack_policy(cfg.n_layers, main_offset, 16)
+            .expect("PAG policy active");
+        let stack_cfg = BlockStackConfig::windowed(2)
+            .with_branch(branch)
+            .with_perturbation(policy)
+            .with_checkpoint(BlockCheckpointPolicy::Layers(vec![main_offset + 2]))
+            .with_observation(BlockObservationPolicy::Layers(vec![
+                0,
+                main_offset + 1,
+                main_offset + 3,
+            ]));
+        let mut hooks = ZImageContractHooks {
+            events: Vec::new(),
+            recomputes: 0,
+        };
+        let cancel = CancelFlag::default();
+
+        // Group 0 (noise_refiner) + Group 1 (context_refiner) resident
+        let (r0, _) = stack
+            .run_resident(
+                0,
+                &[1usize, 1],
+                &BlockStackConfig::resident_default()
+                    .with_observation(BlockObservationPolicy::Layers(vec![0])),
+                &cancel,
+                0usize,
+                &mut hooks,
+                |b, s, _kv, _ctx| Ok(s + *b),
+            )
+            .unwrap();
+        let (r1, _) = stack
+            .run_resident(
+                1,
+                &[1usize, 1],
+                &BlockStackConfig::resident_default(),
+                &cancel,
+                r0,
+                &mut hooks,
+                |b, s, _kv, _ctx| Ok(s + *b),
+            )
+            .unwrap();
+
+        // Group 2 (layers) streamed with PAG + checkpoint + extra_kv + observe
+        let mut pag_layers_seen = Vec::new();
+        let (out, diag) = candle_gen::block_stack::run_streamed(
+            &stack,
+            &candle_core::Device::Cpu,
+            main_group,
+            &stack_cfg,
+            &cancel,
+            r1,
+            &mut hooks,
+            || Ok(()),
+            |_v, idx| Ok(idx + 1),
+            |b, s, kv, ctx| {
+                if let BlockPerturbationAction::Attention(AttnPerturbationSerde::PagPrefix {
+                    prefix_len,
+                }) = ctx.perturbation
+                {
+                    pag_layers_seen.push((ctx.local_index, prefix_len));
+                }
+                Ok(s + *b + kv.map_or(0, |p| p.payload))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(out, 19); // 4 refiner + (1+2+3+4) main + 5 extra_kv
+        assert_eq!(pag_layers_seen, vec![(1, 16), (3, 16)]);
+        assert_eq!(hooks.recomputes, 1);
+        assert_eq!(diag.windows_opened, 2);
+        assert_eq!(diag.evictions, 2);
+        assert_eq!(diag.checkpoints_applied, 1);
+        assert_eq!(diag.perturbations_applied, 2);
+        assert_eq!(diag.extra_kv_injections, 1);
+        assert_eq!(diag.observations_emitted, 2);
+        assert!(hooks
+            .events
+            .iter()
+            .any(|e| e.starts_with("observe:noise_refiner:0:")));
+        assert!(hooks
+            .events
+            .iter()
+            .any(|e| e.starts_with("observe:layers:1:")));
+        assert!(hooks.events.contains(&"open:0..2".to_string()));
+        assert!(hooks.events.contains(&"evict:2..4".to_string()));
     }
 }

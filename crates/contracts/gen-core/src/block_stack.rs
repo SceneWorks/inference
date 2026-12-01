@@ -509,7 +509,10 @@ impl BranchKind {
             Self::Pag => 1 << 2,
             Self::Stg => 1 << 3,
             Self::ModalityIsolated => 1 << 4,
-            Self::Custom(idx) => 1u8.wrapping_shl(5 + (idx & 0x03) as u32),
+            Self::Custom(idx) => {
+                let slot = if idx < 2 { idx } else { 2 };
+                1u8 << (5 + slot)
+            }
         }
     }
 }
@@ -1151,11 +1154,29 @@ pub trait BlockStackHooks<S> {
         Ok(None)
     }
 
-    /// Wrap block execution in an activation-checkpoint boundary when `ctx.checkpoint` is `true`.
+    /// Returns `true` when this hook implementation wraps block execution in a real
+    /// activation-checkpoint boundary rather than falling through to `run_block`.
+    ///
+    /// [`BlockStack`] only increments [`BlockStackDiagnostics::checkpoints_applied`] when both
+    /// `ctx.checkpoint` and `handles_checkpoint()` are `true`.
     #[inline]
-    fn checkpoint<F>(&mut self, state: S, _ctx: &BlockHookContext<'_>, run_block: F) -> Result<S>
+    fn handles_checkpoint(&self) -> bool {
+        false
+    }
+
+    /// Wrap block execution in an activation-checkpoint boundary when `ctx.checkpoint` is `true`.
+    ///
+    /// `run_block` is [`FnMut`] so recomputable checkpointing runtimes (e.g. MLX `checkpoint` or
+    /// Candle `gradient_checkpoint::Segment`) can invoke the block closure more than once.
+    #[inline]
+    fn checkpoint<F>(
+        &mut self,
+        state: S,
+        _ctx: &BlockHookContext<'_>,
+        mut run_block: F,
+    ) -> Result<S>
     where
-        F: FnOnce(S) -> Result<S>,
+        F: FnMut(S) -> Result<S>,
     {
         run_block(state)
     }
@@ -1195,6 +1216,71 @@ impl<S> BlockStackHooks<S> for NoopBlockHooks {
     #[inline]
     fn is_inert(&self) -> bool {
         true
+    }
+}
+
+impl<S, H: BlockStackHooks<S> + ?Sized> BlockStackHooks<S> for &mut H {
+    type ExtraKv = H::ExtraKv;
+
+    #[inline]
+    fn is_inert(&self) -> bool {
+        (**self).is_inert()
+    }
+
+    #[inline]
+    fn pre_block(&mut self, state: S, ctx: &BlockHookContext<'_>) -> Result<BlockPreResult<S>> {
+        (**self).pre_block(state, ctx)
+    }
+
+    #[inline]
+    fn perturb(
+        &mut self,
+        ctx: &BlockHookContext<'_>,
+        policy_action: BlockPerturbationAction,
+    ) -> BlockPerturbationAction {
+        (**self).perturb(ctx, policy_action)
+    }
+
+    #[inline]
+    fn extra_kv(
+        &mut self,
+        state: &S,
+        ctx: &BlockHookContext<'_>,
+    ) -> Result<Option<ExtraKvPayload<Self::ExtraKv>>> {
+        (**self).extra_kv(state, ctx)
+    }
+
+    #[inline]
+    fn handles_checkpoint(&self) -> bool {
+        (**self).handles_checkpoint()
+    }
+
+    #[inline]
+    fn checkpoint<F>(&mut self, state: S, ctx: &BlockHookContext<'_>, run_block: F) -> Result<S>
+    where
+        F: FnMut(S) -> Result<S>,
+    {
+        (**self).checkpoint(state, ctx, run_block)
+    }
+
+    #[inline]
+    fn post_block(&mut self, state: S, ctx: &BlockHookContext<'_>) -> Result<BlockPostResult<S>> {
+        (**self).post_block(state, ctx)
+    }
+
+    #[inline]
+    fn observe(&mut self, tap: BlockObservationTap<'_, S>) -> Result<()> {
+        (**self).observe(tap)
+    }
+
+    #[inline]
+    fn on_window_open(&mut self, group_index: usize, range: Range<usize>) -> Result<()> {
+        (**self).on_window_open(group_index, range)
+    }
+
+    #[inline]
+    fn on_window_evict(&mut self, group_index: usize, range: Range<usize>) {
+        (**self).on_window_evict(group_index, range)
     }
 }
 
@@ -1257,13 +1343,18 @@ where
         }
     }
 
-    fn checkpoint<F>(&mut self, state: S, ctx: &BlockHookContext<'_>, run_block: F) -> Result<S>
+    #[inline]
+    fn handles_checkpoint(&self) -> bool {
+        self.first.handles_checkpoint() || self.second.handles_checkpoint()
+    }
+
+    fn checkpoint<F>(&mut self, state: S, ctx: &BlockHookContext<'_>, mut run_block: F) -> Result<S>
     where
-        F: FnOnce(S) -> Result<S>,
+        F: FnMut(S) -> Result<S>,
     {
         let second = &mut self.second;
         self.first.checkpoint(state, ctx, move |inner_state| {
-            second.checkpoint(inner_state, ctx, run_block)
+            second.checkpoint(inner_state, ctx, &mut run_block)
         })
     }
 
@@ -1410,7 +1501,7 @@ impl BlockStack {
         run_block: impl FnMut(
             &Block,
             S,
-            Option<ExtraKvPayload<H::ExtraKv>>,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
             &BlockHookContext<'_>,
         ) -> Result<S>,
     ) -> Result<(S, BlockStackDiagnostics)>
@@ -1445,7 +1536,7 @@ impl BlockStack {
         mut run_block: impl FnMut(
             &Block,
             S,
-            Option<ExtraKvPayload<H::ExtraKv>>,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
             &BlockHookContext<'_>,
         ) -> Result<S>,
     ) -> Result<S>
@@ -1495,18 +1586,18 @@ impl BlockStack {
             if config.residency.check_cancel_per_block && cancel.is_cancelled() {
                 return Err(Error::Canceled);
             }
-            state = self.execute_single_block(
+            state = self.execute_single_block_with_loader(
                 group_index,
                 group,
                 group_offset,
                 total_blocks,
                 local_index,
                 None,
-                block,
                 config,
                 state,
                 hooks,
                 diag,
+                |_| Ok(block),
                 &mut run_block,
             )?;
         }
@@ -1529,7 +1620,7 @@ impl BlockStack {
         run_block: impl FnMut(
             &Block,
             S,
-            Option<ExtraKvPayload<H::ExtraKv>>,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
             &BlockHookContext<'_>,
         ) -> Result<S>,
     ) -> Result<(S, BlockStackDiagnostics)>
@@ -1569,7 +1660,7 @@ impl BlockStack {
         mut run_block: impl FnMut(
             &Block,
             S,
-            Option<ExtraKvPayload<H::ExtraKv>>,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
             &BlockHookContext<'_>,
         ) -> Result<S>,
     ) -> Result<S>
@@ -1580,7 +1671,7 @@ impl BlockStack {
         let (group, group_offset) = self.group_and_offset(group_index)?;
         let requested_window = match config.residency.mode {
             BlockStreamMode::Windowed { window_size } => Some(window_size),
-            BlockStreamMode::Resident => group.default_window_size.or(Some(group.count)),
+            BlockStreamMode::Resident => Some(group.count),
         };
         let plan = self
             .layout
@@ -1619,22 +1710,177 @@ impl BlockStack {
                     if config.residency.check_cancel_per_block && cancel.is_cancelled() {
                         return Err(Error::Canceled);
                     }
-                    let block = load_block(view, local_index)?;
-                    diag_cell.borrow_mut().blocks_materialized += 1;
                     let mut h = hooks_cell.borrow_mut();
                     let mut d = diag_cell.borrow_mut();
-                    state = self.execute_single_block(
+                    state = self.execute_single_block_with_loader(
                         group_index,
                         group,
                         group_offset,
                         total_blocks,
                         local_index,
                         Some((range.start, range.end)),
-                        &block,
                         config,
                         state,
                         *h,
                         &mut d,
+                        |diag| {
+                            let block = load_block(view, local_index)?;
+                            diag.blocks_materialized += 1;
+                            Ok(block)
+                        },
+                        &mut run_block,
+                    )?;
+                }
+                Ok(state)
+            },
+            materialize_state,
+        );
+
+        let mut recorded = diag_cell.into_inner();
+        recorded.windows_opened += windows_opened.get();
+        recorded.evictions += evictions.get();
+        diag.merge(recorded);
+        outcome
+    }
+
+    /// Run group `group_index` in bounded residency windows, materializing each full window
+    /// (`Range<usize>`) at once via `load_window` before executing any block in that window.
+    ///
+    /// Preserves window-level batch materialization/validation invariants (e.g., SC-15792 where
+    /// every block in the window must be live simultaneously and validated/synchronized once per
+    /// window).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_streamed_windows<B, Block, S, H>(
+        &self,
+        group_index: usize,
+        backend: &mut B,
+        config: &BlockStackConfig,
+        cancel: &CancelFlag,
+        init: S,
+        hooks: &mut H,
+        load_window: impl FnMut(&mut B::View, Range<usize>) -> Result<Vec<Block>>,
+        materialize_state: impl Fn(&S) -> Result<()>,
+        run_block: impl FnMut(
+            &Block,
+            S,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
+            &BlockHookContext<'_>,
+        ) -> Result<S>,
+    ) -> Result<(S, BlockStackDiagnostics)>
+    where
+        B: BlockWindowBackend,
+        H: BlockStackHooks<S>,
+    {
+        let mut diag = BlockStackDiagnostics::default();
+        let state = self.run_streamed_windows_into(
+            group_index,
+            backend,
+            config,
+            cancel,
+            init,
+            hooks,
+            &mut diag,
+            load_window,
+            materialize_state,
+            run_block,
+        )?;
+        Ok((state, diag))
+    }
+
+    /// Run group `group_index` in bounded residency windows with batch window materialization,
+    /// accumulating diagnostics into `diag`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_streamed_windows_into<B, Block, S, H>(
+        &self,
+        group_index: usize,
+        backend: &mut B,
+        config: &BlockStackConfig,
+        cancel: &CancelFlag,
+        init: S,
+        hooks: &mut H,
+        diag: &mut BlockStackDiagnostics,
+        mut load_window: impl FnMut(&mut B::View, Range<usize>) -> Result<Vec<Block>>,
+        materialize_state: impl Fn(&S) -> Result<()>,
+        mut run_block: impl FnMut(
+            &Block,
+            S,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
+            &BlockHookContext<'_>,
+        ) -> Result<S>,
+    ) -> Result<S>
+    where
+        B: BlockWindowBackend,
+        H: BlockStackHooks<S>,
+    {
+        let (group, group_offset) = self.group_and_offset(group_index)?;
+        let requested_window = match config.residency.mode {
+            BlockStreamMode::Windowed { window_size } => Some(window_size),
+            BlockStreamMode::Resident => Some(group.count),
+        };
+        let plan = self
+            .layout
+            .block_plan_for_group(group_index, requested_window)?;
+        let total_blocks = self.layout.total_blocks();
+
+        let windows_opened = Cell::new(0u64);
+        let evictions = Cell::new(0u64);
+        let active_range: Cell<Option<(usize, usize)>> = Cell::new(None);
+        let hooks_cell = RefCell::new(hooks);
+        let diag_cell = RefCell::new(BlockStackDiagnostics::default());
+        let evict_after_window = config.residency.evict_after_window;
+
+        let mut instrumented = InstrumentedWindowBackend {
+            inner: backend,
+            group_index,
+            evict_after_window,
+            windows_opened: &windows_opened,
+            evictions: &evictions,
+            active_range: &active_range,
+            hooks: &hooks_cell,
+            _state: std::marker::PhantomData,
+        };
+
+        let outcome = run_windowed(
+            &mut instrumented,
+            &plan,
+            cancel,
+            init,
+            |mut state, view, range| {
+                active_range.set(Some((range.start, range.end)));
+                hooks_cell
+                    .borrow_mut()
+                    .on_window_open(group_index, range.clone())?;
+                let blocks = load_window(view, range.clone())?;
+                if blocks.len() != range.len() {
+                    return Err(Error::Msg(format!(
+                        "BlockStack '{}' group '{}': window {:?} expected {} blocks, got {}",
+                        self.layout.architecture_id,
+                        group.group_id,
+                        range,
+                        range.len(),
+                        blocks.len()
+                    )));
+                }
+                diag_cell.borrow_mut().blocks_materialized += blocks.len() as u64;
+                for (offset, block) in blocks.iter().enumerate() {
+                    if config.residency.check_cancel_per_block && cancel.is_cancelled() {
+                        return Err(Error::Canceled);
+                    }
+                    let local_index = range.start + offset;
+                    let mut h = hooks_cell.borrow_mut();
+                    let mut d = diag_cell.borrow_mut();
+                    state = self.execute_single_block_with_loader(
+                        group_index,
+                        group,
+                        group_offset,
+                        total_blocks,
+                        local_index,
+                        Some((range.start, range.end)),
+                        config,
+                        state,
+                        *h,
+                        &mut d,
+                        |_| Ok(block),
                         &mut run_block,
                     )?;
                 }
@@ -1664,7 +1910,7 @@ impl BlockStack {
         run_block: impl FnMut(
             &Block,
             S,
-            Option<ExtraKvPayload<H::ExtraKv>>,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
             &BlockHookContext<'_>,
         ) -> Result<S>,
     ) -> Result<(S, BlockStackDiagnostics)>
@@ -1729,7 +1975,7 @@ impl BlockStack {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn execute_single_block<Block, S, H>(
+    fn execute_single_block_with_loader<Block, BlkRef, S, H>(
         &self,
         group_index: usize,
         group: &BlockGroupLayout,
@@ -1737,19 +1983,20 @@ impl BlockStack {
         total_blocks: usize,
         local_index: usize,
         window_range: Option<(usize, usize)>,
-        block: &Block,
         config: &BlockStackConfig,
         state: S,
         hooks: &mut H,
         diag: &mut BlockStackDiagnostics,
+        load_block: impl FnOnce(&mut BlockStackDiagnostics) -> Result<BlkRef>,
         run_block: &mut impl FnMut(
             &Block,
             S,
-            Option<ExtraKvPayload<H::ExtraKv>>,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
             &BlockHookContext<'_>,
         ) -> Result<S>,
     ) -> Result<S>
     where
+        BlkRef: std::borrow::Borrow<Block>,
         H: BlockStackHooks<S>,
     {
         let global_index = group_offset + local_index;
@@ -1772,7 +2019,7 @@ impl BlockStack {
             perturbation: policy_action,
         };
 
-        // 1. pre_block
+        // 1. pre_block (evaluated before weight materialization so SkipBlock skips loading)
         let state = match hooks.pre_block(state, &ctx)? {
             BlockPreResult::Continue(s) => s,
             BlockPreResult::SkipBlock(skipped) => {
@@ -1787,7 +2034,7 @@ impl BlockStack {
             }
         };
 
-        // 2. perturb
+        // 2. perturb (evaluated before weight materialization so SkipBlock skips loading)
         let effective_perturbation = hooks.perturb(&ctx, policy_action);
         ctx.perturbation = effective_perturbation;
         if effective_perturbation.is_active() {
@@ -1801,25 +2048,33 @@ impl BlockStack {
             return Ok(state);
         }
 
-        // 3. extra_kv
+        // 3. materialize/resolve block weights only after pre_block & perturb permit execution
+        let block_ref = load_block(diag)?;
+        let block = block_ref.borrow();
+
+        // 4. extra_kv
         let extra_kv = hooks.extra_kv(&state, &ctx)?;
         if extra_kv.is_some() {
             diag.extra_kv_injections += 1;
         }
 
-        // 4. run_block (with optional checkpoint boundary)
+        // 5. run_block (with optional checkpoint boundary; extra_kv borrowed so FnMut recomputes)
         let state = if checkpoint {
-            diag.checkpoints_applied += 1;
-            hooks.checkpoint(state, &ctx, |inner| run_block(block, inner, extra_kv, &ctx))?
+            if hooks.handles_checkpoint() {
+                diag.checkpoints_applied += 1;
+            }
+            hooks.checkpoint(state, &ctx, |inner| {
+                run_block(block, inner, extra_kv.as_ref(), &ctx)
+            })?
         } else {
-            run_block(block, state, extra_kv, &ctx)?
+            run_block(block, state, extra_kv.as_ref(), &ctx)?
         };
         diag.blocks_executed += 1;
 
-        // 5. post_block
+        // 6. post_block
         let state = hooks.post_block(state, &ctx)?.into_state();
 
-        // 6. observe
+        // 7. observe
         if config.observation.should_observe(global_index) {
             hooks.observe(BlockObservationTap { ctx, state: &state })?;
             diag.observations_emitted += 1;
@@ -1858,14 +2113,15 @@ where
     }
 
     fn release(&self) {
+        let evicted = self.active_range.take();
         if self.evict_after_window {
             self.inner.release();
-        }
-        self.evictions.set(self.evictions.get() + 1);
-        if let Some((start, end)) = self.active_range.take() {
-            self.hooks
-                .borrow_mut()
-                .on_window_evict(self.group_index, start..end);
+            if let Some((start, end)) = evicted {
+                self.evictions.set(self.evictions.get() + 1);
+                self.hooks
+                    .borrow_mut()
+                    .on_window_evict(self.group_index, start..end);
+            }
         }
     }
 }
@@ -1971,14 +2227,18 @@ mod tests {
             }
         }
 
+        fn handles_checkpoint(&self) -> bool {
+            true
+        }
+
         fn checkpoint<F>(
             &mut self,
             state: i64,
             ctx: &BlockHookContext<'_>,
-            run_block: F,
+            mut run_block: F,
         ) -> Result<i64>
         where
-            F: FnOnce(i64) -> Result<i64>,
+            F: FnMut(i64) -> Result<i64>,
         {
             self.log
                 .borrow_mut()
@@ -2458,5 +2718,306 @@ mod tests {
         assert_eq!(snap.evictions, 2);
         store.reset();
         assert_eq!(store.snapshot(), BlockStackDiagnostics::default());
+    }
+
+    #[test]
+    fn branch_kind_custom_bits_do_not_alias_standard_branches() {
+        let standard = [
+            BranchKind::Cond,
+            BranchKind::Uncond,
+            BranchKind::Pag,
+            BranchKind::Stg,
+            BranchKind::ModalityIsolated,
+        ];
+        // Custom(0..=2) map to three distinct high bits.
+        let c0 = BranchSet::from_branch(BranchKind::Custom(0));
+        let c1 = BranchSet::from_branch(BranchKind::Custom(1));
+        let c2 = BranchSet::from_branch(BranchKind::Custom(2));
+        assert!(!c0.contains(BranchKind::Custom(1)));
+        assert!(!c0.contains(BranchKind::Custom(2)));
+        assert!(!c1.contains(BranchKind::Custom(2)));
+        assert!(c2.contains(BranchKind::Custom(2)));
+        assert!(!c2.contains(BranchKind::Custom(0)));
+
+        // Custom(3+) clamps to slot 2 and never wraps into Cond or any standard branch.
+        for idx in 0u8..=255u8 {
+            let set = BranchSet::from_branch(BranchKind::Custom(idx));
+            assert_eq!(set.len(), 1);
+            for std_branch in standard {
+                assert!(
+                    !set.contains(std_branch),
+                    "Custom({idx}) must never alias {std_branch:?}"
+                );
+            }
+        }
+        assert!(BranchSet::from_branch(BranchKind::Custom(3)).contains(BranchKind::Custom(2)));
+        assert!(!BranchSet::COND.contains(BranchKind::Custom(3)));
+    }
+
+    #[test]
+    fn pre_open_cancel_and_resident_mode_over_streamed_source_preserve_eviction_counts() {
+        let layout = BlockStackLayout::single_group(
+            "stream_edge_cases",
+            BlockGroupLayout::new("blocks", "blocks.", BlockGroupKind::SingleStream, 4)
+                .with_streamable(true)
+                .with_default_window_size(Some(1)),
+        );
+        let stack = BlockStack::new(layout).unwrap();
+
+        // 1. Pre-open cancel: no window opened -> 0 windows_opened, 0 evictions, no on_window_evict.
+        let mut backend = RecordingWindowBackend::default();
+        let rec = std::rc::Rc::clone(&backend.rec);
+        let mut hooks = FullTraceHooks {
+            log: std::rc::Rc::clone(&rec),
+            inject_kv_on: vec![],
+        };
+        let cancel = CancelFlag::default();
+        cancel.cancel();
+        let mut diag = BlockStackDiagnostics::default();
+        let err = stack
+            .run_streamed_into(
+                0,
+                &mut backend,
+                &BlockStackConfig::windowed(2),
+                &cancel,
+                0i64,
+                &mut hooks,
+                &mut diag,
+                |_v, idx| Ok(idx as i64),
+                |_| Ok(()),
+                |b, s, _kv, _ctx| Ok(s + *b),
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Canceled));
+        assert_eq!(diag.windows_opened, 0);
+        assert_eq!(diag.evictions, 0);
+        assert!(
+            !rec.borrow()
+                .log
+                .iter()
+                .any(|entry| entry.starts_with("on_window_evict")),
+            "pre-open cancel must never emit on_window_evict"
+        );
+
+        // 2. Resident mode over a Streamed source: single window covering all 4 blocks even
+        // when default_window_size is 1, and evict_after_window=false skips evictions & callbacks.
+        let mut backend2 = RecordingWindowBackend::default();
+        let rec2 = std::rc::Rc::clone(&backend2.rec);
+        let mut hooks2 = FullTraceHooks {
+            log: std::rc::Rc::clone(&rec2),
+            inject_kv_on: vec![],
+        };
+        let (out, diag2) = stack
+            .run(
+                0,
+                BlockGroupSource::Streamed {
+                    backend: &mut backend2,
+                    load_block: |_v: &mut RecordingView, idx| Ok(idx as i64),
+                    materialize_state: |_: &i64| Ok(()),
+                },
+                &BlockStackConfig::resident_default(),
+                &CancelFlag::default(),
+                0i64,
+                &mut hooks2,
+                |b, s, _kv, _ctx| Ok(s + *b),
+            )
+            .unwrap();
+        assert_eq!(diag2.windows_opened, 1);
+        assert_eq!(diag2.blocks_materialized, 4);
+        assert_eq!(diag2.blocks_executed, 4);
+        assert_eq!(diag2.evictions, 0);
+        assert_eq!(rec2.borrow().releases, 0);
+        assert!(
+            !rec2
+                .borrow()
+                .log
+                .iter()
+                .any(|entry| entry.starts_with("on_window_evict")),
+            "evict_after_window=false must never emit on_window_evict"
+        );
+        assert!(out > 0);
+    }
+
+    #[test]
+    fn checkpoint_hook_supports_recomputation_and_gates_checkpoints_applied() {
+        struct RecomputeCheckpointHooks {
+            invocations: usize,
+        }
+
+        impl BlockStackHooks<i64> for RecomputeCheckpointHooks {
+            type ExtraKv = i64;
+
+            fn handles_checkpoint(&self) -> bool {
+                true
+            }
+
+            fn extra_kv(
+                &mut self,
+                _state: &i64,
+                ctx: &BlockHookContext<'_>,
+            ) -> Result<Option<ExtraKvPayload<i64>>> {
+                Ok(Some(ExtraKvPayload::new(ctx.global_index, 10)))
+            }
+
+            fn checkpoint<F>(
+                &mut self,
+                state: i64,
+                _ctx: &BlockHookContext<'_>,
+                mut run_block: F,
+            ) -> Result<i64>
+            where
+                F: FnMut(i64) -> Result<i64>,
+            {
+                // Simulate forward + backward recomputation calling the block closure twice.
+                let first = run_block(state)?;
+                let second = run_block(state)?;
+                assert_eq!(first, second);
+                self.invocations += 2;
+                Ok(second)
+            }
+        }
+
+        let layout = BlockStackLayout::single_group(
+            "ckpt_recompute",
+            BlockGroupLayout::new("blocks", "blocks.", BlockGroupKind::SingleStream, 3)
+                .with_checkpoint(true),
+        );
+        let stack = BlockStack::new(layout).unwrap();
+        let blocks = [1i64, 2, 3];
+        let cfg = BlockStackConfig::resident_default()
+            .with_checkpoint(BlockCheckpointPolicy::Layers(vec![0, 2]));
+
+        // With a real checkpoint hook, run_block can be invoked twice with borrowed extra_kv.
+        let mut hooks = RecomputeCheckpointHooks { invocations: 0 };
+        let mut run_calls = 0usize;
+        let (out, diag) = stack
+            .run_resident(
+                0,
+                &blocks,
+                &cfg,
+                &CancelFlag::default(),
+                0i64,
+                &mut hooks,
+                |b, s, kv, _ctx| {
+                    run_calls += 1;
+                    let kv_val = kv
+                        .expect("borrowed extra_kv available on every recompute")
+                        .payload;
+                    Ok(s + *b + kv_val)
+                },
+            )
+            .unwrap();
+        assert_eq!(out, 36); // (1+10) + (2+10) + (3+10)
+        assert_eq!(hooks.invocations, 4); // blocks 0 and 2 called twice each
+        assert_eq!(run_calls, 5); // 2 + 1 + 2
+        assert_eq!(diag.checkpoints_applied, 2);
+
+        // With NoopBlockHooks (handles_checkpoint() == false), checkpoints_applied stays 0.
+        let (_, noop_diag) = stack
+            .run_resident(
+                0,
+                &blocks,
+                &cfg,
+                &CancelFlag::default(),
+                0i64,
+                &mut NoopBlockHooks,
+                |b, s, _kv, _ctx| Ok(s + *b),
+            )
+            .unwrap();
+        assert_eq!(noop_diag.checkpoints_applied, 0);
+    }
+
+    #[test]
+    fn streamed_skip_block_does_not_call_load_block_or_count_materialization() {
+        struct SkipFirstPreHook;
+        impl BlockStackHooks<i64> for SkipFirstPreHook {
+            type ExtraKv = ();
+            fn pre_block(
+                &mut self,
+                state: i64,
+                ctx: &BlockHookContext<'_>,
+            ) -> Result<BlockPreResult<i64>> {
+                if ctx.local_index == 0 {
+                    Ok(BlockPreResult::SkipBlock(state))
+                } else {
+                    Ok(BlockPreResult::Continue(state))
+                }
+            }
+        }
+
+        let layout = BlockStackLayout::single_group(
+            "skip_streamed",
+            BlockGroupLayout::new("blocks", "blocks.", BlockGroupKind::SingleStream, 4)
+                .with_streamable(true)
+                .with_perturbation(true),
+        );
+        let stack = BlockStack::new(layout).unwrap();
+        let mut backend = RecordingWindowBackend::default();
+        let mut loaded_indices = Vec::new();
+        let mut hooks = SkipFirstPreHook;
+        let cfg = BlockStackConfig::windowed(2)
+            .with_branch(BranchKind::Stg)
+            .with_perturbation(BlockPerturbationPolicy::SkipBlocks {
+                layers: vec![2],
+                branches: BranchSet::STG,
+            });
+        let (out, diag) = stack
+            .run_streamed(
+                0,
+                &mut backend,
+                &cfg,
+                &CancelFlag::default(),
+                0i64,
+                &mut hooks,
+                |_v, idx| {
+                    loaded_indices.push(idx);
+                    Ok((idx + 1) as i64)
+                },
+                |_| Ok(()),
+                |b, s, _kv, _ctx| Ok(s + *b),
+            )
+            .unwrap();
+
+        // Block 0 skipped via pre_block, block 2 skipped via SkipBlocks perturbation:
+        // only blocks 1 (+2) and 3 (+4) are materialized and executed.
+        assert_eq!(loaded_indices, vec![1, 3]);
+        assert_eq!(out, 6);
+        assert_eq!(diag.blocks_materialized, 2);
+        assert_eq!(diag.blocks_executed, 2);
+        assert_eq!(diag.perturbations_applied, 1);
+    }
+
+    #[test]
+    fn run_streamed_windows_materializes_once_per_window_and_keeps_window_live() {
+        let layout = BlockStackLayout::single_group(
+            "windowed_batch",
+            BlockGroupLayout::new("blocks", "blocks.", BlockGroupKind::SingleStream, 4)
+                .with_streamable(true),
+        );
+        let stack = BlockStack::new(layout).unwrap();
+        let mut backend = RecordingWindowBackend::default();
+        let mut windows_loaded: Vec<Range<usize>> = Vec::new();
+        let (out, diag) = stack
+            .run_streamed_windows(
+                0,
+                &mut backend,
+                &BlockStackConfig::windowed(2),
+                &CancelFlag::default(),
+                0usize,
+                &mut NoopBlockHooks,
+                |_v, range| {
+                    windows_loaded.push(range.clone());
+                    Ok(range.map(|i| i + 1).collect())
+                },
+                |_| Ok(()),
+                |b, s, _kv, _ctx| Ok(s + *b),
+            )
+            .unwrap();
+        assert_eq!(out, 10);
+        assert_eq!(windows_loaded, vec![0..2, 2..4]);
+        assert_eq!(diag.windows_opened, 2);
+        assert_eq!(diag.blocks_materialized, 4);
+        assert_eq!(diag.blocks_executed, 4);
+        assert_eq!(diag.evictions, 2);
     }
 }

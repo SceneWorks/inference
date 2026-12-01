@@ -509,7 +509,7 @@ impl QwenTransformer {
             let stack = MlxBlockStack::new(self.block_stack_layout())?;
             let run_block = |block: &QwenTransformerBlock,
                              (encoder, hidden): (Array, Array),
-                             _kv: Option<mlx_gen::block_stack::ExtraKvPayload<()>>,
+                             _kv: Option<&mlx_gen::block_stack::ExtraKvPayload<()>>,
                              ctx: &mlx_gen::block_stack::BlockHookContext<'_>|
              -> Result<(Array, Array)> {
                 block.forward_budgeted_pag(

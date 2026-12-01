@@ -40,9 +40,9 @@ use mlx_gen::adapters::loader::PhaseAdapterSource;
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear, Adapter};
 use mlx_gen::attention::AttentionPlan;
 use mlx_gen::block_stack::{
-    BlockCheckpointPolicy, BlockGroupKind, BlockGroupLayout, BlockPerturbationPolicy,
-    BlockStackConfig, BlockStackLayout, BranchKind, BranchSet, MlxBlockStack, MlxPreBlockHook,
-    NoopBlockHooks,
+    BlockCheckpointPolicy, BlockGroupKind, BlockGroupLayout, BlockHookContext,
+    BlockPerturbationPolicy, BlockStackConfig, BlockStackDiagnostics, BlockStackHooks,
+    BlockStackLayout, BranchKind, BranchSet, MlxBlockStack, MlxPreBlockHook, NoopBlockHooks,
 };
 use mlx_gen::gen_core::phase::{PhaseAdapterScale, PhaseArguments};
 use mlx_gen::train::lora::LoraParams;
@@ -421,6 +421,39 @@ impl Krea2Transformer {
     ) -> Result<Array> {
         let prep = self.prepare(context, mask, latent)?;
         self.forward_prepared(latent, timestep, &prep)
+    }
+
+    /// Hook-accepting forward pass through [`MlxBlockStack`] (`SW-7007` / `COMP-3`),
+    /// returning `(velocity, diagnostics)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_hooks<H>(
+        &self,
+        latent: &Array,
+        timestep: &Array,
+        context: &Array,
+        mask: Option<&Array>,
+        stack_config: Option<BlockStackConfig>,
+        hooks: &mut H,
+    ) -> Result<(Array, BlockStackDiagnostics)>
+    where
+        H: BlockStackHooks<Array>,
+    {
+        let prep = self.prepare(context, mask, latent)?;
+        let j = self.joint_inputs(latent, timestep, &prep)?;
+        let (combined, diag) = self.run_blocks_with_hooks(
+            j.combined.clone(),
+            &j.tvec,
+            &j.rcos,
+            &j.rsin,
+            None,
+            AttentionPlan::UNBOUNDED,
+            prep.adapters.as_deref(),
+            None,
+            stack_config,
+            hooks,
+        )?;
+        let out = self.finalize(&combined, &j.t, &j)?;
+        Ok((out, diag))
     }
 
     /// Build the **step-invariant** conditioning ([`JointPrep`]): the fused + projected text stream
@@ -1507,23 +1540,57 @@ impl Krea2Transformer {
         adapters: Option<&[PhaseAdapterScale]>,
         nag: Option<block::NagLayout<'_>>,
     ) -> Result<Array> {
+        let (out, _) = self.run_blocks_with_hooks(
+            combined,
+            tvec,
+            rcos,
+            rsin,
+            window,
+            attention,
+            adapters,
+            nag,
+            None,
+            &mut NoopBlockHooks,
+        )?;
+        Ok(out)
+    }
+
+    /// Hook-accepting block-stack execution through [`MlxBlockStack`] so callers can attach
+    /// `observe`, `perturb`, `checkpoint`, `extra_kv`, and window lifecycle hooks across both
+    /// resident and streamed Krea 2 trunks.
+    #[allow(clippy::too_many_arguments)]
+    fn run_blocks_with_hooks<H>(
+        &self,
+        combined: Array,
+        tvec: &Array,
+        rcos: &Array,
+        rsin: &Array,
+        window: Option<crate::block_stream::BlockWindow<'_>>,
+        attention: AttentionPlan<'_>,
+        adapters: Option<&[PhaseAdapterScale]>,
+        nag: Option<block::NagLayout<'_>>,
+        stack_config: Option<BlockStackConfig>,
+        hooks: &mut H,
+    ) -> Result<(Array, BlockStackDiagnostics)>
+    where
+        H: BlockStackHooks<Array>,
+    {
         let stack = MlxBlockStack::new(self.block_stack_layout())?;
         let Some(window) = window else {
             self.require_resident_blocks()?;
-            let config = BlockStackConfig::resident_default();
+            let config = stack_config.unwrap_or_else(BlockStackConfig::resident_default);
             let cancel = mlx_gen::CancelFlag::default();
-            let (out, _) = stack.run_resident(
+            return stack.run_resident(
                 0,
                 &self.blocks,
                 &config,
                 &cancel,
                 combined,
-                &mut NoopBlockHooks,
+                hooks,
                 |block, current, _kv, _ctx| {
                     block.forward_guided(&current, tvec, rcos, rsin, attention, None, adapters, nag)
                 },
-            )?;
-            return Ok(out);
+            );
         };
         let stream = self.block_stream.as_ref().ok_or_else(|| {
             mlx_gen::Error::Unsupported(
@@ -1540,20 +1607,22 @@ impl Krea2Transformer {
                 self.cfg.num_layers
             )));
         }
-        let config = BlockStackConfig::windowed(window.plan.window()).with_cancel_per_block(false);
-        let (out, _) = stack.run_streamed_state(
+        let config = stack_config
+            .unwrap_or_else(|| BlockStackConfig::windowed(window.plan.window()))
+            .with_window(Some(window.plan.window()))
+            .with_cancel_per_block(false);
+        stack.run_streamed_state(
             0,
             &config,
             window.cancel,
             combined,
-            &mut NoopBlockHooks,
+            hooks,
             || stream.open(),
             |view, index| stream.materialize(view, index),
             |block, current, _kv, _ctx| {
                 block.forward_guided(&current, tvec, rcos, rsin, attention, None, adapters, nag)
             },
-        )?;
-        Ok(out)
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1654,54 +1723,68 @@ impl Krea2Transformer {
     ) -> Result<Array> {
         let prep = self.prepare(context, mask, latent)?;
         let j = self.joint_inputs(latent, timestep, &prep)?;
-        let stack = MlxBlockStack::new(self.block_stack_layout())?;
-        let config =
-            BlockStackConfig::resident_default().with_checkpoint(BlockCheckpointPolicy::EveryBlock);
-        let cancel = mlx_gen::CancelFlag::default();
-        let (combined, _) = stack.run_resident(
-            0,
-            &self.blocks,
-            &config,
-            &cancel,
-            j.combined.clone(),
-            &mut NoopBlockHooks,
-            |blk, combined, _kv, ctx| {
+        struct KreaCheckpointHook<'a> {
+            blocks: &'a [SingleStreamBlock],
+            tvec: &'a Array,
+            rcos: &'a Array,
+            rsin: &'a Array,
+            params: &'a LoraParams,
+            block_local_targets: &'a [Vec<String>],
+            alpha: f32,
+        }
+
+        impl BlockStackHooks<Array> for KreaCheckpointHook<'_> {
+            type ExtraKv = ();
+
+            fn handles_checkpoint(&self) -> bool {
+                true
+            }
+
+            fn checkpoint<F>(
+                &mut self,
+                state: Array,
+                ctx: &BlockHookContext<'_>,
+                _run_block: F,
+            ) -> mlx_gen::gen_core::Result<Array>
+            where
+                F: FnMut(Array) -> mlx_gen::gen_core::Result<Array>,
+            {
                 let i = ctx.local_index;
                 // Cheap clone (Arrays are refcounted): the closure must OWN its state because the
                 // backward recompute runs after this frame is gone. `set_adapters` inside the
                 // closure replaces whatever the clone carried with the explicit-input LoRA, so any
                 // caller-installed block adapters are moot here.
-                let mut b = blk.clone();
-                let locals = block_local_targets.get(i).cloned().unwrap_or_default();
-                let tvec = j.tvec.clone();
-                let rcos = j.rcos.clone();
-                let rsin = j.rsin.clone();
+                let mut b = self.blocks[i].clone();
+                let locals = self.block_local_targets.get(i).cloned().unwrap_or_default();
+                let tvec = self.tvec.clone();
+                let rcos = self.rcos.clone();
+                let rsin = self.rsin.clone();
 
                 // Threaded inputs: [hidden, a_0, b_0, a_1, b_1, …] (raw `[r,in]`/`[out,r]` factors).
                 let mut inputs: Vec<Array> = Vec::with_capacity(1 + 2 * locals.len());
-                inputs.push(combined);
+                inputs.push(state);
                 for local in &locals {
                     let ak = format!("transformer_blocks.{i}.{local}.lora_a");
                     let bk = format!("transformer_blocks.{i}.{local}.lora_b");
                     inputs.push(
-                        params
+                        self.params
                             .get(ak.as_str())
                             .ok_or_else(|| {
-                                mlx_gen::Error::Msg(format!("LoRA param missing: {ak}"))
+                                mlx_gen::gen_core::Error::Msg(format!("LoRA param missing: {ak}"))
                             })?
                             .clone(),
                     );
                     inputs.push(
-                        params
+                        self.params
                             .get(bk.as_str())
                             .ok_or_else(|| {
-                                mlx_gen::Error::Msg(format!("LoRA param missing: {bk}"))
+                                mlx_gen::gen_core::Error::Msg(format!("LoRA param missing: {bk}"))
                             })?
                             .clone(),
                     );
                 }
 
-                let alpha_c = alpha;
+                let alpha_c = self.alpha;
                 let mut seg = checkpoint(move |inp: &[Array]| -> MlxResult<Vec<Array>> {
                     // Reinstall the explicit-input factors with the SAME `(transpose, alpha/rank
                     // fold, scale = 1)` `install_training_lora` applies, so the checkpointed block
@@ -1735,10 +1818,38 @@ impl Krea2Transformer {
                         .map_err(|e| Exception::custom(e.to_string()))?;
                     Ok(vec![out])
                 });
-                seg(&inputs)?.into_iter().next().ok_or_else(|| {
-                    mlx_gen::Error::Msg("krea: checkpoint block produced no output".into())
+                let outputs = seg(&inputs)
+                    .map_err(mlx_gen::Error::from)
+                    .map_err(mlx_gen::gen_core::Error::from)?;
+                outputs.into_iter().next().ok_or_else(|| {
+                    mlx_gen::gen_core::Error::Msg(
+                        "krea: checkpoint block produced no output".into(),
+                    )
                 })
-            },
+            }
+        }
+
+        let stack = MlxBlockStack::new(self.block_stack_layout())?;
+        let config =
+            BlockStackConfig::resident_default().with_checkpoint(BlockCheckpointPolicy::EveryBlock);
+        let cancel = mlx_gen::CancelFlag::default();
+        let mut checkpoint_hook = KreaCheckpointHook {
+            blocks: &self.blocks,
+            tvec: &j.tvec,
+            rcos: &j.rcos,
+            rsin: &j.rsin,
+            params,
+            block_local_targets,
+            alpha,
+        };
+        let (combined, _diag) = stack.run_resident(
+            0,
+            &self.blocks,
+            &config,
+            &cancel,
+            j.combined.clone(),
+            &mut checkpoint_hook,
+            |blk, combined, _kv, _ctx| blk.forward(&combined, &j.tvec, &j.rcos, &j.rsin),
         )?;
         self.finalize(&combined, &j.t, &j)
     }
@@ -3141,5 +3252,125 @@ mod tests {
         assert!(layout.groups[0].supports_checkpoint);
         assert!(layout.groups[0].supports_perturbation);
         assert!(layout.is_streamable());
+    }
+
+    #[test]
+    fn block_stack_krea_mlx_executes_stream_checkpoint_perturb_extra_kv_and_observe() {
+        use mlx_gen::block_stack::{
+            BlockObservationPolicy, BlockObservationTap, BlockPerturbationAction, ExtraKvPayload,
+        };
+        use mlx_gen::CancelFlag;
+
+        struct MlxKreaContractHooks {
+            events: Vec<String>,
+            recomputes: usize,
+        }
+
+        impl BlockStackHooks<usize> for MlxKreaContractHooks {
+            type ExtraKv = usize;
+
+            fn handles_checkpoint(&self) -> bool {
+                true
+            }
+
+            fn on_window_open(
+                &mut self,
+                _group_index: usize,
+                range: std::ops::Range<usize>,
+            ) -> mlx_gen::gen_core::Result<()> {
+                self.events
+                    .push(format!("open:{}..{}", range.start, range.end));
+                Ok(())
+            }
+
+            fn on_window_evict(&mut self, _group_index: usize, range: std::ops::Range<usize>) {
+                self.events
+                    .push(format!("evict:{}..{}", range.start, range.end));
+            }
+
+            fn perturb(
+                &mut self,
+                _ctx: &BlockHookContext<'_>,
+                policy_action: BlockPerturbationAction,
+            ) -> BlockPerturbationAction {
+                policy_action
+            }
+
+            fn extra_kv(
+                &mut self,
+                _state: &usize,
+                ctx: &BlockHookContext<'_>,
+            ) -> mlx_gen::gen_core::Result<Option<ExtraKvPayload<usize>>> {
+                Ok((ctx.local_index == 1).then(|| ExtraKvPayload::new(ctx.global_index, 12)))
+            }
+
+            fn checkpoint<F>(
+                &mut self,
+                state: usize,
+                _ctx: &BlockHookContext<'_>,
+                mut run_block: F,
+            ) -> mlx_gen::gen_core::Result<usize>
+            where
+                F: FnMut(usize) -> mlx_gen::gen_core::Result<usize>,
+            {
+                let _ = run_block(state)?;
+                self.recomputes += 1;
+                run_block(state)
+            }
+
+            fn observe(
+                &mut self,
+                tap: BlockObservationTap<'_, usize>,
+            ) -> mlx_gen::gen_core::Result<()> {
+                self.events
+                    .push(format!("observe:{}:{}", tap.ctx.local_index, tap.state));
+                Ok(())
+            }
+        }
+
+        let stack = MlxBlockStack::new(Krea2Transformer::block_stack_layout_for(4, true)).unwrap();
+        let cfg = BlockStackConfig::windowed(2)
+            .with_branch(BranchKind::Pag)
+            .with_perturbation(BlockPerturbationPolicy::pag_layers(&[2], 8, BranchSet::PAG))
+            .with_checkpoint(BlockCheckpointPolicy::Layers(vec![1]))
+            .with_observation(BlockObservationPolicy::Layers(vec![0, 3]));
+        let mut hooks = MlxKreaContractHooks {
+            events: Vec::new(),
+            recomputes: 0,
+        };
+        let mut perturbed_layers = Vec::new();
+        let (out, diag) = stack
+            .run_streamed_with_release(
+                0,
+                &cfg,
+                &CancelFlag::default(),
+                0usize,
+                &mut hooks,
+                || Ok(()),
+                |_v, idx| Ok(idx + 1),
+                |_| Ok(()),
+                || {},
+                |blk, state, kv, ctx| {
+                    if ctx.perturbation.is_active() {
+                        perturbed_layers.push(ctx.local_index);
+                    }
+                    Ok(state + *blk + kv.map_or(0, |p| p.payload))
+                },
+            )
+            .unwrap();
+
+        assert_eq!(out, 22); // (1+2+3+4) + 12 extra_kv
+        assert_eq!(hooks.recomputes, 1);
+        assert_eq!(perturbed_layers, vec![2]);
+        assert_eq!(diag.windows_opened, 2);
+        assert_eq!(diag.evictions, 2);
+        assert_eq!(diag.checkpoints_applied, 1);
+        assert_eq!(diag.perturbations_applied, 1);
+        assert_eq!(diag.extra_kv_injections, 1);
+        assert_eq!(diag.observations_emitted, 2);
+        assert!(hooks.events.contains(&"open:0..2".to_string()));
+        assert!(hooks.events.contains(&"evict:2..4".to_string()));
+        assert!(hooks.events.contains(&"observe:0:1".to_string()));
+        assert!(hooks.events.contains(&"observe:3:22".to_string()));
     }
 }

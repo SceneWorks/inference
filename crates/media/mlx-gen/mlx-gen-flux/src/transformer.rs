@@ -637,12 +637,26 @@ impl FluxTransformer {
         if self.blocks.is_empty() {
             return Ok((encoder, hidden));
         }
-        let stack = MlxBlockStack::new(self.block_stack_layout())?;
+        let stack = if !self.single_blocks.is_empty() {
+            MlxBlockStack::new(self.block_stack_layout())?
+        } else {
+            MlxBlockStack::new(BlockStackLayout::single_group(
+                "flux1",
+                mlx_gen::block_stack::BlockGroupLayout::new(
+                    "double_blocks",
+                    "transformer_blocks.",
+                    mlx_gen::block_stack::BlockGroupKind::DoubleStream,
+                    self.blocks.len(),
+                )
+                .with_streamable(self.block_stream.is_some())
+                .with_perturbation(true),
+            ))?
+        };
         let config = stage.stack_config(None);
         let cancel = mlx_gen::CancelFlag::default();
         let run_block = |block: &JointBlock,
                          (encoder, hidden): (Array, Array),
-                         _kv: Option<mlx_gen::block_stack::ExtraKvPayload<()>>,
+                         _kv: Option<&mlx_gen::block_stack::ExtraKvPayload<()>>,
                          ctx: &mlx_gen::block_stack::BlockHookContext<'_>|
          -> Result<(Array, Array)> {
             let i = ctx.local_index;
@@ -788,12 +802,29 @@ impl FluxTransformer {
         if self.single_blocks.is_empty() {
             return Ok(joint);
         }
-        let stack = MlxBlockStack::new(self.block_stack_layout())?;
+        let (stack, group_idx) = if !self.blocks.is_empty() {
+            (MlxBlockStack::new(self.block_stack_layout())?, 1)
+        } else {
+            (
+                MlxBlockStack::new(BlockStackLayout::single_group(
+                    "flux1",
+                    mlx_gen::block_stack::BlockGroupLayout::new(
+                        "single_blocks",
+                        "single_transformer_blocks.",
+                        mlx_gen::block_stack::BlockGroupKind::SingleStream,
+                        self.single_blocks.len(),
+                    )
+                    .with_streamable(self.block_stream.is_some())
+                    .with_perturbation(true),
+                ))?,
+                0,
+            )
+        };
         let config = stage.stack_config(None);
         let cancel = mlx_gen::CancelFlag::default();
         let run_block = |block: &SingleBlock,
                          joint: Array,
-                         _kv: Option<mlx_gen::block_stack::ExtraKvPayload<()>>,
+                         _kv: Option<&mlx_gen::block_stack::ExtraKvPayload<()>>,
                          ctx: &mlx_gen::block_stack::BlockHookContext<'_>|
          -> Result<Array> {
             let pag_txt_seq = ctx.perturbation.is_active().then_some(stage.txt_seq);
@@ -807,7 +838,7 @@ impl FluxTransformer {
         };
         let (out, _) = if stage.injector.is_none() {
             stack.run_resident(
-                1,
+                group_idx,
                 &self.single_blocks,
                 &config,
                 &cancel,
@@ -820,7 +851,7 @@ impl FluxTransformer {
                 inject_after_single(stage.injector, ctx.local_index, joint, idx)
             });
             stack.run_resident(
-                1,
+                group_idx,
                 &self.single_blocks,
                 &config,
                 &cancel,

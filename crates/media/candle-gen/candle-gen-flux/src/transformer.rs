@@ -1140,7 +1140,7 @@ impl<Block> Blocks<Block> {
                     cancel,
                     state,
                     hooks,
-                    |block, state, _kv: Option<ExtraKvPayload<H::ExtraKv>>, ctx| {
+                    |block, state, _kv: Option<&ExtraKvPayload<H::ExtraKv>>, ctx| {
                         step(state, block, ctx)
                     },
                 )?;
@@ -1168,7 +1168,7 @@ impl<Block> Blocks<Block> {
                         };
                         Ok(load(&loader.at(&index.to_string()))?)
                     },
-                    |block, state, _kv: Option<ExtraKvPayload<H::ExtraKv>>, ctx| {
+                    |block, state, _kv: Option<&ExtraKvPayload<H::ExtraKv>>, ctx| {
                         step(state, block, ctx)
                     },
                 )?;

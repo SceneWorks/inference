@@ -12,8 +12,8 @@
 //! sigma `σ·1000`** and the velocity is applied with a negative `dt` (no negation, in the pipeline).
 
 use candle_gen::block_stack::{
-    BlockPerturbationPolicy, BlockStackConfig, BlockStackLayout, BranchKind, BranchSet,
-    CandleBlockStack, CandlePostBlockHook, NoopBlockHooks,
+    BlockGroupKind, BlockGroupLayout, BlockPerturbationPolicy, BlockStackConfig, BlockStackLayout,
+    BranchKind, BranchSet, CandleBlockStack, CandlePostBlockHook, NoopBlockHooks,
 };
 use candle_gen::candle_core::{DType, Device, Result, Tensor, D};
 use candle_gen::candle_nn::{ops::softmax_last_dim, rms_norm, Module, RmsNorm, VarBuilder};
@@ -937,19 +937,54 @@ impl Flux2Transformer {
     }
 
     /// Declarative MMDiT [`BlockStackLayout`] for FLUX.2 given block counts and streamability.
+    ///
+    /// Falls back to a single-group layout when either sibling group has count `0` (mirroring
+    /// `candle-gen-flux`'s single-group fallback).
     pub fn block_stack_layout_for(
         double_blocks: usize,
         single_blocks: usize,
         streamable: bool,
     ) -> BlockStackLayout {
-        BlockStackLayout::mmdit(
-            "flux2",
-            "transformer_blocks.",
-            double_blocks,
-            "single_transformer_blocks.",
-            single_blocks,
-            streamable,
-        )
+        match (double_blocks, single_blocks) {
+            (d, s) if d > 0 && s > 0 => BlockStackLayout::mmdit(
+                "flux2",
+                "transformer_blocks.",
+                d,
+                "single_transformer_blocks.",
+                s,
+                streamable,
+            ),
+            (d, 0) if d > 0 => BlockStackLayout::single_group(
+                "flux2",
+                BlockGroupLayout::new(
+                    "double_blocks",
+                    "transformer_blocks.",
+                    BlockGroupKind::DoubleStream,
+                    d,
+                )
+                .with_streamable(streamable)
+                .with_perturbation(true),
+            ),
+            (0, s) if s > 0 => BlockStackLayout::single_group(
+                "flux2",
+                BlockGroupLayout::new(
+                    "single_blocks",
+                    "single_transformer_blocks.",
+                    BlockGroupKind::SingleStream,
+                    s,
+                )
+                .with_streamable(streamable)
+                .with_perturbation(true),
+            ),
+            _ => BlockStackLayout::mmdit(
+                "flux2",
+                "transformer_blocks.",
+                double_blocks,
+                "single_transformer_blocks.",
+                single_blocks,
+                streamable,
+            ),
+        }
     }
 
     /// Declarative MMDiT [`BlockStackLayout`] describing FLUX.2's double and single block stacks
@@ -1215,7 +1250,16 @@ impl Flux2Transformer {
                 "flux2 streamed blocks are not yet driven".to_owned(),
             ));
         };
-        let stack = CandleBlockStack::new(self.block_stack_layout())?;
+        let stack_layout = self.block_stack_layout();
+        let stack = (stack_layout.total_blocks() > 0)
+            .then(|| CandleBlockStack::new(stack_layout))
+            .transpose()?;
+        let double_group = stack
+            .as_ref()
+            .and_then(|s| s.layout().group_index("double_blocks"));
+        let single_group = stack
+            .as_ref()
+            .and_then(|s| s.layout().group_index("single_blocks"));
         let target_seq = pag.map_or(0, |(_, ts)| ts);
         let mut stack_config = BlockStackConfig::resident_default().with_cancel_per_block(true);
         if let Some((layers, _)) = pag {
@@ -1227,7 +1271,7 @@ impl Flux2Transformer {
         }
         let run_double = |block: &DoubleBlock,
                           (txt, img): (Tensor, Tensor),
-                          _kv: Option<candle_gen::block_stack::ExtraKvPayload<()>>,
+                          _kv: Option<&candle_gen::block_stack::ExtraKvPayload<()>>,
                           ctx: &candle_gen::block_stack::BlockHookContext<'_>|
          -> GenResult<(Tensor, Tensor)> {
             block.forward(
@@ -1241,65 +1285,76 @@ impl Flux2Transformer {
                 ctx.perturbation.is_active().then_some(target_seq),
             )
         };
-        let (txt, img) = if hints.is_none() {
-            let (out, _) = stack.run_resident(
-                0,
-                double,
-                &stack_config,
-                cancel,
-                (txt, img),
-                &mut NoopBlockHooks,
-                run_double,
-            )?;
-            out
-        } else {
-            let mut post_hook = CandlePostBlockHook::new(
-                |(txt, mut img): (Tensor, Tensor), ctx| -> GenResult<(Tensor, Tensor)> {
-                    // Add the control hint into the base image stream (`img + hints[n]·scale`) at
-                    // the mapped base double blocks. `scale = 0` → `+0` → byte-identical to base.
-                    if let (Some(hints), Some((branch, _, scale))) = (&hints, &control) {
-                        if let Some(n) = branch.hint_index(ctx.local_index) {
-                            img = (&img + (&hints[n] * (*scale as f64))?)?;
-                        }
-                    }
-                    Ok((txt, img))
-                },
-            );
-            let (out, _) = stack.run_resident(
-                0,
-                double,
-                &stack_config,
-                cancel,
-                (txt, img),
-                &mut post_hook,
-                run_double,
-            )?;
-            out
+        let (txt, img) = match (&stack, double_group) {
+            (Some(stack), Some(double_group)) => {
+                if hints.is_none() {
+                    let (out, _) = stack.run_resident(
+                        double_group,
+                        double,
+                        &stack_config,
+                        cancel,
+                        (txt, img),
+                        &mut NoopBlockHooks,
+                        run_double,
+                    )?;
+                    out
+                } else {
+                    let mut post_hook = CandlePostBlockHook::new(
+                        |(txt, mut img): (Tensor, Tensor), ctx| -> GenResult<(Tensor, Tensor)> {
+                            // Add the control hint into the base image stream (`img + hints[n]·scale`) at
+                            // the mapped base double blocks. `scale = 0` → `+0` → byte-identical to base.
+                            if let (Some(hints), Some((branch, _, scale))) = (&hints, &control) {
+                                if let Some(n) = branch.hint_index(ctx.local_index) {
+                                    img = (&img + (&hints[n] * (*scale as f64))?)?;
+                                }
+                            }
+                            Ok((txt, img))
+                        },
+                    );
+                    let (out, _) = stack.run_resident(
+                        double_group,
+                        double,
+                        &stack_config,
+                        cancel,
+                        (txt, img),
+                        &mut post_hook,
+                        run_double,
+                    )?;
+                    out
+                }
+            }
+            _ => (txt, img),
         };
 
         let txt_seq = txt.dim(1)?;
         let hidden = Tensor::cat(&[&txt, &img], 1)?;
         let single_mod = self.mod_single.forward(&temb)?;
-        let (hidden, _) = stack.run_resident(
-            1,
-            single,
-            &stack_config,
-            cancel,
-            hidden,
-            &mut NoopBlockHooks,
-            |block, hidden, _kv, ctx| {
-                block.forward(
-                    &hidden,
-                    &single_mod[0],
-                    &cos,
-                    &sin,
-                    attention_plan,
-                    ctx.perturbation
-                        .is_active()
-                        .then_some((txt_seq, target_seq)),
-                )
-            },
-        )?;
+        let hidden = match (&stack, single_group) {
+            (Some(stack), Some(single_group)) => {
+                let (out, _) = stack.run_resident(
+                    single_group,
+                    single,
+                    &stack_config,
+                    cancel,
+                    hidden,
+                    &mut NoopBlockHooks,
+                    |block, hidden, _kv, ctx| {
+                        block.forward(
+                            &hidden,
+                            &single_mod[0],
+                            &cos,
+                            &sin,
+                            attention_plan,
+                            ctx.perturbation
+                                .is_active()
+                                .then_some((txt_seq, target_seq)),
+                        )
+                    },
+                )?;
+                out
+            }
+            _ => hidden,
+        };
 
         let img_seq = hidden.dim(1)? - txt_seq;
         let img_out = hidden.narrow(1, txt_seq, img_seq)?;
@@ -1355,7 +1410,16 @@ impl Flux2Transformer {
             None => None,
         };
 
-        let stack = CandleBlockStack::new(self.block_stack_layout())?;
+        let stack_layout = self.block_stack_layout();
+        let stack = (stack_layout.total_blocks() > 0)
+            .then(|| CandleBlockStack::new(stack_layout))
+            .transpose()?;
+        let double_group = stack
+            .as_ref()
+            .and_then(|s| s.layout().group_index("double_blocks"));
+        let single_group = stack
+            .as_ref()
+            .and_then(|s| s.layout().group_index("single_blocks"));
         let target_seq = pag.map_or(0, |(_, ts)| ts);
         let mut stack_config =
             BlockStackConfig::windowed(transformer_window.max(1)).with_cancel_per_block(true);
@@ -1367,84 +1431,96 @@ impl Flux2Transformer {
             }
         }
 
-        let mut double_post_hook = CandlePostBlockHook::new(
-            |(txt, mut img): (Tensor, Tensor), ctx| -> GenResult<(Tensor, Tensor)> {
-                if let (Some(hints), Some((branch, _, scale))) = (&hints, &control) {
-                    if let Some(n) = branch.hint_index(ctx.local_index) {
-                        img = (&img + (&hints[n] * (*scale as f64))?)?;
-                    }
-                }
-                Ok((txt, img))
-            },
-        );
-        let ((txt, img), _) = candle_gen::block_stack::run_streamed(
-            &stack,
-            target_device,
-            0,
-            &stack_config,
-            cancel,
-            (txt, img),
-            &mut double_post_hook,
-            || Ok(weights.clone()),
-            |view, idx| {
-                let mut block = DoubleBlock::new(
-                    config,
-                    DitWeights::Vb(view.pp("transformer_blocks").pp(idx)),
+        let (txt, img) = match (&stack, double_group) {
+            (Some(stack), Some(double_group)) => {
+                let mut double_post_hook = CandlePostBlockHook::new(
+                    |(txt, mut img): (Tensor, Tensor), ctx| -> GenResult<(Tensor, Tensor)> {
+                        if let (Some(hints), Some((branch, _, scale))) = (&hints, &control) {
+                            if let Some(n) = branch.hint_index(ctx.local_index) {
+                                img = (&img + (&hints[n] * (*scale as f64))?)?;
+                            }
+                        }
+                        Ok((txt, img))
+                    },
+                );
+                let (out, _) = candle_gen::block_stack::run_streamed(
+                    stack,
+                    target_device,
+                    double_group,
+                    &stack_config,
+                    cancel,
+                    (txt, img),
+                    &mut double_post_hook,
+                    || Ok(weights.clone()),
+                    |view, idx| {
+                        let mut block = DoubleBlock::new(
+                            config,
+                            DitWeights::Vb(view.pp("transformer_blocks").pp(idx)),
+                        )?;
+                        if let Some(quant) = quant {
+                            block.quantize_onto(*quant, target_device)?;
+                        }
+                        Ok(block)
+                    },
+                    |block, (txt, img), _kv, ctx| {
+                        block.forward(
+                            &img,
+                            &txt,
+                            &img_mod,
+                            &txt_mod,
+                            &cos,
+                            &sin,
+                            attention_plan,
+                            ctx.perturbation.is_active().then_some(target_seq),
+                        )
+                    },
                 )?;
-                if let Some(quant) = quant {
-                    block.quantize_onto(*quant, target_device)?;
-                }
-                Ok(block)
-            },
-            |block, (txt, img), _kv, ctx| {
-                block.forward(
-                    &img,
-                    &txt,
-                    &img_mod,
-                    &txt_mod,
-                    &cos,
-                    &sin,
-                    attention_plan,
-                    ctx.perturbation.is_active().then_some(target_seq),
-                )
-            },
-        )?;
+                out
+            }
+            _ => (txt, img),
+        };
 
         let txt_seq = txt.dim(1)?;
         let hidden = Tensor::cat(&[&txt, &img], 1)?;
         let single_mod = self.mod_single.forward(&temb)?;
-        let (hidden, _) = candle_gen::block_stack::run_streamed(
-            &stack,
-            target_device,
-            1,
-            &stack_config,
-            cancel,
-            hidden,
-            &mut NoopBlockHooks,
-            || Ok(weights.clone()),
-            |view, idx| {
-                let mut block = SingleBlock::new(
-                    config,
-                    DitWeights::Vb(view.pp("single_transformer_blocks").pp(idx)),
+        let hidden = match (&stack, single_group) {
+            (Some(stack), Some(single_group)) => {
+                let (out, _) = candle_gen::block_stack::run_streamed(
+                    stack,
+                    target_device,
+                    single_group,
+                    &stack_config,
+                    cancel,
+                    hidden,
+                    &mut NoopBlockHooks,
+                    || Ok(weights.clone()),
+                    |view, idx| {
+                        let mut block = SingleBlock::new(
+                            config,
+                            DitWeights::Vb(view.pp("single_transformer_blocks").pp(idx)),
+                        )?;
+                        if let Some(quant) = quant {
+                            block.quantize_onto(*quant, target_device)?;
+                        }
+                        Ok(block)
+                    },
+                    |block, hidden, _kv, ctx| {
+                        block.forward(
+                            &hidden,
+                            &single_mod[0],
+                            &cos,
+                            &sin,
+                            attention_plan,
+                            ctx.perturbation
+                                .is_active()
+                                .then_some((txt_seq, target_seq)),
+                        )
+                    },
                 )?;
-                if let Some(quant) = quant {
-                    block.quantize_onto(*quant, target_device)?;
-                }
-                Ok(block)
-            },
-            |block, hidden, _kv, ctx| {
-                block.forward(
-                    &hidden,
-                    &single_mod[0],
-                    &cos,
-                    &sin,
-                    attention_plan,
-                    ctx.perturbation
-                        .is_active()
-                        .then_some((txt_seq, target_seq)),
-                )
-            },
-        )?;
+                out
+            }
+            _ => hidden,
+        };
         let img_seq = hidden.dim(1)? - txt_seq;
         let img_out = hidden.narrow(1, txt_seq, img_seq)?;
         let img_out = self.norm_out.forward(&img_out.contiguous()?, &temb)?;
@@ -1956,5 +2032,18 @@ mod sw6129_adaln_route_tests {
         assert_eq!(layout.groups[0].group_id, "double_blocks");
         assert_eq!(layout.groups[1].group_id, "single_blocks");
         assert!(layout.is_streamable());
+
+        // Single-group fallback when either sibling group has count 0.
+        let double_only = super::Flux2Transformer::block_stack_layout_for(4, 0, false);
+        double_only.validate().expect("double-only fallback valid");
+        assert_eq!(double_only.groups.len(), 1);
+        assert_eq!(double_only.group_index("double_blocks"), Some(0));
+        assert_eq!(double_only.group_index("single_blocks"), None);
+
+        let single_only = super::Flux2Transformer::block_stack_layout_for(0, 6, false);
+        single_only.validate().expect("single-only fallback valid");
+        assert_eq!(single_only.groups.len(), 1);
+        assert_eq!(single_only.group_index("double_blocks"), None);
+        assert_eq!(single_only.group_index("single_blocks"), Some(0));
     }
 }
