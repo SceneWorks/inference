@@ -3453,13 +3453,28 @@ mod tests {
         )
         .is_err());
         let activities = candle_gen::lock_recover(&activities);
+        // The shared weight lifecycle reports its header pin/plan stages as `Verifying` file
+        // counts; hashing would read content bytes, and none of these loads hashes anything.
         assert!(
             activities
                 .iter()
                 .flatten()
-                .all(|event| event.phase != gen_core::LoadActivityPhase::Verifying),
+                .filter(|event| event.phase == gen_core::LoadActivityPhase::Verifying)
+                .all(|event| event.bytes_read == 0 && event.total_bytes.is_none()),
             "cached metadata checks and malformed component loads must not claim hashing"
         );
+        let text_encoder = fixture.path().join("text_encoder");
+        for event in activities.iter().flatten() {
+            if std::path::absolute(&event.file)
+                .unwrap()
+                .starts_with(std::path::absolute(&text_encoder).unwrap())
+            {
+                assert_eq!(
+                    event.component, "text encoder",
+                    "text-encoder work must name its own component: {event:?}"
+                );
+            }
+        }
         assert_eq!(
             activities.last(),
             Some(&None),

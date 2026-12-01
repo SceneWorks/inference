@@ -482,7 +482,10 @@ class RawCudaProofAggregation(unittest.TestCase):
         for key, selector in self.PROOFS.items():
             step = steps[key]
             self.assertIs(step['continue-on-error'], True)
-            self.assertNotIn('if', step)  # failure is normalized only until the final outcome gate
+            # Runs even after the package test step fails, so its own outcome is known; failure is
+            # normalized only until the final outcome gate.
+            self.assertEqual(step['if'], "${{ !cancelled() && steps.gpu1.outcome == 'success' "
+                                         "&& steps.cuda_build_space.outcome == 'success' }}")
             self.assertIn(selector + ' -- --exact --ignored --nocapture', step['run'])
             self.assertIn('test result: ok. 1 passed; 0 failed; 0 ignored;', step['run'])
             self.assertLess(job['steps'].index(step), job['steps'].index(gate))
@@ -576,6 +579,11 @@ class RawCudaProofAggregation(unittest.TestCase):
                     result = run({**success, name: outcome})
                     self.assertNotEqual(result.returncode, 0, result.stdout)
                     self.assertIn(f'::error::{name}', result.stdout)
+                    # A proof that did not run is reported as such, never as a failure.
+                    if outcome == 'failure':
+                        self.assertIn(f'::error::{name} raw CUDA proof failed', result.stdout)
+                    else:
+                        self.assertIn(f'::error::{name} raw CUDA proof did not run', result.stdout)
         # An unsuppressed failure in windows-cuda must also fail the top CI gate.
         ci_gate = workflow['jobs']['gate']['steps'][0]
         result = subprocess.run([shell, '-e', '-o', 'pipefail', '-c', ci_gate['run']],

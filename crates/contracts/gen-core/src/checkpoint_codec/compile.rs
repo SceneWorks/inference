@@ -197,9 +197,18 @@ pub fn compile_logical_weight_plan_with_metadata(
             } else {
                 super::source::projection_weight_base(&header.name).unwrap_or(&header.name)
             };
-            if !by_name
-                .contains_key(scalar_key(base, WEIGHT_SCALE_SUFFIX, ".scale_weight")?.as_str())
-            {
+            let weight_scale_key = scalar_key(base, WEIGHT_SCALE_SUFFIX, ".scale_weight")?;
+            if !by_name.contains_key(weight_scale_key.as_str()) {
+                // An activation scale with no weight scale is a broken inline-scale export: name
+                // the missing weight scale instead of refusing the activation scale as an orphan.
+                if by_name
+                    .contains_key(scalar_key(base, INPUT_SCALE_SUFFIX, ".scale_input")?.as_str())
+                {
+                    return Err(LogicalWeightPlanError::MissingCompanion {
+                        physical_key: header.name.clone(),
+                        companion: weight_scale_key,
+                    });
+                }
                 continue;
             }
             if inferred_owners.insert(base, &header.name).is_some() {

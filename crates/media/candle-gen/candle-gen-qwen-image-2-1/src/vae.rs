@@ -59,6 +59,21 @@ impl QwenImage21Vae {
         self.codec.has_encoder()
     }
 
+    /// Refuse an encode after [`Self::drop_encoder`] with the model's own message (the MLX twin's
+    /// wording) rather than the shared codec's generic one.
+    fn require_encoder(&self) -> Result<()> {
+        if self.codec.has_encoder() {
+            Ok(())
+        } else {
+            Err(candle_gen::gen_core::Error::Msg(
+                "qwen_image_2_1 vae: the encoder was dropped (the trainer frees it once its \
+                 dataset latents are cached); reload the VAE to encode"
+                    .into(),
+            )
+            .into())
+        }
+    }
+
     /// The device the weights live on.
     pub fn device(&self) -> &Device {
         self.codec.device()
@@ -79,16 +94,19 @@ impl QwenImage21Vae {
     /// Encoder moments for an NCHW RGBA image in `[-1, 1]`: `[1, 2·z_dim, H/16, W/16]` (mean |
     /// logvar), f32.
     pub fn encode_moments(&self, image: &Tensor) -> Result<Tensor> {
+        self.require_encoder()?;
         self.codec.encode_moments(image)
     }
 
     /// [`Self::encode_moments`] plus every named encoder stage as NCHW f32.
     pub fn encode_moments_traced(&self, image: &Tensor) -> Result<(Tensor, Vec<(String, Tensor)>)> {
+        self.require_encoder()?;
         self.codec.encode_moments_traced(image)
     }
 
     /// The posterior mode (the mean half of the moments): `[1, z_dim, H/16, W/16]`, f32.
     pub fn encode_mode(&self, image: &Tensor) -> Result<Tensor> {
+        self.require_encoder()?;
         self.codec.encode_mode(image)
     }
 
@@ -168,6 +186,7 @@ impl LatentCodec for QwenImage21Vae {
     }
 
     fn encode(&self, image: &Tensor) -> Result<Tensor> {
+        self.require_encoder()?;
         LatentCodec::encode(&self.codec, image)
     }
 
@@ -177,6 +196,7 @@ impl LatentCodec for QwenImage21Vae {
         tiling: &TilingConfig,
         cancel: Option<&CancelFlag>,
     ) -> Result<Tensor> {
+        self.require_encoder()?;
         LatentCodec::encode_tiled(&self.codec, image, tiling, cancel)
     }
 }

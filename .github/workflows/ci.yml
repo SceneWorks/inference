@@ -1668,6 +1668,7 @@ jobs:
           cache-bin: "false"
       # sc-26754: Actions schedules this lane; preserve the required physical GPU1 boundary.
       - name: Bind physical GPU1 and isolate synthetic test caches
+        id: gpu1
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -1719,6 +1720,9 @@ jobs:
       # dispatch-only lane. Never override ignored learned bodies in ordinary CI.
       - name: Prove streaming training attention raw CUDA arithmetic
         id: raw_streaming
+        # Independent of the package test step (a package failure must not hide the proof
+        # result), but never without the GPU1 binding and the build-space guard.
+        if: ${{ !cancelled() && steps.gpu1.outcome == 'success' && steps.cuda_build_space.outcome == 'success' }}
         continue-on-error: true
         shell: cmd
         run: |
@@ -1730,6 +1734,9 @@ jobs:
           if errorlevel 1 exit /b 1
       - name: Prove dense Reference attention ownership and gradients
         id: raw_reference
+        # Independent of the package test step (a package failure must not hide the proof
+        # result), but never without the GPU1 binding and the build-space guard.
+        if: ${{ !cancelled() && steps.gpu1.outcome == 'success' && steps.cuda_build_space.outcome == 'success' }}
         continue-on-error: true
         shell: cmd
         run: |
@@ -1741,6 +1748,9 @@ jobs:
           if errorlevel 1 exit /b 1
       - name: Prove shared RMS ownership and rounding contracts raw CUDA arithmetic
         id: raw_rms
+        # Independent of the package test step (a package failure must not hide the proof
+        # result), but never without the GPU1 binding and the build-space guard.
+        if: ${{ !cancelled() && steps.gpu1.outcome == 'success' && steps.cuda_build_space.outcome == 'success' }}
         continue-on-error: true
         shell: cmd
         run: |
@@ -1752,6 +1762,9 @@ jobs:
           if errorlevel 1 exit /b 1
       - name: Prove Krea Raw and Control rotary ownership raw CUDA arithmetic
         id: raw_rope
+        # Independent of the package test step (a package failure must not hide the proof
+        # result), but never without the GPU1 binding and the build-space guard.
+        if: ${{ !cancelled() && steps.gpu1.outcome == 'success' && steps.cuda_build_space.outcome == 'success' }}
         continue-on-error: true
         shell: cmd
         run: |
@@ -1763,6 +1776,9 @@ jobs:
           if errorlevel 1 exit /b 1
       - name: Prove graph-retaining norm rotary and Reference fallbacks
         id: raw_graph
+        # Independent of the package test step (a package failure must not hide the proof
+        # result), but never without the GPU1 binding and the build-space guard.
+        if: ${{ !cancelled() && steps.gpu1.outcome == 'success' && steps.cuda_build_space.outcome == 'success' }}
         continue-on-error: true
         shell: cmd
         env:
@@ -1776,6 +1792,9 @@ jobs:
           if errorlevel 1 exit /b 1
       - name: Prove half precision adapter rounding raw CUDA arithmetic
         id: raw_half
+        # Independent of the package test step (a package failure must not hide the proof
+        # result), but never without the GPU1 binding and the build-space guard.
+        if: ${{ !cancelled() && steps.gpu1.outcome == 'success' && steps.cuda_build_space.outcome == 'success' }}
         continue-on-error: true
         shell: cmd
         run: |
@@ -1786,7 +1805,8 @@ jobs:
           findstr /c:"test result: ok. 1 passed; 0 failed; 0 ignored;" "%RUNNER_TEMP%\adapter-rounding-proof.log" >nul
           if errorlevel 1 exit /b 1
       # Independent proofs collect all failures; only this gate determines raw
-      # proof success. Use outcome (before continue-on-error), never conclusion.
+      # proof success. Use outcome (before continue-on-error), never conclusion. A proof
+      # that did not run (skipped or cancelled) is reported as not run, not as failed.
       - name: Require all six raw CUDA proofs to pass
         id: raw_proofs_gate
         if: always()
@@ -1803,10 +1823,17 @@ jobs:
           for name in STREAMING REFERENCE RMS ROPE GRAPH HALF; do
             outcome="${!name}"
             echo "$name raw proof outcome: $outcome"
-            if [[ "$outcome" != success ]]; then
-              echo "::error::$name raw CUDA proof did not pass ($outcome)"
-              failed=1
-            fi
+            case "$outcome" in
+              success) ;;
+              failure)
+                echo "::error::$name raw CUDA proof failed"
+                failed=1
+                ;;
+              *)
+                echo "::error::$name raw CUDA proof did not run ($outcome)"
+                failed=1
+                ;;
+            esac
           done
           exit "$failed"
       - name: Test LLM-only CUDA bundle
