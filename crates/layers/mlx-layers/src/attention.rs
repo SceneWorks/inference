@@ -481,7 +481,9 @@ impl AttentionOp {
                     sdpa_unfused_bhsd(inputs.q, inputs.k, inputs.v, scale, materialized.as_ref())
                 }
             }
-            AttnKernelPreference::Auto | AttnKernelPreference::FusedOnly => {
+            AttnKernelPreference::Auto
+            | AttnKernelPreference::FusedOnly
+            | AttnKernelPreference::AutoF32Scores => {
                 if policy.softcap.is_some()
                     || (inputs.q.shape().len() == 4
                         && inputs.v.shape().len() == 4

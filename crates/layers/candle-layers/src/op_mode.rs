@@ -658,6 +658,7 @@ mod tests {
 
             for pref in [
                 AttnKernelPreference::Auto,
+                AttnKernelPreference::AutoF32Scores,
                 AttnKernelPreference::Materialized,
                 AttnKernelPreference::EagerPreciseF32,
                 AttnKernelPreference::Differentiable,

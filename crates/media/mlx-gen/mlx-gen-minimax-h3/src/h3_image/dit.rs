@@ -41,7 +41,8 @@ use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
 use mlx_gen::attention::{AttentionBudget, AttentionChunkAxis, AttentionPlan, BoundedAttention};
-use mlx_gen::block_residency::{run_windowed, BlockPlan};
+use mlx_gen::block_residency::BlockPlan;
+use mlx_gen::block_stack::{BlockStackConfig, NoopBlockHooks};
 use mlx_gen::gen_core::h3_image::{H3ImageSampler, REFERENCE_NOISE_AUG};
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Error, Result};
@@ -941,18 +942,27 @@ impl ImageDenoiser {
                     }
                     x
                 }
-                (Some(plan), Some(stream)) => run_windowed(
-                    plan,
-                    &self.window_cancel,
-                    x,
-                    || stream.open(),
-                    |mut hidden: Array, view: &mut Weights, range: std::ops::Range<usize>| {
-                        for layer in range {
-                            let block = stream.materialize(view, layer)?;
+                (Some(plan), Some(stream)) => {
+                    let stack = stream.block_stack()?;
+                    let config = BlockStackConfig::windowed(plan.window());
+                    let (hidden, _diag) = stack.run_streamed(
+                        0,
+                        &config,
+                        &self.window_cancel,
+                        x,
+                        &mut NoopBlockHooks,
+                        || stream.open(),
+                        |view, layer| stream.materialize(view, layer),
+                        // LOAD-BEARING: the carried activation references this window's weights until it
+                        // is forced (H3's `run_windowed_stack` measured 8.0 MiB with against 238.4 MiB
+                        // without).
+                        |hidden: &Array| mlx_gen::exec_policy::materialize(hidden),
+                        |block, hidden, _kv, ctx| {
+                            let layer = ctx.local_index;
                             let pag_prefix = perturbed_layers
                                 .contains(&(layer as u32))
                                 .then_some(prefix_len);
-                            hidden = block.forward_bounded_pag(
+                            let next = block.forward_bounded_pag(
                                 &hidden,
                                 self.cache.modulation(layer)?,
                                 adaln,
@@ -962,20 +972,16 @@ impl ImageDenoiser {
                                 None,
                                 pag_prefix,
                             )?;
-                            // The block drops per iteration, not per window.
                             if let Some(trace) = trace.as_deref_mut() {
                                 if trace.layers.contains(&layer) {
-                                    trace.hidden.push((layer, hidden.clone()));
+                                    trace.hidden.push((layer, next.clone()));
                                 }
                             }
-                        }
-                        Ok(hidden)
-                    },
-                    // LOAD-BEARING: the carried activation references this window's weights until it
-                    // is forced (H3's `run_windowed_stack` measured 8.0 MiB with against 238.4 MiB
-                    // without).
-                    |hidden: &Array| mlx_gen::exec_policy::materialize(hidden),
-                )?,
+                            Ok(next)
+                        },
+                    )?;
+                    hidden
+                }
                 _ => return Err(Error::Msg(
                     "minimax-h3-image dit: the block window and the DiT's residency disagree — a \
                      window over a resident load, or a deferred load with no window"

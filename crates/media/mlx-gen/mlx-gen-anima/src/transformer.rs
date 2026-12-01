@@ -944,32 +944,45 @@ impl CosmosDiT {
                 self.blocks.len()
             )));
         }
-        mlx_gen::block_residency::run_windowed(
-            &window.plan,
+        let stack = mlx_gen::block_stack::MlxBlockStack::new(
+            mlx_gen::block_stack::BlockStackLayout::single_group(
+                "anima_dit",
+                mlx_gen::block_stack::BlockGroupLayout::new(
+                    "blocks",
+                    "net.blocks.",
+                    mlx_gen::block_stack::BlockGroupKind::CrossAttention,
+                    self.blocks.len(),
+                )
+                .with_streamable(true),
+            ),
+        )?;
+        let config = mlx_gen::block_stack::BlockStackConfig::windowed(window.plan.window());
+        let (hidden, _diag) = stack.run_streamed(
+            0,
+            &config,
             window.cancel,
             hidden,
+            &mut mlx_gen::block_stack::NoopBlockHooks,
             || stream.open(),
-            |mut hidden, view, range| {
-                for index in range {
-                    // Materializing builds lazy weight handles only: the block's stored bytes are
-                    // read INSIDE its quantum, which is priced with them and checked before its
-                    // forward is built.
-                    let (block, weight_bytes) = stream.materialize_counted(view, index)?;
-                    hidden = block.forward_quantum(
-                        &hidden,
-                        encoder,
-                        embedded,
-                        temb,
-                        (&rope.cos, &rope.sin),
-                        plan,
-                        tokens,
-                        weight_bytes,
-                    )?;
-                }
-                Ok(hidden)
-            },
+            // Materializing builds lazy weight handles only: the block's stored bytes are
+            // read INSIDE its quantum, which is priced with them and checked before its
+            // forward is built.
+            |view, index| stream.materialize_counted(view, index),
             mlx_gen::exec_policy::materialize,
-        )
+            |(block, weight_bytes), hidden, _kv, _ctx| {
+                block.forward_quantum(
+                    &hidden,
+                    encoder,
+                    embedded,
+                    temb,
+                    (&rope.cos, &rope.sin),
+                    plan,
+                    tokens,
+                    *weight_bytes,
+                )
+            },
+        )?;
+        Ok(hidden)
     }
 
     /// Denoise forward. `latents`: `[B, 16, 1, Hl, Wl]` (any dtype — cast to `dtype`). `sigma`: `[B]`.

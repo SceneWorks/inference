@@ -3913,3 +3913,125 @@ fn r2_qualification_enforces_equivalent_class_tiling_law_and_decode_quality_disp
         "expected geometry policy or domain refusal, got {policy_err:?}"
     );
 }
+
+#[test]
+fn r3_and_r4_equivalent_admission_enforces_mem4_and_prices_windows_and_workspaces() {
+    use crate::attention::{AttnChunkAxis, CONSTRAINED_ATTN_SCORES_BUDGET};
+    use crate::block_stack::{
+        price_block_window_residency, BlockGroupKind, BlockGroupLayout, BlockStackLayout,
+        BlockWindowPricingInput,
+    };
+
+    let budget = MemoryBudget {
+        total_bytes: 21 * (1 << 30),
+        committed_bytes: 0,
+        reclaimable_bytes: 0,
+        reserved_headroom_bytes: 0,
+    };
+
+    // R3: non-equivalent, quant-tier-changing, recipe-altering, and zero-budget candidates are
+    // refused/skipped; first qualified equivalent candidate fitting budget is admitted.
+    let r3_candidates = vec![
+        EquivalentR3Candidate {
+            id: "recipe_shortcut".into(),
+            feature_class: crate::FeatureClass::Recipe,
+            max_score_elements: CONSTRAINED_ATTN_SCORES_BUDGET,
+            chunk_axis: AttnChunkAxis::QueryRows,
+            changes_quantization_tier: false,
+            alters_recipe_trajectory: false,
+            incremental_peak_bytes: 10 << 30,
+        },
+        EquivalentR3Candidate {
+            id: "quant_downgrade".into(),
+            feature_class: crate::FeatureClass::Equivalent,
+            max_score_elements: CONSTRAINED_ATTN_SCORES_BUDGET,
+            chunk_axis: AttnChunkAxis::QueryRows,
+            changes_quantization_tier: true,
+            alters_recipe_trajectory: false,
+            incremental_peak_bytes: 10 << 30,
+        },
+        EquivalentR3Candidate {
+            id: "too_large".into(),
+            feature_class: crate::FeatureClass::Equivalent,
+            max_score_elements: CONSTRAINED_ATTN_SCORES_BUDGET * 4,
+            chunk_axis: AttnChunkAxis::QueryRows,
+            changes_quantization_tier: false,
+            alters_recipe_trajectory: false,
+            incremental_peak_bytes: 25 << 30,
+        },
+        EquivalentR3Candidate::equivalent(
+            "qualified_r3_64mi",
+            CONSTRAINED_ATTN_SCORES_BUDGET,
+            AttnChunkAxis::QueryRows,
+            18 << 30,
+        ),
+    ];
+    let admitted_r3 = select_equivalent_r3_admission(budget, None, &r3_candidates).unwrap();
+    assert_eq!(admitted_r3.id, "qualified_r3_64mi");
+
+    // Tight budget refuses with typed InsufficientEquivalentBudget.
+    let tiny_budget = MemoryBudget {
+        total_bytes: 8 << 30,
+        committed_bytes: 0,
+        reclaimable_bytes: 0,
+        reserved_headroom_bytes: 0,
+    };
+    let err_r3 = select_equivalent_r3_admission(tiny_budget, None, &r3_candidates).unwrap_err();
+    assert!(matches!(
+        err_r3,
+        R3AdmissionRefusal::InsufficientEquivalentBudget {
+            lowest_qualified_peak_bytes: Some(peak),
+            ..
+        } if peak == (18 << 30)
+    ));
+
+    // R4: streamable BlockStackLayout + priced BlockWindowPricing.
+    let layout = BlockStackLayout::single_group(
+        "minimax_h3_dit",
+        BlockGroupLayout::new(
+            "transformer_blocks",
+            "transformer_blocks.",
+            BlockGroupKind::SingleStream,
+            50,
+        )
+        .with_streamable(true),
+    );
+    let per_block = vec![800u64 << 20; 50]; // 800 MiB/block = 40 GiB total
+    let w1 = price_block_window_residency(&BlockWindowPricingInput {
+        resident_root_bytes: 2 << 30,
+        per_block_weight_bytes: &per_block,
+        window_size: 1,
+        adapter_window_bytes: 64 << 20,
+        adapter_transfer_bytes_per_pass: 64u64 << 20,
+        retained_workspace_bytes: (12 << 30) + crate::H3_CUDA_CUBLAS_WORKSPACE_BYTES,
+        transfer_passes: 50,
+    })
+    .unwrap();
+    assert!(w1.streams_windows);
+    assert_eq!(w1.windows_per_pass, 50);
+    assert_eq!(
+        w1.host_to_device_transfer_bytes_per_pass,
+        50 * (800 << 20) + (64 << 20)
+    );
+    assert!(w1.peak_device_residency_bytes < (21 << 30));
+
+    let mut forbidden_r4 = EquivalentR4Candidate::equivalent("recipe_r4", w1);
+    forbidden_r4.alters_recipe_trajectory = true;
+    let r4_candidates = vec![forbidden_r4, EquivalentR4Candidate::equivalent("h3_w1", w1)];
+    let admitted_r4 =
+        select_equivalent_r4_admission(budget, &layout, None, &r4_candidates).unwrap();
+    assert_eq!(admitted_r4.id, "h3_w1");
+
+    // Non-streamable stack fails closed immediately with NonStreamableBlockStack.
+    let non_streamable = BlockStackLayout::single_group(
+        "monolithic",
+        BlockGroupLayout::new("blocks", "blocks.", BlockGroupKind::SingleStream, 4)
+            .with_streamable(false),
+    );
+    let err_r4 =
+        select_equivalent_r4_admission(budget, &non_streamable, None, &r4_candidates).unwrap_err();
+    assert!(matches!(
+        err_r4,
+        R4AdmissionRefusal::NonStreamableBlockStack { .. }
+    ));
+}

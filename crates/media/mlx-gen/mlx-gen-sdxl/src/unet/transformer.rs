@@ -1136,30 +1136,40 @@ impl Transformer2D {
         // The inner blocks keep the request's own attention plan (rung 4 must not smuggle rung 3 in
         // with it, nor drop it), but never the window — a materialized block is a leaf.
         let inner = plan.with_window(None);
-        mlx_gen::block_residency::run_windowed(
-            &block_plan,
+        let stack = mlx_gen::block_stack::MlxBlockStack::new(
+            mlx_gen::block_stack::BlockStackLayout::single_group(
+                "sdxl_transformer_2d",
+                mlx_gen::block_stack::BlockGroupLayout::new(
+                    "transformer_blocks",
+                    "transformer_blocks.",
+                    mlx_gen::block_stack::BlockGroupKind::CrossAttention,
+                    self.blocks.len(),
+                )
+                .with_streamable(true),
+            ),
+        )?;
+        let config = mlx_gen::block_stack::BlockStackConfig::windowed(block_plan.window());
+        let (y, _diag) = stack.run_streamed(
+            0,
+            &config,
             window.cancel,
             y,
-            || stream.open(),
-            |mut y, view, range| {
-                for index in range {
-                    // sc-26270: the check precedes the block's materialization from the snapshot
-                    // and its graph. Geometry comes from the resident twin's (lazy, unread)
-                    // tensors, which carry the same shapes the streamed block is rebuilt with.
-                    let scratch = self.block_scratch(index, &y, encoder_x, ip, inner)?;
-                    y = mlx_gen::ios_quantum::run(
-                        crate::quantum::TRANSFORMER_BLOCK,
-                        scratch,
-                        || {
-                            let block = stream.materialize(view, index)?;
-                            block.forward_ip(&y, encoder_x, ip, inner)
-                        },
-                    )?;
-                }
-                Ok(y)
-            },
+            &mut mlx_gen::block_stack::NoopBlockHooks,
+            || Ok(std::rc::Rc::new(std::cell::RefCell::new(stream.open()?))),
+            |view, index| Ok((index, std::rc::Rc::clone(view))),
             |y| MlxExecPolicy::new().materialize(y),
-        )
+            |(index, view), y, _kv, _ctx| {
+                // sc-26270: the check precedes the block's materialization from the snapshot
+                // and its graph. Geometry comes from the resident twin's (lazy, unread)
+                // tensors, which carry the same shapes the streamed block is rebuilt with.
+                let scratch = self.block_scratch(*index, &y, encoder_x, ip, inner)?;
+                mlx_gen::ios_quantum::run(crate::quantum::TRANSFORMER_BLOCK, scratch, || {
+                    let block = stream.materialize(&mut view.borrow_mut(), *index)?;
+                    block.forward_ip(&y, encoder_x, ip, inner)
+                })
+            },
+        )?;
+        Ok(y)
     }
 
     /// Install IP-Adapter K/V projections into each block's cross-attention, consuming one

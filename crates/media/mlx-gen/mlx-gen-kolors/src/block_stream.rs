@@ -73,6 +73,22 @@ impl GlmBlockStream {
             WeightsSource::Dir(path) => LlmWeightsSource::Dir(path.clone()),
         }
     }
+
+    /// Declarative [`mlx_gen::block_stack::BlockStackLayout`] for this ChatGLM3 text-encoder
+    /// block stack (`SW-7009` / `MEM-1`).
+    #[allow(dead_code)]
+    pub(crate) fn block_stack_layout(&self) -> mlx_gen::block_stack::BlockStackLayout {
+        mlx_gen::block_stack::BlockStackLayout::single_group(
+            "kolors_chatglm3",
+            mlx_gen::block_stack::BlockGroupLayout::new(
+                "encoder_layers",
+                "transformer.encoder.layers.",
+                mlx_gen::block_stack::BlockGroupKind::SingleStream,
+                self.n_blocks,
+            )
+            .with_streamable(true),
+        )
+    }
 }
 
 #[cfg(test)]

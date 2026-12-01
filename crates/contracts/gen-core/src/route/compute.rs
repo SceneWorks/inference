@@ -151,6 +151,24 @@ impl RouteRecord {
         let supports_expert_switching = s.denoiser.supports_expert_switching();
         let supports_pag = s.denoiser.pag().is_some();
         let min_size = (self.limits.min_size > 0).then_some(self.limits.min_size);
+        let supports_bounded_attention =
+            !matches!(s.denoiser, super::types::ModelBinding::NonDiffusion { .. })
+                || s.residency
+                    .request_memory_strategies
+                    .contains(&crate::MemoryStrategy::BoundedAttention);
+        let streamable_block_count = s.weight_plan.plan.as_ref().and_then(|plan| {
+            plan.components
+                .iter()
+                .filter_map(|component| match component.block_layout {
+                    crate::weight_plan::BlockLayout::IndexedBlocks {
+                        count,
+                        streamable: true,
+                        ..
+                    } if count > 0 => u32::try_from(count).ok(),
+                    _ => None,
+                })
+                .max()
+        });
 
         FeatureRouteStructure {
             route_id: self.route_id.to_string(),
@@ -171,6 +189,8 @@ impl RouteRecord {
             token_width,
             min_size,
             tiling_law: s.latent_codec.tiling_law.copied(),
+            supports_bounded_attention,
+            streamable_block_count,
         }
     }
 
