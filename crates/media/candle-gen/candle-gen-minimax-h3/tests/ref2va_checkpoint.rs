@@ -427,7 +427,7 @@ fn every_dit_load_site_in_the_crate_is_driven_by_the_task() {
         for span in call_spans(src, SEAM) {
             seam_calls.push((path.clone(), span));
         }
-        resolve_calls += src.matches("MiniMaxH3Task::resolve(").count();
+        resolve_calls += src.matches("MiniMaxH3Task::resolve_request(").count();
     }
 
     // ── the video DiT is mapped at one site, and it is the seam's own. The image model
@@ -544,7 +544,7 @@ fn every_dit_load_site_in_the_crate_is_driven_by_the_task() {
     // request never produced.
     assert_eq!(
         resolve_calls, 1,
-        "`MiniMaxH3Task::resolve(` is called {resolve_calls} time(s) in the crate; it must be \
+        "`MiniMaxH3Task::resolve_request(` is called {resolve_calls} time(s) in the crate; it must be \
          exactly once (inside `MiniMaxH3::resolve_task`), or the load sites' `task` can diverge \
          from the one the request resolved to"
     );

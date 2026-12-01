@@ -16,7 +16,13 @@ use gen_core::{Conditioning, Error, Result};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct H3ConditioningWorkspace {
     /// VAE/audio-reference encode substage only; TE/vision has its existing separate estimator.
+    /// Includes [`Self::step_curve_bytes`] when the request sets a step curve.
     pub conditioning_bytes: u64,
+    /// SW-6059 RefMod denoising-step curve: the blurred condition rows (built during conditioning
+    /// and held through denoise), one mixed condition prefix and one re-assembled video-row copy
+    /// per evaluation, f32. `0` without a (non-flat) step curve or without condition rows. A
+    /// denoise-phase pricer adds it to its working set.
+    pub step_curve_bytes: u64,
     pub video_decode_bytes: u64,
     pub audio_decode_bytes: u64,
     /// Convenience maximum WITHOUT resident weights. Consumers with different resident component
@@ -415,6 +421,36 @@ fn audio_decode(frames: u64, f: &H3ConditioningMemoryFacts) -> Result<(u64, u64)
     ))
 }
 
+/// The RefMod denoising-step curve's extra live bytes (SW-6059): with `C` condition video rows
+/// (every reference, keyframe and RefMod span), `V = C + target` video rows and `F` features per
+/// row, the blurred rows (`C·F`), the mixed prefix (`C·F`) and the re-assembled video rows (`V·F`),
+/// all f32 (the mix promotes).
+fn step_curve_bytes(
+    req: &Request<'_>,
+    target: &[u64; 3],
+    refs: &[[u64; 3]],
+    patch: [usize; 3],
+    f: &H3ConditioningMemoryFacts,
+) -> Result<u64> {
+    if crate::h3_refmod::composition_step_curve(req.refmods).is_none() {
+        return Ok(0);
+    }
+    let condition = refs
+        .iter()
+        .try_fold(0u64, |n, g| add(&[n, mul(&[g[0], g[1], g[2]])?]))?;
+    if condition == 0 {
+        return Ok(0);
+    }
+    let video = add(&[condition, mul(&[target[0], target[1], target[2]])?])?;
+    let features = mul(&[
+        f.latent_channels,
+        patch[0] as u64,
+        patch[1] as u64,
+        patch[2] as u64,
+    ])?;
+    mul(&[add(&[condition, condition, video])?, features, 4])
+}
+
 /// Price the exact admitted candidate request. Geometry remains owned by the existing H3 packed
 /// row helper: short-edge rounding, keyframe canvas, video fit and temporal reference envelopes
 /// must not diverge here. The helper's grids are DiT patches (32px); VAE latents are 16px for the
@@ -434,9 +470,14 @@ pub fn workspace_with_patch(
 ) -> Result<H3ConditioningWorkspace> {
     f.validate()?;
     let (target, refs) = h3_visual_grids_with_patch(*req, patch)?;
+    let step_curve_bytes = step_curve_bytes(req, &target, &refs, patch, f)?;
+    // RefMod spans (SW-6056) are the trailing grids and are stored latents: no VAE encode, so they
+    // add no encode workspace here (their rows are priced with the packed sequence).
+    let refmod_spans = crate::h3_refmod::request_refmods(req.conditioning, req.refmods)?.len();
+    let encoded = refs.len().saturating_sub(refmod_spans);
     let mut transient = 0;
     let mut retained = 0;
-    for grid in refs {
+    for grid in refs.into_iter().take(encoded) {
         let frames = if grid[0] == 1 {
             1
         } else {
@@ -451,10 +492,26 @@ pub fn workspace_with_patch(
         transient = transient.max(peak - keep);
         retained = add(&[retained, keep])?;
     }
+    // SW-6060: a guide clip's soundtrack is truncated to the latents it may keep before it is
+    // encoded, so it is priced at that bound rather than the reference duration bound.
+    let guide_plans = crate::h3_task::plan_guides(
+        &crate::h3_task::request_guides(req.conditioning),
+        req.frames as usize,
+    )?;
+    let mut guides = guide_plans.iter();
     for c in req.conditioning {
+        let mut guide_bound = None;
         let audio = match c {
             Conditioning::ReferenceAudio { audio, .. } => Some(audio),
             Conditioning::ReferenceVideo { audio, .. } => audio.as_ref(),
+            // A guide clip's soundtrack goes through the same audio encoder.
+            Conditioning::GuideClip { audio, .. } => {
+                let plan = guides.next().ok_or_else(bad)?;
+                guide_bound = audio
+                    .as_ref()
+                    .and_then(|a| plan.max_audio_samples_per_channel(a.sample_rate));
+                audio.as_ref()
+            }
             _ => None,
         };
         if let Some(a) = audio {
@@ -467,19 +524,19 @@ pub fn workspace_with_patch(
                 return Err(bad());
             }
             // sc-26691: the engine truncates a reference soundtrack to the generated duration.
-            let per_channel = (a.samples.len() / a.channels as usize).min(
+            let per_channel = (a.samples.len() / a.channels as usize).min(guide_bound.unwrap_or(
                 crate::h3_reference::reference_audio_max_samples_per_channel(
                     req.frames as usize,
                     24.0,
                     a.sample_rate,
                 ),
-            );
+            ));
             let (peak, keep) = audio_encode(per_channel as u64, a.channels as u64, f)?;
             transient = transient.max(peak - keep);
             retained = add(&[retained, keep])?;
         }
     }
-    let encode = add(&[transient, retained])?;
+    let encode = add(&[transient, retained, step_curve_bytes])?;
     let video = video_decode_with_patch(target, req.frames as u64, f, patch)?;
     let (audio, pcm) = audio_decode(req.frames as u64, f)?;
     let rgb = mul(&[
@@ -501,6 +558,7 @@ pub fn workspace_with_patch(
     let audio = add(&[audio, if f.unified_memory { host } else { 0 }])?;
     Ok(H3ConditioningWorkspace {
         conditioning_bytes: encode,
+        step_curve_bytes,
         video_decode_bytes: video,
         audio_decode_bytes: audio,
         decode_bytes: video.max(audio),
@@ -729,8 +787,63 @@ mod tests {
             reference_image_short_edge: Some(256),
             // The short-edge fixtures below scale the plate, which only `diffusers` does.
             reference_image_resize_mode: Some(gen_core::ReferenceImageResizeMode::Diffusers),
+            refmods: None,
+            checkpoint: None,
         }
     }
+    /// SW-6059: a step curve prices its blurred rows, mixed prefix and re-assembled video rows
+    /// (f32) on top of the encode workspace — for RefMod-only and native-reference requests —
+    /// and costs nothing when flat, absent or without condition rows.
+    #[test]
+    fn step_curve_rows_are_priced_only_when_a_step_curve_is_set() {
+        use gen_core::refmod::{
+            RefModComposition, RefModCurveEnvelope, RefModLatentTensor, RefModSourceDtype,
+        };
+        let f = H3ConditioningMemoryFacts::default();
+        let refmod = Conditioning::RefModLatent {
+            latent: RefModLatentTensor::new(
+                [24, 2, 8, 8],
+                vec![0.0; 24 * 2 * 64],
+                RefModSourceDtype::F16,
+            )
+            .unwrap(),
+            strength: 1.0,
+            options: Default::default(),
+        };
+        let curved = RefModComposition {
+            step_curve: Some(RefModCurveEnvelope::UPSTREAM_NODE_DEFAULT),
+            ..Default::default()
+        };
+        let flat = RefModComposition {
+            step_curve: Some(RefModCurveEnvelope::FLAT),
+            ..Default::default()
+        };
+        let conditioning = [refmod];
+        let with = |c: Option<&RefModComposition>| {
+            let mut r = request(&conditioning);
+            r.refmods = c;
+            workspace(&r, &f).unwrap()
+        };
+        let plain = with(None);
+        assert_eq!(plain.step_curve_bytes, 0);
+        assert_eq!(with(Some(&flat)).step_curve_bytes, 0, "flat == none");
+        let priced = with(Some(&curved));
+        // C = 2·4·4 RefMod rows; target = 37·24·42 rows (124 frames at 1344x768); F = 24·4.
+        let (c, target, features) = (2 * 4 * 4u64, 37 * 24 * 42u64, 96u64);
+        assert_eq!(
+            priced.step_curve_bytes,
+            (c + c + (c + target)) * features * 4
+        );
+        assert_eq!(
+            priced.conditioning_bytes,
+            plain.conditioning_bytes + priced.step_curve_bytes
+        );
+        // No condition rows at all: nothing to re-mix.
+        let mut empty = request(&[]);
+        empty.refmods = Some(&curved);
+        assert_eq!(workspace(&empty, &f).unwrap().step_curve_bytes, 0);
+    }
+
     #[test]
     fn production_no_refs_has_zero_encode_and_both_decoders() {
         let f = H3ConditioningMemoryFacts::default();

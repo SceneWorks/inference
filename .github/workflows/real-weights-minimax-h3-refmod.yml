@@ -1,0 +1,191 @@
+name: Real-weight validation (MiniMax-H3 RefMods)
+
+# SW-6062 — the engine half of feature SW-F281's ONE terminal real-weight campaign: RefMod
+# extraction and seeded renders on both backends (tests/refmod_real.rs in mlx-gen-minimax-h3 and
+# candle-gen-minimax-h3) and the CPU-only file exchange with the frozen upstream implementation
+# (scripts/ci/refmod_upstream_exchange.py). Called only by real-weights.yml for the dispatch-only
+# profiles below; it never runs on a schedule, a push or the `all` aggregate.
+#
+#   minimax-h3-refmod           all three jobs; the exchange also exchanges both lanes' real artifacts
+#   minimax-h3-refmod-mlx       the MLX lane only (rw-mage)
+#   minimax-h3-refmod-cuda      the Candle/CUDA lane only
+#   minimax-h3-refmod-exchange  the CPU exchange only, over the SceneWorks writer's own files
+#
+# The identity stills are OPERATOR-PROVIDED PERSONAL IMAGES and this repository is PUBLIC. Their
+# location is never an input, a repository variable or a logged value: each runner that may take a
+# lane carries a private config file (MLX `~/.sceneworks/refmod-acceptance.json`, Windows
+# `C:\sw-work\refmod-acceptance.json`: `{"asset_root", "selection"}`), which
+# scripts/ci/refmod_asset_config.py reads and masks; every image used is SHA-256 verified against the
+# selection manifest. Nothing derived from those images is uploaded: the evidence artifact carries
+# JSON summaries, hashes and logs only, and the media artifact exists only for a run on synthetic
+# plates (no config on the runner). Either Mac may take the MLX lane (both carry rw-mage); the
+# runner that ran is recorded in runner.txt.
+#
+# Renders use a STAGED tier (q8 unless MINIMAX_H3_REFMOD_TIER says q4): on MLX the
+# SceneWorks/minimax-h3-mlx tier rows, every process under an external footprint guard with a stated
+# cap; on CUDA the operator's hardlink/copy-staged CANDLE_MINIMAX_H3_Q8_DIT_DIR / _TE_DIR on the card
+# CANDLE_MINIMAX_H3_REFMOD_CUDA_UUID names.
+
+on:
+  workflow_call:
+    inputs:
+      profile:
+        description: The caller's dispatched real-weight profile
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_STRIP: none
+  CARGO_PROFILE_TEST_STRIP: none
+  CARGO_PROFILE_RELEASE_STRIP: none
+  CARGO_PROFILE_DEV_BUILD_OVERRIDE_STRIP: none
+  CARGO_PROFILE_TEST_BUILD_OVERRIDE_STRIP: none
+  CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP: none
+
+jobs:
+  mlx-minimax-h3-refmod:
+    name: MLX MiniMax-H3 RefMods (real weights)
+    if: github.event_name == 'workflow_dispatch' && (inputs.profile == 'minimax-h3-refmod' || inputs.profile == 'minimax-h3-refmod-mlx')
+    defaults:
+      run:
+        shell: python3.12 -I scripts/ci/inference_metal_launcher.py --wait-seconds 21600 -- /bin/bash -e {0}
+    runs-on: [self-hosted, macOS, ARM64, rw-mage]
+    # A cold Mac fetches ~203 GB (slice + text encoder + both DiT partitions) before the build.
+    timeout-minutes: 600
+    env:
+      MINIMAX_H3_SNAPSHOT: ${{ vars.MINIMAX_H3_SNAPSHOT }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - name: Resolve runner-local snapshot paths
+        run: python3.12 scripts/release/resolve_snapshot_paths.py MINIMAX_H3_SNAPSHOT
+      - name: Report runner disk headroom
+        continue-on-error: true
+        run: scripts/ci/report_runner_disk_headroom.sh MINIMAX_H3_SNAPSHOT
+      - name: Require the operator-provisioned snapshot path
+        run: source scripts/ci/real-weights/mlx-minimax-h3-refmod/require-the-operator-provisioned-snapshot-path.sh
+      - name: Load the private identity-asset config (masked)
+        run: python3.12 -I scripts/ci/refmod_asset_config.py "~/.sceneworks/refmod-acceptance.json"
+      - name: Materialize the render weights
+        run: source scripts/ci/real-weights/mlx-minimax-h3-refmod/materialize-the-render-weights.sh
+      - name: Set up the MLX build environment
+        run: source scripts/ci/real-weights/mlx-minimax-h3-refmod/set-up-the-mlx-build-environment.sh
+      - name: Run the RefMod gates
+        run: source scripts/ci/real-weights/mlx-minimax-h3-refmod/run-the-refmod-gates.sh
+      # Evidence only: summaries, hashes, logs. Never the media (see the header).
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() }}
+        with:
+          name: minimax-h3-refmod-evidence-mlx
+          path: |
+            ${{ runner.temp }}/minimax-h3-refmod/*.json
+            ${{ runner.temp }}/minimax-h3-refmod/*.log
+            ${{ runner.temp }}/minimax-h3-refmod/*.txt
+            ${{ runner.temp }}/minimax-h3-refmod/*.csv
+          if-no-files-found: error
+      # The extracted RefMods and frames, ONLY when they came from the synthetic plates.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() && env.MINIMAX_H3_REFMOD_ASSETS == '' }}
+        with:
+          name: minimax-h3-refmod-synthetic-media-mlx
+          path: |
+            ${{ runner.temp }}/minimax-h3-refmod/*.safetensors
+            ${{ runner.temp }}/minimax-h3-refmod/*.png
+          if-no-files-found: error
+
+  candle-minimax-h3-refmod:
+    name: Candle MiniMax-H3 RefMods (CUDA, real weights)
+    if: github.event_name == 'workflow_dispatch' && (inputs.profile == 'minimax-h3-refmod' || inputs.profile == 'minimax-h3-refmod-cuda')
+    runs-on: [self-hosted, windows, cuda, real-weights]
+    timeout-minutes: 600
+    env:
+      MINIMAX_H3_SNAPSHOT: ${{ vars.CANDLE_MINIMAX_H3_SNAPSHOT }}
+      MINIMAX_H3_REFMOD_TIER: q8
+      MINIMAX_H3_REFMOD_DIT: ${{ vars.CANDLE_MINIMAX_H3_Q8_DIT_DIR }}
+      MINIMAX_H3_REFMOD_TE: ${{ vars.CANDLE_MINIMAX_H3_Q8_TE_DIR }}
+      RM_CUDA_UUID: ${{ vars.CANDLE_MINIMAX_H3_REFMOD_CUDA_UUID }}
+      CUDA_COMPUTE_CAP: "80"
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: "0.12.3"
+          enable-cache: false
+      - name: Install reviewed CPython 3.12
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-minimax-h3-refmod\install-reviewed-cpython-3-12.cmd
+      - name: Select Git Bash
+        shell: cmd
+        run: |
+          if not exist "C:\Program Files\Git\bin\bash.exe" exit /b 1
+          echo C:\Program Files\Git\bin>>"%GITHUB_PATH%"
+      - uses: ./.github/actions/setup-rust
+      - name: Require operator-provided MiniMax-H3 snapshot
+        shell: cmd
+        run: |
+          if "%MINIMAX_H3_SNAPSHOT%"=="" (
+            echo Missing repository variable CANDLE_MINIMAX_H3_SNAPSHOT for the Windows CUDA runner.
+            exit /b 1
+          )
+      - name: Load the private identity-asset config (masked)
+        shell: cmd
+        run: '"%REVIEWED_PYTHON%" -I scripts\ci\refmod_asset_config.py "C:\sw-work\refmod-acceptance.json"'
+      - name: Run the RefMod gates
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-minimax-h3-refmod\run-the-refmod-gates.cmd
+      # Evidence only: summaries, hashes, logs. Never the media (see the header).
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() }}
+        with:
+          name: minimax-h3-refmod-evidence-cuda
+          path: |
+            ${{ runner.temp }}/minimax-h3-refmod/*.json
+            ${{ runner.temp }}/minimax-h3-refmod/*.log
+            ${{ runner.temp }}/minimax-h3-refmod/*.txt
+            ${{ runner.temp }}/minimax-h3-refmod/*.csv
+          if-no-files-found: error
+      # The extracted RefMods and frames, ONLY when they came from the synthetic plates.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() && env.MINIMAX_H3_REFMOD_ASSETS == '' }}
+        with:
+          name: minimax-h3-refmod-synthetic-media-cuda
+          path: |
+            ${{ runner.temp }}/minimax-h3-refmod/*.safetensors
+            ${{ runner.temp }}/minimax-h3-refmod/*.png
+          if-no-files-found: error
+
+  # CPU only, no model: the hosted image carries no GPU and the venv installs the CPU torch wheel.
+  refmod-upstream-exchange:
+    name: RefMod exchange with the frozen upstream implementation (CPU)
+    needs: [mlx-minimax-h3-refmod, candle-minimax-h3-refmod]
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && (inputs.profile == 'minimax-h3-refmod-exchange' || (inputs.profile == 'minimax-h3-refmod' && needs.mlx-minimax-h3-refmod.result == 'success' && needs.candle-minimax-h3-refmod.result == 'success')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      # Only the synthetic-plate lanes publish media; an operator-image run leaves nothing to fetch.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: inputs.profile == 'minimax-h3-refmod'
+        continue-on-error: true
+        with:
+          pattern: minimax-h3-refmod-synthetic-media-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/refmod-real-artifacts
+      - name: Hand the real-weight lanes' artifacts to the exchange
+        if: inputs.profile == 'minimax-h3-refmod'
+        run: |
+          if compgen -G "$RUNNER_TEMP/refmod-real-artifacts/*.safetensors" >/dev/null; then
+            echo "REFMOD_EXCHANGE_SCENEWORKS_INPUT=$RUNNER_TEMP/refmod-real-artifacts" >> "$GITHUB_ENV"
+          else
+            echo "::notice::no synthetic-plate RefMods published (operator-image run); exchanging the writer's own files only"
+          fi
+      - name: Run the exchange
+        run: source scripts/ci/real-weights/refmod-upstream-exchange/run-the-exchange.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() }}
+        with:
+          name: minimax-h3-refmod-upstream-exchange
+          path: ${{ runner.temp }}/refmod-exchange
+          if-no-files-found: error

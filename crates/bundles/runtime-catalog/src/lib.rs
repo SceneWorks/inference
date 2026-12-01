@@ -435,6 +435,7 @@ impl RuntimeCatalog {
         validate_media_backend!(self.media.captioners(), "captioner");
         validate_media_backend!(self.media.image_embedders(), "image embedder");
         validate_media_backend!(self.media.text_embedders(), "text embedder");
+        validate_media_backend!(self.media.refmod_extractors(), "refmod extractor");
 
         for registration in self.text.registrations() {
             let descriptor = (registration.descriptor)();
@@ -591,6 +592,10 @@ impl RuntimeCatalog {
             ("captioner", audio.registry.captioners().count()),
             ("image embedder", audio.registry.image_embedders().count()),
             ("text embedder", audio.registry.text_embedders().count()),
+            (
+                "refmod extractor",
+                audio.registry.refmod_extractors().count(),
+            ),
         ];
         for (kind, count) in forbidden_kinds {
             if count != 0 {
@@ -832,6 +837,8 @@ fn conditioning_name(conditioning: ConditioningKind) -> &'static str {
         ConditioningKind::ControlClip => "controlClip",
         ConditioningKind::VideoSync => "videoSync",
         ConditioningKind::ConversationHistory => "conversationHistory",
+        ConditioningKind::RefModLatent => "refModLatent",
+        ConditioningKind::GuideClip => "guideClip",
     }
 }
 

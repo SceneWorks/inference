@@ -110,7 +110,8 @@ pub fn video_warm_estimate(
     })?;
     let workspace =
         gen_core_h3::h3_conditioning_memory::workspace_with_patch(&request, conditioning, patch)?;
-    let encodes = !req.conditioning.is_empty();
+    // RefMods are stored latents: they hold neither the vision tower nor the VAE encoder.
+    let encodes = gen_core_h3::h3_refmod::encodes_media(&req.conditioning);
 
     // --- conditioning: the vision tower (fl2va / ref2va), then the layer-50 tap ----------------
     let te_cfg = crate::text_encoder::MiniMaxH3TeConfig::from_component_dir(te_dir)
@@ -197,7 +198,8 @@ pub fn video_warm_estimate(
     // The packed rows' carried hidden state and velocity, f32, over the whole sequence.
     let sampler = mul(mul(rows.packed, dit_hidden)?, f32_bytes * 2)?;
     let overlay = contract.asset_facts.overlay_bytes;
-    let denoise = add_all([dit_peak, overlay, sampler])?;
+    // SW-6059: the step curve's blurred rows, mixed prefix and per-step video-row copy.
+    let denoise = add_all([dit_peak, overlay, sampler, workspace.step_curve_bytes])?;
 
     let phases = PhaseBytes {
         conditioning_work: te_work,

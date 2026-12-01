@@ -884,6 +884,25 @@ mod tests {
         assert_eq!(MiniMaxH3Tokenizer::timestamp_label(12.5), "<12.5 seconds>");
     }
 
+    /// SW-6062: an audio-only native list (valid beside RefMods) presents as its `<Audio j>` labels
+    /// then the prompt — text only, no vision block — which is what the engines encode with the
+    /// text-only conditioner pass.
+    #[test]
+    fn an_audio_only_presentation_is_its_labels_then_the_prompt() {
+        use crate::reference::ReferencePresentation;
+        let plan = MiniMaxH3Tokenizer::ref2va_emit_plan(
+            "a duet",
+            &[ReferencePresentation::Audio, ReferencePresentation::Audio],
+        )
+        .unwrap();
+        let text = |s: &str| Ref2VaEmit::Text(s.to_owned());
+        assert_eq!(
+            plan,
+            vec![text("<Audio 1>: "), text("<Audio 2>: "), text("a duet")]
+        );
+        assert!(plan.iter().all(|e| matches!(e, Ref2VaEmit::Text(_))));
+    }
+
     /// The **`ref2va` presentation plan**, driven through the shipped
     /// [`MiniMaxH3Tokenizer::ref2va_emit_plan`] rather than reconstructed here.
     ///

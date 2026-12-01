@@ -636,6 +636,17 @@ pub struct AudioReference {
     pub audio: AudioTrack,
 }
 
+/// Whether a native reference list gives the conditioner nothing to see: it is non-empty and every
+/// reference is an audio reference (valid only beside RefMods, SW-6062). Both engines present such
+/// a list as its `<Audio j>` labels plus the prompt, through the text-only conditioner pass; this
+/// is the one place that decides it.
+pub fn references_are_audio_only(references: &[Ref2VaReference]) -> bool {
+    !references.is_empty()
+        && references
+            .iter()
+            .all(|r| matches!(r, Ref2VaReference::Audio(_)))
+}
+
 /// One `ref2va` reference. The list of these is **ordered**, and the order is semantic — see the
 /// module docs.
 #[derive(Debug, Clone)]
@@ -720,15 +731,109 @@ impl Ref2VaReference {
     }
 }
 
-/// A **validated**, ordered `ref2va` reference list.
+/// One stored **RefMod** block a `ref2va` request packs (SW-6056 / SW-6059): a normalized H3
+/// video-VAE latent and how it is mixed toward its blur.
 ///
-/// The only constructor is [`Ref2VaReferences::new`], so a value of this type has already passed
-/// every cap and every structural rule. That is deliberate: it makes "the caps were checked" a
-/// property of the type rather than a discipline every call site has to remember, and it is why the
-/// engine boundary cannot be bypassed by a caller that assembles rows directly.
+/// Unlike every [`Ref2VaReference`] it is **latent-only**: it never reaches the vision tower or the
+/// `<Picture i>` presentation, is never re-encoded from pixels, and occupies no per-modality cap
+/// slot. Its rows are packed **after** every native reference, in resolved order — upstream appends
+/// RefMod blocks to `minimax_refs` after the native ones (`nodes:921-932`). One block per resolved
+/// copy: copies, axes, retention and scrambling are already applied
+/// ([`gen_core::refmod::resolve_composition`], through [`crate::h3_refmod::request_refmods`]).
+#[derive(Debug, Clone)]
+pub struct RefModReference {
+    /// The stored latent, `[24, T, H, W]`.
+    pub latent: gen_core::refmod::RefModLatentTensor,
+    /// Effective strength `clamp(row strength · retention)` in `(0, 1]` — a zero-strength block
+    /// never reaches this type.
+    pub strength: f32,
+    /// How [`Self::effective_latent`] mixes the stored latent: uniform at `strength`, or per frame
+    /// under a non-flat reference-frame curve.
+    pub mix: gen_core::refmod::RefModBlockMix,
+}
+
+/// One block's host-side latents from [`RefModReference::host_latents`]; copies share the `Arc`s.
+#[derive(Debug, Clone)]
+pub struct RefModHostLatent {
+    /// The effective (strength/curve-mixed) latent the block's rows are built from.
+    pub effective: std::sync::Arc<gen_core::refmod::RefModLatentTensor>,
+    /// `blur(effective)`, `[C, T, H, W]` row-major, when requested.
+    pub blurred: Option<std::sync::Arc<[f32]>>,
+}
+
+impl RefModReference {
+    /// A block mixed uniformly at `strength` (no frame curve).
+    pub fn uniform(latent: gen_core::refmod::RefModLatentTensor, strength: f32) -> Self {
+        Self {
+            latent,
+            strength,
+            mix: gen_core::refmod::RefModBlockMix::Uniform(strength),
+        }
+    }
+
+    /// The latent this block actually contributes: the stored one at a uniform strength of 1,
+    /// otherwise blended toward its blur ([`gen_core::refmod::apply_block_mix`]).
+    pub fn effective_latent(&self) -> Result<gen_core::refmod::RefModLatentTensor> {
+        if self.strength <= 0.0 {
+            return Err(Error::Msg(
+                "minimax-h3 ref2va: a zero-strength RefMod reached the packer".into(),
+            ));
+        }
+        Ok(gen_core::refmod::apply_block_mix(&self.latent, &self.mix)?)
+    }
+
+    /// The host-side latents of every block, **computed once per distinct (stored latent, mix)**
+    /// and shared by every copy (a RefMod at 10 copies blends and blurs once, not 10 times): the
+    /// effective latent ([`Self::effective_latent`]) and, when `blur`, the factor-8 blur of it the
+    /// denoising-step curve mixes toward. Indexed like `refmods`.
+    pub fn host_latents(refmods: &[Self], blur: bool) -> Result<Vec<RefModHostLatent>> {
+        let mut out: Vec<RefModHostLatent> = Vec::with_capacity(refmods.len());
+        for (j, r) in refmods.iter().enumerate() {
+            let shared = refmods[..j]
+                .iter()
+                .position(|p| p.latent.shares_storage(&r.latent) && p.mix == r.mix);
+            out.push(match shared {
+                Some(k) => out[k].clone(),
+                None => {
+                    let effective = std::sync::Arc::new(r.effective_latent()?);
+                    let blurred = blur.then(|| {
+                        std::sync::Arc::<[f32]>::from(gen_core::refmod::blur_latent(
+                            effective.data(),
+                            effective.shape(),
+                        ))
+                    });
+                    RefModHostLatent { effective, blurred }
+                }
+            });
+        }
+        Ok(out)
+    }
+
+    /// The rotary slot kind: an image slot for `T == 1`, a video run on the temporal grid otherwise.
+    pub fn kind(&self) -> ReferenceKind {
+        match self.latent.kind() {
+            gen_core::refmod::RefModLatentKind::Image => ReferenceKind::Image,
+            gen_core::refmod::RefModLatentKind::Video => ReferenceKind::Video,
+        }
+    }
+
+    /// Tokens injected: `T · (H/2) · (W/2)`.
+    pub fn token_count(&self) -> usize {
+        self.latent.token_count()
+    }
+}
+
+/// A **validated**, ordered `ref2va` reference list: the native references, then the RefMods.
+///
+/// The only constructors are [`Ref2VaReferences::new`] and [`Ref2VaReferences::with_refmods`], so a
+/// value of this type has already passed every cap and every structural rule. That is deliberate:
+/// it makes "the caps were checked" a property of the type rather than a discipline every call site
+/// has to remember, and it is why the engine boundary cannot be bypassed by a caller that assembles
+/// rows directly.
 #[derive(Debug, Clone)]
 pub struct Ref2VaReferences {
     references: Vec<Ref2VaReference>,
+    refmods: Vec<RefModReference>,
 }
 
 impl Ref2VaReferences {
@@ -738,6 +843,13 @@ impl Ref2VaReferences {
     /// Rules checked in order match [`Ref2VaReferences::new`]: non-empty, per-modality caps,
     /// combined cap, no audio-only requests, and non-degenerate media extents/rates.
     pub fn validate_borrowed(references: &[Ref2VaReferenceRef<'_>]) -> Result<()> {
+        Self::validate_native(references, false)
+    }
+
+    /// The native rules; `refmod_partner` is whether RefMod blocks condition the visual stream
+    /// beside these references (then an audio-only native list is valid; see
+    /// [`Self::validate_borrowed_with_refmods`]).
+    fn validate_native(references: &[Ref2VaReferenceRef<'_>], refmod_partner: bool) -> Result<()> {
         if references.is_empty() {
             return Err(Error::Msg(
                 "minimax-h3 ref2va: needs at least one reference; a text-only request is t2va, \
@@ -768,7 +880,7 @@ impl Ref2VaReferences {
             )));
         }
 
-        if references.iter().all(|r| r.kind() == ReferenceKind::Audio) {
+        if !refmod_partner && references.iter().all(|r| r.kind() == ReferenceKind::Audio) {
             return Err(Error::Msg(
                 "minimax-h3 ref2va: an audio reference must be paired with at least one image or \
                  video reference and cannot be used on its own — a waveform never reaches the \
@@ -830,12 +942,77 @@ impl Ref2VaReferences {
     ///    image and a non-finite or non-positive frame rate are all refused rather than
     ///    propagated into a shape error 50 layers deep.
     pub fn new(references: Vec<Ref2VaReference>) -> Result<Self> {
+        Self::with_refmods(references, Vec::new())
+    }
+
+    /// [`Self::new`] plus RefMod blocks (SW-6056). The native list may be **empty** when at least one
+    /// RefMod is present — a RefMod-only request is still `ref2va` — and may be **audio only**
+    /// (SW-6062): the RefMods are its visual partner. Every other native rule applies to the native
+    /// references unchanged; the RefMods are checked by [`Self::validate_refmods`].
+    pub fn with_refmods(
+        references: Vec<Ref2VaReference>,
+        refmods: Vec<RefModReference>,
+    ) -> Result<Self> {
         let views: Vec<Ref2VaReferenceRef<'_>> = references
             .iter()
             .map(Ref2VaReference::as_ref_view)
             .collect();
-        Self::validate_borrowed(&views)?;
-        Ok(Self { references })
+        let strengths: Vec<f32> = refmods.iter().map(|r| r.strength).collect();
+        Self::validate_borrowed_with_refmods(&views, &strengths)?;
+        Ok(Self {
+            references,
+            refmods,
+        })
+    }
+
+    /// The RefMod rules: at most [`gen_core::refmod::REFMOD_MAX_BLOCKS_PER_REQUEST`] blocks (after
+    /// copies expand), each with a strength in `(0, 1]` (a zero-strength block is dropped before it
+    /// gets here).
+    pub fn validate_refmods(strengths: &[f32]) -> Result<()> {
+        if strengths.len() > gen_core::refmod::REFMOD_MAX_BLOCKS_PER_REQUEST {
+            return Err(Error::Msg(format!(
+                "minimax-h3 ref2va: at most {} RefMod blocks per request (copies included), got {}",
+                gen_core::refmod::REFMOD_MAX_BLOCKS_PER_REQUEST,
+                strengths.len()
+            )));
+        }
+        for &s in strengths {
+            gen_core::refmod::validate_strength(s)?;
+            if s == 0.0 {
+                return Err(Error::Msg(
+                    "minimax-h3 ref2va: a zero-strength RefMod contributes nothing and must be \
+                     dropped before the reference list is built"
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::validate_borrowed`] for a request that may also carry RefMods (their strengths).
+    ///
+    /// **Audio beside RefMods (SW-6062).** The audio-is-never-alone rule exists because an
+    /// audio-only request leaves the visual stream unconditioned. RefMod rows condition the visual
+    /// stream, so with at least one RefMod an audio-only native list is accepted — as upstream does:
+    /// ComfyUI's `MiniMaxH3ReferenceToVideo` takes a lone `ref_audio` (its presentation is the
+    /// `<Audio j>` label with no vision block, its block the audio rows) and
+    /// `MiniMaxH3RefModApply` appends the RefMod blocks after it. The engines present such a
+    /// request as the labels plus the prompt through the text-only conditioner pass (no vision
+    /// tower), and pack the audio rows then the RefMod rows.
+    pub fn validate_borrowed_with_refmods(
+        references: &[Ref2VaReferenceRef<'_>],
+        refmod_strengths: &[f32],
+    ) -> Result<()> {
+        Self::validate_refmods(refmod_strengths)?;
+        if references.is_empty() && !refmod_strengths.is_empty() {
+            return Ok(());
+        }
+        Self::validate_native(references, !refmod_strengths.is_empty())
+    }
+
+    /// Whether the native list gives the conditioner nothing to see ([`references_are_audio_only`]).
+    pub fn is_audio_only(&self) -> bool {
+        references_are_audio_only(&self.references)
     }
 
     fn check_image(index: usize, image: &Image) -> Result<()> {
@@ -886,9 +1063,14 @@ impl Ref2VaReferences {
         Ok(())
     }
 
-    /// The references, in packed order.
+    /// The **native** references, in packed order (the RefMods follow them; see [`Self::refmods`]).
     pub fn as_slice(&self) -> &[Ref2VaReference] {
         &self.references
+    }
+
+    /// The RefMod blocks, in request order — packed after every native reference.
+    pub fn refmods(&self) -> &[RefModReference] {
+        &self.refmods
     }
 
     /// How many references of every kind, for the presentation's per-modality numbering.
@@ -916,13 +1098,13 @@ impl Ref2VaReferences {
         self.references.iter().filter(|r| r.has_audio()).count()
     }
 
-    /// Total references.
+    /// Native references (excluding RefMods; see [`Self::refmods`]).
     pub fn len(&self) -> usize {
         self.references.len()
     }
 
-    /// Whether the list is empty. Never true for a constructed value — [`Self::new`] refuses an
-    /// empty list — but required by the lint that pairs it with [`Self::len`].
+    /// Whether there is no **native** reference — true exactly for a RefMod-only request, which
+    /// presents its prompt as plain text because nothing reaches the vision tower.
     pub fn is_empty(&self) -> bool {
         self.references.is_empty()
     }

@@ -529,7 +529,7 @@ fn every_dit_load_site_is_driven_by_the_task() {
 
     // The `ref2va` arm resolves its task from the request rather than assuming it.
     assert!(
-        src.contains("let task = MiniMaxH3Task::resolve("),
+        src.contains("= MiniMaxH3Task::resolve_request(req)?;"),
         "the task must be resolved from the request, not assumed per arm"
     );
 }

@@ -337,6 +337,7 @@ pub(super) fn descriptor_conformance_errors_for(
     text_embedder_registrations: &[TextEmbedderRegistration],
     voice_embedder_registrations: &[VoiceEmbedderRegistration],
     audio_embedder_registrations: &[AudioEmbedderRegistration],
+    refmod_extractor_registrations: &[RefModExtractorRegistration],
 ) -> Vec<String> {
     let mut errs = Vec::new();
 
@@ -557,6 +558,32 @@ pub(super) fn descriptor_conformance_errors_for(
     }
     let ve_ids: Vec<&str> = ve_descs.iter().map(|d| d.id).collect();
     check_unique_ids(&mut errs, "voice embedder", &ve_ids);
+
+    // RefMod extractors (SW-6056): identity, at least one implemented mode, a channel count and a
+    // source bound, and id uniqueness.
+    let rx_descs: Vec<crate::refmod::RefModExtractorDescriptor> = refmod_extractor_registrations
+        .iter()
+        .map(|r| (r.descriptor)())
+        .collect();
+    for d in &rx_descs {
+        let ctx = format!("refmod extractor '{}'", d.id);
+        check_identity(
+            &mut errs,
+            &ctx,
+            &[("id", d.id), ("family", d.family), ("backend", d.backend)],
+        );
+        if d.modes.is_empty() {
+            errs.push(format!("{ctx}: implements no extraction mode"));
+        }
+        if d.latent_channels == 0 {
+            errs.push(format!("{ctx}: latent_channels is 0"));
+        }
+        if d.max_sources == 0 {
+            errs.push(format!("{ctx}: max_sources is 0"));
+        }
+    }
+    let rx_ids: Vec<&str> = rx_descs.iter().map(|d| d.id).collect();
+    check_unique_ids(&mut errs, "refmod extractor", &rx_ids);
 
     errs
 }

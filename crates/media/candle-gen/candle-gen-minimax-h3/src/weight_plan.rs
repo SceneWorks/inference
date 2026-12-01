@@ -178,13 +178,21 @@ pub fn h3_vae_component_plan(component_id: &str, subdir: &str, required: bool) -
     }
 }
 
+use crate::model::{BASE_DIT_PARTITION, REFERENCE_DIT_PARTITION};
+
+/// The **logical** DiT component id the weight-plan lifecycle and the adapter router name — a
+/// component of the plan, not a snapshot partition. The video plan's partitions are the
+/// task-driven [`BASE_DIT_PARTITION`] / [`REFERENCE_DIT_PARTITION`]; the image family's DiT lives
+/// in its own `IMAGE_DIT_PARTITION` and is mapped from the resolved directory, never from this id.
+pub const DIT_COMPONENT_ID: &str = "transformer";
+
 /// Full declarative [`WeightPlan`] for Candle `minimax_h3` video (`REG-1`).
 pub fn minimax_h3_video_weight_plan() -> WeightPlan {
     WeightPlan::new(
         "minimax_h3_candle",
         vec![
-            h3_transformer_component_plan("transformer", "transformer", true),
-            h3_transformer_component_plan("transformer_ref", "transformer_ref", false),
+            h3_transformer_component_plan(BASE_DIT_PARTITION, BASE_DIT_PARTITION, true),
+            h3_transformer_component_plan(REFERENCE_DIT_PARTITION, REFERENCE_DIT_PARTITION, false),
             h3_text_encoder_component_plan(),
             h3_vae_component_plan("vae", "vae", true),
             h3_vae_component_plan("audio_vae", "audio_vae", true),
@@ -197,7 +205,7 @@ pub fn minimax_h3_image_weight_plan() -> WeightPlan {
     WeightPlan::new(
         "minimax_h3_image_candle",
         vec![
-            h3_transformer_component_plan("transformer", "transformer", true),
+            h3_transformer_component_plan(DIT_COMPONENT_ID, DIT_COMPONENT_ID, true),
             h3_text_encoder_component_plan(),
             h3_vae_component_plan("vae", "vae", true),
         ],
@@ -208,15 +216,15 @@ pub fn transformer_load_plan() -> WeightPlan {
     WeightPlan::new(
         "minimax_h3_transformer_candle",
         vec![h3_transformer_component_plan(
-            "transformer",
-            "transformer",
+            DIT_COMPONENT_ID,
+            DIT_COMPONENT_ID,
             true,
         )],
     )
 }
 
 pub fn strict_transformer_plan() -> WeightPlan {
-    let mut comp = h3_transformer_component_plan("transformer", "transformer", true);
+    let mut comp = h3_transformer_component_plan(DIT_COMPONENT_ID, DIT_COMPONENT_ID, true);
     comp.expectations.required_keys = vec![KeyExpectation::required("blocks.0.attn.qkv.weight")];
     WeightPlan::new("minimax_h3_transformer_strict_candle", vec![comp])
 }

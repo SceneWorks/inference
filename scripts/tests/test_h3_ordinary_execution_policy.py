@@ -477,6 +477,10 @@ REAL_WEIGHT_MODULES = {
     # and run only by model-inference-proofs.yml.
     ("mlx", "h3_image::dit"),
     ("candle", "dit::pag_tests"),
+    # Synthetic provider-render RefMod proofs (SW-6062, the `*_through_the_provider` tests),
+    # registered in model-inference-proofs.json and run only by model-inference-proofs.yml.
+    ("mlx", "model::tests"),
+    ("candle", "model"),
     ("candle", "ref2va_checkpoint"),
     ("candle", "veda_ab"),
     ("candle", "vram_probe"),

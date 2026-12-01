@@ -2132,8 +2132,19 @@ fn manual_conditioning_causality(f: &Value, cfg: &MiniMaxH3DitConfig, d: &Device
     };
     let expected_fl = run_portion("transformer");
     let expected_ref = run_portion("transformer_ref");
-    let run_task = |keyframes, references, expected_portion: &str| {
-        let task = MiniMaxH3Task::resolve(keyframes, references).unwrap();
+    let run_task = |keyframes: bool, references: bool, expected_portion: &str| {
+        // SW-6060: the shared task resolver both engines call.
+        let task = MiniMaxH3Task::from_resolution(
+            &gen_core_h3::h3_task::resolve_task(
+                gen_core_h3::h3_task::H3ConditioningShape {
+                    keyframes: usize::from(keyframes),
+                    native_references: usize::from(references),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap(),
+        );
         assert_eq!(
             dir.path().join(task.partition()),
             dir.path().join(expected_portion)

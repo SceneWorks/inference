@@ -788,8 +788,46 @@ fn layout_envelope_with_patch(req: Request<'_>, patch: [usize; 3]) -> Result<Lay
             Conditioning::ReferenceAudio { audio, .. } => {
                 globals = globals.saturating_add(audio_rows(audio)?)
             }
+            // RefMods (SW-6056) are priced after the loop: the engines pack them after every
+            // native reference, and they carry no vision or text tokens.
+            Conditioning::RefModLatent { .. } => {}
+            // A guide clip (SW-6060) packs its kept frames on the target canvas and its soundtrack
+            // as condition audio rows; it never reaches the vision tower.
+            Conditioning::GuideClip {
+                frames: guide,
+                audio,
+                ..
+            } => {
+                let latents = crate::h3_task::video_latents_for_frames(
+                    crate::h3_task::guide_kept_frames(guide.len()),
+                );
+                if latents > 0 {
+                    spans.insert(spans.len() - 1, [latents, grid[1], grid[2]]);
+                }
+                if let Some(a) = audio {
+                    globals = globals.saturating_add(audio_rows(a)?);
+                }
+            }
             _ => return Err(bad("unsupported H3 conditioning carrier")),
         }
+    }
+    // Each effective RefMod is one latent-only span at its stored geometry, in DiT patch units,
+    // packed after the native references (which is also what `h3_conditioning_memory` relies on to
+    // exclude them from VAE-encode pricing).
+    // The shared, validating resolver (strength in 0..=1, zero dropped, copies expanded, axes and
+    // scramble applied, the expanded-token ceiling enforced; keyframes and guide clips compose
+    // beside it, SW-6060), so the pricer admits exactly the blocks the engines pack.
+    let refmods = crate::h3_refmod::request_refmods(req.conditioning, req.refmods)
+        .map_err(|e| bad(&e.to_string()))?;
+    for r in &refmods {
+        spans.insert(
+            spans.len() - 1,
+            [
+                r.latent.frames(),
+                r.latent.height().div_ceil(patch[1]),
+                r.latent.width().div_ceil(patch[2]),
+            ],
+        );
     }
     let volume = |g: &[usize; 3]| {
         g.iter()

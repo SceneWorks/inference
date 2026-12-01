@@ -167,12 +167,22 @@ impl EncodeHalf {
     }
 }
 
-/// The video VAE — both halves: the ViT decoder (sc-17154) and the causal-CNN encoder (sc-19008).
+/// The decode half — `post_quant_conv` and the ViT decoder, loaded together or not at all.
 #[derive(Debug, Clone)]
-pub struct MiniMaxH3VideoVae {
+struct DecodeHalf {
     post_quant_w: Tensor,
     post_quant_b: Tensor,
     decoder: ViT3dDecoder,
+}
+
+/// The video VAE — both halves: the ViT decoder (sc-17154) and the causal-CNN encoder (sc-19008).
+/// Either half may be absent ([`Self::load_encode_only`] for the RefMod extractor,
+/// [`Self::load_decode_only`] for decode-only callers); using the missing half is a typed error.
+#[derive(Debug, Clone)]
+pub struct MiniMaxH3VideoVae {
+    /// The decode half, present only when the weight map carried `post_quant_conv.*` /
+    /// `decoder.*`.
+    decode: Option<Box<DecodeHalf>>,
     /// The encode half, present only when the weight map carried `encoder.*` / `quant_conv.*`.
     /// See [`MiniMaxH3VideoVae::from_weights`].
     encode: Option<Box<EncodeHalf>>,
@@ -187,6 +197,10 @@ pub struct MiniMaxH3VideoVae {
     tiling: SpatialTiling,
 }
 
+/// The tensor prefixes [`MiniMaxH3VideoVae::load_encode_only`] loads — the encode half. The RefMod
+/// extractor reports its weight facts over exactly this set.
+pub const ENCODE_HALF_PREFIXES: [&str; 2] = ["encoder.", "quant_conv."];
+
 impl MiniMaxH3VideoVae {
     /// Build from an already-populated [`Weights`] map (the parity fixtures take this path).
     pub fn from_weights(
@@ -196,20 +210,29 @@ impl MiniMaxH3VideoVae {
         dtype: DType,
     ) -> Result<Self> {
         cfg.validate()?;
-        // `post_quant_conv` is an `nn.Conv3d(embed_dim, z_channels, 1)` — a 1×1×1 kernel, i.e. a
-        // pointwise channel map. Reshaping `[C_out, C_in, 1, 1, 1]` to `[C_out, C_in]` and
-        // applying it as a linear over the channel axis is exactly equivalent and avoids a conv3d
-        // candle does not ship.
-        let raw = w.require("post_quant_conv.weight")?.to_dtype(dtype)?;
-        let s = raw.dims();
         let c = cfg.latent_channels;
-        if s != [c, c, 1, 1, 1] {
-            return Err(CandleError::Msg(format!(
-                "minimax-h3 vae: post_quant_conv.weight is {s:?}, expected [{c}, {c}, 1, 1, 1]"
-            )));
-        }
-        let post_quant_w = raw.reshape((c, c))?;
-        let post_quant_b = w.require("post_quant_conv.bias")?.to_dtype(dtype)?;
+        // The decode half is loaded **only when the map carries it** — the RefMod extractor
+        // (SW-6056) maps the encode half alone ([`Self::load_encode_only`]).
+        let decode = if w.contains("post_quant_conv.weight") {
+            // `post_quant_conv` is an `nn.Conv3d(embed_dim, z_channels, 1)` — a 1×1×1 kernel, i.e.
+            // a pointwise channel map. Reshaping `[C_out, C_in, 1, 1, 1]` to `[C_out, C_in]` and
+            // applying it as a linear over the channel axis is exactly equivalent and avoids a
+            // conv3d candle does not ship.
+            let raw = w.require("post_quant_conv.weight")?.to_dtype(dtype)?;
+            let s = raw.dims();
+            if s != [c, c, 1, 1, 1] {
+                return Err(CandleError::Msg(format!(
+                    "minimax-h3 vae: post_quant_conv.weight is {s:?}, expected [{c}, {c}, 1, 1, 1]"
+                )));
+            }
+            Some(Box::new(DecodeHalf {
+                post_quant_w: raw.reshape((c, c))?,
+                post_quant_b: w.require("post_quant_conv.bias")?.to_dtype(dtype)?,
+                decoder: ViT3dDecoder::from_weights(w, "decoder", cfg, dtype)?,
+            }))
+        } else {
+            None
+        };
 
         // The encode half is loaded **only when the map carries it**. The published `vae/` always
         // does — [`Self::load`] enforces that — but the committed decode parity fixture does not,
@@ -222,13 +245,17 @@ impl MiniMaxH3VideoVae {
             None
         };
 
-        let decoder = ViT3dDecoder::from_weights(w, "decoder", cfg, dtype)?;
+        if decode.is_none() && encode.is_none() {
+            return Err(CandleError::Msg(
+                "minimax-h3 vae: the weight map carries neither half (no `post_quant_conv.*` / \
+                 `decoder.*` and no `encoder.*` / `quant_conv.*`)"
+                    .into(),
+            ));
+        }
         let geometry = TemporalGeometry::new(cfg)?;
 
         Ok(Self {
-            post_quant_w,
-            post_quant_b,
-            decoder,
+            decode,
             encode,
             geometry,
             latents_mean: Tensor::from_vec(cfg.latents_mean.clone(), (1, c, 1, 1, 1), device)?
@@ -345,6 +372,13 @@ impl MiniMaxH3VideoVae {
                 dir.display()
             )));
         }
+        if !vae.can_decode() {
+            return Err(CandleError::Msg(format!(
+                "minimax-h3 vae: {} has no `post_quant_conv.*` / `decoder.*` tensors; the \
+                 published vae/ component carries all 703",
+                dir.display()
+            )));
+        }
         candle_gen::gen_core::__model_input_result!(
             Ok(vae),
             "candle-gen-minimax-h3::vae::MiniMaxH3VideoVae::load/configuration",
@@ -374,12 +408,73 @@ impl MiniMaxH3VideoVae {
         let files = sorted_safetensors(&dir, "minimax-h3 vae")?;
         let w =
             Weights::from_files_filtered(&files, device, dtype, &["decoder.", "post_quant_conv."])?;
+        let vae = Self::from_weights(&w, &cfg, device, dtype)?;
+        if !vae.can_decode() {
+            return Err(CandleError::Msg(format!(
+                "minimax-h3 vae: {} has no `post_quant_conv.*` / `decoder.*` tensors to decode with",
+                dir.display()
+            )));
+        }
         candle_gen::gen_core::__model_input_result!(
-            Self::from_weights(&w, &cfg, device, dtype),
+            Ok(vae),
             "candle-gen-minimax-h3::vae::MiniMaxH3VideoVae::load_decode_only/configuration",
             Configuration,
             &[&config_path]
         )
+    }
+
+    /// Load **only the encode half** (the 118 `encoder.*` / `quant_conv.*` tensors, 0.67 GiB at
+    /// f32) from a snapshot root — what the VAE-only RefMod extractor needs (SW-6056). The 585
+    /// decode tensors never land on the device; `decode` on the result is a typed error naming the
+    /// missing half.
+    pub fn load_encode_only(root: impl AsRef<Path>, device: &Device, dtype: DType) -> Result<Self> {
+        let dir = root.as_ref().join("vae");
+        let config_path = dir.join("config.json");
+        let text = std::fs::read_to_string(&config_path).map_err(|e| {
+            CandleError::Msg(format!(
+                "minimax-h3 vae: reading {}: {e}",
+                config_path.display()
+            ))
+        })?;
+        let cfg = MiniMaxH3VaeConfig::from_diffusers_json(&text)?;
+        let files = sorted_safetensors(&dir, "minimax-h3 vae")?;
+        let w = Weights::from_files_filtered(&files, device, dtype, &ENCODE_HALF_PREFIXES)?;
+        let vae = Self::from_weights(&w, &cfg, device, dtype)?;
+        if !vae.can_encode() {
+            return Err(CandleError::Msg(format!(
+                "minimax-h3 vae: {} has no `encoder.*` / `quant_conv.*` tensors; RefMod extraction \
+                 needs the encode half",
+                dir.display()
+            )));
+        }
+        candle_gen::gen_core::__model_input_result!(
+            Ok(vae),
+            "candle-gen-minimax-h3::vae::MiniMaxH3VideoVae::load_encode_only/configuration",
+            Configuration,
+            &[&config_path]
+        )
+    }
+
+    /// Whether the decode half is loaded.
+    pub fn can_decode(&self) -> bool {
+        self.decode.is_some()
+    }
+
+    /// The decode half, or a typed error naming what is missing.
+    fn decode_half(&self) -> Result<&DecodeHalf> {
+        self.decode.as_deref().ok_or_else(|| {
+            CandleError::Msg(
+                "minimax-h3 vae: this VAE was built without its decode half (no \
+                 `post_quant_conv.*` / `decoder.*` in the weight map), so it can encode but not \
+                 decode"
+                    .into(),
+            )
+        })
+    }
+
+    /// The device the VAE's tensors live on.
+    pub fn device(&self) -> &Device {
+        self.latents_mean.device()
     }
 
     /// The config in force.
@@ -491,6 +586,18 @@ impl MiniMaxH3VideoVae {
             overlap_height,
             overlap_width,
         )
+    }
+
+    /// One clip of [`Self::encode`], on its own: cast `pixels` (`[B, 3, F, H, W]`, `F <=
+    /// clip_length`) to the VAE dtype, run [`Self::encode_clip`] and split the posterior. For a
+    /// single frame this *is* `encode`; for a longer input, `encode` runs exactly this on each
+    /// `clip_length`-frame slice of the input padded (by repeating its last frame) to whole clips,
+    /// concatenates the posteriors along time and drops `token_drop` latent frames from the tail —
+    /// so a caller that streams those slices through here reproduces `encode` without holding the
+    /// whole input on the device.
+    pub fn encode_clip_posterior(&self, pixels: &Tensor) -> Result<DiagonalGaussian> {
+        self.encode_half()?;
+        DiagonalGaussian::from_parameters(&self.encode_clip(&pixels.to_dtype(self.dtype)?)?)
     }
 
     /// Encode normalized pixels `[B, 3, T, H, W]` into a posterior — the reference's `encode`.
@@ -673,12 +780,13 @@ impl MiniMaxH3VideoVae {
                 "minimax-h3 vae: expected [B, C, T, H, W], got {s:?}"
             )));
         }
+        let half = self.decode_half()?;
         let z = z.to_dtype(self.dtype)?;
         // Pointwise channel map in NDHWC, then back to NCTHW for the decoder's own packing.
         let nhwc = z.permute((0, 2, 3, 4, 1))?.contiguous()?;
-        let mapped = __model_proof_output!(linear(&nhwc, &self.post_quant_w, &self.post_quant_b))?;
+        let mapped = __model_proof_output!(linear(&nhwc, &half.post_quant_w, &half.post_quant_b))?;
         let z2 = mapped.permute((0, 4, 1, 2, 3))?.contiguous()?;
-        self.decoder.forward(&z2)
+        half.decoder.forward(&z2)
     }
 
     /// Decode an already de-normalized latent with temporal chunking

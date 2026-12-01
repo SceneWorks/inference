@@ -728,6 +728,35 @@ pub fn ref2va_layout_with_audio_channels(
     )
 }
 
+/// [`PackedLayout::build_composed`] at the request's geometry (SW-6060): anchor blocks (first/last
+/// keyframes and guide clips) and reference blocks (native references, then RefMods) in one
+/// sequence.
+pub fn composed_layout(
+    geometry: &RequestGeometry,
+    text_token_tags: &[u32],
+    anchors: &[crate::dit::positions::AnchorLatentGeometry],
+    references: &[ReferenceLatentGeometry],
+    reference_audio_channels: &[usize],
+    patch: [usize; 3],
+    device: &Device,
+) -> Result<PackedLayout> {
+    if text_token_tags.is_empty() {
+        return Err(CandleError::Msg(
+            "minimax_h3: the packed sequence needs at least one text row".into(),
+        ));
+    }
+    PackedLayout::build_composed(
+        geometry.joint,
+        patch,
+        text_token_tags,
+        AUDIO_CHANNELS,
+        anchors,
+        references,
+        reference_audio_channels,
+        device,
+    )
+}
+
 /// Prepend a request's conditioning rows to its freshly-drawn video rows.
 ///
 /// `MiniMaxH3FL2VAPrepareLatentsStep` in one line: the anchors **lead** the video row stream, and
@@ -955,8 +984,10 @@ mod tests {
         for frames in [121, 123, 125, 129, 140, 200, 241] {
             assert!(resolve_geometry(576, 320, frames).is_err(), "{frames}");
         }
-        // Durations outside the range, even when they ARE 17n+5.
-        for frames in [5, 39, 107, 362, 379] {
+        // Durations outside the range, even when they ARE 17n+5. The range is 124..=481 since
+        // bc2d832fb (clips through 20 s); 362 and 379 are legal counts now, so the above-range
+        // probes are the next two lattice points past 481.
+        for frames in [5, 39, 107, 498, 515] {
             assert!(resolve_geometry(576, 320, frames).is_err(), "{frames}");
         }
         // ...and every legal count resolves.

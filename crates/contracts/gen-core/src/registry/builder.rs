@@ -32,6 +32,7 @@ pub struct ProviderRegistryBuilder {
     pub(super) text_embedders: Vec<TextEmbedderRegistration>,
     pub(super) voice_embedders: Vec<VoiceEmbedderRegistration>,
     pub(super) audio_embedders: Vec<AudioEmbedderRegistration>,
+    pub(super) refmod_extractors: Vec<RefModExtractorRegistration>,
     pub(super) rejected_quants: Vec<(Quant, &'static str)>,
 }
 
@@ -727,6 +728,11 @@ impl ProviderRegistryBuilder {
         audio_embedders,
         AudioEmbedderRegistration
     );
+    builder_registration_method!(
+        register_refmod_extractor,
+        refmod_extractors,
+        RefModExtractorRegistration
+    );
 
     /// Declare that this platform's backend has **no implementation** of quant tier `quant`, so every
     /// `load*` through the built registry rejects a [`LoadSpec`] requesting it with `reason`.
@@ -1056,6 +1062,7 @@ impl ProviderRegistryBuilder {
         let text_embedder_index = build_unique_index!(text_embedders, "text embedder");
         let voice_embedder_index = build_unique_index!(voice_embedders, "voice embedder");
         let audio_embedder_index = build_unique_index!(audio_embedders, "audio embedder");
+        let refmod_extractor_index = build_unique_index!(refmod_extractors, "refmod extractor");
         let checkpoint_codecs =
             CheckpointCodecRegistry::new(self.checkpoint_codecs.iter().copied())?;
 
@@ -1110,6 +1117,8 @@ impl ProviderRegistryBuilder {
             voice_embedder_index,
             audio_embedders: self.audio_embedders.into_boxed_slice(),
             audio_embedder_index,
+            refmod_extractors: self.refmod_extractors.into_boxed_slice(),
+            refmod_extractor_index,
             rejected_quants: self.rejected_quants.into_boxed_slice(),
         })
     }

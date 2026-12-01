@@ -60,6 +60,11 @@ WINDOWS_SCAIL_HUB_LOCK = (
 MACOS_H3_IMAGE_REFERENCE_LOCK = (
     "tests/fixtures/reference-python/requirements-oracles.txt"
 )
+# SW-6062: the CPU-only RefMod exchange with the frozen upstream implementation (hosted Linux, test
+# tooling only; its CPU torch index is a line of the lock, not a command-line flag).
+LINUX_REFMOD_EXCHANGE_LOCK = (
+    ".github/requirements/refmod-upstream-exchange-linux-x64-py312.txt"
+)
 # sc-19387: the dispatch-only YuE CUDA lane, in its own file because `real-weights.yml` is at
 # GitHub's 500 KB workflow-size limit, and the lock that decodes YuE's upstream ICL reference clip.
 YUE_WORKFLOW = WORKFLOW.with_name("real-weights-yue.yml")
@@ -104,6 +109,7 @@ APPROVED_REAL_WEIGHT_LOCKS = {
     WINDOWS_SCAIL_HUB_LOCK,
     WINDOWS_SENSENOVA_LOCK,
     MACOS_H3_IMAGE_REFERENCE_LOCK,
+    LINUX_REFMOD_EXCHANGE_LOCK,
 }
 HUB_LOCK_PACKAGES = {
     "annotated-doc",
@@ -849,6 +855,8 @@ def real_weight_pip_policy_errors(workflow: str) -> list[str]:
         expected_lock = None
         if "h3-image-reference/bin/python" in command:
             expected_lock = MACOS_H3_IMAGE_REFERENCE_LOCK
+        elif "refmod-exchange-venv/bin/python" in command and job == "refmod-upstream-exchange":
+            expected_lock = LINUX_REFMOD_EXCHANGE_LOCK
         elif f"{MACOS_INTERPRETER} -m pip" in command:
             expected_lock = MACOS_HUB_LOCK
         elif f"{WINDOWS_INTERPRETER} -m pip" in command:
@@ -913,7 +921,8 @@ def real_weight_pip_policy_errors(workflow: str) -> list[str]:
         # 54 since SW-7213 downloads missing snapshots in `starvector-terminal-mlx`, `ios-prequant`
         # and the MLX Iris quant proof setup.
         # SW-7301 removes the retired Mage materialization lane.
-        MACOS_HUB_LOCK: 53,
+        # 54 since SW-6062 added the dispatch-only `mlx-minimax-h3-refmod` job.
+        MACOS_HUB_LOCK: 54,
         # 21 since SW-7089 added the dispatch-only `candle-minimax-h3-image` job;
         # 22 since SW-7099 added the dispatch-only `candle-minimax-h3-image-pe` job;
         # 20 since sc-24214 added the dispatch-only `candle-supra2` job;
@@ -937,7 +946,9 @@ def real_weight_pip_policy_errors(workflow: str) -> list[str]:
         # `candle-decode-speedups-bench` and the Windows Iris quant proof setup;
         # 32 since `candle-decode-speedups-bench` moved to its own workflow, whose pinned-Hub stager
         # downloads without a separate lock install.
-        WINDOWS_HUB_LOCK: 32,
+        WINDOWS_HUB_LOCK: 33,
+        # +1 since SW-6062 added the dispatch-only `candle-minimax-h3-refmod` job.
+        LINUX_REFMOD_EXCHANGE_LOCK: 1,
         # `candle-scail2-shared` is the only lane on the py314 Windows lock.
         WINDOWS_SCAIL_HUB_LOCK: 1,
         WINDOWS_SENSENOVA_LOCK: 1,
@@ -1700,8 +1711,11 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         # the decode benchmark and the Iris quant proof setup download missing snapshots; 54 / 32
         # since the decode benchmark moved to its own workflow and stages through the pinned-Hub stager.
         # SW-7301 removes one macOS Hub install and the separate Mage oracle install.
-        self.assertEqual(workflow.count(MACOS_HUB_LOCK), 53)
-        self.assertEqual(workflow.count(WINDOWS_HUB_LOCK), 32)
+        # 54 / 33 after SW-6062 added the dispatch-only RefMod pair; its CPU exchange job installs
+        # the hosted-Linux exchange lock once.
+        self.assertEqual(workflow.count(MACOS_HUB_LOCK), 54)
+        self.assertEqual(workflow.count(WINDOWS_HUB_LOCK), 33)
+        self.assertEqual(workflow.count(LINUX_REFMOD_EXCHANGE_LOCK), 1)
         self.assertEqual(workflow.count(WINDOWS_SCAIL_HUB_LOCK), 1)
         self.assertEqual(workflow.count(MACOS_H3_IMAGE_REFERENCE_LOCK), 1)
         self.assertEqual(workflow.count(WINDOWS_SENSENOVA_LOCK), 1)

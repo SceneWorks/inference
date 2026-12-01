@@ -17,9 +17,14 @@ pub mod h3_keyframe;
 pub mod h3_memory;
 pub mod h3_plan;
 pub mod h3_reference;
+pub mod h3_refmod;
 pub mod h3_schedule;
+pub mod h3_task;
 pub mod pruned_adaln;
 pub mod veda;
+
+/// The RefMod format, latent type, arithmetic and extractor contract (SW-6056), owned by gen-core.
+pub use gen_core::refmod;
 
 pub use h3_image_tier::h3_projection_keeps_fp32;
 pub use h3_reference::{resolve_reference_image_size, truncate_reference_audio};

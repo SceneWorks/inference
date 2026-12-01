@@ -271,6 +271,72 @@ pub fn keyframe_position_ids(
     Ok(frame_rows.iter().map(|&[h, w]| [t, h, w]).collect())
 }
 
+/// The latent geometry of one **anchor** block (SW-6060) — a first/last keyframe or a guide clip
+/// (upstream `minimax_keyframes`): condition rows on the **target** canvas whose rotary time starts
+/// at a pixel frame of the generated clip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnchorLatentGeometry {
+    /// The pixel frame of the generated clip the anchor's first frame (and its audio) sit at.
+    pub frame_idx: usize,
+    /// Video latent frames on the target canvas; `0` for an audio-only guide.
+    pub num_latent_frames: i32,
+    /// Audio latents per channel; `0` when the anchor carries no soundtrack.
+    pub num_audio_latents: i32,
+    /// The soundtrack's channel count (`0` when it carries none).
+    pub audio_channels: i32,
+}
+
+/// One anchor block's rows, `(video_rows, audio_rows)` — video first.
+pub type AnchorBlockRows = (Vec<[f64; 3]>, Vec<[f64; 3]>);
+
+/// One anchor block's rows: `(video_rows, audio_rows)` — video first, as upstream packs a
+/// keyframe's `cond` segment before its `cond_audio` segment.
+///
+/// The anchor's time is `target_origin + 5/3 · frame_idx` (upstream `cond_t = cursor +
+/// FRAME_RESCALE · resolved_frame_index`), where `target_origin` is where the generated rows start —
+/// after every reference block's span. Its video rows run on a [`temporal_grid`] from there over
+/// the target [`frame_grid`]; its audio rows are pinned to the target width grid's extremes like the
+/// generated soundtrack's. A first/last keyframe is the one-latent case and lands exactly on
+/// [`keyframe_anchor_time`] (bit-identical after the f32 narrow; see the packing tests).
+pub fn anchor_position_ids(
+    anchor: &AnchorLatentGeometry,
+    target_origin: f64,
+    frame_rows: &[[f64; 2]],
+    target_width_grid: &[f64],
+) -> Result<AnchorBlockRows> {
+    if !target_origin.is_finite() {
+        return Err(Error::Msg(format!(
+            "minimax-h3 dit positions: the anchor origin is {target_origin}"
+        )));
+    }
+    if anchor.num_latent_frames <= 0 && anchor.num_audio_latents <= 0 {
+        return Err(Error::Msg(
+            "minimax-h3 dit positions: an anchor block carries neither video nor audio latents"
+                .into(),
+        ));
+    }
+    let t0 = target_origin + ROPE_FRAME_RESCALE * anchor.frame_idx as f64;
+    let mut video = Vec::new();
+    if anchor.num_latent_frames > 0 {
+        for t in temporal_grid(anchor.num_latent_frames, t0)? {
+            video.extend(frame_rows.iter().map(|&[h, w]| [t, h, w]));
+        }
+    }
+    let mut audio = Vec::new();
+    if anchor.num_audio_latents > 0 {
+        audio = audio_position_ids(
+            0,
+            anchor.num_audio_latents,
+            anchor.audio_channels,
+            target_width_grid,
+        )?
+        .into_iter()
+        .map(|[t, h, w]| [t + t0, h, w])
+        .collect();
+    }
+    Ok((video, audio))
+}
+
 /// The **latent** geometry one `ref2va` reference block occupies — what the encoders actually
 /// produced for it, not what the request asked for.
 ///

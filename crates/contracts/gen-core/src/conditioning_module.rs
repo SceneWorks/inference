@@ -187,7 +187,9 @@ pub const fn classify_conditioning_kind(kind: ConditioningKind) -> ConditioningG
         | ConditioningKind::ControlClip
         | ConditioningKind::AudioEdit
         | ConditioningKind::AudioEditRegions
-        | ConditioningKind::VideoSync => ConditioningGeometryClass::GridAligned,
+        | ConditioningKind::VideoSync
+        // A guide clip (SW-6060) anchors frames at fixed positions of the generated timeline.
+        | ConditioningKind::GuideClip => ConditioningGeometryClass::GridAligned,
         ConditioningKind::Reference
         | ConditioningKind::ReferenceRgba
         | ConditioningKind::ReferenceAudio
@@ -195,7 +197,10 @@ pub const fn classify_conditioning_kind(kind: ConditioningKind) -> ConditioningG
         | ConditioningKind::VoiceEmbedding
         | ConditioningKind::MultiReference
         | ConditioningKind::ReduxRefs
-        | ConditioningKind::ConversationHistory => ConditioningGeometryClass::GeometryFree,
+        | ConditioningKind::ConversationHistory
+        // A stored RefMod latent (SW-6056) keeps the geometry it was extracted at and is
+        // concatenated after the native references, like a ref2va reference.
+        | ConditioningKind::RefModLatent => ConditioningGeometryClass::GeometryFree,
     }
 }
 

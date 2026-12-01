@@ -44,6 +44,57 @@ pub fn f16_bits_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
+/// f32 → IEEE-754 half bits, round-to-nearest-even (SW-6056: the RefMod artifact writer stores
+/// its latent as F16, exactly as upstream's `z.to(torch.float16)`). Overflow saturates to ±inf like
+/// torch's cast; a NaN stays a quiet NaN; values below half the smallest subnormal flush to ±0.
+pub fn f16_bits(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 0xff {
+        return sign
+            | 0x7c00
+            | if mant != 0 {
+                0x0200 | (mant >> 13) as u16
+            } else {
+                0
+            };
+    }
+    let e = exp - 127 + 15;
+    if e >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        // Subnormal half (or zero): `value / 2^-24 = (1.mant) · 2^(e - 14)`.
+        if e < -10 {
+            return sign;
+        }
+        let full = mant | 0x0080_0000;
+        let shift = (14 - e) as u32;
+        let half = 1u32 << (shift - 1);
+        let rem = full & ((1u32 << shift) - 1);
+        let mut out = full >> shift;
+        if rem > half || (rem == half && out & 1 == 1) {
+            out += 1;
+        }
+        return sign | out as u16;
+    }
+    let mut out = ((e as u32) << 10) | (mant >> 13);
+    let rem = mant & 0x1fff;
+    // A carry out of the mantissa bumps the exponent, and out of the top exponent lands on inf:
+    // both are the correctly rounded result.
+    if rem > 0x1000 || (rem == 0x1000 && out & 1 == 1) {
+        out += 1;
+    }
+    sign | out as u16
+}
+
+/// Round an f32 through IEEE half and back (ties to even), returned as f32.
+pub fn round_f16(x: f32) -> f32 {
+    f16_bits_to_f32(f16_bits(x))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,5 +159,34 @@ mod tests {
                 assert_eq!(round_bf16(x).to_bits(), legacy(x).to_bits(), "{s:#x}");
             }
         }
+    }
+
+    /// Every finite half round-trips bit-exactly, and every midpoint between two neighbouring
+    /// finite halves rounds to the even one (SW-6056).
+    #[test]
+    fn f16_encode_round_trips_and_ties_to_even() {
+        for h in 0..=u16::MAX {
+            let v = f16_bits_to_f32(h);
+            if v.is_nan() {
+                assert!(f16_bits_to_f32(f16_bits(v)).is_nan(), "{h:#06x}");
+                continue;
+            }
+            assert_eq!(f16_bits(v), h, "{h:#06x}");
+            // Midpoint to the next magnitude up (same sign), when that neighbour is finite.
+            let next = h.wrapping_add(1);
+            if h & 0x7fff < 0x7bff {
+                let a = f64::from(v);
+                let b = f64::from(f16_bits_to_f32(next));
+                let mid = ((a + b) / 2.0) as f32;
+                assert_eq!(f64::from(mid), (a + b) / 2.0, "midpoint exact in f32");
+                let want = if h & 1 == 0 { h } else { next };
+                assert_eq!(f16_bits(mid), want, "tie at {h:#06x}");
+            }
+        }
+        assert_eq!(f16_bits(65_520.0), 0x7c00, "overflow saturates to inf");
+        assert_eq!(f16_bits(-1e9), 0xfc00);
+        assert_eq!(f16_bits(1e-9), 0x0000);
+        assert_eq!(f16_bits(-1e-9), 0x8000);
+        assert_eq!(round_f16(0.1), 0.099975586);
     }
 }

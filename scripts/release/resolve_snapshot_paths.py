@@ -37,6 +37,14 @@ import os
 from pathlib import PurePosixPath
 
 
+PRIVATE_PREFIXES = ("MINIMAX_H3_REFMOD_",)
+
+
+def is_private(name: str) -> bool:
+    """Variables naming operator-private asset locations, whose values are masked and redacted."""
+    return name.startswith(PRIVATE_PREFIXES)
+
+
 def resolve(value: str, home: str) -> str:
     """Return `value` with a leading `~/` replaced by `home`, else unchanged.
 
@@ -81,7 +89,13 @@ def main() -> int:
         resolved = resolve(value, home)
         if resolved != value:
             updates.append((name, resolved))
-            print(f"{name}: {value} -> {resolved}", flush=True)
+            if is_private(name):
+                # SW-6062: operator asset locations (personal images) never reach a public log.
+                print(f"::add-mask::{value}", flush=True)
+                print(f"::add-mask::{resolved}", flush=True)
+                print(f"{name}: <redacted> -> <redacted>", flush=True)
+            else:
+                print(f"{name}: {value} -> {resolved}", flush=True)
 
     if updates:
         # `GITHUB_ENV` is append-only and last-write-wins, so writing only the changed

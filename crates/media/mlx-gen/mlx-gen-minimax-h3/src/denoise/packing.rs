@@ -71,9 +71,9 @@ use crate::denoise::geometry::JointGeometry;
 use crate::denoise::schedule::{KEYFRAME_NOISE_AUG, REFERENCE_AUDIO_TIMESTEP};
 use crate::dit::config::MODALITY_NUM;
 use crate::dit::positions::{
-    audio_position_ids, frame_grid, keyframe_position_ids, reference_block_position_ids,
-    temporal_grid, text_position_ids, to_array, video_position_ids, KeyframeAnchor,
-    ReferenceLatentGeometry,
+    anchor_position_ids, audio_position_ids, frame_grid, keyframe_position_ids,
+    reference_block_position_ids, temporal_grid, text_position_ids, to_array, video_position_ids,
+    AnchorLatentGeometry, KeyframeAnchor, ReferenceLatentGeometry,
 };
 
 /// `MINIMAX_H3_VIDEO_TAG`.
@@ -395,6 +395,46 @@ impl PackedLayout {
         references: &[ReferenceLatentGeometry],
         reference_audio_channels: &[i32],
     ) -> Result<Self> {
+        Self::build_composed(
+            geometry,
+            patch_size,
+            text_token_tags,
+            audio_channels,
+            &[],
+            references,
+            reference_audio_channels,
+        )
+    }
+
+    /// Assemble the **composed** layout (SW-6060): anchor blocks (first/last keyframes and guide
+    /// clips), then reference blocks (native references, then RefMods), then the generated rows —
+    /// upstream ComfyUI's one `PackedLayout` for every task:
+    ///
+    /// ```text
+    /// [ text | anchor video, anchor audio … | ref audio, ref video … | target audio | target video ]
+    /// ```
+    ///
+    /// The reference blocks advance the shared rotary clock from the end of the text exactly as
+    /// [`Self::build_ref2va`] does, and the generated rows start where they leave it. Anchors are
+    /// packed first but **timed on the generated timeline**: an anchor at pixel frame `f` sits at
+    /// `target_origin + 5/3 · f` on the target canvas ([`anchor_position_ids`]). So with no
+    /// references and one-frame anchors at the two ends this is exactly [`Self::build`]'s `fl2va`
+    /// layout, and with no anchors it is exactly [`Self::build_ref2va`].
+    ///
+    /// Every anchor and reference row is a condition row ([`RowClass::ConditionVideo`] /
+    /// [`RowClass::ConditionAudio`]); `video_indices` and `audio_indices` list anchor rows first,
+    /// then reference rows, then the generated rows, which is the order the condition-row tensors
+    /// are concatenated in.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_composed(
+        geometry: JointGeometry,
+        patch_size: [i32; 3],
+        text_token_tags: &[i32],
+        audio_channels: i32,
+        anchors: &[AnchorLatentGeometry],
+        references: &[ReferenceLatentGeometry],
+        reference_audio_channels: &[i32],
+    ) -> Result<Self> {
         if reference_audio_channels.len() != references.len()
             || references
                 .iter()
@@ -410,6 +450,14 @@ impl PackedLayout {
             return Err(Error::Msg(
                 "minimax-h3 packing: reference audio channel counts must match encoded references"
                     .into(),
+            ));
+        }
+        if anchors
+            .iter()
+            .any(|a| a.num_audio_latents > 0 && a.audio_channels <= 0)
+        {
+            return Err(Error::Msg(
+                "minimax-h3 packing: an anchor soundtrack must declare its channel count".into(),
             ));
         }
         geometry.validate()?;
@@ -438,10 +486,10 @@ impl PackedLayout {
                 "minimax-h3 packing: audio_channels must be positive, got {audio_channels}"
             )));
         }
-        if references.is_empty() {
+        if references.is_empty() && anchors.is_empty() {
             return Err(Error::Msg(
-                "minimax-h3 packing: a ref2va layout needs at least one reference; a text-only \
-                 request is t2va"
+                "minimax-h3 packing: a composed layout needs at least one reference or anchor; \
+                 a text-only request is t2va"
                     .into(),
             ));
         }
@@ -457,22 +505,16 @@ impl PackedLayout {
         let num_target_audio_rows = geometry.num_audio_latents * audio_channels;
         let num_target_video_rows = geometry.num_latent_frames * rows_per_frame;
 
-        let (_, target_width_grid) = frame_grid(
+        let (target_frame_grid, target_width_grid) = frame_grid(
             geometry.latent_height,
             geometry.latent_width,
             patch_h,
             patch_w,
         )?;
 
-        // --- the reference blocks, in packed order ----------------------------------------------
-        let mut rows: Vec<[f64; 3]> = text_position_ids(num_text_tokens)?;
-        let mut video_indices: Vec<i32> = Vec::new();
-        let mut audio_indices: Vec<i32> = Vec::new();
-        let mut cursor = num_text_tokens;
-        // The shared audio/video rotary clock: it starts where the text rows end.
-        let mut condition_spans = Vec::new();
+        // --- the reference blocks' rows, on the shared clock from the end of the text ------------
         let mut rotary_time = f64::from(num_text_tokens);
-
+        let mut reference_rows = Vec::with_capacity(references.len());
         for (i, r) in references.iter().enumerate() {
             let (audio_rows, video_rows, advance) = reference_block_position_ids(
                 r,
@@ -483,7 +525,47 @@ impl PackedLayout {
                 &target_width_grid,
             )
             .map_err(|e| Error::Msg(format!("{e} (reference {i})")))?;
-            // Audio FIRST — a clip's soundtrack rows are packed immediately before its video rows.
+            reference_rows.push((audio_rows, video_rows));
+            rotary_time += advance;
+        }
+        // The generated rows start where the references leave the clock; anchors are timed on it.
+        let target_origin = rotary_time;
+
+        let mut rows: Vec<[f64; 3]> = text_position_ids(num_text_tokens)?;
+        let mut video_indices: Vec<i32> = Vec::new();
+        let mut audio_indices: Vec<i32> = Vec::new();
+        let mut condition_spans = Vec::new();
+        let mut cursor = num_text_tokens;
+
+        // --- anchors first (upstream: `cond` / `cond_audio` right after the text) ----------------
+        for (i, a) in anchors.iter().enumerate() {
+            if a.num_latent_frames > 0 && a.frame_idx >= geometry.num_frames.max(0) as usize {
+                return Err(Error::Msg(format!(
+                    "minimax-h3 packing: anchor {i} starts at frame {} of a {}-frame clip",
+                    a.frame_idx, geometry.num_frames
+                )));
+            }
+            let (video_rows, audio_rows) =
+                anchor_position_ids(a, target_origin, &target_frame_grid, &target_width_grid)
+                    .map_err(|e| Error::Msg(format!("{e} (anchor {i})")))?;
+            let video_start = cursor;
+            for row in video_rows {
+                video_indices.push(cursor);
+                rows.push(row);
+                cursor += 1;
+            }
+            if cursor > video_start {
+                condition_spans.push(video_start as usize..cursor as usize);
+            }
+            for row in audio_rows {
+                audio_indices.push(cursor);
+                rows.push(row);
+                cursor += 1;
+            }
+        }
+
+        // --- then the reference blocks, in packed order (audio first within a block) -------------
+        for (audio_rows, video_rows) in reference_rows {
             for row in audio_rows {
                 audio_indices.push(cursor);
                 rows.push(row);
@@ -498,7 +580,6 @@ impl PackedLayout {
             if cursor > video_start {
                 condition_spans.push(video_start as usize..cursor as usize);
             }
-            rotary_time += advance;
         }
         let num_condition_video_rows = video_indices.len() as i32;
         let num_condition_audio_rows = audio_indices.len() as i32;
@@ -516,21 +597,15 @@ impl PackedLayout {
                 &target_width_grid,
             )?
             .into_iter()
-            .map(|[t, h, w]| [t + rotary_time, h, w]),
+            .map(|[t, h, w]| [t + target_origin, h, w]),
         );
-        let (target_frame_grid, _) = frame_grid(
-            geometry.latent_height,
-            geometry.latent_width,
-            patch_h,
-            patch_w,
-        )?;
-        for &t in &temporal_grid(geometry.num_latent_frames, rotary_time)? {
+        for &t in &temporal_grid(geometry.num_latent_frames, target_origin)? {
             rows.extend(target_frame_grid.iter().map(|&[h, w]| [t, h, w]));
         }
 
         if rows.len() as i32 != seq_len {
             return Err(Error::Msg(format!(
-                "minimax-h3 packing: assembled {} position rows for a {seq_len}-row ref2va \
+                "minimax-h3 packing: assembled {} position rows for a {seq_len}-row composed \
                  sequence",
                 rows.len()
             )));
@@ -652,8 +727,9 @@ impl PackedLayout {
         self.num_condition_video_rows
     }
 
-    /// Leading rows of [`Self::audio_indices`] that are `ref2va` reference audio — always 0 for
-    /// `t2va` / `fl2va`.
+    /// Leading rows of [`Self::audio_indices`] that are condition audio — reference soundtracks
+    /// and guide-clip soundtracks (SW-6060). 0 for a plain `t2va` / `fl2va` layout
+    /// ([`Self::build`]); any composed layout may carry them.
     pub fn num_condition_audio_rows(&self) -> i32 {
         self.num_condition_audio_rows
     }
@@ -886,6 +962,208 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// SW-6060: one-frame anchors at the two ends with no references are exactly the `fl2va`
+    /// layout — the same rows, indices, classes and (after the f32 narrow) rotary positions — so
+    /// keyframes keep their trained positions when composed with RefMods.
+    #[test]
+    fn composed_end_anchors_reproduce_the_fl2va_layout() {
+        for frames in [124, 141, 345] {
+            let geometry = JointGeometry::new(frames, 4, 6).unwrap();
+            let fl2va = PackedLayout::build(
+                geometry,
+                [1, 2, 2],
+                &[TEXT_TAG; 5],
+                2,
+                &[KeyframeAnchor::First, KeyframeAnchor::Last],
+            )
+            .unwrap();
+            let anchor = |frame_idx| AnchorLatentGeometry {
+                frame_idx,
+                num_latent_frames: 1,
+                num_audio_latents: 0,
+                audio_channels: 0,
+            };
+            let composed = PackedLayout::build_composed(
+                geometry,
+                [1, 2, 2],
+                &[TEXT_TAG; 5],
+                2,
+                &[anchor(0), anchor(frames as usize - 1)],
+                &[],
+                &[],
+            )
+            .unwrap();
+            assert_eq!(composed.seq_len(), fl2va.seq_len());
+            assert_eq!(composed.video_indices(), fl2va.video_indices());
+            assert_eq!(composed.audio_indices(), fl2va.audio_indices());
+            assert_eq!(
+                composed.num_condition_video_rows(),
+                fl2va.num_condition_video_rows()
+            );
+            assert_eq!(
+                composed.row_classes().as_slice::<i32>(),
+                fl2va.row_classes().as_slice::<i32>()
+            );
+            assert_eq!(
+                composed.position_ids().as_slice::<f32>(),
+                fl2va.position_ids().as_slice::<f32>(),
+                "{frames} frames"
+            );
+        }
+    }
+
+    /// SW-6060: upstream ComfyUI's `PackedLayout` order and clock — `text | anchors (video, then
+    /// audio) | references (audio, then video) | target audio | target video`; references advance
+    /// the clock from the end of the text; the target starts where they leave it; anchors are timed
+    /// on the target timeline (`target_origin + 5/3 · frame_idx`) on the target canvas; anchor
+    /// soundtracks are condition audio rows pinned to the target width extremes.
+    #[test]
+    fn composed_layout_packs_anchors_then_references_in_upstream_order() {
+        use crate::dit::positions::{frame_grid, temporal_grid, ROPE_FRAME_RESCALE};
+        use crate::reference::ReferenceKind;
+        let geometry = JointGeometry::new(TEST_FRAMES, 4, 6).unwrap();
+        // A continuation guide: 22 frames (7 latents) + 10 stereo audio latents at frame 0; a
+        // last-frame keyframe.
+        let anchors = [
+            AnchorLatentGeometry {
+                frame_idx: 0,
+                num_latent_frames: 7,
+                num_audio_latents: 10,
+                audio_channels: 2,
+            },
+            AnchorLatentGeometry {
+                frame_idx: TEST_FRAMES as usize - 1,
+                num_latent_frames: 1,
+                num_audio_latents: 0,
+                audio_channels: 0,
+            },
+        ];
+        // An image reference and a two-frame RefMod block at their own geometry.
+        let refs = [
+            ReferenceLatentGeometry {
+                kind: ReferenceKind::Image,
+                num_latent_frames: 1,
+                latent_height: 2,
+                latent_width: 2,
+                num_audio_latents: 0,
+            },
+            ReferenceLatentGeometry {
+                kind: ReferenceKind::Video,
+                num_latent_frames: 2,
+                latent_height: 4,
+                latent_width: 4,
+                num_audio_latents: 0,
+            },
+        ];
+        let l = PackedLayout::build_composed(
+            geometry,
+            [1, 2, 2],
+            &[TEXT_TAG; 5],
+            2,
+            &anchors,
+            &refs,
+            &[0, 0],
+        )
+        .unwrap();
+        let anchor_video = 7 * 6 + 6;
+        let anchor_audio = 20;
+        let ref_video = 1 + 2 * 4;
+        assert_eq!(l.num_condition_video_rows(), anchor_video + ref_video);
+        assert_eq!(l.num_condition_audio_rows(), anchor_audio);
+        assert_eq!(
+            l.seq_len(),
+            5 + anchor_video + anchor_audio + ref_video + 414 + 222
+        );
+        // Row order: guide video 5..47, guide audio 47..67, keyframe 67..73, refs 73..82.
+        let v = l.video_indices();
+        assert_eq!(&v[..42], &(5..47).collect::<Vec<_>>()[..]);
+        assert_eq!(&v[42..48], &(67..73).collect::<Vec<_>>()[..]);
+        assert_eq!(&v[48..57], &(73..82).collect::<Vec<_>>()[..]);
+        assert_eq!(&l.audio_indices()[..20], &(47..67).collect::<Vec<_>>()[..]);
+        assert_eq!(l.generated_audio_rows()[0], 82);
+        let classes = l.row_classes().as_slice::<i32>();
+        assert!(classes[47..67]
+            .iter()
+            .all(|&c| c == RowClass::ConditionAudio as i32));
+        assert!(classes[5..47]
+            .iter()
+            .chain(&classes[67..82])
+            .all(|&c| c == RowClass::ConditionVideo as i32));
+
+        // The clock: the image takes 1.0, the two-latent block 5/3 · (1 + 4) — the target starts
+        // after both, and the anchors are timed from there.
+        let pos = l.position_ids().as_slice::<f32>();
+        let t = |row: usize| pos[row * 3];
+        let target_origin = 5.0 + 1.0 + ROPE_FRAME_RESCALE * 5.0;
+        assert_eq!(t(73), 5.0, "references start at the end of the text");
+        assert_eq!(t(74), 6.0, "the image advanced the clock by 1.0");
+        let (frame_rows, width_grid) = frame_grid(4, 6, 2, 2).unwrap();
+        let guide_times = temporal_grid(7, target_origin).unwrap();
+        for (k, &gt) in guide_times.iter().enumerate() {
+            for (j, &[h, w]) in frame_rows.iter().enumerate() {
+                let row = 5 + k * 6 + j;
+                assert_eq!(
+                    [pos[row * 3], pos[row * 3 + 1], pos[row * 3 + 2]],
+                    [gt as f32, h as f32, w as f32]
+                );
+            }
+        }
+        // Guide audio: channel-major, from the guide's origin, on the target width extremes.
+        assert_eq!(t(47), target_origin as f32);
+        assert_eq!(t(56), (target_origin + 9.0) as f32);
+        assert_eq!(pos[47 * 3 + 2], width_grid[0] as f32);
+        assert_eq!(pos[57 * 3 + 2], *width_grid.last().unwrap() as f32);
+        // The last-frame keyframe: target_origin + 5/3 · 123.
+        assert_eq!(t(67), (target_origin + ROPE_FRAME_RESCALE * 123.0) as f32);
+        // The generated rows start at the target origin.
+        assert_eq!(
+            t(l.generated_video_rows()[0] as usize),
+            target_origin as f32
+        );
+        assert_eq!(
+            t(l.generated_audio_rows()[0] as usize),
+            target_origin as f32
+        );
+
+        // Refusals: nothing to compose, an anchor past the clip, an audio anchor with no channels.
+        assert!(
+            PackedLayout::build_composed(geometry, [1, 2, 2], &[TEXT_TAG], 2, &[], &[], &[])
+                .is_err()
+        );
+        let late = AnchorLatentGeometry {
+            frame_idx: TEST_FRAMES as usize,
+            num_latent_frames: 1,
+            num_audio_latents: 0,
+            audio_channels: 0,
+        };
+        assert!(PackedLayout::build_composed(
+            geometry,
+            [1, 2, 2],
+            &[TEXT_TAG],
+            2,
+            &[late],
+            &[],
+            &[]
+        )
+        .is_err());
+        let mute = AnchorLatentGeometry {
+            frame_idx: 0,
+            num_latent_frames: 0,
+            num_audio_latents: 4,
+            audio_channels: 0,
+        };
+        assert!(PackedLayout::build_composed(
+            geometry,
+            [1, 2, 2],
+            &[TEXT_TAG],
+            2,
+            &[mute],
+            &[],
+            &[]
+        )
+        .is_err());
     }
 
     #[test]

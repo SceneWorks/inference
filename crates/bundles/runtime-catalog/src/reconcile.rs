@@ -343,6 +343,7 @@ mod tests {
             captioners: BTreeMap::new(),
             transcribers: BTreeMap::new(),
             embedders: ExportedEmbeddersV2::default(),
+            refmod_extractors: BTreeMap::new(),
             transforms: ExportedTransformsV2::default(),
             imported_models: Vec::new(),
             checkpoint_adapters: BTreeMap::new(),

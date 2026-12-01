@@ -74,19 +74,25 @@ use crate::vae_encoder::DiagonalGaussian;
 /// The **fixed** seed the keyframe posterior is sampled under, independent of the request seed.
 pub const KEYFRAME_ENCODE_SEED: u64 = 42;
 
-/// Shared conditioning module specification for MiniMax-H3 `fl2va` keyframes (`COMP-5` / `SW-7008`):
-/// target-grid-anchored reference-token concatenation (`GridAligned`, rebuildable at new phase geometry).
+/// Shared conditioning module specification for MiniMax-H3 `fl2va` keyframes and guide clips
+/// (`COMP-5` / `SW-7008`): target-grid-anchored reference-token concatenation (`GridAligned`,
+/// rebuildable at new phase geometry). A guide clip (`MiniMaxH3AddGuide`, SW-6060) is encoded into
+/// the same keyframe/guide condition rows, anchored at a frame of the generated clip.
 pub fn h3_fl2va_keyframe_module_spec() -> candle_gen::conditioning::ConditioningModuleSpec {
     candle_gen::conditioning::ConditioningModuleSpec::reference_concat(
         "h3_fl2va_keyframe",
         candle_gen::conditioning::ReferenceConcatMode::TargetGridAnchor,
         candle_gen::conditioning::BoundaryRebuildSupport::Supported,
-        vec![candle_gen::gen_core::ConditioningKind::Keyframe],
+        vec![
+            candle_gen::gen_core::ConditioningKind::Keyframe,
+            candle_gen::gen_core::ConditioningKind::GuideClip,
+        ],
     )
 }
 
 /// Shared conditioning module specification for MiniMax-H3 `ref2va` multi-modal references
-/// (`COMP-5` / `SW-7008`): own-geometry reference-token concatenation (`GeometryFree`).
+/// (`COMP-5` / `SW-7008`): own-geometry reference-token concatenation (`GeometryFree`). A stored
+/// RefMod latent (SW-6056) is a reference row too, packed after the native references.
 pub fn h3_ref2va_module_spec() -> candle_gen::conditioning::ConditioningModuleSpec {
     candle_gen::conditioning::ConditioningModuleSpec::reference_concat(
         "h3_ref2va_reference",
@@ -96,6 +102,7 @@ pub fn h3_ref2va_module_spec() -> candle_gen::conditioning::ConditioningModuleSp
             candle_gen::gen_core::ConditioningKind::Reference,
             candle_gen::gen_core::ConditioningKind::ReferenceVideo,
             candle_gen::gen_core::ConditioningKind::ReferenceAudio,
+            candle_gen::gen_core::ConditioningKind::RefModLatent,
         ],
     )
 }
@@ -336,18 +343,49 @@ pub fn build_condition_rows(
     noise: &KeyframeNoise,
     device: &Device,
 ) -> Result<Option<Tensor>> {
+    Ok(
+        build_condition_rows_with_blur(vae, pixels, anchors, patch, noise, device, false)?
+            .map(|(r, _)| r),
+    )
+}
+
+/// [`build_condition_rows`], plus — when `blur` — the rows of every keyframe's **blurred**
+/// conditioning latent in the same order and noise indices, which the RefMod denoising-step curve
+/// (SW-6059, [`crate::step_curve`]) mixes toward. Upstream re-mixes fl2va keyframe latents with
+/// every other condition latent.
+pub fn build_condition_rows_with_blur(
+    vae: &MiniMaxH3VideoVae,
+    pixels: &[Tensor],
+    anchors: &[KeyframeAnchor],
+    patch: [usize; 3],
+    noise: &KeyframeNoise,
+    device: &Device,
+    blur: bool,
+) -> Result<Option<(Tensor, Option<Tensor>)>> {
     if validate_condition_arity(pixels.len(), anchors)?.is_none() {
         return Ok(None);
     }
     let mut rows = Vec::with_capacity(pixels.len());
+    let mut blurred = Vec::new();
     for (i, p) in pixels.iter().enumerate() {
         let condition = encode_keyframe_condition(vae, p, noise, i, device)?;
         rows.push(keyframe_condition_rows(
             &condition, patch, noise, i, device,
         )?);
+        if blur {
+            blurred.push(crate::step_curve::blurred_condition_rows(
+                &condition, patch, noise, i, device,
+            )?);
+        }
     }
     // Row axis 1: `patchify_video_latents` emits `[1, rows, features]`.
-    Ok(Some(Tensor::cat(&rows, 1)?))
+    let rows = Tensor::cat(&rows, 1)?;
+    let blurred = if blur {
+        Some(Tensor::cat(&blurred, 1)?)
+    } else {
+        None
+    };
+    Ok(Some((rows, blurred)))
 }
 
 /// A `ref2va` reference clip's pixels in the video VAE's space — `[1, 3, F, H, W]`.
@@ -410,6 +448,91 @@ pub fn encode_reference_condition(
     let (sample_noise, _) = noise.draw(posterior.mean().dims(), index, device)?;
     let sampled = posterior.sample_with(&sample_noise)?;
     vae.normalize(&fp16_round_trip(&sampled)?)
+}
+
+/// Every **RefMod** block's condition rows and latent geometry, in request order (SW-6056).
+///
+/// A RefMod is a stored, already-normalized H3 video-VAE latent, so it skips the encode, posterior
+/// sample and fp16 round-trip [`encode_reference_condition`] performs and enters exactly where that
+/// function's output does: cast to the model `dtype` (what `vae.normalize` hands an encoded
+/// reference), noise-augmented to [`KEYFRAME_NOISE_AUG_T`] and patchified by
+/// [`keyframe_condition_rows`]. Its geometry comes from the stored latent — one image slot for
+/// `T == 1`, a video run on the temporal grid otherwise — with no audio rows.
+///
+/// `first_index` continues the native references' seeded-noise index so each block draws its own
+/// augmentation stream, exactly as one more reference would. The strength blend
+/// ([`gen_core_h3::h3_reference::RefModReference::effective_latent`]) is applied on the host
+/// before the latent reaches `device`.
+pub fn refmod_condition_rows(
+    refmods: &[gen_core_h3::h3_reference::RefModReference],
+    patch: [usize; 3],
+    dtype: DType,
+    noise: &KeyframeNoise,
+    first_index: usize,
+    device: &Device,
+) -> Result<(
+    Vec<Tensor>,
+    Vec<crate::dit::positions::ReferenceLatentGeometry>,
+)> {
+    let (rows, _, geometries) =
+        refmod_condition_rows_with_blur(refmods, patch, dtype, noise, first_index, device, false)?;
+    Ok((rows, geometries))
+}
+
+/// [`refmod_condition_rows`], plus — when `blur` — the rows of every block's **blurred** effective
+/// latent (same order and noise index), which the RefMod denoising-step curve (SW-6059,
+/// [`crate::step_curve`]) mixes toward. The host-side blend and blur run once per distinct
+/// (stored latent, mix) and are shared by every copy
+/// ([`gen_core_h3::h3_reference::RefModReference::host_latents`]); only the per-copy noise
+/// augmentation and patchify run per block.
+#[allow(clippy::type_complexity)]
+pub fn refmod_condition_rows_with_blur(
+    refmods: &[gen_core_h3::h3_reference::RefModReference],
+    patch: [usize; 3],
+    dtype: DType,
+    noise: &KeyframeNoise,
+    first_index: usize,
+    device: &Device,
+    blur: bool,
+) -> Result<(
+    Vec<Tensor>,
+    Option<Vec<Tensor>>,
+    Vec<crate::dit::positions::ReferenceLatentGeometry>,
+)> {
+    let host = gen_core_h3::h3_reference::RefModReference::host_latents(refmods, blur)?;
+    let mut rows = Vec::with_capacity(refmods.len());
+    let mut blurred_rows = Vec::with_capacity(if blur { refmods.len() } else { 0 });
+    let mut geometries = Vec::with_capacity(refmods.len());
+    for (j, (r, h)) in refmods.iter().zip(&host).enumerate() {
+        let [c, t, hh, w] = h.effective.shape();
+        let condition =
+            Tensor::from_slice(h.effective.data(), (1, c, t, hh, w), device)?.to_dtype(dtype)?;
+        rows.push(keyframe_condition_rows(
+            &condition,
+            patch,
+            noise,
+            first_index + j,
+            device,
+        )?);
+        if let Some(b) = &h.blurred {
+            let condition = Tensor::from_slice(b, (1, c, t, hh, w), device)?.to_dtype(dtype)?;
+            blurred_rows.push(keyframe_condition_rows(
+                &condition,
+                patch,
+                noise,
+                first_index + j,
+                device,
+            )?);
+        }
+        geometries.push(crate::dit::positions::ReferenceLatentGeometry {
+            kind: r.kind(),
+            num_latent_frames: t,
+            latent_height: hh,
+            latent_width: w,
+            num_audio_latents: 0,
+        });
+    }
+    Ok((rows, blur.then_some(blurred_rows), geometries))
 }
 
 /// Snap a reference clip's frame count **down** to the `17n + 5` lattice the video VAE encodes
@@ -617,6 +740,46 @@ mod tests {
             let snapped = snap_reference_frames_down(n);
             assert_eq!((snapped - 5) % 17, 0, "{n} -> {snapped} is off the lattice");
             assert!(snapped <= n.max(22));
+        }
+    }
+
+    /// The two H3 module specs partition exactly the kinds the video route accepts: every accepted
+    /// kind is handled by one spec, no spec lists a kind the route refuses, and each kind sits in the
+    /// spec whose geometry class the shared classifier gives it. A kind added to the route but not
+    /// to a spec (or the reverse) reds this.
+    #[test]
+    fn h3_module_specs_partition_the_kinds_the_video_route_accepts() {
+        use candle_gen::conditioning::{classify_conditioning_kind, ConditioningGeometryClass};
+        let anchored = h3_fl2va_keyframe_module_spec().accepted_kinds;
+        let references = h3_ref2va_module_spec().accepted_kinds;
+        let route = crate::model::route_video().structure.conditioning.kinds;
+        for kind in &route {
+            let in_anchored = anchored.contains(kind);
+            let in_references = references.contains(kind);
+            assert!(
+                in_anchored != in_references,
+                "{kind:?} must be handled by exactly one H3 module spec"
+            );
+        }
+        for kind in anchored.iter().chain(&references) {
+            assert!(
+                route.contains(kind),
+                "{kind:?} is in a spec but the route refuses it"
+            );
+        }
+        for kind in &anchored {
+            assert_eq!(
+                classify_conditioning_kind(*kind),
+                ConditioningGeometryClass::GridAligned,
+                "{kind:?}"
+            );
+        }
+        for kind in &references {
+            assert_eq!(
+                classify_conditioning_kind(*kind),
+                ConditioningGeometryClass::GeometryFree,
+                "{kind:?}"
+            );
         }
     }
 

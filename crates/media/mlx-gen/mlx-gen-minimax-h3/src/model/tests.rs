@@ -28,13 +28,45 @@ fn render_wires_selected_patch_and_actual_reference_channels_before_conditioning
             .count(),
         2
     );
+    // SW-6060: the composed body encodes every anchor and native reference through one visual
+    // encoder closure, at the selected patch.
     assert_eq!(
-        compact.matches("keyframe_condition_rows(&c,patch,").count(),
+        compact
+            .matches("keyframe_condition_rows(&c,patch,&KeyframeNoise::Seeded,index)")
+            .count(),
+        1
+    );
+    // SW-6059: the fl2va keyframes and the composed anchors, references and RefMods build blurred
+    // rows exactly when the request carries a step curve, and both renders wrap the DiT in the step
+    // curve.
+    assert!(compact.contains(
+        "build_condition_rows_with_blur(&vae,&pixels,&anchors,patch,&crate::conditioning::KeyframeNoise::Seeded,step_curve.is_some(),)"
+    ));
+    assert_eq!(
+        compact
+            .matches("letstep_curve=gen_core_h3::h3_refmod::request_step_curve(req);")
+            .count(),
         2
     );
-    assert!(compact.contains("build_condition_rows(&vae,&pixels,&anchors,patch,"));
+    assert!(compact.contains("letblur=step_curve.is_some();"));
+    assert!(compact.contains(
+        "letblurred=ifblur{Some(crate::step_curve::blurred_condition_rows(&c,patch,&KeyframeNoise::Seeded,index,)?)}"
+    ));
+    assert!(compact.contains("refmod_condition_rows_with_blur(refmods,patch,self.dtype,&KeyframeNoise::Seeded,noise_index+normalized.len(),blur,)"));
+    assert_eq!(
+        compact
+            .matches("crate::step_curve::StepCurveVelocity::new(&mutmodel,curved);")
+            .count(),
+        2
+    );
+    assert_eq!(
+        compact
+            .matches("render_latents_with_observer(&mutcurved,")
+            .count(),
+        2
+    );
     assert!(compact.contains("reference_audio_channels.push(t.shape()[0]);"));
-    assert!(compact.contains("ref2va_layout_with_audio_channels(geometry,&text_tags,&geometries,&reference_audio_channels,patch"));
+    assert!(compact.contains("composed_layout(geometry,&text_tags,&anchor_geometries,&geometries,&reference_audio_channels,patch"));
 }
 
 #[test]
@@ -1216,21 +1248,21 @@ fn with(conditioning: Vec<Conditioning>) -> GenerationRequest {
 ///
 /// The two partitions are byte-different but structurally identical — same config, same 638
 /// tensor names — so this mapping is the *only* thing standing between a `ref2va` request and a
-/// plausible render off the wrong 66 GB of weights.
+/// plausible render off the wrong 66 GB of weights. SW-6060: the decision is the shared
+/// `gen_core_h3::h3_task` resolver; keyframes and references compose rather than being refused.
 #[test]
 fn the_task_picks_the_partition_and_only_ref2va_moves() {
-    assert_eq!(
-        MiniMaxH3Task::resolve(false, false).unwrap(),
-        MiniMaxH3Task::T2va
-    );
-    assert_eq!(
-        MiniMaxH3Task::resolve(true, false).unwrap(),
-        MiniMaxH3Task::Fl2va
-    );
-    assert_eq!(
-        MiniMaxH3Task::resolve(false, true).unwrap(),
-        MiniMaxH3Task::Ref2va
-    );
+    let task = |c: Vec<Conditioning>| MiniMaxH3Task::resolve_request(&with(c)).unwrap().0;
+    let keyframe = || Conditioning::Keyframe {
+        image: image(64, 64),
+        frame_idx: 0,
+        strength: 1.0,
+    };
+    assert_eq!(task(vec![]), MiniMaxH3Task::T2va);
+    assert_eq!(task(vec![keyframe()]), MiniMaxH3Task::Fl2va);
+    assert_eq!(task(vec![image_ref()]), MiniMaxH3Task::Ref2va);
+    // Keyframes beside native references compose on the reference checkpoint.
+    assert_eq!(task(vec![keyframe(), image_ref()]), MiniMaxH3Task::Ref2va);
 
     assert_eq!(MiniMaxH3Task::T2va.partition(), "transformer");
     assert_eq!(MiniMaxH3Task::Fl2va.partition(), "transformer");
@@ -1243,14 +1275,16 @@ fn the_task_picks_the_partition_and_only_ref2va_moves() {
         "ref2va must NOT read the base checkpoint"
     );
 
-    // The vision tower is read by both grounded tasks and by neither text-only one.
+    // The vision tower may be read by both grounded tasks and by neither text-only one.
     assert!(!MiniMaxH3Task::T2va.needs_vision_tower());
     assert!(MiniMaxH3Task::Fl2va.needs_vision_tower());
     assert!(MiniMaxH3Task::Ref2va.needs_vision_tower());
 
-    // Both at once is refused rather than resolved to one of them.
-    let e = MiniMaxH3Task::resolve(true, true).unwrap_err().to_string();
-    assert!(e.contains("both keyframes and references"), "{e}");
+    // An explicit base checkpoint cannot carry native references: refused, never re-routed.
+    let mut base = with(vec![keyframe(), image_ref()]);
+    base.extensions.h3_mut().checkpoint = Some(mlx_gen::gen_core::H3Checkpoint::Base);
+    let e = MiniMaxH3Task::resolve_request(&base).unwrap_err();
+    assert!(matches!(e, Error::Unsupported(_)), "{e}");
 }
 
 /// **Every `ref2va` cap is enforced at the engine boundary**, by `validate`, before a weight is
@@ -1411,25 +1445,76 @@ fn a_reference_clips_own_soundtrack_rides_the_clip() {
     assert_eq!(refs.audio_count(), 1);
 }
 
-/// A request carrying keyframes **and** references is refused at the boundary — the two are
-/// different tasks on different checkpoints.
+/// SW-6060: a request carrying keyframes **and** native references composes on the reference
+/// checkpoint (upstream packs `minimax_keyframes` beside `minimax_refs`); only an explicit base
+/// checkpoint, which cannot present the references, is refused at the boundary.
 #[test]
-fn keyframes_and_references_together_are_refused() {
+fn keyframes_and_references_compose_on_the_reference_checkpoint() {
     let caps = descriptor().capabilities;
-    let e = validate_request(
-        &caps,
-        &with(vec![
-            Conditioning::Keyframe {
-                image: image(576, 320),
-                frame_idx: 0,
-                strength: 1.0,
-            },
-            image_ref(),
-        ]),
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(e.contains("both keyframes and references"), "{e}");
+    let mut both = with(vec![
+        Conditioning::Keyframe {
+            image: image(576, 320),
+            frame_idx: 0,
+            strength: 1.0,
+        },
+        image_ref(),
+    ]);
+    validate_request(&caps, &both).unwrap();
+    assert_eq!(
+        MiniMaxH3Task::resolve_request(&both).unwrap().0,
+        MiniMaxH3Task::Ref2va
+    );
+    both.extensions.h3_mut().checkpoint = Some(mlx_gen::gen_core::H3Checkpoint::Base);
+    let e = validate_request(&caps, &both).unwrap_err();
+    assert!(matches!(e, Error::Unsupported(_)), "{e}");
+    assert!(e.to_string().contains("checkpoint `reference`"), "{e}");
+}
+
+/// SW-6060: guide clips validate against the resolved clip before any weight is read — a
+/// continuation fits, a guide past the end and an interior trim are refused.
+#[test]
+fn guide_clips_are_validated_at_the_boundary() {
+    let caps = descriptor().capabilities;
+    assert!(caps.conditioning.contains(&ConditioningKind::GuideClip));
+    let guide = |n: usize, frame_idx: i32, trim: bool| Conditioning::GuideClip {
+        frames: vec![image(576, 320); n],
+        audio: Some(mlx_gen::media::AudioTrack {
+            samples: vec![0.0; 32_000 * 2],
+            sample_rate: AUDIO_SAMPLE_RATE,
+            channels: 2,
+            stems: Vec::new(),
+        }),
+        frame_idx,
+        trim_overlap: trim,
+    };
+    validate_request(&caps, &with(vec![guide(22, 0, true)])).unwrap();
+    assert_eq!(
+        MiniMaxH3Task::resolve_request(&with(vec![guide(22, 0, true)]))
+            .unwrap()
+            .0,
+        MiniMaxH3Task::Fl2va
+    );
+    let e = validate_request(&caps, &with(vec![guide(22, 110, false)])).unwrap_err();
+    assert!(e.to_string().contains("does not fit"), "{e}");
+    let e = validate_request(&caps, &with(vec![guide(1, 50, true)])).unwrap_err();
+    assert!(e.to_string().contains("inside the clip"), "{e}");
+    // An audio-only guide (a soundtrack continuation) validates on the composed base route; it
+    // has no frames, so it cannot trim an overlap.
+    validate_request(&caps, &with(vec![guide(0, 0, false)])).unwrap();
+    let (task, resolution) =
+        MiniMaxH3Task::resolve_request(&with(vec![guide(0, 0, false)])).unwrap();
+    assert_eq!(task, MiniMaxH3Task::Fl2va);
+    assert!(resolution.is_composed());
+    let e = validate_request(&caps, &with(vec![guide(0, 0, true)])).unwrap_err();
+    assert!(e.to_string().contains("carries no frames"), "{e}");
+    // Text-only on an explicit reference checkpoint validates (SW-6060 decision).
+    let mut text_on_ref = with(Vec::new());
+    text_on_ref.extensions.h3_mut().checkpoint = Some(mlx_gen::gen_core::H3Checkpoint::Reference);
+    validate_request(&caps, &text_on_ref).unwrap();
+    assert_eq!(
+        MiniMaxH3Task::resolve_request(&text_on_ref).unwrap().0,
+        MiniMaxH3Task::Ref2va
+    );
 }
 
 /// sc-19571 — **refuse, do not ignore.** MiniMax-H3 anchors at the checkpoint's trained-in
@@ -1678,4 +1763,659 @@ fn the_requested_step_count_is_evaluations() {
     let s = JointSchedule::new(DEFAULT_STEPS as usize + 1).unwrap();
     assert_eq!(s.num_evals(), DEFAULT_STEPS as usize);
     assert_eq!(DEFAULT_STEPS, 50);
+}
+
+/// SW-6056: the route advertises `RefModLatent`; a RefMod-only request validates and resolves to
+/// the ref2va task with no native reference (so the prompt is encoded as plain text); strength 0
+/// drops the block (t2va); RefMods beside keyframes compose (SW-6060); out-of-range strengths are
+/// refused before any weight is read.
+#[test]
+fn refmod_requests_resolve_to_ref2va_and_are_validated_up_front() {
+    use mlx_gen::gen_core::refmod::{RefModLatentTensor, RefModSourceDtype};
+    let caps = descriptor().capabilities;
+    assert!(caps.conditioning.contains(&ConditioningKind::RefModLatent));
+    let refmod = |strength: f32| Conditioning::RefModLatent {
+        latent: RefModLatentTensor::new(
+            [24, 2, 8, 8],
+            (0..24 * 2 * 64).map(|i| (i % 5) as f32).collect(),
+            RefModSourceDtype::F16,
+        )
+        .unwrap(),
+        strength,
+        options: Default::default(),
+    };
+    let with = |conditioning: Vec<Conditioning>| GenerationRequest {
+        conditioning,
+        ..request(1344, 768)
+    };
+
+    let only = with(vec![refmod(1.0)]);
+    validate_request(&caps, &only).unwrap();
+    let refs = request_references(&only)
+        .unwrap()
+        .expect("a RefMod is a reference");
+    assert!(
+        refs.is_empty(),
+        "no native reference reaches the conditioner"
+    );
+    assert_eq!(refs.refmods().len(), 1);
+    assert_eq!(
+        MiniMaxH3Task::resolve_request(&only).unwrap().0,
+        MiniMaxH3Task::Ref2va
+    );
+
+    let zero = with(vec![refmod(0.0)]);
+    validate_request(&caps, &zero).unwrap();
+    assert!(
+        request_references(&zero).unwrap().is_none(),
+        "strength 0 removes the block"
+    );
+
+    let mut keyframed = with(vec![refmod(1.0)]);
+    keyframed.conditioning.push(Conditioning::Keyframe {
+        image: mlx_gen::media::Image {
+            width: 64,
+            height: 64,
+            pixels: vec![0; 64 * 64 * 3],
+        },
+        frame_idx: 0,
+        strength: 1.0,
+    });
+    // SW-6060: RefMods beside keyframes compose on the base checkpoint the keyframes select.
+    validate_request(&caps, &keyframed).unwrap();
+    assert_eq!(
+        MiniMaxH3Task::resolve_request(&keyframed).unwrap().0,
+        MiniMaxH3Task::Fl2va
+    );
+
+    let e = validate_request(&caps, &with(vec![refmod(1.25)]))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("outside 0..=1"), "{e}");
+}
+
+/// SW-6059: RefMod composition through the **real provider render** — `Generator::generate`,
+/// request resolution, `generate_composed`, the step-curve wrapper, the packed DiT and the scheduler
+/// — on one warm provider instance, with the committed tiny DiT and the fixture conditioner and
+/// decoders (`veda_fixture`). Sequential requests reproduce exactly regardless of what ran
+/// between them, and each composition control (step curve, retention) changes the render.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn refmod_composition_renders_through_the_provider_and_inherits_no_prior_state() {
+    use mlx_gen::gen_core::refmod::{
+        RefModComposition, RefModCurveDirection, RefModCurveEnvelope, RefModCurveShape,
+        RefModEntryOptions, RefModLatentTensor, RefModSourceDtype,
+    };
+    use mlx_gen::gen_core::{Conditioning, GenerationOutput, Generator, LoadShape};
+    let root = crate::veda_fixture::source_root(&crate::veda_fixture::config());
+    let partition = root.path().join(crate::model::REFERENCE_DIT_PARTITION);
+    let mut generator =
+        generator_with(partition.to_str().unwrap(), LoadShape::EagerMaterialization);
+    generator.root = root.path().to_path_buf();
+    generator.fixture = Some(crate::veda_fixture::Fixture::default());
+    generator.dtype = Dtype::Float32;
+    let latent = |frames: usize, seed: f32| {
+        RefModLatentTensor::new(
+            [24, frames, 4, 4],
+            (0..24 * frames * 16)
+                .map(|i| ((i as f32) * 0.041 + seed).sin() * 1.3)
+                .collect(),
+            RefModSourceDtype::F16,
+        )
+        .unwrap()
+    };
+    let request = |seed: f32, composition: Option<RefModComposition>| {
+        let mut r = GenerationRequest {
+            prompt: "a portrait".into(),
+            width: 256,
+            height: 256,
+            frames: Some(124),
+            seed: Some(6059),
+            steps: Some(3),
+            conditioning: vec![
+                Conditioning::RefModLatent {
+                    latent: latent(2, seed),
+                    strength: 0.8,
+                    options: RefModEntryOptions {
+                        copies: 2,
+                        ..Default::default()
+                    },
+                },
+                Conditioning::RefModLatent {
+                    latent: latent(1, seed + 0.5),
+                    strength: 1.0,
+                    options: Default::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        r.extensions.h3_mut().refmods = composition;
+        r
+    };
+    let render = |r: &GenerationRequest| -> Vec<u8> {
+        let Ok(GenerationOutput::Video { frames, .. }) = generator.generate(r, &mut |_| {}) else {
+            panic!("a video render")
+        };
+        assert_eq!(frames.len(), 124);
+        frames[0].pixels.clone()
+    };
+    let curved = RefModComposition {
+        retention: 0.7,
+        step_curve: Some(RefModCurveEnvelope {
+            direction: RefModCurveDirection::Constant,
+            shape: RefModCurveShape::Linear,
+            value: 0.25,
+        }),
+        ..Default::default()
+    };
+    let a = request(0.0, Some(curved.clone()));
+    let first = render(&a);
+    // Other compositions in between: no curve, other RefMods, other retention.
+    let plain = render(&request(0.0, None));
+    let other = render(&request(2.0, Some(curved.clone())));
+    let retained = render(&request(
+        0.0,
+        Some(RefModComposition {
+            retention: 0.2,
+            ..curved.clone()
+        }),
+    ));
+    let again = render(&a);
+    assert_eq!(first, again, "a warm provider carries no composition state");
+    assert_ne!(first, plain, "the step curve changes the render");
+    assert_ne!(first, other, "the RefMods change the render");
+    assert_ne!(first, retained, "retention changes the render");
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED model::tests::refmod_composition_renders_through_the_provider_and_inherits_no_prior_state");
+}
+
+/// SW-6060 provider-render helpers: the fixture generator (committed tiny DiT, fixture conditioner,
+/// VAE/audio encoders and decoders — `veda_fixture`) and deterministic media.
+mod sw6060 {
+    use super::*;
+    use mlx_gen::gen_core::refmod::{RefModLatentTensor, RefModSourceDtype};
+    use mlx_gen::gen_core::{Conditioning, GenerationOutput, LoadShape};
+
+    pub(super) fn fixture_generator() -> (tempfile::TempDir, MiniMaxH3) {
+        let root = crate::veda_fixture::source_root(&crate::veda_fixture::config());
+        let partition = root.path().join(crate::model::BASE_DIT_PARTITION);
+        let mut generator =
+            generator_with(partition.to_str().unwrap(), LoadShape::EagerMaterialization);
+        generator.root = root.path().to_path_buf();
+        generator.fixture = Some(crate::veda_fixture::Fixture::default());
+        generator.dtype = Dtype::Float32;
+        (root, generator)
+    }
+
+    pub(super) fn picture(w: u32, h: u32, seed: u8) -> mlx_gen::media::Image {
+        mlx_gen::media::Image {
+            width: w,
+            height: h,
+            pixels: (0..w * h * 3)
+                .map(|i| ((i as u64 * 7 + u64::from(seed) * 31) % 251) as u8)
+                .collect(),
+        }
+    }
+
+    pub(super) fn soundtrack(seconds: f64, seed: f32) -> mlx_gen::media::AudioTrack {
+        let n = (seconds * 32_000.0) as usize;
+        mlx_gen::media::AudioTrack {
+            samples: (0..n * 2)
+                .map(|i| ((i as f32) * 0.0007 + seed).sin() * 0.4)
+                .collect(),
+            sample_rate: AUDIO_SAMPLE_RATE,
+            channels: 2,
+            stems: Vec::new(),
+        }
+    }
+
+    pub(super) fn refmod(frames: usize, seed: f32) -> Conditioning {
+        Conditioning::RefModLatent {
+            latent: RefModLatentTensor::new(
+                [24, frames, 4, 4],
+                (0..24 * frames * 16)
+                    .map(|i| ((i as f32) * 0.041 + seed).sin() * 1.3)
+                    .collect(),
+                RefModSourceDtype::F16,
+            )
+            .unwrap(),
+            strength: 1.0,
+            options: Default::default(),
+        }
+    }
+
+    pub(super) fn request(conditioning: Vec<Conditioning>) -> GenerationRequest {
+        GenerationRequest {
+            prompt: "a portrait".into(),
+            width: 256,
+            height: 256,
+            frames: Some(124),
+            seed: Some(6060),
+            steps: Some(3),
+            conditioning,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn render(
+        generator: &MiniMaxH3,
+        r: &GenerationRequest,
+    ) -> (Vec<mlx_gen::media::Image>, mlx_gen::media::AudioTrack) {
+        match generator.generate(r, &mut |_| {}) {
+            Ok(GenerationOutput::Video {
+                frames,
+                audio: Some(audio),
+                ..
+            }) => (frames, audio),
+            Ok(_) => panic!("a video render with audio"),
+            Err(e) => panic!("render failed: {e}"),
+        }
+    }
+
+    /// A tiny LoRA on the fixture DiT's `transformer_blocks.0.ff.net.2` (`[64, 32]`), rank 2.
+    pub(super) fn tiny_lora(dir: &std::path::Path) -> PathBuf {
+        let a: Vec<f32> = (0..2 * 32)
+            .map(|i| ((i as f32) * 0.37).sin() * 0.5)
+            .collect();
+        let b: Vec<f32> = (0..64 * 2)
+            .map(|i| ((i as f32) * 0.23).cos() * 0.5)
+            .collect();
+        let path = dir.join("tiny_lora.safetensors");
+        let down = mlx_rs::Array::from_slice(&a, &[2, 32]);
+        let up = mlx_rs::Array::from_slice(&b, &[64, 2]);
+        let entries: Vec<(&str, &mlx_rs::Array)> = vec![
+            ("transformer_blocks.0.ff.net.2.lora_A.weight", &down),
+            ("transformer_blocks.0.ff.net.2.lora_B.weight", &up),
+        ];
+        let meta = std::collections::HashMap::from([
+            ("format".to_string(), "pt".to_string()),
+            ("alpha".to_string(), "2".to_string()),
+        ]);
+        mlx_rs::Array::save_safetensors(entries, Some(&meta), &path).unwrap();
+        path
+    }
+}
+
+/// SW-6060: RefMods compose with first/last keyframes through the **real provider render** —
+/// `Generator::generate`, the shared task resolver (the base checkpoint, grounded keyframe
+/// presentation), `generate_composed`, the composed packed layout (keyframe anchors on the target
+/// canvas then RefMod rows), the packed DiT and the scheduler. Both the keyframes and the RefMods
+/// reach the render; an explicit reference checkpoint is honoured.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn refmods_compose_with_first_last_keyframes_through_the_provider() {
+    use sw6060::*;
+    let (_root, generator) = fixture_generator();
+    let keyframes = |seed: u8| {
+        vec![
+            Conditioning::Keyframe {
+                image: picture(256, 256, seed),
+                frame_idx: 0,
+                strength: 1.0,
+            },
+            Conditioning::Keyframe {
+                image: picture(256, 256, seed.wrapping_add(9)),
+                frame_idx: -1,
+                strength: 1.0,
+            },
+        ]
+    };
+    let with_refmod = |kf: u8, rm: f32| {
+        let mut c = keyframes(kf);
+        c.push(refmod(2, rm));
+        request(c)
+    };
+    let a = with_refmod(1, 0.0);
+    let (task, resolution) = MiniMaxH3Task::resolve_request(&a).unwrap();
+    assert_eq!(task, MiniMaxH3Task::Fl2va);
+    assert_eq!(resolution.checkpoint, mlx_gen::gen_core::H3Checkpoint::Base);
+    assert!(resolution.is_composed());
+    let (first, audio) = render(&generator, &a);
+    assert_eq!(first.len(), 124);
+    assert_eq!(audio.channels, 2);
+    assert_eq!(render(&generator, &a).0[0].pixels, first[0].pixels);
+    let other_refmod = render(&generator, &with_refmod(1, 3.0)).0;
+    assert_ne!(
+        other_refmod[0].pixels, first[0].pixels,
+        "the RefMod reaches the render"
+    );
+    let other_keyframes = render(&generator, &with_refmod(77, 0.0)).0;
+    assert_ne!(
+        other_keyframes[0].pixels, first[0].pixels,
+        "the keyframes reach the render"
+    );
+    // The same composition on an explicit reference checkpoint resolves to it and renders.
+    let mut on_reference = with_refmod(1, 0.0);
+    on_reference.extensions.h3_mut().checkpoint = Some(mlx_gen::gen_core::H3Checkpoint::Reference);
+    assert_eq!(
+        MiniMaxH3Task::resolve_request(&on_reference).unwrap().0,
+        MiniMaxH3Task::Ref2va
+    );
+    assert_eq!(render(&generator, &on_reference).0.len(), 124);
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED model::tests::refmods_compose_with_first_last_keyframes_through_the_provider");
+}
+
+/// SW-6062: an audio reference whose only visual partner is a RefMod — refused before, accepted by
+/// upstream — renders through the **real provider render**: the shared resolver picks the reference
+/// checkpoint and the References presentation, the prompt is presented as the `<Audio 1>` label and
+/// the prompt through the text-only pass (no vision tower), and the audio reference's rows then the
+/// RefMod's rows are packed. Both reach the render; the audio reference alone is still refused.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn an_audio_reference_partnered_only_by_a_refmod_renders_through_the_provider() {
+    use sw6060::*;
+    let (_root, generator) = fixture_generator();
+    let audio = |seed: f32| Conditioning::ReferenceAudio {
+        audio: soundtrack(2.0, seed),
+        strength: None,
+    };
+    let with = |audio_seed: f32, refmod_seed: f32| {
+        request(vec![audio(audio_seed), refmod(2, refmod_seed)])
+    };
+    let a = with(0.0, 0.0);
+    let (task, resolution) = MiniMaxH3Task::resolve_request(&a).unwrap();
+    assert_eq!(task, MiniMaxH3Task::Ref2va);
+    assert_eq!(
+        resolution.presentation,
+        gen_core_h3::h3_task::H3Presentation::References
+    );
+    let (first, first_audio) = render(&generator, &a);
+    assert_eq!(first.len(), 124);
+    let (again, again_audio) = render(&generator, &a);
+    assert_eq!(again[0].pixels, first[0].pixels, "deterministic");
+    assert_eq!(again_audio.samples, first_audio.samples);
+    let other_refmod = render(&generator, &with(0.0, 3.0)).0;
+    assert_ne!(
+        other_refmod[0].pixels, first[0].pixels,
+        "the RefMod reaches the render"
+    );
+    let (other_video, other_audio) = render(&generator, &with(1.7, 0.0));
+    assert!(
+        other_video[0].pixels != first[0].pixels || other_audio.samples != first_audio.samples,
+        "the audio reference reaches the render"
+    );
+    let alone = generator
+        .generate(&request(vec![audio(0.0)]), &mut |_| {})
+        .expect_err("audio alone is still refused")
+        .to_string();
+    assert!(alone.contains("audio"), "{alone}");
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED model::tests::an_audio_reference_partnered_only_by_a_refmod_renders_through_the_provider");
+}
+
+/// SW-6060: clip continuation through the **real provider render** — a first clip with a RefMod
+/// on the base checkpoint, then a continuation whose guide clip is the first clip's last 22
+/// frames and their soundtrack at frame 0, with the same RefMod, trimmed of the overlap. The
+/// guide's motion and audio context both reach the render, the RefMod is carried with the same
+/// checkpoint across both clips, and the trim drops exactly the 22 guided frames and their audio.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn clip_continuation_with_refmods_trims_the_overlap_through_the_provider() {
+    use sw6060::*;
+    let (_root, generator) = fixture_generator();
+    let base = |mut r: GenerationRequest| {
+        r.extensions.h3_mut().checkpoint = Some(mlx_gen::gen_core::H3Checkpoint::Base);
+        r
+    };
+    // Clip 1: RefMod only, on the base checkpoint.
+    let clip1 = base(request(vec![refmod(2, 0.0)]));
+    assert_eq!(
+        MiniMaxH3Task::resolve_request(&clip1).unwrap().0,
+        MiniMaxH3Task::T2va
+    );
+    let (frames1, audio1) = render(&generator, &clip1);
+    assert_eq!(frames1.len(), 124);
+    // Its last 22 frames and their audio are the saved continuation context.
+    let tail = frames1[124 - 22..].to_vec();
+    let start = (102.0 * 32_000.0 / 24.0) as usize;
+    let tail_audio = mlx_gen::media::AudioTrack {
+        samples: audio1.samples[start * 2..].to_vec(),
+        ..audio1.clone()
+    };
+    let continuation = |rm: Option<f32>, audio: bool, trim: bool| {
+        let mut c = vec![Conditioning::GuideClip {
+            frames: tail.clone(),
+            audio: audio.then(|| tail_audio.clone()),
+            frame_idx: 0,
+            trim_overlap: trim,
+        }];
+        if let Some(seed) = rm {
+            c.push(refmod(2, seed));
+        }
+        base(request(c))
+    };
+    let clip2 = continuation(Some(0.0), true, true);
+    assert_eq!(
+        MiniMaxH3Task::resolve_request(&clip2).unwrap().1.checkpoint,
+        mlx_gen::gen_core::H3Checkpoint::Base,
+        "the continuation keeps clip 1's checkpoint"
+    );
+    let (trimmed, trimmed_audio) = render(&generator, &clip2);
+    let (untrimmed, untrimmed_audio) = render(&generator, &continuation(Some(0.0), true, false));
+    assert_eq!(untrimmed.len(), 124);
+    assert_eq!(trimmed.len(), 124 - 22, "the 22 guided frames are trimmed");
+    let dropped = (22.0 * 32_000.0 / 24.0) as usize;
+    assert_eq!(
+        trimmed_audio.samples.len(),
+        untrimmed_audio.samples.len() - dropped * 2,
+        "the guided frames' audio is trimmed with them"
+    );
+    assert_eq!(
+        &trimmed_audio.samples[..64],
+        &untrimmed_audio.samples[dropped * 2..dropped * 2 + 64]
+    );
+    // The RefMod, the guide's motion and its audio context each reach the render.
+    let no_refmod = render(&generator, &continuation(None, true, false)).0;
+    assert_ne!(no_refmod[0].pixels, untrimmed[0].pixels);
+    let no_audio = render(&generator, &continuation(Some(0.0), false, false)).0;
+    assert_ne!(no_audio[0].pixels, untrimmed[0].pixels);
+    assert_ne!(untrimmed[0].pixels, frames1[0].pixels);
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED model::tests::clip_continuation_with_refmods_trims_the_overlap_through_the_provider");
+}
+
+/// SW-6060: Ref2VA with native image, video-with-soundtrack and audio references plus RefMods and
+/// an H3 LoRA through the **real provider render** — the reference checkpoint, the Ref2VA
+/// presentation, native rows then RefMod rows, the adapter folded onto the task DiT. The LoRA and
+/// the RefMods each change the render; a first-frame keyframe composes beside the references.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn ref2va_native_references_with_refmods_and_a_lora_through_the_provider() {
+    use sw6060::*;
+    let (root, generator) = fixture_generator();
+    let natives = || {
+        vec![
+            Conditioning::Reference {
+                image: picture(128, 96, 3),
+                strength: None,
+            },
+            Conditioning::ReferenceVideo {
+                frames: (0..24).map(|i| picture(96, 64, i)).collect(),
+                fps: 24.0,
+                audio: Some(soundtrack(1.0, 0.3)),
+            },
+            Conditioning::ReferenceAudio {
+                audio: soundtrack(0.5, 1.1),
+                strength: None,
+            },
+        ]
+    };
+    let with = |rm: Option<f32>| {
+        let mut c = natives();
+        if let Some(seed) = rm {
+            c.push(refmod(1, seed));
+        }
+        request(c)
+    };
+    let a = with(Some(0.0));
+    let (task, resolution) = MiniMaxH3Task::resolve_request(&a).unwrap();
+    assert_eq!(task, MiniMaxH3Task::Ref2va);
+    assert_eq!(
+        resolution.presentation,
+        gen_core_h3::h3_task::H3Presentation::References
+    );
+    let plain = render(&generator, &a).0;
+    assert_eq!(plain.len(), 124);
+    assert_ne!(
+        render(&generator, &with(None)).0[0].pixels,
+        plain[0].pixels,
+        "the RefMod reaches the render beside native references"
+    );
+    let mut lora = generator;
+    lora.adapters = vec![AdapterSpec::new(
+        tiny_lora(root.path()),
+        1.0,
+        AdapterKind::Lora,
+    )];
+    let adapted = render(&lora, &a).0;
+    assert_eq!(adapted.len(), 124);
+    assert_ne!(
+        adapted[0].pixels, plain[0].pixels,
+        "the LoRA folds onto the ref2va DiT"
+    );
+    // A first-frame keyframe composes beside the native references (latent-only anchor).
+    let mut keyed = with(Some(0.0));
+    keyed.conditioning.insert(
+        0,
+        Conditioning::Keyframe {
+            image: picture(256, 256, 5),
+            frame_idx: 0,
+            strength: 1.0,
+        },
+    );
+    let keyed_frames = render(&lora, &keyed).0;
+    assert_ne!(keyed_frames[0].pixels, adapted[0].pixels);
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED model::tests::ref2va_native_references_with_refmods_and_a_lora_through_the_provider");
+}
+
+/// SW-6060 (disabled comparison on the reference checkpoint): a request carrying only
+/// zero-strength RefMods on an explicit reference checkpoint renders **identically** to the same
+/// request with no RefMods — zero strength removes the contribution — through the real provider
+/// render (the plain text-to-video body on `transformer_ref`).
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn zero_strength_refmods_on_the_reference_checkpoint_render_as_none_through_the_provider() {
+    use sw6060::*;
+    let (_root, generator) = fixture_generator();
+    let on_reference = |conditioning: Vec<Conditioning>| {
+        let mut r = request(conditioning);
+        r.extensions.h3_mut().checkpoint = Some(mlx_gen::gen_core::H3Checkpoint::Reference);
+        r
+    };
+    let mut zero = refmod(2, 0.0);
+    if let Conditioning::RefModLatent { strength, .. } = &mut zero {
+        *strength = 0.0;
+    }
+    let disabled = on_reference(vec![zero]);
+    let none = on_reference(Vec::new());
+    for r in [&disabled, &none] {
+        let (task, resolution) = MiniMaxH3Task::resolve_request(r).unwrap();
+        assert_eq!(task, MiniMaxH3Task::Ref2va);
+        assert!(!resolution.is_composed());
+    }
+    let (a, a_audio) = render(&generator, &disabled);
+    let (b, b_audio) = render(&generator, &none);
+    assert_eq!(a.len(), 124);
+    assert_eq!(a, b, "zero strength renders exactly as no RefMod");
+    assert_eq!(a_audio, b_audio);
+    let enabled = render(&generator, &on_reference(vec![refmod(2, 0.0)])).0;
+    assert_ne!(
+        enabled[0].pixels, a[0].pixels,
+        "a non-zero RefMod does change it"
+    );
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED model::tests::zero_strength_refmods_on_the_reference_checkpoint_render_as_none_through_the_provider");
+}
+
+/// SW-6060: RefMods beside first/last keyframes on the **base** checkpoint with an H3 LoRA,
+/// through the real provider render — the adapter folds onto the base DiT on the composed path.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn refmods_and_keyframes_on_base_with_a_lora_through_the_provider() {
+    use sw6060::*;
+    let (root, generator) = fixture_generator();
+    let r = request(vec![
+        Conditioning::Keyframe {
+            image: picture(256, 256, 2),
+            frame_idx: 0,
+            strength: 1.0,
+        },
+        Conditioning::Keyframe {
+            image: picture(256, 256, 11),
+            frame_idx: -1,
+            strength: 1.0,
+        },
+        refmod(2, 0.0),
+    ]);
+    let (task, resolution) = MiniMaxH3Task::resolve_request(&r).unwrap();
+    assert_eq!(task, MiniMaxH3Task::Fl2va);
+    assert_eq!(resolution.checkpoint, mlx_gen::gen_core::H3Checkpoint::Base);
+    let plain = render(&generator, &r).0;
+    let mut lora = generator;
+    lora.adapters = vec![AdapterSpec::new(
+        tiny_lora(root.path()),
+        1.0,
+        AdapterKind::Lora,
+    )];
+    let adapted = render(&lora, &r).0;
+    assert_eq!(adapted.len(), 124);
+    assert_ne!(
+        adapted[0].pixels, plain[0].pixels,
+        "the LoRA folds onto the base DiT"
+    );
+    assert_eq!(render(&lora, &r).0, adapted);
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED model::tests::refmods_and_keyframes_on_base_with_a_lora_through_the_provider");
+}
+
+/// SW-6060: a **Turbo-shaped** request — a distillation adapter, a reduced step count and the
+/// turbo video shift — with RefMods and a first-frame keyframe, through the real provider render.
+/// Each Turbo knob reaches the render beside the RefMods.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn turbo_shaped_refmod_request_through_the_provider() {
+    use sw6060::*;
+    let (root, mut generator) = fixture_generator();
+    generator.adapters = vec![AdapterSpec::new(
+        tiny_lora(root.path()),
+        1.0,
+        AdapterKind::Lora,
+    )];
+    let turbo = |steps: u32, shift: Option<f32>| {
+        let mut r = request(vec![
+            Conditioning::Keyframe {
+                image: picture(256, 256, 4),
+                frame_idx: 0,
+                strength: 1.0,
+            },
+            refmod(2, 0.5),
+            refmod(1, 1.5),
+        ]);
+        r.steps = Some(steps);
+        r.scheduler_shift = shift;
+        r
+    };
+    let fast = render(&generator, &turbo(4, Some(6.0))).0;
+    assert_eq!(fast.len(), 124);
+    assert_ne!(
+        render(&generator, &turbo(4, None)).0[0].pixels,
+        fast[0].pixels,
+        "the turbo shift reaches the schedule"
+    );
+    assert_ne!(
+        render(&generator, &turbo(2, Some(6.0))).0[0].pixels,
+        fast[0].pixels,
+        "the step count reaches the schedule"
+    );
+    let mut bare = generator;
+    bare.adapters.clear();
+    assert_ne!(
+        render(&bare, &turbo(4, Some(6.0))).0[0].pixels,
+        fast[0].pixels,
+        "the adapter reaches the DiT"
+    );
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED model::tests::turbo_shaped_refmod_request_through_the_provider");
 }

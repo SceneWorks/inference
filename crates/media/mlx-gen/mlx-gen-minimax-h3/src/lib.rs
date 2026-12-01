@@ -206,9 +206,11 @@ pub mod model;
 pub mod pipeline;
 pub mod quant;
 pub mod reference;
+pub mod refmod;
 pub mod residency;
 pub mod rope;
 pub mod spatial_tiling;
+pub mod step_curve;
 pub mod tensor;
 pub mod text_encoder;
 pub mod training;
@@ -325,7 +327,15 @@ pub const SIZE_MULTIPLE: u32 = VAE_RATIO as u32 * 2;
 pub fn register_providers(
     registry: mlx_gen::gen_core::ProviderRegistryBuilder,
 ) -> mlx_gen::gen_core::ProviderRegistryBuilder {
-    registry.register_route(model::route())
+    registry
+        .register_route(model::route())
+        // SW-6056: the VAE-only RefMod extractor, beside the generator it feeds.
+        .register_refmod_extractor(REFMOD_EXTRACTOR_REGISTRATION)
+}
+
+mlx_gen::gen_core::register_refmod_extractor! {
+    pub const REFMOD_EXTRACTOR_REGISTRATION =
+        refmod::refmod_extractor_descriptor => refmod::load_refmod_extractor
 }
 
 /// Build the complete explicit MLX MiniMax-H3 provider catalog.
@@ -341,6 +351,15 @@ mod explicit_registry_tests {
         let registry = super::provider_registry().expect("registry");
         let ids: Vec<&str> = registry.generators().map(|g| (g.descriptor)().id).collect();
         assert_eq!(ids, vec![super::MODEL_ID]);
+        let extractors: Vec<&str> = registry
+            .refmod_extractors()
+            .map(|r| (r.descriptor)().id)
+            .collect();
+        assert_eq!(extractors, vec![super::refmod::REFMOD_EXTRACTOR_ID]);
+        assert_eq!(
+            registry.descriptor_conformance_errors(),
+            Vec::<String>::new()
+        );
         assert_eq!(registry.route_conformance_errors(), Vec::<String>::new());
     }
 }

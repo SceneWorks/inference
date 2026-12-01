@@ -305723,5 +305723,1781 @@
       "source_identity": "crates/media/candle-gen/candle-gen-moss-image/src/tests.rs::tests::training_dmd_overlay_matches_generation_without_changing_parent",
       "requirements": []
     }
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_conditioning::the_model_sees_refmod_rows_after_native_references_and_never_denoises_them",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed converted H3 video VAE encode golden (tests/fixtures/video_vae_encode.safetensors) and deterministic synthetic RefMod latents, CPU helpers; crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::the_model_sees_refmod_rows_after_native_references_and_never_denoises_them",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::the_model_sees_refmod_rows_after_native_references_and_never_denoises_them",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::the_model_sees_refmod_rows_after_native_references_and_never_denoises_them/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::the_model_sees_refmod_rows_after_native_references_and_never_denoises_them",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_conditioning::refmod_extraction_encodes_the_reference_posterior_mean",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed converted H3 video VAE encode golden (tests/fixtures/video_vae_encode.safetensors) and deterministic synthetic RefMod latents, CPU helpers; crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extraction_encodes_the_reference_posterior_mean",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extraction_encodes_the_reference_posterior_mean",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extraction_encodes_the_reference_posterior_mean/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extraction_encodes_the_reference_posterior_mean",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_conditioning::refmod_extraction_reports_progress_and_honors_cancellation",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed converted H3 video VAE encode golden (tests/fixtures/video_vae_encode.safetensors) and deterministic synthetic RefMod latents, CPU helpers; crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extraction_reports_progress_and_honors_cancellation",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extraction_reports_progress_and_honors_cancellation",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extraction_reports_progress_and_honors_cancellation/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extraction_reports_progress_and_honors_cancellation",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_conditioning::the_model_sees_refmod_rows_after_native_references_and_never_denoises_them",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "committed video_vae_encode.safetensors golden + synthetic in-code RefMod latents",
+    "configuration_source": "body-local construction",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_conditioning.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::the_model_sees_refmod_rows_after_native_references_and_never_denoises_them"
+    }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_conditioning::refmod_extraction_encodes_the_reference_posterior_mean",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "committed video_vae_encode.safetensors golden + synthetic in-code RefMod latents",
+    "configuration_source": "body-local construction",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_conditioning.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extraction_encodes_the_reference_posterior_mean"
+    }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_conditioning::refmod_extraction_reports_progress_and_honors_cancellation",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "committed video_vae_encode.safetensors golden + synthetic in-code RefMod latents",
+    "configuration_source": "body-local construction",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_conditioning.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extraction_reports_progress_and_honors_cancellation"
+    }
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_conditioning::refmod_extraction_runs_every_mode_over_mixed_media_exactly_as_planned",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed converted H3 video VAE encode golden (tests/fixtures/video_vae_encode.safetensors) and deterministic synthetic RefMod latents, CPU helpers; crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extraction_runs_every_mode_over_mixed_media_exactly_as_planned",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extraction_runs_every_mode_over_mixed_media_exactly_as_planned",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extraction_runs_every_mode_over_mixed_media_exactly_as_planned/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extraction_runs_every_mode_over_mixed_media_exactly_as_planned",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_conditioning::refmod_extraction_runs_every_mode_over_mixed_media_exactly_as_planned",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "committed video_vae_encode.safetensors golden + synthetic in-code RefMod latents",
+    "configuration_source": "body-local construction",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_conditioning.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extraction_runs_every_mode_over_mixed_media_exactly_as_planned"
+    }
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_conditioning::step_curve_remixes_every_condition_row_per_denoise_step",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed converted H3 video VAE encode golden (tests/fixtures/video_vae_encode.safetensors) and deterministic synthetic RefMod latents, CPU helpers; crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::step_curve_remixes_every_condition_row_per_denoise_step",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::step_curve_remixes_every_condition_row_per_denoise_step",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::step_curve_remixes_every_condition_row_per_denoise_step/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::step_curve_remixes_every_condition_row_per_denoise_step",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_conditioning::step_curve_remixes_every_condition_row_per_denoise_step",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "committed video_vae_encode.safetensors golden + synthetic in-code RefMod latents",
+    "configuration_source": "body-local construction",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_conditioning.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::step_curve_remixes_every_condition_row_per_denoise_step"
+    }
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_conditioning::step_curve_remixes_fl2va_keyframe_rows_through_the_render_wiring",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed converted H3 video VAE encode golden (tests/fixtures/video_vae_encode.safetensors) and deterministic synthetic RefMod latents, CPU helpers; crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::step_curve_remixes_fl2va_keyframe_rows_through_the_render_wiring",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::step_curve_remixes_fl2va_keyframe_rows_through_the_render_wiring",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::step_curve_remixes_fl2va_keyframe_rows_through_the_render_wiring/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::step_curve_remixes_fl2va_keyframe_rows_through_the_render_wiring",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_conditioning::step_curve_remixes_fl2va_keyframe_rows_through_the_render_wiring",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "committed video_vae_encode.safetensors golden + synthetic in-code RefMod latents",
+    "configuration_source": "body-local construction",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_conditioning.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::step_curve_remixes_fl2va_keyframe_rows_through_the_render_wiring"
+    }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "mlx_gen_minimax_h3",
+    "target_kind": "lib",
+    "fqn": "model::tests::refmod_composition_renders_through_the_provider_and_inherits_no_prior_state",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "committed tests/fixtures/dit_block.safetensors tiny DiT (veda_fixture) + fixture conditioner/decoders + synthetic in-code RefMod latents",
+    "configuration_source": "body-local construction",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/model/tests.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/model/tests.rs::model::tests::refmod_composition_renders_through_the_provider_and_inherits_no_prior_state"
+    }
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "candle_gen_minimax_h3",
+    "target_kind": "lib",
+    "fqn": "model::tests::refmod_composition_renders_through_the_provider_and_inherits_no_prior_state",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "committed tests/fixtures/dit_block.safetensors tiny DiT + fixture conditioner/decoders + synthetic in-code RefMod latents; crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::refmod_composition_renders_through_the_provider_and_inherits_no_prior_state",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::refmod_composition_renders_through_the_provider_and_inherits_no_prior_state",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::refmod_composition_renders_through_the_provider_and_inherits_no_prior_state/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::refmod_composition_renders_through_the_provider_and_inherits_no_prior_state",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "mlx_gen_minimax_h3",
+    "target_kind": "lib",
+    "fqn": "model::tests::refmods_compose_with_first_last_keyframes_through_the_provider",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "committed tests/fixtures/dit_block.safetensors tiny DiT (veda_fixture) + fixture conditioner/VAE/audio encoders/decoders + synthetic in-code keyframe images + RefMod latents",
+    "configuration_source": "body-local construction",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/model/tests.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/model/tests.rs::model::tests::refmods_compose_with_first_last_keyframes_through_the_provider"
+    }
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "candle_gen_minimax_h3",
+    "target_kind": "lib",
+    "fqn": "model::tests::refmods_compose_with_first_last_keyframes_through_the_provider",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "committed tests/fixtures/dit_block.safetensors tiny DiT + fixture conditioner/VAE/audio encoders/decoders + synthetic in-code keyframe images + RefMod latents; crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::refmods_compose_with_first_last_keyframes_through_the_provider",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::refmods_compose_with_first_last_keyframes_through_the_provider",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::refmods_compose_with_first_last_keyframes_through_the_provider/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::refmods_compose_with_first_last_keyframes_through_the_provider",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "mlx_gen_minimax_h3",
+    "target_kind": "lib",
+    "fqn": "model::tests::clip_continuation_with_refmods_trims_the_overlap_through_the_provider",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "committed tests/fixtures/dit_block.safetensors tiny DiT (veda_fixture) + fixture conditioner/VAE/audio encoders/decoders + synthetic in-code RefMod latents + guide clip chained from the fixture render's own tail frames/audio",
+    "configuration_source": "body-local construction",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/model/tests.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/model/tests.rs::model::tests::clip_continuation_with_refmods_trims_the_overlap_through_the_provider"
+    }
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "candle_gen_minimax_h3",
+    "target_kind": "lib",
+    "fqn": "model::tests::clip_continuation_with_refmods_trims_the_overlap_through_the_provider",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "committed tests/fixtures/dit_block.safetensors tiny DiT + fixture conditioner/VAE/audio encoders/decoders + synthetic in-code RefMod latents + guide clip chained from the fixture render's own tail frames/audio; crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::clip_continuation_with_refmods_trims_the_overlap_through_the_provider",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::clip_continuation_with_refmods_trims_the_overlap_through_the_provider",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::clip_continuation_with_refmods_trims_the_overlap_through_the_provider/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::clip_continuation_with_refmods_trims_the_overlap_through_the_provider",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "mlx_gen_minimax_h3",
+    "target_kind": "lib",
+    "fqn": "model::tests::ref2va_native_references_with_refmods_and_a_lora_through_the_provider",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "committed tests/fixtures/dit_block.safetensors tiny DiT (veda_fixture) + fixture conditioner/VAE/audio encoders/decoders + synthetic in-code native image/video/audio references + RefMod latents + in-test tiny LoRA",
+    "configuration_source": "body-local construction",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/model/tests.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/model/tests.rs::model::tests::ref2va_native_references_with_refmods_and_a_lora_through_the_provider"
+    }
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "candle_gen_minimax_h3",
+    "target_kind": "lib",
+    "fqn": "model::tests::ref2va_native_references_with_refmods_and_a_lora_through_the_provider",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "committed tests/fixtures/dit_block.safetensors tiny DiT + fixture conditioner/VAE/audio encoders/decoders + synthetic in-code native image/video/audio references + RefMod latents + in-test tiny LoRA; crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::ref2va_native_references_with_refmods_and_a_lora_through_the_provider",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::ref2va_native_references_with_refmods_and_a_lora_through_the_provider",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::ref2va_native_references_with_refmods_and_a_lora_through_the_provider/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::ref2va_native_references_with_refmods_and_a_lora_through_the_provider",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "mlx_gen_minimax_h3",
+    "target_kind": "lib",
+    "fqn": "model::tests::zero_strength_refmods_on_the_reference_checkpoint_render_as_none_through_the_provider",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "committed tests/fixtures/dit_block.safetensors tiny DiT (veda_fixture) + fixture conditioner/VAE/audio encoders/decoders + synthetic in-code RefMod latents (zero and full strength)",
+    "configuration_source": "body-local construction",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/model/tests.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/model/tests.rs::model::tests::zero_strength_refmods_on_the_reference_checkpoint_render_as_none_through_the_provider"
+    }
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "candle_gen_minimax_h3",
+    "target_kind": "lib",
+    "fqn": "model::tests::zero_strength_refmods_on_the_reference_checkpoint_render_as_none_through_the_provider",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "committed tests/fixtures/dit_block.safetensors tiny DiT + fixture conditioner/VAE/audio encoders/decoders + synthetic in-code RefMod latents (zero and full strength); crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::zero_strength_refmods_on_the_reference_checkpoint_render_as_none_through_the_provider",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::zero_strength_refmods_on_the_reference_checkpoint_render_as_none_through_the_provider",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::zero_strength_refmods_on_the_reference_checkpoint_render_as_none_through_the_provider/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::zero_strength_refmods_on_the_reference_checkpoint_render_as_none_through_the_provider",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "mlx_gen_minimax_h3",
+    "target_kind": "lib",
+    "fqn": "model::tests::refmods_and_keyframes_on_base_with_a_lora_through_the_provider",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "committed tests/fixtures/dit_block.safetensors tiny DiT (veda_fixture) + fixture conditioner/VAE/audio encoders/decoders + synthetic in-code keyframe images + RefMod latents + in-test tiny LoRA",
+    "configuration_source": "body-local construction",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/model/tests.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/model/tests.rs::model::tests::refmods_and_keyframes_on_base_with_a_lora_through_the_provider"
+    }
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "candle_gen_minimax_h3",
+    "target_kind": "lib",
+    "fqn": "model::tests::refmods_and_keyframes_on_base_with_a_lora_through_the_provider",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "committed tests/fixtures/dit_block.safetensors tiny DiT + fixture conditioner/VAE/audio encoders/decoders + synthetic in-code keyframe images + RefMod latents + in-test tiny LoRA; crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::refmods_and_keyframes_on_base_with_a_lora_through_the_provider",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::refmods_and_keyframes_on_base_with_a_lora_through_the_provider",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::refmods_and_keyframes_on_base_with_a_lora_through_the_provider/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::refmods_and_keyframes_on_base_with_a_lora_through_the_provider",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "mlx_gen_minimax_h3",
+    "target_kind": "lib",
+    "fqn": "model::tests::turbo_shaped_refmod_request_through_the_provider",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "committed tests/fixtures/dit_block.safetensors tiny DiT (veda_fixture) + fixture conditioner/VAE/audio encoders/decoders + synthetic in-code keyframe image + RefMod latents + in-test tiny LoRA at turbo steps/shift",
+    "configuration_source": "body-local construction",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/model/tests.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/model/tests.rs::model::tests::turbo_shaped_refmod_request_through_the_provider"
+    }
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "candle_gen_minimax_h3",
+    "target_kind": "lib",
+    "fqn": "model::tests::turbo_shaped_refmod_request_through_the_provider",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "committed tests/fixtures/dit_block.safetensors tiny DiT + fixture conditioner/VAE/audio encoders/decoders + synthetic in-code keyframe image + RefMod latents + in-test tiny LoRA at turbo steps/shift; crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::turbo_shaped_refmod_request_through_the_provider",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::turbo_shaped_refmod_request_through_the_provider",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::turbo_shaped_refmod_request_through_the_provider/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::turbo_shaped_refmod_request_through_the_provider",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_conditioning::one_refmod_extractor_loads_its_vae_once_and_reuses_it_across_extractions",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed converted H3 video VAE encode golden (tests/fixtures/video_vae_encode.safetensors) and deterministic synthetic RefMod latents, CPU helpers; crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::one_refmod_extractor_loads_its_vae_once_and_reuses_it_across_extractions",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::one_refmod_extractor_loads_its_vae_once_and_reuses_it_across_extractions",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::one_refmod_extractor_loads_its_vae_once_and_reuses_it_across_extractions/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::one_refmod_extractor_loads_its_vae_once_and_reuses_it_across_extractions",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_conditioning::one_refmod_extractor_loads_its_vae_once_and_reuses_it_across_extractions",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "committed video_vae_encode.safetensors golden + synthetic in-code RefMod latents",
+    "configuration_source": "body-local construction",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_conditioning.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::one_refmod_extractor_loads_its_vae_once_and_reuses_it_across_extractions"
+    }
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_conditioning::refmod_extraction_cancels_a_long_video_between_encoder_clips",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed converted H3 video VAE encode golden (tests/fixtures/video_vae_encode.safetensors) and deterministic synthetic RefMod latents, CPU helpers; crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extraction_cancels_a_long_video_between_encoder_clips",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extraction_cancels_a_long_video_between_encoder_clips",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extraction_cancels_a_long_video_between_encoder_clips/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extraction_cancels_a_long_video_between_encoder_clips",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_conditioning::refmod_extractor_reports_resident_weight_facts_and_honours_a_release_during_extraction",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed converted H3 video VAE encode golden (tests/fixtures/video_vae_encode.safetensors) and an in-test zero-valued fake vae/ safetensors shard for the weight facts, CPU helpers; crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extractor_reports_resident_weight_facts_and_honours_a_release_during_extraction",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extractor_reports_resident_weight_facts_and_honours_a_release_during_extraction",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extractor_reports_resident_weight_facts_and_honours_a_release_during_extraction/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extractor_reports_resident_weight_facts_and_honours_a_release_during_extraction",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "candle_gen_minimax_h3",
+    "target_kind": "lib",
+    "fqn": "model::tests::an_audio_reference_partnered_only_by_a_refmod_renders_through_the_provider",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "committed tests/fixtures/dit_block.safetensors tiny DiT + fixture conditioner/VAE/audio encoders/decoders + synthetic in-code reference soundtracks + RefMod latents; crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::an_audio_reference_partnered_only_by_a_refmod_renders_through_the_provider",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::an_audio_reference_partnered_only_by_a_refmod_renders_through_the_provider",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::an_audio_reference_partnered_only_by_a_refmod_renders_through_the_provider/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model.rs::model::tests::an_audio_reference_partnered_only_by_a_refmod_renders_through_the_provider",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_conditioning::refmod_extraction_cancels_a_long_video_between_encoder_clips",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "committed video_vae_encode.safetensors golden + synthetic in-code RefMod latents",
+    "configuration_source": "body-local construction",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_conditioning.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extraction_cancels_a_long_video_between_encoder_clips"
+    }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_conditioning::refmod_extractor_reports_resident_weight_facts_and_honours_a_release_during_extraction",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "committed video_vae_encode.safetensors golden + synthetic in-code RefMod latents + in-test zero-valued fake vae/ safetensors shard for the weight facts",
+    "configuration_source": "body-local construction",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_conditioning.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_conditioning.rs::refmod_conditioning::refmod_extractor_reports_resident_weight_facts_and_honours_a_release_during_extraction"
+    }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "mlx_gen_minimax_h3",
+    "target_kind": "lib",
+    "fqn": "model::tests::an_audio_reference_partnered_only_by_a_refmod_renders_through_the_provider",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "committed tests/fixtures/dit_block.safetensors tiny DiT (veda_fixture) + fixture conditioner/VAE/audio encoders/decoders + synthetic in-code reference soundtracks + RefMod latents",
+    "configuration_source": "body-local construction",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/model/tests.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/src/model/tests.rs::model::tests::an_audio_reference_partnered_only_by_a_refmod_renders_through_the_provider"
+    }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_real::real_weight_refmod_identity_extraction_is_deterministic_and_portable",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "real f32/bf16 vae/ encode half of MiniMaxAI/MiniMax-H3@939557dc (minimax-h3 row); three identity-preset stills (operator subject_a or synthetic) extracted twice",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; SW6062_REFMOD summary line; minimax-h3-refmod real-weights profiles (SW-6062 acceptance)",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "required_environment": [
+      "MINIMAX_H3_SNAPSHOT"
+    ],
+    "optional_environment": [
+      "MINIMAX_H3_REFMOD_DIT",
+      "MINIMAX_H3_REFMOD_TE",
+      "MINIMAX_H3_REFMOD_TIER",
+      "MINIMAX_H3_REFMOD_ASSETS",
+      "MINIMAX_H3_REFMOD_SELECTION",
+      "MINIMAX_H3_REFMOD_OUT",
+      "MINIMAX_H3_REFMOD_STEPS"
+    ],
+    "route_metadata": {
+      "ignore_reason": "SW-6062: needs MINIMAX_H3_SNAPSHOT (the minimax-h3 slice: vae/); real VAE encode",
+      "env_gates": [],
+      "route": "preexisting #[ignore] manual workflow (env-gated); run by the minimax-h3-refmod real-weights profiles with --ignored --exact --nocapture"
+    },
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_real.rs"
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_real::real_weight_refmod_identity_extraction_is_deterministic_and_portable",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": null,
+    "expected_devices": [],
+    "cargo_features": [],
+    "fixture_identity": "real f32/bf16 vae/ encode half of MiniMaxAI/MiniMax-H3@939557dc (minimax-h3 row); three identity-preset stills (operator subject_a or synthetic) extracted twice; crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs::refmod_real::real_weight_refmod_identity_extraction_is_deterministic_and_portable",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs::refmod_real::real_weight_refmod_identity_extraction_is_deterministic_and_portable",
+    "required_environment": [
+      "MINIMAX_H3_SNAPSHOT"
+    ],
+    "optional_environment": [
+      "MINIMAX_H3_REFMOD_DIT",
+      "MINIMAX_H3_REFMOD_TE",
+      "MINIMAX_H3_REFMOD_TIER",
+      "MINIMAX_H3_REFMOD_ASSETS",
+      "MINIMAX_H3_REFMOD_SELECTION",
+      "MINIMAX_H3_REFMOD_OUT",
+      "MINIMAX_H3_REFMOD_STEPS"
+    ],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": null,
+    "configurations": {
+      "admitted_resident_cuda": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs::refmod_real::real_weight_refmod_identity_extraction_is_deterministic_and_portable/admitted_resident_cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "whole selected source case: every learned boundary runs on CUDA",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      },
+      "admitted_streamed_cuda": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs::refmod_real::real_weight_refmod_identity_extraction_is_deterministic_and_portable/admitted_streamed_cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cpu",
+          "candle-cuda"
+        ],
+        "scope": "whole selected source case when admission streams the text encoder: its dense token-embedding gather runs on the host (candle-cpu); every other learned boundary runs on CUDA",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only"
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_real::real_weight_refmod_mixed_media_pooled_and_refined_extraction",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "real vae/ encode half of MiniMaxAI/MiniMax-H3@939557dc (minimax-h3 row); synthetic still + 17-frame clip + 9-frame animated image with per-source masks, pooled and refined",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; SW6062_REFMOD summary line; minimax-h3-refmod real-weights profiles (SW-6062 acceptance)",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "required_environment": [
+      "MINIMAX_H3_SNAPSHOT"
+    ],
+    "optional_environment": [
+      "MINIMAX_H3_REFMOD_DIT",
+      "MINIMAX_H3_REFMOD_TE",
+      "MINIMAX_H3_REFMOD_TIER",
+      "MINIMAX_H3_REFMOD_ASSETS",
+      "MINIMAX_H3_REFMOD_SELECTION",
+      "MINIMAX_H3_REFMOD_OUT",
+      "MINIMAX_H3_REFMOD_STEPS"
+    ],
+    "route_metadata": {
+      "ignore_reason": "SW-6062: needs MINIMAX_H3_SNAPSHOT (the minimax-h3 slice: vae/); real VAE encode + refinement",
+      "env_gates": [],
+      "route": "preexisting #[ignore] manual workflow (env-gated); run by the minimax-h3-refmod real-weights profiles with --ignored --exact --nocapture"
+    },
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_real.rs"
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_real::real_weight_refmod_mixed_media_pooled_and_refined_extraction",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": null,
+    "expected_devices": [],
+    "cargo_features": [],
+    "fixture_identity": "real vae/ encode half of MiniMaxAI/MiniMax-H3@939557dc (minimax-h3 row); synthetic still + 17-frame clip + 9-frame animated image with per-source masks, pooled and refined; crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs::refmod_real::real_weight_refmod_mixed_media_pooled_and_refined_extraction",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs::refmod_real::real_weight_refmod_mixed_media_pooled_and_refined_extraction",
+    "required_environment": [
+      "MINIMAX_H3_SNAPSHOT"
+    ],
+    "optional_environment": [
+      "MINIMAX_H3_REFMOD_DIT",
+      "MINIMAX_H3_REFMOD_TE",
+      "MINIMAX_H3_REFMOD_TIER",
+      "MINIMAX_H3_REFMOD_ASSETS",
+      "MINIMAX_H3_REFMOD_SELECTION",
+      "MINIMAX_H3_REFMOD_OUT",
+      "MINIMAX_H3_REFMOD_STEPS"
+    ],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": null,
+    "configurations": {
+      "admitted_resident_cuda": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs::refmod_real::real_weight_refmod_mixed_media_pooled_and_refined_extraction/admitted_resident_cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "whole selected source case: every learned boundary runs on CUDA",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      },
+      "admitted_streamed_cuda": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs::refmod_real::real_weight_refmod_mixed_media_pooled_and_refined_extraction/admitted_streamed_cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cpu",
+          "candle-cuda"
+        ],
+        "scope": "whole selected source case when admission streams the text encoder: its dense token-embedding gather runs on the host (candle-cpu); every other learned boundary runs on CUDA",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only"
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_real::real_weight_refmod_conditions_seeded_renders",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "real MiniMaxAI/MiniMax-H3@939557dc vae/, audio_vae/, tokenizer/, a STAGED q8/q4 tier of transformer/ + transformer_ref/ and text_encoder/ (MLX: SceneWorks/minimax-h3-mlx@137ce668 minimax-h3-mlx-<tier> + -te-<tier> rows; CUDA: operator hardlink/copy-staged CANDLE_MINIMAX_H3_<TIER>_DIT_DIR/_TE_DIR); six seeded 576x320x124 renders with and without an extracted identity RefMod",
+    "configuration_source": "body-local construction (preserved verbatim)",
+    "output_contract": "original asserts preserved; end-only body marker; SW6062_REFMOD summary line; minimax-h3-refmod real-weights profiles (SW-6062 acceptance)",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "required_environment": [
+      "MINIMAX_H3_SNAPSHOT"
+    ],
+    "optional_environment": [
+      "MINIMAX_H3_REFMOD_DIT",
+      "MINIMAX_H3_REFMOD_TE",
+      "MINIMAX_H3_REFMOD_TIER",
+      "MINIMAX_H3_REFMOD_ASSETS",
+      "MINIMAX_H3_REFMOD_SELECTION",
+      "MINIMAX_H3_REFMOD_OUT",
+      "MINIMAX_H3_REFMOD_STEPS"
+    ],
+    "route_metadata": {
+      "ignore_reason": "SW-6062: needs MINIMAX_H3_SNAPSHOT + transformer/ + text_encoder/ (minimax-h3-dit and minimax-h3-text-encoder rows); six seeded renders",
+      "env_gates": [],
+      "route": "preexisting #[ignore] manual workflow (env-gated); run by the minimax-h3-refmod real-weights profiles with --ignored --exact --nocapture"
+    },
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/refmod_real.rs"
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "refmod_real::real_weight_refmod_conditions_seeded_renders",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": null,
+    "expected_devices": [],
+    "cargo_features": [],
+    "fixture_identity": "real MiniMaxAI/MiniMax-H3@939557dc vae/, audio_vae/, tokenizer/, a STAGED q8/q4 tier of transformer/ + transformer_ref/ and text_encoder/ (MLX: SceneWorks/minimax-h3-mlx@137ce668 minimax-h3-mlx-<tier> + -te-<tier> rows; CUDA: operator hardlink/copy-staged CANDLE_MINIMAX_H3_<TIER>_DIT_DIR/_TE_DIR); six seeded 576x320x124 renders with and without an extracted identity RefMod; crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs::refmod_real::real_weight_refmod_conditions_seeded_renders",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs::refmod_real::real_weight_refmod_conditions_seeded_renders",
+    "required_environment": [
+      "MINIMAX_H3_SNAPSHOT"
+    ],
+    "optional_environment": [
+      "MINIMAX_H3_REFMOD_DIT",
+      "MINIMAX_H3_REFMOD_TE",
+      "MINIMAX_H3_REFMOD_TIER",
+      "MINIMAX_H3_REFMOD_ASSETS",
+      "MINIMAX_H3_REFMOD_SELECTION",
+      "MINIMAX_H3_REFMOD_OUT",
+      "MINIMAX_H3_REFMOD_STEPS"
+    ],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": null,
+    "configurations": {
+      "admitted_resident_cuda": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs::refmod_real::real_weight_refmod_conditions_seeded_renders/admitted_resident_cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "whole selected source case: every learned boundary runs on CUDA",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      },
+      "admitted_streamed_cuda": {
+        "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/tests/refmod_real.rs::refmod_real::real_weight_refmod_conditions_seeded_renders/admitted_streamed_cuda",
+        "environment": {},
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cpu",
+          "candle-cuda"
+        ],
+        "scope": "whole selected source case when admission streams the text encoder: its dense token-embedding gather runs on the host (candle-cpu); every other learned boundary runs on CUDA",
+        "required_work": [
+          "Entire source-selected body, fixture matrix, original numerical assertions and intentional error/cancel controls"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only"
   }
 ]
