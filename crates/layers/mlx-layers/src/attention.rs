@@ -499,23 +499,22 @@ impl AttentionOp {
                 Self::attend_bf16_rounded_bhsd(inputs.q, inputs.k, inputs.v, policy.plan.cancel)
             }
             AttnKernelPreference::EagerPreciseF32 | AttnKernelPreference::Materialized => {
-                Self::attend_eager_precise_f32_bhsd(
-                    inputs.q,
-                    inputs.k,
-                    inputs.v,
-                    scale,
-                    inputs.mask,
-                    policy.softcap,
-                )
+                Self::attend_query_chunked_eager(inputs, scale, policy, |q_c, k_c, v_c, mask_c| {
+                    Self::attend_eager_precise_f32_bhsd(
+                        q_c,
+                        k_c,
+                        v_c,
+                        scale,
+                        mask_c,
+                        policy.softcap,
+                    )
+                })
             }
-            AttnKernelPreference::MaterializedF32Scores => Self::attend_llm_eager(
-                inputs.q,
-                inputs.k,
-                inputs.v,
-                scale,
-                policy.softcap,
-                inputs.mask,
-            ),
+            AttnKernelPreference::MaterializedF32Scores => {
+                Self::attend_query_chunked_eager(inputs, scale, policy, |q_c, k_c, v_c, mask_c| {
+                    Self::attend_llm_eager(q_c, k_c, v_c, scale, policy.softcap, mask_c)
+                })
+            }
             AttnKernelPreference::Differentiable => {
                 if policy.chunk_axis == AttnChunkAxis::HeadsRecomputed {
                     Self::attend_bhsd(inputs.q, inputs.k, inputs.v, scale, inputs.mask, policy)
@@ -544,6 +543,128 @@ impl AttentionOp {
                 Self::attend_bhsd(inputs.q, inputs.k, inputs.v, scale, inputs.mask, policy)
             }
         }
+    }
+
+    /// Subdivide eager materialized kernels (`Materialized`, `EagerPreciseF32`,
+    /// `MaterializedF32Scores`) along query rows whenever `policy.plan.budget` bounds the
+    /// `[B, H, Sq, Sk]` score matrix (including inner head chunks where one head still exceeds
+    /// the budget), matching `gen_core::attention::price_r3_attention` and Candle's materialized
+    /// paths.
+    fn attend_query_chunked_eager<F>(
+        inputs: AttnInputs<'_>,
+        _scale: f32,
+        policy: AttnPolicy<'_>,
+        mut run_eager: F,
+    ) -> Result<Array>
+    where
+        F: FnMut(&Array, &Array, &Array, AttnMask<'_>) -> Result<Array>,
+    {
+        let budget = policy.plan.budget;
+        let qs = inputs.q.shape();
+        let ks = inputs.k.shape();
+        if budget.is_unbounded() || qs.len() != 4 || ks.len() != 4 {
+            if policy.is_cancelled() {
+                return Err(Error::Canceled);
+            }
+            chunk_probe::record_chunk_count(1);
+            return run_eager(inputs.q, inputs.k, inputs.v, inputs.mask);
+        }
+        let (b, h, sq) = (qs[0], qs[1], qs[2]);
+        let sk = ks[2];
+        if b <= 0 || h <= 0 || sq <= 1 || sk <= 0 {
+            if policy.is_cancelled() {
+                return Err(Error::Canceled);
+            }
+            chunk_probe::record_chunk_count(1);
+            return run_eager(inputs.q, inputs.k, inputs.v, inputs.mask);
+        }
+        let rows_per_query = (b as u64)
+            .saturating_mul(h as u64)
+            .saturating_mul(sk as u64);
+        let q_rows = (budget.query_block_rows(rows_per_query, sq as u64) as i32)
+            .max(1)
+            .min(sq);
+        if q_rows >= sq {
+            if policy.is_cancelled() {
+                return Err(Error::Canceled);
+            }
+            chunk_probe::record_chunk_count(1);
+            return run_eager(inputs.q, inputs.k, inputs.v, inputs.mask);
+        }
+
+        let mask_q_axis = inputs.mask.as_array().and_then(|m| {
+            let ndim = m.shape().len();
+            if ndim >= 2 && m.shape()[ndim - 2] == sq {
+                Some((ndim - 2) as i32)
+            } else {
+                None
+            }
+        });
+        let base_offset = sk - sq;
+        let mut outs: Vec<Array> = Vec::with_capacity((sq.div_euclid(q_rows) as usize) + 1);
+        let mut start = 0;
+        while start < sq {
+            if policy.is_cancelled() {
+                return Err(Error::Canceled);
+            }
+            let len = q_rows.min(sq - start);
+            let q_chunk = slice_axis(inputs.q, 2, start, len)?;
+            let chunk_mask_storage = match inputs.mask {
+                AttnMask::None => None,
+                AttnMask::Causal => {
+                    let mut data = vec![0f32; (len * sk) as usize];
+                    for r in 0..len {
+                        let limit = base_offset + start + r;
+                        for j in 0..sk {
+                            if j > limit {
+                                data[(r * sk + j) as usize] = MASK_NEG;
+                            }
+                        }
+                    }
+                    Some(Array::from_slice(&data, &[1, 1, len, sk]))
+                }
+                AttnMask::SlidingCausal { window } => {
+                    if window <= 0 {
+                        return Err(Error::Msg(format!(
+                            "sliding_causal_mask: window must be positive, got {window}"
+                        )));
+                    }
+                    let mut data = vec![0f32; (len * sk) as usize];
+                    for r in 0..len {
+                        let pos = base_offset + start + r;
+                        for j in 0..sk {
+                            let delta = pos - j;
+                            if !(0..window).contains(&delta) {
+                                data[(r * sk + j) as usize] = MASK_NEG;
+                            }
+                        }
+                    }
+                    Some(Array::from_slice(&data, &[1, 1, len, sk]))
+                }
+                AttnMask::Additive(m) | AttnMask::PerQueryAdditive(m) => match mask_q_axis {
+                    Some(axis) => Some(slice_axis(m, axis, start, len)?),
+                    None => None,
+                },
+            };
+            let chunk_mask = match (inputs.mask, chunk_mask_storage.as_ref()) {
+                (AttnMask::None, _) => AttnMask::None,
+                (AttnMask::Causal, Some(m)) | (AttnMask::SlidingCausal { .. }, Some(m)) => {
+                    AttnMask::Additive(m)
+                }
+                (AttnMask::Additive(_), Some(m)) => AttnMask::Additive(m),
+                (AttnMask::PerQueryAdditive(_), Some(m)) => AttnMask::PerQueryAdditive(m),
+                (other, None) => other,
+            };
+            let out = run_eager(&q_chunk, inputs.k, inputs.v, chunk_mask)?;
+            if !crate::op_mode::is_composable_mode() && budget.eval_per_chunk() {
+                crate::exec_policy::materialize(&out)?;
+            }
+            outs.push(out);
+            start += len;
+        }
+        chunk_probe::record_chunk_count(outs.len());
+        let refs: Vec<&Array> = outs.iter().collect();
+        Ok(concatenate_axis(&refs, 2)?)
     }
 
     /// Execute 4-D `[B, H, Sq, D]` attention partitioned across complete heads (`SW-7011` / `PAT-2`).
@@ -1788,9 +1909,13 @@ fn sdpa_eager_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static CHUNK_PROBE_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn head_chunked_r3_policy_matches_dense_and_respects_ap3_inertness() {
+        let _guard = CHUNK_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let data: Vec<f32> = (0..(8 * 12 * 16))
             .map(|i| (((i * 7) % 23) as f32 - 11.0) / 13.0)
             .collect();
@@ -1846,6 +1971,7 @@ mod tests {
 
     #[test]
     fn head_chunked_gqa_non_divisible_and_masks_match_dense() {
+        let _guard = CHUNK_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (b, h, h_kv, sq, sk, d) = (1i32, 8i32, 2i32, 10i32, 12i32, 16i32);
         let q_data: Vec<f32> = (0..(b * h * sq * d) as usize)
             .map(|i| (((i * 7 + 3) % 29) as f32 - 14.0) / 15.0)
@@ -1979,6 +2105,7 @@ mod tests {
 
     #[test]
     fn materialized_f32_scores_head_chunks_and_honors_cancellation() {
+        let _guard = CHUNK_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let data: Vec<f32> = (0..(8 * 10 * 16))
             .map(|i| (((i * 7) % 23) as f32 - 11.0) / 13.0)
             .collect();
@@ -2028,6 +2155,7 @@ mod tests {
 
     #[test]
     fn bf16_rounded_eager_pricing_agrees_with_unchunked_dispatch() {
+        let _guard = CHUNK_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (b, h, sq, sk, d) = (1i32, 8i32, 10i32, 12i32, 16i32);
         let q = Array::from_slice(
             &(0..(b * h * sq * d) as usize)
@@ -2100,5 +2228,97 @@ mod tests {
             .map(|(a, c)| (a - c).abs())
             .fold(0.0f32, f32::max);
         assert_eq!(max_diff, 0.0);
+    }
+
+    #[test]
+    fn mlx_eager_head_and_query_subdivision_agrees_with_r3_pricing() {
+        let _guard = CHUNK_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (b, h, sq, sk, d) = (1i32, 8i32, 16i32, 16i32, 8i32);
+        let q = Array::from_slice(
+            &(0..(b * h * sq * d) as usize)
+                .map(|i| (((i * 7 + 3) % 29) as f32 - 14.0) / 13.0)
+                .collect::<Vec<_>>(),
+            &[b, h, sq, d],
+        );
+        let k = Array::from_slice(
+            &(0..(b * h * sk * d) as usize)
+                .map(|i| (((i * 11 + 5) % 31) as f32 - 15.0) / 14.0)
+                .collect::<Vec<_>>(),
+            &[b, h, sk, d],
+        );
+        let v = Array::from_slice(
+            &(0..(b * h * sk * d) as usize)
+                .map(|i| (((i * 13 + 7) % 37) as f32 - 18.0) / 17.0)
+                .collect::<Vec<_>>(),
+            &[b, h, sk, d],
+        );
+        let additive_mask = Array::from_slice(
+            &(0..(b * h * sq * sk) as usize)
+                .map(|i| {
+                    if (i * 5 + 1) % 7 == 0 {
+                        -2.0f32
+                    } else {
+                        0.0f32
+                    }
+                })
+                .collect::<Vec<_>>(),
+            &[b, h, sq, sk],
+        );
+        let shape = gen_core::attention::R3AttentionShape {
+            batch: b as u64,
+            heads: h as u64,
+            q_len: sq as u64,
+            k_len: sk as u64,
+            head_dim: d as u64,
+            element_bytes: 4,
+        };
+        // One full head is 1 * 16 * 16 = 256 score elements > 64 budget -> 8 head chunks x 4 query chunks.
+        let tight_budget = AttentionBudget::from_score_elements(64, true);
+
+        for kernel in [
+            AttnKernelPreference::MaterializedF32Scores,
+            AttnKernelPreference::EagerPreciseF32,
+            AttnKernelPreference::Materialized,
+        ] {
+            let dense_policy = AttnPolicy::dense().with_kernel(kernel);
+            let bounded_policy = dense_policy
+                .with_budget(tight_budget)
+                .with_head_chunked_r3(2);
+            let priced =
+                gen_core::attention::price_r3_attention(shape, bounded_policy, None, 0).unwrap();
+            assert_eq!(priced.active_heads, 1);
+            assert_eq!(priced.active_query_rows, 4);
+            assert_eq!(priced.num_chunks, 32);
+
+            for mask in [
+                AttnMask::None,
+                AttnMask::Causal,
+                AttnMask::Additive(&additive_mask),
+            ] {
+                let dense =
+                    AttentionOp::attend(AttnInputs::new(&q, &k, &v).with_mask(mask), dense_policy)
+                        .unwrap();
+                dense.eval().unwrap();
+                chunk_probe::reset();
+                let chunked = AttentionOp::attend(
+                    AttnInputs::new(&q, &k, &v).with_mask(mask),
+                    bounded_policy,
+                )
+                .unwrap();
+                chunked.eval().unwrap();
+                assert_eq!(chunk_probe::last_head_chunk_count(), 8);
+                assert_eq!(chunk_probe::last_chunk_count(), 4);
+                let max_diff = dense
+                    .as_slice::<f32>()
+                    .iter()
+                    .zip(chunked.as_slice::<f32>().iter())
+                    .map(|(a, c)| (a - c).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 1e-5,
+                    "kernel={kernel:?} max_diff={max_diff} exceeded tolerance"
+                );
+            }
+        }
     }
 }
