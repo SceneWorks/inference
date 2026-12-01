@@ -141,6 +141,7 @@ pub use headwise::{HeadwiseProjection, HeadwiseWeights};
 pub mod numeric;
 pub mod op_mode;
 pub mod phase;
+pub mod refmod;
 pub mod registry;
 pub mod render;
 pub use render::video_plan::{
@@ -290,8 +291,8 @@ pub use generator::{
     ExecutionReport, FamilyExecutionReport, FamilyExtension, FamilyExtensionKind, FamilyExtensions,
     FeatureParams, Flux3Extension, GenerationMemory, GenerationOutput, GenerationPhase,
     GenerationReport, GenerationRequest, GenerationWarning, Generator, GuidanceMethodId,
-    H3Extension, HdrRequest, KeyframeRef, KreaExtension, LtxExtension, Modality, ModelDescriptor,
-    MossImageExtension, OutputChannels, OutputLimiter, PhaseAdapter, PidParams,
+    H3Checkpoint, H3Extension, HdrRequest, KeyframeRef, KreaExtension, LtxExtension, Modality,
+    ModelDescriptor, MossImageExtension, OutputChannels, OutputLimiter, PhaseAdapter, PidParams,
     PrecisionFloorComponent, PulidExtension, ReplacementMode, RequestWorkspaceBound, SavedPlan,
     ScheduleId, SeedVr2Extension, SizeFloor, SolverId, SongCover, SongCoverMode, SongCoverVoice,
     SongDecoder, SongParams, SongPlanning, SpeechSegment, StagedResidencyAvailability, StepSupport,
@@ -393,6 +394,11 @@ pub use memory_strategy::{
     MemoryRejectionRendering, ProviderMemoryProfile,
 };
 pub use op_mode::OpMode;
+pub use refmod::{
+    RefModArtifact, RefModComposeError, RefModComposition, RefModEntryOptions, RefModError,
+    RefModExtractRequest, RefModExtractor, RefModExtractorDescriptor, RefModLatentTensor,
+    RefModMeta, RefModMode, RefModPresetError, RefModRecipe, RefModSourceDtype,
+};
 pub use registry::{
     candle_memory_contract_surface_specs, candle_nvfp4_memory_contract_surface_specs,
     candle_publisher_memory_contract_surface_specs, mlx_memory_contract_surface_specs,
@@ -409,12 +415,12 @@ pub use registry::{
     MemoryContractFixtureRegistration, MemoryContractSurface,
     MemoryContractSurfaceResolverRegistration, MemoryContractSurfaceSelector,
     MemoryContractSurfaceSpec, MemoryContractSurfaceTier, MemoryRegistration, ModelRegistration,
-    PerComponentBytes, ProviderRegistry, ProviderRegistryBuilder, ReferenceWorkspaceRegistration,
-    ResidentOnlyMemoryContractRegistration, TextEmbedderRegistration, TrainerRegistration,
-    TranscriberRegistration, TransformRegistration, VoiceEmbedderRegistration, CHECKPOINT_ADAPTERS,
-    FLUX2_CHECKPOINT_ADAPTER, KREA_2_CHECKPOINT_ADAPTER, MOSS_IMAGE_CHECKPOINT_ADAPTER,
-    QWEN_IMAGE_CHECKPOINT_ADAPTER, SDXL_CHECKPOINT_ADAPTER, WAN_CHECKPOINT_ADAPTER,
-    Z_IMAGE_CHECKPOINT_ADAPTER,
+    PerComponentBytes, ProviderRegistry, ProviderRegistryBuilder, RefModExtractorRegistration,
+    ReferenceWorkspaceRegistration, ResidentOnlyMemoryContractRegistration,
+    TextEmbedderRegistration, TrainerRegistration, TranscriberRegistration, TransformRegistration,
+    VoiceEmbedderRegistration, CHECKPOINT_ADAPTERS, FLUX2_CHECKPOINT_ADAPTER,
+    KREA_2_CHECKPOINT_ADAPTER, MOSS_IMAGE_CHECKPOINT_ADAPTER, QWEN_IMAGE_CHECKPOINT_ADAPTER,
+    SDXL_CHECKPOINT_ADAPTER, WAN_CHECKPOINT_ADAPTER, Z_IMAGE_CHECKPOINT_ADAPTER,
 };
 pub use residency::{Residency, ResidencyRuntime, StagedHeavy};
 pub use route::{

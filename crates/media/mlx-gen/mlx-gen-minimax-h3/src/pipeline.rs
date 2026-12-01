@@ -828,6 +828,33 @@ pub fn ref2va_layout_with_audio_channels(
     )
 }
 
+/// [`PackedLayout::build_composed`] at the request's geometry (SW-6060): anchor blocks (first/last
+/// keyframes and guide clips) and reference blocks (native references, then RefMods) in one
+/// sequence.
+pub fn composed_layout(
+    geometry: &RequestGeometry,
+    text_token_tags: &[i32],
+    anchors: &[crate::dit::positions::AnchorLatentGeometry],
+    references: &[crate::dit::positions::ReferenceLatentGeometry],
+    reference_audio_channels: &[i32],
+    patch: [i32; 3],
+) -> Result<PackedLayout> {
+    if text_token_tags.is_empty() {
+        return Err(Error::Msg(
+            "minimax_h3: the packed sequence needs at least one text row".into(),
+        ));
+    }
+    PackedLayout::build_composed(
+        geometry.joint,
+        patch,
+        text_token_tags,
+        i32::from(AUDIO_OUTPUT_CHANNELS),
+        anchors,
+        references,
+        reference_audio_channels,
+    )
+}
+
 /// Prepend a `ref2va` request's **reference soundtrack** rows to its freshly-drawn audio rows.
 ///
 /// The audio sibling of [`prepend_condition_rows`], and checked against the layout for the same
@@ -1018,8 +1045,10 @@ mod tests {
                 "{frames} frames: {e}"
             );
         }
-        // Durations outside 5-15 s, even when they ARE 17n+5.
-        for frames in [5, 39, 107, 362, 379] {
+        // Durations outside the range, even when they ARE 17n+5. The range is 124..=481 since
+        // bc2d832fb (clips through 20 s); 362 and 379 are legal counts now, so the above-range
+        // probes are the next two lattice points past 481.
+        for frames in [5, 39, 107, 498, 515] {
             assert!(resolve_geometry(576, 320, frames).is_err(), "{frames}");
         }
         // ...and every legal count resolves.
@@ -1250,8 +1279,9 @@ mod tests {
         assert_eq!(fitted.stems[0].samples.len(), want * 2);
     }
 
-    /// **The pad join carries no step (sc-19425).** At the four counts where the decoder emits
-    /// fewer samples than the picture needs (158/209/260/311) the fit appends up to 8.34 ms of
+    /// **The pad join carries no step (sc-19425).** At the seven counts where the decoder emits
+    /// fewer samples than the picture needs (158/209/260/311/362/413/464 on the 481-frame
+    /// lattice) the fit appends up to 8.34 ms of
     /// digital silence directly after the final decoded sample. Butted, that is a full-amplitude
     /// edge *inside* the AAC stream — a click whose loudness tracks the final sample's amplitude,
     /// which the duration argument in [`fit_audio_to_video`]'s docs does not bound.
@@ -1332,12 +1362,12 @@ mod tests {
             }
         }
         assert_eq!(
-            padded, 4,
-            "158/209/260/311 are the four counts the fit pads"
+            padded, 7,
+            "158/209/260/311/362/413/464 are the seven counts the fit pads"
         );
         assert_eq!(
-            trimmed, 5,
-            "and five where it trims; the other five are exact"
+            trimmed, 8,
+            "and eight where it trims; the other seven are exact"
         );
     }
 

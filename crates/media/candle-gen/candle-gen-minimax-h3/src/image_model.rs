@@ -180,7 +180,7 @@ pub(crate) fn route_image() -> gen_core::RouteRecord {
             )
             .with_routing(gen_core::CanonicalAdapterRouting::new(
                 "minimax-h3-image-candle",
-                "transformer",
+                crate::weight_plan::DIT_COMPONENT_ID,
                 gen_core::adapter_routing::families::minimax_h3_alias_table(),
                 true,
             )),
@@ -566,7 +566,7 @@ impl MiniMaxH3Image {
         let mut hooks = gen_core::weight_plan::NoopLifecycleHooks;
         let (dit, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
             &plan,
-            "transformer",
+            crate::weight_plan::DIT_COMPONENT_ID,
             &source,
             self.spec.quantize,
             None,

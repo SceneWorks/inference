@@ -589,6 +589,14 @@ pub struct VoiceEmbedderRegistration {
     pub load: fn(&LoadSpec) -> Result<Box<dyn VoiceEmbedder>>,
 }
 
+/// A MiniMax-H3 RefMod extractor's registration (parallel to [`ImageEmbedderRegistration`];
+/// SW-6056): a VAE-only provider that encodes source images into a stored RefMod latent.
+#[derive(Clone, Copy)]
+pub struct RefModExtractorRegistration {
+    pub descriptor: fn() -> crate::refmod::RefModExtractorDescriptor,
+    pub load: fn(&LoadSpec) -> Result<Box<dyn crate::refmod::RefModExtractor>>,
+}
+
 /// An audio-embedder provider's registration (parallel to [`ImageEmbedderRegistration`]; sc-12851).
 /// The semantic audio-text (CLAP-style) sibling of the image embedder: a whole-clip vector in a
 /// joint audio-text space, for retrieval / search / auto-tagging.

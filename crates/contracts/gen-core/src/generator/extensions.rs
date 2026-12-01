@@ -159,6 +159,9 @@ pub enum FamilyExtensionKind {
     H3Veda,
     /// MiniMax-H3 reference sizing / terminal telemetry controls (`H3Extension`).
     H3Reference,
+    /// MiniMax-H3 video RefMod composition (`H3Extension::refmods`, SW-6059): retention, signed
+    /// axes, scramble seed and the denoising-step curve. Only the H3 video routes honour it.
+    H3RefMods,
     /// LTX-2.3 / LTX-2.5 DFR / duration-head / uncensored-enhancer controls (`LtxExtension`).
     Ltx,
     /// SVD-XT micro-conditioning controls (`SvdExtension`).
@@ -242,6 +245,40 @@ impl Flux3Extension {
     }
 }
 
+/// Which MiniMax-H3 **video DiT checkpoint** a request denoises on (SW-6060).
+///
+/// The two shipped video checkpoints — `transformer/` (text-to-video and first/last-frame) and
+/// `transformer_ref/` (Ref2VA) — are structurally identical and differ only in their values, and
+/// upstream applies RefMods on either. A request states which one it intends here so adding
+/// RefMods, keyframes or guide clips never moves it silently; leaving it unset derives the
+/// checkpoint from the conditioning (`gen_core_h3::h3_task`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum H3Checkpoint {
+    /// The base checkpoint (`transformer/`): text-to-video and first/last-frame (fl2va).
+    Base,
+    /// The reference checkpoint (`transformer_ref/`): Ref2VA.
+    Reference,
+}
+
+impl H3Checkpoint {
+    /// Wire name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::Reference => "reference",
+        }
+    }
+
+    /// The snapshot subdirectory this checkpoint's DiT is read from.
+    pub fn partition(self) -> &'static str {
+        match self {
+            Self::Base => "transformer",
+            Self::Reference => "transformer_ref",
+        }
+    }
+}
+
 /// MiniMax-H3 / MiniMax-H3-Image family extension (`REG-4`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct H3Extension {
@@ -255,6 +292,13 @@ pub struct H3Extension {
     pub reference_image_short_edge: Option<u32>,
     /// Reference-image resize policy before encoding (ref2va).
     pub reference_image_resize_mode: Option<crate::ReferenceImageResizeMode>,
+    /// Request-level RefMod composition (SW-6059): master retention, signed A/B axis values,
+    /// deterministic scramble seed and the denoising-step curve. `None` = the identity
+    /// composition. Per-RefMod options ride on each `Conditioning::RefModLatent`.
+    pub refmods: Option<crate::refmod::RefModComposition>,
+    /// The video DiT checkpoint the caller intends (SW-6060). `None` derives it from the
+    /// conditioning; `Some` is honoured or refused, never silently replaced.
+    pub checkpoint: Option<H3Checkpoint>,
 }
 
 impl H3Extension {
@@ -264,6 +308,8 @@ impl H3Extension {
             && !self.terminal_telemetry
             && self.reference_image_short_edge.is_none()
             && self.reference_image_resize_mode.is_none()
+            && self.refmods.is_none()
+            && self.checkpoint.is_none()
     }
 
     pub fn first_nonfinite_float(&self) -> Option<(&'static str, f32)> {
@@ -273,8 +319,12 @@ impl H3Extension {
             terminal_telemetry: _,
             reference_image_short_edge: _,
             reference_image_resize_mode: _,
+            refmods,
+            checkpoint: _,
         } = self;
-        image_sampler.and_then(|v| v.first_nonfinite_float())
+        image_sampler
+            .and_then(|v| v.first_nonfinite_float())
+            .or_else(|| refmods.as_ref().and_then(|c| c.first_nonfinite_float()))
     }
 }
 

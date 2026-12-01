@@ -58,6 +58,8 @@ pub struct ProviderRegistry {
     pub(super) voice_embedder_index: BTreeMap<&'static str, usize>,
     pub(super) audio_embedders: Box<[AudioEmbedderRegistration]>,
     pub(super) audio_embedder_index: BTreeMap<&'static str, usize>,
+    pub(super) refmod_extractors: Box<[RefModExtractorRegistration]>,
+    pub(super) refmod_extractor_index: BTreeMap<&'static str, usize>,
     pub(super) rejected_quants: Box<[(Quant, &'static str)]>,
 }
 
@@ -1033,6 +1035,16 @@ impl ProviderRegistry {
         dyn AudioEmbedder,
         super::media_receipts::load_audio_embedder
     );
+    explicit_registry_kind!(
+        refmod_extractors,
+        load_refmod_extractor,
+        refmod_extractors,
+        refmod_extractor_index,
+        RefModExtractorRegistration,
+        "refmod extractor",
+        dyn crate::refmod::RefModExtractor,
+        super::media_receipts::load_refmod_extractor
+    );
 
     /// Return the provider-owned on-disk component footprint for generator `id`, when declared.
     ///
@@ -1104,6 +1116,7 @@ impl ProviderRegistry {
             &self.text_embedders,
             &self.voice_embedders,
             &self.audio_embedders,
+            &self.refmod_extractors,
         );
         for route in &self.route_records {
             for err in crate::route_record_conformance_errors(route) {

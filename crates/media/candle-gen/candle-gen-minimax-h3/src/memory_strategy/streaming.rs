@@ -614,15 +614,12 @@ pub fn host_peak_bytes(
         Path::to_path_buf,
     );
     let (_, te_prepare, _) = runtime_payloads(&te, true)?;
-    let reference = req.conditioning.iter().any(|c| {
-        matches!(
-            c,
-            candle_gen::gen_core::Conditioning::Reference { .. }
-                | candle_gen::gen_core::Conditioning::MultiReference { .. }
-                | candle_gen::gen_core::Conditioning::ReferenceVideo { .. }
-                | candle_gen::gen_core::Conditioning::ReferenceAudio { .. }
-        )
-    });
+    // SW-6060: the shared task resolver the engine uses — native references select the reference
+    // DiT, as do RefMods without anchors, and an explicit checkpoint is honoured.
+    let reference =
+        gen_core_h3::h3_task::conditioning_task(req.conditioning, req.refmods, req.checkpoint)?
+            .checkpoint
+            == candle_gen::gen_core::H3Checkpoint::Reference;
     let dit = if reference {
         &paths.reference_dit_dir
     } else {

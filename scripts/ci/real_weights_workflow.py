@@ -36,6 +36,7 @@ SCRIPT_DIR = "scripts/ci/real-weights"
 CALLED_WORKFLOWS = (
     ROOT / ".github" / "workflows" / "real-weights-minimax-h3-image.yml",
     ROOT / ".github" / "workflows" / "real-weights-decode-speedups-bench.yml",
+    ROOT / ".github" / "workflows" / "real-weights-minimax-h3-refmod.yml",
 )
 
 _REFERENCE = re.compile(

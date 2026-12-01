@@ -119,6 +119,10 @@ pub struct CapabilitiesExportV2 {
     pub transcribers: BTreeMap<String, ExportedTranscriberEntry>,
     /// Embedders separated by modality (image, text, voice, audio).
     pub embedders: ExportedEmbeddersV2,
+    /// MiniMax-H3 RefMod extractors keyed by extractor `id` (SW-6056). Absent in exports that
+    /// predate the provider kind, which therefore read as "no extractor".
+    #[serde(default)]
+    pub refmod_extractors: BTreeMap<String, ExportedRefModExtractorEntry>,
     /// Non-prompt transforms separated by modality (image, audio).
     pub transforms: ExportedTransformsV2,
     /// Imported model routes derived from checkpoint adapters.
@@ -245,6 +249,7 @@ pub enum ExportDisagreementKind {
     CaptionersMismatch,
     TranscribersMismatch,
     EmbeddersMismatch,
+    RefModExtractorsMismatch,
     TransformsMismatch,
     ImportedModelsMismatch,
     CheckpointAdaptersMismatch,
@@ -446,6 +451,17 @@ pub fn verify_runtime_against_export(
             kind: ExportDisagreementKind::EmbeddersMismatch,
             subject: "embedders".into(),
             detail: "embedder descriptors differ".into(),
+        });
+    }
+    if runtime.refmod_extractors != expected.refmod_extractors {
+        disagreements.push(ExportDisagreement {
+            kind: ExportDisagreementKind::RefModExtractorsMismatch,
+            subject: "refmod_extractors".into(),
+            detail: format!(
+                "runtime ids {:?} != export ids {:?}",
+                runtime.refmod_extractors.keys().collect::<Vec<_>>(),
+                expected.refmod_extractors.keys().collect::<Vec<_>>()
+            ),
         });
     }
     if runtime.transforms != expected.transforms {
@@ -2343,6 +2359,104 @@ impl ExportedTextEmbedderEntry {
     }
 }
 
+/// A RefMod extractor's exported surface (SW-6056).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedRefModExtractorEntry {
+    pub id: String,
+    pub family: String,
+    pub backend: String,
+    /// Implemented extraction modes (`encode`, `training`).
+    pub modes: Vec<String>,
+    pub latent_channels: usize,
+    pub max_sources: usize,
+    pub mac_only: bool,
+    /// What an extraction accepts (SW-6062), so the published inventory matches behaviour. Absent
+    /// in exports that predate it.
+    #[serde(default)]
+    pub inputs: ExportedRefModExtractorInputs,
+}
+
+/// The inputs every RefMod extractor accepts — one shared pipeline
+/// ([`crate::refmod::run_extraction`]) on both backends, so these are the same for each.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedRefModExtractorInputs {
+    /// Ordered source kinds (`image`, `video`); a GIF arrives as either (see `gif_frames`).
+    pub source_kinds: Vec<String>,
+    /// Still/animated-image extensions a folder listing selects (upstream's list, `.gif` included).
+    pub image_extensions: Vec<String>,
+    /// Video extensions a folder listing selects.
+    pub video_extensions: Vec<String>,
+    /// How an animated GIF is read: `first` (a still, upstream) or `all` (a video).
+    pub gif_frames: Vec<String>,
+    /// Subject-mask layouts: none, one broadcast mask, or one mask per source.
+    pub mask_layouts: Vec<String>,
+    /// Most decoded frames one video source may carry.
+    pub max_video_frames: usize,
+}
+
+impl ExportedRefModExtractorInputs {
+    /// The shared pipeline's accepted inputs.
+    pub fn shared() -> Self {
+        use crate::refmod::media::{
+            RefModGifFrames, RefModMaskLayout, RefModMediaKind, REFMOD_FOLDER_IMAGE_EXTENSIONS,
+            REFMOD_FOLDER_VIDEO_EXTENSIONS, REFMOD_MAX_VIDEO_FRAMES,
+        };
+        fn wire<T: Serialize>(v: T) -> String {
+            match serde_json::to_value(v) {
+                Ok(serde_json::Value::String(s)) => s,
+                Ok(serde_json::Value::Object(o)) => o
+                    .get("kind")
+                    .and_then(|k| k.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                _ => String::new(),
+            }
+        }
+        Self {
+            source_kinds: [RefModMediaKind::Image, RefModMediaKind::Video]
+                .into_iter()
+                .map(wire)
+                .collect(),
+            image_extensions: REFMOD_FOLDER_IMAGE_EXTENSIONS
+                .iter()
+                .map(|e| e.to_string())
+                .collect(),
+            video_extensions: REFMOD_FOLDER_VIDEO_EXTENSIONS
+                .iter()
+                .map(|e| e.to_string())
+                .collect(),
+            gif_frames: [RefModGifFrames::First, RefModGifFrames::All]
+                .into_iter()
+                .map(wire)
+                .collect(),
+            mask_layouts: [
+                RefModMaskLayout::None,
+                RefModMaskLayout::Broadcast,
+                RefModMaskLayout::PerSource { count: 0 },
+            ]
+            .into_iter()
+            .map(wire)
+            .collect(),
+            max_video_frames: REFMOD_MAX_VIDEO_FRAMES,
+        }
+    }
+}
+
+impl ExportedRefModExtractorEntry {
+    pub fn from_descriptor(d: &crate::refmod::RefModExtractorDescriptor) -> Self {
+        Self {
+            id: d.id.to_string(),
+            family: d.family.to_string(),
+            backend: d.backend.to_string(),
+            modes: d.modes.iter().map(|m| m.as_str().to_string()).collect(),
+            latent_channels: d.latent_channels,
+            max_sources: d.max_sources,
+            mac_only: d.mac_only,
+            inputs: ExportedRefModExtractorInputs::shared(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportedVoiceEmbedderEntry {
     pub id: String,
@@ -2698,7 +2812,9 @@ fn derive_route_modes(
             {
                 push("image_to_video");
             }
-            if caps.accepts(ConditioningKind::VideoClip) {
+            if caps.accepts(ConditioningKind::VideoClip)
+                || caps.accepts(ConditioningKind::GuideClip)
+            {
                 push("video_to_video");
             }
             if caps.accepts(ConditioningKind::ControlClip)
@@ -2835,6 +2951,8 @@ pub fn conditioning_name(kind: ConditioningKind) -> &'static str {
         ConditioningKind::ControlClip => "controlClip",
         ConditioningKind::VideoSync => "videoSync",
         ConditioningKind::ConversationHistory => "conversationHistory",
+        ConditioningKind::RefModLatent => "refModLatent",
+        ConditioningKind::GuideClip => "guideClip",
     }
 }
 
@@ -3080,6 +3198,7 @@ mod tests {
             captioners: BTreeMap::new(),
             transcribers: BTreeMap::new(),
             embedders: ExportedEmbeddersV2::default(),
+            refmod_extractors: BTreeMap::new(),
             transforms: ExportedTransformsV2::default(),
             imported_models: Vec::new(),
             checkpoint_adapters: BTreeMap::new(),
@@ -3646,5 +3765,30 @@ mod tests {
                     .low_res_start_forbids_reference_conditioning
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod refmod_extractor_inputs_tests {
+    use super::*;
+
+    /// SW-6062: the published RefMod extractor inventory lists what extraction accepts.
+    #[test]
+    fn the_refmod_extractor_entry_lists_its_accepted_inputs() {
+        let i = ExportedRefModExtractorInputs::shared();
+        assert_eq!(i.source_kinds, ["image", "video"]);
+        assert!(i.image_extensions.contains(&".gif".to_string()));
+        assert!(i.video_extensions.contains(&".mp4".to_string()));
+        assert_eq!(i.gif_frames, ["first", "all"]);
+        assert_eq!(i.mask_layouts, ["none", "broadcast", "perSource"]);
+        assert_eq!(i.max_video_frames, 4800);
+        // An export that predates the field still reads.
+        let old = serde_json::json!({
+            "id": "minimax_h3_refmod", "family": "minimax_h3", "backend": "mlx",
+            "modes": ["encode", "training"], "latent_channels": 24, "max_sources": 256,
+            "mac_only": true
+        });
+        let e: ExportedRefModExtractorEntry = serde_json::from_value(old).unwrap();
+        assert_eq!(e.inputs, ExportedRefModExtractorInputs::default());
     }
 }

@@ -1,8 +1,9 @@
 //! Native H3 loader -> shared Int8Linear/cuBLASLt, never a float fallback.
-use candle_gen::{
-    candle_core::{DType, Device},
-    Weights,
-};
+#[cfg(feature = "cuda")]
+use candle_gen::candle_core::DType;
+use candle_gen::{candle_core::Device, Weights};
+// Native execution is CUDA-only: only the CUDA parity case drives `lin`.
+#[cfg(feature = "cuda")]
 use candle_gen_minimax_h3::quant::{lin, DIT};
 use safetensors::{tensor::TensorView, Dtype};
 use serde_json::{json, Value};
@@ -59,24 +60,35 @@ fn write_parts(
     safetensors::tensor::serialize_to_file(tensors, &None, path).unwrap();
 }
 
+/// The current loader contract (since `0e3cadd3b`, "plan native ConvRot INT8 from canonical
+/// descriptors"): a valid ConvRot INT8 projection is routed through the shared checkpoint-codec
+/// plan, which admits it only where the device executes native INT8 with the online Hadamard
+/// rotation. A CPU build therefore refuses at **load**, naming the format — it never dequantizes
+/// the signed codes and calls the result INT8. (Before that change the refusal surfaced later, at
+/// `lin`; this test asserted the old two-step shape.)
 #[test]
 fn loader_preserves_signed_codes_and_f32_scales() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("int8.safetensors");
     write_parts(&file, 192, 16, 64, None, 1.);
-    let w = Weights::from_files_native_int8(&[&file], &Device::Cpu).unwrap();
-    let codes = w.require("p.weight").unwrap();
-    assert_eq!(codes.dtype(), DType::U8);
-    assert_eq!(codes.elem_count(), 16 * 192);
-    assert_eq!(w.require("p.weight_scale").unwrap().dtype(), DType::F32);
-    let bytes = codes.flatten_all().unwrap().to_vec1::<u8>().unwrap();
-    assert_eq!(bytes[0] as i8, -127);
-    assert_eq!(bytes[1] as i8, -120);
+    // The stored bytes are the signed codes and F32 scales the loader validates.
+    let bytes = std::fs::read(&file).unwrap();
+    let st = safetensors::SafeTensors::deserialize(&bytes).unwrap();
+    let codes = st.tensor("p.weight").unwrap();
+    assert_eq!(codes.dtype(), Dtype::I8);
+    assert_eq!(codes.data().len(), 16 * 192);
+    assert_eq!(codes.data()[0] as i8, -127);
+    assert_eq!(codes.data()[1] as i8, -120);
+    assert_eq!(st.tensor("p.weight_scale").unwrap().dtype(), Dtype::F32);
     // A CPU build must refuse native execution rather than dequantize and call it INT8.
-    let err = lin(&w, DIT, "p", true, DType::BF16)
-        .unwrap_err()
+    let err = Weights::from_files_native_int8(&[&file], &Device::Cpu)
+        .err()
+        .expect("a CPU device has no native ConvRot INT8 execution")
         .to_string();
-    assert!(err.contains("CUDA") || err.contains("context"), "{err}");
+    assert!(
+        err.contains("ConvRot INT8 requires native integer execution"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -145,8 +157,23 @@ fn companions_may_cross_shards_but_duplicates_are_rejected() {
         &companions,
     )
     .unwrap();
-    let w = Weights::from_files_native_int8(&[&codes, &companions], &Device::Cpu).unwrap();
-    assert_eq!(w.require("p.weight").unwrap().dtype(), DType::U8);
+    // Companions in another shard are resolved: the split checkpoint reaches the same
+    // device-level ConvRot refusal the single file does (a CPU build has no native INT8), not a
+    // missing-companion error...
+    let err = Weights::from_files_native_int8(&[&codes, &companions], &Device::Cpu)
+        .err()
+        .expect("a CPU device has no native ConvRot INT8 execution")
+        .to_string();
+    assert!(
+        err.contains("ConvRot INT8 requires native integer execution"),
+        "{err}"
+    );
+    // ...whereas the codes without their companion shard are refused for the missing descriptor.
+    let err = Weights::from_files_native_int8(&[&codes], &Device::Cpu)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("requires .comfy_quant"), "{err}");
     assert!(
         Weights::from_files_native_int8(&[&codes, &companions, &codes], &Device::Cpu,)
             .err()

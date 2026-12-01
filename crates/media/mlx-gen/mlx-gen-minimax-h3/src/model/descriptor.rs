@@ -34,6 +34,10 @@ pub fn route() -> RouteRecord {
                     ConditioningKind::Reference,
                     ConditioningKind::ReferenceVideo,
                     ConditioningKind::ReferenceAudio,
+                    // SW-6056: stored RefMod latents, latent-only reference rows.
+                    ConditioningKind::RefModLatent,
+                    // SW-6060: guide clips anchored in the generated timeline (clip continuation).
+                    ConditioningKind::GuideClip,
                 ],
                 control_kinds: None,
                 pass0_requirement: Pass0ConditioningRequirement::NoiseStartSupported,
@@ -66,7 +70,9 @@ pub fn route() -> RouteRecord {
             adapters: AdapterSurface::lora_and_lokr(AdapterInstallPolicy::ForwardResidual)
                 .with_routing(mlx_gen::gen_core::CanonicalAdapterRouting::new(
                     "minimax-h3-mlx",
-                    "transformer",
+                    // The adapter target is the DiT component; the partition literal stays a
+                    // named constant (`ref2va_checkpoint::every_dit_load_site_is_driven_by_the_task`).
+                    super::DIT_COMPONENT,
                     mlx_gen::gen_core::adapter_routing::families::minimax_h3_alias_table(),
                     true,
                 )),
@@ -107,6 +113,7 @@ pub fn route() -> RouteRecord {
             supported_family_extensions: vec![
                 mlx_gen::gen_core::FamilyExtensionKind::H3Veda,
                 mlx_gen::gen_core::FamilyExtensionKind::H3Reference,
+                mlx_gen::gen_core::FamilyExtensionKind::H3RefMods,
             ],
             ..Default::default()
         },

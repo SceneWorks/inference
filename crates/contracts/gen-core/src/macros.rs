@@ -73,6 +73,19 @@ macro_rules! register_image_embedder {
     };
 }
 
+/// Define a MiniMax-H3 RefMod extractor registration constant for an explicit provider catalog
+/// (SW-6056), parallel to [`register_image_embedder`](crate::register_image_embedder).
+#[macro_export]
+macro_rules! register_refmod_extractor {
+    ( $vis:vis const $name:ident = $desc:path => $load:path $(,)? ) => {
+        $vis const $name: $crate::registry::RefModExtractorRegistration =
+            $crate::registry::RefModExtractorRegistration {
+                descriptor: $desc,
+                load: |spec| $load(spec).map_err(::core::convert::Into::into),
+            };
+    };
+}
+
 /// Define a text-embedder registration constant for an explicit provider catalog.
 #[macro_export]
 macro_rules! register_text_embedder {
