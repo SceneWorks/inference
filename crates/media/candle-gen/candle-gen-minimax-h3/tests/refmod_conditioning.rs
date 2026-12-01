@@ -453,7 +453,7 @@ fn one_refmod_extractor_loads_its_vae_once_and_reuses_it_across_extractions() {
     use candle_gen_minimax_h3::refmod::MiniMaxH3RefModExtractor;
 
     let fresh = |req: &RefModExtractRequest| {
-        MiniMaxH3RefModExtractor::with_vae_loader(dev(), || Ok(vae()))
+        MiniMaxH3RefModExtractor::with_vae_loader(dev(), |_| Ok(vae()))
             .extract(req, &mut |_| {})
             .unwrap()
     };
@@ -470,7 +470,7 @@ fn one_refmod_extractor_loads_its_vae_once_and_reuses_it_across_extractions() {
         )
     };
 
-    let x = MiniMaxH3RefModExtractor::with_vae_loader(dev(), || Ok(vae()));
+    let x = MiniMaxH3RefModExtractor::with_vae_loader(dev(), |_| Ok(vae()));
     assert!(
         !x.is_vae_resident(),
         "weights-free until the first extraction"

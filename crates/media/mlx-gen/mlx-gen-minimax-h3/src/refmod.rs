@@ -16,8 +16,9 @@
 //!
 //! **Residency (SW-6061).** The extractor loads the encode half on its first extraction and keeps
 //! it resident ([`ResidentEncoder`]) for every later one, so a batch of compatible jobs run through
-//! one extractor pays one load. Dropping the extractor (or [`MiniMaxH3RefModExtractor::release_vae`])
-//! drops the VAE and drains MLX's allocator cache so its buffers return to the system.
+//! one extractor pays one load. Each extraction drains MLX's allocator cache afterwards so its
+//! transient buffers return to the system; dropping the extractor (or
+//! [`MiniMaxH3RefModExtractor::release_vae`]) drops the VAE and drains the cache again.
 
 use std::path::PathBuf;
 
@@ -72,9 +73,10 @@ impl MiniMaxH3RefModExtractor {
         Self::with_vae_loader(move || MiniMaxH3VideoVae::load_encode_only(&root, dtype))
     }
 
-    /// An extractor whose VAE comes from `load` — for a caller that builds the VAE itself (the
-    /// committed fixture VAE in the model proofs). `load` runs on the first extraction and again
-    /// only after a release.
+    /// An extractor whose VAE comes from `load` — the seam the model proofs use to hand in the
+    /// committed fixture VAE; production builds extractors with [`Self::from_snapshot`]. `load`
+    /// runs on the first extraction and again only after a release.
+    #[doc(hidden)]
     pub fn with_vae_loader(load: impl Fn() -> Result<MiniMaxH3VideoVae> + 'static) -> Self {
         Self {
             descriptor: refmod_extractor_descriptor(),
@@ -94,8 +96,9 @@ impl MiniMaxH3RefModExtractor {
     }
 
     /// Drop the resident VAE, if any, and drain MLX's allocator cache so its buffers return to the
-    /// system; the next extraction loads it again. Returns whether a VAE was resident. Dropping
-    /// the extractor does this.
+    /// system; the next extraction loads it again. Returns whether a VAE was released. Dropping
+    /// the extractor does this. Called from an extraction's own progress callback it releases
+    /// nothing and returns `false` ([`ResidentEncoder::release`]).
     pub fn release_vae(&self) -> bool {
         let Some(vae) = self.vae.release() else {
             return false;
@@ -291,6 +294,11 @@ impl RefModExtractor for MiniMaxH3RefModExtractor {
                 Ok((self.load_vae)()?)
             },
             |vae, on_progress| Ok(extract_with_vae(vae, req, on_progress)?),
+            // Return the extraction's transient buffers (the resident VAE stays) on every ending —
+            // including a panic, after the VAE dropped — except a poisoned error (`PIPE-15`).
+            || {
+                mlx_gen::residency::drain_allocator_cache();
+            },
         )
     }
 }
@@ -384,5 +392,36 @@ mod tests {
             assert_eq!(x.vae_loads(), 0);
         }
         assert!(!x.release_vae(), "nothing to release");
+    }
+
+    /// SW-6061: a panic inside an extraction (here, the loader) unwinds through the extractor's
+    /// cleanup guard without leaving it wedged: the next extraction runs normally.
+    #[test]
+    fn a_panicking_extraction_leaves_the_extractor_usable() {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = calls.clone();
+        let x = MiniMaxH3RefModExtractor::with_vae_loader(move || {
+            seen.set(seen.get() + 1);
+            if seen.get() == 1 {
+                panic!("loader panicked");
+            }
+            Err(Error::Msg("vae shard missing".into()))
+        });
+        let req = RefModExtractRequest::from_images(
+            vec![mlx_gen::gen_core::Image {
+                width: 32,
+                height: 32,
+                pixels: vec![0; 32 * 32 * 3],
+            }],
+            mlx_gen::gen_core::refmod::RefModRecipe::identity("x"),
+        );
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = x.extract(&req, &mut |_| {});
+        }));
+        assert!(panicked.is_err());
+        let e = x.extract(&req, &mut |_| {}).err().unwrap();
+        assert!(e.to_string().contains("vae shard missing"), "{e}");
+        assert_eq!(calls.get(), 2);
+        assert!(!x.is_vae_resident());
     }
 }

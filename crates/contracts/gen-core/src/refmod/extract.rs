@@ -143,9 +143,12 @@ pub struct RefModExtractorDescriptor {
 /// A loaded extractor loads its encoder on the first [`Self::extract`] (emitting
 /// `Progress::Loading(Renderer)` then) and keeps it resident for every later call, so a caller
 /// running several compatible extractions holds one extractor and pays one load. A failed load
-/// leaves nothing resident and the next call loads again; a cancelled or failed extraction keeps
-/// the encoder resident for the next call. Dropping the extractor releases the encoder and its
-/// device memory. Implementations hold it in a [`super::ResidentEncoder`].
+/// leaves nothing resident and the next call loads again; a cancelled extraction or one ending in
+/// a request-local failure ([`crate::ErrorClass::RequestLocal`]) keeps the encoder resident for the
+/// next call, while a poisoned failure (`ProviderPoisoned` / `ProcessPoisoned`) or a panic evicts
+/// it and the next call reloads. Dropping the extractor releases the encoder and its device
+/// memory. A progress callback must not call [`Self::extract`] on the same extractor (a nested
+/// call deadlocks). Implementations hold the encoder in a [`super::ResidentEncoder`].
 pub trait RefModExtractor {
     /// Checkpoint execution and measured resident bytes for the primary source, when available.
     fn checkpoint_weight_facts(&self) -> Option<crate::CheckpointWeightFacts> {

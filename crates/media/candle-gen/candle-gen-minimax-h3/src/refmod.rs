@@ -56,8 +56,9 @@ pub fn refmod_extractor_descriptor() -> RefModExtractorDescriptor {
     }
 }
 
-/// Loads the VAE's encode half; called on the first extraction and after a release.
-type VaeLoader = Box<dyn Fn() -> Result<MiniMaxH3VideoVae>>;
+/// Loads the VAE's encode half onto the given device; called on the first extraction and after a
+/// release. `Send`, so the extractor itself stays `Send`.
+type VaeLoader = Box<dyn Fn(&Device) -> Result<MiniMaxH3VideoVae> + Send>;
 
 /// The loaded extractor: the device, how to load the VAE's encode half onto it, and the VAE once
 /// loaded. The VAE stays resident across extractions and is released when the extractor drops
@@ -73,18 +74,20 @@ impl MiniMaxH3RefModExtractor {
     /// An extractor reading the encode half from snapshot `root`'s `vae/` onto `device` at
     /// `dtype` ([`MiniMaxH3VideoVae::load_encode_only`]). Weights-free until the first extraction.
     pub fn from_snapshot(root: PathBuf, device: Device, dtype: DType) -> Self {
-        let on = device.clone();
-        Self::with_vae_loader(device, move || {
-            MiniMaxH3VideoVae::load_encode_only(&root, &on, dtype)
+        Self::with_vae_loader(device, move |device| {
+            MiniMaxH3VideoVae::load_encode_only(&root, device, dtype)
         })
     }
 
-    /// An extractor on `device` whose VAE comes from `load` — for a caller that builds the VAE
-    /// itself (the committed fixture VAE in the model proofs). `load` must place the VAE on
-    /// `device`; it runs on the first extraction and again only after a release.
+    /// An extractor on `device` whose VAE comes from `load` — the seam the model proofs use to hand
+    /// in the committed fixture VAE; production builds extractors with [`Self::from_snapshot`].
+    /// `load` receives `device` and must place the VAE on it: an extraction whose loaded VAE is on
+    /// another device fails with a typed error and leaves nothing resident. It runs on the first
+    /// extraction and again only after a release.
+    #[doc(hidden)]
     pub fn with_vae_loader(
         device: Device,
-        load: impl Fn() -> Result<MiniMaxH3VideoVae> + 'static,
+        load: impl Fn(&Device) -> Result<MiniMaxH3VideoVae> + Send + 'static,
     ) -> Self {
         Self {
             descriptor: refmod_extractor_descriptor(),
@@ -106,17 +109,23 @@ impl MiniMaxH3RefModExtractor {
 
     /// Drop the resident VAE, if any, and release the device memory it held
     /// ([`crate::dit::release_device_memory`]); the next extraction loads it again. Returns whether
-    /// a VAE was resident. Dropping the extractor does this. A failed device release is logged:
-    /// the VAE is dropped either way.
+    /// a VAE was released. Dropping the extractor does this. Called from an extraction's own
+    /// progress callback it releases nothing and returns `false` ([`ResidentEncoder::release`]).
     pub fn release_vae(&self) -> bool {
         let Some(vae) = self.vae.release() else {
             return false;
         };
         drop(vae);
-        if let Err(e) = crate::dit::release_device_memory(&self.device) {
-            tracing::warn!("{REFMOD_EXTRACTOR_ID}: releasing the VAE's device memory failed: {e}");
-        }
+        self.release_device_memory("the VAE's");
         true
+    }
+
+    /// Synchronize the device so freed buffers return to it. A failure is logged, never raised:
+    /// it must not replace an extraction's outcome, and it runs from `Drop` and unwind paths.
+    fn release_device_memory(&self, what: &str) {
+        if let Err(e) = crate::dit::release_device_memory(&self.device) {
+            tracing::warn!("{REFMOD_EXTRACTOR_ID}: releasing {what} device memory failed: {e}");
+        }
     }
 }
 
@@ -296,29 +305,27 @@ impl RefModExtractor for MiniMaxH3RefModExtractor {
         if req.cancel.is_cancelled() {
             return Err(GenCoreError::Canceled);
         }
-        let artifact = self.vae.run(
+        // The cleanup frees the extraction's transient activations (the resident VAE stays) on
+        // every ending — including a panic, after the VAE dropped — except a poisoned error
+        // (`PIPE-15`).
+        self.vae.run(
             on_progress,
             |on_progress| {
                 on_progress(Progress::Loading(LoadPhase::Renderer));
-                Ok((self.load_vae)()?)
+                let vae = (self.load_vae)(&self.device)?;
+                if !vae.device().same_device(&self.device) {
+                    return Err(GenCoreError::Msg(format!(
+                        "{REFMOD_EXTRACTOR_ID}: the VAE loader placed the VAE on {:?}, not the \
+                         extractor's {:?}",
+                        vae.device().location(),
+                        self.device.location()
+                    )));
+                }
+                Ok(vae)
             },
             |vae, on_progress| Ok(extract_with_vae(vae, req, &self.device, on_progress)?),
-        );
-        // Free the extraction's transient activations; the resident VAE stays. Skipped after a
-        // poisoned error (`PIPE-15`). The extraction's own outcome wins: a failed release is
-        // logged, never allowed to replace a finished artifact or the extraction's error.
-        if artifact
-            .as_ref()
-            .err()
-            .is_none_or(GenCoreError::allows_gpu_cleanup)
-        {
-            if let Err(e) = crate::dit::release_device_memory(&self.device) {
-                tracing::warn!(
-                    "{REFMOD_EXTRACTOR_ID}: releasing device memory after extraction failed: {e}"
-                );
-            }
-        }
-        artifact
+            || self.release_device_memory("the extraction's"),
+        )
     }
 }
 
@@ -391,29 +398,69 @@ mod tests {
     /// again from a clean state. Weights-free: the loader fails before any tensor exists.
     #[test]
     fn a_failed_vae_load_leaves_the_extractor_clean_and_reusable() {
-        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
-        let x = MiniMaxH3RefModExtractor::with_vae_loader(Device::Cpu, move || {
-            seen.set(seen.get() + 1);
+        let x = MiniMaxH3RefModExtractor::with_vae_loader(Device::Cpu, move |_| {
+            seen.fetch_add(1, Ordering::Relaxed);
             Err(CandleError::Msg("vae shard missing".into()))
         });
-        let req = RefModExtractRequest::from_images(
+        let req = one_image_request();
+        for attempt in 1..=2 {
+            let mut events = Vec::new();
+            let e = x.extract(&req, &mut |p| events.push(p)).err().unwrap();
+            assert!(e.to_string().contains("vae shard missing"), "{e}");
+            assert_eq!(events, vec![Progress::Loading(LoadPhase::Renderer)]);
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                attempt,
+                "each extraction retries the load"
+            );
+            assert!(!x.is_vae_resident());
+            assert_eq!(x.vae_loads(), 0);
+        }
+        assert!(!x.release_vae(), "nothing to release");
+    }
+
+    fn one_image_request() -> RefModExtractRequest {
+        RefModExtractRequest::from_images(
             vec![candle_gen::gen_core::Image {
                 width: 32,
                 height: 32,
                 pixels: vec![0; 32 * 32 * 3],
             }],
             candle_gen::gen_core::refmod::RefModRecipe::identity("x"),
-        );
-        for attempt in 1..=2 {
-            let mut events = Vec::new();
-            let e = x.extract(&req, &mut |p| events.push(p)).err().unwrap();
-            assert!(e.to_string().contains("vae shard missing"), "{e}");
-            assert_eq!(events, vec![Progress::Loading(LoadPhase::Renderer)]);
-            assert_eq!(calls.get(), attempt, "each extraction retries the load");
-            assert!(!x.is_vae_resident());
-            assert_eq!(x.vae_loads(), 0);
-        }
-        assert!(!x.release_vae(), "nothing to release");
+        )
+    }
+
+    /// SW-6061: a panic inside an extraction (here, the loader) unwinds through the extractor's
+    /// cleanup guard without leaving it wedged: the next extraction runs normally.
+    #[test]
+    fn a_panicking_extraction_leaves_the_extractor_usable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let x = MiniMaxH3RefModExtractor::with_vae_loader(Device::Cpu, move |_| {
+            if seen.fetch_add(1, Ordering::Relaxed) == 0 {
+                panic!("loader panicked");
+            }
+            Err(CandleError::Msg("vae shard missing".into()))
+        });
+        let req = one_image_request();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = x.extract(&req, &mut |_| {});
+        }));
+        assert!(panicked.is_err());
+        let e = x.extract(&req, &mut |_| {}).err().unwrap();
+        assert!(e.to_string().contains("vae shard missing"), "{e}");
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(!x.is_vae_resident());
+    }
+
+    /// The concrete Candle extractor stays `Send` (its loader is `Send`).
+    #[test]
+    fn the_candle_extractor_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<MiniMaxH3RefModExtractor>();
     }
 }

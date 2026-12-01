@@ -468,6 +468,11 @@ impl MiniMaxH3VideoVae {
         })
     }
 
+    /// The device the VAE's tensors live on.
+    pub fn device(&self) -> &Device {
+        self.latents_mean.device()
+    }
+
     /// The config in force.
     pub fn config(&self) -> &MiniMaxH3VaeConfig {
         &self.cfg
