@@ -794,17 +794,213 @@ pub(crate) mod tests {
             }
         );
 
-        // Structural mutation witness: both joint and single-video Dev block loops must derive
-        // the control from the materialized block index in both residency modes, never skip a
-        // whole block by name.
+        // Verify to_block_stack_policy() produces the exact same (run_self, run_cross_modal)
+        // control tuple as attention_plan(index) across all 4 perturbation combinations.
+        let mut both = AvPerturbation::stg([28]);
+        both.isolate_modalities = true;
+        for pert in [
+            AvPerturbation::none(),
+            AvPerturbation::stg([28]),
+            AvPerturbation::modality_isolated(),
+            both,
+        ] {
+            let (branch, policy) = pert.to_block_stack_policy();
+            for idx in [0usize, 27, 28, 29] {
+                let action = policy.action_for(idx, branch);
+                assert_eq!(
+                    AvAttentionPlan {
+                        run_self: action.run_self_attention(),
+                        run_cross_modal: action.run_cross_modal_attention(),
+                    },
+                    pert.attention_plan(idx),
+                    "BlockStack policy must match AvPerturbation::attention_plan at block {idx}"
+                );
+            }
+        }
+
+        // Structural mutation witness: both joint and single-video Dev block loops must route
+        // perturbation through BlockStack (`to_block_stack_policy` + `ctx.perturbation`) in both
+        // residency modes so hooks.perturb / BlockStackConfig overrides take effect, never skipping
+        // a whole block by name.
         let source = include_str!("transformer.rs");
+        let prod_start = source
+            .rfind("impl AvDiT {")
+            .expect("transformer.rs must contain impl AvDiT");
+        let prod_source = &source[prod_start..];
         assert_eq!(
-            source.matches("perturbation.attention_plan(index)").count(),
-            5,
-            "four production loops plus this assertion must retain index-specific controls"
+            prod_source
+                .matches("perturbation.to_block_stack_policy()")
+                .count(),
+            2,
+            "joint and video-only entry points must both route through to_block_stack_policy"
+        );
+        assert_eq!(
+            prod_source
+                .matches("ctx.perturbation.run_self_attention()")
+                .count(),
+            4,
+            "all four resident/streamed production loops must consume ctx.perturbation self-attention"
+        );
+        assert_eq!(
+            prod_source
+                .matches("ctx.perturbation.run_cross_modal_attention()")
+                .count(),
+            2,
+            "both AV production loops must consume ctx.perturbation cross-modal attention"
         );
         assert!(source.contains("if control.run_cross_modal"));
         assert!(source.contains("let x = if run_self"));
+    }
+
+    #[test]
+    fn block_stack_ltx_hooks_override_perturbation_and_execute_full_lifecycle() {
+        use candle_gen::block_stack::{
+            BlockCheckpointPolicy, BlockHookContext, BlockObservationPolicy, BlockObservationTap,
+            BlockPerturbationAction, BlockStackConfig, BlockStackHooks, CandleBlockStack,
+            ExtraKvPayload,
+        };
+        use candle_gen::gen_core::CancelFlag;
+
+        struct LtxContractHooks {
+            events: Vec<String>,
+            recompute_count: usize,
+        }
+
+        impl BlockStackHooks<usize> for LtxContractHooks {
+            type ExtraKv = usize;
+
+            fn handles_checkpoint(&self) -> bool {
+                true
+            }
+
+            fn on_window_open(
+                &mut self,
+                _group_index: usize,
+                range: std::ops::Range<usize>,
+            ) -> candle_gen::gen_core::Result<()> {
+                self.events
+                    .push(format!("open:{}..{}", range.start, range.end));
+                Ok(())
+            }
+
+            fn on_window_evict(&mut self, _group_index: usize, range: std::ops::Range<usize>) {
+                self.events
+                    .push(format!("evict:{}..{}", range.start, range.end));
+            }
+
+            fn perturb(
+                &mut self,
+                ctx: &BlockHookContext<'_>,
+                policy_action: BlockPerturbationAction,
+            ) -> BlockPerturbationAction {
+                // Override block 1 to SkipSelfAndIsolateModality even though policy had None.
+                if ctx.local_index == 1 {
+                    BlockPerturbationAction::SkipSelfAndIsolateModality
+                } else {
+                    policy_action
+                }
+            }
+
+            fn extra_kv(
+                &mut self,
+                _state: &usize,
+                ctx: &BlockHookContext<'_>,
+            ) -> candle_gen::gen_core::Result<Option<ExtraKvPayload<usize>>> {
+                Ok((ctx.local_index == 2).then(|| ExtraKvPayload::new(ctx.global_index, 7)))
+            }
+
+            fn checkpoint<F>(
+                &mut self,
+                state: usize,
+                _ctx: &BlockHookContext<'_>,
+                mut run_block: F,
+            ) -> candle_gen::gen_core::Result<usize>
+            where
+                F: FnMut(usize) -> candle_gen::gen_core::Result<usize>,
+            {
+                let _ = run_block(state)?;
+                self.recompute_count += 1;
+                run_block(state)
+            }
+
+            fn observe(
+                &mut self,
+                tap: BlockObservationTap<'_, usize>,
+            ) -> candle_gen::gen_core::Result<()> {
+                self.events
+                    .push(format!("observe:{}:{}", tap.ctx.local_index, tap.state));
+                Ok(())
+            }
+        }
+
+        let stack = CandleBlockStack::new(AvDiT::block_stack_layout_for(4, 2, true)).unwrap();
+        let (branch, policy) = AvPerturbation::stg([0]).to_block_stack_policy();
+        let stack_cfg = BlockStackConfig::windowed(2)
+            .with_branch(branch)
+            .with_perturbation(policy)
+            .with_checkpoint(BlockCheckpointPolicy::Layers(vec![2]))
+            .with_observation(BlockObservationPolicy::Layers(vec![1, 3]));
+        let mut hooks = LtxContractHooks {
+            events: Vec::new(),
+            recompute_count: 0,
+        };
+        let mut observed_plans = Vec::new();
+        let (out, diag) = candle_gen::block_stack::run_streamed(
+            &stack,
+            &Device::Cpu,
+            0,
+            &stack_cfg,
+            &CancelFlag::default(),
+            0usize,
+            &mut hooks,
+            || Ok(()),
+            |_view, idx| Ok(idx),
+            |_blk, state, kv, ctx| {
+                let action = ctx.perturbation;
+                observed_plans.push((
+                    ctx.local_index,
+                    AvAttentionPlan {
+                        run_self: action.run_self_attention(),
+                        run_cross_modal: action.run_cross_modal_attention(),
+                    },
+                ));
+                Ok(state + 1 + kv.map_or(0, |p| p.payload))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(out, 11); // 4 blocks (+1 each) + 7 extra_kv on block 2
+        assert_eq!(hooks.recompute_count, 1);
+        assert_eq!(diag.windows_opened, 2);
+        assert_eq!(diag.evictions, 2);
+        assert_eq!(diag.checkpoints_applied, 1);
+        assert_eq!(diag.perturbations_applied, 2); // policy block 0 + hook override block 1
+        assert_eq!(diag.extra_kv_injections, 1);
+        assert_eq!(diag.observations_emitted, 2);
+        assert_eq!(
+            observed_plans[0],
+            (
+                0,
+                AvAttentionPlan {
+                    run_self: false,
+                    run_cross_modal: true
+                }
+            )
+        );
+        assert_eq!(
+            observed_plans[1],
+            (
+                1,
+                AvAttentionPlan {
+                    run_self: false,
+                    run_cross_modal: false
+                }
+            )
+        );
+        assert!(hooks.events.contains(&"open:0..2".to_string()));
+        assert!(hooks.events.contains(&"evict:2..4".to_string()));
+        assert!(hooks.events.iter().any(|e| e.starts_with("observe:1:")));
+        assert!(hooks.events.iter().any(|e| e.starts_with("observe:3:")));
     }
 
     pub(crate) fn tiny_cfg() -> AvConfig {
@@ -2207,10 +2403,43 @@ impl AvPerturbation {
         }
     }
 
+    #[cfg(test)]
     fn attention_plan(&self, block_index: usize) -> AvAttentionPlan {
         AvAttentionPlan {
             run_self: !self.skip_self_blocks.contains(&block_index),
             run_cross_modal: !self.isolate_modalities,
+        }
+    }
+
+    fn to_block_stack_policy(
+        &self,
+    ) -> (
+        candle_gen::block_stack::BranchKind,
+        candle_gen::block_stack::BlockPerturbationPolicy,
+    ) {
+        use candle_gen::block_stack::{BlockPerturbationPolicy, BranchKind, BranchSet};
+        match (self.skip_self_blocks.is_empty(), self.isolate_modalities) {
+            (true, false) => (BranchKind::Cond, BlockPerturbationPolicy::Disabled),
+            (false, false) => (
+                BranchKind::Stg,
+                BlockPerturbationPolicy::StgSkipSelf {
+                    layers: self.skip_self_blocks.clone(),
+                    branches: BranchSet::STG,
+                },
+            ),
+            (true, true) => (
+                BranchKind::ModalityIsolated,
+                BlockPerturbationPolicy::ModalityIsolated {
+                    branches: BranchSet::MODALITY_ISOLATED,
+                },
+            ),
+            (false, true) => (
+                BranchKind::Stg,
+                BlockPerturbationPolicy::StgAndModalityIsolated {
+                    layers: self.skip_self_blocks.clone(),
+                    branches: BranchSet::STG,
+                },
+            ),
         }
     }
 }
@@ -3083,6 +3312,36 @@ impl AvDiT {
         self.blocks.n_blocks()
     }
 
+    /// Declarative [`candle_gen::block_stack::BlockStackLayout`] for LTX given depth, window, and
+    /// streamability.
+    pub fn block_stack_layout_for(
+        num_blocks: usize,
+        window: usize,
+        streamable: bool,
+    ) -> candle_gen::block_stack::BlockStackLayout {
+        use candle_gen::block_stack::{BlockGroupKind, BlockGroupLayout, BlockStackLayout};
+        BlockStackLayout::single_group(
+            "ltx_av",
+            BlockGroupLayout::new(
+                "transformer_blocks",
+                "transformer_blocks.",
+                BlockGroupKind::CrossAttention,
+                num_blocks,
+            )
+            .with_streamable(streamable)
+            .with_default_window_size(Some(window))
+            .with_checkpoint(true)
+            .with_perturbation(true),
+        )
+    }
+
+    /// Declarative [`candle_gen::block_stack::BlockStackLayout`] describing LTX's Audio-Video DiT
+    /// block stack (`SW-7007` / `COMP-3`).
+    pub fn block_stack_layout(&self) -> candle_gen::block_stack::BlockStackLayout {
+        let window = candle_gen::lock_recover(&self.block_plan).window();
+        Self::block_stack_layout_for(self.blocks.n_blocks(), window, self.is_block_streamed())
+    }
+
     /// Select rung 4's window size for the requests that follow.
     ///
     /// Rejected on a resident stack rather than ignored: silently accepting a window on a stack that
@@ -3545,6 +3804,49 @@ impl AvDiT {
         perturbation: &AvPerturbation,
         scales: &ScaleContext<'_>,
     ) -> Result<(Tensor, Tensor)> {
+        let (v_vel, a_vel, _) = self.forward_with_ts_and_hooks(
+            video_latent,
+            audio_latent,
+            video_context,
+            audio_context,
+            video_keyframes_mask,
+            prepared,
+            v_ts,
+            a_ts,
+            perturbation,
+            scales,
+            None,
+            &mut candle_gen::block_stack::NoopBlockHooks,
+        )?;
+        Ok((v_vel, a_vel))
+    }
+
+    /// Hook-accepting AV forward through [`candle_gen::block_stack::CandleBlockStack`] so callers
+    /// can attach observation, perturbation-override, checkpoint, extra-KV, and window-lifecycle
+    /// hooks to both resident and streamed LTX trunks.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_with_ts_and_hooks<H>(
+        &self,
+        video_latent: &Tensor,
+        audio_latent: &Tensor,
+        video_context: &Tensor,
+        audio_context: &Tensor,
+        video_keyframes_mask: Option<&Tensor>,
+        prepared: &PreparedAvRope,
+        v_ts: &AvTs,
+        a_ts: &AvTs,
+        perturbation: &AvPerturbation,
+        scales: &ScaleContext<'_>,
+        stack_config: Option<candle_gen::block_stack::BlockStackConfig>,
+        hooks: &mut H,
+    ) -> Result<(
+        Tensor,
+        Tensor,
+        candle_gen::block_stack::BlockStackDiagnostics,
+    )>
+    where
+        H: candle_gen::block_stack::BlockStackHooks<(Tensor, Tensor)>,
+    {
         let audio = self.require_audio()?;
         candle_gen::execution::runtime(&self.device, self.video.dtype);
         candle_gen::execution::runtime(&self.device, audio.dtype);
@@ -3591,50 +3893,61 @@ impl AvDiT {
             cross_gate_ts: a_ts.cross_gate_ts.as_ref(),
         };
 
-        let (vx, ax) = match &self.blocks {
+        let stack = candle_gen::block_stack::CandleBlockStack::new(self.block_stack_layout())
+            .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?;
+        let (branch, policy) = perturbation.to_block_stack_policy();
+        let ((vx, ax), diag) = match &self.blocks {
             AvBlocks::Resident(blocks) => {
-                let (mut vx, mut ax) = (vx, ax);
-                for (index, block) in blocks.iter().enumerate() {
-                    let (nv, na) = block.forward_controlled(
-                        &vx,
-                        &ax,
-                        &va,
-                        &aa,
-                        perturbation.attention_plan(index),
-                    )?;
-                    vx = nv;
-                    ax = na;
-                }
-                (vx, ax)
+                let cfg = stack_config.unwrap_or_else(|| {
+                    candle_gen::block_stack::BlockStackConfig::resident_default()
+                        .with_branch(branch)
+                        .with_perturbation(policy)
+                });
+                stack
+                    .run_resident(
+                        0,
+                        blocks,
+                        &cfg,
+                        &self.cancel,
+                        (vx, ax),
+                        hooks,
+                        |block, (vx, ax), _kv, ctx| {
+                            let attn_plan = AvAttentionPlan {
+                                run_self: ctx.perturbation.run_self_attention(),
+                                run_cross_modal: ctx.perturbation.run_cross_modal_attention(),
+                            };
+                            Ok(block.forward_controlled(&vx, &ax, &va, &aa, attn_plan)?)
+                        },
+                    )
+                    .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?
             }
             AvBlocks::Streamed(stream) => {
-                // Rung 4. The schedule is the SHARED driver — window arithmetic, loop order,
-                // release discipline, the teardown synchronize and the cancellation contract all
-                // live in `gen_core::block_window` via Candle's binding. Only the "rebuild AvBlock
-                // n" step is this family's, and it lives in `crate::block_stream`.
+                // Rung 4 via the shared CandleBlockStack driver (`SW-7007` / `COMP-3`).
                 let plan = *candle_gen::lock_recover(&self.block_plan);
-                candle_gen::block_window::run_windowed(
+                let cfg = stack_config
+                    .unwrap_or_else(|| {
+                        candle_gen::block_stack::BlockStackConfig::windowed(plan.window())
+                            .with_branch(branch)
+                            .with_perturbation(policy)
+                    })
+                    .with_window(Some(plan.window()))
+                    .with_cancel_per_block(false);
+                candle_gen::block_stack::run_streamed(
+                    &stack,
                     &self.device,
-                    &plan,
+                    0,
+                    &cfg,
                     &self.cancel,
                     (vx, ax),
+                    hooks,
                     || stream.open(),
-                    |(mut vx, mut ax), view: &mut VarBuilder<'static>, range| {
-                        for index in range {
-                            let block = stream.materialize(view, index)?;
-                            let (nv, na) = block.forward_controlled(
-                                &vx,
-                                &ax,
-                                &va,
-                                &aa,
-                                perturbation.attention_plan(index),
-                            )?;
-                            vx = nv;
-                            ax = na;
-                            // `block` drops here: a window holds `window_size` blocks, never the
-                            // whole range's worth.
-                        }
-                        Ok((vx, ax))
+                    |view: &mut VarBuilder<'static>, index| stream.materialize(view, index),
+                    |block, (vx, ax), _kv, ctx| {
+                        let attn_plan = AvAttentionPlan {
+                            run_self: ctx.perturbation.run_self_attention(),
+                            run_cross_modal: ctx.perturbation.run_cross_modal_attention(),
+                        };
+                        Ok(block.forward_controlled(&vx, &ax, &va, &aa, attn_plan)?)
                     },
                 )
                 .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?
@@ -3642,7 +3955,7 @@ impl AvDiT {
         };
         let v_vel = self.video.output_head(&vx, &v_ts.emb_ts, scales)?;
         let a_vel = audio.output_head(&ax, &a_ts.emb_ts, scales)?;
-        Ok((v_vel, a_vel))
+        Ok((v_vel, a_vel, diag))
     }
 
     /// Patchify, timestep/prompt modulation, context cast and split-RoPE table construction for
@@ -4011,48 +4324,69 @@ impl AvDiT {
             cross_ss_ts: None,
             cross_gate_ts: None,
         };
+        let stack = candle_gen::block_stack::CandleBlockStack::new(self.block_stack_layout())
+            .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?;
+        let (branch, policy) = perturbation.to_block_stack_policy();
         vx = match &self.blocks {
             AvBlocks::Resident(blocks) => {
-                for (index, block) in blocks.iter().enumerate() {
-                    vx = block.self_and_text(
-                        &vx,
-                        &block.attn1,
-                        &block.attn2,
-                        &block.v_sst,
-                        &block.v_pst,
-                        &va,
-                        perturbation.attention_plan(index).run_self,
-                    )?;
-                    vx = block.feed_forward(&vx, &block.ff, &block.v_sst, &va)?;
-                }
-                vx
-            }
-            AvBlocks::Streamed(stream) => {
-                let plan = *candle_gen::lock_recover(&self.block_plan);
-                candle_gen::block_window::run_windowed(
-                    &self.device,
-                    &plan,
-                    &self.cancel,
-                    vx,
-                    || stream.open(),
-                    |mut vx, view: &mut VarBuilder<'static>, range| {
-                        for index in range {
-                            let block = stream.materialize(view, index)?;
-                            vx = block.self_and_text(
+                let cfg = candle_gen::block_stack::BlockStackConfig::resident_default()
+                    .with_branch(branch)
+                    .with_perturbation(policy);
+                let (out, _) = stack
+                    .run_resident(
+                        0,
+                        blocks,
+                        &cfg,
+                        &self.cancel,
+                        vx,
+                        &mut candle_gen::block_stack::NoopBlockHooks,
+                        |block, vx, _kv, ctx| {
+                            let vx = block.self_and_text(
                                 &vx,
                                 &block.attn1,
                                 &block.attn2,
                                 &block.v_sst,
                                 &block.v_pst,
                                 &va,
-                                perturbation.attention_plan(index).run_self,
+                                ctx.perturbation.run_self_attention(),
                             )?;
-                            vx = block.feed_forward(&vx, &block.ff, &block.v_sst, &va)?;
-                        }
-                        Ok(vx)
+                            Ok(block.feed_forward(&vx, &block.ff, &block.v_sst, &va)?)
+                        },
+                    )
+                    .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?;
+                out
+            }
+            AvBlocks::Streamed(stream) => {
+                let plan = *candle_gen::lock_recover(&self.block_plan);
+                let cfg = candle_gen::block_stack::BlockStackConfig::windowed(plan.window())
+                    .with_branch(branch)
+                    .with_perturbation(policy)
+                    .with_cancel_per_block(false);
+                let (out, _) = candle_gen::block_stack::run_streamed(
+                    &stack,
+                    &self.device,
+                    0,
+                    &cfg,
+                    &self.cancel,
+                    vx,
+                    &mut candle_gen::block_stack::NoopBlockHooks,
+                    || stream.open(),
+                    |view: &mut VarBuilder<'static>, index| stream.materialize(view, index),
+                    |block, vx, _kv, ctx| {
+                        let vx = block.self_and_text(
+                            &vx,
+                            &block.attn1,
+                            &block.attn2,
+                            &block.v_sst,
+                            &block.v_pst,
+                            &va,
+                            ctx.perturbation.run_self_attention(),
+                        )?;
+                        Ok(block.feed_forward(&vx, &block.ff, &block.v_sst, &va)?)
                     },
                 )
-                .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?
+                .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?;
+                out
             }
         };
         self.video.output_head(&vx, &v_ts.emb_ts, scales)
@@ -4187,5 +4521,34 @@ mod ltx_adaln_route_tests {
             f.len()
         );
         assert_eq!(mismatches, 0);
+    }
+
+    #[test]
+    fn block_stack_layout_and_perturbation_policy_contract() {
+        use candle_gen::block_stack::{BlockGroupKind, BlockPerturbationAction};
+
+        let layout = super::AvDiT::block_stack_layout_for(48, 4, true);
+        layout.validate().expect("valid LTX AV layout");
+        assert_eq!(layout.architecture_id, "ltx_av");
+        assert_eq!(layout.total_blocks(), 48);
+        assert_eq!(layout.groups[0].kind, BlockGroupKind::CrossAttention);
+        assert!(layout.is_streamable());
+
+        let (stg_branch, stg_policy) = super::AvPerturbation::stg([7]).to_block_stack_policy();
+        assert_eq!(
+            stg_policy.action_for(7, stg_branch),
+            BlockPerturbationAction::SkipSelfAttention
+        );
+        assert_eq!(
+            stg_policy.action_for(8, stg_branch),
+            BlockPerturbationAction::None
+        );
+
+        let (iso_branch, iso_policy) =
+            super::AvPerturbation::modality_isolated().to_block_stack_policy();
+        assert_eq!(
+            iso_policy.action_for(0, iso_branch),
+            BlockPerturbationAction::IsolateModality
+        );
     }
 }

@@ -60,9 +60,34 @@ fn modality_isolation_suppresses_only_cross_modal_attention() {
 
 #[test]
 fn controlled_path_uses_actual_indices_for_resident_and_streamed_blocks() {
+    // Verify to_block_stack_policy() produces the exact same (run_self, run_cross_modal)
+    // control tuple as attention_plan(index) across all 4 perturbation combinations.
+    let mut both = AvPerturbation::stg(&[28]);
+    both.isolate_modalities = true;
+    for pert in [
+        AvPerturbation::NONE,
+        AvPerturbation::stg(&[28]),
+        AvPerturbation::modality_isolated(),
+        both,
+    ] {
+        let (branch, policy) = pert.to_block_stack_policy();
+        for idx in [0usize, 27, 28, 29] {
+            let action = policy.action_for(idx, branch);
+            assert_eq!(
+                AvAttentionPlan {
+                    run_self: action.run_self_attention(),
+                    run_cross_modal: action.run_cross_modal_attention(),
+                },
+                pert.attention_plan(idx),
+                "BlockStack policy must match AvPerturbation::attention_plan at block {idx}"
+            );
+        }
+    }
+
     // Structural mutation proof: the resident and streamed loops for both AV and video-only
-    // execution must derive their per-block calls from the materialized/enumerated `index`,
-    // not a fixed STG layer or a mode that silently becomes a whole-block skip.
+    // execution must route perturbation through BlockStack (`to_block_stack_policy` +
+    // `ctx.perturbation`), never a fixed STG layer or a mode that silently becomes a whole-block
+    // skip, and never ignoring `hooks.perturb` / `BlockStackConfig` overrides.
     // The tests live in their own file, so `transformer.rs` and its production submodules
     // (sc-27342) hold only production uses.
     let source = [
@@ -75,10 +100,24 @@ fn controlled_path_uses_actual_indices_for_resident_and_streamed_blocks() {
         include_str!("video_dit.rs"),
     ]
     .concat();
-    let production_index_uses = source.matches("perturbation.attention_plan(index)").count();
     assert_eq!(
-        production_index_uses, 4,
-        "resident and streamed AV/video-only loops must all apply the actual block index"
+        source
+            .matches("perturbation.to_block_stack_policy()")
+            .count(),
+        2,
+        "AV and video-only entry points must both translate perturbation into BlockStack policy"
+    );
+    assert_eq!(
+        source.matches("ctx.perturbation.run_self_attention()").count(),
+        4,
+        "resident and streamed AV/video-only loops must all consume ctx.perturbation.run_self_attention()"
+    );
+    assert_eq!(
+        source
+            .matches("ctx.perturbation.run_cross_modal_attention()")
+            .count(),
+        2,
+        "resident and streamed AV loops must both consume ctx.perturbation.run_cross_modal_attention()"
     );
     assert!(
         source.contains("if run_self {") && source.contains("if control.run_cross_modal {"),
@@ -88,6 +127,153 @@ fn controlled_path_uses_actual_indices_for_resident_and_streamed_blocks() {
         source.contains("let cross = attn2.forward") && source.contains("self.feed_forward"),
         "STG/modality controls must retain text cross-attention and feed-forward"
     );
+}
+
+#[test]
+fn block_stack_ltx_hooks_override_perturbation_and_execute_full_lifecycle() {
+    use mlx_gen::block_stack::{
+        BlockCheckpointPolicy, BlockHookContext, BlockObservationPolicy, BlockObservationTap,
+        BlockPerturbationAction, BlockStackConfig, BlockStackHooks, ExtraKvPayload, MlxBlockStack,
+    };
+    use mlx_gen::CancelFlag;
+
+    struct MlxLtxContractHooks {
+        events: Vec<String>,
+        recompute_count: usize,
+    }
+
+    impl BlockStackHooks<usize> for MlxLtxContractHooks {
+        type ExtraKv = usize;
+
+        fn handles_checkpoint(&self) -> bool {
+            true
+        }
+
+        fn on_window_open(
+            &mut self,
+            _group_index: usize,
+            range: std::ops::Range<usize>,
+        ) -> mlx_gen::gen_core::Result<()> {
+            self.events
+                .push(format!("open:{}..{}", range.start, range.end));
+            Ok(())
+        }
+
+        fn on_window_evict(&mut self, _group_index: usize, range: std::ops::Range<usize>) {
+            self.events
+                .push(format!("evict:{}..{}", range.start, range.end));
+        }
+
+        fn perturb(
+            &mut self,
+            ctx: &BlockHookContext<'_>,
+            policy_action: BlockPerturbationAction,
+        ) -> BlockPerturbationAction {
+            if ctx.local_index == 1 {
+                BlockPerturbationAction::SkipSelfAndIsolateModality
+            } else {
+                policy_action
+            }
+        }
+
+        fn extra_kv(
+            &mut self,
+            _state: &usize,
+            ctx: &BlockHookContext<'_>,
+        ) -> mlx_gen::gen_core::Result<Option<ExtraKvPayload<usize>>> {
+            Ok((ctx.local_index == 2).then(|| ExtraKvPayload::new(ctx.global_index, 5)))
+        }
+
+        fn checkpoint<F>(
+            &mut self,
+            state: usize,
+            _ctx: &BlockHookContext<'_>,
+            mut run_block: F,
+        ) -> mlx_gen::gen_core::Result<usize>
+        where
+            F: FnMut(usize) -> mlx_gen::gen_core::Result<usize>,
+        {
+            let _ = run_block(state)?;
+            self.recompute_count += 1;
+            run_block(state)
+        }
+
+        fn observe(
+            &mut self,
+            tap: BlockObservationTap<'_, usize>,
+        ) -> mlx_gen::gen_core::Result<()> {
+            self.events
+                .push(format!("observe:{}:{}", tap.ctx.local_index, tap.state));
+            Ok(())
+        }
+    }
+
+    let stack = MlxBlockStack::new(AvDiT::block_stack_layout_for(4, 2, true)).unwrap();
+    let (branch, policy) = AvPerturbation::stg(&[0]).to_block_stack_policy();
+    let stack_cfg = BlockStackConfig::windowed(2)
+        .with_branch(branch)
+        .with_perturbation(policy)
+        .with_checkpoint(BlockCheckpointPolicy::Layers(vec![2]))
+        .with_observation(BlockObservationPolicy::Layers(vec![1, 3]));
+    let mut hooks = MlxLtxContractHooks {
+        events: Vec::new(),
+        recompute_count: 0,
+    };
+    let mut plans = Vec::new();
+    let (out, diag) = stack
+        .run_streamed_with_release(
+            0,
+            &stack_cfg,
+            &CancelFlag::default(),
+            0usize,
+            &mut hooks,
+            || Ok(()),
+            |_v, idx| Ok(idx),
+            |_| Ok(()),
+            || {},
+            |_blk, state, kv, ctx| {
+                plans.push((
+                    ctx.local_index,
+                    AvAttentionPlan {
+                        run_self: ctx.perturbation.run_self_attention(),
+                        run_cross_modal: ctx.perturbation.run_cross_modal_attention(),
+                    },
+                ));
+                Ok(state + 1 + kv.map_or(0, |p| p.payload))
+            },
+        )
+        .unwrap();
+
+    assert_eq!(out, 9);
+    assert_eq!(hooks.recompute_count, 1);
+    assert_eq!(diag.windows_opened, 2);
+    assert_eq!(diag.evictions, 2);
+    assert_eq!(diag.checkpoints_applied, 1);
+    assert_eq!(diag.perturbations_applied, 2);
+    assert_eq!(diag.extra_kv_injections, 1);
+    assert_eq!(diag.observations_emitted, 2);
+    assert_eq!(
+        plans[0],
+        (
+            0,
+            AvAttentionPlan {
+                run_self: false,
+                run_cross_modal: true
+            }
+        )
+    );
+    assert_eq!(
+        plans[1],
+        (
+            1,
+            AvAttentionPlan {
+                run_self: false,
+                run_cross_modal: false
+            }
+        )
+    );
+    assert!(hooks.events.contains(&"open:0..2".to_string()));
+    assert!(hooks.events.contains(&"evict:2..4".to_string()));
 }
 
 /// sc-18789: the keyframe absolute-position marker lands on exactly the tokens the mask

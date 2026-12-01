@@ -5,10 +5,13 @@
 //! candle-transformers' FLUX model. The diffusers loaders preserve split and packed projections
 //! and can materialize bounded windows from device-format sidecars.
 
-use std::ops::Range;
 use std::sync::Arc;
 
 use candle_core::{DType, Device, IndexOp, Result, Tensor, D};
+use candle_gen::block_stack::{
+    BlockHookContext, BlockPerturbationPolicy, BlockStackConfig, BlockStackHooks, BlockStackLayout,
+    BranchKind, BranchSet, CandleBlockStack, CandlePostBlockHook, ExtraKvPayload, NoopBlockHooks,
+};
 use candle_gen::gen_core::attention_budget::{AttentionBudget, AttentionPlan};
 use candle_gen::gen_core::CancelFlag;
 use candle_gen::quant::PackedWeightSidecars;
@@ -1108,45 +1111,68 @@ impl<Block> Blocks<Block> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run<State>(
+    fn run_with_stack<State, H>(
         &self,
+        stack: &CandleBlockStack,
+        group_index: usize,
         device: &Device,
         window: usize,
         cancel: &CancelFlag,
+        config: &BlockStackConfig,
         state: State,
+        hooks: &mut H,
         load: impl Fn(&ProjectionLoader<'_, '_>) -> Result<Block>,
-        step: impl Fn(State, usize, &Block) -> candle_gen::Result<State>,
-    ) -> candle_gen::Result<State> {
-        let run = |mut state: State, first: usize, blocks: &[Block]| -> candle_gen::Result<State> {
-            for (offset, block) in blocks.iter().enumerate() {
-                candle_gen::check_cancel(cancel)?;
-                state = step(state, first + offset, block)?;
-            }
-            Ok(state)
-        };
+        mut step: impl FnMut(State, &Block, &BlockHookContext<'_>) -> candle_gen::Result<State>,
+    ) -> candle_gen::Result<State>
+    where
+        H: BlockStackHooks<State>,
+    {
+        if self.len() == 0 {
+            return Ok(state);
+        }
         match self {
-            Self::Resident(blocks) => run(state, 0, blocks),
-            Self::Streamed(source) => {
-                let plan = candle_gen::block_window::BlockPlan::new(source.count, window.max(1))?;
-                candle_gen::block_window::run_windowed(
-                    device,
-                    &plan,
+            Self::Resident(blocks) => {
+                let resident_cfg = config.clone().with_window(None).with_cancel_per_block(true);
+                let (out, _) = stack.run_resident(
+                    group_index,
+                    blocks,
+                    &resident_cfg,
                     cancel,
                     state,
+                    hooks,
+                    |block, state, _kv: Option<&ExtraKvPayload<H::ExtraKv>>, ctx| {
+                        step(state, block, ctx)
+                    },
+                )?;
+                Ok(out)
+            }
+            Self::Streamed(source) => {
+                let streamed_cfg = config
+                    .clone()
+                    .with_window(Some(window.max(1)))
+                    .with_cancel_per_block(true);
+                let (out, _) = candle_gen::block_stack::run_streamed(
+                    stack,
+                    device,
+                    group_index,
+                    &streamed_cfg,
+                    cancel,
+                    state,
+                    hooks,
                     || Ok(source.weights.clone()),
-                    |state, view, range: Range<usize>| {
-                        let first = range.start;
+                    |view, index| {
                         let loader = ProjectionLoader {
                             vb: view.pp(source.prefix),
                             prefix: source.sidecars.as_ref().map(|_| source.prefix.to_owned()),
                             sidecars: source.sidecars.as_deref(),
                         };
-                        let blocks = range
-                            .map(|index| load(&loader.at(&index.to_string())))
-                            .collect::<Result<Vec<_>>>()?;
-                        run(state, first, &blocks)
+                        Ok(load(&loader.at(&index.to_string()))?)
                     },
-                )
+                    |block, state, _kv: Option<&ExtraKvPayload<H::ExtraKv>>, ctx| {
+                        step(state, block, ctx)
+                    },
+                )?;
+                Ok(out)
             }
         }
     }
@@ -1349,6 +1375,29 @@ impl FluxDit {
 
     pub fn num_double_blocks(&self) -> usize {
         self.double.len()
+    }
+
+    /// Declarative MMDiT [`BlockStackLayout`] for FLUX.1 given checkpoint layout and block counts.
+    fn block_stack_layout_for(
+        layout: Layout,
+        double_blocks: usize,
+        single_blocks: usize,
+        streamable: bool,
+    ) -> BlockStackLayout {
+        BlockStackLayout::mmdit(
+            "flux1",
+            format!("{}.", layout.double_prefix()),
+            double_blocks,
+            format!("{}.", layout.single_prefix()),
+            single_blocks,
+            streamable,
+        )
+    }
+
+    /// Declarative MMDiT [`BlockStackLayout`] describing this FLUX.1 transformer's double and
+    /// single block stacks (`SW-7007` / `COMP-3`).
+    pub fn block_stack_layout(&self) -> BlockStackLayout {
+        Self::block_stack_layout_for(self.layout, self.double.len(), self.single.len(), true)
     }
 
     /// Walk the projection names of the actual checkpoint, including fused native targets.
@@ -1837,69 +1886,173 @@ impl FluxDit {
             })
             .transpose()?;
 
-        let perturbed =
-            |index| pag_layers.is_some_and(|layers| layers.binary_search(&(index as u32)).is_ok());
-        let (image, text) = self.double.run(
-            &self.device,
-            transformer_window,
-            cancel,
-            (image_hidden, text_hidden),
-            |loader| DoubleStreamBlock::new(self.layout, self.dims, loader),
-            |(image, text), index, block| {
-                let (mut image, text) = block.forward(
+        let text_len = text_hidden.dim(1)?;
+        let image_len = image_hidden.dim(1)?;
+        let mut stack_config = BlockStackConfig::resident_default().with_cancel_per_block(true);
+        if let Some(layers) = pag_layers.filter(|layers| !layers.is_empty()) {
+            stack_config = stack_config.with_branch(BranchKind::Pag).with_perturbation(
+                BlockPerturbationPolicy::pag_layers(layers, text_len, BranchSet::PAG),
+            );
+        }
+
+        let (image, text) = if self.double.len() == 0 {
+            (image_hidden, text_hidden)
+        } else {
+            let stack = if self.single.len() > 0 {
+                CandleBlockStack::new(self.block_stack_layout())?
+            } else {
+                CandleBlockStack::new(BlockStackLayout::single_group(
+                    "flux1",
+                    candle_gen::block_stack::BlockGroupLayout::new(
+                        "double_blocks",
+                        format!("{}.", self.layout.double_prefix()),
+                        candle_gen::block_stack::BlockGroupKind::DoubleStream,
+                        self.double.len(),
+                    )
+                    .with_streamable(true)
+                    .with_perturbation(true),
+                ))?
+            };
+            let run_double = |(image, text): (Tensor, Tensor),
+                              block: &DoubleStreamBlock,
+                              ctx: &BlockHookContext<'_>|
+             -> candle_gen::Result<(Tensor, Tensor)> {
+                let index = ctx.local_index;
+                block.forward(
                     &image,
                     &text,
                     &embedding,
                     &pe,
                     ip.map(|injector| (injector, index)),
                     attention_plan,
-                    perturbed(index),
-                )?;
-                // Identity is added after the block (and IP), then the scaled control sample.
-                if let Some(injector) = injector {
-                    if let Some(residual) = injector.after_double(index, &image)? {
-                        image = (&image + residual.to_dtype(image.dtype())?)?;
-                    }
-                }
-                if let Some((residuals, interval)) = &scaled_control {
-                    let control_index = (index / interval).min(residuals.len() - 1);
-                    image = (&image + &residuals[control_index])?;
-                }
-                Ok((image, text))
-            },
-        )?;
+                    ctx.perturbation.is_active(),
+                )
+            };
+            if injector.is_none() && scaled_control.is_none() {
+                self.double.run_with_stack(
+                    &stack,
+                    0,
+                    &self.device,
+                    transformer_window,
+                    cancel,
+                    &stack_config,
+                    (image_hidden, text_hidden),
+                    &mut NoopBlockHooks,
+                    |loader| DoubleStreamBlock::new(self.layout, self.dims, loader),
+                    run_double,
+                )?
+            } else {
+                let mut post_hook = CandlePostBlockHook::new(
+                    |(mut image, text): (Tensor, Tensor),
+                     ctx|
+                     -> candle_gen::Result<(Tensor, Tensor)> {
+                        let index = ctx.local_index;
+                        // Identity is added after the block (and IP), then the scaled control sample.
+                        if let Some(injector) = injector {
+                            if let Some(residual) = injector.after_double(index, &image)? {
+                                image = (&image + residual.to_dtype(image.dtype())?)?;
+                            }
+                        }
+                        if let Some((residuals, interval)) = &scaled_control {
+                            let control_index = (index / interval).min(residuals.len() - 1);
+                            image = (&image + &residuals[control_index])?;
+                        }
+                        Ok((image, text))
+                    },
+                );
+                self.double.run_with_stack(
+                    &stack,
+                    0,
+                    &self.device,
+                    transformer_window,
+                    cancel,
+                    &stack_config,
+                    (image_hidden, text_hidden),
+                    &mut post_hook,
+                    |loader| DoubleStreamBlock::new(self.layout, self.dims, loader),
+                    run_double,
+                )?
+            }
+        };
 
-        let text_len = text.dim(1)?;
-        let image_len = image.dim(1)?;
-        let num_double = self.num_double_blocks();
         let joint = Tensor::cat(&[&text, &image], 1)?;
-        let joint = self.single.run(
-            &self.device,
-            transformer_window,
-            cancel,
-            joint,
-            |loader| SingleStreamBlock::new(self.layout, self.dims, loader),
-            |joint, index, block| {
-                let mut joint = block.forward(
+        let joint = if self.single.len() == 0 {
+            joint
+        } else {
+            let (stack, group_idx) = if self.double.len() > 0 {
+                (CandleBlockStack::new(self.block_stack_layout())?, 1)
+            } else {
+                (
+                    CandleBlockStack::new(BlockStackLayout::single_group(
+                        "flux1",
+                        candle_gen::block_stack::BlockGroupLayout::new(
+                            "single_blocks",
+                            format!("{}.", self.layout.single_prefix()),
+                            candle_gen::block_stack::BlockGroupKind::SingleStream,
+                            self.single.len(),
+                        )
+                        .with_streamable(true)
+                        .with_perturbation(true),
+                    ))?,
+                    0,
+                )
+            };
+            let run_single = |joint: Tensor,
+                              block: &SingleStreamBlock,
+                              ctx: &BlockHookContext<'_>|
+             -> candle_gen::Result<Tensor> {
+                block.forward(
                     &joint,
                     &embedding,
                     &pe,
                     attention_plan,
-                    perturbed(num_double + index).then_some(text_len),
-                )?;
-                if let Some(injector) =
-                    injector.filter(|injector| injector.injects_after_single(index))
-                {
-                    let image = joint.narrow(1, text_len, image_len)?;
-                    if let Some(residual) = injector.after_single(index, &image)? {
-                        let image = (image + residual.to_dtype(joint.dtype())?)?;
-                        let text = joint.narrow(1, 0, text_len)?;
-                        joint = Tensor::cat(&[&text, &image], 1)?;
-                    }
-                }
-                Ok(joint)
-            },
-        )?;
+                    ctx.perturbation.is_active().then_some(text_len),
+                )
+            };
+            if injector.is_none() {
+                self.single.run_with_stack(
+                    &stack,
+                    group_idx,
+                    &self.device,
+                    transformer_window,
+                    cancel,
+                    &stack_config,
+                    joint,
+                    &mut NoopBlockHooks,
+                    |loader| SingleStreamBlock::new(self.layout, self.dims, loader),
+                    run_single,
+                )?
+            } else {
+                let mut post_hook = CandlePostBlockHook::new(
+                    |mut joint: Tensor, ctx| -> candle_gen::Result<Tensor> {
+                        let index = ctx.local_index;
+                        if let Some(injector) =
+                            injector.filter(|injector| injector.injects_after_single(index))
+                        {
+                            let image = joint.narrow(1, text_len, image_len)?;
+                            if let Some(residual) = injector.after_single(index, &image)? {
+                                let image = (image + residual.to_dtype(joint.dtype())?)?;
+                                let text = joint.narrow(1, 0, text_len)?;
+                                joint = Tensor::cat(&[&text, &image], 1)?;
+                            }
+                        }
+                        Ok(joint)
+                    },
+                );
+                self.single.run_with_stack(
+                    &stack,
+                    group_idx,
+                    &self.device,
+                    transformer_window,
+                    cancel,
+                    &stack_config,
+                    joint,
+                    &mut post_hook,
+                    |loader| SingleStreamBlock::new(self.layout, self.dims, loader),
+                    run_single,
+                )?
+            }
+        };
         let image = match self.layout {
             Layout::Bfl => joint.i((.., text_len..))?,
             Layout::Diffusers => joint.narrow(1, text_len, image_len)?,
@@ -3793,5 +3946,25 @@ mod sw6129_adaln_route_tests {
             f.len()
         );
         assert_eq!(mismatches, 0);
+    }
+
+    #[test]
+    fn block_stack_layout_declares_flux1_mmdit_groups() {
+        let diffusers =
+            super::FluxDit::block_stack_layout_for(super::Layout::Diffusers, 19, 38, true);
+        diffusers.validate().expect("valid diffusers FLUX.1 layout");
+        assert_eq!(diffusers.architecture_id, "flux1");
+        assert_eq!(diffusers.total_blocks(), 57);
+        assert_eq!(diffusers.groups[0].weight_prefix, "transformer_blocks.");
+        assert_eq!(
+            diffusers.groups[1].weight_prefix,
+            "single_transformer_blocks."
+        );
+        assert!(diffusers.is_streamable());
+
+        let bfl = super::FluxDit::block_stack_layout_for(super::Layout::Bfl, 19, 38, true);
+        bfl.validate().expect("valid BFL FLUX.1 layout");
+        assert_eq!(bfl.groups[0].weight_prefix, "double_blocks.");
+        assert_eq!(bfl.groups[1].weight_prefix, "single_blocks.");
     }
 }

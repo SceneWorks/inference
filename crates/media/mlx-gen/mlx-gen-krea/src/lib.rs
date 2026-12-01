@@ -68,7 +68,8 @@ pub mod vae;
 pub mod weight_plan;
 
 pub use block_stream::{
-    block_stream_diagnostics, reset_block_stream_diagnostics, BlockStreamDiagnostics,
+    block_stack_diagnostics, block_stream_diagnostics, reset_block_stream_diagnostics,
+    BlockStreamDiagnostics,
 };
 pub use config::Krea2Config;
 pub use control::Krea2ControlBranch;

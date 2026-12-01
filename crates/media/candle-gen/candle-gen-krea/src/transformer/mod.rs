@@ -23,11 +23,17 @@ pub mod rope;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use candle_gen::block_stack::{
+    BlockGroupKind, BlockGroupLayout, BlockPerturbationPolicy, BlockStackConfig,
+    BlockStackDiagnostics, BlockStackHooks, BlockStackLayout, BranchKind, BranchSet,
+    CandleBlockStack, NoopBlockHooks,
+};
 use candle_gen::candle_core::{DType, Device, Result, Tensor};
 use candle_gen::gen_core::attention_budget::AttentionPlan;
 use candle_gen::quant::{AdaptLinear, Nvfp4Context};
 use candle_gen::train::gradient_checkpoint::Segment;
 use candle_gen::train::lora::AdaptLoraHost;
+#[cfg(test)]
 use candle_gen::BlockPlan;
 
 use crate::adapters::{PhaseAdapterBindings, PhaseAdapterSelection, PhaseAdapterTopology};
@@ -392,17 +398,38 @@ fn materialize_window(
 /// [`candle_gen::block_window::run_windowed`] instead (SC-15792) — it needs window arithmetic and a
 /// release discipline this helper does not model, and re-deriving those per family is the fork that
 /// rung 4 exists to prevent. The two agree on cancellation granularity: one checkpoint per block.
+#[cfg(test)]
 fn fold_block_sequence<T>(
     num_blocks: usize,
     cancel: &candle_gen::gen_core::CancelFlag,
-    mut state: T,
+    state: T,
     mut apply: impl FnMut(usize, T) -> candle_gen::Result<T>,
 ) -> candle_gen::Result<T> {
-    for index in 0..num_blocks {
-        candle_gen::check_cancel(cancel)?;
-        state = apply(index, state)?;
+    if num_blocks == 0 {
+        return Ok(state);
     }
-    Ok(state)
+    let layout = BlockStackLayout::single_group(
+        "krea_2_test_fold",
+        BlockGroupLayout::new(
+            "transformer_blocks",
+            "transformer_blocks.",
+            BlockGroupKind::SingleStream,
+            num_blocks,
+        ),
+    );
+    let stack = CandleBlockStack::new(layout)?;
+    let indices: Vec<usize> = (0..num_blocks).collect();
+    let config = BlockStackConfig::resident_default().with_cancel_per_block(true);
+    let (out, _) = stack.run_resident(
+        0,
+        &indices,
+        &config,
+        cancel,
+        state,
+        &mut NoopBlockHooks,
+        |&index, state, _kv, _ctx| apply(index, state),
+    )?;
+    Ok(out)
 }
 
 /// How many distinct RoPE geometries to keep cached per render. Under true CFG each denoise step
@@ -1124,14 +1151,50 @@ impl Krea2Transformer {
         unpatchify(&img_out, ctx.ht, ctx.wt, ctx.patch, ctx.latent_ch)
     }
 
+    /// Declarative [`BlockStackLayout`] for Krea 2 given layer count and streamability.
+    pub fn block_stack_layout_for(num_layers: usize, streamable: bool) -> BlockStackLayout {
+        BlockStackLayout::single_group(
+            "krea_2",
+            BlockGroupLayout::new(
+                "transformer_blocks",
+                "transformer_blocks.",
+                BlockGroupKind::SingleStream,
+                num_layers,
+            )
+            .with_streamable(streamable)
+            .with_default_window_size(Some(DEFAULT_TRANSFORMER_WINDOW))
+            .with_checkpoint(true)
+            .with_perturbation(true),
+        )
+    }
+
+    /// Declarative [`BlockStackLayout`] describing Krea 2's single-stream DiT block stack
+    /// (`SW-7007` / `COMP-3`).
+    pub fn block_stack_layout(&self) -> BlockStackLayout {
+        Self::block_stack_layout_for(
+            self.cfg.num_layers,
+            matches!(self.blocks, TransformerBlocks::Streamed(_)),
+        )
+    }
+
     pub(crate) fn forward_main(
         &self,
-        mut combined: Tensor,
+        combined: Tensor,
         ctx: &MainCtx,
     ) -> candle_gen::Result<Tensor> {
-        for blk in self.blocks()? {
-            combined = blk.forward(&combined, &ctx.tvec, &ctx.rcos, &ctx.rsin)?;
-        }
+        let blocks = self.blocks()?;
+        let stack = CandleBlockStack::new(self.block_stack_layout())?;
+        let config = BlockStackConfig::resident_default();
+        let cancel = candle_gen::gen_core::CancelFlag::default();
+        let (combined, _) = stack.run_resident(
+            0,
+            blocks,
+            &config,
+            &cancel,
+            combined,
+            &mut NoopBlockHooks,
+            |blk, state, _kv, _hook_ctx| Ok(blk.forward(&state, &ctx.tvec, &ctx.rcos, &ctx.rsin)?),
+        )?;
         Ok(self.velocity_out(&combined, ctx)?)
     }
 
@@ -1369,6 +1432,38 @@ impl Krea2Transformer {
         })
     }
 
+    /// Hook-accepting forward pass through [`CandleBlockStack`] (`SW-7007` / `COMP-3`),
+    /// returning `(velocity, diagnostics)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_hooks<H>(
+        &self,
+        latent: &Tensor,
+        timestep: &Tensor,
+        context: &Tensor,
+        transformer_window: usize,
+        cancel: &candle_gen::gen_core::CancelFlag,
+        stack_config: Option<BlockStackConfig>,
+        hooks: &mut H,
+    ) -> candle_gen::Result<(Tensor, BlockStackDiagnostics)>
+    where
+        H: BlockStackHooks<Tensor>,
+    {
+        let (_, _, h, w) = latent.dims4()?;
+        let prepared = self.prepare_conditioning(context, (w * 8) as u32, (h * 8) as u32)?;
+        self.forward_prepared_with_hooks(
+            latent,
+            timestep,
+            &prepared,
+            &[],
+            self.attn_budget,
+            transformer_window,
+            cancel,
+            None,
+            stack_config,
+            hooks,
+        )
+    }
+
     /// [`Self::forward`] with the constrained-card attention budget, the rung-4 block window, and
     /// cancellation threaded through the block loop.
     ///
@@ -1480,6 +1575,42 @@ impl Krea2Transformer {
         cancel: &candle_gen::gen_core::CancelFlag,
         phase: Option<&PhaseAdapterSelection<'_>>,
     ) -> candle_gen::Result<Tensor> {
+        let (out, _) = self.forward_prepared_with_hooks(
+            latent,
+            timestep,
+            prepared,
+            perturbed_layers,
+            attention_scores_budget,
+            transformer_window,
+            cancel,
+            phase,
+            None,
+            &mut NoopBlockHooks,
+        )?;
+        Ok(out)
+    }
+
+    /// Hook-accepting prepared forward through [`CandleBlockStack`] so callers can attach
+    /// `observe`, `perturb`, `checkpoint`, `extra_kv`, and `on_window_open`/`on_window_evict`
+    /// hooks to both resident and rung-4 streamed Krea 2 trunks while preserving SC-15792's
+    /// window-level batch materialization contract.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_prepared_with_hooks<H>(
+        &self,
+        latent: &Tensor,
+        timestep: &Tensor,
+        prepared: &PreparedConditioning,
+        perturbed_layers: &[u32],
+        attention_scores_budget: usize,
+        transformer_window: usize,
+        cancel: &candle_gen::gen_core::CancelFlag,
+        phase: Option<&PhaseAdapterSelection<'_>>,
+        stack_config: Option<BlockStackConfig>,
+        hooks: &mut H,
+    ) -> candle_gen::Result<(Tensor, BlockStackDiagnostics)>
+    where
+        H: BlockStackHooks<Tensor>,
+    {
         self.validate_prepared(latent, prepared)?;
         let cfg = &self.cfg;
         let p = cfg.patch_size;
@@ -1487,60 +1618,84 @@ impl Krea2Transformer {
         let _int8 = (!candle_gen::op_mode::is_composable_mode())
             .then(|| self.int8_scope())
             .flatten();
-        let perturb = |index: usize| {
-            perturbed_layers
-                .binary_search(&(index as u32))
-                .is_ok()
-                .then_some(prepared.cap_len)
-        };
 
         // Image patch embed + changing timestep front-end; text projection/RoPE are request-owned.
         let img = self.embed_image_phase(latent, phase)?; // [b, img_len, hidden]
         candle_gen::execution::component_runtime("krea/transformer", img.device(), img.dtype());
         let (t, tvec) = self.phase_time_front_end(timestep, phase)?;
 
-        // Fuse to the joint sequence and run the single-stream stack under the joint RoPE.
-        let mut combined = prepared.joint_tokens(&img)?; // [b, cap+img_len, hidden]
-        match &self.blocks {
-            TransformerBlocks::Resident(blocks) => {
-                for (index, blk) in blocks.iter().enumerate() {
-                    candle_gen::check_cancel(cancel)?;
-                    combined = blk.forward_with_attention_and_phase(
-                        &combined,
+        // Fuse to the joint sequence and run the single-stream stack under the joint RoPE via
+        // the shared CandleBlockStack driver (`SW-7007` / `COMP-3`).
+        let combined = prepared.joint_tokens(&img)?; // [b, cap+img_len, hidden]
+        let stack = CandleBlockStack::new(self.block_stack_layout())?;
+        let stack_config = match stack_config {
+            Some(cfg) => cfg.with_cancel_per_block(true),
+            None => {
+                let mut cfg = BlockStackConfig::resident_default().with_cancel_per_block(true);
+                if !perturbed_layers.is_empty() {
+                    cfg = cfg.with_branch(BranchKind::Pag).with_perturbation(
+                        BlockPerturbationPolicy::pag_layers(
+                            perturbed_layers,
+                            prepared.cap_len,
+                            BranchSet::PAG,
+                        ),
+                    );
+                }
+                cfg
+            }
+        };
+        let (combined, diag) = match &self.blocks {
+            TransformerBlocks::Resident(blocks) => stack.run_resident(
+                0,
+                blocks,
+                &stack_config,
+                cancel,
+                combined,
+                hooks,
+                |blk, state, _kv, ctx| {
+                    let perturb = ctx.perturbation.is_active().then_some(prepared.cap_len);
+                    blk.forward_with_attention_and_phase(
+                        &state,
                         &tvec,
                         &prepared.rcos,
                         &prepared.rsin,
                         attention_plan,
-                        prepared.block_guidance(perturb(index)),
+                        prepared.block_guidance(perturb),
                         phase,
-                    )?;
-                }
-            }
+                    )
+                },
+            )?,
             TransformerBlocks::Streamed(weights) => {
                 let cfg = &self.cfg;
                 let dit_plan = DitPlan::baseline().with_num_layers(cfg.num_layers);
-                let block_plan = BlockPlan::new(cfg.num_layers, transformer_window)?;
-                combined = candle_gen::block_window::run_windowed(
+                let streamed_cfg = stack_config
+                    .with_window(Some(transformer_window))
+                    .with_cancel_per_block(true);
+                // SC-15792 rung-4 contract: materialize the entire window (`range`) at once,
+                // validate source identity, and drain async CUDA copies ONCE per window so all
+                // `window` blocks are simultaneously resident before any block in the window runs.
+                candle_gen::block_stack::run_streamed_windows(
+                    &stack,
                     &self.device,
-                    &block_plan,
+                    0,
+                    &streamed_cfg,
                     cancel,
                     combined,
+                    hooks,
                     // The view is the retained read-only mmap. It caches no tensors — every `get`
                     // reads the mapping and produces a new device tensor — so an `Arc` clone IS a
-                    // fresh view, and re-`mmap`ing per window would buy a guarantee the type already
-                    // gives. See `candle_gen::block_window`'s module docs for why Candle discharges
-                    // MLX's freshness obligation structurally instead of by re-opening.
+                    // fresh view, and re-`mmap`ing per window would buy a guarantee the type
+                    // already gives.
                     || {
                         weights.ensure_source_unchanged()?;
                         Ok(std::sync::Arc::clone(weights))
                     },
-                    |mut state, view, range| {
-                        let window_start = range.start;
+                    |view, range| {
                         let blocks = view.read_source_unchanged(|| {
                             let blocks = materialize_window(view, cfg, &dit_plan, range)?;
                             // Candle's CUDA copies are asynchronous. Drain them before the pin's
-                            // post-read check so source replacement during the last/single window is
-                            // rejected before the materialized block can execute.
+                            // post-read check so source replacement during the last/single window
+                            // is rejected before the materialized window can execute.
                             candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
                                 &candle_gen::exec_policy::CandleExecPolicy::new(
                                     view.device().clone(),
@@ -1552,38 +1707,31 @@ impl Krea2Transformer {
                             })?;
                             Ok(blocks)
                         })?;
-                        for (offset, block) in blocks.iter().enumerate() {
-                            // Finer than the driver's per-window gate, deliberately (sc-16003): one
-                            // block is ~2 s at 2048², and a cancel unread until the window ends is
-                            // grace the worker's bounded wind-down does not have. At the shipped
-                            // window of 1 the two coincide; this keeps that true if it ever widens.
-                            candle_gen::check_cancel(cancel)?;
-                            state = block.forward_with_attention_and_phase(
-                                &state,
-                                &tvec,
-                                &prepared.rcos,
-                                &prepared.rsin,
-                                attention_plan,
-                                prepared.block_guidance(perturb(window_start + offset)),
-                                phase,
-                            )?;
-                        }
-                        Ok(state)
+                        Ok(blocks)
                     },
-                )?;
+                    |block, state, _kv, ctx| {
+                        let perturb = ctx.perturbation.is_active().then_some(prepared.cap_len);
+                        block.forward_with_attention_and_phase(
+                            &state,
+                            &tvec,
+                            &prepared.rcos,
+                            &prepared.rsin,
+                            attention_plan,
+                            prepared.block_guidance(perturb),
+                            phase,
+                        )
+                    },
+                )?
             }
-        }
+        };
 
         // Continuous-AdaLN output (SimpleModulation on `t`), then slice the image tokens + unpatchify.
         let out = self.final_layer_phase(&combined, &t, phase)?; // [b, cap+img_len, in_channels]
         let img_out = out.narrow(1, prepared.cap_len, prepared.img_len)?;
-        Ok(unpatchify(
-            &img_out,
-            prepared.ht,
-            prepared.wt,
-            p,
-            prepared.latent_ch,
-        )?)
+        Ok((
+            unpatchify(&img_out, prepared.ht, prepared.wt, p, prepared.latent_ch)?,
+            diag,
+        ))
     }
 
     /// **Kontext-style edit velocity prediction** (epic 10871 / sc-10877). Identical to
@@ -1701,28 +1849,44 @@ impl Krea2Transformer {
         let (t, tvec) = self.prepared_time_front_end(timestep)?;
 
         // Joint sequence `[ctx, refs…, target]` (references BEFORE the noise — the Krea2Edit contract).
-        let mut combined = prepared.joint_tokens(&img)?;
+        let combined = prepared.joint_tokens(&img)?;
 
         let TransformerBlocks::Resident(blocks) = &self.blocks else {
             return Err(candle_gen::CandleError::Msg(
                 "Krea block streaming is supported only for ordinary text-to-image denoise".into(),
             ));
         };
-        combined = fold_block_sequence(blocks.len(), cancel, combined, |i, combined| {
-            let perturb = perturbed_layers
-                .binary_search(&(i as u32))
-                .is_ok()
-                .then_some(target_offset);
-            blocks[i].forward_with_attention_and_phase(
-                &combined,
-                &tvec,
-                &prepared.rcos,
-                &prepared.rsin,
-                attention_plan,
-                prepared.block_guidance(perturb),
-                None,
-            )
-        })?;
+        let stack = CandleBlockStack::new(self.block_stack_layout())?;
+        let mut edit_cfg = BlockStackConfig::resident_default().with_cancel_per_block(true);
+        if !perturbed_layers.is_empty() {
+            edit_cfg = edit_cfg.with_branch(BranchKind::Pag).with_perturbation(
+                BlockPerturbationPolicy::pag_layers(
+                    perturbed_layers,
+                    target_offset,
+                    BranchSet::PAG,
+                ),
+            );
+        }
+        let (combined, _) = stack.run_resident(
+            0,
+            blocks,
+            &edit_cfg,
+            cancel,
+            combined,
+            &mut NoopBlockHooks,
+            |blk, state, _kv, ctx| {
+                let perturb = ctx.perturbation.is_active().then_some(target_offset);
+                blk.forward_with_attention_and_phase(
+                    &state,
+                    &tvec,
+                    &prepared.rcos,
+                    &prepared.rsin,
+                    attention_plan,
+                    prepared.block_guidance(perturb),
+                    None,
+                )
+            },
+        )?;
 
         // Slice the TARGET tokens (they sit last, after the text + all reference blocks) + unpatchify.
         let out = self.final_layer(&combined, &t)?;
@@ -3355,5 +3519,154 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::m4_unified_graph_two_step_update_and_resume_parity");
+    }
+
+    #[test]
+    fn block_stack_layout_declares_krea_single_stream_group() {
+        let layout =
+            Krea2Transformer::block_stack_layout_for(Krea2Config::turbo().num_layers, true);
+        layout.validate().expect("valid Krea 2 layout");
+        assert_eq!(layout.architecture_id, "krea_2");
+        assert_eq!(layout.groups.len(), 1);
+        assert_eq!(layout.groups[0].kind, BlockGroupKind::SingleStream);
+        assert_eq!(layout.groups[0].weight_prefix, "transformer_blocks.");
+        assert!(layout.groups[0].supports_checkpoint);
+        assert!(layout.groups[0].supports_perturbation);
+        assert!(layout.is_streamable());
+    }
+
+    #[test]
+    fn block_stack_krea_window_materialization_runs_once_per_window_with_full_hooks() {
+        use candle_gen::block_stack::{
+            BlockCheckpointPolicy, BlockHookContext, BlockObservationPolicy, BlockObservationTap,
+            BlockPerturbationAction, BlockStackHooks, ExtraKvPayload,
+        };
+        use candle_gen::gen_core::CancelFlag;
+
+        struct KreaContractHooks {
+            events: Vec<String>,
+            recomputes: usize,
+        }
+
+        impl BlockStackHooks<usize> for KreaContractHooks {
+            type ExtraKv = usize;
+
+            fn handles_checkpoint(&self) -> bool {
+                true
+            }
+
+            fn on_window_open(
+                &mut self,
+                _group_index: usize,
+                range: std::ops::Range<usize>,
+            ) -> candle_gen::gen_core::Result<()> {
+                self.events
+                    .push(format!("open:{}..{}", range.start, range.end));
+                Ok(())
+            }
+
+            fn on_window_evict(&mut self, _group_index: usize, range: std::ops::Range<usize>) {
+                self.events
+                    .push(format!("evict:{}..{}", range.start, range.end));
+            }
+
+            fn perturb(
+                &mut self,
+                _ctx: &BlockHookContext<'_>,
+                policy_action: BlockPerturbationAction,
+            ) -> BlockPerturbationAction {
+                policy_action
+            }
+
+            fn extra_kv(
+                &mut self,
+                _state: &usize,
+                ctx: &BlockHookContext<'_>,
+            ) -> candle_gen::gen_core::Result<Option<ExtraKvPayload<usize>>> {
+                Ok((ctx.local_index == 2).then(|| ExtraKvPayload::new(ctx.global_index, 10)))
+            }
+
+            fn checkpoint<F>(
+                &mut self,
+                state: usize,
+                _ctx: &BlockHookContext<'_>,
+                mut run_block: F,
+            ) -> candle_gen::gen_core::Result<usize>
+            where
+                F: FnMut(usize) -> candle_gen::gen_core::Result<usize>,
+            {
+                let _ = run_block(state)?;
+                self.recomputes += 1;
+                run_block(state)
+            }
+
+            fn observe(
+                &mut self,
+                tap: BlockObservationTap<'_, usize>,
+            ) -> candle_gen::gen_core::Result<()> {
+                self.events
+                    .push(format!("observe:{}:{}", tap.ctx.local_index, tap.state));
+                Ok(())
+            }
+        }
+
+        let stack = CandleBlockStack::new(Krea2Transformer::block_stack_layout_for(4, true))
+            .expect("valid 4-block Krea stack");
+        let cfg = BlockStackConfig::windowed(2)
+            .with_branch(BranchKind::Pag)
+            .with_perturbation(BlockPerturbationPolicy::pag_layers(
+                &[1],
+                16,
+                BranchSet::PAG,
+            ))
+            .with_checkpoint(BlockCheckpointPolicy::Layers(vec![2]))
+            .with_observation(BlockObservationPolicy::Layers(vec![0, 3]));
+        let mut hooks = KreaContractHooks {
+            events: Vec::new(),
+            recomputes: 0,
+        };
+        let mut window_materializations = Vec::new();
+        let mut perturbed_seen = Vec::new();
+        let (out, diag) = candle_gen::block_stack::run_streamed_windows(
+            &stack,
+            &Device::Cpu,
+            0,
+            &cfg,
+            &CancelFlag::default(),
+            0usize,
+            &mut hooks,
+            || Ok(()),
+            |_view, range| {
+                window_materializations.push(range.clone());
+                Ok(range.map(|i| i + 1).collect())
+            },
+            |block, state, kv, ctx| {
+                if ctx.perturbation.is_active() {
+                    perturbed_seen.push(ctx.local_index);
+                }
+                Ok(state + *block + kv.map_or(0, |p| p.payload))
+            },
+        )
+        .unwrap();
+
+        // SC-15792 contract: window = 2 over 4 blocks materializes/validates 2 times, not 4.
+        assert_eq!(window_materializations, vec![0..2, 2..4]);
+        assert_eq!(out, 20); // (1 + 2 + 3 + 4) + 10 extra_kv
+        assert_eq!(hooks.recomputes, 1);
+        assert_eq!(perturbed_seen, vec![1]);
+        assert_eq!(diag.windows_opened, 2);
+        assert_eq!(diag.evictions, 2);
+        assert_eq!(diag.blocks_materialized, 4);
+        assert_eq!(diag.blocks_executed, 4);
+        assert_eq!(diag.checkpoints_applied, 1);
+        assert_eq!(diag.perturbations_applied, 1);
+        assert_eq!(diag.extra_kv_injections, 1);
+        assert_eq!(diag.observations_emitted, 2);
+        assert!(hooks.events.contains(&"open:0..2".to_string()));
+        assert!(hooks.events.contains(&"evict:0..2".to_string()));
+        assert!(hooks.events.contains(&"open:2..4".to_string()));
+        assert!(hooks.events.contains(&"evict:2..4".to_string()));
+        assert!(hooks.events.contains(&"observe:0:1".to_string()));
+        assert!(hooks.events.contains(&"observe:3:20".to_string()));
     }
 }

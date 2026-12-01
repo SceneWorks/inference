@@ -291,6 +291,7 @@ pub use candle_layers::cuda_arch;
 // in `gen_core::block_window` (hoisted by SC-15790 so candle would not fork it); this binds candle's
 // two backend answers — both measured in SC-15791, both different from MLX's — plus the teardown
 // synchronize that has no MLX counterpart because MLX has no driver/pool split.
+pub mod block_stack;
 pub mod block_window;
 pub use block_window::BlockPlan;
 

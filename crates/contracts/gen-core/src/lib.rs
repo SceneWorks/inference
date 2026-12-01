@@ -43,6 +43,7 @@ pub mod attention_budget;
 pub mod audio_dsp;
 pub mod audio_embed;
 pub mod audio_transform;
+pub mod block_stack;
 pub mod block_window;
 pub mod caption;
 pub mod checkpoint_codec;
@@ -192,6 +193,14 @@ pub use audio_embed::{AudioEmbedder, AudioEmbedderDescriptor};
 pub use audio_transform::{
     AudioTarget, AudioTransform, AudioTransformCapabilities, AudioTransformDescriptor,
     AudioTransformKind, AudioTransformRequest, CompletedAudioTransform,
+};
+pub use block_stack::{
+    AtomicBlockStackDiagnostics, AttnPerturbationSerde, BlockCheckpointPolicy, BlockGroupKind,
+    BlockGroupLayout, BlockGroupSource, BlockHookContext, BlockLocation, BlockObservationPolicy,
+    BlockObservationTap, BlockPerturbationAction, BlockPerturbationPolicy, BlockPostResult,
+    BlockPreResult, BlockResidencyPolicy, BlockStack, BlockStackConfig, BlockStackDiagnostics,
+    BlockStackHooks, BlockStackLayout, BlockStreamMode, BranchKind, BranchSet, CompositeBlockHooks,
+    ExtraKvPayload, NoopBlockHooks, ObserveBlockHook, PostBlockHook, PreBlockHook,
 };
 pub use caption::{
     apply_caption_trigger_words, CaptionCapabilities, CaptionFinishReason, CaptionOptions,
