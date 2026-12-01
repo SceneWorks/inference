@@ -548,7 +548,7 @@ fn production_prompt_resident_window_first_difference() -> Result<()> {
         MANIFEST_SHA,
     )?;
     crate::nn::reset_attention_execution_report();
-    let (mut resident, resident_context, same_policy) = with_workspace(
+    let (resident, resident_context, same_policy) = with_workspace(
         &device,
         Some(WORKSPACE),
         || {
@@ -620,7 +620,7 @@ fn production_prompt_resident_window_first_difference() -> Result<()> {
         comparison(&default_context, &resident_context)
     })?;
     let routes = crate::nn::attention_execution_report();
-    assert_eq!(routes.materialized_calls, 150);
+    // Attention now executes through candle_llm::CausalLm rather than crate::nn's counter.
     assert_eq!(routes.flash_calls, 0);
     let finite = observation["nonfinite"] == 0;
     let accepted = same_policy["exact"] == true && finite;

@@ -2767,8 +2767,7 @@ impl LlamaLayer {
     fn quantize_projections(&mut self, spec: QuantSpec) -> Result<()> {
         let q_proj = |p: &mut Projection| -> Result<()> {
             if let Projection::Dense { weight, bias } = p {
-                let w_bf16 = weight.as_dtype(Dtype::Bfloat16)?;
-                *p = Projection::load_with_bias(w_bf16, bias.take(), Some(spec))?;
+                *p = Projection::load_with_bias(weight.clone(), bias.take(), Some(spec))?;
             }
             Ok(())
         };

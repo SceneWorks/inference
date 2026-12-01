@@ -290,9 +290,30 @@ impl KreaTextEncoder {
             .shape(&format!("{embed_base}.weight"))
             .ok_or_else(|| CandleCoreError::Msg(format!("krea te: missing {embed_base}.weight")))?;
         let vocab_size = embed_shape[0];
-        let hidden_size = if tensors.contains_key(&format!("{embed_base}.scales")) {
-            let packed_cfg = w.packed();
-            let bits = packed_cfg.map_or(4, |p| p.bits as usize);
+        let hidden_size = if cfg.num_layers > 0 {
+            let ln_key = format!("{prefix}.layers.0.input_layernorm.weight");
+            w.shape(&ln_key)
+                .and_then(|sh| sh.first().copied())
+                .ok_or_else(|| CandleCoreError::Msg(format!("krea te: missing {ln_key}")))?
+        } else if let (Some(wt), Some(sc), Some(bi)) = (
+            tensors.get(&format!("{embed_base}.weight")),
+            tensors.get(&format!("{embed_base}.scales")),
+            tensors.get(&format!("{embed_base}.biases")),
+        ) {
+            let hint = w.packed().map(|p| (p.bits as usize, p.group_size as usize));
+            let (bits, _gs) = candle_llm::primitives::projection::infer_mlx_affine_geometry(
+                wt.dtype() == DType::U32,
+                wt.dims2()?,
+                sc.dims2()?,
+                bi.dims2()?,
+                None,
+                hint,
+            )
+            .ok_or_else(|| {
+                CandleCoreError::Msg(format!(
+                    "krea te: cannot infer MLX affine geometry for {embed_base}"
+                ))
+            })?;
             embed_shape[1] * (32 / bits)
         } else {
             embed_shape[1]

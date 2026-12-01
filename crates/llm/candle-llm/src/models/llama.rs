@@ -898,7 +898,8 @@ impl CausalLm {
     }
 
     /// Transition a CPU-loaded stack into host-streamed mode targeting `device` with the given
-    /// layer window, rebuilding device RoPE caches on `device` while keeping layers host-resident.
+    /// layer window, rebuilding device RoPE caches and migrating final norm / optional `lm_head`
+    /// onto `device` while keeping layers host-resident.
     pub fn prepare_host_streamed(&mut self, device: &Device, window: usize) -> Result<()> {
         let layers = match std::mem::replace(&mut self.stack, Stack::Resident(Vec::new())) {
             Stack::Resident(layers) | Stack::HostStreamed { layers, .. } => layers,
@@ -908,6 +909,13 @@ impl CausalLm {
             layers,
             window: window.max(1),
         };
+        if let Some(norm) = &mut self.norm {
+            *norm = norm.to_device(device)?;
+        }
+        if let Some(head) = &mut self.lm_head {
+            head.projection = head.projection.copy_to_device(device)?;
+            head.device = device.clone();
+        }
         self.device = device.clone();
         self.layer_devices = vec![device.clone(); n];
         self.device_rope = DeviceRope::new(&self.rope, device)?;
@@ -939,7 +947,6 @@ impl CausalLm {
             head.projection = head.projection.copy_to_device(device)?;
             head.device = device.clone();
         }
-        let format = ProjectionFormat::from(quant);
         let layers = match &mut self.stack {
             Stack::Resident(layers) => layers,
             Stack::HostStreamed { .. } => {
@@ -949,10 +956,17 @@ impl CausalLm {
             }
         };
         for layer in layers.iter_mut() {
-            layer.quantize_onto(&format, device)?;
+            layer.quantize_onto(quant, device)?;
         }
         self.device = device.clone();
         self.layer_devices.fill(device.clone());
+        self.device_rope = DeviceRope::new(&self.rope, device)?;
+        self.device_rope_full = self
+            .rope_full
+            .as_ref()
+            .map(|r| DeviceRope::new(r, device))
+            .transpose()?;
+        self.device_positions = crate::primitives::device_positions_default(device);
         self.quantized = true;
         Ok(())
     }
@@ -3816,17 +3830,8 @@ enum StepAttention<'a> {
 }
 
 impl LlamaLayer {
-    fn quantize_onto(&mut self, format: &ProjectionFormat, device: &Device) -> Result<()> {
-        let q_proj = |p: &Projection| -> Result<Projection> {
-            match p {
-                Projection::Dense(l) => {
-                    let w = l.weight().to_device(device)?;
-                    let b = l.bias().map(|b| b.to_device(device)).transpose()?;
-                    Projection::load_eligible(w, b, Some(format))
-                }
-                other => other.copy_to_device(device),
-            }
-        };
+    fn quantize_onto(&mut self, quant: QuantSpec, device: &Device) -> Result<()> {
+        let q_proj = |p: &Projection| -> Result<Projection> { p.quantize_onto(quant, device) };
         self.input_ln = self.input_ln.to_device(device)?;
         self.post_ln = self.post_ln.to_device(device)?;
         if let Some(t) = &mut self.pre_ff_ln {

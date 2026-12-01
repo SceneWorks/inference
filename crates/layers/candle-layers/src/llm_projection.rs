@@ -804,6 +804,50 @@ impl QuantizedLinear {
         })
     }
 
+    /// [`Self::quantize`], quantizing a host-staged (or device) weight on CPU directly into GGML
+    /// blocks on `device` without staging dense F32 weights on `device`. `bias`, if present, is
+    /// migrated onto `device`.
+    pub fn quantize_onto(
+        weight: &Tensor,
+        dtype: GgmlDType,
+        bias: Option<Tensor>,
+        device: &Device,
+    ) -> Result<Self> {
+        let source = weight.to_device(&Device::Cpu)?;
+        let source = match source.dtype() {
+            DType::F32 => source.force_contiguous()?,
+            _ => source.to_dtype(DType::F32)?,
+        };
+        let qt = crate::quantization_cache::quantize_cached(&source, dtype, device)?;
+        let bias = bias.map(|b| b.to_device(device)).transpose()?;
+        Ok(Self {
+            inner: QuantizedWeight::Matmul(QMatMul::from_qtensor(qt)?),
+            bias,
+        })
+    }
+
+    /// [`Self::quantize_onto`], served weight-only: the resident GGML tensor is dequantized to the
+    /// activation dtype per forward and multiplied densely, so the activation is never quantized
+    /// ([`QuantSpec::with_dequantized_forward`]).
+    pub fn quantize_dequantized_onto(
+        weight: &Tensor,
+        dtype: GgmlDType,
+        bias: Option<Tensor>,
+        device: &Device,
+    ) -> Result<Self> {
+        let source = weight.to_device(&Device::Cpu)?;
+        let source = match source.dtype() {
+            DType::F32 => source.force_contiguous()?,
+            _ => source.to_dtype(DType::F32)?,
+        };
+        let qt = crate::quantization_cache::quantize_cached(&source, dtype, device)?;
+        let bias = bias.map(|b| b.to_device(device)).transpose()?;
+        Ok(Self {
+            inner: QuantizedWeight::Dequant(std::sync::Arc::new(qt)),
+            bias,
+        })
+    }
+
     /// [`Self::quantize`], but served weight-only: the resident GGML tensor is dequantized to the
     /// activation dtype per forward and multiplied densely, so the activation is never quantized
     /// ([`QuantSpec::with_dequantized_forward`]).
@@ -814,16 +858,7 @@ impl QuantizedLinear {
         dtype: GgmlDType,
         bias: Option<Tensor>,
     ) -> Result<Self> {
-        let source = weight.to_device(&Device::Cpu)?;
-        let source = match source.dtype() {
-            DType::F32 => source.force_contiguous()?,
-            _ => source.to_dtype(DType::F32)?,
-        };
-        let qt = crate::quantization_cache::quantize_cached(&source, dtype, weight.device())?;
-        Ok(Self {
-            inner: QuantizedWeight::Dequant(std::sync::Arc::new(qt)),
-            bias,
-        })
+        Self::quantize_dequantized_onto(weight, dtype, bias, weight.device())
     }
 
     /// Convert an MLX affine Q8 triple (`U32` byte-packed codes plus per-group scale/bias) into the
@@ -1857,6 +1892,25 @@ impl Projection {
             Projection::Quantized(q) => __model_proof_output!(q.forward_upcast(x)),
             Projection::Prism(weight) => __model_proof_output!(weight.forward(x)),
             Projection::Nvfp4(weight) => super::nvfp4_path::forward(weight, x),
+        }
+    }
+
+    /// Quantize a dense projection directly from CPU onto `device` under `quant` without staging
+    /// dense float weights on `device`, or migrate an already-quantized/adapted projection onto
+    /// `device` via [`Self::copy_to_device`].
+    pub fn quantize_onto(&self, quant: QuantSpec, device: &Device) -> Result<Self> {
+        match self {
+            Projection::Dense(l) => {
+                let in_dim = l.weight().dims().last().copied().unwrap_or(0);
+                let dtype = quant.dtype_for_in_dim(in_dim);
+                let bias = l.bias().cloned();
+                Ok(Projection::Quantized(if quant.dequantizes_forward() {
+                    QuantizedLinear::quantize_dequantized_onto(l.weight(), dtype, bias, device)?
+                } else {
+                    QuantizedLinear::quantize_onto(l.weight(), dtype, bias, device)?
+                }))
+            }
+            other => other.copy_to_device(device),
         }
     }
 

@@ -194,7 +194,7 @@ impl GemmaEncoder {
         candle_gen::rope::apply_rope(x, cos, sin, &GEMMA_ROPE)
     }
 
-    /// Additive causal + left-padding mask `[1,1,L,L]` f32. `valid(i,j) = j<=i && mask01[j]`.
+    /// Additive causal + left-padding mask `[1,1,L,L]` bf16. `valid(i,j) = j<=i && mask01[j]`.
     fn causal_padding_mask(&self, mask01: &[u32], l: usize) -> Result<Tensor> {
         let mut data = vec![0f32; l * l];
         for i in 0..l {
@@ -203,7 +203,7 @@ impl GemmaEncoder {
                 data[i * l + j] = if valid { 0.0 } else { MASK_NEG };
             }
         }
-        Tensor::from_vec(data, (1, 1, l, l), &self.device)
+        Tensor::from_vec(data, (1, 1, l, l), &self.device)?.to_dtype(DType::BF16)
     }
 
     /// Run the encoder over `input_ids` `[1,L]` (u32) + `mask01` (1 for valid, left-padded) → the
