@@ -1860,6 +1860,61 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn full_size_geometry_keeps_non_attention_guards_and_checkpoint_savings() {
+        // Header/shape arithmetic only: no model tensors or neural execution.
+        let (mut facts, mut shape) = tiny();
+        facts.config = MossImageConfig {
+            dim: 3072,
+            ffn_dim: 8192,
+            num_heads: 24,
+            num_layers: 42,
+            text_dim: 4096,
+            freq_dim: 256,
+            latent_channels: 128,
+        };
+        facts.backbone_elements = 5_082_308_624;
+        facts.backbone_source_bytes = facts.backbone_elements * 2;
+        facts.encoder_bytes = 16_785_478_992;
+        facts.vae_bytes = 249_521_372;
+        shape.items = 35;
+        shape.edges = vec![512, 768, 1024];
+        shape.preview_edge = 1024;
+        shape.preview_contexts = 5;
+        shape.context_tokens = 150;
+        shape.config.resolution = 1024;
+        shape.config.rank = 32;
+        shape.config.gradient_checkpointing = false;
+        shape.config.lora_target_modules = target_paths(42, &[])
+            .unwrap()
+            .into_iter()
+            .filter(|p| !p.starts_with("layers.22."))
+            .collect();
+        shape.reference_attention_supported = false;
+        let legacy = estimate(&facts, &shape).unwrap();
+        shape.reference_attention_supported = true;
+        let bounded = estimate(&facts, &shape).unwrap();
+        assert!(bounded.attention_backward_bytes < legacy.attention_backward_bytes / 10);
+        assert_eq!(
+            bounded.backward - bounded.attention_backward_bytes,
+            legacy.backward - legacy.attention_backward_bytes,
+            "other activation, parameter and cache bounds must remain intact"
+        );
+        let budget = 80 * 1024 * 1024 * 1024;
+        assert!(matches!(
+            bounded.check(Phase::Backward, budget),
+            Err(AdmissionError::BudgetExceeded {
+                phase: Phase::Backward,
+                ..
+            })
+        ));
+        shape.config.gradient_checkpointing = true;
+        let checkpointed = estimate(&facts, &shape).unwrap();
+        assert!(checkpointed.backward < budget);
+        println!("shape-only 1024/rank32: old backward={} bounded={} checkpointed={}; not a device measurement",
+            legacy.backward, bounded.backward, checkpointed.backward);
+    }
+
+    #[test]
     fn devices_without_the_reference_owner_keep_the_materialized_bound() {
         let (facts, mut shape) = tiny();
         shape.config.gradient_checkpointing = false;
