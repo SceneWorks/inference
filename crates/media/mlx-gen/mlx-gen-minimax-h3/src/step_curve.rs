@@ -46,7 +46,8 @@ pub fn blurred_condition_rows(
         )));
     }
     let host = condition.as_dtype(Dtype::Float32)?;
-    host.eval()?;
+    // One forced readback per condition latent, at conditioning time (never per denoise step).
+    mlx_gen::exec_policy::materialize(&host)?;
     let shape = [s[1] as usize, s[2] as usize, s[3] as usize, s[4] as usize];
     let blurred = blur_latent(host.as_slice::<f32>(), shape);
     let blurred = Array::from_slice(&blurred, &s).as_dtype(condition.dtype())?;
