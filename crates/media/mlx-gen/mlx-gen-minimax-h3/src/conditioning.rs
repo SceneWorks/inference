@@ -56,19 +56,25 @@ use crate::vae_encoder::DiagonalGaussian;
 /// The **fixed** seed the keyframe posterior is sampled under, independent of the request seed.
 pub const KEYFRAME_ENCODE_SEED: u64 = 42;
 
-/// Shared conditioning module specification for MiniMax-H3 `fl2va` keyframes (`COMP-5` / `SW-7008`):
-/// target-grid-anchored reference-token concatenation (`GridAligned`, rebuildable at new phase geometry).
+/// Shared conditioning module specification for MiniMax-H3 `fl2va` keyframes and guide clips
+/// (`COMP-5` / `SW-7008`): target-grid-anchored reference-token concatenation (`GridAligned`,
+/// rebuildable at new phase geometry). A guide clip (`MiniMaxH3AddGuide`, SW-6060) is encoded into
+/// the same keyframe/guide condition rows, anchored at a frame of the generated clip.
 pub fn h3_fl2va_keyframe_module_spec() -> mlx_gen::conditioning::ConditioningModuleSpec {
     mlx_gen::conditioning::ConditioningModuleSpec::reference_concat(
         "h3_fl2va_keyframe",
         mlx_gen::conditioning::ReferenceConcatMode::TargetGridAnchor,
         mlx_gen::conditioning::BoundaryRebuildSupport::Supported,
-        vec![mlx_gen::ConditioningKind::Keyframe],
+        vec![
+            mlx_gen::ConditioningKind::Keyframe,
+            mlx_gen::ConditioningKind::GuideClip,
+        ],
     )
 }
 
 /// Shared conditioning module specification for MiniMax-H3 `ref2va` multi-modal references
-/// (`COMP-5` / `SW-7008`): own-geometry reference-token concatenation (`GeometryFree`).
+/// (`COMP-5` / `SW-7008`): own-geometry reference-token concatenation (`GeometryFree`). A stored
+/// RefMod latent (SW-6056) is a reference row too, packed after the native references.
 pub fn h3_ref2va_module_spec() -> mlx_gen::conditioning::ConditioningModuleSpec {
     mlx_gen::conditioning::ConditioningModuleSpec::reference_concat(
         "h3_ref2va_reference",
@@ -78,6 +84,7 @@ pub fn h3_ref2va_module_spec() -> mlx_gen::conditioning::ConditioningModuleSpec 
             mlx_gen::ConditioningKind::Reference,
             mlx_gen::ConditioningKind::ReferenceVideo,
             mlx_gen::ConditioningKind::ReferenceAudio,
+            mlx_gen::ConditioningKind::RefModLatent,
         ],
     )
 }
@@ -654,6 +661,46 @@ mod tests {
         assert!(validate_condition_arity(2, &[Last, Last]).is_err());
         // Reversed packed order is rejected rather than silently mislabelling the two ends.
         assert!(validate_condition_arity(2, &[Last, First]).is_err());
+    }
+
+    /// The two H3 module specs partition exactly the kinds the video route accepts: every accepted
+    /// kind is handled by one spec, no spec lists a kind the route refuses, and each kind sits in the
+    /// spec whose geometry class the shared classifier gives it. A kind added to the route but not
+    /// to a spec (or the reverse) reds this.
+    #[test]
+    fn h3_module_specs_partition_the_kinds_the_video_route_accepts() {
+        use mlx_gen::conditioning::{classify_conditioning_kind, ConditioningGeometryClass};
+        let anchored = h3_fl2va_keyframe_module_spec().accepted_kinds;
+        let references = h3_ref2va_module_spec().accepted_kinds;
+        let route = crate::model::route().structure.conditioning.kinds;
+        for kind in &route {
+            let in_anchored = anchored.contains(kind);
+            let in_references = references.contains(kind);
+            assert!(
+                in_anchored != in_references,
+                "{kind:?} must be handled by exactly one H3 module spec"
+            );
+        }
+        for kind in anchored.iter().chain(&references) {
+            assert!(
+                route.contains(kind),
+                "{kind:?} is in a spec but the route refuses it"
+            );
+        }
+        for kind in &anchored {
+            assert_eq!(
+                classify_conditioning_kind(*kind),
+                ConditioningGeometryClass::GridAligned,
+                "{kind:?}"
+            );
+        }
+        for kind in &references {
+            assert_eq!(
+                classify_conditioning_kind(*kind),
+                ConditioningGeometryClass::GeometryFree,
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]
