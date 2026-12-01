@@ -45,8 +45,8 @@ impl fmt::Display for AdmissionError {
                 write!(f,
                 "MOSS training {phase:?} structural working-set bound {required} bytes exceeds \
                  the {budget}-byte device/trainer budget; reduce resolution, caption length, \
-                 dataset/buckets or rank, use bf16 compute, or enable gradient checkpointing \
-                 (checkpointing does not remove the single-block FP32 attention workspace)")
+                 dataset/buckets or rank, or enable gradient checkpointing if disabled. \
+                 BF16 base weights still require FP32 gradients and intermediate buffers")
             }
         }
     }

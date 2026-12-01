@@ -216,6 +216,7 @@ impl MossImageTrainer {
             .map_err(admission_error)?
             .with_plan(req, &plan)
             .map_err(admission_error)?;
+        shape.reference_attention_supported = self.device.is_cpu() || self.device.is_cuda();
         shape.context_tokens = text_encoder::token_bound(&self.sources, req, host_budget)?;
         #[cfg(feature = "test-support")]
         let evaluation = self
