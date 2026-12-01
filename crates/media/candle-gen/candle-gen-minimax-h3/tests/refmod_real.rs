@@ -41,8 +41,8 @@ use candle_gen::gen_core::refmod::{
     REFMOD_MAX_EXPANDED_TOKENS, REFMOD_PROGRESS_MAX_STEPS,
 };
 use candle_gen::gen_core::{
-    CancelFlag, Conditioning, GenerationOutput, GenerationRequest, Image, LoadSpec, Progress,
-    WeightsSource,
+    CancelFlag, Conditioning, GenerationOutput, GenerationRequest, H3Checkpoint, Image, LoadSpec,
+    Progress, WeightsSource,
 };
 use candle_gen_minimax_h3::refmod::load_refmod_extractor;
 use candle_gen_minimax_h3::tier::{DIT_COMPONENT, TEXT_ENCODER_COMPONENT};
@@ -536,20 +536,29 @@ fn real_weight_refmod_conditions_seeded_renders() {
         if tier.is_empty() { "bf16" } else { &tier }
     );
     let generator = candle_gen_minimax_h3::model::load(&spec).expect("load MiniMax-H3");
-    let request = |conditioning: Vec<Conditioning>| GenerationRequest {
-        prompt: PROMPT.into(),
-        width: WIDTH,
-        height: HEIGHT,
-        frames: Some(FRAMES),
-        steps: Some(steps),
-        seed: Some(SEED),
-        conditioning,
-        ..Default::default()
+    // Every render states its checkpoint. Left unset, `h3_task::resolve_task` puts a RefMod-only
+    // request on `transformer_ref/` while the empty one stays on `transformer/`, so each delta
+    // below would mix a checkpoint change into the conditioning change it claims to measure. The
+    // base comparisons all run on Base (RefMods compose on the base checkpoint, as the community
+    // fl2va RefMod workflow does); the reference comparisons all run on Reference.
+    let request = |checkpoint: H3Checkpoint, conditioning: Vec<Conditioning>| {
+        let mut req = GenerationRequest {
+            prompt: PROMPT.into(),
+            width: WIDTH,
+            height: HEIGHT,
+            frames: Some(FRAMES),
+            steps: Some(steps),
+            seed: Some(SEED),
+            conditioning,
+            ..Default::default()
+        };
+        req.extensions.h3_mut().checkpoint = Some(checkpoint);
+        req
     };
-    let render = |conditioning: Vec<Conditioning>| -> Vec<Image> {
+    let render = |checkpoint: H3Checkpoint, conditioning: Vec<Conditioning>| -> Vec<Image> {
         frames_of(
             generator
-                .generate(&request(conditioning), &mut |_p: Progress| {})
+                .generate(&request(checkpoint, conditioning), &mut |_p: Progress| {})
                 .expect("seeded render"),
         )
     };
@@ -563,12 +572,12 @@ fn real_weight_refmod_conditions_seeded_renders() {
         strength: None,
     };
 
-    let base = render(vec![]);
-    let base_refmod = render(vec![with_refmod(1.0)]);
-    let base_refmod_again = render(vec![with_refmod(1.0)]);
-    let base_zero = render(vec![with_refmod(0.0)]);
-    let ref_only = render(vec![reference.clone()]);
-    let ref_refmod = render(vec![reference, with_refmod(1.0)]);
+    let base = render(H3Checkpoint::Base, vec![]);
+    let base_refmod = render(H3Checkpoint::Base, vec![with_refmod(1.0)]);
+    let base_refmod_again = render(H3Checkpoint::Base, vec![with_refmod(1.0)]);
+    let base_zero = render(H3Checkpoint::Base, vec![with_refmod(0.0)]);
+    let ref_only = render(H3Checkpoint::Reference, vec![reference.clone()]);
+    let ref_refmod = render(H3Checkpoint::Reference, vec![reference, with_refmod(1.0)]);
 
     // The expanded-token ceiling: one [24, 16, 128, 128] RefMod (65,536 tokens) at 7 copies is
     // 458,752 tokens, above REFMOD_MAX_EXPANDED_TOKENS (429,408), and is refused with the
@@ -586,11 +595,14 @@ fn real_weight_refmod_conditions_seeded_renders() {
         ..RefModEntryOptions::default()
     };
     let refusal = match generator.generate(
-        &request(vec![Conditioning::RefModLatent {
-            latent: oversized,
-            strength: 1.0,
-            options: seven_copies,
-        }]),
+        &request(
+            H3Checkpoint::Reference,
+            vec![Conditioning::RefModLatent {
+                latent: oversized,
+                strength: 1.0,
+                options: seven_copies,
+            }],
+        ),
         &mut |_p: Progress| {},
     ) {
         Ok(_) => panic!("a stack above the token ceiling must be refused"),
@@ -639,6 +651,7 @@ fn real_weight_refmod_conditions_seeded_renders() {
         serde_json::json!({
             "backend": "candle-cuda", "tier": tier, "images": provenance, "width": WIDTH, "height": HEIGHT,
             "frames": FRAMES, "steps": steps, "seed": SEED, "prompt": PROMPT,
+            "checkpoints": {"base_comparisons": "base", "reference_comparisons": "reference"},
             "refmod_shape": refmod.latent.shape(), "refmod_tokens": refmod.token_count(),
             "repeat_floor": repeat_floor, "gate": gate, "base_delta": base_delta,
             "zero_strength_delta": zero_delta, "token_ceiling_refusal": refusal, "reference_delta": reference_delta,
