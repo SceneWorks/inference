@@ -52,11 +52,42 @@ pub(super) fn ordinary_time_silu(x: &Tensor) -> Result<Tensor> {
     }
 }
 
+#[derive(Clone)]
 struct LowRank {
     down: Tensor,
     up: Tensor,
     scale: f64,
 }
+impl LowRank {
+    fn load(a: &Weights, name: &str, input: usize, output: usize) -> Result<Self> {
+        let prefix = format!("diffusion_model.{name}");
+        let down = a.require(&format!("{prefix}.lora_down.weight"))?;
+        let up = a.require(&format!("{prefix}.lora_up.weight"))?;
+        let alpha = a
+            .require(&format!("{prefix}.alpha"))?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let rank = down.dim(0)?;
+        if down.dims() != [rank, input]
+            || up.dims() != [output, rank]
+            || alpha.len() != 1
+            || !alpha[0].is_finite()
+            || rank == 0
+            || down.dtype() != DType::F32
+            || up.dtype() != DType::F32
+        {
+            return Err(CandleError::Msg(format!(
+                "MOSS invalid low rank projection {prefix}"
+            )));
+        }
+        Ok(LowRank {
+            down,
+            up,
+            scale: f64::from(alpha[0]) / rank as f64,
+        })
+    }
+}
+#[derive(Clone)]
 struct Linear {
     base: candle_nn::Linear,
     low_rank: Option<LowRank>,
@@ -88,35 +119,9 @@ impl Linear {
             }
             consumed.insert(key);
         }
-        let low_rank = if let Some(a) = adapter {
-            let prefix = format!("diffusion_model.{name}");
-            let down = a.require(&format!("{prefix}.lora_down.weight"))?;
-            let up = a.require(&format!("{prefix}.lora_up.weight"))?;
-            let alpha = a
-                .require(&format!("{prefix}.alpha"))?
-                .flatten_all()?
-                .to_vec1::<f32>()?;
-            let rank = down.dim(0)?;
-            if down.dims() != [rank, input]
-                || up.dims() != [output, rank]
-                || alpha.len() != 1
-                || !alpha[0].is_finite()
-                || rank == 0
-                || down.dtype() != DType::F32
-                || up.dtype() != DType::F32
-            {
-                return Err(CandleError::Msg(format!(
-                    "MOSS invalid low rank projection {prefix}"
-                )));
-            }
-            Some(LowRank {
-                down,
-                up,
-                scale: f64::from(alpha[0]) / rank as f64,
-            })
-        } else {
-            None
-        };
+        let low_rank = adapter
+            .map(|a| LowRank::load(a, name, input, output))
+            .transpose()?;
         Ok(Self {
             base,
             low_rank,
@@ -254,6 +259,7 @@ impl Linear {
     }
 }
 
+#[derive(Clone)]
 struct Norm(Tensor);
 impl Norm {
     fn load(w: &Weights, name: &str, dim: usize, keys: &mut BTreeSet<String>) -> Result<Self> {
@@ -529,6 +535,7 @@ pub(crate) fn attention_with_pag(
         .transpose(1, 2)?
         .reshape((b, s, d))?)
 }
+#[derive(Clone)]
 struct TextBlock {
     n1: Norm,
     n2: Norm,
@@ -597,6 +604,7 @@ impl TextBlock {
         )?)
     }
 }
+#[derive(Clone)]
 struct Block {
     projection_pack: Option<FrozenProjectionPack>,
     n1: Norm,
@@ -731,6 +739,7 @@ impl Block {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Transformer {
     resident_bytes: u64,
     training_context: HashMap<candle_gen::candle_core::TensorId, Tensor>,
@@ -748,6 +757,61 @@ pub(crate) struct Transformer {
     final_linear: Linear,
 }
 impl Transformer {
+    /// Clone handles only; the training model and optimizer never receive the DMD overlay.
+    pub(crate) fn dmd_preview(&self, lora: &Weights, replacements: &Weights) -> Result<Self> {
+        let mut preview = self.clone();
+        let g = self.g;
+        let mut keys = BTreeSet::new();
+        preview.time1 = Linear::load(
+            replacements,
+            "time_embedding.0",
+            g.freq,
+            g.dim,
+            true,
+            None,
+            &mut keys,
+        )?;
+        preview.time2 = Linear::load(
+            replacements,
+            "time_embedding.2",
+            g.dim,
+            g.dim,
+            true,
+            None,
+            &mut keys,
+        )?;
+        for (linear, prefix) in [
+            (&mut preview.shared, "shared_block_modulation"),
+            (&mut preview.head, "video_head_modulation"),
+        ] {
+            linear.base = candle_nn::Linear::new(
+                linear.base.weight().to_dtype(DType::F32)?,
+                Some(replacements.require(&format!("{prefix}.bias"))?),
+            );
+        }
+        for (i, block) in preview.layers.iter_mut().enumerate() {
+            // Packed ordinary forwards omit the DMD residual, so use the shared DMD forward.
+            block.projection_pack = None;
+            for (name, linear) in [
+                ("q", &mut block.q),
+                ("k", &mut block.k),
+                ("v", &mut block.v),
+                ("o", &mut block.o),
+                ("ffn_up_gate", &mut block.up_gate),
+                ("ffn_down", &mut block.down),
+            ] {
+                let (output, input) = linear.base.weight_dims()?;
+                linear.low_rank = Some(LowRank::load(
+                    lora,
+                    &format!("layers.{i}.proj.{name}"),
+                    input,
+                    output,
+                )?);
+            }
+        }
+        preview.freeze_residuals(true);
+        Ok(preview)
+    }
     pub(crate) fn training_preparation_bytes(&self, inputs: &[(&Tensor, usize, usize)]) -> u64 {
         if !candle_gen::train::policy::cache_enabled() {
             return 0;

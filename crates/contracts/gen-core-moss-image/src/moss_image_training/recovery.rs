@@ -507,7 +507,8 @@ pub fn conditioning_prompts_iter(
         .iter()
         .take(if req.config.sample_every > 0 { 4 } else { 0 })
         .map(|s| std::borrow::Cow::Borrowed(s.as_str()));
-    let negative = (req.config.sample_every > 0 && !req.config.sample_prompts.is_empty())
+    let negative = ((req.config.sample_every > 0 && !req.config.sample_prompts.is_empty())
+        || super::caption_dropout(&req.config).unwrap_or(0.0) > 0.0)
         .then_some(std::borrow::Cow::Borrowed(""));
     captions.chain(previews).chain(negative)
 }
@@ -705,7 +706,7 @@ pub fn effective_identity(
         }
     };
     let masks=c.subject_mask_loss.as_ref().map(|m|serde_json::json!({"background_f32_bits":m.background_weight.to_bits(),"subject_f32_bits":m.subject_weight.to_bits()}));
-    let controls = serde_json::json!({
+    let mut controls = serde_json::json!({
         "format":"moss-effective-controls-v2","rank":c.rank,"alpha_f32_bits":c.alpha.to_bits(),
         "learning_rate_f32_bits":c.learning_rate.to_bits(),"optimizer":c.optimizer,"weight_decay_f32_bits":c.weight_decay.to_bits(),
         "original_horizon_steps":c.steps,"batch_size":c.batch_size,"gradient_accumulation":c.gradient_accumulation,
@@ -720,6 +721,12 @@ pub fn effective_identity(
         "subject_mask_loss":masks,"vae_posterior":super::POSTERIOR,
         "save_every":c.save_every,"sample_every":c.sample_every,"sample_prompts":c.sample_prompts,"sample_steps":c.sample_steps,"sample_guidance_f32_bits":c.sample_guidance_scale.to_bits()
     });
+    if c.model_options.contains_key("caption_dropout_rate") {
+        controls.as_object_mut().expect("controls object").insert(
+            "caption_dropout_rate".into(),
+            serde_json::json!(super::caption_dropout(c)?),
+        );
+    }
     let effective_config = serde_json::to_string(&canonical_controls(controls))
         .map_err(|e| Error::Msg(e.to_string()))?;
     let dataset_fingerprint = plan.dataset_fingerprint(req)?;
@@ -1153,7 +1160,7 @@ mod tests {
             effective_identity(&retry, "fixture-parent-a", &plan).unwrap(),
             baseline
         );
-        for mutation in 0..6 {
+        for mutation in 0..7 {
             let mut changed = request.clone();
             match mutation {
                 0 => changed.config.cache_latents = false,
@@ -1161,7 +1168,13 @@ mod tests {
                 2 => changed.config.optimizer = "adam".into(),
                 3 => changed.config.learning_rate *= 2.,
                 4 => changed.config.steps += 1,
-                _ => changed.items[0].caption.push_str(" changed"),
+                5 => changed.items[0].caption.push_str(" changed"),
+                _ => {
+                    changed
+                        .config
+                        .model_options
+                        .insert("caption_dropout_rate".into(), serde_json::json!(0.05));
+                }
             };
             assert_ne!(
                 effective_identity(&changed, "fixture-parent-a", &plan).unwrap(),

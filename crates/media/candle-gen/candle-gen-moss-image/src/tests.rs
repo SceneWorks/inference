@@ -1424,3 +1424,75 @@ fn edit_receipts_round_trip_ordered_mixed_aspect_and_duplicate_slots() {
     )
     .is_err());
 }
+
+#[test]
+fn training_dmd_overlay_matches_generation_without_changing_parent() {
+    let d = fixture("dmd_fixture.json");
+    let base = weights(&d["base_weights"], DType::BF16);
+    let replace = weights(&d["replacement_tensors"], DType::F32);
+    let mut ordinary = Transformer::load(&base, geometry(&d), None).unwrap();
+    let base = transformer::install_replacements(&base, &replace).unwrap();
+    let mut map = HashMap::new();
+    for (name, a) in d["adapters"].as_object().unwrap() {
+        map.insert(
+            format!("diffusion_model.{name}.lora_down.weight"),
+            tensor(&a["down"], DType::F32),
+        );
+        map.insert(
+            format!("diffusion_model.{name}.lora_up.weight"),
+            tensor(&a["up"], DType::F32),
+        );
+        map.insert(
+            format!("diffusion_model.{name}.alpha"),
+            Tensor::new(a["alpha"].as_f64().unwrap() as f32, &Device::Cpu).unwrap(),
+        );
+    }
+    let adapter = Weights::from_map(map);
+    let mut expected = Transformer::load(&base, geometry(&d), Some(&adapter)).unwrap();
+    let config = gen_core::TrainingConfig {
+        rank: 2,
+        alpha: 2.0,
+        ..Default::default()
+    };
+    for model in [&mut ordinary, &mut expected] {
+        let factors = model.training_adapter(&config).unwrap();
+        for (name, variable) in factors.named_vars() {
+            if name.contains("lora_B") {
+                variable
+                    .set(
+                        &Tensor::full(0.03f32, variable.as_tensor().shape(), &Device::Cpu).unwrap(),
+                    )
+                    .unwrap();
+            }
+        }
+    }
+    let noise = tensor(&d["noise"], DType::F32);
+    let context = tensor(&d["conditioning"], DType::F32);
+    let mask: Vec<f32> = serde_json::from_value(d["mask"]["values"].clone()).unwrap();
+    let mask: Vec<_> = mask.iter().map(|v| *v as u8).collect();
+    let codes: Vec<f32> = serde_json::from_value(d["step_codes"]["values"].clone()).unwrap();
+    let forward = |model: &Transformer| {
+        model
+            .forward(
+                &noise,
+                codes[0],
+                &context,
+                &mask,
+                &[],
+                &CancelFlag::default(),
+            )
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+    };
+    let original = forward(&ordinary);
+    let overlay = ordinary.dmd_preview(&adapter, &replace).unwrap();
+    assert_eq!(forward(&overlay), forward(&expected));
+    assert_eq!(forward(&ordinary), original);
+    drop(overlay);
+    assert_eq!(forward(&ordinary), original);
+}

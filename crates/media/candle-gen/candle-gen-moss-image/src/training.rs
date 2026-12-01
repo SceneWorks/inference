@@ -112,7 +112,15 @@ impl MossImageTrainer {
                 "MOSS training requires the exact unadapted Base/SFT parent checkpoint".into(),
             ));
         }
-        let sources = Sources::selected(variant, spec, MossImageAcceleration::Off)?;
+        let sources = Sources::selected(
+            variant,
+            spec,
+            if spec.components.contains_key(DMD_LORA_COMPONENT) {
+                MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16)
+            } else {
+                MossImageAcceleration::Off
+            },
+        )?;
         Self::from_sources(variant, sources, device)
     }
     pub(crate) fn from_sources(
@@ -174,6 +182,8 @@ impl MossImageTrainer {
         .map_err(Into::into)
     }
     fn basic(&self, req: &TrainingRequest) -> Result<()> {
+        self.sources
+            .assets(contract::preview_acceleration(self.variant, &req.config)?)?;
         validate_request(&self.descriptor, req, self.sources.config.num_layers)?;
         self.sources.ensure_unchanged()?;
         check_cancel(&req.cancel)
@@ -367,6 +377,7 @@ fn validate_request(
         "linear",
         "uniform",
         "weighted",
+        "shift",
     ]
     .contains(&c.timestep_type.as_str())
     {
@@ -396,8 +407,11 @@ fn validate_request(
     if c.decompose_factor != -1 && c.decompose_factor <= 0 {
         return Err(refuse("LoKr decomposition must be -1 (auto) or positive"));
     }
+    contract::caption_dropout(c)?;
     for (key, value) in &c.model_options {
-        if key != "vae_posterior" || value.as_str() != Some(contract::POSTERIOR) {
+        if key != "caption_dropout_rate"
+            && (key != "vae_posterior" || value.as_str() != Some(contract::POSTERIOR))
+        {
             return Err(refuse(&format!(
                 "unsupported model option {key}={value}; posterior is {}",
                 contract::POSTERIOR
@@ -448,6 +462,7 @@ fn sigma(c: &TrainingConfig, seed: u64) -> Result<f32> {
             || -> Result<f32> { Ok(sample_noise(&[1], seed, &Device::Cpu)?.to_vec1::<f32>()?[0]) };
         let sigmoid = |z: f32| 1. / (1. + (-z).exp());
         match c.timestep_type.as_str() {
+            "shift" => contract::shifted_sigma(u)?,
             "uniform" | "linear" => u as f32,
             "weighted" => (u as f32 + sigmoid(normal()?)) / 2.,
             _ => sigmoid(normal()?),
@@ -812,7 +827,7 @@ impl MossImageTrainer {
                 ));
             }
         }
-        let negative = if previews.is_empty() {
+        let negative = if previews.is_empty() && contract::caption_dropout(c)? == 0.0 {
             None
         } else {
             Some(
@@ -1012,8 +1027,17 @@ impl MossImageTrainer {
                     )?;
                     (&uncached.0, uncached.1.as_ref())
                 };
+                let index = draw
+                    .sample_cursor
+                    .checked_add(offset as u64)
+                    .ok_or_else(|| CandleError::Msg("MOSS sample draw overflow".into()))?;
+                let seed = c.seed.wrapping_add(index.wrapping_mul(2).wrapping_add(1));
                 let fresh_context;
-                let context = if let Some(context) = &contexts[geometry.item] {
+                let context = if contract::drop_caption(c, index)? {
+                    negative
+                        .as_ref()
+                        .expect("caption dropout conditioning cached")
+                } else if let Some(context) = &contexts[geometry.item] {
                     context
                 } else {
                     let item = &req.items[geometry.item];
@@ -1030,11 +1054,6 @@ impl MossImageTrainer {
                     .detach();
                     &fresh_context
                 };
-                let index = draw
-                    .sample_cursor
-                    .checked_add(offset as u64)
-                    .ok_or_else(|| CandleError::Msg("MOSS sample draw overflow".into()))?;
-                let seed = c.seed.wrapping_add(index.wrapping_mul(2).wrapping_add(1));
                 let noise = sample_noise(latent.dims(), seed, &self.device)?;
                 let (loss, grads) = loss_grads(
                     &transformer,
@@ -1132,6 +1151,32 @@ impl MossImageTrainer {
                 estimate
                     .check(admission::Phase::Preview, budget)
                     .map_err(admission_error)?;
+                let mode = contract::preview_acceleration(self.variant, c)?;
+                let dmd = if mode != MossImageAcceleration::Off {
+                    let assets = self.sources.assets(mode)?;
+                    let read = |role| {
+                        load_weights_cancellable(
+                            &assets,
+                            role,
+                            &self.device,
+                            DType::F32,
+                            &[""],
+                            &req.cancel,
+                        )
+                    };
+                    let adapter = read(MossImageAssetRole::DmdLora)?;
+                    let replacements = read(MossImageAssetRole::DmdTime)?;
+                    let dataspace = read(MossImageAssetRole::DmdDataspace)?;
+                    Some((
+                        transformer.dmd_preview(&adapter, &replacements)?,
+                        (
+                            dataspace.require("latent_mix.Q")?,
+                            crate::loader::tensor_f32(&dataspace.require("step_codes")?)?,
+                        ),
+                    ))
+                } else {
+                    None
+                };
                 for (index, (prompt, context)) in previews.iter().enumerate() {
                     let edge = candle_gen::train::dataset::bucket_resolution(c.resolution);
                     let mut request = gen_core::GenerationRequest {
@@ -1139,13 +1184,22 @@ impl MossImageTrainer {
                         width: edge,
                         height: edge,
                         steps: Some(c.sample_steps),
-                        guidance: Some(c.sample_guidance_scale),
+                        guidance: Some(if dmd.is_some() {
+                            1.0
+                        } else {
+                            c.sample_guidance_scale
+                        }),
                         seed: Some(c.seed.wrapping_add(index as u64)),
                         cancel: req.cancel.clone(),
                         ..Default::default()
                     };
                     request.extensions.moss_image_mut().options = Some(MossImageOptions {
-                        uncond_skip_layers: Some(Vec::new()),
+                        acceleration: mode,
+                        uncond_skip_layers: Some(if dmd.is_some() {
+                            Vec::new()
+                        } else {
+                            contract::preview_skip_layers(c)?
+                        }),
                         ..Default::default()
                     });
                     let resolved = MossImageResolved::resolve(self.variant, &request)?;
@@ -1164,8 +1218,8 @@ impl MossImageTrainer {
                     let preview =
                         candle_gen::train::policy::without_production_profile(|| -> Result<_> {
                             let sampled = crate::pipeline::sample_graph(
-                                &transformer,
-                                None,
+                                dmd.as_ref().map(|value| &value.0).unwrap_or(&transformer),
+                                dmd.as_ref().map(|value| &value.1),
                                 &request,
                                 &resolved,
                                 MossImageAdvancedInputs::default(),
