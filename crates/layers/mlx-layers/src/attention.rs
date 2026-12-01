@@ -445,6 +445,49 @@ impl AttentionOp {
             );
         }
 
+        if matches!(
+            policy.chunk_axis,
+            AttnChunkAxis::Heads | AttnChunkAxis::HeadsRecomputed
+        ) && policy.kernel != AttnKernelPreference::Bf16RoundedEager
+        {
+            if policy.chunk_axis == AttnChunkAxis::HeadsRecomputed
+                && matches!(
+                    policy.kernel,
+                    AttnKernelPreference::Differentiable
+                        | AttnKernelPreference::Auto
+                        | AttnKernelPreference::FusedOnly
+                        | AttnKernelPreference::AutoF32Scores
+                )
+                && policy.softcap.is_none()
+                && inputs.q.shape().len() == 4
+                && inputs.v.shape().len() == 4
+                && inputs.q.shape()[3] == inputs.v.shape()[3]
+            {
+                return Self::attend_bhsd(inputs.q, inputs.k, inputs.v, scale, inputs.mask, policy);
+            }
+            let (h, h_kv) =
+                validate_gqa_head_counts(inputs.q, inputs.k, inputs.v, "AttentionOp::attend")?;
+            let qs = inputs.q.shape();
+            let (b, sq) = (qs[0], qs[2]);
+            let sk = inputs.k.shape()[2];
+            let (per_chunk, chunks_heads) = policy.effective_head_chunks(
+                b.max(0) as u64,
+                h.max(0) as u64,
+                sq.max(0) as u64,
+                sk.max(0) as u64,
+            );
+            if chunks_heads {
+                return Self::attend_head_chunked(
+                    inputs,
+                    policy,
+                    h,
+                    h_kv,
+                    (per_chunk.max(1) as i32).min(h),
+                );
+            }
+            chunk_probe::record_head_chunk_count(1);
+        }
+
         match policy.kernel {
             AttnKernelPreference::Bf16RoundedEager => {
                 if !matches!(inputs.mask, AttnMask::None) {
@@ -501,6 +544,60 @@ impl AttentionOp {
                 Self::attend_bhsd(inputs.q, inputs.k, inputs.v, scale, inputs.mask, policy)
             }
         }
+    }
+
+    /// Execute 4-D `[B, H, Sq, D]` attention partitioned across complete heads (`SW-7011` / `PAT-2`).
+    ///
+    /// Preserves mathematical output equivalence across independent attention heads while bounding
+    /// each chunk's score and workspace peak by `per_chunk / H`, slicing only the covering KV heads
+    /// per chunk for GQA, checking `policy.is_cancelled()` between head chunks, and materializing
+    /// each chunk via [`crate::exec_policy::materialize`] when `eval_per_chunk` is enabled.
+    fn attend_head_chunked(
+        inputs: AttnInputs<'_>,
+        policy: AttnPolicy<'_>,
+        h: i32,
+        h_kv: i32,
+        per_chunk: i32,
+    ) -> Result<Array> {
+        let mask_head_axis = mask_head_axis_for_chunk(inputs.mask.as_array(), h)?;
+        let recompute = policy.chunk_axis == AttnChunkAxis::HeadsRecomputed;
+        let inner_policy = policy
+            .with_chunk_axis(AttnChunkAxis::QueryRows)
+            .with_head_chunked_r3(0);
+
+        let mut outs: Vec<Array> = Vec::with_capacity(h.div_euclid(per_chunk) as usize + 1);
+        let mut start = 0;
+        while start < h {
+            if policy.is_cancelled() {
+                return Err(Error::Canceled);
+            }
+            let len = per_chunk.min(h - start);
+            let q_chunk = slice_axis(inputs.q, 1, start, len)?;
+            let (k_chunk, v_chunk) =
+                slice_kv_for_head_chunk(inputs.k, inputs.v, h, h_kv, start, len)?;
+            let chunk_mask_storage = match (inputs.mask.as_array(), mask_head_axis) {
+                (Some(m), Some(axis)) => Some(slice_axis(m, axis, start, len)?),
+                _ => None,
+            };
+            let chunk_mask = match (inputs.mask, chunk_mask_storage.as_ref()) {
+                (AttnMask::Additive(_), Some(m)) => AttnMask::Additive(m),
+                (AttnMask::PerQueryAdditive(_), Some(m)) => AttnMask::PerQueryAdditive(m),
+                (other, _) => other,
+            };
+            let chunk_inputs = AttnInputs::new(&q_chunk, &k_chunk, &v_chunk).with_mask(chunk_mask);
+            let out = Self::attend(chunk_inputs, inner_policy)?;
+            if !recompute
+                && !crate::op_mode::is_composable_mode()
+                && policy.plan.budget.eval_per_chunk()
+            {
+                crate::exec_policy::materialize(&out)?;
+            }
+            outs.push(out);
+            start += len;
+        }
+        chunk_probe::record_head_chunk_count(outs.len());
+        let refs: Vec<&Array> = outs.iter().collect();
+        Ok(concatenate_axis(&refs, 1)?)
     }
 
     /// Canonical 4-D `[B, H, Sq, D]` bounded SDPA path honoring [`AttnPolicy::chunk_axis`],
@@ -1308,6 +1405,90 @@ fn sdpa_budgeted_bhsd_impl(
     Ok(concatenate_axis(&refs, 2)?)
 }
 
+fn validate_gqa_head_counts(q: &Array, k: &Array, v: &Array, ctx: &str) -> Result<(i32, i32)> {
+    let qs = q.shape();
+    if qs.len() != 4 {
+        return Err(Error::Msg(format!(
+            "{ctx} expects q as [B, H, Sq, D], got {qs:?}"
+        )));
+    }
+    for (name, a) in [("k", k), ("v", v)] {
+        if a.shape().len() != 4 {
+            return Err(Error::Msg(format!(
+                "{ctx} expects {name} as [B, H_kv, Sk, D], got {:?}",
+                a.shape()
+            )));
+        }
+    }
+    let h = qs[1];
+    let h_kv = k.shape()[1];
+    if h_kv <= 0 || v.shape()[1] != h_kv || h % h_kv != 0 {
+        return Err(Error::Msg(format!(
+            "{ctx}: incompatible grouped-query head counts q_heads={h}, k_heads={h_kv}, v_heads={}",
+            v.shape()[1]
+        )));
+    }
+    Ok((h, h_kv))
+}
+
+fn mask_head_axis_for_chunk(mask: Option<&Array>, h: i32) -> Result<Option<i32>> {
+    let Some(m) = mask else {
+        return Ok(None);
+    };
+    let ms = m.shape();
+    if ms.len() < 3 {
+        return Ok(None);
+    }
+    let axis = ms.len() - 3;
+    let mh = ms[axis];
+    if mh == h {
+        Ok(Some(axis as i32))
+    } else if mh == 1 {
+        Ok(None)
+    } else {
+        Err(Error::Msg(format!(
+            "head-chunked attention: mask head axis must be 1 or {h}, got {mh} (shape {ms:?})"
+        )))
+    }
+}
+
+/// Slice KV heads covering query head chunk `start..start + len`.
+///
+/// - When `h_kv == h`, slices `start..start + len` zero-copy.
+/// - When `h_kv < h` (`groups = h / h_kv`), slices only the covering `kv_start..kv_end` KV heads,
+///   expands those via [`repeat_kv`], and slices `(start % groups)..(start % groups + len)` so
+///   arbitrary non-divisible `head_chunk_size` partitions work without upfront full `[B, H, Sk, D]`
+///   materialization.
+fn slice_kv_for_head_chunk(
+    k: &Array,
+    v: &Array,
+    h: i32,
+    h_kv: i32,
+    start: i32,
+    len: i32,
+) -> Result<(Array, Array)> {
+    if h_kv == h {
+        return Ok((slice_axis(k, 1, start, len)?, slice_axis(v, 1, start, len)?));
+    }
+    let groups = h / h_kv;
+    let kv_start = start / groups;
+    let kv_end = (start + len - 1) / groups + 1;
+    let kv_len = kv_end - kv_start;
+    let k_cover = slice_axis(k, 1, kv_start, kv_len)?;
+    let v_cover = slice_axis(v, 1, kv_start, kv_len)?;
+    let k_exp = repeat_kv(&k_cover, groups)?;
+    let v_exp = repeat_kv(&v_cover, groups)?;
+    let offset = start % groups;
+    if offset == 0 && len == kv_len * groups {
+        Ok((k_exp, v_exp))
+    } else {
+        Ok((
+            slice_axis(&k_exp, 1, offset, len)?,
+            slice_axis(&v_exp, 1, offset, len)?,
+        ))
+    }
+}
+
 fn head_budgeted_bhsd_impl(
     q: &Array,
     k: &Array,
@@ -1318,30 +1499,10 @@ fn head_budgeted_bhsd_impl(
     recompute: bool,
 ) -> Result<Array> {
     let plan = policy.plan;
+    let (h, h_kv) = validate_gqa_head_counts(q, k, v, "sdpa_head_budgeted_bhsd")?;
     let qs = q.shape();
-    if qs.len() != 4 {
-        return Err(Error::Msg(format!(
-            "sdpa_head_budgeted_bhsd expects q as [B, H, Sq, D], got {qs:?}"
-        )));
-    }
-    for (name, a) in [("k", k), ("v", v)] {
-        if a.shape().len() != 4 {
-            return Err(Error::Msg(format!(
-                "sdpa_head_budgeted_bhsd expects {name} as [B, H, Sk, D], got {:?}",
-                a.shape()
-            )));
-        }
-    }
-    let (b, h, sq) = (qs[0], qs[1], qs[2]);
+    let (b, sq) = (qs[0], qs[2]);
     let sk = k.shape()[2];
-    for (name, a) in [("k", k), ("v", v)] {
-        if a.shape()[1] != h {
-            return Err(Error::Msg(format!(
-                "sdpa_head_budgeted_bhsd expects {name} to carry q's {h} heads, got {:?}",
-                a.shape()
-            )));
-        }
-    }
 
     let (heads_per_chunk, chunks_heads) = policy.effective_head_chunks(
         b.max(0) as u64,
@@ -1357,11 +1518,7 @@ fn head_budgeted_bhsd_impl(
         return sdpa_budgeted_bhsd_impl(q, k, v, scale, mask, plan);
     }
     let per_chunk = (heads_per_chunk.max(1) as i32).min(h);
-
-    let mask_head_axis = mask.and_then(|m| {
-        let ms = m.shape();
-        (ms.len() >= 3 && ms[ms.len() - 3] == h).then_some((ms.len() - 3) as i32)
-    });
+    let mask_head_axis = mask_head_axis_for_chunk(mask, h)?;
 
     let mut outs: Vec<Array> = Vec::with_capacity(h.div_euclid(per_chunk) as usize + 1);
     let mut start = 0;
@@ -1371,8 +1528,7 @@ fn head_budgeted_bhsd_impl(
         }
         let len = per_chunk.min(h - start);
         let q_chunk = slice_axis(q, 1, start, len)?;
-        let k_chunk = slice_axis(k, 1, start, len)?;
-        let v_chunk = slice_axis(v, 1, start, len)?;
+        let (k_chunk, v_chunk) = slice_kv_for_head_chunk(k, v, h, h_kv, start, len)?;
         let chunk_mask = match (mask, mask_head_axis) {
             (Some(m), Some(axis)) => Some(slice_axis(m, axis, start, len)?),
             (other, _) => other.cloned(),
@@ -1401,7 +1557,7 @@ fn head_budgeted_bhsd_impl(
             )?
         };
         if !recompute && !crate::op_mode::is_composable_mode() && plan.budget.eval_per_chunk() {
-            mlx_rs::transforms::eval([&out])?;
+            crate::exec_policy::materialize(&out)?;
         }
         outs.push(out);
         start += len;
@@ -1419,6 +1575,16 @@ fn sdpa_unfused_bhsd(
     scale: f32,
     mask: Option<&Array>,
 ) -> Result<Array> {
+    let (h, h_kv) = validate_gqa_head_counts(q, k, v, "sdpa_unfused_bhsd")?;
+    let (k_owned, v_owned);
+    let (k, v) = if h_kv == h {
+        (k, v)
+    } else {
+        let groups = h / h_kv;
+        k_owned = repeat_kv(k, groups)?;
+        v_owned = repeat_kv(v, groups)?;
+        (&k_owned, &v_owned)
+    };
     let q = multiply(Array::from_f32(scale).as_dtype(q.dtype())?, q)?;
     let mut scores = matmul(&q, k.swap_axes(-1, -2)?)?;
     if let Some(m) = mask {
@@ -1675,6 +1841,188 @@ mod tests {
                 .with_head_chunked_r3(2)
                 .with_cancel(&cancel),
         );
+        assert!(matches!(cancelled, Err(Error::Canceled)));
+    }
+
+    #[test]
+    fn head_chunked_gqa_non_divisible_and_masks_match_dense() {
+        let (b, h, h_kv, sq, sk, d) = (1i32, 8i32, 2i32, 10i32, 12i32, 16i32);
+        let q_data: Vec<f32> = (0..(b * h * sq * d) as usize)
+            .map(|i| (((i * 7 + 3) % 29) as f32 - 14.0) / 15.0)
+            .collect();
+        let k_data: Vec<f32> = (0..(b * h_kv * sk * d) as usize)
+            .map(|i| (((i * 11 + 5) % 31) as f32 - 15.0) / 16.0)
+            .collect();
+        let v_data: Vec<f32> = (0..(b * h_kv * sk * d) as usize)
+            .map(|i| (((i * 13 + 7) % 37) as f32 - 18.0) / 17.0)
+            .collect();
+
+        let q = Array::from_slice(&q_data, &[b, h, sq, d]);
+        let k = Array::from_slice(&k_data, &[b, h_kv, sk, d]);
+        let v = Array::from_slice(&v_data, &[b, h_kv, sk, d]);
+
+        let max_abs_diff = |a: &Array, c: &Array| -> f32 {
+            a.eval().unwrap();
+            c.eval().unwrap();
+            let av = a.as_slice::<f32>();
+            let cv = c.as_slice::<f32>();
+            assert_eq!(av.len(), cv.len());
+            av.iter()
+                .zip(cv.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+
+        // 1. Unmasked GQA (H=8, H_kv=2) with non-divisible head_chunk_size=3 -> 3 chunks (3+3+2).
+        let dense = AttentionOp::attend(AttnInputs::new(&q, &k, &v), AttnPolicy::dense()).unwrap();
+        chunk_probe::reset();
+        let chunked = AttentionOp::attend(
+            AttnInputs::new(&q, &k, &v),
+            AttnPolicy::dense().with_head_chunked_r3(3),
+        )
+        .unwrap();
+        assert_eq!(chunk_probe::last_head_chunk_count(), 3);
+        let diff = max_abs_diff(&dense, &chunked);
+        assert!(
+            diff <= 1e-5,
+            "unmasked GQA head-chunked (3) mismatch: max_diff={diff}"
+        );
+
+        // 2. Per-head additive mask [B, H, Sq, Sk].
+        let per_head_mask_data: Vec<f32> = (0..(b * h * sq * sk) as usize)
+            .map(|i| {
+                if (i * 5 + 1) % 7 == 0 {
+                    -1e4
+                } else {
+                    ((i % 9) as f32 - 4.0) * 0.05
+                }
+            })
+            .collect();
+        let per_head_mask = Array::from_slice(&per_head_mask_data, &[b, h, sq, sk]);
+        let dense_ph = AttentionOp::attend(
+            AttnInputs::new(&q, &k, &v).with_mask(AttnMask::Additive(&per_head_mask)),
+            AttnPolicy::dense(),
+        )
+        .unwrap();
+        chunk_probe::reset();
+        let chunked_ph = AttentionOp::attend(
+            AttnInputs::new(&q, &k, &v).with_mask(AttnMask::Additive(&per_head_mask)),
+            AttnPolicy::dense().with_head_chunked_r3(3),
+        )
+        .unwrap();
+        assert_eq!(chunk_probe::last_head_chunk_count(), 3);
+        let diff_ph = max_abs_diff(&dense_ph, &chunked_ph);
+        assert!(
+            diff_ph <= 1e-5,
+            "per-head masked GQA head-chunked (3) mismatch: max_diff={diff_ph}"
+        );
+
+        // 3. Broadcast additive mask [B, 1, Sq, Sk].
+        let broadcast_mask_data: Vec<f32> = (0..(b * sq * sk) as usize)
+            .map(|i| {
+                if (i * 3 + 2) % 5 == 0 {
+                    -1e4
+                } else {
+                    ((i % 7) as f32 - 3.0) * 0.05
+                }
+            })
+            .collect();
+        let broadcast_mask = Array::from_slice(&broadcast_mask_data, &[b, 1, sq, sk]);
+        let dense_bc = AttentionOp::attend(
+            AttnInputs::new(&q, &k, &v).with_mask(AttnMask::Additive(&broadcast_mask)),
+            AttnPolicy::dense(),
+        )
+        .unwrap();
+        chunk_probe::reset();
+        let chunked_bc = AttentionOp::attend(
+            AttnInputs::new(&q, &k, &v).with_mask(AttnMask::Additive(&broadcast_mask)),
+            AttnPolicy::dense().with_head_chunked_r3(3),
+        )
+        .unwrap();
+        assert_eq!(chunk_probe::last_head_chunk_count(), 3);
+        let diff_bc = max_abs_diff(&dense_bc, &chunked_bc);
+        assert!(
+            diff_bc <= 1e-5,
+            "broadcast masked GQA head-chunked (3) mismatch: max_diff={diff_bc}"
+        );
+
+        // 4. HeadsRecomputed GQA fast path (!chunks_heads) and chunked path (head_chunk_size=3).
+        chunk_probe::reset();
+        let recompute_fast = AttentionOp::attend(
+            AttnInputs::new(&q, &k, &v),
+            AttnPolicy::dense().with_chunk_axis(AttnChunkAxis::HeadsRecomputed),
+        )
+        .unwrap();
+        assert_eq!(chunk_probe::last_head_chunk_count(), 1);
+        assert!(max_abs_diff(&dense, &recompute_fast) <= 1e-5);
+
+        chunk_probe::reset();
+        let recompute_chunked = AttentionOp::attend(
+            AttnInputs::new(&q, &k, &v),
+            AttnPolicy::dense()
+                .with_head_chunked_r3(3)
+                .with_chunk_axis(AttnChunkAxis::HeadsRecomputed),
+        )
+        .unwrap();
+        assert_eq!(chunk_probe::last_head_chunk_count(), 3);
+        assert!(max_abs_diff(&dense, &recompute_chunked) <= 1e-5);
+
+        // 5. Invalid GQA head counts fail closed (H=8, H_kv=3).
+        let bad_k = Array::zeros::<f32>(&[b, 3, sk, d]).unwrap();
+        let bad_v = Array::zeros::<f32>(&[b, 3, sk, d]).unwrap();
+        assert!(AttentionOp::attend(
+            AttnInputs::new(&q, &bad_k, &bad_v),
+            AttnPolicy::dense().with_head_chunked_r3(3),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn materialized_f32_scores_head_chunks_and_honors_cancellation() {
+        let data: Vec<f32> = (0..(8 * 10 * 16))
+            .map(|i| (((i * 7) % 23) as f32 - 11.0) / 13.0)
+            .collect();
+        let q = Array::from_slice(&data, &[1, 8, 10, 16]);
+        let k = Array::from_slice(
+            &data.iter().map(|v| v * 0.75 + 0.1).collect::<Vec<_>>(),
+            &[1, 8, 10, 16],
+        );
+        let v = Array::from_slice(
+            &data.iter().map(|v| v * -0.5 + 0.25).collect::<Vec<_>>(),
+            &[1, 8, 10, 16],
+        );
+
+        let dense = AttentionOp::attend(
+            AttnInputs::new(&q, &k, &v),
+            AttnPolicy::dense().with_kernel(AttnKernelPreference::MaterializedF32Scores),
+        )
+        .unwrap();
+        dense.eval().unwrap();
+
+        chunk_probe::reset();
+        let policy = AttnPolicy::dense()
+            .with_kernel(AttnKernelPreference::MaterializedF32Scores)
+            .with_head_chunked_r3(2);
+        assert!(policy.plan.budget.eval_per_chunk());
+        let chunked = AttentionOp::attend(AttnInputs::new(&q, &k, &v), policy).unwrap();
+        chunked.eval().unwrap();
+        assert_eq!(chunk_probe::last_head_chunk_count(), 4);
+
+        let max_diff = dense
+            .as_slice::<f32>()
+            .iter()
+            .zip(chunked.as_slice::<f32>().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff <= 1e-5,
+            "MaterializedF32Scores head-chunked mismatch (max_diff={max_diff})"
+        );
+
+        let cancel = CancelFlag::new();
+        cancel.cancel();
+        let cancelled =
+            AttentionOp::attend(AttnInputs::new(&q, &k, &v), policy.with_cancel(&cancel));
         assert!(matches!(cancelled, Err(Error::Canceled)));
     }
 }

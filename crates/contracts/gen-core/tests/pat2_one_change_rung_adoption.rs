@@ -30,9 +30,10 @@ use gen_core::feature::{
 };
 use gen_core::memory_strategy::{
     discover_equivalent_feature_measures, price_head_chunked_r3_candidate,
-    select_equivalent_feature_admission, select_equivalent_r3_admission, MemoryBackendRealization,
-    MemoryBudget, MemoryParameterRanges, MemoryProviderContract, MemoryStrategy,
-    MemoryStrategyCapability, MemoryStrategySupport,
+    qualify_r3_attention_candidate, select_equivalent_feature_admission,
+    select_equivalent_r3_admission, EquivalentR3Candidate, MemoryBackendRealization, MemoryBudget,
+    MemoryParameterRanges, MemoryProviderContract, MemoryStrategy, MemoryStrategySupport,
+    R3AdmissionRefusal,
 };
 use gen_core::{
     BoundedAttentionFeature, BoundedDecodeFeature, Error, Modality, RenderStage, Result,
@@ -96,7 +97,10 @@ fn exact_budget(total_bytes: u64) -> MemoryBudget {
     }
 }
 
-fn r3_enabled_contract(provider_id: &str) -> MemoryProviderContract {
+fn r3_enabled_contract_with_sizes(
+    provider_id: &str,
+    attention_chunk_sizes: Vec<u32>,
+) -> MemoryProviderContract {
     let mut contract = MemoryProviderContract::compatibility_default(
         provider_id,
         MemoryBackendRealization::MlxMetal {
@@ -106,21 +110,30 @@ fn r3_enabled_contract(provider_id: &str) -> MemoryProviderContract {
             cache_eviction: true,
         },
     );
-    if let Some(cap) = contract
+    contract.lifecycle.attention_chunking = true;
+    let cap = contract
         .strategies
         .iter_mut()
         .find(|c| c.strategy == MemoryStrategy::BoundedAttention)
-    {
-        cap.support = MemoryStrategySupport::Implemented;
-        cap.parameters = MemoryParameterRanges::default();
-    } else {
-        contract.strategies.push(MemoryStrategyCapability {
-            strategy: MemoryStrategy::BoundedAttention,
-            support: MemoryStrategySupport::Implemented,
-            parameters: MemoryParameterRanges::default(),
-        });
-    }
+        .expect("compatibility_default declares BoundedAttention");
+    cap.support = MemoryStrategySupport::Implemented;
+    cap.parameters = MemoryParameterRanges {
+        attention_chunk_sizes,
+        ..Default::default()
+    };
+    assert_eq!(
+        contract.conformance_errors(),
+        Vec::<String>::new(),
+        "test contract must satisfy MemoryProviderContract static conformance"
+    );
     contract
+}
+
+fn r3_enabled_contract(provider_id: &str) -> MemoryProviderContract {
+    r3_enabled_contract_with_sizes(
+        provider_id,
+        vec![256 * 1024 * 1024, 128 * 1024 * 1024, 64 * 1024 * 1024],
+    )
 }
 
 #[test]
@@ -323,15 +336,55 @@ fn price_head_chunked_r3_attention_reduces_workspace_and_bridges_existing_r3_adm
         H3_CUDA_CUBLAS_WORKSPACE_BYTES,
     )
     .unwrap();
+    let cand_3 = price_head_chunked_r3_candidate(
+        "head_chunk_3",
+        non_attn_bytes,
+        shape,
+        3,
+        base_policy,
+        None,
+        H3_CUDA_CUBLAS_WORKSPACE_BYTES,
+    )
+    .unwrap();
+    assert!(cand_3.incremental_peak_bytes < cand_4.incremental_peak_bytes);
     assert!(cand_4.incremental_peak_bytes < cand_16.incremental_peak_bytes);
 
     let contract = r3_enabled_contract("demo_dit_route");
     let tight_budget = exact_budget(cand_4.incremental_peak_bytes);
-    let r3_candidates = [cand_16, cand_4.clone()];
+    let r3_candidates = [cand_16.clone(), cand_4.clone()];
     let admitted = select_equivalent_r3_admission(tight_budget, Some(&contract), &r3_candidates)
         .expect("existing R3 admission must select head-chunked candidate");
     assert_eq!(admitted.id, "head_chunk_4");
     assert_eq!(admitted.chunk_axis, AttnChunkAxis::Heads);
+
+    // Against a realistic validated 64 Mi-capped contract, shape-derived head-chunk candidates
+    // (`cand_3` = 48 Mi, `cand_4` = 64 Mi) qualify because `max_score_elements <= max_published`,
+    // while `cand_16` (256 Mi > 64 Mi) and a non-published `QueryRows` size (48 Mi) are rejected.
+    let contract_64m = r3_enabled_contract_with_sizes("demo_dit_64m", vec![64 * 1024 * 1024]);
+    assert!(qualify_r3_attention_candidate(Some(&contract_64m), &cand_3).is_ok());
+    assert!(qualify_r3_attention_candidate(Some(&contract_64m), &cand_4).is_ok());
+    assert!(matches!(
+        qualify_r3_attention_candidate(Some(&contract_64m), &cand_16),
+        Err(R3AdmissionRefusal::InvalidAttentionBudget { .. })
+    ));
+    let query_rows_48m = EquivalentR3Candidate::equivalent(
+        "query_rows_48m",
+        cand_3.max_score_elements,
+        AttnChunkAxis::QueryRows,
+        cand_3.incremental_peak_bytes,
+    );
+    assert!(matches!(
+        qualify_r3_attention_candidate(Some(&contract_64m), &query_rows_48m),
+        Err(R3AdmissionRefusal::InvalidAttentionBudget { .. })
+    ));
+    let r3_candidates_64m = [cand_16, cand_4.clone(), cand_3.clone()];
+    let admitted_3 = select_equivalent_r3_admission(
+        exact_budget(cand_3.incremental_peak_bytes),
+        Some(&contract_64m),
+        &r3_candidates_64m,
+    )
+    .expect("validated 64 Mi contract must admit 48 Mi head-chunked candidate");
+    assert_eq!(admitted_3.id, "head_chunk_3");
 
     // Budget tightened by 1 byte fails closed rather than silently mutating quant tier or recipe.
     let too_tight = exact_budget(cand_4.incremental_peak_bytes - 1);

@@ -1206,20 +1206,37 @@ pub fn qualify_r3_attention_candidate(
                 reason: format!("BoundedAttention support is {:?}", cap.support),
             });
         }
-        if !cap.parameters.attention_chunk_sizes.is_empty()
-            && !cap
-                .parameters
-                .attention_chunk_sizes
-                .iter()
-                .any(|&s| u64::from(s) == candidate.max_score_elements)
-        {
-            return Err(R3AdmissionRefusal::InvalidAttentionBudget {
-                candidate_id: candidate.id.clone(),
-                reason: format!(
-                    "max_score_elements {} is not in published attention_chunk_sizes {:?}",
-                    candidate.max_score_elements, cap.parameters.attention_chunk_sizes
-                ),
-            });
+        if !cap.parameters.attention_chunk_sizes.is_empty() {
+            let published = &cap.parameters.attention_chunk_sizes;
+            match candidate.chunk_axis {
+                crate::attention::AttnChunkAxis::QueryRows => {
+                    if !published
+                        .iter()
+                        .any(|&s| u64::from(s) == candidate.max_score_elements)
+                    {
+                        return Err(R3AdmissionRefusal::InvalidAttentionBudget {
+                            candidate_id: candidate.id.clone(),
+                            reason: format!(
+                                "max_score_elements {} is not in published attention_chunk_sizes {:?}",
+                                candidate.max_score_elements, published
+                            ),
+                        });
+                    }
+                }
+                crate::attention::AttnChunkAxis::Heads
+                | crate::attention::AttnChunkAxis::HeadsRecomputed => {
+                    let max_published = published.iter().copied().max().unwrap_or(0);
+                    if candidate.max_score_elements > u64::from(max_published) {
+                        return Err(R3AdmissionRefusal::InvalidAttentionBudget {
+                            candidate_id: candidate.id.clone(),
+                            reason: format!(
+                                "head-chunked max_score_elements {} exceeds max published attention_chunk_sizes {} (published {:?})",
+                                candidate.max_score_elements, max_published, published
+                            ),
+                        });
+                    }
+                }
+            }
         }
     }
     Ok(())

@@ -2301,19 +2301,16 @@ impl AttentionOp {
     /// Execute 4-D `[B, H, Sq, D]` attention partitioned across complete heads (`SW-7011` / `PAT-2`).
     ///
     /// Preserves mathematical output equivalence across independent attention heads while bounding
-    /// each chunk's score and workspace peak by `per_chunk / H`, checking `policy.is_cancelled()`
-    /// between head chunks.
+    /// each chunk's score and workspace peak by `per_chunk / H`, slicing only the covering KV heads
+    /// per chunk for GQA (avoiding eager full `[B, H, Sk, D]` expansion), and checking
+    /// `policy.is_cancelled()` between head chunks.
     fn attend_head_chunked(
         inputs: AttnInputs<'_>,
         policy: AttnPolicy<'_>,
         per_chunk: usize,
     ) -> Result<Tensor> {
-        let (_b, h, _sq, _d) = inputs.q.dims4()?;
-        let (k_full, v_full) = expand_kv_bhsd_if_grouped(inputs.q, inputs.k, inputs.v)?;
-        let mask_head_axis = inputs.mask.as_additive().and_then(|m| {
-            let dims = m.dims();
-            (dims.len() >= 3 && dims[dims.len() - 3] == h).then_some(dims.len() - 3)
-        });
+        let (h, h_kv) = validate_gqa_head_counts(inputs.q, inputs.k, inputs.v)?;
+        let mask_head_axis = mask_head_axis_for_chunk(inputs.mask.as_additive(), h)?;
         let inner_policy = policy
             .with_chunk_axis(AttnChunkAxis::QueryRows)
             .with_head_chunked_r3(0);
@@ -2326,8 +2323,8 @@ impl AttentionOp {
             }
             let len = per_chunk.min(h - start);
             let q_chunk = inputs.q.narrow(1, start, len)?;
-            let k_chunk = k_full.narrow(1, start, len)?;
-            let v_chunk = v_full.narrow(1, start, len)?;
+            let (k_chunk, v_chunk) =
+                slice_kv_for_head_chunk(inputs.k, inputs.v, h, h_kv, start, len)?;
             let chunk_mask_tensor = match (inputs.mask.as_additive(), mask_head_axis) {
                 (Some(m), Some(axis)) => Some(m.narrow(axis, start, len)?),
                 (Some(m), None) => Some(m.clone()),
@@ -3322,6 +3319,75 @@ fn materialize_mask_bhsd(q: &Tensor, k: &Tensor, mask: AttnMask<'_>) -> Result<O
     }
 }
 
+/// Validate grouped-query `[B, H, Sq, D]` x `[B, H_kv, Sk, D_k/v]` head counts and return
+/// `(h, h_kv)`.
+fn validate_gqa_head_counts(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<(usize, usize)> {
+    let (_bq, h, _sq, _dq) = q.dims4()?;
+    let (_bk, h_kv, _sk, _dk) = k.dims4()?;
+    let (_bv, vh, _sv, _dv) = v.dims4()?;
+    if h_kv == 0 || vh != h_kv || !h.is_multiple_of(h_kv) {
+        return Err(CandleError::Msg(format!(
+            "attention: incompatible grouped-query head counts q_heads={h}, k_heads={h_kv}, v_heads={vh}"
+        )));
+    }
+    Ok((h, h_kv))
+}
+
+fn mask_head_axis_for_chunk(mask: Option<&Tensor>, h: usize) -> Result<Option<usize>> {
+    let Some(m) = mask else {
+        return Ok(None);
+    };
+    let dims = m.dims();
+    if dims.len() < 3 {
+        return Ok(None);
+    }
+    let axis = dims.len() - 3;
+    let mh = dims[axis];
+    if mh == h {
+        Ok(Some(axis))
+    } else if mh == 1 {
+        Ok(None)
+    } else {
+        Err(CandleError::Msg(format!(
+            "head-chunked attention: mask head axis must be 1 or {h}, got {mh} (shape {dims:?})"
+        )))
+    }
+}
+
+/// Slice KV heads covering query head chunk `start..start + len`.
+///
+/// - When `h_kv == h`, narrows `start..start + len` zero-copy.
+/// - When `h_kv < h` (`groups = h / h_kv`), narrows only the covering `kv_start..kv_end` KV heads,
+///   expands those via [`repeat_kv`], and narrows `(start % groups)..(start % groups + len)` so
+///   arbitrary non-divisible `head_chunk_size` partitions work without upfront full `[B, H, Sk, D]`
+///   materialization.
+fn slice_kv_for_head_chunk(
+    k: &Tensor,
+    v: &Tensor,
+    h: usize,
+    h_kv: usize,
+    start: usize,
+    len: usize,
+) -> Result<(Tensor, Tensor)> {
+    if h_kv == h {
+        return Ok((k.narrow(1, start, len)?, v.narrow(1, start, len)?));
+    }
+    let groups = h / h_kv;
+    let kv_start = start / groups;
+    let kv_end = (start + len - 1) / groups + 1;
+    let kv_len = kv_end - kv_start;
+    let k_cover = k.narrow(1, kv_start, kv_len)?;
+    let v_cover = v.narrow(1, kv_start, kv_len)?;
+    let k_exp = repeat_kv(&k_cover, groups)?;
+    let v_exp = repeat_kv(&v_cover, groups)?;
+    let offset = start % groups;
+    if offset == 0 && len == kv_len * groups {
+        Ok((k_exp, v_exp))
+    } else {
+        Ok((k_exp.narrow(1, offset, len)?, v_exp.narrow(1, offset, len)?))
+    }
+}
+
 /// Expand grouped-query `[B, H_kv, Sk, D]` K/V operands to `[B, H_q, Sk, D]` before entering
 /// materialized `q.matmul(&k_t)` paths that require equal head counts. FlashAttention and LLM
 /// GQA paths handle unexpanded K/V natively and skip this helper.
@@ -3729,5 +3795,138 @@ mod gqa_fallback_tests {
                 .with_cancel(&cancel),
         );
         assert!(matches!(cancelled, Err(CandleError::Canceled)));
+    }
+
+    #[test]
+    fn head_chunked_gqa_non_divisible_and_masks_match_dense() {
+        let dev = Device::Cpu;
+        let (b, h, h_kv, sq, sk, d) = (1usize, 8usize, 2usize, 10usize, 12usize, 16usize);
+        let q = Tensor::from_vec(
+            (0..(b * h * sq * d))
+                .map(|i| (((i * 7 + 3) % 29) as f32 - 14.0) / 15.0)
+                .collect::<Vec<_>>(),
+            (b, h, sq, d),
+            &dev,
+        )
+        .unwrap();
+        let k = Tensor::from_vec(
+            (0..(b * h_kv * sk * d))
+                .map(|i| (((i * 11 + 5) % 31) as f32 - 15.0) / 16.0)
+                .collect::<Vec<_>>(),
+            (b, h_kv, sk, d),
+            &dev,
+        )
+        .unwrap();
+        let v = Tensor::from_vec(
+            (0..(b * h_kv * sk * d))
+                .map(|i| (((i * 13 + 7) % 37) as f32 - 18.0) / 17.0)
+                .collect::<Vec<_>>(),
+            (b, h_kv, sk, d),
+            &dev,
+        )
+        .unwrap();
+
+        let max_abs_diff = |a: &Tensor, c: &Tensor| -> f32 {
+            (a - c)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .max(0)
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap()
+        };
+
+        // 1. Unmasked GQA (H=8, H_kv=2) with non-divisible head_chunk_size=3 -> 3 chunks (3+3+2).
+        let dense = AttentionOp::attend(AttnInputs::new(&q, &k, &v), AttnPolicy::dense()).unwrap();
+        chunk_probe::reset();
+        let chunked = AttentionOp::attend(
+            AttnInputs::new(&q, &k, &v),
+            AttnPolicy::dense().with_head_chunked_r3(3),
+        )
+        .unwrap();
+        assert_eq!(chunk_probe::last_head_chunk_count(), 3);
+        let diff = max_abs_diff(&dense, &chunked);
+        assert!(
+            diff <= 1e-5,
+            "unmasked GQA head-chunked (3) mismatch: max_diff={diff}"
+        );
+
+        // 2. Per-head additive mask [B, H, Sq, Sk].
+        let per_head_mask = Tensor::from_vec(
+            (0..(b * h * sq * sk))
+                .map(|i| {
+                    if (i * 5 + 1) % 7 == 0 {
+                        -1e4
+                    } else {
+                        ((i % 9) as f32 - 4.0) * 0.05
+                    }
+                })
+                .collect::<Vec<_>>(),
+            (b, h, sq, sk),
+            &dev,
+        )
+        .unwrap();
+        let dense_ph = AttentionOp::attend(
+            AttnInputs::new(&q, &k, &v).with_mask(AttnMask::Additive(&per_head_mask)),
+            AttnPolicy::dense(),
+        )
+        .unwrap();
+        chunk_probe::reset();
+        let chunked_ph = AttentionOp::attend(
+            AttnInputs::new(&q, &k, &v).with_mask(AttnMask::Additive(&per_head_mask)),
+            AttnPolicy::dense().with_head_chunked_r3(3),
+        )
+        .unwrap();
+        assert_eq!(chunk_probe::last_head_chunk_count(), 3);
+        let diff_ph = max_abs_diff(&dense_ph, &chunked_ph);
+        assert!(
+            diff_ph <= 1e-5,
+            "per-head masked GQA head-chunked (3) mismatch: max_diff={diff_ph}"
+        );
+
+        // 3. Broadcast additive mask [B, 1, Sq, Sk].
+        let broadcast_mask = Tensor::from_vec(
+            (0..(b * sq * sk))
+                .map(|i| {
+                    if (i * 3 + 2) % 5 == 0 {
+                        -1e4
+                    } else {
+                        ((i % 7) as f32 - 3.0) * 0.05
+                    }
+                })
+                .collect::<Vec<_>>(),
+            (b, 1, sq, sk),
+            &dev,
+        )
+        .unwrap();
+        let dense_bc = AttentionOp::attend(
+            AttnInputs::new(&q, &k, &v).with_mask(AttnMask::Additive(&broadcast_mask)),
+            AttnPolicy::dense(),
+        )
+        .unwrap();
+        chunk_probe::reset();
+        let chunked_bc = AttentionOp::attend(
+            AttnInputs::new(&q, &k, &v).with_mask(AttnMask::Additive(&broadcast_mask)),
+            AttnPolicy::dense().with_head_chunked_r3(3),
+        )
+        .unwrap();
+        assert_eq!(chunk_probe::last_head_chunk_count(), 3);
+        let diff_bc = max_abs_diff(&dense_bc, &chunked_bc);
+        assert!(
+            diff_bc <= 1e-5,
+            "broadcast masked GQA head-chunked (3) mismatch: max_diff={diff_bc}"
+        );
+
+        // 4. Invalid GQA head counts fail closed (H=8, H_kv=3).
+        let bad_k = Tensor::zeros((b, 3, sk, d), DType::F32, &dev).unwrap();
+        let bad_v = Tensor::zeros((b, 3, sk, d), DType::F32, &dev).unwrap();
+        assert!(AttentionOp::attend(
+            AttnInputs::new(&q, &bad_k, &bad_v),
+            AttnPolicy::dense().with_head_chunked_r3(3),
+        )
+        .is_err());
     }
 }

@@ -32,9 +32,10 @@ use gen_core::feature::{
     FeatureRouteStructure, HeadChunkedAttentionFeature,
 };
 use gen_core::memory_strategy::{
-    discover_equivalent_feature_measures, select_equivalent_feature_admission,
-    MemoryBackendRealization, MemoryBudget, MemoryParameterRanges, MemoryProviderContract,
-    MemoryStrategy, MemoryStrategyCapability, MemoryStrategySupport,
+    discover_equivalent_feature_measures, price_head_chunked_r3_candidate,
+    select_equivalent_feature_admission, select_equivalent_r3_admission, MemoryBackendRealization,
+    MemoryBudget, MemoryParameterRanges, MemoryProviderContract, MemoryStrategy,
+    MemoryStrategySupport, MemoryWindowMaterialization,
 };
 use gen_core::{
     AdapterInstallPolicy, AdapterSurface, BlockResidencyFeature, BoundedAttentionFeature,
@@ -437,29 +438,38 @@ fn all_shipping_catalog_profiles_automatically_adopt_head_chunked_attention_and_
                 "{feature_set}/{route_id} must discover head_chunked_attention"
             );
 
-            let mut contract = MemoryProviderContract::compatibility_default(
-                route_id,
+            let realization = if backend == "mlx" {
                 MemoryBackendRealization::MlxMetal {
                     bounded_wired_residency: true,
                     lazy_or_mmap_materialization: true,
                     explicit_evaluation_and_synchronization: true,
                     cache_eviction: true,
-                },
-            );
-            if let Some(cap) = contract
+                }
+            } else {
+                MemoryBackendRealization::CandleCuda {
+                    device_residency: true,
+                    host_backed_weights: true,
+                    host_to_device_block_materialization: true,
+                    block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
+                }
+            };
+            let mut contract = MemoryProviderContract::compatibility_default(route_id, realization);
+            contract.lifecycle.attention_chunking = true;
+            let cap = contract
                 .strategies
                 .iter_mut()
                 .find(|c| c.strategy == MemoryStrategy::BoundedAttention)
-            {
-                cap.support = MemoryStrategySupport::Implemented;
-                cap.parameters = MemoryParameterRanges::default();
-            } else {
-                contract.strategies.push(MemoryStrategyCapability {
-                    strategy: MemoryStrategy::BoundedAttention,
-                    support: MemoryStrategySupport::Implemented,
-                    parameters: MemoryParameterRanges::default(),
-                });
-            }
+                .expect("compatibility_default declares BoundedAttention");
+            cap.support = MemoryStrategySupport::Implemented;
+            cap.parameters = MemoryParameterRanges {
+                attention_chunk_sizes: vec![128 * 1024 * 1024, 64 * 1024 * 1024],
+                ..Default::default()
+            };
+            assert_eq!(
+                contract.conformance_errors(),
+                Vec::<String>::new(),
+                "{feature_set}/{route_id} contract must pass static conformance"
+            );
 
             let non_attn = 4_000_000_000u64;
             let baseline = non_attn + dense_attn.retained_workspace_bytes;
@@ -490,6 +500,25 @@ fn all_shipping_catalog_profiles_automatically_adopt_head_chunked_attention_and_
             let selected = decision.selected.expect("measure selected");
             assert_eq!(selected.feature_id, HeadChunkedAttentionFeature::ID);
             assert_eq!(decision.bridged_strategy, MemoryStrategy::BoundedAttention);
+
+            // Also verify direct R3 candidate qualification & selection against the validated
+            // contract with non-empty `attention_chunk_sizes`.
+            let r3_cand = price_head_chunked_r3_candidate(
+                "head_chunk_4",
+                non_attn,
+                shape,
+                4,
+                AttnPolicy::dense(),
+                None,
+                0,
+            )
+            .expect("head-chunked R3 candidate prices");
+            let r3_candidates = [r3_cand];
+            let r3_admitted =
+                select_equivalent_r3_admission(tight_budget, Some(&contract), &r3_candidates)
+                    .expect("validated R3 contract must admit head-chunked candidate");
+            assert_eq!(r3_admitted.id, "head_chunk_4");
+            assert_eq!(r3_admitted.chunk_axis, AttnChunkAxis::Heads);
         }
 
         // HOOK-4: NonDiffusion route lacking AttentionOp flips `head_chunked_attention` to false.
