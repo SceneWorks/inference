@@ -1148,7 +1148,18 @@ pub(crate) fn estimate(f: &FootprintFacts, r: &EstimateRequest) -> Result<Memory
         sum(
             [
                 frozen,
-                f.preview_dmd_bytes,
+                if f.preview_dmd_bytes > 0
+                    && gen_core_moss_image::moss_image_training::preview_acceleration(
+                        gen_core_moss_image::moss_image::MossImageVariant::Sft,
+                        c,
+                    )
+                    .map_err(source)?
+                        != gen_core_moss_image::moss_image::MossImageAcceleration::Off
+                {
+                    f.preview_dmd_bytes
+                } else {
+                    0
+                },
                 cache_bytes,
                 factors,
                 mul(
@@ -1373,8 +1384,13 @@ pub(crate) mod tests {
     fn dmd_overlay_residency_is_charged_only_to_enabled_previews() {
         let (mut facts, mut shape) = tiny();
         shape.preview_contexts = 2;
+        shape.config.sample_every = 500;
+        shape.config.sample_steps = 30;
+        shape.config.sample_prompts = vec!["subject".into()];
         let ordinary = estimate(&facts, &shape).unwrap();
         facts.preview_dmd_bytes = 123456;
+        assert_eq!(estimate(&facts, &shape).unwrap().preview, ordinary.preview);
+        shape.config.sample_steps = 8;
         let dmd = estimate(&facts, &shape).unwrap();
         assert_eq!(dmd.preview, ordinary.preview + 123456);
         assert_eq!(dmd.backward, ordinary.backward);
