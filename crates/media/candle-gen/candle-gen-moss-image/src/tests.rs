@@ -1551,9 +1551,7 @@ fn sft_sampling_choices_execute_the_native_graph_and_turbo4_is_euler() {
             };
             let first = run();
             let second = run();
-            let observed =
-                __model_proof_output!(Ok::<Tensor, candle_gen::CandleError>(first.latents.clone()))
-                    .unwrap();
+            let observed = __model_proof_output!(first.latents.contiguous()).unwrap();
             let values = loader::tensor_f32(&observed).unwrap();
             assert!(values.iter().all(|v| v.is_finite()));
             assert_eq!(

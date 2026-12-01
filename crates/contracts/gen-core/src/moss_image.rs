@@ -343,23 +343,25 @@ impl MossImageResolved {
     }
     /// Resolve ordinary generation schedules through the shared flow scheduler implementations.
     pub fn sigmas(&self) -> Result<Vec<f32>> {
-        match self.scheduler.as_deref() {
-            None => moss_image_schedule(self.steps, self.shift, self.training_shift),
-            Some(name) => {
-                let scheduler = crate::sampling::Scheduler::from_name(name)
-                    .ok_or_else(|| Error::Unsupported("unsupported MOSS scheduler".into()))?;
-                let ms = crate::sampling::FlowModelSampling::with_shift(
-                    crate::sampling::TimestepConvention::Sigma,
-                    self.shift.ln(),
-                );
-                Ok(crate::sampling::schedule_sigmas(
-                    scheduler,
-                    &ms,
-                    self.steps as usize,
-                ))
-            }
+        if self
+            .scheduler
+            .as_deref()
+            .is_some_and(|name| !policy::MOSS_SFT_SCHEDULERS.contains(&name))
+        {
+            return Err(Error::Unsupported("unsupported MOSS scheduler".into()));
         }
+        // The author grid already includes both shifts. Preserve its snapping exactly, and
+        // let the shared resolver apply the effective generation shift to curated schedules.
+        let native = moss_image_schedule(self.steps, self.shift, self.training_shift)?;
+        crate::sampling::flow_schedule_with_shift(
+            self.scheduler.as_deref(),
+            self.shift.ln(),
+            None,
+            self.steps as usize,
+            &native,
+        )
     }
+
     pub fn ordinary_sampling_receipt(&self) -> Result<MossImageSamplingReceipt> {
         let sigmas = self.sigmas()?;
         Ok(match &self.sampler {
@@ -1203,6 +1205,34 @@ mod execution_receipt_tests {
     use super::*;
     use crate::Progress;
     const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    #[test]
+    fn sampling_menus_use_shared_flow_schedules_and_preserve_the_shifted_author_grid() {
+        let mut resolved =
+            MossImageResolved::resolve(MossImageVariant::Sft, &GenerationRequest::default())
+                .unwrap();
+        resolved.shift = 7.0;
+        resolved.training_shift = 1.4;
+        let native =
+            moss_image_schedule(resolved.steps, resolved.shift, resolved.training_shift).unwrap();
+        assert_eq!(resolved.sigmas().unwrap(), native);
+        for name in policy::MOSS_SFT_SCHEDULERS {
+            resolved.scheduler = Some((*name).into());
+            let expected = crate::sampling::flow_schedule_with_shift(
+                Some(name),
+                resolved.shift.ln(),
+                None,
+                resolved.steps as usize,
+                &native,
+            )
+            .unwrap();
+            assert_eq!(resolved.sigmas().unwrap(), expected, "{name}");
+            if *name == "moss_training_grid" {
+                assert_eq!(expected, native);
+            }
+        }
+        resolved.scheduler = Some("karras".into());
+        assert!(resolved.sigmas().is_err());
+    }
     fn example(mode: MossImageAcceleration) -> MossImageExecutionData {
         let resolved = MossImageResolved::resolve(
             MossImageVariant::Sft,
