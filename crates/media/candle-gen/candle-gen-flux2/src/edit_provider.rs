@@ -24,6 +24,9 @@
 use std::path::PathBuf;
 
 use candle_gen::candle_core::{DType, Device, Tensor};
+use candle_gen::conditioning::{
+    ReferenceConcatPlacement, ReferenceConcatPlan, ReferenceTokenConcatenator, ReferenceTokenInput,
+};
 use candle_gen::gen_core::attention_budget::{AttentionBudget, AttentionPlan};
 use candle_gen::gen_core::imageops::resize_lanczos_u8;
 use candle_gen::gen_core::runtime::CancelFlag;
@@ -1122,8 +1125,17 @@ impl Flux2Edit {
                 let pag_layers = pag
                     .as_ref()
                     .map_or(&[][..], |p| p.step_layers(step_idx, total_steps));
-                // Joint image stream [target, refs] — references re-concatenated with the current target.
-                let hidden = Tensor::cat(&[latents, &ref_tokens], 1)?;
+                // Joint image stream [target, refs] assembled through the shared
+                // `ReferenceTokenConcatenator` (`SW-7008` / `COMP-5`).
+                let (hidden, ref_plan) = ReferenceTokenConcatenator::concat_tokens(
+                    latents,
+                    &[ReferenceTokenInput::own_geometry(
+                        "flux2_ref",
+                        &ref_tokens,
+                        [10, 0, 0, 0],
+                    )],
+                    ReferenceConcatPlacement::Suffix,
+                )?;
                 if embedded_guidance {
                     // dev: a single forward feeding the embedded guidance scalar to the DiT.
                     let pos = self.velocity(
@@ -1134,7 +1146,7 @@ impl Flux2Edit {
                         &txt_ids,
                         ts,
                         Some(guidance),
-                        target_seq,
+                        &ref_plan,
                         attention_plan,
                         transformer_window,
                         &req.cancel,
@@ -1149,7 +1161,7 @@ impl Flux2Edit {
                             &txt_ids,
                             ts,
                             Some(guidance),
-                            target_seq,
+                            &ref_plan,
                             attention_plan,
                             transformer_window,
                             &req.cancel,
@@ -1168,7 +1180,7 @@ impl Flux2Edit {
                     &txt_ids,
                     ts,
                     None,
-                    target_seq,
+                    &ref_plan,
                     attention_plan,
                     transformer_window,
                     &req.cancel,
@@ -1184,7 +1196,7 @@ impl Flux2Edit {
                             &txt_ids,
                             ts,
                             None,
-                            target_seq,
+                            &ref_plan,
                             attention_plan,
                             transformer_window,
                             &req.cancel,
@@ -1204,7 +1216,7 @@ impl Flux2Edit {
                         &txt_ids,
                         ts,
                         None,
-                        target_seq,
+                        &ref_plan,
                         attention_plan,
                         transformer_window,
                         &req.cancel,
@@ -1278,12 +1290,13 @@ impl Flux2Edit {
         txt_ids: &[[i64; 4]],
         ts: f32,
         guidance: Option<f32>,
-        target_seq: usize,
+        ref_plan: &ReferenceConcatPlan,
         attention_plan: AttentionPlan<'_>,
         transformer_window: usize,
         cancel: &CancelFlag,
         pag_layers: Option<&[u32]>,
     ) -> Result<Tensor> {
+        let target_seq = ref_plan.target_len();
         let out = transformer
             .forward_with_memory_pag(
                 hidden,
@@ -1298,7 +1311,7 @@ impl Flux2Edit {
                 pag_layers.map(|layers| (layers, target_seq)),
             )
             .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?;
-        Ok(out.narrow(1, 0, target_seq)?)
+        ReferenceTokenConcatenator::slice_target_tokens(&out, ref_plan)
     }
 
     /// Encode N reference images into packed transformer tokens + their grid ids. Each: Lanczos-resize

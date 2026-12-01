@@ -245,7 +245,8 @@ pub use conditioning_module::{
     ConditioningTransitionError, ControlResidualHook, ControlResidualSchedule,
     ExtraKvConditioningHook, ExtraKvSchedule, GeometryFreeEntry, GridAlignedEntry, PhaseGeometry,
     RefBundle, ReferenceConcatMode, ReferenceConcatPlacement, ReferenceConcatPlan,
-    ReferenceSegment, RouteConditioningDeclaration, TypedConditioningBundle, VaceHintHook,
+    ReferenceSegment, RouteConditioningDeclaration, TypedConditioningBundle, VaceControlGridLayout,
+    VaceHintHook,
 };
 pub use control::{
     reject_unknown_components, require_base_dir, require_base_snapshot, require_component,

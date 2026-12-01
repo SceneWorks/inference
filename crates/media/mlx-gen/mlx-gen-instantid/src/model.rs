@@ -145,6 +145,9 @@ pub fn build_instantid_ref_bundle<F>(
     kps: Vec<(f32, f32)>,
     geometry: mlx_gen::conditioning::PhaseGeometry,
 ) -> Result<mlx_gen::conditioning::BackendRefBundle<InstantIdKeypointHint, F>> {
+    geometry
+        .validate()
+        .map_err(|e| Error::from(mlx_gen::gen_core::Error::from(e)))?;
     validate_kps(&kps)?;
     let image = kps::draw_kps(geometry.width, geometry.height, &kps)?;
     let mut bundle = mlx_gen::conditioning::BackendRefBundle::new();
@@ -2230,5 +2233,18 @@ mod tests {
         assert_eq!(hint.image.height, 1024);
         assert_eq!(hint.kps[0], (360.0, 400.0));
         assert_eq!(hint.kps[2], (512.0, 540.0));
+    }
+
+    #[test]
+    fn build_instantid_ref_bundle_rejects_zero_geometry() {
+        let zero = mlx_gen::conditioning::PhaseGeometry::image(0, 0, 8, 1);
+        let kps = vec![
+            (10.0, 10.0),
+            (20.0, 10.0),
+            (15.0, 15.0),
+            (12.0, 20.0),
+            (18.0, 20.0),
+        ];
+        assert!(build_instantid_ref_bundle(vec![0.0f32; 4], kps, zero).is_err());
     }
 }

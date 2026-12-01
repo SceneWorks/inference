@@ -22,7 +22,7 @@ use candle_nn::{LayerNorm, Linear, Module};
 
 use candle_gen::conditioning::{
     attend_decoupled_bhsd, BackendRefBundle, ConditioningModuleKind, ConditioningModuleSpec,
-    GeometryFreeEntry,
+    DecoupledExtraKvInjector, ExtraKvSchedule, GeometryFreeEntry,
 };
 use candle_gen::weights::Weights;
 use candle_gen::CandleError;
@@ -240,6 +240,34 @@ impl<'a> FluxIpInjector<'a> {
             candle_gen::ATTN_SCORES_BUDGET,
         )?;
         Ok(Some(o))
+    }
+
+    /// Build a shared [`DecoupledExtraKvInjector`] over up to `num_double_blocks` adapted double
+    /// blocks, reusing this injector's per-block K/V cache across denoise steps (`SW-7008` /
+    /// `COMP-5`). Returns an inert injector when `scale == 0.0` or no adapted blocks apply.
+    pub fn to_extra_kv_injector(
+        &self,
+        heads: usize,
+        head_dim: usize,
+        num_double_blocks: usize,
+    ) -> Result<DecoupledExtraKvInjector> {
+        let count = num_double_blocks.min(self.adapter.blocks.len());
+        if self.scale == 0.0 || count == 0 {
+            return Ok(DecoupledExtraKvInjector::new(
+                Vec::new(),
+                ExtraKvSchedule::AllBlocks { count: 0 },
+                0.0,
+            ));
+        }
+        let mut kv_slots = Vec::with_capacity(count);
+        for block_idx in 0..count {
+            kv_slots.push(self.block_kv(block_idx, heads, head_dim)?);
+        }
+        Ok(DecoupledExtraKvInjector::new(
+            kv_slots,
+            ExtraKvSchedule::AllBlocks { count },
+            self.scale as f32,
+        ))
     }
 
     /// Wrap this injector's pre-computed image-prompt tokens as a geometry-free entry inside a

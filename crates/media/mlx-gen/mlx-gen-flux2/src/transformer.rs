@@ -1602,7 +1602,6 @@ impl Flux2ControlBranch {
         Ok(())
     }
 
-    /// The hint index injected at base double-block `idx`, or `None`.
     /// The number of per-block control hints this branch emits (= the number of control blocks =
     /// `control_layers.len()`). Exposed for the sc-8978 numeric golden.
     pub fn num_hints(&self) -> usize {

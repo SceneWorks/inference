@@ -1647,7 +1647,6 @@ impl Flux2ControlBranch {
         Ok(())
     }
 
-    /// The hint index injected at base double-block `idx`, or `None`.
     /// Run the control stack → per-block hints (the fork's `forward_control`). `img_embed`/`txt_embed`
     /// are the post-embedder base streams; `control_context` is the packed 260-ch control context;
     /// `img_mod`/`txt_mod`/`cos`/`sin` are the shared base double-stream modulation + RoPE (the control

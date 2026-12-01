@@ -9,8 +9,13 @@ use std::sync::Arc;
 
 use candle_core::{DType, Device, IndexOp, Result, Tensor, D};
 use candle_gen::block_stack::{
-    BlockHookContext, BlockPerturbationPolicy, BlockStackConfig, BlockStackHooks, BlockStackLayout,
-    BranchKind, BranchSet, CandleBlockStack, CandlePostBlockHook, ExtraKvPayload, NoopBlockHooks,
+    BlockHookContext, BlockPerturbationPolicy, BlockPostResult, BlockStackConfig, BlockStackHooks,
+    BlockStackLayout, BranchKind, BranchSet, CandleBlockStack, CandlePostBlockHook, ExtraKvPayload,
+    NoopBlockHooks,
+};
+use candle_gen::conditioning::{
+    attend_decoupled_bhsd, ControlNetResidualInjector, ControlResidualSchedule,
+    DecoupledExtraKvInjector, DecoupledKvPayload,
 };
 use candle_gen::gen_core::attention_budget::{AttentionBudget, AttentionPlan};
 use candle_gen::gen_core::CancelFlag;
@@ -812,20 +817,33 @@ impl DoubleStreamBlock {
         text: &Tensor,
         embedding: &Tensor,
         pe: &Tensor,
-        ip: Option<(&FluxIpInjector<'_>, usize)>,
+        extra_kv: Option<&DecoupledKvPayload>,
         plan: AttentionPlan<'_>,
         perturb_image: bool,
     ) -> candle_gen::Result<(Tensor, Tensor)> {
         let [image_attn, image_mlp] = modulation(&self.image.modulation, embedding)?;
         let [text_attn, text_mlp] = modulation(&self.text.modulation, embedding)?;
         let (image_q, image_k, image_v) = self.image.qkv(image, &image_attn, self.dims)?;
+        let compute_ip_residual =
+            |payload: &DecoupledKvPayload, q: &Tensor| -> candle_gen::Result<Tensor> {
+                let (_b, _heads, _img_seq, head_dim) = q.dims4()?;
+                let attn_scale = 1.0 / (head_dim as f64).sqrt();
+                Ok(attend_decoupled_bhsd(
+                    q,
+                    &payload.k,
+                    &payload.v,
+                    attn_scale,
+                    payload.scale as f64,
+                    candle_gen::ATTN_SCORES_BUDGET,
+                )?)
+            };
         // Both layouts use the pre-RoPE normalized image query. Diffusers computes the IP
         // attention early; BFL keeps the query view and computes it after the feed-forward.
-        let (deferred_ip, ip_residual) = match ip {
-            Some((injector, index)) if self.layout == Layout::Diffusers => {
-                (None, injector.double_block_residual(index, &image_q)?)
+        let (deferred_ip, ip_residual) = match extra_kv {
+            Some(payload) if self.layout == Layout::Diffusers => {
+                (None, Some(compute_ip_residual(payload, &image_q)?))
             }
-            Some((injector, index)) => (Some((injector, index, image_q.clone())), None),
+            Some(payload) => (Some((payload, image_q.clone())), None),
             None => (None, None),
         };
         let (text_q, text_k, text_v) = self.text.qkv(text, &text_attn, self.dims)?;
@@ -851,7 +869,7 @@ impl DoubleStreamBlock {
             .image
             .finish(image, &image_attention, &image_attn, &image_mlp)?;
         let ip_residual = match deferred_ip {
-            Some((injector, index, q)) => injector.double_block_residual(index, &q)?,
+            Some((payload, q)) => Some(compute_ip_residual(payload, &q)?),
             None => ip_residual,
         };
         let image = match ip_residual {
@@ -1089,6 +1107,68 @@ enum Blocks<Block> {
     Streamed(BlockSource),
 }
 
+/// Composed `CandleBlockStack` hook for FLUX.1 double blocks: delivers IP-Adapter K/V through
+/// `extra_kv` via [`DecoupledExtraKvInjector`] and applies post-block identity / ControlNet
+/// residuals (`SW-7008` / `COMP-3` / `COMP-5`).
+struct FluxDoubleBlockHooks<'a> {
+    ip_kv: Option<DecoupledExtraKvInjector>,
+    injector: Option<&'a dyn DitImageInjector>,
+    scaled_control: Option<ControlNetResidualInjector>,
+}
+
+impl BlockStackHooks<(Tensor, Tensor)> for FluxDoubleBlockHooks<'_> {
+    type ExtraKv = DecoupledKvPayload;
+
+    #[inline]
+    fn is_inert(&self) -> bool {
+        self.ip_kv
+            .as_ref()
+            .is_none_or(DecoupledExtraKvInjector::is_inert)
+            && self.injector.is_none()
+            && self
+                .scaled_control
+                .as_ref()
+                .is_none_or(ControlNetResidualInjector::is_inert)
+    }
+
+    fn extra_kv(
+        &mut self,
+        state: &(Tensor, Tensor),
+        ctx: &BlockHookContext<'_>,
+    ) -> candle_gen::gen_core::Result<Option<ExtraKvPayload<Self::ExtraKv>>> {
+        match &mut self.ip_kv {
+            Some(ip_kv) => ip_kv.extra_kv(state, ctx),
+            None => Ok(None),
+        }
+    }
+
+    fn post_block(
+        &mut self,
+        (mut image, text): (Tensor, Tensor),
+        ctx: &BlockHookContext<'_>,
+    ) -> candle_gen::gen_core::Result<BlockPostResult<(Tensor, Tensor)>> {
+        let index = ctx.local_index;
+        if let Some(injector) = self.injector {
+            if let Some(residual) = injector
+                .after_double(index, &image)
+                .map_err(|e| candle_gen::gen_core::Error::Msg(e.to_string()))?
+            {
+                let delta = residual
+                    .to_dtype(image.dtype())
+                    .map_err(|e| candle_gen::gen_core::Error::Msg(e.to_string()))?;
+                image = (&image + delta)
+                    .map_err(|e| candle_gen::gen_core::Error::Msg(e.to_string()))?;
+            }
+        }
+        if let Some(ctrl) = &self.scaled_control {
+            image = ctrl
+                .apply_to_hidden(index, image)
+                .map_err(candle_gen::gen_core::Error::from)?;
+        }
+        Ok(BlockPostResult::Continue((image, text)))
+    }
+}
+
 impl<Block> Blocks<Block> {
     fn len(&self) -> usize {
         match self {
@@ -1122,7 +1202,12 @@ impl<Block> Blocks<Block> {
         state: State,
         hooks: &mut H,
         load: impl Fn(&ProjectionLoader<'_, '_>) -> Result<Block>,
-        mut step: impl FnMut(State, &Block, &BlockHookContext<'_>) -> candle_gen::Result<State>,
+        mut step: impl FnMut(
+            State,
+            &Block,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
+            &BlockHookContext<'_>,
+        ) -> candle_gen::Result<State>,
     ) -> candle_gen::Result<State>
     where
         H: BlockStackHooks<State>,
@@ -1140,8 +1225,8 @@ impl<Block> Blocks<Block> {
                     cancel,
                     state,
                     hooks,
-                    |block, state, _kv: Option<&ExtraKvPayload<H::ExtraKv>>, ctx| {
-                        step(state, block, ctx)
+                    |block, state, kv: Option<&ExtraKvPayload<H::ExtraKv>>, ctx| {
+                        step(state, block, kv, ctx)
                     },
                 )?;
                 Ok(out)
@@ -1168,8 +1253,8 @@ impl<Block> Blocks<Block> {
                         };
                         Ok(load(&loader.at(&index.to_string()))?)
                     },
-                    |block, state, _kv: Option<&ExtraKvPayload<H::ExtraKv>>, ctx| {
-                        step(state, block, ctx)
+                    |block, state, kv: Option<&ExtraKvPayload<H::ExtraKv>>, ctx| {
+                        step(state, block, kv, ctx)
                     },
                 )?;
                 Ok(out)
@@ -1877,7 +1962,7 @@ impl FluxDit {
         let scaled_control = control
             .filter(|(residuals, _)| !residuals.is_empty())
             .map(|(residuals, scale)| -> Result<_> {
-                let schedule = candle_gen::conditioning::ControlResidualSchedule::Interval {
+                let schedule = ControlResidualSchedule::Interval {
                     num_blocks: self.num_double_blocks(),
                     num_residuals: residuals.len(),
                 };
@@ -1885,15 +1970,20 @@ impl FluxDit {
                     .iter()
                     .map(|residual| residual.to_dtype(control_dtype)? * scale)
                     .collect::<Result<Vec<_>>>()?;
-                Ok(
-                    candle_gen::conditioning::ControlNetResidualInjector::from_pre_scaled(
-                        scaled,
-                        schedule,
-                        scale as f32,
-                    ),
-                )
+                Ok(ControlNetResidualInjector::from_pre_scaled(
+                    scaled,
+                    schedule,
+                    scale as f32,
+                ))
             })
             .transpose()?;
+
+        let ip_kv = ip
+            .map(|ip_inj| {
+                ip_inj.to_extra_kv_injector(self.dims.heads, self.dims.head_dim, self.double.len())
+            })
+            .transpose()?
+            .filter(|kv| !kv.is_inert());
 
         let text_len = text_hidden.dim(1)?;
         let image_len = image_hidden.dim(1)?;
@@ -1922,22 +2012,10 @@ impl FluxDit {
                     .with_perturbation(true),
                 ))?
             };
-            let run_double = |(image, text): (Tensor, Tensor),
-                              block: &DoubleStreamBlock,
-                              ctx: &BlockHookContext<'_>|
-             -> candle_gen::Result<(Tensor, Tensor)> {
-                let index = ctx.local_index;
-                block.forward(
-                    &image,
-                    &text,
-                    &embedding,
-                    &pe,
-                    ip.map(|injector| (injector, index)),
-                    attention_plan,
-                    ctx.perturbation.is_active(),
-                )
-            };
-            if injector.is_none() && scaled_control.as_ref().is_none_or(|c| c.is_inert()) {
+            if ip_kv.is_none()
+                && injector.is_none()
+                && scaled_control.as_ref().is_none_or(|c| c.is_inert())
+            {
                 self.double.run_with_stack(
                     &stack,
                     0,
@@ -1948,26 +2026,24 @@ impl FluxDit {
                     (image_hidden, text_hidden),
                     &mut NoopBlockHooks,
                     |loader| DoubleStreamBlock::new(self.layout, self.dims, loader),
-                    run_double,
+                    |(image, text), block, _kv, ctx| {
+                        block.forward(
+                            &image,
+                            &text,
+                            &embedding,
+                            &pe,
+                            None,
+                            attention_plan,
+                            ctx.perturbation.is_active(),
+                        )
+                    },
                 )?
             } else {
-                let mut post_hook = CandlePostBlockHook::new(
-                    |(mut image, text): (Tensor, Tensor),
-                     ctx|
-                     -> candle_gen::Result<(Tensor, Tensor)> {
-                        let index = ctx.local_index;
-                        // Identity is added after the block (and IP), then the scaled control sample.
-                        if let Some(injector) = injector {
-                            if let Some(residual) = injector.after_double(index, &image)? {
-                                image = (&image + residual.to_dtype(image.dtype())?)?;
-                            }
-                        }
-                        if let Some(ctrl) = &scaled_control {
-                            image = ctrl.apply_to_hidden(index, image)?;
-                        }
-                        Ok((image, text))
-                    },
-                );
+                let mut hooks = FluxDoubleBlockHooks {
+                    ip_kv,
+                    injector,
+                    scaled_control,
+                };
                 self.double.run_with_stack(
                     &stack,
                     0,
@@ -1976,9 +2052,19 @@ impl FluxDit {
                     cancel,
                     &stack_config,
                     (image_hidden, text_hidden),
-                    &mut post_hook,
+                    &mut hooks,
                     |loader| DoubleStreamBlock::new(self.layout, self.dims, loader),
-                    run_double,
+                    |(image, text), block, kv, ctx| {
+                        block.forward(
+                            &image,
+                            &text,
+                            &embedding,
+                            &pe,
+                            kv.map(|p| &p.payload),
+                            attention_plan,
+                            ctx.perturbation.is_active(),
+                        )
+                    },
                 )?
             }
         };
@@ -2005,18 +2091,6 @@ impl FluxDit {
                     0,
                 )
             };
-            let run_single = |joint: Tensor,
-                              block: &SingleStreamBlock,
-                              ctx: &BlockHookContext<'_>|
-             -> candle_gen::Result<Tensor> {
-                block.forward(
-                    &joint,
-                    &embedding,
-                    &pe,
-                    attention_plan,
-                    ctx.perturbation.is_active().then_some(text_len),
-                )
-            };
             if injector.is_none() {
                 self.single.run_with_stack(
                     &stack,
@@ -2028,7 +2102,15 @@ impl FluxDit {
                     joint,
                     &mut NoopBlockHooks,
                     |loader| SingleStreamBlock::new(self.layout, self.dims, loader),
-                    run_single,
+                    |joint, block, _kv, ctx| {
+                        block.forward(
+                            &joint,
+                            &embedding,
+                            &pe,
+                            attention_plan,
+                            ctx.perturbation.is_active().then_some(text_len),
+                        )
+                    },
                 )?
             } else {
                 let mut post_hook = CandlePostBlockHook::new(
@@ -2057,7 +2139,15 @@ impl FluxDit {
                     joint,
                     &mut post_hook,
                     |loader| SingleStreamBlock::new(self.layout, self.dims, loader),
-                    run_single,
+                    |joint, block, _kv, ctx| {
+                        block.forward(
+                            &joint,
+                            &embedding,
+                            &pe,
+                            attention_plan,
+                            ctx.perturbation.is_active().then_some(text_len),
+                        )
+                    },
                 )?
             }
         };

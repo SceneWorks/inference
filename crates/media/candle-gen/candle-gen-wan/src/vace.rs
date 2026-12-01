@@ -21,8 +21,9 @@ use candle_gen::block_stack::{
 use candle_gen::candle_core::{DType, Device, Error as CoreError, Result, Tensor};
 use candle_gen::candle_nn::VarBuilder;
 use candle_gen::conditioning::{
-    BackendRefBundle, BoundaryRebuildSupport, ConditioningModuleKind, ConditioningModuleSpec,
-    GridAlignedEntry, PhaseGeometry, VaceHintInjector,
+    rebuild_vace_control_grid, BackendRefBundle, BoundaryRebuildSupport, BoundaryTransitionPlan,
+    ConditioningModuleKind, ConditioningModuleSpec, GridAlignedEntry, PhaseGeometry,
+    VaceControlGridLayout, VaceHintInjector,
 };
 use candle_gen::gen_core::{CancelFlag, GenerationRequest};
 use candle_gen::{CandleError, Result as CResult};
@@ -550,21 +551,65 @@ pub fn wan_vace_module_spec() -> ConditioningModuleSpec {
     ConditioningModuleSpec::vace("wan_vace", BoundaryRebuildSupport::Supported)
 }
 
+/// Grid-aligned 96-ch Wan-VACE control latent paired with its channel and reference-frame layout.
+#[derive(Clone, Debug)]
+pub struct VaceControlPayload {
+    pub control: Tensor,
+    pub layout: VaceControlGridLayout,
+}
+
 /// Package a grid-aligned 96-ch VACE control latent into a shared [`BackendRefBundle`] at
-/// `geometry`, enabling deterministic spatio-temporal boundary rebuilds (`SW-7008`).
+/// `geometry`, enabling layout-aware spatio-temporal boundary rebuilds (`SW-7008`).
 pub fn build_vace_ref_bundle(
     control: Tensor,
     geometry: PhaseGeometry,
-) -> BackendRefBundle<Tensor, ()> {
+    num_ref: usize,
+) -> CResult<BackendRefBundle<VaceControlPayload, ()>> {
+    geometry
+        .validate()
+        .map_err(|e| CandleError::from(candle_gen::gen_core::Error::from(e)))?;
+    let layout = VaceControlGridLayout::wan_96ch(num_ref);
+    let (_b, c, src_f, _h, _w) = control.dims5().map_err(|e| {
+        CandleError::Msg(format!(
+            "build_vace_ref_bundle: expected 5-D [B, 96, F, H, W], got {:?}: {e}",
+            control.dims()
+        ))
+    })?;
+    layout.validate_tensor(c, src_f)?;
     let mut bundle = BackendRefBundle::new();
     bundle.inner_mut().push_grid_aligned(GridAlignedEntry::new(
         "wan_vace_control",
         ConditioningModuleKind::Vace,
         geometry,
         BoundaryRebuildSupport::Supported,
-        control,
+        VaceControlPayload { control, layout },
     ));
-    bundle
+    Ok(bundle)
+}
+
+/// Transition a Wan-VACE [`BackendRefBundle`] across a phase geometry boundary, rebuilding the
+/// 96-ch control latent with reference-frame preservation and pixel-unshuffled binary mask resize.
+pub fn transition_vace_ref_bundle(
+    bundle: BackendRefBundle<VaceControlPayload, ()>,
+    from: PhaseGeometry,
+    to: PhaseGeometry,
+) -> CResult<(
+    BackendRefBundle<VaceControlPayload, ()>,
+    BoundaryTransitionPlan,
+)> {
+    bundle.execute_boundary_transition(from, to, |entry, target| {
+        let control = rebuild_vace_control_grid(
+            &entry.data.control,
+            target.latent_frames() as usize,
+            target.latent_height() as usize,
+            target.latent_width() as usize,
+            entry.data.layout,
+        )?;
+        Ok(VaceControlPayload {
+            control,
+            layout: entry.data.layout,
+        })
+    })
 }
 
 /// Assemble the 96-ch `control = cat([video_latents(32), mask_latents(64)], C)` (diffusers `__call__`'s
@@ -1188,22 +1233,87 @@ mod tests {
         );
         let low = PhaseGeometry::video(64, 64, 5, 8, 4, 2);
         let full = PhaseGeometry::video(128, 128, 9, 8, 4, 2);
-        let ctrl = Tensor::ones((1, 4, 2, 8, 8), DType::F32, &dev()).unwrap();
-        let bundle = build_vace_ref_bundle(ctrl, low);
-        let (rebuilt, plan) = bundle
-            .execute_boundary_transition(low, full, |entry, target| {
-                candle_gen::conditioning::rebuild_vace_control_grid(
-                    &entry.data,
-                    target.latent_frames() as usize,
-                    target.latent_height() as usize,
-                    target.latent_width() as usize,
-                )
-            })
-            .unwrap();
+        let num_ref = 1usize;
+
+        // Build a sharp step-edge pixel mask (left half 0, right half 1) through real `prepare_masks`.
+        let mut raw_mask = vec![0.0f32; 3 * 5 * 64 * 64];
+        for c in 0..3 {
+            for f in 0..5 {
+                for y in 0..64 {
+                    for x in 32..64 {
+                        raw_mask[((c * 5 + f) * 64 + y) * 64 + x] = 1.0;
+                    }
+                }
+            }
+        }
+        let mask_in = Tensor::from_vec(raw_mask, (1, 3, 5, 64, 64), &dev()).unwrap();
+        let mask_lat = prepare_masks(&mask_in, 2, num_ref).unwrap(); // [1, 64, 1+2=3, 8, 8]
+        assert_eq!(mask_lat.dims(), &[1, 64, 3, 8, 8]);
+
+        // Distinct video channels: ref frame = 50.0, video frames = 1.0.
+        let mut video_data = vec![1.0f32; 32 * 3 * 8 * 8];
+        for c in 0..32 {
+            for y in 0..8 {
+                for x in 0..8 {
+                    video_data[((c * 3) * 8 + y) * 8 + x] = 50.0;
+                }
+            }
+        }
+        let video_lat = Tensor::from_vec(video_data, (1, 32, 3, 8, 8), &dev()).unwrap();
+        let ctrl = build_vace_control(&video_lat, &mask_lat).unwrap();
+        assert_eq!(ctrl.dims(), &[1, 96, 3, 8, 8]);
+
+        let bundle = build_vace_ref_bundle(ctrl, low, num_ref).unwrap();
+        let (rebuilt, plan) = transition_vace_ref_bundle(bundle, low, full).unwrap();
         assert_eq!(plan.rebuilds_required(), 1);
-        assert_eq!(
-            rebuilt.inner().grid_aligned()[0].data.dims(),
-            &[1, 4, 3, 16, 16]
-        );
+        let out = &rebuilt.inner().grid_aligned()[0].data.control;
+        // Output total frames = num_ref(1) + full.latent_frames()(3) = 4.
+        assert_eq!(out.dims(), &[1, 96, 4, 16, 16]);
+
+        let ref_v = out
+            .narrow(1, 0, 32)
+            .unwrap()
+            .narrow(2, 0, 1)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let vid_v = out
+            .narrow(1, 0, 32)
+            .unwrap()
+            .narrow(2, 1, 3)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert!(ref_v.iter().all(|&v| (v - 50.0).abs() < 1e-4));
+        assert!(vid_v.iter().all(|&v| (v - 1.0).abs() < 1e-4));
+
+        let mask_out = out.narrow(1, 32, 64).unwrap().contiguous().unwrap();
+        let mask_flat = mask_out.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        assert!(mask_flat.iter().all(|&v| v == 0.0 || v == 1.0));
+        let pix = mask_out
+            .reshape((1, 8, 8, 4, 16, 16))
+            .unwrap()
+            .permute((0, 3, 4, 1, 5, 2))
+            .unwrap()
+            .contiguous()
+            .unwrap()
+            .reshape((4, 128, 128))
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        for f in 0..4 {
+            for y in 0..128 {
+                for x in 0..128 {
+                    let expected = if f == 0 || x < 64 { 0.0 } else { 1.0 };
+                    assert_eq!(pix[(f * 128 + y) * 128 + x], expected);
+                }
+            }
+        }
     }
 }

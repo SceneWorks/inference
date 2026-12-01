@@ -15,7 +15,7 @@
 //! - [`BackendRefBundle`] — MLX specialization of [`RefBundle`] separating grid-aligned and
 //!   geometry-free entries with fail-closed boundary transitions (`DEC-13`).
 
-use mlx_rs::ops::{add, concatenate_axis, multiply};
+use mlx_rs::ops::{add, concatenate_axis, gt, multiply};
 use mlx_rs::{Array, Dtype};
 
 pub use gen_core::conditioning_module::{
@@ -25,7 +25,8 @@ pub use gen_core::conditioning_module::{
     ConditioningTransitionError, ControlResidualHook, ControlResidualSchedule,
     ExtraKvConditioningHook, ExtraKvSchedule, GeometryFreeEntry, GridAlignedEntry, PhaseGeometry,
     RefBundle, ReferenceConcatMode, ReferenceConcatPlacement, ReferenceConcatPlan,
-    ReferenceSegment, RouteConditioningDeclaration, TypedConditioningBundle, VaceHintHook,
+    ReferenceSegment, RouteConditioningDeclaration, TypedConditioningBundle, VaceControlGridLayout,
+    VaceHintHook,
 };
 
 use crate::array::{contiguous, scalar, slice_range};
@@ -84,8 +85,16 @@ impl ControlNetResidualInjector {
         schedule: ControlResidualSchedule,
         scale: f32,
     ) -> Result<Self> {
-        if residuals.is_empty() || scale == 0.0 {
-            return Ok(Self::from_pre_scaled(Vec::new(), schedule, 0.0));
+        let required = schedule.required_residuals();
+        if scale == 0.0 || required == 0 {
+            return Ok(Self::empty());
+        }
+        if residuals.len() < required {
+            return Err(Error::Msg(format!(
+                "ControlNetResidualInjector::pre_scale: schedule requires {required} residual(s), \
+                 but only {} were provided",
+                residuals.len()
+            )));
         }
         let s = scalar(scale);
         let scaled = residuals
@@ -105,9 +114,14 @@ impl ControlNetResidualInjector {
         }
     }
 
+    /// Alias for [`Self::empty`] matching [`ControlResidualHook::none`].
+    pub fn none() -> Self {
+        Self::empty()
+    }
+
     #[inline]
     pub fn is_inert(&self) -> bool {
-        self.residuals.is_empty() || self.scale == 0.0
+        self.scale == 0.0 || self.schedule.required_residuals() == 0
     }
 
     pub fn scale(&self) -> f32 {
@@ -123,6 +137,9 @@ impl ControlNetResidualInjector {
     }
 
     /// Add the scheduled ControlNet residual (if any) for `block_idx` onto `hidden`.
+    ///
+    /// Fails closed with a typed error if the schedule requests a residual slot missing from
+    /// `self.residuals` (`DEC-13`).
     pub fn apply_to_hidden(&self, block_idx: usize, hidden: Array) -> Result<Array> {
         if self.is_inert() {
             return Ok(hidden);
@@ -130,9 +147,13 @@ impl ControlNetResidualInjector {
         let Some(res_idx) = self.schedule.residual_index(block_idx) else {
             return Ok(hidden);
         };
-        let Some(res) = self.residuals.get(res_idx) else {
-            return Ok(hidden);
-        };
+        let res = self.residuals.get(res_idx).ok_or_else(|| {
+            Error::Msg(format!(
+                "ControlNetResidualInjector: block {block_idx} requires residual index {res_idx}, \
+                 but only {} residual(s) were provided",
+                self.residuals.len()
+            ))
+        })?;
         if self.pre_scaled {
             Ok(add(&hidden, res)?)
         } else {
@@ -197,6 +218,12 @@ pub fn resize_grid_aligned_spatial_nchw(x: &Array, dst_h: usize, dst_w: usize) -
         sh[2] as usize,
         sh[3] as usize,
     );
+    if b == 0 || c == 0 || src_h == 0 || src_w == 0 || dst_h == 0 || dst_w == 0 {
+        return Err(Error::Msg(format!(
+            "resize_grid_aligned_spatial_nchw: dimensions must be non-zero, \
+             got src=({b}, {c}, {src_h}, {src_w}), dst=({dst_h}, {dst_w})"
+        )));
+    }
     if src_h == dst_h && src_w == dst_w {
         return Ok(x.clone());
     }
@@ -289,13 +316,29 @@ impl BlockStackHooks<Array> for VaceHintInjector {
     }
 }
 
-/// Rebuild a 4-D VACE control latent `[C, F, H, W]` at `(target_frames, target_h, target_w)`
-/// using nearest-exact temporal resampling followed by half-pixel-clamped spatial bilinear resize.
+/// Rebuild a 4-D Wan-VACE control latent `[C, F, H, W]` at
+/// `(layout.num_ref_frames + target_latent_frames, target_h, target_w)` with layout-aware handling
+/// of leading reference frames, 32-ch video latents, and 64-ch 8×8 pixel-unshuffled binary masks:
+///
+/// - Leading `layout.num_ref_frames` frames are preserved separately and resized spatially without
+///   temporally mixing into video frames.
+/// - Trailing video frames (`num_ref_frames..F`) are temporally resampled with nearest-exact
+///   indexing to `target_latent_frames`.
+/// - Video channels (`0..video_channels`) are resized spatially with half-pixel-clamped bilinear
+///   interpolation.
+/// - Mask channels (`video_channels..video_channels + mask_channels`) are unfolded from
+///   `[s², F', H, W]` back to pixel-resolution `[F', 1, H*s, W*s]` (exact inverse of
+///   `prepare_masks`), resized spatially to `[F', 1, target_h*s, target_w*s]`, binarized (`> 0.5`),
+///   and re-unfolded back to `[s², F', target_h, target_w]`.
+///
+/// Fails closed if any source or target dimension is zero, if the channel layout does not match
+/// `layout` (e.g. non-96-ch tensors for Wan), or if `src_f <= layout.num_ref_frames`.
 pub fn rebuild_vace_control_grid(
     control: &Array,
-    target_frames: usize,
+    target_latent_frames: usize,
     target_h: usize,
     target_w: usize,
+    layout: VaceControlGridLayout,
 ) -> Result<Array> {
     let sh = control.shape();
     if sh.len() != 4 {
@@ -309,26 +352,43 @@ pub fn rebuild_vace_control_grid(
         sh[2] as usize,
         sh[3] as usize,
     );
-    if target_frames == 0 || target_h == 0 || target_w == 0 {
+    if c == 0
+        || src_f == 0
+        || src_h == 0
+        || src_w == 0
+        || target_latent_frames == 0
+        || target_h == 0
+        || target_w == 0
+    {
         return Err(Error::Msg(format!(
-            "rebuild_vace_control_grid: target dimensions must be non-zero, got ({target_frames}, {target_h}, {target_w})"
+            "rebuild_vace_control_grid: source and target dimensions must be non-zero, \
+             got src=({c}, {src_f}, {src_h}, {src_w}), target=({target_latent_frames}, {target_h}, {target_w})"
         )));
     }
-    if src_f == target_frames && src_h == target_h && src_w == target_w {
+    let src_video_f = layout.validate_tensor(c, src_f)?;
+    let num_ref = layout.num_ref_frames;
+    let total_out_f = num_ref.checked_add(target_latent_frames).ok_or_else(|| {
+        Error::Msg("rebuild_vace_control_grid: output frame count overflow".into())
+    })?;
+    if src_video_f == target_latent_frames && src_h == target_h && src_w == target_w {
         return Ok(control.clone());
     }
 
-    let temporal = if src_f == target_frames {
+    // Preserve leading reference frames [0..num_ref] unmixed; resample video segment [num_ref..src_f].
+    let temporal = if src_video_f == target_latent_frames {
         control.clone()
     } else {
-        let idx: Vec<i32> = (0..target_frames)
-            .map(|i| {
-                let s =
-                    (((i as f64) + 0.5) * (src_f as f64) / (target_frames as f64)).floor() as i64;
-                s.clamp(0, src_f as i64 - 1) as i32
-            })
-            .collect();
-        let idx_arr = Array::from_slice(&idx, &[target_frames as i32]);
+        let mut idx: Vec<i32> = Vec::with_capacity(total_out_f);
+        for r in 0..num_ref {
+            idx.push(r as i32);
+        }
+        for i in 0..target_latent_frames {
+            let s = (((i as f64) + 0.5) * (src_video_f as f64) / (target_latent_frames as f64))
+                .floor() as i64;
+            let clamped = s.clamp(0, src_video_f as i64 - 1) as usize;
+            idx.push((num_ref + clamped) as i32);
+        }
+        let idx_arr = Array::from_slice(&idx, &[total_out_f as i32]);
         control.take_axis(&idx_arr, 1)?
     };
 
@@ -336,11 +396,51 @@ pub fn rebuild_vace_control_grid(
         return Ok(temporal);
     }
 
-    // [C, F', H, W] -> [F', C, H, W] -> bilinear spatial resize -> [C, F', target_h, target_w].
-    let fchw = temporal.transpose_axes(&[1, 0, 2, 3])?;
-    let resized = resize_grid_aligned_spatial_nchw(&fchw, target_h, target_w)?;
-    let _ = c;
-    Ok(resized.transpose_axes(&[1, 0, 2, 3])?)
+    let video_c = layout.video_channels;
+    let s = layout.vae_stride;
+    let src_mask_h = src_h.checked_mul(s).ok_or_else(|| {
+        Error::Msg("rebuild_vace_control_grid: source mask height overflow".into())
+    })?;
+    let src_mask_w = src_w.checked_mul(s).ok_or_else(|| {
+        Error::Msg("rebuild_vace_control_grid: source mask width overflow".into())
+    })?;
+    let dst_mask_h = target_h.checked_mul(s).ok_or_else(|| {
+        Error::Msg("rebuild_vace_control_grid: target mask height overflow".into())
+    })?;
+    let dst_mask_w = target_w.checked_mul(s).ok_or_else(|| {
+        Error::Msg("rebuild_vace_control_grid: target mask width overflow".into())
+    })?;
+
+    // 1. Video channels [0..video_c]: [C_v, F', H, W] -> [F', C_v, H, W] -> bilinear -> [C_v, F', target_h, target_w].
+    let video_part = slice_range(&temporal, 0, 0, video_c as i32)?;
+    let video_fchw = video_part.transpose_axes(&[1, 0, 2, 3])?;
+    let video_resized = resize_grid_aligned_spatial_nchw(&video_fchw, target_h, target_w)?
+        .transpose_axes(&[1, 0, 2, 3])?;
+
+    // 2. Mask channels [video_c..c]: unfold [s², F', H, W] -> [F', 1, H*s, W*s] (exact inverse of
+    //    `prepare_masks`), bilinear resize -> binarize (> 0.5) -> re-unfold [s², F', target_h, target_w].
+    let mask_part = slice_range(&temporal, 0, video_c as i32, c as i32)?;
+    let orig_dtype = mask_part.dtype();
+    let s_i = s as i32;
+    let out_f_i = total_out_f as i32;
+    let mask_full = mask_part
+        .as_dtype(Dtype::Float32)?
+        .reshape(&[s_i, s_i, out_f_i, src_h as i32, src_w as i32])?
+        .transpose_axes(&[2, 3, 0, 4, 1])?
+        .reshape(&[out_f_i, 1, src_mask_h as i32, src_mask_w as i32])?;
+    let mask_full_resized = resize_grid_aligned_spatial_nchw(&mask_full, dst_mask_h, dst_mask_w)?;
+    let mask_bin = gt(&mask_full_resized, scalar(0.5))?.as_dtype(orig_dtype)?;
+    let mask_resized = mask_bin
+        .reshape(&[out_f_i, target_h as i32, s_i, target_w as i32, s_i])?
+        .transpose_axes(&[2, 4, 0, 1, 3])?
+        .reshape(&[
+            layout.mask_channels as i32,
+            out_f_i,
+            target_h as i32,
+            target_w as i32,
+        ])?;
+
+    Ok(concatenate_axis(&[&video_resized, &mask_resized], 0)?)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -780,10 +880,208 @@ mod tests {
         // [1,2] + [5,10] + [1,2] = [7, 14]
         assert_eq!(out.as_slice::<f32>(), &[7.0, 14.0]);
 
-        // Rebuild [C=2, F=2, H=2, W=2] -> [2, 4, 4, 4]
-        let ctrl = Array::from_slice(&[1.5f32; 2 * 2 * 2 * 2], &[2, 2, 2, 2]);
-        let rebuilt = rebuild_vace_control_grid(&ctrl, 4, 4, 4).unwrap();
-        assert_eq!(rebuilt.shape(), &[2, 4, 4, 4]);
+        // Rebuild 96-ch Wan-VACE control latent with num_ref=1 and a sharp mid-block spatial step
+        // edge at pixel resolution (W_pix = 3*8 = 24 -> edge at x=12, mid-way inside latent col 1;
+        // resizing to target_w=6 -> W_pix = 48 must yield clean left-24 zeros, right-24 ones with
+        // no 8-pixel sawtooth/Venetian-blind artifacts).
+        let (num_ref, src_video_f, src_h, src_w) = (1usize, 2usize, 2usize, 3usize);
+        let (dst_video_f, dst_h, dst_w) = (4usize, 4usize, 6usize);
+        let src_f = num_ref + src_video_f;
+
+        // Distinct per-frame video values: ref frame = 100.0, video frames = 1.0 / 2.0.
+        let mut video_data = vec![0.0f32; 32 * src_f * src_h * src_w];
+        for c in 0..32 {
+            for f in 0..src_f {
+                let val = if f < num_ref {
+                    100.0
+                } else {
+                    (f - num_ref + 1) as f32
+                };
+                for y in 0..src_h {
+                    for x in 0..src_w {
+                        let idx = ((c * src_f + f) * src_h + y) * src_w + x;
+                        video_data[idx] = val;
+                    }
+                }
+            }
+        }
+        let video_arr =
+            Array::from_slice(&video_data, &[32, src_f as i32, src_h as i32, src_w as i32]);
+
+        // Pixel-resolution binary mask: ref frame all 0, video frames left half 0 / right half 1.
+        let (h_pix, w_pix) = (src_h * 8, src_w * 8);
+        let mut mask_pix = vec![0.0f32; src_f * h_pix * w_pix];
+        for f in num_ref..src_f {
+            for y in 0..h_pix {
+                for x in (w_pix / 2)..w_pix {
+                    mask_pix[(f * h_pix + y) * w_pix + x] = 1.0;
+                }
+            }
+        }
+        // Pack exactly like Wan `prepare_masks`: [F, H, 8, W, 8] -> permute(2,4,0,1,3) -> [64, F, H, W].
+        let mask_packed =
+            Array::from_slice(&mask_pix, &[src_f as i32, src_h as i32, 8, src_w as i32, 8])
+                .transpose_axes(&[2, 4, 0, 1, 3])
+                .unwrap()
+                .reshape(&[64, src_f as i32, src_h as i32, src_w as i32])
+                .unwrap();
+        let ctrl = concatenate_axis(&[&video_arr, &mask_packed], 0).unwrap();
+
+        let layout = VaceControlGridLayout::wan_96ch(num_ref);
+        let rebuilt = rebuild_vace_control_grid(&ctrl, dst_video_f, dst_h, dst_w, layout).unwrap();
+        let expected_f = num_ref + dst_video_f;
+        assert_eq!(
+            rebuilt.shape(),
+            &[96, expected_f as i32, dst_h as i32, dst_w as i32]
+        );
+
+        // (b) Leading reference frame stays unmixed (video channels == 100.0, mask == 0.0) while
+        // video frames stay in {1.0, 2.0} (never mixed with ref frame 100.0).
+        let ref_video =
+            contiguous(&slice_range(&slice_range(&rebuilt, 0, 0, 32).unwrap(), 1, 0, 1).unwrap())
+                .unwrap();
+        let vid_video = contiguous(
+            &slice_range(
+                &slice_range(&rebuilt, 0, 0, 32).unwrap(),
+                1,
+                1,
+                expected_f as i32,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mask_out = contiguous(&slice_range(&rebuilt, 0, 32, 96).unwrap()).unwrap();
+        let mask_unpacked = contiguous(
+            &mask_out
+                .reshape(&[8, 8, expected_f as i32, dst_h as i32, dst_w as i32])
+                .unwrap()
+                .transpose_axes(&[2, 3, 0, 4, 1])
+                .unwrap()
+                .reshape(&[expected_f as i32, (dst_h * 8) as i32, (dst_w * 8) as i32])
+                .unwrap(),
+        )
+        .unwrap();
+        crate::exec_policy::materialize_all([&ref_video, &vid_video, &mask_out, &mask_unpacked])
+            .unwrap();
+        assert!(ref_video
+            .as_slice::<f32>()
+            .iter()
+            .all(|&v| (v - 100.0).abs() < 1e-4));
+        assert!(vid_video.as_slice::<f32>().iter().all(|&v| v < 10.0));
+        // (c) Strictly binary {0.0, 1.0} and clean step edge at dst_w*8/2 = 24 with zero sawtooth.
+        assert!(mask_out
+            .as_slice::<f32>()
+            .iter()
+            .all(|&v| v == 0.0 || v == 1.0));
+        let (dst_h_pix, dst_w_pix) = (dst_h * 8, dst_w * 8);
+        let unpacked = mask_unpacked.as_slice::<f32>();
+        for f in 0..expected_f {
+            for y in 0..dst_h_pix {
+                for x in 0..dst_w_pix {
+                    let v = unpacked[(f * dst_h_pix + y) * dst_w_pix + x];
+                    let expected = if f < num_ref || x < dst_w_pix / 2 {
+                        0.0
+                    } else {
+                        1.0
+                    };
+                    assert_eq!(v, expected, "mask mismatch at f={f}, y={y}, x={x}");
+                }
+            }
+        }
+
+        // Fail closed on non-96-ch channel count or src_f <= num_ref.
+        let bad_ch = Array::from_slice(&[1.0f32; 4 * 2 * 2 * 2], &[4, 2, 2, 2]);
+        assert!(
+            rebuild_vace_control_grid(&bad_ch, 2, 4, 4, VaceControlGridLayout::wan_96ch(0))
+                .is_err()
+        );
+        assert!(
+            rebuild_vace_control_grid(&ctrl, 2, 4, 4, VaceControlGridLayout::wan_96ch(src_f))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn conditioning_resize_and_vace_rebuild_reject_zero_dimensions() {
+        let zero_h = Array::zeros::<f32>(&[1, 4, 0, 4]).unwrap();
+        // Same-size 0 == 0 must still fail closed before any short-circuit.
+        assert!(resize_grid_aligned_spatial_nchw(&zero_h, 0, 4).is_err());
+        assert!(resize_grid_aligned_spatial_nchw(&zero_h, 4, 4).is_err());
+        let zero_b = Array::zeros::<f32>(&[0, 4, 4, 4]).unwrap();
+        assert!(resize_grid_aligned_spatial_nchw(&zero_b, 4, 4).is_err());
+        let ok_4d = Array::ones::<f32>(&[1, 4, 4, 4]).unwrap();
+        assert!(resize_grid_aligned_spatial_nchw(&ok_4d, 0, 4).is_err());
+        assert!(resize_grid_aligned_spatial_nchw(&ok_4d, 4, 0).is_err());
+
+        let zero_f = Array::zeros::<f32>(&[96, 0, 2, 2]).unwrap();
+        assert!(
+            rebuild_vace_control_grid(&zero_f, 2, 2, 2, VaceControlGridLayout::wan_96ch(0))
+                .is_err()
+        );
+        let zero_w = Array::zeros::<f32>(&[96, 2, 2, 0]).unwrap();
+        assert!(
+            rebuild_vace_control_grid(&zero_w, 2, 2, 0, VaceControlGridLayout::wan_96ch(0))
+                .is_err()
+        );
+        let ok_vace = Array::ones::<f32>(&[96, 2, 2, 2]).unwrap();
+        assert!(
+            rebuild_vace_control_grid(&ok_vace, 0, 2, 2, VaceControlGridLayout::wan_96ch(0))
+                .is_err()
+        );
+        assert!(
+            rebuild_vace_control_grid(&ok_vace, 2, 0, 2, VaceControlGridLayout::wan_96ch(0))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn controlnet_residual_injector_fails_closed_on_truncated_residuals() {
+        let layout = BlockStackLayout::single_group(
+            "mlx_ctrl_fail_closed",
+            BlockGroupLayout::new("blocks", "blocks.", BlockGroupKind::SingleStream, 4),
+        );
+        let stack = MlxBlockStack::new(layout).unwrap();
+        let cfg = BlockStackConfig::resident_default();
+        let cancel = CancelFlag::default();
+        let blocks = [0usize, 1, 2, 3];
+
+        // Truncated vector: schedule expects 2 residuals, only 1 supplied.
+        let r0 = Array::from_slice(&[1.0f32, 2.0], &[1, 1, 2]);
+        let mut hook = ControlNetResidualInjector::new(
+            vec![r0.clone()],
+            ControlResidualSchedule::Interval {
+                num_blocks: 4,
+                num_residuals: 2,
+            },
+            1.0,
+        );
+        assert!(!hook.is_inert());
+        let err = stack
+            .run_resident(
+                0,
+                &blocks,
+                &cfg,
+                &cancel,
+                Array::from_slice(&[0.0f32, 0.0], &[1, 1, 2]),
+                &mut hook,
+                |_b, x, _kv, _ctx| Ok(x),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("requires residual index 1"),
+            "unexpected error: {err}"
+        );
+
+        // pre_scale also fails closed upfront on truncated residuals.
+        assert!(ControlNetResidualInjector::pre_scale(
+            &[r0],
+            ControlResidualSchedule::MappedLayers(vec![0, 2]),
+            1.0,
+        )
+        .is_err());
+
+        // Explicit none() stays inert.
+        assert!(ControlNetResidualInjector::none().is_inert());
     }
 
     #[test]

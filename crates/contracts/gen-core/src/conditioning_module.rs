@@ -1109,6 +1109,24 @@ impl ControlResidualSchedule {
         }
     }
 
+    /// Minimum number of residuals required to cover every scheduled injection slot.
+    pub fn required_residuals(&self) -> usize {
+        match self {
+            Self::Interval {
+                num_blocks,
+                num_residuals,
+            } => {
+                if *num_blocks == 0 || *num_residuals == 0 {
+                    0
+                } else {
+                    *num_residuals
+                }
+            }
+            Self::MappedLayers(layers) => layers.len(),
+            Self::PerBlock { count } => *count,
+        }
+    }
+
     /// Resolve which residual slot (if any) injects after `block_idx`.
     pub fn residual_index(&self, block_idx: usize) -> Option<usize> {
         match self {
@@ -1130,8 +1148,11 @@ impl ControlResidualSchedule {
 
 /// Generic tensor-free `post_block` hook for ControlNet residual injection (`COMP-3`).
 ///
-/// When `residuals` is empty or `scale == 0.0`, [`BlockStackHooks::is_inert`] returns `true` so
-/// [`crate::block_stack::BlockStack`] takes its `AP3` zero-overhead fast path.
+/// When `scale == 0.0` or the schedule requires zero residuals (e.g. [`Self::none`]),
+/// [`BlockStackHooks::is_inert`] returns `true` so [`crate::block_stack::BlockStack`] takes its
+/// `AP3` zero-overhead fast path. When active, any scheduled residual index missing from
+/// `residuals` fails closed with a typed [`Error`] (`DEC-13`) instead of silently dropping tail
+/// residuals.
 pub struct ControlResidualHook<R, AddFn> {
     residuals: Vec<R>,
     schedule: ControlResidualSchedule,
@@ -1157,6 +1178,19 @@ impl<R, AddFn> ControlResidualHook<R, AddFn> {
         }
     }
 
+    /// Explicit inert hook with no scheduled residuals (`is_inert() == true`).
+    pub fn none<S>(add_fn: AddFn) -> Self
+    where
+        AddFn: FnMut(S, &R, f32, &BlockHookContext<'_>) -> Result<S>,
+    {
+        Self {
+            residuals: Vec::new(),
+            schedule: ControlResidualSchedule::PerBlock { count: 0 },
+            scale: 0.0,
+            add_fn,
+        }
+    }
+
     pub fn scale(&self) -> f32 {
         self.scale
     }
@@ -1171,7 +1205,7 @@ impl<R, AddFn> ControlResidualHook<R, AddFn> {
 
     #[inline]
     pub fn is_inert(&self) -> bool {
-        self.residuals.is_empty() || self.scale == 0.0
+        self.scale == 0.0 || self.schedule.required_residuals() == 0
     }
 }
 
@@ -1190,13 +1224,105 @@ where
         if self.is_inert() {
             return Ok(BlockPostResult::Continue(state));
         }
-        if let Some(res_idx) = self.schedule.residual_index(ctx.local_index) {
-            if let Some(residual) = self.residuals.get(res_idx) {
-                let updated = (self.add_fn)(state, residual, self.scale, ctx)?;
-                return Ok(BlockPostResult::Continue(updated));
-            }
+        let Some(res_idx) = self.schedule.residual_index(ctx.local_index) else {
+            return Ok(BlockPostResult::Continue(state));
+        };
+        let residual = self.residuals.get(res_idx).ok_or_else(|| {
+            Error::Msg(format!(
+                "ControlResidualHook: block {} requires residual index {res_idx}, \
+                 but only {} residual(s) were provided",
+                ctx.local_index,
+                self.residuals.len()
+            ))
+        })?;
+        let updated = (self.add_fn)(state, residual, self.scale, ctx)?;
+        Ok(BlockPostResult::Continue(updated))
+    }
+}
+
+/// Structural channel and reference-frame layout of a Wan-VACE control latent tensor (`SW-7008`).
+///
+/// Standard Wan-VACE packs `cat([video_latents(32), mask_latents(64)], C)` (`96` channels total),
+/// where:
+/// - channels `0..video_channels` (`32`) hold the VAE-encoded inactive/reactive video latents,
+/// - channels `video_channels..video_channels + mask_channels` (`64 = vae_stride²`) hold the
+///   `vae_stride × vae_stride` (`8 × 8`) pixel-unshuffled binary mask packed in
+///   `[F, H, vae_stride, W, vae_stride] -> permute(2, 4, 0, 1, 3) -> [vae_stride², F, H, W]` order,
+/// - frames `0..num_ref_frames` hold prepended reference image frames that must be resized
+///   spatially without temporally mixing into the trailing video frames (`num_ref_frames..F`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct VaceControlGridLayout {
+    /// Number of leading reference frames prepended along the frame axis.
+    pub num_ref_frames: usize,
+    /// Leading video-latent channel count (`32` for Wan-VACE: 16 inactive + 16 reactive).
+    pub video_channels: usize,
+    /// Spatial pixel-unshuffle stride of the mask channels (`8` for Wan-VACE).
+    pub vae_stride: usize,
+    /// Trailing pixel-unshuffled mask channel count (`vae_stride * vae_stride`, `64` for Wan-VACE).
+    pub mask_channels: usize,
+}
+
+impl Default for VaceControlGridLayout {
+    fn default() -> Self {
+        Self::wan_96ch(0)
+    }
+}
+
+impl VaceControlGridLayout {
+    /// Standard Wan-VACE 96-channel layout (`32` video latent + `64` 8×8 pixel-unshuffled mask)
+    /// with `num_ref_frames` prepended reference frames.
+    pub const fn wan_96ch(num_ref_frames: usize) -> Self {
+        Self {
+            num_ref_frames,
+            video_channels: 32,
+            vae_stride: 8,
+            mask_channels: 64,
         }
-        Ok(BlockPostResult::Continue(state))
+    }
+
+    /// Total channel count implied by this layout (`video_channels + mask_channels`).
+    pub const fn total_channels(&self) -> usize {
+        self.video_channels.saturating_add(self.mask_channels)
+    }
+
+    /// Validate that this layout is well-formed and matches `(channels, src_frames)`, returning
+    /// the trailing video latent frame count `src_frames - num_ref_frames` (`>= 1`).
+    pub fn validate_tensor(&self, channels: usize, src_frames: usize) -> Result<usize> {
+        let Some(expected_mask_channels) = self.vae_stride.checked_mul(self.vae_stride) else {
+            return Err(Error::Msg(format!(
+                "VaceControlGridLayout: vae_stride {} overflows mask channel count",
+                self.vae_stride
+            )));
+        };
+        if self.video_channels == 0
+            || self.vae_stride == 0
+            || self.mask_channels != expected_mask_channels
+        {
+            return Err(Error::Msg(format!(
+                "VaceControlGridLayout: invalid channel layout (video_channels={}, vae_stride={}, mask_channels={})",
+                self.video_channels, self.vae_stride, self.mask_channels
+            )));
+        }
+        let expected_total = self
+            .video_channels
+            .checked_add(self.mask_channels)
+            .ok_or_else(|| {
+                Error::Msg("VaceControlGridLayout: total channel count overflow".to_string())
+            })?;
+        if channels != expected_total {
+            return Err(Error::Msg(format!(
+                "rebuild_vace_control_grid: expected {expected_total} channels \
+                 ({} video + {} mask at stride {}), got {channels}",
+                self.video_channels, self.mask_channels, self.vae_stride
+            )));
+        }
+        if src_frames <= self.num_ref_frames {
+            return Err(Error::Msg(format!(
+                "rebuild_vace_control_grid: source frames ({src_frames}) must exceed num_ref_frames ({}) by at least 1 video frame",
+                self.num_ref_frames
+            )));
+        }
+        Ok(src_frames - self.num_ref_frames)
     }
 }
 
@@ -1967,5 +2093,110 @@ mod tests {
         // 6 + (10 + 20 + 30) = 66
         assert_eq!(kv_out, 66);
         assert_eq!(kv_diag.extra_kv_injections, 3);
+    }
+
+    #[test]
+    fn control_residual_hook_fails_closed_on_truncated_residuals_and_distinguishes_none() {
+        let layout = BlockStackLayout::single_group(
+            "cond_ctrl_fail_closed",
+            BlockGroupLayout::new("blocks", "blocks.", BlockGroupKind::SingleStream, 6),
+        );
+        let stack = BlockStack::new(layout).unwrap();
+        let cfg = BlockStackConfig::resident_default();
+        let cancel = CancelFlag::default();
+        let blocks = [1i32; 6];
+
+        // Explicit `none()` is inert and never invokes add_fn.
+        let mut inert = ControlResidualHook::<i32, _>::none(|_s: i32, _r: &i32, _sc, _ctx| {
+            panic!("none hook must remain inert")
+        });
+        assert!(inert.is_inert());
+        let (out, _) = stack
+            .run_resident(0, &blocks, &cfg, &cancel, 0i32, &mut inert, |b, s, _, _| {
+                Ok(s + *b)
+            })
+            .unwrap();
+        assert_eq!(out, 6);
+
+        // Truncated Interval schedule: expects 2 residuals, only 1 provided -> fails closed at block 3.
+        let mut truncated_interval = ControlResidualHook::new(
+            vec![10i32],
+            ControlResidualSchedule::Interval {
+                num_blocks: 6,
+                num_residuals: 2,
+            },
+            1.0,
+            |state: i32, res: &i32, _scale: f32, _ctx| Ok(state + *res),
+        );
+        assert!(!truncated_interval.is_inert());
+        let err = stack
+            .run_resident(
+                0,
+                &blocks,
+                &cfg,
+                &cancel,
+                0i32,
+                &mut truncated_interval,
+                |b, s, _, _| Ok(s + *b),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("requires residual index 1"),
+            "unexpected error: {err}"
+        );
+
+        // Truncated MappedLayers schedule: layers [0, 2, 4] with only 2 residuals -> fails closed at block 4.
+        let mut truncated_mapped = ControlResidualHook::new(
+            vec![1i32, 2i32],
+            ControlResidualSchedule::MappedLayers(vec![0, 2, 4]),
+            1.0,
+            |state: i32, res: &i32, _scale: f32, _ctx| Ok(state + *res),
+        );
+        let err = stack
+            .run_resident(
+                0,
+                &blocks,
+                &cfg,
+                &cancel,
+                0i32,
+                &mut truncated_mapped,
+                |b, s, _, _| Ok(s + *b),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("requires residual index 2"),
+            "unexpected error: {err}"
+        );
+
+        // Empty residuals with active non-empty schedule fails closed rather than silently dropping.
+        let mut empty_active = ControlResidualHook::new(
+            Vec::<i32>::new(),
+            ControlResidualSchedule::PerBlock { count: 4 },
+            1.0,
+            |state: i32, res: &i32, _scale: f32, _ctx| Ok(state + *res),
+        );
+        assert!(!empty_active.is_inert());
+        assert!(stack
+            .run_resident(
+                0,
+                &blocks,
+                &cfg,
+                &cancel,
+                0i32,
+                &mut empty_active,
+                |b, s, _, _| Ok(s + *b),
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn vace_control_grid_layout_validates_channels_and_ref_boundary() {
+        let layout = VaceControlGridLayout::wan_96ch(2);
+        assert_eq!(layout.total_channels(), 96);
+        assert_eq!(layout.validate_tensor(96, 5).unwrap(), 3);
+        assert!(layout.validate_tensor(96, 2).is_err());
+        assert!(layout.validate_tensor(96, 1).is_err());
+        assert!(layout.validate_tensor(32, 5).is_err());
+        assert!(layout.validate_tensor(4, 5).is_err());
     }
 }
