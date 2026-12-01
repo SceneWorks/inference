@@ -1835,8 +1835,8 @@ pub fn embedding_detect(w: &Weights, base: &str) -> Result<QEmbedding> {
     Ok(QEmbedding::dense(Embedding::new(weight, hidden)))
 }
 
-/// Standard RMSNorm over the last dim with weight `w` and eps (candle's fused op). Used by the Qwen3-VL
-/// text encoder (whose norm weight is applied directly, NOT the DiT's `+1` convention).
+/// Standard RMSNorm over the last dim with weight `w` and eps (candle's fused op).
+#[allow(dead_code)]
 pub(crate) fn rmsnorm(x: &Tensor, w: &Tensor, eps: f64) -> Result<Tensor> {
     candle_gen::candle_nn::ops::rms_norm(&x.contiguous()?, w, eps as f32)
 }

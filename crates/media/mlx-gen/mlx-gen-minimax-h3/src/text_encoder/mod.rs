@@ -37,15 +37,10 @@
 
 pub mod degeneracy;
 pub mod encoder;
-pub mod layer;
 pub mod tokenizer;
 
-// The attention and SwiGLU MLP halves of the decoder block are the shared core modules (sc-27326).
 pub use degeneracy::{inspect_conditioning, ConditioningDefect, DegenerateConditioning};
 pub use encoder::MiniMaxH3TextEncoder;
-pub use layer::Qwen3DecoderLayer;
-pub use mlx_gen::nn::SwiGluMlp as Qwen3Mlp;
-pub use mlx_gen::text_decoder::Qwen3TextAttention as Qwen3Attention;
 pub use tokenizer::{
     MiniMaxH3Tokenizer, SpecialTokens, APPLIES_CHAT_TEMPLATE, MINIMAX_ADDED_SPECIALS,
 };
@@ -57,9 +52,7 @@ use std::path::Path;
 
 use mlx_rs::Array;
 
-use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::media::Image;
-use mlx_gen::nn::TokenEmbedding;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 use mlx_llm::core_llm::vision_preprocess::{Qwen35ImageProcessor, ResampleFilter};
@@ -506,42 +499,7 @@ pub fn map_shards(dir: &Path, with_vision: bool) -> Result<Weights> {
     })
 }
 
-/// Load a bias-less Qwen3 projection from its `{base}.weight` key, auto-detecting a pre-quantized
-/// snapshot (`{base}.scales` present) via the core loader.
-pub(crate) fn lin(w: &Weights, key: &str) -> Result<AdaptableLinear> {
-    let base = key.strip_suffix(".weight").unwrap_or(key);
-    mlx_gen::quant::lin(w, base, false, GROUP_SIZE)
-}
-
-/// Load a token embedding, auto-detecting a pre-quantized snapshot.
-pub(crate) fn embedding(w: &Weights, base: &str) -> Result<TokenEmbedding> {
-    mlx_gen::quant::embedding(w, base, GROUP_SIZE)
-}
-
-/// The single packed width `group` shares, or `None` if any member is dense or they disagree.
-///
-/// Disagreement collapses to `None` rather than to the first member's width. A sub-module packed at
-/// two widths is a mis-built tier, and reporting *a* width would let it read as a valid one — the
-/// encoder-level [`MiniMaxH3TextEncoder::packed_bits`] turns the resulting `None`-among-`Some`s
-/// into a named error.
-pub(crate) fn uniform_packed_bits<'a>(
-    group: impl IntoIterator<Item = &'a AdaptableLinear>,
-) -> Option<i32> {
-    let mut seen: Option<i32> = None;
-    for l in group {
-        let (.., bits) = l.quantized_params()?;
-        match seen {
-            None => seen = Some(bits),
-            Some(b) if b != bits => return None,
-            Some(_) => {}
-        }
-    }
-    seen
-}
-
-/// The core key-join helper, re-exported so the block modules can spell `join_key(prefix, leaf)`
-/// without each importing core directly (`mlx-gen-krea` / `-boogu` / `-ideogram` each re-spell an
-/// identical private copy instead; this uses the one in core).
+/// The core key-join helper, re-exported so submodules can spell `join_key(prefix, leaf)`.
 pub(crate) use mlx_gen::weights::join as join_key;
 
 #[cfg(test)]

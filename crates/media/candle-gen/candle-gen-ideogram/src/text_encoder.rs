@@ -1,249 +1,188 @@
 //! Ideogram 4's **Qwen3-VL-8B-Instruct** text encoder (text path only — the vision tower is unused
-//! for text-to-image). A 36-layer decoder-only LM whose hidden states at the 13 indices in
+//! for text-to-image), backed by the shared [`candle_llm::CausalLm`] decoder and
+//! [`candle_llm::TapPolicy`] (`TapCombine::InterleaveLastDim`, `FinalNormPolicy::None`,
+//! `ComputePrecision::F32`).
+//!
+//! A 36-layer decoder-only LM whose hidden states at the 13 indices in
 //! [`crate::config::EXTRACTED_LAYERS`] (`0,3,…,33,35`) are **interleaved** into the
 //! `13·4096 = 53248`-wide features the DiT's `llm_cond_proj` consumes.
 //!
-//! Adapted from `candle-gen-flux2`'s `Flux2PromptEncoder` (same Qwen3 assembly: GQA 32q/8kv, bias-less
-//! q/k/v/o, per-head q/k RMSNorm, HF half-split RoPE, SwiGLU, pre-norm residual blocks, no final
-//! norm). Ideogram differs in exactly three ways:
-//!   * **θ = 5e6** (klein's Qwen3 is 1e6),
-//!   * **13** captured states under the `language_model.*` key prefix (klein concatenates 3 under
-//!     `model.*`), and — critically —
-//!   * the capture index is the LAYER index whose OUTPUT is taken (`captured[i] = layer_i(hidden)`),
-//!     NOT HF `output_hidden_states` (which offsets by one with raw embeddings at index 0); and the
-//!     captured states are **interleaved** on the feature axis (`f = h·n + layer`), NOT
-//!     block-concatenated — the DiT's `llm_cond_proj` was trained on the interleaved layout; the
-//!     wrong order yields a coherent but prompt-agnostic image.
-//!
-//! The text-only path uses plain 1-D RoPE: Qwen3-VL's MRoPE sections all index the same sequential
-//! text position when there are no image tokens, so it reduces to standard RoPE. **Computes in f32**;
-//! its weights are **stored bf16** (sc-12828). The Qwen3-VL-8B weights ship bf16 on disk, so an f32
-//! store only widens them (~16 GB resident to carry no extra precision). The embedding is upcast to f32
-//! and each projection runs [`QLinear::forward_upcast`] (bf16 weight → f32 per matmul), with the
-//! RMSNorm weights loaded f32 (`rms_norm_f32`), so the forward is bit-identical to an f32 store at
-//! half the resident footprint.
+//! **Computes in f32** while storing weights compactly (bf16 / packed) via
+//! [`ComputePrecision::F32`] (sc-12828): every projection upcasts per matmul (`forward_upcast`)
+//! and norms/RoPE/SDPA run in f32, bit-identical to an f32 store at half the resident footprint.
 
-use candle_gen::candle_core::{DType, Device, Result, Tensor, D};
-use candle_gen::candle_nn::{ops::softmax_last_dim, Module, RmsNorm, VarBuilder};
-use candle_gen::quant::{embedding_dtype, lin, QEmbedding, QLinear};
+use std::collections::HashMap;
+
+use candle_gen::candle_core::{DType, Device, Error as CandleCoreError, Result, Tensor};
+use candle_gen::candle_nn::VarBuilder;
+use candle_llm::core_llm::ComputePrecision;
+use candle_llm::primitives::attention::AttnMask;
+use candle_llm::primitives::weights::Weights as LlmWeights;
+use candle_llm::{
+    Architecture, CausalLm, EncoderLoadOptions, FinalNormPolicy, ModelConfig, TapCombine,
+    TapMaskMode, TapPolicy,
+};
 
 use crate::config::Ideogram4TextEncoderConfig;
-use candle_gen::attention::repeat_kv;
-use candle_gen::grounding::Rotary;
 
-/// Build a candle_nn [`RmsNorm`] whose weight is forced to **f32** (sc-12828). The encoder stores its
-/// bulk weights bf16 but computes in f32 (module docs); candle_nn's RmsNorm applies its weight at the
-/// input's dtype — f32 here — so the tiny norm weight must be f32. Byte-identical to the old f32-store
-/// build (the disk weight is bf16, so f32 only widens it); replaces the plain `candle_nn::rms_norm`
-/// builder, which would read the weight at the VarBuilder's (now bf16) dtype.
-fn rms_norm_f32(size: usize, eps: f64, vb: VarBuilder) -> Result<RmsNorm> {
-    let weight = vb.get(size, "weight")?.to_dtype(DType::F32)?;
-    Ok(RmsNorm::new(weight, eps))
-}
-
-struct Attention {
-    q_proj: QLinear,
-    k_proj: QLinear,
-    v_proj: QLinear,
-    o_proj: QLinear,
-    q_norm: RmsNorm,
-    k_norm: RmsNorm,
-    n_heads: usize,
-    n_kv_heads: usize,
-    head_dim: usize,
-}
-
-impl Attention {
-    fn new(cfg: &Ideogram4TextEncoderConfig, vb: VarBuilder) -> Result<Self> {
-        let h = cfg.hidden_size;
-        let (nh, nkv, hd) = (cfg.num_heads, cfg.num_kv_heads, cfg.head_dim);
-        Ok(Self {
-            q_proj: lin(&vb, "q_proj", h, nh * hd, false)?,
-            k_proj: lin(&vb, "k_proj", h, nkv * hd, false)?,
-            v_proj: lin(&vb, "v_proj", h, nkv * hd, false)?,
-            o_proj: lin(&vb, "o_proj", nh * hd, h, false)?,
-            q_norm: rms_norm_f32(hd, cfg.rms_norm_eps, vb.pp("q_norm"))?,
-            k_norm: rms_norm_f32(hd, cfg.rms_norm_eps, vb.pp("k_norm"))?,
-            n_heads: nh,
-            n_kv_heads: nkv,
-            head_dim: hd,
-        })
-    }
-
-    fn forward(&self, x: &Tensor, rotary: &Rotary, mask: &Tensor) -> Result<Tensor> {
-        let (b, s, _) = x.dims3()?;
-        let (nh, nkv, hd) = (self.n_heads, self.n_kv_heads, self.head_dim);
-
-        // Project, reshape to [B, H, S, D], apply per-head q/k RMSNorm (over the head_dim axis).
-        // `forward_upcast` (sc-12828): bf16-stored projections upcast to the f32 hidden per matmul —
-        // bit-identical to an f32 store, inert when `x` already matches the weight dtype.
-        let q = self.q_proj.forward_upcast(x)?.reshape((b, s, nh, hd))?;
-        let k = self.k_proj.forward_upcast(x)?.reshape((b, s, nkv, hd))?;
-        let v = self.v_proj.forward_upcast(x)?.reshape((b, s, nkv, hd))?;
-        let q = __model_proof_output!(self.q_norm.forward(&q))?.transpose(1, 2)?; // [B, nh, S, D]
-        let k = __model_proof_output!(self.k_norm.forward(&k))?.transpose(1, 2)?; // [B, nkv, S, D]
-        let v = v.transpose(1, 2)?.contiguous()?;
-
-        let (q, k) = rotary.apply(&q, &k)?;
-        // GQA: repeat kv heads to query-head count.
-        let k = repeat_kv(&k, nh / nkv)?;
-        let v = repeat_kv(&v, nh / nkv)?;
-
-        let scale = (hd as f64).powf(-0.5);
-        let o = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
-            &q,
-            &k,
-            &v,
-            scale,
-            Some(mask),
-            softmax_last_dim,
-            candle_gen::ATTN_SCORES_BUDGET,
-        )?; // [B, nh, S, D]
-        let o = o.transpose(1, 2)?.reshape((b, s, nh * hd))?;
-        self.o_proj.forward_upcast(&o)
+fn from_llm(e: candle_llm::Error) -> CandleCoreError {
+    match e {
+        candle_llm::Error::Candle(c) => c,
+        other => CandleCoreError::Msg(format!("ideogram text encoder: {other}")),
     }
 }
 
-struct Mlp {
-    gate: QLinear,
-    up: QLinear,
-    down: QLinear,
+/// Read one projection or embedding from `vb` into `out`, preserving stored GGML U8 blocks and
+/// MLX affine U32/scales/biases triples on CPU rather than casting raw codes to float.
+fn collect_vb_weight(
+    vb: &VarBuilder,
+    rel_base: &str,
+    full_base: &str,
+    out: &mut HashMap<String, Tensor>,
+) -> Result<()> {
+    let w_rel = format!("{rel_base}.weight");
+    let w_full = format!("{full_base}.weight");
+    if candle_gen::candle_layers::stored_ggml::stored_ggml_vb(vb, rel_base)?.is_some() {
+        let host_vb = vb.clone().set_device(Device::Cpu);
+        out.insert(w_full, host_vb.get_unchecked_dtype(&w_rel, DType::U8)?);
+        return Ok(());
+    }
+    let scales_rel = format!("{rel_base}.scales");
+    if vb.contains_tensor(&scales_rel) {
+        let host_vb = vb.clone().set_device(Device::Cpu);
+        out.insert(w_full, host_vb.get_unchecked_dtype(&w_rel, DType::U32)?);
+        out.insert(
+            format!("{full_base}.scales"),
+            host_vb.get_unchecked_dtype(&scales_rel, DType::F32)?,
+        );
+        out.insert(
+            format!("{full_base}.biases"),
+            host_vb.get_unchecked_dtype(&format!("{rel_base}.biases"), DType::F32)?,
+        );
+        return Ok(());
+    }
+    out.insert(w_full, vb.get_unchecked(&w_rel)?);
+    Ok(())
 }
 
-impl Mlp {
-    fn new(cfg: &Ideogram4TextEncoderConfig, vb: VarBuilder) -> Result<Self> {
-        let (h, i) = (cfg.hidden_size, cfg.intermediate_size);
-        Ok(Self {
-            gate: lin(&vb, "gate_proj", h, i, false)?,
-            up: lin(&vb, "up_proj", h, i, false)?,
-            down: lin(&vb, "down_proj", i, h, false)?,
-        })
-    }
-
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        // `forward_upcast` (sc-12828): bf16-stored projections, f32 hidden — see `Attention::forward`.
-        let g = self.gate.forward_upcast(x)?.silu()?;
-        let u = self.up.forward_upcast(x)?;
-        self.down.forward_upcast(&(g * u)?)
-    }
-}
-
-struct DecoderLayer {
-    input_ln: RmsNorm,
-    post_ln: RmsNorm,
-    attn: Attention,
-    mlp: Mlp,
-}
-
-impl DecoderLayer {
-    fn new(cfg: &Ideogram4TextEncoderConfig, vb: VarBuilder) -> Result<Self> {
-        Ok(Self {
-            input_ln: rms_norm_f32(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("input_layernorm"))?,
-            post_ln: rms_norm_f32(
-                cfg.hidden_size,
-                cfg.rms_norm_eps,
-                vb.pp("post_attention_layernorm"),
-            )?,
-            attn: Attention::new(cfg, vb.pp("self_attn"))?,
-            mlp: Mlp::new(cfg, vb.pp("mlp"))?,
-        })
-    }
-
-    fn forward(&self, x: &Tensor, rotary: &Rotary, mask: &Tensor) -> Result<Tensor> {
-        let h = (x + self.attn.forward(
-            &__model_proof_output!(self.input_ln.forward(x))?,
-            rotary,
-            mask,
-        )?)?;
-        &h + self
-            .mlp
-            .forward(&__model_proof_output!(self.post_ln.forward(&h))?)?
-    }
-}
-
-/// The Ideogram 4 Qwen3-VL text-path prompt-embeds encoder.
+/// The Ideogram 4 Qwen3-VL text-path prompt-embeds encoder, backed by [`candle_llm::CausalLm`].
 pub struct Ideogram4TextEncoder {
-    embed_tokens: QEmbedding,
-    layers: Vec<DecoderLayer>,
-    rotary: Rotary,
-    /// Layer indices whose OUTPUTS are captured (`captured[i] = layer_i(hidden)`).
-    out_layers: Vec<usize>,
+    lm: CausalLm,
+    policy: TapPolicy,
 }
 
 impl Ideogram4TextEncoder {
     /// Build under the `language_model.*` prefix. The final `language_model.norm` and `lm_head` are
     /// intentionally not loaded — Ideogram uses the raw (pre-final-norm) intermediate states. Only
     /// the first `max(out_layers) + 1` layers are constructed (higher layers cannot affect the kept
-    /// states). `max_seq` sizes the RoPE table (use [`crate::config::MAX_TEXT_TOKENS`]).
+    /// states). `max_seq` is accepted for call-site compatibility (CausalLm builds RoPE tables
+    /// per sequence length).
     pub fn new(
         cfg: &Ideogram4TextEncoderConfig,
         out_layers: &[usize],
-        max_seq: usize,
+        _max_seq: usize,
         vb: VarBuilder,
     ) -> Result<Self> {
+        let policy = TapPolicy::blocks(out_layers.to_vec())
+            .with_final_norm(FinalNormPolicy::None)
+            .with_combine(TapCombine::InterleaveLastDim)
+            .with_mask_mode(TapMaskMode::CausalWithPadding);
+        let options = EncoderLoadOptions::for_tap_policy(&policy, cfg.num_layers)
+            .map_err(|e| CandleCoreError::Msg(format!("ideogram te: {e}")))?
+            .with_weight_prefix("language_model")
+            .with_compute_precision(ComputePrecision::F32)
+            .with_prefer_dequant_forward(true);
+        let layers_to_load = options.max_layers.unwrap_or(cfg.num_layers);
+
         let model = vb.pp("language_model");
-        // Dense embed rides the bf16 store (widened to f32 in `prompt_embeds`, exact); the packed embed
-        // dequantizes to f32 — bit-identical to the old f32 store (sc-12828).
-        let embed_tokens = embedding_dtype(
+        let mut tensors = HashMap::new();
+        collect_vb_weight(
             &model,
             "embed_tokens",
-            cfg.vocab_size,
-            cfg.hidden_size,
-            DType::F32,
+            "language_model.embed_tokens",
+            &mut tensors,
         )?;
-        let max_layer = *out_layers.iter().max().unwrap_or(&0);
-        let mut layers = Vec::with_capacity(max_layer + 1);
-        let vb_layers = model.pp("layers");
-        for i in 0..=max_layer {
-            layers.push(DecoderLayer::new(cfg, vb_layers.pp(i))?);
+        for i in 0..layers_to_load {
+            let lr = format!("layers.{i}");
+            let lf = format!("language_model.layers.{i}");
+            for norm in [
+                "input_layernorm.weight",
+                "post_attention_layernorm.weight",
+                "self_attn.q_norm.weight",
+                "self_attn.k_norm.weight",
+            ] {
+                tensors.insert(
+                    format!("{lf}.{norm}"),
+                    model.get_unchecked(&format!("{lr}.{norm}"))?,
+                );
+            }
+            for proj in [
+                "self_attn.q_proj",
+                "self_attn.k_proj",
+                "self_attn.v_proj",
+                "self_attn.o_proj",
+                "mlp.gate_proj",
+                "mlp.up_proj",
+                "mlp.down_proj",
+            ] {
+                collect_vb_weight(
+                    &model,
+                    &format!("{lr}.{proj}"),
+                    &format!("{lf}.{proj}"),
+                    &mut tensors,
+                )?;
+            }
         }
-        let rotary = Rotary::new(cfg.head_dim, cfg.rope_theta, max_seq.max(1), vb.device())?;
-        Ok(Self {
-            embed_tokens,
-            layers,
-            rotary,
-            out_layers: out_layers.to_vec(),
-        })
+        let model_cfg = ModelConfig {
+            hidden_size: cfg.hidden_size as i32,
+            intermediate_size: cfg.intermediate_size as i32,
+            num_layers: cfg.num_layers,
+            num_heads: cfg.num_heads as i32,
+            num_kv_heads: cfg.num_kv_heads as i32,
+            head_dim: cfg.head_dim as i32,
+            vocab_size: cfg.vocab_size as i32,
+            rms_norm_eps: cfg.rms_norm_eps as f32,
+            rope_theta: cfg.rope_theta,
+            rope_scaling: None,
+            tie_word_embeddings: false,
+            architecture: Architecture::Qwen3Vl,
+            max_position_embeddings: 0,
+            quantization: None,
+            moe: None,
+            attn_logit_softcap: None,
+            final_logit_softcap: None,
+            query_pre_attn_scalar: None,
+            partial_rotary_factor: 1.0,
+            mla: None,
+            yarn: None,
+            mrope_section: None,
+            gemma4: None,
+        };
+        let weights = LlmWeights::from_map(tensors, vb.device().clone());
+        let lm = CausalLm::from_weights_dtype_with_options(
+            &weights,
+            "language_model",
+            model_cfg,
+            None,
+            vb.dtype(),
+            &options,
+        )
+        .map_err(from_llm)?;
+        Ok(Self { lm, policy })
     }
 
     /// `input_ids` / `attention_mask`: `[B, S]` (ids u32, mask 1=real/0=pad). Returns the
-    /// **interleaved** hidden states `[B, S, n·hidden]` (f32) — Ideogram's `llm` features. The final
-    /// norm is never applied; only layers up to `max(out_layers)` are run.
+    /// **interleaved** hidden states `[B, S, n·hidden]` (f32) — Ideogram's `llm` features. The
+    /// final norm is never applied; only layers up to `max(out_layers)` are run.
     pub fn prompt_embeds(&self, input_ids: &Tensor, attention_mask: &Tensor) -> Result<Tensor> {
         let (b, s) = input_ids.dims2()?;
         let mask = build_mask(attention_mask, b, s, input_ids.device())?;
-        let mut hidden = self.embed_tokens.forward(input_ids)?.to_dtype(DType::F32)?;
-
-        // Capture the OUTPUT of layer `i` (index `i`, NOT `i+1`); run up to the last needed layer.
-        let mut saved: Vec<(usize, Tensor)> = Vec::with_capacity(self.out_layers.len());
-        for (i, layer) in self.layers.iter().enumerate() {
-            hidden = layer.forward(&hidden, &self.rotary, &mask)?;
-            if self.out_layers.contains(&i) {
-                saved.push((i, hidden.clone()));
-            }
-        }
-
-        let pick = |idx: usize| -> Result<Tensor> {
-            saved
-                .iter()
-                .find(|(k, _)| *k == idx)
-                .map(|(_, v)| v.clone())
-                .ok_or_else(|| {
-                    candle_gen::candle_core::Error::Msg(format!(
-                        "ideogram te: hidden state {idx} not captured"
-                    ))
-                })
-        };
-        // INTERLEAVE the layers into the feature axis: each captured `[B,S,H]` → `[B,S,H,1]`, cat on
-        // the last axis to `[B,S,H,n]`, reshape to `[B,S,H·n]` so feature `f = h·n + layer`.
-        let expanded: Vec<Tensor> = self
-            .out_layers
-            .iter()
-            .map(|&idx| pick(idx)?.unsqueeze(D::Minus1))
-            .collect::<Result<_>>()?;
-        let stacked = Tensor::cat(&expanded, D::Minus1)?; // [B, S, H, n]
-        let (bb, ss, h, n) = stacked.dims4()?;
-        let output = stacked.reshape((bb, ss, h * n))?;
+        let output = self
+            .lm
+            .encode_taps(input_ids, AttnMask::Additive(&mask), &self.policy)
+            .map_err(from_llm)?
+            .into_single()
+            .map_err(from_llm)?;
         crate::observe_component_precision("text_encoder", output.device(), output.dtype());
         Ok(output)
     }
@@ -327,10 +266,8 @@ mod tests {
 
     /// The parity gate (sc-12828): a bf16 weight **store** with f32 **compute** is bit-identical to an
     /// f32 store — the disk weights are bf16, so an f32 store only widens them and every matmul still
-    /// runs f32 (the projections upcast via `QLinear::forward_upcast`, the RMSNorm weights load f32 via
-    /// `rms_norm_f32`, and the embedding is upcast to f32). Reverting any of those makes the bf16 path
-    /// a dtype-mismatch error, so this goes RED — it is not a tautology that passes with the win ripped
-    /// out. CPU-runnable precisely because the compute never leaves f32.
+    /// runs f32 (via `ComputePrecision::F32` on `CausalLm`). CPU-runnable precisely because the
+    /// compute never leaves f32.
     #[test]
     #[ignore = "model inference; explicit model workflow only"]
     fn bf16_store_prompt_embeds_is_bit_identical_to_f32_store() {

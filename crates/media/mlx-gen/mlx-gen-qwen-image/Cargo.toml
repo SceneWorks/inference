@@ -11,6 +11,7 @@ autotests = false
 
 [dependencies]
 mlx-gen = { path = ".." }
+# Shared Qwen2.5-VL vision tower and causal text-encoder backbone (`mlx_llm::CausalLm` + `TapPolicy`).
 mlx-llm = { workspace = true }
 # Must match the core crate's MLX binding exactly (shared `Array` type). See root Cargo.toml.
 mlx-rs = { workspace = true }

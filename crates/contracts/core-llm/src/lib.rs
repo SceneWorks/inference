@@ -247,8 +247,8 @@ pub use starvector::{
 };
 pub use stop::{StopChunk, StopMatcher};
 pub use tap::{
-    EncoderLoadOptions, FinalNormPolicy, ResolvedTapPlan, TapCombine, TapLayers, TapMaskMode,
-    TapPolicy, TapPolicyError, TapSlot,
+    ComputePrecision, EncoderLoadOptions, FinalNormPolicy, ResolvedTapPlan, TapCombine, TapLayers,
+    TapMaskMode, TapPolicy, TapPolicyError, TapSlot,
 };
 pub use template::{
     ChatMlTemplate, ChatTemplate, JinjaChatTemplate, Llama3Template, RenderOptions,

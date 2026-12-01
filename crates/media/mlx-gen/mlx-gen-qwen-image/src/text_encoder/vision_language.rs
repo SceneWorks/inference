@@ -80,22 +80,17 @@ impl QwenVisionLanguageEncoder {
         attention_mask: &Array,
         vision: &Array,
     ) -> Result<Array> {
-        let embeds = self.lm.embed(input_ids)?; // [b, s, hidden] f32
-        let spliced = self.splice(&embeds, input_ids, vision)?;
-        let hidden = self.lm.forward_from_embeds(&spliced, attention_mask)?; // [b, s, hidden]
-
-        // Drop the leading template tokens (single un-padded sequence per row). Needs more than
-        // EDIT_DROP_IDX tokens or the index is empty and `take_axis` panics (F-020/L-A).
-        let s = hidden.shape()[1];
+        let s = input_ids.shape()[1];
         if s <= Self::EDIT_DROP_IDX {
             return Err(Error::Msg(format!(
                 "qwen VL encoder: prompt has {s} token(s), must exceed the {} dropped template tokens",
                 Self::EDIT_DROP_IDX
             )));
         }
-        let idx: Vec<i32> = (Self::EDIT_DROP_IDX..s).collect();
-        let idx = Array::from_slice(&idx, &[idx.len() as i32]);
-        Ok(hidden.take_axis(&idx, 1)?)
+        let embeds = self.lm.embed(input_ids)?; // [b, s, hidden] f32
+        let spliced = self.splice(&embeds, input_ids, vision)?;
+        self.lm
+            .encode_from_embeds_drop(&spliced, attention_mask, Self::EDIT_DROP_IDX as usize)
     }
 
     /// `input_ids` / `attention_mask`: `[b, s]` int32; `pixel_values`: `[n_patches, 1176]`; `grids`:

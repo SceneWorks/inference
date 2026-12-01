@@ -17,6 +17,7 @@ mlx-gen-sdxl = { path = "../mlx-gen-sdxl" }
 # Optional PiD super-resolving decoder overlay (epic 7840, sc-7848): Kolors shares the SDXL VAE
 # latent space, so it reuses the `sdxl` PiD student via the same `decode_image` seam. pid → core only.
 mlx-gen-pid = { path = "../mlx-gen-pid" }
+mlx-llm = { workspace = true }
 # Must match the core crate's MLX binding exactly (shared `Array` type). See root Cargo.toml.
 mlx-rs = { workspace = true }
 # Link-time model registration (the `mlx_gen` registry; mirrors mlx-gen-sdxl). sc-3874.
@@ -55,4 +56,4 @@ name = "integration"
 path = "tests/main.rs"
 
 [features]
-model-inference-proof = ["mlx-gen/model-inference-proof", "mlx-gen-sdxl/model-inference-proof", "mlx-gen-pid/model-inference-proof", "sceneworks-gen-core-train/model-inference-proof"]
+model-inference-proof = ["mlx-gen/model-inference-proof", "mlx-gen-sdxl/model-inference-proof", "mlx-gen-pid/model-inference-proof", "mlx-llm/model-inference-proof", "sceneworks-gen-core-train/model-inference-proof"]

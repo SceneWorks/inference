@@ -138,7 +138,10 @@ pub(super) fn nvfp4_family_refusal(config: &Value) -> Option<String> {
             | Architecture::DeepseekV2
             | Architecture::Qwen3Vl
             | Architecture::Gemma4Unified
-            | Architecture::Gemma4,
+            | Architecture::Gemma4
+            | Architecture::Gemma3
+            | Architecture::Qwen25Vl
+            | Architecture::ChatGlm3,
         )
         | Err(_) => None,
     }

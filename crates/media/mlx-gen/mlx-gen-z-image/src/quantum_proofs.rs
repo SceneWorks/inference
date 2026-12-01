@@ -607,30 +607,38 @@ fn text_encoder_formulas_track_the_measured_peak() {
     let (hidden, heads, kv, hd, inter, t) = (64, 8, 2, 16, 256, 128);
     for tier in TIERS {
         let mut g = Gen::new(30);
-        g.te_layer("l", hidden, heads, kv, hd, inter);
+        g.put("model.embed_tokens.weight".into(), &[32, hidden], 0.05);
+        g.te_layer("model.layers.0", hidden, heads, kv, hd, inter);
         if matches!(tier, Tier::Bf16) {
             g.cast(Dtype::Bfloat16);
         }
         let w = g.weights();
-        let mut layer =
-            crate::text_encoder::EncoderLayer::from_weights(&w, "l", heads, kv, hd, 1e-6).unwrap();
+        let cfg = crate::text_encoder::ZTextEncoderConfig {
+            vocab_size: 32,
+            hidden_size: hidden,
+            n_layers: 2,
+            n_heads: heads,
+            n_kv_heads: kv,
+            head_dim: hd,
+            intermediate_size: inter,
+            rope_theta: 1_000_000.0,
+            rms_norm_eps: 1e-6,
+        };
+        let mut meta =
+            crate::text_encoder::stream::LayerPricingMeta::from_weights(&w, "model.layers.0", &cfg)
+                .unwrap();
+        let mut te = crate::text_encoder::TextEncoder::from_weights(&w, "model", &cfg).unwrap();
         if matches!(tier, Tier::Q4) {
-            layer.quantize(4).unwrap();
+            te.quantize(4).unwrap();
+            meta.mark_quantized();
         }
         w.materialize().unwrap();
-        let x = rnd(&[1, t, hidden], 1, 1.0);
-        let rope = mlx_gen::nn::TextRope::new(hd, 1_000_000.0);
-        let (cos, sin) = rope.forward(t).unwrap();
-        let mask = rnd(&[1, 1, t, t], 2, 1.0);
-        mlx_rs::transforms::eval([&cos, &sin]).unwrap();
+        let ids = Array::from_slice(&(0..t).map(|i| (i * 3) % 32).collect::<Vec<i32>>(), &[1, t]);
+        let am = Array::from_slice(&vec![1i32; t as usize], &[1, t]);
         prove(
             &format!("Qwen3 layer {tier:?}"),
-            layer.quantum_scratch(1, t, 4, backend),
-            || {
-                Ok(vec![crate::text_encoder::encoder::layer_quantum(
-                    &layer, &x, &cos, &sin, &mask, 0,
-                )?])
-            },
+            meta.quantum_scratch(1, t, 4, backend),
+            || Ok(vec![te.forward(&ids, &am)?]),
         );
     }
     // The embed quantum at the shipped proportion of hidden to prompt length (2560 : 512), over a
