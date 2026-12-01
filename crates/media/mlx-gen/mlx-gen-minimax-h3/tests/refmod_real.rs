@@ -11,7 +11,7 @@
 //! Inputs (environment):
 //!
 //! * `MINIMAX_H3_SNAPSHOT` (required) — the snapshot root holding `vae/`, `tokenizer/`, ….
-//! * `MINIMAX_H3_DIT`, `MINIMAX_H3_TE` (optional) — staged tier components; the snapshot's own
+//! * `MINIMAX_H3_REFMOD_DIT`, `MINIMAX_H3_REFMOD_TE` (optional) — staged tier components; the snapshot's own
 //!   `transformer/` and `text_encoder/` otherwise.
 //! * `MINIMAX_H3_REFMOD_ASSETS` + `MINIMAX_H3_REFMOD_SELECTION` (optional, together) — the
 //!   operator's private asset root and its selection manifest
@@ -119,9 +119,16 @@ fn plate(width: u32, height: u32, seed: u32) -> Image {
     }
 }
 
+/// The file name alone: operator asset roots and person folders never reach a log.
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 fn read_image(path: &Path) -> Image {
     let rgb = image::open(path)
-        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .unwrap_or_else(|e| panic!("{}: {e}", file_name(path)))
         .to_rgb8();
     Image {
         width: rgb.width(),
@@ -147,7 +154,7 @@ fn identity_images() -> (Vec<Image>, &'static str) {
     let manifest = env_path("MINIMAX_H3_REFMOD_SELECTION")
         .expect("MINIMAX_H3_REFMOD_ASSETS needs MINIMAX_H3_REFMOD_SELECTION=<selection manifest>");
     let selection: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(&manifest).unwrap_or_else(|e| panic!("{}: {e}", manifest.display())),
+        &std::fs::read(&manifest).unwrap_or_else(|e| panic!("{}: {e}", file_name(&manifest))),
     )
     .expect("selection manifest is JSON");
     let persons = selection["persons"]
@@ -168,19 +175,22 @@ fn identity_images() -> (Vec<Image>, &'static str) {
         .take(3)
         .map(|entry| {
             let rel = entry["file"].as_str().expect("creation[].file");
-            let want = digests[rel]
-                .as_str()
-                .unwrap_or_else(|| panic!("{rel}: no sha256 in the manifest"));
+            let want = digests[rel].as_str().unwrap_or_else(|| {
+                panic!("{}: no sha256 in the manifest", file_name(Path::new(rel)))
+            });
             assert!(
                 !rel.starts_with('/') && !rel.split(['/', '\\']).any(|part| part == ".."),
-                "selection path {rel} must be relative inside the asset root"
+                "selection entry {} must be relative inside the asset root",
+                file_name(Path::new(rel))
             );
             let path = root.join(rel);
-            let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let bytes =
+                std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", file_name(&path)));
             assert_eq!(
                 sha256_hex(&bytes),
                 want.to_ascii_lowercase(),
-                "{rel}: sha256 mismatch"
+                "{}: sha256 mismatch",
+                file_name(Path::new(rel))
             );
             read_image(&path)
         })
@@ -488,12 +498,25 @@ fn real_weight_refmod_conditions_seeded_renders() {
         .unwrap_or(8);
     let (refmod, provenance) = identity_refmod(&*extractor());
     let mut spec = LoadSpec::new(WeightsSource::Dir(root));
-    if let Some(dit) = env_path("MINIMAX_H3_DIT") {
+    if let Some(dit) = env_path("MINIMAX_H3_REFMOD_DIT") {
         spec = spec.with_component(DIT_COMPONENT, WeightsSource::Dir(dit));
     }
-    if let Some(te) = env_path("MINIMAX_H3_TE") {
+    if let Some(te) = env_path("MINIMAX_H3_REFMOD_TE") {
         spec = spec.with_component(TEXT_ENCODER_COMPONENT, WeightsSource::Dir(te));
     }
+    // The staged tier the DiT/TE components carry (`q4` | `q8`; unset = the dense snapshot):
+    // asserted at load, so a mis-staged directory fails instead of rendering another tier.
+    let tier = std::env::var("MINIMAX_H3_REFMOD_TIER").unwrap_or_default();
+    match tier.as_str() {
+        "q4" => spec = spec.with_quant(mlx_gen::gen_core::Quant::Q4),
+        "q8" => spec = spec.with_quant(mlx_gen::gen_core::Quant::Q8),
+        "" | "bf16" => {}
+        other => panic!("MINIMAX_H3_REFMOD_TIER must be q4, q8 or bf16, got {other}"),
+    }
+    println!(
+        "SW6062_REFMOD_TIER {}",
+        if tier.is_empty() { "bf16" } else { &tier }
+    );
     let generator = mlx_gen_minimax_h3::load(&spec).expect("load MiniMax-H3");
     let render = |conditioning: Vec<Conditioning>| -> Vec<Image> {
         let req = GenerationRequest {
@@ -563,7 +586,7 @@ fn real_weight_refmod_conditions_seeded_renders() {
     write_summary(
         "render_mlx",
         serde_json::json!({
-            "backend": "mlx", "images": provenance, "width": WIDTH, "height": HEIGHT,
+            "backend": "mlx", "tier": tier, "images": provenance, "width": WIDTH, "height": HEIGHT,
             "frames": FRAMES, "steps": steps, "seed": SEED, "prompt": PROMPT,
             "refmod_shape": refmod.latent.shape(), "refmod_tokens": refmod.token_count(),
             "repeat_floor": repeat_floor, "gate": gate, "base_delta": base_delta,

@@ -11,14 +11,20 @@ name: Real-weight validation (MiniMax-H3 RefMods)
 #   minimax-h3-refmod-cuda      the Candle/CUDA lane only
 #   minimax-h3-refmod-exchange  the CPU exchange only, over the SceneWorks writer's own files
 #
-# The identity stills are OPERATOR-PROVIDED PERSONAL IMAGES that live only on the runner: set the
-# repository variables MINIMAX_H3_REFMOD_ASSETS + MINIMAX_H3_REFMOD_SELECTION (macOS, `~/`-relative
-# allowed) and CANDLE_MINIMAX_H3_REFMOD_ASSETS + CANDLE_MINIMAX_H3_REFMOD_SELECTION (Windows) to the
-# private asset root and its selection manifest; every image used is SHA-256 verified against the
-# manifest. This repository is PUBLIC, so nothing derived from those images — the extracted
-# RefMods, rendered frames — is ever uploaded: the evidence artifact carries JSON summaries, hashes
-# and logs only, and the media artifact exists only for a run on synthetic plates. Unset, the tests
-# use deterministic synthetic plates and record `"images": "synthetic"` — plumbing, never likeness.
+# The identity stills are OPERATOR-PROVIDED PERSONAL IMAGES and this repository is PUBLIC. Their
+# location is never an input, a repository variable or a logged value: each runner that may take a
+# lane carries a private config file (MLX `~/.sceneworks/refmod-acceptance.json`, Windows
+# `C:\sw-work\refmod-acceptance.json`: `{"asset_root", "selection"}`), which
+# scripts/ci/refmod_asset_config.py reads and masks; every image used is SHA-256 verified against the
+# selection manifest. Nothing derived from those images is uploaded: the evidence artifact carries
+# JSON summaries, hashes and logs only, and the media artifact exists only for a run on synthetic
+# plates (no config on the runner). Either Mac may take the MLX lane (both carry rw-mage); the
+# runner that ran is recorded in runner.txt.
+#
+# Renders use a STAGED tier (q8 unless MINIMAX_H3_REFMOD_TIER says q4): on MLX the
+# SceneWorks/minimax-h3-mlx tier rows, every process under an external footprint guard with a stated
+# cap; on CUDA the operator's hardlink/copy-staged CANDLE_MINIMAX_H3_Q8_DIT_DIR / _TE_DIR on the card
+# CANDLE_MINIMAX_H3_REFMOD_CUDA_UUID names.
 
 on:
   workflow_call:
@@ -51,17 +57,17 @@ jobs:
     timeout-minutes: 600
     env:
       MINIMAX_H3_SNAPSHOT: ${{ vars.MINIMAX_H3_SNAPSHOT }}
-      MINIMAX_H3_REFMOD_ASSETS: ${{ vars.MINIMAX_H3_REFMOD_ASSETS }}
-      MINIMAX_H3_REFMOD_SELECTION: ${{ vars.MINIMAX_H3_REFMOD_SELECTION }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
       - name: Resolve runner-local snapshot paths
-        run: python3.12 scripts/release/resolve_snapshot_paths.py MINIMAX_H3_SNAPSHOT MINIMAX_H3_REFMOD_ASSETS MINIMAX_H3_REFMOD_SELECTION
+        run: python3.12 scripts/release/resolve_snapshot_paths.py MINIMAX_H3_SNAPSHOT
       - name: Report runner disk headroom
         continue-on-error: true
         run: scripts/ci/report_runner_disk_headroom.sh MINIMAX_H3_SNAPSHOT
       - name: Require the operator-provisioned snapshot path
         run: source scripts/ci/real-weights/mlx-minimax-h3-refmod/require-the-operator-provisioned-snapshot-path.sh
+      - name: Load the private identity-asset config (masked)
+        run: python3.12 -I scripts/ci/refmod_asset_config.py "~/.sceneworks/refmod-acceptance.json"
       - name: Materialize the render weights
         run: source scripts/ci/real-weights/mlx-minimax-h3-refmod/materialize-the-render-weights.sh
       - name: Set up the MLX build environment
@@ -96,8 +102,10 @@ jobs:
     timeout-minutes: 600
     env:
       MINIMAX_H3_SNAPSHOT: ${{ vars.CANDLE_MINIMAX_H3_SNAPSHOT }}
-      MINIMAX_H3_REFMOD_ASSETS: ${{ vars.CANDLE_MINIMAX_H3_REFMOD_ASSETS }}
-      MINIMAX_H3_REFMOD_SELECTION: ${{ vars.CANDLE_MINIMAX_H3_REFMOD_SELECTION }}
+      MINIMAX_H3_REFMOD_TIER: q8
+      MINIMAX_H3_REFMOD_DIT: ${{ vars.CANDLE_MINIMAX_H3_Q8_DIT_DIR }}
+      MINIMAX_H3_REFMOD_TE: ${{ vars.CANDLE_MINIMAX_H3_Q8_TE_DIR }}
+      RM_CUDA_UUID: ${{ vars.CANDLE_MINIMAX_H3_REFMOD_CUDA_UUID }}
       CUDA_COMPUTE_CAP: "80"
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -121,6 +129,9 @@ jobs:
             echo Missing repository variable CANDLE_MINIMAX_H3_SNAPSHOT for the Windows CUDA runner.
             exit /b 1
           )
+      - name: Load the private identity-asset config (masked)
+        shell: cmd
+        run: '"%REVIEWED_PYTHON%" -I scripts\ci\refmod_asset_config.py "C:\sw-work\refmod-acceptance.json"'
       - name: Run the RefMod gates
         shell: cmd
         run: call scripts\ci\real-weights\candle-minimax-h3-refmod\run-the-refmod-gates.cmd

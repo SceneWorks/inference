@@ -222,13 +222,13 @@ def upstream_fixtures(core, torch, work: Path) -> list[dict[str, Any]]:
                 'mode': mode}
         save_file({'latent': latent(t, 4, 4)}, str(legacy / f'{stem}.safetensors'), metadata={META_KEY: json.dumps(meta)})
         rows.append({'dir': 'legacy', 'stem': stem, 'expect': 'load'})
-    # Legacy 4: no `kind` with T > 1. Upstream defaults the kind to image and forces latent_t = 1
-    # while the tensor keeps 3 frames; SceneWorks refuses the metadata/tensor disagreement by name
-    # instead of silently injecting a mis-shaped image block.
+    # Legacy 4: no `kind` with T > 1. Both readers LOAD it: upstream defaults the kind, and the
+    # SceneWorks engine infers `video` from the tensor's frame count. The SceneWorks re-export must
+    # carry kind `video` and latent_t 3 (checked by `compare`).
     stem = 'legacy_no_kind_multi_frame'
     meta = {'name': stem, 'latent_h': 4, 'latent_w': 4, 'mode': 'pooled'}
     save_file({'latent': latent(3, 4, 4)}, str(legacy / f'{stem}.safetensors'), metadata={META_KEY: json.dumps(meta)})
-    rows.append({'dir': 'legacy', 'stem': stem, 'expect': 'refuse', 'upstream_expect': 'load'})
+    rows.append({'dir': 'legacy', 'stem': stem, 'expect': 'load', 'sceneworks_object': {'kind': 'video', 'latent_t': 3}})
     return rows
 
 
@@ -343,6 +343,7 @@ def phase_compare(work: Path) -> dict[str, Any]:
     by_stem = {row['stem']: row for row in imported['files']}
     expectations = [(f['stem'], f['expect'], f.get('upstream_expect', f['expect']), f['upstream']['verdict'])
                     for f in manifest['fixtures']]
+    expected_objects = {f['stem']: f.get('sceneworks_object') for f in manifest['fixtures']}
     expectations += [(Path(c['file']).stem, c['expect'], c['expect'], c['upstream']['verdict'])
                      for c in manifest['community']]
     for stem, expect, upstream_expect, upstream_verdict in expectations:
@@ -356,6 +357,10 @@ def phase_compare(work: Path) -> dict[str, Any]:
             problems.append(f"SceneWorks {sceneworks['verdict']} ({sceneworks.get('error')}), expected {expect}")
         elif expect == 'refuse' and not sceneworks.get('error'):
             problems.append('SceneWorks refused without an actionable message')
+        for key, want in (expected_objects.get(stem) or {}).items():
+            got = (sceneworks or {}).get('object', {}).get(key)
+            if got != want:
+                problems.append(f'SceneWorks read {key}={got!r}, expected {want!r}')
         rows.append({'direction': 'upstream->sceneworks', 'stem': stem, 'expect': expect, 'ok': not problems,
                      'problems': problems})
         failures += [f'{stem}: {p}' for p in problems]

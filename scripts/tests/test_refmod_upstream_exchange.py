@@ -118,20 +118,20 @@ class FetchAndGate(unittest.TestCase):
             exchange.fetch(source.as_uri(), exchange.UPSTREAM_CORE_SHA256, None, self.work / 'out' / 'core.py')
         self.assertFalse((self.work / 'out' / 'core.py').exists())
 
-    def _scenario(self, *, sceneworks_no_kind_verdict='refuse'):
+    def _scenario(self, *, sceneworks_no_kind_kind='video'):
         write_refmod(self.work / 'sceneworks_export' / 'sw_strip.safetensors', UPSTREAM_META)
         upstream_resave(self.work / 'sceneworks_export' / 'sw_strip.safetensors',
                         self.work / 'upstream_resaved' / 'sw_strip.safetensors')
         load = {'verdict': 'load', 'object': {'mode': 'training', 'name': 'x'}}
         manifest = {'fixtures': [{'dir': 'legacy', 'stem': 'legacy_full_alias', 'expect': 'load', 'upstream': load},
-                                 {'dir': 'legacy', 'stem': 'legacy_no_kind_multi_frame', 'expect': 'refuse',
-                                  'upstream_expect': 'load', 'upstream': load}],
+                                 {'dir': 'legacy', 'stem': 'legacy_no_kind_multi_frame', 'expect': 'load',
+                                  'upstream': load, 'sceneworks_object': {'kind': 'video', 'latent_t': 3}}],
                     'community': [{'file': 'minimaxh3_aaliyah_v1_reflora.safetensors', 'expect': 'refuse',
                                    'upstream': {'verdict': 'refuse', 'error': "KeyError: 'latent'"}}]}
         report = {'resaved': [{'stem': 'sw_strip', 'ok': True, 'problems': []}],
                   'files': [{'stem': 'legacy_full_alias', 'verdict': 'load'},
-                            {'stem': 'legacy_no_kind_multi_frame', 'verdict': sceneworks_no_kind_verdict,
-                             'error': 'latent_t: metadata 1, tensor 3'},
+                            {'stem': 'legacy_no_kind_multi_frame', 'verdict': 'load',
+                             'object': {'kind': sceneworks_no_kind_kind, 'latent_t': 3}},
                             {'stem': 'minimaxh3_aaliyah_v1_reflora', 'verdict': 'refuse',
                              'error': 'unsupported RefMod kind "bundle" — this is a RefLoRA bundle'}]}
         (self.work / 'upstream_manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
@@ -145,8 +145,8 @@ class FetchAndGate(unittest.TestCase):
         self.assertEqual(summary['failures'], [])
         self.assertEqual(summary['status'], 'passed')
 
-    def test_the_gate_fails_when_sceneworks_silently_reads_the_no_kind_multi_frame_file(self):
-        self._scenario(sceneworks_no_kind_verdict='load')
+    def test_the_gate_fails_when_the_no_kind_multi_frame_file_is_misread_as_an_image(self):
+        self._scenario(sceneworks_no_kind_kind='image')
         summary = exchange.phase_compare(self.work)
         self.assertEqual(summary['status'], 'failed')
         self.assertTrue(any('legacy_no_kind_multi_frame' in f for f in summary['failures']))

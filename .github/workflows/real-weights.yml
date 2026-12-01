@@ -2652,9 +2652,6 @@ jobs:
       # memory peak, so this is not the step to size the runner against.
       - name: Run MiniMax-H3 VAE decode smokes
         run: source scripts/ci/real-weights/mlx-minimax-h3/run-minimax-h3-vae-decode-smokes.sh
-      # SW-6062 — RefMod extraction reads only the encode half of this slice's `vae/`.
-      - name: Run MiniMax-H3 RefMod extraction
-        run: source scripts/ci/real-weights/mlx-minimax-h3/run-minimax-h3-refmod-extraction.sh
       # sc-17151's tripwire, and the ONLY two of its arms this lane's bytes can run. A tripwire no
       # job pulls is a tripwire for whoever remembers to run it, so the story's "fails if any phase
       # regresses" acceptance needs a selection here and not only a `#[ignore]` string.
@@ -4319,10 +4316,6 @@ jobs:
       - name: Run MiniMax-H3 VAE decode smokes
         shell: cmd
         run: call scripts\ci\real-weights\candle-minimax-h3\run-minimax-h3-vae-decode-smokes.cmd
-      # SW-6062 — RefMod extraction reads only the encode half of this slice's `vae/`.
-      - name: Run MiniMax-H3 RefMod extraction
-        shell: cmd
-        run: call scripts\ci\real-weights\candle-minimax-h3\run-minimax-h3-refmod-extraction.cmd
       # ---------------------------------------------------------------------------------------
       # sc-17156 — THE MEASURED `vramGbByTier` DATUM.
       #
