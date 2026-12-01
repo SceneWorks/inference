@@ -305669,5 +305669,59 @@
       ],
       "source_identity": "crates/media/mlx-gen/mlx-gen-krea/tests/nag_dry_apple.rs::nag_dry_apple::krea_nag_dry_apple@cfe5b0dc37f284f1e4d4b5260cf5269f99531ec2a67adf2d8fef7c926d34dfcb"
     }
+  },
+  {
+    "package": "candle-gen-moss-image",
+    "target": "candle_gen_moss_image",
+    "target_kind": "lib",
+    "fqn": "tests::training_dmd_overlay_matches_generation_without_changing_parent",
+    "source": "crates/media/candle-gen/candle-gen-moss-image/src/tests.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_moss_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed dmd_fixture.json tiny MOSS graph with nonzero trained adapter B factors; CPU DMD overlay versus the production generation graph",
+    "configuration_source": "crates/media/candle-gen/candle-gen-moss-image/src/tests.rs::tests::training_dmd_overlay_matches_generation_without_changing_parent",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-moss-image/src/tests.rs::tests::training_dmd_overlay_matches_generation_without_changing_parent/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Compare the trained DMD preview overlay with the production DMD generation graph; verify the original training graph outputs remain identical before and after overlay construction and disposal"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-moss-image/src/tests.rs::tests::training_dmd_overlay_matches_generation_without_changing_parent",
+      "requirements": []
+    }
   }
 ]
