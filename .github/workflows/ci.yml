@@ -310,7 +310,7 @@ jobs:
           -p sceneworks-gen-core -p sceneworks-gen-core-testkit
           -p sceneworks-gen-core-dist -p sceneworks-gen-core-telemetry
           -p sceneworks-gen-core-checkpoint -p sceneworks-gen-core-supra2-policy -p sceneworks-gen-core-family -p sceneworks-gen-core-flux3 -p sceneworks-gen-core-h3 -p sceneworks-gen-core-image -p sceneworks-gen-core-iris
-          -p sceneworks-gen-core-ltx -p sceneworks-gen-core-memory-wan -p sceneworks-gen-core-moss-image -p sceneworks-gen-core-moss-image-policy -p sceneworks-gen-core-pag-policy -p sceneworks-gen-core-tokenizer -p sceneworks-gen-core-train
+          -p sceneworks-gen-core-ltx -p sceneworks-gen-core-memory-wan -p sceneworks-gen-core-moss-image -p sceneworks-gen-core-moss-image-policy -p sceneworks-gen-core-nag-policy -p sceneworks-gen-core-pag-policy -p sceneworks-gen-core-tokenizer -p sceneworks-gen-core-train
           --all-targets -- -D warnings
       - name: Test contracts
         run: >-
@@ -319,7 +319,7 @@ jobs:
           -p sceneworks-gen-core -p sceneworks-gen-core-testkit
           -p sceneworks-gen-core-dist -p sceneworks-gen-core-telemetry
           -p sceneworks-gen-core-checkpoint -p sceneworks-gen-core-supra2-policy -p sceneworks-gen-core-family -p sceneworks-gen-core-flux3 -p sceneworks-gen-core-h3 -p sceneworks-gen-core-image -p sceneworks-gen-core-iris
-          -p sceneworks-gen-core-ltx -p sceneworks-gen-core-memory-wan -p sceneworks-gen-core-moss-image -p sceneworks-gen-core-moss-image-policy -p sceneworks-gen-core-pag-policy -p sceneworks-gen-core-tokenizer -p sceneworks-gen-core-train
+          -p sceneworks-gen-core-ltx -p sceneworks-gen-core-memory-wan -p sceneworks-gen-core-moss-image -p sceneworks-gen-core-moss-image-policy -p sceneworks-gen-core-nag-policy -p sceneworks-gen-core-pag-policy -p sceneworks-gen-core-tokenizer -p sceneworks-gen-core-train
 
   # The NTFS half of the job above. The testkit's fixture writers size a fixture's tensor payload
   # like the real checkpoint it stands in for and then leave it unwritten, which is free on APFS and
@@ -441,7 +441,7 @@ jobs:
           -p sceneworks-gen-core -p sceneworks-gen-core-testkit
           -p sceneworks-gen-core-dist -p sceneworks-gen-core-telemetry
           -p sceneworks-gen-core-checkpoint -p sceneworks-gen-core-supra2-policy -p sceneworks-gen-core-family -p sceneworks-gen-core-flux3 -p sceneworks-gen-core-h3 -p sceneworks-gen-core-image -p sceneworks-gen-core-iris
-          -p sceneworks-gen-core-ltx -p sceneworks-gen-core-memory-wan -p sceneworks-gen-core-moss-image -p sceneworks-gen-core-moss-image-policy -p sceneworks-gen-core-pag-policy -p sceneworks-gen-core-tokenizer -p sceneworks-gen-core-train
+          -p sceneworks-gen-core-ltx -p sceneworks-gen-core-memory-wan -p sceneworks-gen-core-moss-image -p sceneworks-gen-core-moss-image-policy -p sceneworks-gen-core-nag-policy -p sceneworks-gen-core-pag-policy -p sceneworks-gen-core-tokenizer -p sceneworks-gen-core-train
           -p candle-llm -p candle-quant-kernels -p candle-checkpoint -p candle-layers -p 'candle-gen*' -p 'candle-audio*'
           -p runtime-cpu -p runtime-catalog
       # The three guards ride the lint job rather than a test job: `check-lock-poison.sh` shells out
@@ -666,7 +666,48 @@ jobs:
       # SW-6980 (REG-3): hosted hardware-free descriptor-only capability exports for both shipping
       # Candle feature sets (`candle-cpu` and `candle-cuda`), zero GPU and zero CUDA toolkit.
       - name: Verify hosted Candle descriptor-only capability exports
-        run: cargo run --locked -p runtime-cpu --bin sga-capabilities-export-candle -- --self-check
+        run: cargo run --locked -p runtime-cpu --bin sga-capabilities-export-candle -- --self-check --out-dir ci-artifacts/sga-capabilities
+      - name: Record Candle capability export provenance
+        id: capability_provenance
+        env:
+          CAPABILITY_FEATURE_SETS: candle-cpu candle-cuda
+        run: &record_capability_provenance |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          root = Path("ci-artifacts/sga-capabilities")
+          hashes = {}
+          for feature_set in os.environ["CAPABILITY_FEATURE_SETS"].split():
+              path = root / f"{feature_set}.json"
+              data = path.read_bytes()
+              doc = json.loads(data)
+              if doc["schema_version"] != "sga.capabilities/2" or doc["feature_set"] != feature_set:
+                  raise SystemExit(f"unexpected descriptor in {path}")
+              hashes[path.name] = hashlib.sha256(data).hexdigest()
+
+          commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          provenance = {
+              "commit": commit,
+              "tree": subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip(),
+              "rustc": subprocess.check_output(["rustc", "-vV"], text=True).strip(),
+              "cargo": subprocess.check_output(["cargo", "--version"], text=True).strip(),
+              "sha256": hashes,
+          }
+          (root / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"commit={commit}", file=output)
+          PY
+      - name: Upload verified Candle capability exports
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sga-capabilities-candle-${{ steps.capability_provenance.outputs.commit }}
+          path: ci-artifacts/sga-capabilities/
+          if-no-files-found: error
+          overwrite: true
 
   macos-metal:
     # Main runs 40691949793 and 40732695026 passed every product step, then the
@@ -836,7 +877,7 @@ jobs:
           -p mlx-llm -p mlx-llm-server -p mlx-layers -p mlx-gen -p 'mlx-gen-*' -p runtime-macos -p runtime-ios -p sceneworks-gen-cv -p sceneworks-gen-core
           -p sceneworks-gen-core-dist -p sceneworks-gen-core-telemetry
           -p sceneworks-gen-core-checkpoint -p sceneworks-gen-core-supra2-policy -p sceneworks-gen-core-family -p sceneworks-gen-core-flux3 -p sceneworks-gen-core-h3 -p sceneworks-gen-core-image -p sceneworks-gen-core-iris
-          -p sceneworks-gen-core-ltx -p sceneworks-gen-core-memory-wan -p sceneworks-gen-core-moss-image -p sceneworks-gen-core-moss-image-policy -p sceneworks-gen-core-pag-policy -p sceneworks-gen-core-tokenizer -p sceneworks-gen-core-train
+          -p sceneworks-gen-core-ltx -p sceneworks-gen-core-memory-wan -p sceneworks-gen-core-moss-image -p sceneworks-gen-core-moss-image-policy -p sceneworks-gen-core-nag-policy -p sceneworks-gen-core-pag-policy -p sceneworks-gen-core-tokenizer -p sceneworks-gen-core-train
           --features runtime-macos/cv --all-targets -- -D warnings
       # sc-27303: the measurement-campaign harness is behind mlx-llm's opt-in `campaign` feature, so
       # the step above lints the shipped (campaign-free) graph. Lint and document the harness build
@@ -926,7 +967,7 @@ jobs:
           TEST_SUITE_DEADLINE_SECONDS: 3600
           TEST_SCOPE: ${{ needs.changes.outputs.test_scope }}
         run: |
-          args=$(python3 scripts/ci/test_scope.py select --scope "$TEST_SCOPE" -p mlx-llm -p mlx-llm-server -p mlx-gen -p 'mlx-gen-*' -p runtime-macos -p mlx-layers -p runtime-ios -p sceneworks-gen-cv -p sceneworks-gen-core -p sceneworks-gen-core-dist -p sceneworks-gen-core-telemetry -p sceneworks-gen-core-checkpoint -p sceneworks-gen-core-supra2-policy -p sceneworks-gen-core-family -p sceneworks-gen-core-flux3 -p sceneworks-gen-core-h3 -p sceneworks-gen-core-image -p sceneworks-gen-core-iris -p sceneworks-gen-core-ltx -p sceneworks-gen-core-memory-wan -p sceneworks-gen-core-moss-image -p sceneworks-gen-core-moss-image-policy -p sceneworks-gen-core-pag-policy -p sceneworks-gen-core-tokenizer -p sceneworks-gen-core-train)
+          args=$(python3 scripts/ci/test_scope.py select --scope "$TEST_SCOPE" -p mlx-llm -p mlx-llm-server -p mlx-gen -p 'mlx-gen-*' -p runtime-macos -p mlx-layers -p runtime-ios -p sceneworks-gen-cv -p sceneworks-gen-core -p sceneworks-gen-core-dist -p sceneworks-gen-core-telemetry -p sceneworks-gen-core-checkpoint -p sceneworks-gen-core-supra2-policy -p sceneworks-gen-core-family -p sceneworks-gen-core-flux3 -p sceneworks-gen-core-h3 -p sceneworks-gen-core-image -p sceneworks-gen-core-iris -p sceneworks-gen-core-ltx -p sceneworks-gen-core-memory-wan -p sceneworks-gen-core-moss-image -p sceneworks-gen-core-moss-image-policy -p sceneworks-gen-core-nag-policy -p sceneworks-gen-core-pag-policy -p sceneworks-gen-core-tokenizer -p sceneworks-gen-core-train)
           read -r -a packages <<< "$args"
           if [[ ${#packages[@]} -eq 0 ]]; then
             echo "No package in this step's set is affected by the change; nothing to test."
@@ -1053,7 +1094,7 @@ jobs:
           && steps.mlx_rust.outcome == 'success' && steps.mlx_prebuilt.outcome == 'success'
           && steps.mlx_setup.outcome == 'success'
           && env.CI_COLLECTION_RESOURCE_FAILURE != 'true' && env.CI_COLLECTION_NATIVE_FATAL != 'true' }}
-        run: python3 scripts/ci/run_ci_collection.py -- cargo run --locked -p runtime-macos --bin sga-capabilities-export-macos -- --self-check
+        run: python3 scripts/ci/run_ci_collection.py -- cargo run --locked -p runtime-macos --bin sga-capabilities-export-macos -- --self-check --out-dir ci-artifacts/sga-capabilities
       - name: Verify hosted iOS media descriptor-only capability export
         if: >-
           ${{ !cancelled() && steps.mlx_checkout.outcome == 'success'
@@ -1061,7 +1102,7 @@ jobs:
           && steps.mlx_rust.outcome == 'success' && steps.mlx_prebuilt.outcome == 'success'
           && steps.mlx_setup.outcome == 'success'
           && env.CI_COLLECTION_RESOURCE_FAILURE != 'true' && env.CI_COLLECTION_NATIVE_FATAL != 'true' }}
-        run: python3 scripts/ci/run_ci_collection.py -- cargo run --locked -p runtime-ios --bin sga-capabilities-export-ios -- --self-check
+        run: python3 scripts/ci/run_ci_collection.py -- cargo run --locked -p runtime-ios --bin sga-capabilities-export-ios -- --self-check --out-dir ci-artifacts/sga-capabilities
       - name: Verify hosted iOS LLM-only descriptor-only capability export
         if: >-
           ${{ !cancelled() && steps.mlx_checkout.outcome == 'success'
@@ -1069,7 +1110,19 @@ jobs:
           && steps.mlx_rust.outcome == 'success' && steps.mlx_prebuilt.outcome == 'success'
           && steps.mlx_setup.outcome == 'success'
           && env.CI_COLLECTION_RESOURCE_FAILURE != 'true' && env.CI_COLLECTION_NATIVE_FATAL != 'true' }}
-        run: python3 scripts/ci/run_ci_collection.py -- cargo run --locked --no-default-features -p runtime-ios --bin sga-capabilities-export-ios -- --self-check
+        run: python3 scripts/ci/run_ci_collection.py -- cargo run --locked --no-default-features -p runtime-ios --bin sga-capabilities-export-ios -- --self-check --out-dir ci-artifacts/sga-capabilities
+      - name: Record Apple capability export provenance
+        id: capability_provenance
+        env:
+          CAPABILITY_FEATURE_SETS: macos-mlx ios-media ios-llm-only
+        run: *record_capability_provenance
+      - name: Upload verified Apple capability exports
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sga-capabilities-mlx-${{ steps.capability_provenance.outputs.commit }}
+          path: ci-artifacts/sga-capabilities/
+          if-no-files-found: error
+          overwrite: true
       # sc-19556: this is the step that ran the runner out of disk on all three 2026-08-19 attempts,
       # so the probe runs even when it fails — that is the reading we did not have. Diagnostics
       # only; never fails the job.

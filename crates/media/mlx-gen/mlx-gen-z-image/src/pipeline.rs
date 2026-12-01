@@ -484,10 +484,61 @@ pub fn denoise_cfg_planned(
     pag: Option<&mlx_gen::gen_core::PagResolved>,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Array> {
+    denoise_cfg_planned_guided(
+        transformer,
+        sigmas,
+        spans,
+        phase_scope,
+        sampler_name,
+        seed,
+        latents,
+        cap_feats,
+        neg_cap_feats,
+        guidance,
+        budget,
+        block_window,
+        cancel,
+        preview,
+        pag,
+        None,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn denoise_cfg_planned_guided(
+    transformer: &ZImageTransformer,
+    sigmas: &[f32],
+    spans: &[std::ops::Range<usize>],
+    phase_scope: Option<&mlx_gen::gen_core::RenderRun<'_, '_>>,
+    sampler_name: Option<&str>,
+    seed: u64,
+    latents: Array,
+    cap_feats: &Array,
+    neg_cap_feats: Option<&Array>,
+    guidance: f32,
+    budget: AttentionBudget,
+    block_window: Option<usize>,
+    cancel: &CancelFlag,
+    preview: &PreviewSink,
+    pag: Option<&mlx_gen::gen_core::PagResolved>,
+    nag: Option<&mlx_gen::gen_core::NagConfig>,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<Array> {
     mlx_gen::image_execution::scalar("guidance", guidance);
     let sh = latents.shape();
     let mut cached_dims = (sh[0], sh[1], sh[2], sh[3]);
     let mut prep = transformer.prepare(cached_dims, cap_feats)?;
+    let prepare_nag = |dims, prep: &crate::transformer::Prepared| {
+        nag.map(|n| -> Result<_> {
+            let cap = neg_cap_feats.ok_or_else(|| {
+                Error::Msg("Z-Image NAG requires encoded negative conditioning".into())
+            })?;
+            Ok((transformer.prepare_nag(dims, prep, cap)?, n))
+        })
+        .transpose()
+    };
+    let mut nag_prep = prepare_nag(cached_dims, &prep)?;
     let cfg_on = guidance != 1.0;
     let mut neg_prep = match (cfg_on, neg_cap_feats) {
         (true, Some(neg)) => Some(transformer.prepare(cached_dims, neg)?),
@@ -511,6 +562,7 @@ pub fn denoise_cfg_planned(
                 (true, Some(neg)) => Some(transformer.prepare(dims, neg)?),
                 _ => None,
             };
+            nag_prep = prepare_nag(dims, &prep)?;
             cached_dims = dims;
         }
         let candidate_step = mlx_gen::gen_core::sampling::step_index_for_eval(
@@ -526,6 +578,17 @@ pub fn denoise_cfg_planned(
             eval_idx += 1;
             candidate_step
         };
+        if let Some((n, config)) = &nag_prep {
+            return transformer.forward_guided(
+                &prep,
+                x,
+                timestep,
+                plan,
+                window,
+                None,
+                Some((n, config)),
+            );
+        }
         let v_cond = transformer.forward_with_rungs(&prep, x, timestep, plan, window)?;
         let eps_base = match &neg_prep {
             Some(np) => {

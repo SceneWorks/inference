@@ -12,9 +12,9 @@
 //!   --prompt "a photo of a rusty robot holding a lit candle" --steps 4 --seed 42 --out out.png
 //! ```
 //!
-//! The snapshot must be the diffusers multi-component tree (`tokenizer/`, `text_encoder/`,
-//! `transformer/`, `vae/`). Z-Image-Turbo is guidance-distilled, so there is no `--guidance`/
-//! `--negative` (the descriptor rejects them); the default is the distilled **4 steps**.
+//! The snapshot is the diffusers component tree. The default is four distilled steps.
+//! Pass --nag-negative TEXT to exercise the shared image-attention path and save its execution
+//! report beside the image. Optional --nag-phi, --nag-tau and --nag-alpha use native validation.
 
 use std::path::PathBuf;
 
@@ -90,6 +90,40 @@ fn main() -> Result<()> {
     };
     let mut probe = vram_gpu.map(candle_gen::testkit::VramProbe::start);
 
+    let number = |key: &str, default: f64| -> Result<f64> {
+        Ok(arg(&args, key)
+            .map(|s| s.parse::<f64>())
+            .transpose()?
+            .unwrap_or(default))
+    };
+    let nag = arg(&args, "--nag-negative")
+        .map(|text| -> Result<_> {
+            Ok(candle_gen::gen_core::NagConfig::from_authored(
+                text,
+                number("--nag-phi", 4.0)?,
+                number("--nag-tau", 2.5)?,
+                number("--nag-alpha", 0.25)?,
+            )?)
+        })
+        .transpose()?;
+    let req = GenerationRequest {
+        features: candle_gen::gen_core::FeatureParams {
+            nag,
+            ..Default::default()
+        },
+        prompt,
+        width,
+        height,
+        count,
+        seed: Some(seed),
+        steps: Some(steps),
+        ..Default::default()
+    };
+
+    candle_gen_z_image::descriptor()
+        .capabilities
+        .validate_request("z_image_turbo", &req)?;
+
     let spec = LoadSpec::new(WeightsSource::Dir(PathBuf::from(&snapshot)));
     let load_phase = probe.as_ref().map(|p| p.phase());
     let gen = candle_gen_z_image::provider_registry()?.load("z_image_turbo", &spec)?;
@@ -101,16 +135,6 @@ fn main() -> Result<()> {
         gen.descriptor().id,
         gen.descriptor().backend
     );
-
-    let req = GenerationRequest {
-        prompt,
-        width,
-        height,
-        count,
-        seed: Some(seed),
-        steps: Some(steps),
-        ..Default::default()
-    };
 
     let mut call_secs: Vec<f32> = Vec::with_capacity(repeat as usize);
     let mut images = Vec::new();
@@ -134,7 +158,24 @@ fn main() -> Result<()> {
         };
         let t_call = std::time::Instant::now();
         let gen_phase = probe.as_ref().map(|p| p.phase());
-        let output = gen.generate(&req, &mut on_progress)?;
+        let output = if let Some(config) = &req.features.nag {
+            let completed = gen.generate_with_execution_report(&req, &mut on_progress)?;
+            let expected = config.is_active().then(|| config.execution_report(steps));
+            if completed.generation.nag != expected {
+                return Err("unexpected NAG step receipt".into());
+            }
+            let execution = serde_json::to_string(&completed.execution)?;
+            if execution.contains("z-image/nag/shared_image_target_rows") != config.is_active() {
+                return Err("NAG attention execution disagrees with request".into());
+            }
+            std::fs::write(out.with_extension("execution.json"), execution)?;
+            completed
+                .generation
+                .output
+                .ok_or("missing generation output")?
+        } else {
+            gen.generate(&req, &mut on_progress)?
+        };
         if let (Some(p), Some(ph)) = (probe.as_mut(), gen_phase) {
             p.end_gen(ph);
         }

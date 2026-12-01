@@ -1195,6 +1195,7 @@ dependencies = [
  "rand",
  "rand_distr",
  "safetensors 0.7.0",
+ "sceneworks-gen-core-family",
  "sceneworks-gen-core-testkit",
  "sceneworks-gen-core-tokenizer",
  "sceneworks-gen-core-train",
@@ -3170,6 +3171,7 @@ dependencies = [
  "pmetal-mlx-rs",
  "pmetal-mlx-sys",
  "safetensors 0.4.5",
+ "sceneworks-gen-core-family",
  "sceneworks-gen-core-testkit",
  "sceneworks-gen-core-train",
  "serde_json",
@@ -3997,6 +3999,7 @@ dependencies = [
  "regex",
  "safetensors 0.4.5",
  "sceneworks-gen-core-moss-image-policy",
+ "sceneworks-gen-core-nag-policy",
  "sceneworks-gen-core-pag-policy",
  "sceneworks-load-progress",
  "serde",
@@ -4138,6 +4141,14 @@ name = "sceneworks-gen-core-moss-image-policy"
 version = "0.1.0"
 dependencies = [
  "sceneworks-gen-core-pag-policy",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "sceneworks-gen-core-nag-policy"
+version = "0.1.0"
+dependencies = [
  "serde",
  "serde_json",
 ]

@@ -332,6 +332,7 @@ pub struct T2iPlan {
     pub(crate) sigmas: Option<Vec<f32>>,
     pub(crate) guidance: f32,
     pub(crate) pag: Option<mlx_gen::gen_core::PagResolved>,
+    pub(crate) nag: Option<mlx_gen::gen_core::NagConfig>,
     prep_pos: JointPrep,
     prep_neg: Option<JointPrep>,
 }
@@ -383,6 +384,7 @@ pub struct Img2ImgPlan {
 pub struct EditPlan {
     pub(crate) sigmas: Option<Vec<f32>>,
     pub(crate) pag: Option<mlx_gen::gen_core::PagResolved>,
+    pub(crate) nag: Option<mlx_gen::gen_core::NagConfig>,
     prep_pos: EditPrep,
     prep_neg: Option<EditPrep>,
 }
@@ -455,11 +457,20 @@ impl KreaHeavy {
         timestep: &Array,
         positive: &JointPrep,
         negative: Option<&JointPrep>,
+        nag: Option<&mlx_gen::gen_core::NagConfig>,
         guidance: f32,
         pag_step: Option<PagStep<'_>>,
         window: Option<crate::block_stream::BlockWindow<'_>>,
         attention: mlx_gen::attention::AttentionPlan<'_>,
     ) -> Result<Array> {
+        if let Some(config) = nag {
+            let negative = negative.ok_or_else(|| {
+                Error::Msg("Krea NAG requires prepared negative conditioning".into())
+            })?;
+            return dit.forward_nag(
+                latent, timestep, positive, negative, config, window, attention,
+            );
+        }
         match (negative, pag_step) {
             (Some(negative), Some(pag)) => {
                 let (cond, uncond, perturbed) = dit.forward_prepared_cfg_pag_windowed_budgeted(
@@ -523,6 +534,7 @@ impl KreaHeavy {
             timestep,
             &plan.prep_pos,
             plan.prep_neg.as_ref(),
+            plan.nag.as_ref(),
             guidance,
             pag_step,
             window,
@@ -562,7 +574,7 @@ impl KreaHeavy {
         window: Option<crate::block_stream::BlockWindow<'_>>,
         attention: mlx_gen::attention::AttentionPlan<'_>,
     ) -> Result<Array> {
-        let negative = if arguments.uses_classifier_free_guidance() {
+        let negative = if plan.nag.is_some() || arguments.uses_classifier_free_guidance() {
             Some(plan.prep_neg.as_ref().ok_or_else(|| {
                 mlx_gen::Error::Msg(
                     "krea_2 multi-phase: a CFG phase requires the \
@@ -579,6 +591,7 @@ impl KreaHeavy {
             timestep,
             &plan.prep_pos,
             negative,
+            plan.nag.as_ref(),
             arguments.guidance(),
             pag_step,
             window,
@@ -624,6 +637,7 @@ impl KreaHeavy {
             timestep,
             &plan.denoise.prep_pos,
             plan.denoise.prep_neg.as_ref(),
+            plan.denoise.nag.as_ref(),
             guidance,
             pag_step,
             window,
@@ -663,6 +677,20 @@ impl KreaHeavy {
         window: Option<crate::block_stream::BlockWindow<'_>>,
         attention: mlx_gen::attention::AttentionPlan<'_>,
     ) -> Result<Array> {
+        if let Some(config) = &plan.nag {
+            let neg = plan.prep_neg.as_ref().ok_or_else(|| {
+                Error::Msg("Krea edit NAG requires grounded negative conditioning".into())
+            })?;
+            return dit.forward_edit_nag(
+                latent,
+                timestep,
+                &plan.prep_pos,
+                neg,
+                config,
+                window,
+                attention,
+            );
+        }
         match (&plan.prep_neg, pag_step) {
             (Some(negative), Some(pag)) => {
                 let (cond, uncond, perturbed) = dit
@@ -793,6 +821,7 @@ impl KreaHeavy {
             sigmas: None,
             guidance: 0.0,
             pag: None,
+            nag: None,
             prep_pos,
             prep_neg,
         })
@@ -876,6 +905,7 @@ impl KreaHeavy {
                     &t,
                     &plan.prep_pos,
                     plan.prep_neg.as_ref(),
+                    plan.nag.as_ref(),
                     plan.guidance,
                     pag_step,
                     block_window,
@@ -898,6 +928,7 @@ impl KreaHeavy {
         opts: &TurboOptions,
         decoder: Option<&dyn LatentDecoder>,
         pag: Option<&mlx_gen::gen_core::PagResolved>,
+        nag: Option<&mlx_gen::gen_core::NagConfig>,
         req: &mlx_gen::GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Vec<Image>> {
@@ -914,6 +945,7 @@ impl KreaHeavy {
         };
         prep.guidance = run.plan().guidance();
         prep.pag = pag.cloned();
+        prep.nag = nag.cloned();
         let denoise = run.plan().executed_steps() > 0;
         if denoise {
             mlx_gen::exec_policy::materialize_all(
@@ -1541,7 +1573,7 @@ impl KreaHeavy {
         let phases = prepare_phases(
             arguments.into_iter().map(|arguments| (arguments, geometry)),
             |arguments, geometry| {
-                Self::prepare_phase_conditioning(&dit, arguments, geometry, ctx_pos, ctx_neg)
+                Self::prepare_phase_conditioning(&dit, arguments, geometry, ctx_pos, ctx_neg, None)
             },
         )?;
         Ok(MultiPhaseRun { dit, phases })
@@ -1553,11 +1585,12 @@ impl KreaHeavy {
         geometry: MemoryGeometry,
         ctx_pos: &Array,
         ctx_neg: Option<&Array>,
+        nag: Option<&mlx_gen::gen_core::NagConfig>,
     ) -> Result<T2iPlan> {
         let geom = Self::geom_latent(geometry.width, geometry.height)?;
         let adapters: Arc<[_]> = Arc::from(arguments.adapters());
         let prep_pos = dit.prepare_with_phase(ctx_pos, None, &geom, Some(adapters.clone()))?;
-        let prep_neg = if arguments.uses_classifier_free_guidance() {
+        let prep_neg = if nag.is_some() || arguments.uses_classifier_free_guidance() {
             let neg = ctx_neg.ok_or_else(|| {
                 Error::Msg(
                     "krea_2 multi-phase: a CFG phase needs a negative context, \
@@ -1573,6 +1606,7 @@ impl KreaHeavy {
             sigmas: None,
             guidance: 0.0,
             pag: None,
+            nag: nag.cloned(),
             prep_pos,
             prep_neg,
         })
@@ -1589,6 +1623,7 @@ impl KreaHeavy {
         opts: &TurboOptions,
         decoder: Option<&dyn LatentDecoder>,
         pag: Option<&mlx_gen::gen_core::PagResolved>,
+        nag: Option<&mlx_gen::gen_core::NagConfig>,
         req: &mlx_gen::GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Vec<Image>> {
@@ -1631,7 +1666,7 @@ impl KreaHeavy {
                             geometry,
                             |arguments, geometry| {
                                 Self::prepare_phase_conditioning(
-                                    &dit, arguments, geometry, ctx_pos, ctx_neg,
+                                    &dit, arguments, geometry, ctx_pos, ctx_neg, nag,
                                 )
                             },
                         )?;
@@ -1940,12 +1975,13 @@ impl KreaHeavy {
         let geom = Self::geom_latent(width, height)?;
         let prep_pos = self.dit.prepare_edit(ctx_pos, None, &geom, &ref_latents)?;
         let prep_neg = match ctx_neg {
-            Some(nc) => Some(self.dit.prepare_edit(nc, None, &geom, &ref_latents)?),
+            Some(nc) => Some(self.dit.prepare_edit_negative(nc, &prep_pos)?),
             None => None,
         };
         Ok(EditPlan {
             sigmas: None,
             pag: None,
+            nag: None,
             prep_pos,
             prep_neg,
         })
@@ -3151,6 +3187,7 @@ mod tests {
                 sigmas: None,
                 guidance: 0.0,
                 pag: None,
+                nag: None,
                 prep_pos: dit.prepare(&positive_context, None, &latent)?,
                 prep_neg: with_negative
                     .then(|| dit.prepare(&negative_context, None, &latent))
@@ -3176,6 +3213,7 @@ mod tests {
         let cfg_edit = EditPlan {
             sigmas: None,
             pag: None,
+            nag: None,
             prep_pos: dit
                 .prepare_edit(
                     &positive_context,
@@ -3197,6 +3235,7 @@ mod tests {
         let plain_edit = EditPlan {
             sigmas: None,
             pag: None,
+            nag: None,
             prep_pos: dit
                 .prepare_edit(&positive_context, None, &latent, &[reference])
                 .unwrap(),

@@ -33,6 +33,7 @@ serde = { workspace = true }
 # parser the Candle tier builder writes for and every header validator reads with.
 regex = { workspace = true }
 sceneworks-gen-core-moss-image-policy = { workspace = true }
+sceneworks-gen-core-nag-policy = { workspace = true }
 sceneworks-gen-core-pag-policy = { workspace = true }
 # Canonical production-latent tiled-decode quality receipts (SC-18325). This hashes semantic
 # fixture/output bytes only and does not introduce tensor, timing, or memory-measurement code.

@@ -638,6 +638,7 @@ pub struct GeneratorCapabilitySnapshot {
     pub schedulers: Vec<String>,
     pub supported_guidance_methods: Vec<String>,
     pub pag: Option<gen_core::PagCapability>,
+    pub nag: Option<gen_core::NagCapability>,
     pub features: std::collections::BTreeMap<String, gen_core::FeatureApplicability>,
     /// Primary model defaults when registered via [`gen_core::RouteRecord`].
     pub defaults: Option<gen_core::RouteDefaults>,
@@ -757,6 +758,7 @@ impl GeneratorCapabilitySnapshot {
                 .map(|value| (*value).to_string())
                 .collect(),
             pag: descriptor.capabilities.pag.clone(),
+            nag: descriptor.capabilities.nag,
             features,
             defaults,
             limits,
@@ -785,6 +787,9 @@ impl GeneratorCapabilitySnapshot {
             "supported_guidance_methods": self.supported_guidance_methods,
             "features": serde_json::Value::Object(features_json),
         });
+        if let Some(nag) = &self.nag {
+            object["nag"] = serde_json::to_value(nag).expect("NagCapability serializes");
+        }
         if let Some(pag) = &self.pag {
             object["pag"] = serde_json::to_value(pag).expect("PagCapability serializes");
         }
