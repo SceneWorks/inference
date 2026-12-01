@@ -508,6 +508,12 @@ impl Generator for PulidFlux {
         let mut report =
             gen_core::GenerationReport::from_output(self.generate_impl(req, &run, on_progress)?);
         report.pag = pag.map(|p| p.execution_report(total_steps));
+        let slot_config = if self.loaded_spec.adapters.is_empty() {
+            "base_dit".to_owned()
+        } else {
+            format!("base_dit+adapters:{}", self.loaded_spec.adapters.len())
+        };
+        report.low_res_start = plan.low_res_start_execution_report("f32", 4, &slot_config)?;
         Ok(report)
     }
 

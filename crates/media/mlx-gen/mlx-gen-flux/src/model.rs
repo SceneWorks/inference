@@ -1679,6 +1679,14 @@ pub(crate) fn route_schnell_ip_adapter() -> gen_core::RouteRecord {
     route.structure.conditioning.modules = vec!["xlabs_ip_adapter"];
     route.structure.conditioning.module_specs =
         vec![crate::ip_adapter::flux_ip_adapter_module_spec()];
+    route
+        .structure
+        .conditioning
+        .low_res_start_forbids_reference_conditioning = false;
+    route.structure.denoiser = gen_core::ModelBinding::family_model(
+        gen_core::FamilyModelSpec::new("flux1_mmdit")
+            .with_pag(FluxVariant::Schnell.pag_capability()),
+    );
     route.structure.weight_plan.requires_ip_adapter_overlay = true;
     route.defaults.strength = Some(DEFAULT_IP_SCALE);
     route.bindings = gen_core::RouteBindings::feature_route(
@@ -1697,6 +1705,13 @@ pub(crate) fn route_dev_ip_adapter() -> gen_core::RouteRecord {
     route.structure.conditioning.modules = vec!["xlabs_ip_adapter"];
     route.structure.conditioning.module_specs =
         vec![crate::ip_adapter::flux_ip_adapter_module_spec()];
+    route
+        .structure
+        .conditioning
+        .low_res_start_forbids_reference_conditioning = false;
+    route.structure.denoiser = gen_core::ModelBinding::family_model(
+        gen_core::FamilyModelSpec::new("flux1_mmdit").with_pag(FluxVariant::Dev.pag_capability()),
+    );
     route.structure.weight_plan.requires_ip_adapter_overlay = true;
     route.defaults.strength = Some(DEFAULT_IP_SCALE);
     route.bindings = gen_core::RouteBindings::feature_route(
@@ -3617,14 +3632,14 @@ mod tests {
                 .is_err());
             assert!(validate_request(&base_desc, &req).is_err());
             assert!(compile_base(variant, &spec, &req).is_err());
-            // SW-7010: Qualified GeometryFree IP-Adapter routes now accept `Conditioning::Reference`
-            // with `low_res_start` consistently across capabilities, request validation, and plan compile.
+            // IP-Adapter routes stay fail-closed (DEC-13) until descriptor + memory-strategy
+            // admission for low_res_start is proven end-to-end across Flux1.
             assert!(ip_desc
                 .capabilities
                 .validate_request(ip_desc.id, &req)
-                .is_ok());
-            assert!(validate_request(&ip_desc, &req).is_ok());
-            assert!(compile_ip_adapter(variant, &spec, &req).is_ok());
+                .is_err());
+            assert!(validate_request(&ip_desc, &req).is_err());
+            assert!(compile_ip_adapter(variant, &spec, &req).is_err());
         }
     }
 }

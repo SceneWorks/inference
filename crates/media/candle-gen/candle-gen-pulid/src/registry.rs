@@ -57,7 +57,6 @@ pub(crate) fn route_pulid_flux() -> RouteRecord {
             },
             denoiser: gen_core::ModelBinding::family_model(
                 gen_core::FamilyModelSpec::new("flux1_mmdit_pulid")
-                    .with_low_res_start()
                     .with_pag(Variant::Dev.pag_capability()),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {

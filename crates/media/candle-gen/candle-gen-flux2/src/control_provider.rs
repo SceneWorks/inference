@@ -149,7 +149,6 @@ pub(crate) fn route_control() -> candle_gen::gen_core::RouteRecord {
     route.structure.weight_plan.plan = Some(crate::weight_plan::flux2_control_weight_plan());
     route.structure.denoiser = candle_gen::gen_core::ModelBinding::family_model(
         candle_gen::gen_core::FamilyModelSpec::new("flux2_mmdit")
-            .with_low_res_start()
             .with_pag(Flux2Variant::Dev.pag_capability()),
     );
     route.bindings =

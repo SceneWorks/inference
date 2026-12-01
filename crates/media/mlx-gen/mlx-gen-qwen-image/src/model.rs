@@ -1463,7 +1463,7 @@ mod tests {
 
     #[test]
     fn tier0_render_plan_and_low_res_start_conformance() {
-        use mlx_gen::gen_core::LowResStartSpec;
+        use mlx_gen::gen_core::{FeatureInapplicabilityCode, LowResStartSpec};
 
         let mut builder = mlx_gen::gen_core::ProviderRegistryBuilder::new();
         builder = crate::register_providers(builder);
@@ -1528,8 +1528,14 @@ mod tests {
             .route_feature_applicability(crate::model_edit::MODEL_ID)
             .expect("qwen_image_edit applicability");
         assert!(
-            edit_app["low_res_start"].applicable,
-            "qwen_image_edit has OwnGeometry proof-qualified ref concat (SW-7010): {:?}",
+            !edit_app["low_res_start"].applicable,
+            "mlx qwen_image_edit must fail closed until runtime low_res_start is proven"
+        );
+        assert!(
+            edit_app["low_res_start"].reasons.iter().any(|r| {
+                r.code == FeatureInapplicabilityCode::ConditioningBoundaryProofMissing
+            }),
+            "mlx qwen_image_edit must report ConditioningBoundaryProofMissing: {:?}",
             edit_app["low_res_start"].reasons
         );
 
@@ -1537,8 +1543,14 @@ mod tests {
             .route_feature_applicability(crate::model_control::MODEL_ID)
             .expect("qwen_image_control applicability");
         assert!(
-            control_app["low_res_start"].applicable,
-            "qwen_image_control has boundary-rebuildable proof-qualified ControlNet (SW-7010): {:?}",
+            !control_app["low_res_start"].applicable,
+            "mlx qwen_image_control must fail closed until runtime low_res_start is proven"
+        );
+        assert!(
+            control_app["low_res_start"].reasons.iter().any(|r| {
+                r.code == FeatureInapplicabilityCode::ConditioningBoundaryProofMissing
+            }),
+            "mlx qwen_image_control must report ConditioningBoundaryProofMissing: {:?}",
             control_app["low_res_start"].reasons
         );
     }

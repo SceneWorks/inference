@@ -214,7 +214,8 @@ mod explicit_registry_tests {
     #[test]
     fn sw6945_flux2_render_plan_and_low_res_start_conformance() {
         use mlx_gen::gen_core::{
-            Conditioning, GenerationRequest, Image, LoadSpec, LowResStartSpec, WeightsSource,
+            Conditioning, FeatureInapplicabilityCode, GenerationRequest, Image, LoadSpec,
+            LowResStartSpec, WeightsSource,
         };
 
         let registry = super::provider_registry().unwrap();
@@ -223,11 +224,7 @@ mod explicit_registry_tests {
             let app = &all_features[t2i_id]["low_res_start"];
             assert!(app.applicable, "mlx {t2i_id} must support low_res_start");
         }
-        for edit_id in [
-            super::FLUX2_KLEIN_9B_EDIT_ID,
-            super::FLUX2_KLEIN_9B_KV_EDIT_ID,
-            super::FLUX2_DEV_EDIT_ID,
-        ] {
+        for edit_id in [super::FLUX2_KLEIN_9B_EDIT_ID, super::FLUX2_DEV_EDIT_ID] {
             let app = &all_features[edit_id]["low_res_start"];
             assert!(
                 app.applicable,
@@ -235,12 +232,23 @@ mod explicit_registry_tests {
                 app.reasons
             );
         }
-        let ctrl_app = &all_features[super::FLUX2_DEV_CONTROL_ID]["low_res_start"];
-        assert!(
-            ctrl_app.applicable,
-            "mlx flux2_dev_control has boundary-rebuildable proof-qualified ControlNet (SW-7010): {:?}",
-            ctrl_app.reasons
-        );
+        for fail_closed_id in [
+            super::FLUX2_KLEIN_9B_KV_EDIT_ID,
+            super::FLUX2_DEV_CONTROL_ID,
+        ] {
+            let app = &all_features[fail_closed_id]["low_res_start"];
+            assert!(
+                !app.applicable,
+                "mlx {fail_closed_id} must fail closed until runtime low_res_start is proven"
+            );
+            assert!(
+                app.reasons.iter().any(|r| {
+                    r.code == FeatureInapplicabilityCode::ConditioningBoundaryProofMissing
+                }),
+                "mlx {fail_closed_id} must report ConditioningBoundaryProofMissing: {:?}",
+                app.reasons
+            );
+        }
 
         let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
         let req = GenerationRequest {
@@ -288,7 +296,8 @@ mod explicit_registry_tests {
         assert_eq!(img2img_plan.executed_steps(), 4);
         assert_eq!(img2img_plan.denoise_spans(), vec![0..3, 3..4]);
 
-        // SW-7010: Qualified OwnGeometry edit routes now compile low_res_start plans cleanly.
+        // SW-7010: Qualified non-KV OwnGeometry edit routes compile low_res_start plans cleanly,
+        // while KV-cached edit (`flux2_klein_9b_kv_edit`) fails closed.
         let edit_req = GenerationRequest {
             conditioning: vec![Conditioning::Reference {
                 image: src_img,
@@ -296,13 +305,28 @@ mod explicit_registry_tests {
             }],
             ..req
         };
-        let edit_plan = registry
-            .compile_render_plan(super::FLUX2_KLEIN_9B_EDIT_ID, &spec, &edit_req)
-            .unwrap()
-            .expect("flux2_klein_9b_edit low_res_start plan");
-        assert_eq!(edit_plan.denoise_spans(), vec![0..2, 2..4]);
-        assert_eq!(edit_plan.phase_output_size(0), (256, 256));
-        assert_eq!(edit_plan.phase_output_size(1), (512, 512));
+        for edit_id in [super::FLUX2_KLEIN_9B_EDIT_ID, super::FLUX2_DEV_EDIT_ID] {
+            let edit_plan = registry
+                .compile_render_plan(edit_id, &spec, &edit_req)
+                .unwrap()
+                .expect("non-KV flux2 edit low_res_start plan");
+            assert_eq!(edit_plan.denoise_spans(), vec![0..2, 2..4]);
+            assert_eq!(edit_plan.phase_output_size(0), (256, 256));
+            assert_eq!(edit_plan.phase_output_size(1), (512, 512));
+            let exec_report = edit_plan
+                .low_res_start_execution_report("f32", 4, "base_dit")
+                .unwrap()
+                .expect("non-KV flux2 edit low_res_start execution report");
+            assert_eq!(exec_report.k, 2);
+            assert_eq!(exec_report.low_width, 256);
+            assert_eq!(exec_report.full_width, 512);
+        }
+        assert!(
+            registry
+                .compile_render_plan(super::FLUX2_KLEIN_9B_KV_EDIT_ID, &spec, &edit_req)
+                .is_err(),
+            "flux2_klein_9b_kv_edit must refuse low_res_start fail-closed"
+        );
     }
 
     #[test]

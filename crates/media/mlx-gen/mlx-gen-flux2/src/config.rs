@@ -428,9 +428,12 @@ impl Flux2Variant {
         } else {
             ("qwen3_8b", "flux2_klein_mmdit")
         };
-        let model_spec = FamilyModelSpec::new(dit_name)
-            .with_pag(self.pag_capability())
-            .with_low_res_start();
+        let mut model_spec = FamilyModelSpec::new(dit_name).with_pag(self.pag_capability());
+        // KV-cached edit caches step-0 reference K/V without re-extracting at a phase-0->phase-1
+        // geometry transition, so keep `flux2_klein_9b_kv_edit` fail-closed for `low_res_start`.
+        if !self.is_kv() {
+            model_spec = model_spec.with_low_res_start();
+        }
 
         RouteRecord {
             route_id: self.id(),
@@ -462,7 +465,11 @@ impl Flux2Variant {
                         vec![]
                     },
                     module_specs: if self.is_edit() {
-                        vec![crate::transformer::flux2_ref_concat_module_spec()]
+                        let mut spec = crate::transformer::flux2_ref_concat_module_spec();
+                        if self.is_kv() {
+                            spec.proof_qualified = false;
+                        }
+                        vec![spec]
                     } else {
                         vec![]
                     },

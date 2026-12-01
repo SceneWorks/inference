@@ -63,9 +63,7 @@ pub(crate) fn route_qwen_image_edit() -> gen_core::RouteRecord {
     route.structure.conditioning.module_specs =
         vec![crate::transformer::transformer::qwen_image_edit_ref_concat_module_spec()];
     route.structure.denoiser = gen_core::ModelBinding::family_model(
-        gen_core::FamilyModelSpec::new("qwen_image_mmdit_edit")
-            .with_low_res_start()
-            .with_pag(pag_capability()),
+        gen_core::FamilyModelSpec::new("qwen_image_mmdit_edit").with_pag(pag_capability()),
     );
     route.bindings =
         gen_core::RouteBindings::generator(descriptor, |spec| load(spec).map_err(Into::into))
@@ -438,11 +436,9 @@ impl Generator for QwenImageEdit {
         plan.check_request(&self.descriptor, req)?;
         plan.check_load(&gen_core::RenderLoadBinding::from_spec(&self.loaded_spec))?;
         let run = gen_core::RenderRun::new(plan, &req.cancel, scope);
-        let mut report = mlx_gen::image_execution::without_capture(|| {
+        mlx_gen::image_execution::without_capture(|| {
             self.generate_with_report_observed_with_run(req, Some(&run), on_progress)
-        })?;
-        report.low_res_start = plan.low_res_start_execution_report("bf16", 2, "base_dit")?;
-        Ok(report)
+        })
     }
 
     fn generate_planned_with_execution_report(
@@ -472,11 +468,7 @@ impl Generator for QwenImageEdit {
                 );
                 let mut progress =
                     |event| mlx_gen::image_execution::without_capture(|| on_progress(event));
-                let mut report =
-                    self.generate_with_report_observed_with_run(req, Some(&run), &mut progress)?;
-                report.low_res_start =
-                    plan.low_res_start_execution_report("bf16", 2, "base_dit")?;
-                Ok(report)
+                self.generate_with_report_observed_with_run(req, Some(&run), &mut progress)
             },
         )
     }

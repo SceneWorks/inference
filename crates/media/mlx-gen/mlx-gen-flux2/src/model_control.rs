@@ -61,7 +61,6 @@ pub fn route_dev_control() -> gen_core::RouteRecord {
         vec![crate::transformer::flux2_controlnet_module_spec()];
     route.structure.denoiser = gen_core::ModelBinding::family_model(
         gen_core::FamilyModelSpec::new("flux2_dev_mmdit_control")
-            .with_low_res_start()
             .with_pag(crate::config::Flux2Variant::Dev.pag_capability()),
     );
     route.structure.upsamplers.components.clear();

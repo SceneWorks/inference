@@ -1154,16 +1154,19 @@ impl QwenTransformer {
     }
 
     /// Shared conditioning module specification for Qwen-Image ControlNet-Union (`COMP-5` / `SW-7008`).
+    /// Keeps `proof_qualified: false` (fail-closed `DEC-13`) until the Candle control denoise loop
+    /// executes two-phase `low_res_start`.
     pub fn controlnet_module_spec() -> ConditioningModuleSpec {
         ConditioningModuleSpec::controlnet(
             "qwen_image_controlnet_union",
             BoundaryRebuildSupport::Supported,
         )
-        .with_proof_qualified()
     }
 
     /// Shared conditioning module specification for Qwen-Image-Edit own-geometry reference-token
     /// concatenation (`COMP-5` / `SW-7008`).
+    /// Keeps `proof_qualified: false` (fail-closed `DEC-13`) until the Candle edit denoise loop
+    /// executes two-phase `low_res_start`.
     pub fn edit_ref_concat_module_spec() -> ConditioningModuleSpec {
         ConditioningModuleSpec::reference_concat(
             "qwen_image_edit_ref_concat",
@@ -1174,7 +1177,6 @@ impl QwenTransformer {
                 candle_gen::gen_core::ConditioningKind::MultiReference,
             ],
         )
-        .with_proof_qualified()
     }
 
     /// Qwen-Image-**Edit** dual-latent forward (sc-5487). `hidden_states` `[1, noise_seq + ref_seq, 64]`

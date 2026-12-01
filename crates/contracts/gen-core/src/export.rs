@@ -676,7 +676,12 @@ impl ExportedRouteV2 {
                 low_res_start_forbids_reference_conditioning: record
                     .structure
                     .conditioning
-                    .low_res_start_forbids_reference_conditioning,
+                    .pass0_requirement
+                    == Pass0ConditioningRequirement::NoiseStartSupported
+                    && record
+                        .structure
+                        .conditioning
+                        .low_res_start_forbids_reference_conditioning,
                 aligned: derive_conditioning_alignment_for_modules(
                     &capabilities.conditioning,
                     record.structure.conditioning.pass0_requirement,
@@ -936,6 +941,8 @@ impl ExportedRouteV2 {
                 pass0_requirement: pass0_requirement_name(capabilities.pass0_requirement)
                     .to_string(),
                 low_res_start_forbids_reference_conditioning: capabilities.supports_low_res_start
+                    && capabilities.pass0_requirement
+                        == Pass0ConditioningRequirement::NoiseStartSupported
                     && capabilities
                         .conditioning
                         .contains(&ConditioningKind::Reference)
@@ -3524,5 +3531,120 @@ mod tests {
             .reasons
             .iter()
             .any(|r| r.code == "conflicts_with_pass0_control_conditioning"));
+    }
+
+    #[test]
+    fn sw7010_low_res_start_forbids_reference_conditioning_consistent_across_export_paths() {
+        // 1. NoiseStartSupported + Reference + forbids=true: both export paths report true.
+        let mut base_forbids = sample_low_res_route();
+        base_forbids.structure.conditioning.kinds = vec![ConditioningKind::Reference];
+        base_forbids
+            .structure
+            .conditioning
+            .low_res_start_forbids_reference_conditioning = true;
+        let from_route = ExportedRouteV2::from_route_record(&base_forbids, None, false);
+        let from_desc =
+            ExportedRouteV2::from_descriptor(&base_forbids.compute_descriptor(), None, false);
+        assert!(
+            from_route
+                .conditioning
+                .low_res_start_forbids_reference_conditioning
+        );
+        assert_eq!(
+            from_route
+                .conditioning
+                .low_res_start_forbids_reference_conditioning,
+            from_desc
+                .conditioning
+                .low_res_start_forbids_reference_conditioning
+        );
+
+        // 2. NoiseStartSupported + Reference + forbids=false (single-ref img2img allowed): both false.
+        let mut base_allows = base_forbids.clone();
+        base_allows
+            .structure
+            .conditioning
+            .low_res_start_forbids_reference_conditioning = false;
+        let from_route = ExportedRouteV2::from_route_record(&base_allows, None, false);
+        let from_desc =
+            ExportedRouteV2::from_descriptor(&base_allows.compute_descriptor(), None, false);
+        assert!(
+            !from_route
+                .conditioning
+                .low_res_start_forbids_reference_conditioning
+        );
+        assert_eq!(
+            from_route
+                .conditioning
+                .low_res_start_forbids_reference_conditioning,
+            from_desc
+                .conditioning
+                .low_res_start_forbids_reference_conditioning
+        );
+
+        // 3. Qualified RequiresReference and RequiresEdit routes: NEVER export
+        //    `low_res_start_forbids_reference_conditioning: true` alongside `low_res_start.applicable: true`,
+        //    and `from_route_record` matches `from_descriptor` even if the raw flag was inherited.
+        let qualified_cases = [
+            (
+                "sample_pulid",
+                Pass0ConditioningRequirement::RequiresReference,
+                ConditioningModuleSpec::pulid("pulid_flux").with_proof_qualified(),
+            ),
+            (
+                "sample_flux2_edit",
+                Pass0ConditioningRequirement::RequiresEdit,
+                ConditioningModuleSpec::reference_concat(
+                    "flux2_ref_concat",
+                    crate::ReferenceConcatMode::OwnGeometry,
+                    BoundaryRebuildSupport::Supported,
+                    vec![
+                        ConditioningKind::Reference,
+                        ConditioningKind::MultiReference,
+                    ],
+                )
+                .with_proof_qualified(),
+            ),
+        ];
+        for (route_id, pass0_requirement, spec) in qualified_cases {
+            let mut route = base_forbids.clone();
+            route.route_id = route_id;
+            route.structure.conditioning.pass0_requirement = pass0_requirement;
+            route.structure.conditioning.module_specs = vec![spec];
+
+            let from_route = ExportedRouteV2::from_route_record(&route, None, false);
+            let from_desc =
+                ExportedRouteV2::from_descriptor(&route.compute_descriptor(), None, false);
+            let route_lrs = from_route
+                .features
+                .iter()
+                .find(|f| f.feature_id == "low_res_start")
+                .unwrap();
+            assert!(
+                route_lrs.applicable,
+                "{route_id} must export low_res_start applicable=true: {:?}",
+                route_lrs.reasons
+            );
+            assert!(
+                !from_route
+                    .conditioning
+                    .low_res_start_forbids_reference_conditioning,
+                "{route_id} must not forbid reference conditioning when low_res_start is applicable"
+            );
+            assert!(
+                !from_desc
+                    .conditioning
+                    .low_res_start_forbids_reference_conditioning,
+                "{route_id} from_descriptor must agree and not forbid reference conditioning"
+            );
+            assert_eq!(
+                from_route
+                    .conditioning
+                    .low_res_start_forbids_reference_conditioning,
+                from_desc
+                    .conditioning
+                    .low_res_start_forbids_reference_conditioning
+            );
+        }
     }
 }

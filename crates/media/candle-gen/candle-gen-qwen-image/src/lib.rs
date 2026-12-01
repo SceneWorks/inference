@@ -1445,6 +1445,9 @@ pub(crate) fn route_edit() -> gen_core::RouteRecord {
     route.structure.conditioning.modules = vec!["qwen2_5_vl_vision"];
     route.structure.conditioning.module_specs =
         vec![crate::transformer::QwenTransformer::edit_ref_concat_module_spec()];
+    route.structure.denoiser = gen_core::ModelBinding::family_model(
+        gen_core::FamilyModelSpec::new("qwen_image_mmdit").with_pag(pag_capability()),
+    );
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
     let mut bindings =
         gen_core::RouteBindings::generator(edit_descriptor, route_wrappers::load_edit)
@@ -1584,6 +1587,9 @@ pub(crate) fn route_control() -> gen_core::RouteRecord {
     route.structure.conditioning.modules = vec!["qwen_fun_controlnet_union"];
     route.structure.conditioning.module_specs =
         vec![crate::transformer::QwenTransformer::controlnet_module_spec()];
+    route.structure.denoiser = gen_core::ModelBinding::family_model(
+        gen_core::FamilyModelSpec::new("qwen_image_mmdit").with_pag(pag_capability()),
+    );
     route.structure.weight_plan.requires_control_overlay = true;
     route.structure.weight_plan.plan = Some(crate::weight_plan::qwen_image_control_weight_plan());
     route.bindings =
@@ -3082,7 +3088,7 @@ mod execution_policy_tests {
 
     #[test]
     fn tier0_render_plan_and_low_res_start_conformance() {
-        use candle_gen::gen_core::LowResStartSpec;
+        use candle_gen::gen_core::{FeatureInapplicabilityCode, LowResStartSpec};
 
         let registry = crate::provider_registry().unwrap();
         let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
@@ -3112,21 +3118,40 @@ mod execution_policy_tests {
             .expect("qwen_image applicability");
         assert!(base_app["low_res_start"].applicable);
 
-        let edit_app = registry
-            .route_feature_applicability("qwen_image_edit")
-            .expect("qwen_image_edit applicability");
-        assert!(
-            edit_app["low_res_start"].applicable,
-            "qwen_image_edit has OwnGeometry proof-qualified ref concat (SW-7010): {:?}",
-            edit_app["low_res_start"].reasons
-        );
+        for edit_id in [
+            "qwen_image_edit",
+            "qwen_image_edit_2509",
+            "qwen_image_edit_2511",
+            "qwen_image_edit_2511_lightning",
+        ] {
+            let edit_app = registry
+                .route_feature_applicability(edit_id)
+                .expect("qwen_image_edit applicability");
+            assert!(
+                !edit_app["low_res_start"].applicable,
+                "candle {edit_id} must fail closed until runtime low_res_start is proven"
+            );
+            assert!(
+                edit_app["low_res_start"].reasons.iter().any(|r| {
+                    r.code == FeatureInapplicabilityCode::ConditioningBoundaryProofMissing
+                }),
+                "candle {edit_id} must report ConditioningBoundaryProofMissing: {:?}",
+                edit_app["low_res_start"].reasons
+            );
+        }
 
         let control_app = registry
             .route_feature_applicability("qwen_image_control")
             .expect("qwen_image_control applicability");
         assert!(
-            control_app["low_res_start"].applicable,
-            "qwen_image_control has boundary-rebuildable proof-qualified ControlNet (SW-7010): {:?}",
+            !control_app["low_res_start"].applicable,
+            "candle qwen_image_control must fail closed until runtime low_res_start is proven"
+        );
+        assert!(
+            control_app["low_res_start"].reasons.iter().any(|r| {
+                r.code == FeatureInapplicabilityCode::ConditioningBoundaryProofMissing
+            }),
+            "candle qwen_image_control must report ConditioningBoundaryProofMissing: {:?}",
             control_app["low_res_start"].reasons
         );
     }
