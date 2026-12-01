@@ -11,7 +11,7 @@ use crate::common;
 use common::{errors, flat_f32, Golden};
 
 use candle_gen::candle_core::{DType, Device};
-use candle_gen_bernini::vision::{VisionConfig, VisionTower};
+use candle_gen_bernini::{VisionConfig, VisionTower};
 
 fn config_from_meta(g: &Golden) -> VisionConfig {
     let fullatt: Vec<usize> = g
@@ -19,19 +19,20 @@ fn config_from_meta(g: &Golden) -> VisionConfig {
         .split(',')
         .map(|s| s.parse::<usize>().unwrap())
         .collect();
-    let u = |k: &str| g.meta_req(k).parse::<usize>().unwrap();
+    let i = |k: &str| g.meta_req(k).parse::<i32>().unwrap();
     VisionConfig {
-        hidden_size: u("hidden"),
-        num_heads: u("heads"),
-        intermediate_size: u("intermediate"),
-        depth: u("depth"),
+        hidden_size: i("hidden"),
+        num_heads: i("heads"),
+        intermediate_size: i("intermediate"),
+        depth: g.meta_req("depth").parse::<usize>().unwrap(),
         fullatt_block_indexes: fullatt,
-        spatial_merge_size: u("spatial_merge"),
-        window_size: u("window"),
-        patch_size: u("patch"),
-        temporal_patch_size: u("temporal_patch"),
-        in_channels: u("in_chans"),
-        out_hidden_size: u("out_hidden"),
+        spatial_merge_size: i("spatial_merge"),
+        window_size: i("window"),
+        patch_size: i("patch"),
+        temporal_patch_size: i("temporal_patch"),
+        in_channels: i("in_chans"),
+        out_hidden_size: i("out_hidden"),
+        ..VisionConfig::default()
     }
 }
 
@@ -43,7 +44,7 @@ fn vision_tower_matches_reference_f32() {
     let cfg = config_from_meta(&g);
 
     let vb = g.var_builder(&dev);
-    let tower = VisionTower::new(cfg, vb.pp("visual")).expect("tower");
+    let tower = VisionTower::from_var_builder(vb.pp("visual"), cfg).expect("tower");
 
     let pixel_values = g.tensor("io.pixel_values", &dev);
     let grid = grid_from(&g);
@@ -62,10 +63,10 @@ fn vision_tower_matches_reference_f32() {
     );
 }
 
-fn grid_from(g: &Golden) -> Vec<[usize; 3]> {
+fn grid_from(g: &Golden) -> Vec<[i32; 3]> {
     g.i32("io.grid_thw")
         .chunks_exact(3)
-        .map(|c| [c[0] as usize, c[1] as usize, c[2] as usize])
+        .map(|c| [c[0], c[1], c[2]])
         .collect()
 }
 
@@ -86,7 +87,7 @@ fn vision_tower_casts_inputs_to_weight_dtype_f64_on_cpu() {
     let cfg = config_from_meta(&g);
 
     let vb = g.var_builder_dtype(&dev, DType::F64);
-    let tower = VisionTower::new(cfg, vb.pp("visual")).expect("tower");
+    let tower = VisionTower::from_var_builder(vb.pp("visual"), cfg).expect("tower");
 
     // f32 pixels, exactly like `vit_preprocess` hands the planner.
     let pixel_values = g.tensor("io.pixel_values", &dev);
@@ -128,7 +129,7 @@ fn vision_tower_bf16_weights_f32_inputs_on_cuda() {
     let cfg = config_from_meta(&g);
 
     let vb = g.var_builder_dtype(&dev, DType::BF16);
-    let tower = VisionTower::new(cfg, vb.pp("visual")).expect("tower");
+    let tower = VisionTower::from_var_builder(vb.pp("visual"), cfg).expect("tower");
 
     let pixel_values = g.tensor("io.pixel_values", &dev);
     assert_eq!(pixel_values.dtype(), DType::F32, "inputs stay f32");

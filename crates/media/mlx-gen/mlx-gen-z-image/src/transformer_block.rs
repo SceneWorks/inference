@@ -229,15 +229,52 @@ impl ZImageTransformerBlock {
         extra_bytes: u64,
         then: impl FnOnce(Array) -> Result<Array>,
     ) -> Result<Array> {
+        self.forward_quantum_guided(
+            x,
+            freqs_cis,
+            t_emb,
+            plan,
+            pag_x_len,
+            None,
+            extra_bytes,
+            then,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_quantum_guided(
+        &self,
+        x: &Array,
+        freqs_cis: &Array,
+        t_emb: &Array,
+        plan: AttentionPlan<'_>,
+        pag_x_len: Option<i32>,
+        nag: Option<crate::attention::NagLayout<'_>>,
+        extra_bytes: u64,
+        then: impl FnOnce(Array) -> Result<Array>,
+    ) -> Result<Array> {
         let scratch = if mlx_gen::ios_quantum::enabled() {
-            self.quantum_scratch(x, freqs_cis, plan, mlx_gen::ios_quantum::Backend::current())
+            let base =
+                self.quantum_scratch(x, freqs_cis, plan, mlx_gen::ios_quantum::Backend::current());
+            let branch = nag.map_or(0, |layout| {
+                use crate::quantum::{ab, u};
+                let b = u(x.shape()[0]);
+                let width = u(x.shape()[2]);
+                let neg = u(x.shape()[1] - layout.positive_end + layout.image);
+                // Complete negative K/V domains and retained guided-target chunks, plus the
+                // bounded pair of attention results and FP32 normalization graph temporaries.
+                2 * ab(4, &[b, neg, width])
+                    + 2 * ab(4, &[b, u(layout.real), width])
+                    + 8 * ab(4, &[b, u(layout.real.min(mlx_gen::nag::ROWS)), width])
+            });
+            base.saturating_add(branch)
         } else {
             0
         };
         mlx_gen::ios_quantum::run(
             crate::quantum::DIT_BLOCK,
             scratch.saturating_add(extra_bytes),
-            || then(self.forward_budgeted_with_pag(x, freqs_cis, t_emb, plan, pag_x_len)?),
+            || then(self.forward_guided(x, freqs_cis, t_emb, plan, pag_x_len, nag)?),
         )
     }
 
@@ -269,6 +306,18 @@ impl ZImageTransformerBlock {
         plan: AttentionPlan<'_>,
         pag_x_len: Option<i32>,
     ) -> Result<Array> {
+        self.forward_guided(x, freqs_cis, t_emb, plan, pag_x_len, None)
+    }
+
+    fn forward_guided(
+        &self,
+        x: &Array,
+        freqs_cis: &Array,
+        t_emb: &Array,
+        plan: AttentionPlan<'_>,
+        pag_x_len: Option<i32>,
+        nag: Option<crate::attention::NagLayout<'_>>,
+    ) -> Result<Array> {
         // adaLN modulation: (1, 4*dim) -> (1, 1, 4*dim) -> 4 × (1, 1, dim)
         let modulation = self.ada_ln.forward(t_emb)?.expand_dims(1)?;
         // Dtype-following `1`: a hard f32 scalar would promote the whole modulated stream back to
@@ -284,7 +333,7 @@ impl ZImageTransformerBlock {
         let s1 = multiply(&rms_norm(x, &self.attention_norm1, self.eps)?, &scale_msa)?;
         let attn_out = self
             .attention
-            .forward_budgeted_with_pag(&s1, freqs_cis, plan, pag_x_len)?;
+            .forward_guided(&s1, freqs_cis, plan, pag_x_len, nag)?;
         let attn_normed = rms_norm(&attn_out, &self.attention_norm2, self.eps)?;
         let x1 = gated(x, &gate_msa, &attn_normed)?;
         // iOS: the attention half is materialized before the MLP half is built, so the block's

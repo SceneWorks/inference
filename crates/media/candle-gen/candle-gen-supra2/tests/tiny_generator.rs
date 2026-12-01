@@ -13,10 +13,10 @@ use std::path::Path;
 use candle_gen::candle_core::{DType, Device, Tensor};
 use candle_gen::candle_nn::{VarBuilder, VarMap};
 use candle_gen::gen_core::{GenerationOutput, GenerationRequest, Generator, Image};
+use candle_gen::towers::t5::{T5Encoder, T5HfSpec, T5Storage};
 use candle_gen_sdxl::SdxlVaeDecoder;
 use candle_gen_supra2::{Supra2Image, SupraDit};
 use candle_transformers::models::stable_diffusion::vae::AutoEncoderKLConfig;
-use candle_transformers::models::t5::{Config as T5Config, T5EncoderModel};
 use gen_core_checkpoint::supra2::{Supra2Config, Supra2Tokenizer, PROMPT_TRUNCATED_WARNING};
 
 /// An 8-token context, so the long prompt below (10 words + `</s>`) overflows it.
@@ -74,9 +74,9 @@ fn tokenizer() -> Supra2Tokenizer {
     Supra2Tokenizer::from_file(&path).unwrap()
 }
 
-/// The MLX twin's tiny T5 fixture (its `T5Config`, as `tiny_t5_parity.rs` reads it).
-fn text_encoder(device: &Device) -> T5EncoderModel {
-    let cfg: T5Config = serde_json::from_value(serde_json::json!({
+/// The MLX twin's tiny T5 fixture (its `T5HfSpec`, as `tiny_t5_parity.rs` reads it).
+fn text_encoder(device: &Device) -> T5Encoder {
+    let spec = T5HfSpec::from_hf_value(serde_json::json!({
         "vocab_size": 64, "d_model": 32, "d_kv": 8, "d_ff": 48, "num_layers": 2,
         "num_heads": 4, "relative_attention_num_buckets": 32,
         "relative_attention_max_distance": 128, "dropout_rate": 0.0,
@@ -92,7 +92,12 @@ fn text_encoder(device: &Device) -> T5EncoderModel {
         .iter()
         .filter_map(|(k, v)| k.strip_prefix("w.").map(|n| (n.to_string(), v.clone())))
         .collect();
-    T5EncoderModel::load(VarBuilder::from_tensors(weights, DType::F32, device), &cfg).unwrap()
+    T5Encoder::new_from_hf_spec(
+        &spec,
+        VarBuilder::from_tensors(weights, DType::F32, device),
+        T5Storage::Dense,
+    )
+    .unwrap()
 }
 
 fn denoiser(cfg: &Supra2Config, device: &Device) -> SupraDit {

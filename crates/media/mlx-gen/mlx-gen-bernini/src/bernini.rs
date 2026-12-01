@@ -76,7 +76,6 @@ use crate::rope::assign_source_ids;
 use crate::template::BerniniTemplate;
 use crate::vae_features::{image_vae_latent, video_vae_latent};
 use crate::vae_preprocess::{vae_transform_image, VAE_MAX_SIZE, VAE_MIN_SIZE, VAE_STRIDE};
-use crate::vision::{VisionConfig, VisionTower};
 use crate::vit_preprocess::{
     normalized_frame, pack_patches, preprocess_image, smart_resize, smart_video_nframes, FACTOR,
     IMAGE_MEAN, IMAGE_STD, MERGE_SIZE, PATCH_SIZE, TEMPORAL_PATCH_SIZE,
@@ -85,6 +84,9 @@ use crate::{decoded_output_geometry, ProviderVae, PROVIDER_VAE_STRIDE};
 use gen_core_family::bernini_plan::{
     build_bernini_render_plan, BerniniBackendKind, BerniniEntrypoint, BerniniFullVitMode,
     BerniniOutputContract, BerniniRenderPlan,
+};
+use mlx_llm::models::qwen25_vision::{
+    Qwen25VisionConfig as VisionConfig, Qwen25VisionModel as VisionTower,
 };
 
 pub const MODEL_ID: &str = "bernini";
@@ -180,7 +182,7 @@ impl BerniniPlanner {
     fn load(root: &Path, quant: Option<Quant>, cancel: &mlx_gen::CancelFlag) -> Result<Self> {
         let cfg_path = root.join("qwen2_5_vl_config.json");
         let qcfg = QwenVlTextConfig::from_config_json(&cfg_path)?;
-        let vcfg = VisionConfig::from_config_json(&cfg_path)?;
+        let vcfg = VisionConfig::from_config_json(&cfg_path).map_err(Error::from)?;
 
         let preflight = |component_id: &str, file: &str| -> Result<PathBuf> {
             let path = root.join(file);
@@ -200,7 +202,9 @@ impl BerniniPlanner {
         let qw_path = preflight("mllm", "qwen2_5_vl.safetensors")?;
         let qw = Weights::from_file(qw_path)?;
         let mut backbone = Qwen25VlText::from_weights(&qw, qcfg, "model")?;
-        let vision = VisionTower::from_weights(&qw, vcfg, "visual")?;
+        let visual = qw.select_renamed(|key| key.starts_with("visual.").then(|| key.to_owned()));
+        let vision = VisionTower::from_weights(&visual.into_language_weights(), "visual", vcfg)
+            .map_err(Error::from)?;
 
         let cw_path = preflight("connector", "connector.safetensors")?;
         let cw = Weights::from_file(cw_path)?;
@@ -293,7 +297,10 @@ fn vit_encode_image(planner: &BerniniPlanner, rgb: &RgbImage) -> Result<(Array, 
         IMAGE_MEAN,
         IMAGE_STD,
     )?;
-    let feat = planner.vision.forward(&pixels, &[grid])?;
+    let feat = planner
+        .vision
+        .forward(&pixels, &[grid])
+        .map_err(Error::from)?;
     Ok((feat, grid))
 }
 
@@ -328,7 +335,10 @@ fn vit_encode_video(planner: &BerniniPlanner, frames: &[RgbImage]) -> Result<(Ar
     let refs: Vec<&Array> = chw_t.iter().collect();
     let frames_t = concatenate_axis(&refs, 0)?; // [F, 3, H, W]
     let (pixels, grid) = pack_patches(&frames_t, PATCH_SIZE, TEMPORAL_PATCH_SIZE, MERGE_SIZE)?;
-    let feat = planner.vision.forward(&pixels, &[grid])?;
+    let feat = planner
+        .vision
+        .forward(&pixels, &[grid])
+        .map_err(Error::from)?;
     Ok((feat, grid))
 }
 

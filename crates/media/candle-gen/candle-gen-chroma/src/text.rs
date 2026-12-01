@@ -17,8 +17,8 @@
 use std::path::{Path, PathBuf};
 
 use candle_gen::candle_core::{Device, Tensor};
+use candle_gen::towers::t5::{T5Encoder, T5HfSpec, T5Storage};
 use candle_gen::{CandleError, Result};
-use candle_transformers::models::t5::{Config as T5Config, T5EncoderModel};
 use tokenizers::Tokenizer;
 
 /// The vendored T5-XXL tokenizer (converted from Chroma's `spiece.model`).
@@ -35,12 +35,12 @@ pub fn load_tokenizer() -> Result<Tokenizer> {
 
 /// Load the T5-XXL encoder from the Chroma snapshot's `text_encoder/` (config.json + sharded
 /// safetensors), at its native BF16 width on `device`.
-pub fn load_t5(root: &Path, device: &Device) -> Result<T5EncoderModel> {
+pub fn load_t5(root: &Path, device: &Device) -> Result<T5Encoder> {
     let dir = root.join("text_encoder");
     let cfg_str = std::fs::read_to_string(dir.join("config.json"))
         .map_err(|e| CandleError::Msg(format!("chroma: read text_encoder/config.json: {e}")))?;
-    let cfg: T5Config = candle_gen::gen_core::__model_input_result!(
-        serde_json::from_str(&cfg_str)
+    let cfg: T5HfSpec = candle_gen::gen_core::__model_input_result!(
+        T5HfSpec::from_hf_json(&cfg_str)
             .map_err(|e| CandleError::Msg(format!("chroma: parse T5 config.json: {e}"))),
         "candle-gen-chroma::text::load_t5/configuration",
         Configuration,
@@ -66,7 +66,7 @@ pub fn load_t5(root: &Path, device: &Device) -> Result<T5EncoderModel> {
         |_compiled, vb| Ok(vb),
         |_compiled, vb| Ok(vb),
         |_compiled, vb| Ok(vb),
-        |_compiled, vb| T5EncoderModel::load(vb, &cfg).map_err(Into::into),
+        |_compiled, vb| T5Encoder::new_from_hf_spec(&cfg, vb, T5Storage::Dense).map_err(Into::into),
         |_compiled, t5| Ok(t5),
         |t5, receipt| Ok((t5, receipt)),
     )?;
@@ -74,11 +74,10 @@ pub fn load_t5(root: &Path, device: &Device) -> Result<T5EncoderModel> {
 }
 
 /// Encode `prompt` → the T5 sequence embedding `[1, L, 4096]` (BF16), at natural length (the `</s>`
-/// eos is appended by the tokenizer; no padding). `t5` is `&mut` because its `forward` carries a
-/// relative-position-bias cache.
+/// eos is appended by the tokenizer; no padding).
 pub fn encode_prompt(
     tokenizer: &Tokenizer,
-    t5: &mut T5EncoderModel,
+    t5: &T5Encoder,
     prompt: &str,
     device: &Device,
 ) -> Result<Tensor> {
@@ -90,7 +89,9 @@ pub fn encode_prompt(
         return Err(CandleError::Msg("chroma: empty T5 tokenization".into()));
     }
     let input = Tensor::new(ids.as_slice(), device)?.unsqueeze(0)?; // [1, L]
-    Ok(__model_proof_output!(t5.forward(&input))?)
+    Ok(__model_proof_output!(
+        t5.forward_in_load_dtype(&input, None)
+    )?)
 }
 
 /// Sorted list of every `.safetensors` in `dir` (sharded T5 checkpoints ship as

@@ -19,6 +19,75 @@ use mlx_gen::attention::{sdpa_budgeted_bhsd, slice_axis, AttentionOp, AttentionP
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 
+/// Unified sequence [real image, learned image padding, positive caption, negative caption].
+#[derive(Clone, Copy)]
+pub(crate) struct NagLayout<'a> {
+    pub real: i32,
+    pub image: i32,
+    pub positive_end: i32,
+    pub negative_pad_freqs: Option<&'a Array>,
+    pub config: &'a mlx_gen::gen_core::NagConfig,
+}
+impl NagLayout<'_> {
+    fn negative_kv(&self, a: &Array, pad: Option<&Array>) -> Result<Array> {
+        let image = match pad {
+            Some(pad) => concatenate_axis(&[&slice_axis(a, 2, 0, self.real)?, pad], 2)?,
+            None => slice_axis(a, 2, 0, self.image)?,
+        };
+        Ok(concatenate_axis(
+            &[
+                &image,
+                &slice_axis(a, 2, self.positive_end, a.shape()[2] - self.positive_end)?,
+            ],
+            2,
+        )?)
+    }
+
+    fn attend(
+        &self,
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        neg_pad_key: Option<&Array>,
+        scale: f32,
+        plan: AttentionPlan<'_>,
+    ) -> Result<Array> {
+        if neg_pad_key.is_some() {
+            mlx_gen::image_execution::policy("nag.distinct_image_pad_rope", true.into());
+        }
+        let pk = slice_axis(k, 2, 0, self.positive_end)?;
+        let pv = slice_axis(v, 2, 0, self.positive_end)?;
+        let nk = self.negative_kv(k, neg_pad_key)?;
+        let nv = self.negative_kv(v, None)?;
+        let target = mlx_gen::nag::guided_target(
+            &slice_axis(q, 2, 0, self.real)?,
+            (&pk, &pv),
+            (&nk, &nv),
+            scale,
+            plan,
+            self.config,
+        )?;
+        // Image padding participates in both key domains but its state follows positive attention.
+        let pos = sdpa_budgeted_bhsd(
+            &slice_axis(q, 2, self.real, self.positive_end - self.real)?,
+            &pk,
+            &pv,
+            scale,
+            None,
+            plan,
+        )?;
+        let neg = sdpa_budgeted_bhsd(
+            &slice_axis(q, 2, self.positive_end, q.shape()[2] - self.positive_end)?,
+            &nk,
+            &nv,
+            scale,
+            None,
+            plan,
+        )?;
+        Ok(concatenate_axis(&[&target, &pos, &neg], 2)?)
+    }
+}
+
 /// Split lengths for a Z-Image unified `[x_emb ; cap_emb]` sequence under PAG perturbation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PagAttentionSplit {
@@ -214,6 +283,17 @@ impl ZImageAttention {
         plan: AttentionPlan<'_>,
         pag_x_len: Option<i32>,
     ) -> Result<Array> {
+        self.forward_guided(x, freqs_cis, plan, pag_x_len, None)
+    }
+
+    pub(crate) fn forward_guided(
+        &self,
+        x: &Array,
+        freqs_cis: &Array,
+        plan: AttentionPlan<'_>,
+        pag_x_len: Option<i32>,
+        nag: Option<NagLayout<'_>>,
+    ) -> Result<Array> {
         let sh = x.shape();
         let (b, s) = (sh[0], sh[1]);
         let dim = self.n_heads * self.head_dim;
@@ -238,6 +318,19 @@ impl ZImageAttention {
             k = rms_norm(&k, nk, self.eps)?;
         }
 
+        // Real image Q/K are rotated once. Only learned image-pad keys need a different
+        // rotation when unequal caption lengths translate the branches by different offsets.
+        let negative_pad_key = nag
+            .and_then(|layout| layout.negative_pad_freqs.map(|f| (layout, f)))
+            .map(|(layout, freqs)| -> Result<Array> {
+                Ok(self
+                    .apply_rope(
+                        &slice_axis(&k, 1, layout.real, layout.image - layout.real)?,
+                        freqs,
+                    )?
+                    .transpose_axes(&[0, 2, 1, 3])?)
+            })
+            .transpose()?;
         q = self.apply_rope(&q, freqs_cis)?;
         k = self.apply_rope(&k, freqs_cis)?;
 
@@ -251,7 +344,9 @@ impl ZImageAttention {
         // exclusive by construction: the trainer never selects a bounded rung, and `eval` inside a
         // checkpoint segment is not valid under an autograd trace. The `ckpt_sdpa` arm therefore keeps
         // the single unchunked call and is byte-identical to the pre-SC-15615 training path.
-        let o = if self.ckpt_sdpa && pag_x_len.is_none() {
+        let o = if let Some(nag) = nag {
+            nag.attend(&q, &k, &v, negative_pad_key.as_ref(), self.scale, plan)?
+        } else if self.ckpt_sdpa && pag_x_len.is_none() {
             // sc-4886: checkpoint just the SDPA. q/k/v are the threaded inputs (grads to the
             // QKV projections — and their LoRA — flow through them); only the f32 scale is
             // captured. The backward recomputes the decomposed attention for THIS layer alone,

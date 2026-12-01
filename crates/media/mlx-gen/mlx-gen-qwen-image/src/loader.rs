@@ -22,7 +22,7 @@ use mlx_gen::{Result, WeightsSource};
 use mlx_rs::Array;
 
 use crate::control_transformer::{QwenFunControlBranch, QwenFunControlConfig};
-use crate::text_encoder::vision::{VisionConfig, VisionTransformer};
+use crate::text_encoder::vision_language::{qwen_image_edit_vision_config, VisionTransformer};
 use crate::text_encoder::{QwenTextEncoder, QwenTextEncoderConfig, QwenVisionLanguageEncoder};
 use crate::transformer::{QwenTransformer, QwenTransformerConfig};
 use crate::vae::QwenVae;
@@ -96,14 +96,24 @@ pub(crate) fn load_text_encoder_from_source(source: &WeightsSource) -> Result<Qw
 }
 
 /// Load the Qwen2.5-VL **vision transformer** (Qwen-Image-Edit) from a snapshot's `text_encoder/`
-/// shards. The vision weights live under `visual.*` alongside the LM; we apply the fork's vision
-/// rules ([`remap_vision_keys`]) then read under the `"visual"` prefix. Edit-only — the T2I snapshot
-/// has no `visual.*` weights.
+/// shards. The vision weights live under `visual.*` alongside the LM; [`VisionTransformer`] reads
+/// HF `patch_embed.proj.weight` (`[O, I, T, H, W]`) and `merger.mlp.{0,2}` natively without
+/// key remapping or 5-D conv transposes. Edit-only — the T2I snapshot has no `visual.*` weights.
 pub fn load_vision_encoder(root: &Path) -> Result<VisionTransformer> {
     let selected = crate::ENCODER_CONTRACT
         .validate_source_against_base(&WeightsSource::Dir(root.join("text_encoder")), root)?;
     selected.validate_vision(&crate::VISION_ENCODER_CONTRACT, &crate::ENCODER_CONTRACT)?;
     selected.read_unchanged(load_vision_encoder_from_source)
+}
+
+fn build_vision_encoder(w: &Weights) -> Result<VisionTransformer> {
+    let visual = w.select_renamed(|key| key.starts_with("visual.").then(|| key.to_owned()));
+    VisionTransformer::from_weights(
+        &visual.into_language_weights(),
+        "visual",
+        qwen_image_edit_vision_config(),
+    )
+    .map_err(mlx_gen::Error::from)
 }
 
 pub(crate) fn load_vision_encoder_from_source(source: &WeightsSource) -> Result<VisionTransformer> {
@@ -119,15 +129,11 @@ pub(crate) fn load_vision_encoder_from_source(source: &WeightsSource) -> Result<
         &cancel,
         &mut hooks,
         |_compiled| weights_from_source(source),
-        |_compiled, mut w| {
-            remap_vision_keys(&mut w)?;
-            Ok(w)
-        },
+        |_compiled, w| Ok(w),
         |_compiled, w| Ok(w),
         |_compiled, w| Ok(w),
         |_compiled, w| {
-            let encoder =
-                VisionTransformer::from_weights(&w, "visual", &VisionConfig::qwen_image_edit())?;
+            let encoder = build_vision_encoder(&w)?;
             w.materialize_accessed()?;
             Ok(encoder)
         },
@@ -143,7 +149,7 @@ pub(crate) fn load_vision_encoder_from_source(source: &WeightsSource) -> Result<
 /// The LM (`model.*`) and the vision transformer (`visual.*`) both live in the same `text_encoder/`
 /// shard set, so the ~16 GB is parsed ONCE and reused for both trees (F-080) — previously
 /// `load_text_encoder` + `load_vision_encoder` each ran their own `Weights::from_dir`, reading every
-/// shard twice. `remap_vision_keys` only touches `visual.*`, so it is safe to apply before the LM read.
+/// shard twice.
 pub fn load_vision_language_encoder(root: &Path) -> Result<QwenVisionLanguageEncoder> {
     let selected =
         crate::ENCODER_CONTRACT.validate_source(&WeightsSource::Dir(root.join("text_encoder")))?;
@@ -164,11 +170,9 @@ pub(crate) fn load_vision_language_encoder_from_sources(
     vision_source: &WeightsSource,
 ) -> Result<QwenVisionLanguageEncoder> {
     if same_source(language_source, vision_source) {
-        let mut w = weights_from_source(language_source)?;
-        remap_vision_keys(&mut w)?;
+        let w = weights_from_source(language_source)?;
         let lm = QwenTextEncoder::from_weights(&w, "model", &QwenTextEncoderConfig::qwen_image())?;
-        let visual =
-            VisionTransformer::from_weights(&w, "visual", &VisionConfig::qwen_image_edit())?;
+        let visual = build_vision_encoder(&w)?;
         w.materialize_accessed()?;
         return Ok(QwenVisionLanguageEncoder::new(lm, visual));
     }
@@ -180,13 +184,8 @@ pub(crate) fn load_vision_language_encoder_from_sources(
         &QwenTextEncoderConfig::qwen_image(),
     )?;
     language_weights.materialize_accessed()?;
-    let mut vision_weights = weights_from_source(vision_source)?;
-    remap_vision_keys(&mut vision_weights)?;
-    let visual = VisionTransformer::from_weights(
-        &vision_weights,
-        "visual",
-        &VisionConfig::qwen_image_edit(),
-    )?;
+    let vision_weights = weights_from_source(vision_source)?;
+    let visual = build_vision_encoder(&vision_weights)?;
     vision_weights.materialize_accessed()?;
     Ok(QwenVisionLanguageEncoder::new(lm, visual))
 }
@@ -204,27 +203,6 @@ fn weights_from_source(source: &WeightsSource) -> Result<Weights> {
         WeightsSource::Dir(path) => Weights::from_dir(path),
         WeightsSource::File(path) => Weights::from_file(path),
     }
-}
-
-/// The fork's vision weight transforms (`qwen_weight_mapping.py`), applied in place: transpose the
-/// patch-embed conv (PyTorch `[O,I,kD,kH,kW]` → MLX `[O,kD,kH,kW,I]`) and rename the merger
-/// `Sequential` `mlp.{0,2}` → `mlp_{0,1}`. Everything else under `visual.*` matches 1:1.
-pub fn remap_vision_keys(w: &mut Weights) -> Result<()> {
-    const PATCH_EMBED: &str = "visual.patch_embed.proj.weight";
-    if let Some(t) = w.get(PATCH_EMBED).cloned() {
-        if t.shape().len() == 5 {
-            w.insert(PATCH_EMBED, t.transpose_axes(&[0, 2, 3, 4, 1])?);
-        }
-    }
-    for (from, to) in [
-        ("visual.merger.mlp.0.weight", "visual.merger.mlp_0.weight"),
-        ("visual.merger.mlp.0.bias", "visual.merger.mlp_0.bias"),
-        ("visual.merger.mlp.2.weight", "visual.merger.mlp_1.weight"),
-        ("visual.merger.mlp.2.bias", "visual.merger.mlp_1.bias"),
-    ] {
-        w.alias(from, to);
-    }
-    Ok(())
 }
 
 /// Load the 60-layer MMDiT transformer, applying the diffusers→internal key renames.

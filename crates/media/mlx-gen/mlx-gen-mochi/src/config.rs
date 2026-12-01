@@ -9,7 +9,7 @@ use mlx_gen::{Error, Result};
 
 /// T5-XXL (google/t5-v1.1-xxl) conditioning geometry — identical to the encoder FLUX/Chroma reuse.
 /// The structural constants (24 layers, 64 heads × 64 head-dim → 4096 model dim, gated-GELU FFN) are
-/// baked into [`mlx_gen_flux::T5TextEncoder`], so this type carries them for documentation + the
+/// baked into [`mlx_gen::towers::t5::T5TextEncoder`], so this type carries them for documentation + the
 /// `text_len` padding policy that Mochi's `_get_t5_prompt_embeds` applies (`max_sequence_length=256`).
 #[derive(Debug, Clone, Copy)]
 pub struct MochiConfig {

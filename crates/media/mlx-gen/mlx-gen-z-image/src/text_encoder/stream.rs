@@ -1,196 +1,187 @@
-//! Rung 4's **text-encoder** stream (SC-15794): materialize `model.layers.<i>` one window at a time
-//! instead of holding all 36 resident.
+//! Z-Image text-encoder streaming source validation and iOS layer pricing metadata.
 //!
-//! This is the same rung and the same driver the DiT stream uses
-//! ([`mlx_gen::block_residency::run_windowed`]) applied to a different transformer — which is the
-//! whole point of the component scope. Nothing here re-implements the window lifecycle.
-//!
-//! ## Why the encoder is worth streaming
-//!
-//! Rung 4 cut the denoise far enough that **conditioning became the binding phase** on the larger
-//! tiers. Measured on z_image_turbo at 1024², Apple/Metal, real weights (SC-15794), against a decode
-//! floor of ~4.365 GiB:
-//!
-//! | tier | encoder weights | conditioning, resident | one full window | window = 1 |
-//! |---|---:|---:|---:|---:|
-//! | bf16 | 7.440 GiB | 8.489 GiB (**bound the request**) | 2.718 GiB | 1.455 GiB |
-//! | q4 | 2.132 GiB | 3.669 GiB | 2.398 GiB | 0.413 GiB |
-//!
-//! Weights, not activations, dominate the conditioning peak — the activation share is 13.7% on bf16
-//! and 42% on q4 — so a window has real work to do.
-//!
-//! **Two separate effects, and it matters which is which.** Most of the bf16 drop is *streaming at
-//! all*: even one full-width window drains the view per layer (see `materialize`) instead of holding
-//! all 36 layers' tensors alive the way `TextEncoder::from_weights` does, which is 8.489 → 2.718 GiB
-//! on its own. Tightening the window buys the rest. Before this change bf16 conditioning bound the
-//! request above an 8 GB budget; it is now decode-bound.
-//!
-//! `text_encoder_window_real_weights` owns the ladder above and
-//! `component_scope_real_weights` the end-to-end request-peak effect.
-//!
-//! ## It is a cheaper trade than the DiT stream
-//!
-//! The DiT re-materializes every block **once per denoise step**; the encoder runs **once per
-//! generation**. Same mechanism, and the re-materialization is paid a single time — which is why the
-//! encoder tolerates a tighter window than the DiT does.
-//!
-//! ## Z-Image is not where this matters most
-//!
-//! Rung 1 (staged residency) bounds the staged peak to `max(text_encoder, everything_else)`. For a
-//! model whose encoder **is** the largest component, staging buys nothing — the encoder is already the
-//! maximum — so an encoder window is the only lever that touches the binding component at all.
-//!
-//! Measured TE share of total on-disk weights across the locally cached catalog (SC-15794):
-//!
-//! | family | total | text encoder | share |
-//! |---|---:|---:|---:|
-//! | Mage-Flow components | 17.7 GiB | 16.7 GiB | **94.5%** |
-//! | lens | 17.7 GiB | 13.4 GiB | **75.6%** |
-//! | Kolors | 16.6 GiB | 11.6 GiB | **70.1%** |
-//! | flux2-klein-9b | 47.6 GiB | 30.5 GiB | **64.1%** |
-//! | Sana 1600M / Sana Sprint | 9.0 GiB | 4.9 GiB | **54.1%** |
-//! | Mage-Flow (model repos) | 16.3 GiB | 8.3 GiB | **50.8%** |
-//!
-//! Z-Image is *not* in that list — its encoder is a minority of the model, and the win here came from
-//! conditioning happening to bind the request after rung 4 cut the denoise. The families above are
-//! where this rung should pay most, and each needs its own measurement before any of it is assumed:
-//! share-of-disk predicts nothing about the *resident* peak (lens-turbo's mxfp4-on-disk gpt-oss
-//! encoder expands to bf16 on load, which is where 17.24 GiB of its calibrated headroom goes).
-//!
-//! Caveat on the table: a multi-tier snapshot directory sums every tier, so these are whole-repo
-//! ratios rather than per-tier ones. They rank the candidates; they are not the per-tier figure a
-//! calibration record needs.
+//! Actual sequential block-windowed execution now lives in [`mlx_llm::CausalLm::from_source_sequential`]
+//! (`mlx_llm::residency::SequentialStack`). This module retains:
+//! - [`LayerPricingMeta`] and [`layer_counted`]: payload-free shape/dtype metadata used by
+//!   `crate::ios_pricing` and the iOS `TE_LAYER` quantum guard (no forward graph or transformer
+//!   block implementation).
+//! - [`ValidatedStreamGuard`]: rechecks the retained `ValidatedEncoderSource` before and after
+//!   deferred window opens.
 
-use std::ops::Range;
-
-use mlx_rs::Array;
-
-use mlx_gen::block_residency::BlockPlan;
 use mlx_gen::weights::Weights;
-use mlx_gen::{CancelFlag, Error, Result, WeightsSource};
+use mlx_gen::{Error, Result, WeightsSource};
 
-use super::{EncoderLayer, ZTextEncoderConfig};
+use super::ZTextEncoderConfig;
 
-/// A re-openable source for the encoder's `model.layers.<i>` stack.
-///
-/// `source` must be re-openable — a snapshot directory or a single `.safetensors` file. An in-memory
-/// / ComfyUI-normalized `Weights` has none, so those loads simply do not construct a stream and the
-/// contract declares the text-encoder scope unavailable for them, exactly as the DiT stream does.
-pub(crate) struct TextEncoderBlockStream {
-    validated: mlx_gen::gen_core::ValidatedEncoderSource,
-    /// Key prefix for the stack, so block `n` is `{base}.{n}` (`"model.layers"` on a real snapshot).
-    base: String,
-    cfg: ZTextEncoderConfig,
-    /// The load-time quantization the resident encoder received, replayed per materialized block so a
-    /// streamed layer is byte-identical to its resident twin. `None` on a dense/bf16 tier; on a
-    /// pre-quantized (packed) snapshot this is recorded but is the same documented no-op the resident
-    /// path performed.
-    quant_bits: Option<i32>,
+pub(crate) const ATTENTION_LINEAR_PATHS: [&str; 4] = ["q_proj", "k_proj", "v_proj", "o_proj"];
+pub(crate) const MLP_LINEAR_PATHS: [&str; 3] = ["gate_proj", "up_proj", "down_proj"];
+
+/// Pure header/shape metadata for one Qwen3 decoder layer, used to price the iOS `TE_LAYER`
+/// execution quantum without retaining a local transformer block or forward graph.
+#[derive(Clone, Debug)]
+pub(crate) struct LayerPricingMeta {
+    hidden: u64,
+    head_dim: u64,
+    q_width: u64,
+    kv_width: u64,
+    intermediate: u64,
+    dense_elements: u64,
+    weight_width_bytes: Option<u64>,
+    /// Precomputed packed-copy bytes produced if `quantize(bits)` is replayed on dense projections.
+    quantize_bytes_q4: u64,
+    quantize_bytes_q8: u64,
 }
 
-impl TextEncoderBlockStream {
-    pub(crate) fn new_validated(
-        validated: mlx_gen::gen_core::ValidatedEncoderSource,
+impl LayerPricingMeta {
+    /// Extract pure pricing geometry from `view` at layer `prefix`, touching the exact keys that
+    /// [`mlx_llm::CausalLm`] loads for one Qwen3 layer.
+    pub(crate) fn from_weights(
+        view: &Weights,
         prefix: &str,
-        cfg: ZTextEncoderConfig,
-    ) -> Self {
-        Self {
-            validated,
-            base: super::join(prefix, "layers"),
-            cfg,
-            quant_bits: None,
-        }
-    }
+        cfg: &ZTextEncoderConfig,
+    ) -> Result<Self> {
+        let input_ln = view.require(&super::join(prefix, "input_layernorm.weight"))?;
+        let _post_ln = view.require(&super::join(prefix, "post_attention_layernorm.weight"))?;
+        let attn_prefix = super::join(prefix, "self_attn");
+        let _q_norm = view.require(&super::join(&attn_prefix, "q_norm.weight"))?;
+        let _k_norm = view.require(&super::join(&attn_prefix, "k_norm.weight"))?;
+        let mlp_prefix = super::join(prefix, "mlp");
 
-    pub(crate) fn n_blocks(&self) -> usize {
-        self.cfg.n_layers
-    }
+        let q = crate::quant::lin(view, &super::join(&attn_prefix, "q_proj"), false)?;
+        let k = crate::quant::lin(view, &super::join(&attn_prefix, "k_proj"), false)?;
+        let v = crate::quant::lin(view, &super::join(&attn_prefix, "v_proj"), false)?;
+        let o = crate::quant::lin(view, &super::join(&attn_prefix, "o_proj"), false)?;
+        let gate = crate::quant::lin(view, &super::join(&mlp_prefix, "gate_proj"), false)?;
+        let up = crate::quant::lin(view, &super::join(&mlp_prefix, "up_proj"), false)?;
+        let down = crate::quant::lin(view, &super::join(&mlp_prefix, "down_proj"), false)?;
 
-    pub(crate) fn set_quant_bits(&mut self, bits: i32) {
-        self.quant_bits = Some(bits);
-    }
-
-    /// Open a fresh lazy view of the encoder's weights. Called once per window by `run_windowed`.
-    pub(crate) fn open(&self) -> Result<Weights> {
-        let open = |source: &WeightsSource| match source {
-            WeightsSource::Dir(dir) => Weights::from_dir(dir),
-            WeightsSource::File(file) => Weights::from_file(file),
+        let rows = |lin: &mlx_gen::adapters::AdaptableLinear| {
+            lin.base_shape().first().map_or(0, |&d| d.max(0) as u64)
         };
-        self.validated.read_unchanged(open)
+        let projs = [&q, &k, &v, &o, &gate, &up, &down];
+        let hidden = input_ln.size() as u64;
+        let head_dim = cfg.head_dim.max(1) as u64;
+        let q_width = rows(&q);
+        let kv_width = rows(&k);
+        let intermediate = rows(&gate);
+        let dense_elements: u64 = projs
+            .iter()
+            .filter(|lin| !lin.is_quantized())
+            .map(|lin| {
+                lin.base_shape()
+                    .iter()
+                    .fold(1u64, |a, &d| a.saturating_mul(d.max(0) as u64))
+            })
+            .sum();
+        let weight_width_bytes = q.weight_dtype().map(mlx_gen::ios_quantum::dtype_bytes);
+        let quantize_bytes_q4: u64 = projs
+            .iter()
+            .map(|lin| crate::quantum::quantize_bytes(lin, 4))
+            .sum();
+        let quantize_bytes_q8: u64 = projs
+            .iter()
+            .map(|lin| crate::quantum::quantize_bytes(lin, 8))
+            .sum();
+
+        Ok(Self {
+            hidden,
+            head_dim,
+            q_width,
+            kv_width,
+            intermediate,
+            dense_elements,
+            weight_width_bytes,
+            quantize_bytes_q4,
+            quantize_bytes_q8,
+        })
     }
 
-    /// Recheck the retained receipt after a lazy window graph has actually been evaluated. Opening
-    /// a `Weights` view is not the payload read on MLX, so the guard must also span the later eval.
-    fn ensure_source_unchanged(&self) -> Result<()> {
-        self.validated.read_unchanged::<(), Error>(|_| Ok(()))
+    /// Update metadata to reflect in-place quantization (dense projections become packed).
+    pub(crate) fn mark_quantized(&mut self) {
+        self.dense_elements = 0;
+        self.weight_width_bytes = None;
+        self.quantize_bytes_q4 = 0;
+        self.quantize_bytes_q8 = 0;
     }
 
-    /// Materialize encoder layer `index` out of `view`, quantized exactly like its resident twin, then
-    /// drain the view of precisely the tensors that layer read. Also returns the stored bytes of
-    /// exactly those tensors (dtype x shape off the lazy handles; the read happens inside the layer's
-    /// iOS quantum, which is priced with them) plus the packed copies of a replayed load-time
-    /// quantization.
-    pub(crate) fn materialize_counted(
+    /// Counted iOS quantum geometry over `[batch, tokens, hidden]` at `element_bytes`.
+    pub(crate) fn quantum_geometry(
         &self,
-        view: &mut Weights,
-        index: usize,
-    ) -> Result<(EncoderLayer, u64)> {
-        if index >= self.cfg.n_layers {
-            return Err(Error::Msg(format!(
-                "z-image text-encoder stream: layer {index} is out of range for a {}-layer encoder",
-                self.cfg.n_layers
-            )));
+        batch: i32,
+        tokens: i32,
+        element_bytes: u64,
+        backend: mlx_gen::ios_quantum::Backend,
+    ) -> mlx_gen::ios_quantum::AttentionBlockGeometry {
+        let units = |width: u64| width.div_ceil(self.hidden.max(1));
+        let weight_width = self.weight_width_bytes.unwrap_or(element_bytes);
+        let n = tokens.max(0) as u64;
+        mlx_gen::ios_quantum::AttentionBlockGeometry {
+            batch: batch.max(0) as u64,
+            tokens: n,
+            dim: self.hidden,
+            heads: self.q_width / self.head_dim,
+            context_tokens: 0,
+            ff_hidden: self.intermediate,
+            query_rows: n,
+            element_bytes,
+            weight_bytes: if weight_width < element_bytes {
+                self.dense_elements.saturating_mul(element_bytes)
+            } else {
+                0
+            },
+            attn_hidden_live: 10
+                + 8 * units(self.q_width)
+                + 5 * units(self.kv_width)
+                + 3 * units(self.intermediate),
+            context_live: 0,
+            scores: mlx_gen::ios_quantum::sdpa_scores(
+                backend,
+                self.head_dim,
+                element_bytes,
+                &[(n, n, n)],
+            ),
+            mlp_hidden_live: 0,
+            ff_live: 0,
         }
-        materialize_layer_counted(
-            view,
-            &format!("{}.{index}", self.base),
-            &self.cfg,
-            self.quant_bits,
-        )
+    }
+
+    /// [`Self::quantum_geometry`]'s counted scratch price.
+    pub(crate) fn quantum_scratch(
+        &self,
+        batch: i32,
+        tokens: i32,
+        element_bytes: u64,
+        backend: mlx_gen::ios_quantum::Backend,
+    ) -> u64 {
+        mlx_gen::ios_quantum::attention_block_bytes(self.quantum_geometry(
+            batch,
+            tokens,
+            element_bytes,
+            backend,
+        ))
+    }
+
+    /// The packed bytes `quantize(bits)` builds from the layer's dense projections (0 when packed).
+    pub(crate) fn quantize_bytes(&self, bits: i32) -> u64 {
+        match bits {
+            4 => self.quantize_bytes_q4,
+            8 => self.quantize_bytes_q8,
+            _ => 0,
+        }
     }
 }
 
-/// Materialize the encoder layer at `prefix` out of `view`, quantized at `quant_bits` (the replayed
-/// load-time quantization), with [`layer_counted`]'s count.
-fn materialize_layer_counted(
-    view: &mut Weights,
-    prefix: &str,
-    cfg: &ZTextEncoderConfig,
-    quant_bits: Option<i32>,
-) -> Result<(EncoderLayer, u64)> {
-    let (mut layer, extra) = layer_counted(view, prefix, cfg, quant_bits)?;
-    if let Some(bits) = quant_bits {
-        layer.quantize(bits)?;
-    }
-    Ok((layer, extra))
-}
-
-/// Build the encoder layer at `prefix` from `view` (lazy handles: nothing is read), drain the view of
-/// exactly the tensors it read, and return what the layer's iOS quantum adds for having been
-/// materialized there: the stored bytes of those tensors plus, replaying `quant_bits`, the packed
-/// copies the quantization builds. Does not quantize. Shared with the header-only iOS pricing
-/// (`crate::ios_pricing`), which runs it over shape-only handles.
+/// Inspect one encoder layer at `prefix` from `view` (lazy handles: nothing is read), drain the
+/// view of exactly the tensors it read, and return `(LayerPricingMeta, read_bytes)` where
+/// `read_bytes` is the page-rounded stored capacity of those tensors plus any replayed quantization
+/// packed copies. Shared with header-only iOS pricing (`crate::ios_pricing`).
 pub(crate) fn layer_counted(
     view: &mut Weights,
     prefix: &str,
     cfg: &ZTextEncoderConfig,
     quant_bits: Option<i32>,
-) -> Result<(EncoderLayer, u64)> {
-    let layer = EncoderLayer::from_weights(
-        view,
-        prefix,
-        cfg.n_heads,
-        cfg.n_kv_heads,
-        cfg.head_dim,
-        cfg.rms_norm_eps,
-    )?;
-    // LOAD-BEARING (SC-15750, re-established for this stack by SC-15794): the view keeps its own
-    // refcounted handle to every tensor the constructor cloned. Draining exactly the accessed keys
-    // is what makes the window's drop a real release rather than a no-op that still produces a
-    // correct conditioning tensor. The DiT twin measured 8.0 MiB vs 238.4 MiB on this distinction.
-    // Match the logical capacity domain of the resident inventory and replayed packed outputs.
-    // Already-packed sources need this too: a production MLP scale/offset has 778240 stored
-    // bytes but 786432 page-rounded capacity. This is not a native backing or release witness.
+) -> Result<(LayerPricingMeta, u64)> {
+    let meta = LayerPricingMeta::from_weights(view, prefix, cfg)?;
     let mut extra = view
         .accessed_entries()
         .iter()
@@ -199,75 +190,62 @@ pub(crate) fn layer_counted(
         });
     view.remove_accessed();
     if let Some(bits) = quant_bits {
-        extra = extra.saturating_add(layer.quantize_bytes(bits));
+        extra = extra.saturating_add(meta.quantize_bytes(bits));
     }
-    Ok((layer, extra))
+    Ok((meta, extra))
 }
 
-/// The encoder's carried state across a window boundary.
-///
-/// The resident forward returns `all_hidden_states[-2]` — the **second-to-last** layer output — so it
-/// tracks two arrays, not one. Both must cross the window boundary, and both must be materialized
-/// before the window's weights are released: `second_to_last` is an unevaluated graph referencing an
-/// earlier window's weights, so dropping the window would otherwise free nothing (the exact trap the
-/// materialize hook exists for).
-pub(crate) struct EncoderCarry {
-    pub(crate) prev: Array,
-    pub(crate) second_to_last: Array,
+/// Retained validated-source guard for a streamed Z-Image text encoder, rechecked before and after
+/// deferred window materializations so streaming cannot outlive the validation boundary.
+pub(crate) struct ValidatedStreamGuard {
+    validated: mlx_gen::gen_core::ValidatedEncoderSource,
+    cfg: ZTextEncoderConfig,
+    quant_bits: Option<i32>,
 }
 
-/// Run the encoder's layer stack in windows, materializing each window's weights and releasing them
-/// before advancing. Returns `all_hidden_states[-2]`, identical to the resident loop.
-pub(crate) fn run_windowed_layers(
-    stream: &TextEncoderBlockStream,
-    plan: &BlockPlan,
-    cancel: &CancelFlag,
-    embed: Array,
-    cos: &Array,
-    sin: &Array,
-    mask: &Array,
-) -> Result<Array> {
-    if plan.n_blocks() != stream.n_blocks() {
-        return Err(Error::Msg(format!(
-            "z-image text-encoder stream: block plan covers {} layers but the encoder has {}",
-            plan.n_blocks(),
-            stream.n_blocks()
-        )));
+impl ValidatedStreamGuard {
+    pub(crate) fn new(
+        validated: mlx_gen::gen_core::ValidatedEncoderSource,
+        cfg: ZTextEncoderConfig,
+    ) -> Self {
+        Self {
+            validated,
+            cfg,
+            quant_bits: None,
+        }
     }
-    let init = EncoderCarry {
-        second_to_last: embed.clone(),
-        prev: embed,
-    };
-    let out = mlx_gen::block_residency::run_windowed(
-        plan,
-        cancel,
-        init,
-        || stream.open(),
-        |carry: EncoderCarry, view: &mut Weights, range: Range<usize>| {
-            let EncoderCarry {
-                mut prev,
-                mut second_to_last,
-            } = carry;
-            for i in range {
-                let (layer, read_bytes) = stream.materialize_counted(view, i)?;
-                let cur = super::encoder::layer_quantum(&layer, &prev, cos, sin, mask, read_bytes)?;
-                // Identical bookkeeping to the resident loop: after this step the hidden-state list
-                // would end [..., prev, cur], so the second-to-last is the old `prev`.
-                second_to_last = std::mem::replace(&mut prev, cur);
-            }
-            Ok(EncoderCarry {
-                prev,
-                second_to_last,
-            })
-        },
-        |carry: &EncoderCarry| {
-            use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
-            mlx_gen::exec_policy::MlxExecPolicy::new()
-                .materialize_all([&carry.prev, &carry.second_to_last])?;
-            stream.ensure_source_unchanged()
-        },
-    )?;
-    Ok(out.second_to_last)
+
+    pub(crate) fn set_quant_bits(&mut self, bits: i32) {
+        self.quant_bits = Some(bits);
+    }
+
+    /// Open a fresh lazy view of the validated source, rejecting post-validation tampering.
+    #[cfg(test)]
+    pub(crate) fn open(&self) -> Result<Weights> {
+        let open = |source: &WeightsSource| match source {
+            WeightsSource::Dir(dir) => Weights::from_dir(dir),
+            WeightsSource::File(file) => Weights::from_file(file),
+        };
+        self.validated.read_unchanged(open)
+    }
+
+    /// Recheck that the validated source has not changed on disk since validation.
+    pub(crate) fn ensure_source_unchanged(&self) -> Result<()> {
+        self.validated.read_unchanged::<(), Error>(|_| Ok(()))
+    }
+
+    /// Compute the per-layer stored read capacity + optional load-time quantization bytes for iOS
+    /// `TE_LAYER` quantum pricing under streamed execution.
+    pub(crate) fn layer_read_bytes(&self, prefix: &str, layer_idx: usize) -> Result<u64> {
+        let open = |source: &WeightsSource| match source {
+            WeightsSource::Dir(dir) => Weights::from_dir(dir),
+            WeightsSource::File(file) => Weights::from_file(file),
+        };
+        let mut view = self.validated.read_unchanged(open)?;
+        let lp = super::join(prefix, &format!("layers.{layer_idx}"));
+        let (_, read_bytes) = layer_counted(&mut view, &lp, &self.cfg, self.quant_bits)?;
+        Ok(read_bytes)
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -308,9 +286,6 @@ mod capacity_proofs {
         );
     }
 
-    /// One real packed local-layer source factory, with only a header and a sparse payload extent.
-    /// Nothing evaluates the payload. Dimensions come from the production config/group, not a
-    /// corpus population golden. The oracle is a SOURCE-KEY capacity sum, not native alias identity.
     fn packed_source(
         root: &std::path::Path,
         cfg: &ZTextEncoderConfig,
@@ -390,7 +365,7 @@ mod capacity_proofs {
             );
         }
         let untouched = BTreeSet::from([
-            "model.layers.0.mlp.gate_proj.bias".to_owned(), // actual bias-free constructor ignores it
+            "model.layers.0.mlp.gate_proj.bias".to_owned(),
             "model.layers.0.unused".to_owned(),
             "model.layers.1.unused".to_owned(),
         ]);
@@ -411,7 +386,6 @@ mod capacity_proofs {
 
     #[test]
     fn packed_local_layer_source_capacity_matches_full_logical_quantum() {
-        // Declared FIRST and armed LAST: the marker follows all native owners and fixture scopes.
         let mut completion: Option<Completion> = None;
         if std::env::var_os(CHILD).is_none() {
             let dir = tempfile::tempdir().unwrap();
@@ -429,7 +403,6 @@ mod capacity_proofs {
             );
             return;
         }
-        // BEFORE any Array/model/file factory; no inherited native device or stream is trusted.
         mlx_rs::Device::set_default(&mlx_rs::Device::cpu());
         assert!(crate::test_metal_guard::forbid_metal());
         assert!(crate::test_metal_guard::metal_forbidden());
@@ -484,22 +457,17 @@ mod capacity_proofs {
                 );
                 for (replay, quant_bits) in [None, Some(4), Some(8)].into_iter().enumerate() {
                     let mut view = Weights::from_file(&path).unwrap();
-                    // Re-reading ONE key must not count it twice. This is not arbitrary alias-key
-                    // deduplication: distinct keys sharing an ArrayDesc remain a different domain.
                     let key = selected.keys().next().unwrap();
                     view.require(key).unwrap();
                     view.require(key).unwrap();
                     let (layer, read) =
-                        materialize_layer_counted(&mut view, "model.layers.0", &cfg, quant_bits)
-                            .unwrap();
+                        layer_counted(&mut view, "model.layers.0", &cfg, quant_bits).unwrap();
                     assert_eq!(
                         view.keys().map(str::to_owned).collect::<BTreeSet<_>>(),
                         untouched,
                         "TE-CAPACITY-EXACT-DRAIN: only actual constructor keys leave the view"
                     );
                     assert!(view.accessed_entries().is_empty());
-                    // This PRIVATE layer API no-op does not authorize a production Q4->Q8 load:
-                    // needs_load_time_quant's stored/requested mismatch refusal is unchanged.
                     assert_eq!(layer.quantize_bytes(quant_bits.unwrap_or(stored_bits)), 0);
                     let scratch = layer.quantum_scratch(
                         1,
@@ -510,8 +478,6 @@ mod capacity_proofs {
                     let total = scratch + read;
                     assert_eq!(total, scratch + capacity,
                         "TE-CAPACITY-FULL-QUANTUM: SAME layer scratch plus independent source-key capacity");
-                    // Fresh exact child, with NO admitted/calibrated envelope ever opened. Assert
-                    // the actual requirement's full scratch AND unchanged reserve, not a delta.
                     let old_total = scratch + raw;
                     let reserve = mlx_gen::ios_quantum::PROCESS_RESERVE_BYTES;
                     mlx_gen::ios_quantum::with_cpu_diagnostic_headroom(old_total + reserve, || {
@@ -552,11 +518,10 @@ mod tests {
         let source = contract
             .validate_source(&WeightsSource::Dir(fixture.path().to_path_buf()))
             .unwrap();
-        let stream =
-            TextEncoderBlockStream::new_validated(source, "model", ZTextEncoderConfig::z_image());
+        let guard = ValidatedStreamGuard::new(source, ZTextEncoderConfig::z_image());
 
         std::fs::write(fixture.path().join("config.json"), b"{}\n").unwrap();
-        let error = stream
+        let error = guard
             .open()
             .err()
             .expect("a deferred reopen must reject a post-validation replacement")
@@ -572,12 +537,11 @@ mod tests {
         let source = contract
             .validate_source(&WeightsSource::Dir(fixture.path().to_path_buf()))
             .unwrap();
-        let stream =
-            TextEncoderBlockStream::new_validated(source, "model", ZTextEncoderConfig::z_image());
+        let guard = ValidatedStreamGuard::new(source, ZTextEncoderConfig::z_image());
 
-        let _lazy_view = stream.open().unwrap();
+        let _lazy_view = guard.open().unwrap();
         std::fs::write(fixture.path().join("config.json"), b"{}\n").unwrap();
-        let error = stream
+        let error = guard
             .ensure_source_unchanged()
             .expect_err("payload evaluation must retain the source guard after lazy open")
             .to_string();

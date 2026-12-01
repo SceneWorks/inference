@@ -882,7 +882,7 @@ fn scratch_derives_from_loaded_tensors_and_grows_with_geometry() {
         distinct(
             TE_LAYER_QUANTUM,
             scratch_of(&events, TE_LAYER_QUANTUM),
-            &|backend| te.layer(0, 1, 12, 4, backend).1,
+            &|backend| te.layer_scratch(1, 12, 4, backend),
         );
     }
     eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED quantum_tests::scratch_derives_from_loaded_tensors_and_grows_with_geometry");
@@ -1523,6 +1523,7 @@ fn text_encoder_formulas_track_the_measured_peak() {
         w.cast_all(storage).unwrap();
         let te = AnimaQwen3::from_weights_dtype(&w, "model", cfg, Dtype::Bfloat16).unwrap();
         w.materialize().unwrap();
+        te.materialize_weights().unwrap();
         te
     };
     let s = 48;
@@ -1562,21 +1563,25 @@ fn text_encoder_formulas_track_the_measured_peak() {
         let te = tower(&cfg, storage);
         let (h, cos, sin, m) = te.embed(&ids, &mask).unwrap();
         eval_all(&[&h, &cos, &sin, &m]);
+        assert_eq!(h.dtype(), Dtype::Bfloat16);
+        assert_eq!(cos.dtype(), Dtype::Float32);
+        assert_eq!(sin.dtype(), Dtype::Float32);
+        assert_eq!(m.dtype(), Dtype::Bfloat16);
         let eb = crate::text_encoder::layer_element_bytes(&h, &cos);
         assert_eq!(eb, 4, "the f32 RoPE tables promote the layer to f32");
-        let (layer, scratch) = te.layer(0, 1, s, eb, proof_backend());
-        let out = layer.forward(&h, &cos, &sin, &m).unwrap();
+        let scratch = te.layer_scratch(1, s, eb, proof_backend());
+        let out = te.forward_layer(0, &h, &cos, &sin, &m).unwrap();
         out.eval().unwrap();
         assert_eq!(out.dtype(), Dtype::Float32);
         prove(
             &tag("Anima Qwen3 layer (bf16 in)"),
             scratch,
-            measured(|| layer.forward(&h, &cos, &sin, &m)),
+            measured(|| te.forward_layer(0, &h, &cos, &sin, &m)),
         );
         prove(
             &tag(TE_LAYER_QUANTUM),
             scratch,
-            measured(|| layer.forward(&out, &cos, &sin, &m)),
+            measured(|| te.forward_layer(0, &out, &cos, &sin, &m)),
         );
         prove(
             &tag(TE_NORM_QUANTUM),
@@ -1589,6 +1594,291 @@ fn text_encoder_formulas_track_the_measured_peak() {
         eprintln!("\nIOS_CAPTURE_BODY_COMPLETED quantum_tests::text_encoder_formulas_track_the_measured_peak");
     }
     eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED quantum_tests::text_encoder_formulas_track_the_measured_peak");
+}
+
+/// BF16-weight parity proof against Anima's pre-migration mixed-precision Qwen3 encoder: verifies
+/// that the shared `mlx_llm::CausalLm` path reproduces the exact intermediate activation dtypes
+/// (`embed`: BF16, `cos`/`sin`: F32, `mask`: BF16, layer outputs: F32, final norm: F32) and
+/// conditioning values of the previous `TextRope` + `EncoderLayer` implementation, and diverges
+/// from a pure-BF16 decoder without F32 RoPE promotion.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn text_encoder_bf16_matches_legacy_mixed_precision_and_dtypes() {
+    if !in_cpu_child("text_encoder_bf16_matches_legacy_mixed_precision_and_dtypes") {
+        eprintln!("\nMODEL_INFERENCE_PARENT_COMPLETED quantum_tests::text_encoder_bf16_matches_legacy_mixed_precision_and_dtypes");
+        return;
+    }
+
+    use mlx_gen::attention::{AttentionOp, AttnMask as GenAttnMask, AttnPolicy};
+    use mlx_gen::nn::{apply_text_rope, build_mask, repeat_kv, silu, TextRope};
+    use mlx_llm::config::Architecture;
+    use mlx_llm::primitives::activation::ActivationRole;
+    use mlx_llm::primitives::attention::AttnMask as LlmAttnMask;
+    use mlx_llm::{
+        CausalLm, EncoderLoadOptions, FinalNormPolicy, ModelConfig, TapCombine, TapLayers,
+        TapMaskMode, TapPolicy,
+    };
+    use mlx_rs::fast::rms_norm;
+    use mlx_rs::ops::{add, matmul, multiply};
+
+    let cfg = Qwen3Config {
+        vocab_size: 32,
+        hidden_size: 16,
+        n_layers: 2,
+        n_heads: 4,
+        n_kv_heads: 2,
+        head_dim: 8,
+        rope_theta: 1_000_000.0,
+        rms_norm_eps: 1e-6,
+    };
+    let inter = 48;
+    let mut w = tiny_qwen3_weights(&cfg, inter);
+    w.cast_all(Dtype::Bfloat16).unwrap();
+    w.materialize().unwrap();
+
+    let ids = Array::from_slice(&[1i32, 7, 13, 21, 3, 19], &[1, 6]);
+    let attn_mask = Array::from_slice(&[1i32, 1, 1, 1, 1, 0], &[1, 6]);
+    eval_all(&[&ids, &attn_mask]);
+
+    // Faithful inline replay of Anima's pre-migration BF16 encoder (`origin/main`:
+    // `TokenEmbedding` cast to BF16, F32 `TextRope::forward`, BF16 mask, BF16 weights with
+    // per-head `q_norm`/`k_norm`, `apply_text_rope`, `repeat_kv`, `AttentionOp::attend_bhsd`,
+    // `SwiGluMlp`, and final `rms_norm`).
+    let legacy_embed = {
+        let table = w.require("model.embed_tokens.weight").unwrap();
+        let flat = ids.reshape(&[-1]).unwrap();
+        table
+            .take_axis(&flat, 0)
+            .unwrap()
+            .reshape(&[1, 6, cfg.hidden_size])
+            .unwrap()
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap()
+    };
+    let (legacy_cos, legacy_sin) = TextRope::new(cfg.head_dim, cfg.rope_theta)
+        .forward(6)
+        .unwrap();
+    let legacy_mask = build_mask(&attn_mask, 1, 6)
+        .unwrap()
+        .as_dtype(Dtype::Bfloat16)
+        .unwrap();
+    let linear = |x: &Array, key: &str| -> Array {
+        let weight = w.require(key).unwrap();
+        matmul(x, weight.t()).unwrap()
+    };
+    let legacy_layer = |i: usize, x: &Array| -> Array {
+        let p = format!("model.layers.{i}");
+        let normed = rms_norm(
+            x,
+            w.require(&format!("{p}.input_layernorm.weight")).unwrap(),
+            cfg.rms_norm_eps,
+        )
+        .unwrap();
+        let q = linear(&normed, &format!("{p}.self_attn.q_proj.weight"))
+            .reshape(&[1, 6, cfg.n_heads, cfg.head_dim])
+            .unwrap();
+        let k = linear(&normed, &format!("{p}.self_attn.k_proj.weight"))
+            .reshape(&[1, 6, cfg.n_kv_heads, cfg.head_dim])
+            .unwrap();
+        let v = linear(&normed, &format!("{p}.self_attn.v_proj.weight"))
+            .reshape(&[1, 6, cfg.n_kv_heads, cfg.head_dim])
+            .unwrap();
+        let q = rms_norm(
+            &q,
+            w.require(&format!("{p}.self_attn.q_norm.weight")).unwrap(),
+            cfg.rms_norm_eps,
+        )
+        .unwrap();
+        let k = rms_norm(
+            &k,
+            w.require(&format!("{p}.self_attn.k_norm.weight")).unwrap(),
+            cfg.rms_norm_eps,
+        )
+        .unwrap();
+        let q = apply_text_rope(&q, &legacy_cos, &legacy_sin).unwrap();
+        let k = apply_text_rope(&k, &legacy_cos, &legacy_sin).unwrap();
+        let groups = cfg.n_heads / cfg.n_kv_heads;
+        let k = repeat_kv(&k, groups).unwrap();
+        let v = repeat_kv(&v, groups).unwrap();
+        let q = q.transpose_axes(&[0, 2, 1, 3]).unwrap();
+        let k = k.transpose_axes(&[0, 2, 1, 3]).unwrap();
+        let v = v.transpose_axes(&[0, 2, 1, 3]).unwrap();
+        let scale = (cfg.head_dim as f32).powf(-0.5);
+        let o = AttentionOp::attend_bhsd(
+            &q,
+            &k,
+            &v,
+            scale,
+            GenAttnMask::Additive(&legacy_mask),
+            AttnPolicy::dense(),
+        )
+        .unwrap();
+        let o = o
+            .transpose_axes(&[0, 2, 1, 3])
+            .unwrap()
+            .reshape(&[1, 6, cfg.n_heads * cfg.head_dim])
+            .unwrap();
+        let attn_out = linear(&o, &format!("{p}.self_attn.o_proj.weight"));
+        let h = add(x, &attn_out).unwrap();
+        let normed2 = rms_norm(
+            &h,
+            w.require(&format!("{p}.post_attention_layernorm.weight"))
+                .unwrap(),
+            cfg.rms_norm_eps,
+        )
+        .unwrap();
+        let gate = silu(&linear(&normed2, &format!("{p}.mlp.gate_proj.weight"))).unwrap();
+        let up = linear(&normed2, &format!("{p}.mlp.up_proj.weight"));
+        let mlp_out = linear(
+            &multiply(&gate, &up).unwrap(),
+            &format!("{p}.mlp.down_proj.weight"),
+        );
+        add(&h, &mlp_out).unwrap()
+    };
+    let legacy_l0 = legacy_layer(0, &legacy_embed);
+    let legacy_l1 = legacy_layer(1, &legacy_l0);
+    let legacy_final = rms_norm(
+        &legacy_l1,
+        w.require("model.norm.weight").unwrap(),
+        cfg.rms_norm_eps,
+    )
+    .unwrap();
+    eval_all(&[
+        &legacy_embed,
+        &legacy_cos,
+        &legacy_sin,
+        &legacy_mask,
+        &legacy_l0,
+        &legacy_l1,
+        &legacy_final,
+    ]);
+
+    // Shared `AnimaQwen3` (backed by `mlx_llm::CausalLm` with F32 RoPE).
+    let te = AnimaQwen3::from_weights(&w, "model", &cfg).unwrap();
+    te.materialize_weights().unwrap();
+    assert_eq!(te.compute_dtype(), Dtype::Bfloat16);
+    assert_eq!(te.rope_dtype(), Dtype::Float32);
+
+    let (got_embed, got_cos, got_sin, got_mask) = te.embed(&ids, &attn_mask).unwrap();
+    let got_l0 = te
+        .forward_layer(0, &got_embed, &got_cos, &got_sin, &got_mask)
+        .unwrap();
+    let got_l1 = te
+        .forward_layer(1, &got_l0, &got_cos, &got_sin, &got_mask)
+        .unwrap();
+    let got_final = te.final_norm(&got_l1).unwrap();
+    let got_full = te.forward(&ids, &attn_mask).unwrap();
+    eval_all(&[
+        &got_embed, &got_cos, &got_sin, &got_mask, &got_l0, &got_l1, &got_final, &got_full,
+    ]);
+
+    // Exact intermediate activation dtype parity at every boundary.
+    assert_eq!(got_embed.dtype(), legacy_embed.dtype());
+    assert_eq!(got_embed.dtype(), Dtype::Bfloat16);
+    assert_eq!(got_cos.dtype(), legacy_cos.dtype());
+    assert_eq!(got_cos.dtype(), Dtype::Float32);
+    assert_eq!(got_sin.dtype(), legacy_sin.dtype());
+    assert_eq!(got_sin.dtype(), Dtype::Float32);
+    assert_eq!(got_mask.dtype(), legacy_mask.dtype());
+    assert_eq!(got_mask.dtype(), Dtype::Bfloat16);
+    assert_eq!(got_l0.dtype(), legacy_l0.dtype());
+    assert_eq!(got_l0.dtype(), Dtype::Float32);
+    assert_eq!(got_l1.dtype(), legacy_l1.dtype());
+    assert_eq!(got_l1.dtype(), Dtype::Float32);
+    assert_eq!(got_final.dtype(), legacy_final.dtype());
+    assert_eq!(got_final.dtype(), Dtype::Float32);
+    assert_eq!(got_full.dtype(), Dtype::Float32);
+
+    let max_abs_diff = |a: &Array, b: &Array| -> f32 {
+        let av = f32_bytes(a);
+        let bv = f32_bytes(b);
+        assert_eq!(av.len(), bv.len());
+        av.iter()
+            .zip(&bv)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+    for (stage, got, expected, tol) in [
+        ("embed", &got_embed, &legacy_embed, 0.0f32),
+        ("cos", &got_cos, &legacy_cos, 1e-6),
+        ("sin", &got_sin, &legacy_sin, 1e-6),
+        ("layer0", &got_l0, &legacy_l0, 1e-5),
+        ("layer1", &got_l1, &legacy_l1, 1e-5),
+        ("final_norm", &got_final, &legacy_final, 1e-5),
+        ("full_forward", &got_full, &legacy_final, 1e-5),
+        ("full_vs_stepwise", &got_full, &got_final, 0.0f32),
+    ] {
+        let diff = max_abs_diff(got, expected);
+        assert!(
+            diff <= tol,
+            "Anima BF16 parity mismatch at {stage}: max_abs_diff={diff:.3e} > {tol:.3e}"
+        );
+    }
+
+    // Discriminating negative control: a pure-BF16 `CausalLm` (without F32 RoPE promotion) keeps
+    // the stack and final norm in BF16 and measurably diverges from the previous encoder.
+    let pure_bf16_cfg = ModelConfig {
+        hidden_size: cfg.hidden_size,
+        intermediate_size: inter,
+        num_layers: cfg.n_layers,
+        num_heads: cfg.n_heads,
+        num_kv_heads: cfg.n_kv_heads,
+        head_dim: cfg.head_dim,
+        vocab_size: cfg.vocab_size,
+        rms_norm_eps: cfg.rms_norm_eps,
+        rope_theta: cfg.rope_theta,
+        rope_scaling: None,
+        tie_word_embeddings: false,
+        architecture: Architecture::Qwen3,
+        max_position_embeddings: 0,
+        quantization: None,
+        moe: None,
+        attn_logit_softcap: None,
+        final_logit_softcap: None,
+        query_pre_attn_scalar: None,
+        partial_rotary_factor: 1.0,
+        mla: None,
+        yarn: None,
+        mrope_section: None,
+        gemma4: None,
+        activation_role: ActivationRole::LlmDecode,
+    };
+    let pure_policy = TapPolicy::new(TapLayers::Final)
+        .with_final_norm(FinalNormPolicy::ApplyToFinalBlock)
+        .with_combine(TapCombine::Single)
+        .with_mask_mode(TapMaskMode::CausalWithPadding);
+    let pure_opts = EncoderLoadOptions::for_tap_policy(&pure_policy, cfg.n_layers)
+        .unwrap()
+        .with_weight_prefix("model");
+    let llm_weights = w
+        .select_renamed(|k| Some(k.to_string()))
+        .into_language_weights();
+    let pure_lm = CausalLm::build_lazy_with_dtypes(
+        &llm_weights,
+        "model",
+        pure_bf16_cfg,
+        None,
+        Dtype::Bfloat16,
+        Dtype::Bfloat16,
+        &pure_opts,
+    )
+    .unwrap();
+    let pure_out = pure_lm
+        .encode_taps(&ids, LlmAttnMask::Additive(&got_mask), &pure_policy)
+        .unwrap()
+        .into_single()
+        .unwrap();
+    pure_out.eval().unwrap();
+    assert_eq!(pure_out.dtype(), Dtype::Bfloat16);
+    let pure_drift = max_abs_diff(&pure_out, &legacy_final);
+    assert!(
+        pure_drift > 1e-3,
+        "pure-BF16 RoPE path must measurably diverge from legacy F32-RoPE promotion (got {pure_drift:.3e})"
+    );
+
+    eprintln!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED quantum_tests::text_encoder_bf16_matches_legacy_mixed_precision_and_dtypes"
+    );
 }
 
 // ---- Phase-boundary materializations -------------------------------------------------------------

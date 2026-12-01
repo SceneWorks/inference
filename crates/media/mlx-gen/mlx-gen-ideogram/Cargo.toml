@@ -11,6 +11,8 @@ autotests = false
 
 [dependencies]
 mlx-gen = { path = ".." }
+# Shared Qwen3-VL text encoder (`mlx_llm::CausalLm` + `TapPolicy`).
+mlx-llm = { workspace = true }
 # Reuse the AutoencoderKLFlux2 VAE: Ideogram 4's VAE is the same architecture as FLUX.2's
 # (model_index `AutoencoderKLFlux2`), so `Flux2Vae` loads Ideogram's converted weights directly.
 mlx-gen-flux2 = { path = "../mlx-gen-flux2" }
@@ -45,4 +47,4 @@ name = "integration"
 path = "tests/main.rs"
 
 [features]
-model-inference-proof = ["mlx-gen/model-inference-proof", "mlx-gen-flux2/model-inference-proof", "mlx-gen-pid/model-inference-proof", "sceneworks-gen-core-family/model-inference-proof"]
+model-inference-proof = ["mlx-gen/model-inference-proof", "mlx-llm/model-inference-proof", "mlx-gen-flux2/model-inference-proof", "mlx-gen-pid/model-inference-proof", "sceneworks-gen-core-family/model-inference-proof"]

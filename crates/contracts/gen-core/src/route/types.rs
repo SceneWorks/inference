@@ -51,6 +51,9 @@ pub struct FamilyModelSpec {
     pub supports_expert_switching: bool,
     /// Perturbed-Attention Guidance structural capability on this denoiser's attention blocks.
     pub pag: Option<PagCapability>,
+    /// Shared-image negative attention branch available on this route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nag: Option<crate::NagCapability>,
 }
 
 impl FamilyModelSpec {
@@ -64,6 +67,7 @@ impl FamilyModelSpec {
             supports_multiphase_denoise: false,
             supports_expert_switching: false,
             pag: None,
+            nag: None,
         }
     }
 
@@ -88,6 +92,11 @@ impl FamilyModelSpec {
         self
     }
 
+    pub const fn with_nag(mut self, capability: crate::NagCapability) -> Self {
+        self.nag = Some(capability);
+        self
+    }
+
     /// Attach a [`PagCapability`] declaration for this denoiser's attention blocks.
     pub fn with_pag(mut self, pag: PagCapability) -> Self {
         self.pag = Some(pag);
@@ -107,6 +116,9 @@ pub struct FamilyDriverSpec {
     pub supports_expert_switching: bool,
     /// Perturbed-Attention Guidance structural capability on this driver's denoiser blocks.
     pub pag: Option<PagCapability>,
+    /// Shared-image negative attention branch available on this route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nag: Option<crate::NagCapability>,
 }
 
 impl FamilyDriverSpec {
@@ -117,6 +129,7 @@ impl FamilyDriverSpec {
             supports_multiphase_denoise: false,
             supports_expert_switching: false,
             pag: None,
+            nag: None,
         }
     }
 
@@ -129,6 +142,11 @@ impl FamilyDriverSpec {
     /// Declare MoE expert-switching support across phase boundaries.
     pub const fn with_expert_switching(mut self) -> Self {
         self.supports_expert_switching = true;
+        self
+    }
+
+    pub const fn with_nag(mut self, capability: crate::NagCapability) -> Self {
+        self.nag = Some(capability);
         self
     }
 
@@ -228,6 +246,14 @@ impl ModelBinding {
             Self::FamilyModel(spec) => spec.supports_expert_switching,
             Self::FamilyDriver(spec) => spec.supports_expert_switching,
             Self::NonDiffusion { .. } => false,
+        }
+    }
+
+    pub fn nag(&self) -> Option<&crate::NagCapability> {
+        match self {
+            Self::FamilyModel(spec) => spec.nag.as_ref(),
+            Self::FamilyDriver(spec) => spec.nag.as_ref(),
+            Self::NonDiffusion { .. } => None,
         }
     }
 

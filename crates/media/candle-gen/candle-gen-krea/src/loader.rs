@@ -128,6 +128,54 @@ struct NativeW4A8 {
     resources: std::sync::Arc<candle_gen::weights::ProjectionResources>,
 }
 
+/// Bridges a checkpoint-native [`AdaptLinear`] built by [`LogicalWeightReader::native_projection`]
+/// onto `candle_llm`'s [`NativeLinearWeight`] seam without materializing dense coefficients.
+struct AdaptNativeLinearWeight {
+    layer: AdaptLinear,
+    dims: (usize, usize),
+    device: Device,
+    compute_dtype: DType,
+    format_id: &'static str,
+    resident_bytes: u64,
+}
+
+impl candle_gen::candle_nn::linear::NativeLinearWeight for AdaptNativeLinearWeight {
+    fn forward(&self, x: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
+        let y = self.layer.forward_upcast(x)?;
+        match bias {
+            Some(b) => y.broadcast_add(&b.to_dtype(y.dtype())?),
+            None => Ok(y),
+        }
+    }
+
+    fn dense_weight(&self) -> Result<Tensor> {
+        Err(Error::Msg(format!(
+            "krea: native `{}` projection does not support dense coefficient export",
+            self.format_id
+        )))
+    }
+
+    fn compute_dtype(&self) -> DType {
+        self.compute_dtype
+    }
+
+    fn format_id(&self) -> &'static str {
+        self.format_id
+    }
+
+    fn resident_bytes(&self) -> u64 {
+        self.resident_bytes
+    }
+
+    fn dims(&self) -> (usize, usize) {
+        self.dims
+    }
+
+    fn device(&self) -> &Device {
+        &self.device
+    }
+}
+
 /// The raw-storage view `W4A8Linear::from_weights` reads one delegated projection through: physical
 /// native keys, `I8` codes carried as their exact bytes in `U8` (Candle has no signed-byte dtype),
 /// every other operand at its stored dtype. The same contract as
@@ -225,14 +273,15 @@ impl Weights {
         external_cache_root: Option<&Path>,
         cancel: Option<&candle_gen::gen_core::CancelFlag>,
     ) -> Result<Self> {
-        let plan = crate::weight_plan::component_load_plan();
+        let component_id = component_id_for(dir);
+        let plan = crate::weight_plan::component_load_plan_for(&component_id);
         let source = candle_gen::gen_core::WeightsSource::Dir(dir.to_path_buf());
         let default_cancel = candle_gen::gen_core::CancelFlag::default();
         let active_cancel = cancel.unwrap_or(&default_cancel);
         let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
         let (weights, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
             &plan,
-            "transformer",
+            &component_id,
             &source,
             None,
             None,
@@ -302,13 +351,14 @@ impl Weights {
         let pinned_source = candle_gen::gen_core::PinnedWeightsFile::pin(path)
             .map_err(|error| Error::Msg(error.to_string()))?;
         let loader_path = pinned_source.loader_path().to_path_buf();
-        let plan = crate::weight_plan::component_load_plan();
+        let component_id = component_id_for(path);
+        let plan = crate::weight_plan::component_load_plan_for(&component_id);
         let source = candle_gen::gen_core::WeightsSource::File(loader_path.clone());
         let cancel = candle_gen::gen_core::CancelFlag::default();
         let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
         let (weights, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
             &plan,
-            "transformer",
+            &component_id,
             &source,
             None,
             None,
@@ -1181,6 +1231,44 @@ impl Weights {
         self.dtype
     }
 
+    /// Build a checkpoint-native projection operator (CUDA FP8 / ConvRot) via
+    /// [`LogicalWeightReader::native_projection`] without materializing dense float coefficients.
+    pub(crate) fn native_projection_weight(
+        &self,
+        base: &str,
+    ) -> Result<Option<std::sync::Arc<dyn candle_gen::candle_nn::linear::NativeLinearWeight>>> {
+        let weight_key = format!("{base}.weight");
+        if self.overlay.contains_key(&weight_key) {
+            return Ok(None);
+        }
+        let Some(reader) = self
+            .logical
+            .as_ref()
+            .filter(|r| r.has_native_projection(&weight_key))
+        else {
+            return Ok(None);
+        };
+        let planned = reader.planned(&weight_key);
+        let format_id = planned.map_or("native", |p| p.codec_id);
+        let resident_bytes = planned.map_or(0, |p| p.residency.resident_bytes);
+        let layer = self
+            .read_source_unchanged(|| {
+                reader
+                    .native_projection(&weight_key, None)
+                    .map_err(|e| Error::Msg(e.to_string()))
+            })?
+            .ok_or_else(|| Error::Msg(format!("{weight_key}: missing native projection")))?;
+        let dims = layer.base_shape();
+        Ok(Some(std::sync::Arc::new(AdaptNativeLinearWeight {
+            layer,
+            dims,
+            device: self.device.clone(),
+            compute_dtype: self.dtype,
+            format_id,
+            resident_bytes,
+        })))
+    }
+
     /// The MLX `quantization` block when this component is a packed q4/q8 tier, else `None`.
     pub fn packed(&self) -> Option<PackedConfig> {
         self.packed
@@ -1354,6 +1442,15 @@ impl Weights {
         }
         self.get(weight_key)
     }
+}
+
+/// The component a directory or file belongs to, named the way load progress names it (the
+/// component the request registered for the path, else the path rule: `text_encoder`, `vae`, …),
+/// for the weight lifecycle's progress events.
+fn component_id_for(path: &Path) -> String {
+    candle_gen::gen_core::LoadActivityContext::capture()
+        .component(path)
+        .replace(' ', "_")
 }
 
 /// Whether a codec id names a **block-padded** encoding — one whose stored grid is a padded
@@ -1835,8 +1932,8 @@ pub fn embedding_detect(w: &Weights, base: &str) -> Result<QEmbedding> {
     Ok(QEmbedding::dense(Embedding::new(weight, hidden)))
 }
 
-/// Standard RMSNorm over the last dim with weight `w` and eps (candle's fused op). Used by the Qwen3-VL
-/// text encoder (whose norm weight is applied directly, NOT the DiT's `+1` convention).
+/// Standard RMSNorm over the last dim with weight `w` and eps (candle's fused op).
+#[allow(dead_code)]
 pub(crate) fn rmsnorm(x: &Tensor, w: &Tensor, eps: f64) -> Result<Tensor> {
     candle_gen::candle_nn::ops::rms_norm(&x.contiguous()?, w, eps as f32)
 }

@@ -858,6 +858,51 @@ impl LlmRope {
         trig_tables(&emb, self.attention_scale, dtype)
     }
 
+    /// Chunked 3-D multimodal RoPE `(cos, sin)` tables (Qwen2.5-VL layout: contiguous sections
+    /// `[t, h, w]` repeated across the two halves of `dim`).
+    pub fn mrope_cos_sin(
+        &self,
+        position_ids: [&[i32]; 3],
+        sections: [usize; 3],
+        dtype: DType,
+        device: &Device,
+    ) -> crate::Result<(Tensor, Tensor)> {
+        if self.interleaved {
+            return Err(crate::CandleError::Unsupported(
+                "mrope_cos_sin requires the NeoX (half-split) convention".into(),
+            ));
+        }
+        let half = self.inv_freq.len();
+        let sum: usize = sections.iter().sum();
+        if sum != half {
+            return Err(crate::CandleError::Msg(format!(
+                "mrope sections {sections:?} sum to {sum}, expected dim/2 = {half}"
+            )));
+        }
+        let l = position_ids[0].len();
+        if position_ids.iter().any(|row| row.len() != l) {
+            return Err(crate::CandleError::Msg(format!(
+                "mrope position_ids rows must share one length, got {:?}",
+                position_ids.map(<[i32]>::len)
+            )));
+        }
+        let mut axis_of = Vec::with_capacity(half);
+        for (axis, &width) in sections.iter().enumerate() {
+            axis_of.extend(std::iter::repeat_n(axis, width));
+        }
+        let mut emb = Vec::with_capacity(l * self.dim);
+        #[allow(clippy::needless_range_loop)]
+        for p in 0..l {
+            let freqs: Vec<f32> = (0..half)
+                .map(|c| position_ids[axis_of[c]][p] as f32 * self.inv_freq[c])
+                .collect();
+            emb.extend_from_slice(&freqs);
+            emb.extend_from_slice(&freqs);
+        }
+        let emb = Tensor::from_vec(emb, (1, l, self.dim), device)?;
+        Ok(trig_tables(&emb, self.attention_scale, dtype)?)
+    }
+
     pub fn mrope_interleaved_cos_sin(
         &self,
         position_ids: [&[i32]; 3],

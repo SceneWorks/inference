@@ -113,6 +113,21 @@ pub fn sliding_causal_mask(
     )?)
 }
 
+/// The additive symmetric **bidirectional** sliding-window mask `[1, 1, q_len, k_len]` (`0` keep /
+/// a large finite negative to block) — Gemma 4 `use_bidirectional_attention: "all"` and
+/// bidirectional encoder taps on sliding-window layers.
+pub fn sliding_bidirectional_mask(
+    q_len: usize,
+    k_len: usize,
+    window: i32,
+    dtype: DType,
+    device: &Device,
+) -> Result<Tensor> {
+    Ok(candle_layers::attention::sliding_bidirectional_mask(
+        q_len, k_len, window, dtype, device,
+    )?)
+}
+
 // Host-side causal-mask tiles built (and the widest), used to pin the decode fast path and tile
 // bound. Per thread (sc-24140).
 #[cfg(test)]

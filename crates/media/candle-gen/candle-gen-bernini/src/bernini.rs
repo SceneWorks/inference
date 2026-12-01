@@ -77,10 +77,12 @@ use crate::process::{
 };
 use crate::qwen2_5_vl::{Qwen25VlText, QwenVlTextConfig};
 use crate::template::BerniniTemplate;
-use crate::vision::{VisionConfig, VisionTower};
 use crate::vit_preprocess::{
     normalized_frame, pack_patches, preprocess_image, smart_resize, smart_video_nframes, FACTOR,
     IMAGE_MEAN, IMAGE_STD, MERGE_SIZE, PATCH_SIZE, TEMPORAL_PATCH_SIZE,
+};
+use candle_llm::models::qwen25_vision::{
+    Qwen25VisionConfig as VisionConfig, Qwen25VisionModel as VisionTower,
 };
 use gen_core_family::bernini_plan::{
     build_bernini_render_plan, BerniniBackendKind, BerniniEntrypoint, BerniniFullVitMode,
@@ -208,7 +210,7 @@ impl BerniniPlanner {
     ) -> CResult<Self> {
         let cfg_path = root.join(PLANNER_QWEN_CONFIG_FILE);
         let qcfg = QwenVlTextConfig::from_config_json(&cfg_path)?;
-        let vcfg = VisionConfig::from_config_json(&cfg_path)?;
+        let vcfg = VisionConfig::from_config_json(&cfg_path).map_err(CandleError::from)?;
 
         let preflight = |component_id: &str, source: WeightsSource| -> CResult<()> {
             let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
@@ -228,7 +230,8 @@ impl BerniniPlanner {
         let mllm_vb =
             candle_gen::component_vb(root, PLANNER_MLLM_DIR, PLANNER_DTYPE, device, MODEL_ID)?;
         let backbone = Qwen25VlText::new(qcfg, mllm_vb.pp(PLANNER_MLLM_BACKBONE_PP))?;
-        let vision = VisionTower::new(vcfg, mllm_vb.pp(PLANNER_MLLM_VISION_PP))?;
+        let vision = VisionTower::from_var_builder(mllm_vb.pp(PLANNER_MLLM_VISION_PP), vcfg)
+            .map_err(CandleError::from)?;
 
         preflight(
             "connector",
@@ -320,8 +323,10 @@ fn vit_encode_image(
         IMAGE_STD,
         dev,
     )?;
-    let g = [grid[0] as usize, grid[1] as usize, grid[2] as usize];
-    let feat = planner.vision.forward(&pixels, &[g])?;
+    let feat = planner
+        .vision
+        .forward(&pixels, &[grid])
+        .map_err(CandleError::from)?;
     Ok((feat, grid))
 }
 
@@ -360,8 +365,10 @@ fn vit_encode_video(
     let refs: Vec<&Tensor> = chw_t.iter().collect();
     let frames_t = Tensor::cat(&refs, 0)?; // [F, 3, H, W]
     let (pixels, grid) = pack_patches(&frames_t, PATCH_SIZE, TEMPORAL_PATCH_SIZE, MERGE_SIZE)?;
-    let g = [grid[0] as usize, grid[1] as usize, grid[2] as usize];
-    let feat = planner.vision.forward(&pixels, &[g])?;
+    let feat = planner
+        .vision
+        .forward(&pixels, &[grid])
+        .map_err(CandleError::from)?;
     Ok((feat, grid))
 }
 

@@ -8,12 +8,11 @@
 //! and registered so the worker can `load_image_embedder("clip_vit_l14", …)`. The vector is returned
 //! **raw** (un-normalized) — callers L2-normalize for cosine, exactly like `FaceEmbedder`.
 //!
-//! The transformer body, ViT-L/14 config, and CLIP preprocessing are reused from `mlx-gen-sdxl`
-//! ([`ClipVisionEncoder`], [`VisionConfig::vit_l_14`], [`preprocess_clip_image`]); only the small
+//! The transformer body and ViT-L/14 config are reused from `mlx-gen::towers::clip_vision`
+//! ([`ClipVisionTower`], [`ClipVisionConfig::vit_l_14`]) and CLIP preprocessing from
+//! `mlx-gen-sdxl` ([`preprocess_clip_image`]); only the small
 //! pooling + projection head lives here.
 
-use mlx_gen::adapters::AdaptableLinear;
-use mlx_rs::fast::layer_norm;
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::gen_core::runtime::{LoadSpec, WeightsSource};
@@ -22,15 +21,13 @@ use mlx_gen::gen_core::{
     TextEmbedderDescriptor,
 };
 use mlx_gen::media::Image;
+use mlx_gen::quant::DEFAULT_GROUP_SIZE;
 use mlx_gen::tokenizer::{ChatTemplate, TextTokenizer, TokenizerConfig};
+use mlx_gen::towers::clip_text::{ClipTextConfig, ClipTextTower};
+use mlx_gen::towers::clip_vision::{ClipVisionConfig, ClipVisionTower};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
-use mlx_gen_sdxl::{
-    preprocess_clip_image, ClipTextConfig, ClipTextEncoder, ClipVisionEncoder, VisionConfig,
-};
-
-/// CLIP LN epsilon (matches the body + diffusers `layer_norm_eps`).
-const LN_EPS: f32 = 1e-5;
+use mlx_gen_sdxl::preprocess_clip_image;
 
 /// The provider id used to load this embedder (`load_image_embedder("clip_vit_l14", …)`).
 pub const MODEL_ID: &str = "clip_vit_l14";
@@ -67,58 +64,31 @@ pub fn text_descriptor() -> TextEmbedderDescriptor {
     TEXT_DESCRIPTOR.clone()
 }
 
-/// CLIP ViT-L/14 image embedder: the `mlx-gen-sdxl` ViT body + the `CLIPVisionModelWithProjection`
-/// pooling + projection head.
+/// CLIP ViT-L/14 image embedder backed by the shared L2 [`ClipVisionTower`].
 pub struct ClipImageEmbedder {
-    body: ClipVisionEncoder,
-    post_ln_w: Array,
-    post_ln_b: Array,
-    /// `visual_projection.weight` `[projection_dim, hidden]` (no bias). 768×1024 for ViT-L/14.
-    visual_projection: AdaptableLinear,
-    /// Compute dtype (the loaded weight dtype).
-    dtype: Dtype,
+    tower: ClipVisionTower,
 }
 
 impl ClipImageEmbedder {
     /// Load from an `openai/clip-vit-large-patch14` checkpoint dir: the `vision_model.*` body +
     /// `vision_model.post_layernorm.*` + top-level `visual_projection.weight`.
     pub fn from_weights(w: &Weights) -> Result<Self> {
-        let body = ClipVisionEncoder::from_weights(w, &VisionConfig::vit_l_14())?;
-        let visual_projection = mlx_gen::quant::lin(
+        let cfg = ClipVisionConfig::vit_l_14().with_cls_projection();
+        let tower = ClipVisionTower::from_weights_with_prefix_and_loader(
             w,
-            "visual_projection",
-            false,
-            mlx_gen::quant::DEFAULT_GROUP_SIZE,
+            "vision_model",
+            &cfg,
+            |weights, base, bias| mlx_gen::quant::lin(weights, base, bias, DEFAULT_GROUP_SIZE),
         )?;
-        Ok(Self {
-            body,
-            post_ln_w: w.require("vision_model.post_layernorm.weight")?.clone(),
-            post_ln_b: w.require("vision_model.post_layernorm.bias")?.clone(),
-            dtype: visual_projection
-                .weight_dtype()
-                .unwrap_or(w.require("vision_model.post_layernorm.weight")?.dtype()),
-            visual_projection,
-        })
+        Ok(Self { tower })
     }
 
-    /// `pixel_values` NHWC `[B, 224, 224, 3]` (CLIP-normalised) → `image_embeds` `[B, 768]`. Mirrors
-    /// diffusers `self.image_encoder(image).image_embeds`: tower → CLS of the last hidden state →
-    /// `post_layernorm` → `visual_projection`. Returns f32.
+    /// `pixel_values` NHWC `[B, 224, 224, 3]` (CLIP-normalised) → `image_embeds` `[B, 768]` (f32).
     pub fn image_embeds(&self, pixel_values: &Array) -> Result<Array> {
-        let pixel_values = pixel_values.as_dtype(self.dtype)?;
-        let states = self.body.hidden_states(&pixel_values)?;
-        let last = states
-            .last()
-            .ok_or_else(|| Error::Msg("clip image embedder produced no hidden states".into()))?; // [B, 257, 1024]
-        let cls = last.take_axis(Array::from_int(0), 1)?; // [B, 1024] (CLS token, axis dropped)
-        let pooled = layer_norm(&cls, Some(&self.post_ln_w), Some(&self.post_ln_b), LN_EPS)?;
-        // visual_projection is a bias-free Linear with weight [proj, hidden] → embeds = pooled · Wᵀ.
-        let embeds = self.visual_projection.forward(&pooled)?;
-        Ok(embeds.as_dtype(Dtype::Float32)?)
+        self.tower.image_embeds(pixel_values)
     }
 
-    /// One image → its raw 768-d CLIP embedding as host floats. CLIP preprocess (resize/center-crop
-    /// 224² + mean/std) → tower → projection head → `Vec<f32>`.
+    /// One image → its raw 768-d CLIP embedding as host floats.
     fn embed_internal(&self, image: &Image) -> Result<Vec<f32>> {
         let pixel_values = preprocess_clip_image(image)?;
         let embeds = self.image_embeds(&pixel_values)?; // [1, 768]
@@ -138,10 +108,9 @@ impl ImageEmbedder for ClipImageEmbedder {
     }
 }
 
-/// CLIP ViT-L/14 text embedder: the `mlx-gen-sdxl` CLIP-L text body + the
-/// `CLIPTextModelWithProjection` pooled `text_projection` head.
+/// CLIP ViT-L/14 text embedder backed by the shared L2 [`ClipTextTower`].
 pub struct ClipTextEmbedder {
-    encoder: ClipTextEncoder,
+    encoder: ClipTextTower,
     tokenizer: TextTokenizer,
 }
 
@@ -159,15 +128,17 @@ impl ClipTextEmbedder {
                 pad_to_max_length: true,
             },
         )?;
-        let encoder = ClipTextEncoder::from_weights(&weights, "text_model", &clip_text_config())?;
-        // Materialize at load — only the text tower this reads, not the snapshot's vision tower
-        // (sc-24245; see [`load`]).
+        let encoder = ClipTextTower::from_weights(
+            &weights,
+            "text_model",
+            &ClipTextConfig::clip_l_77_projected(),
+            DEFAULT_GROUP_SIZE,
+        )?;
         weights.materialize_accessed()?;
         Ok(Self { encoder, tokenizer })
     }
 
-    /// `text` → projected CLIP `text_embeds` `[1, 768]` as f32. The SDXL encoder's projected path
-    /// applies `text_projection.weight` to the pooled EOS hidden state.
+    /// `text` → projected CLIP `text_embeds` `[1, 768]` as f32.
     pub fn text_embeds(&self, text: &str) -> Result<Array> {
         let tokens = self.tokenizer.tokenize(text)?;
         let (input_ids, _) = mlx_gen::tokenizer::to_arrays(&tokens);
@@ -191,12 +162,6 @@ impl TextEmbedder for ClipTextEmbedder {
     fn embed_text(&self, text: &str) -> GenResult<Vec<f32>> {
         self.embed_text_internal(text).map_err(Into::into)
     }
-}
-
-fn clip_text_config() -> ClipTextConfig {
-    let mut cfg = ClipTextConfig::sdxl_te1();
-    cfg.projection_dim = Some(768);
-    cfg
 }
 
 /// Load the embedder from a weights directory (the `openai/clip-vit-large-patch14` snapshot).

@@ -543,6 +543,7 @@ dependencies = [
  "candle-gen-depth",
  "candle-gen-perceptual",
  "candle-gen-qwen-image",
+ "candle-llm",
  "image",
  "rand",
  "rand_distr",
@@ -560,6 +561,7 @@ version = "0.0.0"
 dependencies = [
  "candle-gen",
  "candle-gen-wan",
+ "candle-llm",
  "image",
  "safetensors 0.7.0",
  "sceneworks-gen-core-family",
@@ -649,7 +651,6 @@ dependencies = [
  "candle-gen",
  "candle-gen-sdxl",
  "candle-nn",
- "candle-transformers",
  "tempfile",
  "tokenizers 0.22.2",
 ]
@@ -747,6 +748,7 @@ dependencies = [
  "candle-gen",
  "candle-gen-flux2",
  "candle-gen-pid",
+ "candle-llm",
  "image",
  "rand",
  "rand_distr",
@@ -811,6 +813,7 @@ dependencies = [
  "candle-gen-perceptual",
  "candle-gen-pid",
  "candle-gen-sdxl",
+ "candle-llm",
  "candle-transformers",
  "image",
  "rand",
@@ -832,6 +835,7 @@ dependencies = [
  "candle-gen-perceptual",
  "candle-gen-pid",
  "candle-gen-qwen-image",
+ "candle-llm",
  "image",
  "rand",
  "rand_distr",
@@ -873,6 +877,7 @@ name = "candle-gen-minimax-h3"
 version = "0.0.0"
 dependencies = [
  "candle-gen",
+ "candle-llm",
  "half",
  "image",
  "rand",
@@ -938,6 +943,7 @@ name = "candle-gen-pid"
 version = "0.0.0"
 dependencies = [
  "candle-gen",
+ "candle-llm",
  "image",
  "rand",
  "sceneworks-gen-core-testkit",
@@ -968,6 +974,7 @@ version = "0.0.0"
 dependencies = [
  "candle-gen",
  "candle-gen-pid",
+ "candle-llm",
  "image",
  "rand",
  "rand_distr",
@@ -1181,12 +1188,14 @@ dependencies = [
  "candle-gen",
  "candle-gen-perceptual",
  "candle-gen-pid",
+ "candle-llm",
  "candle-nn",
  "candle-transformers",
  "image",
  "rand",
  "rand_distr",
  "safetensors 0.7.0",
+ "sceneworks-gen-core-family",
  "sceneworks-gen-core-testkit",
  "sceneworks-gen-core-tokenizer",
  "sceneworks-gen-core-train",
@@ -2544,7 +2553,7 @@ dependencies = [
  "mlx-gen-depth",
  "mlx-gen-perceptual",
  "mlx-gen-qwen-image",
- "mlx-gen-z-image",
+ "mlx-llm",
  "pmetal-mlx-rs",
  "sceneworks-gen-core-testkit",
  "sceneworks-gen-core-train",
@@ -2559,6 +2568,7 @@ dependencies = [
  "image",
  "mlx-gen",
  "mlx-gen-wan",
+ "mlx-llm",
  "pmetal-mlx-rs",
  "sceneworks-gen-core-family",
  "sceneworks-gen-core-testkit",
@@ -2729,6 +2739,7 @@ dependencies = [
  "mlx-gen",
  "mlx-gen-flux2",
  "mlx-gen-pid",
+ "mlx-llm",
  "pmetal-mlx-rs",
  "sceneworks-gen-core-family",
  "sceneworks-gen-core-testkit",
@@ -2812,6 +2823,7 @@ dependencies = [
  "mlx-gen-perceptual",
  "mlx-gen-pid",
  "mlx-gen-sdxl",
+ "mlx-llm",
  "pmetal-mlx-rs",
  "safetensors 0.4.5",
  "sceneworks-gen-core-testkit",
@@ -2832,6 +2844,7 @@ dependencies = [
  "mlx-gen-pid",
  "mlx-gen-qwen-image",
  "mlx-gen-wan",
+ "mlx-llm",
  "pmetal-mlx-rs",
  "sceneworks-gen-core-family",
  "sceneworks-gen-core-testkit",
@@ -2878,6 +2891,7 @@ version = "0.0.0"
 dependencies = [
  "image",
  "mlx-gen",
+ "mlx-llm",
  "pmetal-mlx-rs",
  "pmetal-mlx-sys",
  "sceneworks-gen-core-h3",
@@ -2896,7 +2910,6 @@ version = "0.0.0"
 dependencies = [
  "image",
  "mlx-gen",
- "mlx-gen-flux",
  "pmetal-mlx-rs",
  "sceneworks-gen-core-family",
  "serde_json",
@@ -2939,6 +2952,7 @@ version = "0.0.0"
 dependencies = [
  "image",
  "mlx-gen",
+ "mlx-llm",
  "pmetal-mlx-rs",
 ]
 
@@ -2963,6 +2977,7 @@ dependencies = [
  "mlx-gen",
  "mlx-gen-pid",
  "mlx-gen-wan",
+ "mlx-llm",
  "pmetal-mlx-rs",
  "sceneworks-gen-core-testkit",
  "serde_json",
@@ -2977,7 +2992,6 @@ dependencies = [
  "mlx-gen",
  "mlx-gen-depth",
  "mlx-gen-perceptual",
- "mlx-gen-z-image",
  "mlx-llm",
  "pmetal-mlx-rs",
  "pmetal-mlx-sys",
@@ -3043,7 +3057,6 @@ version = "0.0.0"
 dependencies = [
  "image",
  "mlx-gen",
- "mlx-gen-flux",
  "mlx-gen-perceptual",
  "mlx-gen-sdxl",
  "mlx-gen-z-image",
@@ -3107,7 +3120,6 @@ version = "0.0.0"
 dependencies = [
  "image",
  "mlx-gen",
- "mlx-gen-flux",
  "mlx-gen-sdxl",
  "pmetal-mlx-rs",
  "sceneworks-gen-core-checkpoint",
@@ -3121,7 +3133,6 @@ version = "0.0.0"
 dependencies = [
  "image",
  "mlx-gen",
- "mlx-gen-sdxl",
  "pmetal-mlx-rs",
  "sceneworks-gen-core-family",
  "sceneworks-gen-core-testkit",
@@ -3156,9 +3167,11 @@ dependencies = [
  "mlx-gen-depth",
  "mlx-gen-perceptual",
  "mlx-gen-pid",
+ "mlx-llm",
  "pmetal-mlx-rs",
  "pmetal-mlx-sys",
  "safetensors 0.4.5",
+ "sceneworks-gen-core-family",
  "sceneworks-gen-core-testkit",
  "sceneworks-gen-core-train",
  "serde_json",
@@ -3986,6 +3999,7 @@ dependencies = [
  "regex",
  "safetensors 0.4.5",
  "sceneworks-gen-core-moss-image-policy",
+ "sceneworks-gen-core-nag-policy",
  "sceneworks-gen-core-pag-policy",
  "sceneworks-load-progress",
  "serde",
@@ -4127,6 +4141,14 @@ name = "sceneworks-gen-core-moss-image-policy"
 version = "0.1.0"
 dependencies = [
  "sceneworks-gen-core-pag-policy",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "sceneworks-gen-core-nag-policy"
+version = "0.1.0"
+dependencies = [
  "serde",
  "serde_json",
 ]

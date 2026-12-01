@@ -52,11 +52,42 @@ pub(super) fn ordinary_time_silu(x: &Tensor) -> Result<Tensor> {
     }
 }
 
+#[derive(Clone)]
 struct LowRank {
     down: Tensor,
     up: Tensor,
     scale: f64,
 }
+impl LowRank {
+    fn load(a: &Weights, name: &str, input: usize, output: usize) -> Result<Self> {
+        let prefix = format!("diffusion_model.{name}");
+        let down = a.require(&format!("{prefix}.lora_down.weight"))?;
+        let up = a.require(&format!("{prefix}.lora_up.weight"))?;
+        let alpha = a
+            .require(&format!("{prefix}.alpha"))?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let rank = down.dim(0)?;
+        if down.dims() != [rank, input]
+            || up.dims() != [output, rank]
+            || alpha.len() != 1
+            || !alpha[0].is_finite()
+            || rank == 0
+            || down.dtype() != DType::F32
+            || up.dtype() != DType::F32
+        {
+            return Err(CandleError::Msg(format!(
+                "MOSS invalid low rank projection {prefix}"
+            )));
+        }
+        Ok(LowRank {
+            down,
+            up,
+            scale: f64::from(alpha[0]) / rank as f64,
+        })
+    }
+}
+#[derive(Clone)]
 struct Linear {
     base: candle_nn::Linear,
     low_rank: Option<LowRank>,
@@ -88,35 +119,9 @@ impl Linear {
             }
             consumed.insert(key);
         }
-        let low_rank = if let Some(a) = adapter {
-            let prefix = format!("diffusion_model.{name}");
-            let down = a.require(&format!("{prefix}.lora_down.weight"))?;
-            let up = a.require(&format!("{prefix}.lora_up.weight"))?;
-            let alpha = a
-                .require(&format!("{prefix}.alpha"))?
-                .flatten_all()?
-                .to_vec1::<f32>()?;
-            let rank = down.dim(0)?;
-            if down.dims() != [rank, input]
-                || up.dims() != [output, rank]
-                || alpha.len() != 1
-                || !alpha[0].is_finite()
-                || rank == 0
-                || down.dtype() != DType::F32
-                || up.dtype() != DType::F32
-            {
-                return Err(CandleError::Msg(format!(
-                    "MOSS invalid low rank projection {prefix}"
-                )));
-            }
-            Some(LowRank {
-                down,
-                up,
-                scale: f64::from(alpha[0]) / rank as f64,
-            })
-        } else {
-            None
-        };
+        let low_rank = adapter
+            .map(|a| LowRank::load(a, name, input, output))
+            .transpose()?;
         Ok(Self {
             base,
             low_rank,
@@ -254,6 +259,7 @@ impl Linear {
     }
 }
 
+#[derive(Clone)]
 struct Norm(Tensor);
 impl Norm {
     fn load(w: &Weights, name: &str, dim: usize, keys: &mut BTreeSet<String>) -> Result<Self> {
@@ -496,6 +502,26 @@ pub(crate) fn attention_with_pag(
     let vh = attention_value_operand(v, heads)?;
     let kh = kt.transpose(2, 3)?;
     let scale = 1.0 / ((d / heads) as f64).sqrt();
+    if qh.track_op()
+        || kh.track_op()
+        || vh.track_op()
+        || candle_gen::fused_attention::in_materialized_attention_scope()
+    {
+        let out = candle_gen::fused_attention::training_sdpa_standard_bhsd(
+            &qh,
+            &kh,
+            &vh,
+            scale,
+            None,
+            candle_gen::attention::AttentionPlan::budgeted(
+                candle_gen::attention::attention_budget_from_usize(candle_gen::ATTN_SCORES_BUDGET),
+            ),
+        )?;
+        return Ok(out
+            .to_dtype(output_dtype)?
+            .transpose(1, 2)?
+            .reshape((b, s, d))?);
+    }
     if let Some(out) =
         candle_gen::fused_attention::try_training_sdpa_bhsd(&qh, &kh, &vh, scale, None)?
     {
@@ -529,6 +555,7 @@ pub(crate) fn attention_with_pag(
         .transpose(1, 2)?
         .reshape((b, s, d))?)
 }
+#[derive(Clone)]
 struct TextBlock {
     n1: Norm,
     n2: Norm,
@@ -597,6 +624,7 @@ impl TextBlock {
         )?)
     }
 }
+#[derive(Clone)]
 struct Block {
     projection_pack: Option<FrozenProjectionPack>,
     n1: Norm,
@@ -731,6 +759,7 @@ impl Block {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Transformer {
     resident_bytes: u64,
     training_context: HashMap<candle_gen::candle_core::TensorId, Tensor>,
@@ -748,6 +777,61 @@ pub(crate) struct Transformer {
     final_linear: Linear,
 }
 impl Transformer {
+    /// Clone handles only; the training model and optimizer never receive the DMD overlay.
+    pub(crate) fn dmd_preview(&self, lora: &Weights, replacements: &Weights) -> Result<Self> {
+        let mut preview = self.clone();
+        let g = self.g;
+        let mut keys = BTreeSet::new();
+        preview.time1 = Linear::load(
+            replacements,
+            "time_embedding.0",
+            g.freq,
+            g.dim,
+            true,
+            None,
+            &mut keys,
+        )?;
+        preview.time2 = Linear::load(
+            replacements,
+            "time_embedding.2",
+            g.dim,
+            g.dim,
+            true,
+            None,
+            &mut keys,
+        )?;
+        for (linear, prefix) in [
+            (&mut preview.shared, "shared_block_modulation"),
+            (&mut preview.head, "video_head_modulation"),
+        ] {
+            linear.base = candle_nn::Linear::new(
+                linear.base.weight().to_dtype(DType::F32)?,
+                Some(replacements.require(&format!("{prefix}.bias"))?),
+            );
+        }
+        for (i, block) in preview.layers.iter_mut().enumerate() {
+            // Packed ordinary forwards omit the DMD residual, so use the shared DMD forward.
+            block.projection_pack = None;
+            for (name, linear) in [
+                ("q", &mut block.q),
+                ("k", &mut block.k),
+                ("v", &mut block.v),
+                ("o", &mut block.o),
+                ("ffn_up_gate", &mut block.up_gate),
+                ("ffn_down", &mut block.down),
+            ] {
+                let (output, input) = linear.base.weight_dims()?;
+                linear.low_rank = Some(LowRank::load(
+                    lora,
+                    &format!("layers.{i}.proj.{name}"),
+                    input,
+                    output,
+                )?);
+            }
+        }
+        preview.freeze_residuals(true);
+        Ok(preview)
+    }
     pub(crate) fn training_preparation_bytes(&self, inputs: &[(&Tensor, usize, usize)]) -> u64 {
         if !candle_gen::train::policy::cache_enabled() {
             return 0;
@@ -1158,6 +1242,28 @@ impl Transformer {
         vars: &[candle_gen::candle_core::Var],
         cancel: &CancelFlag,
     ) -> Result<(f32, candle_gen::candle_core::backprop::GradStore)> {
+        // Cover frozen front-end blocks and detached checkpoint stash forwards too: the
+        // absence of tracked operands alone does not make these calls inference.
+        candle_gen::fused_attention::with_materialized_attention(|| {
+            self.loss_and_grads_inner(
+                x, time, context, target, mask, mae, checkpoint, vars, cancel,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn loss_and_grads_inner(
+        &self,
+        x: &Tensor,
+        time: f32,
+        context: &Tensor,
+        target: &Tensor,
+        mask: Option<&Tensor>,
+        mae: bool,
+        checkpoint: bool,
+        vars: &[candle_gen::candle_core::Var],
+        cancel: &CancelFlag,
+    ) -> Result<(f32, candle_gen::candle_core::backprop::GradStore)> {
         use candle_gen::train::gradient_checkpoint::{checkpointed_backward, Segment};
         check_cancel(cancel)?;
         let (batch, c, h, w) = x.dims4()?;
@@ -1542,6 +1648,137 @@ mod attention_layout_tests {
                 assert_eq!(v.dims(), q.dims());
                 for operand in [&q, &kt, &v] {
                     assert_eq!(operand.dtype(), DType::F32);
+                }
+            }
+        }
+    }
+
+    // Raw Q/K/V and RoPE arithmetic only: no learned module or model weights.
+    #[test]
+    fn training_attention_matches_outputs_and_all_operand_gradients_without_score_tape() {
+        use candle_gen::candle_core::Var;
+        for batch in [1, 2] {
+            for (qk_dtype, value_dtype, rope_dtype) in policies() {
+                let (q, k, v, r) = inputs(&Device::Cpu, batch, qk_dtype, value_dtype, rope_dtype);
+                let (q, k, v) = (
+                    Var::from_tensor(&q).unwrap(),
+                    Var::from_tensor(&k).unwrap(),
+                    Var::from_tensor(&v).unwrap(),
+                );
+                let actual = attention(&q, &k, &v, &r, HEADS).unwrap();
+                let (qh, kt) = attention_qk_operands(&q, &k, v.dtype(), &r, HEADS).unwrap();
+                let vh = attention_value_operand(&v, HEADS).unwrap();
+                let reference = candle_gen::attention::sdpa_budgeted_bhsd_materialized(
+                    &qh,
+                    &kt.transpose(2, 3).unwrap(),
+                    &vh,
+                    1.0 / (WIDTH as f64).sqrt(),
+                    None,
+                    |scores| candle_nn::ops::softmax(scores, candle_gen::candle_core::D::Minus1),
+                    candle_gen::ATTN_SCORES_BUDGET,
+                )
+                .unwrap()
+                .to_dtype(value_dtype)
+                .unwrap()
+                .transpose(1, 2)
+                .unwrap()
+                .reshape((batch, SEQUENCE, HEADS * WIDTH))
+                .unwrap();
+                let score_shape = [batch, HEADS, SEQUENCE, SEQUENCE];
+                assert!(reference
+                    .sorted_nodes()
+                    .iter()
+                    .any(|node| node.dims() == score_shape));
+                assert!(
+                    !actual
+                        .sorted_nodes()
+                        .iter()
+                        .any(|node| node.dims() == score_shape),
+                    "the attention owner must not retain a quadratic score tape"
+                );
+                let cotangent = Tensor::arange(
+                    1f32,
+                    (batch * SEQUENCE * HEADS * WIDTH + 1) as f32,
+                    &Device::Cpu,
+                )
+                .unwrap()
+                .reshape(actual.shape())
+                .unwrap()
+                .affine(1.0 / (batch * SEQUENCE * HEADS * WIDTH) as f64, 0.0)
+                .unwrap();
+                let loss = |output: &Tensor| {
+                    output
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .mul(&cotangent)
+                        .unwrap()
+                        .sum_all()
+                        .unwrap()
+                };
+                let actual_grads = loss(&actual).backward().unwrap();
+                let reference_grads = loss(&reference).backward().unwrap();
+                let tolerance = if value_dtype == DType::BF16 || qk_dtype == DType::BF16 {
+                    0.003
+                } else {
+                    2e-5
+                };
+                for (label, a, b) in [
+                    ("output", &actual, &reference),
+                    (
+                        "dq",
+                        actual_grads.get(&q).unwrap(),
+                        reference_grads.get(&q).unwrap(),
+                    ),
+                    (
+                        "dk",
+                        actual_grads.get(&k).unwrap(),
+                        reference_grads.get(&k).unwrap(),
+                    ),
+                    (
+                        "dv",
+                        actual_grads.get(&v).unwrap(),
+                        reference_grads.get(&v).unwrap(),
+                    ),
+                ] {
+                    let a = a.to_dtype(DType::F32).unwrap();
+                    let b = b.to_dtype(DType::F32).unwrap();
+                    let delta = (&a - &b).unwrap();
+                    let difference = delta
+                        .abs()
+                        .unwrap()
+                        .max_all()
+                        .unwrap()
+                        .to_scalar::<f32>()
+                        .unwrap();
+                    let norm = |t: &Tensor| {
+                        t.sqr()
+                            .unwrap()
+                            .sum_all()
+                            .unwrap()
+                            .sqrt()
+                            .unwrap()
+                            .to_scalar::<f32>()
+                            .unwrap()
+                    };
+                    assert!(
+                        norm(&a) > 0.0 && norm(&b) > 0.0,
+                        "{label}: nonzero reference and actual work"
+                    );
+                    let relative = norm(&delta) / norm(&b);
+                    let relative_tolerance =
+                        if value_dtype == DType::BF16 || qk_dtype == DType::BF16 {
+                            0.02
+                        } else {
+                            1e-4
+                        };
+                    assert!(
+                        difference <= tolerance,
+                        "{label}: {difference} > {tolerance}"
+                    );
+                    assert!(
+                        relative <= relative_tolerance,
+                        "{label}: relative L2 {relative} > {relative_tolerance}"
+                    );
                 }
             }
         }

@@ -1,5 +1,5 @@
 //! sc-5136: ViT (Qwen2.5-VL) image/video preprocessing — packed patch pixels + `grid_thw` for the
-//! [`crate::vision::VisionTower`].
+//! [`mlx_llm::Qwen25VisionModel`].
 //!
 //! Port of `Qwen2VLImageProcessor` (the upstream HF processor the planner uses, not vendored):
 //!   - [`smart_resize`] — target `(h_bar, w_bar)` divisible by `factor = patch·merge` (28), total
@@ -8,7 +8,7 @@
 //!   - [`pack_patches`] — the `_preprocess` packing: temporal-pad to `temporal_patch_size`, then the
 //!     9-axis reshape/transpose that lays patches out in the **merge-grouped** order
 //!     `(grid_t, h/m, w/m, m, m, C, T, ph, pw)` → `pixel_values [seq, C·T·patch²=1176]` + `(t,h,w)`.
-//!     This is exactly the order [`crate::vision::VisionTower`] consumes.
+//!     This is exactly the order [`mlx_llm::Qwen25VisionModel`] consumes.
 //!   - [`preprocess_image`] — the full path: `smart_resize` → resize → rescale (1/255) → CLIP
 //!     normalize → [`pack_patches`].
 //!

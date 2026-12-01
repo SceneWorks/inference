@@ -155,7 +155,18 @@ fn measure_z_image_tier() {
         )]);
     }
     let style_variation = std::env::var("Z_IMAGE_STYLE_VARIATION").as_deref() == Ok("1");
+    let nag =
+        std::env::var("Z_IMAGE_NAG")
+            .ok()
+            .map(|negative_prompt| candle_gen::gen_core::NagConfig {
+                negative_prompt,
+                ..Default::default()
+            });
     let base_request = GenerationRequest {
+        features: candle_gen::gen_core::FeatureParams {
+            nag,
+            ..Default::default()
+        },
         prompt: "a rusty robot holding a lit candle, cinematic studio lighting, highly detailed"
             .into(),
         width,
@@ -192,8 +203,10 @@ fn measure_z_image_tier() {
     for repeat in 0..repeats {
         let mut observed = None;
         let mut phase_index = 0usize;
-        let output = generator
-            .generate(&request, &mut |progress| {
+        let output = candle_gen::testkit::generate_with_nag_probe(
+            generator.as_ref(),
+            &request,
+            &mut |progress| {
                 if matches!(
                     progress,
                     Progress::Loading(
@@ -212,8 +225,17 @@ fn measure_z_image_tier() {
                     phase_index += 1;
                     observed = Some((name, probe.phase()));
                 }
-            })
-            .expect("generate");
+            },
+            "z-image",
+            candle_gen::attention::CONSTRAINED_ATTN_SCORES_BUDGET,
+        )
+        .expect("generate");
+        if request.features.nag.is_some() && memory.stage_residency {
+            assert!(
+                phase_index >= 2,
+                "expected staged text and denoise lifecycles"
+            );
+        }
         if let Some((name, phase)) = observed.take() {
             phase_peaks.push((repeat, name, probe.end_observed(phase)));
         }
@@ -306,4 +328,27 @@ fn measure_z_image_tier() {
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED sequential_vram_probe::measure_z_image_tier");
+}
+
+#[cfg(feature = "model-inference-proof")]
+#[test]
+#[ignore = "requires the pinned Z-Image Turbo Q4 snapshot and the dedicated CUDA lane"]
+fn z_image_nag_q4_bounded_cuda() {
+    let root =
+        std::env::var_os("Z_IMAGE_TIER_DIR").expect("select pinned Z-Image Turbo Q4 snapshot");
+    let output = PathBuf::from(
+        std::env::var_os("MODEL_PROOF_OUTPUT_DIR").expect("select proof artifact directory"),
+    );
+    let spec = LoadSpec::new(WeightsSource::Dir(root.into()));
+    let generator = candle_gen_z_image::provider_registry()
+        .expect("registry")
+        .load("z_image_turbo", &spec)
+        .expect("load Z-Image Turbo Q4");
+    candle_gen::testkit::run_bounded_nag_proof(
+        generator.as_ref(),
+        "z-image",
+        candle_gen::attention::CONSTRAINED_ATTN_SCORES_BUDGET,
+        &output,
+    );
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED sequential_vram_probe::z_image_nag_q4_bounded_cuda");
 }

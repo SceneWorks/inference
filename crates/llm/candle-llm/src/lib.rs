@@ -69,6 +69,10 @@ pub use core_llm;
 
 pub use backend::{backend_capabilities, nvfp4_support};
 pub use config::{Architecture, ModelConfig, RopeScaling};
+pub use core_llm::{
+    EncoderLoadOptions, FinalNormPolicy, ResolvedTapPlan, TapCombine, TapLayers, TapMaskMode,
+    TapPolicy, TapPolicyError, TapSlot,
+};
 pub use decode::{
     generate, generate_batch, generate_cached, generate_speculative, generate_with,
     generate_with_cache, BatchRequest, CancelFlag, DraftModelProposer, FinishReason,
@@ -78,7 +82,10 @@ pub use decode::{
 pub use device::{compute_dtype, decode_backend, decode_defaults, select_device};
 pub use error::{Error, Result};
 pub use llava::{LlavaConfig, LlavaModel, LlavaProvider};
-pub use models::CausalLm;
+pub use models::{
+    CausalLm, DeepStackFeatures, Qwen25VisionConfig, Qwen25VisionModel, Qwen35VisionConfig,
+    Qwen35VisionModel, Qwen35VisionOutput, Qwen35VisionWeights, TapOutput, TapPositions,
+};
 pub use provider::{LlamaProvider, LoadMemoryEstimate, LoadRecord};
 
 /// Add only providers admitted to shipped Candle runtime catalogs.

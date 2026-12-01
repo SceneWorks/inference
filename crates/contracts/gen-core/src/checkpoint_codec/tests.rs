@@ -2059,3 +2059,34 @@ fn convrot_descriptor_sources_preserve_basis_group_and_native_residency() {
         Err(LogicalWeightPlanError::UnsupportedFormat { .. })
     ));
 }
+
+struct InlineScales;
+
+impl LogicalKeyMapping for InlineScales {
+    fn mapping_id(&self) -> &'static str {
+        "inline-scales-test"
+    }
+    fn logical_key(&self, physical_key: &str) -> Option<String> {
+        physical_key.strip_prefix("model.").map(str::to_owned)
+    }
+    fn inline_fp8_scales(&self) -> bool {
+        true
+    }
+}
+
+/// Inline-scale convention: an FP8 weight that keeps its `input_scale` but lost its `weight_scale`
+/// is refused by naming the missing weight scale, not by calling the input scale an orphan.
+#[test]
+fn inline_fp8_weight_missing_its_weight_scale_names_the_missing_scale() {
+    let headers = [
+        header("model.q.weight", Dtype::F8_E4M3, &[4, 8]),
+        header("model.q.input_scale", Dtype::F32, &[]),
+    ];
+    assert_eq!(
+        compile(&headers, &no_descriptors(), &InlineScales, &full()),
+        Err(LogicalWeightPlanError::MissingCompanion {
+            physical_key: "model.q.weight".to_owned(),
+            companion: "model.q.weight_scale".to_owned(),
+        })
+    );
+}

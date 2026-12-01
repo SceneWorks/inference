@@ -32,13 +32,13 @@ use std::path::{Path, PathBuf};
 
 use mlx_rs::Dtype;
 
+use crate::text_encoder::load_vision_tower_from_weights;
 use mlx_gen::gen_core::{
     effective_reference_image_short_edge, reject_unknown_components,
     validate_reference_image_short_edge, Capabilities, Conditioning, ConditioningKind,
     GenerationOutput, GenerationRequest, Generator, KeyframeRef, LoadSpec, Modality,
     ModelDescriptor, Precision, Progress, Quant, StepSupport, WeightsSource,
 };
-use mlx_gen::qwen3_vl::VisionTower;
 use mlx_gen::runtime::AdapterSpec;
 use mlx_gen::weights::Weights;
 use mlx_gen::{default_seed, Error, Result};

@@ -201,7 +201,7 @@ pub fn load_text_encoders(root: &Path) -> Result<Sd3TextEncoders> {
     let clip_g = load_clip_g(&artifacts.clip_g)?;
     let _t5_receipt = crate::weight_plan::preflight_t5_shards(&artifacts.t5_shards)?;
     let t5_w = Weights::from_paths(&artifacts.t5_shards, &root.join("text_encoder_3"))?;
-    let t5 = mlx_gen_flux::T5TextEncoder::from_weights(&t5_w, "")?;
+    let t5 = mlx_gen::towers::t5::T5TextEncoder::from_weights(&t5_w, "")?;
     t5_w.materialize_accessed()?;
     Ok(Sd3TextEncoders { clip_l, clip_g, t5 })
 }

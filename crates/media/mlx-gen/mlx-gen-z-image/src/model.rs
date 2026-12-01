@@ -107,7 +107,11 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
             denoiser: gen_core::ModelBinding::family_model(
                 gen_core::FamilyModelSpec::new("z_image_dit")
                     .with_low_res_start()
-                    .with_pag(turbo_pag_capability()),
+                    .with_pag(turbo_pag_capability())
+                    .with_nag(
+                        gen_core::NagCapability::new(0.0, 0.0)
+                            .with_workspace(gen_core_family::Z_IMAGE_NAG_WORKSPACE),
+                    ),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("flux1_ae"),
@@ -183,7 +187,7 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
         },
         defaults: gen_core::RouteDefaults {
             steps: Some(DEFAULT_STEPS),
-            guidance: Some(1.0),
+            guidance: Some(0.0),
             sampler: Some("euler"),
             schedule: Some("normal"),
             shift: Some(SCHEDULE_SHIFT),
@@ -1041,6 +1045,7 @@ impl ZImageTurbo {
         if let Some(spec) = &self.loaded_spec {
             plan.check_load(&gen_core::RenderLoadBinding::from_spec(spec))?;
         }
+        let nag = self.descriptor.capabilities.resolve_nag(req)?;
         let resolved_pag = self.descriptor.capabilities.resolve_pag(MODEL_ID, req)?;
         mlx_gen::ios_quantum::diagnostic_metadata(
             MODEL_ID,
@@ -1128,7 +1133,20 @@ impl ZImageTurbo {
                     } else {
                         pipeline::caption_cast_quantum(&cap)?
                     };
-                    let negative = if cfg_on {
+                    let negative = if let Some(n) = nag {
+                        let cap = pipeline::encode_prompt(
+                            &self.tokenizer,
+                            text_encoder,
+                            &n.negative_prompt,
+                            MODEL_ID,
+                            encoder_window,
+                        )?;
+                        Some(if is_img2img {
+                            cap
+                        } else {
+                            pipeline::caption_cast_quantum(&cap)?
+                        })
+                    } else if cfg_on {
                         Some(pipeline::encode_uncond(
                             &self.tokenizer,
                             text_encoder,
@@ -1192,7 +1210,7 @@ impl ZImageTurbo {
                     clean.as_ref(),
                     on_progress,
                     |latents, seed, op| {
-                        pipeline::denoise_cfg_planned(
+                        pipeline::denoise_cfg_planned_guided(
                             &heavy.transformer,
                             sigmas,
                             &spans,
@@ -1208,6 +1226,7 @@ impl ZImageTurbo {
                             &req.cancel,
                             &req.preview,
                             resolved_pag_ref,
+                            nag,
                             op,
                         )
                     },
@@ -1240,6 +1259,7 @@ impl ZImageTurbo {
                     )?;
                     let mut report =
                         gen_core::GenerationReport::from_output(GenerationOutput::Images(images));
+                    report.nag = nag.map(|n| n.execution_report(actual_steps));
                     report.pag = resolved_pag
                         .as_ref()
                         .map(|resolved| resolved.execution_report(actual_steps));
@@ -2031,6 +2051,47 @@ mod tests {
         let inherited = LoadSpec::new(WeightsSource::Dir(base.path().to_path_buf()))
             .with_text_encoder(WeightsSource::Dir(dense.path().to_path_buf()));
         load_residency(&inherited, MODEL_ID, PRECISION_ERROR, FILE_ERROR).unwrap();
+    }
+
+    #[test]
+    fn nag_runs_only_on_the_turbo_generator_at_authored_cfg_off() {
+        let mut req = GenerationRequest {
+            prompt: "an apple".into(),
+            ..Default::default()
+        };
+        req.features.nag = Some(gen_core::NagConfig {
+            negative_prompt: "blue".into(),
+            ..Default::default()
+        });
+        let turbo = descriptor();
+        assert_eq!(
+            turbo.capabilities.nag,
+            Some(
+                gen_core::NagCapability::new(0.0, 0.0)
+                    .with_workspace(gen_core_family::Z_IMAGE_NAG_WORKSPACE)
+            )
+        );
+        assert_eq!(
+            turbo.capabilities.resolve_nag(&req).unwrap(),
+            req.features.nag.as_ref()
+        );
+        for desc in [
+            crate::model_base::descriptor(),
+            crate::model_control::descriptor(),
+            crate::model_base_control::descriptor(),
+        ] {
+            assert!(desc.capabilities.resolve_nag(&req).is_err());
+        }
+        assert_eq!(route_turbo().defaults.guidance, Some(0.0));
+        req.seed = Some(19);
+        let omitted = compile_turbo_trajectory(&req).unwrap();
+        req.guidance = Some(0.0);
+        let off = compile_turbo_trajectory(&req).unwrap();
+        assert_eq!(omitted.guidance(), 1.0);
+        assert_eq!(omitted.guidance(), off.guidance());
+        assert_eq!(omitted.sigmas(), off.sigmas());
+        req.guidance = Some(1.0);
+        assert!(turbo.capabilities.resolve_nag(&req).is_err());
     }
 
     #[test]

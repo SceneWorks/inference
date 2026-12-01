@@ -46,7 +46,8 @@ use mlx_rs::{Array, Dtype};
 use crate::control_transformer::ZImageControlTransformer;
 use crate::control_transformer_block::ZImageControlBlock;
 use crate::quantum as q;
-use crate::text_encoder::{EncoderLayer, TextEncoder, ZTextEncoderConfig};
+use crate::text_encoder::stream::LayerPricingMeta;
+use crate::text_encoder::{TextEncoder, ZTextEncoderConfig};
 use crate::transformer::{ZImageTransformer, ZImageTransformerConfig};
 use crate::transformer_block::ZImageTransformerBlock;
 use crate::vae::Vae;
@@ -2980,7 +2981,7 @@ pub(crate) struct Model {
     /// Future local-i metadata below is not a retained layer graph or materialized payload.
     te_constructor_keys: std::collections::BTreeSet<String>,
     /// Forward metadata for every executed layer and its actual local-i raw read/packing price.
-    te_layers: Vec<(EncoderLayer, u64)>,
+    te_layers: Vec<(LayerPricingMeta, u64)>,
     dit: Dit,
     /// Each unified block and what its quantum reads when streamed.
     dit_blocks: Vec<(ZImageTransformerBlock, u64)>,
@@ -3025,7 +3026,7 @@ impl Model {
             .map_or(&facts.dit, |raw| &raw[1]);
         let mut te_view = facts.te.view()?;
         let mut te_load_view = raw_te.view()?;
-        let te_layers = (0..te_cfg.n_layers)
+        let te_layers = (0..te_cfg.executed_layers())
             .map(|i| {
                 let prefix = format!("model.layers.{i}");
                 let (layer, _) = crate::text_encoder::stream::layer_counted(

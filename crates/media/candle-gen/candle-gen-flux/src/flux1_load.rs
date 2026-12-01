@@ -22,10 +22,10 @@ use std::path::{Path, PathBuf};
 use crate::vae::native::AutoEncoder;
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
-use candle_transformers::models::t5::Config as BflT5Config;
 use rand::{rngs::StdRng, SeedableRng};
 
-use candle_gen::text_encoder::{ClipConfig, ClipTextEncoder, T5Config, T5Encoder};
+use candle_gen::text_encoder::{ClipConfig, ClipTextEncoder, T5Encoder};
+use candle_gen::towers::t5::T5HfSpec;
 use candle_gen::{CandleError, Result};
 
 use crate::pipeline::ae_config;
@@ -106,12 +106,12 @@ pub(crate) fn text_encoders(
 
     // T5-XXL under `text_encoder_2/` (sharded; config.json alongside).
     let t5_dir = root.join("text_encoder_2");
-    let t5_cfg: BflT5Config = candle_gen::gen_core::__model_input_choose!(
+    let t5_spec: T5HfSpec = candle_gen::gen_core::__model_input_choose!(
         {
             let cfg = std::fs::read_to_string(t5_dir.join("config.json")).map_err(|e| {
                 CandleError::Msg(format!("{label}: read text_encoder_2/config.json: {e}"))
             })?;
-            serde_json::from_str(&cfg)
+            T5HfSpec::from_hf_json(&cfg)
                 .map_err(|e| CandleError::Msg(format!("{label}: parse T5 config.json: {e}")))?
         },
         {
@@ -120,7 +120,7 @@ pub(crate) fn text_encoders(
                 CandleError::Msg(format!("{label}: read text_encoder_2/config.json: {e}"))
             })?;
             candle_gen::gen_core::__model_input_result!(
-                serde_json::from_str(&cfg)
+                T5HfSpec::from_hf_json(&cfg)
                     .map_err(|e| CandleError::Msg(format!("{label}: parse T5 config.json: {e}"))),
                 "candle-gen-flux::flux1_load::text_encoders/configuration",
                 Configuration,
@@ -128,26 +128,13 @@ pub(crate) fn text_encoders(
             )?
         }
     );
-    if t5_cfg.is_decoder {
+    if t5_spec.is_decoder {
         return Err(CandleError::Msg(format!(
             "{label}: T5 config selects a decoder, expected an encoder"
         )));
     }
-    let cfg = T5Config {
-        vocab_size: t5_cfg.vocab_size,
-        d_model: t5_cfg.d_model,
-        d_kv: t5_cfg.d_kv,
-        d_ff: t5_cfg.d_ff,
-        num_layers: t5_cfg.num_layers,
-        num_heads: t5_cfg.num_heads,
-        relative_attention_num_buckets: t5_cfg.relative_attention_num_buckets,
-        relative_attention_max_distance: t5_cfg.relative_attention_max_distance,
-        layer_norm_epsilon: t5_cfg.layer_norm_epsilon,
-    };
-    let gated_activation = t5_cfg
-        .feed_forward_proj
-        .gated
-        .then_some(t5_cfg.feed_forward_proj.activation);
+    let cfg = t5_spec.config;
+    let gated_activation = t5_spec.gated_activation();
     let t5_plan = crate::weight_plan::t5_load_plan();
     let t5_src = candle_gen::gen_core::WeightsSource::Dir(t5_dir.clone());
     let (t5, _t5_receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(

@@ -388,6 +388,7 @@ pub(crate) fn attention(
         .transpose_axes(&[0, 2, 1, 3])?
         .reshape(&[shape[0], shape[1], g.dim])?)
 }
+#[derive(Clone)]
 struct TextBlock {
     edit_precision: bool,
     n1: Norm,
@@ -608,6 +609,7 @@ impl Block {
         )?)
     }
 }
+#[derive(Clone)]
 pub(crate) struct Transformer {
     pub(crate) training: bool,
     pub(crate) training_checkpoint: bool,

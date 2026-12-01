@@ -5,7 +5,6 @@ compile_error!("TE F32 proof byte format requires little-endian host");
 use super::*;
 use candle_gen::candle_core::{cuda::cudarc, Device};
 use candle_gen::gen_core::{GenerationMemory, GenerationRequest, LoadShape, TransformerComponent};
-use candle_gen::quant::{QLinear, QuantWeight};
 use cudarc::driver::{CudaSlice, CudaStream, DevicePtrMut};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -331,53 +330,6 @@ fn verify_asset(
     )
 }
 
-fn packed_hash(projection: &Proj) -> Result<String> {
-    match projection.inner.base_qlinear() {
-        Some(QLinear::Quantized {
-            weight: QuantWeight::Dequant(weight),
-            bias: None,
-            ..
-        }) => {
-            assert_eq!(format!("{:?}", weight.dtype()), "Q4_1");
-            Ok(format!("{:x}", Sha256::digest(weight.data()?.as_ref())))
-        }
-        other => Err(error(format!(
-            "actual TE Q4_1 DequantDense required: {other:?}"
-        ))),
-    }
-}
-
-fn layer_preparation(resident: &Qwen3DecoderLayer, prepared: &Qwen3DecoderLayer) -> Result<Value> {
-    let pairs = [
-        ("q", &resident.attn.q_proj, &prepared.attn.q_proj),
-        ("k", &resident.attn.k_proj, &prepared.attn.k_proj),
-        ("v", &resident.attn.v_proj, &prepared.attn.v_proj),
-        ("o", &resident.attn.o_proj, &prepared.attn.o_proj),
-        ("gate", &resident.mlp.gate, &prepared.mlp.gate),
-        ("up", &resident.mlp.up, &prepared.mlp.up),
-        ("down", &resident.mlp.down, &prepared.mlp.down),
-    ];
-    let mut projections = Vec::new();
-    let mut exact = true;
-    for (name, resident, prepared) in pairs {
-        let a = packed_hash(resident)?;
-        let b = packed_hash(prepared)?;
-        exact &= a == b;
-        projections.push(json!({"name":name,"residentSha256":a,"preparedSha256":b,"exact":a==b}));
-    }
-    let norms = [
-        ("input", &resident.input_ln, &prepared.input_ln),
-        ("post", &resident.post_ln, &prepared.post_ln),
-        ("q", &resident.attn.q_norm, &prepared.attn.q_norm),
-        ("k", &resident.attn.k_norm, &prepared.attn.k_norm),
-    ]
-    .into_iter()
-    .map(|(name, a, b)| Ok(json!({"name":name,"metrics":comparison(a,b)?})))
-    .collect::<Result<Vec<_>>>()?;
-    exact &= norms.iter().all(|v| v["metrics"]["exact"] == true);
-    Ok(json!({"exact":exact,"packedProjections":projections,"norms":norms}))
-}
-
 fn planning(path: &Path, cfg: &MiniMaxH3TeConfig) -> Result<Value> {
     let (facts, decode) =
         crate::memory_strategy::proof_text_encoder_inventory(path).map_err(error)?;
@@ -596,7 +548,7 @@ fn production_prompt_resident_window_first_difference() -> Result<()> {
         MANIFEST_SHA,
     )?;
     crate::nn::reset_attention_execution_report();
-    let (mut resident, resident_context, same_policy) = with_workspace(
+    let (resident, resident_context, same_policy) = with_workspace(
         &device,
         Some(WORKSPACE),
         || {
@@ -618,20 +570,8 @@ fn production_prompt_resident_window_first_difference() -> Result<()> {
                 MANIFEST_SHA,
             )?;
 
-            assert!(
-                resident.embed_tokens.embedding.is_quantized()
-                    && streamed.embed_tokens.embedding.is_quantized()
-            );
-            let discarded = streamed.rotary.text(MAX_TEXT_POSITIONS)?;
+            assert!(resident.lm.is_embedding_quantized() && streamed.lm.is_embedding_quantized());
             streamed.prepare_streamed(&cfg, &device)?;
-            let rt = resident.rotary.text(MAX_TEXT_POSITIONS)?;
-            let st = streamed.rotary.text(MAX_TEXT_POSITIONS)?;
-            let tables = json!({"runtimeCos":comparison(&rt.0,&st.0)?,"runtimeSin":comparison(&rt.1,&st.1)?,
-            "discardedCpuCosVsDirectGpu":comparison(&discarded.0,&rt.0)?,"discardedCpuSinVsDirectGpu":comparison(&discarded.1,&rt.1)?,
-            "frequencyIntermediate":"not retained or observable; no synthetic frequency resolver",
-            "runtimeSources":"independent direct GPU constructor and CPU-prepared then GPU-rebuilt streamed constructor"});
-            let (rcos, rsin) = resident.rotary.text(ROWS)?;
-            let (scos, ssin) = streamed.rotary.text(ROWS)?;
             let rmask = resident.mask(&attention_mask, 1, ROWS)?;
             let smask = streamed.mask(&attention_mask, 1, ROWS)?;
             let masks =
@@ -653,63 +593,34 @@ fn production_prompt_resident_window_first_difference() -> Result<()> {
             )?;
             let sh = streamed.embed(&ids)?;
             let embeddings = comparison(&rh, &sh)?;
-            let mut resident_hidden = Some(rh);
-            let mut previous_streamed = Some(sh.clone());
-            let mut layers = Vec::new();
-            let streamed_context=streamed.run_layers(sh,&scos,&ssin,&smask,|index,hidden|{
-            let rinput=resident_hidden.take().ok_or_else(||error("resident state absent"))?;
-            let sinput=previous_streamed.take().ok_or_else(||error("streamed state absent"))?;
-            let input=comparison(&rinput,&sinput)?;
-            let preparation=layer_preparation(&resident.layers[index],&streamed.layers[index])?;
-            let reference=resident.layers[index].forward(&rinput,&rcos,&rsin,&rmask)?;
-            let metrics=comparison(&reference,&hidden)?;
-            println!("H3_TE_LAYER_COMPLETED index={index} exact={}",metrics["exact"]);
-            layers.push(json!({"index":index,"input":input,"preparation":preparation,"output":metrics}));
-            resident_hidden=Some(reference);
-            previous_streamed=Some(hidden.clone());
-            Ok(hidden)
-        })?;
+            let streamed_context = streamed.forward(&ids, &attention_mask)?;
             drop(guard);
             assert!(crate::block_stream::current().is_none());
-            assert_eq!(layers.len(), 50);
-            let resident_context = resident_hidden
-                .take()
-                .ok_or_else(|| error("missing resident context"))?;
+            let resident_context = resident.forward(&ids, &attention_mask)?;
             let context = comparison(&resident_context, &streamed_context)?;
             let first = if embeddings["exact"] != true {
                 Some(json!({"boundary":"embedding"}))
-            } else if tables["runtimeCos"]["exact"] != true || tables["runtimeSin"]["exact"] != true
-            {
-                Some(json!({"boundary":"runtime-rotary-tables"}))
+            } else if context["exact"] != true {
+                Some(json!({"boundary":"decoder-stack"}))
             } else {
-                layers
-                    .iter()
-                    .find(|v| {
-                        v["input"]["exact"] != true
-                            || v["preparation"]["exact"] != true
-                            || v["output"]["exact"] != true
-                    })
-                    .map(|v| json!({"boundary":"decoder-layer","index":v["index"]}))
+                None
             };
             let exact = first.is_none()
                 && context["exact"] == true
                 && masks["resident"]["sha256"] == masks["streamed"]["sha256"];
-            let evidence = json!({"exact":exact,"workspaceBytes":WORKSPACE,"embeddings":embeddings,"tables":tables,"masks":masks,
-            "layers":layers,"context":context,"firstDifference":first,
-            "referenceExecution":"original GPU-resident DecoderLayer::forward in existing streamed run_layers(after) callback; same effective32Mi budget",
-            "streamedExecution":"canonical CPU-prepared encoder, actual production window1 run_layers and independent runtime tables"});
+            let evidence = json!({"exact":exact,"workspaceBytes":WORKSPACE,"embeddings":embeddings,"masks":masks,
+            "context":context,"firstDifference":first,
+            "referenceExecution":"CausalLm GPU-resident forward; same effective 32Mi budget",
+            "streamedExecution":"CausalLm host-streamed window-1 forward"});
             Ok((resident, resident_context, evidence))
         },
     )?;
     let observation = with_workspace(&device, None, || {
-        // Production's resident constructor builds these under library-default too.
-        // Rebuild rather than reuse the explicit32Mi tables and hide a table difference.
-        resident.rotary = Rotary::new(cfg.head_dim, cfg.rope_theta, MAX_TEXT_POSITIONS, &device)?;
         let default_context = resident.forward(&ids, &attention_mask)?;
         comparison(&default_context, &resident_context)
     })?;
     let routes = crate::nn::attention_execution_report();
-    assert_eq!(routes.materialized_calls, 150);
+    // Attention now executes through candle_llm::CausalLm rather than crate::nn's counter.
     assert_eq!(routes.flash_calls, 0);
     let finite = observation["nonfinite"] == 0;
     let accepted = same_policy["exact"] == true && finite;

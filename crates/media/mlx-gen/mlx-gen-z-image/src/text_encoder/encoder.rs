@@ -1,15 +1,30 @@
-//! Full Z-Image text encoder: token embedding → N pre-norm decoder layers → the **second-to-
-//! last** layer's hidden states (no final norm), cast to f32. Port of the fork's `TextEncoder`.
-//! These hidden states are the DiT's `cap_feats` conditioning (after slicing to valid tokens).
+//! Full Z-Image text encoder backed by [`mlx_llm::CausalLm`] + [`mlx_llm::TapPolicy::penultimate`]:
+//! token embedding → early-exit Qwen3 decoder stack → the **second-to-last** layer's hidden states
+//! (no final norm), in f32. These hidden states are the DiT's `cap_feats` conditioning (after
+//! slicing to valid tokens).
 
-use mlx_rs::Array;
+use mlx_rs::{Array, Dtype};
 
 use mlx_gen::array::host_i32;
 use mlx_gen::nn::TokenEmbedding;
 use mlx_gen::weights::Weights;
-use mlx_gen::Result;
+use mlx_gen::{Error, Result, WeightsSource};
+use mlx_llm::config::Architecture;
+use mlx_llm::core_llm::ComputePrecision;
+use mlx_llm::primitives::activation::ActivationRole;
+use mlx_llm::primitives::attention::AttnMask;
+use mlx_llm::primitives::QuantSpec;
+use mlx_llm::{
+    CausalLm, EncoderLoadOptions, FinalNormPolicy, ModelConfig, TapCombine, TapMaskMode, TapPolicy,
+    TapPositions,
+};
 
-use super::{join, EncoderLayer, TextRope};
+use super::join;
+use super::stream::{
+    LayerPricingMeta, ValidatedStreamGuard, ATTENTION_LINEAR_PATHS, MLP_LINEAR_PATHS,
+};
+#[cfg(test)]
+use super::TextRope;
 
 /// Z-Image text-encoder dimensions (Qwen3-style decoder LM).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,126 +72,336 @@ impl ZTextEncoderConfig {
             rms_norm_eps: 1e-6,
         }
     }
+
+    /// Number of decoder layers actually loaded and executed for penultimate (`[-2]`) tapping.
+    /// When `n_layers >= 2`, early exit skips the unused final block (`n_layers - 1` executed);
+    /// a 1-layer synthetic fixture returns `all_hidden_states[-2] == embed_tokens` (0 layers).
+    pub(crate) fn executed_layers(&self) -> usize {
+        self.n_layers.saturating_sub(1)
+    }
 }
 
 pub(crate) const EMBEDDING_PATH: &str = "embed_tokens";
 
+fn from_llm(e: mlx_llm::Error) -> Error {
+    match e {
+        mlx_llm::Error::Unsupported(m) => Error::Unsupported(m),
+        mlx_llm::Error::MissingTensor(k) => Error::MissingTensor(k),
+        mlx_llm::Error::Canceled => Error::Canceled,
+        other => Error::Msg(format!("z-image text encoder: {other}")),
+    }
+}
+
+fn z_image_tap_policy(n_layers: usize) -> TapPolicy {
+    let base = if n_layers >= 2 {
+        TapPolicy::penultimate()
+    } else {
+        TapPolicy::hidden_states(vec![0])
+    };
+    base.with_final_norm(FinalNormPolicy::None)
+        .with_combine(TapCombine::Single)
+        .with_mask_mode(TapMaskMode::CausalWithPadding)
+}
+
+fn z_image_model_config(cfg: &ZTextEncoderConfig) -> ModelConfig {
+    ModelConfig {
+        hidden_size: cfg.hidden_size,
+        intermediate_size: cfg.intermediate_size,
+        num_layers: cfg.n_layers,
+        num_heads: cfg.n_heads,
+        num_kv_heads: cfg.n_kv_heads,
+        head_dim: cfg.head_dim,
+        vocab_size: cfg.vocab_size,
+        rms_norm_eps: cfg.rms_norm_eps,
+        rope_theta: cfg.rope_theta,
+        rope_scaling: None,
+        tie_word_embeddings: true,
+        architecture: Architecture::Qwen3,
+        max_position_embeddings: 40_960,
+        quantization: None,
+        moe: None,
+        attn_logit_softcap: None,
+        final_logit_softcap: None,
+        query_pre_attn_scalar: None,
+        partial_rotary_factor: 1.0,
+        mla: None,
+        yarn: None,
+        mrope_section: None,
+        gemma4: None,
+        activation_role: ActivationRole::LlmDecode,
+    }
+}
+
+/// Returns true iff `key` belongs to the exact Qwen3 subset constructed for `prefix` and
+/// `0..loaded_layers` (embed_tokens + loaded layers; excludes unused final layer, norm, lm_head,
+/// and spurious bias keys on bias-free Qwen3).
+fn is_z_image_encoder_key(prefix: &str, loaded_layers: usize, key: &str) -> bool {
+    let rest = if prefix.is_empty() {
+        key
+    } else {
+        let Some(r) = key.strip_prefix(prefix).and_then(|s| s.strip_prefix('.')) else {
+            return false;
+        };
+        r
+    };
+    if let Some(leaf) = rest.strip_prefix("embed_tokens.") {
+        return matches!(leaf, "weight" | "scales" | "biases");
+    }
+    let Some(after_layers) = rest.strip_prefix("layers.") else {
+        return false;
+    };
+    let Some((idx_str, sub)) = after_layers.split_once('.') else {
+        return false;
+    };
+    let Ok(idx) = idx_str.parse::<usize>() else {
+        return false;
+    };
+    if idx >= loaded_layers {
+        return false;
+    }
+    if matches!(
+        sub,
+        "input_layernorm.weight"
+            | "post_attention_layernorm.weight"
+            | "self_attn.q_norm.weight"
+            | "self_attn.k_norm.weight"
+    ) {
+        return true;
+    }
+    let Some((proj, leaf)) = sub.rsplit_once('.') else {
+        return false;
+    };
+    if !matches!(leaf, "weight" | "scales" | "biases") {
+        return false;
+    }
+    matches!(
+        proj,
+        "self_attn.q_proj"
+            | "self_attn.k_proj"
+            | "self_attn.v_proj"
+            | "self_attn.o_proj"
+            | "mlp.gate_proj"
+            | "mlp.up_proj"
+            | "mlp.down_proj"
+    )
+}
+
+/// Lightweight scalar pricing summary of the token embedding table (no retained `Array` handles).
+#[derive(Clone, Copy, Debug)]
+enum EmbedPricingMeta {
+    Native,
+    Dense {
+        width: u64,
+    },
+    Quantized {
+        codes: u64,
+        groups: u64,
+        scale_width: u64,
+    },
+}
+
+impl EmbedPricingMeta {
+    fn from_token_embedding(embed: &TokenEmbedding) -> Self {
+        match embed {
+            TokenEmbedding::Native(..) => Self::Native,
+            TokenEmbedding::Dense(w) => Self::Dense {
+                width: w.item_size() as u64,
+            },
+            TokenEmbedding::Quantized { wq, scales, .. } => Self::Quantized {
+                codes: wq.shape().last().map_or(0, |&d| d.max(0) as u64),
+                groups: scales.shape().last().map_or(0, |&d| d.max(0) as u64),
+                scale_width: scales.item_size() as u64,
+            },
+        }
+    }
+
+    fn mark_quantized(&mut self, hidden: i32, bits: i32) {
+        if let Self::Dense { width } = *self {
+            let h = hidden.max(0) as u64;
+            let b = bits.max(1) as u64;
+            *self = Self::Quantized {
+                codes: (h * b) / 32,
+                groups: h / (crate::quant::GROUP_SIZE as u64),
+                scale_width: width,
+            };
+        }
+    }
+
+    fn bytes(self, dims: (i32, i32), batch: i32, tokens: i32) -> u64 {
+        let (b, s) = (batch.max(0) as u64, tokens.max(0) as u64);
+        let hidden = dims.0.max(0) as u64;
+        let head_dim = dims.1.max(0) as u64;
+        let ab = crate::quantum::ab;
+        let rows = match self {
+            Self::Native => ab(4, &[b, s]) + ab(12, &[b, s, hidden]),
+            Self::Dense { width } => {
+                ab(width, &[b, s, hidden]) + if width < 4 { ab(4, &[b, s, hidden]) } else { 0 }
+            }
+            Self::Quantized {
+                codes,
+                groups,
+                scale_width,
+            } => {
+                ab(4, &[b, s])
+                    + ab(4, &[b, s, codes])
+                    + 2 * ab(scale_width, &[b, s, groups])
+                    + ab(scale_width, &[b, s, hidden])
+                    + ab(4, &[b, s, hidden])
+            }
+        };
+        rows.saturating_add(ab(4, &[s, head_dim / 2]))
+            .saturating_add(3 * ab(4, &[1, s, head_dim]))
+            .saturating_add(ab(4, &[b, s, s]))
+    }
+}
+
 pub struct TextEncoder {
-    embed_tokens: TokenEmbedding,
-    layers: Vec<EncoderLayer>,
-    rope: TextRope,
-    /// `(hidden_size, head_dim)`, for the iOS embed quantum's price.
-    dims: (i32, i32),
-    /// Rung-4 text-encoder scope (SC-15794). `Some` ⇒ [`TextEncoder::forward_windowed`] may
-    /// materialize the stack a window at a time **instead of** touching `layers`.
-    ///
-    /// `layers` stays populated either way, exactly as the DiT stream leaves its resident stack
-    /// populated. Under `Sequential` those are unevaluated lazy handles costing ~0 bytes
-    /// (SC-15744 measured 1073 DiT handles at 0.0 MiB), and a windowed forward never touches them, so
-    /// they stay that way — while a plain [`forward`](Self::forward) on the same encoder still runs the
-    /// full resident stack correctly. Emptying `layers` instead would make an unscoped `forward` return
-    /// the bare embedding: a silent, catastrophic conditioning bug rather than a memory saving.
-    stream: Option<super::stream::TextEncoderBlockStream>,
+    lm: CausalLm,
+    cfg: ZTextEncoderConfig,
+    prefix: String,
+    policy: TapPolicy,
+    loaded_layers: usize,
+    embed_pricing: EmbedPricingMeta,
+    layer_pricing: Option<LayerPricingMeta>,
+    /// Present when constructed via [`Self::from_validated_streamable_source`], retaining the
+    /// source-integrity guard around [`mlx_llm::CausalLm::from_source_sequential`].
+    validated_stream: Option<ValidatedStreamGuard>,
 }
 
 impl TextEncoder {
     pub fn from_weights(w: &Weights, prefix: &str, cfg: &ZTextEncoderConfig) -> Result<Self> {
-        // Packed-detect (sc-8670): the token embedding loads packed from a pre-quantized snapshot
-        // (the table is bf16-native, so the converter's bf16-cast pack is byte-equal to the
-        // load-time `quantize(bits, cast_to_bf16=false)`) or dense otherwise.
-        let embed_tokens = crate::quant::embedding(w, &join(prefix, EMBEDDING_PATH))?;
-        let mut layers = Vec::with_capacity(cfg.n_layers);
-        for i in 0..cfg.n_layers {
-            let lp = join(prefix, &format!("layers.{i}"));
-            layers.push(EncoderLayer::from_weights(
+        let policy = z_image_tap_policy(cfg.n_layers);
+        let loaded_layers = cfg.executed_layers();
+        let model_cfg = z_image_model_config(cfg);
+        let options = EncoderLoadOptions::for_tap_policy(&policy, cfg.n_layers)
+            .map_err(|e| Error::Msg(format!("z-image text encoder: {e}")))?
+            .with_weight_prefix(prefix)
+            .with_compute_precision(ComputePrecision::F32);
+
+        let embed_pricing = {
+            let embed = crate::quant::embedding(w, &join(prefix, EMBEDDING_PATH))?;
+            EmbedPricingMeta::from_token_embedding(&embed)
+        };
+        let layer_pricing = if loaded_layers > 0 {
+            Some(LayerPricingMeta::from_weights(
                 w,
-                &lp,
-                cfg.n_heads,
-                cfg.n_kv_heads,
-                cfg.head_dim,
-                cfg.rms_norm_eps,
-            )?);
-        }
-        // The fork also has a final `norm`, but it is never applied (the returned [-2] layer is
-        // un-normed), so we don't load it.
+                &join(prefix, "layers.0"),
+                cfg,
+            )?)
+        } else {
+            None
+        };
+
+        let llm_weights = w
+            .select_renamed(|k| {
+                is_z_image_encoder_key(prefix, loaded_layers, k).then(|| k.to_string())
+            })
+            .into_language_weights();
+        let lm = CausalLm::build_lazy_with_options(&llm_weights, prefix, model_cfg, None, &options)
+            .map_err(from_llm)?;
+
         Ok(Self {
-            embed_tokens,
-            layers,
-            rope: TextRope::new(cfg.head_dim, cfg.rope_theta),
-            dims: (cfg.hidden_size, cfg.head_dim),
-            stream: None,
+            lm,
+            cfg: *cfg,
+            prefix: prefix.to_owned(),
+            policy,
+            loaded_layers,
+            embed_pricing,
+            layer_pricing,
+            validated_stream: None,
         })
     }
 
-    /// Rung 4, text-encoder scope (SC-15794): load **only** the token embedding and keep the 36 layers
-    /// in the re-openable snapshot, materializing them a window at a time in [`Self::forward_windowed`].
-    ///
-    /// `source` must be re-openable (a directory or a single `.safetensors`); an in-memory load has no
-    /// such source and must keep using [`Self::from_weights`].
-    ///
-    /// The embedding stays resident because it is not block-shaped and is a small share of the encoder
-    /// — measured 0.724 GiB of bf16's 7.440 GiB, 0.204 of q4's 2.132 (SC-15794). Streaming the layers
-    /// is what moves the number.
-    ///
-    /// The resident `layers` are deliberately **not** built. Holding them as lazy handles alongside
-    /// the stream was measured and costs most of the saving — q4 conditioning bounded to −38.3% with
-    /// them versus −88.7% without (SC-15794) — because the constructor clones refcounted handles out
-    /// of the view rather than leaving the tensors untouched.
-    ///
-    /// A plain [`forward`](Self::forward) on such an encoder is still correct: it detects the empty
-    /// stack and runs the stream as a single full-width window, which is the same arithmetic at the
-    /// same cost as resident. So this is a drop-in, and there is no state in which the encoder
-    /// silently conditions on the bare embedding.
-    /// Construct a streamed encoder whose source has already passed the provider's exact architecture
-    /// contract. The validator is retained by the block stream and rechecked before every window opens
-    /// its lazy view, so deferred materialization cannot outlive the validation boundary.
+    /// Construct a rung-4 sequential streamed encoder whose source has already passed the
+    /// provider's exact architecture contract. Backed by [`mlx_llm::CausalLm::from_source_sequential`]
+    /// with the validator retained and rechecked around every windowed pass.
     pub fn from_validated_streamable_source(
         w: &Weights,
         source: mlx_gen::gen_core::ValidatedEncoderSource,
         prefix: &str,
         cfg: &ZTextEncoderConfig,
     ) -> Result<Self> {
-        let embed_tokens = crate::quant::embedding(w, &join(prefix, EMBEDDING_PATH))?;
+        let policy = z_image_tap_policy(cfg.n_layers);
+        let loaded_layers = cfg.executed_layers();
+        let model_cfg = z_image_model_config(cfg);
+        let options = EncoderLoadOptions::for_tap_policy(&policy, cfg.n_layers)
+            .map_err(|e| Error::Msg(format!("z-image text encoder: {e}")))?
+            .with_weight_prefix(prefix)
+            .with_compute_precision(ComputePrecision::F32);
+
+        let embed_pricing = {
+            let embed = crate::quant::embedding(w, &join(prefix, EMBEDDING_PATH))?;
+            EmbedPricingMeta::from_token_embedding(&embed)
+        };
+        let layer_pricing = if loaded_layers > 0 {
+            Some(LayerPricingMeta::from_weights(
+                w,
+                &join(prefix, "layers.0"),
+                cfg,
+            )?)
+        } else {
+            None
+        };
+
+        let llm_source = source.read_unchanged(|s| match s {
+            WeightsSource::Dir(dir) => {
+                let mut shards: Vec<std::path::PathBuf> = std::fs::read_dir(dir)?
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
+                    .collect();
+                shards.sort();
+                Ok::<_, Error>(mlx_llm::residency::WeightsSource::validated_dir(
+                    dir.clone(),
+                    shards,
+                ))
+            }
+            WeightsSource::File(file) => {
+                Ok::<_, Error>(mlx_llm::residency::WeightsSource::File(file.clone()))
+            }
+        })?;
+        let lm = CausalLm::from_source_sequential(llm_source, prefix, model_cfg, None, 1, &options)
+            .map_err(from_llm)?;
+
         Ok(Self {
-            embed_tokens,
-            layers: Vec::new(),
-            rope: TextRope::new(cfg.head_dim, cfg.rope_theta),
-            dims: (cfg.hidden_size, cfg.head_dim),
-            stream: Some(super::stream::TextEncoderBlockStream::new_validated(
-                source, prefix, *cfg,
-            )),
+            lm,
+            cfg: *cfg,
+            prefix: prefix.to_owned(),
+            policy,
+            loaded_layers,
+            embed_pricing,
+            layer_pricing,
+            validated_stream: Some(ValidatedStreamGuard::new(source, *cfg)),
         })
     }
 
     /// `true` when this encoder can run the rung-4 text-encoder scope.
     pub fn is_streamable(&self) -> bool {
-        self.stream.is_some()
+        self.validated_stream.is_some()
     }
 
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn endpoint_storage_witnesses(&self) -> Vec<&Array> {
-        self.layers
-            .iter()
-            .map(|layer| layer.endpoint_storage_witness())
-            .collect()
+        self.lm.layer_input_norm_witnesses()
     }
 
     /// Quantize the encoder to Q4/Q8 (group_size 64): the token embedding + every layer's Linears
-    /// — the full set the fork's `nn.quantize(text_encoder, …)` hits. Layer norms stay dense.
+    /// (or recorded for replay on sequential streamed layers). Layer norms stay dense.
     pub fn quantize(&mut self, bits: i32) -> Result<()> {
-        // `cast_to_bf16 = false`: pack the weight as-is — the Z-Image behaviour preserved by the
-        // shared `TokenEmbedding` (equivalent to the bf16-cast path for this bf16-native table) (F-083).
-        self.embed_tokens.quantize(bits, false)?;
-        for layer in &mut self.layers {
-            layer.quantize(bits)?;
+        let spec = QuantSpec {
+            bits,
+            group_size: crate::quant::GROUP_SIZE,
+            grid: Default::default(),
+        };
+        self.lm
+            .quantize_in_place(spec, true, false)
+            .map_err(from_llm)?;
+        self.embed_pricing
+            .mark_quantized(self.cfg.hidden_size, bits);
+        if let Some(meta) = self.layer_pricing.as_mut() {
+            meta.mark_quantized();
         }
-        // A streamed stack has no resident layers to quantize now, so record the bits and replay them
-        // on every materialized layer instead. Without this a streamed q4/q8 encoder would run dense
-        // layers against a packed embedding — correct-looking output at the wrong precision and the
-        // wrong memory, which is precisely the silent failure rung 4 keeps producing when the streamed
-        // and resident paths are not held byte-identical.
-        if let Some(stream) = self.stream.as_mut() {
-            stream.set_quant_bits(bits);
+        if let Some(guard) = self.validated_stream.as_mut() {
+            guard.set_quant_bits(bits);
         }
         Ok(())
     }
@@ -184,42 +409,20 @@ impl TextEncoder {
     /// `input_ids` / `attention_mask`: `[b, s]` int32. Returns `[b, s, hidden]` (f32) — the
     /// second-to-last layer's hidden states, matching the fork's `all_hidden_states[-2]`.
     pub fn forward(&self, input_ids: &Array, attention_mask: &Array) -> Result<Array> {
-        // A streamable encoder holds no resident layers (that is where its saving comes from), so an
-        // unscoped `forward` on one must run the stream rather than an empty stack — otherwise it
-        // would silently return the bare token embedding as `cap_feats`, which is a catastrophic
-        // conditioning bug that produces plausible-looking images. One full-width window is the same
-        // arithmetic at the same cost as the resident stack, so this stays a drop-in.
-        // `the_unscoped_forward_on_a_streamable_encoder_still_runs_every_layer` pins it.
-        if self.layers.is_empty() {
-            if let Some(stream) = self.stream.as_ref() {
-                return self.forward_windowed(
-                    input_ids,
-                    attention_mask,
-                    stream.n_blocks(),
-                    &mlx_gen::CancelFlag::default(),
-                );
-            }
+        if self.validated_stream.is_some() {
+            return self.forward_windowed(
+                input_ids,
+                attention_mask,
+                self.loaded_layers.max(1),
+                &mlx_gen::CancelFlag::default(),
+            );
         }
-        // iOS: the embed and every layer are bounded quanta (checked before construction,
-        // materialized before the next); pass-throughs off device.
-        let _quantum_scope = mlx_gen::ios_quantum::Scope::try_new()?;
-        let (embed, cos, sin, mask) = self.embed_quantum(input_ids, attention_mask)?;
-
-        // all_hidden_states = [embed, out(L0), out(L1), ...]; return the second-to-last. Track only
-        // the previous + current layer output instead of retaining all 37 (~180 MB f32 at the real
-        // hidden size) — F-089. `second_to_last` ends as all_hidden_states[len-2].
-        let mut prev = embed; // all_hidden_states[0] = embed
-        let mut second_to_last = prev.clone();
-        for layer in &self.layers {
-            let cur = layer_quantum(layer, &prev, &cos, &sin, &mask, 0)?;
-            // After this push all_hidden_states would be [..., prev, cur]; second-to-last is `prev`.
-            second_to_last = std::mem::replace(&mut prev, cur);
-        }
-        Ok(second_to_last)
+        self.run_taps(input_ids, attention_mask, None, false)
     }
 
     /// The token embedding gather, the RoPE tables and the causal/padding mask as one iOS quantum
     /// (priced by [`Self::embed_bytes`]). Returns `(embed, cos, sin, mask)`.
+    #[cfg(test)]
     pub(crate) fn embed_quantum(
         &self,
         input_ids: &Array,
@@ -231,8 +434,8 @@ impl TextEncoder {
         if quanta {
             mlx_gen::ios_quantum::before(crate::quantum::TE_EMBED, self.embed_bytes(b, s))?;
         }
-        let embed = self.embed_tokens.forward(input_ids)?; // [b, s, hidden] f32
-        let (cos, sin) = self.rope.forward(s)?;
+        let embed = self.lm.embed(input_ids).map_err(from_llm)?;
+        let (cos, sin) = TextRope::new(self.cfg.head_dim, self.cfg.rope_theta).forward(s)?;
         let mask = build_mask(attention_mask, b, s)?;
         if quanta {
             mlx_gen::ios_quantum::finish(crate::quantum::TE_EMBED, &[&embed, &cos, &sin, &mask])?;
@@ -240,60 +443,25 @@ impl TextEncoder {
         Ok((embed, cos, sin, mask))
     }
 
-    /// [`Self::embed_quantum`]'s counted price at `(batch, tokens)`: the gathered rows at the table's
-    /// width (a packed table's gathered codes, scales and biases and its bf16 dequantization) and
-    /// their f32 cast when narrower (`[B, S, hidden]`); the RoPE tables (`[S, head_dim/2]` positions,
-    /// their duplicated `[S, head_dim]` angles, cos and sin, f32); the uploaded `[B, 1, S, S]` f32
-    /// mask (its host-side fill is heap, see `crate::quantum`).
+    /// [`Self::embed_quantum`]'s counted price at `(batch, tokens)`.
     pub(crate) fn embed_bytes(&self, batch: i32, tokens: i32) -> u64 {
-        Self::embedding_bytes(&self.embed_tokens, self.dims, batch, tokens)
+        self.embed_pricing
+            .bytes((self.cfg.hidden_size, self.cfg.head_dim), batch, tokens)
     }
 
-    /// The SAME embedding quantum price without constructing a fictitious resident layer stack.
-    /// Streamed pricing uses the production embedding selector and retains future layer metadata
-    /// separately; this helper says nothing about descriptor heap, native backing or physical charge.
+    /// The SAME embedding quantum price without constructing a resident layer stack.
     pub(crate) fn embedding_bytes(
         embed_tokens: &TokenEmbedding,
         dims: (i32, i32),
         batch: i32,
         tokens: i32,
     ) -> u64 {
-        let (b, s) = (batch.max(0) as u64, tokens.max(0) as u64);
-        let hidden = dims.0.max(0) as u64;
-        let head_dim = dims.1.max(0) as u64;
-        let ab = crate::quantum::ab;
-        let rows = match embed_tokens {
-            mlx_gen::nn::TokenEmbedding::Native(..) => ab(4, &[b, s]) + ab(12, &[b, s, hidden]),
-            mlx_gen::nn::TokenEmbedding::Dense(w) => {
-                let width = w.item_size() as u64;
-                ab(width, &[b, s, hidden]) + if width < 4 { ab(4, &[b, s, hidden]) } else { 0 }
-            }
-            mlx_gen::nn::TokenEmbedding::Quantized { wq, scales, .. } => {
-                let codes = wq.shape().last().map_or(0, |&d| d.max(0) as u64);
-                let groups = scales.shape().last().map_or(0, |&d| d.max(0) as u64);
-                // The gather index's unsigned copy, then the codes, scales and biases.
-                ab(4, &[b, s])
-                    + ab(4, &[b, s, codes])
-                    + 2 * ab(scales.item_size() as u64, &[b, s, groups])
-                    + ab(scales.item_size() as u64, &[b, s, hidden])
-                    + ab(4, &[b, s, hidden])
-            }
-        };
-        rows.saturating_add(ab(4, &[s, head_dim / 2]))
-            .saturating_add(3 * ab(4, &[1, s, head_dim]))
-            .saturating_add(ab(4, &[b, s, s]))
+        EmbedPricingMeta::from_token_embedding(embed_tokens).bytes(dims, batch, tokens)
     }
 
-    /// [`forward`](Self::forward) with rung 4's text-encoder scope applied (SC-15794): the layer stack
-    /// is materialized `window` layers at a time from the snapshot rather than held resident.
-    ///
-    /// Everything outside the stack — the token embedding, RoPE, the mask build, and the
-    /// second-to-last selection — is byte-for-byte the resident path, and each streamed layer is
-    /// quantized identically to its resident twin. So the two forwards compute the same arithmetic in
-    /// the same order; only *when the weights exist* differs.
-    ///
-    /// Errors when this encoder has no re-openable source, rather than silently running resident: a
-    /// caller that selected the rung must not be told it ran when it did not.
+    /// [`forward`](Self::forward) with rung 4's text-encoder scope applied: the layer stack is
+    /// materialized `window` layers at a time from the snapshot via
+    /// [`mlx_llm::CausalLm::from_source_sequential`].
     pub fn forward_windowed(
         &self,
         input_ids: &Array,
@@ -301,27 +469,103 @@ impl TextEncoder {
         window: usize,
         cancel: &mlx_gen::CancelFlag,
     ) -> Result<Array> {
-        let stream = self.stream.as_ref().ok_or_else(|| {
-            mlx_gen::Error::Msg(
+        let guard = self.validated_stream.as_ref().ok_or_else(|| {
+            Error::Msg(
                 "z-image: the rung-4 text-encoder scope was requested but this encoder has no \
                  re-openable weights source (an in-memory / ComfyUI load); the contract declares the \
                  text-encoder component unavailable for such a load"
                     .to_owned(),
             )
         })?;
+        // Validate window bounds identically to BlockPlan (rejects window == 0).
+        let _plan = mlx_gen::block_residency::BlockPlan::new(self.loaded_layers.max(1), window)?;
+        guard.ensure_source_unchanged()?;
+        self.lm.set_stream_window_size(window);
+        let out = self.run_taps(input_ids, attention_mask, Some(cancel), true)?;
+        guard.ensure_source_unchanged()?;
+        Ok(out)
+    }
+
+    fn run_taps(
+        &self,
+        input_ids: &Array,
+        attention_mask: &Array,
+        cancel: Option<&mlx_gen::CancelFlag>,
+        streamed: bool,
+    ) -> Result<Array> {
         let _quantum_scope = mlx_gen::ios_quantum::Scope::try_new()?;
-        let (embed, cos, sin, mask) = self.embed_quantum(input_ids, attention_mask)?;
-        let plan = mlx_gen::block_residency::BlockPlan::new(stream.n_blocks(), window)?;
-        super::stream::run_windowed_layers(stream, &plan, cancel, embed, &cos, &sin, &mask)
+        let sh = input_ids.shape();
+        let (b, s) = (sh[0], sh[1]);
+        let quanta = mlx_gen::ios_quantum::enabled();
+        if quanta {
+            mlx_gen::ios_quantum::before(crate::quantum::TE_EMBED, self.embed_bytes(b, s))?;
+        }
+        let embed = self.lm.embed(input_ids).map_err(from_llm)?;
+        let mask = build_mask(attention_mask, b, s)?;
+        if quanta {
+            mlx_gen::ios_quantum::finish(crate::quantum::TE_EMBED, &[&embed, &mask])?;
+        }
+
+        let llm_cancel = cancel.map(mlx_gen::CancelFlag::to_llm);
+        let run = || {
+            self.lm
+                .encode_taps_from_embeds(
+                    &embed,
+                    TapPositions::Contiguous { offset: 0 },
+                    AttnMask::Additive(&mask),
+                    None,
+                    llm_cancel.as_ref(),
+                    &self.policy,
+                )
+                .map_err(from_llm)
+        };
+
+        let taps = if quanta {
+            let base_scratch = self.layer_pricing.as_ref().map_or(0, |meta| {
+                meta.quantum_scratch(b, s, 4, mlx_gen::ios_quantum::Backend::current())
+            });
+            let per_layer_extras: Vec<u64> = if streamed {
+                let guard = self.validated_stream.as_ref();
+                (0..self.loaded_layers)
+                    .map(|idx| match guard {
+                        Some(g) => g.layer_read_bytes(&self.prefix, idx),
+                        None => Ok(0),
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                Vec::new()
+            };
+            mlx_llm::layer_gate::with_layer_hooks(
+                move |layer_idx| {
+                    let extra = per_layer_extras.get(layer_idx).copied().unwrap_or(0);
+                    mlx_gen::ios_quantum::before(
+                        crate::quantum::TE_LAYER,
+                        base_scratch.saturating_add(extra),
+                    )
+                    .map_err(|e| e.to_string())
+                },
+                |_layer_idx, hidden| {
+                    mlx_gen::ios_quantum::finish(crate::quantum::TE_LAYER, &[hidden])
+                        .map_err(|e| e.to_string())
+                },
+                run,
+            )?
+        } else {
+            run()?
+        };
+
+        let out = taps.into_single().map_err(from_llm)?;
+        if out.dtype() == Dtype::Float32 {
+            Ok(out)
+        } else {
+            Ok(out.as_dtype(Dtype::Float32)?)
+        }
     }
 }
 
 /// Carried logical payloads at entry to ONE layer in either production loop. At layer zero,
-/// `second_to_last = embed.clone()` and `prev = embed` are two handles of the SAME embedding,
-/// not two payloads. After `mem::replace`, the previous and current layer results are distinct.
-/// The final configured layer still executes `layer_quantum` + finish before its result is dropped;
-/// returning the previous hidden state is not permission to skip that layer or credit a release.
-/// This counts only the loop carry; module/graph roots and the layer's scratch remain separate.
+/// only the incoming embedding is live; later layers carry the running hidden state alongside the
+/// RoPE tables and additive mask.
 pub(crate) fn layer_carry_bytes(
     index: usize,
     batch: i32,
@@ -337,38 +581,8 @@ pub(crate) fn layer_carry_bytes(
         + ab(4, &[b, 1, s, s])
 }
 
-/// One decoder layer over `prev` as one iOS quantum, priced by
-/// [`EncoderLayer::quantum_scratch`] at the stream width (the f32 RoPE tables promote q/k) plus
-/// `extra_bytes` (a streamed layer's stored bytes, read inside the quantum).
-pub(crate) fn layer_quantum(
-    layer: &EncoderLayer,
-    prev: &Array,
-    cos: &Array,
-    sin: &Array,
-    mask: &Array,
-    extra_bytes: u64,
-) -> Result<Array> {
-    let scratch = if mlx_gen::ios_quantum::enabled() {
-        let sh = prev.shape();
-        let eb = prev.item_size().max(cos.item_size()) as u64;
-        layer
-            .quantum_scratch(sh[0], sh[1], eb, mlx_gen::ios_quantum::Backend::current())
-            .saturating_add(extra_bytes)
-    } else {
-        0
-    };
-    mlx_gen::ios_quantum::run(crate::quantum::TE_LAYER, scratch, || {
-        layer.forward(prev, cos, sin, mask)
-    })
-}
-
 /// Additive attention mask `[b, 1, s, s]`: `0` where a query may attend (key is causal **and**
 /// not padding), `-inf` otherwise — the fork's causal ⊕ padding combination.
-///
-/// Built host-side (a one-time `O(b·s²)` fill per prompt encode, **not** per denoise step).
-/// Deliberately kept on the host rather than constructed with on-device broadcast ops: at realistic
-/// prompt lengths this is negligible against the denoise loop, and a plain fill is the simplest way
-/// to stay bit-exact with the fork (sc-2583). Revisit only if profiling ever flags it.
 fn build_mask(attention_mask: &Array, b: i32, s: i32) -> Result<Array> {
     let am = host_i32(attention_mask)?;
     let (b, s) = (b as usize, s as usize);
@@ -392,14 +606,14 @@ pub(crate) fn quantization_header_targets(
     cfg: &ZTextEncoderConfig,
 ) -> Vec<(String, bool)> {
     let mut targets = vec![(join(prefix, EMBEDDING_PATH), true)];
-    for layer in 0..cfg.n_layers {
-        for leaf in super::attention::QUANTIZATION_LINEAR_PATHS {
+    for layer in 0..cfg.executed_layers() {
+        for leaf in ATTENTION_LINEAR_PATHS {
             targets.push((
                 join(prefix, &format!("layers.{layer}.self_attn.{leaf}")),
                 false,
             ));
         }
-        for leaf in super::mlp::QUANTIZATION_LINEAR_PATHS {
+        for leaf in MLP_LINEAR_PATHS {
             targets.push((join(prefix, &format!("layers.{layer}.mlp.{leaf}")), false));
         }
     }
@@ -412,8 +626,6 @@ mod tests {
 
     #[test]
     fn layer_carry_deduplicates_only_the_initial_hidden_alias() {
-        // Pure HOST arithmetic. All three configured layer entries remain present, including the
-        // final executed layer whose result is not the returned second-to-last hidden state.
         let ab = crate::quantum::ab;
         let hidden = ab(4, &[1, 5, 64]);
         let tables_and_mask = 2 * ab(4, &[1, 5, 32]) + ab(4, &[1, 1, 5, 5]);
@@ -432,22 +644,79 @@ mod tests {
 
     #[test]
     fn mask_is_causal_and_masks_padding() {
-        // b=1, s=3, last token padded.
         let am = Array::from_slice(&[1i32, 1, 0], &[1, 3]);
         let m = build_mask(&am, 1, 3).unwrap();
-        let v = m.as_slice::<f32>(); // [1,1,3,3] -> 9 values, row-major [query][key]
+        let v = m.as_slice::<f32>();
         let neg = f32::NEG_INFINITY;
-        // query 0: key0 allowed, key1 future, key2 future+pad
         assert_eq!(v[0], 0.0);
         assert_eq!(v[1], neg);
         assert_eq!(v[2], neg);
-        // query 1: key0,key1 allowed, key2 future
         assert_eq!(v[3], 0.0);
         assert_eq!(v[4], 0.0);
         assert_eq!(v[5], neg);
-        // query 2: key0,key1 allowed (causal), key2 padded -> masked
         assert_eq!(v[6], 0.0);
         assert_eq!(v[7], 0.0);
         assert_eq!(v[8], neg);
+    }
+
+    #[test]
+    fn validated_stream_refuses_post_validation_index_redirection_before_load() {
+        let root = tempfile::tempdir().unwrap();
+        let te = root.path().join("text_encoder");
+        let other = root.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        // Deliberately invalid bytes at the traversal target so any attempt to read it would
+        // surface as a safetensors parse error rather than a pre-load index refusal.
+        std::fs::write(other.join("model.safetensors"), b"not-a-safetensors-file").unwrap();
+
+        let contract = mlx_gen::gen_core::EncoderContract {
+            num_hidden_layers: 2,
+            loaded_hidden_layers: 2,
+            selected_hidden_layers: &[1],
+            ..crate::bounded_encoder_contract()
+        };
+        gen_core_testkit::write_encoder_contract_fixture(&te, contract).unwrap();
+        let source = contract
+            .validate_source(&WeightsSource::Dir(te.clone()))
+            .unwrap();
+        let w = Weights::from_dir(&te).unwrap();
+        let cfg = ZTextEncoderConfig {
+            vocab_size: contract.vocab_size as i32,
+            hidden_size: contract.hidden_size as i32,
+            n_layers: contract.num_hidden_layers,
+            n_heads: contract.num_attention_heads as i32,
+            n_kv_heads: contract.num_key_value_heads as i32,
+            head_dim: contract.head_dim as i32,
+            intermediate_size: contract.intermediate_size as i32,
+            rope_theta: contract.rope_theta.get() as f32,
+            rms_norm_eps: contract.rms_norm_eps.get() as f32,
+        };
+
+        // After validation seals the direct shard and config, plant a malicious index redirecting
+        // a layer outside the validated inventory.
+        let index = serde_json::json!({
+            "weight_map": {
+                "model.embed_tokens.weight": "model.safetensors",
+                "model.layers.0.self_attn.q_proj.weight": "../other/model.safetensors",
+            }
+        });
+        std::fs::write(te.join("model.safetensors.index.json"), index.to_string()).unwrap();
+
+        // The sealed shard + config are untouched, so `ensure_source_unchanged` still passes...
+        ValidatedStreamGuard::new(source.clone(), cfg)
+            .ensure_source_unchanged()
+            .unwrap();
+
+        // ...yet the validated streamed loader MUST refuse the out-of-inventory index target
+        // before opening or loading any redirected shard payload.
+        let err = match TextEncoder::from_validated_streamable_source(&w, source, "model", &cfg) {
+            Ok(_) => panic!("redirected model.safetensors.index.json must be refused"),
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("invalid shard path"),
+            "expected pre-load invalid shard path refusal, got: {msg}"
+        );
     }
 }

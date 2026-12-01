@@ -11,6 +11,117 @@ use std::collections::BTreeMap;
 pub const FORMAT: &str = "moss_transformer_adapter_v1";
 pub const SAMPLER: &str = "moss_stage3_v1";
 pub const POSTERIOR: &str = "posterior_mean_v1";
+/// Caption dropout is explicit and absent on archived native plans.
+pub fn caption_dropout(c: &gen_core::TrainingConfig) -> Result<f64> {
+    match c.model_options.get("caption_dropout_rate") {
+        None => Ok(0.0),
+        Some(value) => value
+            .as_f64()
+            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            .ok_or_else(|| {
+                Error::Unsupported(
+                    "MOSS caption_dropout_rate must be a finite number from 0 to 1".into(),
+                )
+            }),
+    }
+}
+/// Stateless, domain-separated by absolute draw index; retries never reroll caption dropout.
+pub fn drop_caption(c: &gen_core::TrainingConfig, draw: u64) -> Result<bool> {
+    Ok(
+        unit_draw(c.seed ^ draw.wrapping_mul(0x9e3779b97f4a7c15) ^ 0x43415054494f4e44)
+            < caption_dropout(c)?,
+    )
+}
+/// Eight-step SFT training previews use the published DMD closure, never short ordinary Euler.
+pub fn preview_acceleration(
+    variant: MossImageVariant,
+    c: &gen_core::TrainingConfig,
+) -> Result<crate::moss_image::MossImageAcceleration> {
+    use crate::moss_image::{MossDmdPrecision, MossImageAcceleration};
+    if variant == MossImageVariant::Sft
+        && c.sample_every > 0
+        && !c.sample_prompts.is_empty()
+        && c.sample_steps == 8
+    {
+        if !matches!(
+            c.train_dtype.to_ascii_lowercase().as_str(),
+            "bf16" | "bfloat16"
+        ) {
+            return Err(Error::Unsupported("Eight-step MOSS DMD previews require bf16 training; select ordinary 30/50-step previews for f32 training.".into()));
+        }
+        if c.sample_guidance_scale != 1.0 {
+            return Err(Error::Unsupported(
+                "Eight-step MOSS DMD previews require sample guidance 1 (no CFG).".into(),
+            ));
+        }
+        Ok(MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16))
+    } else {
+        Ok(MossImageAcceleration::Off)
+    }
+}
+/// Lower training's guidance-1/no-CFG convention into the generation request contract.
+/// DMD accepts absent/zero raw guidance and no explicit layer-skipping option; ordinary
+/// previews keep their configured CFG and the trained-module-aware skip selection.
+pub fn preview_request(
+    variant: MossImageVariant,
+    config: &gen_core::TrainingConfig,
+    prompt: &str,
+    (width, height): (u32, u32),
+    seed: u64,
+    cancel: &gen_core::CancelFlag,
+) -> Result<(
+    gen_core::GenerationRequest,
+    crate::moss_image::MossImageResolved,
+)> {
+    use crate::moss_image::{MossImageAcceleration, MossImageOptions, MossImageResolved};
+    let acceleration = preview_acceleration(variant, config)?;
+    let ordinary = acceleration == MossImageAcceleration::Off;
+    let mut request = gen_core::GenerationRequest {
+        prompt: prompt.into(),
+        negative_prompt: None,
+        width,
+        height,
+        steps: Some(config.sample_steps),
+        guidance: ordinary.then_some(config.sample_guidance_scale),
+        seed: Some(seed),
+        cancel: cancel.clone(),
+        ..Default::default()
+    };
+    request.extensions.moss_image_mut().options = Some(MossImageOptions {
+        acceleration,
+        uncond_skip_layers: if ordinary {
+            Some(preview_skip_layers(config)?)
+        } else {
+            None
+        },
+        ..Default::default()
+    });
+    let resolved = MossImageResolved::resolve(variant, &request)?;
+    Ok((request, resolved))
+}
+
+/// Shift-5 uniform flow-matching timesteps used by the AI Toolkit MOSS preset.
+pub fn shifted_sigma(unit: f64) -> Result<f32> {
+    if !unit.is_finite() || !(0.0..1.0).contains(&unit) {
+        return Err(Error::Unsupported(
+            "MOSS timestep draw must lie in [0,1)".into(),
+        ));
+    }
+    Ok((5.0 * unit / (1.0 + 4.0 * unit)) as f32)
+}
+/// Preserve the publisher's negative-branch layer 22 only when that layer is unadapted.
+pub fn preview_skip_layers(c: &gen_core::TrainingConfig) -> Result<Vec<u32>> {
+    Ok(
+        if target_paths(42, &c.lora_target_modules)?
+            .iter()
+            .any(|p| p.starts_with("layers.22."))
+        {
+            Vec::new()
+        } else {
+            vec![22]
+        },
+    )
+}
 pub const PROJECTIONS: [&str; 6] = ["q", "k", "v", "o", "ffn_up_gate", "ffn_down"];
 
 pub fn target_paths(layers: usize, suffixes: &[String]) -> Result<Vec<String>> {
@@ -130,6 +241,23 @@ pub fn external_global_alpha(meta: &BTreeMap<String, String>) -> Result<Option<f
     Ok(None)
 }
 
+/// Resolve external PEFT scaling per projection. Omitted alpha means an unscaled residual
+/// (alpha = that projection's rank); SVD exports may use different ranks in one file.
+/// A supplied tensor alpha wins over file metadata. Native adapters still require their stamps.
+pub fn external_lora_alpha(
+    tensor_alpha: Option<f32>,
+    global_alpha: Option<f32>,
+    rank: f32,
+) -> Result<f32> {
+    let alpha = tensor_alpha.or(global_alpha).unwrap_or(rank);
+    if !rank.is_finite() || rank <= 0.0 || !alpha.is_finite() {
+        return Err(Error::Unsupported(
+            "external MOSS LoRA rank must be positive and alpha finite".into(),
+        ));
+    }
+    Ok(alpha)
+}
+
 // Abramowitz-Stegun normal CDF (absolute error < 8e-8). The table is normalized at a=.95,
 // rescaled to all 1000 bins, then mixed with rho=.01 uniform mass; never clip a draw at .95.
 fn normal_cdf(x: f64) -> f64 {
@@ -184,6 +312,172 @@ pub fn unit_draw(seed: u64) -> f64 {
 mod tests {
     use super::*;
     #[test]
+    fn caption_dropout_is_cursor_stable_and_optional_for_archived_plans() {
+        let mut c = gen_core::TrainingConfig::default();
+        assert_eq!(caption_dropout(&c).unwrap(), 0.0);
+        assert!((0..100).all(|i| !drop_caption(&c, i).unwrap()));
+        c.model_options
+            .insert("caption_dropout_rate".into(), serde_json::json!(0.05));
+        let uninterrupted: Vec<_> = (0..1000).map(|i| drop_caption(&c, i).unwrap()).collect();
+        let resumed: Vec<_> = (0..400)
+            .chain(400..1000)
+            .map(|i| drop_caption(&c, i).unwrap())
+            .collect();
+        assert_eq!(uninterrupted, resumed);
+        assert!(uninterrupted.iter().any(|value| *value));
+        assert!(uninterrupted.iter().any(|value| !*value));
+        c.model_options
+            .insert("caption_dropout_rate".into(), serde_json::json!(1.0));
+        assert!((0..100).all(|i| drop_caption(&c, i).unwrap()));
+        for value in [
+            serde_json::json!(-0.1),
+            serde_json::json!(1.01),
+            serde_json::json!("0.05"),
+        ] {
+            c.model_options.insert("caption_dropout_rate".into(), value);
+            assert!(caption_dropout(&c).is_err());
+        }
+    }
+    #[test]
+    fn accelerated_previews_and_shifted_training_are_explicit() {
+        use crate::moss_image::MossImageAcceleration;
+        let mut c = gen_core::TrainingConfig {
+            sample_every: 500,
+            sample_steps: 8,
+            sample_guidance_scale: 1.0,
+            train_dtype: "bf16".into(),
+            sample_prompts: vec!["subject".into()],
+            ..Default::default()
+        };
+        assert_ne!(
+            preview_acceleration(MossImageVariant::Sft, &c).unwrap(),
+            MossImageAcceleration::Off
+        );
+        assert_eq!(
+            preview_acceleration(MossImageVariant::Base, &c).unwrap(),
+            MossImageAcceleration::Off
+        );
+        c.sample_every = 0;
+        assert_eq!(
+            preview_acceleration(MossImageVariant::Sft, &c).unwrap(),
+            MossImageAcceleration::Off
+        );
+        c.sample_every = 500;
+        c.train_dtype = "f32".into();
+        assert!(preview_acceleration(MossImageVariant::Sft, &c).is_err());
+        c.sample_steps = 30;
+        assert_eq!(
+            preview_acceleration(MossImageVariant::Sft, &c).unwrap(),
+            MossImageAcceleration::Off
+        );
+        assert_eq!(shifted_sigma(0.0).unwrap(), 0.0);
+        assert!((shifted_sigma(0.5).unwrap() - 5.0 / 6.0).abs() < 1e-6);
+        assert!(shifted_sigma(1.0).is_err());
+        assert!(preview_skip_layers(&c).unwrap().is_empty());
+        c.lora_target_modules = target_paths(42, &[])
+            .unwrap()
+            .into_iter()
+            .filter(|p| !p.starts_with("layers.22."))
+            .collect();
+        assert_eq!(preview_skip_layers(&c).unwrap(), vec![22]);
+    }
+    #[test]
+    fn dmd_preview_request_obeys_the_production_generation_contract() {
+        use crate::moss_image::{MossImageAcceleration, MossImageResolved};
+        let mut config = gen_core::TrainingConfig {
+            sample_every: 500,
+            sample_steps: 8,
+            sample_guidance_scale: 1.0,
+            sample_prompts: vec!["subject portrait".into()],
+            train_dtype: "bf16".into(),
+            ..Default::default()
+        };
+        let cancel = gen_core::CancelFlag::new();
+        let (request, resolved) = preview_request(
+            MossImageVariant::Sft,
+            &config,
+            "subject portrait",
+            (512, 768),
+            42,
+            &cancel,
+        )
+        .unwrap();
+        assert_ne!(resolved.acceleration, MossImageAcceleration::Off);
+        assert_eq!((resolved.steps, resolved.guidance), (8, 0.0));
+        assert_eq!(
+            (request.width, request.height, request.seed),
+            (512, 768, Some(42))
+        );
+        assert!(request.guidance.is_none());
+        assert!(request.negative_prompt.is_none());
+        assert!(request
+            .extensions
+            .moss_image
+            .as_ref()
+            .unwrap()
+            .options
+            .as_ref()
+            .unwrap()
+            .uncond_skip_layers
+            .is_none());
+        let mut old_guidance = request.clone();
+        old_guidance.guidance = Some(1.0);
+        assert!(MossImageResolved::resolve(MossImageVariant::Sft, &old_guidance).is_err());
+        let mut old_skipping = request;
+        old_skipping
+            .extensions
+            .moss_image_mut()
+            .options
+            .as_mut()
+            .unwrap()
+            .uncond_skip_layers = Some(vec![]);
+        assert!(MossImageResolved::resolve(MossImageVariant::Sft, &old_skipping).is_err());
+        config.sample_guidance_scale = 3.0;
+        assert!(preview_acceleration(MossImageVariant::Sft, &config).is_err());
+    }
+
+    #[test]
+    fn ordinary_preview_request_keeps_cfg_and_trained_module_aware_skipping() {
+        use crate::moss_image::MossImageAcceleration;
+        let mut config = gen_core::TrainingConfig {
+            sample_every: 500,
+            sample_steps: 30,
+            sample_guidance_scale: 3.0,
+            sample_prompts: vec!["subject".into()],
+            train_dtype: "f32".into(),
+            ..Default::default()
+        };
+        config.lora_target_modules = target_paths(42, &[])
+            .unwrap()
+            .into_iter()
+            .filter(|p| !p.starts_with("layers.22."))
+            .collect();
+        let (request, resolved) = preview_request(
+            MossImageVariant::Sft,
+            &config,
+            "subject",
+            (512, 512),
+            7,
+            &gen_core::CancelFlag::new(),
+        )
+        .unwrap();
+        assert_eq!(resolved.acceleration, MossImageAcceleration::Off);
+        assert_eq!(request.guidance, Some(3.0));
+        assert_eq!(resolved.uncond_skip_layers, [22]);
+        config.lora_target_modules.clear();
+        let (_, resolved) = preview_request(
+            MossImageVariant::Sft,
+            &config,
+            "subject",
+            (512, 512),
+            7,
+            &gen_core::CancelFlag::new(),
+        )
+        .unwrap();
+        assert!(resolved.uncond_skip_layers.is_empty());
+    }
+
+    #[test]
     fn exact_parent_and_transformer_only_selection() {
         let paths = target_paths(42, &[]).unwrap();
         assert_eq!(paths.len(), 252);
@@ -230,6 +524,17 @@ mod tests {
             "somebody_elses_v2".into(),
         );
         assert!(is_native_format(&meta).is_err());
+    }
+    #[test]
+    fn external_alpha_defaults_to_each_targets_rank_and_preserves_overrides() {
+        for rank in [2., 3., 32.] {
+            assert_eq!(external_lora_alpha(None, None, rank).unwrap() / rank, 1.);
+            assert_eq!(external_lora_alpha(None, Some(8.), rank).unwrap(), 8.);
+            assert_eq!(external_lora_alpha(Some(0.), Some(8.), rank).unwrap(), 0.);
+        }
+        assert!(external_lora_alpha(Some(f32::NAN), Some(8.), 32.).is_err());
+        assert!(external_lora_alpha(None, Some(f32::INFINITY), 32.).is_err());
+        assert!(external_lora_alpha(None, None, 0.).is_err());
     }
     #[test]
     fn stage3_is_discrete_rescaled_truncated_mixture_not_generic_logit_normal() {

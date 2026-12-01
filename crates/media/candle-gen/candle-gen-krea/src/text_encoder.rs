@@ -1,40 +1,42 @@
-//! Krea 2's **Qwen3-VL-4B-Instruct** condition encoder (text path only — the vision tower is unused
-//! for text-to-image). A 36-layer decoder-only LM; the hidden states at the 12 evenly-spaced indices
+//! Krea 2's **Qwen3-VL-4B-Instruct** condition encoder, backed by the shared
+//! [`candle_llm::CausalLm`] decoder and [`candle_llm::TapPolicy`] (`TapCombine::Stack { axis: 2 }`,
+//! `FinalNormPolicy::None`, `ComputePrecision::F32`, M-RoPE + DeepStack via
+//! `encode_taps_from_embeds`).
+//!
+//! A 36-layer decoder-only LM; the hidden states at the 12 evenly-spaced indices
 //! `text_encoder_select_layers = [2,5,…,35]` are **stacked** (not aggregated here) into
-//! `[B, L, 12, 2560]` — the exact `context` the DiT's `TextFusionTransformer` consumes (sc-7569). The
-//! learned aggregation lives in the DiT, NOT here. Port of `mlx-gen-krea`'s `text_encoder/`,
-//! structured like `candle-gen-boogu`'s Qwen3-VL text encoder.
+//! `[B, L, 12, 2560]` — the exact `context` the DiT's `TextFusionTransformer` consumes (sc-7569).
 //!
-//! GQA (32 query / 8 kv heads, **decoupled** head_dim 128 so q_proj is 4096-wide while hidden is
-//! 2560), bias-less q/k/v/o, **per-head q/k RMSNorm**, HF half-split RoPE (θ = 5e6), SwiGLU MLP,
-//! pre-norm causal decoder blocks. **Computes in f32** — the parity-grade precision for this exact
-//! encoder in the sibling boogu/ideogram ports; the DiT casts the features down to bf16. The weights
-//! are **stored bf16** (sc-12828): the embedding is upcast to f32 and each projection runs
-//! `QLinear::forward_upcast` (bf16 weight → f32 per matmul), with the RMSNorm weights loaded f32, so
-//! the forward is bit-identical to an f32 store at half the resident footprint (the disk weights are
-//! bf16, so an f32 store only widened them). The `load_text` render path stores bf16; the
-//! training/ControlNet paths load f32, where `forward_upcast` is inert.
-//!
-//! HF `hidden_states` indexing: `hidden_states[i]` is the state after running `i` decoder layers
-//! (`hidden_states[0]` = the raw embedding), so the reference's `select_hidden = [2,5,…,35]` capture
-//! the OUTPUT of 0-indexed layers `[1,4,…,34]`. The final `language_model.norm` is never applied (all
-//! selected layers are pre-final-norm), and only `max+1` layers are run.
+//! **Computes in f32** while storing weights compactly (bf16 / packed) via
+//! [`ComputePrecision::F32`] (sc-12828): every projection upcasts per matmul (`forward_upcast`)
+//! and norms/RoPE/SDPA run in f32, bit-identical to an f32 store at half the resident footprint.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
-use candle_gen::candle_core::{DType, Device, IndexOp, Result, Tensor};
-use candle_gen::candle_nn::ops::softmax_last_dim;
-use candle_gen::candle_nn::rotary_emb::rope;
-// Shared Qwen3-VL grounding helpers (sc-11205 / F-118) — the MRoPE / vision-splice machinery this
-// encoder previously defined inline ("ported verbatim from candle_gen_boogu"), byte-identical to
-// Boogu's copy. Now one shared home in `candle_gen::grounding`.
-use candle_gen::grounding::{
-    causal_mask, image_blocks, mrope_cos_sin, mrope_positions, repeat_kv, replace_seq, slice_seq,
-    Rotary,
+use candle_gen::candle_core::quantized::QTensor;
+use candle_gen::candle_core::{DType, Device, Error as CandleCoreError, IndexOp, Result, Tensor};
+use candle_gen::candle_nn::linear::NativeLinearWeight;
+use candle_gen::grounding::{image_blocks, mrope_positions, replace_seq};
+use candle_gen::quant::PackedConfig;
+use candle_llm::core_llm::ComputePrecision;
+use candle_llm::primitives::attention::AttnMask;
+use candle_llm::primitives::projection::QuantSpec;
+use candle_llm::primitives::weights::Weights as LlmWeights;
+use candle_llm::{
+    Architecture, CausalLm, DeepStackFeatures, EncoderLoadOptions, FinalNormPolicy, ModelConfig,
+    TapCombine, TapMaskMode, TapPolicy, TapPositions,
 };
 
-use crate::loader::{embedding_detect, linear_detect, rmsnorm, Weights};
-use crate::quant::{QEmbedding, QLinear};
+use crate::loader::Weights;
+
+fn from_llm(e: candle_llm::Error) -> CandleCoreError {
+    match e {
+        candle_llm::Error::Candle(c) => c,
+        other => CandleCoreError::Msg(format!("krea te: {other}")),
+    }
+}
 
 /// Qwen3-VL-4B text-tower architecture (verified from the published `text_encoder/config.json`:
 /// `qwen3_vl_text`, hidden 2560, 36 layers, GQA 32/8, head_dim 128, FFN 9728, eps 1e-6) + the Krea
@@ -82,12 +84,10 @@ impl KreaTeConfig {
     pub fn from_snapshot(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref();
         let path = root.join("text_encoder").join("config.json");
-        let text = std::fs::read_to_string(&path).map_err(|e| {
-            candle_gen::candle_core::Error::Msg(format!("krea te: read {}: {e}", path.display()))
-        })?;
-        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
-            candle_gen::candle_core::Error::Msg(format!("krea te: parse {}: {e}", path.display()))
-        })?;
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| CandleCoreError::Msg(format!("krea te: read {}: {e}", path.display())))?;
+        let v: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| CandleCoreError::Msg(format!("krea te: parse {}: {e}", path.display())))?;
         let tc = v.get("text_config").unwrap_or(&v);
         let d = Self::qwen3_vl_4b();
         let required_usize = |k: &str| -> Result<usize> {
@@ -95,7 +95,7 @@ impl KreaTeConfig {
                 .and_then(serde_json::Value::as_u64)
                 .and_then(|n| usize::try_from(n).ok())
                 .ok_or_else(|| {
-                    candle_gen::candle_core::Error::Msg(format!(
+                    CandleCoreError::Msg(format!(
                         "krea te: {} missing required integer {k}",
                         path.display()
                     ))
@@ -108,7 +108,7 @@ impl KreaTeConfig {
         ] {
             let actual = required_usize(field)?;
             if actual != expected {
-                return Err(candle_gen::candle_core::Error::Msg(format!(
+                return Err(CandleCoreError::Msg(format!(
                     "krea te: {} field {field} expected {expected}, got {actual}",
                     path.display()
                 )));
@@ -124,13 +124,11 @@ impl KreaTeConfig {
                 .get("rms_norm_eps")
                 .and_then(serde_json::Value::as_f64)
                 .ok_or_else(|| {
-                    candle_gen::candle_core::Error::Msg(format!(
+                    CandleCoreError::Msg(format!(
                         "krea te: {} missing required number rms_norm_eps",
                         path.display()
                     ))
                 })?,
-            // `text_config.rope_theta` is null on disk; honor `rope_parameters`/`rope_scaling` if set,
-            // else the qwen3_vl_text default (5e6).
             rope_theta: tc
                 .get("rope_parameters")
                 .or_else(|| tc.get("rope_scaling"))
@@ -141,14 +139,12 @@ impl KreaTeConfig {
                 .unwrap_or(d.rope_theta),
             select_hidden: d.select_hidden.clone(),
             prefix_tokens: d.prefix_tokens,
-            // `image_token_id` is a top-level config field; `mrope_section` lives under
-            // `rope_parameters`/`rope_scaling`. Both fall back to the standard Qwen3-VL values (sc-10875).
             image_token_id: v
                 .get("image_token_id")
                 .and_then(serde_json::Value::as_u64)
                 .and_then(|n| u32::try_from(n).ok())
                 .ok_or_else(|| {
-                    candle_gen::candle_core::Error::Msg(format!(
+                    CandleCoreError::Msg(format!(
                         "krea te: {} missing required integer image_token_id",
                         path.display()
                     ))
@@ -160,17 +156,13 @@ impl KreaTeConfig {
                 .and_then(serde_json::Value::as_array)
                 .and_then(|a| read_mrope_section(a))
                 .ok_or_else(|| {
-                    candle_gen::candle_core::Error::Msg(format!(
+                    CandleCoreError::Msg(format!(
                         "krea te: {} missing required three-value mrope_section",
                         path.display()
                     ))
                 })?,
         };
 
-        // `text_encoder_select_layers` lives in the pipeline manifest. A genuinely-absent
-        // `model_index.json` keeps the reference `select_hidden` default; a *present-but-corrupt*
-        // manifest (I/O error or malformed JSON) errors loudly rather than silently downgrading to the
-        // default on a damaged snapshot (sc-9010 / F-073).
         if let Some(mv) = read_optional_model_index(&root.join("model_index.json"))? {
             if let Some(arr) = mv
                 .get("text_encoder_select_layers")
@@ -195,24 +187,19 @@ impl KreaTeConfig {
     }
 }
 
-/// Read the **optional** `model_index.json`, distinguishing "genuinely absent" (→ `Ok(None)`, keep
-/// the reference default) from "present but corrupt" (→ `Err`, name the file). A missing manifest is a
-/// legitimate snapshot shape; an I/O error or malformed JSON on a manifest that *is* present signals a
-/// damaged/partial download that must surface rather than silently downgrade behavior (sc-9010 /
-/// F-073).
 fn read_optional_model_index(path: &Path) -> Result<Option<serde_json::Value>> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
-            return Err(candle_gen::candle_core::Error::Msg(format!(
+            return Err(CandleCoreError::Msg(format!(
                 "krea te: read {}: {e}",
                 path.display()
             )))
         }
     };
     let v = serde_json::from_str(&text).map_err(|e| {
-        candle_gen::candle_core::Error::Msg(format!(
+        CandleCoreError::Msg(format!(
             "krea te: parse {} (corrupt snapshot?): {e}",
             path.display()
         ))
@@ -220,8 +207,6 @@ fn read_optional_model_index(path: &Path) -> Result<Option<serde_json::Value>> {
     Ok(Some(v))
 }
 
-/// Parse a JSON `mrope_section` array into `[t, h, w]` (exactly three positive counts); any other shape
-/// falls back (`None`) to the [`KreaTeConfig::qwen3_vl_4b`] default.
 fn read_mrope_section(a: &[serde_json::Value]) -> Option<[usize; 3]> {
     if a.len() != 3 {
         return None;
@@ -233,165 +218,117 @@ fn read_mrope_section(a: &[serde_json::Value]) -> Option<[usize; 3]> {
     Some(out)
 }
 
-struct Attention {
-    q_proj: QLinear,
-    k_proj: QLinear,
-    v_proj: QLinear,
-    o_proj: QLinear,
-    q_norm: Tensor,
-    k_norm: Tensor,
-    n_heads: usize,
-    n_kv_heads: usize,
-    head_dim: usize,
-    eps: f64,
+trait KreaTeWeightSource {
+    fn native_projection_weight(&self, base: &str) -> Result<Option<Arc<dyn NativeLinearWeight>>>;
+    fn load_stored_ggml(&self, base: &str, device: &Device) -> Result<Option<QTensor>>;
+    fn contains(&self, name: &str) -> bool;
+    fn get(&self, name: &str) -> Result<Tensor>;
+    fn get_cpu(&self, name: &str) -> Result<Tensor>;
+    fn get_f32(&self, name: &str) -> Result<Tensor>;
+    fn shape(&self, name: &str) -> Option<Vec<usize>>;
+    fn packed(&self) -> Option<PackedConfig>;
+    fn device(&self) -> &Device;
+    fn dtype(&self) -> DType;
 }
 
-impl Attention {
-    fn load(w: &Weights, prefix: &str, cfg: &KreaTeConfig) -> Result<Self> {
-        Ok(Self {
-            q_proj: linear_detect(w, &format!("{prefix}.q_proj"), false)?,
-            k_proj: linear_detect(w, &format!("{prefix}.k_proj"), false)?,
-            v_proj: linear_detect(w, &format!("{prefix}.v_proj"), false)?,
-            o_proj: linear_detect(w, &format!("{prefix}.o_proj"), false)?,
-            // f32 store (sc-12828): the norm weights are tiny, always kept f32 regardless of the
-            // encoder's bf16 weight store, so `rmsnorm` runs on the f32 hidden state with an f32
-            // weight — bit-identical to the old all-f32 load (the disk weights are bf16, so f32 just
-            // widens them). The bulk projections stay bf16 and upcast per matmul (`forward_upcast`).
-            q_norm: w.get_f32(&format!("{prefix}.q_norm.weight"))?,
-            k_norm: w.get_f32(&format!("{prefix}.k_norm.weight"))?,
-            n_heads: cfg.num_heads,
-            n_kv_heads: cfg.num_kv_heads,
-            head_dim: cfg.head_dim,
-            eps: cfg.rms_norm_eps,
-        })
+impl KreaTeWeightSource for Weights {
+    fn native_projection_weight(&self, base: &str) -> Result<Option<Arc<dyn NativeLinearWeight>>> {
+        Weights::native_projection_weight(self, base)
     }
-
-    fn forward(&self, x: &Tensor, cos: &Tensor, sin: &Tensor, mask: &Tensor) -> Result<Tensor> {
-        let (b, s, _) = x.dims3()?;
-        let (nh, nkv, hd) = (self.n_heads, self.n_kv_heads, self.head_dim);
-
-        // `forward_upcast`, not `forward` (sc-12828): the projections are stored bf16 but the hidden
-        // state is f32, so each weight is upcast to f32 per matmul — bit-identical to an f32-stored
-        // projection (bf16→f32 is exact) at half the resident footprint. Inert (an `Arc` clone, no
-        // copy) on the f32-stored training/control paths, where `x` already matches the weight dtype.
-        let q = self.q_proj.forward_upcast(x)?.reshape((b, s, nh, hd))?;
-        let k = self.k_proj.forward_upcast(x)?.reshape((b, s, nkv, hd))?;
-        let v = self.v_proj.forward_upcast(x)?.reshape((b, s, nkv, hd))?;
-        // Per-head q/k RMSNorm over the head dim, then transpose to [B, H, S, D].
-        let q = rmsnorm(&q, &self.q_norm, self.eps)?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let k = rmsnorm(&k, &self.k_norm, self.eps)?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let v = v.transpose(1, 2)?.contiguous()?;
-
-        let q = rope(&q, cos, sin)?;
-        let k = rope(&k, cos, sin)?;
-        let k = repeat_kv(&k, nh / nkv)?;
-        let v = repeat_kv(&v, nh / nkv)?;
-
-        let scale = (hd as f64).powf(-0.5);
-        // i32-overflow guard (sc-11154 / F-081): image-grounded edit prompts run right up to the
-        // inclusive `MAX_EDIT_TOKENS = 8192` cap, so the `[B, nh, S, S]` scores tensor reaches
-        // `32·8192² = 2^31 > i32::MAX` — candle's CUDA kernels index scores with i32 and silently
-        // corrupt the tail, subtly wrong grounding on the krea edit engine. Chunk over the query rows
-        // via the shared helper (the additive causal mask is `[B,1,S,S]`, narrowed per chunk); single
-        // un-chunked pass (byte-identical) below budget, exact fused `softmax_last_dim` preserved.
-        let o = candle_gen::sdpa_budgeted_bhsd(
-            &q,
-            &k,
-            &v,
-            scale,
-            Some(mask),
-            softmax_last_dim,
-            candle_gen::ATTN_SCORES_BUDGET,
-        )?; // [B, nh, S, D]
-        let o = o.transpose(1, 2)?.contiguous()?.reshape((b, s, nh * hd))?;
-        self.o_proj.forward_upcast(&o)
+    fn load_stored_ggml(&self, base: &str, device: &Device) -> Result<Option<QTensor>> {
+        Weights::load_stored_ggml(self, base, device)
+    }
+    fn contains(&self, name: &str) -> bool {
+        Weights::contains(self, name)
+    }
+    fn get(&self, name: &str) -> Result<Tensor> {
+        Weights::get(self, name)
+    }
+    fn get_cpu(&self, name: &str) -> Result<Tensor> {
+        Weights::get_cpu(self, name)
+    }
+    fn get_f32(&self, name: &str) -> Result<Tensor> {
+        Weights::get_f32(self, name)
+    }
+    fn shape(&self, name: &str) -> Option<Vec<usize>> {
+        Weights::shape(self, name)
+    }
+    fn packed(&self) -> Option<PackedConfig> {
+        Weights::packed(self)
+    }
+    fn device(&self) -> &Device {
+        Weights::device(self)
+    }
+    fn dtype(&self) -> DType {
+        Weights::dtype(self)
     }
 }
 
-struct Mlp {
-    gate: QLinear,
-    up: QLinear,
-    down: QLinear,
+fn collect_krea_weight(
+    w: &impl KreaTeWeightSource,
+    base: &str,
+    allow_native: bool,
+    out: &mut HashMap<String, Tensor>,
+    native: &mut HashMap<String, Arc<dyn NativeLinearWeight>>,
+) -> Result<()> {
+    let w_key = format!("{base}.weight");
+    if allow_native {
+        if let Some(op) = w.native_projection_weight(base)? {
+            native.insert(w_key, op);
+            return Ok(());
+        }
+    }
+    if let Some(qt) = w.load_stored_ggml(base, &Device::Cpu)? {
+        let block = candle_llm::candle_layers::llm_projection::to_ggml_block_tensor(&qt)
+            .map_err(|e| CandleCoreError::Msg(format!("krea te: {e}")))?;
+        out.insert(w_key, block);
+        return Ok(());
+    }
+    let scales_key = format!("{base}.scales");
+    if w.contains(&scales_key) {
+        out.insert(w_key, w.get_cpu(&format!("{base}.weight"))?);
+        out.insert(
+            scales_key,
+            w.get_cpu(&format!("{base}.scales"))?.to_dtype(DType::F32)?,
+        );
+        out.insert(
+            format!("{base}.biases"),
+            w.get_cpu(&format!("{base}.biases"))?.to_dtype(DType::F32)?,
+        );
+        return Ok(());
+    }
+    out.insert(w_key, w.get(&format!("{base}.weight"))?);
+    Ok(())
 }
 
-impl Mlp {
-    fn load(w: &Weights, prefix: &str) -> Result<Self> {
-        Ok(Self {
-            gate: linear_detect(w, &format!("{prefix}.gate_proj"), false)?,
-            up: linear_detect(w, &format!("{prefix}.up_proj"), false)?,
-            down: linear_detect(w, &format!("{prefix}.down_proj"), false)?,
-        })
-    }
-
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        // `forward_upcast` (sc-12828): bf16-stored projections, f32 hidden — see `Attention::forward`.
-        let gated = (self.gate.forward_upcast(x)?.silu()? * self.up.forward_upcast(x)?)?;
-        self.down.forward_upcast(&gated)
-    }
-}
-
-struct DecoderLayer {
-    input_ln: Tensor,
-    post_ln: Tensor,
-    attn: Attention,
-    mlp: Mlp,
-    eps: f64,
-}
-
-impl DecoderLayer {
-    fn load(w: &Weights, prefix: &str, cfg: &KreaTeConfig) -> Result<Self> {
-        Ok(Self {
-            // f32 norm weights (sc-12828): tiny, kept f32 so `rmsnorm` runs f32-on-f32 regardless of
-            // the encoder's bf16 weight store — bit-identical to the old all-f32 load.
-            input_ln: w.get_f32(&format!("{prefix}.input_layernorm.weight"))?,
-            post_ln: w.get_f32(&format!("{prefix}.post_attention_layernorm.weight"))?,
-            attn: Attention::load(w, &format!("{prefix}.self_attn"), cfg)?,
-            mlp: Mlp::load(w, &format!("{prefix}.mlp"))?,
-            eps: cfg.rms_norm_eps,
-        })
-    }
-
-    fn forward(&self, x: &Tensor, cos: &Tensor, sin: &Tensor, mask: &Tensor) -> Result<Tensor> {
-        let h = (x + self
-            .attn
-            .forward(&rmsnorm(x, &self.input_ln, self.eps)?, cos, sin, mask)?)?;
-        &h + self.mlp.forward(&rmsnorm(&h, &self.post_ln, self.eps)?)?
-    }
-}
-
-/// The Krea Qwen3-VL-4B text-path condition encoder.
+/// The Krea Qwen3-VL-4B text-path condition encoder, backed by [`candle_llm::CausalLm`].
 pub struct KreaTextEncoder {
-    embed_tokens: QEmbedding,
-    layers: Vec<DecoderLayer>,
-    rotary: Rotary,
-    /// 0-indexed decoder-layer OUTPUT indices to capture (= `select_hidden[i] - 1`), in stack order.
-    out_layers: Vec<usize>,
-    prefix_tokens: usize,
-    // ── image-grounded edit path (epic 10871 / sc-10880) ────────────────────────────────────────
-    head_dim: usize,
+    lm: CausalLm,
+    policy: TapPolicy,
     rms_norm_eps: f64,
-    rope_theta: f32,
-    /// Qwen3-VL MRoPE per-axis (T/H/W) frequency counts over `head_dim/2` for the 3-D interleaved rope.
     mrope_section: [usize; 3],
-    /// `<|image_pad|>` id — the vision-embed splice placeholder.
     image_token_id: u32,
-    device: Device,
 }
 
 impl KreaTextEncoder {
     /// Load from the `text_encoder` weights under `prefix` (`"language_model"`). The final
-    /// `{prefix}.norm.weight` is intentionally not loaded. `max_seq` sizes the RoPE table.
-    pub fn load(w: &Weights, prefix: &str, cfg: &KreaTeConfig, max_seq: usize) -> Result<Self> {
+    /// `{prefix}.norm.weight` is intentionally not loaded. `_max_seq` is accepted for call-site
+    /// compatibility (CausalLm computes RoPE tables dynamically per sequence length).
+    pub fn load(w: &Weights, prefix: &str, cfg: &KreaTeConfig, _max_seq: usize) -> Result<Self> {
+        Self::load_from_source(w, prefix, cfg)
+    }
+
+    fn load_from_source(
+        w: &impl KreaTeWeightSource,
+        prefix: &str,
+        cfg: &KreaTeConfig,
+    ) -> Result<Self> {
         let out_layers: Vec<usize> = cfg
             .select_hidden
             .iter()
             .map(|&s| {
                 s.checked_sub(1).ok_or_else(|| {
-                    candle_gen::candle_core::Error::Msg(
+                    CandleCoreError::Msg(
                         "krea te: select_hidden index 0 has no layer output".into(),
                     )
                 })
@@ -399,30 +336,143 @@ impl KreaTextEncoder {
             .collect::<Result<_>>()?;
         let max_layer = *out_layers.iter().max().unwrap_or(&0);
         if max_layer >= cfg.num_layers {
-            return Err(candle_gen::candle_core::Error::Msg(format!(
+            return Err(CandleCoreError::Msg(format!(
                 "krea te: select_hidden needs layer {max_layer} but the encoder has {} layers",
                 cfg.num_layers
             )));
         }
 
-        let embed_tokens = embedding_detect(w, &format!("{prefix}.embed_tokens"))?;
+        let policy = TapPolicy::blocks(out_layers)
+            .with_final_norm(FinalNormPolicy::None)
+            .with_combine(TapCombine::Stack { axis: 2 })
+            .with_mask_mode(TapMaskMode::Causal)
+            .with_drop_prefix(cfg.prefix_tokens);
+        let options = EncoderLoadOptions::for_tap_policy(&policy, cfg.num_layers)
+            .map_err(|e| CandleCoreError::Msg(format!("krea te: {e}")))?
+            .with_weight_prefix(prefix)
+            .with_compute_precision(ComputePrecision::F32)
+            .with_prefer_dequant_forward(true);
 
-        let mut layers = Vec::with_capacity(max_layer + 1);
+        let mut tensors = HashMap::new();
+        let mut native = HashMap::new();
+        let embed_base = format!("{prefix}.embed_tokens");
+        collect_krea_weight(w, &embed_base, false, &mut tensors, &mut native)?;
+        let embed_shape = w
+            .shape(&format!("{embed_base}.weight"))
+            .ok_or_else(|| CandleCoreError::Msg(format!("krea te: missing {embed_base}.weight")))?;
+        let vocab_size = embed_shape[0];
+        let hidden_size = if cfg.num_layers > 0 {
+            let ln_key = format!("{prefix}.layers.0.input_layernorm.weight");
+            w.shape(&ln_key)
+                .and_then(|sh| sh.first().copied())
+                .ok_or_else(|| CandleCoreError::Msg(format!("krea te: missing {ln_key}")))?
+        } else if let (Some(wt), Some(sc), Some(bi)) = (
+            tensors.get(&format!("{embed_base}.weight")),
+            tensors.get(&format!("{embed_base}.scales")),
+            tensors.get(&format!("{embed_base}.biases")),
+        ) {
+            let hint = w.packed().map(|p| (p.bits as usize, p.group_size as usize));
+            let (bits, _gs) = candle_llm::primitives::projection::infer_mlx_affine_geometry(
+                wt.dtype() == DType::U32,
+                wt.dims2()?,
+                sc.dims2()?,
+                bi.dims2()?,
+                None,
+                hint,
+            )
+            .ok_or_else(|| {
+                CandleCoreError::Msg(format!(
+                    "krea te: cannot infer MLX affine geometry for {embed_base}"
+                ))
+            })?;
+            embed_shape[1] * (32 / bits)
+        } else {
+            embed_shape[1]
+        };
+
+        let mut intermediate_size = hidden_size * 4;
         for i in 0..=max_layer {
-            layers.push(DecoderLayer::load(w, &format!("{prefix}.layers.{i}"), cfg)?);
+            let lp = format!("{prefix}.layers.{i}");
+            for norm in [
+                "input_layernorm.weight",
+                "post_attention_layernorm.weight",
+                "self_attn.q_norm.weight",
+                "self_attn.k_norm.weight",
+            ] {
+                let k = format!("{lp}.{norm}");
+                tensors.insert(k.clone(), w.get_f32(&k)?);
+            }
+            for proj in [
+                "self_attn.q_proj",
+                "self_attn.k_proj",
+                "self_attn.v_proj",
+                "self_attn.o_proj",
+                "mlp.gate_proj",
+                "mlp.up_proj",
+                "mlp.down_proj",
+            ] {
+                let full = format!("{lp}.{proj}");
+                collect_krea_weight(w, &full, true, &mut tensors, &mut native)?;
+                if i == 0 && proj == "mlp.gate_proj" {
+                    let w_key = format!("{full}.weight");
+                    if let Some(op) = native.get(&w_key) {
+                        intermediate_size = op.dims().0;
+                    } else if let Some(sh) = w.shape(&w_key) {
+                        intermediate_size = sh[0];
+                    }
+                }
+            }
         }
-        Ok(Self {
-            embed_tokens,
-            layers,
-            rotary: Rotary::new(cfg.head_dim, cfg.rope_theta, max_seq.max(1), w.device())?,
-            out_layers,
-            prefix_tokens: cfg.prefix_tokens,
-            head_dim: cfg.head_dim,
-            rms_norm_eps: cfg.rms_norm_eps,
+        let quantization = w.packed().and_then(|p| {
+            QuantSpec::from_bits_and_group_size(p.bits as u32, p.group_size as usize)
+        });
+        let model_cfg = ModelConfig {
+            hidden_size: hidden_size as i32,
+            intermediate_size: intermediate_size as i32,
+            num_layers: cfg.num_layers,
+            num_heads: cfg.num_heads as i32,
+            num_kv_heads: cfg.num_kv_heads as i32,
+            head_dim: cfg.head_dim as i32,
+            vocab_size: vocab_size as i32,
+            rms_norm_eps: cfg.rms_norm_eps as f32,
             rope_theta: cfg.rope_theta,
+            rope_scaling: None,
+            tie_word_embeddings: false,
+            architecture: Architecture::Qwen3Vl,
+            max_position_embeddings: 0,
+            quantization,
+            moe: None,
+            attn_logit_softcap: None,
+            final_logit_softcap: None,
+            query_pre_attn_scalar: None,
+            partial_rotary_factor: 1.0,
+            mla: None,
+            yarn: None,
+            mrope_section: Some([
+                cfg.mrope_section[0] as i32,
+                cfg.mrope_section[1] as i32,
+                cfg.mrope_section[2] as i32,
+            ]),
+            gemma4: None,
+        };
+        let llm_weights = LlmWeights::from_map_with_native(tensors, native, w.device().clone());
+        let lm = CausalLm::from_weights_on_device_with_options(
+            &llm_weights,
+            prefix,
+            model_cfg,
+            None,
+            w.dtype(),
+            w.device(),
+            &options,
+        )
+        .map_err(from_llm)?;
+
+        Ok(Self {
+            lm,
+            policy,
+            rms_norm_eps: cfg.rms_norm_eps,
             mrope_section: cfg.mrope_section,
             image_token_id: cfg.image_token_id,
-            device: w.device().clone(),
         })
     }
 
@@ -433,74 +483,58 @@ impl KreaTextEncoder {
         quant: candle_gen::gen_core::Quant,
         device: &Device,
     ) -> Result<()> {
-        self.embed_tokens.to_device(device)?;
-        for layer in &mut self.layers {
-            for projection in [
-                &mut layer.attn.q_proj,
-                &mut layer.attn.k_proj,
-                &mut layer.attn.v_proj,
-                &mut layer.attn.o_proj,
-                &mut layer.mlp.gate,
-                &mut layer.mlp.up,
-                &mut layer.mlp.down,
-            ] {
-                projection.quantize_onto(quant, device)?;
+        let bits = match quant {
+            candle_gen::gen_core::Quant::Q4 => 4,
+            candle_gen::gen_core::Quant::Q8 => 8,
+            other => {
+                return Err(CandleCoreError::Msg(format!(
+                    "krea text encoder: runtime quantization {other:?} is not supported"
+                )))
             }
-            layer.input_ln = layer.input_ln.to_device(device)?;
-            layer.post_ln = layer.post_ln.to_device(device)?;
-            layer.attn.q_norm = layer.attn.q_norm.to_device(device)?;
-            layer.attn.k_norm = layer.attn.k_norm.to_device(device)?;
-        }
-        self.rotary = Rotary::new(
-            self.head_dim,
-            self.rope_theta,
-            crate::pipeline::MAX_TEXT_TOKENS,
-            device,
-        )?;
-        self.device = device.clone();
-        Ok(())
+        };
+        let spec = QuantSpec::from_bits(bits)
+            .ok_or_else(|| {
+                CandleCoreError::Msg(format!("krea te: unsupported quantization bits {bits}"))
+            })?
+            .with_dequantized_forward();
+        self.lm.quantize_onto(spec, device).map_err(from_llm)
     }
 
-    /// `input_ids`: `[1, S]` u32. Returns the stacked conditioning `[1, S - prefix_tokens, num_select,
-    /// hidden]` (the DiT's `context`), f32. The final norm is never applied; only layers up to
-    /// `max(out_layers)` are run. Causal (decoder-only); no padding (the candle tokenizer emits none).
+    /// `input_ids`: `[1, S]` u32. Returns the stacked conditioning `[1, S - prefix_tokens,
+    /// num_select, hidden]` (the DiT's `context`), f32. The final norm is never applied; only
+    /// layers up to `max(out_layers)` are run.
     pub fn forward(&self, input_ids: &Tensor) -> Result<Tensor> {
-        let (b, s) = input_ids.dims2()?;
-        let (cos, sin) = self.rotary.text(s)?;
-        let mask = causal_mask(b, s, &self.device)?;
-
-        let mut hidden = self.embed_tokens.forward(input_ids)?.to_dtype(DType::F32)?;
+        let (_, s) = input_ids.dims2()?;
+        if self.policy.drop_prefix >= s {
+            return Err(CandleCoreError::Msg(format!(
+                "krea te: prompt has {s} tokens but the {} template-prefix tokens leave nothing",
+                self.policy.drop_prefix
+            )));
+        }
+        let embeds = self.lm.embed(input_ids).map_err(from_llm)?;
         candle_gen::execution::component_runtime(
             "krea/text_encoder",
-            hidden.device(),
-            hidden.dtype(),
+            embeds.device(),
+            embeds.dtype(),
         );
-        let mut saved: Vec<(usize, Tensor)> = Vec::with_capacity(self.out_layers.len());
-        for (i, layer) in self.layers.iter().enumerate() {
-            hidden = layer.forward(&hidden, &cos, &sin, &mask)?;
-            if self.out_layers.contains(&i) {
-                saved.push((i, hidden.clone()));
-            }
-        }
-        self.stack_and_trim(&saved)
+        self.lm
+            .encode_taps_from_embeds(
+                &embeds,
+                TapPositions::Contiguous { offset: 0 },
+                AttnMask::Causal,
+                None,
+                None,
+                &self.policy,
+            )
+            .map_err(from_llm)?
+            .into_single()
+            .map_err(from_llm)
     }
 
-    /// Image-grounded condition encoding for the edit path (epic 10871 / sc-10880). The image-only
-    /// sibling of [`forward`](Self::forward): the vision tower's merged embeds are spliced over each
-    /// reference's `<|image_pad|>` block, the decoder runs under the 3-D **interleaved MRoPE** (each
-    /// reference's grid advancing the shared position counter), and each reference's `deepstack[k]`
-    /// features are injected at its block after LM layers 0/1/2 — mirroring `Qwen3VLTextModel` with one
-    /// `<|image_pad|>` block per reference. The same select-layer stack + template-prefix drop tail as
-    /// [`forward`](Self::forward) produces the DiT's `context` `[1, S − prefix, num_select, hidden]`.
-    ///
-    /// - `input_ids`: `[1, S]` u32 from [`crate::tokenizer::KreaTokenizer::encode_with_images`] (the edit
-    ///   template with `<|vision_start|><|image_pad|>×n<|vision_end|>` per reference).
-    /// - `image_embeds[k]`: the k-th reference's merged vision embeds `[n_k, hidden]`.
-    /// - `deepstack[k]`: its 3 deepstack features (each `[n_k, hidden]`).
-    /// - `grids[k]`: its patch grid `[t, h, w]`.
-    ///
-    /// The block order must match the reference order (the template emits the references' vision blocks
-    /// in order, before the instruction). `b = 1`.
+    /// Image-grounded condition encoding for the edit path (epic 10871 / sc-10880): splices each
+    /// reference's `image_embeds[k]` over its `<|image_pad|>` block, runs the shared [`CausalLm`]
+    /// under 3-D interleaved M-RoPE, and injects each reference's `deepstack[k]` via
+    /// [`DeepStackFeatures`].
     pub fn forward_with_images(
         &self,
         input_ids: &Tensor,
@@ -508,22 +542,27 @@ impl KreaTextEncoder {
         deepstack: &[Vec<Tensor>],
         grids: &[[i32; 3]],
     ) -> Result<Tensor> {
-        let (b, s) = input_ids.dims2()?;
+        let (_, s) = input_ids.dims2()?;
+        if self.policy.drop_prefix >= s {
+            return Err(CandleCoreError::Msg(format!(
+                "krea te: prompt has {s} tokens but the {} template-prefix tokens leave nothing",
+                self.policy.drop_prefix
+            )));
+        }
         let ids: Vec<u32> = input_ids.i(0)?.to_dtype(DType::U32)?.to_vec1::<u32>()?;
 
         // Contiguous `<|image_pad|>` blocks, in order; block k carries reference k.
         let blocks = image_blocks(&ids, self.image_token_id);
         if blocks.len() != image_embeds.len() {
-            return Err(candle_gen::candle_core::Error::Msg(format!(
+            return Err(CandleCoreError::Msg(format!(
                 "krea te: {} image-token blocks in input_ids but {} reference embeds",
                 blocks.len(),
                 image_embeds.len()
             )));
         }
 
-        // Token embeddings (f32), then splice each reference's vision embeds over its block. Each
-        // replacement is the same length as the block, so earlier splices don't shift later indices.
-        let mut hidden = self.embed_tokens.forward(input_ids)?.to_dtype(DType::F32)?;
+        // Token embeddings (f32), then splice each reference's vision embeds over its block.
+        let mut hidden = self.lm.embed(input_ids).map_err(from_llm)?;
         candle_gen::execution::component_runtime(
             "krea/text_encoder",
             hidden.device(),
@@ -531,78 +570,62 @@ impl KreaTextEncoder {
         );
         for (k, &(start, len)) in blocks.iter().enumerate() {
             if image_embeds[k].dim(0)? != len {
-                return Err(candle_gen::candle_core::Error::Msg(format!(
+                return Err(CandleCoreError::Msg(format!(
                     "krea te: reference {k} has {} vision tokens but its image block is {len}",
                     image_embeds[k].dim(0)?
                 )));
             }
-            let img = image_embeds[k].unsqueeze(0)?.to_dtype(hidden.dtype())?; // [1, n_k, hidden]
+            let img = image_embeds[k].unsqueeze(0)?.to_dtype(hidden.dtype())?;
             hidden = replace_seq(&hidden, &img, start, start + len, s)?;
         }
 
-        // 3-D interleaved MRoPE (per-image grids) + causal mask (shared grounding helpers, sc-11205).
-        let (pt, ph, pw) = mrope_positions(&ids, self.image_token_id, grids);
-        let (cos, sin) = mrope_cos_sin(
-            self.head_dim,
-            self.mrope_section,
-            self.rope_theta,
-            &pt,
-            &ph,
-            &pw,
-            &self.device,
-        )?;
-        let mask = causal_mask(b, s, &self.device)?;
+        // 3-D interleaved MRoPE positions (`i32` rows for `TapPositions::MropeInterleaved`).
+        let (pt_u, ph_u, pw_u) = mrope_positions(&ids, self.image_token_id, grids);
+        let pt: Vec<i32> = pt_u.into_iter().map(|v| v as i32).collect();
+        let ph: Vec<i32> = ph_u.into_iter().map(|v| v as i32).collect();
+        let pw: Vec<i32> = pw_u.into_iter().map(|v| v as i32).collect();
 
-        let mut saved: Vec<(usize, Tensor)> = Vec::with_capacity(self.out_layers.len());
-        for (i, layer) in self.layers.iter().enumerate() {
-            hidden = layer.forward(&hidden, &cos, &sin, &mask)?;
-            // Deepstack: after LM layers 0/1/2, add each reference's layer-i feature at its block.
-            for (k, &(start, len)) in blocks.iter().enumerate() {
-                if i < deepstack[k].len() {
-                    let ds = deepstack[k][i].unsqueeze(0)?.to_dtype(hidden.dtype())?; // [1, n_k, hidden]
-                    let mid = (slice_seq(&hidden, start, start + len)? + ds)?;
-                    hidden = replace_seq(&hidden, &mid, start, start + len, s)?;
+        // DeepStack features concatenated per layer across references in block order.
+        let visual_pos_mask: Vec<bool> = ids.iter().map(|&id| id == self.image_token_id).collect();
+        let max_ds_depth = deepstack.iter().map(Vec::len).max().unwrap_or(0);
+        let hidden_dim = self.lm.config().hidden_size as usize;
+        let mut ds_layers = Vec::with_capacity(max_ds_depth);
+        for layer_idx in 0..max_ds_depth {
+            let mut parts: Vec<Tensor> = Vec::with_capacity(blocks.len());
+            for (k, &(_, len)) in blocks.iter().enumerate() {
+                if let Some(feat) = deepstack.get(k).and_then(|d| d.get(layer_idx)) {
+                    parts.push(feat.to_dtype(hidden.dtype())?);
+                } else {
+                    parts.push(Tensor::zeros(
+                        (len, hidden_dim),
+                        hidden.dtype(),
+                        hidden.device(),
+                    )?);
                 }
             }
-            if self.out_layers.contains(&i) {
-                saved.push((i, hidden.clone()));
-            }
+            let refs: Vec<&Tensor> = parts.iter().collect();
+            ds_layers.push(Tensor::cat(&refs, 0)?);
         }
-        self.stack_and_trim(&saved)
-    }
+        let ds_opt = (!ds_layers.is_empty()).then_some(DeepStackFeatures {
+            visual_pos_mask: &visual_pos_mask,
+            features: &ds_layers,
+        });
 
-    /// Stack the captured select layers on a NEW axis 2 → `[b, s, n, hidden]` (reference
-    /// `torch.stack([hidden_states[i] for i in select], dim=2)`), then drop the leading template-prefix
-    /// tokens. Shared by [`forward`](Self::forward) and [`forward_with_images`](Self::forward_with_images)
-    /// so the text and image-grounded paths stack identically.
-    fn stack_and_trim(&self, saved: &[(usize, Tensor)]) -> Result<Tensor> {
-        let pick = |idx: usize| -> Result<Tensor> {
-            saved
-                .iter()
-                .find(|(k, _)| *k == idx)
-                .map(|(_, v)| v.clone())
-                .ok_or_else(|| {
-                    candle_gen::candle_core::Error::Msg(format!(
-                        "krea te: hidden state {idx} not captured"
-                    ))
-                })
-        };
-        let expanded: Vec<Tensor> = self
-            .out_layers
-            .iter()
-            .map(|&idx| pick(idx)?.unsqueeze(2))
-            .collect::<Result<_>>()?;
-        let stacked = Tensor::cat(&expanded, 2)?; // [b, s, n, hidden]
-
-        // Drop the leading template-prefix tokens (the system instruction).
-        let n = stacked.dim(1)?;
-        if self.prefix_tokens >= n {
-            return Err(candle_gen::candle_core::Error::Msg(format!(
-                "krea te: prompt has {n} tokens but the {} template-prefix tokens leave nothing",
-                self.prefix_tokens
-            )));
-        }
-        stacked.narrow(1, self.prefix_tokens, n - self.prefix_tokens)
+        self.lm
+            .encode_taps_from_embeds(
+                &hidden,
+                TapPositions::MropeInterleaved {
+                    positions: [&pt, &ph, &pw],
+                    sections: Some(self.mrope_section),
+                },
+                AttnMask::Causal,
+                ds_opt,
+                None,
+                &self.policy,
+            )
+            .map_err(from_llm)?
+            .into_single()
+            .map_err(from_llm)
     }
 
     /// The RMS-norm eps (exposed for the parity harness); the config value threaded at load.
@@ -621,7 +644,6 @@ mod tests {
         assert_eq!(cfg.select_hidden.len(), 12);
         assert_eq!(cfg.select_hidden.first().copied(), Some(2));
         assert_eq!(cfg.select_hidden.last().copied(), Some(35));
-        // The OUTPUT-of-layer mapping is `select - 1`: captures layers 1..34.
         let out: Vec<usize> = cfg.select_hidden.iter().map(|s| s - 1).collect();
         assert_eq!(out.first().copied(), Some(1));
         assert_eq!(out.last().copied(), Some(34));
@@ -633,7 +655,6 @@ mod tests {
             .path()
             .join(format!("krea_te_{name}_{:?}", std::thread::current().id()));
         std::fs::create_dir_all(tmp.join("text_encoder")).unwrap();
-        // A minimal validation-complete Krea text-encoder config.
         std::fs::write(
             tmp.join("text_encoder").join("config.json"),
             br#"{"image_token_id":151655,"text_config":{"hidden_size":2560,"intermediate_size":9728,"vocab_size":151936,"num_hidden_layers":36,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"rms_norm_eps":0.000001,"rope_parameters":{"mrope_section":[24,20,20]}}}"#,
@@ -645,7 +666,6 @@ mod tests {
     #[test]
     fn from_snapshot_defaults_select_when_model_index_absent() {
         let tmp = tempfile::tempdir().unwrap();
-        // No model_index.json → keep the reference select_hidden default.
         let tmp = te_snapshot_tmp(&tmp, "idx_absent");
         let cfg = KreaTeConfig::from_snapshot(&tmp).unwrap();
         assert_eq!(cfg.select_hidden, KreaTeConfig::qwen3_vl_4b().select_hidden);
@@ -667,7 +687,6 @@ mod tests {
     #[test]
     fn from_snapshot_errors_on_corrupt_model_index() {
         let tmp = tempfile::tempdir().unwrap();
-        // model_index.json present but malformed (partial download) → error, NOT silent default.
         let tmp = te_snapshot_tmp(&tmp, "idx_corrupt");
         std::fs::write(tmp.join("model_index.json"), b"{ not json").unwrap();
         assert!(KreaTeConfig::from_snapshot(&tmp).is_err());
@@ -700,16 +719,12 @@ mod tests {
 
     #[test]
     fn image_blocks_finds_runs_in_order() {
-        // text, text, [4 image], text, [2 image], text.
         let ids = [9u32, 9, IMG, IMG, IMG, IMG, 9, IMG, IMG, 9];
         assert_eq!(image_blocks(&ids, IMG), vec![(2, 4), (7, 2)]);
     }
 
     #[test]
     fn mrope_positions_advance_across_two_images() {
-        // Block 0 ↔ grid [1,4,4] (merged 2×2 = 4 tokens, t-step max(4,4)/2 = 2);
-        // block 1 ↔ grid [1,4,2] (merged 2×1 = 2 tokens, t-step max(4,2)/2 = 2). The image-1-then-image-2
-        // fixed order (sc-10878) is exactly the grid order fed here.
         let ids = [9u32, 9, IMG, IMG, IMG, IMG, 9, IMG, IMG, 9];
         let grids = [[1, 4, 4], [1, 4, 2]];
         let (pt, ph, pw) = mrope_positions(&ids, IMG, &grids);
@@ -725,11 +740,6 @@ mod tests {
         assert_eq!(pt[9], 7);
     }
 
-    // ── sc-12828: bf16 weight store, f32 compute — bit-identical to an f32 store ──────────────────
-
-    /// A tiny valid Qwen3-VL text-encoder weight map (2 layers, hidden 6, GQA 2/1, decoupled head_dim
-    /// 4) drawn as **bf16** — modelling the hosted TE, whose weights ship bf16 on disk. Serialized so it
-    /// can be loaded at either store dtype through the shipping `Weights` path.
     fn tiny_te_map() -> (std::collections::HashMap<String, Tensor>, KreaTeConfig) {
         let cfg = KreaTeConfig {
             num_layers: 2,
@@ -738,7 +748,7 @@ mod tests {
             head_dim: 4,
             rms_norm_eps: 1e-6,
             rope_theta: 5_000_000.0,
-            select_hidden: vec![1, 2], // out layers 0, 1
+            select_hidden: vec![1, 2],
             prefix_tokens: 1,
             image_token_id: IMG,
             mrope_section: [24, 20, 20],
@@ -801,12 +811,6 @@ mod tests {
         path
     }
 
-    /// The parity gate (sc-12828): a bf16 weight **store** with f32 **compute** is bit-identical to an
-    /// f32 store. The hosted TE ships bf16 on disk, so an f32 store only widens those exact values and
-    /// every matmul still runs f32 (the projections upcast via `forward_upcast`, the RMSNorm weights
-    /// load f32). Reverting `forward_upcast` → `forward` or the f32 norm load turns the bf16 path into a
-    /// dtype-mismatch error, so this test goes RED — it is not a tautology that passes with the win
-    /// ripped out. Runs on CPU precisely because the compute never leaves f32 (no bf16 matmul).
     #[test]
     #[ignore = "model inference; explicit model workflow only"]
     fn bf16_store_forward_is_bit_identical_to_f32_store() {
@@ -823,7 +827,6 @@ mod tests {
         let te_bf16 = KreaTextEncoder::load(&w_bf16, "language_model", &cfg, 64).unwrap();
         let out_bf16 = te_bf16.forward(&ids).unwrap();
 
-        // The encoder computes f32 either way; output is the prefix-trimmed [1, S-1, n_select, hidden].
         assert_eq!(out_f32.dtype(), DType::F32);
         assert_eq!(out_bf16.dtype(), DType::F32);
         assert_eq!(out_f32.dims(), &[1, 3, 2, 6]);
@@ -835,9 +838,6 @@ mod tests {
             "bf16-store forward must be bit-identical to the f32-store forward"
         );
 
-        // The footprint win is real, not just an output cast: at the bf16 store the bulk projection
-        // weight is bf16 (half the f32 resident); `linear_detect`'s dense arm stores exactly
-        // `Weights::get`, so this pins the storage dtype the resident-VRAM saving rides on.
         let q = "language_model.layers.0.self_attn.q_proj.weight";
         assert_eq!(w_bf16.get(q).unwrap().dtype(), DType::BF16);
         assert_eq!(w_f32.get(q).unwrap().dtype(), DType::F32);
@@ -848,19 +848,15 @@ mod tests {
         println!("\nMODEL_INFERENCE_BODY_COMPLETED text_encoder::tests::bf16_store_forward_is_bit_identical_to_f32_store");
     }
 
-    /// The **image-grounded edit** path (`forward_with_images`) is bit-identical under the bf16 store
-    /// too (sc-12828): same shared decoder layers as the text path (`forward_upcast`), plus the
-    /// vision-embed splice + deepstack injection on the f32 hidden. Pins that the edit encode stays f32.
     #[test]
     #[ignore = "model inference; explicit model workflow only"]
     fn bf16_store_grounded_is_bit_identical_to_f32_store() {
         let tmp = tempfile::tempdir().unwrap();
         let (map, mut cfg) = tiny_te_map();
-        cfg.image_token_id = 0; // in-vocab (vocab 12) so the tiny embed table is valid
+        cfg.image_token_id = 0;
         let path = save_tiny_te(&tmp, &map, "grounded");
         let dev = Device::Cpu;
 
-        // 1 text, a 4-token image block (id 0, a 2×2 merged grid → grid [1,4,4]), 1 text. S=6 > prefix 1.
         let ids = Tensor::from_vec(vec![1u32, 0, 0, 0, 0, 1], (1, 6), &dev).unwrap();
         let (n, hidden) = (4usize, 6usize);
         let embeds = vec![(Tensor::ones((n, hidden), DType::F32, &dev).unwrap() * 0.5).unwrap()];
@@ -896,5 +892,292 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED text_encoder::tests::bf16_store_grounded_is_bit_identical_to_f32_store");
+    }
+
+    #[test]
+    fn runtime_quantize_onto_preserves_weight_only_projections() {
+        let cfg = KreaTeConfig {
+            num_layers: 2,
+            num_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 8,
+            rms_norm_eps: 1e-6,
+            rope_theta: 5_000_000.0,
+            select_hidden: vec![1, 2],
+            prefix_tokens: 1,
+            image_token_id: IMG,
+            mrope_section: [24, 20, 20],
+        };
+        let (hidden, inter, vocab) = (32usize, 64usize, 12usize);
+        let (nh, nkv, hd) = (cfg.num_heads, cfg.num_kv_heads, cfg.head_dim);
+        let bf16 = |shape: &[usize]| {
+            Tensor::randn(0f32, 0.25f32, shape, &Device::Cpu)
+                .unwrap()
+                .to_dtype(DType::BF16)
+                .unwrap()
+        };
+        let mut map = HashMap::new();
+        map.insert(
+            "language_model.embed_tokens.weight".to_string(),
+            bf16(&[vocab, hidden]),
+        );
+        for i in 0..cfg.num_layers {
+            let p = format!("language_model.layers.{i}");
+            map.insert(format!("{p}.input_layernorm.weight"), bf16(&[hidden]));
+            map.insert(
+                format!("{p}.post_attention_layernorm.weight"),
+                bf16(&[hidden]),
+            );
+            map.insert(
+                format!("{p}.self_attn.q_proj.weight"),
+                bf16(&[nh * hd, hidden]),
+            );
+            map.insert(
+                format!("{p}.self_attn.k_proj.weight"),
+                bf16(&[nkv * hd, hidden]),
+            );
+            map.insert(
+                format!("{p}.self_attn.v_proj.weight"),
+                bf16(&[nkv * hd, hidden]),
+            );
+            map.insert(
+                format!("{p}.self_attn.o_proj.weight"),
+                bf16(&[hidden, nh * hd]),
+            );
+            map.insert(format!("{p}.self_attn.q_norm.weight"), bf16(&[hd]));
+            map.insert(format!("{p}.self_attn.k_norm.weight"), bf16(&[hd]));
+            map.insert(format!("{p}.mlp.gate_proj.weight"), bf16(&[inter, hidden]));
+            map.insert(format!("{p}.mlp.up_proj.weight"), bf16(&[inter, hidden]));
+            map.insert(format!("{p}.mlp.down_proj.weight"), bf16(&[hidden, inter]));
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = save_tiny_te(&tmp, &map, "quant_weight_only");
+        for quant in [
+            candle_gen::gen_core::Quant::Q4,
+            candle_gen::gen_core::Quant::Q8,
+        ] {
+            let w = Weights::from_file(&path, &Device::Cpu, DType::BF16).unwrap();
+            let mut te = KreaTextEncoder::load(&w, "language_model", &cfg, 64).unwrap();
+            te.quantize_onto(quant, &Device::Cpu).unwrap();
+            let census = te.lm.weight_census().projections;
+            let expected = (cfg.num_layers * 7) as u64;
+            assert_eq!(census.ggml.count, expected, "{quant:?}");
+            assert_eq!(
+                census.ggml_weight_only, expected,
+                "runtime quantization ({quant:?}) must install weight-only dequantized projections"
+            );
+            assert_eq!(census.dense.count, 0, "{quant:?}");
+        }
+    }
+
+    #[test]
+    fn native_projections_construct_without_dense_coefficient_reads() {
+        struct RefusingDenseNative {
+            dims: (usize, usize),
+            device: Device,
+        }
+
+        impl NativeLinearWeight for RefusingDenseNative {
+            fn forward(&self, _x: &Tensor, _bias: Option<&Tensor>) -> Result<Tensor> {
+                unreachable!("constructor-only test never executes forward")
+            }
+            fn dense_weight(&self) -> Result<Tensor> {
+                panic!("native Krea projection must not materialize dense_weight during load");
+            }
+            fn compute_dtype(&self) -> DType {
+                DType::F32
+            }
+            fn format_id(&self) -> &'static str {
+                "fp8-e4m3-scalar-v1"
+            }
+            fn resident_bytes(&self) -> u64 {
+                (self.dims.0 * self.dims.1) as u64
+            }
+            fn dims(&self) -> (usize, usize) {
+                self.dims
+            }
+            fn device(&self) -> &Device {
+                &self.device
+            }
+        }
+
+        struct RefusingDenseKreaSource {
+            dense: HashMap<String, Tensor>,
+            native: HashMap<String, Arc<RefusingDenseNative>>,
+            device: Device,
+        }
+
+        impl KreaTeWeightSource for RefusingDenseKreaSource {
+            fn native_projection_weight(
+                &self,
+                base: &str,
+            ) -> Result<Option<Arc<dyn NativeLinearWeight>>> {
+                Ok(self
+                    .native
+                    .get(&format!("{base}.weight"))
+                    .map(|op| Arc::clone(op) as Arc<dyn NativeLinearWeight>))
+            }
+            fn load_stored_ggml(&self, _base: &str, _device: &Device) -> Result<Option<QTensor>> {
+                Ok(None)
+            }
+            fn contains(&self, name: &str) -> bool {
+                self.dense.contains_key(name) || self.native.contains_key(name)
+            }
+            fn get(&self, name: &str) -> Result<Tensor> {
+                assert!(
+                    !self.native.contains_key(name),
+                    "native Krea projection `{name}` bypassed native_projection_weight via get()"
+                );
+                self.dense
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| CandleCoreError::Msg(format!("missing {name}")))
+            }
+            fn get_cpu(&self, name: &str) -> Result<Tensor> {
+                self.get(name)
+            }
+            fn get_f32(&self, name: &str) -> Result<Tensor> {
+                self.get(name)?.to_dtype(DType::F32)
+            }
+            fn shape(&self, name: &str) -> Option<Vec<usize>> {
+                if let Some(op) = self.native.get(name) {
+                    return Some(vec![op.dims.0, op.dims.1]);
+                }
+                self.dense.get(name).map(|t| t.dims().to_vec())
+            }
+            fn packed(&self) -> Option<PackedConfig> {
+                None
+            }
+            fn device(&self) -> &Device {
+                &self.device
+            }
+            fn dtype(&self) -> DType {
+                DType::BF16
+            }
+        }
+
+        let cfg = KreaTeConfig {
+            num_layers: 2,
+            num_heads: 2,
+            num_kv_heads: 1,
+            head_dim: 4,
+            rms_norm_eps: 1e-6,
+            rope_theta: 5_000_000.0,
+            select_hidden: vec![1, 2],
+            prefix_tokens: 1,
+            image_token_id: IMG,
+            mrope_section: [24, 20, 20],
+        };
+        let (hidden, inter, vocab) = (6usize, 8usize, 12usize);
+        let (nh, nkv, hd) = (cfg.num_heads, cfg.num_kv_heads, cfg.head_dim);
+        let dev = Device::Cpu;
+        let mut dense = HashMap::new();
+        let mut native = HashMap::new();
+        dense.insert(
+            "language_model.embed_tokens.weight".to_string(),
+            Tensor::zeros((vocab, hidden), DType::BF16, &dev).unwrap(),
+        );
+        for i in 0..cfg.num_layers {
+            let p = format!("language_model.layers.{i}");
+            dense.insert(
+                format!("{p}.input_layernorm.weight"),
+                Tensor::ones(hidden, DType::F32, &dev).unwrap(),
+            );
+            dense.insert(
+                format!("{p}.post_attention_layernorm.weight"),
+                Tensor::ones(hidden, DType::F32, &dev).unwrap(),
+            );
+            dense.insert(
+                format!("{p}.self_attn.q_norm.weight"),
+                Tensor::ones(hd, DType::F32, &dev).unwrap(),
+            );
+            dense.insert(
+                format!("{p}.self_attn.k_norm.weight"),
+                Tensor::ones(hd, DType::F32, &dev).unwrap(),
+            );
+            for (proj, dims) in [
+                ("self_attn.q_proj", (nh * hd, hidden)),
+                ("self_attn.k_proj", (nkv * hd, hidden)),
+                ("self_attn.v_proj", (nkv * hd, hidden)),
+                ("self_attn.o_proj", (hidden, nh * hd)),
+                ("mlp.gate_proj", (inter, hidden)),
+                ("mlp.up_proj", (inter, hidden)),
+                ("mlp.down_proj", (hidden, inter)),
+            ] {
+                native.insert(
+                    format!("{p}.{proj}.weight"),
+                    Arc::new(RefusingDenseNative {
+                        dims,
+                        device: dev.clone(),
+                    }),
+                );
+            }
+        }
+
+        let source = RefusingDenseKreaSource {
+            dense,
+            native,
+            device: dev,
+        };
+        let te = KreaTextEncoder::load_from_source(&source, "language_model", &cfg).unwrap();
+        let census = te.lm.weight_census().projections;
+        assert_eq!(census.fp8_e4m3.count, (cfg.num_layers * 7) as u64);
+        assert_eq!(census.dense.count, 0);
+    }
+
+    #[test]
+    fn catmull_rom_resize_matches_image_crate_bit_for_bit() {
+        use candle_llm::core_llm::vision_preprocess::resize_catmull_rom_u8;
+        use image::{imageops::FilterType, RgbImage};
+
+        // High-contrast nonuniform fixture: sharp 0/255 step edges, diagonal checkerboard, and
+        // smooth gradients designed to trigger cubic overshoot (< 0 and > 255) in the vertical
+        // intermediate pass.
+        let make_fixture = |h: usize, w: usize| -> Vec<u8> {
+            let mut buf = vec![0u8; h * w * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 3;
+                    buf[i] = if (x + y) % 2 == 0 { 255 } else { 0 };
+                    buf[i + 1] = if y < h / 2 {
+                        if x % 3 == 0 {
+                            255
+                        } else {
+                            4
+                        }
+                    } else {
+                        ((x * 17 + y * 31) % 256) as u8
+                    };
+                    buf[i + 2] = if x * 3 < w {
+                        255
+                    } else if x * 3 < 2 * w {
+                        0
+                    } else {
+                        250
+                    };
+                }
+            }
+            buf
+        };
+
+        for (in_h, in_w, out_h, out_w) in [
+            (17usize, 23usize, 35usize, 41usize), // upscale both
+            (37, 29, 13, 19),                     // downscale both
+            (19, 31, 32, 14),                     // upscale vertical, downscale horizontal
+            (24, 15, 11, 28),                     // downscale vertical, upscale horizontal
+            (12, 12, 12, 12),                     // identity
+        ] {
+            let src = make_fixture(in_h, in_w);
+            let actual = resize_catmull_rom_u8(&src, in_h, in_w, out_h, out_w).unwrap();
+            let img = RgbImage::from_raw(in_w as u32, in_h as u32, src).unwrap();
+            let expected =
+                image::imageops::resize(&img, out_w as u32, out_h as u32, FilterType::CatmullRom);
+            let expected_f32: Vec<f32> = expected.as_raw().iter().map(|&b| b as f32).collect();
+            assert_eq!(
+                actual, expected_f32,
+                "Catmull-Rom resize mismatch for {in_w}x{in_h} -> {out_w}x{out_h}"
+            );
+        }
     }
 }

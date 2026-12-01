@@ -15,8 +15,9 @@ use crate::primitives::Rope;
 // with mlx-llm; this module keeps the Candle-specific assembly: `ModelConfig` (which carries the
 // Candle `QuantSpec`) and the `Rope` builders.
 pub use core_llm::model_config::{
-    Architecture, BidirectionalAttention, Gemma4Config, LayerAttention, LayerAttentionType,
-    MlaConfig, ModelConfigError, MoeConfig, RawQuantization, RopeScaling, RopeType, YarnConfig,
+    Architecture, BidirectionalAttention, Gemma3Config, Gemma4Config, LayerAttention,
+    LayerAttentionType, MlaConfig, ModelConfigError, MoeConfig, RawQuantization, RopeScaling,
+    RopeType, YarnConfig,
 };
 
 /// Builds a [`LayerAttention`]'s Candle [`Rope`] (the shared descriptor is tensor-free).
@@ -135,40 +136,69 @@ impl ModelConfig {
 
         let hidden_size = req_int("hidden_size")?;
         let num_heads = req_int("num_attention_heads")?;
+        let f32_opt =
+            |key: &str| -> Option<f32> { v.get(key).and_then(|x| x.as_f64()).map(|x| x as f32) };
         // Multi-head Latent Attention (DeepSeek-V2): present iff the KV low-rank dim is configured.
         let mla = MlaConfig::from_json(v, hidden_size, num_heads);
         // MLA attends over `qk_nope_head_dim + qk_rope_head_dim` per head (no `head_dim` config key).
+        // ChatGLM3 names the per-head width `kv_channels`.
         let head_dim = match &mla {
             Some(m) => m.q_head_dim(),
-            None => int("head_dim").unwrap_or(hidden_size / num_heads),
+            None => int("head_dim")
+                .or_else(|| int("kv_channels"))
+                .unwrap_or(hidden_size / num_heads),
         };
-        let num_kv_heads = int("num_key_value_heads").unwrap_or(num_heads);
-        let num_layers = req_int("num_hidden_layers")? as usize;
-        let intermediate_size = req_int("intermediate_size")?;
-        let vocab_size = req_int("vocab_size")?;
-        let rms_norm_eps = v
-            .get("rms_norm_eps")
-            .and_then(|x| x.as_f64())
-            .map(|x| x as f32)
+        let num_kv_heads = int("num_key_value_heads")
+            .or_else(|| int("multi_query_group_num"))
+            .unwrap_or(num_heads);
+        let num_layers = int("num_hidden_layers")
+            .or_else(|| int("num_layers"))
+            .ok_or_else(|| {
+                Error::Config("config.json missing integer `num_hidden_layers`".into())
+            })? as usize;
+        let intermediate_size = int("intermediate_size")
+            .or_else(|| int("ffn_hidden_size"))
+            .ok_or_else(|| {
+                Error::Config("config.json missing integer `intermediate_size`".into())
+            })?;
+        let vocab_size = int("vocab_size")
+            .or_else(|| int("padded_vocab_size"))
+            .ok_or_else(|| Error::Config("config.json missing integer `vocab_size`".into()))?;
+        let rms_norm_eps = f32_opt("rms_norm_eps")
+            .or_else(|| f32_opt("layernorm_epsilon"))
             .unwrap_or(1e-5);
-        let rope_theta = v
-            .get("rope_theta")
-            .and_then(|x| x.as_f64())
-            .map(|x| x as f32)
-            .unwrap_or(500_000.0);
+        let rope_theta = f32_opt("rope_theta").unwrap_or_else(|| {
+            if architecture.is_chatglm3() {
+                10_000.0 * f32_opt("rope_ratio").unwrap_or(1.0)
+            } else if architecture.is_gemma3() || architecture.is_qwen25_vl() {
+                1_000_000.0
+            } else {
+                500_000.0
+            }
+        });
         let tie_word_embeddings = top
             .get("tie_word_embeddings")
+            .or_else(|| v.get("tie_word_embeddings"))
             .and_then(|x| x.as_bool())
             // Gemma always ties its (huge) embedding to the LM head; the config often omits the key.
             .unwrap_or(architecture.is_gemma());
-        let max_position_embeddings = int("max_position_embeddings").unwrap_or(0);
+        let max_position_embeddings = int("max_position_embeddings")
+            .or_else(|| int("seq_length"))
+            .unwrap_or(0);
 
-        let f32_opt =
-            |key: &str| -> Option<f32> { v.get(key).and_then(|x| x.as_f64()).map(|x| x as f32) };
-        let attn_logit_softcap = f32_opt("attn_logit_softcapping");
-        let final_logit_softcap = f32_opt("final_logit_softcapping");
-        let query_pre_attn_scalar = int("query_pre_attn_scalar");
-        let partial_rotary_factor = f32_opt("partial_rotary_factor").unwrap_or(1.0);
+        // Gemma-3 carries no logit soft-capping.
+        let (attn_logit_softcap, final_logit_softcap) = if architecture.is_gemma3() {
+            (None, None)
+        } else {
+            (
+                f32_opt("attn_logit_softcapping"),
+                f32_opt("final_logit_softcapping"),
+            )
+        };
+        let query_pre_attn_scalar = int("query_pre_attn_scalar")
+            .or_else(|| f32_opt("query_pre_attn_scalar").map(|x| x.round() as i32));
+        let partial_rotary_factor = f32_opt("partial_rotary_factor")
+            .unwrap_or(if architecture.is_chatglm3() { 0.5 } else { 1.0 });
 
         // A `quantization` block marks a snapshot whose projections are quantized on load (the
         // `prepare` writer stamps `{ "bits": 4 | 8 }`). The dense weights stay in `model.safetensors`;
@@ -183,24 +213,26 @@ impl ModelConfig {
         let yarn = YarnConfig::from_json(v);
         let rope_scaling = RopeScaling::from_json(v);
 
-        // Interleaved multimodal-RoPE section `[t, h, w]` (Qwen3-VL `rope_scaling.mrope_section`).
+        // Multimodal-RoPE section `[t, h, w]` (Qwen3-VL / Qwen2.5-VL `rope_scaling.mrope_section`).
         let mrope_section = core_llm::model_config::mrope_section(v);
 
-        // Gemma 4's per-layer-type attention table. Parsed **last** so it can seed its
+        // Per-layer-type attention table (Gemma 4 and Gemma-3). Parsed **last** so it can seed its
         // `sliding_attention` descriptor from the scalars above, then reflect its own
-        // `sliding_attention` values back into them: the scalar `head_dim` / `num_kv_heads` /
-        // `rope_theta` / `partial_rotary_factor` stay the "layer 0" view of the model, so anything
-        // that reads them (memory estimates, cache sizing, diagnostics) sees a coherent shape rather
-        // than a `rope_theta` default the config never carried. Every other architecture leaves this
-        // `None` and every scalar untouched — the byte-identical-parse invariant.
-        let gemma4 = match architecture.is_gemma4() {
-            true => Some(Box::new(Gemma4Config::from_json(
+        // `sliding_attention` values back into them.
+        let gemma4 = if architecture.is_gemma4() {
+            Some(Box::new(Gemma4Config::from_json(
                 v,
                 num_layers,
                 num_kv_heads,
                 head_dim,
-            )?)),
-            false => None,
+            )?))
+        } else if architecture.is_gemma3() {
+            Some(Box::new(
+                Gemma3Config::from_json(v, num_layers, num_kv_heads, head_dim, rope_theta)
+                    .into_layer_table(),
+            ))
+        } else {
+            None
         };
         let (head_dim, num_kv_heads, rope_theta, partial_rotary_factor) = match &gemma4 {
             Some(g) => (
@@ -249,6 +281,9 @@ impl ModelConfig {
                 s[1].max(0) as usize,
                 s[2].max(0) as usize,
             ];
+        }
+        if self.architecture.is_qwen25_vl() && self.rotary_dim() == 128 {
+            return [16, 24, 24];
         }
         let half = (self.rotary_dim() / 2) as usize;
         let base = half / 3;
@@ -936,5 +971,98 @@ mod tests {
             .filter(|&i| cfg.layer_type(i) == LayerAttentionType::Full)
             .collect();
         assert_eq!(full, vec![5, 11]);
+    }
+
+    #[test]
+    fn parses_gemma3_qwen25vl_and_chatglm3_configs() {
+        let gemma3 = json!({
+            "architectures": ["Gemma3ForConditionalGeneration"],
+            "model_type": "gemma3",
+            "text_config": {
+                "model_type": "gemma3_text",
+                "hidden_size": 3840,
+                "intermediate_size": 15360,
+                "num_hidden_layers": 48,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 8,
+                "head_dim": 256,
+                "vocab_size": 262208,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 1000000.0,
+                "rope_local_base_freq": 10000.0,
+                "query_pre_attn_scalar": 256,
+                "sliding_window": 1024,
+                "sliding_window_pattern": 6,
+                "rope_scaling": { "factor": 8.0, "rope_type": "linear" }
+            }
+        });
+        let cfg = ModelConfig::from_json(&gemma3).unwrap();
+        assert_eq!(cfg.architecture, Architecture::Gemma3);
+        assert!(cfg.has_qk_norm());
+        assert!(cfg.architecture.norm_unit_offset());
+        assert!(cfg.architecture.is_sandwich());
+        assert!(cfg.tie_word_embeddings);
+        assert_eq!(cfg.attn_logit_softcap, None);
+        assert_eq!(cfg.final_logit_softcap, None);
+        assert!(cfg.rope_scaling.is_none());
+        assert!((cfg.attn_scale() - 256f32.powf(-0.5)).abs() < 1e-9);
+        assert_eq!(cfg.layer_type(0), LayerAttentionType::Sliding);
+        assert_eq!(cfg.layer_attention(0).rope_theta, 10_000.0);
+        assert_eq!(cfg.layer_attention(0).sliding_window, Some(1024));
+        assert_eq!(cfg.layer_type(5), LayerAttentionType::Full);
+        assert_eq!(cfg.layer_attention(5).rope_theta, 1_000_000.0);
+        assert_eq!(cfg.layer_attention(5).sliding_window, None);
+
+        let qwen25 = json!({
+            "architectures": ["Qwen2_5_VLForConditionalGeneration"],
+            "model_type": "qwen2_5_vl",
+            "hidden_size": 3584,
+            "intermediate_size": 18944,
+            "num_hidden_layers": 28,
+            "num_attention_heads": 28,
+            "num_key_value_heads": 4,
+            "vocab_size": 152064,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0,
+            "rope_scaling": { "type": "mrope", "mrope_section": [16, 24, 24] }
+        });
+        let cfg = ModelConfig::from_json(&qwen25).unwrap();
+        assert_eq!(cfg.architecture, Architecture::Qwen25Vl);
+        assert!(!cfg.has_qk_norm());
+        assert!(cfg.architecture.has_qkv_bias());
+        assert_eq!(cfg.head_dim, 128);
+        assert_eq!(cfg.mrope_section, Some([16, 24, 24]));
+        assert_eq!(cfg.mrope_section_resolved(), [16, 24, 24]);
+        assert!(cfg.rope_scaling.is_none());
+
+        let chatglm3 = json!({
+            "architectures": ["ChatGLMModel"],
+            "model_type": "chatglm",
+            "hidden_size": 4096,
+            "ffn_hidden_size": 13696,
+            "num_layers": 28,
+            "num_attention_heads": 32,
+            "multi_query_group_num": 2,
+            "kv_channels": 128,
+            "padded_vocab_size": 65024,
+            "layernorm_epsilon": 1e-5,
+            "seq_length": 32768,
+            "add_qkv_bias": true
+        });
+        let cfg = ModelConfig::from_json(&chatglm3).unwrap();
+        assert_eq!(cfg.architecture, Architecture::ChatGlm3);
+        assert_eq!(cfg.num_layers, 28);
+        assert_eq!(cfg.intermediate_size, 13696);
+        assert_eq!(cfg.num_kv_heads, 2);
+        assert_eq!(cfg.head_dim, 128);
+        assert_eq!(cfg.vocab_size, 65024);
+        assert_eq!(cfg.rms_norm_eps, 1e-5);
+        assert_eq!(cfg.rope_theta, 10_000.0);
+        assert_eq!(cfg.partial_rotary_factor, 0.5);
+        assert_eq!(cfg.rotary_dim(), 64);
+        assert_eq!(cfg.max_position_embeddings, 32768);
+        let rope = cfg.build_rope();
+        assert_eq!(rope.dim(), 64);
+        assert!(rope.interleaved());
     }
 }

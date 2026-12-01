@@ -116,6 +116,15 @@ fn lifetime<'a>(x: &'a str) -> &'a str { x }
             self.assertTrue(any('stale entry' in error for error in policy.registry_errors(root, [])))
 
 class WorkflowPolicy(unittest.TestCase):
+    def test_capability_self_check_only_accepts_the_reviewed_artifact_destination(self):
+        for command in policy.REVIEWED_SGA_CAPABILITY_EXPORTS:
+            with self.subTest(command=command):
+                args = list(command)
+                destination = ['--out-dir', 'ci-artifacts/sga-capabilities']
+                self.assertTrue(policy.reviewed_sga_capability_export(ROOT, args + destination))
+                self.assertFalse(policy.reviewed_sga_capability_export(ROOT, args + ['--out-dir', 'other']))
+                self.assertFalse(policy.reviewed_sga_capability_export(ROOT, args[:-1] + ['--all'] + destination))
+
     def test_flash_archive_builder_excludes_fork_prs_from_self_hosted_windows(self):
         import yaml
         workflow = yaml.safe_load((ROOT / '.github/workflows/flash-attn-prebuilt.yml').read_text(encoding='utf-8'))

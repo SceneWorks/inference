@@ -453,6 +453,8 @@ pub struct Capabilities {
     /// means this model/backend does not support PAG, and the shared request floor rejects any
     /// `Some` [`crate::FeatureParams::pag`] as [`Error::Unsupported`].
     pub pag: Option<crate::PagCapability>,
+    /// Support and effective CFG policy for normalized attention guidance.
+    pub nag: Option<crate::NagCapability>,
     /// Whether this model route honours [`crate::FeatureParams::phases`] multi-phase denoise
     /// (SW-6938). `Default` is `false`, and the shared floor refuses any `Some` `phases` on a
     /// non-supporting route with [`Error::Unsupported`] rather than letting a provider silently
@@ -721,6 +723,35 @@ impl Capabilities {
         })
     }
 
+    /// Resolve the active negative attention branch before encoding or weight access.
+    pub fn resolve_nag<'a>(
+        &self,
+        req: &'a GenerationRequest,
+    ) -> Result<Option<&'a crate::NagConfig>> {
+        let Some(config) = req.features.nag.as_ref() else {
+            return Ok(None);
+        };
+        let phases: Vec<_> = req
+            .features
+            .phases
+            .iter()
+            .flatten()
+            .map(|phase| phase.guidance)
+            .collect();
+        let pag_active = req.effective_pag()?.is_some_and(|pag| pag.scale > 0.0);
+        crate::resolve_nag(
+            self.nag.as_ref(),
+            Some(config),
+            req.guidance,
+            &phases,
+            pag_active,
+        )
+        .map_err(|err| match err {
+            crate::NagPolicyError::Unsupported => Error::Unsupported(err.to_string()),
+            crate::NagPolicyError::Invalid(_) => Error::Msg(err.to_string()),
+        })
+    }
+
     /// Shared implementation of the floor. `check_size` gates only the size-range check so the
     /// auto-size path ([`validate_request_skip_size`](Self::validate_request_skip_size)) still runs
     /// every other check; the public [`validate_request`](Self::validate_request) passes `true`.
@@ -822,6 +853,7 @@ impl Capabilities {
         let effective_pag = req
             .effective_pag()
             .map_err(|err| Error::Msg(format!("{id}: {err}")))?;
+        self.resolve_nag(req)?;
         if effective_pag.is_some() && self.pag.is_none() {
             return Err(Error::Unsupported(format!(
                 "{id}: Perturbed-Attention Guidance (PAG) is not supported by this model"

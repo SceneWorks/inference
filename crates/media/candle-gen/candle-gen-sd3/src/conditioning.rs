@@ -24,9 +24,9 @@ use std::path::Path;
 use candle_gen::candle_core::IndexOp;
 use candle_gen::candle_core::{DType, Device, Result, Tensor, D};
 use candle_gen::candle_nn::{Linear, Module};
+use candle_gen::towers::clip_text::{ClipStorage, ClipTextConfig, ClipTextTower};
+use candle_gen::towers::t5::{T5Encoder, T5HfSpec, T5Storage};
 use candle_gen::{CandleError, Result as CandleResult};
-use candle_transformers::models::stable_diffusion::clip;
-use candle_transformers::models::t5::{Config as T5Config, T5EncoderModel};
 use tokenizers::Tokenizer;
 
 use crate::config::Sd3Config;
@@ -242,8 +242,8 @@ pub struct Sd3TextEncoders {
     tok_l: Tokenizer,
     tok_g: Tokenizer,
     tok_t5: Tokenizer,
-    clip_l: clip::ClipTextTransformer,
-    clip_g: clip::ClipTextTransformer,
+    clip_l: ClipTextTower,
+    clip_g: ClipTextTower,
     /// CLIP-L `text_projection.weight` (`[768, 768]`, no bias).
     proj_l: Linear,
     /// CLIP-bigG `text_projection.weight` (`[1280, 1280]`, no bias).
@@ -252,7 +252,7 @@ pub struct Sd3TextEncoders {
     pad_l: u32,
     /// CLIP-bigG pad token id — `!` (0) per its `tokenizer_config.json` (sc-9076). Differs from L.
     pad_g: u32,
-    t5: T5EncoderModel,
+    t5: T5Encoder,
     t5_seq_len: usize,
     device: Device,
     dtype: DType,
@@ -274,8 +274,8 @@ impl Sd3TextEncoders {
         // same trust boundary and both tensor backends consume the exact same master family.
         let artifacts = gen_core_family::resolve_sd3_text_encoder_artifacts(root)
             .map_err(|error| CandleError::Msg(error.to_string()))?;
-        let cfg_l = clip::Config::sdxl(); // CLIP-L (openai/clip-vit-large-patch14, embed 768)
-        let cfg_g = clip::Config::sdxl2(); // OpenCLIP bigG (embed 1280)
+        let cfg_l = ClipTextConfig::sdxl(); // CLIP-L (openai/clip-vit-large-patch14, embed 768)
+        let cfg_g = ClipTextConfig::sdxl2(); // OpenCLIP bigG (embed 1280)
 
         // CLIP-L / CLIP-bigG: load `tokenizer.json` if present, else SYNTHESIZE the CLIP
         // byte-level BPE from `vocab.json` + `merges.txt` (a stock gated diffusers SD3.5
@@ -307,7 +307,7 @@ root.join("tokenizer_3/tokenizer.json"),
 
         // T5-XXL (`text_encoder_3/`, sharded; config.json alongside).
         let t5_dir = root.join("text_encoder_3");
-        let t5_cfg: T5Config = {
+        let t5_spec = {
             let cfg = candle_gen::gen_core::__model_input_reader!(
 std::fs::read_to_string(t5_dir.join("config.json")),
 "crates/media/candle-gen/candle-gen-sd3/src/conditioning.rs::load::std::fs::read_to_string@16073",
@@ -316,11 +316,11 @@ t5_dir.join("config.json"),
 |__model_input_path| std::fs::read_to_string(__model_input_path)
 )
             .map_err(|e| CandleError::Msg(format!("sd3: read text_encoder_3/config.json: {e}")))?;
-            serde_json::from_str(&cfg)
+            T5HfSpec::from_hf_json(&cfg)
                 .map_err(|e| CandleError::Msg(format!("sd3: parse T5 config.json: {e}")))?
         };
         let t5_vb = candle_gen::mmap_var_builder(&artifacts.t5_shards, dtype, device)?;
-        let t5 = T5EncoderModel::load(t5_vb, &t5_cfg)?;
+        let t5 = T5Encoder::new_from_hf_spec(&t5_spec, t5_vb, T5Storage::Dense)?;
 
         Ok(Self {
             tok_l,
@@ -346,7 +346,7 @@ t5_dir.join("config.json"),
     fn encode_clip(
         &self,
         tok: &Tokenizer,
-        clip: &clip::ClipTextTransformer,
+        clip: &ClipTextTower,
         proj: &Linear,
         pad_id: u32,
         prompt: &str,
@@ -386,7 +386,8 @@ t5_dir.join("config.json"),
         t5_ids.truncate(self.t5_seq_len);
         t5_ids.resize(self.t5_seq_len, T5_PAD_TOKEN_ID);
         let t5_input = Tensor::new(t5_ids.as_slice(), &self.device)?.unsqueeze(0)?;
-        let t5_hidden = __model_proof_output!(self.t5.forward(&t5_input))?.to_dtype(self.dtype)?; // [1, t5_seq_len, 4096]
+        let t5_hidden = __model_proof_output!(self.t5.forward_in_load_dtype(&t5_input, None))?
+            .to_dtype(self.dtype)?; // [1, t5_seq_len, 4096]
 
         Ok(EncoderOutputs {
             clip_l_hidden,
@@ -427,7 +428,8 @@ t5_dir.join("config.json"),
         t5_ids.truncate(self.t5_seq_len);
         t5_ids.resize(self.t5_seq_len, T5_PAD_TOKEN_ID);
         let t5_input = Tensor::new(t5_ids.as_slice(), &self.device)?.unsqueeze(0)?;
-        let t5_hidden = __model_proof_output!(self.t5.forward(&t5_input))?.to_dtype(self.dtype)?;
+        let t5_hidden = __model_proof_output!(self.t5.forward_in_load_dtype(&t5_input, None))?
+            .to_dtype(self.dtype)?;
 
         Ok(EncoderOutputs {
             clip_l_hidden,
@@ -449,17 +451,20 @@ t5_dir.join("config.json"),
 /// Resolve the text tower and its pooled head from the same source and device.
 fn load_clip_with_projection(
     file: std::path::PathBuf,
-    config: &clip::Config,
+    config: &ClipTextConfig,
     device: &Device,
     dtype: DType,
-) -> CandleResult<(clip::ClipTextTransformer, Linear)> {
+) -> CandleResult<(ClipTextTower, Linear)> {
     let vb = candle_gen::mmap_var_builder(&[file], dtype, device)?;
     let head = vb.pp("text_projection");
     let projection = match head.native_linear_weight("weight")? {
         Some(native) => Linear::from_native(native, None),
         None => Linear::new(head.get_unchecked("weight")?, None),
     };
-    Ok((clip::ClipTextTransformer::new(vb, config)?, projection))
+    Ok((
+        ClipTextTower::from_var_builder_root(config, vb, ClipStorage::Dense)?,
+        projection,
+    ))
 }
 
 #[cfg(test)]

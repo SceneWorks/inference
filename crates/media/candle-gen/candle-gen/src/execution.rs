@@ -77,6 +77,13 @@ impl Attempt {
         self.disarm();
         result
     }
+    /// A focused model proof can inspect actual operation observations even when the full
+    /// replay identity is unavailable (for example, a model with an installed LoRA).
+    #[cfg(any(test, feature = "testkit"))]
+    pub(crate) fn finish_probe_policies(self) -> BTreeMap<String, Value> {
+        self.finish().policies
+    }
+
     fn disarm(&mut self) {
         self.active = false;
     }
@@ -1196,6 +1203,7 @@ mod tests {
                     warnings: vec![],
                     prefix_kv_cache: None,
                     pag: Some(pag_report.clone()),
+                    nag: None,
                     low_res_start: None,
                     adapter_apply_reports: Vec::new(),
                     family_report: None,

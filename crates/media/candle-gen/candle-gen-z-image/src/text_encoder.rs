@@ -1,17 +1,26 @@
-//! Z-Image Qwen3 text encoder shared by dense and packed checkpoints.
+//! Z-Image Qwen3 text encoder backed by [`candle_llm::CausalLm`] + [`candle_llm::TapPolicy::penultimate`].
 //!
-//! The graph follows Candle's Z-Image Qwen3 encoder. It returns the raw second-to-last
-//! decoder layer with no final normalization. Dense sources use Candle's normal projection
-//! layout. Packed sources use the shared Candle spine for projections and token embeddings,
-//! retaining packed weights and dequantizing only the selected embedding rows.
+//! Returns the raw second-to-last decoder layer with no final normalization, using early-exit
+//! loading (`n_layers - 1` blocks loaded and executed, skipping the unused final layer, norm, and
+//! `lm_head`). Dense sources use Candle's normal projection layout. Packed sources retain packed
+//! weights (stored GGML or MLX-affine triples) and dequantize only selected embedding rows.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use candle_gen::attention::repeat_kv;
-use candle_gen::candle_core::{DType, Device, Module, Result, Tensor};
-use candle_gen::candle_nn::{Activation, RmsNorm, VarBuilder};
-use candle_gen::grounding::Rotary;
-use candle_gen::quant::{self, QEmbedding, QLinear};
+use candle_gen::candle_core::{DType, Device, Result, Tensor};
+use candle_gen::candle_nn::linear::NativeLinearWeight;
+use candle_gen::candle_nn::VarBuilder;
+#[cfg(any(test, all(test, feature = "cuda")))]
+use candle_gen::quant::QLinear;
+#[cfg(test)]
+use candle_gen::quant::{self, QEmbedding};
+use candle_llm::primitives::attention::AttnMask;
+use candle_llm::primitives::weights::Weights;
+use candle_llm::{
+    Architecture, CausalLm, EncoderLoadOptions, FinalNormPolicy, ModelConfig, TapCombine,
+    TapMaskMode, TapPolicy,
+};
 
 pub(crate) use candle_transformers::models::z_image::text_encoder::TextEncoderConfig;
 
@@ -33,6 +42,7 @@ pub(crate) fn combined_fp8_qwen3_q_projection(vb: &VarBuilder) -> Result<QLinear
     )
 }
 
+#[cfg(test)]
 impl WeightStorage {
     fn linear(
         self,
@@ -63,234 +73,271 @@ impl WeightStorage {
     }
 }
 
-/// The text tower's RoPE tables. `inv_freq` is derived in **f64** (`rope_theta.powf(i / dim)` then
-/// cast) — unlike [`Rotary::new`]'s f32 power — so the tables are built here and only the application
-/// is shared (sc-27284).
-fn rotary_embedding(dtype: DType, cfg: &TextEncoderConfig, dev: &Device) -> Result<Rotary> {
-    let dim = cfg.head_dim;
-    let max_seq_len = cfg.max_position_embeddings;
-    let inv_freq: Vec<_> = (0..dim)
-        .step_by(2)
-        .map(|i| 1f32 / cfg.rope_theta.powf(i as f64 / dim as f64) as f32)
-        .collect();
-    let inv_freq_len = inv_freq.len();
-    let inv_freq = Tensor::from_vec(inv_freq, (1, inv_freq_len), dev)?;
-    let t = Tensor::arange(0u32, max_seq_len as u32, dev)?
-        .to_dtype(DType::F32)?
-        .reshape((max_seq_len, 1))?;
-    let freqs = t.matmul(&inv_freq)?;
-    Ok(Rotary::from_tables(
-        freqs.cos()?.to_dtype(dtype)?,
-        freqs.sin()?.to_dtype(dtype)?,
+fn llm_err(e: candle_llm::Error) -> candle_gen::candle_core::Error {
+    candle_gen::candle_core::Error::Msg(format!("z-image text encoder: {e}"))
+}
+
+fn z_image_tap_policy(num_layers: usize) -> TapPolicy {
+    let base = if num_layers >= 2 {
+        TapPolicy::penultimate()
+    } else {
+        TapPolicy::hidden_states(vec![0])
+    };
+    base.with_final_norm(FinalNormPolicy::None)
+        .with_combine(TapCombine::Single)
+        .with_mask_mode(TapMaskMode::Causal)
+}
+
+fn z_image_model_config(cfg: &TextEncoderConfig) -> ModelConfig {
+    ModelConfig {
+        hidden_size: cfg.hidden_size as i32,
+        intermediate_size: cfg.intermediate_size as i32,
+        num_layers: cfg.num_hidden_layers,
+        num_heads: cfg.num_attention_heads as i32,
+        num_kv_heads: cfg.num_key_value_heads as i32,
+        head_dim: cfg.head_dim as i32,
+        vocab_size: cfg.vocab_size as i32,
+        rms_norm_eps: cfg.rms_norm_eps as f32,
+        rope_theta: cfg.rope_theta as f32,
+        rope_scaling: None,
+        tie_word_embeddings: true,
+        architecture: Architecture::Qwen3,
+        max_position_embeddings: cfg.max_position_embeddings as i32,
+        quantization: None,
+        moe: None,
+        attn_logit_softcap: None,
+        final_logit_softcap: None,
+        query_pre_attn_scalar: None,
+        partial_rotary_factor: 1.0,
+        mla: None,
+        yarn: None,
+        mrope_section: None,
+        gemma4: None,
+    }
+}
+
+/// Insert a projection (or token embedding) from `vb` into `tensors`/`native` under `full_base`,
+/// preserving checkpoint-native projections (e.g. FP8/ConvRot) and respecting `WeightStorage` so
+/// dense loads ignore affine siblings and packed loads preserve stored GGML / MLX-affine triples
+/// without casting packed codes to floats.
+#[allow(clippy::too_many_arguments)]
+fn collect_linear_or_embed(
+    vb: &VarBuilder,
+    rel_base: &str,
+    full_base: &str,
+    rows: usize,
+    cols: usize,
+    bias: bool,
+    allow_native: bool,
+    storage: WeightStorage,
+    tensors: &mut HashMap<String, Tensor>,
+    native: &mut HashMap<String, Arc<dyn NativeLinearWeight>>,
+) -> Result<()> {
+    let w_rel = format!("{rel_base}.weight");
+    let w_full = format!("{full_base}.weight");
+    if allow_native {
+        if let Some(op) = vb.native_linear_weight_with_shape(&w_rel, Some((rows, cols)))? {
+            native.insert(w_full, op);
+            if bias {
+                let b_key = format!("{rel_base}.bias");
+                if vb.contains_tensor(&b_key) {
+                    tensors.insert(format!("{full_base}.bias"), vb.get(rows, &b_key)?);
+                }
+            }
+            return Ok(());
+        }
+    }
+    if matches!(storage, WeightStorage::DetectPacked) {
+        if candle_gen::candle_layers::stored_ggml::stored_ggml_vb(vb, rel_base)?.is_some() {
+            let w_vb = vb.clone().set_dtype(DType::U8).set_device(Device::Cpu);
+            tensors.insert(w_full, w_vb.get_unchecked(&w_rel)?);
+            if bias {
+                let b_key = format!("{rel_base}.bias");
+                if vb.contains_tensor(&b_key) {
+                    tensors.insert(format!("{full_base}.bias"), vb.get(rows, &b_key)?);
+                }
+            }
+            return Ok(());
+        }
+        let scales_key = format!("{rel_base}.scales");
+        if vb.contains_tensor(&scales_key) {
+            let w_vb = vb.clone().set_dtype(DType::U32).set_device(Device::Cpu);
+            let s_vb = vb.clone().set_dtype(DType::F32).set_device(Device::Cpu);
+            tensors.insert(w_full, w_vb.get_unchecked(&w_rel)?);
+            tensors.insert(
+                format!("{full_base}.scales"),
+                s_vb.get_unchecked(&scales_key)?,
+            );
+            tensors.insert(
+                format!("{full_base}.biases"),
+                s_vb.get_unchecked(&format!("{rel_base}.biases"))?,
+            );
+            if bias {
+                let b_key = format!("{rel_base}.bias");
+                if vb.contains_tensor(&b_key) {
+                    tensors.insert(format!("{full_base}.bias"), vb.get(rows, &b_key)?);
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    tensors.insert(w_full, vb.get((rows, cols), &w_rel)?);
+    if bias {
+        let b_key = format!("{rel_base}.bias");
+        if vb.contains_tensor(&b_key) {
+            tensors.insert(format!("{full_base}.bias"), vb.get(rows, &b_key)?);
+        }
+    }
+    Ok(())
+}
+
+fn collect_weights(
+    cfg: &TextEncoderConfig,
+    vb: &VarBuilder,
+    loaded_layers: usize,
+    storage: WeightStorage,
+) -> Result<Weights> {
+    let vb_model = vb.pp("model");
+    let mut tensors = HashMap::new();
+    let mut native = HashMap::new();
+
+    collect_linear_or_embed(
+        &vb_model,
+        "embed_tokens",
+        "model.embed_tokens",
+        cfg.vocab_size,
+        cfg.hidden_size,
+        false,
+        false,
+        storage,
+        &mut tensors,
+        &mut native,
+    )?;
+
+    let q_dim = cfg.num_attention_heads * cfg.head_dim;
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let attn_bias = cfg.attention_bias;
+
+    for i in 0..loaded_layers {
+        let lp = format!("layers.{i}");
+        let full = format!("model.{lp}");
+        let vb_l = vb_model.pp(&lp);
+
+        tensors.insert(
+            format!("{full}.input_layernorm.weight"),
+            vb_l.get(cfg.hidden_size, "input_layernorm.weight")?,
+        );
+        tensors.insert(
+            format!("{full}.post_attention_layernorm.weight"),
+            vb_l.get(cfg.hidden_size, "post_attention_layernorm.weight")?,
+        );
+        tensors.insert(
+            format!("{full}.self_attn.q_norm.weight"),
+            vb_l.get(cfg.head_dim, "self_attn.q_norm.weight")?,
+        );
+        tensors.insert(
+            format!("{full}.self_attn.k_norm.weight"),
+            vb_l.get(cfg.head_dim, "self_attn.k_norm.weight")?,
+        );
+
+        collect_linear_or_embed(
+            &vb_l,
+            "self_attn.q_proj",
+            &format!("{full}.self_attn.q_proj"),
+            q_dim,
+            cfg.hidden_size,
+            attn_bias,
+            true,
+            storage,
+            &mut tensors,
+            &mut native,
+        )?;
+        collect_linear_or_embed(
+            &vb_l,
+            "self_attn.k_proj",
+            &format!("{full}.self_attn.k_proj"),
+            kv_dim,
+            cfg.hidden_size,
+            attn_bias,
+            true,
+            storage,
+            &mut tensors,
+            &mut native,
+        )?;
+        collect_linear_or_embed(
+            &vb_l,
+            "self_attn.v_proj",
+            &format!("{full}.self_attn.v_proj"),
+            kv_dim,
+            cfg.hidden_size,
+            attn_bias,
+            true,
+            storage,
+            &mut tensors,
+            &mut native,
+        )?;
+        collect_linear_or_embed(
+            &vb_l,
+            "self_attn.o_proj",
+            &format!("{full}.self_attn.o_proj"),
+            cfg.hidden_size,
+            q_dim,
+            attn_bias,
+            true,
+            storage,
+            &mut tensors,
+            &mut native,
+        )?;
+        collect_linear_or_embed(
+            &vb_l,
+            "mlp.gate_proj",
+            &format!("{full}.mlp.gate_proj"),
+            cfg.intermediate_size,
+            cfg.hidden_size,
+            false,
+            true,
+            storage,
+            &mut tensors,
+            &mut native,
+        )?;
+        collect_linear_or_embed(
+            &vb_l,
+            "mlp.up_proj",
+            &format!("{full}.mlp.up_proj"),
+            cfg.intermediate_size,
+            cfg.hidden_size,
+            false,
+            true,
+            storage,
+            &mut tensors,
+            &mut native,
+        )?;
+        collect_linear_or_embed(
+            &vb_l,
+            "mlp.down_proj",
+            &format!("{full}.mlp.down_proj"),
+            cfg.hidden_size,
+            cfg.intermediate_size,
+            false,
+            true,
+            storage,
+            &mut tensors,
+            &mut native,
+        )?;
+    }
+
+    Ok(Weights::from_map_with_native(
+        tensors,
+        native,
+        vb.device().clone(),
     ))
 }
 
-struct Mlp {
-    gate_proj: QLinear,
-    up_proj: QLinear,
-    down_proj: QLinear,
-    act_fn: Activation,
-}
-
-impl Mlp {
-    fn new(cfg: &TextEncoderConfig, vb: VarBuilder, storage: WeightStorage) -> Result<Self> {
-        Ok(Self {
-            gate_proj: storage.linear(
-                &vb,
-                "gate_proj",
-                cfg.hidden_size,
-                cfg.intermediate_size,
-                false,
-            )?,
-            up_proj: storage.linear(
-                &vb,
-                "up_proj",
-                cfg.hidden_size,
-                cfg.intermediate_size,
-                false,
-            )?,
-            down_proj: storage.linear(
-                &vb,
-                "down_proj",
-                cfg.intermediate_size,
-                cfg.hidden_size,
-                false,
-            )?,
-            act_fn: cfg.hidden_act,
-        })
-    }
-
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let lhs = self.gate_proj.forward(x)?.apply(&self.act_fn)?;
-        let rhs = self.up_proj.forward(x)?;
-        self.down_proj.forward(&(lhs * rhs)?)
-    }
-}
-
-struct Attention {
-    q_proj: QLinear,
-    k_proj: QLinear,
-    v_proj: QLinear,
-    o_proj: QLinear,
-    q_norm: RmsNorm,
-    k_norm: RmsNorm,
-    num_heads: usize,
-    num_kv_heads: usize,
-    num_kv_groups: usize,
-    head_dim: usize,
-    hidden_size: usize,
-    rotary_emb: Arc<Rotary>,
-}
-
-impl Attention {
-    fn new(
-        cfg: &TextEncoderConfig,
-        rotary_emb: Arc<Rotary>,
-        vb: VarBuilder,
-        storage: WeightStorage,
-    ) -> Result<Self> {
-        let head_dim = cfg.head_dim;
-        let num_heads = cfg.num_attention_heads;
-        let num_kv_heads = cfg.num_key_value_heads;
-        let num_kv_groups = num_heads / num_kv_heads;
-
-        // Qwen3 attention is bias-less (`cfg.attention_bias == false`).
-        let bias = cfg.attention_bias;
-        let q_proj = storage.linear(&vb, "q_proj", cfg.hidden_size, num_heads * head_dim, bias)?;
-        let k_proj = storage.linear(
-            &vb,
-            "k_proj",
-            cfg.hidden_size,
-            num_kv_heads * head_dim,
-            bias,
-        )?;
-        let v_proj = storage.linear(
-            &vb,
-            "v_proj",
-            cfg.hidden_size,
-            num_kv_heads * head_dim,
-            bias,
-        )?;
-        let o_proj = storage.linear(&vb, "o_proj", num_heads * head_dim, cfg.hidden_size, bias)?;
-
-        let q_norm = candle_gen::candle_nn::rms_norm(head_dim, cfg.rms_norm_eps, vb.pp("q_norm"))?;
-        let k_norm = candle_gen::candle_nn::rms_norm(head_dim, cfg.rms_norm_eps, vb.pp("k_norm"))?;
-
-        let hidden_size = head_dim * cfg.num_attention_heads;
-
-        Ok(Self {
-            q_proj,
-            k_proj,
-            v_proj,
-            o_proj,
-            q_norm,
-            k_norm,
-            num_heads,
-            num_kv_heads,
-            num_kv_groups,
-            head_dim,
-            hidden_size,
-            rotary_emb,
-        })
-    }
-
-    fn forward(&self, x: &Tensor, attn_mask: Option<&Tensor>, offset: usize) -> Result<Tensor> {
-        let (b, l, _) = x.dims3()?;
-
-        let q = self.q_proj.forward(x)?;
-        let k = self.k_proj.forward(x)?;
-        let v = self.v_proj.forward(x)?;
-
-        let q = q
-            .reshape((b, l, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?;
-        let k = k
-            .reshape((b, l, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?;
-        let v = v
-            .reshape((b, l, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?;
-
-        // Per-head RMSNorm (Qwen3).
-        let q_flat = q.flatten(0, 2)?;
-        let k_flat = k.flatten(0, 2)?;
-        let q_flat = __model_proof_output!(self.q_norm.forward(&q_flat))?;
-        let k_flat = __model_proof_output!(self.k_norm.forward(&k_flat))?;
-        let q = q_flat.reshape((b, self.num_heads, l, self.head_dim))?;
-        let k = k_flat.reshape((b, self.num_kv_heads, l, self.head_dim))?;
-
-        let (q, k) = self.rotary_emb.apply_at(&q, &k, offset)?;
-
-        let k = repeat_kv(&k, self.num_kv_groups)?.contiguous()?;
-        let v = repeat_kv(&v, self.num_kv_groups)?.contiguous()?;
-
-        let scale = 1.0 / (self.head_dim as f64).sqrt();
-        let ctx = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
-            &q,
-            &k,
-            &v,
-            scale,
-            attn_mask,
-            candle_gen::candle_nn::ops::softmax_last_dim,
-            candle_gen::ATTN_SCORES_BUDGET,
-        )?;
-
-        let ctx = ctx.transpose(1, 2)?.reshape((b, l, self.hidden_size))?;
-        self.o_proj.forward(&ctx)
-    }
-}
-
-struct DecoderLayer {
-    self_attn: Attention,
-    mlp: Mlp,
-    ln1: RmsNorm,
-    ln2: RmsNorm,
-}
-
-impl DecoderLayer {
-    fn new(
-        cfg: &TextEncoderConfig,
-        rotary: Arc<Rotary>,
-        vb: VarBuilder,
-        storage: WeightStorage,
-    ) -> Result<Self> {
-        let self_attn = Attention::new(cfg, rotary, vb.pp("self_attn"), storage)?;
-        let mlp = Mlp::new(cfg, vb.pp("mlp"), storage)?;
-        let ln1 = candle_gen::candle_nn::rms_norm(
-            cfg.hidden_size,
-            cfg.rms_norm_eps,
-            vb.pp("input_layernorm"),
-        )?;
-        let ln2 = candle_gen::candle_nn::rms_norm(
-            cfg.hidden_size,
-            cfg.rms_norm_eps,
-            vb.pp("post_attention_layernorm"),
-        )?;
-        Ok(Self {
-            self_attn,
-            mlp,
-            ln1,
-            ln2,
-        })
-    }
-
-    fn forward(&self, x: &Tensor, mask: Option<&Tensor>, offset: usize) -> Result<Tensor> {
-        let h = __model_proof_output!(self.ln1.forward(x))?;
-        let h = self.self_attn.forward(&h, mask, offset)?;
-        let x = (x + h)?;
-        let h2 = __model_proof_output!(self.ln2.forward(&x))?;
-        let h2 = self.mlp.forward(&h2)?;
-        x + h2
-    }
-}
-
-/// Qwen3 conditioning from the checkpoint's `model.*` keys.
+/// Qwen3 conditioning from the checkpoint's `model.*` keys, backed by [`candle_llm::CausalLm`].
 pub(crate) struct ZImageTextEncoder {
-    embed_tokens: QEmbedding,
-    layers: Vec<DecoderLayer>,
-    num_hidden_layers: usize,
-    device: Device,
-    dtype: DType,
+    lm: CausalLm,
+    policy: TapPolicy,
 }
 
 impl ZImageTextEncoder {
@@ -305,64 +352,39 @@ impl ZImageTextEncoder {
     }
 
     fn load(cfg: &TextEncoderConfig, vb: VarBuilder, storage: WeightStorage) -> Result<Self> {
-        let vb_model = vb.pp("model");
-        let embed_tokens =
-            storage.embedding(&vb_model, "embed_tokens", cfg.vocab_size, cfg.hidden_size)?;
-
-        let rotary = Arc::new(rotary_embedding(vb.dtype(), cfg, vb.device())?);
-
-        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        let vb_layers = vb_model.pp("layers");
-        for i in 0..cfg.num_hidden_layers {
-            layers.push(DecoderLayer::new(
-                cfg,
-                rotary.clone(),
-                vb_layers.pp(i),
-                storage,
-            )?);
-        }
-        // The final norm (`model.norm.weight`) is intentionally NOT loaded — the encoder returns the
-        // second-to-last layer output without the final norm.
-
-        Ok(Self {
-            embed_tokens,
-            layers,
-            num_hidden_layers: cfg.num_hidden_layers,
-            device: vb.device().clone(),
-            dtype: vb.dtype(),
-        })
-    }
-
-    fn causal_mask(&self, b: usize, tgt: usize, offset: usize) -> Result<Tensor> {
-        let minf = f32::NEG_INFINITY;
-        let mask: Vec<_> = (0..tgt)
-            .flat_map(|i| {
-                (0..(tgt + offset)).map(move |j| if j <= i + offset { 0.0 } else { minf })
-            })
-            .collect();
-        Tensor::from_slice(&mask, (b, 1, tgt, tgt + offset), &self.device)?.to_dtype(self.dtype)
+        let policy = z_image_tap_policy(cfg.num_hidden_layers);
+        let model_cfg = z_image_model_config(cfg);
+        let options = EncoderLoadOptions::for_tap_policy(&policy, cfg.num_hidden_layers)
+            .map_err(|e| candle_gen::candle_core::Error::Msg(format!("z-image load options: {e}")))?
+            .with_weight_prefix("model")
+            .with_prefer_dequant_forward(true);
+        let loaded_layers = options
+            .resolve_num_layers(cfg.num_hidden_layers)
+            .map_err(|e| {
+                candle_gen::candle_core::Error::Msg(format!("z-image load layers: {e}"))
+            })?;
+        let weights = collect_weights(cfg, &vb, loaded_layers, storage)?;
+        let lm = CausalLm::from_weights_on_device_with_options(
+            &weights,
+            "model",
+            model_cfg,
+            None,
+            vb.dtype(),
+            vb.device(),
+            &options,
+        )
+        .map_err(llm_err)?;
+        Ok(Self { lm, policy })
     }
 
     /// Encode `input_ids` `(B, seq_len)` → the layer[-2] hidden states `(B, seq_len, hidden)`, WITHOUT
     /// the final RMSNorm (the Z-Image convention the pipeline's `cap_feats` relies on).
     pub(crate) fn forward(&self, input_ids: &Tensor) -> Result<Tensor> {
-        let (b, l) = input_ids.dims2()?;
-        let mut hidden_states = self.embed_tokens.forward(input_ids)?;
-
-        let causal = if l == 1 {
-            None
-        } else {
-            Some(self.causal_mask(b, l, 0)?)
-        };
-
-        let target_layer = self.num_hidden_layers - 2;
-        for (i, layer) in self.layers.iter().enumerate() {
-            hidden_states = layer.forward(&hidden_states, causal.as_ref(), 0)?;
-            if i == target_layer {
-                return Ok(hidden_states);
-            }
-        }
-        candle_gen::candle_core::bail!("z-image te: layer index out of bounds")
+        let taps = self
+            .lm
+            .encode_taps(input_ids, AttnMask::Causal, &self.policy)
+            .map_err(llm_err)?;
+        taps.into_single().map_err(llm_err)
     }
 }
 

@@ -461,19 +461,18 @@ pub(crate) fn apply(
                 };
                 f64::from((alpha / rank) * spec.scale)
             } else {
-                // PEFT per-target alpha is optional only when the file supplies valid global alpha.
+                // Explicit alpha wins; external PEFT exports without alpha use alpha = rank.
                 let rank = tensors["lora_A.weight"].dim(0)? as f32;
-                let alpha = if let Some(t) = tensors.get("alpha") {
+                let tensor_alpha = if let Some(t) = tensors.get("alpha") {
                     let v = tensor_f32(t)?;
                     if v.len() != 1 {
                         return Err(invalid("invalid alpha scalar"));
                     }
-                    v[0]
+                    Some(v[0])
                 } else {
-                    fallback_alpha.ok_or_else(|| {
-                        invalid("target has no alpha scalar and the file declares no alpha")
-                    })?
+                    None
                 };
+                let alpha = contract::external_lora_alpha(tensor_alpha, fallback_alpha, rank)?;
                 if !alpha.is_finite() || metadata_rank.is_some_and(|m| rank != m) {
                     return Err(invalid(
                         "LoRA alpha must be finite and tensor rank must match native metadata",

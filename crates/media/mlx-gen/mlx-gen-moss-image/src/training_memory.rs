@@ -45,8 +45,8 @@ impl fmt::Display for AdmissionError {
                 write!(f,
                 "MOSS training {phase:?} structural working-set bound {required} bytes exceeds \
                  the {budget}-byte device/trainer budget; reduce resolution, caption length, \
-                 dataset/buckets or rank, use bf16 compute, or enable gradient checkpointing \
-                 (checkpointing does not remove the single-block FP32 attention workspace)")
+                 dataset/buckets or rank, or enable gradient checkpointing if disabled. \
+                 BF16 base weights still require FP32 gradients and intermediate buffers")
             }
         }
     }
@@ -181,6 +181,7 @@ pub(crate) struct FootprintFacts {
     pub encoder_config: Qwen35Config,
     pub encoder_bytes: u64,
     pub vae_bytes: u64,
+    pub preview_dmd_bytes: u64,
     pub backbone_elements: u64,
     pub backbone_source_bytes: u64,
     pub largest_source_shard: u64,
@@ -248,6 +249,44 @@ impl FootprintFacts {
                 )?;
             }
         }
+        if s.optional
+            .iter()
+            .any(|asset| asset.role == MossImageAssetRole::DmdLora)
+        {
+            for asset in s
+                .mode_assets(mlx_gen::gen_core::moss_image::MossImageAcceleration::Dmd(
+                    mlx_gen::gen_core::moss_image::MossDmdPrecision::UnmergedBf16,
+                ))
+                .map_err(source)?
+            {
+                if matches!(
+                    asset.role,
+                    MossImageAssetRole::DmdLora
+                        | MossImageAssetRole::DmdTime
+                        | MossImageAssetRole::DmdDataspace
+                ) {
+                    let size = std::fs::metadata(asset.pin.loader_path())
+                        .map_err(source)?
+                        .len();
+                    facts.preview_dmd_bytes = sum(
+                        [
+                            facts.preview_dmd_bytes,
+                            mul(&[size, 2], "DMD buffers and staging")?,
+                        ],
+                        "DMD preview",
+                    )?;
+                }
+            }
+            // Only modulation/time islands widen; BF16 backbone storage is shared.
+            let d = dim(facts.config.dim)?;
+            facts.preview_dmd_bytes = sum(
+                [
+                    facts.preview_dmd_bytes,
+                    mul(&[d, d, 8, 4], "DMD FP32 modulation islands")?,
+                ],
+                "DMD preview",
+            )?;
+        }
         Ok(facts)
     }
     pub fn from_headers(
@@ -260,6 +299,7 @@ impl FootprintFacts {
             encoder_config,
             encoder_bytes: 0,
             vae_bytes: 0,
+            preview_dmd_bytes: 0,
             backbone_elements: 0,
             backbone_source_bytes: 0,
             largest_source_shard: 0,
@@ -796,7 +836,22 @@ pub(crate) fn estimate(f: &FootprintFacts, r: &EstimateRequest) -> Result<Memory
     let context_count = if c.cache_text_embeddings { r.items } else { 1 };
     let contexts = mul(
         &[
-            sum([context_count, r.preview_contexts], "context count")?,
+            sum(
+                [
+                    context_count,
+                    r.preview_contexts,
+                    if r.preview_contexts == 0
+                        && gen_core_moss_image::moss_image_training::caption_dropout(c)
+                            .map_err(source)?
+                            > 0.0
+                    {
+                        1
+                    } else {
+                        0
+                    },
+                ],
+                "context count",
+            )?,
             r.context_tokens,
             text,
             4,
@@ -1093,6 +1148,18 @@ pub(crate) fn estimate(f: &FootprintFacts, r: &EstimateRequest) -> Result<Memory
         sum(
             [
                 frozen,
+                if f.preview_dmd_bytes > 0
+                    && gen_core_moss_image::moss_image_training::preview_acceleration(
+                        gen_core_moss_image::moss_image::MossImageVariant::Sft,
+                        c,
+                    )
+                    .map_err(source)?
+                        != gen_core_moss_image::moss_image::MossImageAcceleration::Off
+                {
+                    f.preview_dmd_bytes
+                } else {
+                    0
+                },
                 cache_bytes,
                 factors,
                 mul(
@@ -1298,6 +1365,38 @@ pub(crate) mod tests {
             audit_workspace_bytes: 0,
         };
         (f, r)
+    }
+    #[test]
+    fn caption_dropout_keeps_blank_conditioning_when_sampling_and_text_cache_are_off() {
+        let (facts, mut shape) = tiny();
+        shape.preview_contexts = 0;
+        shape.config.cache_text_embeddings = false;
+        let before = estimate(&facts, &shape).unwrap();
+        shape
+            .config
+            .model_options
+            .insert("caption_dropout_rate".into(), serde_json::json!(0.05));
+        let after = estimate(&facts, &shape).unwrap();
+        assert!(after.backward > before.backward);
+        assert_eq!(after.preview, 0);
+    }
+    #[test]
+    fn dmd_overlay_residency_is_charged_only_to_enabled_previews() {
+        let (mut facts, mut shape) = tiny();
+        shape.preview_contexts = 2;
+        shape.config.sample_every = 500;
+        shape.config.sample_steps = 30;
+        shape.config.sample_prompts = vec!["subject".into()];
+        let ordinary = estimate(&facts, &shape).unwrap();
+        facts.preview_dmd_bytes = 123456;
+        assert_eq!(estimate(&facts, &shape).unwrap().preview, ordinary.preview);
+        shape.config.sample_steps = 8;
+        shape.config.sample_guidance_scale = 1.0;
+        let dmd = estimate(&facts, &shape).unwrap();
+        assert_eq!(dmd.preview, ordinary.preview + 123456);
+        assert_eq!(dmd.backward, ordinary.backward);
+        shape.preview_contexts = 0;
+        assert_eq!(estimate(&facts, &shape).unwrap().preview, 0);
     }
     #[test]
     fn audit_workspace_is_charged_in_checkpoint_and_host_domains() {

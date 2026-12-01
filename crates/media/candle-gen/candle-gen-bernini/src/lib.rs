@@ -34,7 +34,7 @@
 //! [`connector::MlpConnector`] (`for_gen`/`for_vit`), the planner→renderer [`mar`] handoff
 //! (`four_streams` / `post_process_input_embeds` / `mar_schedule`), and the ViT-conditioned
 //! [`vit_guidance`] combine modes. Part 2 adds the remaining planner modules: the Qwen2.5-VL
-//! [`vision`] tower (windowed/full attention + patch merger) + its [`vit_preprocess`] (smart_resize /
+//! [`candle_llm::Qwen25VisionModel`] tower (windowed/full attention + patch merger) + its [`vit_preprocess`] (smart_resize /
 //! patch pack / nframes), the [`clip_diff`] flow-matching ViT diffusion head (AdaLN-zero + triple-CFG
 //! `sample`), the MAR reveal loop ([`mar::sample_vit_embed`]), and the [`assembly`] + [`template`]
 //! input glue. These are **library modules** — the remaining follow-up beyond this slice is the
@@ -72,7 +72,6 @@ pub mod rng;
 pub mod template;
 #[cfg(test)]
 mod testfix;
-pub mod vision;
 pub mod vit_guidance;
 pub mod vit_preprocess;
 pub mod weight_plan;
@@ -121,6 +120,9 @@ pub fn conservative_video_decode_memory_profile(
 
 pub use assembly::{concat_with_zero_init, format_mllm_inputs_embeds, pad_and_truncate};
 pub use bernini::{denoise_bernini_wvitcfg, BVitExpert, Bernini};
+pub use candle_llm::models::qwen25_vision::{
+    split_vit_features, Qwen25VisionConfig as VisionConfig, Qwen25VisionModel as VisionTower,
+};
 pub use clip_diff::{DiffLossFm, FlowMatchScheduler};
 pub use config::{
     check_mode_conditioning, resolve_mode, validate_bernini_geometry, BerniniKnobs, Defaults, Mode,
@@ -143,7 +145,6 @@ pub use process::{
 };
 pub use qwen2_5_vl::{Qwen25VlText, QwenVlTextConfig};
 pub use template::{BerniniTemplate, TemplateOutput};
-pub use vision::{split_vit_features, VisionConfig, VisionTower};
 pub use vit_guidance::{rv2v_chain, vae_txt_vit};
 pub use vit_preprocess::{
     pack_patches, preprocess_image, smart_resize, smart_video_nframes, IMAGE_MEAN, IMAGE_STD,

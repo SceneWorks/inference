@@ -795,6 +795,7 @@ mod tests {
             ("training.rs", include_str!("training.rs")),
             ("transformer.rs", include_str!("transformer.rs")),
             ("vae.rs", include_str!("vae.rs")),
+            ("weight_plan.rs", include_str!("weight_plan.rs")),
         ] {
             assert!(
                 sampler_call_sites(file, source).is_empty(),
@@ -839,6 +840,7 @@ mod tests {
                 "training.rs",
                 "transformer.rs",
                 "vae.rs",
+                "weight_plan.rs",
             ],
             "a module joined or left src/ — add it to the route inventory or to the negative pin"
         );

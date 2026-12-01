@@ -415,12 +415,6 @@ pub(crate) fn apply(
                             .into(),
                     ));
                 }
-                if fallback_alpha.is_none() && !group.contains_key("alpha") {
-                    return Err(Error::Unsupported(format!(
-                        "external MOSS adapter target {path} has no alpha scalar and the file \
-                         declares no alpha/ss_network_alpha fallback"
-                    )));
-                }
             }
         }
         validated.push((groups, stored_keys, scale, fallback_alpha));
@@ -458,18 +452,20 @@ pub(crate) fn apply(
                 for path in groups.keys() {
                     let a = stored(&format!("{path}.lora_A.weight"))?;
                     let b = stored(&format!("{path}.lora_B.weight"))?;
-                    let alpha = if groups[path].contains_key("alpha") {
-                        crate::pipeline::logical_f32_readback(&stored(&format!("{path}.alpha"))?)?
-                            [0]
+                    let tensor_alpha = if groups[path].contains_key("alpha") {
+                        Some(
+                            crate::pipeline::logical_f32_readback(&stored(&format!(
+                                "{path}.alpha"
+                            ))?)?[0],
+                        )
                     } else {
-                        fallback_alpha.ok_or_else(|| {
-                            Error::Unsupported(
-                                "MOSS LoRA target lost its alpha provenance between validation \
-                                 and installation"
-                                    .into(),
-                            )
-                        })?
+                        None
                     };
+                    let alpha = contract::external_lora_alpha(
+                        tensor_alpha,
+                        fallback_alpha,
+                        a.shape()[0] as f32,
+                    )?;
                     let effective = (alpha / a.shape()[0] as f32) * scale;
                     if !alpha.is_finite() || !effective.is_finite() {
                         return Err(Error::Unsupported(

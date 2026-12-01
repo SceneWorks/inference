@@ -119,10 +119,10 @@ pub mod nn;
 pub mod preview;
 pub mod pth;
 pub mod quant;
-pub mod qwen3_vl;
 // The parameterized QK-norm + RoPE + layout primitive and the adapter/quant-aware fused QKV
 // projection (SC-18319, epic 18304 P4). Shared so the ~10 expressible families stop open-coding the
 // same attention prologue; the ~11 structural exemptions are enumerated in `qkv::EXEMPTIONS`.
+pub mod nag;
 pub mod qkv;
 pub mod request_scope;
 pub mod residency;
@@ -130,8 +130,8 @@ pub mod sampler;
 pub mod sc20686;
 pub mod scheduler;
 pub mod text_sample;
-// The Qwen3-style text-encoder decoder block (sc-27326), shared by the decoder-LM text encoders.
-pub mod text_decoder;
+// Shared L2 text & vision encoder towers (SW-7004): T5/UMT5, CLIP text, and CLIP/OpenCLIP vision.
+pub mod towers;
 // Shared test-only comparison helpers (sc-27323); opt-in via the `test-support` feature.
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;

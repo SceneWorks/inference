@@ -2829,12 +2829,12 @@
       ]
     },
     {
-      "package": "candle-gen-bernini",
+      "package": "candle-llm",
       "kind": "lib",
-      "target": "candle_gen_bernini",
-      "test": "vision::tests::cuda_bf16_rope_route_is_fused_and_bit_identical",
-      "source": "crates/media/candle-gen/candle-gen-bernini/src/vision.rs",
-      "reason": "SW-6129 CUDA bf16 smoke of the crate's RoPE route through the shared fused media_rope kernel: switch on counts fused only, bit-identical to the shared reference (switch off). cfg(cuda), Device::new_cuda(0).",
+      "target": "candle_llm",
+      "test": "models::qwen25_vision::tests::cuda_bf16_rope_route_is_fused_and_bit_identical",
+      "source": "crates/llm/candle-llm/src/models/qwen25_vision.rs",
+      "reason": "SW-6129 CUDA bf16 smoke of the shared Qwen2.5-VL vision RoPE route through the fused media_rope kernel: switch on counts fused only, bit-identical to the shared reference (switch off). cfg(cuda), Device::new_cuda(0).",
       "platforms": [
         "linux",
         "win32"

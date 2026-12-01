@@ -193,8 +193,8 @@ def mutations(backend: str) -> list[dict]:
         result.extend([
             {"id": "native-lora-global-alpha-fallback",
              "path": "crates/media/mlx-gen/mlx-gen-moss-image/src/adapters.rs",
-             "old": "                    } else {\n                        fallback_alpha.ok_or_else(|| {\n                            Error::Unsupported(\n                                \"MOSS LoRA target lost its alpha provenance between validation \\\n                                 and installation\"\n                                    .into(),\n                            )\n                        })?\n                    };",
-             "new": "                    } else {\n                        a.shape()[0] as f32\n                    };",
+             "old": "                    let alpha = contract::external_lora_alpha(\n                        tensor_alpha,\n                        fallback_alpha,\n                        a.shape()[0] as f32,\n                    )?;",
+             "new": "                    let alpha = contract::external_lora_alpha(\n                        tensor_alpha,\n                        None,\n                        a.shape()[0] as f32,\n                    )?;",
              "test": "transformer::review_structured_math_tests::real_loader_uses_nondefault_rank_alpha_and_user_strength_on_the_projection",
              "panic": "native LoRA global alpha fallback/target precedence differs from Candle parity oracle"},
             {"id": "bf16-o-only-attention-output-dtype",

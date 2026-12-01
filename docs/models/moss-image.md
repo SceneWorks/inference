@@ -174,3 +174,11 @@ The sc-26322 review fix pins CPU FP32 linspace's step and two endpoint anchors b
 grid snapping. In the seven-step shift1 case the lower neighbor at the sixth inference point is
 training index166 (sigma0.16700001060962677), not167. Nondefault fixtures generated with
 CPU torch2.9.1 cover inference/training shifts and exact endpoints without model execution.
+
+### External LoRA alpha
+
+External PEFT MOSS LoRAs use a per-target alpha tensor first, then file metadata
+`alpha` or `ss_network_alpha`. When neither is present, alpha defaults to that
+target's tensor rank, so the residual uses unit scaling before the requested
+adapter strength. Ranks may differ between targets. Present malformed or non-finite
+alpha still fails validation; native SceneWorks adapters retain their required stamps.

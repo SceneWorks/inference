@@ -7137,6 +7137,8 @@ fn qwen35_vl_provider_with_block_draft(format: core_llm::BlockDraftFormat) -> Ll
         out_hidden_size: out,
         num_position_embeddings: positions,
         deepstack_visual_indexes: Vec::new(),
+        norm_eps: crate::models::qwen35_vision::DEFAULT_NORM_EPS,
+        rope_theta: crate::models::qwen35_vision::DEFAULT_ROPE_THETA,
     };
     let tower = Qwen35VisionModel::from_weights(
         &crate::primitives::Weights::from_map(tensors),

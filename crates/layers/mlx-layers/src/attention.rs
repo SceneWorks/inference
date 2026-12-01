@@ -336,6 +336,29 @@ pub fn sliding_causal_mask(q_len: i32, k_len: i32, window: i32) -> Result<Array>
     Ok(Array::from_slice(&data, &[1, 1, q_len, k_len]))
 }
 
+/// The additive symmetric **bidirectional** sliding-window mask `[1, 1, q_len, k_len]` (`0` keep
+/// / [`MASK_NEG`] block): query row `r` (aligned at `offset + r`) attends key `j` iff
+/// `|(offset + r) - j| < window` (matches Gemma 4 `use_bidirectional_attention: "all"`, where
+/// `window` is already the exclusive half-window bound `raw_window / 2 + 1`).
+pub fn sliding_bidirectional_mask(q_len: i32, k_len: i32, window: i32) -> Result<Array> {
+    if window <= 0 {
+        return Err(Error::Msg(format!(
+            "sliding_bidirectional_mask: window must be positive, got {window}"
+        )));
+    }
+    let offset = k_len - q_len;
+    let mut data = vec![0f32; (q_len * k_len) as usize];
+    for r in 0..q_len {
+        let pos = offset + r;
+        for j in 0..k_len {
+            if (pos - j).abs() >= window {
+                data[(r * k_len + j) as usize] = MASK_NEG;
+            }
+        }
+    }
+    Ok(Array::from_slice(&data, &[1, 1, q_len, k_len]))
+}
+
 /// For sliding-window rows `[c0, c1)` after `offset` cached keys: `(first, start, end)`.
 pub fn sliding_tile_keys(offset: i32, c0: i32, c1: i32, window: i32) -> (i32, i32, i32) {
     let first = offset + c0;

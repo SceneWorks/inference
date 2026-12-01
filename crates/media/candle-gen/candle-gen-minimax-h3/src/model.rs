@@ -679,7 +679,7 @@ struct Held<T> {
 #[derive(Default)]
 struct VideoWarm {
     /// The f32 Qwen3-VL vision tower (fl2va / ref2va).
-    vision: Option<Held<candle_gen::qwen3_vl::VisionTower>>,
+    vision: Option<Held<candle_llm::models::Qwen3VLVisionModel>>,
     /// The layer-50 conditioner.
     conditioner: Option<Held<MiniMaxH3TextEncoder>>,
     /// The video VAE: both halves once a request encoded keyframes or references, else the decode
@@ -1261,7 +1261,7 @@ impl MiniMaxH3 {
         &self,
         warm: &mut VideoWarm,
         keep: bool,
-        run: impl FnOnce(&candle_gen::qwen3_vl::VisionTower) -> Result<T>,
+        run: impl FnOnce(&candle_llm::models::Qwen3VLVisionModel) -> Result<T>,
     ) -> Result<T> {
         let vision = match warm.vision.take() {
             Some(held) => held.item,

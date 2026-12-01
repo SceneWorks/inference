@@ -292,6 +292,7 @@ pub(crate) fn sdpa_planned_pag(
 
 /// Masked TE attention always uses the shared materializing plan. Record its actual largest
 /// completed query chunk only after the entire operation succeeds, just like unmasked attention.
+#[allow(dead_code)]
 pub(crate) fn sdpa_masked(
     q: &Tensor,
     k: &Tensor,

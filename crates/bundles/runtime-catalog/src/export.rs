@@ -333,7 +333,7 @@ pub struct ExportCliTarget {
 /// - `--all --out-dir <dir>`: write `<dir>/<feature_set>.json` for every target in this binary.
 /// - `--check <path>`: fail if the generated canonical export differs semantically from `<path>`.
 /// - `--self-check`: verify byte-for-byte determinism, JSON round-trip, and runtime parity for
-///   every target compiled into this binary without writing any files.
+///   each selected target. With `--out-dir <dir>`, retain the verified canonical bytes.
 pub fn run_export_cli(
     tool_name: &str,
     targets: &[ExportCliTarget],
@@ -360,7 +360,7 @@ pub fn run_export_cli_with_args(
         match args[i].as_str() {
             "--help" | "-h" => {
                 println!(
-                    "Usage: {tool_name} [--list] [--self-check] [--all --out-dir <DIR>] \
+                    "Usage: {tool_name} [--list] [--self-check [--out-dir <DIR>]] [--all --out-dir <DIR>] \
                      [--feature-set <NAME>] [--out <FILE> | --check <FILE>]"
                 );
                 return Ok(());
@@ -448,6 +448,9 @@ pub fn run_export_cli_with_args(
             let digest = first
                 .semantic_digest_hex()
                 .map_err(|err| format!("{tool_name} ({}): {err}", target.feature_set))?;
+            if let Some(dir) = &out_dir {
+                write_bytes(&dir.join(format!("{}.json", target.feature_set)), &bytes_a)?;
+            }
             println!(
                 "ok: {} (platform={}, backend={}, routes={}, audio_routes={}, llm_models={}, sha256={})",
                 first.feature_set,

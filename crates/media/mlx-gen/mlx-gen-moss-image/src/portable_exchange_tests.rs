@@ -787,11 +787,47 @@ fn external_prefixed_bf16_lora_loads_as_is_on_both_checkpoints() {
             .filter(|(k, _)| !k.ends_with(".alpha"))
             .map(|(k, v)| (*k, v.clone()))
             .collect();
-        refusal(
-            save("no-alpha.safetensors", &no_alpha, &no_alpha_meta),
-            AdapterKind::Lora,
-            "no alpha",
+        let no_alpha_path = save("no-alpha.safetensors", &no_alpha, &no_alpha_meta);
+        let mut explicit_rank_alpha = no_alpha.clone();
+        explicit_rank_alpha.extend([
+            ("diffusion_model.layers.0.proj.q.alpha", Array::from_f32(2.)),
+            (
+                "diffusion_model.layers.1.proj.ffn_up_gate.alpha",
+                Array::from_f32(3.),
+            ),
+        ]);
+        let rank_alpha_path = save(
+            "rank-alpha.safetensors",
+            &explicit_rank_alpha,
+            &no_alpha_meta,
         );
+        for variant in [MossImageVariant::Base, MossImageVariant::Sft] {
+            let mut host = Transformer::load(&weights, g.clone()).unwrap();
+            let reports = crate::adapters::apply(
+                &mut host,
+                variant,
+                &[AdapterSpec::new(
+                    no_alpha_path.clone(),
+                    1.,
+                    AdapterKind::Lora,
+                )],
+            )
+            .unwrap();
+            assert_eq!(reports[0].applied, 2);
+            let mut explicit = Transformer::load(&weights, g.clone()).unwrap();
+            crate::adapters::apply(
+                &mut explicit,
+                variant,
+                &[AdapterSpec::new(
+                    rank_alpha_path.clone(),
+                    1.,
+                    AdapterKind::Lora,
+                )],
+            )
+            .unwrap();
+            assert_eq!(forward(&host), forward(&explicit));
+            assert_ne!(forward(&host), baseline);
+        }
         let stray: Vec<(&str, Array)> = vec![
             (
                 "diffusion_model.text_encoder.q.lora_A.weight",

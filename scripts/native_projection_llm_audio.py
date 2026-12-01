@@ -58,6 +58,7 @@ TEXT_ROUTES = {
         ("models/qwen35", "stacked_expert_projections", "native_projection_slice"),
         ("models/block_draft", "proj", "native_linear"), ("models/gemma4_mm", "from_weights", "linear"),
         ("models/qwen35_vision", "from_weights_layout", "native_flattened_projection"),
+        ("models/qwen25_vision", "from_var_builder", "native_linear_weight_flattened"),
     ],
     "llava": [("llava", "from_dir_with", "Weights::from_dir"), ("llava", "from_weights", "linear")],
     "starvector": [("starvector", "load", "Weights::from_dir"), ("models/starvector", "decoder_projection", "linear")],

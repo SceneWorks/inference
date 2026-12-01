@@ -31,6 +31,9 @@ pub struct Weights {
     device: Device,
     encoded: HashMap<String, EncodedRow>,
     source: Option<ProjectionSource>,
+    /// Pre-resolved native projection operators bridged from a `VarBuilder` or `candle_gen::Weights`
+    /// without materializing dense float coefficients.
+    native_weights: HashMap<String, std::sync::Arc<dyn candle_nn::linear::NativeLinearWeight>>,
     native_census: std::sync::Mutex<super::ProjectionCensus>,
 }
 
@@ -48,6 +51,7 @@ impl std::fmt::Debug for Weights {
         f.debug_struct("Weights")
             .field("tensors", &self.len())
             .field("encoded", &self.encoded.len())
+            .field("native_weights", &self.native_weights.len())
             .field("device", &self.device)
             .finish()
     }
@@ -61,6 +65,25 @@ impl Weights {
             device,
             encoded: HashMap::new(),
             source: None,
+            native_weights: HashMap::new(),
+            native_census: Default::default(),
+        }
+    }
+
+    /// Construct from an in-memory map alongside pre-resolved checkpoint-native projections
+    /// (e.g. FP8 or ConvRot operators queried from a `VarBuilder`) so projection loaders keep the
+    /// native operator intact without forcing dense float materialization.
+    pub fn from_map_with_native(
+        tensors: HashMap<String, Tensor>,
+        native_weights: HashMap<String, std::sync::Arc<dyn candle_nn::linear::NativeLinearWeight>>,
+        device: Device,
+    ) -> Self {
+        Self {
+            tensors,
+            device,
+            encoded: HashMap::new(),
+            source: None,
+            native_weights,
             native_census: Default::default(),
         }
     }
@@ -238,6 +261,7 @@ impl Weights {
                     device: device.clone(),
                     encoded,
                     source: Some(source),
+                    native_weights: HashMap::new(),
                     native_census: Default::default(),
                 })
             }
@@ -309,6 +333,9 @@ impl Weights {
         if let Some(row) = self.encoded.get(key) {
             return Ok(&row.device);
         }
+        if let Some(op) = self.native_weights.get(key) {
+            return Ok(op.device());
+        }
         Ok(self.require(key)?.device())
     }
 
@@ -345,6 +372,11 @@ impl Weights {
             .drain()
             .map(|(k, v)| (format!("{prefix}{k}"), v))
             .collect();
+        self.native_weights = self
+            .native_weights
+            .drain()
+            .map(|(k, v)| (format!("{prefix}{k}"), v))
+            .collect();
     }
 
     /// A tied LM head may use the encoded matrix while lookup still needs real coefficients.
@@ -356,6 +388,13 @@ impl Weights {
         device: &Device,
         bias: Option<Tensor>,
     ) -> Result<Option<super::Projection>> {
+        if let Some(op) = self.native_weights.get(key) {
+            let proj = super::Projection::from_native(candle_nn::Linear::from_native(
+                std::sync::Arc::clone(op),
+                bias,
+            ))?;
+            return Ok(self.record_native(Some(proj)));
+        }
         let Some(row) = self.encoded.get(key) else {
             return Ok(None);
         };
@@ -437,6 +476,9 @@ impl Weights {
         device: &Device,
         bias: Option<Tensor>,
     ) -> Result<Option<super::Projection>> {
+        if let Some(op) = self.native_projection(key, dtype, device, bias.clone())? {
+            return Ok(Some(op));
+        }
         let Some(row) = self.encoded.get(key) else {
             return Ok(None);
         };
@@ -444,9 +486,6 @@ impl Weights {
             .source
             .as_ref()
             .expect("encoded row belongs to the source");
-        if let Some(op) = self.native_projection(key, dtype, device, bias.clone())? {
-            return Ok(Some(op));
-        }
         let dense = source.on_device(device)?.reader().read_dense_with_shape(
             &row.key,
             row.model_shape.map(|[n, k]| (n, k)),
@@ -558,17 +597,19 @@ impl Weights {
 
     /// Whether a key is present.
     pub fn contains(&self, key: &str) -> bool {
-        self.tensors.contains_key(key) || self.encoded.contains_key(key)
+        self.tensors.contains_key(key)
+            || self.encoded.contains_key(key)
+            || self.native_weights.contains_key(key)
     }
 
     /// Number of loaded tensors.
     pub fn len(&self) -> usize {
-        self.tensors.len() + self.encoded.len()
+        self.tensors.len() + self.encoded.len() + self.native_weights.len()
     }
 
     /// Whether no tensors are loaded.
     pub fn is_empty(&self) -> bool {
-        self.tensors.is_empty() && self.encoded.is_empty()
+        self.tensors.is_empty() && self.encoded.is_empty() && self.native_weights.is_empty()
     }
 
     /// All loaded tensor keys.
@@ -576,6 +617,7 @@ impl Weights {
         self.tensors
             .keys()
             .chain(self.encoded.keys())
+            .chain(self.native_weights.keys())
             .map(|s| s.as_str())
     }
 
@@ -596,6 +638,9 @@ impl Weights {
 
     /// Explicit coefficient export. Releases the mapping after the logical weights are read.
     pub fn try_into_map(mut self) -> Result<HashMap<String, Tensor>> {
+        for (name, op) in self.native_weights {
+            self.tensors.insert(name, op.dense_weight()?);
+        }
         for (name, row) in self.encoded {
             let t = match row.dense.into_inner() {
                 Some(t) => t,

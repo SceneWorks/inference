@@ -19,13 +19,14 @@ use mlx_gen::array::scalar;
 use mlx_gen::attention::AttentionPlan;
 use mlx_gen::image::decoded_to_image;
 use mlx_gen::tokenizer::TextTokenizer;
+use mlx_gen::towers::t5::T5TextEncoder;
 use mlx_gen::{
     resolve_flow_schedule, run_flow_sampler_with_latent_hook, CancelFlag, Error, GenerationOutput,
     GenerationRequest, Generator, Image, LatentDecoder, LoadSpec, ModelDescriptor, OffloadPolicy,
     Precision, PreviewSink, Progress, Residency, Result, SamplerRun, TimestepConvention,
     WeightsSource,
 };
-use mlx_gen_flux::{build_linear_sigmas, create_noise, unpack_latents, T5TextEncoder};
+use mlx_gen_flux::{build_linear_sigmas, create_noise, unpack_latents};
 use mlx_gen_pid::{flow_capture_for_request, resolve_pid_decoder_at_sigma, PidEngine};
 use mlx_gen_z_image::vae::Vae;
 use mlx_rs::ops::{add, concatenate_axis, multiply, subtract};

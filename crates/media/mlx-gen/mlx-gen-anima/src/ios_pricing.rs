@@ -758,12 +758,12 @@ pub(crate) fn price_quanta(
             conditioning,
             te.embed_body_bytes(1, s_i),
         );
-        for i in 0..te.num_layers() {
+        for _i in 0..te.num_layers() {
             push(
                 Conditioning,
                 TE_LAYER_QUANTUM,
                 conditioning,
-                te.layer(i, 1, s_i, te_stream, work.backend).1,
+                te.layer_scratch(1, s_i, te_stream, work.backend),
             );
         }
         push(

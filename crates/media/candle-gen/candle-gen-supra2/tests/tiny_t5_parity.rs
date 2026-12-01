@@ -8,8 +8,8 @@ use std::collections::HashMap;
 
 use candle_gen::candle_core::{DType, Tensor};
 use candle_gen::candle_nn::VarBuilder;
+use candle_gen::towers::t5::{T5Encoder, T5HfSpec, T5Storage};
 use candle_gen_supra2::encode_tokens;
-use candle_transformers::models::t5::{Config, T5EncoderModel};
 use gen_core_checkpoint::supra2::Supra2Tokens;
 
 use crate::support::{devices, host, report, tol};
@@ -17,7 +17,7 @@ use crate::support::{devices, host, report, tol};
 #[test]
 fn tiny_t5_real_rows_match_hf_masked_encoder() {
     // The fixture's `T5Config` (tools/dump_supra2_reference.py `dump_tiny_t5`).
-    let cfg: Config = serde_json::from_value(serde_json::json!({
+    let spec = T5HfSpec::from_hf_value(serde_json::json!({
         "vocab_size": 64, "d_model": 32, "d_kv": 8, "d_ff": 48, "num_layers": 2,
         "num_heads": 4, "relative_attention_num_buckets": 32,
         "relative_attention_max_distance": 128, "dropout_rate": 0.0,
@@ -34,9 +34,12 @@ fn tiny_t5_real_rows_match_hf_masked_encoder() {
             .iter()
             .filter_map(|(k, v)| k.strip_prefix("w.").map(|n| (n.to_string(), v.clone())))
             .collect();
-        let mut t5 =
-            T5EncoderModel::load(VarBuilder::from_tensors(weights, DType::F32, &device), &cfg)
-                .unwrap();
+        let t5 = T5Encoder::new_from_hf_spec(
+            &spec,
+            VarBuilder::from_tensors(weights, DType::F32, &device),
+            T5Storage::Dense,
+        )
+        .unwrap();
         let ids: Vec<i32> = host(&all["in.ids"]).iter().map(|&v| v as i32).collect();
         let mask: Vec<i32> = host(&all["in.mask"]).iter().map(|&v| v as i32).collect();
         let real = mask.iter().filter(|&&m| m == 1).count();
@@ -47,7 +50,7 @@ fn tiny_t5_real_rows_match_hf_masked_encoder() {
             prompt_tokens: real,
             truncated: false,
         };
-        let got = host(&encode_tokens(&mut t5, &tokens, 32, &device).unwrap());
+        let got = host(&encode_tokens(&t5, &tokens, 32, &device).unwrap());
         let want = host(&all["out.hidden"]);
         assert_eq!(got.len(), want.len());
         // Declared (max_rel, mean_rel): the MLX twin's tiny-T5 bound, 1e-5 / 1e-6, on the CPU;

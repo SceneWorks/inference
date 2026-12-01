@@ -7004,16 +7004,16 @@ fn lora_load_admission_accounts_host_and_device_bytes_and_refuses_tight_budget()
     );
     assert!(adapted_cuda.device_required_bytes.unwrap() > base_cuda.device_required_bytes.unwrap());
 
-    // Base fits exact host budget, whereas the adapted load is refused cleanly before allocating.
-    let _base_ok = super::with_load_budget(base_cpu.host_required_bytes, || {
-        super::LlamaProvider::load(&base_spec)
-    })
-    .expect("base load fits its own admitted host budget");
-    let refused = super::with_load_budget(base_cpu.host_required_bytes, || {
-        super::LlamaProvider::load(&adapted_spec)
-    })
-    .err()
-    .unwrap();
+    // Base fits its exact budget on this host's load device (host bytes on CPU, device bytes on
+    // CUDA), whereas the adapted load is refused cleanly before allocating.
+    let base_budget = admitted_bytes(&base_spec);
+    assert!(admitted_bytes(&adapted_spec) > base_budget);
+    let _base_ok = super::with_load_budget(base_budget, || super::LlamaProvider::load(&base_spec))
+        .expect("base load fits its own admitted budget");
+    let refused =
+        super::with_load_budget(base_budget, || super::LlamaProvider::load(&adapted_spec))
+            .err()
+            .unwrap();
     assert!(
         matches!(refused, CoreError::InvalidRequest(ref msg) if msg.contains("load admission:")),
         "{refused:?}"
