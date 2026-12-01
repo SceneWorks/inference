@@ -10,7 +10,7 @@ pub(crate) struct Fixture {
     pub predictor: bool,
     pub fail_self_test: bool,
 }
-fn config() -> MiniMaxH3DitConfig {
+pub(crate) fn config() -> MiniMaxH3DitConfig {
     MiniMaxH3DitConfig {
         num_attention_heads: 4,
         attention_head_dim: 128,
@@ -29,7 +29,7 @@ fn config() -> MiniMaxH3DitConfig {
 /// Header-only source scaffold for the actual Generator's selected-partition probe.
 /// Values come from the SAME config object the in-memory DiT uses, never stock defaults or
 /// a second geometry literal. Keep the TempDir guard alive across the whole generation test.
-fn source_root(cfg: &MiniMaxH3DitConfig) -> tempfile::TempDir {
+pub(crate) fn source_root(cfg: &MiniMaxH3DitConfig) -> tempfile::TempDir {
     let root = tempfile::Builder::new()
         .prefix("h3-veda-source-")
         .tempdir()

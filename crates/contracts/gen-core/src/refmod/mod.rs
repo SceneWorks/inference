@@ -26,6 +26,10 @@
 //!   and upstream's folder expansion as a pure helper over a directory listing.
 //! * [`plan`] — the pure extraction plan: resolved and excluded inputs, every per-source
 //!   frame/crop/resize decision, the latent geometry and token estimate. Extractors execute it.
+//! * [`compose`], [`curve`], [`preset`] (SW-6059) — composing a stack of RefMods (strength,
+//!   copies, signed A/B axes, master retention, deterministic scrambling, reference-frame and
+//!   denoising-step curves), the pure resolver every consumer prices and renders from, curve
+//!   previews, portable graph presets and prompt hints.
 //! * [`extract`] — the `RefModExtractor` provider contract (a VAE-only encode, no DiT and no text
 //!   encoder), the request type, and the backend-neutral pipeline both H3 engines share (masking,
 //!   pooling, refinement, stacking, the token budget, metadata).
@@ -38,16 +42,31 @@
 //! needs the `image` crate gen-core deliberately does not depend on — stays in gen-core-h3.
 
 pub mod artifact;
+pub mod compose;
+pub mod curve;
 pub mod extract;
 pub mod math;
 pub mod media;
 pub mod plan;
+pub mod preset;
 pub mod recipe;
 
 pub use artifact::{
     RefModArtifact, RefModExtractionRecord, RefModKind, RefModMeta, RefModProvenance,
     RefModVaeIdentity, CONCEPT_TYPES, REFMOD_FORMAT_VERSION, REFMOD_MAX_FILE_BYTES,
     REFMOD_MAX_HEADER_BYTES, REFMOD_META_KEY, REFMOD_TENSOR_NAME, SCENEWORKS_PROVENANCE_KEY,
+};
+pub use compose::{
+    apply_block_mix, cpython_mt19937_first_u32, prompt_hint, resolve_composition, retention_preset,
+    scramble_order, RefModAxis, RefModAxisMembership, RefModAxisSide, RefModBlockMix,
+    RefModComposeError, RefModComposition, RefModEntryOptions, RefModResolution, RefModStackEntry,
+    ResolvedRefModBlock, REFMOD_AXIS_DEAD_ZONE, REFMOD_MAX_AXES, REFMOD_MAX_COPIES,
+    REFMOD_MAX_ENTRIES_PER_REQUEST, REFMOD_MAX_SCRAMBLE_SEED, RETENTION_PRESETS,
+};
+pub use curve::{
+    ease, preview_frame_curve, preview_step_curve, step_curve_mix, RefModCurveDirection,
+    RefModCurveEnvelope, RefModCurvePoint, RefModCurveShape, RefModFrameCurve, LEGACY_CURVE_NAMES,
+    REFMOD_MAX_CURVE_POINTS,
 };
 pub use extract::{
     assemble_encode_artifact, run_extraction, RefModAssembler, RefModExtractRequest,
@@ -73,6 +92,11 @@ pub use plan::{
     RefModExclusion, RefModFit, RefModPlan, RefModPlanInput, RefModPlannedSource,
     REFMOD_MIN_SOURCE_EDGE,
 };
+pub use preset::{
+    export_graph_preset_json, export_graph_preset_png, import_graph_preset,
+    import_graph_preset_json, import_legacy_curve_name, RefModPresetError, GRAPH_PRESET_MAX_BYTES,
+    GRAPH_PRESET_PNG_KEY,
+};
 pub use recipe::{
     auto_tags, RefModCanvas, RefModConcept, RefModCrop, RefModFrameSnap, RefModMode, RefModRecipe,
     IDENTITY_PRESET_MAX_TOKENS, IDENTITY_PRESET_SHORT_EDGE, REFMOD_CANVAS_RANGE,
@@ -93,9 +117,13 @@ pub const REFMOD_SPATIAL_PATCH: usize = 2;
 /// extraction budget widget tops out at 65 536 (`nodes:1234`), which is adopted here as the bound an
 /// untrusted file is validated against so a hostile header cannot ask for an unbounded sequence.
 pub const REFMOD_MAX_TOKENS: usize = 65_536;
-/// Port decision: the most RefMod blocks one H3 request may carry. Upstream has none (8 loader
-/// rows x 10 copies is its UI ceiling); a bound keeps the packed sequence and its pricing finite.
-pub const REFMOD_MAX_BLOCKS_PER_REQUEST: usize = 16;
+/// The most RefMod blocks one H3 request can pack **after copies expand** — implied by
+/// [`compose::REFMOD_MAX_ENTRIES_PER_REQUEST`] rows x [`compose::REFMOD_MAX_COPIES`] copies, which
+/// [`compose::resolve_composition`] enforces (so the resolver never exceeds it). It bounds a block
+/// list built directly, without the resolver (`Ref2VaReferences::with_refmods`). Admission prices
+/// the actual expanded tokens; this only keeps the packed sequence finite.
+pub const REFMOD_MAX_BLOCKS_PER_REQUEST: usize =
+    compose::REFMOD_MAX_ENTRIES_PER_REQUEST * compose::REFMOD_MAX_COPIES as usize;
 
 /// The dtype a RefMod latent was **stored** in. The latent is always carried as `f32`; this records
 /// where it came from so a re-write can preserve it and a report can name it.
@@ -350,6 +378,12 @@ impl RefModLatentTensor {
         self.source_dtype
     }
 
+    /// Whether `other` is a clone of this latent (the same shared storage) — lets a consumer do
+    /// per-latent host work once for every copy of a RefMod.
+    pub fn shares_storage(&self, other: &Self) -> bool {
+        self.shape == other.shape && Arc::ptr_eq(&self.data, &other.data)
+    }
+
     /// Tokens this latent injects into the packed sequence: `T · (H/2) · (W/2)` (upstream
     /// `H3RefMod.token_count`).
     pub fn token_count(&self) -> usize {
@@ -501,3 +535,6 @@ pub fn validate_strength(strength: f32) -> Result<(), RefModError> {
 mod plan_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod compose_tests;

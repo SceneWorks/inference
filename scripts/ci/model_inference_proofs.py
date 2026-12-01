@@ -1684,10 +1684,11 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
     finally:
         receipt.update(receipt_claims(receipt['cases'], receipt['accepted']))
         write_json(artifact / 'receipt.json', receipt, owned=artifact)
+        report_unaccepted_cases(receipt['cases'])
         summary = ['## Explicit model inference proofs', '',
                    f"Source `{expected}`; lane `{backend}`; completed {receipt['completed']}/{len(rows)}; accepted={receipt['accepted']}.", '',
-                   '| Binding | Actual devices | Accepted | Seconds |', '|---|---|---|---|']
-        summary += [f"| `{case['binding']}` | {','.join(case.get('actual_devices', []))} | {case['accepted']} | {case.get('duration_seconds', 0)} |" for case in receipt['cases']]
+                   '| Binding | Actual devices | Accepted | Seconds | Error |', '|---|---|---|---|---|']
+        summary += [f"| `{case['binding']}` | {','.join(case.get('actual_devices', []))} | {case['accepted']} | {case.get('duration_seconds', 0)} | {summary_error_cell(case)} |" for case in receipt['cases']]
         configured = [case for case in receipt['cases'] if case['declared'].get('selected_configuration')]
         if configured:
             summary += ['', '### Fixed source configuration scopes', '']
@@ -1715,6 +1716,40 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
         if os.environ.get('GITHUB_STEP_SUMMARY'):
             with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8') as stream:
                 stream.write(text)
+
+
+UNACCEPTED_WITHOUT_ERROR = 'not accepted; no error was recorded for this case'
+SUMMARY_ERROR_CHARS = 400
+
+
+def case_error_text(case: dict) -> str:
+    """The recorded (already redacted) failure of an unaccepted case, or a stated absence."""
+    if case.get('accepted'):
+        return ''
+    return str(case.get('error') or UNACCEPTED_WITHOUT_ERROR)
+
+
+def annotation_escape(text: str) -> str:
+    """GitHub workflow-command data escaping (`%`, CR and LF)."""
+    return text.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+
+
+def report_unaccepted_cases(cases: list, stream=None) -> None:
+    """Print one `::error::` annotation per unaccepted case so a red run names why it failed."""
+    stream = sys.stderr if stream is None else stream
+    for case in cases:
+        if case.get('accepted'):
+            continue
+        title = annotation_escape(str(case.get('binding', 'unknown case'))).replace(',', '%2C').replace(':', '%3A')
+        print(f"::error title=model proof {title}::{annotation_escape(case_error_text(case))}", file=stream, flush=True)
+
+
+def summary_error_cell(case: dict) -> str:
+    """The error as one Markdown table cell: single line, pipes escaped, bounded."""
+    text = ' '.join(case_error_text(case).split())
+    if len(text) > SUMMARY_ERROR_CHARS:
+        text = text[:SUMMARY_ERROR_CHARS - 1] + '…'
+    return text.replace('|', '\\|')
 
 
 def gpu_peak_observation(guarded: object) -> str:

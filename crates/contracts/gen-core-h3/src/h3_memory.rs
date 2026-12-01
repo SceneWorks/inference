@@ -29,7 +29,7 @@ pub fn request_rows(
     validate_request_geometry(req.width, req.height, u64::from(req.frames), req.count)?;
     // A non-zero-strength RefMod is a reference too (SW-6056); the shared resolver also refuses
     // RefMods beside keyframes and drops zero-strength blocks, exactly as the engines do.
-    let refmods = crate::h3_refmod::request_refmods(req.conditioning)?;
+    let refmods = crate::h3_refmod::request_refmods(req.conditioning, req.refmods)?;
     let references = !refmods.is_empty()
         || req.conditioning.iter().any(|c| {
             matches!(

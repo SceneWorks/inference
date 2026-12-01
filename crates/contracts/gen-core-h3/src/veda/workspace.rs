@@ -799,8 +799,8 @@ fn layout_envelope_with_patch(req: Request<'_>, patch: [usize; 3]) -> Result<Lay
     // exclude them from VAE-encode pricing).
     // The shared, validating resolver (strength in 0..=1, zero dropped, keyframes refused), so the
     // pricer admits exactly the blocks the engines pack.
-    let refmods =
-        crate::h3_refmod::request_refmods(req.conditioning).map_err(|e| bad(&e.to_string()))?;
+    let refmods = crate::h3_refmod::request_refmods(req.conditioning, req.refmods)
+        .map_err(|e| bad(&e.to_string()))?;
     for r in &refmods {
         spans.insert(
             spans.len() - 1,

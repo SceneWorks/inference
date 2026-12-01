@@ -275,18 +275,49 @@ pub fn build_condition_rows(
     noise: &KeyframeNoise,
     device: &Device,
 ) -> Result<Option<Tensor>> {
+    Ok(
+        build_condition_rows_with_blur(vae, pixels, anchors, patch, noise, device, false)?
+            .map(|(r, _)| r),
+    )
+}
+
+/// [`build_condition_rows`], plus — when `blur` — the rows of every keyframe's **blurred**
+/// conditioning latent in the same order and noise indices, which the RefMod denoising-step curve
+/// (SW-6059, [`crate::step_curve`]) mixes toward. Upstream re-mixes fl2va keyframe latents with
+/// every other condition latent.
+pub fn build_condition_rows_with_blur(
+    vae: &MiniMaxH3VideoVae,
+    pixels: &[Tensor],
+    anchors: &[KeyframeAnchor],
+    patch: [usize; 3],
+    noise: &KeyframeNoise,
+    device: &Device,
+    blur: bool,
+) -> Result<Option<(Tensor, Option<Tensor>)>> {
     if validate_condition_arity(pixels.len(), anchors)?.is_none() {
         return Ok(None);
     }
     let mut rows = Vec::with_capacity(pixels.len());
+    let mut blurred = Vec::new();
     for (i, p) in pixels.iter().enumerate() {
         let condition = encode_keyframe_condition(vae, p, noise, i, device)?;
         rows.push(keyframe_condition_rows(
             &condition, patch, noise, i, device,
         )?);
+        if blur {
+            blurred.push(crate::step_curve::blurred_condition_rows(
+                &condition, patch, noise, i, device,
+            )?);
+        }
     }
     // Row axis 1: `patchify_video_latents` emits `[1, rows, features]`.
-    Ok(Some(Tensor::cat(&rows, 1)?))
+    let rows = Tensor::cat(&rows, 1)?;
+    let blurred = if blur {
+        Some(Tensor::cat(&blurred, 1)?)
+    } else {
+        None
+    };
+    Ok(Some((rows, blurred)))
 }
 
 /// A `ref2va` reference clip's pixels in the video VAE's space — `[1, 3, F, H, W]`.
@@ -375,13 +406,39 @@ pub fn refmod_condition_rows(
     Vec<Tensor>,
     Vec<crate::dit::positions::ReferenceLatentGeometry>,
 )> {
+    let (rows, _, geometries) =
+        refmod_condition_rows_with_blur(refmods, patch, dtype, noise, first_index, device, false)?;
+    Ok((rows, geometries))
+}
+
+/// [`refmod_condition_rows`], plus — when `blur` — the rows of every block's **blurred** effective
+/// latent (same order and noise index), which the RefMod denoising-step curve (SW-6059,
+/// [`crate::step_curve`]) mixes toward. The host-side blend and blur run once per distinct
+/// (stored latent, mix) and are shared by every copy
+/// ([`gen_core_h3::h3_reference::RefModReference::host_latents`]); only the per-copy noise
+/// augmentation and patchify run per block.
+#[allow(clippy::type_complexity)]
+pub fn refmod_condition_rows_with_blur(
+    refmods: &[gen_core_h3::h3_reference::RefModReference],
+    patch: [usize; 3],
+    dtype: DType,
+    noise: &KeyframeNoise,
+    first_index: usize,
+    device: &Device,
+    blur: bool,
+) -> Result<(
+    Vec<Tensor>,
+    Option<Vec<Tensor>>,
+    Vec<crate::dit::positions::ReferenceLatentGeometry>,
+)> {
+    let host = gen_core_h3::h3_reference::RefModReference::host_latents(refmods, blur)?;
     let mut rows = Vec::with_capacity(refmods.len());
+    let mut blurred_rows = Vec::with_capacity(if blur { refmods.len() } else { 0 });
     let mut geometries = Vec::with_capacity(refmods.len());
-    for (j, r) in refmods.iter().enumerate() {
-        let latent = r.effective_latent()?;
-        let [c, t, h, w] = latent.shape();
+    for (j, (r, h)) in refmods.iter().zip(&host).enumerate() {
+        let [c, t, hh, w] = h.effective.shape();
         let condition =
-            Tensor::from_slice(latent.data(), (1, c, t, h, w), device)?.to_dtype(dtype)?;
+            Tensor::from_slice(h.effective.data(), (1, c, t, hh, w), device)?.to_dtype(dtype)?;
         rows.push(keyframe_condition_rows(
             &condition,
             patch,
@@ -389,15 +446,25 @@ pub fn refmod_condition_rows(
             first_index + j,
             device,
         )?);
+        if let Some(b) = &h.blurred {
+            let condition = Tensor::from_slice(b, (1, c, t, hh, w), device)?.to_dtype(dtype)?;
+            blurred_rows.push(keyframe_condition_rows(
+                &condition,
+                patch,
+                noise,
+                first_index + j,
+                device,
+            )?);
+        }
         geometries.push(crate::dit::positions::ReferenceLatentGeometry {
             kind: r.kind(),
             num_latent_frames: t,
-            latent_height: h,
+            latent_height: hh,
             latent_width: w,
             num_audio_latents: 0,
         });
     }
-    Ok((rows, geometries))
+    Ok((rows, blur.then_some(blurred_rows), geometries))
 }
 
 /// Snap a reference clip's frame count **down** to the `17n + 5` lattice the video VAE encodes

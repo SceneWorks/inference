@@ -623,6 +623,7 @@ pub(crate) fn route_video() -> gen_core::RouteRecord {
             supported_family_extensions: vec![
                 gen_core::FamilyExtensionKind::H3Veda,
                 gen_core::FamilyExtensionKind::H3Reference,
+                gen_core::FamilyExtensionKind::H3RefMods,
             ],
             ..Default::default()
         },
@@ -769,6 +770,10 @@ pub struct MiniMaxH3 {
     veda_component: Option<PathBuf>,
     /// The components a resident request left on the device for the next one.
     warm: std::sync::Mutex<VideoWarm>,
+    /// Test-only provider-render fixture (`crate::render_fixture`): the conditioner, DiT source
+    /// and decoders are replaced; everything else runs.
+    #[cfg(test)]
+    fixture: bool,
 }
 
 #[cfg(feature = "cuda")]
@@ -986,6 +991,8 @@ impl MiniMaxH3 {
                 _ => None,
             },
             warm: Default::default(),
+            #[cfg(test)]
+            fixture: false,
         })
     }
 
@@ -1137,6 +1144,10 @@ impl MiniMaxH3 {
     /// The partition is mapped to its **resolved tier directory** through `Self::partition_dir`,
     /// so a staged tier's DiT is denoised from rather than the root's.
     pub fn load_task_dit(&self, partition: &str) -> Result<MiniMaxH3Dit> {
+        #[cfg(test)]
+        if self.fixture {
+            return crate::render_fixture::dit(&self.device);
+        }
         let policy = crate::block_stream::current();
         let load_device = if policy.is_some() {
             &Device::Cpu
@@ -1187,6 +1198,10 @@ impl MiniMaxH3 {
         keep: bool,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<candle_gen::candle_core::Tensor> {
+        #[cfg(test)]
+        if self.fixture {
+            return crate::render_fixture::context(&self.device);
+        }
         let phase = PhaseLog::start("text_encoder");
         let tok = MiniMaxH3Tokenizer::from_snapshot(&self.root)?;
         let (ids, mask) = tok.encode_prompt(prompt, &self.device)?;
@@ -1534,8 +1549,12 @@ impl MiniMaxH3 {
         // --- 1b. keyframe conditioning latents (fl2va) ----------------------------------------
         // The VAE encode, the second of the keyframe's two paths. Done before the DiT is mapped so
         // the ~10 GB VAE and the ~66 GB DiT are never both resident.
-        let condition_rows = if anchors.is_empty() {
-            None
+        // SW-6059: the RefMod denoising-step curve re-mixes every condition latent per step —
+        // fl2va keyframes included, as upstream's wrapper does — so their blurred rows are built
+        // alongside, from the same encoded latents, while the VAE is still held.
+        let step_curve = gen_core_h3::h3_refmod::request_step_curve(req);
+        let (condition_rows, blurred_rows) = if anchors.is_empty() {
+            (None, None)
         } else {
             let phase = PhaseLog::start("keyframe_vae_encode");
             let pixels = fitted
@@ -1546,13 +1565,14 @@ impl MiniMaxH3 {
                 Some(vae) => vae,
                 None => MiniMaxH3VideoVae::load(&self.root, &self.device, self.dtype)?,
             };
-            let rows = crate::conditioning::build_condition_rows(
+            let rows = crate::conditioning::build_condition_rows_with_blur(
                 &vae,
                 &pixels,
                 &anchors,
                 patch,
                 &crate::conditioning::KeyframeNoise::Seeded,
                 &self.device,
+                step_curve.is_some(),
             );
             if keep {
                 warm.video_vae = warm.hold(vae, |w| w.video_vae_decode);
@@ -1561,7 +1581,10 @@ impl MiniMaxH3 {
             }
             crate::dit::release_device_memory(&self.device)?;
             phase.done();
-            rows?
+            match rows? {
+                Some((r, b)) => (Some(r), b),
+                None => (None, None),
+            }
         };
         if req.cancel.is_cancelled() {
             return Err(CandleError::Canceled);
@@ -1634,8 +1657,17 @@ impl MiniMaxH3 {
             }
         };
         let phase = PhaseLog::start("denoise");
+        // The step curve wraps the DiT for this render only (nothing is held on the provider or
+        // its warm set).
+        let curved = match (step_curve, condition_rows, blurred_rows) {
+            (Some(curve), Some(pristine), Some(blurred)) => Some(
+                crate::step_curve::StepCurveRows::new(pristine, blurred, curve)?,
+            ),
+            _ => None,
+        };
+        let mut curved = crate::step_curve::StepCurveVelocity::new(&mut model, curved);
         let rendered = render_latents_with_observer(
-            &mut model,
+            &mut curved,
             &layout,
             &schedule,
             &video_rows,
@@ -1648,6 +1680,7 @@ impl MiniMaxH3 {
                 .then_some(&mut observe_step as &mut dyn FnMut(usize, std::time::Duration)),
         )?;
         phase.done();
+        drop(curved);
         if let Some(probe) = terminal_probe {
             self.veda_report.borrow_mut().terminal_telemetry =
                 Some(probe.finish(if self.device.is_cuda() {
@@ -1870,6 +1903,11 @@ impl MiniMaxH3 {
         let mut audio_rows_per_ref: Vec<candle_gen::candle_core::Tensor> = Vec::new();
         let mut geometries: Vec<ReferenceLatentGeometry> = Vec::new();
         let mut reference_audio_channels = Vec::new();
+        // SW-6059: with a denoising-step curve, every condition latent (native references and
+        // RefMods alike) also gets the rows of its blurred copy, built from the same latent and
+        // seeded noise, which the step curve mixes toward per evaluation.
+        let step_curve = gen_core_h3::h3_refmod::request_step_curve(req);
+        let mut blurred_rows: Vec<candle_gen::candle_core::Tensor> = Vec::new();
         // The VAEs are mapped only when a native reference needs encoding: RefMods are stored
         // latents and are never re-encoded from pixels.
         if !normalized.is_empty() {
@@ -1920,6 +1958,15 @@ impl MiniMaxH3 {
                             i,
                             &self.device,
                         )?);
+                        if step_curve.is_some() {
+                            blurred_rows.push(crate::step_curve::blurred_condition_rows(
+                                &c,
+                                patch,
+                                &KeyframeNoise::Seeded,
+                                i,
+                                &self.device,
+                            )?);
+                        }
                         (s[2], s[3], s[4])
                     }
                     Ref2VaReference::Video(v) => {
@@ -1963,6 +2010,15 @@ impl MiniMaxH3 {
                             i,
                             &self.device,
                         )?);
+                        if step_curve.is_some() {
+                            blurred_rows.push(crate::step_curve::blurred_condition_rows(
+                                &c,
+                                patch,
+                                &KeyframeNoise::Seeded,
+                                i,
+                                &self.device,
+                            )?);
+                        }
                         (s[2], s[3], s[4])
                     }
                 };
@@ -1988,17 +2044,20 @@ impl MiniMaxH3 {
         //         augmentation and patchify an encoded reference takes, packed after every native
         //         reference (seeded noise indices continue the native count).
         {
-            let (refmod_rows, refmod_geometries) = crate::conditioning::refmod_condition_rows(
-                references.refmods(),
-                patch,
-                self.dtype,
-                &KeyframeNoise::Seeded,
-                normalized.len(),
-                &self.device,
-            )?;
+            let (refmod_rows, refmod_blurred, refmod_geometries) =
+                crate::conditioning::refmod_condition_rows_with_blur(
+                    references.refmods(),
+                    patch,
+                    self.dtype,
+                    &KeyframeNoise::Seeded,
+                    normalized.len(),
+                    &self.device,
+                    step_curve.is_some(),
+                )?;
             reference_audio_channels.extend(std::iter::repeat_n(0, refmod_geometries.len()));
             geometries.extend(refmod_geometries);
             condition_rows.extend(refmod_rows);
+            blurred_rows.extend(refmod_blurred.unwrap_or_default());
         }
         if req.cancel.is_cancelled() {
             return Err(CandleError::Canceled);
@@ -2083,8 +2142,20 @@ impl MiniMaxH3 {
             }
         };
         let phase = PhaseLog::start("denoise");
+        // The step curve wraps the DiT for this render only (nothing is held on the provider or
+        // its warm set).
+        let curved = match (step_curve, condition_video.clone()) {
+            (Some(curve), Some(pristine)) => Some(crate::step_curve::StepCurveRows::new(
+                pristine,
+                candle_gen::candle_core::Tensor::cat(&blurred_rows, 1)?.contiguous()?,
+                curve,
+            )?),
+            _ => None,
+        };
+        drop(blurred_rows);
+        let mut curved = crate::step_curve::StepCurveVelocity::new(&mut model, curved);
         let rendered = render_latents_with_observer(
-            &mut model,
+            &mut curved,
             &layout,
             schedule,
             &video_rows,
@@ -2097,6 +2168,7 @@ impl MiniMaxH3 {
                 .then_some(&mut observe_step as &mut dyn FnMut(usize, std::time::Duration)),
         )?;
         phase.done();
+        drop(curved);
         if let Some(probe) = terminal_probe {
             self.veda_report.borrow_mut().terminal_telemetry =
                 Some(probe.finish(if self.device.is_cuda() {
@@ -2121,6 +2193,21 @@ impl MiniMaxH3 {
         on_progress(Progress::Decoding);
         if req.cancel.is_cancelled() {
             return Err(CandleError::Canceled);
+        }
+        #[cfg(test)]
+        if self.fixture {
+            let frames = geometry.joint.num_frames;
+            return Ok(GenerationOutput::Video {
+                frames: crate::render_fixture::decode_video(frames, &rendered.video)?,
+                fps: MINIMAX_H3_FPS as u32,
+                audio: Some(finish_audio(
+                    crate::render_fixture::decode_audio(
+                        &rendered.audio,
+                        frames * AUDIO_SAMPLE_RATE as usize / MINIMAX_H3_FPS as usize,
+                    )?,
+                    geometry,
+                )?),
+            });
         }
         let phase = PhaseLog::start("video_vae_decode");
         let frames = {
@@ -2530,7 +2617,10 @@ pub(crate) fn request_references(req: &GenerationRequest) -> Result<Option<Ref2V
     }
     // SW-6056: the request's effective RefMods (zero strength dropped, keyframes refused), packed
     // after every native reference. A RefMod-only request is still `ref2va`.
-    let refmods = gen_core_h3::h3_refmod::request_refmods(&req.conditioning)?;
+    let refmods = gen_core_h3::h3_refmod::request_refmods(
+        &req.conditioning,
+        gen_core_h3::h3_refmod::request_composition(req),
+    )?;
     if refs.is_empty() && refmods.is_empty() {
         return Ok(None);
     }
@@ -2999,7 +3089,34 @@ mod tests {
             compact.matches("keyframe_condition_rows(&c,patch,").count(),
             2
         );
-        assert!(compact.contains("build_condition_rows(&vae,&pixels,&anchors,patch,"));
+        // SW-6059: the fl2va keyframes and the ref2va references and RefMods build blurred rows
+        // exactly when the request carries a step curve, and both renders wrap the DiT in it.
+        assert!(compact.contains("build_condition_rows_with_blur(&vae,&pixels,&anchors,patch,&crate::conditioning::KeyframeNoise::Seeded,&self.device,step_curve.is_some(),)"));
+        assert_eq!(
+            compact
+                .matches("letstep_curve=gen_core_h3::h3_refmod::request_step_curve(req);")
+                .count(),
+            2
+        );
+        assert_eq!(
+            compact
+                .matches("ifstep_curve.is_some(){blurred_rows.push(crate::step_curve::blurred_condition_rows(&c,patch,&KeyframeNoise::Seeded,i,&self.device,)?);}")
+                .count(),
+            2
+        );
+        assert!(compact.contains("refmod_condition_rows_with_blur(references.refmods(),patch,self.dtype,&KeyframeNoise::Seeded,normalized.len(),&self.device,step_curve.is_some(),)"));
+        assert_eq!(
+            compact
+                .matches("crate::step_curve::StepCurveVelocity::new(&mutmodel,curved);")
+                .count(),
+            2
+        );
+        assert_eq!(
+            compact
+                .matches("render_latents_with_observer(&mutcurved,")
+                .count(),
+            2
+        );
         assert!(compact.contains("reference_audio_channels.push(t.dims()[0]);"));
         assert!(compact.contains("ref2va_layout_with_audio_channels(geometry,&text_tags,&geometries,&reference_audio_channels,patch"));
     }
@@ -3388,6 +3505,103 @@ mod tests {
         // The tempdir may drop here: for the `t2va` requests this drives, `validate` touches no
         // filesystem — `task_component_dirs(T2va)` is empty — which is the point.
         model
+    }
+
+    /// SW-6059: RefMod composition through the **real provider render** — `Generator::generate`,
+    /// request resolution, the warm decision, `generate_ref2va`, the step-curve wrapper, the
+    /// prepared packed DiT and the scheduler — on one provider instance, with the committed tiny
+    /// DiT and the fixture conditioner and decoders (`crate::render_fixture`). Sequential requests
+    /// reproduce exactly regardless of what ran between them, and each composition control (step
+    /// curve, retention) changes the render.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn refmod_composition_renders_through_the_provider_and_inherits_no_prior_state() {
+        use candle_gen::gen_core::refmod::{
+            RefModComposition, RefModCurveDirection, RefModCurveEnvelope, RefModCurveShape,
+            RefModEntryOptions, RefModLatentTensor, RefModSourceDtype,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = staged_root_with_reference(&tmp);
+        crate::render_fixture::write_partition_configs(&root);
+        let mut generator = MiniMaxH3::load(&LoadSpec::new(WeightsSource::Dir(root))).unwrap();
+        generator.fixture = true;
+        generator.device = Device::Cpu;
+        generator.dtype = DType::F32;
+        let latent = |frames: usize, seed: f32| {
+            RefModLatentTensor::new(
+                [24, frames, 4, 4],
+                (0..24 * frames * 16)
+                    .map(|i| ((i as f32) * 0.041 + seed).sin() * 1.3)
+                    .collect(),
+                RefModSourceDtype::F16,
+            )
+            .unwrap()
+        };
+        let request = |seed: f32, composition: Option<RefModComposition>| {
+            let mut r = GenerationRequest {
+                prompt: "a portrait".into(),
+                width: 256,
+                height: 256,
+                frames: Some(124),
+                seed: Some(6059),
+                steps: Some(3),
+                conditioning: vec![
+                    candle_gen::gen_core::Conditioning::RefModLatent {
+                        latent: latent(2, seed),
+                        strength: 0.8,
+                        options: RefModEntryOptions {
+                            copies: 2,
+                            ..Default::default()
+                        },
+                    },
+                    candle_gen::gen_core::Conditioning::RefModLatent {
+                        latent: latent(1, seed + 0.5),
+                        strength: 1.0,
+                        options: Default::default(),
+                    },
+                ],
+                ..Default::default()
+            };
+            r.extensions.h3_mut().refmods = composition;
+            r
+        };
+        let render = |r: &GenerationRequest| -> Vec<u8> {
+            let Ok(GenerationOutput::Video { frames, .. }) = generator.generate(r, &mut |_| {})
+            else {
+                panic!("a video render")
+            };
+            assert_eq!(frames.len(), 124);
+            frames[0].pixels.clone()
+        };
+        let curved = RefModComposition {
+            retention: 0.7,
+            step_curve: Some(RefModCurveEnvelope {
+                direction: RefModCurveDirection::Constant,
+                shape: RefModCurveShape::Linear,
+                value: 0.25,
+            }),
+            ..Default::default()
+        };
+        let a = request(0.0, Some(curved.clone()));
+        let first = render(&a);
+        // Other compositions in between: no curve, other RefMods, other retention.
+        let plain = render(&request(0.0, None));
+        let other = render(&request(2.0, Some(curved.clone())));
+        let retained = render(&request(
+            0.0,
+            Some(RefModComposition {
+                retention: 0.2,
+                ..curved.clone()
+            }),
+        ));
+        let again = render(&a);
+        assert_eq!(first, again, "a warm provider carries no composition state");
+        assert_ne!(first, plain, "the step curve changes the render");
+        assert_ne!(first, other, "the RefMods change the render");
+        assert_ne!(first, retained, "retention changes the render");
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::refmod_composition_renders_through_the_provider_and_inherits_no_prior_state");
     }
 
     fn request(width: u32, height: u32) -> GenerationRequest {
@@ -4585,6 +4799,7 @@ mod tests {
             )
             .unwrap(),
             strength,
+            options: Default::default(),
         };
         let with = |conditioning: Vec<Conditioning>| GenerationRequest {
             prompt: "p".into(),

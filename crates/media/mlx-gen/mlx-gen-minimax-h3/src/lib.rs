@@ -210,6 +210,7 @@ pub mod reference;
 pub mod refmod;
 pub mod rope;
 pub mod spatial_tiling;
+pub mod step_curve;
 pub mod tensor;
 pub mod text_encoder;
 pub mod training;

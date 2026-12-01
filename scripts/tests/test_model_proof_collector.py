@@ -787,6 +787,36 @@ class Collector(unittest.TestCase):
             self.assertEqual(result['supervision_failure']['watchdog_device_memory'], error.watchdog_device_memory)
             self.assertEqual(receipt['cases'][0]['supervision_failure'], result['supervision_failure'])
 
+    def test_unaccepted_case_error_is_annotated_and_tabulated(self):
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stderr(stderr):
+            status, receipt, _, _, output = self._mock_run(Path(temporary).resolve(), fail=True)
+            summary = (output / 'summary.md').read_text(encoding="utf-8")
+        self.assertEqual(status, 1)
+        case = receipt['cases'][0]
+        self.assertFalse(case['accepted'])
+        self.assertTrue(case['error'])
+        annotations = [line for line in stderr.getvalue().splitlines() if line.startswith('::error ')]
+        self.assertEqual(len(annotations), 1, stderr.getvalue())
+        self.assertIn(proof.annotation_escape(case['error']), annotations[0])
+        self.assertIn('| Binding | Actual devices | Accepted | Seconds | Error |', summary)
+        self.assertIn(proof.summary_error_cell(case), summary)
+
+    def test_error_reporting_helpers_escape_and_bound_their_text(self):
+        stream = io.StringIO()
+        cases = [{'binding': 'pkg:bin:a::b', 'accepted': False, 'error': '50% done\nthen | failed'},
+                 {'binding': 'ok', 'accepted': True, 'error': 'ignored'},
+                 {'binding': 'silent', 'accepted': False}]
+        proof.report_unaccepted_cases(cases, stream)
+        lines = stream.getvalue().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0], '::error title=model proof pkg%3Abin%3Aa%3A%3Ab::50%25 done%0Athen | failed')
+        self.assertTrue(lines[1].endswith('::' + proof.UNACCEPTED_WITHOUT_ERROR))
+        self.assertEqual(proof.summary_error_cell(cases[0]), '50% done then \\| failed')
+        self.assertEqual(proof.summary_error_cell(cases[1]), '')
+        long = proof.summary_error_cell({'accepted': False, 'error': 'x' * 1000})
+        self.assertEqual(len(long), proof.SUMMARY_ERROR_CHARS)
+
     def test_failed_child_keeps_failure_receipt_and_known_logs_not_acceptance(self):
         with tempfile.TemporaryDirectory() as temporary:
             status, receipt, verified, calls, output = self._mock_run(Path(temporary).resolve(), fail=True)

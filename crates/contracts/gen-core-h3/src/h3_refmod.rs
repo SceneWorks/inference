@@ -5,8 +5,11 @@
 //! (re-exported as [`crate::refmod`]). This module owns the two H3-specific halves:
 //!
 //! * **request resolution** — [`request_refmods`] turns a request's
-//!   [`Conditioning::RefModLatent`] entries into validated [`RefModReference`] blocks, dropping a
-//!   zero-strength block and refusing a combination this engine does not implement;
+//!   [`Conditioning::RefModLatent`] stack plus its request-level
+//!   [`RefModComposition`] (SW-6059: copies, signed axes, retention, scramble, frame curves) into the
+//!   validated [`RefModReference`] blocks the engines pack and the pricers count, dropping zero
+//!   contribution and refusing a combination this engine does not implement; [`request_step_curve`]
+//!   is the denoising-step curve both engines re-mix condition rows by;
 //! * **extraction source preparation** — [`prepare_planned_frames`] executes the pixel half of an
 //!   extraction plan (frame selection, centre crop, resize, minimum size) for one source before the
 //!   VAE sees it (it needs the `image` crate, which gen-core deliberately does not depend on); every
@@ -24,19 +27,24 @@
 //! reference rows on `transformer/`) is not implemented by this engine.
 
 use gen_core::refmod::{
-    validate_strength, RefModCropBox, RefModLatentTensor, RefModPlannedSource, RefModSource,
-    REFMOD_LATENT_CHANNELS,
+    resolve_composition, RefModComposition, RefModCropBox, RefModEntryOptions, RefModLatentTensor,
+    RefModPlannedSource, RefModResolution, RefModSource, RefModStackEntry, REFMOD_LATENT_CHANNELS,
 };
-use gen_core::{Conditioning, Error, Image, Result};
+use gen_core::{Conditioning, Error, GenerationRequest, Image, Result};
 
 pub use crate::h3_reference::RefModReference;
 
-/// Every `(latent, strength)` the request carries, in request order, regardless of strength.
+/// Every `(latent, strength, options)` stack row the request carries, in request order,
+/// regardless of strength.
 pub fn request_refmod_entries(
     conditioning: &[Conditioning],
-) -> impl Iterator<Item = (&RefModLatentTensor, f32)> {
+) -> impl Iterator<Item = (&RefModLatentTensor, f32, &RefModEntryOptions)> {
     conditioning.iter().filter_map(|c| match c {
-        Conditioning::RefModLatent { latent, strength } => Some((latent, *strength)),
+        Conditioning::RefModLatent {
+            latent,
+            strength,
+            options,
+        } => Some((latent, *strength, options)),
         _ => None,
     })
 }
@@ -46,15 +54,29 @@ pub fn has_refmods(conditioning: &[Conditioning]) -> bool {
     request_refmod_entries(conditioning).next().is_some()
 }
 
-/// The request's effective RefMod blocks, in request order: each strength validated (`0..=1`),
-/// each latent checked against the H3 geometry, zero-strength blocks dropped, and the keyframe
-/// combination refused with an actionable error.
-pub fn request_refmods(conditioning: &[Conditioning]) -> Result<Vec<RefModReference>> {
+/// The request-level RefMod composition a [`GenerationRequest`] carries
+/// (`extensions.h3.refmods`), if any.
+pub fn request_composition(req: &GenerationRequest) -> Option<&RefModComposition> {
+    req.extensions
+        .h3
+        .as_ref()
+        .and_then(|h3| h3.refmods.as_ref())
+}
+
+/// The request's resolved composition ([`gen_core::refmod::resolve_composition`]): the effective
+/// blocks in packed order (copies expanded, axis sides selected, scramble applied, retention and
+/// strength combined, zero contribution removed) and their expanded token total. Every latent is
+/// checked against the H3 geometry and RefMods beside keyframes are refused with an actionable
+/// error. `composition` is the request-level half (`None` = identity).
+pub fn request_refmod_resolution(
+    conditioning: &[Conditioning],
+    composition: Option<&RefModComposition>,
+) -> Result<RefModResolution> {
     let has_keyframes = conditioning
         .iter()
         .any(|c| matches!(c, Conditioning::Keyframe { .. }));
-    let mut blocks = Vec::new();
-    for (i, (latent, strength)) in request_refmod_entries(conditioning).enumerate() {
+    let mut entries = Vec::new();
+    for (i, (latent, strength, options)) in request_refmod_entries(conditioning).enumerate() {
         if has_keyframes {
             return Err(Error::Unsupported(
                 "minimax-h3: RefMods cannot be combined with first/last-frame keyframes yet — \
@@ -63,7 +85,6 @@ pub fn request_refmods(conditioning: &[Conditioning]) -> Result<Vec<RefModRefere
                     .into(),
             ));
         }
-        validate_strength(strength).map_err(|e| Error::Msg(format!("RefMod {i}: {e}")))?;
         if latent.channels() != REFMOD_LATENT_CHANNELS {
             return Err(Error::Msg(format!(
                 "minimax-h3: RefMod {i} has {} latent channels; the H3 video VAE has {}",
@@ -71,17 +92,57 @@ pub fn request_refmods(conditioning: &[Conditioning]) -> Result<Vec<RefModRefere
                 REFMOD_LATENT_CHANNELS
             )));
         }
-        if strength > 0.0 {
-            blocks.push(RefModReference {
-                latent: latent.clone(),
-                strength,
-            });
-        }
+        entries.push(RefModStackEntry::for_latent(latent, strength, options));
     }
-    crate::h3_reference::Ref2VaReferences::validate_refmods(
-        &blocks.iter().map(|b| b.strength).collect::<Vec<_>>(),
-    )?;
-    Ok(blocks)
+    let identity = RefModComposition::default();
+    // The resolver enforces the row, copy and strength limits, so its blocks always satisfy
+    // `Ref2VaReferences::validate_refmods` (at most 16 rows x 10 copies, strengths in (0, 1]).
+    Ok(resolve_composition(
+        &entries,
+        composition.unwrap_or(&identity),
+    )?)
+}
+
+/// The request's effective RefMod blocks, in packed order — one [`RefModReference`] per resolved
+/// block (see [`request_refmod_resolution`]). This is what both engines pack and every pricer
+/// counts, so admission charges exactly the expanded tokens a render injects.
+pub fn request_refmods(
+    conditioning: &[Conditioning],
+    composition: Option<&RefModComposition>,
+) -> Result<Vec<RefModReference>> {
+    let resolution = request_refmod_resolution(conditioning, composition)?;
+    let latents: Vec<&RefModLatentTensor> = request_refmod_entries(conditioning)
+        .map(|(latent, _, _)| latent)
+        .collect();
+    Ok(resolution
+        .blocks
+        .into_iter()
+        .map(|b| RefModReference {
+            latent: latents[b.entry].clone(),
+            strength: b.strength,
+            mix: b.mix,
+        })
+        .collect())
+}
+
+/// The request's denoising-step curve (SW-6059), when one is set: every condition latent of the
+/// render — native references, RefMods and fl2va keyframes alike, as upstream's step-curve wrapper
+/// re-mixes all of `cond_video_latents` — is mixed toward its blur per denoising evaluation by
+/// [`gen_core::refmod::step_curve_mix`]. A flat curve (`constant + linear + 1.0`) is the same as
+/// none and returns `None`.
+pub fn request_step_curve(
+    req: &GenerationRequest,
+) -> Option<gen_core::refmod::RefModCurveEnvelope> {
+    composition_step_curve(request_composition(req))
+}
+
+/// [`request_step_curve`] for a request-level composition alone (the pricers' borrowed view).
+pub fn composition_step_curve(
+    composition: Option<&RefModComposition>,
+) -> Option<gen_core::refmod::RefModCurveEnvelope> {
+    composition
+        .and_then(|c| c.step_curve)
+        .filter(|c| *c != gen_core::refmod::RefModCurveEnvelope::FLAT)
 }
 
 /// Whether the request carries conditioning that is **encoded from media** (keyframes or native
@@ -258,17 +319,20 @@ mod tests {
             Conditioning::RefModLatent {
                 latent: latent(1, 4, 4),
                 strength: 1.0,
+                options: Default::default(),
             },
             Conditioning::RefModLatent {
                 latent: latent(2, 4, 4),
                 strength: 0.0,
+                options: Default::default(),
             },
             Conditioning::RefModLatent {
                 latent: latent(3, 2, 2),
                 strength: 0.5,
+                options: Default::default(),
             },
         ];
-        let blocks = request_refmods(&c).unwrap();
+        let blocks = request_refmods(&c, None).unwrap();
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0].latent.frames(), 1);
         assert_eq!(blocks[1].latent.frames(), 3);
@@ -282,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn keyframes_plus_refmods_and_bad_strengths_are_refused() {
+    fn keyframes_bad_strengths_and_more_than_sixteen_rows_are_refused() {
         let kf = Conditioning::Keyframe {
             image: image(32, 32),
             frame_idx: 0,
@@ -291,32 +355,144 @@ mod tests {
         let rm = |s| Conditioning::RefModLatent {
             latent: latent(1, 2, 2),
             strength: s,
+            options: Default::default(),
         };
-        let e = request_refmods(&[kf, rm(1.0)]).unwrap_err();
+        let e = request_refmods(&[kf, rm(1.0)], None).unwrap_err();
         assert!(matches!(e, Error::Unsupported(_)), "{e}");
         assert!(e
             .to_string()
             .contains("remove the keyframes or the RefMods"));
         for bad in [1.5, -0.5, f32::NAN] {
-            let e = request_refmods(&[rm(bad)]).unwrap_err().to_string();
+            let e = request_refmods(&[rm(bad)], None).unwrap_err().to_string();
             assert!(e.contains("outside 0..=1"), "{e}");
         }
-        let too_many: Vec<_> = (0..=gen_core::refmod::REFMOD_MAX_BLOCKS_PER_REQUEST)
-            .map(|_| rm(1.0))
-            .collect();
-        assert!(request_refmods(&too_many)
+        // The real request limit is 16 stacked rows (each up to 10 copies).
+        let rows = gen_core::refmod::REFMOD_MAX_ENTRIES_PER_REQUEST;
+        assert_eq!(
+            request_refmods(&vec![rm(1.0); rows], None).unwrap().len(),
+            rows
+        );
+        let e = request_refmods(&vec![rm(1.0); rows + 1], None)
             .unwrap_err()
-            .to_string()
-            .contains("at most"));
-        assert!(request_refmods(&[]).unwrap().is_empty());
+            .to_string();
+        assert!(e.contains("17 RefMods stacked; at most 16"), "{e}");
+        assert!(request_refmods(&[], None).unwrap().is_empty());
+    }
+
+    /// SW-6059: 16 rows x 10 copies (160 blocks) is the largest request the resolver produces;
+    /// a block list built directly is bounded at the same 160.
+    #[test]
+    fn sixteen_rows_of_ten_copies_is_the_block_ceiling() {
+        use gen_core::refmod::{RefModEntryOptions, REFMOD_MAX_BLOCKS_PER_REQUEST};
+        let full = Conditioning::RefModLatent {
+            latent: latent(1, 2, 2),
+            strength: 1.0,
+            options: RefModEntryOptions {
+                copies: 10,
+                ..Default::default()
+            },
+        };
+        let blocks = request_refmods(&vec![full; 16], None).unwrap();
+        assert_eq!(blocks.len(), REFMOD_MAX_BLOCKS_PER_REQUEST);
+        assert!(
+            crate::h3_reference::Ref2VaReferences::with_refmods(Vec::new(), blocks.clone()).is_ok()
+        );
+        let mut over = blocks;
+        over.push(over[0].clone());
+        let e = crate::h3_reference::Ref2VaReferences::with_refmods(Vec::new(), over)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("at most 160 RefMod blocks"), "{e}");
+    }
+
+    /// SW-6059: the shared resolver expands copies, applies retention and per-frame curves, and the
+    /// step curve is read from the request (a flat one is none).
+    #[test]
+    fn composition_resolves_copies_retention_and_curves() {
+        use gen_core::refmod::{
+            RefModBlockMix, RefModComposition, RefModCurveEnvelope, RefModEntryOptions,
+        };
+        let c = vec![
+            Conditioning::RefModLatent {
+                latent: latent(3, 4, 4),
+                strength: 0.8,
+                options: RefModEntryOptions {
+                    copies: 2,
+                    frame_curve: Some(RefModCurveEnvelope::UPSTREAM_NODE_DEFAULT.into()),
+                    ..Default::default()
+                },
+            },
+            Conditioning::RefModLatent {
+                latent: latent(1, 2, 2),
+                strength: 1.0,
+                options: Default::default(),
+            },
+        ];
+        let comp = RefModComposition {
+            retention: 0.5,
+            step_curve: Some(RefModCurveEnvelope::UPSTREAM_NODE_DEFAULT),
+            ..Default::default()
+        };
+        let r = request_refmod_resolution(&c, Some(&comp)).unwrap();
+        assert_eq!(r.total_tokens, 3 * 4 * 2 + 1);
+        let blocks = request_refmods(&c, Some(&comp)).unwrap();
+        assert_eq!(blocks.len(), 3);
+        assert!((blocks[0].strength - 0.4).abs() < 1e-7);
+        match &blocks[0].mix {
+            RefModBlockMix::PerFrame(st) => {
+                assert_eq!(st.len(), 3);
+                assert!((st[0] - 0.4).abs() < 1e-7 && st[2] == 0.0, "{st:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(blocks[2].mix, RefModBlockMix::Uniform(0.5));
+        assert_eq!(
+            blocks[0].latent, blocks[1].latent,
+            "copies share the stored latent"
+        );
+        // Host work runs once per distinct (stored latent, mix): copies share the blend and blur.
+        let host = RefModReference::host_latents(&blocks, true).unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            &host[0].effective,
+            &host[1].effective
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            host[0].blurred.as_ref().unwrap(),
+            host[1].blurred.as_ref().unwrap()
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &host[0].effective,
+            &host[2].effective
+        ));
+        assert_eq!(*host[0].effective, blocks[0].effective_latent().unwrap());
+        assert!(RefModReference::host_latents(&blocks, false).unwrap()[0]
+            .blurred
+            .is_none());
+        let mut req = GenerationRequest {
+            conditioning: c,
+            ..Default::default()
+        };
+        assert_eq!(request_step_curve(&req), None);
+        req.extensions.h3_mut().refmods = Some(comp);
+        assert_eq!(
+            request_step_curve(&req),
+            Some(RefModCurveEnvelope::UPSTREAM_NODE_DEFAULT)
+        );
+        req.extensions.h3_mut().refmods.as_mut().unwrap().step_curve =
+            Some(RefModCurveEnvelope::FLAT);
+        assert_eq!(request_step_curve(&req), None, "flat == no step curve");
     }
 
     #[test]
     fn patch_divisibility_is_checked() {
-        let blocks = request_refmods(&[Conditioning::RefModLatent {
-            latent: latent(1, 6, 4),
-            strength: 1.0,
-        }])
+        let blocks = request_refmods(
+            &[Conditioning::RefModLatent {
+                latent: latent(1, 6, 4),
+                strength: 1.0,
+                options: Default::default(),
+            }],
+            None,
+        )
         .unwrap();
         check_refmod_patch(&blocks, 2, 2).unwrap();
         assert!(check_refmod_patch(&blocks, 4, 4)

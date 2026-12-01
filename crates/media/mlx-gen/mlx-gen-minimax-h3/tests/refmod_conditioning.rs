@@ -10,6 +10,8 @@
 //! | extraction stores the VAE posterior **mean**, normalized, matching the reference encode | `refmod_extraction_encodes_the_reference_posterior_mean` |
 //! | extraction runs end to end with progress and stops on cancellation | `refmod_extraction_reports_progress_and_honors_cancellation` |
 //! | SW-6057: ordered stills, videos, GIFs and one-frame videos extract in encode, pooled, refined and masked modes exactly as planned; refinement lowers the reconstruction error against the real encode; clip-by-clip encoding equals one whole-clip encode bit for bit | `refmod_extraction_runs_every_mode_over_mixed_media_exactly_as_planned` |
+//! | SW-6059: the step curve re-mixes every condition row (native + RefMod) per evaluation at `1 − σ`, matching upstream's latent mix | `step_curve_remixes_every_condition_row_per_denoise_step` |
+//! | SW-6059: the fl2va keyframe rows are built blurred and re-mixed per step through the render wiring | `step_curve_remixes_fl2va_keyframe_rows_through_the_render_wiring` |
 //!
 //! The first three drive only raw noise/patchify/layout operations. The rest execute the committed
 //! tiny VAE encoder, the refinement optimiser or the denoise loop, so they are model-proof cases.
@@ -67,10 +69,7 @@ fn stored(frames: usize, seed: u32) -> RefModLatentTensor {
 }
 
 fn block(frames: usize, seed: u32, strength: f32) -> RefModReference {
-    RefModReference {
-        latent: stored(frames, seed),
-        strength,
-    }
+    RefModReference::uniform(stored(frames, seed), strength)
 }
 
 fn as_array(l: &RefModLatentTensor) -> Array {
@@ -622,4 +621,292 @@ fn refmod_extraction_runs_every_mode_over_mixed_media_exactly_as_planned() {
 
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED refmod_conditioning::refmod_extraction_runs_every_mode_over_mixed_media_exactly_as_planned");
+}
+
+/// SW-6059: one native reference (real VAE encode) and two RefMods, as pristine and blurred
+/// condition rows plus their layout, the two generated blocks, and the pristine native condition
+/// latent (for the linearity check).
+struct StepCurveFixture {
+    layout: PackedLayout,
+    pristine: Array,
+    blurred: Array,
+    video: Array,
+    audio: Array,
+    native_condition: Array,
+}
+
+fn step_curve_fixture(seed: u32, refmod_strength: f32) -> StepCurveFixture {
+    use mlx_gen_minimax_h3::step_curve::{blurred_condition_rows, refmod_blurred_condition_rows};
+    let v = vae();
+    let pixels = reference_clip_to_vae_pixels(&[probe_image(24, seed)]).unwrap();
+    let condition = encode_reference_condition(&v, &pixels, &KeyframeNoise::Seeded, 0).unwrap();
+    let native = keyframe_condition_rows(&condition, PATCH, &KeyframeNoise::Seeded, 0).unwrap();
+    let native_blur = blurred_condition_rows(&condition, PATCH, &KeyframeNoise::Seeded, 0).unwrap();
+    let blocks = [block(1, seed + 1, 1.0), block(2, seed + 2, refmod_strength)];
+    let (refmod_rows, geometries) =
+        refmod_condition_rows(&blocks, PATCH, Dtype::Float32, &KeyframeNoise::Seeded, 1).unwrap();
+    let refmod_blur =
+        refmod_blurred_condition_rows(&blocks, PATCH, Dtype::Float32, &KeyframeNoise::Seeded, 1)
+            .unwrap();
+    let mut refs = vec![image_geometry()];
+    refs.extend(geometries);
+    let l = layout(&refs);
+    let mut all = vec![native];
+    all.extend(refmod_rows);
+    let mut all_blur = vec![native_blur];
+    all_blur.extend(refmod_blur);
+    let pristine = cat(&all);
+    let blurred = cat(&all_blur);
+    let g = l.geometry();
+    let video = prepend_condition_rows(
+        &l,
+        Some(&pristine),
+        &generated(g.num_latent_frames * l.rows_per_frame(), 96, 0.011),
+    )
+    .unwrap();
+    let audio = prepend_condition_audio_rows(
+        &l,
+        None,
+        &generated(g.num_audio_latents * AUDIO_CHANNELS, 32, 0.013),
+    )
+    .unwrap();
+    StepCurveFixture {
+        layout: l,
+        pristine,
+        blurred,
+        video,
+        audio,
+        native_condition: condition,
+    }
+}
+
+/// Denoise `f` through a fresh step-curve wrapper around `rec` (the warm DiT stand-in).
+fn denoise_with_curve(
+    rec: &mut Recorder,
+    f: &StepCurveFixture,
+    curve: Option<mlx_gen::gen_core::refmod::RefModCurveEnvelope>,
+    schedule: &JointSchedule,
+) -> Array {
+    use mlx_gen_minimax_h3::step_curve::{StepCurveRows, StepCurveVelocity};
+    let rows = curve.map(|c| StepCurveRows::new(f.pristine.clone(), f.blurred.clone(), c).unwrap());
+    let mut curved = StepCurveVelocity::new(rec, rows);
+    let adaln = mlx_gen_minimax_h3::adaln_schedule(schedule).unwrap();
+    denoise_av(
+        &mut curved,
+        &f.layout,
+        schedule,
+        &adaln,
+        &f.video,
+        &f.audio,
+        &CancelFlag::default(),
+        &mut |_| {},
+    )
+    .unwrap()
+    .0
+}
+
+/// The condition prefix each evaluation should see under `curve`.
+fn expected_prefix(
+    f: &StepCurveFixture,
+    curve: Option<mlx_gen::gen_core::refmod::RefModCurveEnvelope>,
+    t: f32,
+) -> Array {
+    match curve.and_then(|c| mlx_gen::gen_core::refmod::step_curve_mix(&c, t)) {
+        None => f.pristine.clone(),
+        Some(s) => f
+            .pristine
+            .multiply(Array::from_f32(s))
+            .unwrap()
+            .add(f.blurred.multiply(Array::from_f32(1.0 - s)).unwrap())
+            .unwrap(),
+    }
+}
+
+#[ignore = "model inference; explicit model-proof workflow"]
+#[test]
+fn step_curve_remixes_every_condition_row_per_denoise_step() {
+    use mlx_gen::gen_core::refmod::{blur_latent, step_curve_mix, RefModCurveEnvelope};
+    let f = step_curve_fixture(0, 0.75);
+    let curve = RefModCurveEnvelope::UPSTREAM_NODE_DEFAULT;
+    let schedule = JointSchedule::new(6).unwrap();
+    let mut rec = Recorder {
+        seen_video: Vec::new(),
+    };
+    let final_v = denoise_with_curve(&mut rec, &f, Some(curve), &schedule);
+    let n = f.layout.num_condition_video_rows();
+    assert_eq!(
+        n,
+        9 + 9 + 18,
+        "native reference and both RefMods are re-mixed"
+    );
+    let timesteps = schedule.video().timesteps();
+    assert_eq!(rec.seen_video.len(), timesteps.len());
+    let mut mixes = Vec::new();
+    for (i, seen) in rec.seen_video.iter().enumerate() {
+        let want = expected_prefix(&f, Some(curve), timesteps[i]);
+        let (peak, _) = rel(&slice(seen, 0, n), &want);
+        assert!(peak < DETERMINISM_CEILING, "step {i}: {peak:e}");
+        mixes.push(step_curve_mix(&curve, timesteps[i]));
+    }
+    assert_eq!(mixes[0], None, "the first step (sigma 1) is pristine");
+    let later: Vec<f32> = mixes.iter().flatten().copied().collect();
+    assert_eq!(
+        later.len(),
+        mixes.len() - 1,
+        "every later step re-mixes: {mixes:?}"
+    );
+    assert!(
+        later.windows(2).all(|w| w[1] < w[0]) && later[0] < 1.0,
+        "concept_at_end releases the references as sigma falls: {mixes:?}"
+    );
+    // The scheduler state keeps the pristine rows; only the model input is re-mixed.
+    let (peak, _) = rel(&slice(&final_v, 0, n), &f.pristine);
+    assert!(peak < DETERMINISM_CEILING, "{peak:e}");
+    let tail = f.video.shape()[1];
+    let (peak, _) = rel(&slice(&final_v, n, tail), &slice(&f.video, n, tail));
+    assert!(
+        peak > MUTATION_FLOOR,
+        "the generated tail must move: {peak:e}"
+    );
+    // Upstream mixes the LATENT, the engine mixes ROWS: they agree because augmentation and
+    // patchify are linear with the augmentation noise fixed per condition index.
+    let s = 0.3f32;
+    let c = f.native_condition.as_dtype(Dtype::Float32).unwrap();
+    c.eval().unwrap();
+    let dims: Vec<usize> = c.shape().iter().map(|&d| d as usize).collect();
+    let host = c.as_slice::<f32>().to_vec();
+    let blurred = blur_latent(&host, [dims[1], dims[2], dims[3], dims[4]]);
+    let mixed: Vec<f32> = host
+        .iter()
+        .zip(&blurred)
+        .map(|(p, b)| s * p + (1.0 - s) * b)
+        .collect();
+    let mixed = Array::from_slice(&mixed, c.shape());
+    let latent_mix = keyframe_condition_rows(&mixed, PATCH, &KeyframeNoise::Seeded, 0).unwrap();
+    let rows_mix = slice(&f.pristine, 0, 9)
+        .multiply(Array::from_f32(s))
+        .unwrap()
+        .add(
+            slice(&f.blurred, 0, 9)
+                .multiply(Array::from_f32(1.0 - s))
+                .unwrap(),
+        )
+        .unwrap();
+    let (peak, _) = rel(&rows_mix, &latent_mix);
+    assert!(peak < 1e-5, "row mix == latent mix: {peak:e}");
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED refmod_conditioning::step_curve_remixes_every_condition_row_per_denoise_step");
+}
+
+/// SW-6059: the fl2va wiring — `build_condition_rows_with_blur` (the function the fl2va render
+/// calls with `step_curve.is_some()`) encodes the keyframe once through the real VAE and returns
+/// pristine and blurred anchor rows; the step-curve wrapper then re-mixes the anchor prefix of
+/// every evaluation of the fl2va layout, as upstream re-mixes keyframe latents with every other
+/// condition latent.
+#[ignore = "model inference; explicit model-proof workflow"]
+#[test]
+fn step_curve_remixes_fl2va_keyframe_rows_through_the_render_wiring() {
+    use mlx_gen::gen_core::refmod::{blur_latent, step_curve_mix, RefModCurveEnvelope};
+    use mlx_gen_minimax_h3::conditioning::{
+        build_condition_rows, build_condition_rows_with_blur, encode_keyframe_condition,
+    };
+    use mlx_gen_minimax_h3::dit::positions::KeyframeAnchor;
+    use mlx_gen_minimax_h3::step_curve::{StepCurveRows, StepCurveVelocity};
+    let v = vae();
+    let pixels =
+        [mlx_gen_minimax_h3::keyframe::keyframe_to_vae_pixels(&probe_image(24, 1)).unwrap()];
+    let anchors = [KeyframeAnchor::First];
+    let (pristine, blurred) =
+        build_condition_rows_with_blur(&v, &pixels, &anchors, PATCH, &KeyframeNoise::Seeded, true)
+            .unwrap()
+            .unwrap();
+    let blurred = blurred.expect("a step curve builds the blurred anchor rows");
+    // Without a step curve the same call is exactly the plain builder.
+    let (plain, none) =
+        build_condition_rows_with_blur(&v, &pixels, &anchors, PATCH, &KeyframeNoise::Seeded, false)
+            .unwrap()
+            .unwrap();
+    assert!(none.is_none());
+    let reference = build_condition_rows(&v, &pixels, &anchors, PATCH, &KeyframeNoise::Seeded)
+        .unwrap()
+        .unwrap();
+    let (peak, _) = rel(&plain, &reference);
+    assert!(peak < DETERMINISM_CEILING, "{peak:e}");
+    // The blurred rows are the rows of blur(encoded keyframe latent), same seeded noise.
+    let condition = encode_keyframe_condition(&v, &pixels[0], &KeyframeNoise::Seeded, 0)
+        .unwrap()
+        .as_dtype(Dtype::Float32)
+        .unwrap();
+    condition.eval().unwrap();
+    let s: Vec<usize> = condition.shape().iter().map(|&d| d as usize).collect();
+    let blur = blur_latent(condition.as_slice::<f32>(), [s[1], s[2], s[3], s[4]]);
+    let want = keyframe_condition_rows(
+        &Array::from_slice(&blur, condition.shape()),
+        PATCH,
+        &KeyframeNoise::Seeded,
+        0,
+    )
+    .unwrap();
+    let (peak, _) = rel(&blurred, &want);
+    assert!(peak < 1e-5, "blurred anchor rows: {peak:e}");
+
+    let l = PackedLayout::build(
+        JointGeometry::new(SMALLEST_LEGAL_FRAMES, 6, 6).unwrap(),
+        PATCH,
+        &[TEXT_TAG; 5],
+        AUDIO_CHANNELS,
+        &anchors,
+    )
+    .unwrap();
+    let n = l.num_condition_video_rows();
+    assert_eq!(n, pristine.shape()[1]);
+    let g = l.geometry();
+    let video = prepend_condition_rows(
+        &l,
+        Some(&pristine),
+        &generated(g.num_latent_frames * l.rows_per_frame(), 96, 0.017),
+    )
+    .unwrap();
+    let audio = generated(g.num_audio_latents * AUDIO_CHANNELS, 32, 0.019);
+    let curve = RefModCurveEnvelope::UPSTREAM_NODE_DEFAULT;
+    let schedule = JointSchedule::new(6).unwrap();
+    let adaln = mlx_gen_minimax_h3::adaln_schedule(&schedule).unwrap();
+    let mut rec = Recorder {
+        seen_video: Vec::new(),
+    };
+    let rows = StepCurveRows::new(pristine.clone(), blurred.clone(), curve).unwrap();
+    let mut curved = StepCurveVelocity::new(&mut rec, Some(rows));
+    let (final_v, _) = denoise_av(
+        &mut curved,
+        &l,
+        &schedule,
+        &adaln,
+        &video,
+        &audio,
+        &CancelFlag::default(),
+        &mut |_| {},
+    )
+    .unwrap();
+    drop(curved);
+    let timesteps = schedule.video().timesteps();
+    assert_eq!(rec.seen_video.len(), timesteps.len());
+    for (i, seen) in rec.seen_video.iter().enumerate() {
+        let want = match step_curve_mix(&curve, timesteps[i]) {
+            None => pristine.clone(),
+            Some(s) => pristine
+                .multiply(Array::from_f32(s))
+                .unwrap()
+                .add(blurred.multiply(Array::from_f32(1.0 - s)).unwrap())
+                .unwrap(),
+        };
+        let (peak, _) = rel(&slice(seen, 0, n), &want);
+        assert!(peak < DETERMINISM_CEILING, "step {i}: {peak:e}");
+    }
+    let (peak, _) = rel(&slice(&final_v, 0, n), &pristine);
+    assert!(
+        peak < DETERMINISM_CEILING,
+        "anchors are never denoised: {peak:e}"
+    );
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED refmod_conditioning::step_curve_remixes_fl2va_keyframe_rows_through_the_render_wiring");
 }

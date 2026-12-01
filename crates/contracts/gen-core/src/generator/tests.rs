@@ -3550,6 +3550,7 @@ fn refmod_latent_is_default_denied_and_strength_is_floored() {
         conditioning: vec![Conditioning::RefModLatent {
             latent: latent.clone(),
             strength,
+            options: Default::default(),
         }],
         ..Default::default()
     };
@@ -3572,6 +3573,7 @@ fn refmod_latent_is_default_denied_and_strength_is_floored() {
         conditioning: vec![ConditioningKind::RefModLatent],
         max_count: 1,
         max_size: 4096,
+        supported_family_extensions: vec![FamilyExtensionKind::H3RefMods],
         ..Default::default()
     };
     assert!(h3.validate_request("h3", &req(1.0)).is_ok());
@@ -3580,8 +3582,118 @@ fn refmod_latent_is_default_denied_and_strength_is_floored() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("conditioning.ref_mod_latent.strength"), "{e}");
+    // SW-6059: the per-RefMod frame curve and the request-level composition are floored too.
+    let mut curved = req(1.0);
+    if let Conditioning::RefModLatent { options, .. } = &mut curved.conditioning[0] {
+        options.frame_curve = Some(crate::refmod::RefModFrameCurve::PerFrame {
+            values: vec![0.5, f32::NAN],
+        });
+    }
+    let e = h3.validate_request("h3", &curved).unwrap_err().to_string();
+    assert!(e.contains("frame_curve.values"), "{e}");
+    let mut retained = req(1.0);
+    retained.extensions.h3_mut().refmods = Some(crate::refmod::RefModComposition {
+        retention: f32::INFINITY,
+        ..Default::default()
+    });
+    let e = h3
+        .validate_request("h3", &retained)
+        .unwrap_err()
+        .to_string();
+    // The composition validator (on the gated route) or the finiteness floor refuses it.
+    assert!(
+        e.contains("retention inf is outside 0..=1") || e.contains("refmods.retention"),
+        "{e}"
+    );
     assert_eq!(
         crate::export::conditioning_name(ConditioningKind::RefModLatent),
         "refModLatent"
     );
+}
+
+/// SW-6059: `extensions.h3.refmods` is a family extension of the H3 video route only — refused on
+/// H3-Image and any other route with an actionable message — and its values are validated on the
+/// H3 video route even when the request carries no RefMod (a step curve is valid with native
+/// references alone).
+#[test]
+fn refmod_composition_is_gated_to_the_h3_video_route_and_validated() {
+    use crate::refmod::{RefModComposition, RefModCurveEnvelope};
+    let req = |composition: RefModComposition| {
+        let mut r = GenerationRequest {
+            prompt: "p".into(),
+            width: 64,
+            height: 64,
+            conditioning: vec![Conditioning::Reference {
+                image: crate::Image {
+                    width: 4,
+                    height: 4,
+                    pixels: vec![0; 48],
+                },
+                strength: None,
+            }],
+            ..Default::default()
+        };
+        r.extensions.h3_mut().refmods = Some(composition);
+        r
+    };
+    let caps = |extensions: Vec<FamilyExtensionKind>| Capabilities {
+        conditioning: vec![ConditioningKind::Reference, ConditioningKind::RefModLatent],
+        max_count: 1,
+        max_size: 4096,
+        supported_family_extensions: extensions,
+        ..Default::default()
+    };
+    let curve_only = RefModComposition {
+        step_curve: Some(RefModCurveEnvelope::UPSTREAM_NODE_DEFAULT),
+        ..Default::default()
+    };
+    let h3_video = caps(vec![
+        FamilyExtensionKind::H3Veda,
+        FamilyExtensionKind::H3Reference,
+        FamilyExtensionKind::H3RefMods,
+    ]);
+    h3_video
+        .validate_request("minimax_h3", &req(curve_only.clone()))
+        .expect("a step curve with native references only is valid");
+    for (name, other) in [
+        (
+            "minimax_h3_image",
+            caps(vec![FamilyExtensionKind::H3ImageSampler]),
+        ),
+        ("other", caps(Vec::new())),
+    ] {
+        let e = other
+            .validate_request(name, &req(curve_only.clone()))
+            .unwrap_err();
+        assert!(matches!(e, Error::Unsupported(_)), "{e}");
+        assert!(
+            e.to_string().contains("only by the MiniMax-H3 video route"),
+            "{e}"
+        );
+    }
+    let e = h3_video
+        .validate_request(
+            "minimax_h3",
+            &req(RefModComposition {
+                retention: 5.0,
+                ..Default::default()
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("retention 5 is outside 0..=1"), "{e}");
+    let e = h3_video
+        .validate_request(
+            "minimax_h3",
+            &req(RefModComposition {
+                step_curve: Some(RefModCurveEnvelope {
+                    value: -0.5,
+                    ..RefModCurveEnvelope::FLAT
+                }),
+                ..Default::default()
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("step curve value -0.5"), "{e}");
 }
