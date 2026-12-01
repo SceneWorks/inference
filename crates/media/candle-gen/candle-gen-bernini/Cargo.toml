@@ -11,6 +11,8 @@ autotests = false
 
 [dependencies]
 candle-gen = { path = "../candle-gen" }
+# Shared Qwen2.5-VL vision tower and causal backbone (`candle_llm::CausalLm` + `TapPolicy`).
+candle-llm = { workspace = true }
 # The Bernini renderer IS Wan2.2-T2V-A14B (finetuned): the z16 VAE (`WanVae16`), the UMT5 text encoder
 # (`Umt5Encoder`), the dual-expert `WanTransformer` DiT + packed-detect Q4/Q8 load, the flow/UniPC
 # scheduler (`FlowScheduler`/`Sampler`/`flow_sigmas`), the RoPE table (`WanRope`), and the noise/frames
@@ -32,10 +34,10 @@ sceneworks-gen-core-family = { workspace = true }
 sceneworks-gen-core-tokenizer = { workspace = true }
 
 [features]
-model-inference-proof = ["candle-gen-wan/model-inference-proof", "candle-gen/model-inference-proof", "sceneworks-gen-core-family/model-inference-proof", "sceneworks-gen-core-tokenizer/model-inference-proof"]
+model-inference-proof = ["candle-gen-wan/model-inference-proof", "candle-gen/model-inference-proof", "candle-llm/model-inference-proof", "sceneworks-gen-core-family/model-inference-proof", "sceneworks-gen-core-tokenizer/model-inference-proof"]
 default = []
-metal = ["candle-gen/metal", "candle-gen-wan/metal"]
-cuda = ["candle-gen/cuda", "candle-gen-wan/cuda"]
+metal = ["candle-gen/metal", "candle-llm/metal", "candle-gen-wan/metal"]
+cuda = ["candle-gen/cuda", "candle-llm/cuda", "candle-gen-wan/cuda"]
 
 [dev-dependencies]
 candle-gen = { path = "../candle-gen", features = ["testkit"] }

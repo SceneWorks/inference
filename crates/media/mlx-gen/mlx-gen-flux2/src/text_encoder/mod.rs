@@ -1,31 +1,16 @@
-//! FLUX.2's **Qwen3** text encoder — a 36-layer decoder-only LM whose intermediate hidden states
-//! (layers 9, 18, 27) are concatenated into the transformer's `prompt_embeds`. Port of the fork's
-//! `Qwen3TextEncoder` (`models/flux2/model/flux2_text_encoder/`) + the shared
-//! `Qwen3VLDecoderLayer` (`models/common_models/qwen3_vl/`).
+//! FLUX.2's **Qwen3** / **Mistral3** text encoder, backed by the shared [`mlx_llm::CausalLm`]
+//! decoder and [`mlx_llm::TapPolicy`] (`TapCombine::ConcatLastDim`, `FinalNormPolicy::None`), plus
+//! full KV-cached decode for FLUX.2-dev caption upsampling.
 //!
-//! Qwen3 vs the Qwen2.5-VL encoder in `mlx-gen-qwen-image`: **no q/k/v/o biases**
-//! (`attention_bias=False`), **per-head q/k RMSNorm** on the head dim, and the prompt path
-//! extracts **multiple intermediate layers** (no final norm) rather than the last normed hidden
-//! state. GQA (32 query / 8 kv heads), HF half-split RoPE (θ=1e6), SwiGLU MLP, pre-norm residual
-//! blocks. The text-only path uses plain 1-D RoPE (`mrope_section=None`).
+//! Covers both FLUX.2 text encoders: klein's **Qwen3-8B** (`[9, 18, 27]` concat, per-head q/k
+//! RMSNorm) and dev's **Mistral3-24B** (`[10, 20, 30]` concat, no q/k norm, optional generation
+//! head for caption upsampling).
 
-pub mod attention;
 pub mod encoder;
 pub mod generate;
-pub mod layer;
 
-// The attention and SwiGLU MLP halves of the decoder block are the shared core modules (sc-27326);
-// `attention` keeps only the KV-cached decode step.
 pub use encoder::{Qwen3TextEncoder, Qwen3TextEncoderConfig};
 pub use generate::UpsampleSampling;
-pub use layer::Qwen3DecoderLayer;
-pub use mlx_gen::nn::SwiGluMlp as Qwen3Mlp;
-pub use mlx_gen::text_decoder::Qwen3TextAttention as Qwen3Attention;
-
-// The HF half-split text RoPE is identical across families and lives in core (F-006).
-pub use mlx_gen::nn::TextRope;
-// Dotted-key assembly is the shared `mlx_gen::weights::join` (re-exported so submodules keep
-// addressing it as `super::join`).
 pub(crate) use mlx_gen::weights::join;
 
 use mlx_gen::adapters::AdaptableLinear;
@@ -34,16 +19,6 @@ use mlx_gen::Result;
 
 use crate::config::Flux2Quant;
 
-/// Wrap a stored `[out, in]` weight as a bias-less [`AdaptableLinear`] — every Qwen3/Mistral
-/// projection is a bias-less Linear. With `quant == None` this is the dense path (`matmul(x, wᵀ)`);
-/// `quantize` later swaps the base to a Q4/Q8 `quantized_matmul`, the mlx-rs equivalent of the
-/// fork's `nn.quantize` over the TE.
-///
-/// With `quant == Some` AND this Linear's packed `{base}.scales` present on disk — a
-/// **pre-quantized snapshot** (sc-5917) — build the quantized base directly from the packed
-/// `{base}.weight` (u32 codes) / `.scales` / `.biases`, materializing no dense bf16 weight (the
-/// dev Mistral TE is ~45 GB bf16; this is what keeps it off the load-time memory floor). `key` is
-/// the `….weight` tensor name.
 pub(crate) fn lin(w: &Weights, key: &str, quant: Option<Flux2Quant>) -> Result<AdaptableLinear> {
     if let Some(native) =
         mlx_gen::quant::native_lin(w, key.strip_suffix(".weight").unwrap_or(key), false)?

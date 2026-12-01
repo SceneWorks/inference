@@ -4282,6 +4282,13 @@ def main() -> int:
                 "latent codec / R2 qualification guard violation (ENG-10 / DEC-6):\n  "
                 + "\n  ".join(latent_codec_violations)
             )
+        from check_encoders import check as check_encoder_violations
+        encoder_violations = check_encoder_violations(ROOT)
+        if encoder_violations:
+            fail(
+                "encoder & vision-tower structural guard violation (ENG-11 / DEC-6):\n  "
+                + "\n  ".join(encoder_violations)
+            )
         from check_weight_plan import check as check_weight_plan_violations
         weight_plan_violations = check_weight_plan_violations(ROOT)
         if weight_plan_violations:
@@ -4309,6 +4316,7 @@ def main() -> int:
         "all eval/sync routes through ExecPolicy, "
         "no duplicate trainer graph files, "
         "single-owner latent codecs with FeatureClass::Equivalent R2 qualification, "
+        "single-owner LLM/L2 text encoders and vision towers with TapPolicy contracts, "
         "all active providers declare WeightPlan with no unmigrated remap files, "
         "no new bespoke provider memory-strategy skeletons, "
         "no cross-backend geometry drift)"

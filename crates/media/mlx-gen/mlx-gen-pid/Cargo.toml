@@ -13,6 +13,8 @@ autotests = false
 mlx-gen = { path = ".." }
 # Must match the core crate's MLX binding exactly (shared `Array` type). See root Cargo.toml.
 mlx-rs = { workspace = true }
+# Shared Gemma-2 causal text-encoder backbone (`mlx_llm::CausalLm` + `TapPolicy`; iOS-clean).
+mlx-llm = { workspace = true }
 # Encode the e2e real-weight smoke output to PNG (mirrors mlx-gen-krea / mlx-gen-z-image).
 image = { workspace = true }
 
@@ -32,4 +34,4 @@ name = "integration"
 path = "tests/main.rs"
 
 [features]
-model-inference-proof = ["mlx-gen/model-inference-proof"]
+model-inference-proof = ["mlx-gen/model-inference-proof", "mlx-llm/model-inference-proof"]

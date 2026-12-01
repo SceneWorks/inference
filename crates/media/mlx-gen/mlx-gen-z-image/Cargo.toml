@@ -13,6 +13,7 @@ autotests = false
 mlx-gen = { path = ".." }
 # Must match the core crate's MLX binding exactly (shared `Array` type). See root Cargo.toml.
 mlx-rs = { workspace = true }
+mlx-llm = { workspace = true }
 # Link-time self-registration into mlx-gen's model registry.
 # Optional PiD super-resolving decoder (epic 7840, sc-7846). Z-Image shares Flux1-dev's 16-ch VAE
 # latent space, so `render_batch` can route the final decode through a `mlx_gen_pid::PidDecoder` when
@@ -37,7 +38,7 @@ sceneworks-gen-core-family = { workspace = true }
 sceneworks-gen-core-train = { workspace = true }
 
 [features]
-model-inference-proof = ["mlx-gen/model-inference-proof", "mlx-gen-pid/model-inference-proof", "mlx-gen-depth?/model-inference-proof", "mlx-gen-perceptual?/model-inference-proof", "sceneworks-gen-core-family/model-inference-proof", "sceneworks-gen-core-train/model-inference-proof"]
+model-inference-proof = ["mlx-gen/model-inference-proof", "mlx-llm/model-inference-proof", "mlx-gen-pid/model-inference-proof", "mlx-gen-depth?/model-inference-proof", "mlx-gen-perceptual?/model-inference-proof", "sceneworks-gen-core-family/model-inference-proof", "sceneworks-gen-core-train/model-inference-proof"]
 # Explicit HOST dev-dependency fixture bridge; never enabled by default or an SDK feature.
 test-support = []
 # The LoRA trainer (`training`) and its training-only deps (depth/perceptual aux losses, dataset

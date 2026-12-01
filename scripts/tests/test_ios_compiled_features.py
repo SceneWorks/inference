@@ -22,11 +22,11 @@ UNITS = {
     "mlx-gen-pid": ("crates/media/mlx-gen/mlx-gen-pid", ["mlx-gen"]),
     "mlx-gen-wan": ("crates/media/mlx-gen/mlx-gen-wan", ["mlx-gen"]),
     "mlx-gen-qwen-image": ("crates/media/mlx-gen/mlx-gen-qwen-image", ["mlx-gen", "mlx-gen-pid", "mlx-gen-wan"]),
-    "mlx-gen-z-image": ("crates/media/mlx-gen/mlx-gen-z-image", ["mlx-gen", "mlx-gen-pid"]),
+    "mlx-gen-z-image": ("crates/media/mlx-gen/mlx-gen-z-image", ["mlx-gen", "mlx-llm", "mlx-gen-pid"]),
     "mlx-gen-sana": ("crates/media/mlx-gen/mlx-gen-sana", ["mlx-gen", "mlx-gen-pid"]),
     "mlx-gen-sdxl": ("crates/media/mlx-gen/mlx-gen-sdxl", ["mlx-gen", "mlx-gen-pid"]),
     "mlx-gen-iris": ("crates/media/mlx-gen/mlx-gen-iris", ["mlx-gen", "mlx-llm"]),
-    "mlx-gen-anima": ("crates/media/mlx-gen/mlx-gen-anima", ["mlx-gen", "mlx-gen-z-image", "mlx-gen-qwen-image"]),
+    "mlx-gen-anima": ("crates/media/mlx-gen/mlx-gen-anima", ["mlx-gen", "mlx-llm", "mlx-gen-z-image", "mlx-gen-qwen-image"]),
 }
 
 

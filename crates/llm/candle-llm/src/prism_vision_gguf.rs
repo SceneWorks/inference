@@ -422,6 +422,8 @@ fn validate_metadata(content: &Content, language_hidden_size: usize) -> Result<Q
         out_hidden_size: projection as i32,
         num_position_embeddings: (side * side) as i32,
         deepstack_visual_indexes: Vec::new(),
+        norm_eps: crate::models::qwen35_vision::DEFAULT_NORM_EPS,
+        rope_theta: crate::models::qwen35_vision::DEFAULT_ROPE_THETA,
     })
 }
 
@@ -507,6 +509,8 @@ mod tests {
             out_hidden_size: 32,
             num_position_embeddings: 4,
             deepstack_visual_indexes: Vec::new(),
+            norm_eps: crate::models::qwen35_vision::DEFAULT_NORM_EPS,
+            rope_theta: crate::models::qwen35_vision::DEFAULT_ROPE_THETA,
         };
         let specs = expected_tensors(&cfg);
         let device = Device::Cpu;

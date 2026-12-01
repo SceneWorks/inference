@@ -4,8 +4,9 @@
 //! internal decoders and external consumers remain 100% compatible.
 
 pub use candle_layers::llm_projection::{
-    ggml_bits, ggml_device_bytes, nvfp4_device_bytes, KvProjection, Projection, ProjectionCensus,
-    ProjectionFormat, ProjectionKind, ProjectionTally, QuantSpec, WeightCensus,
+    ggml_bits, ggml_device_bytes, infer_mlx_affine_geometry, nvfp4_device_bytes, KvProjection,
+    Projection, ProjectionCensus, ProjectionFormat, ProjectionKind, ProjectionTally, QuantSpec,
+    QuantizedMode, WeightCensus,
 };
 
 #[cfg(test)]

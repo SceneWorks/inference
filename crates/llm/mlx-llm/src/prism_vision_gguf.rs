@@ -96,6 +96,8 @@ pub(crate) fn load(file: &GgufFile) -> Result<LoadedPrismVisionGguf> {
             out_hidden_size: 5120,
             num_position_embeddings: 2304,
             deepstack_visual_indexes: Vec::new(),
+            norm_eps: crate::models::qwen35_vision::DEFAULT_NORM_EPS,
+            rope_theta: crate::models::qwen35_vision::DEFAULT_ROPE_THETA,
         },
     })
 }

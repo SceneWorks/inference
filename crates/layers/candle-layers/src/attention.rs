@@ -358,6 +358,36 @@ pub fn sliding_causal_mask(
     sliding_causal_mask_chunk(0, q_len, q_len, k_len, window, dtype, device)
 }
 
+/// Build an additive symmetric **bidirectional** sliding-window mask `[1, 1, q_len, k_len]`
+/// (`0` keep / [`MASK_NEG`] block): query row `r` (aligned at `offset + r`) attends key `j` iff
+/// `|(offset + r) - j| < window` (matches Gemma 4 `use_bidirectional_attention: "all"`, where
+/// `window` is already the exclusive half-window bound `raw_window / 2 + 1`).
+pub fn sliding_bidirectional_mask(
+    q_len: usize,
+    k_len: usize,
+    window: i32,
+    dtype: DType,
+    device: &Device,
+) -> Result<Tensor> {
+    if window <= 0 {
+        return Err(CandleError::Msg(format!(
+            "sliding_bidirectional_mask: window must be positive, got {window}"
+        )));
+    }
+    let window = window as i64;
+    let offset = k_len as i64 - q_len as i64;
+    let mut data = vec![0f32; q_len * k_len];
+    for r in 0..q_len {
+        let pos = offset + r as i64;
+        for j in 0..k_len {
+            if (pos - j as i64).abs() >= window {
+                data[r * k_len + j] = MASK_NEG;
+            }
+        }
+    }
+    Ok(Tensor::from_vec(data, (1, 1, q_len, k_len), device)?.to_dtype(dtype)?)
+}
+
 /// Build an additive sliding-window causal mask tile `[1, 1, query_len, k_len]`.
 pub fn sliding_causal_mask_chunk(
     query_start: usize,

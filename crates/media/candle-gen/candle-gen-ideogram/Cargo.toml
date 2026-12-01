@@ -10,6 +10,8 @@ categories = ["science"]
 
 [dependencies]
 candle-gen = { path = "../candle-gen" }
+# Shared Qwen3-VL text encoder (`candle_llm::CausalLm` + `TapPolicy`).
+candle-llm = { workspace = true }
 # Ideogram's VAE is the FLUX.2 `AutoencoderKLFlux2` (32-ch, 2×2 patchify, identity scaling) — reuse
 # `candle-gen-flux2`'s `Flux2Vae` verbatim, exactly as `mlx-gen-ideogram` reuses `mlx-gen-flux2`.
 candle-gen-flux2 = { path = "../candle-gen-flux2" }
@@ -29,10 +31,10 @@ sceneworks-gen-core-family = { workspace = true }
 sceneworks-gen-core-tokenizer = { workspace = true }
 
 [features]
-model-inference-proof = ["candle-gen-flux2/model-inference-proof", "candle-gen-pid/model-inference-proof", "candle-gen/model-inference-proof", "sceneworks-gen-core-family/model-inference-proof", "sceneworks-gen-core-tokenizer/model-inference-proof"]
+model-inference-proof = ["candle-gen-flux2/model-inference-proof", "candle-gen-pid/model-inference-proof", "candle-gen/model-inference-proof", "candle-llm/model-inference-proof", "sceneworks-gen-core-family/model-inference-proof", "sceneworks-gen-core-tokenizer/model-inference-proof"]
 default = []
-metal = ["candle-gen/metal", "candle-gen-flux2/metal", "candle-gen-pid/metal"]
-cuda = ["candle-gen/cuda", "candle-gen-flux2/cuda", "candle-gen-pid/cuda"]
+metal = ["candle-gen/metal", "candle-llm/metal", "candle-gen-flux2/metal", "candle-gen-pid/metal"]
+cuda = ["candle-gen/cuda", "candle-llm/cuda", "candle-gen-flux2/cuda", "candle-gen-pid/cuda"]
 
 [dev-dependencies]
 # RAII fixture roots for the test helpers (sc-17791). A `TempDir` guard removes the tree on

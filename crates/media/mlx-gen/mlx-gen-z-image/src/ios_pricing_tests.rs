@@ -701,7 +701,7 @@ pub(crate) fn run_request(
         None
     } else {
         let witnesses = te.endpoint_storage_witnesses();
-        assert_eq!(witnesses.len(), snap.te_cfg.n_layers);
+        assert_eq!(witnesses.len(), snap.te_cfg.executed_layers());
         Some(
             witnesses
                 .into_iter()
@@ -1752,16 +1752,12 @@ fn encoder_carry_matches_ordinary_and_streamed_run_finish_chronology() {
                     output.dtype(),
                 ),
                 (
-                    vec![false, true, false, true, false, true],
-                    vec![
-                        hidden + tables_and_mask,
-                        2 * hidden + tables_and_mask,
-                        2 * hidden + tables_and_mask,
-                    ],
+                    vec![false, true, false, true],
+                    vec![hidden + tables_and_mask, 2 * hidden + tables_and_mask,],
                     vec![1, WINDOW, snap.te_cfg.hidden_size],
                     Dtype::Float32,
                 ),
-                "all 3 actual run+finish pairs and source carry entries, streamed={streamed}",
+                "all 2 early-exit run+finish pairs and source carry entries, streamed={streamed}",
             );
             completed.set(completed.get() | (1 << u8::from(streamed)));
             eprintln!("ZIMAGE_ENCODER_CARRY_NATIVE_MECHANISM_V1 streamed={streamed} layers=3");

@@ -5,10 +5,26 @@ use std::path::Path;
 
 use candle_gen::candle_core::{Device, Tensor};
 use candle_gen::gen_core::WeightsSource;
-pub use candle_gen::qwen3_vl::preprocess::preprocess_image;
-use candle_gen::qwen3_vl::VisionWeights;
-pub use candle_gen::qwen3_vl::{VisionConfig, VisionTower};
-use candle_gen::Result;
+use candle_gen::{CandleError, Result};
+use candle_llm::models::qwen35_vision::Qwen35VisionWeights as VisionWeights;
+pub use candle_llm::models::qwen35_vision::{
+    Qwen35VisionConfig as VisionConfig, Qwen35VisionModel as VisionTower, VISION_DTYPE,
+};
+
+/// Preprocess one RGB8 image (HWC, `[0, 255]`) into `(pixel_values [seq, 1536], grid_thw [1, gh, gw])`
+/// via the shared `core-llm` Qwen3.5/Qwen3-VL image processor.
+pub fn preprocess_image(
+    pixels_hwc: &[u8],
+    height: usize,
+    width: usize,
+    device: &Device,
+) -> Result<(Tensor, [i32; 3])> {
+    let (rows, grids) = candle_llm::image::Qwen35ImageProcessor::default()
+        .image_patches(pixels_hwc, width, height)
+        .map_err(|e| CandleError::Msg(e.to_string()))?;
+    let tensor = Tensor::from_vec(rows.values, (rows.rows, rows.features), device)?;
+    Ok((tensor, grids[0]))
+}
 
 /// Standard Qwen3-VL vision/image token ids (shared across Qwen3-VL checkpoints; confirmed for Krea in
 /// sc-10875): the `<|image_pad|>` placeholder the merged vision embeds are spliced over.
@@ -26,19 +42,21 @@ pub const VISION_END_ID: u32 = 151653;
 pub fn krea_vision_config() -> VisionConfig {
     let contract = crate::VISION_ENCODER_CONTRACT;
     VisionConfig {
-        hidden_size: contract.hidden_size,
-        num_heads: contract.num_attention_heads,
+        hidden_size: contract.hidden_size as i32,
+        num_heads: contract.num_attention_heads as i32,
+        intermediate_size: contract.intermediate_size as i32,
         depth: contract.num_hidden_layers,
-        out_hidden_size: contract.output_width,
-        norm_eps: contract.normalization_eps.get(),
+        out_hidden_size: contract.output_width as i32,
+        norm_eps: contract.normalization_eps.get() as f32,
         rope_theta: contract.rope_theta.get() as f32,
-        patch_size: contract.patch_size,
-        temporal_patch_size: contract.temporal_patch_size,
-        spatial_merge_size: contract.spatial_merge_size,
-        in_channels: contract.in_channels,
+        patch_size: contract.patch_size as i32,
+        temporal_patch_size: contract.temporal_patch_size as i32,
+        spatial_merge_size: contract.spatial_merge_size as i32,
+        in_channels: contract.in_channels as i32,
         num_position_embeddings: contract
             .num_position_embeddings
-            .expect("Qwen3-VL contract requires learned position embeddings"),
+            .expect("Qwen3-VL contract requires learned position embeddings")
+            as i32,
         deepstack_visual_indexes: contract.deepstack_visual_indexes.to_vec(),
     }
 }
@@ -61,10 +79,11 @@ pub(crate) fn load_vision_tower_from_source(
     device: &Device,
 ) -> Result<VisionTower> {
     let w = match source {
-        WeightsSource::Dir(path) => VisionWeights::from_dir(path, device)?,
-        WeightsSource::File(path) => VisionWeights::from_file(path, device)?,
-    };
-    Ok(VisionTower::load(&w, krea_vision_config(), "visual")?)
+        WeightsSource::Dir(path) => VisionWeights::from_dir(path, device),
+        WeightsSource::File(path) => VisionWeights::from_file(path, device),
+    }
+    .map_err(CandleError::from)?;
+    VisionTower::from_mapped_weights(&w, "visual", krea_vision_config()).map_err(CandleError::from)
 }
 
 /// Preprocess one RGB8 image + run the tower → `(image_embeds [n, 2560], deepstack [3×[n, 2560]],
@@ -78,15 +97,16 @@ pub fn encode_image(
     device: &Device,
 ) -> Result<(Tensor, Vec<Tensor>, [i32; 3])> {
     let (pixel_values, grid) = preprocess_image(pixels_hwc, height, width, device)?;
-    let (embeds, deepstack) = tower.forward(&pixel_values, &[grid])?;
-    Ok((embeds, deepstack, grid))
+    let out = tower
+        .forward_with_deepstack(&pixel_values, &[grid])
+        .map_err(CandleError::from)?;
+    Ok((out.pooler_output, out.deepstack_features, grid))
 }
 
 /// The number of merged vision tokens (`<|image_pad|>` placeholders) a `grid_thw` produces: `t · (h/m) ·
 /// (w/m)` with merge `m = spatial_merge_size`.
-pub fn merged_token_count(grid: [i32; 3], merge: usize) -> usize {
-    let m = merge as i32;
-    (grid[0] * (grid[1] / m) * (grid[2] / m)) as usize
+pub fn merged_token_count(grid: [i32; 3], merge: i32) -> usize {
+    (grid[0] * (grid[1] / merge) * (grid[2] / merge)) as usize
 }
 
 #[cfg(test)]
@@ -105,9 +125,9 @@ mod tests {
             c.rope_theta as f64,
             crate::VISION_ENCODER_CONTRACT.rope_theta.get()
         );
-        assert_eq!(
-            c.norm_eps,
-            crate::VISION_ENCODER_CONTRACT.normalization_eps.get()
+        assert!(
+            (c.norm_eps as f64 - crate::VISION_ENCODER_CONTRACT.normalization_eps.get()).abs()
+                < 1e-12
         );
         // head_dim = 1024/16 = 64.
         assert_eq!(c.head_dim(), 64);

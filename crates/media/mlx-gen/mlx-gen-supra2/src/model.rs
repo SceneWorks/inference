@@ -18,12 +18,12 @@ use mlx_gen::gen_core::{
     self, GenerationReport, LoadShape, MemoryAssetFacts, MemoryProviderContract, MemoryRunContext,
     MemorySafetyDecision, Modality, PerComponentBytes, SizeFloor,
 };
+use mlx_gen::towers::t5::{T5Geometry, T5TextEncoder};
 use mlx_gen::weights::Weights;
 use mlx_gen::{
     CancelFlag, Error, GenerationOutput, GenerationRequest, Generator, Image, LoadSpec,
     ModelDescriptor, OffloadPolicy, Precision, Progress, Result, WeightsSource,
 };
-use mlx_gen_flux::text_encoder::{T5Geometry, T5TextEncoder};
 use mlx_gen_sdxl::config::VaeConfig;
 use mlx_gen_sdxl::vae::Autoencoder;
 use mlx_rs::Array;

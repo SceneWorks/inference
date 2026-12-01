@@ -1,292 +1,268 @@
-//! ChatGLM3-6B forward — Kolors' text encoder. The candle port of `mlx-gen-kolors`'s `chatglm3.rs`,
-//! a faithful reproduction of the diffusers `KolorsPipeline` reference (`ChatGLMModel`, encoder-only:
-//! no LM head, no generation, no KV cache), driven by `encode_prompt` with `output_hidden_states`.
+//! ChatGLM3-6B forward — Kolors' text encoder.
 //!
-//! ChatGLM3-specific pieces:
-//!  - **Half-dim interleaved RoPE.** Rotary applies to the **first `rotary_dim` (64)** of the 128-wide
-//!    head dim, with **adjacent-pair** interleaving `(x[2i], x[2i+1])` (NOT the HF half-split); the
-//!    trailing 64 dims pass through unrotated. θ = 10000, constant across layers.
-//!  - **Fused, biased `query_key_value`.** One `[4608, 4096]` Linear (with bias) →
-//!    q (32·128) + k (2·128) + v (2·128); **multi-query attention, 2 KV groups** broadcast to 32 query
-//!    heads. The output `dense` proj is bias-less.
-//!  - **RMSNorm = plain `weight · x̂`** (eps 1e-5) — candle's `RmsNorm` (NOT Gemma's `(1 + weight)`).
-//!  - **GLMBlock pre-norm residual**: `h = x + dense(attn(input_ln(x)))`;
-//!    `out = h + mlp(post_attn_ln(h))`. MLP = `dense_4h_to_h(silu(g) · u)` where `dense_h_to_4h` fuses
-//!    gate+up (out `2·13696`); the activation is SiLU.
-//!  - **Standard `1/√head_dim` scaled-dot-product** + plain softmax (the legacy
-//!    `apply_query_key_layer_scaling` does not run on the SDPA path the reference takes).
+//! Backed by the shared [`candle_llm::models::CausalLm`] (`Architecture::ChatGlm3`, `TapPolicy`,
+//! `EncoderLoadOptions::encoder_only().with_load_final_norm(false)`).
 //!
-//! ### Output contract (what Kolors consumes)
-//! Kolors uses **`hidden_states[-2]`** (penultimate, layer-26 output) as the cross-attention context and
-//! **`hidden_states[-1]` at the last sequence position** as the pooled add-embedding — neither is
-//! final-normed, so the encoder's `final_layernorm` weight is never consumed and is not loaded.
-//!
-//! ### Packed q4/q8 tiers (sc-10819, epic 9083)
-//! The four GLM projections (`query_key_value`, `self_attention.dense`, `mlp.dense_h_to_4h`,
-//! `mlp.dense_4h_to_h`) route through the shared [`candle_gen::quant`] seam
-//! ([`QLinear::linear_detect_gs`]) — a **pure superset** of the dense build: absent a `.scales` sibling
-//! each takes the plain dense path unchanged (byte-identical to the pre-sc-10819 `candle_nn::Linear`
-//! tower, so the txt2img / control / IP-Adapter dense lanes are untouched), and present it builds the
-//! quantized projection straight from the packed `{weight u32, scales, biases}` triple. The
-//! `SceneWorks/kolors-mlx` q4/q8 tiers pack exactly these four projections (mlx-gen #659 —
-//! `prequantize_turnkey`); the embedding + RMSNorms stay dense, matching the MLX packer. `group_size`
-//! is threaded from the caller (the packed `text_encoder/config.json`'s `quantization.group_size`, sc-9410).
+//! - Half-dim interleaved RoPE (`rotary_dim = 64` of `head_dim = 128`, θ = 10000).
+//! - Fused biased `query_key_value`, multi-query attention (32 Q / 2 KV groups), bias-less `dense`.
+//! - Plain RMSNorm (eps 1e-5) + pre-norm residual SwiGLU (`dense_h_to_4h` → `dense_4h_to_h`).
+//! - Kolors conditioning taps `hidden_states[-2]` (penultimate, layer-26 output) as context and
+//!   `hidden_states[-1]` at the last sequence position as pooled — neither final-normed, so
+//!   `encoder.final_layernorm` is never loaded.
 
-use candle_gen::candle_core::Result as CandleResult;
-use candle_gen::candle_core::{DType, Device, Tensor, D};
-use candle_gen::candle_nn::{self as nn, Module, RmsNorm, VarBuilder};
-use candle_gen::quant::{QLinear, MLX_GROUP_SIZE};
+use std::collections::HashMap;
+
+use candle_gen::candle_core::{
+    DType, Device, Error as CandleError, Result as CandleResult, Tensor,
+};
+use candle_gen::candle_nn::VarBuilder;
+use candle_gen::quant::MLX_GROUP_SIZE;
+#[cfg(test)]
 use candle_gen::rope::{RopeLayout, RopeMath, RopeSpec};
+
+use candle_llm::config::{Architecture, ModelConfig};
+use candle_llm::models::CausalLm;
+use candle_llm::primitives::{AttnMask, Weights as LlmWeights};
+use candle_llm::{EncoderLoadOptions, FinalNormPolicy, TapMaskMode, TapPolicy};
 
 use crate::config::ChatGlmConfig;
 use crate::tokenizer::KolorsTokens;
-use candle_gen::attention::repeat_kv;
 
-struct GlmBlock {
-    input_ln: RmsNorm,
-    post_attn_ln: RmsNorm,
-    // The four GLM projections packed-detect (sc-10819): a `.scales`-sibling MLX tier loads each straight
-    // from its packed triple; a dense checkpoint takes `QLinear`'s dense arm (byte-identical to the
-    // pre-sc-10819 `candle_nn::Linear`).
-    qkv: QLinear,     // fused query_key_value, biased
-    dense: QLinear,   // output projection, bias-less
-    h_to_4h: QLinear, // fused gate+up, bias-less
-    h4_to_h: QLinear, // bias-less
+fn from_llm(err: candle_llm::Error) -> CandleError {
+    CandleError::Msg(err.to_string())
+}
+
+fn to_llm_config(cfg: &ChatGlmConfig) -> ModelConfig {
+    debug_assert_eq!(
+        cfg.qkv_out(),
+        cfg.num_heads * cfg.head_dim + 2 * cfg.num_kv_groups * cfg.head_dim
+    );
+    ModelConfig {
+        hidden_size: cfg.hidden_size as i32,
+        intermediate_size: cfg.ffn_hidden as i32,
+        num_layers: cfg.num_layers,
+        num_heads: cfg.num_heads as i32,
+        num_kv_heads: cfg.num_kv_groups as i32,
+        head_dim: cfg.head_dim as i32,
+        vocab_size: cfg.vocab_size as i32,
+        rms_norm_eps: cfg.rms_eps as f32,
+        rope_theta: cfg.rope_base as f32,
+        rope_scaling: None,
+        tie_word_embeddings: false,
+        architecture: Architecture::ChatGlm3,
+        max_position_embeddings: 32768,
+        quantization: None,
+        moe: None,
+        attn_logit_softcap: None,
+        final_logit_softcap: None,
+        query_pre_attn_scalar: None,
+        partial_rotary_factor: cfg.rotary_dim as f32 / cfg.head_dim as f32,
+        mla: None,
+        yarn: None,
+        mrope_section: None,
+        gemma4: None,
+    }
+}
+
+/// Insert one projection or embedding (`{base}.weight`, optional `.bias`, or MLX packed
+/// `.scales`/`.biases`, or stored GGML U8 blocks) from `vb` into `map`, host-staging packed
+/// codecs for `candle-llm`.
+fn insert_proj(
+    map: &mut HashMap<String, Tensor>,
+    native: &mut HashMap<
+        String,
+        std::sync::Arc<dyn candle_gen::candle_nn::linear::NativeLinearWeight>,
+    >,
+    vb: &VarBuilder,
+    base: &str,
+    with_bias: bool,
+    allow_native: bool,
+    dtype: DType,
+) -> CandleResult<()> {
+    let wkey = format!("{base}.weight");
+    let scales_key = format!("{base}.scales");
+    if allow_native {
+        if let Some(op) = vb.native_linear_weight(&wkey)? {
+            native.insert(wkey, op);
+            if with_bias {
+                let bkey = format!("{base}.bias");
+                map.insert(bkey.clone(), vb.get_unchecked_dtype(&bkey, dtype)?);
+            }
+            return Ok(());
+        }
+    }
+    if vb.contains_tensor(&scales_key) {
+        let host_vb = vb.clone().set_device(Device::Cpu);
+        map.insert(
+            wkey.clone(),
+            host_vb.get_unchecked_dtype(&wkey, DType::U32)?,
+        );
+        map.insert(
+            scales_key.clone(),
+            host_vb.get_unchecked_dtype(&scales_key, DType::F32)?,
+        );
+        let biases_key = format!("{base}.biases");
+        map.insert(
+            biases_key.clone(),
+            host_vb.get_unchecked_dtype(&biases_key, DType::F32)?,
+        );
+    } else if candle_gen::quant::stored_ggml::stored_ggml_vb(vb, base)?.is_some() {
+        let host_vb = vb.clone().set_device(Device::Cpu);
+        map.insert(wkey.clone(), host_vb.get_unchecked_dtype(&wkey, DType::U8)?);
+    } else {
+        map.insert(wkey.clone(), vb.get_unchecked_dtype(&wkey, dtype)?);
+    }
+    if with_bias {
+        let bkey = format!("{base}.bias");
+        map.insert(bkey.clone(), vb.get_unchecked_dtype(&bkey, dtype)?);
+    }
+    Ok(())
 }
 
 /// The ChatGLM3-6B backbone used as the Kolors text encoder.
 pub struct ChatGlmModel {
-    embed: nn::Embedding,
-    layers: Vec<GlmBlock>,
+    lm: CausalLm,
     cfg: ChatGlmConfig,
+    dtype: DType,
     device: Device,
 }
 
 impl ChatGlmModel {
-    /// Build from the Kolors `text_encoder/` VarBuilder at the default MLX group size (64) — the dense
-    /// entry point every non-quant caller (txt2img dense lane, control, IP-Adapter) uses. Packed-detect
-    /// is a no-op on a dense checkpoint (no `.scales` sibling), so this is byte-identical to the
-    /// pre-sc-10819 `candle_nn::Linear` tower.
+    /// Build from the Kolors `text_encoder/` VarBuilder at the default MLX group size (64).
     pub fn new(cfg: ChatGlmConfig, vb: VarBuilder) -> CandleResult<Self> {
         Self::new_gs(cfg, vb, MLX_GROUP_SIZE)
     }
 
     /// Build from the Kolors `text_encoder/` VarBuilder (the `embedding.word_embeddings.*` /
-    /// `encoder.layers.{i}.*` diffusers layout) at an explicit MLX packed `group_size` (sc-10819) —
-    /// threaded from the packed `text_encoder/config.json`'s `quantization.group_size` (sc-9410) so a
-    /// packed tier repacks on the grid it was packed at. The dense arm ignores `group_size`.
-    /// `encoder.final_layernorm.*` is present in the snapshot but unused by Kolors conditioning, so it is
-    /// not loaded.
-    pub fn new_gs(cfg: ChatGlmConfig, vb: VarBuilder, group_size: usize) -> CandleResult<Self> {
+    /// `encoder.layers.{i}.*` diffusers layout) at an explicit MLX packed `group_size` (sc-10819).
+    /// `encoder.final_layernorm.*` is present in the snapshot but unused by Kolors conditioning,
+    /// so it is not loaded.
+    pub fn new_gs(cfg: ChatGlmConfig, vb: VarBuilder, _group_size: usize) -> CandleResult<Self> {
         let device = vb.device().clone();
-        let embed = nn::embedding(
-            cfg.vocab_size,
-            cfg.hidden_size,
-            vb.pp("embedding.word_embeddings"),
+        let dtype = vb.dtype();
+
+        let mut map: HashMap<String, Tensor> = HashMap::with_capacity(cfg.num_layers * 8 + 4);
+        let mut native = HashMap::new();
+        insert_proj(
+            &mut map,
+            &mut native,
+            &vb,
+            "embedding.word_embeddings",
+            false,
+            false,
+            dtype,
         )?;
-        let attn_out = cfg.num_heads * cfg.head_dim; // 4096
-        let mut layers = Vec::with_capacity(cfg.num_layers);
         for i in 0..cfg.num_layers {
-            let b = vb.pp(format!("encoder.layers.{i}"));
-            let attn = b.pp("self_attention");
-            let mlp = b.pp("mlp");
-            layers.push(GlmBlock {
-                input_ln: nn::rms_norm(cfg.hidden_size, cfg.rms_eps, b.pp("input_layernorm"))?,
-                post_attn_ln: nn::rms_norm(
-                    cfg.hidden_size,
-                    cfg.rms_eps,
-                    b.pp("post_attention_layernorm"),
-                )?,
-                qkv: QLinear::linear_detect_gs(
-                    cfg.hidden_size,
-                    cfg.qkv_out(),
-                    &attn,
-                    "query_key_value",
-                    true,
-                    group_size,
-                )?,
-                dense: QLinear::linear_detect_gs(
-                    attn_out,
-                    cfg.hidden_size,
-                    &attn,
-                    "dense",
-                    false,
-                    group_size,
-                )?,
-                h_to_4h: QLinear::linear_detect_gs(
-                    cfg.hidden_size,
-                    2 * cfg.ffn_hidden,
-                    &mlp,
-                    "dense_h_to_4h",
-                    false,
-                    group_size,
-                )?,
-                h4_to_h: QLinear::linear_detect_gs(
-                    cfg.ffn_hidden,
-                    cfg.hidden_size,
-                    &mlp,
-                    "dense_4h_to_h",
-                    false,
-                    group_size,
-                )?,
-            });
+            let b = format!("encoder.layers.{i}");
+            for norm in ["input_layernorm.weight", "post_attention_layernorm.weight"] {
+                let k = format!("{b}.{norm}");
+                map.insert(k.clone(), vb.get_unchecked_dtype(&k, dtype)?);
+            }
+            insert_proj(
+                &mut map,
+                &mut native,
+                &vb,
+                &format!("{b}.self_attention.query_key_value"),
+                true,
+                true,
+                dtype,
+            )?;
+            insert_proj(
+                &mut map,
+                &mut native,
+                &vb,
+                &format!("{b}.self_attention.dense"),
+                false,
+                true,
+                dtype,
+            )?;
+            insert_proj(
+                &mut map,
+                &mut native,
+                &vb,
+                &format!("{b}.mlp.dense_h_to_4h"),
+                false,
+                true,
+                dtype,
+            )?;
+            insert_proj(
+                &mut map,
+                &mut native,
+                &vb,
+                &format!("{b}.mlp.dense_4h_to_h"),
+                false,
+                true,
+                dtype,
+            )?;
         }
+
+        let llm_w = LlmWeights::from_map_with_native(map, native, device.clone());
+        let model_cfg = to_llm_config(&cfg);
+        let opts = EncoderLoadOptions::encoder_only()
+            .with_load_final_norm(false)
+            .with_prefer_dequant_forward(true);
+        let lm = CausalLm::from_weights_on_device_with_options(
+            &llm_w, "", model_cfg, None, dtype, &device, &opts,
+        )
+        .map_err(from_llm)?;
+
         Ok(Self {
-            embed,
-            layers,
+            lm,
             cfg,
+            dtype,
             device,
         })
     }
 
     /// Extract Kolors conditioning for one prompt: `(context [1, S, hidden], pooled [1, hidden])`.
-    /// `context` = the penultimate hidden state (layer-26 output); `pooled` = the final hidden state at
-    /// the **last sequence position**. Threads the tokenizer's left-padded `position_ids` into RoPE.
-    /// Batch size 1 (production encode is always B==1; Kolors CFG-batches the two prompts' results, not
-    /// the encode itself).
+    /// `context` = the penultimate hidden state (layer-26 output); `pooled` = the final hidden
+    /// state at the **last sequence position**. Threads the tokenizer's left-padded `position_ids`
+    /// into RoPE.
     pub fn encode_prompt(&self, tokens: &KolorsTokens) -> CandleResult<(Tensor, Tensor)> {
         let s = tokens.input_ids.len();
         let hidden = self.cfg.hidden_size;
         let ids = Tensor::from_vec(tokens.input_ids.clone(), (1, s), &self.device)?;
-        let mut h = self.embed.forward(&ids)?; // [1, s, hidden]
+        let mask = self.causal_padding_mask(&tokens.attention_mask, s, self.dtype)?;
+        let positions: Vec<i32> = tokens.position_ids.iter().map(|&p| p as i32).collect();
 
-        // Position/mask data originates as f32 host values, but the training encoder is loaded at
-        // BF16. Keep generated conditioning in the live activation dtype: Candle deliberately does
-        // not promote mixed tensor arithmetic, so BF16 q/k times f32 RoPE (and BF16 scores + f32 mask)
-        // otherwise fail before the first training artifact is written.
-        let dtype = h.dtype();
-        let mask = self.causal_padding_mask(&tokens.attention_mask, s, dtype)?;
-        let (cos, sin) = self.rope_tables(&tokens.position_ids, dtype)?;
-
-        // context = output of layer `num_layers - 2` (hidden_states[-2]); pooled source = final h.
-        let context_idx = self.cfg.num_layers - 2;
-        let mut context: Option<Tensor> = None;
-        for (i, layer) in self.layers.iter().enumerate() {
-            h = self.block(layer, &h, &mask, &cos, &sin)?;
-            if i == context_idx {
-                context = Some(h.clone());
-            }
+        let policy = if self.cfg.num_layers >= 2 {
+            TapPolicy::blocks(vec![self.cfg.num_layers - 2, self.cfg.num_layers - 1])
+        } else {
+            TapPolicy::hidden_states(vec![0, self.cfg.num_layers])
         }
-        let context = context.expect("chatglm3 has >= 2 layers");
-        // pooled = h[:, s-1, :] (the last sequence position of the final hidden state).
-        let pooled = h.narrow(1, s - 1, 1)?.squeeze(1)?.reshape((1, hidden))?;
+        .with_final_norm(FinalNormPolicy::None)
+        .with_mask_mode(TapMaskMode::Explicit);
+
+        let taps = self
+            .lm
+            .encode_taps_at(&ids, &positions, AttnMask::Additive(&mask), &policy)
+            .map_err(from_llm)?
+            .into_list()
+            .map_err(from_llm)?;
+
+        let context = taps[0].clone();
+        let pooled = taps[1]
+            .narrow(1, s - 1, 1)?
+            .squeeze(1)?
+            .reshape((1, hidden))?;
         Ok((context, pooled))
     }
 
-    /// Test-only: whether every GLM projection (qkv / dense / h_to_4h / h4_to_h) across every layer
-    /// loaded packed — i.e. a pre-quantized MLX tier was detected on all four projections (sc-10819).
+    /// Test-only: whether every GLM projection (qkv / dense / h_to_4h / h4_to_h) across every
+    /// layer loaded packed — i.e. a pre-quantized MLX tier was detected (sc-10819).
     #[cfg(test)]
     pub(crate) fn all_projections_packed(&self) -> bool {
-        self.layers.iter().all(|l| {
-            l.qkv.is_quantized()
-                && l.dense.is_quantized()
-                && l.h_to_4h.is_quantized()
-                && l.h4_to_h.is_quantized()
-        })
+        self.lm.is_quantized()
     }
 
-    /// One GLM block: pre-norm residual attention then pre-norm residual SwiGLU MLP.
-    fn block(
-        &self,
-        layer: &GlmBlock,
-        x: &Tensor,
-        mask: &Tensor,
-        cos: &Tensor,
-        sin: &Tensor,
-    ) -> CandleResult<Tensor> {
-        let r = self.attn(
-            layer,
-            &__model_proof_output!(layer.input_ln.forward(x))?,
-            mask,
-            cos,
-            sin,
-        )?;
-        let h = (x + r)?;
-        let r = self.mlp(
-            layer,
-            &__model_proof_output!(layer.post_attn_ln.forward(&h))?,
-        )?;
-        &h + r
-    }
-
-    /// Fused-QKV GQA attention with GLM half-dim interleaved RoPE and an additive causal+padding mask.
-    fn attn(
-        &self,
-        layer: &GlmBlock,
-        x: &Tensor,
-        mask: &Tensor,
-        cos: &Tensor,
-        sin: &Tensor,
-    ) -> CandleResult<Tensor> {
-        let (b, s, _) = x.dims3()?;
-        let (nh, kv, d) = (
-            self.cfg.num_heads,
-            self.cfg.num_kv_groups,
-            self.cfg.head_dim,
-        );
-        // Fused QKV → [b, s, (nh + 2·kv), d]; head-major: heads 0..nh = q, nh..nh+kv = k, … = v.
-        let qkv = layer.qkv.forward(x)?.reshape((b, s, nh + 2 * kv, d))?;
-        let q = qkv.narrow(2, 0, nh)?;
-        let k = qkv.narrow(2, nh, kv)?;
-        let v = qkv.narrow(2, nh + kv, kv)?;
-
-        let q = self.apply_rope(&q, cos, sin)?;
-        let k = self.apply_rope(&k, cos, sin)?;
-
-        // [b, s, heads, d] → [b, heads, s, d].
-        let q = q.transpose(1, 2)?.contiguous()?;
-        let k = k.transpose(1, 2)?.contiguous()?;
-        let v = v.transpose(1, 2)?.contiguous()?;
-        // GQA: broadcast each KV head to `nh/kv` contiguous query heads.
-        let g = nh / kv;
-        let k = repeat_kv(&k, g)?;
-        let v = repeat_kv(&v, g)?;
-
-        let scale = 1.0 / (d as f64).sqrt();
-        let out = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
-            &q,
-            &k,
-            &v,
-            scale,
-            Some(mask),
-            nn::ops::softmax_last_dim,
-            candle_gen::ATTN_SCORES_BUDGET,
-        )?; // [b, nh, s, d]
-        let out = out.transpose(1, 2)?.contiguous()?.reshape((b, s, nh * d))?;
-        layer.dense.forward(&out)
-    }
-
-    /// SwiGLU MLP: `dense_h_to_4h` fuses gate+up (out `2·ffn`); `silu(gate)·up → dense_4h_to_h`.
-    fn mlp(&self, layer: &GlmBlock, x: &Tensor) -> CandleResult<Tensor> {
-        let ffn = self.cfg.ffn_hidden;
-        let gu = layer.h_to_4h.forward(x)?;
-        let gate = gu.narrow(D::Minus1, 0, ffn)?;
-        let up = gu.narrow(D::Minus1, ffn, ffn)?;
-        let gated = (nn::ops::silu(&gate)? * up)?;
-        layer.h4_to_h.forward(&gated)
-    }
-
-    /// Rotary `(cos, sin)`, each `[1, seq, 1, rotary_dim/2]`, for the given absolute `positions` (one
-    /// per sequence slot — Kolors' left-padded `position_ids`). θ = 10000, computed once.
+    #[cfg(test)]
     fn rope_tables(&self, positions: &[i64], dtype: DType) -> CandleResult<(Tensor, Tensor)> {
         glm_rope_tables(&self.cfg, positions, dtype, &self.device)
     }
 
-    /// GLM interleaved half-dim RoPE on `x` `[b, s, heads, d]`: rotate the first `rotary_dim` dims as
-    /// adjacent pairs `(x[2i], x[2i+1])` against `(cos, sin)` `[1, s, 1, rotary_dim/2]`; pass the
-    /// trailing `d - rotary_dim` dims through.
-    ///
-    /// The shared [`candle_gen::rope::apply_rope`] (SW-6129) with [`glm_rope_spec`]: the fused
-    /// strided kernel on CUDA (q/k stay views of the fused QKV projection), and everywhere else the
-    /// shared reference chain — bit-identical to the even/odd narrow, `x0·cos − x1·sin`,
-    /// `x0·sin + x1·cos`, stack and pass-through cat this used to carry, in the activation dtype.
-    fn apply_rope(&self, x: &Tensor, cos: &Tensor, sin: &Tensor) -> CandleResult<Tensor> {
-        candle_gen::rope::apply_rope(x, cos, sin, &glm_rope_spec(self.cfg.rotary_dim))
-    }
-
-    /// Additive `[1, 1, s, s]` mask in `dtype` (B==1), mirroring the reference `get_masks`: a real query row
-    /// `i` attends key `j` iff causal (`j ≤ i`) and the key is not padding; a padding query row attends
-    /// everything (so its hidden state is deterministic). Disallowed → a large finite negative.
+    /// Additive `[1, 1, s, s]` mask in `dtype` (B==1), mirroring the reference `get_masks`: a real
+    /// query row `i` attends key `j` iff causal (`j ≤ i`) and the key is not padding; a padding
+    /// query row attends everything (so its hidden state is deterministic).
     fn causal_padding_mask(
         &self,
         attention_mask: &[u32],
@@ -299,8 +275,8 @@ impl ChatGlmModel {
 }
 
 /// Flat `[b·s·s]` additive-mask data: for each batch row, query `i` is masked off key `j` (value
-/// `-1e30`) unless that row's own padding allows it (causal AND non-pad key, OR a pad query). Pure (no
-/// device), so the per-row mask logic is unit-testable. Assumes `m.len() == b·s`.
+/// `-1e30`) unless that row's own padding allows it (causal AND non-pad key, OR a pad query). Pure
+/// (no device), so the per-row mask logic is unit-testable. Assumes `m.len() == b·s`.
 fn causal_padding_data(m: &[u32], b: usize, s: usize) -> Vec<f32> {
     let neg = -1e30f32;
     let mut data = vec![0f32; b * s * s];
@@ -319,24 +295,22 @@ fn causal_padding_data(m: &[u32], b: usize, s: usize) -> Vec<f32> {
     data
 }
 
-/// GLM's RoPE convention: interleaved pairs on `[b, s, heads, d]`, the first `rotary_dim` lanes,
-/// products and sums in the activation dtype.
+#[cfg(test)]
 fn glm_rope_spec(rotary_dim: usize) -> RopeSpec {
     RopeSpec::interleaved(RopeLayout::Bshd)
         .with_math(RopeMath::Native)
         .with_rotary_dim(rotary_dim)
 }
 
-/// GLM RoPE `(cos, sin)` `[1, s, 1, rotary_dim/2]` for explicit `positions` (left-pad aware), in
-/// `dtype` on `device`.
+#[cfg(test)]
 fn glm_rope_tables(
     cfg: &ChatGlmConfig,
     positions: &[i64],
     dtype: DType,
     device: &Device,
 ) -> CandleResult<(Tensor, Tensor)> {
-    let half = cfg.rotary_dim / 2; // 32
-    let rot = cfg.rotary_dim as f64; // 64
+    let half = cfg.rotary_dim / 2;
+    let rot = cfg.rotary_dim as f64;
     let inv_freq: Vec<f32> = (0..half)
         .map(|j| (1.0 / cfg.rope_base.powf((2 * j) as f64 / rot)) as f32)
         .collect();
@@ -362,16 +336,13 @@ mod tests {
 
     const GS: usize = 64;
 
-    /// A tiny ChatGLM3 config exercising every packed path cheaply on CPU: every Linear in-dim is a
-    /// multiple of the group 64, `num_layers >= 2` (so the penultimate context read is valid), GQA with
-    /// 2 KV groups broadcast to 4 query heads.
     fn tiny_cfg() -> ChatGlmConfig {
         ChatGlmConfig {
             hidden_size: 64,
             num_layers: 2,
             num_heads: 4,
             num_kv_groups: 2,
-            head_dim: 16, // num_heads·head_dim = 64 = hidden_size
+            head_dim: 16,
             ffn_hidden: 64,
             rms_eps: 1e-5,
             rope_base: 10_000.0,
@@ -380,9 +351,6 @@ mod tests {
         }
     }
 
-    /// The exact affine grid an MLX Q4 pack of `[out, in]` represents (row-major group-64 affine), so a
-    /// dense reference can be built from the SAME numbers the packed path repacks. Mirrors the sc-9527
-    /// SDXL-CLIP parity test's `grid`.
     fn grid(out_f: usize, in_f: usize) -> Vec<f32> {
         let codes: Vec<u8> = (0..out_f * in_f)
             .map(|i| ((i * 5 + 3) % 16) as u8)
@@ -399,8 +367,6 @@ mod tests {
             .collect()
     }
 
-    /// Insert an MLX Q4 packed triple (`{base}.weight` u32 LSB-first nibbles + per-group `.scales` /
-    /// `.biases`) for `[out, in]`, plus an optional dense `.bias`.
     fn pack(map: &mut HashMap<String, Tensor>, base: &str, out_f: usize, in_f: usize, bias: bool) {
         let dev = Device::Cpu;
         let codes: Vec<u8> = (0..out_f * in_f)
@@ -438,8 +404,6 @@ mod tests {
         }
     }
 
-    /// Insert a dense `{base}.weight` (+ optional `.bias`) at the SAME affine grid the packed triple
-    /// represents — so packed-vs-dense parity is isolated to the quantization.
     fn dense_lin(
         map: &mut HashMap<String, Tensor>,
         base: &str,
@@ -460,8 +424,6 @@ mod tests {
         }
     }
 
-    /// Build a full ChatGLM3 checkpoint map (embedding + per-layer RMSNorms dense; the four projections
-    /// packed or dense at the SAME grid) for `cfg`.
     fn build_checkpoint(cfg: &ChatGlmConfig, packed: bool) -> HashMap<String, Tensor> {
         let dev = Device::Cpu;
         let mut m = HashMap::new();
@@ -533,12 +495,9 @@ mod tests {
         (vb, tmp)
     }
 
-    /// A short left-padded token batch (real tokens after one pad slot) — the shape `encode_prompt`
-    /// threads through the mask + RoPE.
     fn tiny_tokens(cfg: &ChatGlmConfig) -> KolorsTokens {
         let s = 5usize;
         let input_ids: Vec<u32> = (0..s as u32).map(|i| i % cfg.vocab_size as u32).collect();
-        // One leading pad, then real; position_ids restart at 0 for the first real token (left-pad).
         let attention_mask = vec![0u32, 1, 1, 1, 1];
         let position_ids: Vec<i64> = vec![0, 0, 1, 2, 3];
         KolorsTokens {
@@ -548,8 +507,6 @@ mod tests {
         }
     }
 
-    /// A `.scales`-sibling checkpoint routes every GLM projection to the packed path; a dense one falls
-    /// back — the packed-detect superset (sc-10819).
     #[test]
     fn packed_detect_fires_on_chatglm_layout() {
         let tmp = tempfile::tempdir().unwrap();
@@ -579,9 +536,6 @@ mod tests {
         let model = ChatGlmModel::new_gs(cfg, vb, GS).unwrap();
         let tokens = tiny_tokens(&cfg);
 
-        // Both helpers construct their values from f32 host data. The requested activation dtype
-        // must be applied before RoPE multiplication / mask addition, because Candle rejects mixed
-        // BF16/F32 tensor arithmetic rather than implicitly promoting it.
         let (cos, sin) = model
             .rope_tables(&tokens.position_ids, DType::BF16)
             .unwrap();
@@ -605,9 +559,6 @@ mod tests {
         std::fs::remove_file(checkpoint).ok();
     }
 
-    /// The packed ChatGLM3 encode matches the dense encode built from the SAME affine grid, within the
-    /// shared `candle_gen::quant` packed-vs-dense tolerance (cosine > 0.99999) — proving the packed load
-    /// path is numerically faithful for BOTH Kolors conditioning outputs (penultimate context + pooled).
     #[test]
     #[ignore = "model inference; explicit model workflow only"]
     fn packed_vs_dense_encode_parity() {
@@ -641,23 +592,19 @@ mod tests {
 
     #[test]
     fn causal_padding_data_uses_per_row_padding() {
-        // Row 0 all-real ([1,1,1]); row 1 key 0 padded ([0,1,1]).
         let s = 3;
         let m = [1u32, 1, 1, /* row 1 */ 0, 1, 1];
         let data = causal_padding_data(&m, 2, s);
         let neg = -1e30f32;
         let at = |bi: usize, i: usize, j: usize| data[(bi * s + i) * s + j];
 
-        // Row 0 is a plain causal mask.
-        assert_eq!(at(0, 0, 1), neg); // future key masked
-        assert_eq!(at(0, 1, 0), 0.0); // past real key attended
+        assert_eq!(at(0, 0, 1), neg);
+        assert_eq!(at(0, 1, 0), 0.0);
 
-        // Row 1, query 1 (real): key 0 is padding ⇒ masked even though causal.
         assert_eq!(at(1, 1, 0), neg);
         assert_eq!(at(1, 1, 1), 0.0);
         assert_ne!(at(0, 1, 0), at(1, 1, 0));
 
-        // Row 1, query 0 is itself padding ⇒ attends everything.
         assert_eq!(at(1, 0, 0), 0.0);
         assert_eq!(at(1, 0, 2), 0.0);
         assert_ne!(at(0, 0, 2), at(1, 0, 2));
@@ -669,7 +616,6 @@ mod tests {
 mod sw6129_rope_route_tests {
     use super::*;
 
-    /// Deterministic xorshift values in [-2, 2) (no device RNG).
     fn values(dims: &[usize], seed: u64, device: &Device) -> Tensor {
         let n: usize = dims.iter().product();
         let mut s = seed | 1;
@@ -696,7 +642,6 @@ mod sw6129_rope_route_tests {
             .collect()
     }
 
-    /// The former private apply, verbatim (`rot` = `rotary_dim`).
     fn former_apply(rot: usize, x: &Tensor, cos: &Tensor, sin: &Tensor) -> Tensor {
         let (b, s, h, d) = x.dims4().unwrap();
         let half = rot / 2;
@@ -714,9 +659,6 @@ mod sw6129_rope_route_tests {
         Tensor::cat(&[&rotated, &x_pass], 3).unwrap()
     }
 
-    /// The shared route equals the former apply bit for bit on CPU in f32 / bf16 / f16 at the
-    /// ChatGLM3-6B geometry (head_dim 128, rotary 64, left-padded positions), on a q view of a
-    /// fused QKV projection like the real call site.
     #[test]
     fn shared_rope_route_matches_the_former_private_chain() {
         let cfg = ChatGlmConfig::chatglm3_6b();
@@ -735,9 +677,6 @@ mod sw6129_rope_route_tests {
         }
     }
 
-    /// SW-6129 CUDA smoke: kolors chatglm3 apply_rope (f32, fused-QKV views, rotary 64/128) on CUDA device 0 takes the fused strided RoPE (every call counted
-    /// `fused`) and is bit-identical to the same call with the kernel switch off (the shared
-    /// reference chain) — the bf16 / production-dtype run the CPU goldens cannot see.
     #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "CUDA compute: run by the validation workflow, not CI"]
@@ -747,8 +686,6 @@ mod sw6129_rope_route_tests {
         let dev = Device::new_cuda(0).unwrap();
         let _media = media_fused_policy_guard(Some(true));
         let _kernel = ROPE_PATH.guard(Some(true));
-        // ChatGLM3-6B: 32 q / 2 kv heads x 128 viewed out of the fused QKV, 256 tokens, f32 (the
-        // Kolors encoder's compute dtype).
         let cfg = ChatGlmConfig::chatglm3_6b();
         let positions: Vec<i64> = (0..256).collect();
         let (cos, sin) = glm_rope_tables(&cfg, &positions, DType::F32, &dev).unwrap();

@@ -23,7 +23,7 @@
 
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use candle_gen::candle_core::{DType, Device, IndexOp, Tensor};
 use candle_gen::candle_nn::VarBuilder;
@@ -37,7 +37,7 @@ use candle_transformers::models::flux::sampling::unpack;
 /// The PiD backbone (latent-space) tag for Chroma (epic 7840 / sc-7853). Chroma is a FLUX.1-lineage
 /// DiT over the FLUX.1 16-ch VAE, so its latent space is `flux` — the same 4× SR student FLUX resolves.
 const PID_BACKBONE: &str = "flux";
-use candle_transformers::models::t5::T5EncoderModel;
+use candle_gen::towers::t5::T5Encoder;
 use rand::{rngs::StdRng, SeedableRng};
 use tokenizers::Tokenizer;
 
@@ -63,12 +63,11 @@ pub(crate) struct Pipeline {
 }
 
 /// The loaded Chroma components, `Arc`-shared so the generator can cache them across `generate`
-/// calls. The T5 encoder is behind a `Mutex` (its `forward` takes `&mut self` for the
-/// relative-position-bias cache) — locked only for the once-per-request text encode.
+/// calls.
 #[derive(Clone)]
 pub(crate) struct Components {
     tokenizer: Arc<Tokenizer>,
-    t5: Arc<Mutex<T5EncoderModel>>,
+    t5: Arc<T5Encoder>,
     transformer: Arc<ChromaTransformer>,
     vae: Arc<Vae>,
     cfg: ChromaTransformerConfig,
@@ -78,7 +77,7 @@ pub(crate) struct Components {
 
 struct TextComponents {
     tokenizer: Tokenizer,
-    t5: Mutex<T5EncoderModel>,
+    t5: T5Encoder,
     cfg: ChromaTransformerConfig,
 }
 
@@ -223,7 +222,7 @@ impl Pipeline {
     fn load_text_components(&self) -> Result<TextComponents> {
         Ok(TextComponents {
             tokenizer: text::load_tokenizer()?,
-            t5: Mutex::new(text::load_t5(&self.root, &self.device)?),
+            t5: text::load_t5(&self.root, &self.device)?,
             cfg: ChromaTransformerConfig::default(),
         })
     }
@@ -561,14 +560,8 @@ impl Pipeline {
         self.encode_parts(&components.tokenizer, &components.t5, prompt)
     }
 
-    fn encode_parts(
-        &self,
-        tokenizer: &Tokenizer,
-        t5: &Mutex<T5EncoderModel>,
-        prompt: &str,
-    ) -> Result<Tensor> {
-        let mut t5 = candle_gen::lock_recover(t5);
-        let encoded = text::encode_prompt(tokenizer, &mut t5, prompt, &self.device)?;
+    fn encode_parts(&self, tokenizer: &Tokenizer, t5: &T5Encoder, prompt: &str) -> Result<Tensor> {
+        let encoded = text::encode_prompt(tokenizer, t5, prompt, &self.device)?;
         candle_gen::execution::component_runtime("chroma/t5", encoded.device(), encoded.dtype());
         Ok(encoded)
     }
@@ -797,6 +790,7 @@ fn pack(x: &Tensor) -> Result<Tensor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     #[derive(Clone)]
     struct RecordingSynchronizer {

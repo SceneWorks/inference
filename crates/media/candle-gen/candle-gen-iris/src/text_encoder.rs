@@ -356,24 +356,19 @@ impl IrisTextEncoder {
         let ids: Vec<u32> = window.input_ids.iter().map(|&i| i as u32).collect();
         let n = ids.len();
         let ids = Tensor::from_vec(ids, (1, n), &self.device)?;
-        let mut cache = self.lm.new_cache();
-        let states = self
-            .lm
-            .hidden_states(&ids, &mut cache, 0)
-            .map_err(from_llm)?;
-        let start = window.prefix_len;
         let real = window.window_tokens();
-        let picked: Vec<Tensor> = self
-            .hidden_layers
-            .iter()
-            .map(|&k| -> Result<Tensor> {
-                let state = states
-                    .get(k)
-                    .ok_or_else(|| Error::Msg(format!("iris: hidden state {k} not returned")))?;
-                Ok(state.narrow(1, start, real)?.to_dtype(DType::F32)?)
-            })
-            .collect::<Result<_>>()?;
-        let stacked = Tensor::stack(&picked, 2)?; // [1, real, layers, dim]
+        let policy = candle_llm::TapPolicy::hidden_states(self.hidden_layers.clone())
+            .with_final_norm(candle_llm::FinalNormPolicy::ApplyToFinalBlock)
+            .with_drop_prefix(window.prefix_len)
+            .with_combine(candle_llm::TapCombine::Stack { axis: 2 })
+            .with_mask_mode(candle_llm::TapMaskMode::Causal);
+        let stacked = self
+            .lm
+            .encode_taps(&ids, candle_llm::primitives::AttnMask::Causal, &policy)
+            .map_err(from_llm)?
+            .into_single()
+            .map_err(from_llm)?
+            .to_dtype(DType::F32)?; // [1, real, layers, dim]
         let pad = self.max_length - real;
         let states = if pad > 0 {
             let zeros = Tensor::zeros(

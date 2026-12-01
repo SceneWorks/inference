@@ -1,294 +1,81 @@
-//! FLUX.2's decoder-LM text encoder. Two checkpoints share this graph: klein's **Qwen3** (36 layers,
-//! hidden 4096, θ=1e6, eps 1e-6, per-head q/k-norm, `model.*` keys) and dev's **Mistral** (the
-//! language tower of a `Mistral3ForConditionalGeneration`: hidden 5120, θ=1e9, eps 1e-5, **no**
-//! q/k-norm, `language_model.model.*` keys). Their intermediate hidden states — Qwen3 layers
-//! (9, 18, 27) → `[B, S, 12288]`, Mistral layers (10, 20, 30) → `[B, S, 15360]` — are concatenated
-//! into the transformer's `prompt_embeds`. Port of `mlx-gen-flux2`'s `text_encoder/` module (which
-//! likewise unifies both behind a single `qk_norm` flag).
+//! FLUX.2's decoder-LM text encoder, backed by the shared [`candle_llm::CausalLm`] decoder and
+//! [`candle_llm::TapPolicy`] (`TapCombine::ConcatLastDim`, `FinalNormPolicy::None`), plus full
+//! KV-cached decode for FLUX.2-dev caption upsampling.
 //!
-//! Both: GQA (32 query / 8 kv heads), **bias-less** q/k/v/o projections, HF half-split RoPE, SwiGLU
-//! MLP, pre-norm residual blocks. The ordinary prompt path runs only up to `max(out_layers)`, applies
-//! no final norm, and concatenates the three saved states. Dev additionally loads all 40 layers plus
-//! the final norm/lm_head for caption upsampling with a contiguous per-layer KV cache. Runs in f32
-//! (the transformer's x/context embedders require f32 input). The per-head q/k RMSNorm is the Qwen3
-//! addition — gated by `te_qk_norm` (klein on, dev off).
+//! Two checkpoints share this path: klein's **Qwen3-8B** (`[9, 18, 27]` concat, per-head
+//! q/k-norm, `model.*` keys) and dev's **Mistral3-24B** (`[10, 20, 30]` concat, no q/k-norm,
+//! `language_model.model.*` keys, all 40 layers + `norm`/`lm_head` for caption upsampling).
 
-use candle_gen::candle_core::{DType, Device, Result, Tensor, D};
-use candle_gen::candle_nn::{ops::softmax_last_dim, rms_norm, Module, RmsNorm, VarBuilder};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use candle_gen::candle_core::{DType, Device, Error as CandleCoreError, Result, Tensor, D};
+use candle_gen::candle_nn::linear::NativeLinearWeight;
+use candle_gen::candle_nn::VarBuilder;
 use candle_gen::gen_core::Quant;
-use candle_gen::quant::ComponentFold;
+use candle_llm::core_llm::ComputePrecision;
 use candle_llm::decode::{
     generate_speculative_with, FinishReason, GenerationConfig, LogitsScope, NoProposer,
     SpeculativePrompt, StepModel, StepOutput, StepRequest,
 };
+use candle_llm::primitives::attention::AttnMask;
+use candle_llm::primitives::projection::QuantSpec;
+use candle_llm::primitives::weights::Weights as LlmWeights;
 use candle_llm::primitives::{
     tensor_bytes, CacheMemory, ContiguousKvCache, DecodeCache, KvCache, SamplingParams,
 };
+use candle_llm::{
+    Architecture, CausalLm, EncoderLoadOptions, FinalNormPolicy, ModelConfig, TapCombine,
+    TapMaskMode, TapPolicy,
+};
 
 use crate::config::Flux2Config;
-use crate::quant::{rms_norm_to, QEmbedding, QLinear};
-use candle_gen::attention::repeat_kv;
-use candle_gen::grounding::Rotary;
 
-struct Attention {
-    q_proj: QLinear,
-    k_proj: QLinear,
-    v_proj: QLinear,
-    o_proj: QLinear,
-    /// Per-head q/k RMSNorm over the head dim — `Some` for Qwen3 (klein), `None` for Mistral (dev).
-    q_norm: Option<RmsNorm>,
-    k_norm: Option<RmsNorm>,
-    n_heads: usize,
-    n_kv_heads: usize,
-    head_dim: usize,
-    /// RMSNorm eps, kept so the q/k norms can be rebuilt on the GPU by the CPU-staged quant path.
-    eps: f64,
-}
-
-impl Attention {
-    fn new(cfg: &Flux2Config, vb: VarBuilder) -> Result<Self> {
-        let h = cfg.te_hidden_size;
-        let (nh, nkv, hd) = (cfg.te_n_heads, cfg.te_n_kv_heads, cfg.te_head_dim);
-        // Mistral (dev) has no `q_norm`/`k_norm` weights — only build them when the variant carries
-        // per-head q/k-norm, so loading the dev tower doesn't look for absent keys.
-        let (q_norm, k_norm) = if cfg.te_qk_norm {
-            (
-                Some(rms_norm(hd, cfg.te_rms_norm_eps, vb.pp("q_norm"))?),
-                Some(rms_norm(hd, cfg.te_rms_norm_eps, vb.pp("k_norm"))?),
-            )
-        } else {
-            (None, None)
-        };
-        Ok(Self {
-            q_proj: QLinear::linear_detect(h, nh * hd, &vb, "q_proj", false)?,
-            k_proj: QLinear::linear_detect(h, nkv * hd, &vb, "k_proj", false)?,
-            v_proj: QLinear::linear_detect(h, nkv * hd, &vb, "v_proj", false)?,
-            o_proj: QLinear::linear_detect(nh * hd, h, &vb, "o_proj", false)?,
-            q_norm,
-            k_norm,
-            n_heads: nh,
-            n_kv_heads: nkv,
-            head_dim: hd,
-            eps: cfg.te_rms_norm_eps,
-        })
-    }
-
-    fn quantize_onto(&mut self, quant: Quant, device: &Device) -> Result<()> {
-        self.q_proj
-            .quantize_component(quant, ComponentFold::Int8FastOnto(device))?;
-        self.k_proj
-            .quantize_component(quant, ComponentFold::Int8FastOnto(device))?;
-        self.v_proj
-            .quantize_component(quant, ComponentFold::Int8FastOnto(device))?;
-        self.o_proj
-            .quantize_component(quant, ComponentFold::Int8FastOnto(device))?;
-        if let Some(n) = &self.q_norm {
-            self.q_norm = Some(rms_norm_to(n, self.eps, device)?);
-        }
-        if let Some(n) = &self.k_norm {
-            self.k_norm = Some(rms_norm_to(n, self.eps, device)?);
-        }
-        Ok(())
-    }
-
-    fn forward(&self, x: &Tensor, rotary: &Rotary, mask: &Tensor) -> Result<Tensor> {
-        let (b, s, _) = x.dims3()?;
-        let (nh, nkv, hd) = (self.n_heads, self.n_kv_heads, self.head_dim);
-
-        // Project, reshape to [B, H, S, D]. Per-head q/k RMSNorm (over the head_dim axis, before
-        // RoPE) is Qwen3-only; for Mistral (dev) q/k pass straight through.
-        let q = self.q_proj.forward(x)?.reshape((b, s, nh, hd))?;
-        let k = self.k_proj.forward(x)?.reshape((b, s, nkv, hd))?;
-        let v = self.v_proj.forward(x)?.reshape((b, s, nkv, hd))?;
-        let q = match &self.q_norm {
-            Some(n) => n.forward(&q)?,
-            None => q,
-        }
-        .transpose(1, 2)?; // [B, nh, S, D]
-        let k = match &self.k_norm {
-            Some(n) => n.forward(&k)?,
-            None => k,
-        }
-        .transpose(1, 2)?; // [B, nkv, S, D]
-        let v = v.transpose(1, 2)?.contiguous()?;
-
-        let (q, k) = rotary.apply(&q, &k)?;
-        // GQA: repeat kv heads to query-head count.
-        let k = repeat_kv(&k, nh / nkv)?;
-        let v = repeat_kv(&v, nh / nkv)?;
-
-        let scale = (hd as f64).powf(-0.5);
-        let o = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
-            &q,
-            &k,
-            &v,
-            scale,
-            Some(mask),
-            softmax_last_dim,
-            candle_gen::ATTN_SCORES_BUDGET,
-        )?; // [B, nh, S, D]
-        let o = o.transpose(1, 2)?.reshape((b, s, nh * hd))?;
-        self.o_proj.forward(&o)
-    }
-
-    fn forward_step(
-        &self,
-        x: &Tensor,
-        rotary: &Rotary,
-        cache: &mut ContiguousKvCache,
-        layer: usize,
-        offset: usize,
-    ) -> Result<Tensor> {
-        let (b, q_len, _) = x.dims3()?;
-        let (nh, nkv, hd) = (self.n_heads, self.n_kv_heads, self.head_dim);
-        let q = self.q_proj.forward(x)?.reshape((b, q_len, nh, hd))?;
-        let k = self.k_proj.forward(x)?.reshape((b, q_len, nkv, hd))?;
-        let v = self.v_proj.forward(x)?.reshape((b, q_len, nkv, hd))?;
-        let q = match &self.q_norm {
-            Some(n) => n.forward(&q)?,
-            None => q,
-        }
-        .transpose(1, 2)?;
-        let k = match &self.k_norm {
-            Some(n) => n.forward(&k)?,
-            None => k,
-        }
-        .transpose(1, 2)?;
-        let v = v.transpose(1, 2)?.contiguous()?;
-        let (q, k) = rotary.apply_at(&q, &k, offset)?;
-        let (k, v) = cache
-            .update(layer, &k, &v)
-            .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
-        let total = k.dim(2)?;
-        let k = repeat_kv(&k, nh / nkv)?;
-        let v = repeat_kv(&v, nh / nkv)?;
-        let scale = (hd as f64).powf(-0.5);
-        let mask = if q_len > 1 {
-            let mut data = vec![0f32; b * q_len * total];
-            for bi in 0..b {
-                for qi in 0..q_len {
-                    for ki in 0..total {
-                        if ki > offset + qi {
-                            data[(bi * q_len + qi) * total + ki] = f32::NEG_INFINITY;
-                        }
-                    }
-                }
-            }
-            Some(Tensor::from_vec(data, (b, 1, q_len, total), x.device())?)
-        } else {
-            None
-        };
-        let o = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
-            &q,
-            &k,
-            &v,
-            scale,
-            mask.as_ref(),
-            softmax_last_dim,
-            candle_gen::ATTN_SCORES_BUDGET,
-        )?;
-        self.o_proj
-            .forward(&o.transpose(1, 2)?.reshape((b, q_len, nh * hd))?)
+fn from_llm(e: candle_llm::Error) -> CandleCoreError {
+    match e {
+        candle_llm::Error::Candle(c) => c,
+        other => CandleCoreError::Msg(format!("flux2 te: {other}")),
     }
 }
 
-struct Mlp {
-    gate: QLinear,
-    up: QLinear,
-    down: QLinear,
-}
-
-impl Mlp {
-    fn new(cfg: &Flux2Config, vb: VarBuilder) -> Result<Self> {
-        let (h, i) = (cfg.te_hidden_size, cfg.te_intermediate_size);
-        Ok(Self {
-            gate: QLinear::linear_detect(h, i, &vb, "gate_proj", false)?,
-            up: QLinear::linear_detect(h, i, &vb, "up_proj", false)?,
-            down: QLinear::linear_detect(i, h, &vb, "down_proj", false)?,
-        })
+fn collect_vb_weight_shaped(
+    vb: &VarBuilder,
+    rel_base: &str,
+    full_base: &str,
+    shape: (usize, usize),
+    allow_native: bool,
+    out: &mut HashMap<String, Tensor>,
+    native: &mut HashMap<String, Arc<dyn NativeLinearWeight>>,
+) -> Result<()> {
+    let w_rel = format!("{rel_base}.weight");
+    let w_full = format!("{full_base}.weight");
+    if allow_native {
+        if let Some(op) = vb.native_linear_weight_with_shape(&w_rel, Some(shape))? {
+            native.insert(w_full, op);
+            return Ok(());
+        }
     }
-
-    fn quantize_onto(&mut self, quant: Quant, device: &Device) -> Result<()> {
-        self.gate
-            .quantize_component(quant, ComponentFold::Int8FastOnto(device))?;
-        self.up
-            .quantize_component(quant, ComponentFold::Int8FastOnto(device))?;
-        self.down
-            .quantize_component(quant, ComponentFold::Int8FastOnto(device))
+    if candle_gen::candle_layers::stored_ggml::stored_ggml_vb(vb, rel_base)?.is_some() {
+        let host_vb = vb.clone().set_device(Device::Cpu);
+        out.insert(w_full, host_vb.get_unchecked_dtype(&w_rel, DType::U8)?);
+        return Ok(());
     }
-
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let g = self.gate.forward(x)?.silu()?;
-        let u = self.up.forward(x)?;
-        self.down.forward(&(g * u)?)
+    let scales_rel = format!("{rel_base}.scales");
+    if vb.contains_tensor(&scales_rel) {
+        let host_vb = vb.clone().set_device(Device::Cpu);
+        out.insert(w_full, host_vb.get_unchecked_dtype(&w_rel, DType::U32)?);
+        out.insert(
+            format!("{full_base}.scales"),
+            host_vb.get_unchecked_dtype(&scales_rel, DType::F32)?,
+        );
+        out.insert(
+            format!("{full_base}.biases"),
+            host_vb.get_unchecked_dtype(&format!("{rel_base}.biases"), DType::F32)?,
+        );
+        return Ok(());
     }
-}
-
-struct DecoderLayer {
-    input_ln: RmsNorm,
-    post_ln: RmsNorm,
-    attn: Attention,
-    mlp: Mlp,
-    eps: f64,
-}
-
-impl DecoderLayer {
-    fn new(cfg: &Flux2Config, vb: VarBuilder) -> Result<Self> {
-        Ok(Self {
-            input_ln: rms_norm(
-                cfg.te_hidden_size,
-                cfg.te_rms_norm_eps,
-                vb.pp("input_layernorm"),
-            )?,
-            post_ln: rms_norm(
-                cfg.te_hidden_size,
-                cfg.te_rms_norm_eps,
-                vb.pp("post_attention_layernorm"),
-            )?,
-            attn: Attention::new(cfg, vb.pp("self_attn"))?,
-            mlp: Mlp::new(cfg, vb.pp("mlp"))?,
-            eps: cfg.te_rms_norm_eps,
-        })
-    }
-
-    fn quantize_onto(&mut self, quant: Quant, device: &Device) -> Result<()> {
-        self.attn.quantize_onto(quant, device)?;
-        self.mlp.quantize_onto(quant, device)?;
-        self.input_ln = rms_norm_to(&self.input_ln, self.eps, device)?;
-        self.post_ln = rms_norm_to(&self.post_ln, self.eps, device)?;
-        Ok(())
-    }
-
-    fn forward(&self, x: &Tensor, rotary: &Rotary, mask: &Tensor) -> Result<Tensor> {
-        let h = (x + self.attn.forward(
-            &__model_proof_output!(self.input_ln.forward(x))?,
-            rotary,
-            mask,
-        )?)?;
-        &h + self
-            .mlp
-            .forward(&__model_proof_output!(self.post_ln.forward(&h))?)?
-    }
-
-    fn forward_step(
-        &self,
-        x: &Tensor,
-        rotary: &Rotary,
-        cache: &mut ContiguousKvCache,
-        layer: usize,
-        offset: usize,
-    ) -> Result<Tensor> {
-        let h = (x + self.attn.forward_step(
-            &__model_proof_output!(self.input_ln.forward(x))?,
-            rotary,
-            cache,
-            layer,
-            offset,
-        )?)?;
-        &h + self
-            .mlp
-            .forward(&__model_proof_output!(self.post_ln.forward(&h))?)?
-    }
+    out.insert(w_full, vb.get(shape, &w_rel)?);
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -298,155 +85,205 @@ pub struct UpsampleSampling {
     pub seed: u64,
 }
 
-/// The FLUX.2 decoder-LM prompt-embeds encoder. Backbone varies by variant (Qwen3 for klein,
-/// Mistral for dev) — hence the variant-neutral name; the assembly (`DecoderLayer`s + `Rotary`) is
-/// shared and dispatched off `Flux2Config`, so this single type loads/runs either tower.
+/// The FLUX.2 decoder-LM prompt-embeds encoder (and dev Mistral3 caption upsampler), backed by
+/// [`candle_llm::CausalLm`].
 pub struct Flux2PromptEncoder {
-    embed_tokens: QEmbedding,
-    layers: Vec<DecoderLayer>,
-    rotary: Rotary,
-    out_layers: [usize; 3],
-    max_run: usize,
-    final_norm: Option<RmsNorm>,
-    lm_head: Option<QLinear>,
-    eps: f64,
+    lm: CausalLm,
+    policy: TapPolicy,
+    max_seq: usize,
 }
 
 impl Flux2PromptEncoder {
     /// Build under `cfg.te_prefix` (klein Qwen3: `model`; dev Mistral: `language_model.model`).
-    /// Klein constructs only the first `max(out_layers)` blocks and no generation head. Dev retains
-    /// that exact prompt-embedding path while also loading all 40 blocks plus `norm`/`lm_head` for
-    /// native autoregressive caption upsampling.
+    /// Klein constructs only the first `max(out_layers)` blocks and no generation head. Dev
+    /// retains that exact prompt-embedding path while also loading all 40 blocks plus
+    /// `norm`/`lm_head` for native autoregressive caption upsampling.
     pub fn new(cfg: &Flux2Config, vb: VarBuilder) -> Result<Self> {
+        let policy = TapPolicy::hidden_states(cfg.te_out_layers.to_vec())
+            .with_final_norm(FinalNormPolicy::None)
+            .with_combine(TapCombine::ConcatLastDim)
+            .with_mask_mode(TapMaskMode::CausalWithPadding);
+        let options = if cfg.te_qk_norm {
+            EncoderLoadOptions::for_tap_policy(&policy, cfg.te_n_layers)
+                .map_err(|e| CandleCoreError::Msg(format!("flux2 te: {e}")))?
+        } else {
+            EncoderLoadOptions::full()
+        }
+        .with_weight_prefix(cfg.te_prefix)
+        .with_compute_precision(ComputePrecision::F32)
+        .with_prefer_dequant_forward(true);
+        let load_layers = options.max_layers.unwrap_or(cfg.te_n_layers);
+
         let model = vb.pp(cfg.te_prefix);
-        let embed_tokens = QEmbedding::detect(
+        let prefix = cfg.te_prefix;
+        let join_p = |leaf: &str| {
+            if prefix.is_empty() {
+                leaf.to_string()
+            } else {
+                format!("{prefix}.{leaf}")
+            }
+        };
+        let mut tensors = HashMap::new();
+        let mut native = HashMap::new();
+        collect_vb_weight_shaped(
             &model,
             "embed_tokens",
-            cfg.te_vocab_size,
+            &join_p("embed_tokens"),
+            (cfg.te_vocab_size, cfg.te_hidden_size),
+            false,
+            &mut tensors,
+            &mut native,
+        )?;
+        let (h, inter, nh, nkv, hd) = (
             cfg.te_hidden_size,
-        )?;
-        let max_run = *cfg.te_out_layers.iter().max().unwrap();
-        // Dev's Mistral3 caption-upsample path needs all 40 layers. Klein retains the exact early-stop
-        // prompt-embed load and never loads an autoregressive head.
-        let load_layers = if cfg.te_qk_norm {
-            max_run
-        } else {
-            cfg.te_n_layers
-        };
-        let mut layers = Vec::with_capacity(load_layers);
-        let vb_layers = model.pp("layers");
-        for i in 0..load_layers {
-            layers.push(DecoderLayer::new(cfg, vb_layers.pp(i))?);
-        }
-        let (final_norm, lm_head) = if cfg.te_qk_norm {
-            (None, None)
-        } else {
-            (
-                Some(rms_norm(
-                    cfg.te_hidden_size,
-                    cfg.te_rms_norm_eps,
-                    model.pp("norm"),
-                )?),
-                Some(QLinear::linear_detect(
-                    cfg.te_hidden_size,
-                    cfg.te_vocab_size,
-                    &vb.pp("language_model"),
-                    "lm_head",
-                    false,
-                )?),
-            )
-        };
-        let rotary = Rotary::new(
+            cfg.te_intermediate_size,
+            cfg.te_n_heads,
+            cfg.te_n_kv_heads,
             cfg.te_head_dim,
-            cfg.te_rope_theta,
-            (cfg.max_sequence_length
-                + 2 * candle_gen::gen_core::generator::MAX_ENHANCE_TOKENS as usize)
-                .max(1),
+        );
+        for i in 0..load_layers {
+            let lr = format!("layers.{i}");
+            let lf = join_p(&lr);
+            let lvb = model.pp(&lr);
+            tensors.insert(
+                format!("{lf}.input_layernorm.weight"),
+                lvb.get(h, "input_layernorm.weight")?,
+            );
+            tensors.insert(
+                format!("{lf}.post_attention_layernorm.weight"),
+                lvb.get(h, "post_attention_layernorm.weight")?,
+            );
+            if cfg.te_qk_norm {
+                tensors.insert(
+                    format!("{lf}.self_attn.q_norm.weight"),
+                    lvb.get(hd, "self_attn.q_norm.weight")?,
+                );
+                tensors.insert(
+                    format!("{lf}.self_attn.k_norm.weight"),
+                    lvb.get(hd, "self_attn.k_norm.weight")?,
+                );
+            }
+            for (proj, shape) in [
+                ("self_attn.q_proj", (nh * hd, h)),
+                ("self_attn.k_proj", (nkv * hd, h)),
+                ("self_attn.v_proj", (nkv * hd, h)),
+                ("self_attn.o_proj", (h, nh * hd)),
+                ("mlp.gate_proj", (inter, h)),
+                ("mlp.up_proj", (inter, h)),
+                ("mlp.down_proj", (h, inter)),
+            ] {
+                collect_vb_weight_shaped(
+                    &lvb,
+                    proj,
+                    &format!("{lf}.{proj}"),
+                    shape,
+                    true,
+                    &mut tensors,
+                    &mut native,
+                )?;
+            }
+        }
+        if !cfg.te_qk_norm {
+            tensors.insert(join_p("norm.weight"), model.get(h, "norm.weight")?);
+            collect_vb_weight_shaped(
+                &vb.pp("language_model"),
+                "lm_head",
+                "language_model.lm_head",
+                (cfg.te_vocab_size, h),
+                true,
+                &mut tensors,
+                &mut native,
+            )?;
+        }
+
+        let architecture = if cfg.te_qk_norm {
+            Architecture::Qwen3
+        } else {
+            Architecture::Llama
+        };
+        let model_cfg = ModelConfig {
+            hidden_size: h as i32,
+            intermediate_size: inter as i32,
+            num_layers: cfg.te_n_layers,
+            num_heads: nh as i32,
+            num_kv_heads: nkv as i32,
+            head_dim: hd as i32,
+            vocab_size: cfg.te_vocab_size as i32,
+            rms_norm_eps: cfg.te_rms_norm_eps as f32,
+            rope_theta: cfg.te_rope_theta,
+            rope_scaling: None,
+            tie_word_embeddings: false,
+            architecture,
+            max_position_embeddings: 0,
+            quantization: None,
+            moe: None,
+            attn_logit_softcap: None,
+            final_logit_softcap: None,
+            query_pre_attn_scalar: None,
+            partial_rotary_factor: 1.0,
+            mla: None,
+            yarn: None,
+            mrope_section: None,
+            gemma4: None,
+        };
+        let weights = LlmWeights::from_map_with_native(tensors, native, vb.device().clone());
+        let lm = CausalLm::from_weights_on_device_with_options(
+            &weights,
+            prefix,
+            model_cfg,
+            None,
+            vb.dtype(),
             vb.device(),
-        )?;
+            &options,
+        )
+        .map_err(from_llm)?;
+        let max_seq = (cfg.max_sequence_length
+            + 2 * candle_gen::gen_core::generator::MAX_ENHANCE_TOKENS as usize)
+            .max(1);
         Ok(Self {
-            embed_tokens,
-            layers,
-            rotary,
-            out_layers: cfg.te_out_layers,
-            max_run,
-            final_norm,
-            lm_head,
-            eps: cfg.te_rms_norm_eps,
+            lm,
+            policy,
+            max_seq,
         })
     }
 
-    /// Fold every projection to `Q4_0`/`Q8_0` **onto `device`** and carry the token embedding, RoPE
-    /// tables, and RMSNorms there too (CPU-staged dev quant path, sc-7457). Call after building the
-    /// dense encoder on the CPU; afterwards the encoder runs on `device`. The token embedding stays
-    /// full precision (a lookup, not a matmul) and is only moved to `device`.
+    /// Fold every projection to `Q4_0`/`Q8_0` **onto `device`** and carry the token embedding,
+    /// norms, and optional `lm_head` there too (CPU-staged dev quant path, sc-7457).
     pub fn quantize(&mut self, quant: Quant, device: &Device) -> Result<()> {
-        // The token embedding stays full precision when dense (a lookup, not a matmul) and is moved to
-        // `device`; when it loaded packed (MLX tier), it already lives on `device` and `to_device` is a
-        // no-op.
-        self.embed_tokens.to_device(device)?;
-        self.rotary = self.rotary.to_device(device)?;
-        for layer in &mut self.layers {
-            layer.quantize_onto(quant, device)?;
-        }
-        if let Some(norm) = &self.final_norm {
-            self.final_norm = Some(rms_norm_to(norm, self.eps, device)?);
-        }
-        if let Some(head) = &mut self.lm_head {
-            // The output head is an accuracy-sensitive dense leaf in the reference Mistral3
-            // upsampler. Keep it dense across Q4/Q8 tiers; only the transformer projections fold.
-            head.to_device(device)?;
-        }
-        Ok(())
+        let bits = match quant {
+            Quant::Q4 => 4,
+            Quant::Q8 => 8,
+            other => {
+                return Err(candle_gen::candle_core::Error::Msg(format!(
+                    "flux2 text encoder: runtime quantization {other:?} is not supported"
+                )))
+            }
+        };
+        let spec = QuantSpec::from_bits(bits).ok_or_else(|| {
+            CandleCoreError::Msg(format!("flux2 te: unsupported quantization bits {bits}"))
+        })?;
+        self.lm.quantize_onto(spec, device).map_err(from_llm)
     }
 
     /// `input_ids` / `attention_mask`: `[B, S]` (ids u32, mask 1=real/0=pad). Returns `prompt_embeds`
-    /// `[B, S, 3·hidden]` (f32): the layer-9/18/27 hidden states concatenated on the feature axis.
-    /// Hidden-state index 0 = embeddings; index k = output of layer k-1.
+    /// `[B, S, 3·hidden]` (f32): the selected hidden states concatenated on the feature axis.
     pub fn prompt_embeds(&self, input_ids: &Tensor, attention_mask: &Tensor) -> Result<Tensor> {
         let (b, s) = input_ids.dims2()?;
-        // The RoPE cos/sin tables are precomputed to a fixed `max_sequence_length`; a longer sequence
-        // would `narrow(0, 0, seq)` past the table end and fail with an opaque candle shape error deep
-        // in `Rotary::apply`. Reject it up front with a clear length message (sc-9386, mirroring the
-        // F-077 fix in krea/boogu). NOTE the public `Flux2Pipeline::encode` path already right-truncates
-        // the prompt to `max_sequence_length` via the gen-core tokenizer, so this can only fire for a
-        // caller that hands `prompt_embeds` raw over-length ids directly.
-        check_seq_len(s, self.rotary.max_seq()?)?;
+        check_seq_len(s, self.max_seq)?;
         let mask = build_mask(attention_mask, b, s, input_ids.device())?;
-        let mut hidden = self.embed_tokens.forward(input_ids)?.to_dtype(DType::F32)?;
-
-        let mut saved: Vec<(usize, Tensor)> = Vec::with_capacity(3);
-        if self.out_layers.contains(&0) {
-            saved.push((0, hidden.clone()));
-        }
-        for (i, layer) in self.layers.iter().take(self.max_run).enumerate() {
-            hidden = layer.forward(&hidden, &self.rotary, &mask)?;
-            let idx = i + 1;
-            if self.out_layers.contains(&idx) {
-                saved.push((idx, hidden.clone()));
-            }
-        }
-        let pick = |idx: usize| -> Result<Tensor> {
-            saved
-                .iter()
-                .find(|(k, _)| *k == idx)
-                .map(|(_, v)| v.clone())
-                .ok_or_else(|| {
-                    candle_gen::candle_core::Error::Msg(format!(
-                        "flux2 te: state {idx} not captured"
-                    ))
-                })
-        };
-        let [a, b_, c] = self.out_layers;
-        Tensor::cat(&[pick(a)?, pick(b_)?, pick(c)?], D::Minus1)
+        self.lm
+            .encode_taps(input_ids, AttnMask::Additive(&mask), &self.policy)
+            .map_err(from_llm)?
+            .into_single()
+            .map_err(from_llm)
     }
 
     pub(crate) fn embed(&self, input_ids: &Tensor) -> Result<Tensor> {
-        self.embed_tokens.forward(input_ids)?.to_dtype(DType::F32)
+        self.lm.embed(input_ids).map_err(from_llm)
     }
 
     pub(crate) fn device(&self) -> &Device {
-        self.rotary.device()
+        self.lm.device()
     }
 
     fn decode_logits_from_embeds(
@@ -455,36 +292,20 @@ impl Flux2PromptEncoder {
         cache: &mut ContiguousKvCache,
         offset: usize,
     ) -> Result<Tensor> {
-        let final_norm = self.final_norm.as_ref().ok_or_else(|| {
-            candle_gen::candle_core::Error::Msg(
+        if !self.lm.has_final_norm() || !self.lm.has_lm_head() {
+            return Err(CandleCoreError::Msg(
                 "flux2 caption-upsample: Mistral3 generation head is unavailable".to_owned(),
-            )
-        })?;
-        let lm_head = self.lm_head.as_ref().ok_or_else(|| {
-            candle_gen::candle_core::Error::Msg(
-                "flux2 caption-upsample: Mistral3 lm_head is unavailable".to_owned(),
-            )
-        })?;
-        let (b, q_len, hidden) = embeds.dims3()?;
-        check_seq_len(offset + q_len, self.rotary.max_seq()?)?;
-        let mut x = embeds.clone();
-        for (i, layer) in self.layers.iter().enumerate() {
-            x = layer.forward_step(&x, &self.rotary, cache, i, offset)?;
+            ));
         }
-        let last = x.narrow(1, q_len - 1, 1)?.reshape((b, hidden))?;
-        lm_head.forward(&final_norm.forward(&last)?)
+        let (_, q_len, _) = embeds.dims3()?;
+        check_seq_len(offset + q_len, self.max_seq)?;
+        self.lm
+            .decode_logits_from_embeds(embeds, cache, offset as i32)
+            .map_err(from_llm)
     }
 
     /// Autoregressive caption-upsampling generation from already-built prompt embeds
-    /// `[1, prompt_len, hidden]`. Returns the generated ids with `eos_token` excluded; stops at
-    /// `eos_token` or `sampling.max_new_tokens`. `cancel` is checked before the prefill and before
-    /// every draw, returning [`CandleError::Canceled`](candle_gen::CandleError::Canceled).
-    ///
-    /// The decode is the shared Candle engine's token-at-a-time loop
-    /// ([`generate_speculative_with`] with [`NoProposer`], epic sc-24432 E8) over this tower
-    /// (`CaptionStep`), drawing every token through the shared sampler from the pipeline's seed —
-    /// the same draw the pre-engine loop made (temperature only: no top-k, no top-p, no penalty),
-    /// so a seeded caption is token-identical.
+    /// `[1, prompt_len, hidden]`.
     pub fn generate_from_embeds(
         &self,
         prompt_embeds: &Tensor,
@@ -499,12 +320,11 @@ impl Flux2PromptEncoder {
             )));
         }
         candle_gen::check_cancel(cancel)?;
-        let mut cache = CaptionCache(ContiguousKvCache::new(self.layers.len()));
+        let mut cache = CaptionCache(self.lm.new_cache());
         let logits = self.decode_logits_from_embeds(prompt_embeds, &mut cache.0, 0)?;
         if sampling.max_new_tokens == 0 {
             return Ok(Vec::new());
         }
-        // The pre-engine loop checked before its first draw, after the prefill.
         candle_gen::check_cancel(cancel)?;
         let generation = GenerationConfig {
             max_new_tokens: sampling.max_new_tokens,
@@ -528,8 +348,6 @@ impl Flux2PromptEncoder {
             cancel,
             decode_cancel: &decode_cancel,
         };
-        // The engine's history is the penalty window: the caption draw reads none, and the prompt
-        // exists only as embeds here, so it is the prompt's length in placeholder ids.
         let history = vec![0; prompt_len];
         let run = generate_speculative_with(
             &step,
@@ -558,8 +376,6 @@ impl Flux2PromptEncoder {
     }
 }
 
-/// The caption tower's growing K/V cache as the engine's [`DecodeCache`]: its length is the
-/// cached positions, and a rollback truncates them.
 struct CaptionCache(ContiguousKvCache);
 
 impl DecodeCache for CaptionCache {
@@ -595,11 +411,6 @@ impl DecodeCache for CaptionCache {
     }
 }
 
-/// The caption-upsampling tower as the engine's [`StepModel`]: each step embeds its ids and runs
-/// them at the cache's next position. It serves the token-at-a-time loop only (the tower projects
-/// the last position), so a multi-token verify or a hidden-state request is refused. After every
-/// forward the pipeline's cancel flag is carried onto the engine's, so the engine's post-forward
-/// check stands where the pre-engine loop checked: before the draw.
 struct CaptionStep<'a> {
     encoder: &'a Flux2PromptEncoder,
     vocab: usize,
@@ -611,7 +422,7 @@ impl StepModel for CaptionStep<'_> {
     type Cache = CaptionCache;
 
     fn new_cache(&self) -> CaptionCache {
-        CaptionCache(ContiguousKvCache::new(self.encoder.layers.len()))
+        CaptionCache(self.encoder.lm.new_cache())
     }
 
     fn device(&self) -> &Device {
@@ -653,10 +464,6 @@ impl StepModel for CaptionStep<'_> {
     }
 }
 
-/// Keep a cancellation observed by the shared decode loop typed as
-/// [`CandleError::Canceled`](candle_gen::CandleError::Canceled) and a tower's tensor error as the
-/// [`CandleError::Candle`](candle_gen::CandleError::Candle) it was; any other engine error is named
-/// as the caption decode's.
 fn from_llm_decode(e: candle_llm::error::Error) -> candle_gen::CandleError {
     match e {
         candle_llm::error::Error::Canceled => candle_gen::CandleError::Canceled,
@@ -665,14 +472,9 @@ fn from_llm_decode(e: candle_llm::error::Error) -> candle_gen::CandleError {
     }
 }
 
-/// Validate a token-sequence length against the RoPE-table cap (sc-9386, F-077 sibling): a sequence
-/// longer than `max_seq` — the rows the cos/sin tables were precomputed for — returns a clear,
-/// actionable message naming the cap and the actual length, instead of the opaque `narrow` tensor
-/// shape error that would otherwise surface deep in `Rotary::apply` mid-encode. Pure so it is
-/// unit-testable without a real snapshot / weights.
 fn check_seq_len(seq: usize, max_seq: usize) -> Result<()> {
     if seq > max_seq {
-        return Err(candle_gen::candle_core::Error::Msg(format!(
+        return Err(CandleCoreError::Msg(format!(
             "flux2 te: prompt has {seq} tokens, exceeds max_sequence_length={max_seq} \
              (the RoPE table is sized to this cap)"
         )));
@@ -704,6 +506,7 @@ fn build_mask(attention_mask: &Tensor, b: usize, s: usize, device: &Device) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use candle_gen::grounding::Rotary;
 
     fn tiny_dev_encoder() -> Result<Flux2PromptEncoder> {
         let mut cfg = crate::config::Flux2Config::dev();
@@ -782,8 +585,6 @@ mod tests {
         Ok(())
     }
 
-    /// The pre-engine caption-upsampling loop, verbatim: the oracle the engine port must reproduce
-    /// token for token (E1/E8).
     fn reference_caption_tokens(
         encoder: &Flux2PromptEncoder,
         prompt_embeds: &Tensor,
@@ -792,7 +593,7 @@ mod tests {
     ) -> Vec<i32> {
         use candle_llm::primitives::{sample, SplitMix64};
         let (_, prompt_len, _) = prompt_embeds.dims3().unwrap();
-        let mut cache = ContiguousKvCache::new(encoder.layers.len());
+        let mut cache = encoder.lm.new_cache();
         let mut rng = SplitMix64::new(sampling.seed);
         let params = SamplingParams {
             temperature: sampling.temperature,
@@ -826,9 +627,6 @@ mod tests {
         generated
     }
 
-    /// E8 (sc-24446): the caption decode runs on the shared engine and is token-identical to the
-    /// pre-engine loop — greedy and seeded temperature draws over several seeds, with both an eos
-    /// end (an eos taken from the run's own budget-end tokens) and a budget end.
     #[test]
     #[ignore = "model inference; explicit model workflow only"]
     fn caption_engine_decode_matches_the_pre_engine_loop() -> Result<()> {
@@ -864,7 +662,6 @@ mod tests {
                     seed,
                 };
                 let free = reference_caption_tokens(&encoder, &embeds, -1, sampling);
-                // No eos, then an eos the run emits mid-way (its third token).
                 for eos in [-1, free[2]] {
                     let want = reference_caption_tokens(&encoder, &embeds, eos, sampling);
                     let got = encoder
@@ -883,13 +680,10 @@ mod tests {
             eos_ends > 0 && budget_ends > 0,
             "eos {eos_ends}, budget {budget_ends}"
         );
-        // Past the pre-draw check, a cancel is observed after every decode forward — before the
-        // draw it feeds, where the pre-engine loop checked — and stays typed; a one-token budget
-        // runs no decode forward, so it never sees it.
         let cancel = candle_gen::gen_core::CancelFlag::default();
         cancel.cancel();
         let decode = |max_new_tokens: usize| {
-            let mut cache = CaptionCache(ContiguousKvCache::new(encoder.layers.len()));
+            let mut cache = CaptionCache(encoder.lm.new_cache());
             let logits = encoder
                 .decode_logits_from_embeds(&embeds, &mut cache.0, 0)
                 .unwrap();
@@ -939,9 +733,6 @@ mod tests {
 
     #[test]
     fn check_seq_len_rejects_over_cap_with_clear_message() {
-        // An over-length sequence returns an actionable length error naming the cap and the actual
-        // length — NOT the opaque tensor `narrow` error that would surface deep in `Rotary::apply`
-        // (sc-9386, F-077 sibling).
         let err = check_seq_len(513, 512).unwrap_err().to_string();
         assert!(err.contains("513"), "names the actual length: {err}");
         assert!(
@@ -953,7 +744,6 @@ mod tests {
 
     #[test]
     fn check_seq_len_accepts_at_and_below_cap() {
-        // At-limit and below-limit sequences pass validation (normal prompts are unaffected).
         assert!(check_seq_len(512, 512).is_ok());
         assert!(check_seq_len(1, 512).is_ok());
         assert!(check_seq_len(0, 512).is_ok());
@@ -961,18 +751,289 @@ mod tests {
 
     #[test]
     fn rotary_max_seq_reports_table_rows_and_narrows_within_cap() -> Result<()> {
-        // The guard reads `max_seq` straight off the precomputed table; a within-cap sequence still
-        // narrows (byte-identically to before) while an over-cap one is what `check_seq_len` rejects.
         let dev = Device::Cpu;
         let cap = 8usize;
         let rot = Rotary::new(4, 1e4, cap, &dev)?;
         assert_eq!(rot.max_seq()?, cap);
-        // within-cap narrow succeeds
         let q = Tensor::zeros((1, 2, cap - 1, 4), DType::F32, &dev)?;
         let (rq, _) = rot.apply(&q, &q)?;
         assert_eq!(rq.dims4()?, (1, 2, cap - 1, 4));
-        // the guard would reject a seq past the cap
         assert!(check_seq_len(cap + 1, rot.max_seq()?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn native_projections_construct_without_dense_coefficient_reads() -> Result<()> {
+        use candle_gen::candle_core::Shape;
+        use candle_gen::candle_nn::var_builder::SimpleBackend;
+        use candle_gen::candle_nn::Init;
+
+        #[derive(Clone)]
+        struct RefusingDenseNative {
+            dims: (usize, usize),
+            device: Device,
+        }
+
+        impl NativeLinearWeight for RefusingDenseNative {
+            fn forward(&self, _x: &Tensor, _bias: Option<&Tensor>) -> Result<Tensor> {
+                unreachable!("constructor-only test never executes forward")
+            }
+            fn dense_weight(&self) -> Result<Tensor> {
+                panic!("native projection must not materialize dense_weight during construction");
+            }
+            fn compute_dtype(&self) -> DType {
+                DType::F32
+            }
+            fn format_id(&self) -> &'static str {
+                "fp8-e4m3-scalar-v1"
+            }
+            fn resident_bytes(&self) -> u64 {
+                (self.dims.0 * self.dims.1) as u64
+            }
+            fn dims(&self) -> (usize, usize) {
+                self.dims
+            }
+            fn device(&self) -> &Device {
+                &self.device
+            }
+        }
+
+        struct NativeOnlyBackend {
+            dense: HashMap<String, Tensor>,
+            native: HashMap<String, Arc<RefusingDenseNative>>,
+        }
+
+        impl SimpleBackend for NativeOnlyBackend {
+            fn get(
+                &self,
+                _s: Shape,
+                name: &str,
+                _h: Init,
+                dtype: DType,
+                dev: &Device,
+            ) -> Result<Tensor> {
+                self.get_unchecked(name, dtype, dev)
+            }
+            fn get_unchecked(&self, name: &str, dtype: DType, dev: &Device) -> Result<Tensor> {
+                assert!(
+                    !self.native.contains_key(name),
+                    "native projection `{name}` bypassed native_linear_weight_with_shape via dense read"
+                );
+                let t = self
+                    .dense
+                    .get(name)
+                    .ok_or_else(|| CandleCoreError::Msg(format!("missing {name}")))?;
+                t.to_dtype(dtype)?.to_device(dev)
+            }
+            fn native_linear_weight(
+                &self,
+                name: &str,
+                shape: Option<(usize, usize)>,
+                _dtype: DType,
+                _dev: &Device,
+            ) -> Result<Option<Arc<dyn NativeLinearWeight>>> {
+                Ok(self.native.get(name).map(|n| {
+                    if let Some(expected) = shape {
+                        assert_eq!(n.dims, expected, "shape mismatch for `{name}`");
+                    }
+                    Arc::clone(n) as Arc<dyn NativeLinearWeight>
+                }))
+            }
+            fn contains_tensor(&self, name: &str) -> bool {
+                self.dense.contains_key(name) || self.native.contains_key(name)
+            }
+        }
+
+        for (mut cfg, is_dev) in [
+            (crate::config::Flux2Config::klein_9b(), false),
+            (crate::config::Flux2Config::dev(), true),
+        ] {
+            cfg.te_hidden_size = 8;
+            cfg.te_intermediate_size = 16;
+            cfg.te_n_layers = 2;
+            cfg.te_n_heads = 2;
+            cfg.te_n_kv_heads = 1;
+            cfg.te_head_dim = 4;
+            cfg.te_vocab_size = 16;
+            cfg.te_out_layers = [0, 1, 2];
+            let pfx = cfg.te_prefix;
+            let (h, inter, nh, nkv, hd) = (
+                cfg.te_hidden_size,
+                cfg.te_intermediate_size,
+                cfg.te_n_heads,
+                cfg.te_n_kv_heads,
+                cfg.te_head_dim,
+            );
+            let mut dense = HashMap::new();
+            let mut native = HashMap::new();
+            dense.insert(
+                format!("{pfx}.embed_tokens.weight"),
+                Tensor::zeros((cfg.te_vocab_size, h), DType::F32, &Device::Cpu)?,
+            );
+            for i in 0..cfg.te_n_layers {
+                let lp = format!("{pfx}.layers.{i}");
+                dense.insert(
+                    format!("{lp}.input_layernorm.weight"),
+                    Tensor::ones(h, DType::F32, &Device::Cpu)?,
+                );
+                dense.insert(
+                    format!("{lp}.post_attention_layernorm.weight"),
+                    Tensor::ones(h, DType::F32, &Device::Cpu)?,
+                );
+                if cfg.te_qk_norm {
+                    dense.insert(
+                        format!("{lp}.self_attn.q_norm.weight"),
+                        Tensor::ones(hd, DType::F32, &Device::Cpu)?,
+                    );
+                    dense.insert(
+                        format!("{lp}.self_attn.k_norm.weight"),
+                        Tensor::ones(hd, DType::F32, &Device::Cpu)?,
+                    );
+                }
+                for (proj, dims) in [
+                    ("self_attn.q_proj", (nh * hd, h)),
+                    ("self_attn.k_proj", (nkv * hd, h)),
+                    ("self_attn.v_proj", (nkv * hd, h)),
+                    ("self_attn.o_proj", (h, nh * hd)),
+                    ("mlp.gate_proj", (inter, h)),
+                    ("mlp.up_proj", (inter, h)),
+                    ("mlp.down_proj", (h, inter)),
+                ] {
+                    native.insert(
+                        format!("{lp}.{proj}.weight"),
+                        Arc::new(RefusingDenseNative {
+                            dims,
+                            device: Device::Cpu,
+                        }),
+                    );
+                }
+            }
+            if is_dev {
+                dense.insert(
+                    format!("{pfx}.norm.weight"),
+                    Tensor::ones(h, DType::F32, &Device::Cpu)?,
+                );
+                native.insert(
+                    "language_model.lm_head.weight".into(),
+                    Arc::new(RefusingDenseNative {
+                        dims: (cfg.te_vocab_size, h),
+                        device: Device::Cpu,
+                    }),
+                );
+            }
+            let expected_native = native.len() as u64;
+            let vb = VarBuilder::from_backend(
+                Box::new(NativeOnlyBackend { dense, native }),
+                DType::F32,
+                Device::Cpu,
+            );
+            let encoder = Flux2PromptEncoder::new(&cfg, vb)?;
+            let census = encoder.lm.weight_census();
+            assert_eq!(census.projections.fp8_e4m3.count, expected_native);
+            assert_eq!(census.projections.dense.count, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mlx_affine_packed_encoder_repacks_onto_target_device() -> Result<()> {
+        let dev = Device::Cpu;
+        for (mut cfg, is_dev) in [
+            (crate::config::Flux2Config::klein_9b(), false),
+            (crate::config::Flux2Config::dev(), true),
+        ] {
+            // MLX group size 64 requires in_dim divisible by 64.
+            cfg.te_hidden_size = 64;
+            cfg.te_intermediate_size = 64;
+            cfg.te_n_layers = 1;
+            cfg.te_n_heads = 2;
+            cfg.te_n_kv_heads = 2;
+            cfg.te_head_dim = 32;
+            cfg.te_vocab_size = 16;
+            cfg.te_out_layers = [0, 1, 1];
+            let pfx = cfg.te_prefix;
+            let (h, inter, nh, nkv, hd) = (
+                cfg.te_hidden_size,
+                cfg.te_intermediate_size,
+                cfg.te_n_heads,
+                cfg.te_n_kv_heads,
+                cfg.te_head_dim,
+            );
+            let mut tensors = HashMap::new();
+            let insert_mlx_q4 = |map: &mut HashMap<String, Tensor>,
+                                 base: &str,
+                                 out_dim: usize,
+                                 in_dim: usize|
+             -> Result<()> {
+                // 4-bit group-64: 8 nibbles per U32 -> in_dim / 8 cols, in_dim / 64 scale cols.
+                map.insert(
+                    format!("{base}.weight"),
+                    Tensor::zeros((out_dim, in_dim / 8), DType::U32, &Device::Cpu)?,
+                );
+                map.insert(
+                    format!("{base}.scales"),
+                    Tensor::ones((out_dim, in_dim / 64), DType::F32, &Device::Cpu)?,
+                );
+                map.insert(
+                    format!("{base}.biases"),
+                    Tensor::zeros((out_dim, in_dim / 64), DType::F32, &Device::Cpu)?,
+                );
+                Ok(())
+            };
+            tensors.insert(
+                format!("{pfx}.embed_tokens.weight"),
+                Tensor::zeros((cfg.te_vocab_size, h), DType::F32, &dev)?,
+            );
+            let lp = format!("{pfx}.layers.0");
+            tensors.insert(
+                format!("{lp}.input_layernorm.weight"),
+                Tensor::ones(h, DType::F32, &dev)?,
+            );
+            tensors.insert(
+                format!("{lp}.post_attention_layernorm.weight"),
+                Tensor::ones(h, DType::F32, &dev)?,
+            );
+            if cfg.te_qk_norm {
+                tensors.insert(
+                    format!("{lp}.self_attn.q_norm.weight"),
+                    Tensor::ones(hd, DType::F32, &dev)?,
+                );
+                tensors.insert(
+                    format!("{lp}.self_attn.k_norm.weight"),
+                    Tensor::ones(hd, DType::F32, &dev)?,
+                );
+            }
+            for (proj, (out_dim, in_dim)) in [
+                ("self_attn.q_proj", (nh * hd, h)),
+                ("self_attn.k_proj", (nkv * hd, h)),
+                ("self_attn.v_proj", (nkv * hd, h)),
+                ("self_attn.o_proj", (h, nh * hd)),
+                ("mlp.gate_proj", (inter, h)),
+                ("mlp.up_proj", (inter, h)),
+                ("mlp.down_proj", (h, inter)),
+            ] {
+                insert_mlx_q4(&mut tensors, &format!("{lp}.{proj}"), out_dim, in_dim)?;
+            }
+            if is_dev {
+                tensors.insert(
+                    format!("{pfx}.norm.weight"),
+                    Tensor::ones(h, DType::F32, &dev)?,
+                );
+                insert_mlx_q4(&mut tensors, "language_model.lm_head", cfg.te_vocab_size, h)?;
+            }
+            let expected_ggml = if is_dev { 8 } else { 7 };
+            let vb = VarBuilder::from_tensors(tensors, DType::F32, &dev);
+            let encoder = Flux2PromptEncoder::new(&cfg, vb)?;
+            let census = encoder.lm.weight_census();
+            assert_eq!(census.projections.ggml.count, expected_ggml);
+            assert_eq!(census.projections.dense.count, 0);
+            let proj_devices = encoder.lm.projection_devices();
+            assert_eq!(proj_devices.len(), expected_ggml as usize);
+            assert!(
+                proj_devices.iter().all(|d| d.same_device(encoder.device())),
+                "every repacked MLX-affine projection must reside on the target execution device"
+            );
+        }
         Ok(())
     }
 }

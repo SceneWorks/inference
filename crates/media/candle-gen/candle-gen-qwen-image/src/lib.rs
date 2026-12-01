@@ -75,7 +75,6 @@ pub mod rope;
 pub mod text_encoder;
 pub mod transformer;
 pub mod vae;
-pub mod vision;
 pub mod vision_language;
 pub mod vl_tokenizer;
 pub mod weight_plan;

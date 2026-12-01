@@ -306,19 +306,18 @@ fn generic_decoder_no_longer_refuses_gemma4_by_architecture() {
     }
 }
 
-/// `use_bidirectional_attention: "all"` is refused at load: it makes every token attend both ways,
-/// which needs a *symmetric* window this decoder does not build. Refusing beats silently running
-/// the model causally — the numbers would look plausible and be wrong everywhere.
+/// `use_bidirectional_attention: "all"` is accepted at load (SW-7002): the decoder supports
+/// symmetric (non-causal) sliding windows, so an empty weight map reaches weight lookup
+/// (`MissingTensor`) rather than refusing the config as unsupported.
 #[test]
-fn gemma4_bidirectional_all_is_refused_by_the_decoder() {
+fn gemma4_bidirectional_all_is_accepted_by_the_decoder() {
     let mut cfg: Value = serde_json::from_str(GEMMA4_CONFIG).unwrap();
     cfg["text_config"]["use_bidirectional_attention"] = Value::from("all");
     let cfg = ModelConfig::from_json(&cfg).expect("the config layer parses it");
-    let err = build_empty_causal_lm(cfg).expect_err("must refuse");
-    let m = err.to_string();
+    let err = build_empty_causal_lm(cfg).expect_err("empty weight map fails on missing weight");
     assert!(
-        m.contains("bidirectional") && m.contains("symmetric"),
-        "the refusal must name what is unsupported and why: {m}"
+        matches!(err, mlx_llm::Error::MissingTensor(_)),
+        "expected MissingTensor after config acceptance, got: {err:?}"
     );
 }
 

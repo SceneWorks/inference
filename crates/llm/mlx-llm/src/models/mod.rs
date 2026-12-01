@@ -12,6 +12,7 @@ pub mod dspine;
 pub mod gemma4_mm;
 pub mod gpt_bigcode;
 pub mod llama;
+pub mod qwen25_vision;
 pub mod qwen35;
 pub mod qwen35_vision;
 pub mod siglip;
@@ -26,7 +27,11 @@ pub use gemma4_mm::{
     Gemma4VisionConfig, Gemma4VisionEmbedder,
 };
 pub use gpt_bigcode::{GptBigCode, GptBigCodeConfig};
-pub use llama::CausalLm;
+pub use llama::{CausalLm, DecoderLayer, DeepStackFeatures, TapOutput, TapPositions};
+pub use qwen25_vision::{
+    split_vit_features as split_qwen25_vit_features, CuSeqlensMode, Qwen25VisionConfig,
+    Qwen25VisionModel, VisionGrid,
+};
 pub use qwen35::{Qwen35Cache, Qwen35Config, Qwen35Model};
 pub use qwen35_vision::{
     Qwen35VisionConfig, Qwen35VisionModel, Qwen35VisionOutput, Qwen3VLVisionConfig,

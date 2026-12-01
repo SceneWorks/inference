@@ -36,9 +36,6 @@ use std::path::{Path, PathBuf};
 
 use candle_core::{DType, IndexOp, Tensor};
 use candle_nn::{LayerNorm, Linear, Module};
-use candle_transformers::models::clip::text_model::{
-    Activation as ClipActivation, ClipTextConfig, ClipTextTransformer,
-};
 use tokenizers::Tokenizer;
 
 use candle_gen::gen_core::runtime::{LoadSpec, WeightsSource};
@@ -46,6 +43,7 @@ use candle_gen::gen_core::{
     Image, ImageEmbedder, ImageEmbedderDescriptor, Result as GenResult, TextEmbedder,
     TextEmbedderDescriptor,
 };
+use candle_gen::towers::clip_text::{ClipTextConfig, ClipTextEncoder};
 use candle_gen::{CandleError, Result};
 
 use candle_gen_sdxl::ip_adapter::preprocess_clip_image_sized;
@@ -163,10 +161,10 @@ impl ImageEmbedder for ClipImageEmbedder {
     }
 }
 
-/// CLIP ViT-L/14 text embedder: candle-transformers' CLIP-L text tower + the
+/// CLIP ViT-L/14 text embedder: shared [`ClipTextEncoder`] CLIP-L text tower + the
 /// `CLIPTextModelWithProjection` pooled `text_projection` head.
 pub struct ClipTextEmbedder {
-    body: ClipTextTransformer,
+    body: ClipTextEncoder,
     /// `text_projection` (`Linear(768 → 768)`, **no bias**) — pooled text hidden → contrastive embed.
     text_projection: Linear,
     tokenizer: Tokenizer,
@@ -185,7 +183,7 @@ impl ClipTextEmbedder {
         // `Weights::from_file[s]`, which materialized the ENTIRE CLIP checkpoint (the full vision tower
         // included) on the device a second time just to grab this one head weight.
         let vb = candle_gen::mmap_var_builder(&files, DType::F32, &device)?;
-        let body = ClipTextTransformer::new(vb.pp("text_model"), &clip_text_config())?;
+        let body = ClipTextEncoder::new_bfl(&ClipTextConfig::clip_l_77(), vb.pp("text_model"))?;
         let text_projection = Linear::new(
             candle_gen::load_one_tensor_sharded(
                 &files,
@@ -248,20 +246,6 @@ impl TextEmbedder for ClipTextEmbedder {
 
     fn embed_text(&self, text: &str) -> GenResult<Vec<f32>> {
         self.embed_text_internal(text).map_err(Into::into)
-    }
-}
-
-fn clip_text_config() -> ClipTextConfig {
-    ClipTextConfig {
-        vocab_size: 49408,
-        projection_dim: 768,
-        activation: ClipActivation::QuickGelu,
-        intermediate_size: 3072,
-        embed_dim: 768,
-        max_position_embeddings: 77,
-        pad_with: None,
-        num_hidden_layers: 12,
-        num_attention_heads: 12,
     }
 }
 

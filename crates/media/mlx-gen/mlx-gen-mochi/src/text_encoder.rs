@@ -3,7 +3,7 @@
 //! Mochi's `MochiPipeline._get_t5_prompt_embeds` runs the T5 encoder **with** the tokenizer padding
 //! mask (`self.text_encoder(input_ids, attention_mask=prompt_attention_mask)`), so padded tokens don't
 //! pollute the real-token embeddings — the same masked path Chroma uses (and unlike FLUX, which runs
-//! T5 unmasked). We reuse [`mlx_gen_flux::T5TextEncoder`] (t5-v1.1-xxl: 24 blocks, 64×64 heads,
+//! T5 unmasked). We reuse [`mlx_gen::towers::t5::T5TextEncoder`] (t5-v1.1-xxl: 24 blocks, 64×64 heads,
 //! gated-GELU FFN) and build the additive key-padding mask from `input_ids != pad`.
 //!
 //! The reference loads the whole pipeline at `torch_dtype=bfloat16`, so the T5 runs bf16 weights; we
@@ -17,9 +17,9 @@ use mlx_gen::gen_core::safetensors_shards::{
     resolve_directory_safetensors_shards, resolve_indexed_safetensors_shards, snapshot_shard_roots,
 };
 use mlx_gen::tokenizer::to_arrays;
+use mlx_gen::towers::t5::T5TextEncoder;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
-use mlx_gen_flux::T5TextEncoder;
 use mlx_rs::{Array, Dtype};
 
 use crate::tokenizer::{MochiTokenizer, PAD_TOKEN_ID};

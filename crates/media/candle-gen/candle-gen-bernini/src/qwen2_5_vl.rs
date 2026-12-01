@@ -1,31 +1,39 @@
 //! Native Qwen2.5-VL-7B planner **LLM backbone** — a stateless feature extractor (candle sibling of
-//! `mlx-gen-bernini/src/qwen2_5_vl.rs`, sc-5132). Port of the text decoder of the Bernini planner's
-//! `Qwen2_5_VLModel` (architecturally stock HF Qwen2.5-VL). The planner runs this as a single forward
-//! over `inputs_embeds` and taps `hidden_states[-2]` (the penultimate residual stream — the input to
-//! the final decoder layer, pre-final-norm). There is **no** token generation, KV-cache, or `lm_head`.
+//! `mlx-gen-bernini/src/qwen2_5_vl.rs`, sc-5132), backed by [`candle_llm::CausalLm`] +
+//! [`candle_llm::TapPolicy`].
+//!
+//! Port of the text decoder of the Bernini planner's `Qwen2_5_VLModel` (architecturally stock HF
+//! Qwen2.5-VL). The planner runs this as a single forward over `inputs_embeds` and taps
+//! `hidden_states[-2]` (the penultimate residual stream — the input to the final decoder layer,
+//! pre-final-norm). There is **no** token generation, KV-cache, or `lm_head`.
 //!
 //! Deltas vs a stock Qwen2 decoder: attention `q/k/v_proj` carry a **bias** while `o_proj` does not,
-//! there is **no q/k-norm**, and the rotary is the net-new **3D multimodal RoPE**
-//! (`apply_multimodal_rotary_pos_emb`) driven by externally supplied `(3, L)` position ids + an
+//! there is **no q/k-norm**, and the rotary is the **3D chunked multimodal RoPE**
+//! (`TapPositions::MropeChunked`) driven by externally supplied `(3, L)` position ids + an
 //! externally supplied additive 4D attention mask (the planner's flex mask — text/in-vit causal,
-//! gen-target bidirectional — not a hardcoded causal mask).
-//!
-//! Validated bit-near against `tests/fixtures/qwen_backbone_golden.safetensors` (the same synthetic
-//! two-layer golden the MLX lane asserts): the MRoPE table (trig only, ~1e-4 f32 floor) and the
-//! penultimate hidden state through the residual stack (~5e-3 f32 matmul floor).
+//! gen-target bidirectional — via `TapMaskMode::Explicit` + `AttnMask::Additive`).
+
+use std::collections::HashMap;
 
 use candle_gen::candle_core::{DType, Device, Tensor};
-use candle_gen::candle_nn::{ops::softmax_last_dim, VarBuilder};
-use candle_gen::quant::AdaptLinear as QLinear;
+use candle_gen::candle_nn::VarBuilder;
 use candle_gen::{CandleError, Result as CResult};
+use candle_llm::config::{Architecture, ModelConfig};
+use candle_llm::primitives::attention::AttnMask;
+use candle_llm::primitives::weights::Weights as LlmWeights;
+use candle_llm::primitives::Rope;
+use candle_llm::{
+    CausalLm, EncoderLoadOptions, FinalNormPolicy, TapCombine, TapMaskMode, TapPolicy, TapPositions,
+};
 
-use crate::nn::rms_norm;
-use candle_gen::attention::repeat_kv_bshd;
-use candle_gen::rope::{RopeLayout, RopeMath, RopeSpec};
-
-/// Qwen2.5-VL's M-RoPE apply: HF half-split pairs on `[B, L, H, head_dim]` with the assembled
-/// full-width `[1, L, head_dim]` tables, in the activation dtype.
-const MROPE: RopeSpec = RopeSpec::split_half(RopeLayout::Bshd).with_math(RopeMath::Native);
+fn from_llm(e: candle_llm::Error) -> CandleError {
+    match e {
+        candle_llm::Error::Candle(c) => CandleError::Candle(c),
+        candle_llm::Error::Unsupported(m) => CandleError::Unsupported(m),
+        candle_llm::Error::Canceled => CandleError::Canceled,
+        other => CandleError::Msg(format!("bernini qwen2.5-vl: {other}")),
+    }
+}
 
 /// Text-decoder config for the Qwen2.5-VL-7B planner backbone (the LLM half of `mllm/config.json`).
 #[derive(Clone, Debug)]
@@ -98,85 +106,117 @@ impl QwenVlTextConfig {
             mrope_section: mrope,
         })
     }
-}
 
-/// Per-layer attention: `q/k/v_proj` carry bias, `o_proj` does not (Qwen2.5-VL; no q/k-norm).
-///
-/// sc-11062: each projection is a **packed-detecting** [`QLinear`] ([`AdaptLinear`]): when the tier ships
-/// the MLX-packed triple (`{proj}.scales`/`.biases` present — the q4/q8 planner the converter emits), the
-/// packed base loads with no dense weight materialized; a dense bf16 tier (no `.scales`) takes the dense
-/// arm byte-identically to the old `candle_nn::Linear` read (the CPU parity goldens are unaffected). Only
-/// the LLM text linears quantize — the vision tower / connector / clip_diff head stay dense (mirrors the
-/// MLX lane's conservative planner quant policy, sc-5146).
-struct Attn {
-    q: QLinear,
-    k: QLinear,
-    v: QLinear,
-    o: QLinear,
-}
-
-impl Attn {
-    fn new(vb: &VarBuilder, cfg: &QwenVlTextConfig) -> CResult<Self> {
-        let h = cfg.hidden_size;
-        let qd = cfg.num_heads * cfg.head_dim;
-        let kvd = cfg.num_kv_heads * cfg.head_dim;
-        Ok(Self {
-            q: QLinear::linear_detect(h, qd, vb, "q_proj", true)?,
-            k: QLinear::linear_detect(h, kvd, vb, "k_proj", true)?,
-            v: QLinear::linear_detect(h, kvd, vb, "v_proj", true)?,
-            o: QLinear::linear_detect(qd, h, vb, "o_proj", false)?,
-        })
+    fn to_llm_config(&self, vocab_size: usize) -> ModelConfig {
+        ModelConfig {
+            hidden_size: self.hidden_size as i32,
+            intermediate_size: self.intermediate_size as i32,
+            num_layers: self.num_layers,
+            num_heads: self.num_heads as i32,
+            num_kv_heads: self.num_kv_heads as i32,
+            head_dim: self.head_dim as i32,
+            vocab_size: vocab_size as i32,
+            rms_norm_eps: self.rms_norm_eps as f32,
+            rope_theta: self.rope_theta as f32,
+            rope_scaling: None,
+            tie_word_embeddings: false,
+            architecture: Architecture::Qwen25Vl,
+            max_position_embeddings: 0,
+            quantization: None,
+            moe: None,
+            attn_logit_softcap: None,
+            final_logit_softcap: None,
+            query_pre_attn_scalar: None,
+            partial_rotary_factor: 1.0,
+            mla: None,
+            yarn: None,
+            mrope_section: Some([
+                self.mrope_section[0] as i32,
+                self.mrope_section[1] as i32,
+                self.mrope_section[2] as i32,
+            ]),
+            gemma4: None,
+        }
     }
 }
 
-/// SwiGLU MLP (bias-free), the stock Qwen2 MLP. Packed-detecting like [`Attn`] (sc-11062).
-struct Mlp {
-    gate: QLinear,
-    up: QLinear,
-    down: QLinear,
+/// Insert one projection (`{base}.weight`, optional `.bias`, or packed MLX `.scales`/`.biases` or
+/// stored GGML block tensor) from `vb` into `map`, preserving host staging for packed codecs.
+fn insert_proj(
+    map: &mut HashMap<String, Tensor>,
+    native: &mut HashMap<
+        String,
+        std::sync::Arc<dyn candle_gen::candle_nn::linear::NativeLinearWeight>,
+    >,
+    vb: &VarBuilder,
+    base: &str,
+    with_bias: bool,
+    dtype: DType,
+) -> CResult<()> {
+    let wkey = format!("{base}.weight");
+    let scales_key = format!("{base}.scales");
+    if let Some(op) = vb.native_linear_weight(&wkey)? {
+        native.insert(wkey, op);
+    } else if vb.contains_tensor(&scales_key) {
+        let host_vb = vb.clone().set_device(Device::Cpu);
+        map.insert(
+            wkey,
+            host_vb.get_unchecked_dtype(&format!("{base}.weight"), DType::U32)?,
+        );
+        map.insert(
+            scales_key.clone(),
+            host_vb.get_unchecked_dtype(&scales_key, DType::F32)?,
+        );
+        let biases_key = format!("{base}.biases");
+        map.insert(
+            biases_key.clone(),
+            host_vb.get_unchecked_dtype(&biases_key, DType::F32)?,
+        );
+    } else if candle_gen::quant::stored_ggml::stored_ggml_vb(vb, base)?.is_some() {
+        let host_vb = vb.clone().set_device(Device::Cpu);
+        map.insert(
+            wkey,
+            host_vb.get_unchecked_dtype(&format!("{base}.weight"), DType::U8)?,
+        );
+    } else {
+        map.insert(
+            wkey,
+            vb.get_unchecked_dtype(&format!("{base}.weight"), dtype)?,
+        );
+    }
+    if with_bias {
+        let bkey = format!("{base}.bias");
+        map.insert(bkey.clone(), vb.get_unchecked_dtype(&bkey, dtype)?);
+    }
+    Ok(())
 }
 
-impl Mlp {
-    fn new(vb: &VarBuilder, cfg: &QwenVlTextConfig) -> CResult<Self> {
-        let h = cfg.hidden_size;
-        let inter = cfg.intermediate_size;
-        Ok(Self {
-            gate: QLinear::linear_detect(h, inter, vb, "gate_proj", false)?,
-            up: QLinear::linear_detect(h, inter, vb, "up_proj", false)?,
-            down: QLinear::linear_detect(inter, h, vb, "down_proj", false)?,
-        })
+/// Extract `[3, L]` MRoPE position rows as three host `Vec<i32>` slices.
+fn extract_mrope_rows(position_ids: &Tensor) -> CResult<[Vec<i32>; 3]> {
+    let (rows, l) = position_ids.dims2()?;
+    if rows != 3 {
+        return Err(CandleError::Msg(format!(
+            "qwen2_5_vl: position_ids must be [3, L], got [{rows}, {l}]"
+        )));
     }
-
-    fn forward(&self, x: &Tensor) -> CResult<Tensor> {
-        let gated = (self.gate.forward(x)?.silu()? * self.up.forward(x)?)?;
-        Ok(self.down.forward(&gated)?)
-    }
-}
-
-struct Layer {
-    input_ln: Tensor,
-    post_ln: Tensor,
-    attn: Attn,
-    mlp: Mlp,
-}
-
-impl Layer {
-    fn new(vb: &VarBuilder, cfg: &QwenVlTextConfig) -> CResult<Self> {
-        Ok(Self {
-            input_ln: vb.get_unchecked("input_layernorm.weight")?,
-            post_ln: vb.get_unchecked("post_attention_layernorm.weight")?,
-            attn: Attn::new(&vb.pp("self_attn"), cfg)?,
-            mlp: Mlp::new(&vb.pp("mlp"), cfg)?,
-        })
-    }
+    let flat: Vec<i64> = position_ids
+        .to_device(&Device::Cpu)?
+        .to_dtype(DType::I64)?
+        .flatten_all()?
+        .to_vec1::<i64>()?;
+    let to_i32 = |slice: &[i64]| slice.iter().map(|&v| v as i32).collect::<Vec<i32>>();
+    Ok([
+        to_i32(&flat[0..l]),
+        to_i32(&flat[l..2 * l]),
+        to_i32(&flat[2 * l..3 * l]),
+    ])
 }
 
 /// The native Qwen2.5-VL-7B text decoder, run as a stateless penultimate-hidden-state extractor.
 pub struct Qwen25VlText {
-    embed_tokens: Tensor,
-    layers: Vec<Layer>,
-    norm: Tensor,
+    lm: CausalLm,
     cfg: QwenVlTextConfig,
+    device: Device,
 }
 
 impl Qwen25VlText {
@@ -184,16 +224,102 @@ impl Qwen25VlText {
     /// layout, `w.model.*` for the golden fixture). Reads `embed_tokens.weight`, `layers.{i}.*`,
     /// `norm.weight`.
     pub fn new(cfg: QwenVlTextConfig, vb: VarBuilder) -> CResult<Self> {
-        let lvb = vb.pp("layers");
-        let layers = (0..cfg.num_layers)
-            .map(|i| Layer::new(&lvb.pp(i), &cfg))
-            .collect::<CResult<Vec<_>>>()?;
-        Ok(Self {
-            embed_tokens: vb.get_unchecked("embed_tokens.weight")?,
-            layers,
-            norm: vb.get_unchecked("norm.weight")?,
-            cfg,
-        })
+        let device = vb.device().clone();
+        let dtype = vb.dtype();
+        let mut map = HashMap::with_capacity(cfg.num_layers * 16 + 2);
+        let mut native = HashMap::new();
+        let embed = vb.get_unchecked_dtype("embed_tokens.weight", dtype)?;
+        let vocab_size = embed.dim(0)?;
+        map.insert("embed_tokens.weight".into(), embed);
+        map.insert(
+            "norm.weight".into(),
+            vb.get_unchecked_dtype("norm.weight", dtype)?,
+        );
+
+        for i in 0..cfg.num_layers {
+            let p = format!("layers.{i}");
+            map.insert(
+                format!("{p}.input_layernorm.weight"),
+                vb.get_unchecked_dtype(&format!("{p}.input_layernorm.weight"), dtype)?,
+            );
+            map.insert(
+                format!("{p}.post_attention_layernorm.weight"),
+                vb.get_unchecked_dtype(&format!("{p}.post_attention_layernorm.weight"), dtype)?,
+            );
+            insert_proj(
+                &mut map,
+                &mut native,
+                &vb,
+                &format!("{p}.self_attn.q_proj"),
+                true,
+                dtype,
+            )?;
+            insert_proj(
+                &mut map,
+                &mut native,
+                &vb,
+                &format!("{p}.self_attn.k_proj"),
+                true,
+                dtype,
+            )?;
+            insert_proj(
+                &mut map,
+                &mut native,
+                &vb,
+                &format!("{p}.self_attn.v_proj"),
+                true,
+                dtype,
+            )?;
+            insert_proj(
+                &mut map,
+                &mut native,
+                &vb,
+                &format!("{p}.self_attn.o_proj"),
+                false,
+                dtype,
+            )?;
+            insert_proj(
+                &mut map,
+                &mut native,
+                &vb,
+                &format!("{p}.mlp.gate_proj"),
+                false,
+                dtype,
+            )?;
+            insert_proj(
+                &mut map,
+                &mut native,
+                &vb,
+                &format!("{p}.mlp.up_proj"),
+                false,
+                dtype,
+            )?;
+            insert_proj(
+                &mut map,
+                &mut native,
+                &vb,
+                &format!("{p}.mlp.down_proj"),
+                false,
+                dtype,
+            )?;
+        }
+
+        let llm_w = LlmWeights::from_map_with_native(map, native, device.clone());
+        let options = EncoderLoadOptions::encoder_only()
+            .with_weight_prefix("")
+            .with_prefer_dequant_forward(true);
+        let lm = CausalLm::from_weights_on_device_with_options(
+            &llm_w,
+            "",
+            cfg.to_llm_config(vocab_size),
+            None,
+            dtype,
+            &device,
+            &options,
+        )
+        .map_err(from_llm)?;
+
+        Ok(Self { lm, cfg, device })
     }
 
     pub fn config(&self) -> &QwenVlTextConfig {
@@ -205,131 +331,41 @@ impl Qwen25VlText {
     /// `embed_tokens.index_select`, `mrope_cos_sin`, and `scores.broadcast_add(mask)` hard-error with
     /// `DeviceMismatchBinaryOp` on CUDA (sc-11148 / F-079).
     pub fn device(&self) -> &Device {
-        self.embed_tokens.device()
+        &self.device
     }
 
     /// Token embedding: `input_ids` `[B,L]` (int) → `[B,L,hidden]` (the reference's
     /// `get_input_embeddings()`).
     pub fn embed(&self, input_ids: &Tensor) -> CResult<Tensor> {
-        let (b, l) = input_ids.dims2()?;
-        // The token ids are host-assembled on CPU (`format_mllm_inputs_embeds`); the embedding weight
-        // lives on the model device (CUDA when rendering). `index_select` requires both operands on the
-        // same device — move the indices to the weight's device (a no-op on CPU, so the CPU parity
-        // goldens stay bit-identical). sc-11003: the planner GPU path was never exercised (CPU-only
-        // parity), so this device skew only surfaces on-device.
-        let flat = input_ids
-            .reshape((b * l,))?
-            .to_dtype(DType::U32)?
-            .to_device(self.embed_tokens.device())?;
-        let h = self.embed_tokens.dim(1)?;
-        let g = __model_proof_output!(self.embed_tokens.index_select(&flat, 0))?;
-        Ok(g.reshape((b, l, h))?)
+        let ids = input_ids.to_dtype(DType::U32)?.to_device(&self.device)?;
+        self.lm.embed(&ids).map_err(from_llm)
     }
 
     /// Assemble the multimodal rotary `(cos, sin)` for the layer apply, each `[1, L, head_dim]` in
     /// `dtype`. `position_ids` is `[3, L]` int (temporal / height / width rows).
-    ///
-    /// Mirrors `Qwen2_5_VLRotaryEmbedding` + the channel interleave of
-    /// `apply_multimodal_rotary_pos_emb`: one rotary table per axis (`inv_freq[j] =
-    /// theta^(-2j/head_dim)`, `emb = cat(freqs, freqs)`), then the `head_dim` channels are stitched from
-    /// the three axes by the doubled `mrope_section` `[16,24,24,16,24,24]`, chunk `i` taking axis `i%3`.
     pub fn mrope_cos_sin(&self, position_ids: &Tensor, dtype: DType) -> CResult<(Tensor, Tensor)> {
-        let dev = position_ids.device();
-        let hd = self.cfg.head_dim;
-        let half = hd / 2;
-        let theta = self.cfg.rope_theta;
-        let inv_freq: Vec<f32> = (0..half)
-            .map(|j| (1.0 / theta.powf((2 * j) as f64 / hd as f64)) as f32)
-            .collect();
-        let inv = Tensor::from_vec(inv_freq, (1, half), dev)?; // [1, half]
+        let [t, h, w] = extract_mrope_rows(position_ids)?;
+        let rope = Rope::standard(self.cfg.head_dim as i32, self.cfg.rope_theta as f32);
+        rope.mrope_cos_sin(
+            [&t, &h, &w],
+            self.cfg.mrope_section,
+            dtype,
+            position_ids.device(),
+        )
+        .map_err(from_llm)
+    }
 
-        let l = position_ids.dim(1)?;
-        let pos_f32 = position_ids.to_dtype(DType::F32)?; // [3, L]
-
-        // Doubled-section widths [16,24,24,16,24,24]; chunk i taken from axis i%3.
-        let s = self.cfg.mrope_section;
-        let doubled = [s[0], s[1], s[2], s[0], s[1], s[2]];
-
-        // One rotary table per axis (its own position row), sliced into the 6 channel pieces.
-        let mut cos_pieces: Vec<Vec<Tensor>> = Vec::with_capacity(3);
-        let mut sin_pieces: Vec<Vec<Tensor>> = Vec::with_capacity(3);
-        for row in 0..3 {
-            let p = pos_f32.narrow(0, row, 1)?.reshape((l, 1))?; // [L, 1]
-            let freqs = p.matmul(&inv)?; // [L, half]
-            let emb = Tensor::cat(&[&freqs, &freqs], 1)?; // [L, head_dim]
-            let cos = emb.cos()?.reshape((1, l, hd))?; // [1, L, head_dim]
-            let sin = emb.sin()?.reshape((1, l, hd))?;
-            let mut cp = Vec::with_capacity(6);
-            let mut sp = Vec::with_capacity(6);
-            let mut off = 0usize;
-            for &w in doubled.iter() {
-                cp.push(cos.narrow(2, off, w)?);
-                sp.push(sin.narrow(2, off, w)?);
-                off += w;
-            }
-            cos_pieces.push(cp);
-            sin_pieces.push(sp);
+    /// Normalize the additive attention `mask` to a 4D `[B?,1,L,L]` tensor on `embeds.device()`
+    /// matching `embeds.dtype()`.
+    fn prepare_mask(embeds: &Tensor, mask: &Tensor) -> CResult<Tensor> {
+        let mask = mask.to_device(embeds.device())?.to_dtype(embeds.dtype())?;
+        match mask.rank() {
+            3 => Ok(mask.unsqueeze(1)?),
+            4 => Ok(mask),
+            r => Err(CandleError::Msg(format!(
+                "qwen2_5_vl: attention mask must be 3D or 4D, got {r}D"
+            ))),
         }
-        // Stitch: channel chunk `i` is taken from axis `i % 3` (`apply_multimodal_rotary_pos_emb`).
-        let cos_sel: Vec<Tensor> = (0..6).map(|i| cos_pieces[i % 3][i].clone()).collect();
-        let sin_sel: Vec<Tensor> = (0..6).map(|i| sin_pieces[i % 3][i].clone()).collect();
-        let cos = Tensor::cat(&cos_sel.iter().collect::<Vec<_>>(), 2)?.to_dtype(dtype)?;
-        let sin = Tensor::cat(&sin_sel.iter().collect::<Vec<_>>(), 2)?.to_dtype(dtype)?;
-        Ok((cos, sin))
-    }
-
-    /// Apply MRoPE to a `[B, L, H, head_dim]` projection given assembled `cos`/`sin` `[1, L, head_dim]`
-    /// (broadcast over the head axis): `x*cos + rotate_half(x)*sin`. SW-6129: the shared
-    /// [`candle_gen::rope::apply_rope`] with [`MROPE`] (fused on CUDA; elsewhere the shared reference
-    /// chain, op for op this function's former body — pinned by `mrope_shared_route_matches_former`).
-    fn apply_mrope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> CResult<Tensor> {
-        Ok(candle_gen::rope::apply_rope(x, cos, sin, &MROPE)?)
-    }
-
-    /// Eager attention with an external additive 4D `mask` (`[1,1,L,L]` broadcast): q/k/v project →
-    /// reshape to heads → MRoPE q,k → GQA → `softmax(q·kᵀ/√d + mask)·v` → o_proj.
-    fn attention(
-        &self,
-        x: &Tensor,
-        a: &Attn,
-        cos: &Tensor,
-        sin: &Tensor,
-        mask: &Tensor,
-    ) -> CResult<Tensor> {
-        let (b, s, _) = x.dims3()?;
-        let hd = self.cfg.head_dim;
-        let (nh, nkv) = (self.cfg.num_heads, self.cfg.num_kv_heads);
-
-        let q = a.q.forward(x)?.reshape((b, s, nh, hd))?;
-        let k = a.k.forward(x)?.reshape((b, s, nkv, hd))?;
-        let v = a.v.forward(x)?.reshape((b, s, nkv, hd))?;
-        let q = Self::apply_mrope(&q, cos, sin)?;
-        let k = Self::apply_mrope(&k, cos, sin)?;
-
-        let groups = nh / nkv;
-        let q = q.permute((0, 2, 1, 3))?.contiguous()?; // [B,H,L,D]
-        let k = repeat_kv_bshd(&k, groups)?
-            .permute((0, 2, 1, 3))?
-            .contiguous()?;
-        let v = repeat_kv_bshd(&v, groups)?
-            .permute((0, 2, 1, 3))?
-            .contiguous()?;
-
-        let scale = (hd as f64).powf(-0.5);
-        // mask is [1,1,L,L] (broadcast over B and H).
-        let out = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
-            &q,
-            &k,
-            &v,
-            scale,
-            Some(mask),
-            softmax_last_dim,
-            candle_gen::ATTN_SCORES_BUDGET,
-        )?
-        .permute((0, 2, 1, 3))?
-        .contiguous()?
-        .reshape((b, s, nh * hd))?;
-        Ok(a.o.forward(&out)?)
     }
 
     /// Full stateless forward. `embeds` `[B,L,hidden]`; `position_ids` `[3,L]` int; `mask` an additive
@@ -344,102 +380,75 @@ impl Qwen25VlText {
         position_ids: &Tensor,
         mask: &Tensor,
     ) -> CResult<Vec<Tensor>> {
-        let (cos, sin, mask) = self.prepare_rotary_and_mask(embeds, position_ids, mask)?;
-        let eps = self.cfg.rms_norm_eps;
-        let mut hidden = embeds.clone();
-        let mut all = Vec::with_capacity(self.layers.len() + 1);
-        for layer in &self.layers {
-            all.push(hidden.clone()); // HF appends the pre-layer hidden state
-            hidden = self.run_layer(&hidden, layer, &cos, &sin, &mask, eps)?;
-        }
-        all.push(rms_norm(&hidden, &self.norm, eps)?);
-        Ok(all)
-    }
-
-    /// Assemble the MRoPE `(cos, sin)` and normalize the additive attention `mask` to a 4D
-    /// `[B?,1,L,L]`-broadcastable shape — the per-forward setup shared by [`Self::forward`] and
-    /// [`Self::penultimate`].
-    ///
-    /// `embeds` is authoritative for the device (it came off the embedding weight). The host-assembled
-    /// `position_ids` (mrope) and additive `mask` are built on CPU, so move them onto the embeds device
-    /// before they meet GPU tensors in `mrope_cos_sin` / `broadcast_add` (a no-op on CPU → parity
-    /// goldens unchanged). sc-11003 planner-on-GPU device fix.
-    fn prepare_rotary_and_mask(
-        &self,
-        embeds: &Tensor,
-        position_ids: &Tensor,
-        mask: &Tensor,
-    ) -> CResult<(Tensor, Tensor, Tensor)> {
-        let dev = embeds.device();
-        let position_ids = position_ids.to_device(dev)?;
-        let mask = mask.to_device(dev)?;
-        let (cos, sin) = self.mrope_cos_sin(&position_ids, embeds.dtype())?;
-        let mask = match mask.rank() {
-            3 => mask.unsqueeze(1)?, // [1,L,L] -> [1,1,L,L]
-            4 => mask,
-            r => {
-                return Err(CandleError::Msg(format!(
-                    "qwen2_5_vl: attention mask must be 3D or 4D, got {r}D"
-                )))
-            }
-        };
-        Ok((cos, sin, mask))
-    }
-
-    /// One decoder layer over the residual stream: pre-attn RMSNorm → self-attention residual →
-    /// post-attn RMSNorm → MLP residual. Factored so [`Self::forward`] and [`Self::penultimate`] run the
-    /// identical block math.
-    fn run_layer(
-        &self,
-        hidden: &Tensor,
-        layer: &Layer,
-        cos: &Tensor,
-        sin: &Tensor,
-        mask: &Tensor,
-        eps: f64,
-    ) -> CResult<Tensor> {
-        let normed = rms_norm(hidden, &layer.input_ln, eps)?;
-        let hidden = (hidden + self.attention(&normed, &layer.attn, cos, sin, mask)?)?;
-        let normed = rms_norm(&hidden, &layer.post_ln, eps)?;
-        Ok((&hidden + layer.mlp.forward(&normed)?)?)
+        let [t, h, w] = extract_mrope_rows(position_ids)?;
+        let mask = Self::prepare_mask(embeds, mask)?;
+        let policy = TapPolicy::all_hidden_states()
+            .with_final_norm(FinalNormPolicy::ApplyToFinalBlock)
+            .with_combine(TapCombine::List)
+            .with_mask_mode(TapMaskMode::Explicit);
+        self.lm
+            .encode_taps_from_embeds(
+                embeds,
+                TapPositions::MropeChunked {
+                    positions: [&t, &h, &w],
+                    sections: Some(self.cfg.mrope_section),
+                },
+                AttnMask::Additive(&mask),
+                None,
+                None,
+                &policy,
+            )
+            .and_then(|out| out.into_list())
+            .map_err(from_llm)
     }
 
     /// The planner feature: the penultimate hidden state `hidden_states[-2]` (the residual stream
     /// feeding the final decoder layer, pre-final-norm) — `[B,L,hidden]`.
-    ///
-    /// F-143: only `[-2]` is ever consumed, so this walks the residual stack keeping a single hidden
-    /// state instead of retaining all `N+1` `[B,L,hidden]` states like [`Self::forward`] does (~1 GB
-    /// bf16 apiece for the 29-layer 7B backbone, allocated 75+× per generate). `hidden_states[-2]` is
-    /// the input to the *final* decoder layer, i.e. the residual stream after the first `N-1` layers —
-    /// the last layer's output and the final norm only affect `[-1]`, so they are skipped entirely. The
-    /// result is bit-identical to `forward(...)[len-2]` (see the `penultimate_matches_forward` golden);
-    /// [`Self::forward`] is retained as the full-Vec HF-parity API for tests.
     pub fn penultimate(
         &self,
         embeds: &Tensor,
         position_ids: &Tensor,
         mask: &Tensor,
     ) -> CResult<Tensor> {
-        let (cos, sin, mask) = self.prepare_rotary_and_mask(embeds, position_ids, mask)?;
-        let eps = self.cfg.rms_norm_eps;
-        // `hidden_states[-2]` with an empty stack is `embeds` itself (all = [embeds, norm(embeds)]).
-        // The final layer + final norm only affect `[-1]`, so they are dropped from `leading` and never
-        // run.
-        let Some((_last, leading)) = self.layers.split_last() else {
+        if self.cfg.num_layers <= 1 {
             return Ok(embeds.clone());
-        };
-        let mut hidden = embeds.clone();
-        for layer in leading {
-            hidden = self.run_layer(&hidden, layer, &cos, &sin, &mask, eps)?;
         }
-        Ok(hidden)
+        let [t, h, w] = extract_mrope_rows(position_ids)?;
+        let mask = Self::prepare_mask(embeds, mask)?;
+        let policy = TapPolicy::penultimate()
+            .with_final_norm(FinalNormPolicy::None)
+            .with_combine(TapCombine::Single)
+            .with_mask_mode(TapMaskMode::Explicit);
+        self.lm
+            .encode_taps_from_embeds(
+                embeds,
+                TapPositions::MropeChunked {
+                    positions: [&t, &h, &w],
+                    sections: Some(self.cfg.mrope_section),
+                },
+                AttnMask::Additive(&mask),
+                None,
+                None,
+                &policy,
+            )
+            .and_then(|out| out.into_single())
+            .map_err(from_llm)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use candle_gen::candle_core::D;
+    use candle_gen::candle_core::{Device, D};
+    use candle_gen::rope::{RopeLayout, RopeMath, RopeSpec};
+    use candle_gen::testkit::{tensor_cosine, tensor_max_abs_diff};
+    use std::collections::HashMap;
+
+    const MROPE: RopeSpec = RopeSpec::split_half(RopeLayout::Bshd).with_math(RopeMath::Native);
+
+    fn apply_mrope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> CResult<Tensor> {
+        Ok(candle_gen::rope::apply_rope(x, cos, sin, &MROPE)?)
+    }
 
     /// HF half-split rotary `rotate_half`: `cat(-x[d/2:], x[:d/2])` on the last axis (the former
     /// private helper of `apply_mrope`, kept as the test oracle).
@@ -486,7 +495,7 @@ mod tests {
             let (cos, sin) = mrope_tables(l, hd, dt, &dev);
             let x = Tensor::randn(0f32, 1.0, (2, l, h, hd), &dev).unwrap();
             let x = x.to_dtype(dt).unwrap();
-            let got = Qwen25VlText::apply_mrope(&x, &cos, &sin).unwrap();
+            let got = apply_mrope(&x, &cos, &sin).unwrap();
             assert_eq!(bits(&got), bits(&former_mrope(&x, &cos, &sin)), "{dt:?}");
         }
     }
@@ -509,18 +518,15 @@ mod tests {
         let x = x.to_dtype(DType::BF16).unwrap();
         ROPE_PATH.set_enabled(Some(true));
         let start = ROPE_PATH.thread_counts();
-        let on = Qwen25VlText::apply_mrope(&x, &cos, &sin).unwrap();
+        let on = apply_mrope(&x, &cos, &sin).unwrap();
         let c = ROPE_PATH.thread_counts().since(&start);
         assert_eq!((c.fused, c.reference_total()), (1, 0), "{c}");
         ROPE_PATH.set_enabled(Some(false));
-        let off = Qwen25VlText::apply_mrope(&x, &cos, &sin).unwrap();
+        let off = apply_mrope(&x, &cos, &sin).unwrap();
         ROPE_PATH.set_enabled(Some(true));
         assert_eq!(bits(&on), bits(&off));
         assert_eq!(bits(&on), bits(&former_mrope(&x, &cos, &sin)));
     }
-    use candle_gen::candle_core::Device;
-    use candle_gen::testkit::{tensor_cosine, tensor_max_abs_diff};
-    use std::collections::HashMap;
 
     /// The default config matches Qwen2.5-VL-7B (head_dim derived = 128, GQA groups = 7).
     #[test]
@@ -546,13 +552,25 @@ mod tests {
     /// of text embedding is always the same → no difference with modern LLMs").
     #[test]
     fn mrope_text_equals_1d() {
-        let cfg = QwenVlTextConfig::default();
-        let backbone = Qwen25VlText {
-            embed_tokens: Tensor::zeros((8, cfg.hidden_size), DType::F32, &Device::Cpu).unwrap(),
-            layers: Vec::new(),
-            norm: Tensor::ones((cfg.hidden_size,), DType::F32, &Device::Cpu).unwrap(),
-            cfg: cfg.clone(),
+        let cfg = QwenVlTextConfig {
+            num_layers: 0,
+            ..QwenVlTextConfig::default()
         };
+        let vb = VarBuilder::from_tensors(
+            HashMap::from([
+                (
+                    "embed_tokens.weight".into(),
+                    Tensor::zeros((8, cfg.hidden_size), DType::F32, &Device::Cpu).unwrap(),
+                ),
+                (
+                    "norm.weight".into(),
+                    Tensor::ones((cfg.hidden_size,), DType::F32, &Device::Cpu).unwrap(),
+                ),
+            ]),
+            DType::F32,
+            &Device::Cpu,
+        );
+        let backbone = Qwen25VlText::new(cfg.clone(), vb).unwrap();
         let l = 5usize;
         let row: Vec<i64> = (0..l as i64).collect();
         let mut data = Vec::new();
@@ -685,7 +703,7 @@ mod tests {
             );
         }
         // Degenerate empty stack: `forward` yields a single state, so `[-2]` is undefined; the lean
-        // path returns `embeds` (all = [embeds, norm(embeds)] → the pre-final-norm state is `embeds`).
+        // path returns `embeds`.
         let (bb0, cfg0) = tiny_backbone(0, &dev);
         let (embeds, pos, mask) = mk_inputs(&cfg0);
         let got0 = bb0.penultimate(&embeds, &pos, &mask).unwrap();
@@ -701,9 +719,6 @@ mod tests {
 
     // --- sc-11062: packed-detect planner LLM linears --------------------------------------------
 
-    /// Build the MLX-packed triple (`{name}.weight` u32 codes + `.scales` + `.biases`) for a random
-    /// dense `[out, in]` weight at group 64, alongside the affine grid it dequantizes to (the exact
-    /// reference the packed forward reproduces). `in` must be a multiple of 64.
     fn pack_into(
         map: &mut HashMap<String, Tensor>,
         name: &str,
@@ -714,7 +729,6 @@ mod tests {
         let w = Tensor::randn(0f32, 0.1f32, (out_dim, in_dim), dev).unwrap();
         let (wq, scales, biases) =
             candle_gen::quant::pack_mlx_affine(&w, 4, 64).expect("pack q4 group-64");
-        // The affine grid the packed codes dequantize to (scale·q + bias) — the packed forward target.
         let grid = candle_gen::quant::dequant_mlx_q4_reference_gs(&wq, &scales, &biases, 64)
             .expect("dequant grid")
             .to_device(dev)
@@ -725,11 +739,9 @@ mod tests {
         grid
     }
 
-    /// sc-11062: when the tier ships the MLX-packed triple for the Qwen2.5-VL LLM linears, [`Attn`] and
-    /// [`Mlp`] load **packed** (no dense weight materialized) and their forward reproduces the affine
-    /// grid the pack represents; a dense tier (no `.scales`) loads dense. Group-64-aligned dims (hidden
-    /// 64, intermediate 128) mirror the real 7B backbone (hidden 3584 = 56·64, intermediate 18944 =
-    /// 296·64, kv 512 = 8·64 all group-64-aligned).
+    /// sc-11062: when the tier ships the MLX-packed triple for the Qwen2.5-VL LLM linears,
+    /// [`Qwen25VlText`] loads **packed** via `candle_llm::CausalLm` and its forward reproduces the
+    /// affine grid the pack represents; a dense tier (no `.scales`) loads dense.
     #[test]
     #[ignore = "model inference; explicit model workflow only"]
     fn attn_and_mlp_load_packed_when_scales_present() {
@@ -753,122 +765,67 @@ mod tests {
             cfg.intermediate_size,
         );
 
-        let mut map: HashMap<String, Tensor> = HashMap::new();
-        let attn = "self_attn";
-        let grids = [
-            (
-                "q",
-                pack_into(&mut map, &format!("{attn}.q_proj"), qd, h, &dev),
-            ),
-            (
-                "k",
-                pack_into(&mut map, &format!("{attn}.k_proj"), kvd, h, &dev),
-            ),
-            (
-                "v",
-                pack_into(&mut map, &format!("{attn}.v_proj"), kvd, h, &dev),
-            ),
-            (
-                "o",
-                pack_into(&mut map, &format!("{attn}.o_proj"), h, qd, &dev),
-            ),
-            ("gate", pack_into(&mut map, "mlp.gate_proj", inter, h, &dev)),
-            ("up", pack_into(&mut map, "mlp.up_proj", inter, h, &dev)),
-            ("down", pack_into(&mut map, "mlp.down_proj", h, inter, &dev)),
-        ];
-        // q/k/v carry a dense bias (the tier ships it alongside the packed triple).
-        for (proj, out) in [("q_proj", qd), ("k_proj", kvd), ("v_proj", kvd)] {
-            map.insert(
-                format!("{attn}.{proj}.bias"),
-                Tensor::randn(0f32, 0.1f32, (out,), &dev).unwrap(),
+        let mut pmap: HashMap<String, Tensor> = HashMap::new();
+        let mut dmap: HashMap<String, Tensor> = HashMap::new();
+        let embed = Tensor::randn(0f32, 0.1f32, (8, h), &dev).unwrap();
+        let norm = Tensor::ones((h,), DType::F32, &dev).unwrap();
+        for m in [&mut pmap, &mut dmap] {
+            m.insert("embed_tokens.weight".into(), embed.clone());
+            m.insert("norm.weight".into(), norm.clone());
+            m.insert("layers.0.input_layernorm.weight".into(), norm.clone());
+            m.insert(
+                "layers.0.post_attention_layernorm.weight".into(),
+                norm.clone(),
             );
+        }
+        let attn = "layers.0.self_attn";
+        let mlp = "layers.0.mlp";
+        for (name, out_d, in_d) in [
+            (format!("{attn}.q_proj"), qd, h),
+            (format!("{attn}.k_proj"), kvd, h),
+            (format!("{attn}.v_proj"), kvd, h),
+            (format!("{attn}.o_proj"), h, qd),
+            (format!("{mlp}.gate_proj"), inter, h),
+            (format!("{mlp}.up_proj"), inter, h),
+            (format!("{mlp}.down_proj"), h, inter),
+        ] {
+            let grid = pack_into(&mut pmap, &name, out_d, in_d, &dev);
+            dmap.insert(format!("{name}.weight"), grid);
+        }
+        for (proj, out) in [("q_proj", qd), ("k_proj", kvd), ("v_proj", kvd)] {
+            let b = Tensor::randn(0f32, 0.1f32, (out,), &dev).unwrap();
+            pmap.insert(format!("{attn}.{proj}.bias"), b.clone());
+            dmap.insert(format!("{attn}.{proj}.bias"), b);
         }
 
         let tmp_guard = tempfile::tempdir().unwrap();
-        let tmp = tmp_guard.path().join("sc11062_planner_packed.safetensors");
-        candle_gen::candle_core::safetensors::save(&map, &tmp).unwrap();
-        // SAFETY: freshly written, single-reader for the test.
-        let st = unsafe { MmapedSafetensors::new(&tmp).unwrap() };
-        let vb = VarBuilder::from_backend(Box::new(st), DType::F32, dev.clone());
-
-        let a = Attn::new(&vb.pp(attn), &cfg).expect("packed attn");
-        let m = Mlp::new(&vb.pp("mlp"), &cfg).expect("packed mlp");
-        for (name, packed) in [
-            ("q", a.q.is_packed()),
-            ("k", a.k.is_packed()),
-            ("v", a.v.is_packed()),
-            ("o", a.o.is_packed()),
-            ("gate", m.gate.is_packed()),
-            ("up", m.up.is_packed()),
-            ("down", m.down.is_packed()),
-        ] {
-            assert!(packed, "{name} must load packed when `.scales` present");
-        }
-
-        // The bias-free packed projections' forward reproduces their affine grid (dequant-on-forward).
-        // q/k/v carry a bias the packed base folds in, so they are compared only for packed detection.
-        use candle_gen::candle_nn::Module;
-        let bias_free: [(&str, &QLinear); 4] = [
-            ("o", &a.o),
-            ("gate", &m.gate),
-            ("up", &m.up),
-            ("down", &m.down),
-        ];
-        for (name, lin) in bias_free {
-            let grid = &grids.iter().find(|(n, _)| *n == name).unwrap().1;
-            let in_dim = grid.dim(1).unwrap();
-            let x = Tensor::randn(0f32, 1f32, (3, in_dim), &dev).unwrap();
-            let dense = candle_gen::candle_nn::Linear::new(grid.clone(), None);
-            let got = lin.forward(&x).unwrap();
-            let want = dense.forward(&x).unwrap();
-            let cos = tensor_cosine(&got, &want) as f32;
-            assert!(
-                cos > 0.9999,
-                "{name} packed forward vs grid cosine {cos:.6}"
-            );
-        }
-
-        // A dense tier (no `.scales`) still loads dense — the byte-identical legacy path.
-        let mut dmap: HashMap<String, Tensor> = HashMap::new();
-        dmap.insert(
-            format!("{attn}.q_proj.weight"),
-            Tensor::randn(0f32, 0.1f32, (qd, h), &dev).unwrap(),
-        );
-        dmap.insert(
-            format!("{attn}.q_proj.bias"),
-            Tensor::randn(0f32, 0.1f32, (qd,), &dev).unwrap(),
-        );
-        dmap.insert(
-            format!("{attn}.k_proj.weight"),
-            Tensor::randn(0f32, 0.1f32, (kvd, h), &dev).unwrap(),
-        );
-        dmap.insert(
-            format!("{attn}.k_proj.bias"),
-            Tensor::randn(0f32, 0.1f32, (kvd,), &dev).unwrap(),
-        );
-        dmap.insert(
-            format!("{attn}.v_proj.weight"),
-            Tensor::randn(0f32, 0.1f32, (kvd, h), &dev).unwrap(),
-        );
-        dmap.insert(
-            format!("{attn}.v_proj.bias"),
-            Tensor::randn(0f32, 0.1f32, (kvd,), &dev).unwrap(),
-        );
-        dmap.insert(
-            format!("{attn}.o_proj.weight"),
-            Tensor::randn(0f32, 0.1f32, (h, qd), &dev).unwrap(),
-        );
-        let dtmp_tmp = tempfile::tempdir().unwrap();
-        let dtmp = dtmp_tmp.path().join("sc11062_planner_dense.safetensors");
+        let ptmp = tmp_guard.path().join("sc11062_planner_packed.safetensors");
+        let dtmp = tmp_guard.path().join("sc11062_planner_dense.safetensors");
+        candle_gen::candle_core::safetensors::save(&pmap, &ptmp).unwrap();
         candle_gen::candle_core::safetensors::save(&dmap, &dtmp).unwrap();
-        // SAFETY: freshly written, single-reader.
+        // SAFETY: freshly written, single-reader for the test.
+        let pst = unsafe { MmapedSafetensors::new(&ptmp).unwrap() };
         let dst = unsafe { MmapedSafetensors::new(&dtmp).unwrap() };
+        let pvb = VarBuilder::from_backend(Box::new(pst), DType::F32, dev.clone());
         let dvb = VarBuilder::from_backend(Box::new(dst), DType::F32, dev.clone());
-        let da = Attn::new(&dvb.pp(attn), &cfg).expect("dense attn");
-        assert!(!da.q.is_packed(), "no `.scales` ⇒ dense q");
-        assert!(!da.o.is_packed(), "no `.scales` ⇒ dense o");
 
-        std::fs::remove_file(&dtmp).ok();
+        let packed = Qwen25VlText::new(cfg.clone(), pvb).expect("packed backbone");
+        let dense = Qwen25VlText::new(cfg.clone(), dvb).expect("dense backbone");
+        assert!(
+            packed.lm.is_quantized(),
+            "packed backbone must load quantized"
+        );
+        assert!(!dense.lm.is_quantized(), "dense backbone must stay dense");
+
+        let l = 4usize;
+        let embeds = Tensor::randn(0f32, 1f32, (1, l, h), &dev).unwrap();
+        let row: Vec<i64> = (0..l as i64).collect();
+        let pos = Tensor::from_vec([row.clone(), row.clone(), row].concat(), (3, l), &dev).unwrap();
+        let mask = Tensor::zeros((1, 1, l, l), DType::F32, &dev).unwrap();
+        let got = packed.forward(&embeds, &pos, &mask).unwrap();
+        let want = dense.forward(&embeds, &pos, &mask).unwrap();
+        let cos = tensor_cosine(got.last().unwrap(), want.last().unwrap()) as f32;
+        assert!(cos > 0.9999, "packed vs grid cosine {cos:.6}");
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED qwen2_5_vl::tests::attn_and_mlp_load_packed_when_scales_present");

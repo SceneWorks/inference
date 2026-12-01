@@ -26,7 +26,7 @@ use mlx_gen::exec_policy::{materialize, materialize_all};
 use mlx_gen::gen_core;
 use mlx_gen::{Error, Quant, Result};
 use mlx_llm::primitives::projection::{Projection, QuantGrid, QuantSpec};
-use mlx_llm::{CausalLm, ModelConfig};
+use mlx_llm::{CausalLm, DecoderLayer, ModelConfig};
 use mlx_rs::ops::{concatenate_axis, stack_axis, zeros};
 use mlx_rs::{Array, Dtype};
 
@@ -542,6 +542,37 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Load one streamed Qwen3-VL decoder layer through canonical [`mlx_llm::DecoderLayer`],
+/// rejecting unexpected `.scales` tensors when the snapshot config declares no quantization block.
+fn load_streamed_decoder_layer(
+    w: &mlx_gen::weights::Weights,
+    cfg: &ModelConfig,
+    i: usize,
+    stored: Option<QuantSpec>,
+) -> Result<DecoderLayer> {
+    if stored.is_none() {
+        let stem = layer_stem(i);
+        for name in [
+            "self_attn.q_proj",
+            "self_attn.k_proj",
+            "self_attn.v_proj",
+            "self_attn.o_proj",
+            "mlp.gate_proj",
+            "mlp.up_proj",
+            "mlp.down_proj",
+        ] {
+            if w.peek(&format!("{stem}{name}.scales")).is_some() {
+                return Err(Error::Msg(format!(
+                    "iris: {stem}{name} is stored packed but the text encoder config has no \
+                     quantization block"
+                )));
+            }
+        }
+    }
+    let root = LANGUAGE_TOWER_PREFIX.trim_end_matches('.');
+    DecoderLayer::load_from_source(w, root, cfg, i).map_err(from_llm)
+}
+
 #[cfg(test)]
 impl StreamedTower {
     /// Read and build layer `i` from a fresh view (the read proof's body), returning its arrays.
@@ -550,7 +581,7 @@ impl StreamedTower {
             crate::stream::open_window(&self.files, std::slice::from_ref(&self.keys[i]))?;
         let map =
             crate::stream::materialize(&mut view, &self.keys[i], crate::stream::CastPolicy::Tower)?;
-        let layer = StreamedLayer::build(&map, i, self.stored_quant)?;
+        let layer = load_streamed_decoder_layer(&map, &self.cfg, i, self.stored_quant)?;
         drop(map);
         Ok(layer.arrays())
     }
@@ -561,12 +592,12 @@ impl StreamedTower {
     }
 
     /// Read and build layer `i` (the streamed-layer proof runs its forward).
-    pub(crate) fn build_layer(&self, i: usize) -> Result<StreamedLayer> {
+    pub(crate) fn build_layer(&self, i: usize) -> Result<DecoderLayer> {
         let mut view =
             crate::stream::open_window(&self.files, std::slice::from_ref(&self.keys[i]))?;
         let map =
             crate::stream::materialize(&mut view, &self.keys[i], crate::stream::CastPolicy::Tower)?;
-        StreamedLayer::build(&map, i, self.stored_quant)
+        load_streamed_decoder_layer(&map, &self.cfg, i, self.stored_quant)
     }
 
     pub(crate) fn config(&self) -> &ModelConfig {
@@ -575,135 +606,6 @@ impl StreamedTower {
 
     pub(crate) fn rope(&self) -> &mlx_llm::primitives::rope::Rope {
         &self.rope
-    }
-}
-
-/// One streamed Qwen3 decoder layer.
-pub(crate) struct StreamedLayer {
-    input_ln: Array,
-    post_ln: Array,
-    q: mlx_llm::primitives::projection::Projection,
-    k: mlx_llm::primitives::projection::Projection,
-    v: mlx_llm::primitives::projection::Projection,
-    o: mlx_llm::primitives::projection::Projection,
-    q_norm: Array,
-    k_norm: Array,
-    gate: mlx_llm::primitives::projection::Projection,
-    up: mlx_llm::primitives::projection::Projection,
-    down: mlx_llm::primitives::projection::Projection,
-}
-
-impl StreamedLayer {
-    #[cfg(test)]
-    fn arrays(&self) -> Vec<Array> {
-        let mut out = vec![
-            self.input_ln.clone(),
-            self.post_ln.clone(),
-            self.q_norm.clone(),
-            self.k_norm.clone(),
-        ];
-        for p in [
-            &self.q, &self.k, &self.v, &self.o, &self.gate, &self.up, &self.down,
-        ] {
-            p.push_arrays(&mut out);
-        }
-        out
-    }
-
-    fn build(w: &mlx_gen::weights::Weights, i: usize, stored: Option<QuantSpec>) -> Result<Self> {
-        let stem = layer_stem(i);
-        let key = |suffix: &str| format!("{stem}{suffix}");
-        let get = |suffix: &str| -> Result<Array> { Ok(w.require(&key(suffix))?.clone()) };
-        let proj = |name: &str| -> Result<Projection> {
-            let weight = key(&format!("{name}.weight"));
-            if let Some(native) = Projection::native(w, &weight, false).map_err(from_llm)? {
-                return Ok(native);
-            }
-            let scales = key(&format!("{name}.scales"));
-            match (w.get(&scales), stored) {
-                (Some(scales), Some(spec)) => Projection::from_quantized(
-                    get(&format!("{name}.weight"))?,
-                    scales.clone(),
-                    get(&format!("{name}.biases"))?,
-                    spec,
-                    Dtype::Bfloat16,
-                )
-                .map_err(from_llm),
-                (Some(_), None) => Err(Error::Msg(format!(
-                    "iris: {stem}{name} is stored packed but the text encoder config has no \
-                     quantization block"
-                ))),
-                (None, _) => {
-                    Projection::load(get(&format!("{name}.weight"))?, None).map_err(from_llm)
-                }
-            }
-        };
-        Ok(Self {
-            input_ln: get("input_layernorm.weight")?,
-            post_ln: get("post_attention_layernorm.weight")?,
-            q: proj("self_attn.q_proj")?,
-            k: proj("self_attn.k_proj")?,
-            v: proj("self_attn.v_proj")?,
-            o: proj("self_attn.o_proj")?,
-            q_norm: get("self_attn.q_norm.weight")?,
-            k_norm: get("self_attn.k_norm.weight")?,
-            gate: proj("mlp.gate_proj")?,
-            up: proj("mlp.up_proj")?,
-            down: proj("mlp.down_proj")?,
-        })
-    }
-
-    /// The shared decoder's Qwen3 layer forward (`LlamaLayer::forward` without a K/V cache).
-    pub(crate) fn forward(
-        &self,
-        cfg: &ModelConfig,
-        x: &Array,
-        cos: &Array,
-        sin: &Array,
-    ) -> Result<Array> {
-        use mlx_llm::primitives::attention::{sdpa_capped, AttnMask};
-        use mlx_llm::primitives::nn::{rms_norm, silu};
-        use mlx_llm::primitives::rope::apply_rope;
-        let llm = from_llm;
-        let sh = x.shape();
-        let (b, s) = (sh[0], sh[1]);
-        let eps = cfg.rms_norm_eps;
-        let (heads, kv_heads, head_dim) = (cfg.num_heads, cfg.num_kv_heads, cfg.head_dim);
-        let normed = rms_norm(x, &self.input_ln, eps).map_err(llm)?;
-        let q = self
-            .q
-            .forward(&normed)
-            .map_err(llm)?
-            .reshape(&[b, s, heads, head_dim])?;
-        let q = rms_norm(&q, &self.q_norm, eps).map_err(llm)?;
-        let q = apply_rope(&q, cos, sin, false)
-            .map_err(llm)?
-            .transpose_axes(&[0, 2, 1, 3])?;
-        let shape = [b, s, kv_heads, head_dim];
-        let k = self.k.forward(&normed).map_err(llm)?.reshape(&shape)?;
-        let v = self.v.forward(&normed).map_err(llm)?.reshape(&shape)?;
-        let k = rms_norm(&k, &self.k_norm, eps).map_err(llm)?;
-        let k = apply_rope(&k, cos, sin, false)
-            .map_err(llm)?
-            .transpose_axes(&[0, 2, 1, 3])?;
-        let v = v.transpose_axes(&[0, 2, 1, 3])?;
-        let attn = sdpa_capped(
-            &q,
-            &k,
-            &v,
-            cfg.attn_scale(),
-            cfg.attn_logit_softcap,
-            AttnMask::Causal,
-        )
-        .map_err(llm)?;
-        let merged = attn
-            .transpose_axes(&[0, 2, 1, 3])?
-            .reshape(&[b, s, heads * head_dim])?;
-        let h = x.add(&self.o.forward(&merged).map_err(llm)?)?;
-        let n = rms_norm(&h, &self.post_ln, eps).map_err(llm)?;
-        let g = silu(&self.gate.forward(&n).map_err(llm)?).map_err(llm)?;
-        let up = self.up.forward(&n).map_err(llm)?;
-        Ok(h.add(&self.down.forward(&g.multiply(&up)?).map_err(llm)?)?)
     }
 }
 
@@ -1150,20 +1052,21 @@ impl IrisTextEncoder {
         self.model_config().num_layers
     }
 
-    /// The resident tower's hidden states `0..=deepest` (each evaluated in its own quantum).
+    /// The resident tower's picked hidden states (cache-free, early-exiting at `deepest`).
     fn resident_states(&self, lm: &CausalLm, window: &TextWindow) -> Result<Vec<Option<Array>>> {
         let n = window.input_ids.len() as i32;
         let ids = Array::from_slice(&window.input_ids, &[1, n]);
-        let deepest = *self.hidden_layers.last().unwrap_or(&0);
+        let deepest = self.hidden_layers.iter().copied().max().unwrap_or(0);
+        let policy = mlx_llm::TapPolicy::hidden_states(self.hidden_layers.clone())
+            .with_final_norm(mlx_llm::FinalNormPolicy::ApplyToFinalBlock)
+            .with_combine(mlx_llm::TapCombine::List)
+            .with_mask_mode(mlx_llm::TapMaskMode::Causal);
         // The whole walk's floor (one layer plus every state it holds), checked before the shared
-        // decoder builds anything: a window longer than the decoder's prefill checkpoint
-        // (`mlx_llm`'s 256 rows) is evaluated layer by layer INSIDE `hidden_states`, before the
-        // per-layer checks below can run.
+        // decoder builds anything.
         mlx_gen::ios_quantum::before(quanta::TOWER, self.layer_scratch(n, deepest))?;
-        let mut cache = lm.new_cache();
         // Every decoder layer is ALSO checked against live headroom before its graph is built, from
-        // inside the shared decoder stack (which evaluates long windows layer by layer itself).
-        let states = if mlx_gen::ios_quantum::enabled() {
+        // inside the shared decoder stack (which evaluates each layer in its own command buffer).
+        let picked = if mlx_gen::ios_quantum::enabled() {
             let scratch: Vec<u64> = (0..=lm.config().num_layers)
                 .map(|k| self.layer_scratch(n, k + 1))
                 .collect();
@@ -1175,26 +1078,28 @@ impl IrisTextEncoder {
                     )
                     .map_err(|e| e.to_string())
                 },
-                || lm.hidden_states(&ids, &mut cache, 0),
+                || lm.encode_taps(&ids, mlx_llm::primitives::AttnMask::Causal, &policy),
             )
         } else {
-            lm.hidden_states(&ids, &mut cache, 0)
+            lm.encode_taps(&ids, mlx_llm::primitives::AttnMask::Causal, &policy)
         }
+        .map_err(from_llm)?
+        .into_list()
         .map_err(from_llm)?;
-        // One command buffer per layer: the returned handles are a single lazy graph. On a
-        // physical iOS device each layer is also a checked, synchronized and drained quantum.
-        for (k, state) in states.iter().take(deepest + 1).enumerate() {
+        let mut slots: Vec<Option<Array>> = vec![None; deepest + 1];
+        for (&k, state) in self.hidden_layers.iter().zip(picked) {
             let label = if k == 0 {
                 quanta::EMBEDDING
             } else {
                 quanta::LAYER
             };
             mlx_gen::ios_quantum::before(label, self.layer_scratch(n, k))?;
-            materialize(state)?;
-            mlx_gen::ios_quantum::finish(label, &[state])?;
+            materialize(&state)?;
+            mlx_gen::ios_quantum::finish(label, &[&state])?;
+            slots[k] = Some(state);
         }
         mlx_gen::ios_quantum::finish(quanta::TOWER, &[])?;
-        Ok(states.into_iter().map(Some).collect())
+        Ok(slots)
     }
 
     /// The streamed tower's picked hidden states (rung 4): the embedding (and the RoPE tables) in
@@ -1211,7 +1116,7 @@ impl IrisTextEncoder {
     ) -> Result<Vec<Option<Array>>> {
         let cfg = &tower.cfg;
         let n = window.input_ids.len() as i32;
-        let deepest = *self.hidden_layers.last().unwrap_or(&0);
+        let deepest = self.hidden_layers.iter().copied().max().unwrap_or(0);
         let keep = |k: usize| self.hidden_layers.contains(&k);
         mlx_gen::ios_quantum::before(
             quanta::EMBEDDING,
@@ -1263,7 +1168,12 @@ impl IrisTextEncoder {
                         &tower.keys[i],
                         crate::stream::CastPolicy::Tower,
                     )?;
-                    built.push(StreamedLayer::build(&map, i, tower.stored_quant)?);
+                    built.push(load_streamed_decoder_layer(
+                        &map,
+                        cfg,
+                        i,
+                        tower.stored_quant,
+                    )?);
                     let unused = map.unused_keys();
                     if let Some(first) = unused.first() {
                         return Err(Error::Msg(format!(
@@ -1276,7 +1186,9 @@ impl IrisTextEncoder {
                 for (i, layer) in range.zip(&built) {
                     let last = i + 1 == cfg.num_layers;
                     h = mlx_gen::ios_quantum::run(quanta::STREAMED_LAYER, layer_scratch, || {
-                        let out = layer.forward(cfg, &h, &cos, &sin)?;
+                        let out = layer
+                            .forward_causal_stateless(&h, &cos, &sin, i)
+                            .map_err(from_llm)?;
                         Ok(if last {
                             mlx_llm::primitives::nn::rms_norm(&out, &tower.norm, cfg.rms_norm_eps)
                                 .map_err(from_llm)?

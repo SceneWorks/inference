@@ -54,9 +54,12 @@ use std::path::Path;
 
 use candle_gen::candle_core::{DType, Device, Tensor};
 use candle_gen::gen_core::Image;
-use candle_gen::qwen3_vl::preprocess::{preprocess_frames, preprocess_image};
-use candle_gen::qwen3_vl::{VisionConfig, VisionTower};
 use candle_gen::{CandleError, Result};
+use candle_llm::core_llm::vision_preprocess::Qwen35ImageProcessor;
+use candle_llm::models::qwen35_vision::{
+    Qwen35VisionConfig as VisionConfig, Qwen35VisionModel as VisionTower,
+    Qwen35VisionWeights as VisionWeights,
+};
 
 /// Weight-key prefix of the text tower inside `text_encoder/`. The published checkpoint nests the
 /// Qwen3-VL submodules under `model.` (`model.language_model.*`, `model.visual.*`, plus a top-level
@@ -315,13 +318,14 @@ pub fn minimax_h3_vision_config() -> VisionConfig {
     VisionConfig {
         hidden_size: 1152,
         num_heads: 16,
+        intermediate_size: 4304,
         depth: 27,
         out_hidden_size: 5120,
         norm_eps: 1e-6,
         rope_theta: 10_000.0,
         patch_size: 16,
         temporal_patch_size: 2,
-        spatial_merge_size: SPATIAL_MERGE as usize,
+        spatial_merge_size: SPATIAL_MERGE,
         in_channels: 3,
         num_position_embeddings: 2304,
         deepstack_visual_indexes: vec![8, 16, 24],
@@ -332,7 +336,7 @@ pub fn minimax_h3_vision_config() -> VisionConfig {
 ///
 /// The tower lives entirely in shard 14 (all 351 `model.visual.*` tensors), alongside the
 /// never-executed decoder tail — so a *directory* read that materialized everything would carry
-/// ~15 GB for nothing. `candle_gen::qwen3_vl::VisionWeights` mmaps headers and materializes only the
+/// ~15 GB for nothing. `candle_llm::Qwen35VisionWeights` mmaps headers and materializes only the
 /// tensors the tower asks for by name, so the prefix does the trim without a shard allowlist.
 ///
 /// # This takes the COMPONENT DIRECTORY, not the snapshot root (sc-20267)
@@ -347,7 +351,7 @@ pub fn minimax_h3_vision_config() -> VisionConfig {
 ///
 /// `mlx_gen_minimax_h3::convert::TE_PACK_SUFFIXES` packs the tower's `.attn.qkv`, `.attn.proj`,
 /// `.linear_fc1` and `.linear_fc2` into every packed text-encoder tier, and the MLX lane loads them
-/// back packed. The shared `candle_gen::qwen3_vl::VisionTower` now auto-detects the same
+/// back packed. The shared `candle_llm::Qwen35VisionModel` now auto-detects the same
 /// `{base}.scales` triple, at the group size the tier's own `config.json` marker declares, so a `q4`
 /// or `q8` text encoder loads here without a dense transient. It used to refuse them outright, which
 /// is what made a packed TE tier unloadable on this lane.
@@ -368,12 +372,9 @@ pub fn load_vision_tower(te_dir: impl AsRef<Path>, device: &Device) -> Result<Vi
     // gain — each source is its own forward over one image's patches (a few thousand tokens), which
     // is a single un-chunked attention pass, not the long-sequence chunk storm the DiT had.
     let dir = te_dir.as_ref();
-    let w = candle_gen::qwen3_vl::VisionWeights::from_dir(dir, device)?;
-    Ok(VisionTower::load(
-        &w,
-        minimax_h3_vision_config(),
-        VISION_PREFIX,
-    )?)
+    let w = VisionWeights::from_dir(dir, device).map_err(CandleError::from)?;
+    VisionTower::from_mapped_weights(&w, VISION_PREFIX, minimax_h3_vision_config())
+        .map_err(CandleError::from)
 }
 
 /// The vision-tower output for a set of references: per-reference merged image embeds
@@ -430,18 +431,19 @@ pub fn run_vision_sources(
             "minimax-h3 te (grounded): at least one reference image is required".into(),
         ));
     }
+    let processor = Qwen35ImageProcessor::default();
     let mut embeds = Vec::with_capacity(sources.len());
     let mut deepstack = Vec::with_capacity(sources.len());
     let mut grids = Vec::with_capacity(sources.len());
     let mut counts = Vec::with_capacity(sources.len());
     for &src in sources {
-        let (pixels, grid) = match src {
-            VisionSource::Image(image) => preprocess_image(
-                &image.pixels,
-                image.height as usize,
-                image.width as usize,
-                device,
-            )?,
+        let (rows, grid) = match src {
+            VisionSource::Image(image) => {
+                let (rows, img_grids) = processor
+                    .image_patches(&image.pixels, image.width as usize, image.height as usize)
+                    .map_err(|e| CandleError::Msg(e.to_string()))?;
+                (rows, img_grids[0])
+            }
             VisionSource::FramePair(first, second) => {
                 if (first.width, first.height) != (second.width, second.height) {
                     return Err(CandleError::Msg(
@@ -449,18 +451,22 @@ pub fn run_vision_sources(
                             .into(),
                     ));
                 }
-                preprocess_frames(
-                    &[&first.pixels, &second.pixels],
-                    first.height as usize,
-                    first.width as usize,
-                    device,
-                )?
+                processor
+                    .temporal_patch_frames(
+                        &[&first.pixels, &second.pixels],
+                        first.width as usize,
+                        first.height as usize,
+                    )
+                    .map_err(|e| CandleError::Msg(e.to_string()))?
             }
         };
-        let (emb, ds) = vision.forward(&pixels, &[grid])?;
-        counts.push(emb.dim(0)?);
-        embeds.push(emb);
-        deepstack.push(ds);
+        let pixels = Tensor::from_vec(rows.values, (rows.rows, rows.features), device)?;
+        let out = vision
+            .forward_with_deepstack(&pixels, &[grid])
+            .map_err(CandleError::from)?;
+        counts.push(out.pooler_output.dim(0)?);
+        embeds.push(out.pooler_output);
+        deepstack.push(out.deepstack_features);
         grids.push(grid);
     }
     Ok(GroundedVision {
@@ -628,7 +634,7 @@ mod tests {
         let h3 = minimax_h3_vision_config();
         let reference = VisionConfig::qwen3_vl();
         assert_eq!(
-            h3.out_hidden_size,
+            h3.out_hidden_size as usize,
             MiniMaxH3TeConfig::qwen3_vl_32b().hidden_size
         );
         assert_eq!(h3.out_hidden_size, 5120);

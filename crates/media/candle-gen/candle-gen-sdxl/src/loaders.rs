@@ -39,12 +39,12 @@ fn new_conditioned_unet(
     )
 }
 
-pub(crate) fn load_stock_clip(
-    config: &candle_transformers::models::stable_diffusion::clip::Config,
+pub(crate) fn load_clip(
+    config: &crate::clip::Config,
     file: PathBuf,
     device: &Device,
     dtype: DType,
-) -> Result<candle_transformers::models::stable_diffusion::clip::ClipTextTransformer> {
+) -> Result<crate::clip::ClipTextTransformer> {
     let plan = crate::weight_plan::clip_l_load_plan();
     let source = WeightsSource::File(file.clone());
     let cancel = candle_gen::gen_core::CancelFlag::default();
@@ -61,13 +61,7 @@ pub(crate) fn load_stock_clip(
         |_compiled, vb| Ok(vb),
         |_compiled, vb| Ok(vb),
         |_compiled, vb| Ok(vb),
-        |_compiled, vb| {
-            Ok(
-                candle_transformers::models::stable_diffusion::clip::ClipTextTransformer::new(
-                    vb, config,
-                )?,
-            )
-        },
+        |_compiled, vb| Ok(crate::clip::ClipTextTransformer::new(vb, config)?),
         |_compiled, clip| Ok(clip),
         |clip, receipt| Ok((clip, receipt)),
     )?;

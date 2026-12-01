@@ -6,9 +6,9 @@
 
 use std::path::Path;
 
-use mlx_gen::qwen3_vl::VisionTower;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result, WeightsSource};
+use mlx_llm::models::Qwen3VLVisionModel as VisionTower;
 
 use crate::config::Krea2Config;
 use crate::native_remap::DeclaredLogicalShapes;
@@ -80,7 +80,7 @@ pub(crate) fn load_text_encoder_from_source(
 /// Load the Qwen3-VL-4B **vision tower** from the same `text_encoder/` dir (epic 10871 P2.1, sc-10879):
 /// the `visual.*` subtree that text-to-image never assembles. Casts the (small, parity-grade) vision
 /// subtree to f32 before building — mirroring boogu's `load_vision_tower` — and feeds the shared
-/// [`mlx_gen::qwen3_vl::VisionTower`] the Krea-4B [`krea_vision_config`]. Krea keys are `visual.*` (diffusers
+/// [`mlx_llm::Qwen35VisionModel`] the Krea-4B [`krea_vision_config`]. Krea keys are `visual.*` (diffusers
 /// naming), unlike boogu's `model.visual.*`.
 ///
 /// Krea's converter leaves `visual.*` **dense** (`quantize_map`'s TE predicate covers the language
@@ -128,12 +128,14 @@ pub(crate) fn load_vision_tower_from_source(source: &WeightsSource) -> Result<Vi
         |_compiled, w| Ok(w),
         |_compiled, w| Ok(w),
         |_compiled, w| {
-            let tower = VisionTower::from_weights(
-                &w,
-                krea_vision_config(),
+            let visual = w.select_renamed(|key| key.starts_with("visual.").then(|| key.to_owned()));
+            let tower = VisionTower::from_weights_with_group_size(
+                &visual.into_language_weights(),
                 "visual",
+                krea_vision_config(),
                 crate::convert::QUANT_GROUP_SIZE,
-            )?;
+            )
+            .map_err(Error::from)?;
             w.materialize_accessed()?;
             Ok(tower)
         },

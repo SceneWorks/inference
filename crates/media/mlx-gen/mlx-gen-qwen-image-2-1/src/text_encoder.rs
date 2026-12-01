@@ -1,5 +1,7 @@
 //! Qwen3-VL text conditioning for Qwen-Image 2.1 — the port of
-//! `QwenImage21Pipeline._get_qwen_prompt_embeds` for the text-only (T2I) path.
+//! `QwenImage21Pipeline._get_qwen_prompt_embeds`, backed by the shared [`mlx_llm::CausalLm`]
+//! decoder and [`mlx_llm::TapPolicy`] (`TapLayers::Final`, `FinalNormPolicy::None`, `drop_prefix`,
+//! interleaved M-RoPE + DeepStack via `encode_taps_from_embeds`).
 //!
 //! The prompt is rendered into the **raw** T2I template (not `apply_chat_template`; upstream notes
 //! the two tokenize differently and the checkpoint expects this one):
@@ -12,48 +14,27 @@
 //! tower**, and the hidden state of the **last decoder layer before the final RMSNorm** is taken
 //! (upstream neutralises `norm` with a forward hook because transformers ≥ 5.0 ties
 //! `hidden_states[-1]` to the normalised `last_hidden_state`). The leading system-role tokens are
-//! then dropped: upstream derives that count by tokenizing the system message through the chat
-//! template, and [`system_prompt_drop_count`] derives it the same way from the loaded tokenizer (14
-//! for the released tokenizer, pinned by the ignored real-weight test) instead of hard-coding it.
+//! then dropped.
 //!
-//! For a text-only prompt the three mRoPE position streams (`mrope_section [24, 20, 20]`,
-//! interleaved) are all the plain token index, so the rotary embedding is exactly 1-D RoPE at
-//! `rope_theta = 5e6` — which is why the decoder block is **reused** from Z-Image's Qwen3 port
-//! ([`mlx_gen_z_image::text_encoder::EncoderLayer`]: per-head `q_norm`/`k_norm`, bias-free GQA,
-//! HF half-split RoPE, SwiGLU) rather than ported a third time. The DeepStack visual injection and
-//! the vision tower engage only with condition images — see *The image-conditioned path* below.
-//!
-//! Activations run f32 over the bf16 weight store (the sibling text encoders' policy); the DiT
-//! rounds the result to its own compute dtype at `txt_in`.
-//!
-//! # The image-conditioned path (sc-24110)
-//!
-//! With condition images the template becomes `prompt_template_ti2i` — one
-//! `<imageN><|vision_start|><|image_pad|><|vision_end|>` group per reference, in order, ahead of
-//! the prompt — and the full Qwen3-VL multimodal path engages:
-//!
-//! * each `<|image_pad|>` placeholder is **expanded** to one token per merged 2×2 vision patch,
-//!   exactly as `Qwen3VLProcessor` does when it sees `pixel_values`;
-//! * the ViT tower ([`mlx_llm::models::Qwen3VLVisionModel`]) encodes the references and its merged
-//!   rows are **spliced** into the image-token positions;
-//! * positions become **interleaved M-RoPE** (`mrope_section`) instead of plain 1-D RoPE — with a
-//!   text-only prompt all three rows are the token index, so the T2I path is bit-unchanged;
-//! * **DeepStack**: the tower's tapped features are added to the visual rows after each of the
-//!   first `deepstack_visual_indexes.len()` decoder layers.
-//!
-//! The returned [`TextConditioning`] carries the image-token mask alongside the hidden states —
-//! the DiT needs it to know which joint positions its condition latents occupy.
+//! Activations run f32 over the compact bf16/packed weight store (`ComputePrecision::F32`); the
+//! DiT rounds the result to its own compute dtype at `txt_in`.
 
-use mlx_gen::nn::{build_mask, TextRope, TokenEmbedding};
+use mlx_gen::nn::build_mask;
 use mlx_gen::tokenizer::TextTokenizer;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
-use mlx_gen_z_image::text_encoder::EncoderLayer;
-use mlx_llm::models::deepstack::{add_visual_features, mrope_positions_mm, splice_vision_features};
+use mlx_llm::config::Architecture;
+use mlx_llm::core_llm::ComputePrecision;
+use mlx_llm::models::deepstack::{mrope_positions_mm, splice_vision_features};
 use mlx_llm::models::Qwen3VLVisionModel;
-use mlx_llm::primitives::Rope;
+use mlx_llm::primitives::activation::ActivationRole;
+use mlx_llm::primitives::attention::AttnMask;
+use mlx_llm::primitives::QuantSpec;
+use mlx_llm::{
+    CausalLm, DeepStackFeatures, EncoderLoadOptions, FinalNormPolicy, ModelConfig, TapCombine,
+    TapLayers, TapMaskMode, TapPolicy, TapPositions,
+};
 use mlx_rs::ops::concatenate_axis;
-use mlx_rs::ops::indexing::IndexOp;
 use mlx_rs::{Array, Dtype};
 
 use crate::config::{TextEncoderConfig, VisionConfig, SYSTEM_PROMPT};
@@ -133,17 +114,15 @@ pub fn system_prompt_drop_count(tokenizer: &TextTokenizer) -> Result<usize> {
 }
 
 /// The Qwen3-VL language tower as Qwen-Image 2.1 conditions on it: token embedding → N pre-norm
-/// decoder layers → the last layer's **un-normalised** hidden states.
+/// decoder layers → the last layer's **un-normalised** hidden states, backed by
+/// [`mlx_llm::CausalLm`].
 pub struct QwenImage21TextEncoder {
-    embed_tokens: TokenEmbedding,
-    layers: Vec<EncoderLayer>,
-    rope: TextRope,
+    lm: CausalLm,
     hidden_size: usize,
     /// The SwiGLU intermediate width — the second of the two `Linear` input widths
     /// [`Self::quantize`] has to be able to cover at [`GROUP_SIZE`].
     intermediate_size: usize,
-    /// Interleaved M-RoPE geometry for the image-conditioned path.
-    mrope: Rope,
+    /// Interleaved M-RoPE section widths for the image-conditioned path.
     mrope_section: [usize; 3],
     /// The ViT tower + its host processor geometry. `None` on a snapshot that ships no
     /// `vision_config` / `model.visual.*`, which makes the reference route a typed refusal
@@ -173,32 +152,65 @@ impl QwenImage21TextEncoder {
     /// Build from a Qwen3-VL checkpoint. `prefix` is the language-tower prefix —
     /// `model.language_model` for the released `Qwen3VLForConditionalGeneration` layout.
     pub fn from_weights(w: &Weights, prefix: &str, cfg: &TextEncoderConfig) -> Result<Self> {
-        let join = |name: &str| {
-            if prefix.is_empty() {
-                name.to_string()
-            } else {
-                format!("{prefix}.{name}")
-            }
+        let model_cfg = ModelConfig {
+            hidden_size: cfg.hidden_size as i32,
+            intermediate_size: cfg.intermediate_size as i32,
+            num_layers: cfg.num_hidden_layers,
+            num_heads: cfg.num_attention_heads as i32,
+            num_kv_heads: cfg.num_key_value_heads as i32,
+            head_dim: cfg.head_dim as i32,
+            vocab_size: cfg.vocab_size as i32,
+            rms_norm_eps: cfg.rms_norm_eps,
+            rope_theta: cfg.rope_theta,
+            rope_scaling: None,
+            tie_word_embeddings: false,
+            architecture: Architecture::Qwen3Vl,
+            max_position_embeddings: 0,
+            quantization: None,
+            moe: None,
+            attn_logit_softcap: None,
+            final_logit_softcap: None,
+            query_pre_attn_scalar: None,
+            partial_rotary_factor: 1.0,
+            mla: None,
+            yarn: None,
+            mrope_section: Some([
+                cfg.mrope_section[0] as i32,
+                cfg.mrope_section[1] as i32,
+                cfg.mrope_section[2] as i32,
+            ]),
+            gemma4: None,
+            activation_role: ActivationRole::LlmDecode,
         };
-        let embed_tokens = mlx_gen::quant::embedding(w, &join("embed_tokens"), GROUP_SIZE)?;
-        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        for i in 0..cfg.num_hidden_layers {
-            layers.push(EncoderLayer::from_weights(
-                w,
-                &join(&format!("layers.{i}")),
-                cfg.num_attention_heads as i32,
-                cfg.num_key_value_heads as i32,
-                cfg.head_dim as i32,
-                cfg.rms_norm_eps,
-            )?);
-        }
+        let policy = TapPolicy::new(TapLayers::Final)
+            .with_final_norm(FinalNormPolicy::None)
+            .with_combine(TapCombine::Single)
+            .with_mask_mode(TapMaskMode::CausalWithPadding);
+        let options = EncoderLoadOptions::for_tap_policy(&policy, cfg.num_hidden_layers)
+            .map_err(|e| Error::Msg(format!("qwen_image_2_1 te: {e}")))?
+            .with_weight_prefix(prefix)
+            .with_compute_precision(ComputePrecision::F32);
+        let prefix_dot = if prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{prefix}.")
+        };
+        let llm_weights = w
+            .select_renamed(|k| {
+                if prefix_dot.is_empty() || k.starts_with(&prefix_dot) {
+                    Some(k.to_string())
+                } else {
+                    None
+                }
+            })
+            .into_language_weights();
+        let lm =
+            CausalLm::from_weights_with_options(&llm_weights, prefix, model_cfg, None, &options)
+                .map_err(from_llm)?;
         Ok(Self {
-            embed_tokens,
-            layers,
-            rope: TextRope::new(cfg.head_dim as i32, cfg.rope_theta),
+            lm,
             hidden_size: cfg.hidden_size,
             intermediate_size: cfg.intermediate_size,
-            mrope: Rope::standard(cfg.head_dim as i32, cfg.rope_theta),
             mrope_section: cfg.mrope_section,
             vision: None,
         })
@@ -243,19 +255,21 @@ impl QwenImage21TextEncoder {
 
     /// Quantize every decoder `Linear` to Q4/Q8 at [`crate::quant::GROUP_SIZE`] (the embedding and the norms stay
     /// dense — see [`crate::quant`]'s per-component table), returning whether anything was packed.
-    ///
-    /// A geometry [`Self::is_group_aligned`] rejects is left **dense** rather than packed at a
-    /// second group size: a tier declares exactly one `quantization.group_size`, and a component
-    /// packed at another would be decoded at the wrong bit-width on reload. This mirrors
-    /// [`crate::transformer::QwenImage21Transformer::quantize`]'s own width fallback, minus its
-    /// group-32 arm, which a shippable tier cannot use.
     pub fn quantize(&mut self, bits: i32) -> Result<bool> {
         if !self.is_group_aligned() {
             return Ok(false);
         }
-        for layer in &mut self.layers {
-            layer.quantize(bits)?;
-        }
+        self.lm
+            .quantize_in_place(
+                QuantSpec {
+                    group_size: GROUP_SIZE,
+                    bits,
+                    grid: Default::default(),
+                },
+                false,
+                false,
+            )
+            .map_err(from_llm)?;
         Ok(true)
     }
 
@@ -276,23 +290,44 @@ impl QwenImage21TextEncoder {
     ) -> Result<(Array, Vec<(String, Array)>)> {
         let shape = input_ids.shape();
         let (b, s) = (shape[0], shape[1]);
-        let mut stages = Vec::new();
-        let mut x = self
-            .embed_tokens
-            .forward(input_ids)?
-            .as_dtype(Dtype::Float32)?;
-        if trace {
-            stages.push(("embed".to_string(), x.clone()));
-        }
-        let (cos, sin) = self.rope.forward(s)?;
         let mask = build_mask(attention_mask, b, s)?;
-        for (i, layer) in self.layers.iter().enumerate() {
-            x = layer.forward(&x, &cos, &sin, &mask)?;
-            if trace {
-                stages.push((format!("layer_{i}"), x.clone()));
-            }
+        if !trace {
+            let policy = TapPolicy::new(TapLayers::Final)
+                .with_final_norm(FinalNormPolicy::None)
+                .with_combine(TapCombine::Single)
+                .with_mask_mode(TapMaskMode::CausalWithPadding);
+            let hidden = self
+                .lm
+                .encode_taps(input_ids, AttnMask::Additive(&mask), &policy)
+                .map_err(from_llm)?
+                .into_single()
+                .map_err(from_llm)?;
+            return Ok((hidden, Vec::new()));
         }
-        Ok((x, stages))
+        let policy = TapPolicy::new(TapLayers::All)
+            .with_final_norm(FinalNormPolicy::None)
+            .with_combine(TapCombine::List)
+            .with_mask_mode(TapMaskMode::CausalWithPadding);
+        let states = self
+            .lm
+            .encode_taps(input_ids, AttnMask::Additive(&mask), &policy)
+            .map_err(from_llm)?
+            .into_list()
+            .map_err(from_llm)?;
+        let last = states
+            .last()
+            .ok_or_else(|| Error::Msg("qwen_image_2_1 te: empty hidden states".into()))?
+            .clone();
+        let mut stages = Vec::with_capacity(states.len());
+        for (idx, state) in states.into_iter().enumerate() {
+            let label = if idx == 0 {
+                "embed".to_string()
+            } else {
+                format!("layer_{}", idx - 1)
+            };
+            stages.push((label, state));
+        }
+        Ok((last, stages))
     }
 
     /// Prompt → conditioning `[1, L − drop, hidden]` (f32): render the template, tokenize, run the
@@ -312,9 +347,18 @@ impl QwenImage21TextEncoder {
             )));
         }
         let (input_ids, attention_mask) = mlx_gen::tokenizer::to_arrays(&tokens);
-        let hidden = self.forward(&input_ids, &attention_mask)?;
-        let total = hidden.shape()[1];
-        Ok(hidden.index((.., drop as i32..total, ..)))
+        let sh = input_ids.shape();
+        let mask = build_mask(&attention_mask, sh[0], sh[1])?;
+        let policy = TapPolicy::new(TapLayers::Final)
+            .with_final_norm(FinalNormPolicy::None)
+            .with_combine(TapCombine::Single)
+            .with_mask_mode(TapMaskMode::CausalWithPadding)
+            .with_drop_prefix(drop);
+        self.lm
+            .encode_taps(&input_ids, AttnMask::Additive(&mask), &policy)
+            .map_err(from_llm)?
+            .into_single()
+            .map_err(from_llm)
     }
 
     /// Prompt (+ ordered condition images) → [`TextConditioning`].
@@ -423,10 +467,7 @@ impl QwenImage21TextEncoder {
         // 3. Embed, splice the vision rows in, build interleaved M-RoPE positions.
         let seq = ids.len() as i32;
         let input_ids = Array::from_slice(&ids, &[1, seq]);
-        let embeds = self
-            .embed_tokens
-            .forward(&input_ids)?
-            .as_dtype(Dtype::Float32)?;
+        let embeds = self.lm.embed(&input_ids).map_err(from_llm)?;
         let hidden = self.hidden_size as i32;
         let embeds = splice_vision_features(
             &embeds,
@@ -440,26 +481,38 @@ impl QwenImage21TextEncoder {
         let (t_row, h_row, w_row, _) =
             mrope_positions_mm(&ids, &grids, image_token, &[], i32::MIN, merge)
                 .map_err(from_llm)?;
-        let (cos, sin) = self
-            .mrope
-            .mrope_interleaved_cos_sin([&t_row, &h_row, &w_row], self.mrope_section, Dtype::Float32)
-            .map_err(from_llm)?;
 
-        // 4. Decoder layers with DeepStack fusion on the first `deepstack.len()` of them.
+        // 4. Shared decoder layers with interleaved M-RoPE + DeepStack fusion + prefix drop.
         let visual_pos_mask: Vec<bool> = ids.iter().map(|&id| id == image_token).collect();
         let attention_mask = Array::from_slice(&vec![1i32; ids.len()], &[1, seq]);
         let mask = build_mask(&attention_mask, 1, seq)?;
-        let mut x = embeds;
-        for (i, layer) in self.layers.iter().enumerate() {
-            x = layer.forward(&x, &cos, &sin, &mask)?;
-            if let Some(feature) = deepstack.get(i) {
-                x = add_visual_features(&x, &visual_pos_mask, feature).map_err(from_llm)?;
-            }
-        }
+        let policy = TapPolicy::new(TapLayers::Final)
+            .with_final_norm(FinalNormPolicy::None)
+            .with_combine(TapCombine::Single)
+            .with_mask_mode(TapMaskMode::CausalWithPadding)
+            .with_drop_prefix(drop);
+        let hidden = self
+            .lm
+            .encode_taps_from_embeds(
+                &embeds,
+                TapPositions::MropeInterleaved {
+                    positions: [&t_row, &h_row, &w_row],
+                    sections: Some(self.mrope_section),
+                },
+                AttnMask::Additive(&mask),
+                Some(DeepStackFeatures {
+                    visual_pos_mask: &visual_pos_mask,
+                    features: &deepstack,
+                }),
+                None,
+                &policy,
+            )
+            .map_err(from_llm)?
+            .into_single()
+            .map_err(from_llm)?;
 
-        let total = x.shape()[1];
         Ok(TextConditioning {
-            hidden: x.index((.., drop as i32..total, ..)),
+            hidden,
             image_pad_mask: visual_pos_mask[drop..].to_vec(),
         })
     }
@@ -469,6 +522,7 @@ fn from_llm(e: mlx_llm::Error) -> Error {
     match e {
         mlx_llm::Error::Unsupported(m) => Error::Unsupported(m),
         mlx_llm::Error::MissingTensor(k) => Error::MissingTensor(k),
+        mlx_llm::Error::Canceled => Error::Canceled,
         other => Error::Msg(format!("qwen_image_2_1 vision: {other}")),
     }
 }

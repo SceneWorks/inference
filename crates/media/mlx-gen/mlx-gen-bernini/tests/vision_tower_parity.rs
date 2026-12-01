@@ -11,7 +11,9 @@
 //! Run: `cargo test -p mlx-gen-bernini --test integration vision_tower_parity:: -- --nocapture`
 
 use mlx_gen::weights::Weights;
-use mlx_gen_bernini::vision::{VisionConfig, VisionTower};
+use mlx_llm::models::qwen25_vision::{
+    Qwen25VisionConfig as VisionConfig, Qwen25VisionModel as VisionTower,
+};
 use mlx_rs::Array;
 
 const FIXTURE: &str = concat!(
@@ -41,7 +43,7 @@ fn meta_i(w: &Weights, k: &str) -> i32 {
 fn vision_tower_matches_reference_f32() {
     let w = Weights::from_file(FIXTURE).expect("load fixture");
 
-    let fullatt: Vec<i32> = w
+    let fullatt: Vec<usize> = w
         .metadata("fullatt")
         .unwrap()
         .split(',')
@@ -51,7 +53,7 @@ fn vision_tower_matches_reference_f32() {
         hidden_size: meta_i(&w, "hidden"),
         num_heads: meta_i(&w, "heads"),
         intermediate_size: meta_i(&w, "intermediate"),
-        depth: meta_i(&w, "depth"),
+        depth: meta_i(&w, "depth") as usize,
         fullatt_block_indexes: fullatt,
         spatial_merge_size: meta_i(&w, "spatial_merge"),
         window_size: meta_i(&w, "window"),
@@ -59,9 +61,12 @@ fn vision_tower_matches_reference_f32() {
         temporal_patch_size: meta_i(&w, "temporal_patch"),
         in_channels: meta_i(&w, "in_chans"),
         out_hidden_size: meta_i(&w, "out_hidden"),
+        ..VisionConfig::default()
     };
 
-    let tower = VisionTower::from_weights(&w, cfg, "visual").expect("vision tower");
+    let visual = w.select_renamed(|key| key.starts_with("visual.").then(|| key.to_owned()));
+    let tower = VisionTower::from_weights(&visual.into_language_weights(), "visual", cfg)
+        .expect("vision tower");
 
     let pixel_values = w.require("io.pixel_values").unwrap().clone();
     let grid_arr = w.require("io.grid_thw").unwrap().clone();

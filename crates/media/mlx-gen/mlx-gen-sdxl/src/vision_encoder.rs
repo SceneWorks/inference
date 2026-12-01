@@ -1,35 +1,15 @@
-//! CLIP **ViT-H/14 vision tower** — the image encoder for IP-Adapter (`h94/IP-Adapter`'s
-//! `models/image_encoder`, an OpenCLIP `CLIPVisionModelWithProjection`). This is the one net-new
-//! module the IP-Adapter spike (sc-3056) needs: mlx-gen had no image encoder before.
-//!
-//! The transformer body is the **same** pre-norm self-attention + MLP stack as the CLIP *text*
-//! encoder ([`crate::text_encoder`]) — identical `self_attn.{q,k,v,out}_proj` / `mlp.fc1|fc2`
-//! naming — so only the *front* differs: a patch-conv + class-token + learned-position embedding
-//! (`vision_model.embeddings`) and a `pre_layrnorm` (note HF's spelling), and there is **no causal
-//! mask** (full bidirectional attention). IP-Adapter "plus" consumes the **penultimate** hidden
-//! state (`hidden_states[-2]`, raw — before `post_layernorm`/`visual_projection`), so `forward`
-//! returns the full HF-style hidden-state list and the caller indexes `[-2]`.
-//!
-//! Config is ViT-H/14: 1280-wide, 32 layers, 16 heads (head_dim 80), patch 14, 224px → 257 tokens
-//! (1 class + 16×16 patches), `gelu` (exact), LN eps 1e-5.
-//!
-//! NOTE (sc-3056 spike): lives in `mlx-gen-sdxl` for now; promote to a shared module when
-//! FLUX/Qwen IP-Adapter reuse it (epic 3041 "build generic where cheap").
+//! CLIP ViT vision tower facade backed by the shared L2
+//! [`mlx_gen::towers::clip_vision::ClipVisionTower`] (`SW-7004`), wiring SDXL's iOS quantum
+//! pricing and guards.
 
-use mlx_rs::fast::layer_norm;
-use mlx_rs::ops::{add, broadcast_to, concatenate_axis};
 use mlx_rs::Array;
 
-use mlx_gen::adapters::AdaptableLinear;
-use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
-use mlx_gen::exec_policy::MlxExecPolicy;
-use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
-use mlx_gen::nn::{conv2d, gelu_exact, gelu_quick};
+use mlx_gen::towers::clip_vision::{
+    ClipVisionConfig, ClipVisionHead, ClipVisionLayer, ClipVisionLayout, ClipVisionQuantumHooks,
+    ClipVisionTower,
+};
 use mlx_gen::weights::Weights;
 use mlx_gen::Result;
-
-/// CLIP's LayerNorm epsilon (shared with the text encoder).
-const LN_EPS: f32 = 1e-5;
 
 /// CLIP vision tower config. Defaults are the ViT-H/14 used by `h94/IP-Adapter`.
 #[derive(Clone, Debug)]
@@ -40,9 +20,7 @@ pub struct VisionConfig {
     pub patch: i32,
     pub image_size: i32,
     pub num_channels: i32,
-    /// MLP activation: `quick_gelu` (`x·sigmoid(1.702x)`, OpenAI CLIP-L) vs exact `gelu` (the laion
-    /// OpenCLIP ViT-H tower). `config.json` `hidden_act` — they differ, and over the tower's depth
-    /// the wrong one drifts the embeds (~0.93 cosine vs torch on ViT-L; sc-3622).
+    /// MLP activation: `quick_gelu` (`x·sigmoid(1.702x)`, OpenAI CLIP-L) vs exact `gelu` (OpenCLIP ViT-H).
     pub quick_gelu: bool,
 }
 
@@ -60,10 +38,7 @@ impl VisionConfig {
         }
     }
 
-    /// OpenAI CLIP ViT-L/14 (`openai/clip-vit-large-patch14`, `vision_model.*`): 1024-wide, 24
-    /// layers, 16 heads (head_dim 64), patch 14, 224px → 257 tokens. The image tower the XLabs
-    /// FLUX IP-Adapter conditions on (a `CLIPVisionModelWithProjection`; the 1024→768 projection
-    /// head lives in the consumer, not here).
+    /// OpenAI CLIP ViT-L/14 (`openai/clip-vit-large-patch14`, `vision_model.*`).
     pub fn vit_l_14() -> Self {
         Self {
             hidden: 1024,
@@ -76,10 +51,7 @@ impl VisionConfig {
         }
     }
 
-    /// OpenAI CLIP ViT-L/14-**336** (`openai/clip-vit-large-patch14-336`): identical to
-    /// [`vit_l_14`](Self::vit_l_14) but 336px → 24×24 patches → 577 tokens. The image tower the
-    /// **Kolors** IP-Adapter-Plus conditions on (sc-3098, a `CLIPVisionModelWithProjection`,
-    /// `quick_gelu`, LN eps 1e-5).
+    /// OpenAI CLIP ViT-L/14-336 (`openai/clip-vit-large-patch14-336`, Kolors IP-Adapter-Plus).
     pub fn vit_l_14_336() -> Self {
         Self {
             hidden: 1024,
@@ -92,235 +64,107 @@ impl VisionConfig {
         }
     }
 
-    /// Token count = 1 class token + (image_size / patch)² patches (= 257 for ViT-H/14).
+    /// Token count = 1 class token + `(image_size / patch)²` patches.
     pub fn num_positions(&self) -> i32 {
         let grid = self.image_size / self.patch;
         grid * grid + 1
     }
+
+    fn to_shared(&self) -> ClipVisionConfig {
+        ClipVisionConfig {
+            hidden: self.hidden,
+            num_layers: self.num_layers,
+            num_heads: self.num_heads,
+            patch: self.patch,
+            image_size: self.image_size,
+            num_channels: self.num_channels,
+            ln_eps: 1e-5,
+            quick_gelu: self.quick_gelu,
+            n_layers_used: None,
+            layout: ClipVisionLayout::Hf,
+            head: ClipVisionHead::None,
+        }
+    }
 }
 
-/// One CLIP vision encoder layer (pre-norm self-attention + pre-norm MLP, both residual). Mirrors
-/// the text encoder's layer; the only structural difference upstream is the absence of a mask.
-struct VisionEncoderLayer {
-    ln1_w: Array,
-    ln1_b: Array,
-    ln2_w: Array,
-    ln2_b: Array,
-    q: AdaptableLinear,
-    k: AdaptableLinear,
-    v: AdaptableLinear,
-    out: AdaptableLinear,
-    fc1: AdaptableLinear,
-    fc2: AdaptableLinear,
-    num_heads: i32,
-    head_dim: i32,
-    scale: f32,
-    quick_gelu: bool,
-}
+struct SdxlVisionQuantum;
 
-impl VisionEncoderLayer {
-    fn from_weights(w: &Weights, prefix: &str, cfg: &VisionConfig) -> Result<Self> {
-        let g = |name: &str| w.require(&format!("{prefix}.{name}")).cloned();
-        let linear = |name: &str| {
-            mlx_gen::quant::lin(
-                w,
-                &format!("{prefix}.{name}"),
-                true,
-                mlx_gen::quant::DEFAULT_GROUP_SIZE,
-            )
-        };
-        let head_dim = cfg.hidden / cfg.num_heads;
-        Ok(Self {
-            ln1_w: g("layer_norm1.weight")?,
-            ln1_b: g("layer_norm1.bias")?,
-            ln2_w: g("layer_norm2.weight")?,
-            ln2_b: g("layer_norm2.bias")?,
-            q: linear("self_attn.q_proj")?,
-            k: linear("self_attn.k_proj")?,
-            v: linear("self_attn.v_proj")?,
-            out: linear("self_attn.out_proj")?,
-            fc1: linear("mlp.fc1")?,
-            fc2: linear("mlp.fc2")?,
-            num_heads: cfg.num_heads,
-            head_dim,
-            scale: (head_dim as f32).powf(-0.5),
-            quick_gelu: cfg.quick_gelu,
-        })
+impl SdxlVisionQuantum {
+    fn embed_scratch(tower: &ClipVisionTower, pixel_values: &Array) -> u64 {
+        let patch_weight = tower
+            .hf_patch_weight()
+            .expect("SDXL vision tower uses HF Conv2d layout");
+        crate::ip_adapter::pricing::vision_embedding_scratch(
+            &crate::quantum::activation_facts(pixel_values),
+            &crate::quantum::activation_facts(patch_weight),
+            tower.config().patch,
+            tower.config().hidden,
+        )
     }
 
-    /// iOS quantum scratch (sc-26270) of this layer over `x` `[B, N, D]`, from the loaded widths
-    /// (hidden from `layer_norm1`, MLP width from `fc1`; [`crate::quantum::clip_layer_bytes`]).
-    fn quantum_scratch(&self, x: &Array) -> u64 {
+    fn layer_scratch(layer: &ClipVisionLayer, x: &Array) -> u64 {
         crate::ip_adapter::pricing::vision_layer_scratch(
             &crate::quantum::activation_facts(x),
-            self.ln1_w.shape()[0] as u64,
-            crate::quantum::linear_out(&self.fc1),
-            self.num_heads,
-            self.head_dim,
+            layer.ln1_w().shape()[0] as u64,
+            crate::quantum::linear_out(layer.fc1()),
+            layer.num_heads(),
+            layer.head_dim(),
         )
-    }
-
-    /// The layer as one guarded iOS quantum (sc-26270); a pass-through off device.
-    fn forward_quantum(&self, x: &Array) -> Result<Array> {
-        mlx_gen::ios_quantum::run(
-            crate::quantum::VISION_LAYER,
-            self.quantum_scratch(x),
-            || self.forward(x),
-        )
-    }
-
-    /// `x`: `[B, N, D]`. No mask (bidirectional).
-    fn forward(&self, x: &Array) -> Result<Array> {
-        let y = layer_norm(x, Some(&self.ln1_w), Some(&self.ln1_b), LN_EPS)?;
-        let y = self.attention(&y)?;
-        let x = add(x, &y)?;
-        // sc-26270: on iOS the attention half is materialized before the MLP is built, bounding the
-        // layer quantum to its wider half (`quantum::clip_layer_bytes`); values are unchanged and
-        // off device the graph is the historical one.
-        if mlx_gen::ios_quantum::enabled() {
-            MlxExecPolicy::new().materialize(&x)?;
-        }
-
-        let y = layer_norm(&x, Some(&self.ln2_w), Some(&self.ln2_b), LN_EPS)?;
-        let y = self.fc1.forward(&y)?;
-        let y = if self.quick_gelu {
-            gelu_quick(&y)?
-        } else {
-            gelu_exact(&y)?
-        };
-        let y = self.fc2.forward(&y)?;
-        Ok(add(&x, &y)?)
-    }
-
-    fn attention(&self, x: &Array) -> Result<Array> {
-        let sh = x.shape();
-        let (b, n) = (sh[0], sh[1]);
-        let to_heads = |a: Array| -> Result<Array> {
-            Ok(a.reshape(&[b, n, self.num_heads, self.head_dim])?
-                .transpose_axes(&[0, 2, 1, 3])?)
-        };
-        let q = to_heads(self.q.forward(x)?)?;
-        let k = to_heads(self.k.forward(x)?)?;
-        let v = to_heads(self.v.forward(x)?)?;
-        let o =
-            AttentionOp::attend_bhsd(&q, &k, &v, self.scale, AttnMask::None, AttnPolicy::dense())?;
-        let o =
-            o.transpose_axes(&[0, 2, 1, 3])?
-                .reshape(&[b, n, self.num_heads * self.head_dim])?;
-        self.out.forward(&o)
     }
 }
 
-/// A loaded CLIP ViT-H/14 vision tower (transformer body + patch/class/position embeddings).
+impl ClipVisionQuantumHooks for SdxlVisionQuantum {
+    fn open_scope(&self) -> Result<Option<mlx_gen::ios_quantum::Scope>> {
+        Ok(Some(mlx_gen::ios_quantum::Scope::try_new()?))
+    }
+
+    fn embed_quantum(
+        &self,
+        tower: &ClipVisionTower,
+        pixel_values: &Array,
+    ) -> Option<(&'static str, u64)> {
+        Some((
+            crate::quantum::VISION_EMBEDDINGS,
+            Self::embed_scratch(tower, pixel_values),
+        ))
+    }
+
+    fn layer_quantum(
+        &self,
+        _layer_idx: usize,
+        layer: &ClipVisionLayer,
+        x: &Array,
+    ) -> Option<(&'static str, u64)> {
+        Some((crate::quantum::VISION_LAYER, Self::layer_scratch(layer, x)))
+    }
+
+    fn split_layer_attn_mlp(&self) -> bool {
+        mlx_gen::ios_quantum::enabled()
+    }
+}
+
+/// A loaded CLIP ViT vision tower backed by [`mlx_gen::towers::clip_vision::ClipVisionTower`].
 pub struct ClipVisionEncoder {
-    /// Patch conv weight in mlx NHWC layout `[hidden, patch, patch, channels]` (no bias).
-    patch_embedding: Array,
-    /// `[hidden]` learned class token.
-    class_embedding: Array,
-    /// `[num_positions, hidden]` learned position table.
-    position_embedding: Array,
-    pre_ln_w: Array,
-    pre_ln_b: Array,
-    layers: Vec<VisionEncoderLayer>,
-    patch: i32,
-    hidden: i32,
+    tower: ClipVisionTower,
 }
 
 impl ClipVisionEncoder {
-    /// Load from an `image_encoder` checkpoint (`vision_model.*` prefix). The patch conv weight is
-    /// stored NCHW `[out, in, kH, kW]` and transposed to mlx NHWC on load.
+    /// Load from an `image_encoder` checkpoint (`vision_model.*` prefix).
     pub fn from_weights(w: &Weights, cfg: &VisionConfig) -> Result<Self> {
-        let p = "vision_model";
-        let patch_nchw = w.require(&format!("{p}.embeddings.patch_embedding.weight"))?;
-        let patch_embedding = patch_nchw.transpose_axes(&[0, 2, 3, 1])?; // [O, kH, kW, in]
-        let class_embedding = w
-            .require(&format!("{p}.embeddings.class_embedding"))?
-            .clone();
-        let position_embedding = w
-            .require(&format!("{p}.embeddings.position_embedding.weight"))?
-            .clone();
-        let pre_ln_w = w.require(&format!("{p}.pre_layrnorm.weight"))?.clone();
-        let pre_ln_b = w.require(&format!("{p}.pre_layrnorm.bias"))?.clone();
-        let layers = (0..cfg.num_layers)
-            .map(|i| VisionEncoderLayer::from_weights(w, &format!("{p}.encoder.layers.{i}"), cfg))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self {
-            patch_embedding,
-            class_embedding,
-            position_embedding,
-            pre_ln_w,
-            pre_ln_b,
-            layers,
-            patch: cfg.patch,
-            hidden: cfg.hidden,
-        })
+        let tower = ClipVisionTower::from_weights(w, &cfg.to_shared())?;
+        Ok(Self { tower })
     }
 
-    /// Embed `pixel_values` (NHWC `[B, H, W, 3]`, CLIP-normalized) → `[B, num_positions, hidden]`,
-    /// then `pre_layrnorm`. This is HF's `hidden_states[0]` (the input to encoder layer 0).
-    fn embed(&self, pixel_values: &Array) -> Result<Array> {
-        let b = pixel_values.shape()[0];
-        // Patch conv: stride = kernel = patch, no padding, no bias → [B, grid, grid, hidden].
-        let patches = conv2d(pixel_values, &self.patch_embedding, None, self.patch, 0)?;
-        let grid = patches.shape()[1];
-        let n_patch = grid * grid;
-        let patches = patches.reshape(&[b, n_patch, self.hidden])?;
-        // Prepend the class token, broadcast over the batch → [B, 1+n_patch, hidden].
-        let cls = broadcast_to(
-            &self.class_embedding.reshape(&[1, 1, self.hidden])?,
-            &[b, 1, self.hidden],
-        )?;
-        let x = concatenate_axis(&[&cls, &patches], 1)?;
-        // Add the learned position table (one row per token).
-        let pos = self.position_embedding.reshape(&[
-            1,
-            self.position_embedding.shape()[0],
-            self.hidden,
-        ])?;
-        let x = add(&x, &pos)?;
-        Ok(layer_norm(
-            &x,
-            Some(&self.pre_ln_w),
-            Some(&self.pre_ln_b),
-            LN_EPS,
-        )?)
-    }
-
-    /// Run the tower and return the **HF-style hidden-state list**: `[pre_ln_out, L0_out, …,
-    /// L{n-1}_out]` (length `num_layers + 1`). IP-Adapter "plus" reads `[-2]` (= the penultimate
-    /// layer's output).
+    /// Run the tower and return the HF-style hidden-state list: `[pre_ln_out, L0_out, ..., L{n-1}_out]`.
     pub fn hidden_states(&self, pixel_values: &Array) -> Result<Vec<Array>> {
-        let _quantum_scope = mlx_gen::ios_quantum::Scope::try_new()?;
-        let mut x = self.embed_quantum(pixel_values)?;
-        let mut states = Vec::with_capacity(self.layers.len() + 1);
-        states.push(x.clone());
-        for layer in &self.layers {
-            x = layer.forward_quantum(&x)?;
-            states.push(x.clone());
-        }
-        Ok(states)
+        self.tower
+            .hidden_states_with_hooks(pixel_values, &SdxlVisionQuantum)
     }
 
-    /// [`Self::embed`] as one guarded iOS quantum (sc-26270), priced by [`Self::embed_scratch`].
-    fn embed_quantum(&self, pixel_values: &Array) -> Result<Array> {
-        mlx_gen::ios_quantum::run(
-            crate::quantum::VISION_EMBEDDINGS,
-            self.embed_scratch(pixel_values),
-            || self.embed(pixel_values),
-        )
-    }
-
-    /// iOS scratch (sc-26270) of [`Self::embed`], counted as new buffers under
-    /// `quantum::conv_sum`'s retention model: the patch convolution's output and kernel transient,
-    /// then the class/patch concatenation and the LayerNorm (`[B, tokens, hidden]`;
-    /// `quantum::layer_norm_buffers`; the position sum donates the concatenation; measured).
-    fn embed_scratch(&self, pixel_values: &Array) -> u64 {
-        crate::ip_adapter::pricing::vision_embedding_scratch(
-            &crate::quantum::activation_facts(pixel_values),
-            &crate::quantum::activation_facts(&self.patch_embedding),
-            self.patch,
-            self.hidden,
-        )
+    /// The penultimate hidden state `[B, num_positions, hidden]` — runs only `num_layers - 1` layers.
+    pub fn penultimate(&self, pixel_values: &Array) -> Result<Array> {
+        self.tower
+            .penultimate_with_hooks(pixel_values, &SdxlVisionQuantum)
     }
 
     /// The embedding quantum's price and body (sc-26270 proof tests).
@@ -330,9 +174,8 @@ impl ClipVisionEncoder {
         pixel_values: &Array,
     ) -> (u64, impl Fn() -> Result<Array> + '_) {
         let pixels = pixel_values.clone();
-        (self.embed_scratch(pixel_values), move || {
-            self.embed(&pixels)
-        })
+        let scratch = SdxlVisionQuantum::embed_scratch(&self.tower, pixel_values);
+        (scratch, move || self.tower.embed(&pixels))
     }
 
     /// One layer's guarded quantum body and price (sc-26270 proof tests).
@@ -342,25 +185,11 @@ impl ClipVisionEncoder {
         index: usize,
         x: &Array,
     ) -> (u64, impl Fn() -> Result<Array> + '_) {
-        let layer = &self.layers[index];
-        let scratch = layer.quantum_scratch(x);
+        let layer = &self.tower.layers()[index];
+        let scratch = SdxlVisionQuantum::layer_scratch(layer, x);
         let x = x.clone();
-        (scratch, move || layer.forward(&x))
-    }
-
-    /// The penultimate hidden state `[B, num_positions, hidden]` — the IP-Adapter "plus" image
-    /// features fed to the Resampler.
-    ///
-    /// Runs only the first `num_layers - 1` encoder layers: that output *is* `hidden_states(..)[-2]`,
-    /// so forwarding the whole tower and discarding the last layer + every intermediate state was
-    /// wasted work (one ViT-H layer + the retained states; F-076).
-    pub fn penultimate(&self, pixel_values: &Array) -> Result<Array> {
-        let _quantum_scope = mlx_gen::ios_quantum::Scope::try_new()?;
-        let mut x = self.embed_quantum(pixel_values)?;
-        let keep = self.layers.len().saturating_sub(1);
-        for layer in &self.layers[..keep] {
-            x = layer.forward_quantum(&x)?;
-        }
-        Ok(x)
+        (scratch, move || {
+            layer.forward(&x, None, mlx_gen::ios_quantum::enabled())
+        })
     }
 }

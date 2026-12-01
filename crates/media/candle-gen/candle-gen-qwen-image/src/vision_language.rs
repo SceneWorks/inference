@@ -20,7 +20,33 @@ use candle_gen::{CandleError, Result};
 
 use crate::config::TextEncoderConfig;
 use crate::text_encoder::QwenTextEncoder;
-use crate::vision::{Grid, VisionConfig, VisionTransformer};
+pub use candle_llm::models::qwen25_vision::{
+    CuSeqlensMode, Qwen25VisionConfig as VisionConfig, Qwen25VisionModel as VisionTransformer,
+    VisionGrid as Grid,
+};
+
+/// Build the Qwen-Image-Edit-2511 [`VisionConfig`] from [`crate::VISION_ENCODER_CONTRACT`].
+pub fn qwen_image_edit_vision_config() -> VisionConfig {
+    let contract = crate::VISION_ENCODER_CONTRACT;
+    VisionConfig {
+        hidden_size: contract.hidden_size as i32,
+        num_heads: contract.num_attention_heads as i32,
+        intermediate_size: contract.intermediate_size as i32,
+        depth: contract.num_hidden_layers,
+        fullatt_block_indexes: contract.full_attention_block_indexes.to_vec(),
+        spatial_merge_size: contract.spatial_merge_size as i32,
+        window_size: contract
+            .window_size
+            .expect("Qwen2.5-VL contract requires windowed attention") as i32,
+        patch_size: contract.patch_size as i32,
+        temporal_patch_size: contract.temporal_patch_size as i32,
+        in_channels: contract.in_channels as i32,
+        out_hidden_size: contract.output_width as i32,
+        rope_theta: contract.rope_theta.get() as f32,
+        norm_eps: contract.normalization_eps.get() as f32,
+        cu_seqlens_mode: CuSeqlensMode::PerGridEntry,
+    }
+}
 
 /// The Qwen2.5-VL encoder runs in f32 (the mlx provider rounds only the final embeds to bf16).
 const ENC_DTYPE: DType = DType::F32;
@@ -43,24 +69,27 @@ impl QwenVisionLanguageEncoder {
     /// Run the vision transformer over the reference patches → vision embeds `[n_vis, hidden]` (f32).
     /// Depends only on the image, so compute it **once** and reuse it across prompts.
     pub fn encode_vision(&self, pixel_values: &Tensor, grids: &[Grid]) -> Result<Tensor> {
-        self.visual.forward(pixel_values, grids)
+        self.visual
+            .forward(pixel_values, grids)
+            .map_err(CandleError::from)
     }
 
     /// Splice precomputed `vision` embeds into the prompt token stream, run the LM, and drop the
     /// leading template tokens. `input_ids`: `[1, s]` (u32); `vision`: `[n_vis, hidden]`. Returns the
     /// prompt embeds `[1, s-64, hidden]` (f32).
     pub fn encode_with_vision(&self, input_ids: &Tensor, vision: &Tensor) -> Result<Tensor> {
-        let embeds = self.lm.embed(input_ids)?; // [1, s, h] f32
-        let spliced = self.splice(&embeds, input_ids, vision)?;
-        let hidden = self.lm.forward_from_embeds(&spliced)?; // [1, s, h]
-        let s = hidden.dim(1)?;
+        let s = input_ids.dim(1)?;
         if s <= Self::EDIT_DROP_IDX {
             return Err(CandleError::Msg(format!(
                 "qwen edit: prompt sequence ({s}) is shorter than the {} template tokens to drop",
                 Self::EDIT_DROP_IDX
             )));
         }
-        Ok(hidden.narrow(1, Self::EDIT_DROP_IDX, s - Self::EDIT_DROP_IDX)?)
+        let embeds = self.lm.embed(input_ids)?; // [1, s, h] f32
+        let spliced = self.splice(&embeds, input_ids, vision)?;
+        Ok(self
+            .lm
+            .encode_from_embeds_drop(&spliced, Self::EDIT_DROP_IDX)?)
     }
 
     /// Convenience: [`encode_vision`](Self::encode_vision) then
@@ -172,10 +201,11 @@ pub(crate) fn load_vision_language_encoder_with_text_encoder(
         )?)
     })?;
     let visual = vision.read_unchanged(|source| -> Result<VisionTransformer> {
-        VisionTransformer::new(
-            selected_encoder_vb(source, ENC_DTYPE, device)?,
-            &VisionConfig::qwen_image_edit(),
+        VisionTransformer::from_var_builder(
+            selected_encoder_vb(source, ENC_DTYPE, device)?.pp("visual"),
+            qwen_image_edit_vision_config(),
         )
+        .map_err(CandleError::from)
     })?;
     Ok(QwenVisionLanguageEncoder::new(lm, visual))
 }
@@ -197,6 +227,19 @@ mod tests {
         let ids = [10u32, 151655, 151655, 11];
         let got = image_gather_index(&ids, 151655, 2, 4);
         assert_eq!(got, vec![0, 4, 5, 3]);
+    }
+
+    #[test]
+    fn runtime_config_consumes_the_provider_behavior_contract() {
+        let config = super::qwen_image_edit_vision_config();
+        assert_eq!(
+            config.rope_theta as f64,
+            crate::VISION_ENCODER_CONTRACT.rope_theta.get()
+        );
+        assert!(
+            (config.norm_eps as f64 - crate::VISION_ENCODER_CONTRACT.normalization_eps.get()).abs()
+                < 1e-12
+        );
     }
 
     #[test]
