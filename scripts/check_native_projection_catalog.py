@@ -25,7 +25,7 @@ MLX_MEDIA = {
     "kolors": ("model.rs", ("chatglm3.rs",)),
     "krea": ("loader.rs", ("quant.rs",)),
     "krea_realtime": ("t2v.rs", ("load.rs",)),
-    "ltx": ("block_stream.rs", ("gemma.rs", "transformer/linear.rs", "diff_vae.rs")),
+    "ltx": ("residency.rs", ("gemma.rs", "transformer/linear.rs", "diff_vae.rs")),
     "minimax_h3": ("dit/heads.rs", ("quant.rs",)),
     "minimax_h3::h3_image": ("h3_image/dit.rs", ("h3_image/dit.rs", "quant.rs")),
     "mochi": ("text_encoder.rs", ("transformer.rs",)),
@@ -33,7 +33,7 @@ MLX_MEDIA = {
     "pulid": ("pulid_flux.rs", ("ca.rs", "eva_clip/attention.rs", "eva_clip/mlp.rs")),
     "qwen_image": ("loader.rs", ("text_encoder/encoder.rs",)),
     "qwen_image_2_1": ("loader.rs", ("transformer.rs",)),
-    "sana": ("block_stream.rs", ("quant.rs",)),
+    "sana": ("residency.rs", ("quant.rs",)),
     "scail2": ("generate.rs", ("clip.rs", "model.rs")),
     "sd3": ("loader.rs", ("transformer.rs",)),
     "sdxl": ("loader.rs", ("quant.rs", "ip_adapter.rs")),
@@ -41,7 +41,7 @@ MLX_MEDIA = {
     "sensenova": ("loader.rs", ("quant.rs",)),
     "supra2": ("model.rs", ("dit.rs",)),
     "svd": ("model.rs", ("image_encoder.rs", "transformer.rs")),
-    "wan": ("block_stream.rs", ("transformer.rs", "vace.rs")),
+    "wan": ("residency.rs", ("transformer.rs", "vace.rs")),
     "z_image": ("loader.rs", ("quant.rs",)),
 }
 # Model variants implemented in a registered crate share its source and constructor trace.

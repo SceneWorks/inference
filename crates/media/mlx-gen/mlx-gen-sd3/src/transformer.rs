@@ -1104,7 +1104,7 @@ pub struct Sd3Transformer {
     time_text_embed: TimeTextEmbed,
     context_embedder: AdaptableLinear,
     blocks: Vec<JointBlock>,
-    block_stream: Option<crate::block_stream::Sd3BlockStream>,
+    block_stream: Option<crate::residency::Sd3BlockStream>,
     norm_out: AdaLnContinuous,
     proj_out: AdaptableLinear,
 }
@@ -1180,10 +1180,9 @@ impl Sd3Transformer {
     /// The number of joint `transformer_blocks` — the trainer's gradient-checkpoint bookkeeping
     /// indexes per block.
     pub fn num_blocks(&self) -> usize {
-        self.block_stream.as_ref().map_or(
-            self.blocks.len(),
-            crate::block_stream::Sd3BlockStream::blocks,
-        )
+        self.block_stream
+            .as_ref()
+            .map_or(self.blocks.len(), crate::residency::Sd3BlockStream::blocks)
     }
 
     pub(crate) fn with_block_stream(
@@ -1191,7 +1190,7 @@ impl Sd3Transformer {
         inventory: crate::artifact_inventory::Sd3ArtifactInventory,
         arch: Sd3Arch,
     ) -> Self {
-        self.block_stream = Some(crate::block_stream::Sd3BlockStream::new(inventory, arch));
+        self.block_stream = Some(crate::residency::Sd3BlockStream::new(inventory, arch));
         self
     }
 
@@ -1199,7 +1198,7 @@ impl Sd3Transformer {
         let Some(stream) = &self.block_stream else {
             return Ok(());
         };
-        crate::block_stream::evict_resident_blocks(&mut self.blocks, stream.blocks())
+        crate::residency::evict_resident_blocks(&mut self.blocks, stream.blocks())
     }
 
     /// Cast the whole MMDiT to the training compute `dtype` in place (T2 sc-7883). Covers every

@@ -37,7 +37,7 @@ use std::path::Path;
 
 use mlx_rs::{Array, Dtype};
 
-use crate::block_stream::DitBlockStream;
+use crate::residency::DitBlockStream;
 use gen_core_h3::pruned_adaln::PruningIdentity;
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
 use mlx_gen::attention::{AttentionBudget, AttentionChunkAxis, AttentionPlan, BoundedAttention};
@@ -221,7 +221,7 @@ impl MiniMaxH3Dit {
     /// loader (sc-18662).
     ///
     /// The 17 input/output projections and the 21-tensor token refiner stay resident for the whole
-    /// request; see [`crate::block_stream`] for why windowing them would cost more than it bounds.
+    /// request; see [`crate::residency`] for why windowing them would cost more than it bounds.
     /// Everything under `transformer_blocks.` is left unread, so a `bf16` install that would map
     /// 66.28 GB resident maps the projections and the refiner instead.
     ///
@@ -637,7 +637,7 @@ impl MiniMaxH3Dit {
     /// [`BlockModulation::Temb`] is **refused** here, and that is the rung's shape rather than an
     /// omission: the `Temb` arm calls `DitBlock::modulation`, which needs `adaln_proj`, and a window
     /// that materialized `adaln_proj` would re-read 39.3 % of the DiT every step for a table the
-    /// precompute already holds (see [`crate::block_stream`]). A deferred load projects its
+    /// precompute already holds (see [`crate::residency`]). A deferred load projects its
     /// modulation once through `block_stream::precompute_adaln_windowed` and denoises from the
     /// cache.
     #[allow(clippy::too_many_arguments)]
@@ -1068,7 +1068,7 @@ impl JointDit {
     /// The two differences from [`Self::new`] are both forced by the residency, not chosen:
     ///
     /// * the AdaLN modulation is projected through
-    ///   [`crate::block_stream::precompute_adaln_windowed`] rather than
+    ///   [`crate::residency::precompute_adaln_windowed`] rather than
     ///   `AdaLnCache::precompute_and_evict`, because there is no resident stack to evict *from* —
     ///   the deferred load never held the projections. `released_bytes` is therefore `0`, and that
     ///   is the honest figure: reporting a release that did not happen is the over-declared-saving
@@ -1128,7 +1128,7 @@ impl JointDit {
             (cache, norm_out)
         } else {
             let temb = dit.embed_timesteps(schedule.distinct_timesteps())?;
-            let cache = crate::block_stream::precompute_adaln_windowed(
+            let cache = crate::residency::precompute_adaln_windowed(
                 &stream, &plan, &cancel, schedule, &temb,
             )?;
             let norm_out = dit.projections.norm_out.modulation(&temb)?;

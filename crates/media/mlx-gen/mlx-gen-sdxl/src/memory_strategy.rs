@@ -139,7 +139,7 @@
 //! list. The windowable blocks live in eleven independent `Transformer2D` sub-stacks — six of depth
 //! 10 (`down_blocks.2` ×2, `mid_block` ×1, `up_blocks.0` ×3) and five of depth 2 (`down_blocks.1`
 //! ×2, `up_blocks.1` ×3), 70 blocks in total — so one U-Net forward drives `run_windowed` **eleven**
-//! times, each against its own depth. See `crate::block_stream`.
+//! times, each against its own depth. See `crate::residency`.
 //!
 //! The conv/resnet trunk, the up/down samplers, each sub-stack's `norm`/`proj_in`/`proj_out`, and
 //! the down→up skip stack are the **resident remainder**. The skip stack is the reason this rung's
@@ -712,7 +712,7 @@ pub fn load_leaves_blocks_lazy(spec: &LoadSpec) -> bool {
 ///
 /// * on a **pre-quantized (Q4/Q8) snapshot** the base is packed, so it `push`es an
 ///   [`Adapter`](mlx_gen::adapters::Adapter) as a forward-time residual. That is capturable and
-///   replayable, exactly like Z-Image's, and `crate::block_stream` does so;
+///   replayable, exactly like Z-Image's, and `crate::residency` does so;
 /// * on a **dense snapshot** it calls `merge_dense_delta`, folding the delta into the base weight.
 ///   The snapshot on disk does not carry it. A block re-read from that snapshot would be the
 ///   **un-adapted** model — a plausible wrong image, no error, and no memory assertion that would

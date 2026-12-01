@@ -112,6 +112,8 @@ impl PerceiverAttentionCA {
 }
 
 /// Shared conditioning module specification for PuLID-FLUX (`COMP-5` / `SW-7008`).
+/// Keeps `proof_qualified: false` (fail-closed `DEC-13`) until the Candle PuLID denoise path
+/// executes two-phase `low_res_start`.
 pub fn pulid_module_spec() -> ConditioningModuleSpec {
     ConditioningModuleSpec::pulid("pulid_flux")
 }

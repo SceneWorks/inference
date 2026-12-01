@@ -86,7 +86,7 @@ pub struct QwenTransformer {
     num_heads: i32,
     head_dim: i32,
     /// Re-openable description of the 60-block DiT trunk for rung-4 requests (SC-16353).
-    block_stream: Option<crate::block_stream::QwenBlockStream>,
+    block_stream: Option<crate::residency::QwenBlockStream>,
 }
 
 /// The Qwen adapter key→module map — the Rust analog of the fork's `QwenLoRAMapping`. Every fork
@@ -117,6 +117,8 @@ impl AdaptableHost for QwenTransformer {
 }
 
 /// Shared conditioning module specification for Qwen-Image ControlNet-Union (`COMP-5` / `SW-7008`).
+/// Keeps `proof_qualified: false` (fail-closed `DEC-13`) until the MLX control denoise loop
+/// executes two-phase `low_res_start`.
 pub fn qwen_image_controlnet_module_spec() -> ConditioningModuleSpec {
     ConditioningModuleSpec::controlnet(
         "qwen_image_controlnet_union",
@@ -126,6 +128,8 @@ pub fn qwen_image_controlnet_module_spec() -> ConditioningModuleSpec {
 
 /// Shared conditioning module specification for Qwen-Image-Edit own-geometry reference-token
 /// concatenation (`COMP-5` / `SW-7008`).
+/// Keeps `proof_qualified: false` (fail-closed `DEC-13`) until the MLX edit denoise loop
+/// executes two-phase `low_res_start`.
 pub fn qwen_image_edit_ref_concat_module_spec() -> ConditioningModuleSpec {
     ConditioningModuleSpec::reference_concat(
         "qwen_image_edit_ref_concat",
@@ -180,7 +184,7 @@ impl QwenTransformer {
         } else {
             format!("{prefix}.transformer_blocks")
         };
-        self.block_stream = Some(crate::block_stream::QwenBlockStream::new(
+        self.block_stream = Some(crate::residency::QwenBlockStream::new(
             source,
             base,
             self.num_heads,
@@ -194,7 +198,7 @@ impl QwenTransformer {
         &self,
         window_size: Option<usize>,
         cancel: &'a mlx_gen::CancelFlag,
-    ) -> Result<Option<crate::block_stream::BlockWindow<'a>>> {
+    ) -> Result<Option<crate::residency::BlockWindow<'a>>> {
         let Some(size) = window_size else {
             return Ok(None);
         };
@@ -204,7 +208,7 @@ impl QwenTransformer {
                     .into(),
             ));
         }
-        Ok(Some(crate::block_stream::BlockWindow {
+        Ok(Some(crate::residency::BlockWindow {
             plan: mlx_gen::block_residency::BlockPlan::new(self.blocks.len(), size)?,
             cancel,
         }))
@@ -304,7 +308,7 @@ impl QwenTransformer {
         latent_w: usize,
         cond_grids: &[(usize, usize)],
         attention: AttentionPlan<'_>,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
     ) -> Result<Array> {
         self.forward_control_windowed_pag(
             hidden_states,
@@ -333,7 +337,7 @@ impl QwenTransformer {
         latent_w: usize,
         cond_grids: &[(usize, usize)],
         attention: AttentionPlan<'_>,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         pag_perturb: Option<&[bool]>,
     ) -> Result<Array> {
         self.forward_control_windowed_pag(
@@ -400,7 +404,7 @@ impl QwenTransformer {
         control: Option<(&QwenFunControlBranch, &Array)>,
         control_scale: f32,
         attention: AttentionPlan<'_>,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
     ) -> Result<Array> {
         self.forward_control_windowed_pag(
             hidden_states,
@@ -431,7 +435,7 @@ impl QwenTransformer {
         control: Option<(&QwenFunControlBranch, &Array)>,
         control_scale: f32,
         attention: AttentionPlan<'_>,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         pag_perturb: Option<&[bool]>,
     ) -> Result<Array> {
         if let Some(mask) = pag_perturb {

@@ -26,6 +26,8 @@ use crate::vision_encoder::ClipVisionEncoder;
 use crate::weights::Weights;
 
 /// Shared conditioning module specification for SDXL IP-Adapter (`COMP-5` / `SW-7008`).
+/// Keeps `proof_qualified: false` (fail-closed `DEC-13`) until SDXL IP-Adapter executes runtime
+/// `low_res_start`.
 pub fn sdxl_ip_adapter_module_spec() -> candle_gen::conditioning::ConditioningModuleSpec {
     candle_gen::conditioning::ConditioningModuleSpec::ip_adapter("sdxl_ip_adapter")
 }

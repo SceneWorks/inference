@@ -2856,7 +2856,7 @@ pub(crate) enum AvBlocks {
     /// The historical fast path: all `num_layers` blocks materialized and retained.
     Resident(Vec<AvBlock>),
     /// Rung 4: no blocks retained; each window rebuilds its own out of a fresh view.
-    Streamed(crate::block_stream::LtxBlockStream),
+    Streamed(crate::residency::LtxBlockStream),
 }
 
 impl AvBlocks {
@@ -3255,7 +3255,7 @@ impl AvDiT {
     fn from_stream_surface(
         vb: VarBuilder,
         cfg: &AvConfig,
-        stream: crate::block_stream::LtxBlockStream,
+        stream: crate::residency::LtxBlockStream,
     ) -> Result<Self> {
         let (device, video, audio) = Self::streams(&vb, cfg)?;
         let plan = BlockPlan::new(stream.n_blocks(), 1)
@@ -3282,7 +3282,7 @@ impl AvDiT {
     pub fn new_block_streamed(
         vb: VarBuilder,
         cfg: &AvConfig,
-        stream: crate::block_stream::LtxBlockStream,
+        stream: crate::residency::LtxBlockStream,
     ) -> Result<Self> {
         if stream.n_blocks() != cfg.video.num_layers {
             return Err(candle_gen::candle_core::Error::Msg(format!(

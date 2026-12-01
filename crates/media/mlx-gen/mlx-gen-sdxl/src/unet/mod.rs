@@ -8,7 +8,7 @@ mod controlnet;
 mod embeddings;
 pub(crate) mod pricing;
 mod resnet;
-// `pub(crate)` for ladder rung 4: `crate::block_stream` names `TransformerBlock` so it can rebuild
+// `pub(crate)` for ladder rung 4: `crate::residency` names `TransformerBlock` so it can rebuild
 // one with the SAME constructor the resident stack used (SC-16355).
 pub(crate) mod transformer;
 

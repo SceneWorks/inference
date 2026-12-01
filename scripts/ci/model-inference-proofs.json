@@ -211474,23 +211474,23 @@
   {
     "package": "mlx-gen-sana",
     "target": "mlx_gen_sana",
-    "source": "crates/media/mlx-gen/mlx-gen-sana/src/block_stream.rs",
-    "fqn": "block_stream::tests::a_base_config_stream_over_sprint_weights_is_present_but_wrong",
+    "source": "crates/media/mlx-gen/mlx-gen-sana/src/residency.rs",
+    "fqn": "residency::tests::a_base_config_stream_over_sprint_weights_is_present_but_wrong",
     "execution_role": "direct",
     "backend": "metal",
     "protocol": "model-inference-direct-v1",
     "fixture_identity": {
       "kind": "committed-and-source-defined-miniature",
       "fixture_root": "crates/media/mlx-gen/mlx-gen-sana/tests/fixtures",
-      "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/block_stream.rs",
+      "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/residency.rs",
       "baseline_revision": "6ced335ad15b3d9ac16ed74df48b2d6852cead87"
     },
     "output_contract": {
       "kind": "existing-test-assertions-and-existing-metrics",
-      "fqn": "block_stream::tests::a_base_config_stream_over_sprint_weights_is_present_but_wrong",
+      "fqn": "residency::tests::a_base_config_stream_over_sprint_weights_is_present_but_wrong",
       "extra_render_for_evidence": false
     },
-    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED block_stream::tests::a_base_config_stream_over_sprint_weights_is_present_but_wrong",
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED residency::tests::a_base_config_stream_over_sprint_weights_is_present_but_wrong",
     "expected_devices": [
       "mlx-metal"
     ],
@@ -211506,7 +211506,7 @@
         "lib"
       ]
     },
-    "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/block_stream.rs",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/residency.rs",
     "cargo_features": [
       "model-inference-proof"
     ],
@@ -211516,9 +211516,9 @@
       "requirements": [
         {
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/block_stream.rs",
+            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/residency.rs",
             "case_source_sha256": "4425658eeefd0679d66a438ba691152d09deb0130c0fad7c608bc9cb96306fde",
-            "writer": "block_stream::tests::a_base_config_stream_over_sprint_weights_is_present_but_wrong -> exact root -> cfg(qk_norm) -> write_fixture(tmp, source tag, cfg): deterministic sin arrays -> Array::save_safetensors(dir.join(\"model.safetensors\")); returned dir -> SanaBlockStream::new -> stream.open -> Weights::from_dir -> Weights::from_paths on SAME generated fixture"
+            "writer": "residency::tests::a_base_config_stream_over_sprint_weights_is_present_but_wrong -> exact root -> cfg(qk_norm) -> write_fixture(tmp, source tag, cfg): deterministic sin arrays -> Array::save_safetensors(dir.join(\"model.safetensors\")); returned dir -> SanaBlockStream::new -> stream.open -> Weights::from_dir -> Weights::from_paths on SAME generated fixture"
           },
           "minimum_collections": 1,
           "minimum_items": 1,
@@ -211531,29 +211531,29 @@
           "slot": "generated-block-weight-views"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/src/block_stream.rs::block_stream::tests::a_base_config_stream_over_sprint_weights_is_present_but_wrong@4425658eeefd0679d66a438ba691152d09deb0130c0fad7c608bc9cb96306fde"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/src/residency.rs::residency::tests::a_base_config_stream_over_sprint_weights_is_present_but_wrong@7f772b37c200af4f6a853c6f53f4f26ff18c055b3d5bc824bcefcba30da40fab"
     }
   },
   {
     "package": "mlx-gen-sana",
     "target": "mlx_gen_sana",
-    "source": "crates/media/mlx-gen/mlx-gen-sana/src/block_stream.rs",
-    "fqn": "block_stream::tests::a_block_forward_threads_the_attention_budget_to_attn2",
+    "source": "crates/media/mlx-gen/mlx-gen-sana/src/residency.rs",
+    "fqn": "residency::tests::a_block_forward_threads_the_attention_budget_to_attn2",
     "execution_role": "direct",
     "backend": "metal",
     "protocol": "model-inference-direct-v1",
     "fixture_identity": {
       "kind": "committed-and-source-defined-miniature",
       "fixture_root": "crates/media/mlx-gen/mlx-gen-sana/tests/fixtures",
-      "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/block_stream.rs",
+      "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/residency.rs",
       "baseline_revision": "6ced335ad15b3d9ac16ed74df48b2d6852cead87"
     },
     "output_contract": {
       "kind": "existing-test-assertions-and-existing-metrics",
-      "fqn": "block_stream::tests::a_block_forward_threads_the_attention_budget_to_attn2",
+      "fqn": "residency::tests::a_block_forward_threads_the_attention_budget_to_attn2",
       "extra_render_for_evidence": false
     },
-    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED block_stream::tests::a_block_forward_threads_the_attention_budget_to_attn2",
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED residency::tests::a_block_forward_threads_the_attention_budget_to_attn2",
     "expected_devices": [
       "mlx-metal"
     ],
@@ -211569,7 +211569,7 @@
         "lib"
       ]
     },
-    "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/block_stream.rs",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/residency.rs",
     "cargo_features": [
       "model-inference-proof"
     ],
@@ -211579,9 +211579,9 @@
       "requirements": [
         {
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/block_stream.rs",
+            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/residency.rs",
             "case_source_sha256": "4425658eeefd0679d66a438ba691152d09deb0130c0fad7c608bc9cb96306fde",
-            "writer": "block_stream::tests::a_block_forward_threads_the_attention_budget_to_attn2 -> exact root -> cfg(qk_norm) -> write_fixture(tmp, source tag, cfg): deterministic sin arrays -> Array::save_safetensors(dir.join(\"model.safetensors\")); returned dir -> SanaBlockStream::new -> stream.open -> Weights::from_dir -> Weights::from_paths on SAME generated fixture"
+            "writer": "residency::tests::a_block_forward_threads_the_attention_budget_to_attn2 -> exact root -> cfg(qk_norm) -> write_fixture(tmp, source tag, cfg): deterministic sin arrays -> Array::save_safetensors(dir.join(\"model.safetensors\")); returned dir -> SanaBlockStream::new -> stream.open -> Weights::from_dir -> Weights::from_paths on SAME generated fixture"
           },
           "minimum_collections": 1,
           "minimum_items": 1,
@@ -211594,29 +211594,29 @@
           "slot": "generated-block-weight-views"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/src/block_stream.rs::block_stream::tests::a_block_forward_threads_the_attention_budget_to_attn2@4425658eeefd0679d66a438ba691152d09deb0130c0fad7c608bc9cb96306fde"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/src/residency.rs::residency::tests::a_block_forward_threads_the_attention_budget_to_attn2@7f772b37c200af4f6a853c6f53f4f26ff18c055b3d5bc824bcefcba30da40fab"
     }
   },
   {
     "package": "mlx-gen-sana",
     "target": "mlx_gen_sana",
-    "source": "crates/media/mlx-gen/mlx-gen-sana/src/block_stream.rs",
-    "fqn": "block_stream::tests::a_materialized_block_matches_its_resident_twin",
+    "source": "crates/media/mlx-gen/mlx-gen-sana/src/residency.rs",
+    "fqn": "residency::tests::a_materialized_block_matches_its_resident_twin",
     "execution_role": "direct",
     "backend": "metal",
     "protocol": "model-inference-direct-v1",
     "fixture_identity": {
       "kind": "committed-and-source-defined-miniature",
       "fixture_root": "crates/media/mlx-gen/mlx-gen-sana/tests/fixtures",
-      "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/block_stream.rs",
+      "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/residency.rs",
       "baseline_revision": "6ced335ad15b3d9ac16ed74df48b2d6852cead87"
     },
     "output_contract": {
       "kind": "existing-test-assertions-and-existing-metrics",
-      "fqn": "block_stream::tests::a_materialized_block_matches_its_resident_twin",
+      "fqn": "residency::tests::a_materialized_block_matches_its_resident_twin",
       "extra_render_for_evidence": false
     },
-    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED block_stream::tests::a_materialized_block_matches_its_resident_twin",
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED residency::tests::a_materialized_block_matches_its_resident_twin",
     "expected_devices": [
       "mlx-metal"
     ],
@@ -211632,7 +211632,7 @@
         "lib"
       ]
     },
-    "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/block_stream.rs",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-sana/src/residency.rs",
     "cargo_features": [
       "model-inference-proof"
     ],
@@ -211642,9 +211642,9 @@
       "requirements": [
         {
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/block_stream.rs",
+            "case_source": "crates/media/mlx-gen/mlx-gen-sana/src/residency.rs",
             "case_source_sha256": "4425658eeefd0679d66a438ba691152d09deb0130c0fad7c608bc9cb96306fde",
-            "writer": "block_stream::tests::a_materialized_block_matches_its_resident_twin -> exact root -> cfg(qk_norm) -> write_fixture(tmp, source tag, cfg): deterministic sin arrays -> Array::save_safetensors(dir.join(\"model.safetensors\")); returned dir -> SanaBlockStream::new -> stream.open -> Weights::from_dir -> Weights::from_paths on SAME generated fixture"
+            "writer": "residency::tests::a_materialized_block_matches_its_resident_twin -> exact root -> cfg(qk_norm) -> write_fixture(tmp, source tag, cfg): deterministic sin arrays -> Array::save_safetensors(dir.join(\"model.safetensors\")); returned dir -> SanaBlockStream::new -> stream.open -> Weights::from_dir -> Weights::from_paths on SAME generated fixture"
           },
           "minimum_collections": 2,
           "minimum_items": 1,
@@ -211657,7 +211657,7 @@
           "slot": "generated-block-weight-views"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/src/block_stream.rs::block_stream::tests::a_materialized_block_matches_its_resident_twin@4425658eeefd0679d66a438ba691152d09deb0130c0fad7c608bc9cb96306fde"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/src/residency.rs::residency::tests::a_materialized_block_matches_its_resident_twin@7f772b37c200af4f6a853c6f53f4f26ff18c055b3d5bc824bcefcba30da40fab"
     }
   },
   {
@@ -225099,16 +225099,16 @@
     "package": "mlx-gen-sdxl",
     "target": "mlx_gen_sdxl",
     "target_kind": "lib",
-    "fqn": "block_stream::tests::a_streamed_packed_block_casts_its_dense_leaves_like_the_resident_block",
-    "source": "crates/media/mlx-gen/mlx-gen-sdxl/src/block_stream.rs",
+    "fqn": "residency::tests::a_streamed_packed_block_casts_its_dense_leaves_like_the_resident_block",
+    "source": "crates/media/mlx-gen/mlx-gen-sdxl/src/residency.rs",
     "execution_role": "direct",
     "backend": "mlx",
     "fixture_identity": {
       "kind": "source-defined synthetic fixture",
       "source_revision": "6ced335ad15b3d9ac16ed74df48b2d6852cead87",
-      "recipe": "crates/media/mlx-gen/mlx-gen-sdxl/src/block_stream.rs::a_streamed_packed_block_casts_its_dense_leaves_like_the_resident_block"
+      "recipe": "crates/media/mlx-gen/mlx-gen-sdxl/src/residency.rs::a_streamed_packed_block_casts_its_dense_leaves_like_the_resident_block"
     },
-    "configuration_source": "crates/media/mlx-gen/mlx-gen-sdxl/src/block_stream.rs::a_streamed_packed_block_casts_its_dense_leaves_like_the_resident_block and its unchanged helpers/assertions",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-sdxl/src/residency.rs::a_streamed_packed_block_casts_its_dense_leaves_like_the_resident_block and its unchanged helpers/assertions",
     "output_contract": "Full original assertions/cases, late exact MODEL body completion and actual selected-stream observations; skipped assets are not proof",
     "cargo_features": [
       "model-inference-proof"
@@ -225124,7 +225124,7 @@
     },
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/src/block_stream.rs::block_stream::tests::a_streamed_packed_block_casts_its_dense_leaves_like_the_resident_block@df1eed540edec220d0bb7a2348f4b71db89102d2b7618895f5c9ddfaec69c4ed",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/src/residency.rs::residency::tests::a_streamed_packed_block_casts_its_dense_leaves_like_the_resident_block@ca1314d1e302703f93738ff2e0d9bd9e495aa938a9ab13687a094badb5ee6bcd",
       "requirements": [
         {
           "slot": "written-packed-unet-fixture",
@@ -225137,9 +225137,9 @@
           "required_grade": "reader-binding",
           "scope": "case",
           "case_generated_write_read": {
-            "case_source": "crates/media/mlx-gen/mlx-gen-sdxl/src/block_stream.rs",
+            "case_source": "crates/media/mlx-gen/mlx-gen-sdxl/src/residency.rs",
             "case_source_sha256": "df1eed540edec220d0bb7a2348f4b71db89102d2b7618895f5c9ddfaec69c4ed",
-            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"BSTREAM_SDXL\", \"reader\": \"mlx-gen::Weights::from_file\", \"role\": \"model-weights\", \"slot\": \"written-packed-unet-fixture\", \"written_paths\": [\"<tmp>/<case-named>.safetensors\"]}, \"exact_mapper_writer_read_group\": {\"writer\": {\"function\": \"a_streamed_packed_block_casts_its_dense_leaves_like_the_resident_block\", \"line\": 720, \"source\": \"crates/media/mlx-gen/mlx-gen-sdxl/src/block_stream.rs\", \"source_sha256\": \"df1eed540edec220d0bb7a2348f4b71db89102d2b7618895f5c9ddfaec69c4ed\", \"span_bytes\": [33233, 38894]}}, \"slot\": \"written-packed-unet-fixture\"}"
+            "writer": "{\"exact_mapper_slot_anchor\": {\"grade\": \"reader-binding\", \"group\": \"BSTREAM_SDXL\", \"reader\": \"mlx-gen::Weights::from_file\", \"role\": \"model-weights\", \"slot\": \"written-packed-unet-fixture\", \"written_paths\": [\"<tmp>/<case-named>.safetensors\"]}, \"exact_mapper_writer_read_group\": {\"writer\": {\"function\": \"a_streamed_packed_block_casts_its_dense_leaves_like_the_resident_block\", \"line\": 720, \"source\": \"crates/media/mlx-gen/mlx-gen-sdxl/src/residency.rs\", \"source_sha256\": \"ca1314d1e302703f93738ff2e0d9bd9e495aa938a9ab13687a094badb5ee6bcd\", \"span_bytes\": [33233, 38894]}}, \"slot\": \"written-packed-unet-fixture\"}"
           }
         }
       ],
@@ -239112,7 +239112,7 @@
     "package": "mlx-gen-wan",
     "target": "mlx_gen_wan",
     "target_kind": "lib",
-    "fqn": "block_stream::tests::a_windowed_forward_is_bit_identical_to_the_resident_one",
+    "fqn": "residency::tests::a_windowed_forward_is_bit_identical_to_the_resident_one",
     "execution_role": "direct",
     "backend": "mlx",
     "device_binding": "runtime-stream",
@@ -239131,11 +239131,11 @@
         "lib"
       ]
     },
-    "source": "crates/media/mlx-gen/mlx-gen-wan/src/block_stream.rs",
+    "source": "crates/media/mlx-gen/mlx-gen-wan/src/residency.rs",
     "input_contract": {
       "fixture_kind": "source-defined",
       "requirements": [],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-wan/src/block_stream.rs::block_stream::tests::a_windowed_forward_is_bit_identical_to_the_resident_one@00f36f9d35f92a7c5bf252404dd9f0016cf1a1252b4022e876595d9ac8e97b6f"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-wan/src/residency.rs::residency::tests::a_windowed_forward_is_bit_identical_to_the_resident_one@520f41fd608136682f4243002e5226728fa0cce7d31143306e04e852c6a8dc7e"
     }
   },
   {

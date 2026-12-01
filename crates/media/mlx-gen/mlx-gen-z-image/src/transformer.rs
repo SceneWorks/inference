@@ -158,8 +158,8 @@ pub struct ZImageTransformer {
     /// Ladder rung 4 (SC-15754): how to rebuild the 30 unified `layers` from the snapshot one window
     /// at a time. `Some` only for a re-openable source (a snapshot dir / single `.safetensors`);
     /// `None` for an in-memory or ComfyUI-normalized load, where rung 4 is declared unavailable in the
-    /// contract rather than faked. See [`crate::block_stream`].
-    pub(crate) block_stream: Option<crate::block_stream::ZImageBlockStream>,
+    /// contract rather than faked. See [`crate::residency`].
+    pub(crate) block_stream: Option<crate::residency::ZImageBlockStream>,
 }
 
 /// `where(keep == 1, emb, pad)` for `emb` `[N, dim]`, `keep` `[N, 1]` (1 = real, 0 = padded),
@@ -246,7 +246,7 @@ impl ZImageTransformer {
         } else {
             format!("{prefix}.layers")
         };
-        self.block_stream = Some(crate::block_stream::ZImageBlockStream::new(
+        self.block_stream = Some(crate::residency::ZImageBlockStream::new(
             source,
             base,
             self.cfg.block_cfg(),
@@ -273,7 +273,7 @@ impl ZImageTransformer {
         &self,
         window_size: Option<usize>,
         cancel: &'a mlx_gen::CancelFlag,
-    ) -> Result<Option<crate::block_stream::BlockWindow<'a>>> {
+    ) -> Result<Option<crate::residency::BlockWindow<'a>>> {
         let Some(size) = window_size else {
             return Ok(None);
         };
@@ -284,7 +284,7 @@ impl ZImageTransformer {
                     .to_owned(),
             ));
         }
-        Ok(Some(crate::block_stream::BlockWindow {
+        Ok(Some(crate::residency::BlockWindow {
             plan: mlx_gen::block_residency::BlockPlan::new(self.layers.len(), size)?,
             cancel,
         }))
@@ -578,7 +578,7 @@ impl ZImageTransformer {
     /// Everything outside the unified stack — patchify, embedders, pad tokens, RoPE, the noise and
     /// context refiners, the final layer, unpatchify and the output negation — is byte-for-byte the
     /// resident path, and each streamed block is quantized and adapted identically to its resident
-    /// twin (see [`crate::block_stream`]). So the two forwards compute the same arithmetic in the same
+    /// twin (see [`crate::residency`]). So the two forwards compute the same arithmetic in the same
     /// order; only *when the weights exist* differs. `window = None` is the historical path and does
     /// not so much as look at the stream.
     pub(crate) fn forward_with_rungs(
@@ -587,7 +587,7 @@ impl ZImageTransformer {
         x: &Array,
         timestep: f32,
         plan: AttentionPlan<'_>,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
     ) -> Result<Array> {
         self.forward_with_rungs_with_pag(prep, x, timestep, plan, window, None)
     }
@@ -598,7 +598,7 @@ impl ZImageTransformer {
         x: &Array,
         timestep: f32,
         plan: AttentionPlan<'_>,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         pag: Option<crate::attention::PagStepContext<'_>>,
     ) -> Result<Array> {
         self.forward_guided(prep, x, timestep, plan, window, pag, None)
@@ -611,7 +611,7 @@ impl ZImageTransformer {
         x: &Array,
         timestep: f32,
         plan: AttentionPlan<'_>,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         pag: Option<crate::attention::PagStepContext<'_>>,
         nag: Option<(&NagPrepared, &mlx_gen::gen_core::NagConfig)>,
     ) -> Result<Array> {
@@ -639,7 +639,7 @@ impl ZImageTransformer {
         x: &Array,
         timestep: f32,
         plan: AttentionPlan<'_>,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         pag: Option<crate::attention::PagStepContext<'_>>,
         nag: Option<(&NagPrepared, &mlx_gen::gen_core::NagConfig)>,
         stack_config: Option<BlockStackConfig>,
@@ -1030,7 +1030,7 @@ impl ZImageTransformer {
         x_len: i32,
         plan: AttentionPlan<'_>,
         pag: Option<crate::attention::PagStepContext<'_>>,
-        window: crate::block_stream::BlockWindow<'_>,
+        window: crate::residency::BlockWindow<'_>,
         after_bytes: &dyn Fn(usize, &Array) -> u64,
         after_block: &mut dyn FnMut(&Array, usize) -> Result<Array>,
     ) -> Result<Array> {
@@ -1058,7 +1058,7 @@ impl ZImageTransformer {
         plan: AttentionPlan<'_>,
         pag: Option<crate::attention::PagStepContext<'_>>,
         nag: Option<crate::attention::NagLayout<'_>>,
-        window: crate::block_stream::BlockWindow<'_>,
+        window: crate::residency::BlockWindow<'_>,
         after_bytes: &dyn Fn(usize, &Array) -> u64,
         after_block: &mut dyn FnMut(&Array, usize) -> Result<Array>,
     ) -> Result<Array> {
@@ -1089,7 +1089,7 @@ impl ZImageTransformer {
         plan: AttentionPlan<'_>,
         pag: Option<crate::attention::PagStepContext<'_>>,
         nag: Option<crate::attention::NagLayout<'_>>,
-        window: crate::block_stream::BlockWindow<'_>,
+        window: crate::residency::BlockWindow<'_>,
         stack_config: Option<BlockStackConfig>,
         hooks: &mut H,
         after_bytes: &dyn Fn(usize, &Array) -> u64,
@@ -1456,7 +1456,7 @@ impl ZImageTransformer {
             x,
             timestep,
             plan,
-            Some(crate::block_stream::BlockWindow {
+            Some(crate::residency::BlockWindow {
                 plan: block_plan,
                 cancel,
             }),

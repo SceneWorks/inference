@@ -165,7 +165,7 @@ impl PerceiverAttentionCA {
 /// PuLID IDFormer embeddings are strictly [`ConditioningGeometryClass::GeometryFree`] and carry
 /// forward untouched across phase geometry transitions.
 pub fn pulid_module_spec() -> ConditioningModuleSpec {
-    ConditioningModuleSpec::pulid("pulid_flux")
+    ConditioningModuleSpec::pulid("pulid_flux").with_proof_qualified()
 }
 
 /// The 20 CA modules + the bound `id_embedding`/`id_weight`, implementing the FLUX DiT injection

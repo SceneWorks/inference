@@ -122,6 +122,9 @@ pub const DEFAULT_IP_SCALE: f32 = 0.8;
 /// - a [`ConditioningGeometryClass::GridAligned`](mlx_gen::conditioning::ConditioningGeometryClass::GridAligned)
 ///   5-keypoint IdentityNet ControlNet branch (rebuilt deterministically via [`kps::draw_kps`] at
 ///   the new target geometry).
+///
+/// Keeps `proof_qualified: false` (fail-closed `DEC-13`) until InstantID executes runtime
+/// `low_res_start`.
 pub fn instantid_module_spec() -> mlx_gen::conditioning::ConditioningModuleSpec {
     mlx_gen::conditioning::ConditioningModuleSpec::instantid(
         "instantid_composite",

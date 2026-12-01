@@ -183,8 +183,9 @@ impl FluxIpAdapter {
 
 /// Shared conditioning module specification for the XLabs FLUX IP-Adapter (`COMP-5` / `SW-7008`).
 ///
-/// IP-Adapter image-prompt tokens are strictly [`ConditioningGeometryClass::GeometryFree`] and
-/// carry forward untouched across phase geometry transitions.
+/// IP-Adapter image-prompt tokens are strictly [`ConditioningGeometryClass::GeometryFree`]; keeps
+/// `proof_qualified: false` (fail-closed `DEC-13`) until `Flux1` IP-Adapter overlay routes have
+/// unified descriptor and memory-strategy admission for `low_res_start`.
 pub fn flux_ip_adapter_module_spec() -> ConditioningModuleSpec {
     ConditioningModuleSpec::ip_adapter("xlabs_ip_adapter")
 }

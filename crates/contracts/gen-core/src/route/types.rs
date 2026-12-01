@@ -333,6 +333,41 @@ pub struct ConditioningSurface {
     pub supports_negative_prompt: bool,
     /// Named conditioning modules wired into this route (e.g. `"xlabs_ip_adapter"`, `"flux_controlnet_union"`).
     pub modules: Vec<&'static str>,
+    /// Typed shared conditioning module specifications carrying geometry class, boundary-rebuild
+    /// support, and phase-boundary proof qualification (`COMP-5` / `SW-7010` / `HOOK-4`).
+    #[serde(skip)]
+    pub module_specs: Vec<crate::ConditioningModuleSpec>,
+}
+
+impl ConditioningSurface {
+    /// Materialize a [`crate::RouteConditioningDeclaration`] for `route_id` from this surface's
+    /// typed module specifications.
+    pub fn route_declaration(&self, route_id: &'static str) -> crate::RouteConditioningDeclaration {
+        crate::RouteConditioningDeclaration::new(route_id, self.module_specs.clone())
+    }
+
+    /// Whether pass-0 conditioning on this route structurally supports `low_res_start` phase
+    /// geometry transitions (`COMP-5` / `HOOK-4` / `DEC-13`).
+    ///
+    /// - `NoiseStartSupported` routes are always pass-0 eligible (noise-start pass 0).
+    /// - Conditioned routes (`RequiresReference` / `RequiresControl` / `RequiresEdit`) are eligible
+    ///   **only** when at least one shared [`crate::ConditioningModuleSpec`] is declared and EVERY
+    ///   declared module is either `GeometryFree` or `GridAligned` with
+    ///   [`crate::BoundaryRebuildSupport::Supported`], AND has `proof_qualified == true`.
+    pub fn is_pass0_low_res_start_qualified(&self) -> bool {
+        match self.pass0_requirement {
+            Pass0ConditioningRequirement::NoiseStartSupported => true,
+            Pass0ConditioningRequirement::RequiresReference
+            | Pass0ConditioningRequirement::RequiresControl
+            | Pass0ConditioningRequirement::RequiresEdit => {
+                !self.module_specs.is_empty()
+                    && self
+                        .module_specs
+                        .iter()
+                        .all(crate::ConditioningModuleSpec::is_geometry_transition_qualified)
+            }
+        }
+    }
 }
 
 /// Primary sampler, scheduler, and guidance axis declaration for a route.

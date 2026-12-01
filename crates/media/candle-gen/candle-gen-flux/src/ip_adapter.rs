@@ -162,6 +162,8 @@ impl FluxIpAdapter {
 }
 
 /// Shared conditioning module specification for the XLabs FLUX IP-Adapter (`COMP-5` / `SW-7008`).
+/// Keeps `proof_qualified: false` (fail-closed `DEC-13`) until the Candle IP-Adapter denoise path
+/// executes two-phase `low_res_start`.
 pub fn flux_ip_adapter_module_spec() -> ConditioningModuleSpec {
     ConditioningModuleSpec::ip_adapter("xlabs_ip_adapter")
 }

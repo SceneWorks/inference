@@ -476,7 +476,7 @@ pub(crate) const SINGLE_ADAPTER_PATHS: &[&str] = &[
 /// rebuilt from a snapshot view and whose adapter targets are enumerable.
 ///
 /// A trait rather than two near-identical code paths, so the capture/replay/verify logic in
-/// [`crate::block_stream`] is written once and cannot drift between the double and single stacks.
+/// [`crate::residency`] is written once and cannot drift between the double and single stacks.
 pub(crate) trait StreamBlock: Sized {
     /// The block-local dotted adapter paths this block type exposes.
     const ADAPTER_PATHS: &'static [&'static str];
@@ -762,7 +762,7 @@ pub struct ChromaTransformer {
     /// Ladder rung 4 (SC-15520): the reopenable snapshot description a windowed forward rebuilds
     /// blocks from. `None` on every ordinary load, which keeps the resident path byte-for-byte
     /// unchanged.
-    block_stream: Option<crate::block_stream::ChromaBlockStream>,
+    block_stream: Option<crate::residency::ChromaBlockStream>,
 }
 
 impl ChromaTransformer {
@@ -832,9 +832,7 @@ impl ChromaTransformer {
     /// (quantization, adapters) has completed, so the stream captures the state the resident blocks
     /// actually ended up in rather than a second derivation of it.
     pub(crate) fn with_block_stream(mut self, source: mlx_gen::WeightsSource) -> Self {
-        self.block_stream = Some(crate::block_stream::ChromaBlockStream::new(
-            source, self.cfg,
-        ));
+        self.block_stream = Some(crate::residency::ChromaBlockStream::new(source, self.cfg));
         self
     }
 
@@ -846,7 +844,7 @@ impl ChromaTransformer {
         };
         stream.capture_adapters(&mut self.double_blocks, &mut self.single_blocks);
         let (double, single) = (stream.double_blocks(), stream.single_blocks());
-        crate::block_stream::evict_resident_blocks(
+        crate::residency::evict_resident_blocks(
             &mut self.double_blocks,
             &mut self.single_blocks,
             double,
@@ -871,7 +869,7 @@ impl ChromaTransformer {
         &self,
         size: Option<usize>,
         cancel: &'a mlx_gen::CancelFlag,
-    ) -> Result<Option<crate::block_stream::ChromaBlockWindow<'a>>> {
+    ) -> Result<Option<crate::residency::ChromaBlockWindow<'a>>> {
         let Some(size) = size else { return Ok(None) };
         let stream = self.block_stream.as_ref().ok_or_else(|| {
             Error::Unsupported(
@@ -880,7 +878,7 @@ impl ChromaTransformer {
                     .to_owned(),
             )
         })?;
-        Ok(Some(crate::block_stream::ChromaBlockWindow::new(
+        Ok(Some(crate::residency::ChromaBlockWindow::new(
             stream.double_blocks(),
             stream.single_blocks(),
             size,
@@ -996,7 +994,7 @@ impl ChromaTransformer {
         rope: &RopeTable,
         mask_ref: Option<&Array>,
         attention: AttentionPlan<'_>,
-        window: Option<crate::block_stream::ChromaBlockWindow<'_>>,
+        window: Option<crate::residency::ChromaBlockWindow<'_>>,
     ) -> Result<Array> {
         let hidden = self.x_embedder.forward(hidden)?;
         let encoder = self.context_embedder.forward(encoder)?;
@@ -1145,7 +1143,7 @@ impl ChromaTransformer {
         self.proj_out.forward(&hidden)
     }
 
-    fn stream_source(&self) -> Result<&crate::block_stream::ChromaBlockStream> {
+    fn stream_source(&self) -> Result<&crate::residency::ChromaBlockStream> {
         if !self.double_blocks.is_empty() || !self.single_blocks.is_empty() {
             return Err(Error::Msg(
                 "chroma: a windowed forward ran against a transformer that still holds resident \

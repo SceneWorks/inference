@@ -68,6 +68,8 @@ const FACE_KP_COUNT: usize = 5;
 pub const DEFAULT_IP_SCALE: f32 = 0.8;
 
 /// Shared composite conditioning module specification for InstantID (`COMP-5` / `SW-7008`).
+/// Keeps `proof_qualified: false` (fail-closed `DEC-13`) until InstantID executes runtime
+/// `low_res_start`.
 pub fn instantid_module_spec() -> candle_gen::conditioning::ConditioningModuleSpec {
     candle_gen::conditioning::ConditioningModuleSpec::instantid(
         "instantid_composite",

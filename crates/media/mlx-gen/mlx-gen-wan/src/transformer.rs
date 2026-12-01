@@ -1020,7 +1020,7 @@ pub struct WanTransformer {
     /// Ladder rung 4 (sc-15528): this transformer was built with
     /// [`LoadShape::DeferredMaterialization`](mlx_gen::LoadShape::DeferredMaterialization) and holds
     /// **no** blocks. `blocks` is empty and every block-reading path must route through a
-    /// [`WanBlockStream`](crate::block_stream::WanBlockStream). Kept as an explicit flag rather than
+    /// [`WanBlockStream`](crate::residency::WanBlockStream). Kept as an explicit flag rather than
     /// inferred from `blocks.is_empty()` so "deferred" and "degenerate zero-layer config" cannot be
     /// confused by a reader or by a future `num_layers` overlay.
     blocks_deferred: bool,
@@ -1231,7 +1231,7 @@ impl WanTransformer {
     }
 
     /// Whether this transformer holds **no** blocks and must be driven through a
-    /// [`WanBlockStream`](crate::block_stream::WanBlockStream) — ladder rung 4 (sc-15528).
+    /// [`WanBlockStream`](crate::residency::WanBlockStream) — ladder rung 4 (sc-15528).
     pub fn is_deferred(&self) -> bool {
         self.blocks_deferred
     }
@@ -1258,7 +1258,7 @@ impl WanTransformer {
     /// Apply ladder rung 3's attention budget to every resident block (sc-15528).
     ///
     /// A **deferred** stack has no resident block to configure; its budget travels on the stream
-    /// ([`WanBlockStream::set_attention_budget`](crate::block_stream::WanBlockStream::set_attention_budget)),
+    /// ([`WanBlockStream::set_attention_budget`](crate::residency::WanBlockStream::set_attention_budget)),
     /// so this is a no-op there rather than a silent half-application.
     pub fn set_attention_budget(&mut self, budget: mlx_gen::attention::AttentionBudget) {
         for block in &mut self.blocks {
@@ -1274,7 +1274,7 @@ impl WanTransformer {
     /// is what makes the parity contract `Exact` rather than a tolerance.
     ///
     /// `cross_kv` must already be the full per-block cache (build it once per generate with
-    /// [`WanBlockStream::prepare_cross_kv_windowed`](crate::block_stream::WanBlockStream::prepare_cross_kv_windowed)
+    /// [`WanBlockStream::prepare_cross_kv_windowed`](crate::residency::WanBlockStream::prepare_cross_kv_windowed)
     /// on a deferred stack); it is small and legitimately resident, so it is not re-derived per window.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_packed_windowed(
@@ -1284,7 +1284,7 @@ impl WanTransformer {
         cross_kv: &[(Array, Array)],
         cos: &Array,
         sin: &Array,
-        stream: &crate::block_stream::WanBlockStream,
+        stream: &crate::residency::WanBlockStream,
         plan: &mlx_gen::block_residency::BlockPlan,
         cancel: &mlx_gen::CancelFlag,
     ) -> Result<Array> {

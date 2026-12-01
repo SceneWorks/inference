@@ -54,8 +54,8 @@ use mlx_gen::qkv::{FusedQkvProjection, QkvPart};
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Error, Result};
 
-use crate::block_stream::SanaBlockStream;
 use crate::config::SanaTransformerConfig;
+use crate::residency::SanaBlockStream;
 
 const F32: Dtype = Dtype::Float32;
 

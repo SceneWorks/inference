@@ -42,6 +42,7 @@ pub(crate) fn route_pulid_flux() -> RouteRecord {
                 pass0_requirement: gen_core::Pass0ConditioningRequirement::RequiresReference,
                 supports_negative_prompt: false,
                 modules: vec!["pulid_idformer", "eva_clip", "arcface"],
+                module_specs: vec![crate::ca::pulid_module_spec()],
                 ..Default::default()
             },
             sampling: gen_core::SamplingSurface {

@@ -232,7 +232,7 @@ pub fn load_heavy_phase(
 /// [`load_heavy_phase`] in the component form this request selected (SC-15524).
 ///
 /// `streamable` arms ladder rung 4 by recording the exact variant checkpoint the 28 DiT blocks can be
-/// re-read from (`crate::block_stream`). It changes nothing about WHICH weights are loaded or how
+/// re-read from (`crate::residency`). It changes nothing about WHICH weights are loaded or how
 /// they are built — the resident stack is constructed identically either way — only whether a request
 /// may later rebuild blocks per window instead of reading the resident ones. That is safe because
 /// `Array::load_safetensors` is lazy per tensor: an unused resident block costs handles, not bytes.

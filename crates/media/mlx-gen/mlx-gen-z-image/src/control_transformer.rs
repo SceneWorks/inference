@@ -102,7 +102,7 @@ pub struct ZImageControlTransformer {
     /// Ladder rung 4 (SC-15754) for the 15-block main control stack. The 2-block refiner is left
     /// resident: at ~97 MiB/block it is 2 blocks against the base stack's 30, so windowing it would
     /// buy ~6% of the stack's weights for another 2 re-reads per step.
-    control_block_stream: Option<crate::block_stream::ZImageBlockStream>,
+    control_block_stream: Option<crate::residency::ZImageBlockStream>,
     /// The 15 main blocks were left lazy by a deferred-materialization load (`control_layers` holds
     /// unread handles; every forward streams them through `control_block_stream`). Such a load must
     /// not pack them at [`Self::quantize`]: packing would read and hold a packed copy of every
@@ -188,7 +188,7 @@ impl ZImageControlTransformer {
         // The SAME derivation the base arm uses, not a second spelling of it — a control block is a
         // base block plus two projections, so a divergence here would be silent.
         let cfg = self.base.cfg.block_cfg();
-        self.control_block_stream = Some(crate::block_stream::ZImageBlockStream::new(
+        self.control_block_stream = Some(crate::residency::ZImageBlockStream::new(
             source,
             base,
             cfg,
@@ -223,7 +223,7 @@ impl ZImageControlTransformer {
         &self,
         window_size: Option<usize>,
         cancel: &'a mlx_gen::CancelFlag,
-    ) -> Result<Option<crate::block_stream::BlockWindow<'a>>> {
+    ) -> Result<Option<crate::residency::BlockWindow<'a>>> {
         if window_size.is_some() && !self.can_stream_blocks() {
             return Err(Error::Unsupported(
                 "z-image control: bounded transformer residency needs a re-openable snapshot for \
@@ -339,7 +339,7 @@ impl ZImageControlTransformer {
     ) -> Result<Array> {
         let block_plan =
             mlx_gen::block_residency::BlockPlan::new(self.base.layers.len(), window_size)?;
-        let window = crate::block_stream::BlockWindow {
+        let window = crate::residency::BlockWindow {
             plan: block_plan,
             cancel,
         };
@@ -563,7 +563,7 @@ impl ZImageControlTransformer {
         control_context_scale: f32,
         cap: Option<&mut Vec<(&'static str, Array)>>,
         plan: AttentionPlan<'_>,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
     ) -> Result<Array> {
         self.forward_with_control_rungs_with_pag(
             prep,
@@ -586,7 +586,7 @@ impl ZImageControlTransformer {
         control_context_scale: f32,
         mut cap: Option<&mut Vec<(&'static str, Array)>>,
         plan: AttentionPlan<'_>,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         pag: Option<crate::attention::PagStepContext<'_>>,
     ) -> Result<Array> {
         macro_rules! record {
@@ -789,7 +789,7 @@ impl ZImageControlTransformer {
         freqs_cis: &Array,
         t_emb: &Array,
         plan: AttentionPlan<'_>,
-        window: crate::block_stream::BlockWindow<'_>,
+        window: crate::residency::BlockWindow<'_>,
     ) -> Result<(Vec<Array>, Array)> {
         let stream = self.control_block_stream.as_ref().ok_or_else(|| {
             Error::Msg(

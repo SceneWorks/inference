@@ -324,7 +324,8 @@ pub(crate) fn route_vace() -> mlx_gen::gen_core::RouteRecord {
                 pass0_requirement:
                     mlx_gen::gen_core::Pass0ConditioningRequirement::NoiseStartSupported,
                 supports_negative_prompt: true,
-                modules: Vec::new(),
+                modules: vec!["vace_control"],
+                module_specs: vec![crate::vace::wan_vace_module_spec()],
                 ..Default::default()
             },
             sampling: mlx_gen::gen_core::SamplingSurface {

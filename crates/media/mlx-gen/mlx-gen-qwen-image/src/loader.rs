@@ -228,7 +228,7 @@ pub fn load_transformer_edit(root: &Path) -> Result<QwenTransformer> {
 /// This is the Qwen-Image 2.1 loader's sc-24114 fix, applied to this crate's loaders.
 ///
 /// `streamed` leaves the `transformer_blocks.*` bodies lazy: the block stream re-opens and
-/// materializes each block itself ([`crate::block_stream::QwenBlockStream::materialize`]), so
+/// materializes each block itself ([`crate::residency::QwenBlockStream::materialize`]), so
 /// reading them here would defeat bounded residency. Only the non-block tensors are read.
 pub(crate) fn load_transformer_with(
     root: &Path,

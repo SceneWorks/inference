@@ -772,7 +772,7 @@ fn control_and_streamed_formulas_track_the_measured_peak() {
             },
         );
     }
-    let mut stream = crate::block_stream::ZImageBlockStream::new(
+    let mut stream = crate::residency::ZImageBlockStream::new(
         WeightsSource::File(control_file.clone()),
         "w.control_layers",
         cfg.block_cfg(),
@@ -846,7 +846,7 @@ fn control_and_streamed_formulas_track_the_measured_peak() {
     }
     let packed_file = dir.path().join("packed.safetensors");
     save(&packed, &packed_file);
-    let stream = crate::block_stream::ZImageBlockStream::new(
+    let stream = crate::residency::ZImageBlockStream::new(
         WeightsSource::File(packed_file),
         "w.layers",
         cfg.block_cfg(),

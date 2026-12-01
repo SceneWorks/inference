@@ -154,7 +154,7 @@ impl MiniMaxH3TextEncoder {
         _cfg: &MiniMaxH3TeConfig,
         device: &Device,
     ) -> Result<()> {
-        let window = crate::block_stream::current().map_or(1, |p| p.window);
+        let window = crate::residency::current().map_or(1, |p| p.window);
         self.lm
             .prepare_host_streamed(device, window)
             .map_err(from_llm)
@@ -261,7 +261,7 @@ impl MiniMaxH3TextEncoder {
 
         let policy = h3_tap_policy(out_layer);
         let model_cfg = h3_model_config(cfg);
-        let stream_policy = crate::block_stream::current();
+        let stream_policy = crate::residency::current();
         let options = EncoderLoadOptions::for_tap_policy(&policy, cfg.num_layers)
             .map_err(|e| CandleError::Msg(format!("minimax-h3 te: {e}")))?
             .with_weight_prefix(prefix)
@@ -329,7 +329,7 @@ impl MiniMaxH3TextEncoder {
         }
         let mask = self.mask(attention_mask, b, s)?;
         let hidden = self.embed(input_ids)?;
-        let cancel_policy = crate::block_stream::current();
+        let cancel_policy = crate::residency::current();
         let cancel = cancel_policy.as_ref().map(|p| p.cancel.to_llm());
         self.lm
             .encode_taps_from_embeds(
@@ -461,7 +461,7 @@ impl MiniMaxH3TextEncoder {
             features: &ds_layers,
         });
 
-        let cancel_policy = crate::block_stream::current();
+        let cancel_policy = crate::residency::current();
         let cancel = cancel_policy.as_ref().map(|p| p.cancel.to_llm());
         self.lm
             .encode_taps_from_embeds(
@@ -870,8 +870,8 @@ mod tests {
             MiniMaxH3TextEncoder::from_weights(&packed_w, "lm", &cfg, DType::F32).unwrap();
         let mut dense =
             MiniMaxH3TextEncoder::from_weights(&dense_w, "lm", &cfg, DType::F32).unwrap();
-        let request = crate::block_stream::tests::request();
-        let guard = crate::block_stream::RequestGuard::enter(
+        let request = crate::residency::tests::request();
+        let guard = crate::residency::RequestGuard::enter(
             &request,
             candle_gen::gen_core::LoadShape::DeferredMaterialization,
             &device,
@@ -884,7 +884,7 @@ mod tests {
             assert!(candle_gen::testkit::tensor_peak_rel_or_abs(&output, resident) <= 1e-5);
         }
         drop(guard);
-        assert!(crate::block_stream::current().is_none());
+        assert!(crate::residency::current().is_none());
 
         let _ = forced_materialized;
         #[cfg(feature = "model-inference-proof")]

@@ -547,6 +547,8 @@ pub fn prepare_video_latents(
 }
 
 /// Shared conditioning module specification for Wan-VACE (`COMP-5` / `SW-7008`).
+/// Keeps `proof_qualified: false` (fail-closed `DEC-13`); Wan-VACE is a video route without
+/// runtime `low_res_start` qualification.
 pub fn wan_vace_module_spec() -> ConditioningModuleSpec {
     ConditioningModuleSpec::vace("wan_vace", BoundaryRebuildSupport::Supported)
 }

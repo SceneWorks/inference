@@ -168,7 +168,7 @@ pub(super) fn adaln_component(resident_bytes: u64, pruned: bool) -> MemoryReside
 /// Until SW-7096 a configured adapter was a second gate (sc-18650): a window rebuilt each block
 /// from the staged tier and dropped the forward-time residuals, so the declaration published the
 /// rung `Missing` for an adapter-carrying load. The block stream now re-applies every configured
-/// residual to each block it rebuilds ([`crate::block_stream::DitBlockStream::materialize`]), so
+/// residual to each block it rebuilds ([`crate::residency::DitBlockStream::materialize`]), so
 /// the adapter list no longer bears on the rung. The adapter's resident bytes are still charged as
 /// the overlay (see `components`), on both residency modes.
 pub fn streamable(spec: &LoadSpec) -> bool {

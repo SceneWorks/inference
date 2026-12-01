@@ -1289,11 +1289,8 @@ fn dit_formulas_track_the_measured_peak() {
 
         // Rung 4: a block streamed from the checkpoint reads its stored bytes INSIDE its quantum,
         // and is priced with exactly those bytes.
-        let stream = crate::block_stream::AnimaBlockStream::new(
-            WeightsSource::File(path.clone()),
-            "net",
-            cfg,
-        );
+        let stream =
+            crate::residency::AnimaBlockStream::new(WeightsSource::File(path.clone()), "net", cfg);
         let mut view = stream.open().unwrap();
         let (streamed, stored) = stream.materialize_counted(&mut view, 0).unwrap();
         let on_disk: u64 = mlx_gen::gen_core::weightsmeta::safetensors_path_tensor_headers(&path)

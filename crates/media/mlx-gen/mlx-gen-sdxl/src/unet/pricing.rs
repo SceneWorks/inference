@@ -236,7 +236,7 @@ impl StreamFacts {
         // Preserve the native stream's first-price validation point, rather than introducing an
         // eager arm-time refusal before a configured adapter outcome has been selected.
         if self.bytes.get().is_none() {
-            let bytes = crate::block_stream::streamed_block_bytes_from_headers(
+            let bytes = crate::residency::streamed_block_bytes_from_headers(
                 &self.headers,
                 &self.prefix,
                 self.n_blocks,

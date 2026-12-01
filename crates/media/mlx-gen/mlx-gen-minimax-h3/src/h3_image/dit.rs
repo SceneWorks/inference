@@ -47,7 +47,7 @@ use mlx_gen::gen_core::h3_image::{H3ImageSampler, REFERENCE_NOISE_AUG};
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Error, Result};
 
-use crate::block_stream::{precompute_adaln_windowed, DitBlockStream};
+use crate::residency::{precompute_adaln_windowed, DitBlockStream};
 
 use crate::denoise::schedule::SigmaSchedule;
 use crate::dit::adaln::{AdaLnCache, AdaLnResidency, TimestepSchedule};
@@ -680,7 +680,7 @@ impl ImageDenoiser {
     /// The two differences from [`Self::new`] are forced by the residency:
     ///
     /// * the AdaLN modulation is projected through H3's
-    ///   [`crate::block_stream::precompute_adaln_windowed`], holding `window` projections at a time,
+    ///   [`crate::residency::precompute_adaln_windowed`], holding `window` projections at a time,
     ///   instead of `AdaLnCache::precompute_and_evict` — a deferred load never held the projections,
     ///   so nothing is evicted and [`Self::released_adaln_bytes`] is `0`;
     /// * every step rebuilds the blocks from the staged tier, `window` at a time, through

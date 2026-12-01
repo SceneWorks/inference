@@ -1595,12 +1595,16 @@ pub struct Flux2ControlBranch {
 }
 
 /// Shared conditioning module specification for FLUX.2 ControlNet-Union (`COMP-5` / `SW-7008`).
+/// Keeps `proof_qualified: false` (fail-closed `DEC-13`) until the Candle control denoise loop
+/// executes two-phase `low_res_start`.
 pub fn flux2_controlnet_module_spec() -> ConditioningModuleSpec {
     ConditioningModuleSpec::controlnet("flux2_controlnet_union", BoundaryRebuildSupport::Supported)
 }
 
 /// Shared conditioning module specification for FLUX.2 own-geometry reference-token concatenation
 /// (`COMP-5` / `SW-7008`).
+/// Keeps `proof_qualified: false` (fail-closed `DEC-13`) until the Candle edit denoise loop
+/// executes two-phase `low_res_start`.
 pub fn flux2_ref_concat_module_spec() -> ConditioningModuleSpec {
     ConditioningModuleSpec::reference_concat(
         "flux2_ref_concat",
