@@ -10,7 +10,7 @@
 //! | extraction stores the VAE posterior **mean**, normalized, matching the reference encode | `refmod_extraction_encodes_the_reference_posterior_mean` |
 //! | extraction runs end to end with progress and stops on cancellation | `refmod_extraction_reports_progress_and_honors_cancellation` |
 //! | SW-6059: the step curve re-mixes every condition row (native + RefMod) per evaluation at `1 − σ`, matching upstream's latent mix | `step_curve_remixes_every_condition_row_per_denoise_step` |
-//! | SW-6059: sequential renders on one warm model see only their own composition | `sequential_renders_on_a_warm_model_inherit_no_prior_composition` |
+//! | SW-6059: the fl2va keyframe rows are built blurred and re-mixed per step through the render wiring | `step_curve_remixes_fl2va_keyframe_rows_through_the_render_wiring` |
 //!
 //! The first three drive only raw noise/patchify/layout operations. The rest execute the
 //! committed tiny VAE encoder or the denoise loop, so they are model-proof cases.
@@ -625,50 +625,133 @@ fn step_curve_remixes_every_condition_row_per_denoise_step() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED refmod_conditioning::step_curve_remixes_every_condition_row_per_denoise_step");
 }
 
+/// SW-6059: the fl2va wiring — `build_condition_rows_with_blur` (the function the fl2va render
+/// calls with `step_curve.is_some()`) encodes the keyframe once through the real VAE and returns
+/// pristine and blurred anchor rows; the step-curve wrapper then re-mixes the anchor prefix of
+/// every evaluation of the fl2va layout, as upstream re-mixes keyframe latents with every other
+/// condition latent.
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
-fn sequential_renders_on_a_warm_model_inherit_no_prior_composition() {
-    use candle_gen::gen_core::refmod::{RefModCurveDirection, RefModCurveEnvelope};
-    let schedule = JointSchedule::new(5).unwrap();
-    let timesteps = schedule.video().timesteps().to_vec();
-    // One recorder plays the warm DiT across three requests.
+fn step_curve_remixes_fl2va_keyframe_rows_through_the_render_wiring() {
+    use candle_gen::gen_core::refmod::{blur_latent, step_curve_mix, RefModCurveEnvelope};
+    use candle_gen_minimax_h3::conditioning::{
+        build_condition_rows, build_condition_rows_with_blur, encode_keyframe_condition,
+    };
+    use candle_gen_minimax_h3::dit::positions::KeyframeAnchor;
+    use candle_gen_minimax_h3::step_curve::{StepCurveRows, StepCurveVelocity};
+    let v = vae();
+    let pixels =
+        [
+            candle_gen_minimax_h3::keyframe::keyframe_to_vae_pixels(&probe_image(24, 1), &dev())
+                .unwrap(),
+        ];
+    let anchors = [KeyframeAnchor::First];
+    let (pristine, blurred) = build_condition_rows_with_blur(
+        &v,
+        &pixels,
+        &anchors,
+        PATCH,
+        &KeyframeNoise::Seeded,
+        &dev(),
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let blurred = blurred.expect("a step curve builds the blurred anchor rows");
+    let (plain, none) = build_condition_rows_with_blur(
+        &v,
+        &pixels,
+        &anchors,
+        PATCH,
+        &KeyframeNoise::Seeded,
+        &dev(),
+        false,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(none.is_none());
+    let reference =
+        build_condition_rows(&v, &pixels, &anchors, PATCH, &KeyframeNoise::Seeded, &dev())
+            .unwrap()
+            .unwrap();
+    let (peak, _) = rel(&plain, &reference);
+    assert!(peak < DETERMINISM_CEILING, "{peak:e}");
+    let condition = encode_keyframe_condition(&v, &pixels[0], &KeyframeNoise::Seeded, 0, &dev())
+        .unwrap()
+        .to_dtype(DType::F32)
+        .unwrap();
+    let s = condition.dims().to_vec();
+    let host: Vec<f32> = condition.flatten_all().unwrap().to_vec1().unwrap();
+    let blur = blur_latent(&host, [s[1], s[2], s[3], s[4]]);
+    let want = keyframe_condition_rows(
+        &Tensor::from_vec(blur, s.as_slice(), &dev()).unwrap(),
+        PATCH,
+        &KeyframeNoise::Seeded,
+        0,
+        &dev(),
+    )
+    .unwrap();
+    let (peak, _) = rel(&blurred, &want);
+    assert!(peak < 1e-5, "blurred anchor rows: {peak:e}");
+
+    let l = PackedLayout::build(
+        JointGeometry::new(SMALLEST_LEGAL_FRAMES, 6, 6).unwrap(),
+        PATCH,
+        &[TEXT_TAG; 5],
+        AUDIO_CHANNELS,
+        &anchors,
+        &dev(),
+    )
+    .unwrap();
+    let n = l.num_condition_video_rows();
+    assert_eq!(n, pristine.dims()[1]);
+    let g = l.geometry();
+    let video = prepend_condition_rows(
+        &l,
+        Some(&pristine),
+        &generated(g.num_latent_frames * l.rows_per_frame(), 96, 0.017),
+    )
+    .unwrap();
+    let audio = generated(g.num_audio_latents * AUDIO_CHANNELS, 32, 0.019);
+    let curve = RefModCurveEnvelope::UPSTREAM_NODE_DEFAULT;
+    let schedule = JointSchedule::new(6).unwrap();
+    let adaln = candle_gen_minimax_h3::adaln_schedule(&schedule).unwrap();
     let mut rec = Recorder {
         seen_video: Vec::new(),
     };
-    let a = step_curve_fixture(0, 0.5);
-    let b = step_curve_fixture(3, 1.0);
-    let curve_a = Some(RefModCurveEnvelope::UPSTREAM_NODE_DEFAULT);
-    let curve_c = Some(RefModCurveEnvelope {
-        direction: RefModCurveDirection::Constant,
-        shape: candle_gen::gen_core::refmod::RefModCurveShape::Linear,
-        value: 0.25,
-    });
-    denoise_with_curve(&mut rec, &a, curve_a, &schedule);
-    let a_steps = rec.seen_video.len();
-    // Request B: different references, no step curve — every step sees B's pristine rows.
-    denoise_with_curve(&mut rec, &b, None, &schedule);
-    let b_steps = rec.seen_video.len();
-    // Request C: B's references under a different curve — its own mix, never A's.
-    denoise_with_curve(&mut rec, &b, curve_c, &schedule);
-    let n = b.layout.num_condition_video_rows();
-    for (i, seen) in rec.seen_video[a_steps..b_steps].iter().enumerate() {
-        let (peak, _) = rel(&slice(seen, 0, n), &b.pristine);
-        assert!(peak < DETERMINISM_CEILING, "B step {i}: {peak:e}");
-    }
-    for (i, seen) in rec.seen_video[b_steps..].iter().enumerate() {
-        let want = expected_prefix(&b, curve_c, timesteps[i]);
+    let rows = StepCurveRows::new(pristine.clone(), blurred.clone(), curve).unwrap();
+    let mut curved = StepCurveVelocity::new(&mut rec, Some(rows));
+    let (final_v, _) = denoise_av(
+        &mut curved,
+        &l,
+        &schedule,
+        &adaln,
+        &video,
+        &audio,
+        &dev(),
+        &CancelFlag::default(),
+        &mut |_| {},
+    )
+    .unwrap();
+    drop(curved);
+    let timesteps = schedule.video().timesteps();
+    assert_eq!(rec.seen_video.len(), timesteps.len());
+    for (i, seen) in rec.seen_video.iter().enumerate() {
+        let want = match step_curve_mix(&curve, timesteps[i]) {
+            None => pristine.clone(),
+            Some(s) => ((&pristine * f64::from(s)).unwrap()
+                + (&blurred * f64::from(1.0 - s)).unwrap())
+            .unwrap(),
+        };
         let (peak, _) = rel(&slice(seen, 0, n), &want);
-        assert!(peak < DETERMINISM_CEILING, "C step {i}: {peak:e}");
-        let (peak, _) = rel(
-            &slice(seen, 0, n),
-            &expected_prefix(&a, curve_a, timesteps[i]),
-        );
-        assert!(
-            peak > MUTATION_FLOOR,
-            "C step {i} carries A's state: {peak:e}"
-        );
+        assert!(peak < DETERMINISM_CEILING, "step {i}: {peak:e}");
     }
+    let (peak, _) = rel(&slice(&final_v, 0, n), &pristine);
+    assert!(
+        peak < DETERMINISM_CEILING,
+        "anchors are never denoised: {peak:e}"
+    );
 
     #[cfg(feature = "model-inference-proof")]
-    println!("\nMODEL_INFERENCE_BODY_COMPLETED refmod_conditioning::sequential_renders_on_a_warm_model_inherit_no_prior_composition");
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED refmod_conditioning::step_curve_remixes_fl2va_keyframe_rows_through_the_render_wiring");
 }

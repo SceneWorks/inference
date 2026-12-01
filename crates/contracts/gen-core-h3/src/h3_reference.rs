@@ -741,6 +741,15 @@ pub struct RefModReference {
     pub mix: gen_core::refmod::RefModBlockMix,
 }
 
+/// One block's host-side latents from [`RefModReference::host_latents`]; copies share the `Arc`s.
+#[derive(Debug, Clone)]
+pub struct RefModHostLatent {
+    /// The effective (strength/curve-mixed) latent the block's rows are built from.
+    pub effective: std::sync::Arc<gen_core::refmod::RefModLatentTensor>,
+    /// `blur(effective)`, `[C, T, H, W]` row-major, when requested.
+    pub blurred: Option<std::sync::Arc<[f32]>>,
+}
+
 impl RefModReference {
     /// A block mixed uniformly at `strength` (no frame curve).
     pub fn uniform(latent: gen_core::refmod::RefModLatentTensor, strength: f32) -> Self {
@@ -760,6 +769,33 @@ impl RefModReference {
             ));
         }
         Ok(gen_core::refmod::apply_block_mix(&self.latent, &self.mix)?)
+    }
+
+    /// The host-side latents of every block, **computed once per distinct (stored latent, mix)**
+    /// and shared by every copy (a RefMod at 10 copies blends and blurs once, not 10 times): the
+    /// effective latent ([`Self::effective_latent`]) and, when `blur`, the factor-8 blur of it the
+    /// denoising-step curve mixes toward. Indexed like `refmods`.
+    pub fn host_latents(refmods: &[Self], blur: bool) -> Result<Vec<RefModHostLatent>> {
+        let mut out: Vec<RefModHostLatent> = Vec::with_capacity(refmods.len());
+        for (j, r) in refmods.iter().enumerate() {
+            let shared = refmods[..j]
+                .iter()
+                .position(|p| p.latent.shares_storage(&r.latent) && p.mix == r.mix);
+            out.push(match shared {
+                Some(k) => out[k].clone(),
+                None => {
+                    let effective = std::sync::Arc::new(r.effective_latent()?);
+                    let blurred = blur.then(|| {
+                        std::sync::Arc::<[f32]>::from(gen_core::refmod::blur_latent(
+                            effective.data(),
+                            effective.shape(),
+                        ))
+                    });
+                    RefModHostLatent { effective, blurred }
+                }
+            });
+        }
+        Ok(out)
     }
 
     /// The rotary slot kind: an image slot for `T == 1`, a video run on the temporal grid otherwise.

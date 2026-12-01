@@ -109,6 +109,7 @@ pub fn route() -> RouteRecord {
             supported_family_extensions: vec![
                 mlx_gen::gen_core::FamilyExtensionKind::H3Veda,
                 mlx_gen::gen_core::FamilyExtensionKind::H3Reference,
+                mlx_gen::gen_core::FamilyExtensionKind::H3RefMods,
             ],
             ..Default::default()
         },

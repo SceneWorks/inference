@@ -136,11 +136,6 @@ pub enum RefModComposeError {
          concepts into fewer RefMods"
     )]
     TooManyEntries { count: usize, max: usize },
-    #[error(
-        "refmod composition: copies expand to {count} RefMod blocks; at most {max} per request — \
-         lower the copies"
-    )]
-    TooManyBlocks { count: usize, max: usize },
 }
 
 impl From<RefModComposeError> for crate::Error {
@@ -177,10 +172,11 @@ fn is_one(v: &u32) -> bool {
 }
 
 /// Per-RefMod composition options beside its `strength` (the stack row). Serde-stable camelCase
-/// field names; deliberately **without** `deny_unknown_fields` so a product DTO can
-/// `#[serde(flatten)]` it next to its own RefMod id.
+/// field names and `deny_unknown_fields`, so a misspelt option is refused rather than silently
+/// dropped. Clients must **nest** it (e.g. `{"id": …, "strength": …, "options": {…}}`); serde's
+/// `flatten` disables `deny_unknown_fields` and is therefore not supported.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RefModEntryOptions {
     /// Identical copies of this RefMod's block, `1..=10` (each costs its full token count).
     #[serde(default = "one_copy", skip_serializing_if = "is_one")]
@@ -617,13 +613,6 @@ pub fn resolve_composition(
             strength: eff as f32,
             mix,
             tokens,
-        });
-    }
-    let max_blocks = super::REFMOD_MAX_BLOCKS_PER_REQUEST;
-    if blocks.len() > max_blocks {
-        return Err(RefModComposeError::TooManyBlocks {
-            count: blocks.len(),
-            max: max_blocks,
         });
     }
     Ok(RefModResolution {

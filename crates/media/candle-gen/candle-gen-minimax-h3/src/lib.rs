@@ -152,6 +152,9 @@ pub mod refmod;
 pub mod rope;
 pub mod spatial_tiling;
 pub mod step_curve;
+
+#[cfg(test)]
+mod render_fixture;
 pub mod tensor;
 pub mod text_encoder;
 pub mod tier;

@@ -226,32 +226,25 @@ impl MiniMaxH3 {
         //         reference. Its seeded noise index continues the native count, so each block draws
         //         its own stream exactly as one more reference would.
         {
-            let (refmod_rows, refmod_geometries) = crate::conditioning::refmod_condition_rows(
-                references.refmods(),
-                patch,
-                self.dtype,
-                &KeyframeNoise::Seeded,
-                normalized.len(),
-            )?;
-            if !refmod_rows.is_empty() {
-                mlx_gen::exec_policy::materialize_all(refmod_rows.iter())?;
-            }
-            reference_audio_channels.extend(std::iter::repeat_n(0, refmod_geometries.len()));
-            geometries.extend(refmod_geometries);
-            condition_rows.extend(refmod_rows);
-            if step_curve.is_some() {
-                let blurred = crate::step_curve::refmod_blurred_condition_rows(
+            let (refmod_rows, refmod_blurred, refmod_geometries) =
+                crate::conditioning::refmod_condition_rows_with_blur(
                     references.refmods(),
                     patch,
                     self.dtype,
                     &KeyframeNoise::Seeded,
                     normalized.len(),
+                    step_curve.is_some(),
                 )?;
-                if !blurred.is_empty() {
-                    mlx_gen::exec_policy::materialize_all(blurred.iter())?;
-                }
-                blurred_rows.extend(blurred);
+            let refmod_blurred = refmod_blurred.unwrap_or_default();
+            let forced: Vec<&mlx_rs::Array> =
+                refmod_rows.iter().chain(refmod_blurred.iter()).collect();
+            if !forced.is_empty() {
+                mlx_gen::exec_policy::materialize_all(forced)?;
             }
+            reference_audio_channels.extend(std::iter::repeat_n(0, refmod_geometries.len()));
+            geometries.extend(refmod_geometries);
+            condition_rows.extend(refmod_rows);
+            blurred_rows.extend(refmod_blurred);
         }
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);

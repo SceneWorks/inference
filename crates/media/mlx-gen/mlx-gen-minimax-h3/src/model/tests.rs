@@ -32,7 +32,36 @@ fn render_wires_selected_patch_and_actual_reference_channels_before_conditioning
         compact.matches("keyframe_condition_rows(&c,patch,").count(),
         2
     );
-    assert!(compact.contains("build_condition_rows_with_blur(&vae,&pixels,&anchors,patch,"));
+    // SW-6059: the fl2va keyframes and the ref2va references and RefMods build blurred rows exactly
+    // when the request carries a step curve, and both renders wrap the DiT in the step curve.
+    assert!(compact.contains(
+        "build_condition_rows_with_blur(&vae,&pixels,&anchors,patch,&crate::conditioning::KeyframeNoise::Seeded,step_curve.is_some(),)"
+    ));
+    assert_eq!(
+        compact
+            .matches("letstep_curve=gen_core_h3::h3_refmod::request_step_curve(req);")
+            .count(),
+        2
+    );
+    assert_eq!(
+        compact
+            .matches("ifstep_curve.is_some(){blurred_rows.push(crate::step_curve::blurred_condition_rows(&c,patch,&KeyframeNoise::Seeded,i,)?);}")
+            .count(),
+        2
+    );
+    assert!(compact.contains("refmod_condition_rows_with_blur(references.refmods(),patch,self.dtype,&KeyframeNoise::Seeded,normalized.len(),step_curve.is_some(),)"));
+    assert_eq!(
+        compact
+            .matches("crate::step_curve::StepCurveVelocity::new(&mutmodel,curved);")
+            .count(),
+        2
+    );
+    assert_eq!(
+        compact
+            .matches("render_latents_with_observer(&mutcurved,")
+            .count(),
+        2
+    );
     assert!(compact.contains("reference_audio_channels.push(t.shape()[0]);"));
     assert!(compact.contains("ref2va_layout_with_audio_channels(geometry,&text_tags,&geometries,&reference_audio_channels,patch"));
 }
@@ -1743,4 +1772,99 @@ fn refmod_requests_resolve_to_ref2va_and_are_validated_up_front() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("outside 0..=1"), "{e}");
+}
+
+/// SW-6059: RefMod composition through the **real provider render** — `Generator::generate`,
+/// request resolution, `generate_ref2va`, the step-curve wrapper, the packed DiT and the scheduler
+/// — on one warm provider instance, with the committed tiny DiT and the fixture conditioner and
+/// decoders (`veda_fixture`). Sequential requests reproduce exactly regardless of what ran
+/// between them, and each composition control (step curve, retention) changes the render.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn refmod_composition_renders_through_the_provider_and_inherits_no_prior_state() {
+    use mlx_gen::gen_core::refmod::{
+        RefModComposition, RefModCurveDirection, RefModCurveEnvelope, RefModCurveShape,
+        RefModEntryOptions, RefModLatentTensor, RefModSourceDtype,
+    };
+    use mlx_gen::gen_core::{Conditioning, GenerationOutput, Generator, LoadShape};
+    let root = crate::veda_fixture::source_root(&crate::veda_fixture::config());
+    let partition = root.path().join(crate::model::REFERENCE_DIT_PARTITION);
+    let mut generator =
+        generator_with(partition.to_str().unwrap(), LoadShape::EagerMaterialization);
+    generator.root = root.path().to_path_buf();
+    generator.fixture = Some(crate::veda_fixture::Fixture::default());
+    generator.dtype = Dtype::Float32;
+    let latent = |frames: usize, seed: f32| {
+        RefModLatentTensor::new(
+            [24, frames, 4, 4],
+            (0..24 * frames * 16)
+                .map(|i| ((i as f32) * 0.041 + seed).sin() * 1.3)
+                .collect(),
+            RefModSourceDtype::F16,
+        )
+        .unwrap()
+    };
+    let request = |seed: f32, composition: Option<RefModComposition>| {
+        let mut r = GenerationRequest {
+            prompt: "a portrait".into(),
+            width: 256,
+            height: 256,
+            frames: Some(124),
+            seed: Some(6059),
+            steps: Some(3),
+            conditioning: vec![
+                Conditioning::RefModLatent {
+                    latent: latent(2, seed),
+                    strength: 0.8,
+                    options: RefModEntryOptions {
+                        copies: 2,
+                        ..Default::default()
+                    },
+                },
+                Conditioning::RefModLatent {
+                    latent: latent(1, seed + 0.5),
+                    strength: 1.0,
+                    options: Default::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        r.extensions.h3_mut().refmods = composition;
+        r
+    };
+    let render = |r: &GenerationRequest| -> Vec<u8> {
+        let Ok(GenerationOutput::Video { frames, .. }) = generator.generate(r, &mut |_| {}) else {
+            panic!("a video render")
+        };
+        assert_eq!(frames.len(), 124);
+        frames[0].pixels.clone()
+    };
+    let curved = RefModComposition {
+        retention: 0.7,
+        step_curve: Some(RefModCurveEnvelope {
+            direction: RefModCurveDirection::Constant,
+            shape: RefModCurveShape::Linear,
+            value: 0.25,
+        }),
+        ..Default::default()
+    };
+    let a = request(0.0, Some(curved.clone()));
+    let first = render(&a);
+    // Other compositions in between: no curve, other RefMods, other retention.
+    let plain = render(&request(0.0, None));
+    let other = render(&request(2.0, Some(curved.clone())));
+    let retained = render(&request(
+        0.0,
+        Some(RefModComposition {
+            retention: 0.2,
+            ..curved.clone()
+        }),
+    ));
+    let again = render(&a);
+    assert_eq!(first, again, "a warm provider carries no composition state");
+    assert_ne!(first, plain, "the step curve changes the render");
+    assert_ne!(first, other, "the RefMods change the render");
+    assert_ne!(first, retained, "retention changes the render");
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED model::tests::refmod_composition_renders_through_the_provider_and_inherits_no_prior_state");
 }

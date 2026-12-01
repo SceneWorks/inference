@@ -148,6 +148,9 @@ pub enum FamilyExtensionKind {
     H3Veda,
     /// MiniMax-H3 reference sizing / terminal telemetry controls (`H3Extension`).
     H3Reference,
+    /// MiniMax-H3 video RefMod composition (`H3Extension::refmods`, SW-6059): retention, signed
+    /// axes, scramble seed and the denoising-step curve. Only the H3 video routes honour it.
+    H3RefMods,
     /// LTX-2.3 / LTX-2.5 DFR / duration-head / uncensored-enhancer controls (`LtxExtension`).
     Ltx,
     /// SVD-XT micro-conditioning controls (`SvdExtension`).

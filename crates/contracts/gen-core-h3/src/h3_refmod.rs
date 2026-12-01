@@ -94,15 +94,12 @@ pub fn request_refmod_resolution(
         entries.push(RefModStackEntry::for_latent(latent, strength, options));
     }
     let identity = RefModComposition::default();
-    let resolution = resolve_composition(&entries, composition.unwrap_or(&identity))?;
-    crate::h3_reference::Ref2VaReferences::validate_refmods(
-        &resolution
-            .blocks
-            .iter()
-            .map(|b| b.strength)
-            .collect::<Vec<_>>(),
-    )?;
-    Ok(resolution)
+    // The resolver enforces the row, copy and strength limits, so its blocks always satisfy
+    // `Ref2VaReferences::validate_refmods` (at most 16 rows x 10 copies, strengths in (0, 1]).
+    Ok(resolve_composition(
+        &entries,
+        composition.unwrap_or(&identity),
+    )?)
 }
 
 /// The request's effective RefMod blocks, in packed order — one [`RefModReference`] per resolved
@@ -135,7 +132,14 @@ pub fn request_refmods(
 pub fn request_step_curve(
     req: &GenerationRequest,
 ) -> Option<gen_core::refmod::RefModCurveEnvelope> {
-    request_composition(req)
+    composition_step_curve(request_composition(req))
+}
+
+/// [`request_step_curve`] for a request-level composition alone (the pricers' borrowed view).
+pub fn composition_step_curve(
+    composition: Option<&RefModComposition>,
+) -> Option<gen_core::refmod::RefModCurveEnvelope> {
+    composition
         .and_then(|c| c.step_curve)
         .filter(|c| *c != gen_core::refmod::RefModCurveEnvelope::FLAT)
 }
@@ -329,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn keyframes_plus_refmods_and_bad_strengths_are_refused() {
+    fn keyframes_bad_strengths_and_more_than_sixteen_rows_are_refused() {
         let kf = Conditioning::Keyframe {
             image: image(32, 32),
             frame_idx: 0,
@@ -349,14 +353,43 @@ mod tests {
             let e = request_refmods(&[rm(bad)], None).unwrap_err().to_string();
             assert!(e.contains("outside 0..=1"), "{e}");
         }
-        let too_many: Vec<_> = (0..=gen_core::refmod::REFMOD_MAX_BLOCKS_PER_REQUEST)
-            .map(|_| rm(1.0))
-            .collect();
-        assert!(request_refmods(&too_many, None)
+        // The real request limit is 16 stacked rows (each up to 10 copies).
+        let rows = gen_core::refmod::REFMOD_MAX_ENTRIES_PER_REQUEST;
+        assert_eq!(
+            request_refmods(&vec![rm(1.0); rows], None).unwrap().len(),
+            rows
+        );
+        let e = request_refmods(&vec![rm(1.0); rows + 1], None)
             .unwrap_err()
-            .to_string()
-            .contains("at most"));
+            .to_string();
+        assert!(e.contains("17 RefMods stacked; at most 16"), "{e}");
         assert!(request_refmods(&[], None).unwrap().is_empty());
+    }
+
+    /// SW-6059: 16 rows x 10 copies (160 blocks) is the largest request the resolver produces;
+    /// a block list built directly is bounded at the same 160.
+    #[test]
+    fn sixteen_rows_of_ten_copies_is_the_block_ceiling() {
+        use gen_core::refmod::{RefModEntryOptions, REFMOD_MAX_BLOCKS_PER_REQUEST};
+        let full = Conditioning::RefModLatent {
+            latent: latent(1, 2, 2),
+            strength: 1.0,
+            options: RefModEntryOptions {
+                copies: 10,
+                ..Default::default()
+            },
+        };
+        let blocks = request_refmods(&vec![full; 16], None).unwrap();
+        assert_eq!(blocks.len(), REFMOD_MAX_BLOCKS_PER_REQUEST);
+        assert!(
+            crate::h3_reference::Ref2VaReferences::with_refmods(Vec::new(), blocks.clone()).is_ok()
+        );
+        let mut over = blocks;
+        over.push(over[0].clone());
+        let e = crate::h3_reference::Ref2VaReferences::with_refmods(Vec::new(), over)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("at most 160 RefMod blocks"), "{e}");
     }
 
     /// SW-6059: the shared resolver expands copies, applies retention and per-frame curves, and the
@@ -404,6 +437,24 @@ mod tests {
             blocks[0].latent, blocks[1].latent,
             "copies share the stored latent"
         );
+        // Host work runs once per distinct (stored latent, mix): copies share the blend and blur.
+        let host = RefModReference::host_latents(&blocks, true).unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            &host[0].effective,
+            &host[1].effective
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            host[0].blurred.as_ref().unwrap(),
+            host[1].blurred.as_ref().unwrap()
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &host[0].effective,
+            &host[2].effective
+        ));
+        assert_eq!(*host[0].effective, blocks[0].effective_latent().unwrap());
+        assert!(RefModReference::host_latents(&blocks, false).unwrap()[0]
+            .blurred
+            .is_none());
         let mut req = GenerationRequest {
             conditioning: c,
             ..Default::default()

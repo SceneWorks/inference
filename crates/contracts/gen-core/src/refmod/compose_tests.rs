@@ -649,6 +649,10 @@ fn serde_names_are_stable_and_legacy_forms_read() {
         serde_json::from_str::<RefModEntryOptions>("{}").unwrap(),
         RefModEntryOptions::default()
     );
+    let e = serde_json::from_str::<RefModEntryOptions>(r#"{"copise": 2}"#)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("unknown field `copise`"), "{e}");
     let env: RefModFrameCurve = serde_json::from_str(
         r#"{"type": "envelope", "direction": "concept_at_middle", "shape": "bump", "value": 0.5}"#,
     )
@@ -711,6 +715,13 @@ fn graph_presets_round_trip_png_json_and_legacy_forms() {
         r#"{"direction": "constant", "shape": "linear", "value": 1.0}"#
     );
     assert_eq!(import_graph_preset(json.as_bytes()).unwrap(), curve);
+    let tenth = RefModCurveEnvelope {
+        value: 0.1,
+        ..RefModCurveEnvelope::FLAT
+    };
+    let tenth_json = export_graph_preset_json(&tenth);
+    assert!(tenth_json.ends_with("\"value\": 0.1}"), "{tenth_json}");
+    assert_eq!(import_graph_preset(tenth_json.as_bytes()).unwrap(), tenth);
     let png = export_graph_preset_png(&tiny_png(), &curve).unwrap();
     assert_eq!(import_graph_preset(&png).unwrap(), curve);
     // Re-export replaces the graph chunk rather than stacking a second one.

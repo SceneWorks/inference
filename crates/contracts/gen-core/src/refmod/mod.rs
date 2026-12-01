@@ -85,11 +85,13 @@ pub const REFMOD_SPATIAL_PATCH: usize = 2;
 /// extraction budget widget tops out at 65 536 (`nodes:1234`), which is adopted here as the bound an
 /// untrusted file is validated against so a hostile header cannot ask for an unbounded sequence.
 pub const REFMOD_MAX_TOKENS: usize = 65_536;
-/// Port decision: the most RefMod blocks one H3 request may carry **after copies expand** —
-/// [`compose::REFMOD_MAX_ENTRIES_PER_REQUEST`] rows x [`compose::REFMOD_MAX_COPIES`] copies (upstream
-/// has no bound; 8 loader rows x 10 copies is one loader's UI ceiling). Admission still prices the
-/// actual expanded tokens; this only keeps the packed sequence finite.
-pub const REFMOD_MAX_BLOCKS_PER_REQUEST: usize = 160;
+/// The most RefMod blocks one H3 request can pack **after copies expand** — implied by
+/// [`compose::REFMOD_MAX_ENTRIES_PER_REQUEST`] rows x [`compose::REFMOD_MAX_COPIES`] copies, which
+/// [`compose::resolve_composition`] enforces (so the resolver never exceeds it). It bounds a block
+/// list built directly, without the resolver (`Ref2VaReferences::with_refmods`). Admission prices
+/// the actual expanded tokens; this only keeps the packed sequence finite.
+pub const REFMOD_MAX_BLOCKS_PER_REQUEST: usize =
+    compose::REFMOD_MAX_ENTRIES_PER_REQUEST * compose::REFMOD_MAX_COPIES as usize;
 
 /// The dtype a RefMod latent was **stored** in. The latent is always carried as `f32`; this records
 /// where it came from so a re-write can preserve it and a report can name it.
@@ -326,6 +328,12 @@ impl RefModLatentTensor {
     /// The dtype the latent was stored in.
     pub fn source_dtype(&self) -> RefModSourceDtype {
         self.source_dtype
+    }
+
+    /// Whether `other` is a clone of this latent (the same shared storage) — lets a consumer do
+    /// per-latent host work once for every copy of a RefMod.
+    pub fn shares_storage(&self, other: &Self) -> bool {
+        self.shape == other.shape && Arc::ptr_eq(&self.data, &other.data)
     }
 
     /// Tokens this latent injects into the packed sequence: `T · (H/2) · (W/2)` (upstream

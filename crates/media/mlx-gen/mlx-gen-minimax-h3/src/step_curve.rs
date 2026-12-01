@@ -56,7 +56,8 @@ pub fn blurred_condition_rows(
 /// The blurred rows of every RefMod block, in the order and noise indices
 /// [`crate::conditioning::refmod_condition_rows`] packs them (`first_index + j`), blurring each
 /// block's **effective** latent — upstream's `cond_video_latents` hold the strength/curve-mixed
-/// block latent, and the step curve blurs that.
+/// block latent, and the step curve blurs that. Renders build both row sets in one pass with
+/// [`crate::conditioning::refmod_condition_rows_with_blur`].
 pub fn refmod_blurred_condition_rows(
     refmods: &[gen_core_h3::h3_reference::RefModReference],
     patch: [i32; 3],
@@ -64,18 +65,15 @@ pub fn refmod_blurred_condition_rows(
     noise: &KeyframeNoise,
     first_index: usize,
 ) -> Result<Vec<Array>> {
-    refmods
-        .iter()
-        .enumerate()
-        .map(|(j, r)| {
-            let latent = r.effective_latent()?;
-            let [c, t, h, w] = latent.shape();
-            let blurred = blur_latent(latent.data(), latent.shape());
-            let shape = [1, c as i32, t as i32, h as i32, w as i32];
-            let condition = Array::from_slice(&blurred, &shape).as_dtype(dtype)?;
-            keyframe_condition_rows(&condition, patch, noise, first_index + j)
-        })
-        .collect()
+    let (_, blurred, _) = crate::conditioning::refmod_condition_rows_with_blur(
+        refmods,
+        patch,
+        dtype,
+        noise,
+        first_index,
+        true,
+    )?;
+    Ok(blurred.unwrap_or_default())
 }
 
 /// One request's condition-row pair and its step curve.

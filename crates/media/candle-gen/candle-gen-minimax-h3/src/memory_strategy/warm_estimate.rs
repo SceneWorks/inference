@@ -198,7 +198,8 @@ pub fn video_warm_estimate(
     // The packed rows' carried hidden state and velocity, f32, over the whole sequence.
     let sampler = mul(mul(rows.packed, dit_hidden)?, f32_bytes * 2)?;
     let overlay = contract.asset_facts.overlay_bytes;
-    let denoise = add_all([dit_peak, overlay, sampler])?;
+    // SW-6059: the step curve's blurred rows, mixed prefix and per-step video-row copy.
+    let denoise = add_all([dit_peak, overlay, sampler, workspace.step_curve_bytes])?;
 
     let phases = PhaseBytes {
         conditioning_work: te_work,

@@ -79,8 +79,9 @@ impl From<RefModPresetError> for crate::Error {
 /// The preset JSON exactly as upstream's `json.dumps` writes it
 /// (`{"direction": "…", "shape": "…", "value": 1.0}`).
 pub fn export_graph_preset_json(curve: &RefModCurveEnvelope) -> String {
-    let value = f64::from(curve.value);
-    // Python's repr of a float always carries a fractional part.
+    // The shortest decimal that round-trips the f32 (`0.1` exports as `0.1`, not the widened
+    // `0.10000000149011612`); Python's float repr always carries a fractional part.
+    let value = curve.value;
     let value = if value.fract() == 0.0 && value.is_finite() {
         format!("{value:.1}")
     } else {

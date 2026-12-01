@@ -794,6 +794,20 @@ impl Capabilities {
                     "{id}: Veda attention requires MiniMax-H3"
                 )));
             }
+            // SW-6059: gated on the route, not on RefMod entries — a step curve alone is valid
+            // with native references only.
+            if let Some(composition) = &h3.refmods {
+                if !self.supports_family_extension(FamilyExtensionKind::H3RefMods) {
+                    return Err(Error::Unsupported(format!(
+                        "{id}: `refmods` (RefMod retention, axes, scramble and step curve) is \
+                         supported only by the MiniMax-H3 video route; remove it or choose \
+                         MiniMax-H3"
+                    )));
+                }
+                composition
+                    .validate()
+                    .map_err(|e| Error::Msg(format!("{id}: {e}")))?;
+            }
         }
         let effective_pag = req
             .effective_pag()
