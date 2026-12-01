@@ -40,6 +40,7 @@ pub(crate) fn route_instantid() -> RouteRecord {
                 pass0_requirement: gen_core::Pass0ConditioningRequirement::RequiresReference,
                 supports_negative_prompt: true,
                 modules: vec!["instantid_resampler", "instantid_identitynet", "arcface"],
+                module_specs: vec![crate::model::instantid_module_spec()],
                 ..Default::default()
             },
             sampling: gen_core::SamplingSurface {

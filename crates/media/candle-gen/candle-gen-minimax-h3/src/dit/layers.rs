@@ -689,7 +689,7 @@ impl DitAttention {
                     };
                     let (q_prefix, k, v_flat) = if rope.is_some()
                         && x.device().is_cuda()
-                        && crate::block_stream::current().is_some()
+                        && crate::residency::current().is_some()
                     {
                         let budget = crate::nn::attention_budget();
                         let projected = self.to_q.forward(&x_prefix)?;
@@ -754,7 +754,7 @@ impl DitAttention {
         // that must be asserted rather than assumed.
         let (q, k, v) = if rope.is_some()
             && x.device().is_cuda()
-            && crate::block_stream::current().is_some()
+            && crate::residency::current().is_some()
         {
             // The validated request scope is Both/window=1/deferred. Complete one Q/K
             // projection, bounded F32 RMS, then bounded stream-dtype rotary before the

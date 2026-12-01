@@ -40,8 +40,8 @@
 //! the guidance scalar is an embedded conditioning input), so its descriptor advertises NO
 //! `supported_guidance_methods`.
 
-pub(crate) mod block_stream;
 pub mod config;
+pub(crate) mod residency;
 /// The tiny CPU fixture the base-rev (`91ffb4a81`) goldens were generated from, shared verbatim
 /// with the generator (see `golden_fixture_items.rs`).
 #[cfg(all(test, target_os = "macos"))]

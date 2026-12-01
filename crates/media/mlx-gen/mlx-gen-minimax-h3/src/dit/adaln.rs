@@ -499,7 +499,7 @@ impl AdaLnCache {
     /// Split out of [`Self::precompute`] for rung 4 (sc-18662): a
     /// [`LoadShape::DeferredMaterialization`](mlx_gen::gen_core::LoadShape) load never holds the
     /// 50-block stack, so it projects each window's tables inside
-    /// [`crate::block_stream::precompute_adaln_windowed`] and seals them here. Both paths therefore
+    /// [`crate::residency::precompute_adaln_windowed`] and seals them here. Both paths therefore
     /// produce a cache through one constructor rather than two, and the resident path's ordering
     /// guarantee is stated once.
     ///

@@ -150,7 +150,7 @@ impl AdaLnProjection {
         &mut self.linear
     }
 
-    /// `pub(crate)` for rung 4 (sc-18662): [`crate::block_stream::precompute_adaln_windowed`]
+    /// `pub(crate)` for rung 4 (sc-18662): [`crate::residency::precompute_adaln_windowed`]
     /// materializes projections one window at a time, which is a *different* call site from
     /// [`DitBlock::from_weights`] and cannot go through it — a windowed precompute must load the
     /// projection without the ten body tensors that would come with a whole block.

@@ -460,7 +460,7 @@ impl KreaHeavy {
         nag: Option<&mlx_gen::gen_core::NagConfig>,
         guidance: f32,
         pag_step: Option<PagStep<'_>>,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: mlx_gen::attention::AttentionPlan<'_>,
     ) -> Result<Array> {
         if let Some(config) = nag {
@@ -503,7 +503,7 @@ impl KreaHeavy {
         timestep: &Array,
         plan: &T2iPlan,
         guidance: f32,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
     ) -> Result<Array> {
         Self::base_t2i_velocity_budgeted(
             dit,
@@ -525,7 +525,7 @@ impl KreaHeavy {
         plan: &T2iPlan,
         guidance: f32,
         pag_step: Option<PagStep<'_>>,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: mlx_gen::attention::AttentionPlan<'_>,
     ) -> Result<Array> {
         Self::prepared_cfg_velocity(
@@ -549,7 +549,7 @@ impl KreaHeavy {
         timestep: &Array,
         plan: &T2iPlan,
         guidance: f32,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
     ) -> Result<Array> {
         Self::multiphase_velocity_budgeted(
             dit,
@@ -571,7 +571,7 @@ impl KreaHeavy {
         plan: &T2iPlan,
         arguments: &PhaseArguments,
         pag_step: Option<PagStep<'_>>,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: mlx_gen::attention::AttentionPlan<'_>,
     ) -> Result<Array> {
         let negative = if plan.nag.is_some() || arguments.uses_classifier_free_guidance() {
@@ -606,7 +606,7 @@ impl KreaHeavy {
         timestep: &Array,
         plan: &Img2ImgPlan,
         guidance: f32,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
     ) -> Result<Array> {
         Self::base_img2img_velocity_budgeted(
             dit,
@@ -628,7 +628,7 @@ impl KreaHeavy {
         plan: &Img2ImgPlan,
         guidance: f32,
         pag_step: Option<PagStep<'_>>,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: mlx_gen::attention::AttentionPlan<'_>,
     ) -> Result<Array> {
         Self::prepared_cfg_velocity(
@@ -652,7 +652,7 @@ impl KreaHeavy {
         timestep: &Array,
         plan: &EditPlan,
         guidance: f32,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
     ) -> Result<Array> {
         Self::edit_velocity_budgeted(
             dit,
@@ -674,7 +674,7 @@ impl KreaHeavy {
         plan: &EditPlan,
         guidance: f32,
         pag_step: Option<PagStep<'_>>,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: mlx_gen::attention::AttentionPlan<'_>,
     ) -> Result<Array> {
         if let Some(config) = &plan.nag {

@@ -849,7 +849,7 @@ mod tests {
         check(false).unwrap();
         mlx_gen::ios_quantum::with_cpu_diagnostic_headroom(1 << 34, || check(true)).unwrap();
 
-        println!("\nMODEL_INFERENCE_BODY_COMPLETED block_stream::tests::a_streamed_packed_block_casts_its_dense_leaves_like_the_resident_block");
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED residency::tests::a_streamed_packed_block_casts_its_dense_leaves_like_the_resident_block");
     }
 
     /// Captured residual adapters travel onto a materialized block, per block — a LoRA installed on

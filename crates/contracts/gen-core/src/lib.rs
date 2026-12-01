@@ -43,6 +43,7 @@ pub mod attention_budget;
 pub mod audio_dsp;
 pub mod audio_embed;
 pub mod audio_transform;
+pub mod block_stack;
 pub mod block_window;
 pub mod caption;
 pub mod checkpoint_codec;
@@ -57,6 +58,7 @@ mod receipt_scope;
 pub use read_accounting::CheckpointReadAccounting;
 pub use receipt_scope::CheckpointReceiptScope;
 pub mod comfy_quant;
+pub mod conditioning_module;
 pub mod control;
 pub mod convrot_int8;
 pub mod driver;
@@ -91,13 +93,16 @@ pub use feature::{
     resolve_img2img_truncated_schedule, transition_clean_estimate_f32,
     transition_clean_estimate_with_noise_f32, transition_packed_clean_estimate_f32,
     transition_packed_clean_estimate_with_noise_f32, unpack_packed_latents_f32,
-    validate_low_res_start_request, BoundaryState, BoundedDecodeFeature,
-    ComposedBoundedDecodeConfig, ComposedDenoisePhase, ComposedPassPlan, ComposedPhaseTransition,
-    ComposedRenderPlan, EstimateProvenance, EstimateSource, EvaluationKind, FeatureApplicability,
-    FeatureClass, FeatureHookBinding, FeatureInapplicabilityCode, FeatureInapplicabilityReason,
-    FeatureInvocation, FeatureMemoryEffect, FeatureParameterDomain, FeatureParameterSchema,
-    FeatureParameterSpec, FeatureParameters, FeatureRegistry, FeatureRelations,
-    FeatureRouteStructure, FeatureSpec, HiresFixFeature, HookPoint, HookPointMetadata, HookTiming,
+    validate_low_res_start_conditioning, validate_low_res_start_request, BlockResidencyFeature,
+    BoundaryState, BoundedAttentionFeature, BoundedDecodeFeature, ComposedBlockResidencyConfig,
+    ComposedBoundedAttentionConfig, ComposedBoundedDecodeConfig, ComposedDenoisePhase,
+    ComposedHeadChunkedAttentionConfig, ComposedPassPlan, ComposedPhaseTransition,
+    ComposedRenderPlan, EquivalentMemoryMeasureSpec, EstimateProvenance, EstimateSource,
+    EvaluationKind, FeatureApplicability, FeatureClass, FeatureHookBinding,
+    FeatureInapplicabilityCode, FeatureInapplicabilityReason, FeatureInvocation,
+    FeatureMemoryEffect, FeatureParameterDomain, FeatureParameterSchema, FeatureParameterSpec,
+    FeatureParameters, FeatureRegistry, FeatureRelations, FeatureRouteStructure, FeatureSpec,
+    HeadChunkedAttentionFeature, HiresFixFeature, HookPoint, HookPointMetadata, HookTiming,
     InertPhaseSplitFeature, KreaMultiphaseFeature, LowResStartExecutionReport, LowResStartFeature,
     LowResStartMemoryProfile, LowResStartQualificationReport, LowResStartQualityMetrics,
     LowResStartSpec, LowResStartTraceSummary, LowResStartWorkProfile, PagFeature,
@@ -184,6 +189,10 @@ pub use approximation::{
     FeatureCacheDomain, FeatureCachePolicy, TokenDropStride, TokenPruningDomain,
     TokenPruningPolicy, MIN_DROP_STRIDE, MIN_REUSE_INTERVAL,
 };
+pub use attention::{
+    default_score_bytes_per_element, price_head_chunked_r3_attention, price_r3_attention,
+    R3AttentionShape, R3AttentionWorkspace, H3_CUDA_CUBLAS_WORKSPACE_BYTES,
+};
 pub use audio_dsp::{
     db_to_linear, measure_loudness, measure_track_loudness, mixdown, LoudnessStats, MixClip,
     MixRequest, SILENCE_FLOOR_LUFS,
@@ -192,6 +201,15 @@ pub use audio_embed::{AudioEmbedder, AudioEmbedderDescriptor};
 pub use audio_transform::{
     AudioTarget, AudioTransform, AudioTransformCapabilities, AudioTransformDescriptor,
     AudioTransformKind, AudioTransformRequest, CompletedAudioTransform,
+};
+pub use block_stack::{
+    price_block_window_residency, AtomicBlockStackDiagnostics, AttnPerturbationSerde,
+    BlockCheckpointPolicy, BlockGroupKind, BlockGroupLayout, BlockGroupSource, BlockHookContext,
+    BlockLocation, BlockObservationPolicy, BlockObservationTap, BlockPerturbationAction,
+    BlockPerturbationPolicy, BlockPostResult, BlockPreResult, BlockResidencyPolicy, BlockStack,
+    BlockStackConfig, BlockStackDiagnostics, BlockStackHooks, BlockStackLayout, BlockStreamMode,
+    BlockWindowPricing, BlockWindowPricingInput, BranchKind, BranchSet, CompositeBlockHooks,
+    ExtraKvPayload, NoopBlockHooks, ObserveBlockHook, PostBlockHook, PreBlockHook,
 };
 pub use caption::{
     apply_caption_trigger_words, CaptionCapabilities, CaptionFinishReason, CaptionOptions,
@@ -227,6 +245,16 @@ pub use comfy_quant::{
     validate_nvfp4_geometry, ComfyQuantDescriptor, ComfyQuantDescriptorError, ComfyQuantFormat,
     Mxfp8GeometryError, Nvfp4GeometryError, PartialComfyQuantDescriptor, QuantizationMetadataError,
     E2M1_LUT, MXFP8_BLOCK, NVFP4_BLOCK, NVFP4_PAD,
+};
+pub use conditioning_module::{
+    classify_conditioning_kind, BoundaryAction, BoundaryEntryDecision, BoundaryRebuildSupport,
+    BoundaryTransitionPlan, ConditioningBoundaryError, ConditioningGeometryClass,
+    ConditioningHookSeam, ConditioningModuleKind, ConditioningModuleSpec,
+    ConditioningTransitionError, ControlResidualHook, ControlResidualSchedule,
+    ExtraKvConditioningHook, ExtraKvSchedule, GeometryFreeEntry, GridAlignedEntry, PhaseGeometry,
+    RefBundle, ReferenceConcatMode, ReferenceConcatPlacement, ReferenceConcatPlan,
+    ReferenceSegment, RouteConditioningDeclaration, TypedConditioningBundle, VaceControlGridLayout,
+    VaceHintHook,
 };
 pub use control::{
     reject_unknown_components, require_base_dir, require_base_snapshot, require_component,
@@ -312,21 +340,25 @@ pub use memory_phases::{
 pub use memory_strategy::{
     adapter_stack_identity, adapter_stack_resident_bytes, adapter_stack_upcast_resident_bytes,
     admit_memory_safety, checked_byte_total, default_memory_strategy_safety_check,
-    default_registered_memory_strategy_safety_check, evaluate_low_res_transition_admission,
+    default_registered_memory_strategy_safety_check, discover_equivalent_feature_measures,
+    evaluate_low_res_transition_admission, price_head_chunked_r3_candidate,
     qualify_flux1_low_res_transition_bound, qualify_r2_context_against_tiling_law,
-    qualify_r2_tile_candidate, select_equivalent_only_admission, select_equivalent_r2_admission,
+    qualify_r2_tile_candidate, qualify_r3_attention_candidate, qualify_r4_block_window_candidate,
+    select_equivalent_feature_admission, select_equivalent_only_admission,
+    select_equivalent_r2_admission, select_equivalent_r3_admission, select_equivalent_r4_admission,
     standard_memory_behavior_context, standard_memory_strategy_safety_check,
     sum_deduplicated_live_bytes, trace_planned_low_res_scope_lifecycle,
     validate_bounded_decode_params, validate_bounded_decode_params_with_law,
     validate_bounded_decode_params_with_overlaps_and_law, validate_calibration_fingerprint,
     validate_equivalent_admission_candidate, AdapterResidencyMode, AdmissionAdjustmentCandidate,
-    EquivalentAdmissionRefusal, EquivalentR2Candidate, EvidencePeakBasis, LokrKroneckerDims,
-    LowResTransitionAdmissionReceipt, LowResTransitionAdmissionRefusal,
-    LowResTransitionCoverageTrace, LowResTransitionPricingPosture,
-    LowResTransitionSixBufferCeiling, MemoryArchitectureFacts, MemoryAssetFacts, MemoryBackend,
-    MemoryBackendRealization, MemoryBehaviorRoute, MemoryBudget, MemoryBudgetDomain,
-    MemoryCacheSemantics, MemoryCacheState, MemoryCalibrationIdentity, MemoryCleanupSemantics,
-    MemoryComponentKind, MemoryComponentResidency, MemoryConformanceState,
+    DiscoveredEquivalentMeasure, EquivalentAdmissionRefusal, EquivalentFeatureAdmissionDecision,
+    EquivalentFeatureAdmissionRefusal, EquivalentR2Candidate, EquivalentR3Candidate,
+    EquivalentR4Candidate, EvidencePeakBasis, LokrKroneckerDims, LowResTransitionAdmissionReceipt,
+    LowResTransitionAdmissionRefusal, LowResTransitionCoverageTrace,
+    LowResTransitionPricingPosture, LowResTransitionSixBufferCeiling, MemoryArchitectureFacts,
+    MemoryAssetFacts, MemoryBackend, MemoryBackendRealization, MemoryBehaviorRoute, MemoryBudget,
+    MemoryBudgetDomain, MemoryCacheSemantics, MemoryCacheState, MemoryCalibrationIdentity,
+    MemoryCleanupSemantics, MemoryComponentKind, MemoryComponentResidency, MemoryConformanceState,
     MemoryDecodeArtifactIdentity, MemoryDecodeGeometryPolicy, MemoryDecodePolicyQuery,
     MemoryDecodeQualityDisposition, MemoryDecodeQualityFixture, MemoryDecodeQualityRuntimeIdentity,
     MemoryDecodeRouteDomain, MemoryEvidence, MemoryEvidenceDimension, MemoryEvidenceDimensions,
@@ -341,11 +373,11 @@ pub use memory_strategy::{
     MemoryStrategyEngagementExclusion, MemoryStrategyParameters, MemoryStrategyPrerequisite,
     MemoryStrategySupport, MemoryStructuralResidentEvidence,
     MemoryStructuralResidentRequestIdentity, MemoryWarmRunSemantics, MemoryWindowMaterialization,
-    PhaseOperationLiveSet, PricedAllocation, PricedDomainPeak, R2AdmissionRefusal,
-    RecordedScopeLifecycleEvent, RequestLiveSetPlan, ResidentRequestMemory, ScopeLifecycleRecorder,
-    StreamOutputMode, StreamPhaseGeometry, TransformerComponent, TransitionMechanismKind,
-    TransitionOperationLiveSet, UpcastLoraCopy,
-    CANDLE_FLUX1_DEV_Q4_1024_CONDITIONAL_LOW_RES_PEAK_BYTES,
+    PhaseOperationLiveSet, PricedAllocation, PricedDomainPeak, PricedEquivalentMeasureCandidate,
+    R2AdmissionRefusal, R3AdmissionRefusal, R4AdmissionRefusal, RecordedScopeLifecycleEvent,
+    RequestLiveSetPlan, ResidentRequestMemory, ScopeLifecycleRecorder, StreamOutputMode,
+    StreamPhaseGeometry, TransformerComponent, TransitionMechanismKind, TransitionOperationLiveSet,
+    UpcastLoraCopy, CANDLE_FLUX1_DEV_Q4_1024_CONDITIONAL_LOW_RES_PEAK_BYTES,
     CANDLE_FLUX1_DEV_Q4_1024_ORDINARY_PEAK_BYTES, FLUX1_FULL_RES_1024_FP32_LATENT_BYTES,
     FLUX1_LOW_RES_1024_SIX_BUFFER_CEILING_BYTES, FLUX1_LOW_RES_512_FP32_LATENT_BYTES,
     MEMORY_CALIBRATION_ABI, MEMORY_DECODE_QUALITY_ABI, MEMORY_EVIDENCE_SCHEMA_VERSION,

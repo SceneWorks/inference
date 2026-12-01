@@ -674,6 +674,7 @@ pub(crate) fn route_base(variant: Variant) -> gen_core::RouteRecord {
                 pass0_requirement: gen_core::Pass0ConditioningRequirement::NoiseStartSupported,
                 supports_negative_prompt: false,
                 modules: vec![],
+                module_specs: vec![],
                 low_res_start_forbids_reference_conditioning: true,
             },
             sampling: gen_core::SamplingSurface {
@@ -904,6 +905,8 @@ fn route_pulid_feature() -> gen_core::RouteRecord {
     route.route_id = "flux1_dev_pulid";
     route.family = "pulid";
     route.structure.conditioning.modules = vec!["pulid_idformer"];
+    route.structure.conditioning.module_specs =
+        vec![gen_core::ConditioningModuleSpec::pulid("pulid_flux")];
     route.structure.weight_plan.requires_ip_adapter_overlay = false;
     route.structure.weight_plan.requires_identity_overlay = true;
     route.bindings =
@@ -1150,22 +1153,24 @@ mod explicit_registry_tests {
         let all = registry.all_route_feature_applicability();
         assert!(all["flux1_dev"]["low_res_start"].applicable);
         assert!(all["flux1_schnell"]["low_res_start"].applicable);
-        assert!(!all["flux1_dev_control"]["low_res_start"].applicable);
-        assert!(all["flux1_dev_control"]["low_res_start"]
-            .reasons
-            .iter()
-            .any(|r| r.code == FeatureInapplicabilityCode::ConflictsWithPass0ControlConditioning));
-        for ref_route in [
+        for cond_route in [
+            "flux1_dev_control",
             "flux1_dev_ip_adapter",
             "flux1_schnell_ip_adapter",
             "flux1_dev_pulid",
         ] {
-            assert!(!all[ref_route]["low_res_start"].applicable);
-            assert!(all[ref_route]["low_res_start"]
-                .reasons
-                .iter()
-                .any(|r| r.code
-                    == FeatureInapplicabilityCode::ConflictsWithPass0ReferenceConditioning));
+            let app = &all[cond_route]["low_res_start"];
+            assert!(
+                !app.applicable,
+                "candle {cond_route} must fail closed until runtime low_res_start is proven"
+            );
+            assert!(
+                app.reasons.iter().any(|r| {
+                    r.code == FeatureInapplicabilityCode::ConditioningBoundaryProofMissing
+                }),
+                "candle {cond_route} must report ConditioningBoundaryProofMissing: {:?}",
+                app.reasons
+            );
         }
     }
 }
@@ -1200,24 +1205,24 @@ mod tests {
             );
             assert_eq!(json["parameter_schema"]["k"]["max"], expected_max_k);
         }
-        assert!(!all_features["flux1_dev_control"]["low_res_start"].applicable);
-        assert!(all_features["flux1_dev_control"]["low_res_start"]
-            .reasons
-            .iter()
-            .any(|r| r.code
-                == gen_core::FeatureInapplicabilityCode::ConflictsWithPass0ControlConditioning));
-        for ref_route in [
+        for cond_route in [
+            "flux1_dev_control",
             "flux1_dev_ip_adapter",
             "flux1_schnell_ip_adapter",
             "flux1_dev_pulid",
         ] {
-            let app = &all_features[ref_route]["low_res_start"];
+            let app = &all_features[cond_route]["low_res_start"];
             assert!(
                 !app.applicable,
-                "candle {ref_route} must refuse low_res_start"
+                "candle {cond_route} must fail closed until runtime low_res_start is proven"
             );
-            assert!(app.reasons.iter().any(|r| r.code
-                == gen_core::FeatureInapplicabilityCode::ConflictsWithPass0ReferenceConditioning));
+            assert!(
+                app.reasons.iter().any(|r| {
+                    r.code == gen_core::FeatureInapplicabilityCode::ConditioningBoundaryProofMissing
+                }),
+                "candle {cond_route} must report ConditioningBoundaryProofMissing: {:?}",
+                app.reasons
+            );
         }
 
         // Unsupported `phases` on every migrated Candle FLUX.1 route returns a typed Error::Unsupported.

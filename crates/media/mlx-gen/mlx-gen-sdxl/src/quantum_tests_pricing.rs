@@ -5775,17 +5775,11 @@ fn native_free_unet_control_literals_layout_geglu_effects_stream_and_merge_host(
         Stored::F32,
     )];
     assert_eq!(
-        crate::block_stream::streamed_block_bytes_from_headers(
-            &stream,
-            "a",
-            1,
-            Dtype::Float16,
-            None
-        )
-        .unwrap(),
+        crate::residency::streamed_block_bytes_from_headers(&stream, "a", 1, Dtype::Float16, None)
+            .unwrap(),
         [98_304 + 49_152 + 49_152 + 2 * 768]
     );
-    assert!(crate::block_stream::streamed_block_bytes_from_headers(
+    assert!(crate::residency::streamed_block_bytes_from_headers(
         &stream,
         "a",
         1,

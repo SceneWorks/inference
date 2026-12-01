@@ -475,6 +475,8 @@ pub(crate) fn route_sdxl_ip_adapter() -> gen_core::RouteRecord {
     route.structure.conditioning.pass0_requirement =
         gen_core::Pass0ConditioningRequirement::RequiresReference;
     route.structure.conditioning.modules = vec!["sdxl_ip_adapter_plus"];
+    route.structure.conditioning.module_specs =
+        vec![crate::ip_adapter::sdxl_ip_adapter_module_spec()];
     route.structure.sampling.guidance_methods = vec!["cfg"];
     route.structure.weight_plan.requires_ip_adapter_overlay = true;
     route.structure.weight_plan.plan = Some(crate::weight_plan::sdxl_ip_adapter_weight_plan());

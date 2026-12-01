@@ -2659,17 +2659,28 @@ mod explicit_registry_tests {
             let app = &all_features[edit_id]["low_res_start"];
             assert!(
                 !app.applicable,
-                "candle {edit_id} must refuse low_res_start"
+                "candle {edit_id} must fail closed until runtime low_res_start is proven"
             );
-            assert!(app.reasons.iter().any(|r| {
-                r.code == FeatureInapplicabilityCode::ConflictsWithPass0EditConditioning
-            }));
+            assert!(
+                app.reasons.iter().any(|r| {
+                    r.code == FeatureInapplicabilityCode::ConditioningBoundaryProofMissing
+                }),
+                "candle {edit_id} must report ConditioningBoundaryProofMissing: {:?}",
+                app.reasons
+            );
         }
         let ctrl_app = &all_features[super::config::FLUX2_DEV_CONTROL_ID]["low_res_start"];
-        assert!(!ctrl_app.applicable);
-        assert!(ctrl_app.reasons.iter().any(|r| {
-            r.code == FeatureInapplicabilityCode::ConflictsWithPass0ControlConditioning
-        }));
+        assert!(
+            !ctrl_app.applicable,
+            "candle flux2_dev_control must fail closed until runtime low_res_start is proven"
+        );
+        assert!(
+            ctrl_app.reasons.iter().any(|r| {
+                r.code == FeatureInapplicabilityCode::ConditioningBoundaryProofMissing
+            }),
+            "candle flux2_dev_control must report ConditioningBoundaryProofMissing: {:?}",
+            ctrl_app.reasons
+        );
 
         let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
         let req = GenerationRequest {
@@ -2707,7 +2718,7 @@ mod explicit_registry_tests {
         assert!(super::edit_provider::compile_edit_feature_route(
             super::Flux2Variant::Klein9b,
             &spec,
-            &edit_req
+            &edit_req,
         )
         .is_err());
 

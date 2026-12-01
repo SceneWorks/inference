@@ -130,6 +130,7 @@ impl FluxVariant {
                     pass0_requirement: Pass0ConditioningRequirement::NoiseStartSupported,
                     supports_negative_prompt: false,
                     modules: vec!["xlabs_ip_adapter"],
+                    module_specs: vec![],
                     low_res_start_forbids_reference_conditioning: true,
                 },
                 sampling: SamplingSurface {

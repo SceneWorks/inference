@@ -393,7 +393,7 @@ pub const TRANSFORMER_WINDOW_SIZE: u32 = 1;
 ///
 /// `Dit` is the U-Net's eleven `Transformer2D` sub-stacks (70 blocks), reached through the
 /// re-exported `mlx_gen_sdxl::block_stream`. `TextEncoder` is the ChatGLM3-6B tower's 28 `GlmBlock`s,
-/// reached through `crate::block_stream`. `Both` composes them in one request.
+/// reached through `crate::residency`. `Both` composes them in one request.
 ///
 /// ## Why the second scope exists here and nowhere else on this ladder
 ///
@@ -454,7 +454,7 @@ pub const TRANSFORMER_WINDOW_SIZE: u32 = 1;
 /// declared `Dit` only, as SDXL does and as every prior adopter does, would have shipped a rung that
 /// is measurably inert at an advertised cell while a −60.02% composition sat unreachable behind an
 /// unimplemented enum variant. That is the concrete cost of inheriting a sibling's scope decision,
-/// and it is why this story implemented `crate::block_stream` rather than copying SDXL's
+/// and it is why this story implemented `crate::residency` rather than copying SDXL's
 /// `Dit`-only declaration.
 ///
 /// It is also a cell a caller can genuinely land on: `bf16` is an advertised tier and 512² is

@@ -83,7 +83,7 @@ pub(crate) fn dit_window_for(
     // A full resident image stack also uses this partition. Integer-native sources use
     // their own descriptor working sets and cannot enter CUDA's host-copy window.
     if !pruned
-        && crate::block_stream::component_supported(path)
+        && crate::residency::component_supported(path)
             .map_err(|e| CoreError::Unsupported(e.to_string()))?
     {
         window = window.with_cuda_adaln_working_sets(cuda_adaln_working_sets_for(
@@ -687,7 +687,7 @@ mod tests {
     fn resident_integer_partition_remains_priceable_without_a_copy_window() {
         let root = tempfile::tempdir().unwrap();
         gen_core_testkit::h3_memory::write_native_component(root.path(), 2);
-        assert!(!crate::block_stream::component_supported(root.path()).unwrap());
+        assert!(!crate::residency::component_supported(root.path()).unwrap());
         let allocation = super::super::dit_allocation(root.path(), false).unwrap();
         let cfg = crate::dit::MiniMaxH3DitConfig::from_diffusers_json(
             &std::fs::read_to_string(root.path().join("config.json")).unwrap(),
@@ -749,7 +749,7 @@ mod tests {
                 (format!("{base}.bias"), "F8_E5M2", vec![288]),
             ],
         );
-        assert!(crate::block_stream::component_supported(root.path()).unwrap());
+        assert!(crate::residency::component_supported(root.path()).unwrap());
         let adaln = cuda_adaln_working_sets(root.path(), &cfg).unwrap();
         assert_eq!(
             (adaln[0].input, adaln[0].output, adaln[0].bias_rows),
@@ -762,7 +762,7 @@ mod tests {
                 (format!("{base}.weight_scale"), "F32", vec![]),
             ],
         );
-        assert!(crate::block_stream::component_supported(root.path()).unwrap());
+        assert!(crate::residency::component_supported(root.path()).unwrap());
         use std::io::{Seek, SeekFrom, Write};
         let mut scale_file = std::fs::OpenOptions::new()
             .write(true)
@@ -866,7 +866,7 @@ mod tests {
                 );
             }
             headers(&file, &entries);
-            assert!(crate::block_stream::component_supported(root.path()).unwrap());
+            assert!(crate::residency::component_supported(root.path()).unwrap());
             let mut unknown = cfg.clone();
             unknown.time_embed_dim = 0;
             assert!(cuda_adaln_working_sets(root.path(), &unknown).is_err());
@@ -887,7 +887,7 @@ mod tests {
                 vec![1152, 1],
             ));
             headers(&file, &entries);
-            assert!(!crate::block_stream::component_supported(root.path()).unwrap());
+            assert!(!crate::residency::component_supported(root.path()).unwrap());
         }
     }
 

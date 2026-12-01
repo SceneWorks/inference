@@ -178,7 +178,7 @@ pub fn load_transformer(root: &Path, variant: FluxVariant) -> Result<FluxTransfo
 ///
 /// Only the deferred (block-streamed) path loads through here, and it drops every resident block
 /// once the stream is armed, so only the non-block tensors are materialized: the stream reads each
-/// block's bytes itself ([`crate::block_stream`]), and reading them here would defeat bounded
+/// block's bytes itself ([`crate::residency`]), and reading them here would defeat bounded
 /// residency.
 pub(crate) fn load_transformer_from_file(
     path: &Path,

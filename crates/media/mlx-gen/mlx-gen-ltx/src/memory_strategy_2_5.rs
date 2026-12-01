@@ -3,7 +3,7 @@
 //! This is a SECOND registration in this crate, not a replacement.
 //! [`crate::memory_strategy`] keeps declaring `ltx_2_3` exactly as it did; this module declares the
 //! 2.5 engine id, whose ladder is genuinely different because 2.5 is the generation that got a
-//! deferred block loader ([`crate::block_stream`]) and a bounded attention seam.
+//! deferred block loader ([`crate::residency`]) and a bounded attention seam.
 //!
 //! It lives in its own file rather than as more arms inside `memory_strategy.rs` so the 2.3 contract
 //! is not re-shaped by a 2.5 change, and so concurrent 2.5 work on the shared file does not collide
@@ -16,7 +16,7 @@
 //! | 1 `StagedResidency` | Implemented | LTX's unconditional Wan-style TE staging (epic 10975) |
 //! | 2 `BoundedDecode` | Implemented | the shared tiled VAE decode, as 2.3 |
 //! | 3 `BoundedAttention` | Implemented | `gen_core::attention_budget` via `mlx_gen::attention::sdpa_budgeted_bhsd` |
-//! | 4 `BoundedTransformerResidency` | Implemented **iff streamable** | `gen_core::block_window` via [`crate::block_stream`] |
+//! | 4 `BoundedTransformerResidency` | Implemented **iff streamable** | `gen_core::block_window` via [`crate::residency`] |
 //!
 //! Rungs 3 and 4 are declared here and `Missing` on 2.3 because the code that executes them is
 //! reached only through the 2.5 loader. R9 forbids declaring a rung no route can execute, so the
@@ -113,7 +113,7 @@ pub const TRANSFORMER_WINDOW_SIZE: u32 = 1;
 /// code does.
 ///
 /// [`TransformerComponent::Both`] would additionally claim the **Gemma-4 text encoder** streams.
-/// It does not: the encoder is a separate component, [`crate::block_stream`] does not window it, and
+/// It does not: the encoder is a separate component, [`crate::residency`] does not window it, and
 /// nothing is measured for it on this family. Declaring it would be an unreachable declaration —
 /// precisely the defect class R9 exists to prevent — so the contract publishes `Dit` alone and a
 /// `TextEncoder`/`Both` selection is refused rather than silently served as `Dit`.
@@ -146,7 +146,7 @@ const STATIC_CALIBRATION_FINGERPRINT: &str = "sc-18797-ltx-2-5-mlx-registry-v1";
 
 /// Whether this load can execute rung 4.
 ///
-/// Three conditions, each of which is a real refusal in [`crate::block_stream::LtxBlockStream::new`]
+/// Three conditions, each of which is a real refusal in [`crate::residency::LtxBlockStream::new`]
 /// rather than a policy invented here — the declaration and the loader must agree, or the contract
 /// promises something the loader will reject at request time:
 ///

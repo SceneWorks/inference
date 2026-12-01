@@ -243,7 +243,7 @@ impl AttentionMHA {
 /// One spatial-transformer block: pre-norm self-attn, pre-norm cross-attn to the text memory, and a
 /// pre-norm GEGLU FFN (`linear1(y) * gelu(linear2(y)) → linear3`). All residual.
 ///
-/// `pub(crate)` for ladder rung 4 (SC-16355): [`crate::block_stream`] rebuilds one of these from the
+/// `pub(crate)` for ladder rung 4 (SC-16355): [`crate::residency`] rebuilds one of these from the
 /// snapshot with the **same** constructor the resident stack used. A second, stream-local block
 /// constructor would be a divergence hazard — two ways to build a block that can silently drift
 /// apart — which is exactly what the shared-ladder epic exists to remove.
@@ -396,7 +396,7 @@ impl TransformerBlock {
     }
 
     /// The **already-built** IP-Adapter K/V projections on this block's cross-attention, for rung-4
-    /// replay ([`crate::block_stream`]).
+    /// replay ([`crate::residency`]).
     ///
     /// This captures the `AdaptableLinear`s rather than the raw `[hidden, cross_attention_dim]`
     /// arrays deliberately. `install_ip_adapter` runs BEFORE `unet.quantize` in
@@ -614,13 +614,13 @@ pub struct Transformer2D {
     /// Ladder rung 4 (SC-15525 / SC-16355): how to rebuild **this sub-stack's** blocks from the
     /// snapshot one window at a time. `None` when the load did not arm streaming, so a rung-4
     /// request on an eagerly materialized generator is a typed rejection rather than a silent
-    /// resident execution. See [`crate::block_stream`].
+    /// resident execution. See [`crate::residency`].
     ///
     /// One stream per `Transformer2D` rather than one per model: the eleven sub-stacks have two
     /// different depths and eleven different key prefixes, and each one's window bounds only its own
     /// blocks. The conv/resnet trunk, the samplers, `norm`/`proj_in`/`proj_out` and the down→up skip
     /// stack are the resident remainder and are *not* bounded by this rung.
-    block_stream: Option<crate::block_stream::SdxlBlockStream>,
+    block_stream: Option<crate::residency::SdxlBlockStream>,
 }
 
 impl Transformer2D {
@@ -684,7 +684,7 @@ impl Transformer2D {
         dtype: mlx_rs::Dtype,
         quant_bits: Option<i32>,
     ) {
-        let mut stream = crate::block_stream::SdxlBlockStream::new(
+        let mut stream = crate::residency::SdxlBlockStream::new(
             source,
             prefix,
             self.model_dims,
@@ -935,7 +935,7 @@ impl Transformer2D {
     /// The counted price of block `index`'s quantum over the hidden tokens `y` `[B, N, C]`: its
     /// activations ([`TransformerBlock::quantum_scratch`]) and — on a sub-stack armed for rung 4,
     /// where the block is read from the snapshot INSIDE its quantum — the block's streamed weight
-    /// bytes ([`crate::block_stream::SdxlBlockStream::streamed_bytes`]). A resident block's weights
+    /// bytes ([`crate::residency::SdxlBlockStream::streamed_bytes`]). A resident block's weights
     /// are already resident. Shared by the guard and header-only pricing.
     pub(crate) fn block_price(
         &self,
@@ -1136,30 +1136,40 @@ impl Transformer2D {
         // The inner blocks keep the request's own attention plan (rung 4 must not smuggle rung 3 in
         // with it, nor drop it), but never the window — a materialized block is a leaf.
         let inner = plan.with_window(None);
-        mlx_gen::block_residency::run_windowed(
-            &block_plan,
+        let stack = mlx_gen::block_stack::MlxBlockStack::new(
+            mlx_gen::block_stack::BlockStackLayout::single_group(
+                "sdxl_transformer_2d",
+                mlx_gen::block_stack::BlockGroupLayout::new(
+                    "transformer_blocks",
+                    "transformer_blocks.",
+                    mlx_gen::block_stack::BlockGroupKind::CrossAttention,
+                    self.blocks.len(),
+                )
+                .with_streamable(true),
+            ),
+        )?;
+        let config = mlx_gen::block_stack::BlockStackConfig::windowed(block_plan.window());
+        let (y, _diag) = stack.run_streamed(
+            0,
+            &config,
             window.cancel,
             y,
-            || stream.open(),
-            |mut y, view, range| {
-                for index in range {
-                    // sc-26270: the check precedes the block's materialization from the snapshot
-                    // and its graph. Geometry comes from the resident twin's (lazy, unread)
-                    // tensors, which carry the same shapes the streamed block is rebuilt with.
-                    let scratch = self.block_scratch(index, &y, encoder_x, ip, inner)?;
-                    y = mlx_gen::ios_quantum::run(
-                        crate::quantum::TRANSFORMER_BLOCK,
-                        scratch,
-                        || {
-                            let block = stream.materialize(view, index)?;
-                            block.forward_ip(&y, encoder_x, ip, inner)
-                        },
-                    )?;
-                }
-                Ok(y)
-            },
+            &mut mlx_gen::block_stack::NoopBlockHooks,
+            || Ok(std::rc::Rc::new(std::cell::RefCell::new(stream.open()?))),
+            |view, index| Ok((index, std::rc::Rc::clone(view))),
             |y| MlxExecPolicy::new().materialize(y),
-        )
+            |(index, view), y, _kv, _ctx| {
+                // sc-26270: the check precedes the block's materialization from the snapshot
+                // and its graph. Geometry comes from the resident twin's (lazy, unread)
+                // tensors, which carry the same shapes the streamed block is rebuilt with.
+                let scratch = self.block_scratch(*index, &y, encoder_x, ip, inner)?;
+                mlx_gen::ios_quantum::run(crate::quantum::TRANSFORMER_BLOCK, scratch, || {
+                    let block = stream.materialize(&mut view.borrow_mut(), *index)?;
+                    block.forward_ip(&y, encoder_x, ip, inner)
+                })
+            },
+        )?;
+        Ok(y)
     }
 
     /// Install IP-Adapter K/V projections into each block's cross-attention, consuming one
@@ -1234,7 +1244,7 @@ impl AdaptableHost for AttentionMHA {
 ///
 /// This is the complete surface of [`AdaptableHost::adaptable_mut`] below, and it exists because
 /// ladder rung 4 needs to *enumerate* a block's installed adapters in order to replay them onto a
-/// re-materialized block ([`crate::block_stream::SdxlBlockStream::capture_from`]). Before SC-15525
+/// re-materialized block ([`crate::residency::SdxlBlockStream::capture_from`]). Before SC-15525
 /// nothing enumerated at this level — SDXL's kohya surface is built at the U-Net level by
 /// `lora_target_paths`, which returns absolute paths — so the trait's `adaptable_paths` defaulted to
 /// empty here and a capture would have silently found nothing.

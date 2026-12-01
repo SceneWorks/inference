@@ -64,13 +64,16 @@
 //! output with a LoRA is the resident output with that LoRA, on every tier.
 
 use std::collections::BTreeMap;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
-use mlx_gen::block_residency::{run_windowed, BlockPlan};
+use mlx_gen::block_residency::BlockPlan;
+use mlx_gen::block_stack::{
+    BlockGroupKind, BlockGroupLayout, BlockStackConfig, BlockStackLayout, MlxBlockStack,
+    NoopBlockHooks,
+};
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Error, Result};
 
@@ -366,6 +369,27 @@ impl DitBlockStream {
     pub fn plan(&self, window: usize) -> Result<BlockPlan> {
         Ok(BlockPlan::new(self.n_blocks(), window)?)
     }
+
+    /// Declarative [`BlockStackLayout`] for this MiniMax-H3 DiT block stack (`SW-7009` / `MEM-1`).
+    pub fn block_stack_layout(&self) -> BlockStackLayout {
+        BlockStackLayout::single_group(
+            "minimax_h3_dit",
+            BlockGroupLayout::new(
+                "transformer_blocks",
+                "transformer_blocks.",
+                BlockGroupKind::SingleStream,
+                self.n_blocks(),
+            )
+            .with_streamable(true)
+            .with_default_window_size(Some(1))
+            .with_perturbation(true),
+        )
+    }
+
+    /// Shared [`MlxBlockStack`] driver bound to [`Self::block_stack_layout`].
+    pub fn block_stack(&self) -> Result<MlxBlockStack> {
+        MlxBlockStack::new(self.block_stack_layout())
+    }
 }
 
 /// Run the whole 50-block AdaLN projection pass under a bounded window (sc-18662).
@@ -394,23 +418,16 @@ pub fn precompute_adaln_windowed(
             stream.n_blocks()
         )));
     }
-    let layers: Vec<AdaLnModulation> = run_windowed(
-        plan,
+    let stack = stream.block_stack()?;
+    let config = BlockStackConfig::windowed(plan.window());
+    let (layers, _diag): (Vec<AdaLnModulation>, _) = stack.run_streamed(
+        0,
+        &config,
         cancel,
         Vec::with_capacity(stream.n_blocks()),
+        &mut NoopBlockHooks,
         || stream.open(),
-        |mut acc: Vec<AdaLnModulation>, view: &mut Weights, range: Range<usize>| {
-            for index in range {
-                let projection = stream.materialize_adaln(view, index)?;
-                acc.push(projection.forward(temb).map_err(|error| {
-                    Error::Msg(format!("minimax-h3 adaln window: layer {index}: {error}"))
-                })?);
-                // The projection drops here, at the end of its iteration, rather than at the end of
-                // the window: a `window > 1` pass otherwise holds every projection in the window
-                // plus its table, which is the residency this exists to bound.
-            }
-            Ok(acc)
-        },
+        |view, index| stream.materialize_adaln(view, index),
         // LOAD-BEARING, and it must cover the tables produced **so far** rather than only this
         // window's: `AdaLnModulation` is six lazy arrays, and one left unevaluated pins its
         // projection's 520 MB (bf16) past the release. Re-evaluating an already-materialized array
@@ -421,6 +438,13 @@ pub fn precompute_adaln_windowed(
                 mlx_gen::exec_policy::materialize_all(layer.tables())?;
             }
             Ok(())
+        },
+        |projection, mut acc, _kv, ctx| {
+            let index = ctx.local_index;
+            acc.push(projection.forward(temb).map_err(|error| {
+                Error::Msg(format!("minimax-h3 adaln window: layer {index}: {error}"))
+            })?);
+            Ok(acc)
         },
     )?;
     if layers.len() != stream.n_blocks() {

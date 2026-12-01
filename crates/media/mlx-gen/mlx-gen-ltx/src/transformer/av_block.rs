@@ -303,11 +303,52 @@ impl AvPerturbation {
     }
 
     #[must_use]
+    #[cfg(test)]
     pub(super) const fn attention_plan(self, block_index: usize) -> AvAttentionPlan {
         AvAttentionPlan {
             run_self: block_index >= u64::BITS as usize
                 || self.skip_self_mask & (1_u64 << block_index) == 0,
             run_cross_modal: !self.isolate_modalities,
+        }
+    }
+
+    /// Convert this LTX AV perturbation into the shared [`mlx_gen::block_stack::BlockPerturbationPolicy`]
+    /// and active [`mlx_gen::block_stack::BranchKind`] (`SW-7007` / `COMP-3`).
+    pub(super) fn to_block_stack_policy(
+        self,
+    ) -> (
+        mlx_gen::block_stack::BranchKind,
+        mlx_gen::block_stack::BlockPerturbationPolicy,
+    ) {
+        use mlx_gen::block_stack::{BlockPerturbationPolicy, BranchKind, BranchSet};
+        let mut stg_layers = Vec::new();
+        for bit in 0..(u64::BITS as usize) {
+            if (self.skip_self_mask & (1_u64 << bit)) != 0 {
+                stg_layers.push(bit);
+            }
+        }
+        match (stg_layers.is_empty(), self.isolate_modalities) {
+            (true, false) => (BranchKind::Cond, BlockPerturbationPolicy::Disabled),
+            (false, false) => (
+                BranchKind::Stg,
+                BlockPerturbationPolicy::StgSkipSelf {
+                    layers: stg_layers,
+                    branches: BranchSet::STG,
+                },
+            ),
+            (true, true) => (
+                BranchKind::ModalityIsolated,
+                BlockPerturbationPolicy::ModalityIsolated {
+                    branches: BranchSet::MODALITY_ISOLATED,
+                },
+            ),
+            (false, true) => (
+                BranchKind::Stg,
+                BlockPerturbationPolicy::StgAndModalityIsolated {
+                    layers: stg_layers,
+                    branches: BranchSet::STG,
+                },
+            ),
         }
     }
 }
@@ -662,7 +703,7 @@ pub(crate) enum AvBlocks {
     /// The historical fast path: all `num_layers` blocks materialized and retained.
     Resident(Vec<AvBlock>),
     /// Rung 4: no blocks retained; each window rebuilds its own out of a fresh component view.
-    Streamed(crate::block_stream::LtxBlockStream),
+    Streamed(crate::residency::LtxBlockStream),
 }
 
 impl AvBlocks {

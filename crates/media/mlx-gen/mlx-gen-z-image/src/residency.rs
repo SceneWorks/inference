@@ -355,7 +355,8 @@ mod capacity_proofs {
 
     const CHILD: &str = "ZIMAGE_BLOCK_SOURCE_CAPACITY_CPU_CHILD";
     const DONE: &str = "ZIMAGE_BLOCK_SOURCE_CAPACITY_CPU_DONE";
-    const FQN: &str = "block_stream::capacity_proofs::block_file_epoch_source_capacity_matches_full_logical_quanta";
+    const FQN: &str =
+        "residency::capacity_proofs::block_file_epoch_source_capacity_matches_full_logical_quanta";
 
     struct Completion;
     impl Drop for Completion {

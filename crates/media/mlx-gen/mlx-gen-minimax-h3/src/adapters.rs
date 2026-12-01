@@ -55,7 +55,7 @@
 //! factors and alphas ([`unknown_lora_keys`]) is refused the same way. Nothing is ever partially
 //! applied. The same install serves the image DiT ([`MiniMaxH3AdapterHost`]) and a streamed block
 //! stack, whose rebuilt blocks receive the residuals again on every window
-//! ([`crate::block_stream`]).
+//! ([`crate::residency`]).
 //!
 //! # The alpha trap — why neither existing path can load these files
 //!
@@ -407,7 +407,7 @@ impl MiniMaxH3AdapterHost for MiniMaxH3Dit {
 /// bodies only — no AdaLN projection on either topology — so an AdaLN target is unmatched and
 /// named as the deliberately non-addressable full-path surface; a model over a pruned checkpoint
 /// installs through its own host ([`MiniMaxH3Dit`]), which reports its real topology.
-impl MiniMaxH3AdapterHost for crate::block_stream::DitBlockStream {
+impl MiniMaxH3AdapterHost for crate::residency::DitBlockStream {
     fn adapter_surface(&self) -> AdaLnSurface {
         AdaLnSurface::FullTimestepMlp
     }
@@ -1610,17 +1610,13 @@ mod tests {
         AdapterSpec::new(path, 1.0, AdapterKind::Lora)
     }
 
-    fn stream_host(dir: &std::path::Path) -> crate::block_stream::DitBlockStream {
+    fn stream_host(dir: &std::path::Path) -> crate::residency::DitBlockStream {
         std::fs::write(dir.join("config.json"), "{}").unwrap();
-        crate::block_stream::DitBlockStream::new(
-            dir,
-            Dtype::Bfloat16,
-            MiniMaxH3DitConfig::default(),
-        )
-        .unwrap()
+        crate::residency::DitBlockStream::new(dir, Dtype::Bfloat16, MiniMaxH3DitConfig::default())
+            .unwrap()
     }
 
-    fn scales_at(host: &mut crate::block_stream::DitBlockStream, path: &str) -> Vec<f32> {
+    fn scales_at(host: &mut crate::residency::DitBlockStream, path: &str) -> Vec<f32> {
         let segs: Vec<&str> = path.split('.').collect();
         host.adaptable_mut(&segs)
             .unwrap()

@@ -299,7 +299,7 @@ impl Krea2ControlBranch {
         prep: &JointPrep,
         ctrl_tokens: &Array,
         control_scale: f32,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         attention: AttentionPlan<'_>,
     ) -> Result<Array> {
         if control_scale == 0.0 {

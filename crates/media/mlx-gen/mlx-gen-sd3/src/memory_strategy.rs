@@ -1347,7 +1347,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let arch = variant.arch();
-            let stream = crate::block_stream::Sd3BlockStream::new(inventory, arch);
+            let stream = crate::residency::Sd3BlockStream::new(inventory, arch);
             assert_eq!(stream.blocks(), blocks, "{}", variant.id());
             assert_eq!(arch.num_heads, heads, "{}", variant.id());
             assert_eq!(

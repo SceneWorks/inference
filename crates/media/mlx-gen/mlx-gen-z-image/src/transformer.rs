@@ -27,6 +27,13 @@ use super::transformer_block::{ZImageBlockConfig, ZImageTransformerBlock};
 use mlx_gen::adapters::Adapter;
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
 use mlx_gen::attention::AttentionPlan;
+use mlx_gen::block_stack::{
+    AttnPerturbationSerde, BlockGroupKind, BlockGroupLayout, BlockPerturbationAction,
+    BlockStackConfig, BlockStackDiagnostics, BlockStackHooks, BlockStackLayout, MlxBlockStack,
+    NoopBlockHooks,
+};
+#[cfg(feature = "training")]
+use mlx_gen::block_stack::{BlockCheckpointPolicy, BlockHookContext};
 #[cfg(feature = "training")]
 use mlx_gen::train::lora::LoraParams;
 use mlx_gen::weights::Weights;
@@ -82,6 +89,46 @@ impl ZImageTransformerConfig {
     pub(crate) fn embed_key(&self) -> String {
         format!("{}-{}", self.patch_size, self.f_patch_size)
     }
+
+    /// Declarative [`BlockStackLayout`] describing Z-Image's refiner and unified main stacks
+    /// (`SW-7007` / `COMP-3`).
+    pub fn block_stack_layout(&self, streamable: bool) -> BlockStackLayout {
+        let mut groups = Vec::with_capacity(3);
+        if self.n_refiner_layers > 0 {
+            groups.push(
+                BlockGroupLayout::new(
+                    "noise_refiner",
+                    "noise_refiner.",
+                    BlockGroupKind::Refiner,
+                    self.n_refiner_layers,
+                )
+                .with_checkpoint(true),
+            );
+            groups.push(
+                BlockGroupLayout::new(
+                    "context_refiner",
+                    "context_refiner.",
+                    BlockGroupKind::Refiner,
+                    self.n_refiner_layers,
+                )
+                .with_checkpoint(true),
+            );
+        }
+        if self.n_layers > 0 {
+            groups.push(
+                BlockGroupLayout::new(
+                    "layers",
+                    "layers.",
+                    BlockGroupKind::SingleStream,
+                    self.n_layers,
+                )
+                .with_streamable(streamable)
+                .with_checkpoint(true)
+                .with_perturbation(true),
+            );
+        }
+        BlockStackLayout::new("z_image", groups)
+    }
 }
 
 pub struct ZImageTransformer {
@@ -111,8 +158,8 @@ pub struct ZImageTransformer {
     /// Ladder rung 4 (SC-15754): how to rebuild the 30 unified `layers` from the snapshot one window
     /// at a time. `Some` only for a re-openable source (a snapshot dir / single `.safetensors`);
     /// `None` for an in-memory or ComfyUI-normalized load, where rung 4 is declared unavailable in the
-    /// contract rather than faked. See [`crate::block_stream`].
-    pub(crate) block_stream: Option<crate::block_stream::ZImageBlockStream>,
+    /// contract rather than faked. See [`crate::residency`].
+    pub(crate) block_stream: Option<crate::residency::ZImageBlockStream>,
 }
 
 /// `where(keep == 1, emb, pad)` for `emb` `[N, dim]`, `keep` `[N, 1]` (1 = real, 0 = padded),
@@ -199,7 +246,7 @@ impl ZImageTransformer {
         } else {
             format!("{prefix}.layers")
         };
-        self.block_stream = Some(crate::block_stream::ZImageBlockStream::new(
+        self.block_stream = Some(crate::residency::ZImageBlockStream::new(
             source,
             base,
             self.cfg.block_cfg(),
@@ -214,6 +261,11 @@ impl ZImageTransformer {
         self.block_stream.is_some()
     }
 
+    /// Declarative [`BlockStackLayout`] for this Z-Image transformer (`SW-7007` / `COMP-3`).
+    pub fn block_stack_layout(&self) -> BlockStackLayout {
+        self.cfg.block_stack_layout(self.can_stream_blocks())
+    }
+
     /// Turn a request's window size into the plan the windowed forward runs under, or `None` for the
     /// historical resident stack. Errors when a window is asked for but the transformer has no
     /// re-openable source, so a rung-4 request can never silently execute the resident path.
@@ -221,7 +273,7 @@ impl ZImageTransformer {
         &self,
         window_size: Option<usize>,
         cancel: &'a mlx_gen::CancelFlag,
-    ) -> Result<Option<crate::block_stream::BlockWindow<'a>>> {
+    ) -> Result<Option<crate::residency::BlockWindow<'a>>> {
         let Some(size) = window_size else {
             return Ok(None);
         };
@@ -232,7 +284,7 @@ impl ZImageTransformer {
                     .to_owned(),
             ));
         }
-        Ok(Some(crate::block_stream::BlockWindow {
+        Ok(Some(crate::residency::BlockWindow {
             plan: mlx_gen::block_residency::BlockPlan::new(self.layers.len(), size)?,
             cancel,
         }))
@@ -526,7 +578,7 @@ impl ZImageTransformer {
     /// Everything outside the unified stack — patchify, embedders, pad tokens, RoPE, the noise and
     /// context refiners, the final layer, unpatchify and the output negation — is byte-for-byte the
     /// resident path, and each streamed block is quantized and adapted identically to its resident
-    /// twin (see [`crate::block_stream`]). So the two forwards compute the same arithmetic in the same
+    /// twin (see [`crate::residency`]). So the two forwards compute the same arithmetic in the same
     /// order; only *when the weights exist* differs. `window = None` is the historical path and does
     /// not so much as look at the stream.
     pub(crate) fn forward_with_rungs(
@@ -535,7 +587,7 @@ impl ZImageTransformer {
         x: &Array,
         timestep: f32,
         plan: AttentionPlan<'_>,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
     ) -> Result<Array> {
         self.forward_with_rungs_with_pag(prep, x, timestep, plan, window, None)
     }
@@ -546,7 +598,7 @@ impl ZImageTransformer {
         x: &Array,
         timestep: f32,
         plan: AttentionPlan<'_>,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         pag: Option<crate::attention::PagStepContext<'_>>,
     ) -> Result<Array> {
         self.forward_guided(prep, x, timestep, plan, window, pag, None)
@@ -559,27 +611,97 @@ impl ZImageTransformer {
         x: &Array,
         timestep: f32,
         plan: AttentionPlan<'_>,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         pag: Option<crate::attention::PagStepContext<'_>>,
         nag: Option<(&NagPrepared, &mlx_gen::gen_core::NagConfig)>,
     ) -> Result<Array> {
+        let (out, _) = self.forward_guided_with_hooks(
+            prep,
+            x,
+            timestep,
+            plan,
+            window,
+            pag,
+            nag,
+            None,
+            &mut NoopBlockHooks,
+        )?;
+        Ok(out)
+    }
+
+    /// Hook-accepting guided forward through [`MlxBlockStack`] so callers can attach `observe`,
+    /// `perturb`, `checkpoint`, `extra_kv`, and window lifecycle hooks across Z-Image's refiner
+    /// and main block stacks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_guided_with_hooks<H>(
+        &self,
+        prep: &Prepared,
+        x: &Array,
+        timestep: f32,
+        plan: AttentionPlan<'_>,
+        window: Option<crate::residency::BlockWindow<'_>>,
+        pag: Option<crate::attention::PagStepContext<'_>>,
+        nag: Option<(&NagPrepared, &mlx_gen::gen_core::NagConfig)>,
+        stack_config: Option<BlockStackConfig>,
+        hooks: &mut H,
+    ) -> Result<(Array, BlockStackDiagnostics)>
+    where
+        H: BlockStackHooks<Array>,
+    {
         // iOS: every stage below is one bounded quantum (checked against live headroom before its
         // graph is built, materialized before the next); off device each guard is a pass-through,
         // so the op sequence is exactly the historical forward.
         let _quantum_scope = mlx_gen::ios_quantum::Scope::try_new()?;
         let (t_emb, x_emb) = self.embed_quantum(prep, x, timestep)?;
-        let mut x_emb = x_emb;
-        for layer in &self.noise_refiner {
-            x_emb = layer.forward_quantum(&x_emb, &prep.x_freqs, &t_emb, plan, 0, Ok)?;
-        }
+        let stack = MlxBlockStack::new(self.block_stack_layout())?;
+        let cancel = mlx_gen::CancelFlag::default();
+        let mut total_diag = BlockStackDiagnostics::default();
+        let refiner_cfg = stack_config
+            .clone()
+            .unwrap_or_else(BlockStackConfig::resident_default);
+        let x_emb = if self.noise_refiner.is_empty() {
+            x_emb
+        } else {
+            let group_idx = stack
+                .layout()
+                .group_index("noise_refiner")
+                .expect("z_image layout declares noise_refiner group");
+            let (out, diag) = stack.run_resident(
+                group_idx,
+                &self.noise_refiner,
+                &refiner_cfg,
+                &cancel,
+                x_emb,
+                hooks,
+                |layer, state, _kv, _ctx| {
+                    layer.forward_quantum(&state, &prep.x_freqs, &t_emb, plan, 0, Ok)
+                },
+            )?;
+            total_diag.merge(diag);
+            out
+        };
 
         // Caption stream: RMSNorm -> linear -> set padded to cap_pad_token -> context refiner.
-        let refine_caption = |tokens: &Array, keep: &Array, freqs: &Array| -> Result<Array> {
-            let mut cap = self.caption_quantum_parts(tokens, keep)?;
-            for layer in &self.context_refiner {
-                cap = layer.forward_quantum(&cap, freqs, plan)?;
+        let mut refine_caption = |tokens: &Array, keep: &Array, freqs: &Array| -> Result<Array> {
+            let cap = self.caption_quantum_parts(tokens, keep)?;
+            if self.context_refiner.is_empty() {
+                return Ok(cap);
             }
-            Ok(cap)
+            let group_idx = stack
+                .layout()
+                .group_index("context_refiner")
+                .expect("z_image layout declares context_refiner group");
+            let (out, diag) = stack.run_resident(
+                group_idx,
+                &self.context_refiner,
+                &refiner_cfg,
+                &cancel,
+                cap,
+                hooks,
+                |layer, state, _kv, _ctx| layer.forward_quantum(&state, freqs, plan),
+            )?;
+            total_diag.merge(diag);
+            Ok(out)
         };
         let positive = refine_caption(&prep.cap_tokens, &prep.cap_keep, &prep.cap_freqs)?;
         let cap_emb = match nag {
@@ -607,31 +729,75 @@ impl ZImageTransformer {
         });
         let unified = match window {
             None => {
-                let mut unified = unified;
-                for (i, layer) in self.layers.iter().enumerate() {
-                    let pag_x_len = pag.and_then(|ctx| ctx.layer_x_len(i, x_len));
-                    unified = layer.forward_quantum_guided(
-                        &unified, freqs, &t_emb, plan, pag_x_len, layout, 0, Ok,
+                if self.layers.is_empty() {
+                    unified
+                } else {
+                    let main_group = stack
+                        .layout()
+                        .group_index("layers")
+                        .expect("z_image layout declares layers group");
+                    let main_offset = stack
+                        .layout()
+                        .group_offset(main_group)
+                        .expect("layers group offset");
+                    let config = match stack_config {
+                        Some(cfg) => cfg,
+                        None => {
+                            let mut cfg = BlockStackConfig::resident_default();
+                            if let Some((branch, policy)) = pag.and_then(|p| {
+                                p.to_block_stack_policy(self.cfg.n_layers, main_offset, x_len)
+                            }) {
+                                cfg = cfg.with_branch(branch).with_perturbation(policy);
+                            }
+                            cfg
+                        }
+                    };
+                    let (out, diag) = stack.run_resident(
+                        main_group,
+                        &self.layers,
+                        &config,
+                        &cancel,
+                        unified,
+                        hooks,
+                        |layer, state, _kv, ctx| {
+                            let pag_x_len = match ctx.perturbation {
+                                BlockPerturbationAction::Attention(
+                                    AttnPerturbationSerde::PagPrefix { prefix_len },
+                                ) => Some(prefix_len as i32),
+                                _ => None,
+                            };
+                            layer.forward_quantum_guided(
+                                &state, freqs, &t_emb, plan, pag_x_len, layout, 0, Ok,
+                            )
+                        },
                     )?;
+                    total_diag.merge(diag);
+                    out
                 }
-                unified
             }
-            Some(window) => self.run_windowed_layers_guided(
-                unified,
-                freqs,
-                &t_emb,
-                x_len,
-                plan,
-                pag,
-                layout,
-                window,
-                &|_, _| 0,
-                &mut |state, _| Ok(state.clone()),
-            )?,
+            Some(window) => {
+                let (out, diag) = self.run_windowed_layers_guided_with_hooks(
+                    unified,
+                    freqs,
+                    &t_emb,
+                    x_len,
+                    plan,
+                    pag,
+                    layout,
+                    window,
+                    stack_config,
+                    hooks,
+                    &|_, _| 0,
+                    &mut |state, _| Ok(state.clone()),
+                )?;
+                total_diag.merge(diag);
+                out
+            }
         };
 
         // Final layer + unpatchify (only the real image tokens survive).
-        self.output_quantum(&unified, &t_emb, x_len, prep.x_size)
+        let vel = self.output_quantum(&unified, &t_emb, x_len, prep.x_size)?;
+        Ok((vel, total_diag))
     }
 
     /// The timestep embedding and the image stream's patchify / `x_embedder` / pad tokens, as one
@@ -864,7 +1030,7 @@ impl ZImageTransformer {
         x_len: i32,
         plan: AttentionPlan<'_>,
         pag: Option<crate::attention::PagStepContext<'_>>,
-        window: crate::block_stream::BlockWindow<'_>,
+        window: crate::residency::BlockWindow<'_>,
         after_bytes: &dyn Fn(usize, &Array) -> u64,
         after_block: &mut dyn FnMut(&Array, usize) -> Result<Array>,
     ) -> Result<Array> {
@@ -892,10 +1058,46 @@ impl ZImageTransformer {
         plan: AttentionPlan<'_>,
         pag: Option<crate::attention::PagStepContext<'_>>,
         nag: Option<crate::attention::NagLayout<'_>>,
-        window: crate::block_stream::BlockWindow<'_>,
+        window: crate::residency::BlockWindow<'_>,
         after_bytes: &dyn Fn(usize, &Array) -> u64,
         after_block: &mut dyn FnMut(&Array, usize) -> Result<Array>,
     ) -> Result<Array> {
+        let (out, _) = self.run_windowed_layers_guided_with_hooks(
+            unified,
+            unified_freqs,
+            t_emb,
+            x_len,
+            plan,
+            pag,
+            nag,
+            window,
+            None,
+            &mut NoopBlockHooks,
+            after_bytes,
+            after_block,
+        )?;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_windowed_layers_guided_with_hooks<H>(
+        &self,
+        unified: Array,
+        unified_freqs: &Array,
+        t_emb: &Array,
+        x_len: i32,
+        plan: AttentionPlan<'_>,
+        pag: Option<crate::attention::PagStepContext<'_>>,
+        nag: Option<crate::attention::NagLayout<'_>>,
+        window: crate::residency::BlockWindow<'_>,
+        stack_config: Option<BlockStackConfig>,
+        hooks: &mut H,
+        after_bytes: &dyn Fn(usize, &Array) -> u64,
+        after_block: &mut dyn FnMut(&Array, usize) -> Result<Array>,
+    ) -> Result<(Array, BlockStackDiagnostics)>
+    where
+        H: BlockStackHooks<Array>,
+    {
         let stream = self.block_stream.as_ref().ok_or_else(|| {
             mlx_gen::Error::Msg(
                 "z-image: bounded transformer residency was requested but this transformer has no \
@@ -915,35 +1117,57 @@ impl ZImageTransformer {
                 self.layers.len()
             )));
         }
-        mlx_gen::block_residency::run_windowed(
-            &window.plan,
+        let stack = MlxBlockStack::new(self.block_stack_layout())?;
+        let main_group = stack
+            .layout()
+            .group_index("layers")
+            .expect("z_image layout declares layers group");
+        let main_offset = stack
+            .layout()
+            .group_offset(main_group)
+            .expect("layers group offset");
+        let config = match stack_config {
+            Some(cfg) => cfg
+                .with_window(Some(window.plan.window()))
+                .with_cancel_per_block(false),
+            None => {
+                let mut cfg =
+                    BlockStackConfig::windowed(window.plan.window()).with_cancel_per_block(false);
+                if let Some((branch, policy)) =
+                    pag.and_then(|p| p.to_block_stack_policy(self.cfg.n_layers, main_offset, x_len))
+                {
+                    cfg = cfg.with_branch(branch).with_perturbation(policy);
+                }
+                cfg
+            }
+        };
+        stack.run_streamed_state(
+            main_group,
+            &config,
             window.cancel,
             unified,
+            hooks,
             || stream.open(),
-            |state, view, range| {
-                let mut cur = state;
-                for i in range {
-                    // Materializing builds lazy weight handles only: the block's stored bytes (and
-                    // any replayed packing) are read INSIDE its quantum, which is priced with them.
-                    let (block, read_bytes) = stream.materialize_counted(view, i)?;
-                    let extra = read_bytes.saturating_add(after_bytes(i, &cur));
-                    let pag_x_len = pag.and_then(|ctx| ctx.layer_x_len(i, x_len));
-                    cur = block.forward_quantum_guided(
-                        &cur,
-                        unified_freqs,
-                        t_emb,
-                        plan,
-                        pag_x_len,
-                        nag,
-                        extra,
-                        |out| after_block(&out, i),
-                    )?;
-                }
-                Ok(cur)
-            },
-            |state: &Array| {
-                use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
-                mlx_gen::exec_policy::MlxExecPolicy::new().materialize(state)
+            |view, i| stream.materialize_counted(view, i),
+            |(block, read_bytes), cur, _kv, ctx| {
+                let i = ctx.local_index;
+                let extra = read_bytes.saturating_add(after_bytes(i, &cur));
+                let pag_x_len = match ctx.perturbation {
+                    BlockPerturbationAction::Attention(AttnPerturbationSerde::PagPrefix {
+                        prefix_len,
+                    }) => Some(prefix_len as i32),
+                    _ => None,
+                };
+                block.forward_quantum_guided(
+                    &cur,
+                    unified_freqs,
+                    t_emb,
+                    plan,
+                    pag_x_len,
+                    nag,
+                    extra,
+                    |out| after_block(&out, i),
+                )
             },
         )
     }
@@ -971,95 +1195,200 @@ impl ZImageTransformer {
         main_block_local_targets: &[Vec<String>],
         alpha: f32,
     ) -> Result<Array> {
+        struct ZImageCheckpointHook<'a> {
+            layers: &'a [ZImageTransformerBlock],
+            freqs: &'a Array,
+            t_emb: &'a Array,
+            params: &'a LoraParams,
+            main_block_local_targets: &'a [Vec<String>],
+            alpha: f32,
+        }
+
+        impl BlockStackHooks<Array> for ZImageCheckpointHook<'_> {
+            type ExtraKv = ();
+
+            fn handles_checkpoint(&self) -> bool {
+                true
+            }
+
+            fn checkpoint<F>(
+                &mut self,
+                state: Array,
+                ctx: &BlockHookContext<'_>,
+                _run_block: F,
+            ) -> mlx_gen::gen_core::Result<Array>
+            where
+                F: FnMut(Array) -> mlx_gen::gen_core::Result<Array>,
+            {
+                let i = ctx.local_index;
+                // Cheap clone (Arrays are refcounted): the closure must OWN its state because the
+                // backward recompute runs after this method's frame is gone; a borrow of `self`
+                // would dangle. `set_adapters` inside the closure replaces whatever the clone
+                // carried with the explicit-input LoRA, so any adapters the caller installed on
+                // `self.layers` are moot.
+                let mut blk = self.layers[i].clone();
+                let locals = self
+                    .main_block_local_targets
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_default();
+                let freqs = self.freqs.clone();
+                let te = self.t_emb.clone();
+
+                // Threaded inputs: [hidden, a_0, b_0, a_1, b_1, ...] (raw `[r,in]`/`[out,r]` factors).
+                let mut inputs: Vec<Array> = Vec::with_capacity(1 + 2 * locals.len());
+                inputs.push(state);
+                for local in &locals {
+                    let ak = format!("layers.{i}.{local}.lora_a");
+                    let bk = format!("layers.{i}.{local}.lora_b");
+                    inputs.push(
+                        self.params
+                            .get(ak.as_str())
+                            .ok_or_else(|| {
+                                mlx_gen::gen_core::Error::Msg(format!("LoRA param missing: {ak}"))
+                            })?
+                            .clone(),
+                    );
+                    inputs.push(
+                        self.params
+                            .get(bk.as_str())
+                            .ok_or_else(|| {
+                                mlx_gen::gen_core::Error::Msg(format!("LoRA param missing: {bk}"))
+                            })?
+                            .clone(),
+                    );
+                }
+
+                let alpha_c = self.alpha;
+                let mut seg = checkpoint(move |inp: &[Array]| -> MlxResult<Vec<Array>> {
+                    // Reinstall the explicit-input factors with the SAME `(transpose, alpha/rank
+                    // fold, scale=1)` `install_training_lora` applies — so the checkpointed block
+                    // forward is numerically identical to the installed-adapter path, and grads
+                    // route to `inp`. Dtype-following on the hidden state (sc-4887): under the bf16
+                    // training cast the f32 factors must join the bf16 stream or every adapted
+                    // Linear re-promotes the block to f32. No-op in f32 mode; grads flow back f32
+                    // through the astype VJP.
+                    let dt = inp[0].dtype();
+                    for (j, local) in locals.iter().enumerate() {
+                        let a = inp[1 + 2 * j].t().as_dtype(dt)?; // [r,in] -> [in,r]
+                        let rank = a.shape()[1] as f32;
+                        let b = inp[2 + 2 * j]
+                            .t() // [out,r] -> [r,out]
+                            .multiply(Array::from_slice(&[alpha_c / rank], &[1]))?
+                            .as_dtype(dt)?;
+                        let segs: Vec<&str> = local.split('.').collect();
+                        blk.adaptable_mut(&segs)
+                            .ok_or_else(|| {
+                                Exception::custom(format!(
+                                    "checkpoint LoRA target not found: {local}"
+                                ))
+                            })?
+                            .set_training_adapters(vec![Adapter::Lora { a, b, scale: 1.0 }]);
+                    }
+                    let out = blk
+                        .forward(&inp[0], &freqs, &te)
+                        .map_err(|e| Exception::custom(e.to_string()))?;
+                    Ok(vec![out])
+                });
+                let outputs = seg(&inputs)
+                    .map_err(mlx_gen::Error::from)
+                    .map_err(mlx_gen::gen_core::Error::from)?;
+                outputs.into_iter().next().ok_or_else(|| {
+                    mlx_gen::gen_core::Error::Msg(
+                        "z-image: checkpoint block produced no output".into(),
+                    )
+                })
+            }
+        }
+
         let t = Array::from_slice(&[timestep * self.cfg.t_scale], &[1]);
         let t_emb = self.t_embedder.forward(&t)?;
+        let stack = MlxBlockStack::new(self.block_stack_layout())?;
+        let cancel = mlx_gen::CancelFlag::default();
+        let resident_cfg = BlockStackConfig::resident_default();
 
         // Image + caption streams + refiners — identical to `forward_with` (not checkpointed).
         let x_tokens = self.patchify_image_tokens(x, prep.img_pad)?;
         let mut x_emb = self.x_embedder.forward(&x_tokens)?;
         x_emb = apply_pad(&x_emb, &prep.x_keep, &self.x_pad_token)?;
-        let mut x_emb = x_emb.expand_dims(0)?;
-        for layer in &self.noise_refiner {
-            x_emb = layer.forward(&x_emb, &prep.x_freqs, &t_emb)?;
-        }
+        let x_emb = x_emb.expand_dims(0)?;
+        let x_emb = if self.noise_refiner.is_empty() {
+            x_emb
+        } else {
+            let group_idx = stack
+                .layout()
+                .group_index("noise_refiner")
+                .expect("z_image layout declares noise_refiner group");
+            let (out, _) = stack.run_resident(
+                group_idx,
+                &self.noise_refiner,
+                &resident_cfg,
+                &cancel,
+                x_emb,
+                &mut NoopBlockHooks,
+                |layer, state, _kv, _ctx| layer.forward(&state, &prep.x_freqs, &t_emb),
+            )?;
+            out
+        };
         let cap_normed = rms_norm(&prep.cap_tokens, &self.cap_norm_w, self.cfg.norm_eps)?;
         let mut cap_emb = self.cap_linear.forward(&cap_normed)?;
         cap_emb = apply_pad(&cap_emb, &prep.cap_keep, &self.cap_pad_token)?;
-        let mut cap_emb = cap_emb.expand_dims(0)?;
-        for layer in &self.context_refiner {
-            cap_emb = layer.forward(&cap_emb, &prep.cap_freqs)?;
-        }
+        let cap_emb = cap_emb.expand_dims(0)?;
+        let cap_emb = if self.context_refiner.is_empty() {
+            cap_emb
+        } else {
+            let group_idx = stack
+                .layout()
+                .group_index("context_refiner")
+                .expect("z_image layout declares context_refiner group");
+            let (out, _) = stack.run_resident(
+                group_idx,
+                &self.context_refiner,
+                &resident_cfg,
+                &cancel,
+                cap_emb,
+                &mut NoopBlockHooks,
+                |layer, state, _kv, _ctx| layer.forward(&state, &prep.cap_freqs),
+            )?;
+            out
+        };
 
         let cap_emb = match self.train_unify_dtype {
             Some(dt) => cap_emb.as_dtype(dt)?,
             None => cap_emb,
         };
         let x_len = x_emb.shape()[1];
-        let mut unified = concatenate_axis(&[&x_emb, &cap_emb], 1)?;
+        let unified = concatenate_axis(&[&x_emb, &cap_emb], 1)?;
 
-        // Main stack — each block checkpointed with its LoRA factors as explicit inputs.
-        for (i, layer) in self.layers.iter().enumerate() {
-            // Cheap clone (Arrays are refcounted): the closure must OWN its state because the
-            // backward recompute runs after this method's frame is gone; a borrow of `self` would
-            // dangle. `set_adapters` inside the closure replaces whatever the clone carried with the
-            // explicit-input LoRA, so any adapters the caller installed on `self.layers` are moot.
-            let mut blk = layer.clone();
-            let locals = main_block_local_targets.get(i).cloned().unwrap_or_default();
-            let freqs = prep.unified_freqs.clone();
-            let te = t_emb.clone();
-
-            // Threaded inputs: [hidden, a_0, b_0, a_1, b_1, ...] (raw `[r,in]`/`[out,r]` factors).
-            let mut inputs: Vec<Array> = Vec::with_capacity(1 + 2 * locals.len());
-            inputs.push(unified.clone());
-            for local in &locals {
-                let ak = format!("layers.{i}.{local}.lora_a");
-                let bk = format!("layers.{i}.{local}.lora_b");
-                inputs.push(
-                    params
-                        .get(ak.as_str())
-                        .ok_or_else(|| mlx_gen::Error::Msg(format!("LoRA param missing: {ak}")))?
-                        .clone(),
-                );
-                inputs.push(
-                    params
-                        .get(bk.as_str())
-                        .ok_or_else(|| mlx_gen::Error::Msg(format!("LoRA param missing: {bk}")))?
-                        .clone(),
-                );
-            }
-
-            let alpha_c = alpha;
-            let mut seg = checkpoint(move |inp: &[Array]| -> MlxResult<Vec<Array>> {
-                // Reinstall the explicit-input factors with the SAME `(transpose, alpha/rank fold,
-                // scale=1)` `install_training_lora` applies — so the checkpointed block forward is
-                // numerically identical to the installed-adapter path, and grads route to `inp`.
-                // Dtype-following on the hidden state (sc-4887): under the bf16 training cast the
-                // f32 factors must join the bf16 stream or every adapted Linear re-promotes the
-                // block to f32. No-op in f32 mode; grads flow back f32 through the astype VJP.
-                let dt = inp[0].dtype();
-                for (j, local) in locals.iter().enumerate() {
-                    let a = inp[1 + 2 * j].t().as_dtype(dt)?; // [r,in] -> [in,r]
-                    let rank = a.shape()[1] as f32;
-                    let b = inp[2 + 2 * j]
-                        .t() // [out,r] -> [r,out]
-                        .multiply(Array::from_slice(&[alpha_c / rank], &[1]))?
-                        .as_dtype(dt)?;
-                    let segs: Vec<&str> = local.split('.').collect();
-                    blk.adaptable_mut(&segs)
-                        .ok_or_else(|| {
-                            Exception::custom(format!("checkpoint LoRA target not found: {local}"))
-                        })?
-                        .set_training_adapters(vec![Adapter::Lora { a, b, scale: 1.0 }]);
-                }
-                let out = blk
-                    .forward(&inp[0], &freqs, &te)
-                    .map_err(|e| Exception::custom(e.to_string()))?;
-                Ok(vec![out])
-            });
-            unified = seg(&inputs)?.into_iter().next().ok_or_else(|| {
-                mlx_gen::Error::Msg("z-image: checkpoint block produced no output".into())
-            })?;
-        }
+        // Main stack — each block checkpointed through `BlockStackHooks::checkpoint`.
+        let unified = if self.layers.is_empty() {
+            unified
+        } else {
+            let main_group = stack
+                .layout()
+                .group_index("layers")
+                .expect("z_image layout declares layers group");
+            let ckpt_cfg = BlockStackConfig::resident_default()
+                .with_checkpoint(BlockCheckpointPolicy::EveryBlock);
+            let mut ckpt_hook = ZImageCheckpointHook {
+                layers: &self.layers,
+                freqs: &prep.unified_freqs,
+                t_emb: &t_emb,
+                params,
+                main_block_local_targets,
+                alpha,
+            };
+            let (out, _) = stack.run_resident(
+                main_group,
+                &self.layers,
+                &ckpt_cfg,
+                &cancel,
+                unified,
+                &mut ckpt_hook,
+                |layer, state, _kv, _ctx| layer.forward(&state, &prep.unified_freqs, &t_emb),
+            )?;
+            out
+        };
 
         // Final layer + unpatchify — identical to `forward_with`.
         let unified = self.final_layer.forward(&unified, &t_emb)?;
@@ -1127,7 +1456,7 @@ impl ZImageTransformer {
             x,
             timestep,
             plan,
-            Some(crate::block_stream::BlockWindow {
+            Some(crate::residency::BlockWindow {
                 plan: block_plan,
                 cancel,
             }),
@@ -1534,5 +1863,198 @@ mod patch_meta_tests {
         assert_eq!(&pos[12..15], &[0, 0, 0]); // first padding row -> zeroed pos id
         assert_eq!(keep[3], 1.0);
         assert_eq!(keep[4], 0.0);
+    }
+
+    #[test]
+    fn block_stack_layout_declares_z_image_refiner_and_main_groups() {
+        let layout = super::ZImageTransformerConfig::turbo().block_stack_layout(true);
+        layout.validate().expect("valid Z-Image layout");
+        assert_eq!(layout.architecture_id, "z_image");
+        assert_eq!(layout.groups.len(), 3);
+        assert_eq!(layout.groups[0].group_id, "noise_refiner");
+        assert!(!layout.groups[0].streamable);
+        assert_eq!(layout.groups[1].group_id, "context_refiner");
+        assert!(!layout.groups[1].streamable);
+        assert_eq!(layout.groups[2].group_id, "layers");
+        assert!(layout.groups[2].streamable);
+        assert!(layout.groups[2].supports_perturbation);
+    }
+
+    #[test]
+    fn block_stack_z_image_mlx_routes_refiners_pag_and_all_hooks() {
+        use mlx_gen::block_stack::{
+            AttnPerturbationSerde, BlockCheckpointPolicy, BlockHookContext, BlockObservationPolicy,
+            BlockObservationTap, BlockPerturbationAction, BlockStackConfig, BlockStackHooks,
+            ExtraKvPayload, MlxBlockStack,
+        };
+        use mlx_gen::gen_core::PagResolved;
+        use mlx_gen::CancelFlag;
+
+        struct MlxZImageContractHooks {
+            events: Vec<String>,
+            recomputes: usize,
+        }
+
+        impl BlockStackHooks<usize> for MlxZImageContractHooks {
+            type ExtraKv = usize;
+
+            fn handles_checkpoint(&self) -> bool {
+                true
+            }
+
+            fn on_window_open(
+                &mut self,
+                _group_index: usize,
+                range: std::ops::Range<usize>,
+            ) -> mlx_gen::gen_core::Result<()> {
+                self.events
+                    .push(format!("open:{}..{}", range.start, range.end));
+                Ok(())
+            }
+
+            fn on_window_evict(&mut self, _group_index: usize, range: std::ops::Range<usize>) {
+                self.events
+                    .push(format!("evict:{}..{}", range.start, range.end));
+            }
+
+            fn extra_kv(
+                &mut self,
+                _state: &usize,
+                ctx: &BlockHookContext<'_>,
+            ) -> mlx_gen::gen_core::Result<Option<ExtraKvPayload<usize>>> {
+                Ok((ctx.local_index == 2).then(|| ExtraKvPayload::new(ctx.global_index, 6)))
+            }
+
+            fn checkpoint<F>(
+                &mut self,
+                state: usize,
+                _ctx: &BlockHookContext<'_>,
+                mut run_block: F,
+            ) -> mlx_gen::gen_core::Result<usize>
+            where
+                F: FnMut(usize) -> mlx_gen::gen_core::Result<usize>,
+            {
+                let _ = run_block(state)?;
+                self.recomputes += 1;
+                run_block(state)
+            }
+
+            fn observe(
+                &mut self,
+                tap: BlockObservationTap<'_, usize>,
+            ) -> mlx_gen::gen_core::Result<()> {
+                self.events.push(format!(
+                    "observe:{}:{}:{}",
+                    tap.ctx.group_id, tap.ctx.local_index, tap.state
+                ));
+                Ok(())
+            }
+        }
+
+        let mut cfg = super::ZImageTransformerConfig::turbo();
+        cfg.n_refiner_layers = 2;
+        cfg.n_layers = 4;
+        let stack = MlxBlockStack::new(cfg.block_stack_layout(true)).unwrap();
+        let main_group = stack.layout().group_index("layers").unwrap();
+        let main_offset = stack.layout().group_offset(main_group).unwrap();
+        assert_eq!(main_offset, 4);
+
+        let resolved = PagResolved {
+            scale: 1.5,
+            adaptive_scale: 0.0,
+            layers: vec![1, 3],
+            start: 0.0,
+            stop: 1.0,
+        };
+        let pag_ctx = crate::attention::PagStepContext {
+            resolved: &resolved,
+            step_idx: 0,
+            total_steps: 4,
+        };
+        let (branch, policy) = pag_ctx
+            .to_block_stack_policy(cfg.n_layers, main_offset, 12)
+            .expect("PAG policy active");
+        let stack_cfg = BlockStackConfig::windowed(2)
+            .with_branch(branch)
+            .with_perturbation(policy)
+            .with_checkpoint(BlockCheckpointPolicy::Layers(vec![main_offset + 2]))
+            .with_observation(BlockObservationPolicy::Layers(vec![
+                0,
+                main_offset + 1,
+                main_offset + 3,
+            ]));
+        let mut hooks = MlxZImageContractHooks {
+            events: Vec::new(),
+            recomputes: 0,
+        };
+        let cancel = CancelFlag::default();
+
+        let (r0, _) = stack
+            .run_resident(
+                0,
+                &[1usize, 1],
+                &BlockStackConfig::resident_default()
+                    .with_observation(BlockObservationPolicy::Layers(vec![0])),
+                &cancel,
+                0usize,
+                &mut hooks,
+                |b, s, _kv, _ctx| Ok(s + *b),
+            )
+            .unwrap();
+        let (r1, _) = stack
+            .run_resident(
+                1,
+                &[1usize, 1],
+                &BlockStackConfig::resident_default(),
+                &cancel,
+                r0,
+                &mut hooks,
+                |b, s, _kv, _ctx| Ok(s + *b),
+            )
+            .unwrap();
+
+        let mut pag_layers_seen = Vec::new();
+        let (out, diag) = stack
+            .run_streamed_with_release(
+                main_group,
+                &stack_cfg,
+                &cancel,
+                r1,
+                &mut hooks,
+                || Ok(()),
+                |_v, idx| Ok(idx + 1),
+                |_| Ok(()),
+                || {},
+                |b, s, kv, ctx| {
+                    if let BlockPerturbationAction::Attention(AttnPerturbationSerde::PagPrefix {
+                        prefix_len,
+                    }) = ctx.perturbation
+                    {
+                        pag_layers_seen.push((ctx.local_index, prefix_len));
+                    }
+                    Ok(s + *b + kv.map_or(0, |p| p.payload))
+                },
+            )
+            .unwrap();
+
+        assert_eq!(out, 20); // 4 refiner + (1+2+3+4) main + 6 extra_kv
+        assert_eq!(pag_layers_seen, vec![(1, 12), (3, 12)]);
+        assert_eq!(hooks.recomputes, 1);
+        assert_eq!(diag.windows_opened, 2);
+        assert_eq!(diag.evictions, 2);
+        assert_eq!(diag.checkpoints_applied, 1);
+        assert_eq!(diag.perturbations_applied, 2);
+        assert_eq!(diag.extra_kv_injections, 1);
+        assert_eq!(diag.observations_emitted, 2);
+        assert!(hooks
+            .events
+            .iter()
+            .any(|e| e.starts_with("observe:noise_refiner:0:")));
+        assert!(hooks
+            .events
+            .iter()
+            .any(|e| e.starts_with("observe:layers:1:")));
+        assert!(hooks.events.contains(&"open:0..2".to_string()));
+        assert!(hooks.events.contains(&"evict:2..4".to_string()));
     }
 }

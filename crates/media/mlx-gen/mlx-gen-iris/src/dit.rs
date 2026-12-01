@@ -2523,12 +2523,44 @@ impl IrisDiT {
             .map_err(|e| Error::Msg(format!("iris stream: {e}")))?;
         let uncancellable = mlx_gen::CancelFlag::default();
         let cancel = exec.plan.cancel.unwrap_or(&uncancellable);
-        mlx_gen::block_residency::run_windowed(
-            &windows,
+        let (group_id, weight_prefix, group_kind) = match stack {
+            Stack::Layer => (
+                "text_adapter_layer_blocks",
+                "y_embedder.layer_blocks.",
+                mlx_gen::block_stack::BlockGroupKind::Refiner,
+            ),
+            Stack::Refiner => (
+                "text_adapter_refiner_blocks",
+                "y_embedder.blocks.",
+                mlx_gen::block_stack::BlockGroupKind::Refiner,
+            ),
+            Stack::Trunk => (
+                "trunk_blocks",
+                "blocks.",
+                mlx_gen::block_stack::BlockGroupKind::SingleStream,
+            ),
+            Stack::Pixel => (
+                "pixel_blocks",
+                "pixel_blocks.",
+                mlx_gen::block_stack::BlockGroupKind::SingleStream,
+            ),
+        };
+        let block_stack = mlx_gen::block_stack::MlxBlockStack::new(
+            mlx_gen::block_stack::BlockStackLayout::single_group(
+                "iris_dit",
+                mlx_gen::block_stack::BlockGroupLayout::new(group_id, weight_prefix, group_kind, n)
+                    .with_streamable(true),
+            ),
+        )?;
+        let config = mlx_gen::block_stack::BlockStackConfig::windowed(windows.window());
+        let (state, _diag) = block_stack.run_streamed_windows(
+            0,
+            &config,
             cancel,
             init,
+            &mut mlx_gen::block_stack::NoopBlockHooks,
             || Ok(Weights::empty()),
-            |mut state, view, range| {
+            |view, range| {
                 #[cfg(test)]
                 WINDOW_HOOK.with(|hook| {
                     if let Some(hook) = hook.borrow_mut().as_mut() {
@@ -2568,13 +2600,12 @@ impl IrisDiT {
                 let arrays: Vec<&Array> = built.iter().flat_map(Built::arrays).collect();
                 mlx_gen::ios_quantum::finish(quanta::BLOCK_READ, &arrays)?;
                 drop(arrays);
-                for (i, block) in range.zip(&built) {
-                    state = step(state, i, block.as_ref())?;
-                }
-                Ok(state)
+                Ok(built)
             },
             materialize,
-        )
+            |block, state, _kv, ctx| step(state, ctx.local_index, block.as_ref()),
+        )?;
+        Ok(state)
     }
 
     fn resident_len(&self, stack: Stack) -> usize {

@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::attention::{AttnChunkAxis, CONSTRAINED_ATTN_SCORES_BUDGET};
+use crate::conditioning_module::{BoundaryRebuildSupport, ConditioningModuleSpec};
 use crate::latent_codec::{TilingLaw, TilingQualityClass};
 use crate::sampling::{ModelSampling, Solver};
 use crate::{
@@ -335,26 +337,15 @@ impl LowResStartSpec {
             )));
         }
         let pass0_conditioning = classify_descriptor_pass0_conditioning(descriptor);
-        let is_plain_single_reference_img2img = pass0_conditioning
-            == Pass0ConditioningRequirement::NoiseStartSupported
-            && descriptor
+        validate_low_res_start_conditioning(
+            descriptor.id,
+            pass0_conditioning,
+            &descriptor.capabilities.conditioning_modules,
+            descriptor
                 .capabilities
-                .allows_low_res_start_single_ref_img2img
-            && req.source_image.is_none()
-            && req.conditioning.len() == 1
-            && matches!(req.conditioning[0], Conditioning::Reference { .. });
-        if !req.conditioning.is_empty() && !is_plain_single_reference_img2img {
-            return Err(Error::Unsupported(format!(
-                "{}: low_res_start conflicts with pass-0 edit/reference/control conditioning",
-                descriptor.id
-            )));
-        }
-        if pass0_conditioning != Pass0ConditioningRequirement::NoiseStartSupported {
-            return Err(Error::Unsupported(format!(
-                "{}: route requires pass-0 conditioning and does not support low_res_start",
-                descriptor.id
-            )));
-        }
+                .allows_low_res_start_single_ref_img2img,
+            req,
+        )?;
         self.estimate_source.validate_sampler_name(
             descriptor.id,
             req.sampler.as_deref(),
@@ -2501,6 +2492,27 @@ pub struct FeatureMemoryEffect {
     pub retains_single_pass_schedule: bool,
 }
 
+/// Equivalent-class memory measure contract declared by a shared-layer [`FeatureSpec`]
+/// (`SW-7011` / `PAT-2` / `MEM-1` / `MEM-4` / `DEC-8`).
+///
+/// Enables registry-driven admission discovery to price and select any newly added
+/// `FeatureClass::Equivalent` shared-layer measure across every route using that shared layer
+/// with zero edits to family crates or admission code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EquivalentMemoryMeasureSpec {
+    /// Underlying [`crate::MemoryStrategy`] rung bridged into existing `MemoryProviderContract`
+    /// and SceneWorks admission without admission edits.
+    pub strategy: crate::MemoryStrategy,
+    /// Shared layer owning this measure (e.g. `"AttentionOp"`, `"BlockStack"`, `"LatentCodec"`).
+    pub shared_layer: &'static str,
+    /// Declared quality-preservation bound for this equivalent-class measure.
+    pub quality_bound: &'static str,
+    /// Machine/human-readable memory-reduction law when the measure is active.
+    pub memory_reduction_law: &'static str,
+    /// Whether activating this measure reduces activation or weight residency peak memory.
+    pub reduces_activation_or_residency_peak: bool,
+}
+
 /// What pass 0 of a route requires on its conditioning axis.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -2529,6 +2541,9 @@ pub struct FeatureRouteStructure {
     pub supports_spatial_unpack_repack: bool,
     pub supports_clean_estimate_renoise_transition: bool,
     pub pass0_conditioning: Pass0ConditioningRequirement,
+    /// Shared conditioning module specifications wired on this route carrying geometry class,
+    /// boundary-rebuild support, and proof qualification (`COMP-5` / `SW-7010` / `HOOK-4`).
+    pub conditioning_modules: Vec<ConditioningModuleSpec>,
     pub supports_multiphase_denoise: bool,
     pub supports_produced_reference_multipass: bool,
     pub supports_expert_switching: bool,
@@ -2538,9 +2553,22 @@ pub struct FeatureRouteStructure {
     pub token_width: Option<u32>,
     pub min_size: Option<u32>,
     pub tiling_law: Option<TilingLaw>,
+    /// Whether this route structurally executes attention through the shared `AttentionOp`
+    /// (R3 `bounded_attention` applicability precondition; `HOOK-4` / `BACK-2`).
+    pub supports_bounded_attention: bool,
+    /// Largest streamable indexed block group count declared in `WeightPlan.blocks`
+    /// (`BlockLayout::IndexedBlocks { streamable: true, count, .. }`), or `None` when the route
+    /// declares no streamable block stack (R4 `block_residency` precondition; `HOOK-4` / `MEM-1`).
+    pub streamable_block_count: Option<u32>,
 }
 
 impl FeatureRouteStructure {
+    /// Whether this route structurally executes attention through the shared `AttentionOp`
+    /// (`HOOK-4` / `PAT-2` / `BACK-2`).
+    pub const fn supports_attention_op(&self) -> bool {
+        self.supports_bounded_attention
+    }
+
     /// Derive structural route facts purely from a primary [`crate::RouteRecord`] declaration
     /// without any hardcoded model-ID table or string-matching heuristics (`HOOK-4`, `AP5`, `REG-2`).
     pub fn from_route_record(record: &crate::RouteRecord) -> Self {
@@ -2718,6 +2746,13 @@ impl FeatureRouteStructure {
         let min_size =
             (descriptor.capabilities.min_size > 0).then_some(descriptor.capabilities.min_size);
 
+        let supports_bounded_attention = (descriptor.modality != Modality::Audio
+            && descriptor.modality != Modality::Vector)
+            || descriptor
+                .capabilities
+                .request_memory_strategies
+                .contains(&crate::MemoryStrategy::BoundedAttention);
+
         Self {
             route_id: descriptor.id.to_string(),
             family: descriptor.family.to_string(),
@@ -2728,6 +2763,7 @@ impl FeatureRouteStructure {
             supports_spatial_unpack_repack,
             supports_clean_estimate_renoise_transition,
             pass0_conditioning,
+            conditioning_modules: descriptor.capabilities.conditioning_modules.clone(),
             supports_multiphase_denoise,
             supports_produced_reference_multipass,
             supports_expert_switching: false,
@@ -2737,6 +2773,8 @@ impl FeatureRouteStructure {
             token_width,
             min_size,
             tiling_law: None,
+            supports_bounded_attention,
+            streamable_block_count: None,
         }
     }
 }
@@ -2786,6 +2824,8 @@ pub enum FeatureInapplicabilityCode {
     ConflictsWithPass0ReferenceConditioning,
     ConflictsWithPass0ControlConditioning,
     ConflictsWithPass0EditConditioning,
+    ConditioningBoundaryRebuildUnsupported,
+    ConditioningBoundaryProofMissing,
     ConflictsWithMultiphaseDenoise,
     InsufficientExecutedSteps,
     MissingMultiphaseDenoiseSupport,
@@ -2794,6 +2834,8 @@ pub enum FeatureInapplicabilityCode {
     MissingPagCapability,
     MissingTilingLaw,
     SinglePassDecodeOnly,
+    MissingBoundedAttentionSupport,
+    MissingStreamableBlockLayout,
 }
 
 impl FeatureInapplicabilityCode {
@@ -2813,6 +2855,10 @@ impl FeatureInapplicabilityCode {
                 "conflicts_with_pass0_control_conditioning"
             }
             Self::ConflictsWithPass0EditConditioning => "conflicts_with_pass0_edit_conditioning",
+            Self::ConditioningBoundaryRebuildUnsupported => {
+                "conditioning_boundary_rebuild_unsupported"
+            }
+            Self::ConditioningBoundaryProofMissing => "conditioning_boundary_proof_missing",
             Self::ConflictsWithMultiphaseDenoise => "conflicts_with_multiphase_denoise",
             Self::InsufficientExecutedSteps => "insufficient_executed_steps",
             Self::MissingMultiphaseDenoiseSupport => "missing_multiphase_denoise_support",
@@ -2821,6 +2867,8 @@ impl FeatureInapplicabilityCode {
             Self::MissingPagCapability => "missing_pag_capability",
             Self::MissingTilingLaw => "missing_tiling_law",
             Self::SinglePassDecodeOnly => "single_pass_decode_only",
+            Self::MissingBoundedAttentionSupport => "missing_bounded_attention_support",
+            Self::MissingStreamableBlockLayout => "missing_streamable_block_layout",
         }
     }
 }
@@ -2979,6 +3027,28 @@ pub struct ComposedBoundedDecodeConfig {
     pub quality_class: TilingQualityClass,
 }
 
+/// Resolved R3 equivalent bounded-attention configuration carried on a [`ComposedPassPlan`]
+/// (`SW-7009` / `MEM-1` / `MEM-4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ComposedBoundedAttentionConfig {
+    pub max_score_elements: u64,
+    pub chunk_axis: AttnChunkAxis,
+}
+
+/// Resolved R3 equivalent head-chunked attention configuration carried on a [`ComposedPassPlan`]
+/// (`SW-7011` / `PAT-2` / `MEM-1` / `MEM-4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ComposedHeadChunkedAttentionConfig {
+    pub head_chunk_size: u32,
+}
+
+/// Resolved R4 equivalent block-residency configuration carried on a [`ComposedPassPlan`]
+/// (`SW-7009` / `MEM-1` / `MEM-4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ComposedBlockResidencyConfig {
+    pub window_size: u32,
+}
+
 /// One pass inside a [`ComposedRenderPlan`].
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ComposedPassPlan {
@@ -2999,6 +3069,12 @@ pub struct ComposedPassPlan {
     pub pag: Option<ComposedPagConfig>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub bounded_decode: Option<ComposedBoundedDecodeConfig>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub bounded_attention: Option<ComposedBoundedAttentionConfig>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub head_chunked_attention: Option<ComposedHeadChunkedAttentionConfig>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub block_residency: Option<ComposedBlockResidencyConfig>,
     pub diagnostic_observers: Vec<String>,
 }
 
@@ -3070,6 +3146,9 @@ impl ComposedPassPlan {
             pag_active: false,
             pag: None,
             bounded_decode: None,
+            bounded_attention: None,
+            head_chunked_attention: None,
+            block_residency: None,
             diagnostic_observers: Vec::new(),
         })
     }
@@ -3263,6 +3342,16 @@ pub enum FeatureParameters {
         tile_edge: u32,
         overlap: u32,
     },
+    BoundedAttention {
+        max_score_elements: u64,
+        chunk_axis: AttnChunkAxis,
+    },
+    HeadChunkedAttention {
+        head_chunk_size: u32,
+    },
+    BlockResidency {
+        window_size: u32,
+    },
     TrajectoryObserver {
         label: String,
     },
@@ -3297,6 +3386,14 @@ pub trait FeatureSpec: Send + Sync {
 
     /// Memory and transition-residency effect of activating this feature.
     fn memory_effect(&self) -> FeatureMemoryEffect;
+
+    /// Optional equivalent-class memory measure contract for registry-driven PAT-2 admission
+    /// discovery (`SW-7011` / `PAT-2` / `MEM-4` / `DEC-8`).
+    ///
+    /// Only `FeatureClass::Equivalent` memory-reducing measures return `Some(...)`.
+    fn equivalent_memory_measure(&self) -> Option<EquivalentMemoryMeasureSpec> {
+        None
+    }
 
     /// Structural applicability predicate over `route` (computed weights-free, never a table).
     fn applicability(&self, route: &FeatureRouteStructure) -> FeatureApplicability {
@@ -3513,32 +3610,57 @@ impl FeatureSpec for LowResStartFeature {
         }
         match route.pass0_conditioning {
             Pass0ConditioningRequirement::NoiseStartSupported => {}
-            Pass0ConditioningRequirement::RequiresReference => {
-                reasons.push(FeatureInapplicabilityReason {
-                    code: FeatureInapplicabilityCode::ConflictsWithPass0ReferenceConditioning,
-                    message: format!(
-                        "route '{}' requires pass-0 reference/identity conditioning, which conflicts with noise-start low_res_start",
-                        route.route_id
-                    ),
-                });
-            }
-            Pass0ConditioningRequirement::RequiresControl => {
-                reasons.push(FeatureInapplicabilityReason {
-                    code: FeatureInapplicabilityCode::ConflictsWithPass0ControlConditioning,
-                    message: format!(
-                        "route '{}' requires pass-0 control conditioning, which conflicts with noise-start low_res_start",
-                        route.route_id
-                    ),
-                });
-            }
-            Pass0ConditioningRequirement::RequiresEdit => {
-                reasons.push(FeatureInapplicabilityReason {
-                    code: FeatureInapplicabilityCode::ConflictsWithPass0EditConditioning,
-                    message: format!(
-                        "route '{}' requires pass-0 edit conditioning, which conflicts with noise-start low_res_start",
-                        route.route_id
-                    ),
-                });
+            requirement => {
+                if route.conditioning_modules.is_empty() {
+                    let (code, label) = match requirement {
+                        Pass0ConditioningRequirement::RequiresReference => (
+                            FeatureInapplicabilityCode::ConflictsWithPass0ReferenceConditioning,
+                            "reference/identity",
+                        ),
+                        Pass0ConditioningRequirement::RequiresControl => (
+                            FeatureInapplicabilityCode::ConflictsWithPass0ControlConditioning,
+                            "control",
+                        ),
+                        Pass0ConditioningRequirement::RequiresEdit => (
+                            FeatureInapplicabilityCode::ConflictsWithPass0EditConditioning,
+                            "edit",
+                        ),
+                        Pass0ConditioningRequirement::NoiseStartSupported => unreachable!(),
+                    };
+                    reasons.push(FeatureInapplicabilityReason {
+                        code,
+                        message: format!(
+                            "route '{}' requires pass-0 {label} conditioning without a declared shared ConditioningModuleSpec boundary contract",
+                            route.route_id
+                        ),
+                    });
+                } else {
+                    for module in &route.conditioning_modules {
+                        if !module.supports_geometry_transition() {
+                            let reason = match &module.boundary_rebuild {
+                                BoundaryRebuildSupport::Unsupported { reason } => reason.as_str(),
+                                BoundaryRebuildSupport::Supported => {
+                                    "unsupported geometry transition"
+                                }
+                            };
+                            reasons.push(FeatureInapplicabilityReason {
+                                code: FeatureInapplicabilityCode::ConditioningBoundaryRebuildUnsupported,
+                                message: format!(
+                                    "route '{}' conditioning module '{}' ({}) is grid-aligned and cannot rebuild across low_res_start phase boundaries: {reason}",
+                                    route.route_id, module.module_id, module.kind
+                                ),
+                            });
+                        } else if !module.proof_qualified {
+                            reasons.push(FeatureInapplicabilityReason {
+                                code: FeatureInapplicabilityCode::ConditioningBoundaryProofMissing,
+                                message: format!(
+                                    "route '{}' conditioning module '{}' ({}) lacks verified phase-boundary proof qualification for low_res_start",
+                                    route.route_id, module.module_id, module.kind
+                                ),
+                            });
+                        }
+                    }
+                }
             }
         }
         if route.supports_multiphase_denoise {
@@ -3575,10 +3697,17 @@ impl FeatureSpec for LowResStartFeature {
             )));
         }
         if plan.pass0_has_conditioning {
-            return Err(Error::Unsupported(format!(
-                "{}: low_res_start requires a noise-start pass 0 and conflicts with pass-0 edit/reference/control conditioning",
-                route.route_id
-            )));
+            let conditioning_qualified = !route.conditioning_modules.is_empty()
+                && route
+                    .conditioning_modules
+                    .iter()
+                    .all(ConditioningModuleSpec::is_geometry_transition_qualified);
+            if !conditioning_qualified {
+                return Err(Error::Unsupported(format!(
+                    "{}: low_res_start conflicts with unqualified pass-0 edit/reference/control conditioning",
+                    route.route_id
+                )));
+            }
         }
         let FeatureParameters::LowResStart { k, scale } = parameters else {
             return Err(Error::Unsupported(
@@ -4491,6 +4620,16 @@ impl FeatureSpec for BoundedDecodeFeature {
         }
     }
 
+    fn equivalent_memory_measure(&self) -> Option<EquivalentMemoryMeasureSpec> {
+        Some(EquivalentMemoryMeasureSpec {
+            strategy: crate::MemoryStrategy::BoundedDecode,
+            shared_layer: "LatentCodec",
+            quality_bound: "tiling_law_bounded_decode_quality",
+            memory_reduction_law: "peak_decode_workspace_scaled_by_tile_area",
+            reduces_activation_or_residency_peak: true,
+        })
+    }
+
     fn inapplicability_reasons(
         &self,
         route: &FeatureRouteStructure,
@@ -4553,6 +4692,405 @@ impl FeatureSpec for BoundedDecodeFeature {
     }
 }
 
+/// `"bounded_attention"` (`FeatureClass::Equivalent`, version 1):
+/// Quality-preserving R3 bounded-attention chunking owned by the shared backend `AttentionOp`
+/// (`SW-7009` / `MEM-1` / `MEM-4` / `BACK-2`).
+/// Guaranteed equivalent to unchunked attention; never alters quantization tiers or recipes.
+pub struct BoundedAttentionFeature;
+
+impl BoundedAttentionFeature {
+    pub const ID: &'static str = "bounded_attention";
+    pub const VERSION: u32 = 1;
+}
+
+impl FeatureSpec for BoundedAttentionFeature {
+    fn id(&self) -> &'static str {
+        Self::ID
+    }
+
+    fn version(&self) -> u32 {
+        Self::VERSION
+    }
+
+    fn class(&self) -> FeatureClass {
+        FeatureClass::Equivalent
+    }
+
+    fn parameter_schema(&self, _route: Option<&FeatureRouteStructure>) -> FeatureParameterSchema {
+        FeatureParameterSchema {
+            version: 1,
+            parameters: vec![FeatureParameterSpec {
+                name: "max_score_elements",
+                required: true,
+                domain: FeatureParameterDomain::IntegerRange {
+                    min: 1,
+                    max: u32::MAX,
+                    default: Some(CONSTRAINED_ATTN_SCORES_BUDGET as u32),
+                },
+                description:
+                    "Maximum attention score elements per AttentionOp chunk (e.g. 64 Mi elements)",
+            }],
+        }
+    }
+
+    fn relations(&self) -> FeatureRelations {
+        FeatureRelations {
+            conflicts_with_features: Vec::new(),
+            conflicts_with_axes: Vec::new(),
+            requires_features: Vec::new(),
+            requires_capabilities: vec!["attention_op"],
+            before: vec![TrajectoryObserverFeature::ID],
+            after: vec![HiresFixFeature::ID],
+        }
+    }
+
+    fn hook_bindings(&self) -> Vec<FeatureHookBinding> {
+        vec![FeatureHookBinding {
+            hook_point: HookPoint::AttentionBlock,
+            stage: RenderStage::Denoise,
+            timing: HookTiming::Observe,
+            pass_scope: None,
+            result_changing: false,
+        }]
+    }
+
+    fn memory_effect(&self) -> FeatureMemoryEffect {
+        FeatureMemoryEffect {
+            extra_resident_weight_bytes: 0,
+            transition_residency: TransitionResidency::None,
+            introduces_denoise_phase_boundary: false,
+            introduces_pass_boundary: false,
+            retains_single_pass_schedule: true,
+        }
+    }
+
+    fn equivalent_memory_measure(&self) -> Option<EquivalentMemoryMeasureSpec> {
+        Some(EquivalentMemoryMeasureSpec {
+            strategy: crate::MemoryStrategy::BoundedAttention,
+            shared_layer: "AttentionOp",
+            quality_bound: "fp_reduction_tolerance_query_or_head_chunked",
+            memory_reduction_law: "peak_score_bytes_bounded_by_max_score_elements",
+            reduces_activation_or_residency_peak: true,
+        })
+    }
+
+    fn inapplicability_reasons(
+        &self,
+        route: &FeatureRouteStructure,
+    ) -> Vec<FeatureInapplicabilityReason> {
+        let mut reasons = Vec::new();
+        if !route.supports_bounded_attention {
+            reasons.push(FeatureInapplicabilityReason {
+                code: FeatureInapplicabilityCode::MissingBoundedAttentionSupport,
+                message: format!(
+                    "route '{}' does not declare an AttentionOp-backed denoiser or R3 bounded-attention support",
+                    route.route_id
+                ),
+            });
+        }
+        reasons
+    }
+
+    fn rewrite_plan(
+        &self,
+        route: &FeatureRouteStructure,
+        plan: &mut ComposedRenderPlan,
+        parameters: &FeatureParameters,
+    ) -> Result<()> {
+        let FeatureParameters::BoundedAttention {
+            max_score_elements,
+            chunk_axis,
+        } = parameters
+        else {
+            return Err(Error::Unsupported(
+                "bounded_attention requires FeatureParameters::BoundedAttention".into(),
+            ));
+        };
+        if *max_score_elements == 0 {
+            return Err(Error::Unsupported(format!(
+                "{}: bounded_attention max_score_elements must be >= 1",
+                route.route_id
+            )));
+        }
+        for pass in &mut plan.passes {
+            pass.bounded_attention = Some(ComposedBoundedAttentionConfig {
+                max_score_elements: *max_score_elements,
+                chunk_axis: *chunk_axis,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// `"block_residency"` (`FeatureClass::Equivalent`, version 1):
+/// Quality-preserving R4 bounded transformer block-window residency owned by `BlockStack` and
+/// declared via `WeightPlan.blocks` (`SW-7009` / `MEM-1` / `MEM-4` / `HOOK-4`).
+/// Guaranteed equivalent to fully resident execution; never alters quantization tiers or recipes.
+pub struct BlockResidencyFeature;
+
+impl BlockResidencyFeature {
+    pub const ID: &'static str = "block_residency";
+    pub const VERSION: u32 = 1;
+}
+
+impl FeatureSpec for BlockResidencyFeature {
+    fn id(&self) -> &'static str {
+        Self::ID
+    }
+
+    fn version(&self) -> u32 {
+        Self::VERSION
+    }
+
+    fn class(&self) -> FeatureClass {
+        FeatureClass::Equivalent
+    }
+
+    fn parameter_schema(&self, route: Option<&FeatureRouteStructure>) -> FeatureParameterSchema {
+        let max_window = route
+            .and_then(|r| r.streamable_block_count)
+            .unwrap_or(64)
+            .max(1);
+        FeatureParameterSchema {
+            version: 1,
+            parameters: vec![FeatureParameterSpec {
+                name: "window_size",
+                required: true,
+                domain: FeatureParameterDomain::IntegerRange {
+                    min: 1,
+                    max: max_window,
+                    default: Some(1),
+                },
+                description:
+                    "Consecutive transformer blocks materialized per BlockStack residency window",
+            }],
+        }
+    }
+
+    fn relations(&self) -> FeatureRelations {
+        FeatureRelations {
+            conflicts_with_features: Vec::new(),
+            conflicts_with_axes: Vec::new(),
+            requires_features: Vec::new(),
+            requires_capabilities: vec!["streamable_block_layout"],
+            before: vec![TrajectoryObserverFeature::ID],
+            after: vec![HiresFixFeature::ID],
+        }
+    }
+
+    fn hook_bindings(&self) -> Vec<FeatureHookBinding> {
+        vec![FeatureHookBinding {
+            hook_point: HookPoint::AttentionBlock,
+            stage: RenderStage::Denoise,
+            timing: HookTiming::Observe,
+            pass_scope: None,
+            result_changing: false,
+        }]
+    }
+
+    fn memory_effect(&self) -> FeatureMemoryEffect {
+        FeatureMemoryEffect {
+            extra_resident_weight_bytes: 0,
+            transition_residency: TransitionResidency::None,
+            introduces_denoise_phase_boundary: false,
+            introduces_pass_boundary: false,
+            retains_single_pass_schedule: true,
+        }
+    }
+
+    fn equivalent_memory_measure(&self) -> Option<EquivalentMemoryMeasureSpec> {
+        Some(EquivalentMemoryMeasureSpec {
+            strategy: crate::MemoryStrategy::BoundedTransformerResidency,
+            shared_layer: "BlockStack",
+            quality_bound: "bit_exact_streaming_block_residency",
+            memory_reduction_law: "resident_block_bytes_scaled_by_window_over_blocks",
+            reduces_activation_or_residency_peak: true,
+        })
+    }
+
+    fn inapplicability_reasons(
+        &self,
+        route: &FeatureRouteStructure,
+    ) -> Vec<FeatureInapplicabilityReason> {
+        let mut reasons = Vec::new();
+        if route.streamable_block_count.is_none_or(|c| c == 0) {
+            reasons.push(FeatureInapplicabilityReason {
+                code: FeatureInapplicabilityCode::MissingStreamableBlockLayout,
+                message: format!(
+                    "route '{}' does not declare a streamable indexed block layout in WeightPlan.blocks",
+                    route.route_id
+                ),
+            });
+        }
+        reasons
+    }
+
+    fn rewrite_plan(
+        &self,
+        route: &FeatureRouteStructure,
+        plan: &mut ComposedRenderPlan,
+        parameters: &FeatureParameters,
+    ) -> Result<()> {
+        let FeatureParameters::BlockResidency { window_size } = parameters else {
+            return Err(Error::Unsupported(
+                "block_residency requires FeatureParameters::BlockResidency".into(),
+            ));
+        };
+        let max_blocks = route.streamable_block_count.ok_or_else(|| {
+            Error::Unsupported(format!(
+                "{}: block_residency requires a streamable indexed block layout",
+                route.route_id
+            ))
+        })?;
+        if *window_size == 0 || *window_size > max_blocks {
+            return Err(Error::Unsupported(format!(
+                "{}: block_residency window_size {} outside legal range 1..={max_blocks}",
+                route.route_id, window_size
+            )));
+        }
+        for pass in &mut plan.passes {
+            pass.block_residency = Some(ComposedBlockResidencyConfig {
+                window_size: *window_size,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// `"head_chunked_attention"` (`FeatureClass::Equivalent`, version 1):
+/// Quality-preserving R3 head-partitioned attention chunking owned by the shared backend
+/// `AttentionOp` (`SW-7011` / `PAT-2` / `MEM-1` / `MEM-4` / `HOOK-4` / `AP3`).
+///
+/// Evaluates complete attention heads in chunks of `head_chunk_size`, reducing peak attention
+/// score and workspace memory proportionally to `1 / ceil(heads / head_chunk_size)` while
+/// preserving mathematical output equivalence across independent attention heads (within
+/// floating-point summation/rounding tolerance). Automatically applies to every route backed by
+/// the shared `AttentionOp` with zero edits to family crates or SceneWorks admission.
+pub struct HeadChunkedAttentionFeature;
+
+impl HeadChunkedAttentionFeature {
+    pub const ID: &'static str = "head_chunked_attention";
+    pub const VERSION: u32 = 1;
+    pub const DEFAULT_HEAD_CHUNK_SIZE: u32 = 8;
+    pub const QUALITY_BOUND: &'static str =
+        "mathematical_head_partition_equivalence_within_fp_summation_tol";
+    pub const MEMORY_REDUCTION_LAW: &'static str =
+        "peak_attention_score_workspace_scaled_by_1_over_head_chunks";
+}
+
+impl FeatureSpec for HeadChunkedAttentionFeature {
+    fn id(&self) -> &'static str {
+        Self::ID
+    }
+
+    fn version(&self) -> u32 {
+        Self::VERSION
+    }
+
+    fn class(&self) -> FeatureClass {
+        FeatureClass::Equivalent
+    }
+
+    fn parameter_schema(&self, _route: Option<&FeatureRouteStructure>) -> FeatureParameterSchema {
+        FeatureParameterSchema {
+            version: 1,
+            parameters: vec![FeatureParameterSpec {
+                name: "head_chunk_size",
+                required: true,
+                domain: FeatureParameterDomain::IntegerRange {
+                    min: 1,
+                    max: 256,
+                    default: Some(Self::DEFAULT_HEAD_CHUNK_SIZE),
+                },
+                description: "Complete attention heads evaluated per AttentionOp chunk (reduces peak score/workspace memory by ~1 / head_chunks)",
+            }],
+        }
+    }
+
+    fn relations(&self) -> FeatureRelations {
+        FeatureRelations {
+            conflicts_with_features: Vec::new(),
+            conflicts_with_axes: Vec::new(),
+            requires_features: Vec::new(),
+            requires_capabilities: vec!["attention_op"],
+            before: vec![TrajectoryObserverFeature::ID],
+            after: vec![HiresFixFeature::ID],
+        }
+    }
+
+    fn hook_bindings(&self) -> Vec<FeatureHookBinding> {
+        vec![FeatureHookBinding {
+            hook_point: HookPoint::AttentionBlock,
+            stage: RenderStage::Denoise,
+            timing: HookTiming::Observe,
+            pass_scope: None,
+            result_changing: false,
+        }]
+    }
+
+    fn memory_effect(&self) -> FeatureMemoryEffect {
+        FeatureMemoryEffect {
+            extra_resident_weight_bytes: 0,
+            transition_residency: TransitionResidency::None,
+            introduces_denoise_phase_boundary: false,
+            introduces_pass_boundary: false,
+            retains_single_pass_schedule: true,
+        }
+    }
+
+    fn equivalent_memory_measure(&self) -> Option<EquivalentMemoryMeasureSpec> {
+        Some(EquivalentMemoryMeasureSpec {
+            strategy: crate::MemoryStrategy::BoundedAttention,
+            shared_layer: "AttentionOp",
+            quality_bound: Self::QUALITY_BOUND,
+            memory_reduction_law: Self::MEMORY_REDUCTION_LAW,
+            reduces_activation_or_residency_peak: true,
+        })
+    }
+
+    fn inapplicability_reasons(
+        &self,
+        route: &FeatureRouteStructure,
+    ) -> Vec<FeatureInapplicabilityReason> {
+        let mut reasons = Vec::new();
+        if !route.supports_attention_op() {
+            reasons.push(FeatureInapplicabilityReason {
+                code: FeatureInapplicabilityCode::MissingBoundedAttentionSupport,
+                message: format!(
+                    "route '{}' does not declare an AttentionOp-backed denoiser for head-chunked attention",
+                    route.route_id
+                ),
+            });
+        }
+        reasons
+    }
+
+    fn rewrite_plan(
+        &self,
+        route: &FeatureRouteStructure,
+        plan: &mut ComposedRenderPlan,
+        parameters: &FeatureParameters,
+    ) -> Result<()> {
+        let FeatureParameters::HeadChunkedAttention { head_chunk_size } = parameters else {
+            return Err(Error::Unsupported(
+                "head_chunked_attention requires FeatureParameters::HeadChunkedAttention".into(),
+            ));
+        };
+        if *head_chunk_size == 0 || *head_chunk_size > 256 {
+            return Err(Error::Unsupported(format!(
+                "{}: head_chunked_attention head_chunk_size {} outside legal range 1..=256",
+                route.route_id, head_chunk_size
+            )));
+        }
+        for pass in &mut plan.passes {
+            pass.head_chunked_attention = Some(ComposedHeadChunkedAttentionConfig {
+                head_chunk_size: *head_chunk_size,
+            });
+        }
+        Ok(())
+    }
+}
+
 /// `"trajectory_observer"` (`FeatureClass::Diagnostic`, version 1):
 /// Non-mutating diagnostic observer on `HookPoint::AttentionBlock` and `HookPoint::PhaseTransition`.
 pub struct TrajectoryObserverFeature;
@@ -4597,6 +5135,9 @@ impl FeatureSpec for TrajectoryObserverFeature {
                 PagFeature::ID,
                 InertPhaseSplitFeature::ID,
                 BoundedDecodeFeature::ID,
+                BoundedAttentionFeature::ID,
+                HeadChunkedAttentionFeature::ID,
+                BlockResidencyFeature::ID,
             ],
         }
     }
@@ -4694,6 +5235,9 @@ impl FeatureRegistry {
                 Box::new(PagFeature),
                 Box::new(InertPhaseSplitFeature),
                 Box::new(BoundedDecodeFeature),
+                Box::new(BoundedAttentionFeature),
+                Box::new(HeadChunkedAttentionFeature),
+                Box::new(BlockResidencyFeature),
                 Box::new(TrajectoryObserverFeature),
             ],
         }
@@ -4935,13 +5479,91 @@ impl FeatureRegistry {
     }
 }
 
+/// Unified structural conditioning check for `"low_res_start"` across descriptor resolution,
+/// `Capabilities::validate_request`, and `validate_low_res_start_request` (`SW-7010` / `COMP-5` /
+/// `DEC-13`).
+///
+/// Refuses with a typed [`Error::Unsupported`] unless:
+/// - the route is `NoiseStartSupported` with empty `req.conditioning` or plain single-reference
+///   img2img (when `allows_single_ref_img2img == true`), OR
+/// - the route declares shared [`ConditioningModuleSpec`]s where EVERY declared module is either
+///   `GeometryFree` or `GridAligned` with [`BoundaryRebuildSupport::Supported`], AND has
+///   `proof_qualified == true`, AND every conditioning input on `req` is accepted by at least one
+///   qualified module.
+pub fn validate_low_res_start_conditioning(
+    route_id: &str,
+    pass0_requirement: Pass0ConditioningRequirement,
+    conditioning_modules: &[ConditioningModuleSpec],
+    allows_single_ref_img2img: bool,
+    req: &GenerationRequest,
+) -> Result<()> {
+    let is_plain_single_reference_img2img = pass0_requirement
+        == Pass0ConditioningRequirement::NoiseStartSupported
+        && allows_single_ref_img2img
+        && req.source_image.is_none()
+        && req.conditioning.len() == 1
+        && matches!(req.conditioning[0], Conditioning::Reference { .. });
+
+    if pass0_requirement == Pass0ConditioningRequirement::NoiseStartSupported
+        && (req.conditioning.is_empty() || is_plain_single_reference_img2img)
+    {
+        return Ok(());
+    }
+
+    if conditioning_modules.is_empty() {
+        return Err(Error::Unsupported(if !req.conditioning.is_empty() {
+            format!("{route_id}: low_res_start conflicts with pass-0 edit/reference/control conditioning")
+        } else {
+            format!(
+                "{route_id}: route requires pass-0 conditioning without a boundary-qualified ConditioningModuleSpec and does not support low_res_start"
+            )
+        }));
+    }
+
+    for module in conditioning_modules {
+        if !module.supports_geometry_transition() {
+            let reason = match &module.boundary_rebuild {
+                BoundaryRebuildSupport::Unsupported { reason } => reason.as_str(),
+                BoundaryRebuildSupport::Supported => "unsupported geometry transition",
+            };
+            return Err(Error::Unsupported(format!(
+                "{route_id}: low_res_start refused for grid-aligned conditioning module '{}' ({}): {reason}",
+                module.module_id, module.kind
+            )));
+        }
+        if !module.proof_qualified {
+            return Err(Error::Unsupported(format!(
+                "{route_id}: low_res_start refused for conditioning module '{}' ({}): missing verified phase-boundary proof qualification",
+                module.module_id, module.kind
+            )));
+        }
+    }
+
+    for cond in &req.conditioning {
+        let kind = cond.kind();
+        let covered = conditioning_modules
+            .iter()
+            .any(|m| m.accepted_kinds.contains(&kind));
+        if !covered {
+            return Err(Error::Unsupported(format!(
+                "{route_id}: low_res_start refused for conditioning kind {kind:?}: no boundary-qualified conditioning module handles it"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 /// Validate a request attempting to use `"low_res_start"` on `descriptor` / `render_plan` (HOOK-5).
 ///
-/// Refuses with a typed [`Error::Unsupported`] when:
-/// - the route is structurally inapplicable (e.g. `flux1_dev_control`, `flux1_dev_ip_adapter`,
-///   `flux1_schnell_ip_adapter`, `flux1_dev_pulid` / `pulid_flux`, or an unmigrated route);
+/// Shares the exact same structural conditioning qualification rule as
+/// [`LowResStartSpec::resolve_for_descriptor`] and [`crate::Capabilities::validate_request`] (`SW-7010` /
+/// `COMP-5` / `DEC-13`), refusing with a typed [`Error::Unsupported`] when:
+/// - the route is structurally inapplicable (missing render plan, unpack/repack, low-res denoiser
+///   support, or unqualified pass-0 conditioning);
 /// - `req.phases` is `Some(...)`;
-/// - `req.conditioning` is non-empty on pass 0 (reference, control, or edit conditioning);
+/// - `req.conditioning` carries any conditioning not covered by a boundary-qualified
+///   [`ConditioningModuleSpec`] (or plain single-reference img2img on a supporting noise-start route);
 /// - `k` is outside `1..executed_steps` or `scale` is outside `0.25..=0.9`.
 pub fn validate_low_res_start_request(
     descriptor: &ModelDescriptor,
@@ -4957,18 +5579,18 @@ pub fn validate_low_res_start_request(
             descriptor.id
         )));
     }
-    if !req.conditioning.is_empty() {
-        return Err(Error::Unsupported(format!(
-            "{}: low_res_start requires a noise-start pass and conflicts with pass-0 conditioning",
-            descriptor.id
-        )));
-    }
     let route = FeatureRouteStructure::from_descriptor_and_plan(descriptor, render_plan);
     let stride = route.pixel_stride.unwrap_or(16);
-    if route.pass0_conditioning == Pass0ConditioningRequirement::NoiseStartSupported
-        && descriptor.denoiser_output_latent_space.is_some()
-        && render_plan.is_some()
-    {
+    validate_low_res_start_conditioning(
+        descriptor.id,
+        route.pass0_conditioning,
+        &route.conditioning_modules,
+        descriptor
+            .capabilities
+            .allows_low_res_start_single_ref_img2img,
+        req,
+    )?;
+    if descriptor.denoiser_output_latent_space.is_some() && render_plan.is_some() {
         LowResStartSpec::new(k, scale).resolve_for_descriptor(
             descriptor,
             req,
@@ -4991,11 +5613,19 @@ pub fn validate_low_res_start_request(
         sigmas,
         None,
     )?;
+    let is_plain_single_reference_img2img = route.pass0_conditioning
+        == Pass0ConditioningRequirement::NoiseStartSupported
+        && descriptor
+            .capabilities
+            .allows_low_res_start_single_ref_img2img
+        && req.source_image.is_none()
+        && req.conditioning.len() == 1
+        && matches!(req.conditioning[0], Conditioning::Reference { .. });
     let base_plan = ComposedRenderPlan {
         route_id: route.route_id.clone(),
         backend: route.backend.clone(),
         request_has_phases: req.features.phases.is_some(),
-        pass0_has_conditioning: !req.conditioning.is_empty(),
+        pass0_has_conditioning: !req.conditioning.is_empty() && !is_plain_single_reference_img2img,
         resolved_feature_order: Vec::new(),
         passes: vec![pass0],
     };
@@ -5028,6 +5658,7 @@ mod tests {
             supports_spatial_unpack_repack: true,
             supports_clean_estimate_renoise_transition: true,
             pass0_conditioning: Pass0ConditioningRequirement::NoiseStartSupported,
+            conditioning_modules: Vec::new(),
             supports_multiphase_denoise: false,
             supports_produced_reference_multipass: true,
             supports_expert_switching: true,
@@ -5037,6 +5668,8 @@ mod tests {
             token_width: Some(64),
             min_size: Some(256),
             tiling_law: Some(crate::latent_codec::KL2D_16CH_TILING_LAW),
+            supports_bounded_attention: true,
+            streamable_block_count: Some(50),
         }
     }
 
@@ -5111,6 +5744,14 @@ mod tests {
                 tile_edge: 512,
                 overlap: 64,
             },
+            BoundedAttentionFeature::ID => FeatureParameters::BoundedAttention {
+                max_score_elements: CONSTRAINED_ATTN_SCORES_BUDGET,
+                chunk_axis: AttnChunkAxis::QueryRows,
+            },
+            HeadChunkedAttentionFeature::ID => FeatureParameters::HeadChunkedAttention {
+                head_chunk_size: HeadChunkedAttentionFeature::DEFAULT_HEAD_CHUNK_SIZE,
+            },
+            BlockResidencyFeature::ID => FeatureParameters::BlockResidency { window_size: 1 },
             TrajectoryObserverFeature::ID => FeatureParameters::TrajectoryObserver {
                 label: "step_trace".into(),
             },
@@ -5541,6 +6182,9 @@ mod tests {
 
         let reversed_registry = FeatureRegistry::with_specs(vec![
             Box::new(TrajectoryObserverFeature),
+            Box::new(BlockResidencyFeature),
+            Box::new(HeadChunkedAttentionFeature),
+            Box::new(BoundedAttentionFeature),
             Box::new(BoundedDecodeFeature),
             Box::new(InertPhaseSplitFeature),
             Box::new(PagFeature),
@@ -5553,8 +6197,11 @@ mod tests {
         let rotated_registry = FeatureRegistry::with_specs(vec![
             Box::new(WanExpertSwitchFeature),
             Box::new(HiresFixFeature),
+            Box::new(BlockResidencyFeature),
+            Box::new(HeadChunkedAttentionFeature),
             Box::new(TrajectoryObserverFeature),
             Box::new(LowResStartFeature),
+            Box::new(BoundedAttentionFeature),
             Box::new(BoundedDecodeFeature),
             Box::new(PagFeature),
             Box::new(KreaMultiphaseFeature),
@@ -7226,5 +7873,354 @@ mod tests {
 
         // Absent route falls back to 0.
         assert_eq!(overlap_min(&spec.parameter_schema(None)), 0);
+    }
+
+    #[test]
+    fn bounded_attention_and_block_residency_register_as_equivalent_and_flip_structurally_hook4() {
+        let registry = FeatureRegistry::standard();
+        let r3 = registry
+            .get(BoundedAttentionFeature::ID)
+            .expect("bounded_attention must be registered");
+        let r4 = registry
+            .get(BlockResidencyFeature::ID)
+            .expect("block_residency must be registered");
+
+        assert_eq!(r3.class(), FeatureClass::Equivalent);
+        assert_eq!(r4.class(), FeatureClass::Equivalent);
+        assert_eq!(r3.hook_bindings()[0].hook_point, HookPoint::AttentionBlock);
+        assert_eq!(r4.hook_bindings()[0].hook_point, HookPoint::AttentionBlock);
+
+        let route = synthetic_full_route();
+        assert!(r3.applicability(&route).applicable);
+        assert!(r4.applicability(&route).applicable);
+
+        // Removing the structural preconditions flips applicability immediately with typed codes.
+        let mut no_r3 = route.clone();
+        no_r3.supports_bounded_attention = false;
+        let r3_app = r3.applicability(&no_r3);
+        assert!(!r3_app.applicable);
+        assert!(r3_app
+            .reasons
+            .iter()
+            .any(|r| r.code == FeatureInapplicabilityCode::MissingBoundedAttentionSupport));
+
+        let mut no_r4 = route.clone();
+        no_r4.streamable_block_count = None;
+        let r4_app = r4.applicability(&no_r4);
+        assert!(!r4_app.applicable);
+        assert!(r4_app
+            .reasons
+            .iter()
+            .any(|r| r.code == FeatureInapplicabilityCode::MissingStreamableBlockLayout));
+
+        // Compose R2 + R3 + R4 + HiresFix + Observer across all passes.
+        let composed = registry
+            .compose(
+                &route,
+                synthetic_base_plan(&route, 8),
+                &[
+                    sample_invocation(BoundedAttentionFeature::ID),
+                    sample_invocation(BlockResidencyFeature::ID),
+                    sample_invocation(BoundedDecodeFeature::ID),
+                    sample_invocation(HiresFixFeature::ID),
+                    sample_invocation(TrajectoryObserverFeature::ID),
+                ],
+            )
+            .unwrap();
+        assert_eq!(composed.passes.len(), 2);
+        for pass in &composed.passes {
+            assert_eq!(
+                pass.bounded_attention,
+                Some(ComposedBoundedAttentionConfig {
+                    max_score_elements: CONSTRAINED_ATTN_SCORES_BUDGET,
+                    chunk_axis: AttnChunkAxis::QueryRows,
+                })
+            );
+            assert_eq!(
+                pass.block_residency,
+                Some(ComposedBlockResidencyConfig { window_size: 1 })
+            );
+        }
+
+        // Invalid parameters fail closed.
+        assert!(registry
+            .compose(
+                &route,
+                synthetic_base_plan(&route, 8),
+                &[FeatureInvocation {
+                    feature_id: BoundedAttentionFeature::ID.to_string(),
+                    parameters: FeatureParameters::BoundedAttention {
+                        max_score_elements: 0,
+                        chunk_axis: AttnChunkAxis::QueryRows,
+                    },
+                }],
+            )
+            .is_err());
+        assert!(registry
+            .compose(
+                &route,
+                synthetic_base_plan(&route, 8),
+                &[FeatureInvocation {
+                    feature_id: BlockResidencyFeature::ID.to_string(),
+                    parameters: FeatureParameters::BlockResidency { window_size: 51 },
+                }],
+            )
+            .is_err());
+    }
+
+    /// SW-7010 (COMP-5 / FEAT-1 / DEC-13 / HOOK-4): Conditioned routes become eligible for
+    /// `low_res_start` ONLY when EVERY conditioning module is either `GeometryFree` or
+    /// `GridAligned` with `BoundaryRebuildSupport::Supported`, AND `proof_qualified == true`.
+    /// Unsupported rebuilds, missing proofs, and unmigrated conditioned routes fail closed with
+    /// typed reasons consistently across `LowResStartFeature`, `LowResStartSpec::resolve_for_descriptor`,
+    /// `Capabilities::validate_request`, and `validate_low_res_start_request`.
+    #[test]
+    fn sw7010_low_res_start_qualifies_rebuilt_and_geometry_free_conditioning_and_refuses_unqualified(
+    ) {
+        use crate::conditioning_module::{
+            BoundaryRebuildSupport, ConditioningModuleSpec, ReferenceConcatMode,
+        };
+
+        let probe_img = Image {
+            width: 64,
+            height: 64,
+            pixels: vec![0; 64 * 64 * 3],
+        };
+        let control_req = GenerationRequest {
+            prompt: "a lighthouse".into(),
+            width: 512,
+            height: 512,
+            count: 1,
+            conditioning: vec![Conditioning::Control {
+                image: probe_img.clone(),
+                kind: ControlKind::Pose,
+                scale: Some(0.7),
+            }],
+            features: crate::FeatureParams {
+                low_res_start: Some(LowResStartSpec::new(2, Some(0.5))),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ref_req = GenerationRequest {
+            prompt: "a portrait".into(),
+            width: 512,
+            height: 512,
+            count: 1,
+            conditioning: vec![Conditioning::Reference {
+                image: probe_img.clone(),
+                strength: Some(0.7),
+            }],
+            features: crate::FeatureParams {
+                low_res_start: Some(LowResStartSpec::new(2, Some(0.5))),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 1. Qualified GridAligned ControlNet (`BoundaryRebuildSupport::Supported` + `proof_qualified`).
+        let mut ctrl_route = synthetic_full_route();
+        ctrl_route.route_id = "qualified_control".into();
+        ctrl_route.pass0_conditioning = Pass0ConditioningRequirement::RequiresControl;
+        ctrl_route.conditioning_modules = vec![ConditioningModuleSpec::controlnet(
+            "flux_controlnet_union",
+            BoundaryRebuildSupport::Supported,
+        )
+        .with_proof_qualified()];
+        let ctrl_app = LowResStartFeature.applicability(&ctrl_route);
+        assert!(ctrl_app.applicable, "reasons: {:?}", ctrl_app.reasons);
+
+        // 2. Qualified GeometryFree IP-Adapter and OwnGeometry reference concat.
+        let mut ip_route = synthetic_full_route();
+        ip_route.route_id = "qualified_ip".into();
+        ip_route.pass0_conditioning = Pass0ConditioningRequirement::RequiresReference;
+        ip_route.conditioning_modules =
+            vec![ConditioningModuleSpec::ip_adapter("xlabs_ip_adapter").with_proof_qualified()];
+        assert!(LowResStartFeature.applicability(&ip_route).applicable);
+
+        let mut edit_route = synthetic_full_route();
+        edit_route.route_id = "qualified_edit".into();
+        edit_route.pass0_conditioning = Pass0ConditioningRequirement::RequiresEdit;
+        edit_route.conditioning_modules = vec![ConditioningModuleSpec::reference_concat(
+            "flux2_ref_token_concat",
+            ReferenceConcatMode::OwnGeometry,
+            BoundaryRebuildSupport::Supported,
+            vec![
+                ConditioningKind::Reference,
+                ConditioningKind::MultiReference,
+            ],
+        )
+        .with_proof_qualified()];
+        assert!(LowResStartFeature.applicability(&edit_route).applicable);
+
+        // 3. Unqualified proof (`proof_qualified: false`) -> refused with ConditioningBoundaryProofMissing.
+        let mut unproved_ctrl = ctrl_route.clone();
+        unproved_ctrl.conditioning_modules[0].proof_qualified = false;
+        let unproved_app = LowResStartFeature.applicability(&unproved_ctrl);
+        assert!(!unproved_app.applicable);
+        assert!(unproved_app
+            .reasons
+            .iter()
+            .any(|r| r.code == FeatureInapplicabilityCode::ConditioningBoundaryProofMissing));
+
+        // 4. Unsupported grid-aligned rebuild -> refused with ConditioningBoundaryRebuildUnsupported.
+        let mut unrebuildable = ctrl_route.clone();
+        unrebuildable.conditioning_modules[0].boundary_rebuild =
+            BoundaryRebuildSupport::unsupported("legacy fixed-grid control residuals");
+        let unrebuildable_app = LowResStartFeature.applicability(&unrebuildable);
+        assert!(!unrebuildable_app.applicable);
+        assert!(unrebuildable_app
+            .reasons
+            .iter()
+            .any(|r| r.code == FeatureInapplicabilityCode::ConditioningBoundaryRebuildUnsupported));
+
+        // 5. Unmigrated conditioned route (empty `conditioning_modules`) -> ConflictsWithPass0ControlConditioning.
+        let mut unmigrated = ctrl_route.clone();
+        unmigrated.conditioning_modules.clear();
+        let unmigrated_app = LowResStartFeature.applicability(&unmigrated);
+        assert!(!unmigrated_app.applicable);
+        assert!(unmigrated_app
+            .reasons
+            .iter()
+            .any(|r| r.code == FeatureInapplicabilityCode::ConflictsWithPass0ControlConditioning));
+
+        // 6. Unified request validation across `resolve_for_descriptor`, `Capabilities::validate_request`,
+        //    and `validate_low_res_start_request`.
+        let qualified_ctrl_desc = ModelDescriptor {
+            encoder_contract: None,
+            denoiser_output_latent_space: Some(&FLUX1_LATENT_SPACE),
+            control_kinds: Some(AcceptedControlKinds::Only(vec![ControlKind::Pose])),
+            required_components: &[],
+            id: "qualified_control",
+            family: "flux",
+            backend: "mlx",
+            modality: Modality::Image,
+            capabilities: Capabilities {
+                conditioning: vec![ConditioningKind::Control],
+                min_size: 256,
+                max_size: 2048,
+                max_count: 1,
+                supports_low_res_start: true,
+                pass0_requirement: Pass0ConditioningRequirement::RequiresControl,
+                conditioning_modules: ctrl_route.conditioning_modules.clone(),
+                ..Default::default()
+            },
+        };
+        let planner = RenderPlanRegistration {
+            provider_id: "qualified_control",
+            compile: |spec, req| {
+                if !matches!(req.conditioning.as_slice(), [Conditioning::Control { .. }]) {
+                    return Err(Error::Unsupported("control required".into()));
+                }
+                let desc = ModelDescriptor {
+                    encoder_contract: None,
+                    denoiser_output_latent_space: Some(&FLUX1_LATENT_SPACE),
+                    control_kinds: Some(AcceptedControlKinds::Only(vec![ControlKind::Pose])),
+                    required_components: &[],
+                    id: "qualified_control",
+                    family: "flux",
+                    backend: "mlx",
+                    modality: Modality::Image,
+                    capabilities: Capabilities {
+                        conditioning: vec![ConditioningKind::Control],
+                        min_size: 256,
+                        max_size: 2048,
+                        max_count: 1,
+                        supports_low_res_start: true,
+                        pass0_requirement: Pass0ConditioningRequirement::RequiresControl,
+                        conditioning_modules: vec![ConditioningModuleSpec::controlnet(
+                            "flux_controlnet_union",
+                            BoundaryRebuildSupport::Supported,
+                        )
+                        .with_proof_qualified()],
+                        ..Default::default()
+                    },
+                };
+                RenderPlan::packed_image_trajectory(
+                    &desc,
+                    req,
+                    crate::render::PackedImagePass {
+                        pixel_stride: 16,
+                        token_width: 64,
+                        sampler: "euler",
+                        guidance: 3.5,
+                        sigmas: vec![1.0, 0.75, 0.5, 0.25, 0.0],
+                        executed_steps: 4,
+                        capture_sigma: 0.0,
+                    },
+                )
+                .map(|p| Some(p.bind_load(spec)))
+            },
+        };
+
+        assert!(qualified_ctrl_desc
+            .capabilities
+            .validate_request(qualified_ctrl_desc.id, &control_req)
+            .is_ok());
+        assert!(LowResStartSpec::new(2, Some(0.5))
+            .resolve_for_descriptor(&qualified_ctrl_desc, &control_req, 4, 16)
+            .is_ok());
+        let composed = validate_low_res_start_request(
+            &qualified_ctrl_desc,
+            Some(&planner),
+            &control_req,
+            4,
+            2,
+            Some(0.5),
+        )
+        .expect("qualified control route must compose with low_res_start");
+        assert_eq!(composed.passes[0].phases.len(), 2);
+
+        // Sending an uncovered conditioning kind (`Reference` on a ControlNet-only route) fails closed.
+        assert!(matches!(
+            LowResStartSpec::new(2, Some(0.5)).resolve_for_descriptor(
+                &qualified_ctrl_desc,
+                &ref_req,
+                4,
+                16
+            ),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            validate_low_res_start_request(
+                &qualified_ctrl_desc,
+                Some(&planner),
+                &ref_req,
+                4,
+                2,
+                Some(0.5),
+            ),
+            Err(Error::Unsupported(_))
+        ));
+
+        // Dropping `proof_qualified` refuses across all entry points.
+        let mut unproved_desc = qualified_ctrl_desc.clone();
+        unproved_desc.capabilities.conditioning_modules[0].proof_qualified = false;
+        assert!(matches!(
+            unproved_desc
+                .capabilities
+                .validate_request(unproved_desc.id, &control_req),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            LowResStartSpec::new(2, Some(0.5)).resolve_for_descriptor(
+                &unproved_desc,
+                &control_req,
+                4,
+                16
+            ),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            validate_low_res_start_request(
+                &unproved_desc,
+                Some(&planner),
+                &control_req,
+                4,
+                2,
+                Some(0.5),
+            ),
+            Err(Error::Unsupported(_))
+        ));
     }
 }

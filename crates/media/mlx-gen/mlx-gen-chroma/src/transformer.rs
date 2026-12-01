@@ -476,7 +476,7 @@ pub(crate) const SINGLE_ADAPTER_PATHS: &[&str] = &[
 /// rebuilt from a snapshot view and whose adapter targets are enumerable.
 ///
 /// A trait rather than two near-identical code paths, so the capture/replay/verify logic in
-/// [`crate::block_stream`] is written once and cannot drift between the double and single stacks.
+/// [`crate::residency`] is written once and cannot drift between the double and single stacks.
 pub(crate) trait StreamBlock: Sized {
     /// The block-local dotted adapter paths this block type exposes.
     const ADAPTER_PATHS: &'static [&'static str];
@@ -762,7 +762,7 @@ pub struct ChromaTransformer {
     /// Ladder rung 4 (SC-15520): the reopenable snapshot description a windowed forward rebuilds
     /// blocks from. `None` on every ordinary load, which keeps the resident path byte-for-byte
     /// unchanged.
-    block_stream: Option<crate::block_stream::ChromaBlockStream>,
+    block_stream: Option<crate::residency::ChromaBlockStream>,
 }
 
 impl ChromaTransformer {
@@ -832,9 +832,7 @@ impl ChromaTransformer {
     /// (quantization, adapters) has completed, so the stream captures the state the resident blocks
     /// actually ended up in rather than a second derivation of it.
     pub(crate) fn with_block_stream(mut self, source: mlx_gen::WeightsSource) -> Self {
-        self.block_stream = Some(crate::block_stream::ChromaBlockStream::new(
-            source, self.cfg,
-        ));
+        self.block_stream = Some(crate::residency::ChromaBlockStream::new(source, self.cfg));
         self
     }
 
@@ -846,7 +844,7 @@ impl ChromaTransformer {
         };
         stream.capture_adapters(&mut self.double_blocks, &mut self.single_blocks);
         let (double, single) = (stream.double_blocks(), stream.single_blocks());
-        crate::block_stream::evict_resident_blocks(
+        crate::residency::evict_resident_blocks(
             &mut self.double_blocks,
             &mut self.single_blocks,
             double,
@@ -871,7 +869,7 @@ impl ChromaTransformer {
         &self,
         size: Option<usize>,
         cancel: &'a mlx_gen::CancelFlag,
-    ) -> Result<Option<crate::block_stream::ChromaBlockWindow<'a>>> {
+    ) -> Result<Option<crate::residency::ChromaBlockWindow<'a>>> {
         let Some(size) = size else { return Ok(None) };
         let stream = self.block_stream.as_ref().ok_or_else(|| {
             Error::Unsupported(
@@ -880,7 +878,7 @@ impl ChromaTransformer {
                     .to_owned(),
             )
         })?;
-        Ok(Some(crate::block_stream::ChromaBlockWindow::new(
+        Ok(Some(crate::residency::ChromaBlockWindow::new(
             stream.double_blocks(),
             stream.single_blocks(),
             size,
@@ -996,7 +994,7 @@ impl ChromaTransformer {
         rope: &RopeTable,
         mask_ref: Option<&Array>,
         attention: AttentionPlan<'_>,
-        window: Option<crate::block_stream::ChromaBlockWindow<'_>>,
+        window: Option<crate::residency::ChromaBlockWindow<'_>>,
     ) -> Result<Array> {
         let hidden = self.x_embedder.forward(hidden)?;
         let encoder = self.context_embedder.forward(encoder)?;
@@ -1040,29 +1038,41 @@ impl ChromaTransformer {
                         "chroma: double block plan depth mismatch".to_owned(),
                     ));
                 }
-                let (e, h) = mlx_gen::block_residency::run_windowed(
-                    &window.double,
+                let stack = mlx_gen::block_stack::MlxBlockStack::new(
+                    mlx_gen::block_stack::BlockStackLayout::mmdit(
+                        "chroma",
+                        "double_blocks.",
+                        source.double_blocks(),
+                        "single_blocks.",
+                        source.single_blocks(),
+                        true,
+                    ),
+                )?;
+                let config =
+                    mlx_gen::block_stack::BlockStackConfig::windowed(window.double.window());
+                let ((e, h), _diag) = stack.run_streamed(
+                    0,
+                    &config,
                     window.cancel,
                     (encoder, hidden),
+                    &mut mlx_gen::block_stack::NoopBlockHooks,
                     || source.open(),
-                    |(mut encoder, mut hidden), view, range| {
-                        for i in range {
-                            let block = source.materialize_double(view, i)?;
-                            let temb = double_temb(i)?;
-                            (encoder, hidden) = block
-                                .forward(&hidden, &encoder, &temb, rope, mask_ref, attention)
-                                .map_err(|error| {
-                                    Error::Msg(format!(
-                                        "chroma block stream: double block {i} forward: {error}"
-                                    ))
-                                })?;
-                        }
-                        Ok((encoder, hidden))
-                    },
+                    |view, i| source.materialize_double(view, i),
                     // LOAD-BEARING: MLX is lazy, so the carried activation is an unevaluated graph
                     // node still referencing the window's weights. Dropping before forcing
                     // evaluation frees nothing and the bound silently does not hold.
                     |(encoder, hidden)| mlx_gen::exec_policy::materialize_all([encoder, hidden]),
+                    |block, (encoder, hidden), _kv, ctx| {
+                        let i = ctx.local_index;
+                        let temb = double_temb(i)?;
+                        block
+                            .forward(&hidden, &encoder, &temb, rope, mask_ref, attention)
+                            .map_err(|error| {
+                                Error::Msg(format!(
+                                    "chroma block stream: double block {i} forward: {error}"
+                                ))
+                            })
+                    },
                 )?;
                 encoder = e;
                 hidden = h;
@@ -1084,27 +1094,40 @@ impl ChromaTransformer {
                         "chroma: single block plan depth mismatch".to_owned(),
                     ));
                 }
-                joint = mlx_gen::block_residency::run_windowed(
-                    &window.single,
+                let stack = mlx_gen::block_stack::MlxBlockStack::new(
+                    mlx_gen::block_stack::BlockStackLayout::mmdit(
+                        "chroma",
+                        "double_blocks.",
+                        source.double_blocks(),
+                        "single_blocks.",
+                        source.single_blocks(),
+                        true,
+                    ),
+                )?;
+                let config =
+                    mlx_gen::block_stack::BlockStackConfig::windowed(window.single.window());
+                let (next_joint, _diag) = stack.run_streamed(
+                    1,
+                    &config,
                     window.cancel,
                     joint,
+                    &mut mlx_gen::block_stack::NoopBlockHooks,
                     || source.open(),
-                    |mut joint, view, range| {
-                        for i in range {
-                            let block = source.materialize_single(view, i)?;
-                            let temb = rows(pooled, 3 * i as i32, 3)?;
-                            joint = block
-                                .forward(&joint, &temb, rope, mask_ref, attention)
-                                .map_err(|error| {
-                                    Error::Msg(format!(
-                                        "chroma block stream: single block {i} forward: {error}"
-                                    ))
-                                })?;
-                        }
-                        Ok(joint)
-                    },
+                    |view, i| source.materialize_single(view, i),
                     mlx_gen::exec_policy::materialize,
+                    |block, joint, _kv, ctx| {
+                        let i = ctx.local_index;
+                        let temb = rows(pooled, 3 * i as i32, 3)?;
+                        block
+                            .forward(&joint, &temb, rope, mask_ref, attention)
+                            .map_err(|error| {
+                                Error::Msg(format!(
+                                    "chroma block stream: single block {i} forward: {error}"
+                                ))
+                            })
+                    },
                 )?;
+                joint = next_joint;
             }
         }
 
@@ -1120,7 +1143,7 @@ impl ChromaTransformer {
         self.proj_out.forward(&hidden)
     }
 
-    fn stream_source(&self) -> Result<&crate::block_stream::ChromaBlockStream> {
+    fn stream_source(&self) -> Result<&crate::residency::ChromaBlockStream> {
         if !self.double_blocks.is_empty() || !self.single_blocks.is_empty() {
             return Err(Error::Msg(
                 "chroma: a windowed forward ran against a transformer that still holds resident \

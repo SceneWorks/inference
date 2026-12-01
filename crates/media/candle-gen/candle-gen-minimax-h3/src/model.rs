@@ -839,7 +839,7 @@ pub(crate) fn load_conditioner(te_dir: &Path, device: &Device) -> Result<MiniMax
     let shards = candle_gen::loader::sorted_safetensors(te_dir, "minimax-h3 te")?;
     let prefixes = lm_prefixes(LM_PREFIX, &cfg);
     let refs: Vec<&str> = prefixes.iter().map(String::as_str).collect();
-    let policy = crate::block_stream::current();
+    let policy = crate::residency::current();
     let load_device = if policy.is_some() {
         &Device::Cpu
     } else {
@@ -851,7 +851,7 @@ pub(crate) fn load_conditioner(te_dir: &Path, device: &Device) -> Result<MiniMax
         TE_STORE_DTYPE,
         &refs,
     )?;
-    if let Some(policy) = crate::block_stream::current() {
+    if let Some(policy) = crate::residency::current() {
         w.stage_projection_windows(&policy.device);
     }
     let mut te = MiniMaxH3TextEncoder::from_weights(&w, LM_PREFIX, &cfg, TE_STORE_DTYPE)?;
@@ -893,13 +893,13 @@ pub(crate) fn streaming_supported(spec: &LoadSpec) -> Result<bool> {
         staged_component_dir(spec, crate::tier::DIT_COMPONENT),
         staged_component_dir(spec, crate::tier::TEXT_ENCODER_COMPONENT),
     );
-    if !crate::block_stream::component_supported(&paths.dit_dir)?
-        || !crate::block_stream::component_supported(&paths.text_encoder_dir)?
+    if !crate::residency::component_supported(&paths.dit_dir)?
+        || !crate::residency::component_supported(&paths.text_encoder_dir)?
     {
         return Ok(false);
     }
     let reference = paths.reference_dit_dir;
-    if reference.is_dir() && !crate::block_stream::component_supported(&reference)? {
+    if reference.is_dir() && !crate::residency::component_supported(&reference)? {
         return Ok(false);
     }
     Ok(true)
@@ -1135,7 +1135,7 @@ impl MiniMaxH3 {
     /// The partition is mapped to its **resolved tier directory** through `Self::partition_dir`,
     /// so a staged tier's DiT is denoised from rather than the root's.
     pub fn load_task_dit(&self, partition: &str) -> Result<MiniMaxH3Dit> {
-        let policy = crate::block_stream::current();
+        let policy = crate::residency::current();
         let load_device = if policy.is_some() {
             &Device::Cpu
         } else {
@@ -1319,7 +1319,7 @@ impl MiniMaxH3 {
         warm: &mut VideoWarm,
     ) -> Result<bool> {
         let keep = crate::warm::keeps_components_warm(req)
-            && crate::block_stream::current().is_none()
+            && crate::residency::current().is_none()
             && self.warm_set_fits_now(req, task, evaluations, warm);
         if !keep && !warm.is_empty() {
             *warm = VideoWarm::default();
@@ -1436,7 +1436,7 @@ impl MiniMaxH3 {
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
         let _stream_request =
-            crate::block_stream::RequestGuard::enter(req, self.load_shape, &self.device)?;
+            crate::residency::RequestGuard::enter(req, self.load_shape, &self.device)?;
         *self.veda_report.borrow_mut() = candle_gen::gen_core::VedaExecutionReport {
             requested: req
                 .extensions

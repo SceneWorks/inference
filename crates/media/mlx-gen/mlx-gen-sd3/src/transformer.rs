@@ -1104,7 +1104,7 @@ pub struct Sd3Transformer {
     time_text_embed: TimeTextEmbed,
     context_embedder: AdaptableLinear,
     blocks: Vec<JointBlock>,
-    block_stream: Option<crate::block_stream::Sd3BlockStream>,
+    block_stream: Option<crate::residency::Sd3BlockStream>,
     norm_out: AdaLnContinuous,
     proj_out: AdaptableLinear,
 }
@@ -1180,10 +1180,9 @@ impl Sd3Transformer {
     /// The number of joint `transformer_blocks` — the trainer's gradient-checkpoint bookkeeping
     /// indexes per block.
     pub fn num_blocks(&self) -> usize {
-        self.block_stream.as_ref().map_or(
-            self.blocks.len(),
-            crate::block_stream::Sd3BlockStream::blocks,
-        )
+        self.block_stream
+            .as_ref()
+            .map_or(self.blocks.len(), crate::residency::Sd3BlockStream::blocks)
     }
 
     pub(crate) fn with_block_stream(
@@ -1191,7 +1190,7 @@ impl Sd3Transformer {
         inventory: crate::artifact_inventory::Sd3ArtifactInventory,
         arch: Sd3Arch,
     ) -> Self {
-        self.block_stream = Some(crate::block_stream::Sd3BlockStream::new(inventory, arch));
+        self.block_stream = Some(crate::residency::Sd3BlockStream::new(inventory, arch));
         self
     }
 
@@ -1199,7 +1198,7 @@ impl Sd3Transformer {
         let Some(stream) = &self.block_stream else {
             return Ok(());
         };
-        crate::block_stream::evict_resident_blocks(&mut self.blocks, stream.blocks())
+        crate::residency::evict_resident_blocks(&mut self.blocks, stream.blocks())
     }
 
     /// Cast the whole MMDiT to the training compute `dtype` in place (T2 sc-7883). Covers every
@@ -1345,20 +1344,35 @@ impl Sd3Transformer {
                         .to_owned(),
                 )
             })?;
-            let mut weights = stream.open()?;
-            for index in 0..stream.blocks() {
-                if cancel.is_cancelled() {
-                    return Err(Error::Canceled);
-                }
-                let block = stream.materialize(&mut weights, index)?;
-                let (i, t) = block.forward(&img, &txt, &temb, plan)?;
-                MlxExecPolicy::new().materialize_all([&i, &t])?;
-                img = i;
-                txt = t;
-                drop(block);
-                mlx_rs::memory::clear_cache();
-                stream.verify_materialized_window()?;
-            }
+            let stack = mlx_gen::block_stack::MlxBlockStack::new(
+                mlx_gen::block_stack::BlockStackLayout::single_group(
+                    "sd3_mmdit",
+                    mlx_gen::block_stack::BlockGroupLayout::new(
+                        "transformer_blocks",
+                        "transformer_blocks.",
+                        mlx_gen::block_stack::BlockGroupKind::DoubleStream,
+                        stream.blocks(),
+                    )
+                    .with_streamable(true)
+                    .with_default_window_size(Some(1)),
+                ),
+            )?;
+            let config = mlx_gen::block_stack::BlockStackConfig::windowed(window_size);
+            let ((next_img, _), _diag) = stack.run_streamed(
+                0,
+                &config,
+                cancel,
+                (img, txt),
+                &mut mlx_gen::block_stack::NoopBlockHooks,
+                || stream.open(),
+                |view, index| stream.materialize(view, index),
+                |(i, t)| {
+                    MlxExecPolicy::new().materialize_all([i, t])?;
+                    stream.verify_materialized_window()
+                },
+                |block, (i, t), _kv, _ctx| block.forward(&i, &t, &temb, plan),
+            )?;
+            img = next_img;
         } else {
             if self.blocks.is_empty() {
                 return Err(Error::Unsupported(

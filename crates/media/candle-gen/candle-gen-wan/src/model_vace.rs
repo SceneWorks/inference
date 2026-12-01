@@ -561,6 +561,7 @@ pub(crate) fn route() -> gen_core::RouteRecord {
                 pass0_requirement: gen_core::Pass0ConditioningRequirement::NoiseStartSupported,
                 supports_negative_prompt: true,
                 modules: vec!["vace_control"],
+                module_specs: vec![crate::vace::wan_vace_module_spec()],
                 ..Default::default()
             },
             sampling: gen_core::SamplingSurface {

@@ -262,9 +262,9 @@ fn image_dit_pag_perturbs_only_generated_suffix_across_tiers_adapters_adaln_and_
     let x0_t2i = initial_image_rows(4, 4, [1, 2, 2], 17, &device).unwrap();
     for bits in [None, Some(8), Some(4)] {
         let run_t2i = |streamed: bool, pag: Option<&candle_gen::gen_core::PagResolved>| {
-            let request = crate::block_stream::tests::request();
+            let request = crate::residency::tests::request();
             let _guard = streamed.then(|| {
-                crate::block_stream::RequestGuard::enter(
+                crate::residency::RequestGuard::enter(
                     &request,
                     candle_gen::gen_core::LoadShape::DeferredMaterialization,
                     &device,
@@ -319,8 +319,8 @@ fn image_dit_pag_perturbs_only_generated_suffix_across_tiers_adapters_adaln_and_
 
     // Also run 6-step 16-reference edit with active PAG on streamed Q8.
     {
-        let request = crate::block_stream::tests::request();
-        let _guard = crate::block_stream::RequestGuard::enter(
+        let request = crate::residency::tests::request();
+        let _guard = crate::residency::RequestGuard::enter(
             &request,
             candle_gen::gen_core::LoadShape::DeferredMaterialization,
             &device,

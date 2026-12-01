@@ -8,14 +8,20 @@
 //! block parity test; the full 60-layer forward is validated end-to-end against the image golden.
 
 use mlx_rs::fast::rms_norm;
-use mlx_rs::ops::{add, concatenate_axis, multiply, split};
+use mlx_rs::ops::{concatenate_axis, split};
 use mlx_rs::Array;
 
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
 use mlx_gen::array::host_i32;
 use mlx_gen::attention::AttentionPlan;
-use mlx_gen::exec_policy::MlxExecPolicy;
-use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+use mlx_gen::block_stack::{
+    BlockGroupKind, BlockGroupLayout, BlockPerturbationPolicy, BlockStackConfig, BlockStackLayout,
+    BranchKind, BranchSet, MlxBlockStack, NoopBlockHooks,
+};
+use mlx_gen::conditioning::{
+    BoundaryRebuildSupport, ConditioningModuleSpec, ControlNetResidualInjector,
+    ControlResidualSchedule, ReferenceConcatMode,
+};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 
@@ -80,7 +86,7 @@ pub struct QwenTransformer {
     num_heads: i32,
     head_dim: i32,
     /// Re-openable description of the 60-block DiT trunk for rung-4 requests (SC-16353).
-    block_stream: Option<crate::block_stream::QwenBlockStream>,
+    block_stream: Option<crate::residency::QwenBlockStream>,
 }
 
 /// The Qwen adapter key→module map — the Rust analog of the fork's `QwenLoRAMapping`. Every fork
@@ -108,6 +114,32 @@ impl AdaptableHost for QwenTransformer {
             .flat_map(|(i, b)| prefixed_paths(&format!("transformer_blocks.{i}"), b))
             .collect()
     }
+}
+
+/// Shared conditioning module specification for Qwen-Image ControlNet-Union (`COMP-5` / `SW-7008`).
+/// Keeps `proof_qualified: false` (fail-closed `DEC-13`) until the MLX control denoise loop
+/// executes two-phase `low_res_start`.
+pub fn qwen_image_controlnet_module_spec() -> ConditioningModuleSpec {
+    ConditioningModuleSpec::controlnet(
+        "qwen_image_controlnet_union",
+        BoundaryRebuildSupport::Supported,
+    )
+}
+
+/// Shared conditioning module specification for Qwen-Image-Edit own-geometry reference-token
+/// concatenation (`COMP-5` / `SW-7008`).
+/// Keeps `proof_qualified: false` (fail-closed `DEC-13`) until the MLX edit denoise loop
+/// executes two-phase `low_res_start`.
+pub fn qwen_image_edit_ref_concat_module_spec() -> ConditioningModuleSpec {
+    ConditioningModuleSpec::reference_concat(
+        "qwen_image_edit_ref_concat",
+        ReferenceConcatMode::OwnGeometry,
+        BoundaryRebuildSupport::Supported,
+        vec![
+            mlx_gen::ConditioningKind::Reference,
+            mlx_gen::ConditioningKind::MultiReference,
+        ],
+    )
 }
 
 impl QwenTransformer {
@@ -152,7 +184,7 @@ impl QwenTransformer {
         } else {
             format!("{prefix}.transformer_blocks")
         };
-        self.block_stream = Some(crate::block_stream::QwenBlockStream::new(
+        self.block_stream = Some(crate::residency::QwenBlockStream::new(
             source,
             base,
             self.num_heads,
@@ -166,7 +198,7 @@ impl QwenTransformer {
         &self,
         window_size: Option<usize>,
         cancel: &'a mlx_gen::CancelFlag,
-    ) -> Result<Option<crate::block_stream::BlockWindow<'a>>> {
+    ) -> Result<Option<crate::residency::BlockWindow<'a>>> {
         let Some(size) = window_size else {
             return Ok(None);
         };
@@ -176,7 +208,7 @@ impl QwenTransformer {
                     .into(),
             ));
         }
-        Ok(Some(crate::block_stream::BlockWindow {
+        Ok(Some(crate::residency::BlockWindow {
             plan: mlx_gen::block_residency::BlockPlan::new(self.blocks.len(), size)?,
             cancel,
         }))
@@ -191,6 +223,27 @@ impl QwenTransformer {
 
     pub(crate) fn num_blocks(&self) -> usize {
         self.blocks.len()
+    }
+
+    /// Declarative [`BlockStackLayout`] for Qwen-Image given block count and streamability.
+    pub fn block_stack_layout_for(num_blocks: usize, streamable: bool) -> BlockStackLayout {
+        BlockStackLayout::single_group(
+            "qwen_image",
+            BlockGroupLayout::new(
+                "transformer_blocks",
+                "transformer_blocks.",
+                BlockGroupKind::DoubleStream,
+                num_blocks,
+            )
+            .with_streamable(streamable)
+            .with_perturbation(true),
+        )
+    }
+
+    /// Declarative [`BlockStackLayout`] describing Qwen-Image's dual-stream MMDiT stack
+    /// (`SW-7007` / `COMP-3`).
+    pub fn block_stack_layout(&self) -> BlockStackLayout {
+        Self::block_stack_layout_for(self.blocks.len(), self.block_stream.is_some())
     }
 
     /// Quantize every transformer Linear to Q4/Q8 in place (group_size 64), the mlx-rs equivalent
@@ -255,7 +308,7 @@ impl QwenTransformer {
         latent_w: usize,
         cond_grids: &[(usize, usize)],
         attention: AttentionPlan<'_>,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
     ) -> Result<Array> {
         self.forward_control_windowed_pag(
             hidden_states,
@@ -284,7 +337,7 @@ impl QwenTransformer {
         latent_w: usize,
         cond_grids: &[(usize, usize)],
         attention: AttentionPlan<'_>,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         pag_perturb: Option<&[bool]>,
     ) -> Result<Array> {
         self.forward_control_windowed_pag(
@@ -351,7 +404,7 @@ impl QwenTransformer {
         control: Option<(&QwenFunControlBranch, &Array)>,
         control_scale: f32,
         attention: AttentionPlan<'_>,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
     ) -> Result<Array> {
         self.forward_control_windowed_pag(
             hidden_states,
@@ -382,7 +435,7 @@ impl QwenTransformer {
         control: Option<(&QwenFunControlBranch, &Array)>,
         control_scale: f32,
         attention: AttentionPlan<'_>,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
         pag_perturb: Option<&[bool]>,
     ) -> Result<Array> {
         if let Some(mask) = pag_perturb {
@@ -395,12 +448,14 @@ impl QwenTransformer {
             }
         }
         let target_tokens = latent_h * latent_w;
-        let perturb_for_block = |i: usize| -> Option<usize> {
-            pag_perturb
-                .and_then(|mask| mask.get(i).copied())
-                .filter(|&perturb| perturb)
-                .map(|_| target_tokens)
-        };
+        let pag_layers_vec: Vec<u32> = pag_perturb
+            .map(|mask| {
+                mask.iter()
+                    .enumerate()
+                    .filter_map(|(i, &p)| p.then_some(i as u32))
+                    .collect()
+            })
+            .unwrap_or_default();
         let b = hidden_states.shape()[0];
         let img_seq = hidden_states.shape()[1];
         let txt_seq = encoder_hidden_states.shape()[1];
@@ -438,7 +493,7 @@ impl QwenTransformer {
         // before the base block loop (the fork's `forward_control`), then injected per block. The
         // hints are pre-scaled by `control_scale` once (the scalar is the same across all 5 hints and
         // 60 blocks); `control = None` or `control_scale = 0` → no injection (byte-identical base).
-        let scaled_hints = match control {
+        let mut ctrl_injector = match control {
             Some((branch, cc)) => {
                 let hints = branch.forward_control(
                     &hidden,
@@ -452,93 +507,101 @@ impl QwenTransformer {
                     mask.as_ref(),
                     modulate_index.as_ref(),
                 )?;
-                let scale = Array::from_slice(&[control_scale], &[1]);
-                Some(
-                    hints
-                        .iter()
-                        .map(|h| Ok(multiply(h, &scale)?))
-                        .collect::<Result<Vec<_>>>()?,
-                )
-            }
-            None => None,
-        };
-
-        let apply_hint = |h: Array, i: usize| -> Result<Array> {
-            match (&scaled_hints, control) {
-                (Some(hints), Some((branch, _))) => match branch.hint_index(i) {
-                    Some(n) => Ok(add(&h, &hints[n])?),
-                    None => Ok(h),
-                },
-                _ => Ok(h),
-            }
-        };
-        let (_, hidden) = match window {
-            None => {
-                let mut encoder = encoder;
-                let mut hidden = hidden;
-                for (i, block) in self.blocks.iter().enumerate() {
-                    let (e, h) = block.forward_budgeted_pag(
-                        &hidden,
-                        &encoder,
-                        &text_emb,
-                        &img_cos,
-                        &img_sin,
-                        &txt_cos,
-                        &txt_sin,
-                        mask.as_ref(),
-                        modulate_index.as_ref(),
-                        attention,
-                        perturb_for_block(i),
-                    )?;
-                    encoder = e;
-                    hidden = apply_hint(h, i)?;
-                }
-                (encoder, hidden)
-            }
-            Some(window) => {
-                let stream = self.block_stream.as_ref().ok_or_else(|| {
-                    Error::Unsupported(
-                        "qwen-image: window requested without a re-openable block stream".into(),
-                    )
-                })?;
-                if window.plan.n_blocks() != self.blocks.len()
-                    || stream.n_blocks() != self.blocks.len()
-                {
-                    return Err(Error::Msg(format!(
-                        "qwen-image: block plan covers {}, stream {}, resident stack {}",
-                        window.plan.n_blocks(),
-                        stream.n_blocks(),
-                        self.blocks.len()
-                    )));
-                }
-                mlx_gen::block_residency::run_windowed(
-                    &window.plan,
-                    window.cancel,
-                    (encoder, hidden),
-                    || stream.open(),
-                    |(mut encoder, mut hidden), view, range| {
-                        for i in range {
-                            let block = stream.materialize(view, i)?;
-                            let (e, h) = block.forward_budgeted_pag(
-                                &hidden,
-                                &encoder,
-                                &text_emb,
-                                &img_cos,
-                                &img_sin,
-                                &txt_cos,
-                                &txt_sin,
-                                mask.as_ref(),
-                                modulate_index.as_ref(),
-                                attention,
-                                perturb_for_block(i),
-                            )?;
-                            encoder = e;
-                            hidden = apply_hint(h, i)?;
-                        }
-                        Ok((encoder, hidden))
-                    },
-                    |(encoder, hidden)| MlxExecPolicy::new().materialize_all([encoder, hidden]),
+                ControlNetResidualInjector::pre_scale(
+                    &hints,
+                    ControlResidualSchedule::MappedLayers(branch.places().to_vec()),
+                    control_scale,
                 )?
+            }
+            None => ControlNetResidualInjector::empty(),
+        };
+        let mut stack_config = BlockStackConfig::resident_default();
+        if !pag_layers_vec.is_empty() {
+            stack_config = stack_config.with_branch(BranchKind::Pag).with_perturbation(
+                BlockPerturbationPolicy::pag_layers(&pag_layers_vec, target_tokens, BranchSet::PAG),
+            );
+        }
+        let (_, hidden) = if self.blocks.is_empty() {
+            (encoder, hidden)
+        } else {
+            let stack = MlxBlockStack::new(self.block_stack_layout())?;
+            let run_block = |block: &QwenTransformerBlock,
+                             (encoder, hidden): (Array, Array),
+                             _kv: Option<&mlx_gen::block_stack::ExtraKvPayload<()>>,
+                             ctx: &mlx_gen::block_stack::BlockHookContext<'_>|
+             -> Result<(Array, Array)> {
+                block.forward_budgeted_pag(
+                    &hidden,
+                    &encoder,
+                    &text_emb,
+                    &img_cos,
+                    &img_sin,
+                    &txt_cos,
+                    &txt_sin,
+                    mask.as_ref(),
+                    modulate_index.as_ref(),
+                    attention,
+                    ctx.perturbation.is_active().then_some(target_tokens),
+                )
+            };
+            match window {
+                None => {
+                    let cancel = mlx_gen::CancelFlag::default();
+                    let (out, _) = if ctrl_injector.is_inert() {
+                        stack.run_resident(
+                            0,
+                            &self.blocks,
+                            &stack_config,
+                            &cancel,
+                            (encoder, hidden),
+                            &mut NoopBlockHooks,
+                            run_block,
+                        )?
+                    } else {
+                        stack.run_resident(
+                            0,
+                            &self.blocks,
+                            &stack_config,
+                            &cancel,
+                            (encoder, hidden),
+                            &mut ctrl_injector,
+                            run_block,
+                        )?
+                    };
+                    out
+                }
+                Some(window) => {
+                    let stream = self.block_stream.as_ref().ok_or_else(|| {
+                        Error::Unsupported(
+                            "qwen-image: window requested without a re-openable block stream"
+                                .into(),
+                        )
+                    })?;
+                    if window.plan.n_blocks() != self.blocks.len()
+                        || stream.n_blocks() != self.blocks.len()
+                    {
+                        return Err(Error::Msg(format!(
+                            "qwen-image: block plan covers {}, stream {}, resident stack {}",
+                            window.plan.n_blocks(),
+                            stream.n_blocks(),
+                            self.blocks.len()
+                        )));
+                    }
+                    let streamed_cfg = stack_config
+                        .with_window(Some(window.plan.window()))
+                        .with_cancel_per_block(false);
+                    let (out, _) = stack.run_streamed_state(
+                        0,
+                        &streamed_cfg,
+                        window.cancel,
+                        (encoder, hidden),
+                        &mut ctrl_injector,
+                        || stream.open(),
+                        |view, i| stream.materialize(view, i),
+                        run_block,
+                    )?;
+                    out
+                }
             }
         };
 
@@ -637,5 +700,16 @@ mod tests {
     fn build_joint_mask_none_is_none() {
         // The shipped-path case: no text mask at all → None.
         assert!(build_joint_mask(None, 1, 2).unwrap().is_none());
+    }
+
+    #[test]
+    fn block_stack_layout_declares_qwen_double_stream_group() {
+        let layout = QwenTransformer::block_stack_layout_for(60, true);
+        layout.validate().expect("valid Qwen-Image layout");
+        assert_eq!(layout.architecture_id, "qwen_image");
+        assert_eq!(layout.total_blocks(), 60);
+        assert_eq!(layout.groups[0].kind, BlockGroupKind::DoubleStream);
+        assert!(layout.is_streamable());
+        assert!(layout.groups[0].supports_perturbation);
     }
 }

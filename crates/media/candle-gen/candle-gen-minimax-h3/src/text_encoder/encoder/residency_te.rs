@@ -586,7 +586,7 @@ fn production_prompt_resident_window_first_difference() -> Result<()> {
                 }),
                 ..Default::default()
             };
-            let guard = crate::block_stream::RequestGuard::enter(
+            let guard = crate::residency::RequestGuard::enter(
                 &memory,
                 LoadShape::DeferredMaterialization,
                 &device,
@@ -595,7 +595,7 @@ fn production_prompt_resident_window_first_difference() -> Result<()> {
             let embeddings = comparison(&rh, &sh)?;
             let streamed_context = streamed.forward(&ids, &attention_mask)?;
             drop(guard);
-            assert!(crate::block_stream::current().is_none());
+            assert!(crate::residency::current().is_none());
             let resident_context = resident.forward(&ids, &attention_mask)?;
             let context = comparison(&resident_context, &streamed_context)?;
             let first = if embeddings["exact"] != true {

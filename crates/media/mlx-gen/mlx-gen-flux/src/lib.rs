@@ -7,7 +7,6 @@
 
 pub mod adapters;
 pub(crate) mod artifact_inventory;
-pub(crate) mod block_stream;
 pub mod config;
 pub mod control_transformer;
 pub mod convert;
@@ -19,6 +18,7 @@ pub mod model;
 pub mod model_control;
 pub mod pipeline;
 pub mod preview;
+pub(crate) mod residency;
 pub mod text_encoder;
 pub mod transformer;
 pub mod weight_plan;
@@ -124,21 +124,23 @@ mod explicit_registry_tests {
             assert_eq!(json["parameter_schema"]["scale"]["default"], 0.5);
         }
 
-        let control_app = &all["flux1_dev_control"]["low_res_start"];
-        assert!(!control_app.applicable);
-        assert!(control_app
-            .reasons
-            .iter()
-            .any(|r| r.code == FeatureInapplicabilityCode::ConflictsWithPass0ControlConditioning));
-
-        for ip_route in ["flux1_dev_ip_adapter", "flux1_schnell_ip_adapter"] {
-            let ip_app = &all[ip_route]["low_res_start"];
-            assert!(!ip_app.applicable, "{ip_route} must refuse low_res_start");
-            assert!(ip_app
-                .reasons
-                .iter()
-                .any(|r| r.code
-                    == FeatureInapplicabilityCode::ConflictsWithPass0ReferenceConditioning));
+        for cond_route in [
+            "flux1_dev_control",
+            "flux1_dev_ip_adapter",
+            "flux1_schnell_ip_adapter",
+        ] {
+            let app = &all[cond_route]["low_res_start"];
+            assert!(
+                !app.applicable,
+                "{cond_route} must fail closed until runtime low_res_start is proven"
+            );
+            assert!(
+                app.reasons.iter().any(|r| {
+                    r.code == FeatureInapplicabilityCode::ConditioningBoundaryProofMissing
+                }),
+                "{cond_route} must report ConditioningBoundaryProofMissing: {:?}",
+                app.reasons
+            );
         }
 
         // Unsupported `phases` must return a typed refusal (`Error::Unsupported`) on every migrated route.

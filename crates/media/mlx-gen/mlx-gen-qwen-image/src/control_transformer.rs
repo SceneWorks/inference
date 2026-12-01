@@ -147,6 +147,11 @@ impl QwenFunControlBranch {
         self.places.iter().position(|&p| p == idx)
     }
 
+    /// Sparse base block indices receiving control hints (for [`mlx_gen::conditioning::ControlResidualSchedule::MappedLayers`]).
+    pub fn places(&self) -> &[usize] {
+        &self.places
+    }
+
     /// Quantize the control branch Linears to Q4/Q8 (group_size 64), mirroring
     /// [`crate::transformer::QwenTransformer::quantize`]. Same transformer-only scope as T2I/Edit.
     /// `control_img_in` (132 in-features = `% 64 != 0`) stays dense, matching the fork's

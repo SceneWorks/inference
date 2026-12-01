@@ -806,3 +806,88 @@ fn conformance_rejects_alias_table_not_idempotent_on_weight_plan_canonical_stems
         "expected idempotent alias_table to pass, got: {ok_errs:?}"
     );
 }
+
+#[test]
+fn hook4_r3_and_r4_applicability_derived_from_route_record_without_hardcoded_tables() {
+    use crate::export::ExportedRouteV2;
+    use crate::weight_plan::{
+        BlockLayout, ComponentPlan, ComponentTier, DtypePolicy, KeyRules, QuantPredicate,
+        SourceDialect, WeightExpectation, WeightPlan,
+    };
+
+    let features = FeatureRegistry::standard();
+    let mut route = sample_flux_route();
+    let comp = ComponentPlan {
+        component_id: "transformer".into(),
+        subdir: Some("transformer".into()),
+        required: true,
+        accepted_dialects: vec![SourceDialect::Diffusers],
+        key_rules: KeyRules::identity("h3-r4-test"),
+        layout_rules: Vec::new(),
+        dtype_policy: DtypePolicy::default(),
+        quant_predicate: QuantPredicate::disabled(),
+        tier: ComponentTier::follow_selected(),
+        block_layout: BlockLayout::IndexedBlocks {
+            prefix: "transformer_blocks.".into(),
+            count: 50,
+            streamable: true,
+        },
+        expectations: WeightExpectation::default(),
+    };
+    route.structure.weight_plan.plan = Some(WeightPlan::new("h3_r4_test_plan", vec![comp]));
+
+    // Both R3 (`bounded_attention`) and R4 (`block_residency`) are structurally applicable and
+    // exported into `sga.capabilities/2`.
+    let apps = features.evaluate_route_record(&route);
+    assert!(apps["bounded_attention"].applicable);
+    assert_eq!(
+        apps["bounded_attention"].class,
+        crate::FeatureClass::Equivalent
+    );
+    assert!(apps["block_residency"].applicable);
+    assert_eq!(
+        apps["block_residency"].class,
+        crate::FeatureClass::Equivalent
+    );
+    let exported = ExportedRouteV2::from_route_record(&route, None, false);
+    assert!(exported
+        .features
+        .iter()
+        .any(|f| f.feature_id == "bounded_attention" && f.applicable && f.class == "equivalent"));
+    assert!(exported
+        .features
+        .iter()
+        .any(|f| f.feature_id == "block_residency" && f.applicable && f.class == "equivalent"));
+
+    // Flipping `streamable: false` on WeightPlan.blocks flips `block_residency` off structurally.
+    let mut non_streamable = route.clone();
+    non_streamable
+        .structure
+        .weight_plan
+        .plan
+        .as_mut()
+        .unwrap()
+        .components[0]
+        .block_layout = BlockLayout::IndexedBlocks {
+        prefix: "transformer_blocks.".into(),
+        count: 50,
+        streamable: false,
+    };
+    let non_stream_apps = features.evaluate_route_record(&non_streamable);
+    assert!(non_stream_apps["bounded_attention"].applicable);
+    assert!(!non_stream_apps["block_residency"].applicable);
+    assert!(non_stream_apps["block_residency"]
+        .reasons
+        .iter()
+        .any(|r| r.code == FeatureInapplicabilityCode::MissingStreamableBlockLayout));
+
+    // Replacing denoiser with NonDiffusion flips `bounded_attention` off structurally.
+    let mut non_diff = route.clone();
+    non_diff.structure.denoiser = ModelBinding::non_diffusion("tts");
+    let non_diff_apps = features.evaluate_route_record(&non_diff);
+    assert!(!non_diff_apps["bounded_attention"].applicable);
+    assert!(non_diff_apps["bounded_attention"]
+        .reasons
+        .iter()
+        .any(|r| r.code == FeatureInapplicabilityCode::MissingBoundedAttentionSupport));
+}

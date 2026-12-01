@@ -371,7 +371,7 @@ fn the_packed_text_encoder_arm_is_measured_per_window() {
 ///
 /// Unlike the TE arm this measures the **denoise-phase** residency: the stack is walked with a
 /// precomputed AdaLN cache, which is what a render does, and the window holds block *bodies* only.
-/// `crate::block_stream`'s module docs explain why `adaln_proj` must not be in that window and why
+/// `crate::residency`'s module docs explain why `adaln_proj` must not be in that window and why
 /// no equivalence test could see it if it were.
 #[test]
 #[ignore = "sc-18662: needs MINIMAX_H3_DIT (a tier's transformer/) + Metal"]

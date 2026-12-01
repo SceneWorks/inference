@@ -10,13 +10,13 @@
 //!  - the T2I / img2img pipelines (sc-3094/3095), quant (sc-3096), ControlNet / IP-Adapter-Plus
 //!    (sc-3097/98).
 
-pub(crate) mod block_stream;
 pub mod chatglm3;
 pub mod convert;
 pub mod ip_adapter;
 pub mod memory_strategy;
 pub mod model;
 pub mod registry;
+pub(crate) mod residency;
 pub mod sampler;
 pub mod tokenizer;
 pub mod training;

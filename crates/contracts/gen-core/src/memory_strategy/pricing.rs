@@ -1056,6 +1056,807 @@ pub fn select_equivalent_r2_admission<'a>(
 }
 
 // -------------------------------------------------------------------------------------------------
+// SW-7009 (MEM-1 / MEM-4 / DEC-8): R3 Bounded Attention & R4 Block Residency Equivalent Admission
+// -------------------------------------------------------------------------------------------------
+
+/// One R3 bounded-attention candidate evaluated against `FeatureClass::Equivalent`, `AttentionOp`
+/// score-budget rules, and retained workspace pricing (`SW-7009` / `MEM-1` / `MEM-4` / `DEC-8`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EquivalentR3Candidate {
+    pub id: String,
+    pub feature_class: FeatureClass,
+    pub max_score_elements: u64,
+    pub chunk_axis: crate::attention::AttnChunkAxis,
+    /// Must remain `false`: R3 admission never downgrades or switches quantization tiers.
+    pub changes_quantization_tier: bool,
+    /// Must remain `false`: R3 admission never injects `low_res_start`, chained passes, or recipes.
+    pub alters_recipe_trajectory: bool,
+    /// Total incremental peak bytes (including retained R3 attention score & cuBLAS workspaces).
+    pub incremental_peak_bytes: u64,
+}
+
+impl EquivalentR3Candidate {
+    /// Construct a standard [`FeatureClass::Equivalent`] R3 bounded-attention candidate.
+    pub fn equivalent(
+        id: impl Into<String>,
+        max_score_elements: u64,
+        chunk_axis: crate::attention::AttnChunkAxis,
+        incremental_peak_bytes: u64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            feature_class: FeatureClass::Equivalent,
+            max_score_elements,
+            chunk_axis,
+            changes_quantization_tier: false,
+            alters_recipe_trajectory: false,
+            incremental_peak_bytes,
+        }
+    }
+}
+
+/// Typed refusal reason returned when R3 bounded-attention qualification or admission fails closed
+/// (`SW-7009` / `MEM-4`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum R3AdmissionRefusal {
+    /// Candidate is non-`Equivalent` (`Recipe` or `Diagnostic`), mutates quant tier, or alters trajectory.
+    ForbiddenNonEquivalentFeature {
+        candidate_id: String,
+        feature_class: FeatureClass,
+        changes_quantization_tier: bool,
+        alters_recipe_trajectory: bool,
+    },
+    /// Candidate declares an invalid score budget (zero) or violates the published R3 domain.
+    InvalidAttentionBudget {
+        candidate_id: String,
+        reason: String,
+    },
+    /// Contract does not implement `MemoryStrategy::ChunkedAttention` or publishes an empty domain.
+    BoundedAttentionNotImplemented { provider_id: String, reason: String },
+    /// Qualified `FeatureClass::Equivalent` candidates do not fit `budget`, or all candidates failed.
+    InsufficientEquivalentBudget {
+        effective_budget_bytes: u64,
+        lowest_qualified_peak_bytes: Option<u64>,
+        skipped_reasons: Vec<String>,
+    },
+}
+
+impl std::fmt::Display for R3AdmissionRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ForbiddenNonEquivalentFeature {
+                candidate_id,
+                feature_class,
+                changes_quantization_tier,
+                alters_recipe_trajectory,
+            } => write!(
+                f,
+                "R3 admission candidate '{candidate_id}' violates MEM-4/DEC-8 (class={}, \
+                 changes_quantization_tier={changes_quantization_tier}, \
+                 alters_recipe_trajectory={alters_recipe_trajectory})",
+                feature_class.as_str()
+            ),
+            Self::InvalidAttentionBudget {
+                candidate_id,
+                reason,
+            } => write!(
+                f,
+                "R3 candidate '{candidate_id}' rejected: {reason}"
+            ),
+            Self::BoundedAttentionNotImplemented {
+                provider_id,
+                reason,
+            } => write!(
+                f,
+                "provider '{provider_id}' does not admit R3 bounded attention: {reason}"
+            ),
+            Self::InsufficientEquivalentBudget {
+                effective_budget_bytes,
+                lowest_qualified_peak_bytes,
+                skipped_reasons,
+            } => write!(
+                f,
+                "no qualified FeatureClass::Equivalent R3 attention candidate fits budget \
+                 {effective_budget_bytes} B (lowest_qualified_peak_bytes={lowest_qualified_peak_bytes:?}, \
+                 skipped={skipped_reasons:?})"
+            ),
+        }
+    }
+}
+
+impl From<R3AdmissionRefusal> for Error {
+    fn from(value: R3AdmissionRefusal) -> Self {
+        Self::Unsupported(value.to_string())
+    }
+}
+
+/// Qualify one R3 bounded-attention candidate against `MEM-4`/`DEC-8` and (when supplied) a
+/// [`MemoryProviderContract`].
+pub fn qualify_r3_attention_candidate(
+    contract: Option<&MemoryProviderContract>,
+    candidate: &EquivalentR3Candidate,
+) -> std::result::Result<(), R3AdmissionRefusal> {
+    if candidate.feature_class != FeatureClass::Equivalent
+        || candidate.changes_quantization_tier
+        || candidate.alters_recipe_trajectory
+    {
+        return Err(R3AdmissionRefusal::ForbiddenNonEquivalentFeature {
+            candidate_id: candidate.id.clone(),
+            feature_class: candidate.feature_class,
+            changes_quantization_tier: candidate.changes_quantization_tier,
+            alters_recipe_trajectory: candidate.alters_recipe_trajectory,
+        });
+    }
+    if candidate.max_score_elements == 0 {
+        return Err(R3AdmissionRefusal::InvalidAttentionBudget {
+            candidate_id: candidate.id.clone(),
+            reason: "max_score_elements must be >= 1".to_owned(),
+        });
+    }
+    if let Some(contract) = contract {
+        let Some(cap) = contract.capability(MemoryStrategy::BoundedAttention) else {
+            return Err(R3AdmissionRefusal::BoundedAttentionNotImplemented {
+                provider_id: contract.provider_id.clone(),
+                reason: "contract does not declare MemoryStrategy::BoundedAttention".to_owned(),
+            });
+        };
+        if cap.support != MemoryStrategySupport::Implemented {
+            return Err(R3AdmissionRefusal::BoundedAttentionNotImplemented {
+                provider_id: contract.provider_id.clone(),
+                reason: format!("BoundedAttention support is {:?}", cap.support),
+            });
+        }
+        if !cap.parameters.attention_chunk_sizes.is_empty() {
+            let published = &cap.parameters.attention_chunk_sizes;
+            match candidate.chunk_axis {
+                crate::attention::AttnChunkAxis::QueryRows => {
+                    if !published
+                        .iter()
+                        .any(|&s| u64::from(s) == candidate.max_score_elements)
+                    {
+                        return Err(R3AdmissionRefusal::InvalidAttentionBudget {
+                            candidate_id: candidate.id.clone(),
+                            reason: format!(
+                                "max_score_elements {} is not in published attention_chunk_sizes {:?}",
+                                candidate.max_score_elements, published
+                            ),
+                        });
+                    }
+                }
+                crate::attention::AttnChunkAxis::Heads
+                | crate::attention::AttnChunkAxis::HeadsRecomputed => {
+                    let max_published = published.iter().copied().max().unwrap_or(0);
+                    if candidate.max_score_elements > u64::from(max_published) {
+                        return Err(R3AdmissionRefusal::InvalidAttentionBudget {
+                            candidate_id: candidate.id.clone(),
+                            reason: format!(
+                                "head-chunked max_score_elements {} exceeds max published attention_chunk_sizes {} (published {:?})",
+                                candidate.max_score_elements, max_published, published
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Select the first budget-fitting R3 bounded-attention candidate that passes
+/// [`qualify_r3_attention_candidate`] (`SW-7009` / `MEM-4` / `DEC-8`).
+pub fn select_equivalent_r3_admission<'a>(
+    budget: MemoryBudget,
+    contract: Option<&MemoryProviderContract>,
+    candidates: &'a [EquivalentR3Candidate],
+) -> std::result::Result<&'a EquivalentR3Candidate, R3AdmissionRefusal> {
+    if let Some(contract) = contract {
+        let Some(cap) = contract.capability(MemoryStrategy::BoundedAttention) else {
+            return Err(R3AdmissionRefusal::BoundedAttentionNotImplemented {
+                provider_id: contract.provider_id.clone(),
+                reason: "contract does not declare MemoryStrategy::BoundedAttention".to_owned(),
+            });
+        };
+        if cap.support != MemoryStrategySupport::Implemented {
+            return Err(R3AdmissionRefusal::BoundedAttentionNotImplemented {
+                provider_id: contract.provider_id.clone(),
+                reason: format!("BoundedAttention support is {:?}", cap.support),
+            });
+        }
+    }
+
+    let mut lowest_qualified_peak: Option<u64> = None;
+    let mut skipped_reasons = Vec::new();
+    let mut first_refusal: Option<R3AdmissionRefusal> = None;
+
+    for candidate in candidates {
+        match qualify_r3_attention_candidate(contract, candidate) {
+            Ok(()) => {
+                lowest_qualified_peak = Some(match lowest_qualified_peak {
+                    Some(prev) => prev.min(candidate.incremental_peak_bytes),
+                    None => candidate.incremental_peak_bytes,
+                });
+                if budget.fits(candidate.incremental_peak_bytes) {
+                    return Ok(candidate);
+                }
+            }
+            Err(refusal) => {
+                skipped_reasons.push(refusal.to_string());
+                if first_refusal.is_none() {
+                    first_refusal = Some(refusal);
+                }
+            }
+        }
+    }
+
+    if lowest_qualified_peak.is_none() && candidates.len() == 1 {
+        if let Some(refusal) = first_refusal {
+            return Err(refusal);
+        }
+    }
+
+    Err(R3AdmissionRefusal::InsufficientEquivalentBudget {
+        effective_budget_bytes: budget.effective_bytes(),
+        lowest_qualified_peak_bytes: lowest_qualified_peak,
+        skipped_reasons,
+    })
+}
+
+/// One R4 block-residency candidate evaluated against `FeatureClass::Equivalent`,
+/// `BlockStackLayout` / `WeightPlan.blocks`, and window-transfer + retained-workspace pricing
+/// (`SW-7009` / `MEM-1` / `MEM-4` / `DEC-8`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EquivalentR4Candidate {
+    pub id: String,
+    pub feature_class: FeatureClass,
+    pub window_size: u32,
+    /// Must remain `false`: R4 admission never downgrades or switches quantization tiers.
+    pub changes_quantization_tier: bool,
+    /// Must remain `false`: R4 admission never injects `low_res_start`, chained passes, or recipes.
+    pub alters_recipe_trajectory: bool,
+    /// Exact window-transfer & retained-workspace pricing computed by `BlockStack`.
+    pub window_pricing: crate::block_stack::BlockWindowPricing,
+}
+
+impl EquivalentR4Candidate {
+    /// Construct a standard [`FeatureClass::Equivalent`] R4 block-residency candidate from a
+    /// [`crate::block_stack::BlockWindowPricing`] receipt.
+    pub fn equivalent(
+        id: impl Into<String>,
+        window_pricing: crate::block_stack::BlockWindowPricing,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            feature_class: FeatureClass::Equivalent,
+            window_size: window_pricing.window_size as u32,
+            changes_quantization_tier: false,
+            alters_recipe_trajectory: false,
+            window_pricing,
+        }
+    }
+
+    /// Total priced device residency peak (root + active window + adapters + retained workspaces).
+    pub const fn peak_device_residency_bytes(&self) -> u64 {
+        self.window_pricing.peak_device_residency_bytes
+    }
+}
+
+/// Typed refusal reason returned when R4 block-residency qualification or admission fails closed
+/// (`SW-7009` / `MEM-4`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum R4AdmissionRefusal {
+    /// Candidate is non-`Equivalent` (`Recipe` or `Diagnostic`), mutates quant tier, or alters trajectory.
+    ForbiddenNonEquivalentFeature {
+        candidate_id: String,
+        feature_class: FeatureClass,
+        changes_quantization_tier: bool,
+        alters_recipe_trajectory: bool,
+    },
+    /// Route declares no streamable indexed block stack in `WeightPlan.blocks` / `BlockStackLayout`.
+    NonStreamableBlockStack { architecture_id: String },
+    /// Candidate window size violates block-stack bounds (`1..=block_count`) or published window domain.
+    InvalidWindowSize {
+        candidate_id: String,
+        reason: String,
+    },
+    /// Contract does not implement `MemoryStrategy::BoundedTransformerResidency`.
+    BlockResidencyNotImplemented { provider_id: String, reason: String },
+    /// Qualified `FeatureClass::Equivalent` candidates do not fit `budget`, or all candidates failed.
+    InsufficientEquivalentBudget {
+        effective_budget_bytes: u64,
+        lowest_qualified_peak_bytes: Option<u64>,
+        skipped_reasons: Vec<String>,
+    },
+}
+
+impl std::fmt::Display for R4AdmissionRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ForbiddenNonEquivalentFeature {
+                candidate_id,
+                feature_class,
+                changes_quantization_tier,
+                alters_recipe_trajectory,
+            } => write!(
+                f,
+                "R4 admission candidate '{candidate_id}' violates MEM-4/DEC-8 (class={}, \
+                 changes_quantization_tier={changes_quantization_tier}, \
+                 alters_recipe_trajectory={alters_recipe_trajectory})",
+                feature_class.as_str()
+            ),
+            Self::NonStreamableBlockStack { architecture_id } => write!(
+                f,
+                "block stack '{architecture_id}' declares no streamable indexed block groups"
+            ),
+            Self::InvalidWindowSize {
+                candidate_id,
+                reason,
+            } => write!(f, "R4 candidate '{candidate_id}' rejected: {reason}"),
+            Self::BlockResidencyNotImplemented {
+                provider_id,
+                reason,
+            } => write!(
+                f,
+                "provider '{provider_id}' does not admit R4 block residency: {reason}"
+            ),
+            Self::InsufficientEquivalentBudget {
+                effective_budget_bytes,
+                lowest_qualified_peak_bytes,
+                skipped_reasons,
+            } => write!(
+                f,
+                "no qualified FeatureClass::Equivalent R4 block-residency candidate fits budget \
+                 {effective_budget_bytes} B (lowest_qualified_peak_bytes={lowest_qualified_peak_bytes:?}, \
+                 skipped={skipped_reasons:?})"
+            ),
+        }
+    }
+}
+
+impl From<R4AdmissionRefusal> for Error {
+    fn from(value: R4AdmissionRefusal) -> Self {
+        Self::Unsupported(value.to_string())
+    }
+}
+
+/// Qualify one R4 block-residency candidate against `MEM-4`/`DEC-8`, [`crate::block_stack::BlockStackLayout`],
+/// and (when supplied) a [`MemoryProviderContract`].
+pub fn qualify_r4_block_window_candidate(
+    layout: &crate::block_stack::BlockStackLayout,
+    contract: Option<&MemoryProviderContract>,
+    candidate: &EquivalentR4Candidate,
+) -> std::result::Result<(), R4AdmissionRefusal> {
+    if candidate.feature_class != FeatureClass::Equivalent
+        || candidate.changes_quantization_tier
+        || candidate.alters_recipe_trajectory
+    {
+        return Err(R4AdmissionRefusal::ForbiddenNonEquivalentFeature {
+            candidate_id: candidate.id.clone(),
+            feature_class: candidate.feature_class,
+            changes_quantization_tier: candidate.changes_quantization_tier,
+            alters_recipe_trajectory: candidate.alters_recipe_trajectory,
+        });
+    }
+    if !layout.is_streamable() {
+        return Err(R4AdmissionRefusal::NonStreamableBlockStack {
+            architecture_id: layout.architecture_id.clone(),
+        });
+    }
+    let max_streamable_blocks = layout
+        .groups
+        .iter()
+        .filter(|g| g.streamable)
+        .map(|g| g.count)
+        .max()
+        .unwrap_or(0);
+    if candidate.window_size == 0
+        || (candidate.window_size as usize) > max_streamable_blocks
+        || candidate.window_pricing.window_size != candidate.window_size as usize
+    {
+        return Err(R4AdmissionRefusal::InvalidWindowSize {
+            candidate_id: candidate.id.clone(),
+            reason: format!(
+                "window_size {} invalid for streamable stack max_blocks={} (priced window={})",
+                candidate.window_size, max_streamable_blocks, candidate.window_pricing.window_size
+            ),
+        });
+    }
+    if let Some(contract) = contract {
+        let Some(cap) = contract.capability(MemoryStrategy::BoundedTransformerResidency) else {
+            return Err(R4AdmissionRefusal::BlockResidencyNotImplemented {
+                provider_id: contract.provider_id.clone(),
+                reason: "contract does not declare MemoryStrategy::BoundedTransformerResidency"
+                    .to_owned(),
+            });
+        };
+        if cap.support != MemoryStrategySupport::Implemented {
+            return Err(R4AdmissionRefusal::BlockResidencyNotImplemented {
+                provider_id: contract.provider_id.clone(),
+                reason: format!("BoundedTransformerResidency support is {:?}", cap.support),
+            });
+        }
+        if !cap.parameters.transformer_window_sizes.is_empty()
+            && !cap
+                .parameters
+                .transformer_window_sizes
+                .contains(&candidate.window_size)
+        {
+            return Err(R4AdmissionRefusal::InvalidWindowSize {
+                candidate_id: candidate.id.clone(),
+                reason: format!(
+                    "window_size {} is not in published transformer_window_sizes {:?}",
+                    candidate.window_size, cap.parameters.transformer_window_sizes
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Select the first budget-fitting R4 block-residency candidate that passes
+/// [`qualify_r4_block_window_candidate`] (`SW-7009` / `MEM-4` / `DEC-8`).
+pub fn select_equivalent_r4_admission<'a>(
+    budget: MemoryBudget,
+    layout: &crate::block_stack::BlockStackLayout,
+    contract: Option<&MemoryProviderContract>,
+    candidates: &'a [EquivalentR4Candidate],
+) -> std::result::Result<&'a EquivalentR4Candidate, R4AdmissionRefusal> {
+    if !layout.is_streamable() {
+        return Err(R4AdmissionRefusal::NonStreamableBlockStack {
+            architecture_id: layout.architecture_id.clone(),
+        });
+    }
+    if let Some(contract) = contract {
+        let Some(cap) = contract.capability(MemoryStrategy::BoundedTransformerResidency) else {
+            return Err(R4AdmissionRefusal::BlockResidencyNotImplemented {
+                provider_id: contract.provider_id.clone(),
+                reason: "contract does not declare MemoryStrategy::BoundedTransformerResidency"
+                    .to_owned(),
+            });
+        };
+        if cap.support != MemoryStrategySupport::Implemented {
+            return Err(R4AdmissionRefusal::BlockResidencyNotImplemented {
+                provider_id: contract.provider_id.clone(),
+                reason: format!("BoundedTransformerResidency support is {:?}", cap.support),
+            });
+        }
+    }
+
+    let mut lowest_qualified_peak: Option<u64> = None;
+    let mut skipped_reasons = Vec::new();
+    let mut first_refusal: Option<R4AdmissionRefusal> = None;
+
+    for candidate in candidates {
+        match qualify_r4_block_window_candidate(layout, contract, candidate) {
+            Ok(()) => {
+                let peak = candidate.peak_device_residency_bytes();
+                lowest_qualified_peak = Some(match lowest_qualified_peak {
+                    Some(prev) => prev.min(peak),
+                    None => peak,
+                });
+                if budget.fits(peak) {
+                    return Ok(candidate);
+                }
+            }
+            Err(refusal) => {
+                skipped_reasons.push(refusal.to_string());
+                if first_refusal.is_none() {
+                    first_refusal = Some(refusal);
+                }
+            }
+        }
+    }
+
+    if lowest_qualified_peak.is_none() && candidates.len() == 1 {
+        if let Some(refusal) = first_refusal {
+            return Err(refusal);
+        }
+    }
+
+    Err(R4AdmissionRefusal::InsufficientEquivalentBudget {
+        effective_budget_bytes: budget.effective_bytes(),
+        lowest_qualified_peak_bytes: lowest_qualified_peak,
+        skipped_reasons,
+    })
+}
+
+// -------------------------------------------------------------------------------------------------
+// SW-7011 (PAT-2 / MEM-1 / MEM-4 / DEC-8 / AP3):
+// Generic FeatureRegistry-Driven Equivalent-Rung Admission Discovery & Selection
+// -------------------------------------------------------------------------------------------------
+
+/// One applicable `FeatureClass::Equivalent` memory measure discovered structurally from a
+/// [`crate::FeatureRegistry`] for a route (`SW-7011` / `PAT-2` / `MEM-4` / `DEC-8`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredEquivalentMeasure {
+    pub feature_id: &'static str,
+    pub version: u32,
+    pub feature_class: FeatureClass,
+    pub measure: crate::feature::EquivalentMemoryMeasureSpec,
+    pub hook_points: Vec<crate::feature::HookPoint>,
+    pub memory_effect: crate::feature::FeatureMemoryEffect,
+}
+
+/// One priced candidate produced by evaluating a discovered [`DiscoveredEquivalentMeasure`]
+/// against a request's memory geometry (`SW-7011` / `PAT-2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PricedEquivalentMeasureCandidate {
+    /// Feature ID from [`crate::FeatureSpec::id`] (discovered dynamically; never hardcoded).
+    pub feature_id: &'static str,
+    /// Shared layer owning this equivalent measure (e.g. `"AttentionOp"`, `"BlockStack"`).
+    pub shared_layer: &'static str,
+    /// Underlying [`MemoryStrategy`] rung bridged into existing `MemoryProviderContract` /
+    /// SceneWorks admission without admission edits.
+    pub strategy: MemoryStrategy,
+    /// Declared quality-preservation bound for this equivalent measure.
+    pub quality_bound: &'static str,
+    /// Declared memory-reduction law for this equivalent measure.
+    pub memory_reduction_law: &'static str,
+    /// Resulting priced peak bytes if this measure is activated.
+    pub priced_peak_bytes: u64,
+    /// Bytes saved relative to `baseline_peak_bytes`.
+    pub bytes_saved: u64,
+    /// Parameter summary describing the chosen configuration (e.g. `"head_chunk_size=8"`).
+    pub parameter_summary: String,
+}
+
+/// Admitted decision returned by [`select_equivalent_feature_admission`] (`SW-7011` / `PAT-2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EquivalentFeatureAdmissionDecision {
+    pub route_id: String,
+    pub effective_budget_bytes: u64,
+    pub baseline_peak_bytes: u64,
+    /// Selected equivalent measure, or `None` when `baseline_peak_bytes` already fits `budget`
+    /// (`AP3`: disabled measures remain byte-for-byte inert with zero overhead).
+    pub selected: Option<PricedEquivalentMeasureCandidate>,
+    /// Bridged [`MemoryStrategy`] rung for existing SceneWorks admission contracts
+    /// (`MemoryStrategy::Resident` when baseline fits; `selected.strategy` otherwise).
+    pub bridged_strategy: MemoryStrategy,
+    /// All applicable equivalent memory measures discovered from `FeatureRegistry` for `route`.
+    pub discovered_measures: Vec<DiscoveredEquivalentMeasure>,
+    /// Non-equivalent (`Recipe` / `Diagnostic`) features observed in the registry and explicitly
+    /// excluded from admission selection (`MEM-4` / `DEC-8`).
+    pub skipped_non_equivalent_features: Vec<&'static str>,
+}
+
+/// Typed refusal returned when registry-driven equivalent-feature admission cannot fit a request
+/// (`SW-7011` / `PAT-2` / `MEM-4` / `DEC-8`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EquivalentFeatureAdmissionRefusal {
+    /// No applicable `FeatureClass::Equivalent` memory measure brought `baseline_peak_bytes`
+    /// within `effective_budget_bytes`.
+    InsufficientEquivalentMeasures {
+        route_id: String,
+        effective_budget_bytes: u64,
+        baseline_peak_bytes: u64,
+        lowest_equivalent_peak_bytes: Option<u64>,
+        evaluated_measures: Vec<PricedEquivalentMeasureCandidate>,
+        skipped_non_equivalent_features: Vec<&'static str>,
+    },
+}
+
+impl std::fmt::Display for EquivalentFeatureAdmissionRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InsufficientEquivalentMeasures {
+                route_id,
+                effective_budget_bytes,
+                baseline_peak_bytes,
+                lowest_equivalent_peak_bytes,
+                evaluated_measures,
+                skipped_non_equivalent_features,
+            } => write!(
+                f,
+                "route '{route_id}': no applicable FeatureClass::Equivalent measure fits effective budget \
+                 {effective_budget_bytes} B (baseline={baseline_peak_bytes} B, \
+                 lowest_equivalent_peak={lowest_equivalent_peak_bytes:?}, \
+                 evaluated={}, skipped_non_equivalent={skipped_non_equivalent_features:?})",
+                evaluated_measures.len()
+            ),
+        }
+    }
+}
+
+impl From<EquivalentFeatureAdmissionRefusal> for Error {
+    fn from(value: EquivalentFeatureAdmissionRefusal) -> Self {
+        Self::Unsupported(value.to_string())
+    }
+}
+
+/// Structurally discover every applicable `FeatureClass::Equivalent` memory measure registered in
+/// `registry` for `route` (`SW-7011` / `PAT-2` / `MEM-4` / `DEC-8`).
+///
+/// Guarantees:
+/// - **Zero hardcoded feature IDs**: any newly registered `FeatureSpec` with
+///   `class() == FeatureClass::Equivalent`, `equivalent_memory_measure() == Some(...)`, and
+///   structural applicability on `route` is discovered automatically.
+/// - **`MEM-4` / `DEC-8`**: `FeatureClass::Recipe` and `FeatureClass::Diagnostic` features are
+///   unconditionally excluded even if applicable or declaring a measure spec.
+/// - **Deterministic order**: sorted by `(measure.strategy, feature_id)`, independent of
+///   registration order in `registry`.
+pub fn discover_equivalent_feature_measures(
+    registry: &crate::FeatureRegistry,
+    route: &crate::FeatureRouteStructure,
+) -> Vec<DiscoveredEquivalentMeasure> {
+    let mut discovered = Vec::new();
+    for spec in registry.specs() {
+        if spec.class() != FeatureClass::Equivalent {
+            continue;
+        }
+        let Some(measure) = spec.equivalent_memory_measure() else {
+            continue;
+        };
+        if !measure.reduces_activation_or_residency_peak {
+            continue;
+        }
+        let app = spec.applicability(route);
+        if !app.applicable {
+            continue;
+        }
+        discovered.push(DiscoveredEquivalentMeasure {
+            feature_id: spec.id(),
+            version: spec.version(),
+            feature_class: spec.class(),
+            measure,
+            hook_points: app.hook_points,
+            memory_effect: app.memory_effect,
+        });
+    }
+    discovered.sort_by_key(|entry| (entry.measure.strategy, entry.feature_id));
+    discovered
+}
+
+/// Generic, `FeatureRegistry`-driven equivalent-rung admission discovery and selection
+/// (`SW-7011` / `PAT-2` / `MEM-1` / `MEM-4` / `DEC-8` / `AP3`).
+///
+/// Discovers all applicable `FeatureClass::Equivalent` memory measures from `registry` for
+/// `route` without hardcoding feature IDs, skips all `Recipe` and `Diagnostic` specs (`MEM-4`),
+/// prices each discovered measure via `price_measure`, and selects the minimal sufficient
+/// equivalent adjustment in least-cost rung order (`MemoryStrategy` ascending, minimal reduction
+/// that still fits `budget` within a rung, deterministic `feature_id` tie-break).
+///
+/// - When `budget.fits(baseline_peak_bytes)`, returns `selected: None` and
+///   `bridged_strategy: MemoryStrategy::Resident` (`AP3`: disabled measures are inert).
+/// - When `contract` is `Some(...)`, only measures whose bridged `MemoryStrategy` rung is
+///   `MemoryStrategySupport::Implemented` on `contract` are admissible.
+/// - Fails closed with [`EquivalentFeatureAdmissionRefusal::InsufficientEquivalentMeasures`] when
+///   no applicable equivalent measure brings peak demand within `budget`.
+pub fn select_equivalent_feature_admission<F>(
+    registry: &crate::FeatureRegistry,
+    route: &crate::FeatureRouteStructure,
+    budget: MemoryBudget,
+    baseline_peak_bytes: u64,
+    contract: Option<&MemoryProviderContract>,
+    mut price_measure: F,
+) -> std::result::Result<EquivalentFeatureAdmissionDecision, EquivalentFeatureAdmissionRefusal>
+where
+    F: FnMut(&DiscoveredEquivalentMeasure, u64) -> Option<(u64, String)>,
+{
+    let mut skipped_non_equivalent_features: Vec<&'static str> = registry
+        .specs()
+        .iter()
+        .filter(|spec| spec.class() != FeatureClass::Equivalent)
+        .map(|spec| spec.id())
+        .collect();
+    skipped_non_equivalent_features.sort_unstable();
+
+    let discovered_measures = discover_equivalent_feature_measures(registry, route);
+
+    if budget.fits(baseline_peak_bytes) {
+        return Ok(EquivalentFeatureAdmissionDecision {
+            route_id: route.route_id.clone(),
+            effective_budget_bytes: budget.effective_bytes(),
+            baseline_peak_bytes,
+            selected: None,
+            bridged_strategy: MemoryStrategy::Resident,
+            discovered_measures,
+            skipped_non_equivalent_features,
+        });
+    }
+
+    let mut evaluated = Vec::new();
+    for entry in &discovered_measures {
+        if let Some(provider_contract) = contract {
+            let implemented = provider_contract
+                .capability(entry.measure.strategy)
+                .is_some_and(|cap| cap.support == MemoryStrategySupport::Implemented);
+            if !implemented {
+                continue;
+            }
+        }
+        let Some((priced_peak_bytes, parameter_summary)) =
+            price_measure(entry, baseline_peak_bytes)
+        else {
+            continue;
+        };
+        evaluated.push(PricedEquivalentMeasureCandidate {
+            feature_id: entry.feature_id,
+            shared_layer: entry.measure.shared_layer,
+            strategy: entry.measure.strategy,
+            quality_bound: entry.measure.quality_bound,
+            memory_reduction_law: entry.measure.memory_reduction_law,
+            priced_peak_bytes,
+            bytes_saved: baseline_peak_bytes.saturating_sub(priced_peak_bytes),
+            parameter_summary,
+        });
+    }
+
+    // Least-cost strategy rung first; within the same rung, prefer the minimal sufficient
+    // intervention (highest priced_peak_bytes that still fits budget), deterministic by feature_id.
+    evaluated.sort_by_key(|cand| {
+        (
+            cand.strategy,
+            std::cmp::Reverse(cand.priced_peak_bytes),
+            cand.feature_id,
+        )
+    });
+
+    let lowest_equivalent_peak_bytes = evaluated.iter().map(|c| c.priced_peak_bytes).min();
+
+    if let Some(chosen) = evaluated
+        .iter()
+        .find(|cand| budget.fits(cand.priced_peak_bytes))
+        .cloned()
+    {
+        let bridged_strategy = chosen.strategy;
+        return Ok(EquivalentFeatureAdmissionDecision {
+            route_id: route.route_id.clone(),
+            effective_budget_bytes: budget.effective_bytes(),
+            baseline_peak_bytes,
+            selected: Some(chosen),
+            bridged_strategy,
+            discovered_measures,
+            skipped_non_equivalent_features,
+        });
+    }
+
+    Err(
+        EquivalentFeatureAdmissionRefusal::InsufficientEquivalentMeasures {
+            route_id: route.route_id.clone(),
+            effective_budget_bytes: budget.effective_bytes(),
+            baseline_peak_bytes,
+            lowest_equivalent_peak_bytes,
+            evaluated_measures: evaluated,
+            skipped_non_equivalent_features,
+        },
+    )
+}
+
+/// Bridge [`crate::HeadChunkedAttentionFeature`] directly into the existing R3
+/// [`EquivalentR3Candidate`] / [`MemoryStrategy::BoundedAttention`] contract (`SW-7011` / `PAT-2`).
+///
+/// Prices the head-partitioned score and workspace footprint through `AttentionOp`'s
+/// [`crate::attention::price_head_chunked_r3_attention`] so SceneWorks' existing R3 admission
+/// (`select_equivalent_r3_admission` and `MemoryProviderContract`) prices and selects head-chunked
+/// attention with zero edits to SceneWorks admission. Fails closed with [`Error::Unsupported`]
+/// when `base_policy.kernel` is [`crate::attention::AttnKernelPreference::Bf16RoundedEager`].
+pub fn price_head_chunked_r3_candidate(
+    id: impl Into<String>,
+    non_attention_peak_bytes: u64,
+    shape: crate::attention::R3AttentionShape,
+    head_chunk_size: u32,
+    base_policy: crate::attention::AttnPolicy<'_>,
+    score_bytes_per_element: Option<u64>,
+    cublas_workspace_bytes: u64,
+) -> Result<EquivalentR3Candidate> {
+    let priced = crate::attention::price_head_chunked_r3_attention(
+        shape,
+        Some(head_chunk_size),
+        base_policy,
+        score_bytes_per_element,
+        cublas_workspace_bytes,
+    )?;
+    let incremental_peak_bytes = non_attention_peak_bytes
+        .checked_add(priced.retained_workspace_bytes)
+        .ok_or_else(|| Error::Msg("head-chunked R3 candidate peak byte overflow".into()))?;
+    Ok(EquivalentR3Candidate::equivalent(
+        id,
+        priced.active_score_elements.max(1),
+        crate::attention::AttnChunkAxis::Heads,
+        incremental_peak_bytes,
+    ))
+}
+
+// -------------------------------------------------------------------------------------------------
 // B4 Closure Witness (§6.12, E4, SW-6941): Six-Buffer Transition Ceiling, Exact-Fit / One-Byte-Under
 // Fixture, and Fail-Closed Real-Evidence Posture
 // -------------------------------------------------------------------------------------------------

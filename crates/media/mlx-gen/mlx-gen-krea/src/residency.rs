@@ -6,39 +6,50 @@
 //! that constructor read.
 
 use mlx_gen::adapters::{AdaptableHost, AdapterStack};
+use mlx_gen::block_stack::{AtomicBlockStackDiagnostics, BlockStackDiagnostics};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, PinnedWeightsFile, Result, WeightsSource};
 
 use crate::config::Krea2Config;
 use crate::transformer::block::SingleStreamBlock;
 
-static NATIVE_WINDOW_REOPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static BLOCK_MATERIALIZATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAGNOSTICS: AtomicBlockStackDiagnostics = AtomicBlockStackDiagnostics::new();
 
 /// Process-wide diagnostics for Krea's bounded transformer-residency path.
 ///
-/// These counters intentionally observe completed operations rather than requested flags: a native
-/// reopen increments only after the pinned File was revalidated and parsed, and a materialization
-/// increments only after the exact block and any forward-time adapters were assembled. They let
-/// on-device acceptance distinguish a real block-window run from staged component residency alone.
+/// Backed by the shared [`mlx_gen::block_stack::AtomicBlockStackDiagnostics`] (`SW-7007` /
+/// `COMP-3`). These counters intentionally observe completed operations rather than requested
+/// flags: a native reopen increments only after the pinned File was revalidated and parsed, and a
+/// materialization increments only after the exact block and any forward-time adapters were
+/// assembled.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BlockStreamDiagnostics {
     pub native_window_reopens: u64,
     pub block_materializations: u64,
 }
 
+impl From<BlockStackDiagnostics> for BlockStreamDiagnostics {
+    fn from(diag: BlockStackDiagnostics) -> Self {
+        Self {
+            native_window_reopens: diag.windows_opened,
+            block_materializations: diag.blocks_materialized,
+        }
+    }
+}
+
 /// Reset the process-wide block-stream diagnostics before a serialized on-device measurement.
 pub fn reset_block_stream_diagnostics() {
-    NATIVE_WINDOW_REOPENS.store(0, std::sync::atomic::Ordering::Relaxed);
-    BLOCK_MATERIALIZATIONS.store(0, std::sync::atomic::Ordering::Relaxed);
+    DIAGNOSTICS.reset();
 }
 
 /// Snapshot completed native-window operations since the last reset.
 pub fn block_stream_diagnostics() -> BlockStreamDiagnostics {
-    BlockStreamDiagnostics {
-        native_window_reopens: NATIVE_WINDOW_REOPENS.load(std::sync::atomic::Ordering::Relaxed),
-        block_materializations: BLOCK_MATERIALIZATIONS.load(std::sync::atomic::Ordering::Relaxed),
-    }
+    BlockStreamDiagnostics::from(DIAGNOSTICS.snapshot())
+}
+
+/// Snapshot full unified [`BlockStackDiagnostics`] since the last reset (`SW-7007`).
+pub fn block_stack_diagnostics() -> BlockStackDiagnostics {
+    DIAGNOSTICS.snapshot()
 }
 
 #[derive(Clone, Default)]
@@ -235,7 +246,7 @@ impl KreaBlockStream {
                     crate::native_remap::DeclaredLogicalShapes::FromConfig(&self.cfg),
                 )?;
                 if record_native_window {
-                    NATIVE_WINDOW_REOPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    DIAGNOSTICS.record_window_open();
                 }
                 Ok(weights)
             }),
@@ -268,7 +279,7 @@ impl KreaBlockStream {
             if let Some(counter) = &self.test_materializations {
                 counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            BLOCK_MATERIALIZATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            DIAGNOSTICS.record_block_materialization();
             return Ok(block);
         }
         if let KreaBlockSource::Native(file) = &self.source {
@@ -302,7 +313,7 @@ impl KreaBlockStream {
         if let Some(adapters) = self.adapters.get(index) {
             adapters.install_residuals(&mut block)?;
         }
-        BLOCK_MATERIALIZATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        DIAGNOSTICS.record_block_materialization();
         Ok(block)
     }
 
@@ -348,5 +359,18 @@ mod tests {
             error.contains("artifact seal mismatch after load"),
             "MLX window reopen must expose the shared seal grammar: {error}"
         );
+    }
+
+    #[test]
+    fn block_stream_diagnostics_projects_from_unified_block_stack_diagnostics() {
+        let stack_diag = BlockStackDiagnostics {
+            windows_opened: 7,
+            blocks_materialized: 28,
+            ..BlockStackDiagnostics::default()
+        };
+        let legacy = BlockStreamDiagnostics::from(stack_diag);
+        assert_eq!(legacy.native_window_reopens, 7);
+        assert_eq!(legacy.block_materializations, 28);
+        let _ = block_stack_diagnostics();
     }
 }

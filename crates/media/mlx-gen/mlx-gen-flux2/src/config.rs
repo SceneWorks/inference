@@ -429,7 +429,9 @@ impl Flux2Variant {
             ("qwen3_8b", "flux2_klein_mmdit")
         };
         let mut model_spec = FamilyModelSpec::new(dit_name).with_pag(self.pag_capability());
-        if !self.is_edit() {
+        // KV-cached edit caches step-0 reference K/V without re-extracting at a phase-0->phase-1
+        // geometry transition, so keep `flux2_klein_9b_kv_edit` fail-closed for `low_res_start`.
+        if !self.is_kv() {
             model_spec = model_spec.with_low_res_start();
         }
 
@@ -459,6 +461,15 @@ impl Flux2Variant {
                     supports_negative_prompt: !self.uses_embedded_guidance(),
                     modules: if self.is_edit() {
                         vec!["flux2_ref_token_concat"]
+                    } else {
+                        vec![]
+                    },
+                    module_specs: if self.is_edit() {
+                        let mut spec = crate::transformer::flux2_ref_concat_module_spec();
+                        if self.is_kv() {
+                            spec.proof_qualified = false;
+                        }
+                        vec![spec]
                     } else {
                         vec![]
                     },

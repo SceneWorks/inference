@@ -126,6 +126,39 @@ impl<'a> PagStepContext<'a> {
             .perturbs_block(layer_idx as u32, self.step_idx, self.total_steps)
             .then_some(x_len)
     }
+
+    /// Translate this step's PAG layer mask into a [`BlockPerturbationPolicy`] keyed by global
+    /// `BlockStack` indices (`group_offset + local_index`) for the main `"layers"` group.
+    pub(crate) fn to_block_stack_policy(
+        self,
+        n_layers: usize,
+        group_offset: usize,
+        x_len: i32,
+    ) -> Option<(
+        mlx_gen::block_stack::BranchKind,
+        mlx_gen::block_stack::BlockPerturbationPolicy,
+    )> {
+        use mlx_gen::block_stack::{BlockPerturbationPolicy, BranchKind, BranchSet};
+        let layers: Vec<usize> = (0..n_layers)
+            .filter(|&i| {
+                self.resolved
+                    .perturbs_block(i as u32, self.step_idx, self.total_steps)
+            })
+            .map(|i| group_offset + i)
+            .collect();
+        if layers.is_empty() {
+            None
+        } else {
+            Some((
+                BranchKind::Pag,
+                BlockPerturbationPolicy::Pag {
+                    layers,
+                    prefix_len: x_len.max(0) as usize,
+                    branches: BranchSet::PAG,
+                },
+            ))
+        }
+    }
 }
 
 /// Apply Z-Image PAG attention perturbation on `[B, H, seq_len, D]` BHSD arrays when

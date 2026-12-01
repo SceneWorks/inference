@@ -634,10 +634,44 @@ pub(crate) struct PagStepContext<'a> {
 impl<'a> PagStepContext<'a> {
     /// Return `Some(x_len)` when main layer `layer_idx` should replace `x_emb` self-attention with
     /// `V_x` at this step while preserving `cap_emb` attention.
+    #[cfg(test)]
     pub(crate) fn layer_x_len(self, layer_idx: usize, x_len: usize) -> Option<usize> {
         self.resolved
             .perturbs_block(layer_idx as u32, self.step_idx, self.total_steps)
             .then_some(x_len)
+    }
+
+    /// Translate this step's PAG layer mask into a [`BlockPerturbationPolicy`] keyed by global
+    /// `BlockStack` indices (`group_offset + local_index`) for the main `"layers"` group.
+    pub(crate) fn to_block_stack_policy(
+        self,
+        n_layers: usize,
+        group_offset: usize,
+        x_len: usize,
+    ) -> Option<(
+        candle_gen::block_stack::BranchKind,
+        candle_gen::block_stack::BlockPerturbationPolicy,
+    )> {
+        use candle_gen::block_stack::{BlockPerturbationPolicy, BranchKind, BranchSet};
+        let layers: Vec<usize> = (0..n_layers)
+            .filter(|&i| {
+                self.resolved
+                    .perturbs_block(i as u32, self.step_idx, self.total_steps)
+            })
+            .map(|i| group_offset + i)
+            .collect();
+        if layers.is_empty() {
+            None
+        } else {
+            Some((
+                BranchKind::Pag,
+                BlockPerturbationPolicy::Pag {
+                    layers,
+                    prefix_len: x_len,
+                    branches: BranchSet::PAG,
+                },
+            ))
+        }
     }
 }
 

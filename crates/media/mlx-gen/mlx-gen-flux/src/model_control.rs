@@ -54,6 +54,24 @@ use crate::config::{FluxVariant, DEFAULT_GUIDANCE};
 /// Shakker recommends ~0.7 for Union-Pro-2.0; the request's per-control `scale` wins when set.
 const DEFAULT_CONTROL_SCALE: f32 = 0.7;
 
+/// Shared conditioning module specification for FLUX.1-dev ControlNet-Union (`COMP-5` / `SW-7008`).
+/// Keeps `proof_qualified: false` (fail-closed `DEC-13`) until the MLX control denoise loop
+/// executes two-phase `low_res_start`.
+pub fn flux_controlnet_module_spec() -> mlx_gen::conditioning::ConditioningModuleSpec {
+    mlx_gen::conditioning::ConditioningModuleSpec::controlnet(
+        "flux_controlnet_union",
+        mlx_gen::conditioning::BoundaryRebuildSupport::Supported,
+    )
+}
+
+/// Complete route conditioning declaration for `flux1_dev_control` (`COMP-5`).
+pub fn flux_controlnet_route_declaration() -> mlx_gen::conditioning::RouteConditioningDeclaration {
+    mlx_gen::conditioning::RouteConditioningDeclaration::new(
+        FLUX1_DEV_CONTROL_ID,
+        vec![flux_controlnet_module_spec()],
+    )
+}
+
 /// Primary typed route declaration for the FLUX.1-dev Fun-Controlnet-Union variant (`REG-1`, `AP5`).
 pub fn route_dev_control() -> gen_core::RouteRecord {
     let mut route = FluxVariant::Dev.route_record();
@@ -63,6 +81,11 @@ pub fn route_dev_control() -> gen_core::RouteRecord {
     route.structure.conditioning.pass0_requirement =
         gen_core::Pass0ConditioningRequirement::RequiresControl;
     route.structure.conditioning.modules = vec!["flux_controlnet_union"];
+    route.structure.conditioning.module_specs = vec![flux_controlnet_module_spec()];
+    route
+        .structure
+        .conditioning
+        .low_res_start_forbids_reference_conditioning = false;
     route.structure.denoiser = gen_core::ModelBinding::family_model(
         gen_core::FamilyModelSpec::new("flux1_mmdit_control")
             .with_pag(FluxVariant::Dev.pag_capability()),

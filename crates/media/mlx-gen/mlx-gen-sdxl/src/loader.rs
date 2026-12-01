@@ -50,7 +50,7 @@ fn is_packed(w: &Weights) -> bool {
 /// leaves (`sdxl` q4: 0.67 GB at f16), which the memory contract already prices at 16-bit — the load
 /// now matches the price.
 ///
-/// `pub(crate)` for ladder rung 4: [`crate::block_stream::SdxlBlockStream::open`] applies this same
+/// `pub(crate)` for ladder rung 4: [`crate::residency::SdxlBlockStream::open`] applies this same
 /// rule to every re-read window, so a streamed block's dense leaves carry the dtype its resident twin
 /// was cast to rather than the file's stored width.
 ///

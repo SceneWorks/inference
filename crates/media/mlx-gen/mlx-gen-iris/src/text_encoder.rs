@@ -1144,12 +1144,27 @@ impl IrisTextEncoder {
         let plan = mlx_gen::block_residency::BlockPlan::new(layers, size)
             .map_err(|e| Error::Msg(format!("iris text stream: {e}")))?;
         let layer_scratch = streamed_layer_bytes(cfg, n.max(0) as u64);
-        let h = mlx_gen::block_residency::run_windowed(
-            &plan,
+        let block_stack = mlx_gen::block_stack::MlxBlockStack::new(
+            mlx_gen::block_stack::BlockStackLayout::single_group(
+                "iris_text_encoder",
+                mlx_gen::block_stack::BlockGroupLayout::new(
+                    "layers",
+                    "model.layers.",
+                    mlx_gen::block_stack::BlockGroupKind::SingleStream,
+                    layers,
+                )
+                .with_streamable(true),
+            ),
+        )?;
+        let config = mlx_gen::block_stack::BlockStackConfig::windowed(plan.window());
+        let (h, _diag) = block_stack.run_streamed_windows(
+            0,
+            &config,
             cancel,
             h,
+            &mut mlx_gen::block_stack::NoopBlockHooks,
             || Ok(mlx_gen::weights::Weights::empty()),
-            |mut h, view, range| {
+            |view, range| {
                 #[cfg(test)]
                 TOWER_WINDOW_HOOK.with(|hook| {
                     if let Some(hook) = hook.borrow_mut().as_mut() {
@@ -1183,27 +1198,29 @@ impl IrisTextEncoder {
                     }
                 }
                 mlx_gen::ios_quantum::finish(quanta::LAYER_READ, &[])?;
-                for (i, layer) in range.zip(&built) {
-                    let last = i + 1 == cfg.num_layers;
-                    h = mlx_gen::ios_quantum::run(quanta::STREAMED_LAYER, layer_scratch, || {
-                        let out = layer
-                            .forward_causal_stateless(&h, &cos, &sin, i)
-                            .map_err(from_llm)?;
-                        Ok(if last {
-                            mlx_llm::primitives::nn::rms_norm(&out, &tower.norm, cfg.rms_norm_eps)
-                                .map_err(from_llm)?
-                        } else {
-                            out
-                        })
-                    })?;
-                    materialize(&h)?;
-                    if keep(i + 1) {
-                        states[i + 1] = Some(h.clone());
-                    }
+                Ok(built)
+            },
+            materialize,
+            |layer, h, _kv, ctx| {
+                let i = ctx.local_index;
+                let last = i + 1 == cfg.num_layers;
+                let h = mlx_gen::ios_quantum::run(quanta::STREAMED_LAYER, layer_scratch, || {
+                    let out = layer
+                        .forward_causal_stateless(&h, &cos, &sin, i)
+                        .map_err(from_llm)?;
+                    Ok(if last {
+                        mlx_llm::primitives::nn::rms_norm(&out, &tower.norm, cfg.rms_norm_eps)
+                            .map_err(from_llm)?
+                    } else {
+                        out
+                    })
+                })?;
+                materialize(&h)?;
+                if keep(i + 1) {
+                    states[i + 1] = Some(h.clone());
                 }
                 Ok(h)
             },
-            materialize,
         )?;
         drop(h);
         Ok(states)

@@ -353,7 +353,7 @@ pub fn load_vae(root: &Path) -> Result<Flux2Vae> {
 /// Materializes what it built before returning (sc-24245; see
 /// `mlx_gen_qwen_image::loader::load_transformer_with`). `streamed` (the caller will arm and
 /// finalize the Klein block stream) reads only the non-block tensors: the evicted block bodies are
-/// re-read per window by [`crate::block_stream::Flux2BlockStream`].
+/// re-read per window by [`crate::residency::Flux2BlockStream`].
 pub(crate) fn load_transformer_with(
     root: &Path,
     cfg: &Flux2Config,
