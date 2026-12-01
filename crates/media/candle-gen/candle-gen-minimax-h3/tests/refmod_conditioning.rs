@@ -747,14 +747,35 @@ fn refmod_extraction_runs_every_mode_over_mixed_media_exactly_as_planned() {
     let geometry = candle_gen_minimax_h3::refmod::encoder_geometry(&v);
     let extract = |req: &RefModExtractRequest| {
         let plan = req.plan(geometry).unwrap();
-        let mut steps = 0;
+        let mut steps: Vec<(u32, u32)> = Vec::new();
         let a = candle_gen_minimax_h3::refmod::extract_with_vae(&v, req, &dev(), &mut |p| {
-            if matches!(p, Progress::Step { .. }) {
-                steps += 1;
+            if let Progress::Step { current, total } = p {
+                steps.push((current, total));
             }
         })
         .unwrap();
-        assert_eq!(steps, plan.sources.len());
+        // SW-6062: Step counts work units — encoder clips plus training-mode refinement steps —
+        // over the plan, thinned to at most REFMOD_PROGRESS_MAX_STEPS events between sources.
+        let total: u32 = candle_gen::gen_core::refmod::planned_work(&plan)
+            .iter()
+            .map(|&(clips, refine)| clips + refine)
+            .sum();
+        assert!(
+            steps.iter().all(|&(_, t)| t == total),
+            "{steps:?} vs {total}"
+        );
+        assert!(
+            steps.windows(2).all(|w| w[0].0 < w[1].0),
+            "Step current grows: {steps:?}"
+        );
+        assert_eq!(steps.last().map(|s| s.0), Some(total));
+        assert!(
+            steps.len()
+                <= candle_gen::gen_core::refmod::REFMOD_PROGRESS_MAX_STEPS as usize
+                    + plan.sources.len(),
+            "{} Step events",
+            steps.len()
+        );
         // The plan is the artifact: geometry, tokens and metadata agree exactly.
         assert!(plan.exact, "{plan:?}");
         assert_eq!(a.latent.shape(), plan.latent_shape);
