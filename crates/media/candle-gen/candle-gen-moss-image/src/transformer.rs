@@ -502,6 +502,26 @@ pub(crate) fn attention_with_pag(
     let vh = attention_value_operand(v, heads)?;
     let kh = kt.transpose(2, 3)?;
     let scale = 1.0 / ((d / heads) as f64).sqrt();
+    if qh.track_op()
+        || kh.track_op()
+        || vh.track_op()
+        || candle_gen::fused_attention::in_materialized_attention_scope()
+    {
+        let out = candle_gen::fused_attention::training_sdpa_standard_bhsd(
+            &qh,
+            &kh,
+            &vh,
+            scale,
+            None,
+            candle_gen::attention::AttentionPlan::budgeted(
+                candle_gen::attention::attention_budget_from_usize(candle_gen::ATTN_SCORES_BUDGET),
+            ),
+        )?;
+        return Ok(out
+            .to_dtype(output_dtype)?
+            .transpose(1, 2)?
+            .reshape((b, s, d))?);
+    }
     if let Some(out) =
         candle_gen::fused_attention::try_training_sdpa_bhsd(&qh, &kh, &vh, scale, None)?
     {
@@ -1222,6 +1242,28 @@ impl Transformer {
         vars: &[candle_gen::candle_core::Var],
         cancel: &CancelFlag,
     ) -> Result<(f32, candle_gen::candle_core::backprop::GradStore)> {
+        // Cover frozen front-end blocks and detached checkpoint stash forwards too: the
+        // absence of tracked operands alone does not make these calls inference.
+        candle_gen::fused_attention::with_materialized_attention(|| {
+            self.loss_and_grads_inner(
+                x, time, context, target, mask, mae, checkpoint, vars, cancel,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn loss_and_grads_inner(
+        &self,
+        x: &Tensor,
+        time: f32,
+        context: &Tensor,
+        target: &Tensor,
+        mask: Option<&Tensor>,
+        mae: bool,
+        checkpoint: bool,
+        vars: &[candle_gen::candle_core::Var],
+        cancel: &CancelFlag,
+    ) -> Result<(f32, candle_gen::candle_core::backprop::GradStore)> {
         use candle_gen::train::gradient_checkpoint::{checkpointed_backward, Segment};
         check_cancel(cancel)?;
         let (batch, c, h, w) = x.dims4()?;
@@ -1606,6 +1648,137 @@ mod attention_layout_tests {
                 assert_eq!(v.dims(), q.dims());
                 for operand in [&q, &kt, &v] {
                     assert_eq!(operand.dtype(), DType::F32);
+                }
+            }
+        }
+    }
+
+    // Raw Q/K/V and RoPE arithmetic only: no learned module or model weights.
+    #[test]
+    fn training_attention_matches_outputs_and_all_operand_gradients_without_score_tape() {
+        use candle_gen::candle_core::Var;
+        for batch in [1, 2] {
+            for (qk_dtype, value_dtype, rope_dtype) in policies() {
+                let (q, k, v, r) = inputs(&Device::Cpu, batch, qk_dtype, value_dtype, rope_dtype);
+                let (q, k, v) = (
+                    Var::from_tensor(&q).unwrap(),
+                    Var::from_tensor(&k).unwrap(),
+                    Var::from_tensor(&v).unwrap(),
+                );
+                let actual = attention(&q, &k, &v, &r, HEADS).unwrap();
+                let (qh, kt) = attention_qk_operands(&q, &k, v.dtype(), &r, HEADS).unwrap();
+                let vh = attention_value_operand(&v, HEADS).unwrap();
+                let reference = candle_gen::attention::sdpa_budgeted_bhsd_materialized(
+                    &qh,
+                    &kt.transpose(2, 3).unwrap(),
+                    &vh,
+                    1.0 / (WIDTH as f64).sqrt(),
+                    None,
+                    |scores| candle_nn::ops::softmax(scores, candle_gen::candle_core::D::Minus1),
+                    candle_gen::ATTN_SCORES_BUDGET,
+                )
+                .unwrap()
+                .to_dtype(value_dtype)
+                .unwrap()
+                .transpose(1, 2)
+                .unwrap()
+                .reshape((batch, SEQUENCE, HEADS * WIDTH))
+                .unwrap();
+                let score_shape = [batch, HEADS, SEQUENCE, SEQUENCE];
+                assert!(reference
+                    .sorted_nodes()
+                    .iter()
+                    .any(|node| node.dims() == score_shape));
+                assert!(
+                    !actual
+                        .sorted_nodes()
+                        .iter()
+                        .any(|node| node.dims() == score_shape),
+                    "the attention owner must not retain a quadratic score tape"
+                );
+                let cotangent = Tensor::arange(
+                    1f32,
+                    (batch * SEQUENCE * HEADS * WIDTH + 1) as f32,
+                    &Device::Cpu,
+                )
+                .unwrap()
+                .reshape(actual.shape())
+                .unwrap()
+                .affine(1.0 / (batch * SEQUENCE * HEADS * WIDTH) as f64, 0.0)
+                .unwrap();
+                let loss = |output: &Tensor| {
+                    output
+                        .to_dtype(DType::F32)
+                        .unwrap()
+                        .mul(&cotangent)
+                        .unwrap()
+                        .sum_all()
+                        .unwrap()
+                };
+                let actual_grads = loss(&actual).backward().unwrap();
+                let reference_grads = loss(&reference).backward().unwrap();
+                let tolerance = if value_dtype == DType::BF16 || qk_dtype == DType::BF16 {
+                    0.003
+                } else {
+                    2e-5
+                };
+                for (label, a, b) in [
+                    ("output", &actual, &reference),
+                    (
+                        "dq",
+                        actual_grads.get(&q).unwrap(),
+                        reference_grads.get(&q).unwrap(),
+                    ),
+                    (
+                        "dk",
+                        actual_grads.get(&k).unwrap(),
+                        reference_grads.get(&k).unwrap(),
+                    ),
+                    (
+                        "dv",
+                        actual_grads.get(&v).unwrap(),
+                        reference_grads.get(&v).unwrap(),
+                    ),
+                ] {
+                    let a = a.to_dtype(DType::F32).unwrap();
+                    let b = b.to_dtype(DType::F32).unwrap();
+                    let delta = (&a - &b).unwrap();
+                    let difference = delta
+                        .abs()
+                        .unwrap()
+                        .max_all()
+                        .unwrap()
+                        .to_scalar::<f32>()
+                        .unwrap();
+                    let norm = |t: &Tensor| {
+                        t.sqr()
+                            .unwrap()
+                            .sum_all()
+                            .unwrap()
+                            .sqrt()
+                            .unwrap()
+                            .to_scalar::<f32>()
+                            .unwrap()
+                    };
+                    assert!(
+                        norm(&a) > 0.0 && norm(&b) > 0.0,
+                        "{label}: nonzero reference and actual work"
+                    );
+                    let relative = norm(&delta) / norm(&b);
+                    let relative_tolerance =
+                        if value_dtype == DType::BF16 || qk_dtype == DType::BF16 {
+                            0.02
+                        } else {
+                            1e-4
+                        };
+                    assert!(
+                        difference <= tolerance,
+                        "{label}: {difference} > {tolerance}"
+                    );
+                    assert!(
+                        relative <= relative_tolerance,
+                        "{label}: relative L2 {relative} > {relative_tolerance}"
+                    );
                 }
             }
         }

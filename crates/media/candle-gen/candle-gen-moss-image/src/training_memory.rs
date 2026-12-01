@@ -50,8 +50,8 @@ impl fmt::Display for AdmissionError {
                 write!(f,
                 "MOSS training {phase:?} structural working-set bound {required} bytes exceeds \
                  the {budget}-byte device/trainer budget; reduce resolution, caption length, \
-                 dataset/buckets or rank, use bf16 compute, or enable gradient checkpointing \
-                 (checkpointing does not remove the single-block FP32 attention workspace)")
+                 dataset/buckets or rank, or enable gradient checkpointing if disabled. \
+                 BF16 base weights still require FP32 gradients and intermediate buffers")
             }
         }
     }
@@ -409,6 +409,8 @@ fn vae_selected(name: &str) -> bool {
 #[derive(Clone, Debug)]
 pub(crate) struct EstimateRequest {
     pub config: TrainingConfig,
+    /// The shared reference owner currently supports CPU/CUDA, not Candle Metal.
+    pub reference_attention_supported: bool,
     pub items: u64,
     pub edges: Vec<u64>,
     /// Conservative ragged-caption bound, not padding or a measured mean. Production is 4096.
@@ -464,6 +466,7 @@ impl EstimateRequest {
         };
         Ok(Self {
             config: c.clone(),
+            reference_attention_supported: false,
             items: dim(req.items.len())?,
             edges: candle_gen::train::dataset::bucket_edges(c)
                 .into_iter()
@@ -843,6 +846,39 @@ fn vae_mid_score_bytes(mid_area: u64) -> Result<u64> {
     mul(&[rows, mid_area, 4], "VAE mid scores")
 }
 
+/// Match the first-order attention owner selected by the production helper.
+fn attention_backward_bound(
+    tokens: u64,
+    dim: u64,
+    heads: u64,
+    retained: u64,
+    bounded: bool,
+) -> Result<u64> {
+    if !bounded {
+        return mul(
+            &[5, 4, heads, tokens, tokens, retained],
+            "FP32 attention backward",
+        );
+    }
+    let score_elements = mul(&[heads, tokens, tokens], "attention score shape")?.min(
+        candle_gen::fused_attention::TRAINING_SCORE_TILE_ELEMENTS
+            .max(mul(&[heads, tokens], "one attention query row")?),
+    );
+    sum(
+        [
+            // Each live owner keeps its input operands and output, without a score tape.
+            mul(
+                &[4, 4, tokens, dim, retained],
+                "saved FP32 attention operands",
+            )?,
+            // One owner's transposes, full-size Q/K/V gradients and accumulation copies.
+            mul(&[12, 4, tokens, dim], "FP32 attention VJP scratch")?,
+            mul(&[5, 4, score_elements], "FP32 attention query-tile scratch")?,
+        ],
+        "bounded FP32 attention backward",
+    )
+}
+
 pub(crate) fn estimate(f: &FootprintFacts, r: &EstimateRequest) -> Result<MemoryEstimate> {
     let c = &r.config;
     let g = &f.config;
@@ -1107,14 +1143,15 @@ pub(crate) fn estimate(f: &FootprintFacts, r: &EstimateRequest) -> Result<Memory
         &[trainable_elements, 4, factor_buffers],
         "masters/gradients/optimizer/noise",
     )?;
-    // Training residuals and SDPA are FP32 even with BF16 frozen-base compute. Do not price
-    // these as BF16. Explicit attention + its softmax VJP: scores, p, dp, p*dp, ds (five S²
-    // matrices). Checkpointing replays one block; dense retains every block's graph.
+    // Training operands and VJPs remain FP32 under BF16 frozen-base compute.
+    // The shared standard-softmax owner retains Q/K/V/output, then recomputes bounded
+    // query tiles during backward. Legacy and graph-retaining scopes still keep score tapes.
     let retained = if c.gradient_checkpointing { 1 } else { layers };
-    let attention_backward_bytes = mul(
-        &[5, 4, heads, tokens, tokens, retained],
-        "FP32 attention backward",
-    )?;
+    let bounded_attention = r.reference_attention_supported
+        && candle_gen::train::policy::reference_owner_enabled()
+        && !candle_gen::candle_core::backprop::grad_do_not_detach();
+    let attention_backward_bytes =
+        attention_backward_bound(tokens, d, heads, retained, bounded_attention)?;
     // Per-block forward: two RMS norms (input/square/normalized/affine); QKV; Q/K norms;
     // two RoPEs (six hidden-sized intermediate planes each); attention result/O; residuals
     // and modulation. SiTU's hidden branch has three wide ops, gate has five, plus fused
@@ -1508,6 +1545,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let r = EstimateRequest {
+            reference_attention_supported: true,
             config: TrainingConfig {
                 rank: 1,
                 resolution: 32,
@@ -1554,6 +1592,7 @@ pub(crate) mod tests {
         facts.preview_dmd_bytes = 123456;
         assert_eq!(estimate(&facts, &shape).unwrap().preview, ordinary.preview);
         shape.config.sample_steps = 8;
+        shape.config.sample_guidance_scale = 1.0;
         let dmd = estimate(&facts, &shape).unwrap();
         assert_eq!(dmd.preview, ordinary.preview + 123456);
         assert_eq!(dmd.backward, ordinary.backward);
@@ -1777,13 +1816,20 @@ pub(crate) mod tests {
         assert!(estimate(&f, &r).is_err());
     }
     #[test]
-    fn quadratic_backward_remains_fp32_with_checkpoint_and_frozen_input_grads() {
+    fn attention_ownership_and_frozen_input_grads_match_dense_and_checkpointed_paths() {
         // Mutation TM07: replace FP32 width by compute width; retain zero/too many checkpoint
         // blocks; omit frozen input-grad buffers; price dense as one block.
         let (f, mut r) = tiny();
         let checkpoint = estimate(&f, &r).unwrap();
         let seq = (32 / 16u64).pow(2) + r.context_tokens;
-        assert_eq!(checkpoint.attention_backward_bytes, 5 * 4 * 2 * seq * seq);
+        assert_eq!(
+            checkpoint.attention_backward_bytes,
+            attention_backward_bound(seq, 8, 2, 1, true).unwrap()
+        );
+        assert_eq!(
+            attention_backward_bound(seq, 8, 2, 3, false).unwrap(),
+            5 * 4 * 2 * seq * seq * 3
+        );
         assert_eq!(
             checkpoint.frozen_input_grad_bytes,
             seq * (5 * 8 + 16) * (4 + 2)
@@ -1792,7 +1838,7 @@ pub(crate) mod tests {
         let dense = estimate(&f, &r).unwrap();
         assert_eq!(
             dense.attention_backward_bytes,
-            checkpoint.attention_backward_bytes * 3
+            attention_backward_bound(seq, 8, 2, 3, true).unwrap()
         );
         assert!(dense.backward > checkpoint.backward);
         assert_eq!(
@@ -1800,6 +1846,88 @@ pub(crate) mod tests {
             checkpoint.adapter_work_bytes * f.config.num_layers as u64
         );
     }
+    #[test]
+    fn bounded_attention_scales_with_sequence_while_legacy_retains_quadratic_scores() {
+        let tile = 5 * 4 * candle_gen::fused_attention::TRAINING_SCORE_TILE_ELEMENTS;
+        let a = attention_backward_bound(8192, 3072, 24, 42, true).unwrap();
+        let b = attention_backward_bound(16384, 3072, 24, 42, true).unwrap();
+        assert_eq!(b - tile, 2 * (a - tile));
+        assert_eq!(
+            attention_backward_bound(8192, 3072, 24, 42, false).unwrap(),
+            5 * 4 * 24 * 8192 * 8192 * 42
+        );
+        assert!(a < attention_backward_bound(8192, 3072, 24, 42, false).unwrap());
+        assert!(attention_backward_bound(u64::MAX, 3072, 24, 42, true).is_err());
+    }
+
+    #[test]
+    fn full_size_geometry_keeps_non_attention_guards_and_checkpoint_savings() {
+        // Header/shape arithmetic only: no model tensors or neural execution.
+        let (mut facts, mut shape) = tiny();
+        facts.config = MossImageConfig {
+            dim: 3072,
+            ffn_dim: 8192,
+            num_heads: 24,
+            num_layers: 42,
+            text_dim: 4096,
+            freq_dim: 256,
+            latent_channels: 128,
+        };
+        facts.backbone_elements = 5_082_308_624;
+        facts.backbone_source_bytes = facts.backbone_elements * 2;
+        facts.encoder_bytes = 16_785_478_992;
+        facts.vae_bytes = 249_521_372;
+        shape.items = 35;
+        shape.edges = vec![512, 768, 1024];
+        shape.preview_edge = 1024;
+        shape.preview_contexts = 5;
+        shape.context_tokens = 150;
+        shape.config.resolution = 1024;
+        shape.config.rank = 32;
+        shape.config.gradient_checkpointing = false;
+        shape.config.lora_target_modules = target_paths(42, &[])
+            .unwrap()
+            .into_iter()
+            .filter(|p| !p.starts_with("layers.22."))
+            .collect();
+        shape.reference_attention_supported = false;
+        let legacy = estimate(&facts, &shape).unwrap();
+        shape.reference_attention_supported = true;
+        let bounded = estimate(&facts, &shape).unwrap();
+        assert!(bounded.attention_backward_bytes < legacy.attention_backward_bytes / 10);
+        assert_eq!(
+            bounded.backward - bounded.attention_backward_bytes,
+            legacy.backward - legacy.attention_backward_bytes,
+            "other activation, parameter and cache bounds must remain intact"
+        );
+        let budget = 80 * 1024 * 1024 * 1024;
+        assert!(matches!(
+            bounded.check(Phase::Backward, budget),
+            Err(AdmissionError::BudgetExceeded {
+                phase: Phase::Backward,
+                ..
+            })
+        ));
+        shape.config.gradient_checkpointing = true;
+        let checkpointed = estimate(&facts, &shape).unwrap();
+        assert!(checkpointed.backward < budget);
+        println!("shape-only 1024/rank32: old backward={} bounded={} checkpointed={}; not a device measurement",
+            legacy.backward, bounded.backward, checkpointed.backward);
+    }
+
+    #[test]
+    fn devices_without_the_reference_owner_keep_the_materialized_bound() {
+        let (facts, mut shape) = tiny();
+        shape.config.gradient_checkpointing = false;
+        shape.reference_attention_supported = false;
+        let estimate = estimate(&facts, &shape).unwrap();
+        let tokens = 4 + shape.context_tokens;
+        assert_eq!(
+            estimate.attention_backward_bytes,
+            attention_backward_bound(tokens, 8, 2, 3, false).unwrap()
+        );
+    }
+
     #[test]
     fn structured_lokr_uses_factors_and_never_a_dense_backbone_delta() {
         // Mutation TM08: charge out*in for LoKr trainable factors, omit decomposed rank factors,

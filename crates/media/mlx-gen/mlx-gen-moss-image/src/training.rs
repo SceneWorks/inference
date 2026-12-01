@@ -1410,28 +1410,14 @@ impl LoadedTrainer {
             None
         };
         for (i, (prompt, context)) in prompts.iter().enumerate() {
-            let mut request = mlx_gen::GenerationRequest {
-                prompt: prompt.clone(),
-                width,
-                height,
-                steps: Some(c.sample_steps),
-                guidance: Some(if dmd.is_some() {
-                    1.0
-                } else {
-                    c.sample_guidance_scale
-                }),
-                ..Default::default()
-            };
-            request.extensions.moss_image_mut().options = Some(MossImageOptions {
-                acceleration: mode,
-                uncond_skip_layers: Some(if dmd.is_some() {
-                    Vec::new()
-                } else {
-                    contract::preview_skip_layers(c)?
-                }),
-                ..Default::default()
-            });
-            let resolved = MossImageResolved::resolve(self.variant, &request)?;
+            let (_, resolved) = contract::preview_request(
+                self.variant,
+                c,
+                prompt,
+                (width, height),
+                c.seed.wrapping_add(i as u64),
+                cancel,
+            )?;
             let (latent_w, latent_h) = (width / 16, height / 16);
             let values = crate::pipeline::normal(
                 c.seed.wrapping_add(i as u64),
@@ -1445,7 +1431,11 @@ impl LoadedTrainer {
                     .unwrap_or(&self.transformer),
                 resolved: &resolved,
                 positive: std::slice::from_ref(context),
-                negative: std::slice::from_ref(negative),
+                negative: if resolved.acceleration == MossImageAcceleration::Off {
+                    std::slice::from_ref(negative)
+                } else {
+                    &[]
+                },
                 dataspace: dmd.as_ref().map(|value| (&value.1, value.2.as_slice())),
             }
             .run(&noise, cancel, &mut |_| {})?;
