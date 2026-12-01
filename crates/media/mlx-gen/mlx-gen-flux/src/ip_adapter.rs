@@ -21,12 +21,17 @@
 //! Wiring into the DiT rides the [`crate::transformer::DitImageInjector`] seam via
 //! [`FluxIpInjector`] (`double_block_ip`); the plain txt2img path is untouched.
 
+use std::cell::OnceCell;
+
 use mlx_rs::fast::layer_norm;
-use mlx_rs::ops::multiply;
 use mlx_rs::Array;
 
 use mlx_gen::adapters::AdaptableLinear;
-use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
+use mlx_gen::attention::AttnPolicy;
+use mlx_gen::conditioning::{
+    attend_decoupled_bhsd, BackendRefBundle, ConditioningModuleKind, ConditioningModuleSpec,
+    DecoupledExtraKvInjector, ExtraKvSchedule, GeometryFreeEntry,
+};
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 
@@ -134,6 +139,20 @@ impl FluxIpAdapter {
         self.blocks.len()
     }
 
+    /// Project the image-prompt tokens `[B, NUM_TOKENS, CROSS_ATTN_DIM]` into per-head K/V
+    /// `[B, HEADS, NUM_TOKENS, HEAD_DIM]` for double block `block_idx`.
+    pub(crate) fn block_kv(&self, block_idx: usize, tokens: &Array) -> Result<(Array, Array)> {
+        let (k_proj, v_proj) = &self.blocks[block_idx];
+        let b = tokens.shape()[0];
+        let to_heads = |a: Array| -> Result<Array> {
+            Ok(a.reshape(&[b, NUM_TOKENS, HEADS, HEAD_DIM])?
+                .transpose_axes(&[0, 2, 1, 3])?)
+        };
+        let k = to_heads(k_proj.forward(tokens)?)?;
+        let v = to_heads(v_proj.forward(tokens)?)?;
+        Ok((k, v))
+    }
+
     /// Decoupled cross-attention residual for double block `block_idx`:
     /// `scale · SDPA(img_q, K·tokens, V·tokens)`, reshaped to `[B, img_seq, 3072]` — the term the
     /// block adds **raw (ungated), after the FF residual** to its output (diffusers'
@@ -146,40 +165,40 @@ impl FluxIpAdapter {
         tokens: &Array,
         scale: f32,
     ) -> Result<Array> {
-        let (k_proj, v_proj) = &self.blocks[block_idx];
-        let b = img_q.shape()[0];
         let dtype = img_q.dtype();
-        // K/V over the image tokens → [B, NUM_TOKENS, 3072] → [B, HEADS, NUM_TOKENS, HEAD_DIM].
-        let to_heads = |a: Array| -> Result<Array> {
-            Ok(a.reshape(&[b, NUM_TOKENS, HEADS, HEAD_DIM])?
-                .transpose_axes(&[0, 2, 1, 3])?
-                .as_dtype(dtype)?)
-        };
-        let k = to_heads(k_proj.forward(tokens)?)?;
-        let v = to_heads(v_proj.forward(tokens)?)?;
+        let (k, v) = self.block_kv(block_idx, tokens)?;
+        let k = k.as_dtype(dtype)?;
+        let v = v.as_dtype(dtype)?;
         // ip_query has no positional rope (the image tokens carry no spatial position).
-        let o = AttentionOp::attend_bhsd(
+        attend_decoupled_bhsd(
             img_q,
             &k,
             &v,
             (HEAD_DIM as f32).powf(-0.5),
-            AttnMask::None,
+            scale,
             AttnPolicy::dense(),
-        )?;
-        let o = o
-            .transpose_axes(&[0, 2, 1, 3])? // [B, img_seq, HEADS, HEAD_DIM]
-            .reshape(&[b, -1, HEADS * HEAD_DIM])?; // [B, img_seq, 3072]
-        Ok(multiply(&o, &Array::from(scale).as_dtype(dtype)?)?)
+        )
     }
 }
 
+/// Shared conditioning module specification for the XLabs FLUX IP-Adapter (`COMP-5` / `SW-7008`).
+///
+/// IP-Adapter image-prompt tokens are strictly [`mlx_gen::conditioning::ConditioningGeometryClass::GeometryFree`]; keeps
+/// `proof_qualified: false` (fail-closed `DEC-13`) until `Flux1` IP-Adapter overlay routes have
+/// unified descriptor and memory-strategy admission for `low_res_start`.
+pub fn flux_ip_adapter_module_spec() -> ConditioningModuleSpec {
+    ConditioningModuleSpec::ip_adapter("xlabs_ip_adapter")
+}
+
 /// A [`DitImageInjector`] that drives the FLUX IP-Adapter: it owns the adapter and the
-/// pre-computed image-prompt tokens for one reference image, and answers `double_block_ip` with the
-/// scaled decoupled-cross-attention residual. `scale = 0` (or no reference) is a no-op.
+/// pre-computed image-prompt tokens for one reference image, and delivers pre-projected per-block
+/// K/V through [`DecoupledExtraKvInjector`] / `BlockStackHooks::extra_kv` (`SW-7008`). `scale = 0`
+/// (or no reference) is an `AP3` inert no-op.
 pub struct FluxIpInjector<'a> {
     adapter: &'a FluxIpAdapter,
     tokens: Array,
     scale: f32,
+    cached_kv: OnceCell<Vec<(Array, Array)>>,
 }
 
 impl<'a> FluxIpInjector<'a> {
@@ -189,7 +208,36 @@ impl<'a> FluxIpInjector<'a> {
             adapter,
             tokens: adapter.tokens(image_embeds)?,
             scale,
+            cached_kv: OnceCell::new(),
         })
+    }
+
+    /// Build a shared [`DecoupledExtraKvInjector`] over all adapted double blocks, caching the
+    /// step-invariant K/V projections across denoise steps (`SW-7008` / `COMP-5`).
+    pub fn to_extra_kv_injector(&self) -> Result<DecoupledExtraKvInjector> {
+        if self.scale == 0.0 || self.adapter.num_blocks() == 0 {
+            return Ok(DecoupledExtraKvInjector::new(
+                Vec::new(),
+                ExtraKvSchedule::AllBlocks { count: 0 },
+                0.0,
+            ));
+        }
+        let kv_slots = if let Some(cached) = self.cached_kv.get() {
+            cached.clone()
+        } else {
+            let mut slots = Vec::with_capacity(self.adapter.num_blocks());
+            for i in 0..self.adapter.num_blocks() {
+                slots.push(self.adapter.block_kv(i, &self.tokens)?);
+            }
+            let _ = self.cached_kv.set(slots.clone());
+            slots
+        };
+        let count = kv_slots.len();
+        Ok(DecoupledExtraKvInjector::new(
+            kv_slots,
+            ExtraKvSchedule::AllBlocks { count },
+            self.scale,
+        ))
     }
 
     /// Retire the lazy CLIP-to-IP projection while Conditioning is still active.
@@ -202,6 +250,20 @@ impl<'a> FluxIpInjector<'a> {
     /// txt2img because `double_block_ip` short-circuits on `scale == 0` and draws no RNG.
     pub fn disabled(adapter: &'a FluxIpAdapter, image_embeds: &Array) -> Result<Self> {
         Self::new(adapter, image_embeds, 0.0)
+    }
+
+    /// Wrap this injector's pre-computed image-prompt tokens as a geometry-free entry inside a
+    /// shared [`BackendRefBundle`] (`COMP-5`), carrying forward untouched across phase boundaries.
+    pub fn as_ref_bundle(&self) -> BackendRefBundle<(), Array> {
+        let mut bundle = BackendRefBundle::new();
+        bundle
+            .inner_mut()
+            .push_geometry_free(GeometryFreeEntry::new(
+                "xlabs_ip_adapter",
+                ConditioningModuleKind::IpAdapter,
+                self.tokens.clone(),
+            ));
+        bundle
     }
 }
 
@@ -226,5 +288,12 @@ impl DitImageInjector for FluxIpInjector<'_> {
             &self.tokens,
             self.scale,
         )?))
+    }
+
+    fn double_block_extra_kv(&self) -> Result<Option<DecoupledExtraKvInjector>> {
+        if self.scale == 0.0 || self.adapter.num_blocks() == 0 {
+            return Ok(None);
+        }
+        Ok(Some(self.to_extra_kv_injector()?))
     }
 }

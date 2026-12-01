@@ -124,7 +124,6 @@ pub mod alias_free;
 pub mod audio_config;
 pub mod audio_vae;
 pub mod audio_vae_encoder;
-mod block_stream;
 pub mod blocks;
 pub mod chunking;
 pub mod conditioning;
@@ -149,6 +148,7 @@ pub mod pipeline;
 pub mod quant;
 pub mod reference;
 pub mod refmod;
+mod residency;
 pub mod rope;
 pub mod spatial_tiling;
 pub mod step_curve;
@@ -183,7 +183,6 @@ pub use audio_vae_encoder::{
     DacEncoder, EncoderBlock, MiniMaxH3AudioVaeEncoder, ResidualUnit, WnConv1d, ATTN_PROJ_HEADS,
     LAYER_NORM_EPS, MLP_RATIO,
 };
-pub use block_stream::RequestGuard as StreamedRequestScope;
 pub use blocks::{blend, TransformerBlock};
 pub use chunking::{ChunkSpan, TemporalGeometry, TemporalPlan};
 pub use conditioning::{
@@ -251,6 +250,7 @@ pub use reference::{
     MAX_TOTAL_REFERENCES, MAX_VIDEO_REFERENCES, REFERENCE_IMAGE_SHORT_EDGE, VIDEO_SAMPLE_FPS,
     VISION_TEMPORAL_PATCH,
 };
+pub use residency::RequestGuard as StreamedRequestScope;
 pub use rope::{create_token_ids, create_token_ids_2d, Rope3d, RopeTables};
 pub use text_encoder::{
     encode_grounded, encode_grounded_from_vision, lm_prefixes, load_vision_tower,

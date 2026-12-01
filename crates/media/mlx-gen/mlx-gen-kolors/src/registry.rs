@@ -371,7 +371,7 @@ pub(crate) fn build_residency(spec: &LoadSpec) -> Result<Residency<KolorsText, K
             // Ladder rung 4's `TextEncoder` scope (SC-15521) — armed after the quantize, so the
             // recorded tier is the one the resident blocks carry. Nothing is installed on a
             // `GlmBlock` at load, so unlike the U-Net there is nothing to capture; see
-            // `crate::block_stream`.
+            // `crate::residency`.
             if crate::memory_strategy::streamable(&spec_text) {
                 text.arm_block_stream(&root, spec_text.quantize.map(|q| q.bits()))?;
             }

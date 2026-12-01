@@ -50,7 +50,7 @@ impl TransformerExecution {
 }
 
 /// Rung 4 is meaningful only with a sequential, deferred, re-openable, adapter-free source.
-/// [`crate::block_stream::LtxBlockStream`] enforces the same adapter restriction at execution.
+/// [`crate::residency::LtxBlockStream`] enforces the same adapter restriction at execution.
 fn streamable(spec: &LoadSpec) -> bool {
     spec.offload_policy == OffloadPolicy::Sequential
         && spec.load_shape == LoadShape::DeferredMaterialization

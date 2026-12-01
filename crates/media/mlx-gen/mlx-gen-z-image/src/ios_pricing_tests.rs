@@ -1241,7 +1241,7 @@ fn control_postpack_and_replayed_metadata_match_actual_native_quanta() {
                             0,
                         )?;
                         if streamed {
-                            let mut stream = crate::block_stream::ZImageBlockStream::new(
+                            let mut stream = crate::residency::ZImageBlockStream::new(
                                 WeightsSource::File(snap.control.clone()),
                                 "control_layers",
                                 dit_cfg().block_cfg(),

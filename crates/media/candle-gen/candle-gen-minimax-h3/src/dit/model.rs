@@ -245,7 +245,7 @@ impl MiniMaxH3Dit {
         // `from_weights`'s curve inspection sees the checkpoint's actual bytes and no curve
         // operand is ever re-read or re-cast.
         let mut w = Weights::from_files_native_int8(&shards, device)?;
-        if let Some(policy) = crate::block_stream::current() {
+        if let Some(policy) = crate::residency::current() {
             w.stage_projection_windows(&policy.device);
         }
         let model = Self::from_weights(&w, &cfg, device, dtype)?;
@@ -744,16 +744,22 @@ impl MiniMaxH3Dit {
             Ok(x)
         };
         let x = if let Some(window) = self.stream_window {
-            let plan = candle_gen::block_window::BlockPlan::new(self.blocks.len(), window)?;
+            let stack = crate::residency::dit_block_stack(self.blocks.len())?;
+            let config = candle_gen::block_stack::BlockStackConfig::windowed(window);
             let default_cancel = CancelFlag::default();
-            candle_gen::block_window::run_windowed(
+            let (x, _diag) = candle_gen::block_stack::run_streamed_windows(
+                &stack,
                 &self.device,
-                &plan,
+                0,
+                &config,
                 cancel.unwrap_or(&default_cancel),
                 x,
+                &mut candle_gen::block_stack::NoopBlockHooks,
                 || Ok(()),
-                |x, _, range| apply(x, range),
-            )?
+                |_v, range| Ok(range.collect::<Vec<_>>()),
+                |&layer, x, _kv, _ctx| apply(x, layer..layer + 1),
+            )?;
+            x
         } else {
             apply(x, 0..self.blocks.len())?
         };
@@ -1211,7 +1217,7 @@ impl PreparedJointDit {
         check_row_classes(&schedule)?;
         let device = dit.device.clone();
         let (cache, norm_out, released_bytes) = if let Some(window) = dit.stream_window {
-            let policy = crate::block_stream::current().ok_or_else(|| {
+            let policy = crate::residency::current().ok_or_else(|| {
                 CandleError::Msg("streamed AdaLN requires an active request".into())
             })?;
             let input = if let Some(curve) = &dit.curve {
@@ -1224,20 +1230,20 @@ impl PreparedJointDit {
             } else {
                 dit.projections.norm_out.modulation(&input)?
             };
-            let plan = candle_gen::block_window::BlockPlan::new(dit.blocks.len(), window)?;
-            let layers = candle_gen::block_window::run_windowed(
+            let stack = crate::residency::dit_block_stack(dit.blocks.len())?;
+            let config = candle_gen::block_stack::BlockStackConfig::windowed(window);
+            let (layers, _diag) = candle_gen::block_stack::run_streamed_windows(
+                &stack,
                 &device,
-                &plan,
+                0,
+                &config,
                 &policy.cancel,
                 Vec::with_capacity(dit.blocks.len()),
+                &mut candle_gen::block_stack::NoopBlockHooks,
                 || Ok(()),
-                |mut layers, _, range| {
-                    for layer in range {
-                        if policy.cancel.is_cancelled() {
-                            return Err(CandleError::Canceled);
-                        }
-                        layers.push(dit.blocks[layer].modulation_for_window(&input, &device)?);
-                    }
+                |_v, range| Ok(range.collect::<Vec<_>>()),
+                |&layer, mut layers, _kv, _ctx| {
+                    layers.push(dit.blocks[layer].modulation_for_window(&input, &device)?);
                     Ok(layers)
                 },
             )?;
@@ -1637,7 +1643,7 @@ impl PreparedImageDit {
     pub fn prepare(mut dit: MiniMaxH3Dit, timesteps: &[f32], has_references: bool) -> Result<Self> {
         // SW-7095, rung 4: the streamed precompute observes the active request's cancel flag.
         let cancel = if dit.stream_window.is_some() {
-            crate::block_stream::current()
+            crate::residency::current()
                 .ok_or_else(|| {
                     CandleError::Msg(
                         "minimax-h3-image dit: streamed AdaLN requires an active request".into(),
@@ -2010,20 +2016,20 @@ pub(crate) fn image_modulation(
         // eviction saving is claimed.
         let temb = dit.embed_timesteps(schedule.distinct_timesteps())?;
         let norm_out = dit.projections.norm_out.modulation(&temb)?;
-        let plan = candle_gen::block_window::BlockPlan::new(dit.blocks.len(), window)?;
-        let layers = candle_gen::block_window::run_windowed(
+        let stack = crate::residency::dit_block_stack(dit.blocks.len())?;
+        let config = candle_gen::block_stack::BlockStackConfig::windowed(window);
+        let (layers, _diag) = candle_gen::block_stack::run_streamed_windows(
+            &stack,
             &device,
-            &plan,
+            0,
+            &config,
             cancel,
             Vec::with_capacity(dit.blocks.len()),
+            &mut candle_gen::block_stack::NoopBlockHooks,
             || Ok(()),
-            |mut layers, _, range| {
-                for layer in range {
-                    if cancel.is_cancelled() {
-                        return Err(CandleError::Canceled);
-                    }
-                    layers.push(dit.blocks[layer].modulation_for_window(&temb, &device)?);
-                }
+            |_v, range| Ok(range.collect::<Vec<_>>()),
+            |&layer, mut layers, _kv, _ctx| {
+                layers.push(dit.blocks[layer].modulation_for_window(&temb, &device)?);
                 Ok(layers)
             },
         )?;
@@ -2530,9 +2536,9 @@ mod veda_controls_tests {
         } else {
             device.clone()
         };
-        let request = crate::block_stream::tests::request();
+        let request = crate::residency::tests::request();
         let _guard = streamed.then(|| {
-            crate::block_stream::RequestGuard::enter(
+            crate::residency::RequestGuard::enter(
                 &request,
                 candle_gen::gen_core::LoadShape::DeferredMaterialization,
                 &device,

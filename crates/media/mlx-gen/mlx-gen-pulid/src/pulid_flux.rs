@@ -79,6 +79,7 @@ pub(crate) fn route_pulid_flux() -> gen_core::RouteRecord {
                 pass0_requirement: gen_core::Pass0ConditioningRequirement::RequiresReference,
                 supports_negative_prompt: true,
                 modules: vec!["pulid_idformer", "eva_clip", "arcface"],
+                module_specs: vec![crate::ca::pulid_module_spec()],
                 ..Default::default()
             },
             sampling: gen_core::SamplingSurface {
@@ -93,6 +94,7 @@ pub(crate) fn route_pulid_flux() -> gen_core::RouteRecord {
             },
             denoiser: gen_core::ModelBinding::family_model(
                 gen_core::FamilyModelSpec::new("flux1_mmdit_pulid")
+                    .with_low_res_start()
                     .with_pag(FluxVariant::Dev.pag_capability()),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
@@ -506,6 +508,12 @@ impl Generator for PulidFlux {
         let mut report =
             gen_core::GenerationReport::from_output(self.generate_impl(req, &run, on_progress)?);
         report.pag = pag.map(|p| p.execution_report(total_steps));
+        let slot_config = if self.loaded_spec.adapters.is_empty() {
+            "base_dit".to_owned()
+        } else {
+            format!("base_dit+adapters:{}", self.loaded_spec.adapters.len())
+        };
+        report.low_res_start = plan.low_res_start_execution_report("f32", 4, &slot_config)?;
         Ok(report)
     }
 

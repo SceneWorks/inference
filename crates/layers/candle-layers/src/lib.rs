@@ -15,6 +15,7 @@ pub mod act_probe;
 pub mod adaln;
 pub mod adapt;
 pub mod attention;
+pub mod block_stack;
 pub mod convrot;
 pub mod convrot_int8;
 pub mod cuda_arch;

@@ -269,6 +269,16 @@ pub(crate) fn route_ip(variant: Variant) -> candle_gen::gen_core::RouteRecord {
     route.structure.conditioning.pass0_requirement =
         candle_gen::gen_core::Pass0ConditioningRequirement::RequiresReference;
     route.structure.conditioning.modules = vec!["xlabs_ip_adapter"];
+    route.structure.conditioning.module_specs =
+        vec![crate::ip_adapter::flux_ip_adapter_module_spec()];
+    route
+        .structure
+        .conditioning
+        .low_res_start_forbids_reference_conditioning = false;
+    route.structure.denoiser = candle_gen::gen_core::ModelBinding::family_model(
+        candle_gen::gen_core::FamilyModelSpec::new("flux1_mmdit")
+            .with_pag(variant.pag_capability()),
+    );
     route.structure.weight_plan.requires_ip_adapter_overlay = true;
     route.structure.weight_plan.plan =
         Some(crate::weight_plan::flux1_ip_weight_plan(match variant {

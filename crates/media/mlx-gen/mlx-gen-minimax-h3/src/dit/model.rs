@@ -37,11 +37,12 @@ use std::path::Path;
 
 use mlx_rs::{Array, Dtype};
 
-use crate::block_stream::DitBlockStream;
+use crate::residency::DitBlockStream;
 use gen_core_h3::pruned_adaln::PruningIdentity;
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
 use mlx_gen::attention::{AttentionBudget, AttentionChunkAxis, AttentionPlan, BoundedAttention};
-use mlx_gen::block_residency::{run_windowed, BlockPlan};
+use mlx_gen::block_residency::BlockPlan;
+use mlx_gen::block_stack::{BlockStackConfig, NoopBlockHooks};
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Error, Result};
 
@@ -220,7 +221,7 @@ impl MiniMaxH3Dit {
     /// loader (sc-18662).
     ///
     /// The 17 input/output projections and the 21-tensor token refiner stay resident for the whole
-    /// request; see [`crate::block_stream`] for why windowing them would cost more than it bounds.
+    /// request; see [`crate::residency`] for why windowing them would cost more than it bounds.
     /// Everything under `transformer_blocks.` is left unread, so a `bf16` install that would map
     /// 66.28 GB resident maps the projections and the refiner instead.
     ///
@@ -636,7 +637,7 @@ impl MiniMaxH3Dit {
     /// [`BlockModulation::Temb`] is **refused** here, and that is the rung's shape rather than an
     /// omission: the `Temb` arm calls `DitBlock::modulation`, which needs `adaln_proj`, and a window
     /// that materialized `adaln_proj` would re-read 39.3 % of the DiT every step for a table the
-    /// precompute already holds (see [`crate::block_stream`]). A deferred load projects its
+    /// precompute already holds (see [`crate::residency`]). A deferred load projects its
     /// modulation once through `block_stream::precompute_adaln_windowed` and denoises from the
     /// cache.
     #[allow(clippy::too_many_arguments)]
@@ -678,33 +679,33 @@ impl MiniMaxH3Dit {
             )));
         }
 
-        run_windowed(
-            plan,
+        let stack = stream.block_stack()?;
+        let config = BlockStackConfig::windowed(plan.window());
+        let (hidden, _diag) = stack.run_streamed(
+            0,
+            &config,
             cancel,
             x,
+            &mut NoopBlockHooks,
             || stream.open(),
-            |mut hidden: Array, view: &mut Weights, range: std::ops::Range<usize>| {
-                for layer in range {
-                    let block = stream.materialize(view, layer)?;
-                    hidden = self.run_block(
-                        &block,
-                        layer,
-                        hidden,
-                        packed,
-                        BlockModulation::Cached(cache),
-                        bounded,
-                        veda,
-                    )?;
-                    // The block drops per iteration rather than per window: at `window > 1` the
-                    // alternative holds every block of the window plus the activation.
-                }
-                Ok(hidden)
-            },
+            |view, layer| stream.materialize(view, layer),
             // LOAD-BEARING: MLX is lazy, so the carried activation still references this window's
             // weights until it is forced. Measured elsewhere at 8.0 MiB with the guard against
             // 238.4 MiB without, with correct output either way — silent, not loud.
             |hidden: &Array| mlx_gen::exec_policy::materialize(hidden),
-        )
+            |block, hidden, _kv, ctx| {
+                self.run_block(
+                    block,
+                    ctx.local_index,
+                    hidden,
+                    packed,
+                    BlockModulation::Cached(cache),
+                    bounded,
+                    veda,
+                )
+            },
+        )?;
+        Ok(hidden)
     }
 }
 
@@ -1067,7 +1068,7 @@ impl JointDit {
     /// The two differences from [`Self::new`] are both forced by the residency, not chosen:
     ///
     /// * the AdaLN modulation is projected through
-    ///   [`crate::block_stream::precompute_adaln_windowed`] rather than
+    ///   [`crate::residency::precompute_adaln_windowed`] rather than
     ///   `AdaLnCache::precompute_and_evict`, because there is no resident stack to evict *from* —
     ///   the deferred load never held the projections. `released_bytes` is therefore `0`, and that
     ///   is the honest figure: reporting a release that did not happen is the over-declared-saving
@@ -1127,7 +1128,7 @@ impl JointDit {
             (cache, norm_out)
         } else {
             let temb = dit.embed_timesteps(schedule.distinct_timesteps())?;
-            let cache = crate::block_stream::precompute_adaln_windowed(
+            let cache = crate::residency::precompute_adaln_windowed(
                 &stream, &plan, &cancel, schedule, &temb,
             )?;
             let norm_out = dit.projections.norm_out.modulation(&temb)?;

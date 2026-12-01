@@ -35,7 +35,7 @@
 //!
 //! On a [`LoadShape::DeferredMaterialization`] load, a request whose admitted selection streams
 //! the transformer blocks keeps the text encoder and the DiT on the host in runtime format and
-//! runs each through a one-block device window (`crate::block_stream`); the DiT's root modules
+//! runs each through a one-block device window (`crate::residency`); the DiT's root modules
 //! and six heads stay on the device, and the AdaLN precompute projects one block at a time.
 //!
 //! # Size
@@ -648,7 +648,7 @@ impl MiniMaxH3Image {
         // installs the one-block window policy for this request only; the text encoder
         // (`run_conditioner`) and the DiT load below read it.
         let _stream_request =
-            crate::block_stream::RequestGuard::enter(req, self.load_shape, &self.device)?;
+            crate::residency::RequestGuard::enter(req, self.load_shape, &self.device)?;
         Generator::validate(self, req)?;
         let resolved_pag = self
             .descriptor
@@ -698,13 +698,13 @@ impl MiniMaxH3Image {
         // other request releases them first, so its staged phases have the device to themselves.
         let mut warm = candle_gen::lock_recover(&self.warm);
         let resident = keeps_components_warm(req, self.spec.offload_policy)
-            && crate::block_stream::current().is_none()
+            && crate::residency::current().is_none()
             && self.warm_set_fits_now(req, &mut warm);
         candle_gen::execution::policy(
             "h3_image_residency",
             serde_json::json!({
                 "resident": resident,
-                "streamed": crate::block_stream::current().is_some(),
+                "streamed": crate::residency::current().is_some(),
                 "quantize": self.spec.quantize.map(|q| format!("{q:?}")),
             }),
         );
@@ -760,7 +760,7 @@ impl MiniMaxH3Image {
                 // root modules (projections, refiner, the six heads) move to the device; each block
                 // is copied in for its window. The adapters are installed on the host copy first,
                 // so every window carries its block's factors.
-                let policy = crate::block_stream::current();
+                let policy = crate::residency::current();
                 let load_device = if policy.is_some() {
                     &Device::Cpu
                 } else {
@@ -900,8 +900,8 @@ pub(crate) fn image_streaming_supported(spec: &LoadSpec) -> Result<bool> {
         WeightsSource::File(p) => p.parent().unwrap_or(p),
     };
     Ok(
-        crate::block_stream::component_supported(&resolve_dit_dir(root, spec))?
-            && crate::block_stream::component_supported(&resolve_text_encoder_dir(root, spec))?,
+        crate::residency::component_supported(&resolve_dit_dir(root, spec))?
+            && crate::residency::component_supported(&resolve_text_encoder_dir(root, spec))?,
     )
 }
 

@@ -119,24 +119,74 @@ pub fn sdpa(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64) -> Result<Tensor> {
 ///
 /// The budget matters on the fallback even at modest geometries: a real decode carries `T·H·W + 5`
 /// tokens for a 16×-downsampled canvas, and that path materializes `[B, H, block, Sk]`.
-pub fn sdpa_planned(
+/// Precomputed attention execution accounting for one dense `AttentionOp` invocation (`SW-7009`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DitAttentionAccounting {
+    materialized: bool,
+    query_rows: u64,
+    score_elements: u64,
+    sq: u64,
+}
+
+impl DitAttentionAccounting {
+    pub(crate) fn record(self) -> Result<()> {
+        record_attention_execution(
+            self.materialized,
+            if self.materialized {
+                self.query_rows
+            } else {
+                self.sq
+            },
+            if self.materialized {
+                self.score_elements
+            } else {
+                0
+            },
+        )
+    }
+}
+
+/// Build the canonical [`AttnPolicy`](candle_gen::candle_layers::attention::AttnPolicy) for
+/// MiniMax-H3 DiT attention (`SW-7009` / `BACK-2`).
+///
+/// Pure policy construction: does NOT validate dense `materializing_chunk_shape` upfront so a
+/// sparse VEDA hit inside `AttentionOp::attend_sparse` is never blocked by a dense fallback
+/// budget. Distinguishes explicit `force_materialized_attention()` (`MaterializedF32Scores` /
+/// `Materialized`, recording `FlashRefusal::Materialized`) from auto-routed half-dtype fallback
+/// (`AutoF32Scores`, recording the router's actual refusal such as `NotCuda` / `NotCompiled`).
+pub(crate) fn dit_attention_policy<'a>(
+    q: &Tensor,
+    cancel: Option<&'a CancelFlag>,
+) -> candle_gen::candle_layers::attention::AttnPolicy<'a> {
+    let plan = attention_plan(cancel);
+    let force_materialized = force_materialized_attention();
+    let kernel_pref = if force_materialized {
+        if q.dtype() != DType::F32 {
+            candle_gen::candle_layers::attention::AttnKernelPreference::MaterializedF32Scores
+        } else {
+            candle_gen::candle_layers::attention::AttnKernelPreference::Materialized
+        }
+    } else {
+        candle_gen::candle_layers::attention::AttnKernelPreference::AutoF32Scores
+    };
+    candle_gen::candle_layers::attention::AttnPolicy::dense()
+        .with_plan(plan)
+        .with_kernel(kernel_pref)
+}
+
+/// Validate dense `materializing_chunk_shape` admission and prepare dense execution accounting
+/// once dense attention is actually entered (`SW-7009` / `BACK-2`).
+pub(crate) fn prepare_dit_dense_accounting(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,
-    scale: f64,
     cancel: Option<&CancelFlag>,
-) -> Result<Tensor> {
+) -> Result<DitAttentionAccounting> {
     let plan = attention_plan(cancel);
     let (b, h, sq, _) = q.dims4()?;
     let sk = k.dim(2)?;
     let (query_rows, score_elements) = materializing_chunk_shape(b, h, sq, sk, plan.budget)?;
-    if differentiable_attention() {
-        return differentiable_sdpa(q, k, v, scale, plan);
-    }
     let force_materialized = force_materialized_attention();
-    // The shared router's decision (toggle, autograd, eligibility, the INT8 / Sol-Attn opt-ins).
-    // The fused branch below (flash, INT8 or Sol-Attn) calls the shared helper, which re-derives
-    // the same decision and counts the call.
     let kernel = if force_materialized {
         candle_gen::AttentionKernel::Budgeted(candle_gen::FlashRefusal::Materialized)
     } else {
@@ -155,24 +205,48 @@ pub fn sdpa_planned(
         score_elements = plan.budget.max_score_elements(),
         "minimax-h3: attention route"
     );
-    let out = if let candle_gen::AttentionKernel::Budgeted(refusal) = kernel {
-        sdpa_materialized(q, k, v, scale, plan, refusal)
-    } else {
-        candle_gen::sdpa_planned_bhsd(
-            q,
-            k,
-            v,
-            scale,
-            None,
-            candle_gen::candle_nn::ops::softmax_last_dim,
-            plan,
-        )
-    }?;
-    record_attention_execution(
+    Ok(DitAttentionAccounting {
         materialized,
-        if materialized { query_rows } else { sq as u64 },
-        if materialized { score_elements } else { 0 },
+        query_rows,
+        score_elements,
+        sq: sq as u64,
+    })
+}
+
+pub(crate) fn is_differentiable_attention() -> bool {
+    differentiable_attention()
+}
+
+pub fn sdpa_planned(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f64,
+    cancel: Option<&CancelFlag>,
+) -> Result<Tensor> {
+    if cancel.is_some_and(CancelFlag::is_cancelled) {
+        return Err(candle_gen::CandleError::Canceled);
+    }
+    if differentiable_attention() {
+        let plan = attention_plan(cancel);
+        let (b, h, sq, _) = q.dims4()?;
+        let sk = k.dim(2)?;
+        let _ = materializing_chunk_shape(b, h, sq, sk, plan.budget)?;
+        return differentiable_sdpa(q, k, v, scale, plan);
+    }
+    let policy = dit_attention_policy(q, cancel);
+    let accounting = prepare_dit_dense_accounting(q, k, v, cancel)?;
+    let out = candle_gen::candle_layers::attention::AttentionOp::attend_sparse(
+        q,
+        k,
+        v,
+        scale,
+        None,
+        policy,
+        candle_gen::candle_nn::ops::softmax_last_dim,
+        |_q, _k, _v, _scale| Ok(None),
     )?;
+    accounting.record()?;
     Ok(out)
 }
 
@@ -377,6 +451,10 @@ fn record_attention_execution(
 /// chunking. A selected smaller allowance is honored; a larger value cannot weaken the
 /// production fallback's bound. This is a byte bound, independent of measurement provenance.
 pub fn attention_budget() -> AttentionBudget {
+    #[cfg(test)]
+    if let Some(budget) = ATTENTION_BUDGET_OVERRIDE.with(|b| b.get()) {
+        return budget;
+    }
     attention_budget_for_context(crate::memory_strategy::active_context().as_ref())
 }
 
@@ -414,6 +492,36 @@ pub fn attention_execution_report() -> AttentionExecutionReport {
 thread_local! {
     static DIFFERENTIABLE_ATTENTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static COMPOSABLE_TRAINING_ATTENTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    static ATTENTION_BUDGET_OVERRIDE: std::cell::Cell<Option<AttentionBudget>> =
+        const { std::cell::Cell::new(None) };
+    #[cfg(test)]
+    static FORCE_MATERIALIZED_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_attention_budget<T>(budget: AttentionBudget, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<AttentionBudget>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ATTENTION_BUDGET_OVERRIDE.set(self.0);
+        }
+    }
+    let _restore = Restore(ATTENTION_BUDGET_OVERRIDE.replace(Some(budget)));
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn with_force_materialized_attention<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FORCE_MATERIALIZED_OVERRIDE.set(self.0);
+        }
+    }
+    let _restore = Restore(FORCE_MATERIALIZED_OVERRIDE.replace(Some(enabled)));
+    f()
 }
 
 /// Inside [`with_differentiable_attention`], take the unbounded composable softmax attention
@@ -493,6 +601,10 @@ fn differentiable_sdpa(
 }
 
 fn force_materialized_attention() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = FORCE_MATERIALIZED_OVERRIDE.with(|f| f.get()) {
+        return enabled;
+    }
     #[cfg(any(test, feature = "model-inference-proof"))]
     {
         std::env::var("SCENEWORKS_H3_ATTENTION_ROUTE").is_ok_and(|route| route == "materialized")
@@ -858,5 +970,70 @@ mod tests {
         assert!(y[0].abs() < 1e-7);
         assert!((y[1] - 1.0 / (1.0 + (-1.0f32).exp())).abs() < 1e-6);
         assert!((y[2] - -1.0 / (1.0 + 1.0f32.exp())).abs() < 1e-6);
+    }
+
+    #[test]
+    fn force_materialized_attention_records_materialized_refusal_through_attend_sparse() {
+        use candle_gen::candle_layers::attention::{
+            attention_path_counts, AttnKernelPreference, FLASH_ATTN_COMPILED,
+        };
+        let dev = Device::Cpu;
+        let q = Tensor::from_vec(
+            (0..(2 * 4 * 8))
+                .map(|i| ((i * 5 % 19) as f32 - 9.0) / 10.0)
+                .collect::<Vec<_>>(),
+            (1, 2, 4, 8),
+            &dev,
+        )
+        .unwrap()
+        .to_dtype(DType::F16)
+        .unwrap();
+        let k = q.clone();
+        let v = Tensor::ones((1, 2, 4, 8), DType::F16, &dev).unwrap();
+        let scale = 1.0 / (8.0f64).sqrt();
+
+        // Forced materialized route must select `MaterializedF32Scores` and record
+        // `FlashRefusal::Materialized` (not `NotCuda` / `NotCompiled`) through `attend_sparse`.
+        with_force_materialized_attention(true, || {
+            let policy = dit_attention_policy(&q, None);
+            assert_eq!(policy.kernel, AttnKernelPreference::MaterializedF32Scores);
+            let before = attention_path_counts();
+            let out = sdpa_planned(&q, &k, &v, scale, None).unwrap();
+            let delta = attention_path_counts().since(&before);
+            assert_eq!(out.dtype(), DType::F16);
+            assert!(delta.materialized >= 1, "{delta:?}");
+            // Verify `sdpa_planned` itself did not emit a NotCuda/NotCompiled refusal:
+            // re-check directly against `AttentionOp::attend_sparse` with `policy`.
+            let before_direct = attention_path_counts();
+            let _ = candle_gen::candle_layers::attention::AttentionOp::attend_sparse(
+                &q,
+                &k,
+                &v,
+                scale,
+                None,
+                policy,
+                candle_gen::candle_nn::ops::softmax_last_dim,
+                |_q, _k, _v, _s| Ok(None),
+            )
+            .unwrap();
+            let direct_delta = attention_path_counts().since(&before_direct);
+            assert!(direct_delta.materialized >= 1, "{direct_delta:?}");
+        });
+
+        // Unforced half-dtype route uses `AutoF32Scores` and preserves router refusal attribution.
+        with_force_materialized_attention(false, || {
+            let policy = dit_attention_policy(&q, None);
+            assert_eq!(policy.kernel, AttnKernelPreference::AutoF32Scores);
+            let before = attention_path_counts();
+            let out = sdpa_planned(&q, &k, &v, scale, None).unwrap();
+            let delta = attention_path_counts().since(&before);
+            assert_eq!(out.dtype(), DType::F16);
+            let expected = if FLASH_ATTN_COMPILED {
+                delta.not_cuda
+            } else {
+                delta.not_compiled
+            };
+            assert!(expected >= 1, "{delta:?}");
+        });
     }
 }

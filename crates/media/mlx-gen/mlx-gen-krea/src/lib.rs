@@ -47,7 +47,6 @@
 //!   `from_ldm` early-stop seams thread through it.
 
 pub mod block_memory_strategy;
-mod block_stream;
 pub mod config;
 pub mod control;
 pub mod convert;
@@ -60,6 +59,7 @@ pub mod multiphase;
 pub mod native_remap;
 pub mod pipeline;
 mod quant;
+mod residency;
 pub mod schedule;
 pub mod text_encoder;
 pub mod training;
@@ -67,9 +67,6 @@ pub mod transformer;
 pub mod vae;
 pub mod weight_plan;
 
-pub use block_stream::{
-    block_stream_diagnostics, reset_block_stream_diagnostics, BlockStreamDiagnostics,
-};
 pub use config::Krea2Config;
 pub use control::Krea2ControlBranch;
 pub use loader::{
@@ -96,6 +93,10 @@ pub use native_remap::{
     DeclaredLogicalShapes, KreaDiffusersKeyMapping, KreaNativeToDiffusersMapping,
 };
 pub use pipeline::{KreaHeavy, KreaPipeline, KreaText, MultiPhasePlan, TurboOptions};
+pub use residency::{
+    block_stack_diagnostics, block_stream_diagnostics, reset_block_stream_diagnostics,
+    BlockStreamDiagnostics,
+};
 pub use schedule::{krea_sigmas, turbo_sigmas, TURBO_MU, TURBO_STEPS};
 pub use text_encoder::{KreaTeConfig, KreaTextEncoder, KreaTokenizer};
 pub use training::{load_trainer, KreaRawTrainer, KREA_2_RAW_TRAINER_ID};

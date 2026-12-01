@@ -187,7 +187,6 @@ pub mod alias_free;
 pub mod audio_config;
 pub mod audio_vae;
 pub mod audio_vae_encoder;
-pub mod block_stream;
 pub mod blocks;
 pub mod chunking;
 pub mod conditioning;
@@ -208,6 +207,7 @@ pub mod pipeline;
 pub mod quant;
 pub mod reference;
 pub mod refmod;
+pub mod residency;
 pub mod rope;
 pub mod spatial_tiling;
 pub mod step_curve;
@@ -233,7 +233,6 @@ pub use audio_config::{
 };
 pub use audio_vae::MiniMaxH3AudioVae;
 pub use audio_vae_encoder::{AudioDiagonalGaussian, MiniMaxH3AudioVaeEncoder};
-pub use block_stream::{precompute_adaln_windowed, DitBlockStream};
 pub use chunking::{ChunkSpan, TemporalGeometry, TemporalPlan};
 pub use conditioning::{
     build_condition_rows, encode_keyframe_condition, fp16_round_trip, keyframe_condition_rows,
@@ -291,6 +290,7 @@ pub use reference::{
     ReferencePresentation, VideoReference, MAX_AUDIO_REFERENCES, MAX_IMAGE_REFERENCES,
     MAX_TOTAL_REFERENCES, MAX_VIDEO_REFERENCES, REFERENCE_IMAGE_SHORT_EDGE,
 };
+pub use residency::{precompute_adaln_windowed, DitBlockStream};
 pub use rope::{create_token_ids, create_token_ids_2d, Rope3d, RopeTables};
 pub use text_encoder::{
     encode_grounded, encode_grounded_from_vision, inspect_conditioning, minimax_h3_vision_config,

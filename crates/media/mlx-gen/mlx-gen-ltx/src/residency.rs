@@ -40,46 +40,53 @@
 //! `MemoryWindowMaterialization::DeviceFormatTransfer`.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use mlx_gen::attention::AttentionBudget;
+use mlx_gen::block_stack::{AtomicBlockStackDiagnostics, BlockStackDiagnostics};
 use mlx_gen::weights::Weights;
 use mlx_gen::{AdapterSpec, Error, Result};
 
 use crate::config::LtxConfig;
 use crate::transformer::{AvBlock, Precision};
 
-static WINDOW_REOPENS: AtomicU64 = AtomicU64::new(0);
-static BLOCK_MATERIALIZATIONS: AtomicU64 = AtomicU64::new(0);
+static DIAGNOSTICS: AtomicBlockStackDiagnostics = AtomicBlockStackDiagnostics::new();
 
 /// Process-wide diagnostics for LTX's bounded transformer-residency path.
 ///
-/// These counters exist because rung 4's failure mode is **output-invisible**: a load that silently
-/// keeps the resident stack produces byte-identical frames while bounding nothing, so no output
-/// comparison can see it. They observe *completed* operations rather than requested flags — a reopen
-/// increments only after the component file was parsed into a view, and a materialization only after
-/// the exact `AvBlock` was assembled — so a test can distinguish a real block-window run from a
-/// resident forward that merely accepted the flag.
+/// Backed by the shared [`mlx_gen::block_stack::AtomicBlockStackDiagnostics`] (`SW-7007` /
+/// `COMP-3`). These counters exist because rung 4's failure mode is **output-invisible**: a load
+/// that silently keeps the resident stack produces byte-identical frames while bounding nothing,
+/// so no output comparison can see it.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BlockStreamDiagnostics {
-    /// Views opened by [`mlx_gen::block_residency::run_windowed`], i.e. windows actually walked.
+    /// Views opened by the shared block-stack window driver, i.e. windows actually walked.
     pub window_reopens: u64,
     /// `AvBlock`s rebuilt out of a window's view.
     pub block_materializations: u64,
 }
 
+impl From<BlockStackDiagnostics> for BlockStreamDiagnostics {
+    fn from(diag: BlockStackDiagnostics) -> Self {
+        Self {
+            window_reopens: diag.windows_opened,
+            block_materializations: diag.blocks_materialized,
+        }
+    }
+}
+
 /// Reset the process-wide block-stream diagnostics before an observation.
 pub fn reset_block_stream_diagnostics() {
-    WINDOW_REOPENS.store(0, Ordering::Relaxed);
-    BLOCK_MATERIALIZATIONS.store(0, Ordering::Relaxed);
+    DIAGNOSTICS.reset();
 }
 
 /// Snapshot completed window operations since the last reset.
 pub fn block_stream_diagnostics() -> BlockStreamDiagnostics {
-    BlockStreamDiagnostics {
-        window_reopens: WINDOW_REOPENS.load(Ordering::Relaxed),
-        block_materializations: BLOCK_MATERIALIZATIONS.load(Ordering::Relaxed),
-    }
+    BlockStreamDiagnostics::from(DIAGNOSTICS.snapshot())
+}
+
+/// Snapshot full unified [`BlockStackDiagnostics`] since the last reset (`SW-7007`).
+pub fn block_stack_diagnostics() -> BlockStackDiagnostics {
+    DIAGNOSTICS.snapshot()
 }
 
 /// Everything needed to rebuild one LTX `AvBlock` from its component file, on demand.
@@ -176,7 +183,7 @@ impl LtxBlockStream {
     /// the release frees nothing.
     pub fn open(&self) -> Result<Weights> {
         let view = Weights::from_file(&self.source)?;
-        WINDOW_REOPENS.fetch_add(1, Ordering::Relaxed);
+        DIAGNOSTICS.record_window_open();
         Ok(view)
     }
 
@@ -201,7 +208,7 @@ impl LtxBlockStream {
         // rather than a no-op that still produces correct frames.
         view.materialize_accessed()?;
         view.remove_accessed();
-        BLOCK_MATERIALIZATIONS.fetch_add(1, Ordering::Relaxed);
+        DIAGNOSTICS.record_block_materialization();
         Ok(block)
     }
 }
@@ -254,5 +261,18 @@ mod tests {
             error.to_string().contains("is not a file"),
             "the refusal must name the file requirement, got: {error}"
         );
+    }
+
+    #[test]
+    fn block_stream_diagnostics_projects_from_unified_block_stack_diagnostics() {
+        let stack_diag = BlockStackDiagnostics {
+            windows_opened: 12,
+            blocks_materialized: 48,
+            ..BlockStackDiagnostics::default()
+        };
+        let legacy = BlockStreamDiagnostics::from(stack_diag);
+        assert_eq!(legacy.window_reopens, 12);
+        assert_eq!(legacy.block_materializations, 48);
+        let _ = block_stack_diagnostics();
     }
 }

@@ -38,7 +38,6 @@ pub(crate) fn contiguous(x: &mlx_rs::Array) -> mlx_gen::Result<mlx_rs::Array> {
 
 pub mod adapters;
 pub mod audio_vae;
-pub mod block_stream;
 pub mod bundle;
 pub mod conditioning;
 pub mod config;
@@ -59,6 +58,7 @@ pub mod model;
 pub mod params;
 pub mod pipeline;
 pub mod positions;
+pub mod residency;
 pub mod rope;
 pub mod text_encoder;
 pub mod tiers;

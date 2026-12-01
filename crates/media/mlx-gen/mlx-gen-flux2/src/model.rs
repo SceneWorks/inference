@@ -16,6 +16,9 @@
 //! e2e test) — component f32 parity + visual correctness is.
 
 use mlx_gen::array::scalar;
+use mlx_gen::conditioning::{
+    ReferenceConcatPlacement, ReferenceTokenConcatenator, ReferenceTokenInput,
+};
 use mlx_gen::exec_policy::{materialize, materialize_all};
 use mlx_gen::image::decoded_to_image;
 use mlx_gen::tokenizer::TextTokenizer;
@@ -1789,12 +1792,21 @@ impl Flux2Render<'_> {
         let _sc20686 = mlx_gen::sc20686::reference_forward(
             include_ref && cache.is_none() && self.reference.is_some(),
         );
-        let (hidden, img_ids) = match (self.reference, include_ref) {
-            (Some((ref_lat, ref_ids)), true) => (
-                concatenate_axis(&[latents, ref_lat], 1)?,
-                concatenate_axis(&[active_latent_ids, ref_ids], 1)?,
-            ),
-            _ => (latents.clone(), active_latent_ids.clone()),
+        let (hidden, ref_plan, img_ids) = match (self.reference, include_ref) {
+            (Some((ref_lat, ref_ids)), true) => {
+                let (joint_hidden, plan) = ReferenceTokenConcatenator::concat_tokens(
+                    latents,
+                    &[ReferenceTokenInput::own_geometry(
+                        "flux2_ref",
+                        ref_lat,
+                        [10, 0, 0, 0],
+                    )],
+                    ReferenceConcatPlacement::Suffix,
+                )?;
+                let joint_ids = concatenate_axis(&[active_latent_ids, ref_ids], 1)?;
+                (joint_hidden, Some(plan), joint_ids)
+            }
+            _ => (latents.clone(), None, active_latent_ids.clone()),
         };
         let out = self.transformer.forward_with_mem_pag(
             &Flux2ForwardInputs {
@@ -1815,8 +1827,13 @@ impl Flux2Render<'_> {
             self.transformer_window.map(|size| (size, &self.req.cancel)),
             pag_layers.map(|layers| (layers, target_seq)),
         )?;
-        let idx = Array::from_slice(&(0..target_seq).collect::<Vec<i32>>(), &[target_seq]);
-        Ok(out.take_axis(&idx, 1)?)
+        match ref_plan {
+            Some(plan) => ReferenceTokenConcatenator::slice_target_tokens(&out, &plan),
+            None => {
+                let idx = Array::from_slice(&(0..target_seq).collect::<Vec<i32>>(), &[target_seq]);
+                Ok(out.take_axis(&idx, 1)?)
+            }
+        }
     }
 
     /// One image's denoise over `denoise_sigmas` (the img2img slice from `start_step`, truncated

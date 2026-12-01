@@ -16,10 +16,10 @@ use mlx_gen::{
     PreviewSink, Progress, Result, SamplerRun, StagedHeavy, TimestepConvention, WeightsSource,
 };
 
-use crate::block_stream::BlockWindow;
 use crate::conditioner::AnimaTextConditioner;
 use crate::config::{Variant, SIGMA_SHIFT, VAE_CHANNELS, VAE_COMPRESSION};
 use crate::loader::{load_heavy_phase_with_stream, load_text_phase, AnimaComponents};
+use crate::residency::BlockWindow;
 use crate::text_encoder::AnimaQwen3;
 use crate::tokenizer::AnimaTokenizers;
 use crate::transformer::CosmosDiT;

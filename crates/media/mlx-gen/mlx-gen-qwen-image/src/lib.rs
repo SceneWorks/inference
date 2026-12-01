@@ -16,7 +16,6 @@
 //! Edit, requiring the matching distillation LoRA via `spec.adapters`.
 
 pub mod adapters;
-mod block_stream;
 pub mod control_transformer;
 pub mod convert;
 pub mod image_processor;
@@ -27,6 +26,7 @@ pub mod model_control;
 pub mod model_edit;
 pub mod pipeline;
 pub mod preview;
+mod residency;
 pub mod sampler;
 pub mod text_encoder;
 pub mod transformer;

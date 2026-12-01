@@ -21,7 +21,7 @@
 //!   latency. Those belong to `av_dit_parity` (real weights) and the epic's terminal evidence.
 
 use super::*;
-use crate::block_stream::{
+use crate::residency::{
     block_stream_diagnostics, reset_block_stream_diagnostics, BlockStreamDiagnostics,
     LtxBlockStream,
 };

@@ -4296,6 +4296,15 @@ def main() -> int:
                 "WeightPlan structural guard violation (WGT-1 / REG-1 / DEC-6):\n  "
                 + "\n  ".join(weight_plan_violations)
             )
+        from check_block_stack_conditioning import (
+            check as check_block_stack_conditioning_violations,
+        )
+        block_stack_violations = check_block_stack_conditioning_violations(ROOT)
+        if block_stack_violations:
+            fail(
+                "BlockStack, conditioning & R3/R4 guard violation (ENG-12 / COMP-3 / DEC-6):\n  "
+                + "\n  ".join(block_stack_violations)
+            )
         check_memory_profile_ratchet(ROOT)
         check_cross_backend_geometry(metadata, ROOT)
     except (AssertionError, json.JSONDecodeError) as error:
@@ -4318,6 +4327,7 @@ def main() -> int:
         "single-owner latent codecs with FeatureClass::Equivalent R2 qualification, "
         "single-owner LLM/L2 text encoders and vision towers with TapPolicy contracts, "
         "all active providers declare WeightPlan with no unmigrated remap files, "
+        "single-owner BlockStack and conditioning modules with zero family block_stream.rs and FeatureClass::Equivalent R3/R4 admission, "
         "no new bespoke provider memory-strategy skeletons, "
         "no cross-backend geometry drift)"
     )

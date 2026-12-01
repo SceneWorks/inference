@@ -18,7 +18,6 @@ pub mod attention;
 // Ladder rung 4 (SC-15754): the family half of bounded transformer residency — how a Z-Image block is
 // rebuilt from its snapshot, quantized and adapted like its resident twin. The window lifecycle itself
 // is the shared `mlx_gen::block_residency` (SC-15750), never re-implemented here.
-mod block_stream;
 mod comfyui;
 pub mod context_block;
 pub mod control_transformer;
@@ -27,6 +26,7 @@ pub mod convert;
 pub mod feed_forward;
 pub mod final_layer;
 pub mod ios_pricing;
+mod residency;
 // Shared memory-strategy contract adoption (SC-15449) + the SC-15615 rung-3 finding.
 pub mod loader;
 pub mod memory_strategy;

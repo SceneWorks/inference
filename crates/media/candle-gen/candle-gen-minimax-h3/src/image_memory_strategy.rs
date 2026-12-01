@@ -6,7 +6,7 @@
 //! | 1 | [`MemoryStrategy::StagedResidency`] | **implemented** — `crate::image_model` runs the vision tower (edit), the conditioner, then the reference VAE encode (edit), dropping and synchronizing each; maps the DiT, evicts `adaln_proj` after the precompute, denoises, drops it, then maps the VAE |
 //! | 2 | [`MemoryStrategy::BoundedDecode`] | **implemented** — the 2-D VAE's shipped 256 / 64 tiled decode ([`crate::image_vae::bounded_decode_parameters`]) |
 //! | 3 | [`MemoryStrategy::BoundedAttention`] | **implemented** — H3's attention runs FlashAttention by default with a query-chunked materializing fallback; the selected chunk bounds that fallback (and the text encoder's masked attention and FFN chunks) through the request scope's active context ([`crate::nn::attention_budget`]) |
-//! | 4 | [`MemoryStrategy::BoundedTransformerResidency`] | **implemented on a deferred load of a supported source** — the text encoder and the DiT stay on the host in runtime format and run through a one-block device window, with the DiT's root modules (projections, refiner, the six `pdd_proj_out` heads) on the device and each block's LoRA factors travelling with it (`crate::block_stream`) |
+//! | 4 | [`MemoryStrategy::BoundedTransformerResidency`] | **implemented on a deferred load of a supported source** — the text encoder and the DiT stay on the host in runtime format and run through a one-block device window, with the DiT's root modules (projections, refiner, the six `pdd_proj_out` heads) on the device and each block's LoRA factors travelling with it (`crate::residency`) |
 //!
 //! Admission prices every request phase by phase, host and GPU separately ([`admission`]): a rung
 //! whose GPU estimate does not fit the request's budget is refused, so the ladder moves on to the
@@ -40,7 +40,7 @@ pub const IMAGE_MEMORY_CALIBRATION_FINGERPRINT: &str =
 /// ~110k keys × 56 heads ≈ 6.2 Mi), so neither point refuses a legal request.
 pub const IMAGE_ATTENTION_CHUNK_SIZES: [u32; 2] = [8 << 20, 32 << 20];
 
-/// Rung 4's window domain: one block (one encoder layer) at a time — `crate::block_stream`'s
+/// Rung 4's window domain: one block (one encoder layer) at a time — `crate::residency`'s
 /// window over this same block stack and encoder, and the MLX twin's value.
 pub const IMAGE_TRANSFORMER_WINDOW_SIZE: u32 = 1;
 
@@ -171,7 +171,7 @@ fn strategies(streamable: bool) -> Vec<gen_core::MemoryStrategyCapability> {
                     parameters.attention_chunk_sizes = IMAGE_ATTENTION_CHUNK_SIZES.to_vec();
                 }
                 MemoryStrategy::BoundedTransformerResidency if streamable => {
-                    // `crate::block_stream` runs a one-block window over BOTH the text encoder
+                    // `crate::residency` runs a one-block window over BOTH the text encoder
                     // and the DiT.
                     parameters.transformer_window_sizes = vec![IMAGE_TRANSFORMER_WINDOW_SIZE];
                     parameters.transformer_window_components =

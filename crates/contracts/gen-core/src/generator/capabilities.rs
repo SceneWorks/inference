@@ -468,6 +468,9 @@ pub struct Capabilities {
     /// Primary pass-0 conditioning requirement projected from [`crate::ConditioningSurface::pass0_requirement`].
     /// Eliminates model-id string heuristics in shared feature/request validation (`REG-4`).
     pub pass0_requirement: crate::Pass0ConditioningRequirement,
+    /// Shared conditioning module specifications projected from [`crate::ConditioningSurface::module_specs`]
+    /// (`COMP-5` / `SW-7010` / `HOOK-4`).
+    pub conditioning_modules: Vec<crate::ConditioningModuleSpec>,
     /// Whether single-reference `Conditioning::Reference` img2img can combine with `low_res_start`
     /// on this route. Derived from [`crate::RouteRecord`] primary declarations (`REG-4`).
     pub allows_low_res_start_single_ref_img2img: bool,
@@ -1658,15 +1661,13 @@ impl Capabilities {
                     "{id}: low_res_start conflicts with multi-phase denoise (phases)"
                 )));
             }
-            let is_plain_single_reference_img2img = self.allows_low_res_start_single_ref_img2img
-                && req.source_image.is_none()
-                && req.conditioning.len() == 1
-                && matches!(req.conditioning[0], Conditioning::Reference { .. });
-            if !req.conditioning.is_empty() && !is_plain_single_reference_img2img {
-                return Err(Error::Unsupported(format!(
-                    "{id}: low_res_start conflicts with pass-0 edit/reference/control conditioning"
-                )));
-            }
+            crate::validate_low_res_start_conditioning(
+                id,
+                self.pass0_requirement,
+                &self.conditioning_modules,
+                self.allows_low_res_start_single_ref_img2img,
+                req,
+            )?;
         }
         if let Some(source) = &req.source_image {
             if !self.supports_low_res_start {

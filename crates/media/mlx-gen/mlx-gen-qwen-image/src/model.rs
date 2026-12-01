@@ -1527,19 +1527,31 @@ mod tests {
         let edit_app = registry
             .route_feature_applicability(crate::model_edit::MODEL_ID)
             .expect("qwen_image_edit applicability");
-        assert!(!edit_app["low_res_start"].applicable);
-        assert!(edit_app["low_res_start"]
-            .reasons
-            .iter()
-            .any(|r| r.code == FeatureInapplicabilityCode::ConflictsWithPass0EditConditioning));
+        assert!(
+            !edit_app["low_res_start"].applicable,
+            "mlx qwen_image_edit must fail closed until runtime low_res_start is proven"
+        );
+        assert!(
+            edit_app["low_res_start"].reasons.iter().any(|r| {
+                r.code == FeatureInapplicabilityCode::ConditioningBoundaryProofMissing
+            }),
+            "mlx qwen_image_edit must report ConditioningBoundaryProofMissing: {:?}",
+            edit_app["low_res_start"].reasons
+        );
 
         let control_app = registry
             .route_feature_applicability(crate::model_control::MODEL_ID)
             .expect("qwen_image_control applicability");
-        assert!(!control_app["low_res_start"].applicable);
-        assert!(control_app["low_res_start"]
-            .reasons
-            .iter()
-            .any(|r| r.code == FeatureInapplicabilityCode::ConflictsWithPass0ControlConditioning));
+        assert!(
+            !control_app["low_res_start"].applicable,
+            "mlx qwen_image_control must fail closed until runtime low_res_start is proven"
+        );
+        assert!(
+            control_app["low_res_start"].reasons.iter().any(|r| {
+                r.code == FeatureInapplicabilityCode::ConditioningBoundaryProofMissing
+            }),
+            "mlx qwen_image_control must report ConditioningBoundaryProofMissing: {:?}",
+            control_app["low_res_start"].reasons
+        );
     }
 }

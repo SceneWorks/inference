@@ -18,7 +18,6 @@
 //! stage-by-stage against goldens (see `tools/dump_sdxl_golden.py`).
 
 pub mod adapters;
-pub(crate) mod block_stream;
 pub mod config;
 pub mod convert;
 pub mod inpaint;
@@ -26,6 +25,7 @@ pub mod ios_pricing;
 pub mod ip_adapter;
 pub mod ldm;
 pub mod loader;
+pub(crate) mod residency;
 // Long-prompt chunk-and-concatenate for the CLIP encoders (sc-20528) — the A1111/compel "long
 // prompt weighting" shape, ported from `candle-gen-sdxl/src/long_prompt.rs` so the two lanes
 // condition on the same tokens. Before it this lane silently truncated at 77 while candle saw the

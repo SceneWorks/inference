@@ -51,7 +51,6 @@
 
 pub mod adapters;
 pub mod admission_estimate;
-pub mod block_stream;
 pub mod chunk;
 pub mod config;
 pub mod convert;
@@ -65,6 +64,7 @@ pub mod model_vace;
 pub mod patchify;
 pub mod pipeline;
 pub mod product_load;
+pub mod residency;
 /// The torch `.pth` reader moved to [`mlx_gen::pth`] (sc-24833); re-exported at its historical path.
 pub use mlx_gen::pth;
 pub mod rope;
@@ -106,7 +106,6 @@ pub use adapters::{
     apply_wan_adapters_additive, merge_vace_adapters, merge_vace_adapters_expert,
     merge_wan_adapters, normalize_wan_key, WanLoraReport,
 };
-pub use block_stream::WanBlockStream;
 pub use chunk::{map_seq_chunks, slice_axis0, DitMemoryConfig};
 pub use config::{GuideScale, WanModelConfig, WanQuant, WanVaceConfig, SAMPLE_NEG_PROMPT};
 pub use feature_cache::TrunkCache;
@@ -125,6 +124,7 @@ pub use pipeline::{
     denoise, denoise_approx, denoise_moe, denoise_ti2v, frames_to_images, preprocess_i2v_image,
     preprocess_ti2v_image, refuse_unwired_approximation, ti2v_blend_init, Expert,
 };
+pub use residency::WanBlockStream;
 pub use rope::{rope_apply, RopeTable};
 pub use scheduler::{
     compute_sigmas, make_scheduler, FlowDpmpp2m, FlowMatchEuler, FlowUniPC, SolverKind,

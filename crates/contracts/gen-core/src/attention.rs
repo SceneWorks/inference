@@ -39,7 +39,10 @@ use crate::runtime::CancelFlag;
 /// - [`HeadsRecomputed`](Self::HeadsRecomputed) splits complete heads under activation
 ///   checkpointing so backward recomputes per-chunk attention scores instead of retaining the full
 ///   `[B, H, Sq, Sk]` score domain (training axis, SW-7097).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum AttnChunkAxis {
     /// Split query rows. Every chunk sees all `H` heads and the complete k/v.
     #[default]
@@ -125,7 +128,12 @@ pub enum AttnKernelPreference {
     Materialized,
     /// Materialized query-chunked path computing scores and softmax in `f32` for half-dtype
     /// operands before rounding probabilities to value dtype (MiniMax-H3 fallback parity, SW-7091).
+    /// Explicitly forces materialized execution (`FlashRefusal::Materialized`).
     MaterializedF32Scores,
+    /// Prefer eligible fused kernels; when auto-routing refuses fused execution on half-dtype
+    /// unmasked operands, fall back to query-chunked `f32`-score attention (`SW-7091`) while
+    /// preserving the router's actual refusal attribution (`NotCuda`, `NotCompiled`, etc.).
+    AutoF32Scores,
     /// MOSS-Image edit parity: `f32` dot/scale/exp with `bf16`-rounded unnormalized exponentials
     /// and `f32` value numerator / normalization.
     Bf16RoundedEager,
@@ -143,8 +151,11 @@ pub enum AttnKernelPreference {
 pub struct AttnPolicy<'a> {
     /// Memory budget and cooperative cancellation plan.
     pub plan: AttentionPlan<'a>,
-    /// Axis split when `plan.budget` forces chunking.
+    /// Axis split when `plan.budget` or `head_chunk_size` forces chunking.
     pub chunk_axis: AttnChunkAxis,
+    /// Optional explicit head-partition chunk cap for `HeadChunkedAttentionFeature` (`SW-7011` /
+    /// `PAT-2`). `None` leaves the call byte-for-byte inert (`AP3`).
+    pub head_chunk_size: Option<u32>,
     /// Declarative mask mode (paired with backend tensor mask operand where applicable).
     pub mask_mode: AttnMaskMode,
     /// Optional guidance branch perturbation (PAG / STG).
@@ -167,6 +178,7 @@ impl AttnPolicy<'static> {
         Self {
             plan: AttentionPlan::UNBOUNDED,
             chunk_axis: AttnChunkAxis::QueryRows,
+            head_chunk_size: None,
             mask_mode: AttnMaskMode::None,
             perturbation: AttnPerturbation::None,
             sparse: AttnSparseMode::Dense,
@@ -190,6 +202,7 @@ impl<'a> AttnPolicy<'a> {
         AttnPolicy {
             plan,
             chunk_axis: self.chunk_axis,
+            head_chunk_size: self.head_chunk_size,
             mask_mode: self.mask_mode,
             perturbation: self.perturbation,
             sparse: self.sparse,
@@ -208,6 +221,7 @@ impl<'a> AttnPolicy<'a> {
                 cancel: Some(cancel),
             },
             chunk_axis: self.chunk_axis,
+            head_chunk_size: self.head_chunk_size,
             mask_mode: self.mask_mode,
             perturbation: self.perturbation,
             sparse: self.sparse,
@@ -226,6 +240,7 @@ impl<'a> AttnPolicy<'a> {
                 cancel,
             },
             chunk_axis: self.chunk_axis,
+            head_chunk_size: self.head_chunk_size,
             mask_mode: self.mask_mode,
             perturbation: self.perturbation,
             sparse: self.sparse,
@@ -240,6 +255,65 @@ impl<'a> AttnPolicy<'a> {
     pub const fn with_chunk_axis(mut self, chunk_axis: AttnChunkAxis) -> Self {
         self.chunk_axis = chunk_axis;
         self
+    }
+
+    /// Enable or disable the equivalent-class head-chunked R3 attention measure (`SW-7011` / `PAT-2`).
+    ///
+    /// - `head_chunk_size > 0`: switches [`Self::chunk_axis`] to [`AttnChunkAxis::Heads`], caps
+    ///   each attention chunk to at most `head_chunk_size` complete heads, and enables
+    ///   `eval_per_chunk = true` on `self.plan.budget` so lazy backends materialize between head
+    ///   chunks instead of accumulating all chunks in one graph, reducing peak score and workspace
+    ///   memory by `~1 / ceil(heads / head_chunk_size)` while preserving attention output
+    ///   equivalence across head partitions.
+    /// - `head_chunk_size == 0`: disables the explicit head cap (`head_chunk_size = None`), leaving
+    ///   the policy inert (`AP3`).
+    pub const fn with_head_chunked_r3(mut self, head_chunk_size: u32) -> Self {
+        if head_chunk_size == 0 {
+            self.head_chunk_size = None;
+        } else {
+            self.chunk_axis = AttnChunkAxis::Heads;
+            self.head_chunk_size = Some(head_chunk_size);
+            self.plan.budget =
+                AttentionBudget::from_score_elements(self.plan.budget.max_score_elements(), true);
+        }
+        self
+    }
+
+    /// Resolve the effective `(heads_per_chunk, chunks_heads)` decision combining
+    /// `self.plan.budget` with any explicit `self.head_chunk_size` cap (`SW-7011` / `PAT-2` / `AP3`).
+    ///
+    /// - [`AttnKernelPreference::Bf16RoundedEager`] never head-chunks on either backend
+    ///   (`mlx-layers` and `candle-layers` both exclude it from head-chunked dispatch), so it
+    ///   always returns `(h, false)`.
+    /// - Otherwise, when `self.head_chunk_size` is `None` or `Some(0)`, delegates verbatim to
+    ///   [`AttentionBudget::head_chunks`] with zero behavioral change.
+    pub const fn effective_head_chunks(&self, b: u64, h: u64, sq: u64, sk: u64) -> (u64, bool) {
+        if matches!(self.kernel, AttnKernelPreference::Bf16RoundedEager) {
+            return (h, false);
+        }
+        let budget_plan = self.plan.budget.head_chunks(b, h, sq, sk);
+        let cap_u64 = match self.head_chunk_size {
+            Some(cap) if cap > 0 => cap as u64,
+            _ => return (budget_plan.heads_per_chunk(), budget_plan.chunks_heads()),
+        };
+        if h <= 1 {
+            return (h, false);
+        }
+        if !budget_plan.chunks_heads() && cap_u64 >= h {
+            return (h, false);
+        }
+        let mut per_chunk = budget_plan.heads_per_chunk();
+        if cap_u64 < per_chunk {
+            per_chunk = cap_u64;
+        }
+        if per_chunk == 0 {
+            per_chunk = 1;
+        }
+        if per_chunk >= h {
+            (h, false)
+        } else {
+            (per_chunk, true)
+        }
     }
 
     /// Set the lazy-backend per-chunk evaluation hint on `self.plan.budget`.
@@ -442,6 +516,244 @@ pub fn key_prefix_plan(valid_keys: &[usize], batch: usize, sk: usize) -> KeyPref
     }
 }
 
+/// Canonical H3 CUDA cuBLAS workspace policy cap (32 MiB, `SW-7009` / `M5`).
+pub const H3_CUDA_CUBLAS_WORKSPACE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// 4-D `[B, H, Sq, D]` x `[B, H, Sk, D]` attention problem geometry for R3 byte pricing (`MEM-1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct R3AttentionShape {
+    pub batch: u64,
+    pub heads: u64,
+    pub q_len: u64,
+    pub k_len: u64,
+    pub head_dim: u64,
+    /// Bytes per activation element (`2` for bf16/f16, `4` for f32).
+    pub element_bytes: u64,
+}
+
+/// Structural R3 bounded-attention workspace & retained score-buffer pricing owned by `AttentionOp`
+/// (`SW-7009` / `MEM-1` / `M5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct R3AttentionWorkspace {
+    pub chunk_axis: AttnChunkAxis,
+    pub sparse_mode: AttnSparseMode,
+    pub kernel: AttnKernelPreference,
+    pub active_heads: u64,
+    pub active_query_rows: u64,
+    pub num_chunks: u64,
+    pub active_score_elements: u64,
+    pub unchunked_score_elements: u64,
+    pub score_bytes_per_element: u64,
+    /// Retained score/probability workspace bytes for the active dense chunk.
+    pub retained_score_bytes: u64,
+    /// Score bytes that would be materialized without R3 chunking.
+    pub unchunked_score_bytes: u64,
+    /// Conservative dense-fallback score bytes retained when a sparse route falls back to dense.
+    pub fallback_score_bytes: u64,
+    /// Explicit cuBLAS / backend retained workspace policy bytes (e.g., 32 MiB on CUDA H3).
+    pub cublas_workspace_bytes: u64,
+    /// Total retained R3 attention workspace bytes (`retained_score_bytes + cublas_workspace_bytes`).
+    pub retained_workspace_bytes: u64,
+}
+
+/// Default conservative bytes-per-score-element for a materialized attention kernel path.
+///
+/// - [`AttnKernelPreference::MaterializedF32Scores`]: `16` B/score (matches `h3_memory::window`
+///   and `gen-core-h3::veda::workspace` CUDA dense fallback accounting: f32 score/scale + softmax
+///   probability buffers).
+/// - [`AttnKernelPreference::EagerPreciseF32`] / [`AttnKernelPreference::Differentiable`]: `12` B/score.
+/// - Standard materialized / auto fallback: `4 * element_bytes.max(2)` (`8` B for half, `16` B for f32).
+pub const fn default_score_bytes_per_element(
+    kernel: AttnKernelPreference,
+    element_bytes: u64,
+) -> u64 {
+    match kernel {
+        AttnKernelPreference::MaterializedF32Scores | AttnKernelPreference::AutoF32Scores => 16,
+        AttnKernelPreference::EagerPreciseF32 | AttnKernelPreference::Differentiable => 12,
+        AttnKernelPreference::Auto
+        | AttnKernelPreference::FusedOnly
+        | AttnKernelPreference::Materialized
+        | AttnKernelPreference::Bf16RoundedEager => {
+            if element_bytes >= 4 {
+                16
+            } else {
+                8
+            }
+        }
+    }
+}
+
+/// Compute exact R3 bounded-attention chunk boundaries and retained workspace bytes for `shape`
+/// under `policy` (`SW-7009` / `MEM-1`).
+///
+/// Pure integer checked arithmetic (no tensors, no floating-point drift):
+/// - [`AttnKernelPreference::Bf16RoundedEager`]: both `mlx-layers` and `candle-layers` exclude
+///   `Bf16RoundedEager` from head chunking and Candle's `attend_bhsd_bf16_rounded` materializes
+///   full `[B, H, Sq, Sk]` scores across all heads and query rows, so this kernel always prices
+///   its full unchunked `(shape.heads, shape.q_len)` footprint and never claims a head-chunked or
+///   query-chunked memory reduction.
+/// - `AttnChunkAxis::QueryRows`: splits `q_len` with [`AttentionBudget::query_block_rows`].
+/// - `AttnChunkAxis::Heads` / `HeadsRecomputed`: splits complete heads first via
+///   [`AttnPolicy::effective_head_chunks`], falling back to query rows inside one head chunk when
+///   even a single head exceeds the budget.
+/// - `AttnSparseMode::Veda` / `SolAttn`: records exact dense-fallback score bytes alongside the
+///   retained workspace and `cublas_workspace_bytes` so admission always prices fallback safety.
+pub fn price_r3_attention(
+    shape: R3AttentionShape,
+    policy: AttnPolicy<'_>,
+    score_bytes_per_element: Option<u64>,
+    cublas_workspace_bytes: u64,
+) -> Result<R3AttentionWorkspace> {
+    if shape.batch == 0
+        || shape.heads == 0
+        || shape.q_len == 0
+        || shape.k_len == 0
+        || shape.head_dim == 0
+        || !matches!(shape.element_bytes, 2 | 4)
+    {
+        return Err(Error::Msg(
+            "R3 attention pricing: batch, heads, q_len, k_len, head_dim must be > 0 and element_bytes in {2, 4}"
+                .into(),
+        ));
+    }
+    let bytes_per_score = score_bytes_per_element
+        .unwrap_or_else(|| default_score_bytes_per_element(policy.kernel, shape.element_bytes));
+    if bytes_per_score == 0 {
+        return Err(Error::Msg(
+            "R3 attention pricing: score_bytes_per_element must be > 0".into(),
+        ));
+    }
+    let unchunked_score_elements = shape
+        .batch
+        .checked_mul(shape.heads)
+        .and_then(|v| v.checked_mul(shape.q_len))
+        .and_then(|v| v.checked_mul(shape.k_len))
+        .ok_or_else(|| Error::Msg("R3 attention pricing: score element count overflow".into()))?;
+    let unchunked_score_bytes = unchunked_score_elements
+        .checked_mul(bytes_per_score)
+        .ok_or_else(|| Error::Msg("R3 attention pricing: unchunked score bytes overflow".into()))?;
+
+    let budget = policy.plan.budget;
+    let (active_heads, active_query_rows) =
+        if matches!(policy.kernel, AttnKernelPreference::Bf16RoundedEager) {
+            (shape.heads, shape.q_len)
+        } else {
+            match policy.chunk_axis {
+                AttnChunkAxis::QueryRows => {
+                    let rows_per_query = shape
+                        .batch
+                        .checked_mul(shape.heads)
+                        .and_then(|v| v.checked_mul(shape.k_len))
+                        .ok_or_else(|| {
+                            Error::Msg("R3 attention pricing: rows_per_query overflow".into())
+                        })?;
+                    let q_rows = budget.query_block_rows(rows_per_query, shape.q_len);
+                    (shape.heads, q_rows)
+                }
+                AttnChunkAxis::Heads | AttnChunkAxis::HeadsRecomputed => {
+                    let (planned_heads, _chunks_heads) = policy.effective_head_chunks(
+                        shape.batch,
+                        shape.heads,
+                        shape.q_len,
+                        shape.k_len,
+                    );
+                    let active_h = planned_heads.max(1);
+                    let rows_per_query = shape
+                        .batch
+                        .checked_mul(active_h)
+                        .and_then(|v| v.checked_mul(shape.k_len))
+                        .ok_or_else(|| {
+                            Error::Msg(
+                                "R3 attention pricing: head-chunk rows_per_query overflow".into(),
+                            )
+                        })?;
+                    let q_rows = budget.query_block_rows(rows_per_query, shape.q_len);
+                    (active_h, q_rows)
+                }
+            }
+        };
+
+    let head_chunks = shape.heads.div_ceil(active_heads.max(1));
+    let query_chunks = shape.q_len.div_ceil(active_query_rows.max(1));
+    let num_chunks = head_chunks
+        .checked_mul(query_chunks)
+        .ok_or_else(|| Error::Msg("R3 attention pricing: chunk count overflow".into()))?;
+
+    let active_score_elements = shape
+        .batch
+        .checked_mul(active_heads)
+        .and_then(|v| v.checked_mul(active_query_rows))
+        .and_then(|v| v.checked_mul(shape.k_len))
+        .ok_or_else(|| Error::Msg("R3 attention pricing: active score elements overflow".into()))?;
+    let retained_score_bytes = active_score_elements
+        .checked_mul(bytes_per_score)
+        .ok_or_else(|| Error::Msg("R3 attention pricing: retained score bytes overflow".into()))?;
+    let fallback_score_bytes = retained_score_bytes;
+    let retained_workspace_bytes = retained_score_bytes
+        .checked_add(cublas_workspace_bytes)
+        .ok_or_else(|| Error::Msg("R3 attention pricing: retained workspace overflow".into()))?;
+
+    Ok(R3AttentionWorkspace {
+        chunk_axis: policy.chunk_axis,
+        sparse_mode: policy.sparse,
+        kernel: policy.kernel,
+        active_heads,
+        active_query_rows,
+        num_chunks,
+        active_score_elements,
+        unchunked_score_elements,
+        score_bytes_per_element: bytes_per_score,
+        retained_score_bytes,
+        unchunked_score_bytes,
+        fallback_score_bytes,
+        cublas_workspace_bytes,
+        retained_workspace_bytes,
+    })
+}
+
+/// Price the equivalent-class head-chunked R3 attention measure (`HeadChunkedAttentionFeature`)
+/// for `shape` (`SW-7011` / `PAT-2` / `AP3`).
+///
+/// - `head_chunk_size == None`: disabled fast path — returns the exact [`price_r3_attention`]
+///   result under `base_policy` with zero overhead (`AP3`).
+/// - `head_chunk_size == Some(0)`: fails closed with an error.
+/// - `head_chunk_size == Some(k)` with `base_policy.kernel == AttnKernelPreference::Bf16RoundedEager`:
+///   fails closed with [`Error::Unsupported`] because both `mlx-layers` and `candle-layers` exclude
+///   `Bf16RoundedEager` from head-chunked dispatch.
+/// - `head_chunk_size == Some(k)` for all other kernels: partitions heads into chunks of at most `k`
+///   complete heads via [`AttnPolicy::with_head_chunked_r3`], reducing peak score/workspace bytes
+///   proportionally to `active_heads / shape.heads` while still respecting any tighter
+///   `base_policy.plan.budget`.
+pub fn price_head_chunked_r3_attention(
+    shape: R3AttentionShape,
+    head_chunk_size: Option<u32>,
+    base_policy: AttnPolicy<'_>,
+    score_bytes_per_element: Option<u64>,
+    cublas_workspace_bytes: u64,
+) -> Result<R3AttentionWorkspace> {
+    let policy = match head_chunk_size {
+        None => base_policy,
+        Some(0) => {
+            return Err(Error::Msg(
+                "head-chunked R3 attention pricing: head_chunk_size must be >= 1".into(),
+            ));
+        }
+        Some(_) if matches!(base_policy.kernel, AttnKernelPreference::Bf16RoundedEager) => {
+            return Err(Error::Unsupported(
+                "head-chunked R3 attention pricing: AttnKernelPreference::Bf16RoundedEager does not support head chunking"
+                    .into(),
+            ));
+        }
+        Some(cap) => base_policy.with_head_chunked_r3(cap),
+    };
+    price_r3_attention(
+        shape,
+        policy,
+        score_bytes_per_element,
+        cublas_workspace_bytes,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,5 +883,184 @@ mod tests {
         assert_eq!(key_prefix_plan(&[0, 10], 2, 16), KeyPrefixPlan::Masked);
         assert_eq!(key_prefix_plan(&[17, 10], 2, 16), KeyPrefixPlan::Masked);
         assert_eq!(key_prefix_plan(&[], 0, 16), KeyPrefixPlan::Masked);
+    }
+
+    #[test]
+    fn price_r3_attention_prices_dense_chunked_head_chunked_and_veda_fallback_with_cublas_workspace(
+    ) {
+        let shape = R3AttentionShape {
+            batch: 1,
+            heads: 48,
+            q_len: 4096,
+            k_len: 4096,
+            head_dim: 128,
+            element_bytes: 2,
+        };
+        let dense = price_r3_attention(shape, AttnPolicy::dense(), None, 0).unwrap();
+        assert_eq!(dense.active_heads, 48);
+        assert_eq!(dense.active_query_rows, 4096);
+        assert_eq!(dense.num_chunks, 1);
+        assert_eq!(dense.retained_score_bytes, dense.unchunked_score_bytes);
+
+        // QueryRows chunking under CONSTRAINED_ATTN_SCORES_BUDGET cuts retained score bytes sharply.
+        let q_policy = AttnPolicy::dense()
+            .with_budget(AttentionBudget::CONSTRAINED)
+            .with_chunk_axis(AttnChunkAxis::QueryRows);
+        let q_priced = price_r3_attention(shape, q_policy, None, 0).unwrap();
+        assert_eq!(q_priced.active_heads, 48);
+        assert!(q_priced.active_query_rows < 4096);
+        assert!(q_priced.retained_score_bytes < dense.retained_score_bytes);
+
+        // Head-axis chunking splits heads first (128 Mi -> 8 heads of 4096x4096).
+        let h_policy = AttnPolicy::dense()
+            .with_budget(AttentionBudget::from_score_elements(
+                128 * 1024 * 1024,
+                false,
+            ))
+            .with_chunk_axis(AttnChunkAxis::Heads);
+        let h_priced = price_r3_attention(shape, h_policy, None, 0).unwrap();
+        assert_eq!(h_priced.active_heads, 8);
+        assert_eq!(h_priced.active_query_rows, 4096);
+        assert_eq!(h_priced.num_chunks, 6);
+
+        // H3 VEDA + MaterializedF32Scores fallback + 32 MiB cuBLAS workspace policy.
+        let veda_policy = AttnPolicy::dense()
+            .with_budget(AttentionBudget::from_score_elements(
+                crate::veda::workspace::CUDA_DENSE_SCORE_ELEMENTS,
+                false,
+            ))
+            .with_sparse(AttnSparseMode::Veda)
+            .with_kernel(AttnKernelPreference::MaterializedF32Scores);
+        let veda_priced =
+            price_r3_attention(shape, veda_policy, None, H3_CUDA_CUBLAS_WORKSPACE_BYTES).unwrap();
+        assert_eq!(veda_priced.score_bytes_per_element, 16);
+        assert_eq!(
+            veda_priced.cublas_workspace_bytes,
+            H3_CUDA_CUBLAS_WORKSPACE_BYTES
+        );
+        assert_eq!(
+            veda_priced.retained_workspace_bytes,
+            veda_priced.fallback_score_bytes + H3_CUDA_CUBLAS_WORKSPACE_BYTES
+        );
+    }
+
+    #[test]
+    fn with_head_chunked_r3_enables_eval_per_chunk_and_effective_head_chunks_handles_some_zero() {
+        let dense = AttnPolicy::dense();
+        assert!(!dense.plan.budget.eval_per_chunk());
+
+        let head_chunked = dense.with_head_chunked_r3(2);
+        assert_eq!(head_chunked.chunk_axis, AttnChunkAxis::Heads);
+        assert_eq!(head_chunked.head_chunk_size, Some(2));
+        assert!(head_chunked.plan.budget.eval_per_chunk());
+        assert!(head_chunked.plan.budget.is_unbounded());
+
+        let cleared = head_chunked.with_head_chunked_r3(0);
+        assert_eq!(cleared.head_chunk_size, None);
+
+        // Constrained budget with `head_chunk_size: Some(0)` must fall back identically to `None`
+        // rather than disabling the budget-derived head chunking plan.
+        let constrained_budget = AttentionBudget::from_score_elements(128 * 1024 * 1024, false);
+        let baseline = AttnPolicy::dense()
+            .with_budget(constrained_budget)
+            .with_chunk_axis(AttnChunkAxis::Heads);
+        let mut with_zero_cap = baseline;
+        with_zero_cap.head_chunk_size = Some(0);
+
+        let expected = baseline.effective_head_chunks(1, 48, 4096, 4096);
+        assert_eq!(expected, (8, true));
+        assert_eq!(
+            with_zero_cap.effective_head_chunks(1, 48, 4096, 4096),
+            expected
+        );
+
+        // Enabling head-chunked R3 on a constrained budget preserves the score budget and sets
+        // `eval_per_chunk = true`.
+        let combined = baseline.with_head_chunked_r3(4);
+        assert!(combined.plan.budget.eval_per_chunk());
+        assert_eq!(combined.plan.budget.max_score_elements(), 128 * 1024 * 1024);
+        assert_eq!(combined.effective_head_chunks(1, 48, 4096, 4096), (4, true));
+    }
+
+    #[test]
+    fn bf16_rounded_eager_never_claims_chunking_reduction_and_rejects_head_chunked_r3() {
+        let shape = R3AttentionShape {
+            batch: 1,
+            heads: 48,
+            q_len: 4096,
+            k_len: 4096,
+            head_dim: 128,
+            element_bytes: 2,
+        };
+        let bf16_base = AttnPolicy::dense().with_kernel(AttnKernelPreference::Bf16RoundedEager);
+        let tight_budget = AttentionBudget::CONSTRAINED;
+
+        // `effective_head_chunks` agrees 100% with mlx-layers and candle-layers: never chunks heads.
+        assert_eq!(
+            bf16_base.effective_head_chunks(1, 48, 4096, 4096),
+            (48, false)
+        );
+        assert_eq!(
+            bf16_base
+                .with_budget(tight_budget)
+                .with_head_chunked_r3(4)
+                .effective_head_chunks(1, 48, 4096, 4096),
+            (48, false)
+        );
+
+        // `price_r3_attention` never claims head-chunked or query-chunked reduction for
+        // `Bf16RoundedEager`, regardless of chunk axis, head cap, or tight score budget.
+        for policy in [
+            bf16_base,
+            bf16_base
+                .with_budget(tight_budget)
+                .with_chunk_axis(AttnChunkAxis::QueryRows),
+            bf16_base
+                .with_budget(tight_budget)
+                .with_chunk_axis(AttnChunkAxis::Heads),
+            bf16_base
+                .with_budget(tight_budget)
+                .with_chunk_axis(AttnChunkAxis::HeadsRecomputed),
+            bf16_base.with_budget(tight_budget).with_head_chunked_r3(4),
+        ] {
+            let priced = price_r3_attention(shape, policy, None, 0).unwrap();
+            assert_eq!(priced.kernel, AttnKernelPreference::Bf16RoundedEager);
+            assert_eq!(priced.active_heads, shape.heads);
+            assert_eq!(priced.active_query_rows, shape.q_len);
+            assert_eq!(priced.num_chunks, 1);
+            assert_eq!(
+                priced.active_score_elements,
+                priced.unchunked_score_elements
+            );
+            assert_eq!(priced.retained_score_bytes, priced.unchunked_score_bytes);
+            assert_eq!(
+                priced.retained_workspace_bytes,
+                priced.unchunked_score_bytes
+            );
+        }
+
+        // Disabled head-chunked R3 (`None`) delegates to `price_r3_attention` with full unchunked footprint.
+        let unchunked = price_head_chunked_r3_attention(
+            shape,
+            None,
+            bf16_base.with_budget(tight_budget),
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(unchunked.active_heads, shape.heads);
+        assert_eq!(unchunked.active_query_rows, shape.q_len);
+        assert_eq!(unchunked.num_chunks, 1);
+        assert_eq!(
+            unchunked.retained_score_bytes,
+            unchunked.unchunked_score_bytes
+        );
+
+        // Enabled head-chunked R3 (`Some(cap)`) fails closed with `Error::Unsupported`.
+        let err = price_head_chunked_r3_attention(shape, Some(4), bf16_base, None, 0).unwrap_err();
+        assert!(
+            matches!(err, Error::Unsupported(ref msg) if msg.contains("Bf16RoundedEager")),
+            "expected Unsupported error for Bf16RoundedEager head chunking, got {err:?}"
+        );
     }
 }

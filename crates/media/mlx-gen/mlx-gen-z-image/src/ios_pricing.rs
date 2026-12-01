@@ -3056,13 +3056,13 @@ impl Model {
         let dit_blocks = (0..facts.dit_cfg.n_layers)
             .map(|i| {
                 let prefix = format!("layers.{i}");
-                let (block, _) = crate::block_stream::base_block_counted(
+                let (block, _) = crate::residency::base_block_counted(
                     &mut block_view,
                     &prefix,
                     facts.dit_cfg.block_cfg(),
                     None,
                 )?;
-                let (_, read) = crate::block_stream::base_block_counted(
+                let (_, read) = crate::residency::base_block_counted(
                     &mut block_load_view,
                     &prefix,
                     facts.dit_cfg.block_cfg(),
@@ -3093,14 +3093,14 @@ impl Model {
                     let main = (0..crate::control_transformer::CONTROL_LAYERS_PLACES.len())
                         .map(|i| {
                             let prefix = format!("control_layers.{i}");
-                            let (block, _) = crate::block_stream::control_block_counted(
+                            let (block, _) = crate::residency::control_block_counted(
                                 &mut forward_view,
                                 &prefix,
                                 facts.dit_cfg.block_cfg(),
                                 i == 0,
                                 None,
                             )?;
-                            let (_, read) = crate::block_stream::control_block_counted(
+                            let (_, read) = crate::residency::control_block_counted(
                                 &mut read_view,
                                 &prefix,
                                 facts.dit_cfg.block_cfg(),

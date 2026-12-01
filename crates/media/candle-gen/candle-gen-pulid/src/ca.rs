@@ -19,6 +19,10 @@ use candle_core::{DType, Tensor, D};
 use candle_nn::ops::softmax_last_dim;
 use candle_nn::{LayerNorm, Linear, Module};
 
+use candle_gen::conditioning::{
+    BackendRefBundle, ConditioningModuleKind, ConditioningModuleSpec, ExtraKvSchedule,
+    GeometryFreeEntry,
+};
 use candle_gen::weights::Weights;
 use candle_gen::Result as GenResult;
 use candle_gen_flux::DitImageInjector;
@@ -107,6 +111,13 @@ impl PerceiverAttentionCA {
     }
 }
 
+/// Shared conditioning module specification for PuLID-FLUX (`COMP-5` / `SW-7008`).
+/// Keeps `proof_qualified: false` (fail-closed `DEC-13`) until the Candle PuLID denoise path
+/// executes two-phase `low_res_start`.
+pub fn pulid_module_spec() -> ConditioningModuleSpec {
+    ConditioningModuleSpec::pulid("pulid_flux")
+}
+
 /// The 20 CA modules + the bound `id_embedding`/`id_weight`, implementing the FLUX DiT injection
 /// schedule as a [`DitImageInjector`]. Build it for a given id_embedding (from the IDFormer) and inject
 /// during the denoise via [`candle_gen_flux::IpFlux::forward_injected`].
@@ -114,6 +125,8 @@ pub struct PulidCa {
     ca: Vec<PerceiverAttentionCA>,
     id_embedding: Tensor,
     id_weight: f64,
+    double_schedule: ExtraKvSchedule,
+    single_schedule: ExtraKvSchedule,
     double_interval: usize,
     single_interval: usize,
     n_double_inject: usize,
@@ -133,9 +146,18 @@ impl PulidCa {
     ) -> GenResult<Self> {
         let double_interval = 2usize;
         let single_interval = 4usize;
-        let n_double_inject = num_double_blocks.div_ceil(double_interval);
-        let n_single_inject = num_single_blocks.div_ceil(single_interval);
-        let num_ca = n_double_inject + n_single_inject;
+        let double_schedule = ExtraKvSchedule::EveryN {
+            stride: double_interval,
+            max_blocks: num_double_blocks,
+            slot_offset: 0,
+        };
+        let n_double_inject = double_schedule.num_slots();
+        let single_schedule = ExtraKvSchedule::EveryN {
+            stride: single_interval,
+            max_blocks: num_single_blocks,
+            slot_offset: n_double_inject,
+        };
+        let num_ca = n_double_inject + single_schedule.num_slots();
         let ca = (0..num_ca)
             .map(|i| PerceiverAttentionCA::from_weights(w, &join(prefix, &i.to_string()), 16, 128))
             .collect::<GenResult<Vec<_>>>()?;
@@ -143,6 +165,8 @@ impl PulidCa {
             ca,
             id_embedding,
             id_weight,
+            double_schedule,
+            single_schedule,
             double_interval,
             single_interval,
             n_double_inject,
@@ -152,6 +176,20 @@ impl PulidCa {
     /// The number of CA modules (= 20 for the FLUX 19-double / 38-single schedule).
     pub fn num_ca(&self) -> usize {
         self.ca.len()
+    }
+
+    /// Wrap this PuLID identity embedding as a geometry-free entry inside a shared
+    /// [`BackendRefBundle`] (`COMP-5`).
+    pub fn as_ref_bundle(&self) -> BackendRefBundle<(), Tensor> {
+        let mut bundle = BackendRefBundle::new();
+        bundle
+            .inner_mut()
+            .push_geometry_free(GeometryFreeEntry::new(
+                "pulid_flux",
+                ConditioningModuleKind::Pulid,
+                self.id_embedding.clone(),
+            ));
+        bundle
     }
 
     fn scaled(&self, r: Tensor) -> candle_core::Result<Tensor> {
@@ -173,17 +211,19 @@ impl DitImageInjector for PulidCa {
         block_idx: usize,
         img_hidden: &Tensor,
     ) -> candle_core::Result<Option<Tensor>> {
-        if self.id_weight == 0.0 || !block_idx.is_multiple_of(self.double_interval) {
-            return Ok(None); // bit-identical to plain FLUX at a non-injection block / 0 weight
+        if self.id_weight == 0.0 {
+            return Ok(None);
         }
-        let ca_idx = block_idx / self.double_interval;
+        let Some(ca_idx) = self.double_schedule.slot_index(block_idx) else {
+            return Ok(None); // bit-identical to plain FLUX at a non-injection block / 0 weight
+        };
         Ok(Some(self.scaled(
             self.ca[ca_idx].forward(&self.id_embedding, img_hidden)?,
         )?))
     }
 
     fn injects_after_single(&self, block_idx: usize) -> bool {
-        self.id_weight != 0.0 && block_idx.is_multiple_of(self.single_interval)
+        self.id_weight != 0.0 && self.single_schedule.slot_index(block_idx).is_some()
     }
 
     fn after_single(
@@ -191,11 +231,13 @@ impl DitImageInjector for PulidCa {
         block_idx: usize,
         img_tokens: &Tensor,
     ) -> candle_core::Result<Option<Tensor>> {
-        if self.id_weight == 0.0 || !block_idx.is_multiple_of(self.single_interval) {
+        if self.id_weight == 0.0 {
             return Ok(None);
         }
         // Continue the shared counter after the double injections.
-        let ca_idx = self.n_double_inject + block_idx / self.single_interval;
+        let Some(ca_idx) = self.single_schedule.slot_index(block_idx) else {
+            return Ok(None);
+        };
         Ok(Some(self.scaled(
             self.ca[ca_idx].forward(&self.id_embedding, img_tokens)?,
         )?))
@@ -240,6 +282,16 @@ mod tests {
             ca: vec![tiny_ca("a", &dev), tiny_ca("b", &dev)],
             id_embedding: id_embedding.clone(),
             id_weight: 1.0,
+            double_schedule: ExtraKvSchedule::EveryN {
+                stride: 2,
+                max_blocks: 8,
+                slot_offset: 0,
+            },
+            single_schedule: ExtraKvSchedule::EveryN {
+                stride: 4,
+                max_blocks: 8,
+                slot_offset: 1,
+            },
             double_interval: 2,
             single_interval: 4,
             n_double_inject: 1,
@@ -268,6 +320,16 @@ mod tests {
             ca: vec![tiny_ca("a", &dev)],
             id_embedding,
             id_weight: 0.0,
+            double_schedule: ExtraKvSchedule::EveryN {
+                stride: 2,
+                max_blocks: 8,
+                slot_offset: 0,
+            },
+            single_schedule: ExtraKvSchedule::EveryN {
+                stride: 4,
+                max_blocks: 8,
+                slot_offset: 1,
+            },
             double_interval: 2,
             single_interval: 4,
             n_double_inject: 1,
@@ -277,5 +339,33 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED ca::tests::injection_schedule_and_shapes");
+    }
+
+    #[test]
+    fn pulid_conditioning_module_spec_is_geometry_free_and_schedule_matches_flux() {
+        let spec = pulid_module_spec();
+        assert_eq!(
+            spec.geometry_class(),
+            candle_gen::conditioning::ConditioningGeometryClass::GeometryFree
+        );
+        assert!(spec.supports_geometry_transition());
+
+        let double_sched = ExtraKvSchedule::EveryN {
+            stride: 2,
+            max_blocks: 19,
+            slot_offset: 0,
+        };
+        let single_sched = ExtraKvSchedule::EveryN {
+            stride: 4,
+            max_blocks: 38,
+            slot_offset: double_sched.num_slots(),
+        };
+        assert_eq!(double_sched.num_slots(), 10);
+        assert_eq!(single_sched.num_slots(), 10);
+        assert_eq!(double_sched.slot_index(0), Some(0));
+        assert_eq!(double_sched.slot_index(1), None);
+        assert_eq!(double_sched.slot_index(18), Some(9));
+        assert_eq!(single_sched.slot_index(0), Some(10));
+        assert_eq!(single_sched.slot_index(36), Some(19));
     }
 }

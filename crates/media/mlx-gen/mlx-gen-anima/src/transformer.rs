@@ -436,7 +436,7 @@ impl FeedForward {
 
 /// `CosmosTransformerBlock`: gated self-attn → gated cross-attn → gated FF.
 ///
-/// `pub(crate)` so ladder rung 4 ([`crate::block_stream`]) can rebuild one from the checkpoint with
+/// `pub(crate)` so ladder rung 4 ([`crate::residency`]) can rebuild one from the checkpoint with
 /// the SAME constructor the resident stack used. A second, stream-local block constructor would be a
 /// second way to build a block, which is the divergence hazard the shared ladder exists to remove.
 #[derive(Clone)]
@@ -680,8 +680,8 @@ pub struct CosmosDiT {
     /// Ladder rung 4 (SC-15524): how to rebuild the 28 `blocks` from the checkpoint one window at a
     /// time. `None` when the load did not select [`mlx_gen::LoadShape::DeferredMaterialization`], so
     /// a rung-4 request on an eagerly materialized generator is a typed rejection rather than a
-    /// silent resident execution. See [`crate::block_stream`].
-    block_stream: Option<crate::block_stream::AnimaBlockStream>,
+    /// silent resident execution. See [`crate::residency`].
+    block_stream: Option<crate::residency::AnimaBlockStream>,
     norm_out: AdaLayerNorm,
     proj_out: AdaptableLinear, // final_layer.linear
     cfg: DitConfig,
@@ -734,7 +734,7 @@ impl CosmosDiT {
         source: mlx_gen::WeightsSource,
         prefix: &str,
     ) -> Self {
-        self.block_stream = Some(crate::block_stream::AnimaBlockStream::new(
+        self.block_stream = Some(crate::residency::AnimaBlockStream::new(
             source, prefix, self.cfg,
         ));
         self
@@ -762,7 +762,7 @@ impl CosmosDiT {
         &self,
         window_size: Option<usize>,
         cancel: &'a mlx_gen::CancelFlag,
-    ) -> Result<Option<crate::block_stream::BlockWindow<'a>>> {
+    ) -> Result<Option<crate::residency::BlockWindow<'a>>> {
         let Some(size) = window_size else {
             return Ok(None);
         };
@@ -773,7 +773,7 @@ impl CosmosDiT {
                     .to_owned(),
             ));
         }
-        Ok(Some(crate::block_stream::BlockWindow {
+        Ok(Some(crate::residency::BlockWindow {
             plan: mlx_gen::block_residency::BlockPlan::new(self.blocks.len(), size)?,
             cancel,
         }))
@@ -855,7 +855,7 @@ impl CosmosDiT {
         dtype: Dtype,
         num_blocks: Option<usize>,
         plan: mlx_gen::attention::AttentionPlan<'_>,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
     ) -> Result<(Array, (i32, i32, i32), Array, Array)> {
         let sh = latents.shape();
         let (pt, ph, pw) = self.cfg.patch_size;
@@ -927,7 +927,7 @@ impl CosmosDiT {
         temb: &Array,
         rope: &crate::rope::CosmosRope,
         plan: mlx_gen::attention::AttentionPlan<'_>,
-        window: crate::block_stream::BlockWindow<'_>,
+        window: crate::residency::BlockWindow<'_>,
         tokens: i32,
     ) -> Result<Array> {
         let stream = self.block_stream.as_ref().ok_or_else(|| {
@@ -944,32 +944,45 @@ impl CosmosDiT {
                 self.blocks.len()
             )));
         }
-        mlx_gen::block_residency::run_windowed(
-            &window.plan,
+        let stack = mlx_gen::block_stack::MlxBlockStack::new(
+            mlx_gen::block_stack::BlockStackLayout::single_group(
+                "anima_dit",
+                mlx_gen::block_stack::BlockGroupLayout::new(
+                    "blocks",
+                    "net.blocks.",
+                    mlx_gen::block_stack::BlockGroupKind::CrossAttention,
+                    self.blocks.len(),
+                )
+                .with_streamable(true),
+            ),
+        )?;
+        let config = mlx_gen::block_stack::BlockStackConfig::windowed(window.plan.window());
+        let (hidden, _diag) = stack.run_streamed(
+            0,
+            &config,
             window.cancel,
             hidden,
+            &mut mlx_gen::block_stack::NoopBlockHooks,
             || stream.open(),
-            |mut hidden, view, range| {
-                for index in range {
-                    // Materializing builds lazy weight handles only: the block's stored bytes are
-                    // read INSIDE its quantum, which is priced with them and checked before its
-                    // forward is built.
-                    let (block, weight_bytes) = stream.materialize_counted(view, index)?;
-                    hidden = block.forward_quantum(
-                        &hidden,
-                        encoder,
-                        embedded,
-                        temb,
-                        (&rope.cos, &rope.sin),
-                        plan,
-                        tokens,
-                        weight_bytes,
-                    )?;
-                }
-                Ok(hidden)
-            },
+            // Materializing builds lazy weight handles only: the block's stored bytes are
+            // read INSIDE its quantum, which is priced with them and checked before its
+            // forward is built.
+            |view, index| stream.materialize_counted(view, index),
             mlx_gen::exec_policy::materialize,
-        )
+            |(block, weight_bytes), hidden, _kv, _ctx| {
+                block.forward_quantum(
+                    &hidden,
+                    encoder,
+                    embedded,
+                    temb,
+                    (&rope.cos, &rope.sin),
+                    plan,
+                    tokens,
+                    *weight_bytes,
+                )
+            },
+        )?;
+        Ok(hidden)
     }
 
     /// Denoise forward. `latents`: `[B, 16, 1, Hl, Wl]` (any dtype — cast to `dtype`). `sigma`: `[B]`.
@@ -1004,7 +1017,7 @@ impl CosmosDiT {
         encoder: &Array,
         dtype: Dtype,
         plan: mlx_gen::attention::AttentionPlan<'_>,
-        window: Option<crate::block_stream::BlockWindow<'_>>,
+        window: Option<crate::residency::BlockWindow<'_>>,
     ) -> Result<Array> {
         let _quantum_scope = mlx_gen::ios_quantum::Scope::try_new()?;
         let (hidden, (pe_t, pe_h, pe_w), embedded, temb) =

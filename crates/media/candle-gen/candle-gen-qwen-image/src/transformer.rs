@@ -12,8 +12,16 @@
 //! is loaded **bias-less** (the checkpoint bias is ignored); the timestep proj scales by ×1000 inside
 //! the sinusoid; all the other Linears are **biased**.
 
+use candle_gen::block_stack::{
+    BlockGroupKind, BlockGroupLayout, BlockPerturbationPolicy, BlockStackConfig, BlockStackLayout,
+    BranchKind, BranchSet, CandleBlockStack, NoopBlockHooks,
+};
 use candle_gen::candle_core::{DType, Device, Result, Tensor, D};
 use candle_gen::candle_nn::{ops::softmax_last_dim, rms_norm, Module, RmsNorm, VarBuilder};
+use candle_gen::conditioning::{
+    BoundaryRebuildSupport, ConditioningModuleSpec, ControlNetResidualInjector,
+    ControlResidualSchedule, ReferenceConcatMode,
+};
 use candle_gen::gen_core::attention_budget::{AttentionBudget, AttentionPlan};
 use candle_gen::quant::PackedWeightSidecars;
 use std::sync::Arc;
@@ -812,6 +820,30 @@ impl QwenTransformer {
         }
     }
 
+    /// Declarative [`BlockStackLayout`] for Qwen-Image given block count and streamability.
+    pub fn block_stack_layout_for(num_blocks: usize, streamable: bool) -> BlockStackLayout {
+        BlockStackLayout::single_group(
+            "qwen_image",
+            BlockGroupLayout::new(
+                "transformer_blocks",
+                "transformer_blocks.",
+                BlockGroupKind::DoubleStream,
+                num_blocks,
+            )
+            .with_streamable(streamable)
+            .with_perturbation(true),
+        )
+    }
+
+    /// Declarative [`BlockStackLayout`] describing Qwen-Image's dual-stream MMDiT stack
+    /// (`SW-7007` / `COMP-3`).
+    pub fn block_stack_layout(&self) -> BlockStackLayout {
+        Self::block_stack_layout_for(
+            self.block_count(),
+            matches!(self.blocks, TransformerBlocks::Streamed { .. }),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_blocks(
         &self,
@@ -838,90 +870,103 @@ impl QwenTransformer {
                 )));
             }
         }
-        let perturb_for_block = |i: usize| -> Option<usize> {
-            pag_perturb.and_then(|(mask, target_tokens)| {
-                mask.get(i)
-                    .copied()
-                    .filter(|&perturb| perturb)
-                    .map(|_| target_tokens)
+        if block_count == 0 {
+            return Ok((encoder, hidden));
+        }
+        let target_tokens = pag_perturb.map_or(0, |(_, t)| t);
+        let pag_layers: Vec<u32> = pag_perturb
+            .map(|(mask, _)| {
+                mask.iter()
+                    .enumerate()
+                    .filter_map(|(i, &p)| p.then_some(i as u32))
+                    .collect()
             })
-        };
+            .unwrap_or_default();
+        let stack = CandleBlockStack::new(self.block_stack_layout())?;
+        let mut stack_config = BlockStackConfig::resident_default();
+        if !pag_layers.is_empty() {
+            stack_config = stack_config.with_branch(BranchKind::Pag).with_perturbation(
+                BlockPerturbationPolicy::pag_layers(&pag_layers, target_tokens, BranchSet::PAG),
+            );
+        }
         match &self.blocks {
             TransformerBlocks::Resident(blocks) => {
-                let (mut hidden, mut encoder) = (hidden, encoder);
-                for (i, block) in blocks.iter().enumerate() {
-                    let (next_encoder, next_hidden) = block.forward_pag(
-                        &hidden,
-                        &encoder,
-                        temb,
-                        img_cos,
-                        img_sin,
-                        txt_cos,
-                        txt_sin,
-                        modulate_index,
-                        attention_plan,
-                        perturb_for_block(i),
-                    )?;
-                    encoder = next_encoder;
-                    hidden = next_hidden;
-                }
-                Ok((encoder, hidden))
+                let (out, _) = stack.run_resident(
+                    0,
+                    blocks,
+                    &stack_config,
+                    cancel,
+                    (encoder, hidden),
+                    &mut NoopBlockHooks,
+                    |block, (encoder, hidden), _kv, ctx| {
+                        block.forward_pag(
+                            &hidden,
+                            &encoder,
+                            temb,
+                            img_cos,
+                            img_sin,
+                            txt_cos,
+                            txt_sin,
+                            modulate_index,
+                            attention_plan,
+                            ctx.perturbation.is_active().then_some(target_tokens),
+                        )
+                    },
+                )?;
+                Ok(out)
             }
             TransformerBlocks::Streamed {
                 weights,
                 group_size,
                 sidecars,
                 config,
-                count,
+                ..
             } => {
-                let plan = candle_gen::block_window::BlockPlan::new(*count, transformer_window)?;
-                candle_gen::block_window::run_windowed(
+                let streamed_cfg = stack_config
+                    .with_window(Some(transformer_window))
+                    .with_cancel_per_block(true);
+                let (out, _) = candle_gen::block_stack::run_streamed(
+                    &stack,
                     &self.device,
-                    &plan,
+                    0,
+                    &streamed_cfg,
                     cancel,
                     (encoder, hidden),
+                    &mut NoopBlockHooks,
                     || Ok(weights.clone()),
-                    |(mut encoder, mut hidden), view, range| {
-                        let start_idx = range.start;
-                        let blocks = range
-                            .map(|index| {
-                                match sidecars.as_deref() {
-                                    Some(sidecars) => Block::new_streamed(
-                                        config,
-                                        view.pp("transformer_blocks").pp(index),
-                                        *group_size,
-                                        sidecars,
-                                        index,
-                                    ),
-                                    None => Block::new(
-                                        config,
-                                        view.pp("transformer_blocks").pp(index),
-                                        *group_size,
-                                    ),
-                                }
-                                .map_err(candle_gen::CandleError::from)
-                            })
-                            .collect::<candle_gen::Result<Vec<_>>>()?;
-                        for (offset, block) in blocks.iter().enumerate() {
-                            candle_gen::check_cancel(cancel)?;
-                            let (next_encoder, next_hidden) = block.forward_pag(
-                                &hidden,
-                                &encoder,
-                                temb,
-                                img_cos,
-                                img_sin,
-                                txt_cos,
-                                txt_sin,
-                                modulate_index,
-                                attention_plan,
-                                perturb_for_block(start_idx + offset),
-                            )?;
-                            encoder = next_encoder;
-                            hidden = next_hidden;
+                    |view, index| {
+                        match sidecars.as_deref() {
+                            Some(sidecars) => Block::new_streamed(
+                                config,
+                                view.pp("transformer_blocks").pp(index),
+                                *group_size,
+                                sidecars,
+                                index,
+                            ),
+                            None => Block::new(
+                                config,
+                                view.pp("transformer_blocks").pp(index),
+                                *group_size,
+                            ),
                         }
-                        Ok((encoder, hidden))
+                        .map_err(candle_gen::CandleError::from)
                     },
-                )
+                    |block, (encoder, hidden), _kv, ctx| {
+                        block.forward_pag(
+                            &hidden,
+                            &encoder,
+                            temb,
+                            img_cos,
+                            img_sin,
+                            txt_cos,
+                            txt_sin,
+                            modulate_index,
+                            attention_plan,
+                            ctx.perturbation.is_active().then_some(target_tokens),
+                        )
+                    },
+                )?;
+                Ok(out)
             }
         }
     }
@@ -1045,9 +1090,9 @@ impl QwenTransformer {
         let temb = self
             .time_embed
             .forward(timestep, &self.device, self.dtype)?;
-        let mut hidden = self.img_in.forward(hidden_states)?;
+        let hidden = self.img_in.forward(hidden_states)?;
         let encoder = __model_proof_output!(self.txt_norm.forward(encoder_hidden_states))?;
-        let mut encoder = self.txt_in.forward(&encoder)?;
+        let encoder = self.txt_in.forward(&encoder)?;
 
         let txt_seq = encoder.dim(1)?;
         // Step-invariant (fixed grid), so cache the RoPE tables per render (sc-8992).
@@ -1055,46 +1100,83 @@ impl QwenTransformer {
             self.rope_cache
                 .tables(&self.rope, &[(lat_h, lat_w)], txt_seq, &self.device)?;
 
-        // Treat an empty slice as "no control" so the group index can't underflow. Pre-scale the (few)
-        // control residuals once, before the 60-block loop.
-        let residuals = residuals.filter(|r| !r.is_empty());
+        // Treat an empty slice as "no control" so the group index can't underflow. Pre-scale the
+        // control residuals once and inject via shared CandleBlockStack + ControlNetResidualInjector
+        // (`SW-7007` / `SW-7008` / `COMP-5`).
         let blocks = self.resident_blocks()?;
-        let interval = residuals.map(|r| blocks.len().div_ceil(r.len().max(1)));
-        let scaled: Option<Vec<Tensor>> = match residuals {
-            Some(res) => Some(
-                res.iter()
-                    .map(|r| r * control_scale as f64)
-                    .collect::<Result<Vec<_>>>()?,
-            ),
-            None => None,
+        let mut ctrl_injector = match residuals.filter(|r| !r.is_empty()) {
+            Some(res) => ControlNetResidualInjector::pre_scale(
+                res,
+                ControlResidualSchedule::Interval {
+                    num_blocks: blocks.len(),
+                    num_residuals: res.len(),
+                },
+                control_scale,
+            )
+            .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?,
+            None => ControlNetResidualInjector::empty(),
         };
 
-        for (i, block) in blocks.iter().enumerate() {
-            let (e, h) = into_candle_core(block.forward(
-                &hidden,
-                &encoder,
-                &temb,
-                &img_cos,
-                &img_sin,
-                &txt_cos,
-                &txt_sin,
-                None,
-                plan_from_budget(candle_gen::ATTN_SCORES_BUDGET),
-            ))?;
-            encoder = e;
-            // After each base block, add the pre-scaled control residual for this block's group:
-            // diffusers `hidden_states = hidden_states + controlnet_block_samples[i // interval]`.
-            hidden = match (&scaled, interval) {
-                (Some(res), Some(interval)) => {
-                    let idx = (i / interval).min(res.len() - 1);
-                    (h + &res[idx])?
-                }
-                _ => h,
-            };
-        }
+        let (_, hidden) = if blocks.is_empty() {
+            (encoder, hidden)
+        } else {
+            let stack = CandleBlockStack::new(self.block_stack_layout())
+                .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+            let cancel = candle_gen::gen_core::CancelFlag::default();
+            let (out, _) = stack
+                .run_resident(
+                    0,
+                    blocks,
+                    &BlockStackConfig::resident_default(),
+                    &cancel,
+                    (encoder, hidden),
+                    &mut ctrl_injector,
+                    |block, (encoder, hidden), _kv, _ctx| {
+                        block.forward(
+                            &hidden,
+                            &encoder,
+                            &temb,
+                            &img_cos,
+                            &img_sin,
+                            &txt_cos,
+                            &txt_sin,
+                            None,
+                            plan_from_budget(candle_gen::ATTN_SCORES_BUDGET),
+                        )
+                    },
+                )
+                .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+            out
+        };
 
         let hidden = self.norm_out.forward(&hidden, &temb)?;
         self.proj_out.forward(&hidden)
+    }
+
+    /// Shared conditioning module specification for Qwen-Image ControlNet-Union (`COMP-5` / `SW-7008`).
+    /// Keeps `proof_qualified: false` (fail-closed `DEC-13`) until the Candle control denoise loop
+    /// executes two-phase `low_res_start`.
+    pub fn controlnet_module_spec() -> ConditioningModuleSpec {
+        ConditioningModuleSpec::controlnet(
+            "qwen_image_controlnet_union",
+            BoundaryRebuildSupport::Supported,
+        )
+    }
+
+    /// Shared conditioning module specification for Qwen-Image-Edit own-geometry reference-token
+    /// concatenation (`COMP-5` / `SW-7008`).
+    /// Keeps `proof_qualified: false` (fail-closed `DEC-13`) until the Candle edit denoise loop
+    /// executes two-phase `low_res_start`.
+    pub fn edit_ref_concat_module_spec() -> ConditioningModuleSpec {
+        ConditioningModuleSpec::reference_concat(
+            "qwen_image_edit_ref_concat",
+            ReferenceConcatMode::OwnGeometry,
+            BoundaryRebuildSupport::Supported,
+            vec![
+                candle_gen::gen_core::ConditioningKind::Reference,
+                candle_gen::gen_core::ConditioningKind::MultiReference,
+            ],
+        )
     }
 
     /// Qwen-Image-**Edit** dual-latent forward (sc-5487). `hidden_states` `[1, noise_seq + ref_seq, 64]`
@@ -1437,9 +1519,9 @@ impl QwenTransformer {
         let temb = self
             .time_embed
             .forward(timestep, &self.device, self.dtype)?;
-        let mut hidden = self.img_in.forward(hidden_states)?;
+        let hidden = self.img_in.forward(hidden_states)?;
         let encoder = __model_proof_output!(self.txt_norm.forward(encoder_hidden_states))?;
-        let mut encoder = self.txt_in.forward(&encoder)?;
+        let encoder = self.txt_in.forward(&encoder)?;
 
         let txt_seq = encoder.dim(1)?;
         // Step-invariant (fixed grid), so cache the RoPE tables per render (sc-8992).
@@ -1448,10 +1530,8 @@ impl QwenTransformer {
                 .tables(&self.rope, &[(lat_h, lat_w)], txt_seq, &self.device)?;
 
         // VACE control hints (sc-8350): computed once from the post-embedder image + text streams,
-        // before the base block loop (the fork's `forward_control`), then injected per block. The hints
-        // are pre-scaled by `control_scale` once (the scalar is the same across all hints and blocks);
-        // `control = None` or `control_scale = 0` → no injection (byte-identical base).
-        let scaled_hints: Option<Vec<Tensor>> = match control {
+        // before the base block loop, then injected via shared `ControlNetResidualInjector` (`SW-7008`).
+        let mut ctrl_injector = match control {
             Some((branch, cc)) => {
                 let hints = branch.forward(
                     &hidden, &encoder, cc, &temb, &img_cos, &img_sin, &txt_cos, &txt_sin,
@@ -1459,14 +1539,14 @@ impl QwenTransformer {
                 if let Some(hint) = hints.first() {
                     crate::observe_component_precision("controlnet", hint.device(), hint.dtype());
                 }
-                Some(
-                    hints
-                        .iter()
-                        .map(|h| h * control_scale as f64)
-                        .collect::<Result<Vec<_>>>()?,
+                ControlNetResidualInjector::pre_scale(
+                    &hints,
+                    ControlResidualSchedule::MappedLayers(branch.places.clone()),
+                    control_scale,
                 )
+                .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?
             }
-            None => None,
+            None => ControlNetResidualInjector::empty(),
         };
 
         let blocks = self.resident_blocks()?;
@@ -1480,34 +1560,51 @@ impl QwenTransformer {
             }
         }
         let target_tokens = lat_h * lat_w;
-        for (i, block) in blocks.iter().enumerate() {
-            let perturb = pag_perturb
-                .and_then(|mask| mask.get(i).copied())
-                .filter(|&p| p)
-                .map(|_| target_tokens);
-            let (e, h) = into_candle_core(block.forward_pag(
-                &hidden,
-                &encoder,
-                &temb,
-                &img_cos,
-                &img_sin,
-                &txt_cos,
-                &txt_sin,
-                None,
-                plan_from_budget(candle_gen::ATTN_SCORES_BUDGET),
-                perturb,
-            ))?;
-            encoder = e;
-            // After base block `i`, add the pre-scaled hint for this block (if `i` is a control layer) —
-            // the fork's `hidden_states = hidden_states + hints[block_id] * context_scale`.
-            hidden = match (&scaled_hints, control) {
-                (Some(hints), Some((branch, _))) => match branch.hint_index(i) {
-                    Some(n) => (h + &hints[n])?,
-                    None => h,
-                },
-                _ => h,
-            };
+        let mut stack_config = BlockStackConfig::resident_default();
+        if let Some(mask) = pag_perturb {
+            let pag_layers: Vec<u32> = mask
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &active)| active.then_some(idx as u32))
+                .collect();
+            if !pag_layers.is_empty() {
+                stack_config = stack_config.with_branch(BranchKind::Pag).with_perturbation(
+                    BlockPerturbationPolicy::pag_layers(&pag_layers, target_tokens, BranchSet::PAG),
+                );
+            }
         }
+        let (_, hidden) = if blocks.is_empty() {
+            (encoder, hidden)
+        } else {
+            let stack = CandleBlockStack::new(self.block_stack_layout())
+                .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+            let cancel = candle_gen::gen_core::CancelFlag::default();
+            let (out, _) = stack
+                .run_resident(
+                    0,
+                    blocks,
+                    &stack_config,
+                    &cancel,
+                    (encoder, hidden),
+                    &mut ctrl_injector,
+                    |block, (encoder, hidden), _kv, ctx| {
+                        block.forward_pag(
+                            &hidden,
+                            &encoder,
+                            &temb,
+                            &img_cos,
+                            &img_sin,
+                            &txt_cos,
+                            &txt_sin,
+                            None,
+                            plan_from_budget(candle_gen::ATTN_SCORES_BUDGET),
+                            ctx.perturbation.is_active().then_some(target_tokens),
+                        )
+                    },
+                )
+                .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
+            out
+        };
 
         let hidden = self.norm_out.forward(&hidden, &temb)?;
         self.proj_out.forward(&hidden)
@@ -2170,5 +2267,16 @@ mod adaln_route_tests {
             a.len()
         );
         assert_eq!(mismatches, 0);
+    }
+
+    #[test]
+    fn block_stack_layout_declares_qwen_double_stream_group() {
+        let layout = super::QwenTransformer::block_stack_layout_for(60, true);
+        layout.validate().expect("valid Qwen-Image layout");
+        assert_eq!(layout.architecture_id, "qwen_image");
+        assert_eq!(layout.total_blocks(), 60);
+        assert_eq!(layout.groups[0].kind, super::BlockGroupKind::DoubleStream);
+        assert!(layout.is_streamable());
+        assert!(layout.groups[0].supports_perturbation);
     }
 }

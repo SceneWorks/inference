@@ -56,6 +56,67 @@ use crate::vae_encoder::DiagonalGaussian;
 /// The **fixed** seed the keyframe posterior is sampled under, independent of the request seed.
 pub const KEYFRAME_ENCODE_SEED: u64 = 42;
 
+/// Shared conditioning module specification for MiniMax-H3 `fl2va` keyframes (`COMP-5` / `SW-7008`):
+/// target-grid-anchored reference-token concatenation (`GridAligned`, rebuildable at new phase geometry).
+pub fn h3_fl2va_keyframe_module_spec() -> mlx_gen::conditioning::ConditioningModuleSpec {
+    mlx_gen::conditioning::ConditioningModuleSpec::reference_concat(
+        "h3_fl2va_keyframe",
+        mlx_gen::conditioning::ReferenceConcatMode::TargetGridAnchor,
+        mlx_gen::conditioning::BoundaryRebuildSupport::Supported,
+        vec![mlx_gen::ConditioningKind::Keyframe],
+    )
+}
+
+/// Shared conditioning module specification for MiniMax-H3 `ref2va` multi-modal references
+/// (`COMP-5` / `SW-7008`): own-geometry reference-token concatenation (`GeometryFree`).
+pub fn h3_ref2va_module_spec() -> mlx_gen::conditioning::ConditioningModuleSpec {
+    mlx_gen::conditioning::ConditioningModuleSpec::reference_concat(
+        "h3_ref2va_reference",
+        mlx_gen::conditioning::ReferenceConcatMode::OwnGeometry,
+        mlx_gen::conditioning::BoundaryRebuildSupport::Supported,
+        vec![
+            mlx_gen::ConditioningKind::Reference,
+            mlx_gen::ConditioningKind::ReferenceVideo,
+            mlx_gen::ConditioningKind::ReferenceAudio,
+        ],
+    )
+}
+
+/// Build a typed [`mlx_gen::conditioning::BackendRefBundle`] separating MiniMax-H3's grid-aligned
+/// `fl2va` keyframes (`TargetGridAnchor`) from geometry-free `ref2va` references (`OwnGeometry`).
+pub fn build_h3_conditioning_ref_bundle(
+    keyframe_rows: Vec<(String, Array)>,
+    reference_rows: Vec<(String, Array)>,
+    geometry: mlx_gen::conditioning::PhaseGeometry,
+) -> mlx_gen::conditioning::BackendRefBundle<Array, Array> {
+    let mut bundle = mlx_gen::conditioning::BackendRefBundle::new();
+    for (id, rows) in keyframe_rows {
+        bundle
+            .inner_mut()
+            .push_grid_aligned(mlx_gen::conditioning::GridAlignedEntry::new(
+                id,
+                mlx_gen::conditioning::ConditioningModuleKind::ReferenceConcat {
+                    mode: mlx_gen::conditioning::ReferenceConcatMode::TargetGridAnchor,
+                },
+                geometry,
+                mlx_gen::conditioning::BoundaryRebuildSupport::Supported,
+                rows,
+            ));
+    }
+    for (id, rows) in reference_rows {
+        bundle
+            .inner_mut()
+            .push_geometry_free(mlx_gen::conditioning::GeometryFreeEntry::new(
+                id,
+                mlx_gen::conditioning::ConditioningModuleKind::ReferenceConcat {
+                    mode: mlx_gen::conditioning::ReferenceConcatMode::OwnGeometry,
+                },
+                rows,
+            ));
+    }
+    bundle
+}
+
 /// Re-exported so a caller conditioning a keyframe does not have to reach into the scheduler for
 /// the `t` the anchor is held at. See the module docs.
 pub const KEYFRAME_NOISE_AUG_T: f32 = KEYFRAME_NOISE_AUG;
@@ -593,5 +654,38 @@ mod tests {
         assert!(validate_condition_arity(2, &[Last, Last]).is_err());
         // Reversed packed order is rejected rather than silently mislabelling the two ends.
         assert!(validate_condition_arity(2, &[Last, First]).is_err());
+    }
+
+    #[test]
+    fn h3_ref_bundle_separates_grid_aligned_keyframes_from_geometry_free_references() {
+        assert_eq!(
+            h3_fl2va_keyframe_module_spec().geometry_class(),
+            mlx_gen::conditioning::ConditioningGeometryClass::GridAligned
+        );
+        assert_eq!(
+            h3_ref2va_module_spec().geometry_class(),
+            mlx_gen::conditioning::ConditioningGeometryClass::GeometryFree
+        );
+        let low = mlx_gen::conditioning::PhaseGeometry::video(480, 320, 17, 16, 4, 1);
+        let full = mlx_gen::conditioning::PhaseGeometry::video(960, 640, 17, 16, 4, 1);
+        let kf = Array::from_slice(&[1.0f32, 2.0], &[1, 1, 2]);
+        let ref_tok = Array::from_slice(&[9.0f32, 8.0], &[1, 1, 2]);
+        let bundle = build_h3_conditioning_ref_bundle(
+            vec![("first_kf".into(), kf)],
+            vec![("ref_char".into(), ref_tok)],
+            low,
+        );
+        let mut rebuilds = 0usize;
+        let (next, plan) = bundle
+            .execute_boundary_transition(low, full, |entry, _target| {
+                rebuilds += 1;
+                Ok(entry.data.clone())
+            })
+            .unwrap();
+        assert_eq!(rebuilds, 1);
+        assert_eq!(plan.rebuilds_required(), 1);
+        assert_eq!(plan.carried_forward_count(), 1);
+        assert_eq!(next.inner().grid_aligned()[0].geometry, full);
+        assert_eq!(next.inner().geometry_free()[0].id, "ref_char");
     }
 }
