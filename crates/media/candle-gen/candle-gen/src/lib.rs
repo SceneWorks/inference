@@ -150,6 +150,9 @@ pub use codecs::{
     AutoencoderKl2d, Kl2dConfig, LatentCodec, WanCausal3d, WanCausal3dConfig, WanCausal3dVariant,
 };
 
+// Shared grid-aligned & geometry-free conditioning modules (SW-7008 / ENG-12 / COMP-5).
+pub mod conditioning;
+
 // Shared Qwen3-VL text-encoder grounding helpers (sc-11205 / F-118): the MRoPE / vision-splice
 // machinery (`Rotary` 1-D RoPE table, GQA `repeat_kv`, `<|image_pad|>` `image_blocks`, the vision-embed
 // `replace_seq`/`slice_seq`, the 3-D interleaved `mrope_positions` + `mrope_cos_sin`, and the additive

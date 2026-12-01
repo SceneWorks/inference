@@ -17,11 +17,14 @@ use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::loader::BflTarget;
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
-use mlx_gen::array::scalar;
 use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionPlan};
 use mlx_gen::block_stack::{
     BlockGroupKind, BlockGroupLayout, BlockPerturbationPolicy, BlockStackConfig, BlockStackLayout,
     BranchKind, BranchSet, MlxBlockStack, MlxPostBlockHook, NoopBlockHooks,
+};
+use mlx_gen::conditioning::{
+    BoundaryRebuildSupport, ConditioningModuleSpec, ControlNetResidualInjector,
+    ControlResidualSchedule, ReferenceConcatMode,
 };
 use mlx_gen::nn::silu;
 use mlx_gen::weights::Weights;
@@ -1174,12 +1177,19 @@ impl Flux2Transformer {
         let txt_mod = [mt[0].clone(), mt[1].clone()];
 
         // VACE control hints (sc-2292): computed once from the post-embedder image+caption streams,
-        // before the base double-block loop (the fork's `forward_control`), then injected per block.
-        let hints = match control {
-            Some((branch, cc, _)) => {
-                Some(branch.forward_control(&img, &txt, cc, &img_mod, &txt_mod, &cos, &sin)?)
+        // before the base double-block loop (the fork's `forward_control`), then injected via the
+        // shared `ControlNetResidualInjector` (`SW-7008` / `COMP-5`).
+        let mut ctrl_injector = match control {
+            Some((branch, cc, scale)) => {
+                let hints =
+                    branch.forward_control(&img, &txt, cc, &img_mod, &txt_mod, &cos, &sin)?;
+                ControlNetResidualInjector::new(
+                    hints,
+                    ControlResidualSchedule::MappedLayers(branch.places.clone()),
+                    scale,
+                )
             }
-            None => None,
+            None => ControlNetResidualInjector::empty(),
         };
 
         let stack_layout = self.block_stack_layout();
@@ -1235,7 +1245,7 @@ impl Flux2Transformer {
                         ctx.perturbation.is_active().then_some(target_seq),
                     )
                 };
-                if hints.is_none() && mem.eval_cadence.is_none() {
+                if ctrl_injector.is_inert() && mem.eval_cadence.is_none() {
                     let (out, _) = stack.run_resident(
                         double_group,
                         &self.double_blocks,
@@ -1246,15 +1256,22 @@ impl Flux2Transformer {
                         run_double,
                     )?;
                     out
+                } else if mem.eval_cadence.is_none() {
+                    let (out, _) = stack.run_resident(
+                        double_group,
+                        &self.double_blocks,
+                        &stack_config,
+                        &cancel,
+                        (txt, img),
+                        &mut ctrl_injector,
+                        run_double,
+                    )?;
+                    out
                 } else {
                     let mut post_hook = MlxPostBlockHook::new(
                         |(txt, mut img): (Array, Array), ctx| -> Result<(Array, Array)> {
                             let idx = ctx.local_index;
-                            if let (Some(hints), Some((branch, _, scale))) = (&hints, &control) {
-                                if let Some(n) = branch.hint_index(idx) {
-                                    img = add(&img, &multiply(&hints[n], scalar(*scale))?)?;
-                                }
-                            }
+                            img = ctrl_injector.apply_to_hidden(idx, img)?;
                             if mem.evaluates_after_block(idx) {
                                 mlx_gen::exec_policy::materialize_all([&img, &txt])?;
                             }
@@ -1518,6 +1535,26 @@ pub struct Flux2ControlBranch {
     places: Vec<usize>,
 }
 
+/// Shared conditioning module specification for FLUX.2 ControlNet-Union (`COMP-5` / `SW-7008`).
+pub fn flux2_controlnet_module_spec() -> ConditioningModuleSpec {
+    ConditioningModuleSpec::controlnet("flux2_controlnet_union", BoundaryRebuildSupport::Supported)
+}
+
+/// Shared conditioning module specification for FLUX.2 own-geometry reference-token concatenation
+/// (`COMP-5` / `SW-7008`): reference latents carry their own RoPE coordinates independent of the
+/// target phase grid (`GeometryFree`).
+pub fn flux2_ref_concat_module_spec() -> ConditioningModuleSpec {
+    ConditioningModuleSpec::reference_concat(
+        "flux2_ref_concat",
+        ReferenceConcatMode::OwnGeometry,
+        BoundaryRebuildSupport::Supported,
+        vec![
+            mlx_gen::ConditioningKind::Reference,
+            mlx_gen::ConditioningKind::MultiReference,
+        ],
+    )
+}
+
 impl Flux2ControlBranch {
     /// Build from the Fun-Controlnet-Union checkpoint (`control` Weights). Keys are un-prefixed for a
     /// real checkpoint (`control_img_in.*`, `control_transformer_blocks.{i}.*`); `prefix` is e.g.
@@ -1563,11 +1600,6 @@ impl Flux2ControlBranch {
             b.quantize(bits)?;
         }
         Ok(())
-    }
-
-    /// The hint index injected at base double-block `idx`, or `None`.
-    fn hint_index(&self, idx: usize) -> Option<usize> {
-        self.places.iter().position(|&p| p == idx)
     }
 
     /// The number of per-block control hints this branch emits (= the number of control blocks =

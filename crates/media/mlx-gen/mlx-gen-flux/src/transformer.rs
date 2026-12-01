@@ -4,11 +4,15 @@
 
 use mlx_gen::adapters::loader::BflTarget;
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
-use mlx_gen::array::scalar;
-use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionPlan};
+use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionPlan, AttnPolicy};
 use mlx_gen::block_stack::{
-    BlockPerturbationPolicy, BlockStackConfig, BlockStackLayout, BranchKind, BranchSet,
-    MlxBlockStack, MlxPostBlockHook, NoopBlockHooks,
+    BlockHookContext, BlockPerturbationPolicy, BlockPostResult, BlockStackConfig, BlockStackHooks,
+    BlockStackLayout, BranchKind, BranchSet, ExtraKvPayload, MlxBlockStack, MlxPostBlockHook,
+    NoopBlockHooks,
+};
+use mlx_gen::conditioning::{
+    attend_decoupled_bhsd, ControlNetResidualInjector, ControlResidualSchedule,
+    DecoupledExtraKvInjector, DecoupledKvPayload,
 };
 use mlx_gen::nn::{gelu_tanh, gelu_tanh_ffn_impl, silu};
 use mlx_gen::weights::{join, Weights};
@@ -16,7 +20,7 @@ use mlx_gen::Result;
 use mlx_rs::error::Exception;
 use mlx_rs::fast::{layer_norm, rms_norm};
 use mlx_rs::nn::gelu;
-use mlx_rs::ops::{add, concatenate_axis, multiply};
+use mlx_rs::ops::{add, concatenate_axis};
 use mlx_rs::transforms::compile::{compile, compile_retained};
 use mlx_rs::{Array, Dtype};
 use std::cell::Cell;
@@ -150,6 +154,75 @@ pub trait DitImageInjector {
     /// implement it, so the DiT skips the mid-attention image-query slice for them.
     fn double_block_ip(&self, _block_idx: usize, _img_q: &Array) -> Result<Option<Array>> {
         Ok(None)
+    }
+
+    /// Optional pre-projected decoupled cross-attention K/V hook delivered through
+    /// [`BlockStackHooks::extra_kv`] (`SW-7008` / `COMP-5`). When `Some`, [`FluxTransformer`]
+    /// injects IP-Adapter K/V through `MlxBlockStack`'s `extra_kv` seam rather than calling
+    /// `double_block_ip` per block.
+    fn double_block_extra_kv(&self) -> Result<Option<DecoupledExtraKvInjector>> {
+        Ok(None)
+    }
+}
+
+/// Source for double-block IP-Adapter decoupled cross-attention: either an `extra_kv` payload
+/// delivered by [`DecoupledExtraKvInjector`] via [`BlockStackHooks::extra_kv`], or a legacy
+/// per-block [`DitImageInjector::double_block_ip`] callback.
+#[derive(Clone, Copy)]
+enum DoubleBlockIp<'a> {
+    ExtraKv(&'a DecoupledKvPayload),
+    Injector(&'a dyn DitImageInjector, usize),
+}
+
+/// Composed `MlxBlockStack` hook for FLUX.1 double blocks: delivers IP-Adapter K/V through
+/// `extra_kv` via [`DecoupledExtraKvInjector`] and applies post-block identity / ControlNet
+/// residuals (`SW-7008` / `COMP-3` / `COMP-5`).
+struct FluxDoubleBlockHooks<'a> {
+    ip_kv: Option<DecoupledExtraKvInjector>,
+    injector: Option<&'a dyn DitImageInjector>,
+    scaled_control: Option<ControlNetResidualInjector>,
+}
+
+impl BlockStackHooks<(Array, Array)> for FluxDoubleBlockHooks<'_> {
+    type ExtraKv = DecoupledKvPayload;
+
+    #[inline]
+    fn is_inert(&self) -> bool {
+        self.ip_kv
+            .as_ref()
+            .is_none_or(DecoupledExtraKvInjector::is_inert)
+            && self.injector.is_none()
+            && self
+                .scaled_control
+                .as_ref()
+                .is_none_or(ControlNetResidualInjector::is_inert)
+    }
+
+    fn extra_kv(
+        &mut self,
+        state: &(Array, Array),
+        ctx: &BlockHookContext<'_>,
+    ) -> mlx_gen::gen_core::Result<Option<ExtraKvPayload<Self::ExtraKv>>> {
+        match &mut self.ip_kv {
+            Some(ip_kv) => ip_kv.extra_kv(state, ctx),
+            None => Ok(None),
+        }
+    }
+
+    fn post_block(
+        &mut self,
+        (encoder, mut hidden): (Array, Array),
+        ctx: &BlockHookContext<'_>,
+    ) -> mlx_gen::gen_core::Result<BlockPostResult<(Array, Array)>> {
+        let i = ctx.local_index;
+        hidden = inject_after_double(self.injector, i, hidden)
+            .map_err(mlx_gen::gen_core::Error::from)?;
+        if let Some(ctrl) = &self.scaled_control {
+            hidden = ctrl
+                .apply_to_hidden(i, hidden)
+                .map_err(mlx_gen::gen_core::Error::from)?;
+        }
+        Ok(BlockPostResult::Continue((encoder, hidden)))
     }
 }
 
@@ -591,43 +664,42 @@ impl FluxTransformer {
 
     /// ControlNet residual injection interval (diffusers `FluxTransformer2DModel`):
     /// `interval = ceil(num_double_blocks / num_control_residuals)`, and after base double block `i`
-    /// we add `controlnet_block_samples[i / interval]` (scaled). The Shakker Union-Pro-2.0 ships 6
+    /// we add `controlnet_block_samples[i / interval]` (scaled) via the shared
+    /// [`ControlNetResidualInjector`] (`SW-7008` / `COMP-5`). The Shakker Union-Pro-2.0 ships 6
     /// control double blocks → interval `ceil(19/6) = 4`. An empty residual slice is treated as "no
-    /// control" (the `pub` entry guards against `len()-1` underflow). The few residuals are
-    /// pre-scaled once before the 19-block loop rather than per block.
+    /// control".
     fn scale_control(
         &self,
         control: Option<(&[Array], f32)>,
-    ) -> Result<Option<(Vec<Array>, usize)>> {
+    ) -> Result<Option<ControlNetResidualInjector>> {
         let control = control.filter(|(res, _)| !res.is_empty());
-        Ok(match control {
+        match control {
             Some((res, scale)) => {
-                let s = scalar(scale);
                 let num_double = self
                     .block_stream
                     .as_ref()
                     .map_or(self.blocks.len(), |st| st.joint_blocks());
-                let interval = control_residual_interval(num_double, res.len());
-                Some((
-                    res.iter()
-                        .map(|r| Ok(multiply(r, &s)?))
-                        .collect::<Result<Vec<_>>>()?,
-                    interval,
-                ))
+                let schedule = ControlResidualSchedule::Interval {
+                    num_blocks: num_double,
+                    num_residuals: res.len(),
+                };
+                Ok(Some(ControlNetResidualInjector::pre_scale(
+                    res, schedule, scale,
+                )?))
             }
-            None => None,
-        })
+            None => Ok(None),
+        }
     }
 
     /// The resident joint (double) blocks, with the per-block identity seam and the
     /// Fun-Controlnet-Union residual (sc-8238), executed through the shared [`MlxBlockStack`]
-    /// driver (`SW-7007` / `COMP-3`).
+    /// driver (`SW-7007` / `COMP-3`) and [`ControlNetResidualInjector`] (`SW-7008` / `COMP-5`).
     fn joint_blocks_resident(
         &self,
         stage: &BlockStage<'_>,
         encoder: Array,
         hidden: Array,
-        scaled_control: Option<&(Vec<Array>, usize)>,
+        scaled_control: Option<&ControlNetResidualInjector>,
     ) -> Result<(Array, Array)> {
         if self.block_stream.is_some() && self.blocks.is_empty() {
             return Err(mlx_gen::Error::Unsupported(
@@ -654,25 +726,8 @@ impl FluxTransformer {
         };
         let config = stage.stack_config(None);
         let cancel = mlx_gen::CancelFlag::default();
-        let run_block = |block: &JointBlock,
-                         (encoder, hidden): (Array, Array),
-                         _kv: Option<&mlx_gen::block_stack::ExtraKvPayload<()>>,
-                         ctx: &mlx_gen::block_stack::BlockHookContext<'_>|
-         -> Result<(Array, Array)> {
-            let i = ctx.local_index;
-            // The image-query (XLabs IP-Adapter) seam is consulted inside the block's attention;
-            // the post-block residual seam (PuLID) + ControlNet residual run in post_block.
-            block.forward_with_ip(
-                &hidden,
-                &encoder,
-                stage.text_embeddings,
-                stage.rope,
-                stage.injector.map(|inj| (inj, i)),
-                stage.attention,
-                ctx.perturbation.is_active(),
-            )
-        };
-        let (out, _) = if stage.injector.is_none() && scaled_control.is_none() {
+        let has_active_control = scaled_control.is_some_and(|ctrl| !ctrl.is_inert());
+        let (out, _) = if stage.injector.is_none() && !has_active_control {
             stack.run_resident(
                 0,
                 &self.blocks,
@@ -680,20 +735,53 @@ impl FluxTransformer {
                 &cancel,
                 (encoder, hidden),
                 &mut NoopBlockHooks,
-                run_block,
+                |block, (encoder, hidden), _kv, ctx| {
+                    block.forward_with_ip(
+                        &hidden,
+                        &encoder,
+                        stage.text_embeddings,
+                        stage.rope,
+                        None,
+                        stage.attention,
+                        ctx.perturbation.is_active(),
+                    )
+                },
+            )?
+        } else if stage.injector.is_none() {
+            let mut ctrl_hook = scaled_control
+                .expect("checked has_active_control above")
+                .clone();
+            stack.run_resident(
+                0,
+                &self.blocks,
+                &config,
+                &cancel,
+                (encoder, hidden),
+                &mut ctrl_hook,
+                |block, (encoder, hidden), _kv, ctx| {
+                    block.forward_with_ip(
+                        &hidden,
+                        &encoder,
+                        stage.text_embeddings,
+                        stage.rope,
+                        None,
+                        stage.attention,
+                        ctx.perturbation.is_active(),
+                    )
+                },
             )?
         } else {
-            let mut hook = MlxPostBlockHook::new(|(encoder, mut hidden): (Array, Array), ctx| {
-                let i = ctx.local_index;
-                hidden = inject_after_double(stage.injector, i, hidden)?;
-                // Fun-Controlnet-Union residual (sc-8238), added AFTER the identity injector so the
-                // two compose.
-                if let Some((res, interval)) = scaled_control {
-                    let idx = (i / interval).min(res.len() - 1);
-                    hidden = add(&hidden, &res[idx])?;
-                }
-                Ok((encoder, hidden))
-            });
+            let ip_kv = stage
+                .injector
+                .and_then(|inj| inj.double_block_extra_kv().transpose())
+                .transpose()?
+                .filter(|kv| !kv.is_inert());
+            let uses_extra_kv = ip_kv.is_some();
+            let mut hook = FluxDoubleBlockHooks {
+                ip_kv,
+                injector: stage.injector,
+                scaled_control: scaled_control.cloned(),
+            };
             stack.run_resident(
                 0,
                 &self.blocks,
@@ -701,7 +789,25 @@ impl FluxTransformer {
                 &cancel,
                 (encoder, hidden),
                 &mut hook,
-                run_block,
+                |block, (encoder, hidden), kv, ctx| {
+                    let i = ctx.local_index;
+                    let ip_source = match kv {
+                        Some(payload) => Some(DoubleBlockIp::ExtraKv(&payload.payload)),
+                        None if !uses_extra_kv => {
+                            stage.injector.map(|inj| DoubleBlockIp::Injector(inj, i))
+                        }
+                        None => None,
+                    };
+                    block.forward_with_ip(
+                        &hidden,
+                        &encoder,
+                        stage.text_embeddings,
+                        stage.rope,
+                        ip_source,
+                        stage.attention,
+                        ctx.perturbation.is_active(),
+                    )
+                },
             )?
         };
         Ok(out)
@@ -734,10 +840,17 @@ impl FluxTransformer {
             .stack_config(Some(window.joint.window()))
             .with_cancel_per_block(false);
         let active_joint_window = Cell::new((0usize, 0usize));
-        let mut hook = MlxPostBlockHook::new(|(encoder, hidden): (Array, Array), ctx| {
-            let hidden = inject_after_double(stage.injector, ctx.local_index, hidden)?;
-            Ok((encoder, hidden))
-        });
+        let ip_kv = stage
+            .injector
+            .and_then(|inj| inj.double_block_extra_kv().transpose())
+            .transpose()?
+            .filter(|kv| !kv.is_inert());
+        let uses_extra_kv = ip_kv.is_some();
+        let mut hook = FluxDoubleBlockHooks {
+            ip_kv,
+            injector: stage.injector,
+            scaled_control: None,
+        };
         let result = stack
             .run_streamed(
                 0,
@@ -763,17 +876,24 @@ impl FluxTransformer {
                     })?;
                     source.verify_materialized_window()
                 },
-                |block, (encoder, hidden), _kv, ctx| {
+                |block, (encoder, hidden), kv, ctx| {
                     let (start, end) = ctx.window_range.unwrap_or((0, 0));
                     active_joint_window.set((start, end));
                     let i = ctx.local_index;
+                    let ip_source = match kv {
+                        Some(payload) => Some(DoubleBlockIp::ExtraKv(&payload.payload)),
+                        None if !uses_extra_kv => {
+                            stage.injector.map(|inj| DoubleBlockIp::Injector(inj, i))
+                        }
+                        None => None,
+                    };
                     block
                         .forward_with_ip(
                             &hidden,
                             &encoder,
                             stage.text_embeddings,
                             stage.rope,
-                            stage.injector.map(|inj| (inj, i)),
+                            ip_source,
                             stage.attention,
                             ctx.perturbation.is_active(),
                         )
@@ -1200,7 +1320,7 @@ impl JointBlock {
         encoder: &Array,
         emb: &Array,
         rope: &RopeTable,
-        ip: Option<(&dyn DitImageInjector, usize)>,
+        ip: Option<DoubleBlockIp<'_>>,
         plan: AttentionPlan<'_>,
         perturb_img: bool,
     ) -> Result<(Array, Array)> {
@@ -1350,7 +1470,7 @@ impl JointAttention {
         hidden: &Array,
         encoder: &Array,
         rope: &RopeTable,
-        ip: Option<(&dyn DitImageInjector, usize)>,
+        ip: Option<DoubleBlockIp<'_>>,
         plan: AttentionPlan<'_>,
         perturb_img: bool,
     ) -> Result<(Array, Array, Option<Array>)> {
@@ -1395,7 +1515,23 @@ impl JointAttention {
         // then gated by `gate_msa` and fed into the FF input) would both suppress it where the gate
         // is small and distort the velocity, breaking resemblance + saturating true_cfg.
         let ip_residual = match ip {
-            Some((inj, block_idx)) => inj.double_block_ip(
+            Some(DoubleBlockIp::ExtraKv(payload)) => {
+                let img_q = ip_img_q
+                    .as_ref()
+                    .expect("ip_img_q captured when ip present");
+                let dtype = img_q.dtype();
+                let k = payload.k.as_dtype(dtype)?;
+                let v = payload.v.as_dtype(dtype)?;
+                Some(attend_decoupled_bhsd(
+                    img_q,
+                    &k,
+                    &v,
+                    (HEAD_DIM as f32).powf(-0.5),
+                    payload.scale,
+                    AttnPolicy::dense(),
+                )?)
+            }
+            Some(DoubleBlockIp::Injector(inj, block_idx)) => inj.double_block_ip(
                 block_idx,
                 ip_img_q
                     .as_ref()
@@ -1760,6 +1896,7 @@ pub(crate) fn linear_from(w: &Weights, prefix: &str, has_bias: bool) -> Result<A
 /// residual `controlnet_block_samples[i / interval]` is added. For FLUX.1 (19 double blocks) and the
 /// Shakker Union-Pro-2.0 (6 control residuals) this is `ceil(19/6) = 4` (sc-8238). `num_residuals = 0`
 /// would never reach here (the caller filters an empty residual slice), so it is clamped to 1.
+#[cfg(test)]
 pub(crate) fn control_residual_interval(num_double_blocks: usize, num_residuals: usize) -> usize {
     num_double_blocks.div_ceil(num_residuals.max(1))
 }

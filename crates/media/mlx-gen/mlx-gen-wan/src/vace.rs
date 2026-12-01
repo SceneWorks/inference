@@ -29,6 +29,14 @@
 use mlx_gen::adapters::AdaptableLinear;
 use mlx_gen::array::scalar;
 use mlx_gen::attention::{AttentionOp, AttnMask, AttnPolicy};
+use mlx_gen::block_stack::{
+    BlockGroupKind, BlockGroupLayout, BlockStackConfig, BlockStackLayout, MlxBlockStack,
+};
+use mlx_gen::conditioning::{
+    rebuild_vace_control_grid, BackendRefBundle, BoundaryRebuildSupport, BoundaryTransitionPlan,
+    ConditioningModuleKind, ConditioningModuleSpec, GridAlignedEntry, PhaseGeometry,
+    VaceControlGridLayout, VaceHintInjector,
+};
 use mlx_gen::exec_policy::MlxExecPolicy;
 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::nn::silu;
@@ -563,6 +571,19 @@ impl WanVaceTransformer {
         arrays
     }
 
+    /// Declarative [`BlockStackLayout`] for this Wan-VACE transformer (`SW-7007` / `SW-7008`).
+    pub fn block_stack_layout(&self) -> BlockStackLayout {
+        BlockStackLayout::single_group(
+            "wan_vace",
+            BlockGroupLayout::new(
+                "blocks",
+                "blocks.",
+                BlockGroupKind::CrossAttention,
+                self.blocks.len(),
+            ),
+        )
+    }
+
     /// Patchify grid `(f, h, w)` for a latent `[C, F, H, W]`.
     fn patch_grid(&self, latent: &Array) -> (usize, usize, usize) {
         let sh = latent.shape();
@@ -739,26 +760,28 @@ impl WanVaceTransformer {
         // VACE hint prep: thread the control stream through every vace block; collect hints.
         let rope = (&cache.cos_t, &cache.sin_t);
         let mut control_hs = cache.control_emb.clone();
-        let mut hints: Vec<(Array, f32)> = Vec::with_capacity(self.vace_blocks.len());
-        for (j, vb) in self.vace_blocks.iter().enumerate() {
+        let mut hints: Vec<Array> = Vec::with_capacity(self.vace_blocks.len());
+        for vb in &self.vace_blocks {
             let (hint, new_control) =
                 vb.forward(&control_hs, &x_tokens, &e0, context_emb, rope, dt)?;
-            hints.push((hint, scales[j]));
+            hints.push(hint);
             control_hs = new_control;
         }
-        hints.reverse();
 
-        // Main blocks with hint injection at each layer in vace_layers.
-        let mut x = x_tokens;
-        for (i, block) in self.blocks.iter().enumerate() {
-            x = block.forward(&x, &e0, context_emb, rope, dt)?;
-            if self.cfg.vace_layers.contains(&i) {
-                let (hint, scale) = hints
-                    .pop()
-                    .expect("one hint per vace layer (vace_layers.len() == vace_blocks.len())");
-                x = add(&x, &multiply(&hint, scalar(scale))?)?;
-            }
-        }
+        // Main blocks driven by shared MlxBlockStack + VaceHintInjector (`SW-7007` / `SW-7008`).
+        let mut vace_hook =
+            VaceHintInjector::new(self.cfg.vace_layers.clone(), hints, scales.to_vec())?;
+        let stack = MlxBlockStack::new(self.block_stack_layout())?;
+        let cancel = CancelFlag::default();
+        let (x, _) = stack.run_resident(
+            0,
+            &self.blocks,
+            &BlockStackConfig::resident_default(),
+            &cancel,
+            x_tokens,
+            &mut vace_hook,
+            |block, state, _kv, _ctx| block.forward(&state, &e0, context_emb, rope, dt),
+        )?;
 
         // Output norm, projection & unpatchify.
         let x = self.apply_head(&x, &e)?; // [1, L, out·∏patch]
@@ -878,6 +901,72 @@ impl WanVaceTransformer {
 // mask 8×8-unfold + nearest-exact temporal resample, the inactive/reactive masking, and the
 // reference-frame prepend — all byte-validated as pure host ops in `tests/wanvace_cond_parity.rs`.
 // ============================================================================================
+
+/// Shared conditioning module specification for Wan-VACE (`COMP-5` / `SW-7008`).
+pub fn wan_vace_module_spec() -> ConditioningModuleSpec {
+    ConditioningModuleSpec::vace("wan_vace", BoundaryRebuildSupport::Supported)
+}
+
+/// Grid-aligned 96-ch Wan-VACE control latent paired with its channel and reference-frame layout.
+#[derive(Clone, Debug)]
+pub struct VaceControlPayload {
+    pub control: Array,
+    pub layout: VaceControlGridLayout,
+}
+
+/// Package a grid-aligned 96-ch VACE control latent into a shared [`BackendRefBundle`] at
+/// `geometry`, enabling layout-aware spatio-temporal boundary rebuilds (`SW-7008`).
+pub fn build_vace_ref_bundle(
+    control: Array,
+    geometry: PhaseGeometry,
+    num_ref: usize,
+) -> Result<BackendRefBundle<VaceControlPayload, ()>> {
+    geometry
+        .validate()
+        .map_err(|e| Error::from(mlx_gen::gen_core::Error::from(e)))?;
+    let layout = VaceControlGridLayout::wan_96ch(num_ref);
+    let sh = control.shape();
+    if sh.len() != 4 {
+        return Err(Error::Msg(format!(
+            "build_vace_ref_bundle: expected 4-D [96, F, H, W], got {sh:?}"
+        )));
+    }
+    layout.validate_tensor(sh[0] as usize, sh[1] as usize)?;
+    let mut bundle = BackendRefBundle::new();
+    bundle.inner_mut().push_grid_aligned(GridAlignedEntry::new(
+        "wan_vace_control",
+        ConditioningModuleKind::Vace,
+        geometry,
+        BoundaryRebuildSupport::Supported,
+        VaceControlPayload { control, layout },
+    ));
+    Ok(bundle)
+}
+
+/// Transition a Wan-VACE [`BackendRefBundle`] across a phase geometry boundary, rebuilding the
+/// 96-ch control latent with reference-frame preservation and pixel-unshuffled binary mask resize.
+pub fn transition_vace_ref_bundle(
+    bundle: BackendRefBundle<VaceControlPayload, ()>,
+    from: PhaseGeometry,
+    to: PhaseGeometry,
+) -> Result<(
+    BackendRefBundle<VaceControlPayload, ()>,
+    BoundaryTransitionPlan,
+)> {
+    bundle.execute_boundary_transition(from, to, |entry, target| {
+        let control = rebuild_vace_control_grid(
+            &entry.data.control,
+            target.latent_frames() as usize,
+            target.latent_height() as usize,
+            target.latent_width() as usize,
+            entry.data.layout,
+        )?;
+        Ok(VaceControlPayload {
+            control,
+            layout: entry.data.layout,
+        })
+    })
+}
 
 /// Binarize a soft control mask: `where(mask > 0.5, 1.0, 0.0)` (diffusers `prepare_video_latents`).
 pub fn binarize_mask(mask: &Array) -> Result<Array> {
@@ -1563,5 +1652,106 @@ mod tests {
         let err = check_vace_scales_len(3, 8).unwrap_err().to_string();
         assert!(err.contains("len 3 != vace_layers len 8"), "got: {err}");
         assert!(check_vace_scales_len(9, 8).is_err());
+    }
+
+    #[test]
+    fn wan_vace_conditioning_ref_bundle_rebuilds_grid_aligned_control_at_boundary() {
+        let spec = wan_vace_module_spec();
+        assert_eq!(
+            spec.geometry_class(),
+            mlx_gen::conditioning::ConditioningGeometryClass::GridAligned
+        );
+        let low = PhaseGeometry::video(64, 64, 5, 8, 4, 2);
+        let full = PhaseGeometry::video(128, 128, 9, 8, 4, 2);
+        let num_ref = 1usize;
+
+        // Build a sharp step-edge pixel mask (left half 0, right half 1) through real `prepare_masks`.
+        let mut raw_mask = vec![0.0f32; 5 * 64 * 64];
+        for f in 0..5 {
+            for y in 0..64 {
+                for x in 32..64 {
+                    raw_mask[(f * 64 + y) * 64 + x] = 1.0;
+                }
+            }
+        }
+        let mask_in = Array::from_slice(&raw_mask, &[1, 5, 64, 64]);
+        let mask_lat = prepare_masks(&mask_in, 4, 8, 2, num_ref).unwrap(); // [64, 1+2=3, 8, 8]
+        assert_eq!(mask_lat.shape(), &[64, 3, 8, 8]);
+
+        // Distinct video channels: ref frame = 50.0, video frames = 1.0.
+        let mut video_data = vec![1.0f32; 32 * 3 * 8 * 8];
+        for c in 0..32 {
+            for y in 0..8 {
+                for x in 0..8 {
+                    video_data[((c * 3) * 8 + y) * 8 + x] = 50.0;
+                }
+            }
+        }
+        let video_lat = Array::from_slice(&video_data, &[32, 3, 8, 8]);
+        let ctrl = build_vace_control(&video_lat, &mask_lat).unwrap();
+        assert_eq!(ctrl.shape(), &[96, 3, 8, 8]);
+
+        let bundle = build_vace_ref_bundle(ctrl, low, num_ref).unwrap();
+        let (rebuilt, plan) = transition_vace_ref_bundle(bundle, low, full).unwrap();
+        assert_eq!(plan.rebuilds_required(), 1);
+        let out = &rebuilt.inner().grid_aligned()[0].data.control;
+        // Output total frames = num_ref(1) + full.latent_frames()(3) = 4.
+        assert_eq!(out.shape(), &[96, 4, 16, 16]);
+
+        let ref_v = mlx_gen::array::contiguous(
+            &mlx_gen::array::slice_range(
+                &mlx_gen::array::slice_range(out, 0, 0, 32).unwrap(),
+                1,
+                0,
+                1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let vid_v = mlx_gen::array::contiguous(
+            &mlx_gen::array::slice_range(
+                &mlx_gen::array::slice_range(out, 0, 0, 32).unwrap(),
+                1,
+                1,
+                4,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mask_out =
+            mlx_gen::array::contiguous(&mlx_gen::array::slice_range(out, 0, 32, 96).unwrap())
+                .unwrap();
+        let mask_pix = mlx_gen::array::contiguous(
+            &mask_out
+                .reshape(&[8, 8, 4, 16, 16])
+                .unwrap()
+                .transpose_axes(&[2, 3, 0, 4, 1])
+                .unwrap()
+                .reshape(&[4, 128, 128])
+                .unwrap(),
+        )
+        .unwrap();
+        mlx_gen::exec_policy::materialize_all([&ref_v, &vid_v, &mask_out, &mask_pix]).unwrap();
+        assert!(ref_v
+            .as_slice::<f32>()
+            .iter()
+            .all(|&v| (v - 50.0).abs() < 1e-4));
+        assert!(vid_v
+            .as_slice::<f32>()
+            .iter()
+            .all(|&v| (v - 1.0).abs() < 1e-4));
+        assert!(mask_out
+            .as_slice::<f32>()
+            .iter()
+            .all(|&v| v == 0.0 || v == 1.0));
+        let pix = mask_pix.as_slice::<f32>();
+        for f in 0..4 {
+            for y in 0..128 {
+                for x in 0..128 {
+                    let expected = if f == 0 || x < 64 { 0.0 } else { 1.0 };
+                    assert_eq!(pix[(f * 128 + y) * 128 + x], expected);
+                }
+            }
+        }
     }
 }

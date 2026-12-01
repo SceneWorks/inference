@@ -50,6 +50,23 @@ fn observe_injector(injector: Option<&dyn DitImageInjector>) {
     }
 }
 
+/// Shared conditioning module specification for FLUX.1-dev ControlNet-Union (`COMP-5` / `SW-7008`).
+pub fn flux_controlnet_module_spec() -> candle_gen::conditioning::ConditioningModuleSpec {
+    candle_gen::conditioning::ConditioningModuleSpec::controlnet(
+        "flux_controlnet_union",
+        candle_gen::conditioning::BoundaryRebuildSupport::Supported,
+    )
+}
+
+/// Complete route conditioning declaration for `flux1_dev_control` (`COMP-5`).
+pub fn flux_controlnet_route_declaration() -> candle_gen::conditioning::RouteConditioningDeclaration
+{
+    candle_gen::conditioning::RouteConditioningDeclaration::new(
+        "flux1_dev_control",
+        vec![flux_controlnet_module_spec()],
+    )
+}
+
 fn control_report_descriptor() -> candle_gen::gen_core::ModelDescriptor {
     let mut descriptor = crate::descriptor_dev();
     descriptor.id = "flux1_dev_control";

@@ -58,6 +58,7 @@ mod receipt_scope;
 pub use read_accounting::CheckpointReadAccounting;
 pub use receipt_scope::CheckpointReceiptScope;
 pub mod comfy_quant;
+pub mod conditioning_module;
 pub mod control;
 pub mod convrot_int8;
 pub mod driver;
@@ -242,6 +243,16 @@ pub use comfy_quant::{
     validate_nvfp4_geometry, ComfyQuantDescriptor, ComfyQuantDescriptorError, ComfyQuantFormat,
     Mxfp8GeometryError, Nvfp4GeometryError, PartialComfyQuantDescriptor, QuantizationMetadataError,
     E2M1_LUT, MXFP8_BLOCK, NVFP4_BLOCK, NVFP4_PAD,
+};
+pub use conditioning_module::{
+    classify_conditioning_kind, BoundaryAction, BoundaryEntryDecision, BoundaryRebuildSupport,
+    BoundaryTransitionPlan, ConditioningBoundaryError, ConditioningGeometryClass,
+    ConditioningHookSeam, ConditioningModuleKind, ConditioningModuleSpec,
+    ConditioningTransitionError, ControlResidualHook, ControlResidualSchedule,
+    ExtraKvConditioningHook, ExtraKvSchedule, GeometryFreeEntry, GridAlignedEntry, PhaseGeometry,
+    RefBundle, ReferenceConcatMode, ReferenceConcatPlacement, ReferenceConcatPlan,
+    ReferenceSegment, RouteConditioningDeclaration, TypedConditioningBundle, VaceControlGridLayout,
+    VaceHintHook,
 };
 pub use control::{
     reject_unknown_components, require_base_dir, require_base_snapshot, require_component,

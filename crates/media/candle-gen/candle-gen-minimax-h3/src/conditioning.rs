@@ -74,6 +74,67 @@ use crate::vae_encoder::DiagonalGaussian;
 /// The **fixed** seed the keyframe posterior is sampled under, independent of the request seed.
 pub const KEYFRAME_ENCODE_SEED: u64 = 42;
 
+/// Shared conditioning module specification for MiniMax-H3 `fl2va` keyframes (`COMP-5` / `SW-7008`):
+/// target-grid-anchored reference-token concatenation (`GridAligned`, rebuildable at new phase geometry).
+pub fn h3_fl2va_keyframe_module_spec() -> candle_gen::conditioning::ConditioningModuleSpec {
+    candle_gen::conditioning::ConditioningModuleSpec::reference_concat(
+        "h3_fl2va_keyframe",
+        candle_gen::conditioning::ReferenceConcatMode::TargetGridAnchor,
+        candle_gen::conditioning::BoundaryRebuildSupport::Supported,
+        vec![candle_gen::gen_core::ConditioningKind::Keyframe],
+    )
+}
+
+/// Shared conditioning module specification for MiniMax-H3 `ref2va` multi-modal references
+/// (`COMP-5` / `SW-7008`): own-geometry reference-token concatenation (`GeometryFree`).
+pub fn h3_ref2va_module_spec() -> candle_gen::conditioning::ConditioningModuleSpec {
+    candle_gen::conditioning::ConditioningModuleSpec::reference_concat(
+        "h3_ref2va_reference",
+        candle_gen::conditioning::ReferenceConcatMode::OwnGeometry,
+        candle_gen::conditioning::BoundaryRebuildSupport::Supported,
+        vec![
+            candle_gen::gen_core::ConditioningKind::Reference,
+            candle_gen::gen_core::ConditioningKind::ReferenceVideo,
+            candle_gen::gen_core::ConditioningKind::ReferenceAudio,
+        ],
+    )
+}
+
+/// Build a typed [`candle_gen::conditioning::BackendRefBundle`] separating MiniMax-H3's grid-aligned
+/// `fl2va` keyframes (`TargetGridAnchor`) from geometry-free `ref2va` references (`OwnGeometry`).
+pub fn build_h3_conditioning_ref_bundle(
+    keyframe_rows: Vec<(String, Tensor)>,
+    reference_rows: Vec<(String, Tensor)>,
+    geometry: candle_gen::conditioning::PhaseGeometry,
+) -> candle_gen::conditioning::BackendRefBundle<Tensor, Tensor> {
+    let mut bundle = candle_gen::conditioning::BackendRefBundle::new();
+    for (id, rows) in keyframe_rows {
+        bundle
+            .inner_mut()
+            .push_grid_aligned(candle_gen::conditioning::GridAlignedEntry::new(
+                id,
+                candle_gen::conditioning::ConditioningModuleKind::ReferenceConcat {
+                    mode: candle_gen::conditioning::ReferenceConcatMode::TargetGridAnchor,
+                },
+                geometry,
+                candle_gen::conditioning::BoundaryRebuildSupport::Supported,
+                rows,
+            ));
+    }
+    for (id, rows) in reference_rows {
+        bundle
+            .inner_mut()
+            .push_geometry_free(candle_gen::conditioning::GeometryFreeEntry::new(
+                id,
+                candle_gen::conditioning::ConditioningModuleKind::ReferenceConcat {
+                    mode: candle_gen::conditioning::ReferenceConcatMode::OwnGeometry,
+                },
+                rows,
+            ));
+    }
+    bundle
+}
+
 /// Re-exported so a caller conditioning a keyframe does not have to reach into the scheduler for
 /// the `t` the anchor is held at. See the module docs.
 pub const KEYFRAME_NOISE_AUG_T: f32 = KEYFRAME_NOISE_AUG;
@@ -557,5 +618,38 @@ mod tests {
             assert_eq!((snapped - 5) % 17, 0, "{n} -> {snapped} is off the lattice");
             assert!(snapped <= n.max(22));
         }
+    }
+
+    #[test]
+    fn h3_ref_bundle_separates_grid_aligned_keyframes_from_geometry_free_references() {
+        assert_eq!(
+            h3_fl2va_keyframe_module_spec().geometry_class(),
+            candle_gen::conditioning::ConditioningGeometryClass::GridAligned
+        );
+        assert_eq!(
+            h3_ref2va_module_spec().geometry_class(),
+            candle_gen::conditioning::ConditioningGeometryClass::GeometryFree
+        );
+        let low = candle_gen::conditioning::PhaseGeometry::video(480, 320, 17, 16, 4, 1);
+        let full = candle_gen::conditioning::PhaseGeometry::video(960, 640, 17, 16, 4, 1);
+        let kf = Tensor::from_slice(&[1.0f32, 2.0], (1, 1, 2), &Device::Cpu).unwrap();
+        let ref_tok = Tensor::from_slice(&[9.0f32, 8.0], (1, 1, 2), &Device::Cpu).unwrap();
+        let bundle = build_h3_conditioning_ref_bundle(
+            vec![("first_kf".into(), kf)],
+            vec![("ref_char".into(), ref_tok)],
+            low,
+        );
+        let mut rebuilds = 0usize;
+        let (next, plan) = bundle
+            .execute_boundary_transition(low, full, |entry, _target| {
+                rebuilds += 1;
+                Ok(entry.data.clone())
+            })
+            .unwrap();
+        assert_eq!(rebuilds, 1);
+        assert_eq!(plan.rebuilds_required(), 1);
+        assert_eq!(plan.carried_forward_count(), 1);
+        assert_eq!(next.inner().grid_aligned()[0].geometry, full);
+        assert_eq!(next.inner().geometry_free()[0].id, "ref_char");
     }
 }

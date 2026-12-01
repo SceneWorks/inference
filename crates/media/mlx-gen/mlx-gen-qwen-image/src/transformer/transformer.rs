@@ -8,7 +8,7 @@
 //! block parity test; the full 60-layer forward is validated end-to-end against the image golden.
 
 use mlx_rs::fast::rms_norm;
-use mlx_rs::ops::{add, concatenate_axis, multiply, split};
+use mlx_rs::ops::{concatenate_axis, split};
 use mlx_rs::Array;
 
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
@@ -16,7 +16,11 @@ use mlx_gen::array::host_i32;
 use mlx_gen::attention::AttentionPlan;
 use mlx_gen::block_stack::{
     BlockGroupKind, BlockGroupLayout, BlockPerturbationPolicy, BlockStackConfig, BlockStackLayout,
-    BranchKind, BranchSet, MlxBlockStack, MlxPostBlockHook, NoopBlockHooks,
+    BranchKind, BranchSet, MlxBlockStack, NoopBlockHooks,
+};
+use mlx_gen::conditioning::{
+    BoundaryRebuildSupport, ConditioningModuleSpec, ControlNetResidualInjector,
+    ControlResidualSchedule, ReferenceConcatMode,
 };
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
@@ -110,6 +114,28 @@ impl AdaptableHost for QwenTransformer {
             .flat_map(|(i, b)| prefixed_paths(&format!("transformer_blocks.{i}"), b))
             .collect()
     }
+}
+
+/// Shared conditioning module specification for Qwen-Image ControlNet-Union (`COMP-5` / `SW-7008`).
+pub fn qwen_image_controlnet_module_spec() -> ConditioningModuleSpec {
+    ConditioningModuleSpec::controlnet(
+        "qwen_image_controlnet_union",
+        BoundaryRebuildSupport::Supported,
+    )
+}
+
+/// Shared conditioning module specification for Qwen-Image-Edit own-geometry reference-token
+/// concatenation (`COMP-5` / `SW-7008`).
+pub fn qwen_image_edit_ref_concat_module_spec() -> ConditioningModuleSpec {
+    ConditioningModuleSpec::reference_concat(
+        "qwen_image_edit_ref_concat",
+        ReferenceConcatMode::OwnGeometry,
+        BoundaryRebuildSupport::Supported,
+        vec![
+            mlx_gen::ConditioningKind::Reference,
+            mlx_gen::ConditioningKind::MultiReference,
+        ],
+    )
 }
 
 impl QwenTransformer {
@@ -463,7 +489,7 @@ impl QwenTransformer {
         // before the base block loop (the fork's `forward_control`), then injected per block. The
         // hints are pre-scaled by `control_scale` once (the scalar is the same across all 5 hints and
         // 60 blocks); `control = None` or `control_scale = 0` → no injection (byte-identical base).
-        let scaled_hints = match control {
+        let mut ctrl_injector = match control {
             Some((branch, cc)) => {
                 let hints = branch.forward_control(
                     &hidden,
@@ -477,25 +503,13 @@ impl QwenTransformer {
                     mask.as_ref(),
                     modulate_index.as_ref(),
                 )?;
-                let scale = Array::from_slice(&[control_scale], &[1]);
-                Some(
-                    hints
-                        .iter()
-                        .map(|h| Ok(multiply(h, &scale)?))
-                        .collect::<Result<Vec<_>>>()?,
-                )
+                ControlNetResidualInjector::pre_scale(
+                    &hints,
+                    ControlResidualSchedule::MappedLayers(branch.places().to_vec()),
+                    control_scale,
+                )?
             }
-            None => None,
-        };
-
-        let apply_hint = |h: Array, i: usize| -> Result<Array> {
-            match (&scaled_hints, control) {
-                (Some(hints), Some((branch, _))) => match branch.hint_index(i) {
-                    Some(n) => Ok(add(&h, &hints[n])?),
-                    None => Ok(h),
-                },
-                _ => Ok(h),
-            }
+            None => ControlNetResidualInjector::empty(),
         };
         let mut stack_config = BlockStackConfig::resident_default();
         if !pag_layers_vec.is_empty() {
@@ -529,7 +543,7 @@ impl QwenTransformer {
             match window {
                 None => {
                     let cancel = mlx_gen::CancelFlag::default();
-                    let (out, _) = if scaled_hints.is_none() {
+                    let (out, _) = if ctrl_injector.is_inert() {
                         stack.run_resident(
                             0,
                             &self.blocks,
@@ -540,18 +554,13 @@ impl QwenTransformer {
                             run_block,
                         )?
                     } else {
-                        let mut post_hook =
-                            MlxPostBlockHook::new(|(encoder, hidden): (Array, Array), ctx| {
-                                let hidden = apply_hint(hidden, ctx.local_index)?;
-                                Ok((encoder, hidden))
-                            });
                         stack.run_resident(
                             0,
                             &self.blocks,
                             &stack_config,
                             &cancel,
                             (encoder, hidden),
-                            &mut post_hook,
+                            &mut ctrl_injector,
                             run_block,
                         )?
                     };
@@ -577,17 +586,12 @@ impl QwenTransformer {
                     let streamed_cfg = stack_config
                         .with_window(Some(window.plan.window()))
                         .with_cancel_per_block(false);
-                    let mut post_hook =
-                        MlxPostBlockHook::new(|(encoder, hidden): (Array, Array), ctx| {
-                            let hidden = apply_hint(hidden, ctx.local_index)?;
-                            Ok((encoder, hidden))
-                        });
                     let (out, _) = stack.run_streamed_state(
                         0,
                         &streamed_cfg,
                         window.cancel,
                         (encoder, hidden),
-                        &mut post_hook,
+                        &mut ctrl_injector,
                         || stream.open(),
                         |view, i| stream.materialize(view, i),
                         run_block,

@@ -107,6 +107,27 @@ impl IpImageEncoder {
     }
 }
 
+/// Shared conditioning module specification for SDXL IP-Adapter (`COMP-5` / `SW-7008`).
+pub fn sdxl_ip_adapter_module_spec() -> mlx_gen::conditioning::ConditioningModuleSpec {
+    mlx_gen::conditioning::ConditioningModuleSpec::ip_adapter("sdxl_ip_adapter")
+}
+
+/// Wrap precomputed SDXL IP-Adapter image tokens as a geometry-free entry inside a shared
+/// [`mlx_gen::conditioning::BackendRefBundle`].
+pub fn build_ip_adapter_ref_bundle(
+    tokens: Array,
+) -> mlx_gen::conditioning::BackendRefBundle<(), Array> {
+    let mut bundle = mlx_gen::conditioning::BackendRefBundle::new();
+    bundle
+        .inner_mut()
+        .push_geometry_free(mlx_gen::conditioning::GeometryFreeEntry::new(
+            "sdxl_ip_adapter",
+            mlx_gen::conditioning::ConditioningModuleKind::IpAdapter,
+            tokens,
+        ));
+    bundle
+}
+
 /// The CFG pair of image-prompt `tokens` `[1, T, D]`: the tokens over a zeros uncond row of the
 /// same shape and dtype (what [`IpImageEncoder::zeros_like_tokens`] builds), `[2, T, D]`.
 pub(crate) fn cfg_pair(tokens: &Array) -> Result<Array> {

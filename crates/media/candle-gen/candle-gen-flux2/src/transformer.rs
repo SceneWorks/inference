@@ -13,10 +13,14 @@
 
 use candle_gen::block_stack::{
     BlockGroupKind, BlockGroupLayout, BlockPerturbationPolicy, BlockStackConfig, BlockStackLayout,
-    BranchKind, BranchSet, CandleBlockStack, CandlePostBlockHook, NoopBlockHooks,
+    BranchKind, BranchSet, CandleBlockStack, NoopBlockHooks,
 };
 use candle_gen::candle_core::{DType, Device, Result, Tensor, D};
 use candle_gen::candle_nn::{ops::softmax_last_dim, rms_norm, Module, RmsNorm, VarBuilder};
+use candle_gen::conditioning::{
+    BoundaryRebuildSupport, ConditioningModuleSpec, ControlNetResidualInjector,
+    ControlResidualSchedule, ReferenceConcatMode,
+};
 use candle_gen::gen_core::attention_budget::{AttentionBudget, AttentionPlan};
 use candle_gen::gen_core::Quant;
 use candle_gen::quant::ComponentFold;
@@ -1231,18 +1235,25 @@ impl Flux2Transformer {
 
         // VACE control hints (sc-7460): computed once from the post-embedder image+caption streams,
         // before the base double-block loop (the fork's `forward_control`), then injected per block.
-        let hints = match control {
-            Some((branch, cc, _)) => Some(branch.forward_control(
-                &img,
-                &txt,
-                cc,
-                &img_mod,
-                &txt_mod,
-                &cos,
-                &sin,
-                attention_plan,
-            )?),
-            None => None,
+        let mut ctrl_injector = match control {
+            Some((branch, cc, scale)) => {
+                let hints = branch.forward_control(
+                    &img,
+                    &txt,
+                    cc,
+                    &img_mod,
+                    &txt_mod,
+                    &cos,
+                    &sin,
+                    attention_plan,
+                )?;
+                ControlNetResidualInjector::new(
+                    hints,
+                    ControlResidualSchedule::MappedLayers(branch.places.clone()),
+                    scale,
+                )
+            }
+            None => ControlNetResidualInjector::empty(),
         };
 
         let Flux2Blocks::Resident { double, single } = &self.blocks else {
@@ -1287,41 +1298,16 @@ impl Flux2Transformer {
         };
         let (txt, img) = match (&stack, double_group) {
             (Some(stack), Some(double_group)) => {
-                if hints.is_none() {
-                    let (out, _) = stack.run_resident(
-                        double_group,
-                        double,
-                        &stack_config,
-                        cancel,
-                        (txt, img),
-                        &mut NoopBlockHooks,
-                        run_double,
-                    )?;
-                    out
-                } else {
-                    let mut post_hook = CandlePostBlockHook::new(
-                        |(txt, mut img): (Tensor, Tensor), ctx| -> GenResult<(Tensor, Tensor)> {
-                            // Add the control hint into the base image stream (`img + hints[n]·scale`) at
-                            // the mapped base double blocks. `scale = 0` → `+0` → byte-identical to base.
-                            if let (Some(hints), Some((branch, _, scale))) = (&hints, &control) {
-                                if let Some(n) = branch.hint_index(ctx.local_index) {
-                                    img = (&img + (&hints[n] * (*scale as f64))?)?;
-                                }
-                            }
-                            Ok((txt, img))
-                        },
-                    );
-                    let (out, _) = stack.run_resident(
-                        double_group,
-                        double,
-                        &stack_config,
-                        cancel,
-                        (txt, img),
-                        &mut post_hook,
-                        run_double,
-                    )?;
-                    out
-                }
+                let (out, _) = stack.run_resident(
+                    double_group,
+                    double,
+                    &stack_config,
+                    cancel,
+                    (txt, img),
+                    &mut ctrl_injector,
+                    run_double,
+                )?;
+                out
             }
             _ => (txt, img),
         };
@@ -1396,18 +1382,25 @@ impl Flux2Transformer {
         let (cos, sin) = self.rope_tables(img_ids, txt_ids)?;
         let img_mod = self.mod_img.forward(&temb)?;
         let txt_mod = self.mod_txt.forward(&temb)?;
-        let hints = match control {
-            Some((branch, cc, _)) => Some(branch.forward_control(
-                &img,
-                &txt,
-                cc,
-                &img_mod,
-                &txt_mod,
-                &cos,
-                &sin,
-                attention_plan,
-            )?),
-            None => None,
+        let mut ctrl_injector = match control {
+            Some((branch, cc, scale)) => {
+                let hints = branch.forward_control(
+                    &img,
+                    &txt,
+                    cc,
+                    &img_mod,
+                    &txt_mod,
+                    &cos,
+                    &sin,
+                    attention_plan,
+                )?;
+                ControlNetResidualInjector::new(
+                    hints,
+                    ControlResidualSchedule::MappedLayers(branch.places.clone()),
+                    scale,
+                )
+            }
+            None => ControlNetResidualInjector::empty(),
         };
 
         let stack_layout = self.block_stack_layout();
@@ -1433,16 +1426,6 @@ impl Flux2Transformer {
 
         let (txt, img) = match (&stack, double_group) {
             (Some(stack), Some(double_group)) => {
-                let mut double_post_hook = CandlePostBlockHook::new(
-                    |(txt, mut img): (Tensor, Tensor), ctx| -> GenResult<(Tensor, Tensor)> {
-                        if let (Some(hints), Some((branch, _, scale))) = (&hints, &control) {
-                            if let Some(n) = branch.hint_index(ctx.local_index) {
-                                img = (&img + (&hints[n] * (*scale as f64))?)?;
-                            }
-                        }
-                        Ok((txt, img))
-                    },
-                );
                 let (out, _) = candle_gen::block_stack::run_streamed(
                     stack,
                     target_device,
@@ -1450,7 +1433,7 @@ impl Flux2Transformer {
                     &stack_config,
                     cancel,
                     (txt, img),
-                    &mut double_post_hook,
+                    &mut ctrl_injector,
                     || Ok(weights.clone()),
                     |view, idx| {
                         let mut block = DoubleBlock::new(
@@ -1611,6 +1594,25 @@ pub struct Flux2ControlBranch {
     places: Vec<usize>,
 }
 
+/// Shared conditioning module specification for FLUX.2 ControlNet-Union (`COMP-5` / `SW-7008`).
+pub fn flux2_controlnet_module_spec() -> ConditioningModuleSpec {
+    ConditioningModuleSpec::controlnet("flux2_controlnet_union", BoundaryRebuildSupport::Supported)
+}
+
+/// Shared conditioning module specification for FLUX.2 own-geometry reference-token concatenation
+/// (`COMP-5` / `SW-7008`).
+pub fn flux2_ref_concat_module_spec() -> ConditioningModuleSpec {
+    ConditioningModuleSpec::reference_concat(
+        "flux2_ref_concat",
+        ReferenceConcatMode::OwnGeometry,
+        BoundaryRebuildSupport::Supported,
+        vec![
+            candle_gen::gen_core::ConditioningKind::Reference,
+            candle_gen::gen_core::ConditioningKind::MultiReference,
+        ],
+    )
+}
+
 impl Flux2ControlBranch {
     /// Build from the Fun-Controlnet-Union checkpoint VarBuilder. Keys are un-prefixed for a real
     /// checkpoint (`control_img_in.*`, `control_transformer_blocks.{i}.*`). `control_layers =
@@ -1643,11 +1645,6 @@ impl Flux2ControlBranch {
             b.quantize_onto(quant, device)?;
         }
         Ok(())
-    }
-
-    /// The hint index injected at base double-block `idx`, or `None`.
-    fn hint_index(&self, idx: usize) -> Option<usize> {
-        self.places.iter().position(|&p| p == idx)
     }
 
     /// Run the control stack → per-block hints (the fork's `forward_control`). `img_embed`/`txt_embed`
