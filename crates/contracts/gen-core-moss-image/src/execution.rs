@@ -65,7 +65,11 @@ pub fn completed_identity(
     };
     let (sampling, schedule) = match &data.sampling {
         MossImageSamplingReceipt::Euler { sigmas } => (
-            json!({"solver":"euler", "steps":sigmas.len()-1, "grid_steps":r.steps}),
+            json!({"solver":"euler", "steps":sigmas.len()-1, "grid_steps":r.steps, "scheduler":r.scheduler.as_deref().unwrap_or("moss_training_grid")}),
+            json!({"sigmas":NumericScheduleDigest::f32_values(sigmas)?}),
+        ),
+        MossImageSamplingReceipt::Curated { sampler, sigmas } => (
+            json!({"solver":sampler, "steps":sigmas.len()-1, "grid_steps":r.steps, "scheduler":r.scheduler.as_deref().unwrap_or("moss_training_grid"), "step_noise_seed":data.samples.first().and_then(|sample| sample.seed).unwrap_or(0)}),
             json!({"sigmas":NumericScheduleDigest::f32_values(sigmas)?}),
         ),
         MossImageSamplingReceipt::Dmd {
@@ -76,7 +80,9 @@ pub fn completed_identity(
             json!({"step_codes":NumericScheduleDigest::f32_values(step_codes)?, "mix_matrix_sha256":mix_matrix_sha256}),
         ),
     };
-    let rng = if data.samples.iter().all(|sample| sample.seed.is_none()) {
+    let rng = if matches!(data.sampling, MossImageSamplingReceipt::Curated { .. }) {
+        "shared-curated-step-noise; base-seed=first-initial-seed-or-zero"
+    } else if data.samples.iter().all(|sample| sample.seed.is_none()) {
         "explicit-f32-noise-no-RNG"
     } else {
         match data.execution_device {
@@ -255,7 +261,7 @@ mod tests {
             })
             .collect();
         match mode {
-            MossImageAcceleration::Off => (),
+            MossImageAcceleration::Off | MossImageAcceleration::Turbo4Fp32 => (),
             MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16) => paths.extend([
                 (MossImageAssetRole::DmdLora, "lora.safetensors".into()),
                 (
@@ -301,9 +307,11 @@ mod tests {
             })
             .collect();
         let sampling = match mode {
-            MossImageAcceleration::Off => MossImageSamplingReceipt::Euler {
-                sigmas: moss_image_schedule(r.steps, r.shift, r.training_shift).unwrap(),
-            },
+            MossImageAcceleration::Off | MossImageAcceleration::Turbo4Fp32 => {
+                MossImageSamplingReceipt::Euler {
+                    sigmas: moss_image_schedule(r.steps, r.shift, r.training_shift).unwrap(),
+                }
+            }
             _ => MossImageSamplingReceipt::Dmd {
                 step_codes: vec![0.5; r.steps as usize],
                 mix_matrix_sha256: "b".repeat(64),

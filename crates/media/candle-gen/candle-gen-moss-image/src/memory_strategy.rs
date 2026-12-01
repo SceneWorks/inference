@@ -136,13 +136,7 @@ fn selected_facts(s: &Sources, mode: MossImageAcceleration) -> gen_core::Result<
                     0
                 }
                 MossImageAssetRole::Transformer => {
-                    dit = dit.saturating_add(
-                        n * if mode == MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32) {
-                            4
-                        } else {
-                            2
-                        },
-                    );
+                    dit = dit.saturating_add(n * if mode.is_full_fp32() { 4 } else { 2 });
                     0
                 }
                 MossImageAssetRole::Vae

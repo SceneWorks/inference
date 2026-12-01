@@ -182,3 +182,24 @@ External PEFT MOSS LoRAs use a per-target alpha tensor first, then file metadata
 target's tensor rank, so the residual uses unit scaling before the requested
 adapter strength. Ranks may differ between targets. Present malformed or non-finite
 alpha still fails validation; native SceneWorks adapters retain their required stamps.
+
+## Ordinary SFT sampling and four-step turbo
+
+Ordinary SFT accepts Euler and the shared ER-SDE solver with the native training grid,
+Simple, Beta, Normal, or SGM Uniform. The published Euler/training-grid pair remains the
+implicit default. Base and editing retain the published pair; DMD retains its fixed codes.
+Curated schedules use the shared shifted flow schedule builders, with sigma times scaled
+by 1000 at the MOSS transformer boundary. Reports bind the selected solver, schedule and
+seeded step-noise policy. Old reports without the new optional selectors still deserialize.
+
+`Turbo4Fp32` selects the merged FP32 transformer from
+`akhaliq/MOSS-Image-SFT-4-steps@2ded95c37a029360245926fe72e475e30039bbfb`.
+The source authority is its pinned model card and five transformer files, whose exact
+sizes and SHA-256 identities are in `gen-core/src/moss_image_assets.rs`. Its license is the
+model-card Apache-2.0 declaration; no standalone LICENSE is present. No author Python code
+is added to production. Shared SFT encoder/tokenizer/VAE/scheduler assets retain their pins.
+The model uses the release Euler schedule, guidance 1 and default four steps (4-8 supported
+for the author's high-resolution recommendations), with no CFG, SLG, PAG or data-space
+recurrence. Its optional transformer component has independent source/cache identity;
+OFF never loads or inherits it. The selected FP32 weights and largest owned shard are
+charged through the existing provider memory-estimation paths.

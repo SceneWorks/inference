@@ -39,7 +39,7 @@ pub(crate) fn application_reports(
 impl Renderer {
     pub fn load(sources: &Sources, mode: MossImageAcceleration, device: &Device) -> Result<Self> {
         let assets = sources.assets(mode)?;
-        let dtype = if mode == MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32) {
+        let dtype = if mode.is_full_fp32() {
             DType::F32
         } else {
             DType::BF16
@@ -545,39 +545,57 @@ pub(crate) fn sample_graph(
         };
         (x, receipt)
     } else {
-        let sigmas = moss_image_schedule(resolved.steps, resolved.shift, resolved.training_shift)?;
+        let sigmas = resolved.sigmas()?;
         let total_steps = sigmas.len() - 1;
-        let receipt = MossImageSamplingReceipt::Euler {
-            sigmas: sigmas.clone(),
-        };
-        let driver = MossEulerDriver::new(sigmas, |input, step, sigma, cancel| {
-            eval_batch(input, sigma * 1000.0, step, total_steps, false, cancel)
-        });
-        let mut run_state = DriverRunState::new();
-        let mut on_materialize = |_info: &DriverStepInfo, _lat: &Tensor| {
-            candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
-                &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
-            )
-            .map_err(|e| gen_core::Error::Msg(e.to_string()))
-        };
-        let mut hooks = StepHooks::new(on_progress);
-        hooks.on_materialize = Some(&mut on_materialize);
-        let out = run_candle_driver_slices(
-            &driver,
-            [SliceSpec::full(total_steps)],
-            BoundaryState::XSigma(z),
-            total_steps,
-            0,
-            &req.cancel,
-            None,
-            &mut run_state,
-            &mut hooks,
-            |_, state, _| Ok(state),
-        )?;
-        let x = match out {
-            BoundaryState::XSigma(t)
-            | BoundaryState::CleanEstimate { latent: t, .. }
-            | BoundaryState::RouteSpecific { state: t, .. } => t,
+        let receipt = resolved.ordinary_sampling_receipt()?;
+        let x = if let Some(sampler) = resolved.sampler.as_deref() {
+            let mut step = 0;
+            candle_gen::sampler::run_flow_sampler(
+                Some(sampler),
+                gen_core::sampling::TimestepConvention::Sigma,
+                &sigmas,
+                z,
+                samples.first().and_then(|sample| sample.seed).unwrap_or(0),
+                &req.cancel,
+                on_progress,
+                None,
+                |input, sigma| {
+                    let prediction =
+                        eval_batch(input, sigma * 1000.0, step, total_steps, false, &req.cancel)?;
+                    step += 1;
+                    Ok(prediction)
+                },
+            )?
+        } else {
+            let driver = MossEulerDriver::new(sigmas, |input, step, sigma, cancel| {
+                eval_batch(input, sigma * 1000.0, step, total_steps, false, cancel)
+            });
+            let mut run_state = DriverRunState::new();
+            let mut on_materialize = |_info: &DriverStepInfo, _lat: &Tensor| {
+                candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+                    &candle_gen::exec_policy::CandleExecPolicy::new(device.clone()),
+                )
+                .map_err(|e| gen_core::Error::Msg(e.to_string()))
+            };
+            let mut hooks = StepHooks::new(on_progress);
+            hooks.on_materialize = Some(&mut on_materialize);
+            let out = run_candle_driver_slices(
+                &driver,
+                [SliceSpec::full(total_steps)],
+                BoundaryState::XSigma(z),
+                total_steps,
+                0,
+                &req.cancel,
+                None,
+                &mut run_state,
+                &mut hooks,
+                |_, state, _| Ok(state),
+            )?;
+            match out {
+                BoundaryState::XSigma(t)
+                | BoundaryState::CleanEstimate { latent: t, .. }
+                | BoundaryState::RouteSpecific { state: t, .. } => t,
+            }
         };
         (x, receipt)
     };

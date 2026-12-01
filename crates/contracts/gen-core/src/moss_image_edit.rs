@@ -262,7 +262,8 @@ impl MossImageEditExecutionReport {
             pag.validate_with_capability(&crate::moss_image::moss_image_pag_capability())
                 .map_err(|e| Error::Unsupported(format!("MOSS-Image: {e}")))?;
             let actual_steps = match &self.base.data().sampling {
-                crate::moss_image::MossImageSamplingReceipt::Euler { sigmas } => {
+                crate::moss_image::MossImageSamplingReceipt::Euler { sigmas }
+                | crate::moss_image::MossImageSamplingReceipt::Curated { sigmas, .. } => {
                     sigmas.len().saturating_sub(1) as u32
                 }
                 crate::moss_image::MossImageSamplingReceipt::Dmd { step_codes, .. } => {

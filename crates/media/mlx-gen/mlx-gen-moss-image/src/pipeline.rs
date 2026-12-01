@@ -7,9 +7,9 @@ use mlx_gen::driver::{
     DriverStepInfo, DriverSupport, FamilyDriver, SliceInput, SliceSpec, StepHooks,
 };
 use mlx_gen::gen_core::guidance::{cfg as guidance_cfg, pag_apply};
-use mlx_gen::gen_core::moss_image::{
-    moss_image_schedule, MossImageAcceleration, MossImageResolved,
-};
+#[cfg(test)]
+use mlx_gen::gen_core::moss_image::moss_image_schedule;
+use mlx_gen::gen_core::moss_image::{MossImageAcceleration, MossImageResolved};
 use mlx_gen::gen_core::{BoundaryState, EstimateSource};
 use mlx_gen::{CancelFlag, Error, MlxLatentOps, Progress, Result};
 use mlx_rs::ops::{add, multiply, subtract};
@@ -354,10 +354,19 @@ impl Sampling<'_> {
         cancel: &CancelFlag,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Array> {
+        self.run_with_seed(noise, 0, cancel, progress)
+    }
+    pub(crate) fn run_with_seed(
+        &self,
+        noise: &Array,
+        seed: u64,
+        cancel: &CancelFlag,
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Array> {
         let r = self.resolved;
         check(cancel)?;
         let ops = MlxLatentOps;
-        if !matches!(r.acceleration, MossImageAcceleration::Off) {
+        if matches!(r.acceleration, MossImageAcceleration::Dmd(_)) {
             let (q, codes) = self
                 .dataspace
                 .ok_or_else(|| Error::Unsupported("MOSS DMD dataspace missing".into()))?;
@@ -422,9 +431,9 @@ impl Sampling<'_> {
                 | BoundaryState::RouteSpecific { state: x, .. } => x,
             });
         }
-        let sigmas = moss_image_schedule(r.steps, r.shift, r.training_shift)?;
+        let sigmas = r.sigmas()?;
         let actual = sigmas.len() - 1;
-        let driver = MossEulerDriver::new(sigmas, |latent, step, sigma, cancel| {
+        let predict = |latent: &Array, step: usize, sigma: f32, cancel: &CancelFlag| {
             let time = [sigma * 1000.0];
             let conditional = self
                 .transformer
@@ -471,7 +480,27 @@ impl Sampling<'_> {
                 prediction = pag_apply(&ops, &prediction, &conditional, &perturbed, pag_scale)?;
             }
             Ok(prediction)
-        });
+        };
+        if let Some(sampler) = r.sampler.as_deref() {
+            let mut step = 0;
+            return mlx_gen::sampler::run_flow_sampler(
+                mlx_gen::sampler::SamplerRun {
+                    sampler_name: Some(sampler),
+                    sigmas: &sigmas,
+                    seed,
+                    cancel,
+                    on_progress: progress,
+                },
+                mlx_gen::gen_core::sampling::TimestepConvention::Sigma,
+                noise.clone(),
+                |latent, sigma| {
+                    let prediction = predict(latent, step, sigma, cancel)?;
+                    step += 1;
+                    Ok(prediction)
+                },
+            );
+        }
+        let driver = MossEulerDriver::new(sigmas, predict);
         let mut run_state = DriverRunState::new();
         let mut on_materialize = |_info: &DriverStepInfo, lat: &Array| {
             mlx_gen::exec_policy::materialize(lat)

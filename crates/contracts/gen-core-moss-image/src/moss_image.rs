@@ -15,8 +15,11 @@ pub use gen_core::moss_image::{
 };
 pub use gen_core::moss_image::{
     moss_image_pag_capability, MOSS_IMAGE_DEFAULT_PAG_LAYERS, MOSS_IMAGE_NUM_BLOCKS,
+    MOSS_SFT_SAMPLERS, MOSS_SFT_SCHEDULERS,
 };
-pub use gen_core::moss_image::{moss_image_schedule, SNAPSHOT_FILES};
+pub use gen_core::moss_image::{
+    moss_image_schedule, SNAPSHOT_FILES, TURBO4_REPO, TURBO4_REVISION, TURBO4_TRANSFORMER_COMPONENT,
+};
 pub use gen_core::moss_image::{
     MossDmdPrecision, MossImageAcceleration, MossImageAdvancedInputs, MossImageAdvancedOutput,
     MossImageAssetReceipt, MossImageAssetRole, MossImageConditioningInputReceipt,
@@ -383,6 +386,7 @@ pub const MOSS_TEXT_ENCODER_PREFIX: &str = "language_model";
 pub fn moss_dmd_components(acceleration: MossImageAcceleration) -> &'static [&'static str] {
     match acceleration {
         MossImageAcceleration::Off => &[],
+        MossImageAcceleration::Turbo4Fp32 => &[TURBO4_TRANSFORMER_COMPONENT],
         MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16) => &[
             DMD_LORA_COMPONENT,
             DMD_TIME_COMPONENT,

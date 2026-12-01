@@ -277,14 +277,37 @@ pub fn request_workspace_bytes(
     context: u32,
     branches: u32,
 ) -> Result<u64> {
-    request_workspace_bytes_with_staging(
+    request_workspace_bytes_for_mode(
         width,
         height,
         expanded,
         context,
         branches,
-        PUBLISHED_SOURCE_STAGING_BYTES,
+        moss_image::MossImageAcceleration::Off,
     )
+}
+/// The four-step FP32 package has larger shards than the original published bundles.
+/// Keep cold admission and the provider's selected-source estimate on the same bound.
+pub fn request_workspace_bytes_for_mode(
+    width: u32,
+    height: u32,
+    expanded: usize,
+    context: u32,
+    branches: u32,
+    mode: moss_image::MossImageAcceleration,
+) -> Result<u64> {
+    let staging = if mode == moss_image::MossImageAcceleration::Turbo4Fp32 {
+        moss_image::MOSS_IMAGE_ASSETS
+            .iter()
+            .filter(|asset| asset.repository == moss_image::TURBO4_REPO)
+            .map(|asset| asset.bytes)
+            .max()
+            .unwrap_or(0)
+            .max(PUBLISHED_SOURCE_STAGING_BYTES)
+    } else {
+        PUBLISHED_SOURCE_STAGING_BYTES
+    };
+    request_workspace_bytes_with_staging(width, height, expanded, context, branches, staging)
 }
 /// Internal source-staging adjunction. The public released-model estimate remains byte-for-byte
 /// equivalent; imported sources and verified fixtures supply their selected staging bound.

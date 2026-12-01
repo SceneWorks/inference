@@ -81,12 +81,14 @@ pub enum MossImageAcceleration {
     #[default]
     Off,
     Dmd(MossDmdPrecision),
+    Turbo4Fp32,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum AccelerationWire {
     Off,
+    Turbo4Fp32,
     UnmergedBf16,
     FullFp32,
 }
@@ -97,6 +99,7 @@ impl Serialize for MossImageAcceleration {
     ) -> std::result::Result<S::Ok, S::Error> {
         match self {
             Self::Off => AccelerationWire::Off,
+            Self::Turbo4Fp32 => AccelerationWire::Turbo4Fp32,
             Self::Dmd(MossDmdPrecision::UnmergedBf16) => AccelerationWire::UnmergedBf16,
             Self::Dmd(MossDmdPrecision::FullFp32) => AccelerationWire::FullFp32,
         }
@@ -109,6 +112,7 @@ impl<'de> Deserialize<'de> for MossImageAcceleration {
     ) -> std::result::Result<Self, D::Error> {
         Ok(match AccelerationWire::deserialize(deserializer)? {
             AccelerationWire::Off => Self::Off,
+            AccelerationWire::Turbo4Fp32 => Self::Turbo4Fp32,
             AccelerationWire::UnmergedBf16 => Self::Dmd(MossDmdPrecision::UnmergedBf16),
             AccelerationWire::FullFp32 => Self::Dmd(MossDmdPrecision::FullFp32),
         })
@@ -434,6 +438,15 @@ impl MossPolicyRequest {
     }
 }
 
+pub const MOSS_SFT_SAMPLERS: &[&str] = &["euler", "er_sde"];
+pub const MOSS_SFT_SCHEDULERS: &[&str] = &[
+    "moss_training_grid",
+    "simple",
+    "beta",
+    "normal",
+    "sgm_uniform",
+];
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct MossImageResolved {
     pub variant: MossImageVariant,
@@ -442,6 +455,9 @@ pub struct MossImageResolved {
     pub guidance: f32,
     pub shift: f32,
     pub training_shift: f32,
+    /// Non-default ordinary SFT sampling choices; omission preserves old receipts.
+    pub sampler: Option<String>,
+    pub scheduler: Option<String>,
     pub max_sequence_length: u32,
     pub uncond_skip_layers: Vec<u32>,
     pub slg: Option<MossSkipLayerGuidance>,
@@ -472,15 +488,17 @@ impl MossImageResolved {
             "reference/edit/control conditioning is not supported",
         )?;
         require(
-            request.sampler.as_deref().is_none_or(|v| v == "euler"),
-            "only the published Euler sampler is supported",
+            request.sampler.as_deref().is_none_or(|v| {
+                v == "euler" || (variant == MossImageVariant::Sft && MOSS_SFT_SAMPLERS.contains(&v))
+            }),
+            "unsupported MOSS sampler",
         )?;
         require(
-            request
-                .scheduler
-                .as_deref()
-                .is_none_or(|v| v == "moss_training_grid"),
-            "only the MOSS training-grid scheduler is supported",
+            request.scheduler.as_deref().is_none_or(|v| {
+                v == "moss_training_grid"
+                    || (variant == MossImageVariant::Sft && MOSS_SFT_SCHEDULERS.contains(&v))
+            }),
+            "unsupported MOSS scheduler",
         )?;
         require(
             request.true_cfg.is_none()
@@ -500,10 +518,21 @@ impl MossImageResolved {
             "only published MOSS CFG/SLG guidance is supported",
         )?;
         let accelerated = matches!(options.acceleration, MossImageAcceleration::Dmd(_));
-        let steps = request.steps.unwrap_or(if accelerated { 8 } else { 50 });
-        let guidance = request
-            .guidance
-            .unwrap_or(if accelerated { 0.0 } else { 3.0 });
+        let turbo4 = options.acceleration == MossImageAcceleration::Turbo4Fp32;
+        let steps = request.steps.unwrap_or(if turbo4 {
+            4
+        } else if accelerated {
+            8
+        } else {
+            50
+        });
+        let guidance = request.guidance.unwrap_or(if turbo4 {
+            1.0
+        } else if accelerated {
+            0.0
+        } else {
+            3.0
+        });
         let shift = request.scheduler_shift.unwrap_or(5.0);
         let training_shift = options.training_shift.unwrap_or(1.0);
         require(
@@ -546,6 +575,24 @@ impl MossImageResolved {
                 "DMD uses fixed step codes, no Euler, layer skipping or SLG",
             )?;
         }
+        if turbo4 {
+            require(
+                variant == MossImageVariant::Sft,
+                "4-step turbo requires the exact SFT parent",
+            )?;
+            require(
+                (4..=8).contains(&steps) && guidance == 1.0,
+                "4-step turbo requires 4-8 steps and guidance 1",
+            )?;
+            require(request.sampler.as_deref().is_none_or(|s| s == "euler")
+                && request.scheduler.as_deref().is_none_or(|s| s == "moss_training_grid")
+                && request.scheduler_shift.is_none_or(|s| s == 5.0)
+                && options.training_shift.is_none_or(|s| s == 1.0)
+                && request.negative_prompt.as_deref().is_none_or(str::is_empty)
+                && options.slg.is_none() && options.uncond_skip_layers.is_none()
+                && request.pag.is_none() && options.pag.is_none(),
+                "4-step turbo uses release Euler sampling, shift 5, training shift 1 and no CFG/SLG/PAG")?;
+        }
         let pag = match effective_pag_config(request.pag.as_ref(), options.pag.as_ref())? {
             Some(cfg) => {
                 let resolved = moss_image_pag_capability()
@@ -562,8 +609,13 @@ impl MossImageResolved {
             guidance,
             shift,
             training_shift,
+            sampler: request.sampler.clone().filter(|v| v != "euler"),
+            scheduler: request
+                .scheduler
+                .clone()
+                .filter(|v| v != "moss_training_grid"),
             max_sequence_length: options.max_sequence_length,
-            uncond_skip_layers: if accelerated {
+            uncond_skip_layers: if accelerated || turbo4 {
                 vec![]
             } else {
                 options.uncond_skip_layers.unwrap_or_else(|| vec![22])
@@ -581,6 +633,8 @@ impl MossImageResolved {
                 steps: Some(self.steps),
                 guidance: Some(self.guidance),
                 scheduler_shift: ordinary.then_some(self.shift),
+                sampler: self.sampler.clone(),
+                scheduler: self.scheduler.clone(),
                 pag: self.pag.as_ref().map(PagResolved::to_config),
                 moss_image: Some(MossImageOptions {
                     acceleration: self.acceleration,
@@ -632,6 +686,10 @@ impl Serialize for MossImageResolved {
             guidance: f32,
             shift: f32,
             training_shift: f32,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            sampler: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            scheduler: Option<String>,
             max_sequence_length: u32,
             uncond_skip_layers: &'a [u32],
             slg: &'a Option<MossSkipLayerGuidance>,
@@ -645,6 +703,8 @@ impl Serialize for MossImageResolved {
             guidance: self.guidance,
             shift: self.shift,
             training_shift: self.training_shift,
+            sampler: self.sampler.clone(),
+            scheduler: self.scheduler.clone(),
             max_sequence_length: self.max_sequence_length,
             uncond_skip_layers: &self.uncond_skip_layers,
             slg: &self.slg,
@@ -666,6 +726,10 @@ impl<'de> Deserialize<'de> for MossImageResolved {
             guidance: f32,
             shift: f32,
             training_shift: f32,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            sampler: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            scheduler: Option<String>,
             max_sequence_length: u32,
             uncond_skip_layers: Vec<u32>,
             slg: Option<MossSkipLayerGuidance>,
@@ -680,6 +744,8 @@ impl<'de> Deserialize<'de> for MossImageResolved {
             guidance: wire.guidance,
             shift: wire.shift,
             training_shift: wire.training_shift,
+            sampler: wire.sampler,
+            scheduler: wire.scheduler,
             max_sequence_length: wire.max_sequence_length,
             uncond_skip_layers: wire.uncond_skip_layers,
             slg: wire.slg,
@@ -719,6 +785,14 @@ pub fn apply_edit_defaults(input: &MossPolicyRequest) -> Result<MossPolicyReques
             .resolve(Some(cfg))
             .map_err(|e| MossPolicyError(Cow::Owned(e.to_string())))?;
     }
+    require(
+        input.sampler.as_deref().is_none_or(|s| s == "euler")
+            && input
+                .scheduler
+                .as_deref()
+                .is_none_or(|s| s == "moss_training_grid"),
+        "MOSS edit supports only Euler with the MOSS training grid",
+    )?;
     options.uncond_skip_layers = Some(vec![]);
     request.steps.get_or_insert(30);
     request.guidance.get_or_insert(4.0);
