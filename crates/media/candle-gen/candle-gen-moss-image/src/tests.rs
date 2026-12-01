@@ -1426,6 +1426,7 @@ fn edit_receipts_round_trip_ordered_mixed_aspect_and_duplicate_slots() {
 }
 
 #[test]
+#[ignore = "model inference; explicit model-proof workflow"]
 fn training_dmd_overlay_matches_generation_without_changing_parent() {
     let d = fixture("dmd_fixture.json");
     let base = weights(&d["base_weights"], DType::BF16);
@@ -1472,22 +1473,21 @@ fn training_dmd_overlay_matches_generation_without_changing_parent() {
     let mask: Vec<_> = mask.iter().map(|v| *v as u8).collect();
     let codes: Vec<f32> = serde_json::from_value(d["step_codes"]["values"].clone()).unwrap();
     let forward = |model: &Transformer| {
-        model
-            .forward(
-                &noise,
-                codes[0],
-                &context,
-                &mask,
-                &[],
-                &CancelFlag::default(),
-            )
-            .unwrap()
-            .to_dtype(DType::F32)
-            .unwrap()
-            .flatten_all()
-            .unwrap()
-            .to_vec1::<f32>()
-            .unwrap()
+        __model_proof_output!(model.forward(
+            &noise,
+            codes[0],
+            &context,
+            &mask,
+            &[],
+            &CancelFlag::default(),
+        ))
+        .unwrap()
+        .to_dtype(DType::F32)
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap()
     };
     let original = forward(&ordinary);
     let overlay = ordinary.dmd_preview(&adapter, &replace).unwrap();
@@ -1495,4 +1495,7 @@ fn training_dmd_overlay_matches_generation_without_changing_parent() {
     assert_eq!(forward(&ordinary), original);
     drop(overlay);
     assert_eq!(forward(&ordinary), original);
+
+    #[cfg(feature = "model-inference-proof")]
+    println!("MODEL_INFERENCE_BODY_COMPLETED tests::training_dmd_overlay_matches_generation_without_changing_parent");
 }
