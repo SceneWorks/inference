@@ -1345,20 +1345,35 @@ impl Sd3Transformer {
                         .to_owned(),
                 )
             })?;
-            let mut weights = stream.open()?;
-            for index in 0..stream.blocks() {
-                if cancel.is_cancelled() {
-                    return Err(Error::Canceled);
-                }
-                let block = stream.materialize(&mut weights, index)?;
-                let (i, t) = block.forward(&img, &txt, &temb, plan)?;
-                MlxExecPolicy::new().materialize_all([&i, &t])?;
-                img = i;
-                txt = t;
-                drop(block);
-                mlx_rs::memory::clear_cache();
-                stream.verify_materialized_window()?;
-            }
+            let stack = mlx_gen::block_stack::MlxBlockStack::new(
+                mlx_gen::block_stack::BlockStackLayout::single_group(
+                    "sd3_mmdit",
+                    mlx_gen::block_stack::BlockGroupLayout::new(
+                        "transformer_blocks",
+                        "transformer_blocks.",
+                        mlx_gen::block_stack::BlockGroupKind::DoubleStream,
+                        stream.blocks(),
+                    )
+                    .with_streamable(true)
+                    .with_default_window_size(Some(1)),
+                ),
+            )?;
+            let config = mlx_gen::block_stack::BlockStackConfig::windowed(window_size);
+            let ((next_img, _), _diag) = stack.run_streamed(
+                0,
+                &config,
+                cancel,
+                (img, txt),
+                &mut mlx_gen::block_stack::NoopBlockHooks,
+                || stream.open(),
+                |view, index| stream.materialize(view, index),
+                |(i, t)| {
+                    MlxExecPolicy::new().materialize_all([i, t])?;
+                    stream.verify_materialized_window()
+                },
+                |block, (i, t), _kv, _ctx| block.forward(&i, &t, &temb, plan),
+            )?;
+            img = next_img;
         } else {
             if self.blocks.is_empty() {
                 return Err(Error::Unsupported(

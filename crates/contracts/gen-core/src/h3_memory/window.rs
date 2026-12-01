@@ -1181,6 +1181,185 @@ impl WindowAllocation {
         }
         Ok(peak)
     }
+
+    /// Price H3 DiT R4 window transfers and retained workspaces through the shared
+    /// [`crate::block_stack::price_block_window_residency`] contract (`SW-7009` / `AC1` / `M5`).
+    ///
+    /// Preserves the exact H3 structural accounting for:
+    /// - root + refiner + retained AdaLN modulation tables (`table_bytes`),
+    /// - per-window body weight residency & host-to-device transfers across `denoise_steps`,
+    /// - per-window adapter residency & transfers (`adapter_resident_bytes`),
+    /// - dense operation / FP8 / QK-precondition retained workspaces,
+    /// - optional VEDA sparse attention workspace (`WorkspaceBound::device_peak_bytes`), and
+    /// - the 32 MiB CUDA cuBLAS workspace policy (`H3_CUDA_CUBLAS_WORKSPACE_BYTES`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn price_dit_window(
+        &self,
+        task: &NativeTaskAllocation,
+        backend: NativeBackend,
+        rows: NativeRows,
+        window: usize,
+        denoise_steps: u64,
+        bounded_qk: bool,
+        veda: Option<&crate::veda::workspace::WorkspaceBound>,
+        cublas_workspace_bytes: u64,
+    ) -> Result<H3DitWindowPricing> {
+        let facts = self.streamed_weight_facts()?;
+        let per_block = facts.stacks.first().ok_or_else(invalid)?;
+        let table_bytes = self.table_bytes(task, rows)?;
+        let resident_root_bytes = plus(facts.resident_bytes, table_bytes)?;
+        let adapter_window_bytes = self.adapter_resident_bytes(task, backend, window)?;
+        let adapter_transfer_bytes_per_pass =
+            task.adapter.as_ref().map_or(Ok(0u64), |adapter| {
+                adapter.projections.iter().try_fold(0u64, |sum, proj| {
+                    match locate(&proj.target.path)? {
+                        Location::Body(_) => plus(sum, proj.resident_bytes),
+                        Location::Root => Ok(sum),
+                        Location::Adaln(_) => Err(invalid()),
+                    }
+                })
+            })?;
+        let denoise_resident_bytes = self.denoise_resident_bytes(task, backend, rows, window)?;
+        let dense_peak_bytes = if bounded_qk {
+            self.bounded_cuda_denoise_peak_bytes(task, backend, rows, window)?
+        } else {
+            self.denoise_peak_bytes(task, backend, rows, window)?
+        };
+        let total_peak_bytes = match veda {
+            Some(bound) if bounded_qk => {
+                self.bounded_cuda_denoise_with_veda_bytes(task, backend, rows, window, bound)?
+            }
+            Some(bound) => self.denoise_with_veda_bytes(task, backend, rows, window, bound)?,
+            None => dense_peak_bytes,
+        };
+        let veda_workspace_bytes = veda.map_or(0, |b| b.device_peak_bytes());
+        let retained_operation_workspace_bytes = total_peak_bytes
+            .saturating_sub(denoise_resident_bytes)
+            .checked_add(cublas_workspace_bytes)
+            .ok_or_else(invalid)?;
+        let window_pricing = crate::block_stack::price_block_window_residency(
+            &crate::block_stack::BlockWindowPricingInput {
+                resident_root_bytes,
+                per_block_weight_bytes: per_block,
+                window_size: window,
+                adapter_window_bytes,
+                adapter_transfer_bytes_per_pass,
+                retained_workspace_bytes: retained_operation_workspace_bytes,
+                transfer_passes: denoise_steps,
+            },
+        )?;
+        Ok(H3DitWindowPricing {
+            window_pricing,
+            adaln_table_bytes: table_bytes,
+            dense_peak_bytes,
+            veda_workspace_bytes,
+            cublas_workspace_bytes,
+            total_peak_with_cublas_bytes: plus(total_peak_bytes, cublas_workspace_bytes)?,
+        })
+    }
+}
+
+/// Canonical H3 CUDA 21+3 GiB constrained pool and reserve envelope (`M5` / `SW-7009`).
+pub const H3_CUDA_CONSTRAINED_POOL_BYTES: u64 = 21 * (1 << 30);
+/// Canonical H3 CUDA 3 GiB safety reserve (`M5` / `SW-7009`).
+pub const H3_CUDA_RESERVE_BYTES: u64 = 3 * (1 << 30);
+/// Canonical H3 CUDA 92+3 GiB resident control pool (`M5` / `SW-7009`).
+pub const H3_CUDA_RESIDENT_CONTROL_POOL_BYTES: u64 = 92 * (1 << 30);
+/// Canonical H3 CUDA 32 MiB cuBLAS workspace policy (`M5` / `SW-7009`).
+pub const H3_CUDA_CUBLAS_WORKSPACE_BYTES: u64 = crate::attention::H3_CUDA_CUBLAS_WORKSPACE_BYTES;
+
+/// Structured R4 DiT window-transfer and retained-workspace pricing receipt for MiniMax-H3
+/// (`SW-7009` / `AC1` / `M5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct H3DitWindowPricing {
+    pub window_pricing: crate::block_stack::BlockWindowPricing,
+    pub adaln_table_bytes: u64,
+    pub dense_peak_bytes: u64,
+    pub veda_workspace_bytes: u64,
+    pub cublas_workspace_bytes: u64,
+    pub total_peak_with_cublas_bytes: u64,
+}
+
+impl H3DitWindowPricing {
+    /// Whether this DiT window fits inside the 21 GiB constrained CUDA pool (21+3 GiB envelope).
+    pub const fn fits_constrained_21gib_pool(&self) -> bool {
+        self.window_pricing.peak_device_residency_bytes <= H3_CUDA_CONSTRAINED_POOL_BYTES
+    }
+
+    /// Whether this DiT window fits inside the 92 GiB resident control CUDA pool (92+3 GiB envelope).
+    pub const fn fits_resident_control_92gib_pool(&self) -> bool {
+        self.window_pricing.peak_device_residency_bytes <= H3_CUDA_RESIDENT_CONTROL_POOL_BYTES
+    }
+}
+
+/// Structural input for pricing MiniMax-H3's streamed Qwen3-VL-32B text-encoder windows
+/// (`SW-7009` / `AC1` / `M5`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct H3TextEncoderWindowPricingInput<'a> {
+    /// Resident embeddings, final norm, and vision tower / root weights kept across windows.
+    pub resident_root_bytes: u64,
+    /// Resident bytes of each Qwen3-VL-32B decoder layer (`0..n_layers`).
+    pub per_layer_weight_bytes: &'a [u64],
+    /// Window size (typically `1` for H3's constrained 21+3 GiB CUDA envelope).
+    pub window_size: usize,
+    /// Retained attention score/mask/KV workspace for one layer's prompt encoding.
+    pub attention_workspace_bytes: u64,
+    /// Retained MLP / FFN and hidden-state workspace bytes coexisting with the active layer.
+    pub ffn_and_hidden_workspace_bytes: u64,
+    /// FP8 staging / runtime decode scratch bytes when running packed FP8 layers.
+    pub fp8_workspace_bytes: u64,
+    /// cuBLAS workspace policy bytes (32 MiB on CUDA).
+    pub cublas_workspace_bytes: u64,
+}
+
+/// Structured R4 text-encoder window-transfer and retained-workspace pricing receipt for
+/// MiniMax-H3's Qwen3-VL-32B encoder (`SW-7009` / `AC1` / `M5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct H3TextEncoderWindowPricing {
+    pub window_pricing: crate::block_stack::BlockWindowPricing,
+    pub attention_workspace_bytes: u64,
+    pub ffn_and_hidden_workspace_bytes: u64,
+    pub fp8_workspace_bytes: u64,
+    pub cublas_workspace_bytes: u64,
+}
+
+impl H3TextEncoderWindowPricing {
+    /// Whether this text-encoder window fits inside the 21 GiB constrained CUDA pool (21+3 GiB envelope).
+    pub const fn fits_constrained_21gib_pool(&self) -> bool {
+        self.window_pricing.peak_device_residency_bytes <= H3_CUDA_CONSTRAINED_POOL_BYTES
+    }
+}
+
+/// Price MiniMax-H3's Qwen3-VL-32B text-encoder window transfers and retained workspaces through the
+/// shared [`crate::block_stack::price_block_window_residency`] contract (`SW-7009` / `AC1` / `M5`).
+pub fn price_h3_text_encoder_window(
+    input: &H3TextEncoderWindowPricingInput<'_>,
+) -> Result<H3TextEncoderWindowPricing> {
+    let retained_workspace_bytes = plus(
+        plus(
+            input.attention_workspace_bytes,
+            input.ffn_and_hidden_workspace_bytes,
+        )?,
+        plus(input.fp8_workspace_bytes, input.cublas_workspace_bytes)?,
+    )?;
+    let window_pricing = crate::block_stack::price_block_window_residency(
+        &crate::block_stack::BlockWindowPricingInput {
+            resident_root_bytes: input.resident_root_bytes,
+            per_block_weight_bytes: input.per_layer_weight_bytes,
+            window_size: input.window_size,
+            adapter_window_bytes: 0,
+            adapter_transfer_bytes_per_pass: 0,
+            retained_workspace_bytes,
+            transfer_passes: 1,
+        },
+    )?;
+    Ok(H3TextEncoderWindowPricing {
+        window_pricing,
+        attention_workspace_bytes: input.attention_workspace_bytes,
+        ffn_and_hidden_workspace_bytes: input.ffn_and_hidden_workspace_bytes,
+        fp8_workspace_bytes: input.fp8_workspace_bytes,
+        cublas_workspace_bytes: input.cublas_workspace_bytes,
+    })
 }
 
 #[cfg(test)]
@@ -1959,5 +2138,84 @@ mod tests {
         )
         .is_err());
         assert!(WindowAllocation::from_resident_tensors(&data, &[], u64::MAX, false).is_err());
+    }
+
+    #[test]
+    fn h3_dit_and_text_encoder_windows_price_transfers_retained_workspaces_and_cuda_envelopes() {
+        // 1. H3 DiT 50-block window=1 vs resident control pricing, including VEDA + 32 MiB cuBLAS.
+        let bodies = vec![200u64 << 20; 50];
+        let adaln = vec![100u64 << 20; 50];
+        let data = payloads(&bodies, &adaln);
+        let alloc = WindowAllocation::from_resident_tensors(&data, &[], 512 << 20, false)
+            .unwrap()
+            .with_cuda_working_set(CudaWorkingSet {
+                hidden: 5376,
+                heads: 42,
+                head_dim: 128,
+                rotary_dim: 128,
+                ffn_inner: 14336,
+                element_bytes: 2,
+                projection_decode_bytes: 64 << 20,
+            })
+            .unwrap();
+        let cuda = NativeBackend::Candle {
+            tile_rows: 16,
+            workspace_bytes: 0,
+        };
+        let t = task(vec![], 50 * (64 << 10), false);
+        let r = rows();
+        let dit_w1 = alloc
+            .price_dit_window(
+                &t,
+                cuda,
+                r,
+                1,
+                50,
+                true,
+                None,
+                H3_CUDA_CUBLAS_WORKSPACE_BYTES,
+            )
+            .unwrap();
+        assert!(dit_w1.window_pricing.streams_windows);
+        assert_eq!(dit_w1.window_pricing.windows_per_pass, 50);
+        assert_eq!(
+            dit_w1.window_pricing.host_to_device_transfer_bytes_per_pass,
+            50 * (200 << 20)
+        );
+        assert_eq!(
+            dit_w1.window_pricing.total_host_to_device_transfer_bytes,
+            50 * 50 * (200 << 20)
+        );
+        assert_eq!(
+            dit_w1.cublas_workspace_bytes,
+            H3_CUDA_CUBLAS_WORKSPACE_BYTES
+        );
+        assert!(dit_w1.fits_constrained_21gib_pool());
+        assert!(dit_w1.fits_resident_control_92gib_pool());
+
+        // 2. H3 Qwen3-VL-32B text-encoder 64-layer window=1 pricing under 21+3 GiB constrained pool.
+        let te_layers = vec![256u64 << 20; 64]; // 16 GiB total Q4/FP8 layers
+        let te_w1 = price_h3_text_encoder_window(&H3TextEncoderWindowPricingInput {
+            resident_root_bytes: 1_500_000_000,
+            per_layer_weight_bytes: &te_layers,
+            window_size: 1,
+            attention_workspace_bytes: 512 << 20,
+            ffn_and_hidden_workspace_bytes: 768 << 20,
+            fp8_workspace_bytes: 256 << 20,
+            cublas_workspace_bytes: H3_CUDA_CUBLAS_WORKSPACE_BYTES,
+        })
+        .unwrap();
+        assert!(te_w1.window_pricing.streams_windows);
+        assert_eq!(te_w1.window_pricing.windows_per_pass, 64);
+        assert_eq!(te_w1.window_pricing.peak_window_weight_bytes, 256 << 20);
+        assert_eq!(
+            te_w1.window_pricing.host_to_device_transfer_bytes_per_pass,
+            64 * (256 << 20)
+        );
+        assert_eq!(
+            te_w1.window_pricing.total_host_to_device_transfer_bytes,
+            te_w1.window_pricing.host_to_device_transfer_bytes_per_pass
+        );
+        assert!(te_w1.fits_constrained_21gib_pool());
     }
 }

@@ -39,7 +39,10 @@ use crate::runtime::CancelFlag;
 /// - [`HeadsRecomputed`](Self::HeadsRecomputed) splits complete heads under activation
 ///   checkpointing so backward recomputes per-chunk attention scores instead of retaining the full
 ///   `[B, H, Sq, Sk]` score domain (training axis, SW-7097).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum AttnChunkAxis {
     /// Split query rows. Every chunk sees all `H` heads and the complete k/v.
     #[default]
@@ -442,6 +445,184 @@ pub fn key_prefix_plan(valid_keys: &[usize], batch: usize, sk: usize) -> KeyPref
     }
 }
 
+/// Canonical H3 CUDA cuBLAS workspace policy cap (32 MiB, `SW-7009` / `M5`).
+pub const H3_CUDA_CUBLAS_WORKSPACE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// 4-D `[B, H, Sq, D]` x `[B, H, Sk, D]` attention problem geometry for R3 byte pricing (`MEM-1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct R3AttentionShape {
+    pub batch: u64,
+    pub heads: u64,
+    pub q_len: u64,
+    pub k_len: u64,
+    pub head_dim: u64,
+    /// Bytes per activation element (`2` for bf16/f16, `4` for f32).
+    pub element_bytes: u64,
+}
+
+/// Structural R3 bounded-attention workspace & retained score-buffer pricing owned by `AttentionOp`
+/// (`SW-7009` / `MEM-1` / `M5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct R3AttentionWorkspace {
+    pub chunk_axis: AttnChunkAxis,
+    pub sparse_mode: AttnSparseMode,
+    pub kernel: AttnKernelPreference,
+    pub active_heads: u64,
+    pub active_query_rows: u64,
+    pub num_chunks: u64,
+    pub active_score_elements: u64,
+    pub unchunked_score_elements: u64,
+    pub score_bytes_per_element: u64,
+    /// Retained score/probability workspace bytes for the active dense chunk.
+    pub retained_score_bytes: u64,
+    /// Score bytes that would be materialized without R3 chunking.
+    pub unchunked_score_bytes: u64,
+    /// Conservative dense-fallback score bytes retained when a sparse route falls back to dense.
+    pub fallback_score_bytes: u64,
+    /// Explicit cuBLAS / backend retained workspace policy bytes (e.g., 32 MiB on CUDA H3).
+    pub cublas_workspace_bytes: u64,
+    /// Total retained R3 attention workspace bytes (`retained_score_bytes + cublas_workspace_bytes`).
+    pub retained_workspace_bytes: u64,
+}
+
+/// Default conservative bytes-per-score-element for a materialized attention kernel path.
+///
+/// - [`AttnKernelPreference::MaterializedF32Scores`]: `16` B/score (matches `h3_memory::window`
+///   and `gen-core-h3::veda::workspace` CUDA dense fallback accounting: f32 score/scale + softmax
+///   probability buffers).
+/// - [`AttnKernelPreference::EagerPreciseF32`] / [`AttnKernelPreference::Differentiable`]: `12` B/score.
+/// - Standard materialized / auto fallback: `4 * element_bytes.max(2)` (`8` B for half, `16` B for f32).
+pub const fn default_score_bytes_per_element(
+    kernel: AttnKernelPreference,
+    element_bytes: u64,
+) -> u64 {
+    match kernel {
+        AttnKernelPreference::MaterializedF32Scores => 16,
+        AttnKernelPreference::EagerPreciseF32 | AttnKernelPreference::Differentiable => 12,
+        AttnKernelPreference::Auto
+        | AttnKernelPreference::FusedOnly
+        | AttnKernelPreference::Materialized
+        | AttnKernelPreference::Bf16RoundedEager => {
+            if element_bytes >= 4 {
+                16
+            } else {
+                8
+            }
+        }
+    }
+}
+
+/// Compute exact R3 bounded-attention chunk boundaries and retained workspace bytes for `shape`
+/// under `policy` (`SW-7009` / `MEM-1`).
+///
+/// Pure integer checked arithmetic (no tensors, no floating-point drift):
+/// - `AttnChunkAxis::QueryRows`: splits `q_len` with [`AttentionBudget::query_block_rows`].
+/// - `AttnChunkAxis::Heads` / `HeadsRecomputed`: splits complete heads first via
+///   [`AttentionBudget::head_chunks`], falling back to query rows inside one head chunk when even
+///   a single head exceeds the budget.
+/// - `AttnSparseMode::Veda` / `SolAttn`: records exact dense-fallback score bytes alongside the
+///   retained workspace and `cublas_workspace_bytes` so admission always prices fallback safety.
+pub fn price_r3_attention(
+    shape: R3AttentionShape,
+    policy: AttnPolicy<'_>,
+    score_bytes_per_element: Option<u64>,
+    cublas_workspace_bytes: u64,
+) -> Result<R3AttentionWorkspace> {
+    if shape.batch == 0
+        || shape.heads == 0
+        || shape.q_len == 0
+        || shape.k_len == 0
+        || shape.head_dim == 0
+        || !matches!(shape.element_bytes, 2 | 4)
+    {
+        return Err(Error::Msg(
+            "R3 attention pricing: batch, heads, q_len, k_len, head_dim must be > 0 and element_bytes in {2, 4}"
+                .into(),
+        ));
+    }
+    let bytes_per_score = score_bytes_per_element
+        .unwrap_or_else(|| default_score_bytes_per_element(policy.kernel, shape.element_bytes));
+    if bytes_per_score == 0 {
+        return Err(Error::Msg(
+            "R3 attention pricing: score_bytes_per_element must be > 0".into(),
+        ));
+    }
+    let unchunked_score_elements = shape
+        .batch
+        .checked_mul(shape.heads)
+        .and_then(|v| v.checked_mul(shape.q_len))
+        .and_then(|v| v.checked_mul(shape.k_len))
+        .ok_or_else(|| Error::Msg("R3 attention pricing: score element count overflow".into()))?;
+    let unchunked_score_bytes = unchunked_score_elements
+        .checked_mul(bytes_per_score)
+        .ok_or_else(|| Error::Msg("R3 attention pricing: unchunked score bytes overflow".into()))?;
+
+    let budget = policy.plan.budget;
+    let (active_heads, active_query_rows) = match policy.chunk_axis {
+        AttnChunkAxis::QueryRows => {
+            let rows_per_query = shape
+                .batch
+                .checked_mul(shape.heads)
+                .and_then(|v| v.checked_mul(shape.k_len))
+                .ok_or_else(|| {
+                    Error::Msg("R3 attention pricing: rows_per_query overflow".into())
+                })?;
+            let q_rows = budget.query_block_rows(rows_per_query, shape.q_len);
+            (shape.heads, q_rows)
+        }
+        AttnChunkAxis::Heads | AttnChunkAxis::HeadsRecomputed => {
+            let head_plan = budget.head_chunks(shape.batch, shape.heads, shape.q_len, shape.k_len);
+            let active_h = head_plan.heads_per_chunk().max(1);
+            let rows_per_query = shape
+                .batch
+                .checked_mul(active_h)
+                .and_then(|v| v.checked_mul(shape.k_len))
+                .ok_or_else(|| {
+                    Error::Msg("R3 attention pricing: head-chunk rows_per_query overflow".into())
+                })?;
+            let q_rows = budget.query_block_rows(rows_per_query, shape.q_len);
+            (active_h, q_rows)
+        }
+    };
+
+    let head_chunks = shape.heads.div_ceil(active_heads.max(1));
+    let query_chunks = shape.q_len.div_ceil(active_query_rows.max(1));
+    let num_chunks = head_chunks
+        .checked_mul(query_chunks)
+        .ok_or_else(|| Error::Msg("R3 attention pricing: chunk count overflow".into()))?;
+
+    let active_score_elements = shape
+        .batch
+        .checked_mul(active_heads)
+        .and_then(|v| v.checked_mul(active_query_rows))
+        .and_then(|v| v.checked_mul(shape.k_len))
+        .ok_or_else(|| Error::Msg("R3 attention pricing: active score elements overflow".into()))?;
+    let retained_score_bytes = active_score_elements
+        .checked_mul(bytes_per_score)
+        .ok_or_else(|| Error::Msg("R3 attention pricing: retained score bytes overflow".into()))?;
+    let fallback_score_bytes = retained_score_bytes;
+    let retained_workspace_bytes = retained_score_bytes
+        .checked_add(cublas_workspace_bytes)
+        .ok_or_else(|| Error::Msg("R3 attention pricing: retained workspace overflow".into()))?;
+
+    Ok(R3AttentionWorkspace {
+        chunk_axis: policy.chunk_axis,
+        sparse_mode: policy.sparse,
+        kernel: policy.kernel,
+        active_heads,
+        active_query_rows,
+        num_chunks,
+        active_score_elements,
+        unchunked_score_elements,
+        score_bytes_per_element: bytes_per_score,
+        retained_score_bytes,
+        unchunked_score_bytes,
+        fallback_score_bytes,
+        cublas_workspace_bytes,
+        retained_workspace_bytes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,5 +752,64 @@ mod tests {
         assert_eq!(key_prefix_plan(&[0, 10], 2, 16), KeyPrefixPlan::Masked);
         assert_eq!(key_prefix_plan(&[17, 10], 2, 16), KeyPrefixPlan::Masked);
         assert_eq!(key_prefix_plan(&[], 0, 16), KeyPrefixPlan::Masked);
+    }
+
+    #[test]
+    fn price_r3_attention_prices_dense_chunked_head_chunked_and_veda_fallback_with_cublas_workspace(
+    ) {
+        let shape = R3AttentionShape {
+            batch: 1,
+            heads: 48,
+            q_len: 4096,
+            k_len: 4096,
+            head_dim: 128,
+            element_bytes: 2,
+        };
+        let dense = price_r3_attention(shape, AttnPolicy::dense(), None, 0).unwrap();
+        assert_eq!(dense.active_heads, 48);
+        assert_eq!(dense.active_query_rows, 4096);
+        assert_eq!(dense.num_chunks, 1);
+        assert_eq!(dense.retained_score_bytes, dense.unchunked_score_bytes);
+
+        // QueryRows chunking under CONSTRAINED_ATTN_SCORES_BUDGET cuts retained score bytes sharply.
+        let q_policy = AttnPolicy::dense()
+            .with_budget(AttentionBudget::CONSTRAINED)
+            .with_chunk_axis(AttnChunkAxis::QueryRows);
+        let q_priced = price_r3_attention(shape, q_policy, None, 0).unwrap();
+        assert_eq!(q_priced.active_heads, 48);
+        assert!(q_priced.active_query_rows < 4096);
+        assert!(q_priced.retained_score_bytes < dense.retained_score_bytes);
+
+        // Head-axis chunking splits heads first (128 Mi -> 8 heads of 4096x4096).
+        let h_policy = AttnPolicy::dense()
+            .with_budget(AttentionBudget::from_score_elements(
+                128 * 1024 * 1024,
+                false,
+            ))
+            .with_chunk_axis(AttnChunkAxis::Heads);
+        let h_priced = price_r3_attention(shape, h_policy, None, 0).unwrap();
+        assert_eq!(h_priced.active_heads, 8);
+        assert_eq!(h_priced.active_query_rows, 4096);
+        assert_eq!(h_priced.num_chunks, 6);
+
+        // H3 VEDA + MaterializedF32Scores fallback + 32 MiB cuBLAS workspace policy.
+        let veda_policy = AttnPolicy::dense()
+            .with_budget(AttentionBudget::from_score_elements(
+                crate::veda::workspace::CUDA_DENSE_SCORE_ELEMENTS,
+                false,
+            ))
+            .with_sparse(AttnSparseMode::Veda)
+            .with_kernel(AttnKernelPreference::MaterializedF32Scores);
+        let veda_priced =
+            price_r3_attention(shape, veda_policy, None, H3_CUDA_CUBLAS_WORKSPACE_BYTES).unwrap();
+        assert_eq!(veda_priced.score_bytes_per_element, 16);
+        assert_eq!(
+            veda_priced.cublas_workspace_bytes,
+            H3_CUDA_CUBLAS_WORKSPACE_BYTES
+        );
+        assert_eq!(
+            veda_priced.retained_workspace_bytes,
+            veda_priced.fallback_score_bytes + H3_CUDA_CUBLAS_WORKSPACE_BYTES
+        );
     }
 }

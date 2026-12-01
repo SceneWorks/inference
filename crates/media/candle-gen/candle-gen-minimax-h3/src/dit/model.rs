@@ -744,16 +744,22 @@ impl MiniMaxH3Dit {
             Ok(x)
         };
         let x = if let Some(window) = self.stream_window {
-            let plan = candle_gen::block_window::BlockPlan::new(self.blocks.len(), window)?;
+            let stack = crate::block_stream::dit_block_stack(self.blocks.len())?;
+            let config = candle_gen::block_stack::BlockStackConfig::windowed(window);
             let default_cancel = CancelFlag::default();
-            candle_gen::block_window::run_windowed(
+            let (x, _diag) = candle_gen::block_stack::run_streamed_windows(
+                &stack,
                 &self.device,
-                &plan,
+                0,
+                &config,
                 cancel.unwrap_or(&default_cancel),
                 x,
+                &mut candle_gen::block_stack::NoopBlockHooks,
                 || Ok(()),
-                |x, _, range| apply(x, range),
-            )?
+                |_v, range| Ok(range.collect::<Vec<_>>()),
+                |&layer, x, _kv, _ctx| apply(x, layer..layer + 1),
+            )?;
+            x
         } else {
             apply(x, 0..self.blocks.len())?
         };
@@ -1224,20 +1230,20 @@ impl PreparedJointDit {
             } else {
                 dit.projections.norm_out.modulation(&input)?
             };
-            let plan = candle_gen::block_window::BlockPlan::new(dit.blocks.len(), window)?;
-            let layers = candle_gen::block_window::run_windowed(
+            let stack = crate::block_stream::dit_block_stack(dit.blocks.len())?;
+            let config = candle_gen::block_stack::BlockStackConfig::windowed(window);
+            let (layers, _diag) = candle_gen::block_stack::run_streamed_windows(
+                &stack,
                 &device,
-                &plan,
+                0,
+                &config,
                 &policy.cancel,
                 Vec::with_capacity(dit.blocks.len()),
+                &mut candle_gen::block_stack::NoopBlockHooks,
                 || Ok(()),
-                |mut layers, _, range| {
-                    for layer in range {
-                        if policy.cancel.is_cancelled() {
-                            return Err(CandleError::Canceled);
-                        }
-                        layers.push(dit.blocks[layer].modulation_for_window(&input, &device)?);
-                    }
+                |_v, range| Ok(range.collect::<Vec<_>>()),
+                |&layer, mut layers, _kv, _ctx| {
+                    layers.push(dit.blocks[layer].modulation_for_window(&input, &device)?);
                     Ok(layers)
                 },
             )?;
@@ -2010,20 +2016,20 @@ pub(crate) fn image_modulation(
         // eviction saving is claimed.
         let temb = dit.embed_timesteps(schedule.distinct_timesteps())?;
         let norm_out = dit.projections.norm_out.modulation(&temb)?;
-        let plan = candle_gen::block_window::BlockPlan::new(dit.blocks.len(), window)?;
-        let layers = candle_gen::block_window::run_windowed(
+        let stack = crate::block_stream::dit_block_stack(dit.blocks.len())?;
+        let config = candle_gen::block_stack::BlockStackConfig::windowed(window);
+        let (layers, _diag) = candle_gen::block_stack::run_streamed_windows(
+            &stack,
             &device,
-            &plan,
+            0,
+            &config,
             cancel,
             Vec::with_capacity(dit.blocks.len()),
+            &mut candle_gen::block_stack::NoopBlockHooks,
             || Ok(()),
-            |mut layers, _, range| {
-                for layer in range {
-                    if cancel.is_cancelled() {
-                        return Err(CandleError::Canceled);
-                    }
-                    layers.push(dit.blocks[layer].modulation_for_window(&temb, &device)?);
-                }
+            |_v, range| Ok(range.collect::<Vec<_>>()),
+            |&layer, mut layers, _kv, _ctx| {
+                layers.push(dit.blocks[layer].modulation_for_window(&temb, &device)?);
                 Ok(layers)
             },
         )?;

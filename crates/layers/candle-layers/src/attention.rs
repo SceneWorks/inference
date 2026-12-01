@@ -2604,7 +2604,9 @@ impl AttentionOp {
     ///
     /// When `policy.sparse != AttnSparseMode::Dense`, calls `sparse_fn(q, k, v, scale)`. If it
     /// returns `Ok(Some(out))`, returns that output; otherwise falls back automatically to dense
-    /// [`Self::attend_bhsd`].
+    /// attention honoring `policy.kernel` (including [`AttnKernelPreference::MaterializedF32Scores`]
+    /// for half-dtype `f32`-score fallback parity and [`AttnKernelPreference::Materialized`]) and
+    /// `policy.plan`.
     #[allow(clippy::too_many_arguments)]
     pub fn attend_sparse(
         q: &Tensor,
@@ -2621,7 +2623,19 @@ impl AttentionOp {
                 return Ok(out);
             }
         }
-        Self::attend_bhsd(q, k, v, scale, mask, softmax, policy.plan)
+        match policy.kernel {
+            AttnKernelPreference::MaterializedF32Scores if mask.is_none() => {
+                let refusal = match route_attention_kernel(q, k, v, None) {
+                    AttentionKernel::Budgeted(r) => r,
+                    _ => FlashRefusal::Materialized,
+                };
+                Self::attend_bhsd_f32_scores(q, k, v, scale, policy.plan, Some(refusal))
+            }
+            AttnKernelPreference::Materialized => {
+                Self::attend_bhsd_materialized(q, k, v, scale, mask, softmax, policy.plan)
+            }
+            _ => Self::attend_bhsd(q, k, v, scale, mask, softmax, policy.plan),
+        }
     }
 
     /// Half-dtype `f32`-score materialized query-chunked attention (`SW-7091`, MiniMax-H3 fallback).
@@ -3401,5 +3415,78 @@ mod gqa_fallback_tests {
         assert!(
             AttentionOp::attend(AttnInputs::new(&q, &bad_k, &bad_v), AttnPolicy::dense()).is_err()
         );
+    }
+
+    #[test]
+    fn attend_sparse_routes_veda_hit_and_materialized_f32_scores_fallback() {
+        let dev = Device::Cpu;
+        let q = Tensor::from_vec(
+            (0..(2 * 4 * 8))
+                .map(|i| ((i * 5 % 19) as f32 - 9.0) / 10.0)
+                .collect::<Vec<_>>(),
+            (1, 2, 4, 8),
+            &dev,
+        )
+        .unwrap();
+        let k = q.clone();
+        let v = Tensor::ones((1, 2, 4, 8), DType::F32, &dev).unwrap();
+        let scale = 1.0 / (8.0f64).sqrt();
+
+        // 1. Sparse hit returns sparse_fn's output directly.
+        let sentinel = Tensor::full(3.5f32, (1, 2, 4, 8), &dev).unwrap();
+        let hit_policy = AttnPolicy::dense()
+            .with_sparse(AttnSparseMode::Veda)
+            .with_kernel(AttnKernelPreference::MaterializedF32Scores);
+        let hit = AttentionOp::attend_sparse(
+            &q,
+            &k,
+            &v,
+            scale,
+            None,
+            hit_policy,
+            candle_nn::ops::softmax_last_dim,
+            |_q, _k, _v, _s| Ok(Some(sentinel.clone())),
+        )
+        .unwrap();
+        let hit_diff = (hit - sentinel)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert_eq!(hit_diff, 0.0);
+
+        // 2. Sparse miss (`Ok(None)`) falls back through MaterializedF32Scores (`SW-7091`).
+        let fallback = AttentionOp::attend_sparse(
+            &q,
+            &k,
+            &v,
+            scale,
+            None,
+            hit_policy,
+            candle_nn::ops::softmax_last_dim,
+            |_q, _k, _v, _s| Ok(None),
+        )
+        .unwrap();
+        assert_eq!(fallback.dtype(), DType::F32);
+        assert_eq!(fallback.dims(), &[1, 2, 4, 8]);
+        let direct =
+            AttentionOp::attend_bhsd_f32_scores(&q, &k, &v, scale, AttentionPlan::UNBOUNDED, None)
+                .unwrap();
+        let diff = (fallback - direct)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert_eq!(diff, 0.0);
     }
 }

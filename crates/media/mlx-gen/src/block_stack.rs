@@ -52,6 +52,42 @@ where
     )
 }
 
+/// Execute a streamed block group whose window view is [`crate::weights::Weights`] with
+/// window-level batch materialization via [`MlxBlockStack::run_streamed_windows`].
+#[allow(clippy::too_many_arguments)]
+pub fn run_weights_streamed_windows<Block, S, H>(
+    stack: &MlxBlockStack,
+    group_index: usize,
+    config: &BlockStackConfig,
+    cancel: &CancelFlag,
+    init: S,
+    hooks: &mut H,
+    open_view: impl FnMut() -> Result<Weights>,
+    load_window: impl FnMut(&mut Weights, std::ops::Range<usize>) -> Result<Vec<Block>>,
+    materialize_state: impl Fn(&S) -> Result<()>,
+    run_block: impl FnMut(
+        &Block,
+        S,
+        Option<&ExtraKvPayload<H::ExtraKv>>,
+        &BlockHookContext<'_>,
+    ) -> Result<S>,
+) -> Result<(S, BlockStackDiagnostics)>
+where
+    H: BlockStackHooks<S>,
+{
+    stack.run_streamed_windows(
+        group_index,
+        config,
+        cancel,
+        init,
+        hooks,
+        open_view,
+        load_window,
+        materialize_state,
+        run_block,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -43,10 +43,12 @@
 //! to construct over a non-empty adapter set instead, and
 //! [`a_merged_adapter_install_refuses_to_stream`](self) pins it.
 
-use std::ops::Range;
-
 use mlx_gen::attention::AttentionBudget;
 use mlx_gen::block_residency::BlockPlan;
+use mlx_gen::block_stack::{
+    BlockGroupKind, BlockGroupLayout, BlockStackConfig, BlockStackLayout, MlxBlockStack,
+    NoopBlockHooks,
+};
 use mlx_gen::exec_policy::MlxExecPolicy;
 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
 use mlx_gen::weights::Weights;
@@ -147,6 +149,25 @@ impl WanBlockStream {
         Ok(block)
     }
 
+    /// Declarative [`BlockStackLayout`] for this Wan block stack (`SW-7009` / `MEM-1`).
+    pub fn block_stack_layout(&self) -> BlockStackLayout {
+        BlockStackLayout::single_group(
+            "wan_dit",
+            BlockGroupLayout::new(
+                "blocks",
+                "blocks.",
+                BlockGroupKind::CrossAttention,
+                self.n_blocks(),
+            )
+            .with_streamable(true),
+        )
+    }
+
+    /// Shared [`MlxBlockStack`] driver bound to [`Self::block_stack_layout`].
+    pub fn block_stack(&self) -> Result<MlxBlockStack> {
+        MlxBlockStack::new(self.block_stack_layout())
+    }
+
     /// Precompute every block's cross-attention K/V **through the window plan**.
     ///
     /// [`WanTransformer::prepare_cross_kv`](crate::WanTransformer::prepare_cross_kv) reads every
@@ -162,20 +183,23 @@ impl WanBlockStream {
         plan: &BlockPlan,
         cancel: &CancelFlag,
     ) -> Result<Vec<(mlx_rs::Array, mlx_rs::Array)>> {
-        let out = mlx_gen::block_residency::run_windowed(
-            plan,
+        if plan.n_blocks() != self.n_blocks() {
+            return Err(Error::Msg(format!(
+                "wan block stream: cross-K/V plan covers {} blocks for a {}-block stack",
+                plan.n_blocks(),
+                self.n_blocks()
+            )));
+        }
+        let stack = self.block_stack()?;
+        let config = BlockStackConfig::windowed(plan.window());
+        let (out, _diag) = stack.run_streamed(
+            0,
+            &config,
             cancel,
             Vec::with_capacity(self.n_blocks()),
+            &mut NoopBlockHooks,
             || self.open(),
-            |mut acc: Vec<(mlx_rs::Array, mlx_rs::Array)>,
-             view: &mut Weights,
-             range: Range<usize>| {
-                for index in range {
-                    let block = self.materialize(view, index)?;
-                    acc.push(block.prepare_kv(context_batch)?);
-                }
-                Ok(acc)
-            },
+            |view, index| self.materialize(view, index),
             |acc: &Vec<(mlx_rs::Array, mlx_rs::Array)>| {
                 // The carried K/V are unevaluated graph nodes still referencing the window's block
                 // weights; forcing them here is what lets the window's drop free anything at all.
@@ -184,6 +208,10 @@ impl WanBlockStream {
                     MlxExecPolicy::new().materialize_all(arrays)?;
                 }
                 Ok(())
+            },
+            |block, mut acc, _kv, _ctx| {
+                acc.push(block.prepare_kv(context_batch)?);
+                Ok(acc)
             },
         )?;
         if out.len() != self.n_blocks() {

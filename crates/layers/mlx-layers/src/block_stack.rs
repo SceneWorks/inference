@@ -401,6 +401,86 @@ impl MlxBlockStack {
             )
             .map_err(Error::from)
     }
+
+    /// Execute a streamed block group with window-level batch materialization (loading an entire
+    /// `Range<usize>` window at once, e.g. shard-selective key opening in Iris) with MLX's
+    /// `clear_cache` release hook (`SW-7009` / `MEM-1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_streamed_windows<V, Block, S, H>(
+        &self,
+        group_index: usize,
+        config: &BlockStackConfig,
+        cancel: &CancelFlag,
+        init: S,
+        hooks: &mut H,
+        open_view: impl FnMut() -> Result<V>,
+        load_window: impl FnMut(&mut V, std::ops::Range<usize>) -> Result<Vec<Block>>,
+        materialize_state: impl Fn(&S) -> Result<()>,
+        run_block: impl FnMut(
+            &Block,
+            S,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
+            &BlockHookContext<'_>,
+        ) -> Result<S>,
+    ) -> Result<(S, BlockStackDiagnostics)>
+    where
+        H: BlockStackHooks<S>,
+    {
+        self.run_streamed_windows_with_release(
+            group_index,
+            config,
+            cancel,
+            init,
+            hooks,
+            open_view,
+            load_window,
+            materialize_state,
+            mlx_rs::memory::clear_cache,
+            run_block,
+        )
+    }
+
+    /// Window-level batch streamed execution with an injectable `release` hook for deterministic
+    /// unit tests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_streamed_windows_with_release<V, Block, S, H>(
+        &self,
+        group_index: usize,
+        config: &BlockStackConfig,
+        cancel: &CancelFlag,
+        init: S,
+        hooks: &mut H,
+        open_view: impl FnMut() -> Result<V>,
+        mut load_window: impl FnMut(&mut V, std::ops::Range<usize>) -> Result<Vec<Block>>,
+        materialize_state: impl Fn(&S) -> Result<()>,
+        release: impl Fn(),
+        mut run_block: impl FnMut(
+            &Block,
+            S,
+            Option<&ExtraKvPayload<H::ExtraKv>>,
+            &BlockHookContext<'_>,
+        ) -> Result<S>,
+    ) -> Result<(S, BlockStackDiagnostics)>
+    where
+        H: BlockStackHooks<S>,
+    {
+        let mut backend = MlxBlockWindowBackend::with_release(open_view, release);
+        self.inner
+            .run_streamed_windows(
+                group_index,
+                &mut backend,
+                config,
+                cancel,
+                init,
+                hooks,
+                |view, range| load_window(view, range).map_err(gen_core::Error::from),
+                |state| materialize_state(state).map_err(gen_core::Error::from),
+                |block, state, kv, ctx| {
+                    run_block(block, state, kv, ctx).map_err(gen_core::Error::from)
+                },
+            )
+            .map_err(Error::from)
+    }
 }
 
 #[cfg(test)]
@@ -531,5 +611,78 @@ mod tests {
         // block 0: 0 + 1 + 10 = 11; block 1: 11 + 2 + 11 = 24
         assert_eq!(out, 24);
         assert_eq!(diag.blocks_executed, 2);
+    }
+
+    #[test]
+    fn mlx_block_stack_run_streamed_windows_materializes_and_releases_per_window() {
+        let layout = BlockStackLayout::single_group(
+            "mlx_window_batch",
+            BlockGroupLayout::new("blocks", "blocks.", BlockGroupKind::SingleStream, 5)
+                .with_streamable(true),
+        );
+        let stack = MlxBlockStack::new(layout).unwrap();
+        let events = Rc::new(RefCell::new(Vec::<String>::new()));
+
+        let e_open = Rc::clone(&events);
+        let e_load = Rc::clone(&events);
+        let e_mat = Rc::clone(&events);
+        let e_rel = Rc::clone(&events);
+        let e_run = Rc::clone(&events);
+        let (sum, diag) = stack
+            .run_streamed_windows_with_release(
+                0,
+                &BlockStackConfig::windowed(2),
+                &CancelFlag::default(),
+                0usize,
+                &mut NoopBlockHooks,
+                move || {
+                    e_open.borrow_mut().push("open".into());
+                    Ok(())
+                },
+                move |_view, range| {
+                    e_load
+                        .borrow_mut()
+                        .push(format!("load_window:{}..{}", range.start, range.end));
+                    Ok(range.map(|i| i + 1).collect())
+                },
+                move |_state| {
+                    e_mat.borrow_mut().push("materialize".into());
+                    Ok(())
+                },
+                move || {
+                    e_rel.borrow_mut().push("clear_cache".into());
+                },
+                move |block, state, _kv, ctx| {
+                    e_run.borrow_mut().push(format!("run:{}", ctx.local_index));
+                    Ok(state + *block)
+                },
+            )
+            .unwrap();
+        assert_eq!(sum, 15);
+        assert_eq!(diag.windows_opened, 3);
+        assert_eq!(diag.blocks_materialized, 5);
+        assert_eq!(diag.blocks_executed, 5);
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[
+                "open",
+                "load_window:0..2",
+                "run:0",
+                "run:1",
+                "materialize",
+                "clear_cache",
+                "open",
+                "load_window:2..4",
+                "run:2",
+                "run:3",
+                "materialize",
+                "clear_cache",
+                "open",
+                "load_window:4..5",
+                "run:4",
+                "materialize",
+                "clear_cache",
+            ]
+        );
     }
 }

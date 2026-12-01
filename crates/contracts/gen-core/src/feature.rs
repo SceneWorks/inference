@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::attention::{AttnChunkAxis, CONSTRAINED_ATTN_SCORES_BUDGET};
 use crate::latent_codec::{TilingLaw, TilingQualityClass};
 use crate::sampling::{ModelSampling, Solver};
 use crate::{
@@ -2538,6 +2539,13 @@ pub struct FeatureRouteStructure {
     pub token_width: Option<u32>,
     pub min_size: Option<u32>,
     pub tiling_law: Option<TilingLaw>,
+    /// Whether this route structurally executes attention through the shared `AttentionOp`
+    /// (R3 `bounded_attention` applicability precondition; `HOOK-4` / `BACK-2`).
+    pub supports_bounded_attention: bool,
+    /// Largest streamable indexed block group count declared in `WeightPlan.blocks`
+    /// (`BlockLayout::IndexedBlocks { streamable: true, count, .. }`), or `None` when the route
+    /// declares no streamable block stack (R4 `block_residency` precondition; `HOOK-4` / `MEM-1`).
+    pub streamable_block_count: Option<u32>,
 }
 
 impl FeatureRouteStructure {
@@ -2718,6 +2726,13 @@ impl FeatureRouteStructure {
         let min_size =
             (descriptor.capabilities.min_size > 0).then_some(descriptor.capabilities.min_size);
 
+        let supports_bounded_attention = (descriptor.modality != Modality::Audio
+            && descriptor.modality != Modality::Vector)
+            || descriptor
+                .capabilities
+                .request_memory_strategies
+                .contains(&crate::MemoryStrategy::BoundedAttention);
+
         Self {
             route_id: descriptor.id.to_string(),
             family: descriptor.family.to_string(),
@@ -2737,6 +2752,8 @@ impl FeatureRouteStructure {
             token_width,
             min_size,
             tiling_law: None,
+            supports_bounded_attention,
+            streamable_block_count: None,
         }
     }
 }
@@ -2794,6 +2811,8 @@ pub enum FeatureInapplicabilityCode {
     MissingPagCapability,
     MissingTilingLaw,
     SinglePassDecodeOnly,
+    MissingBoundedAttentionSupport,
+    MissingStreamableBlockLayout,
 }
 
 impl FeatureInapplicabilityCode {
@@ -2821,6 +2840,8 @@ impl FeatureInapplicabilityCode {
             Self::MissingPagCapability => "missing_pag_capability",
             Self::MissingTilingLaw => "missing_tiling_law",
             Self::SinglePassDecodeOnly => "single_pass_decode_only",
+            Self::MissingBoundedAttentionSupport => "missing_bounded_attention_support",
+            Self::MissingStreamableBlockLayout => "missing_streamable_block_layout",
         }
     }
 }
@@ -2979,6 +3000,21 @@ pub struct ComposedBoundedDecodeConfig {
     pub quality_class: TilingQualityClass,
 }
 
+/// Resolved R3 equivalent bounded-attention configuration carried on a [`ComposedPassPlan`]
+/// (`SW-7009` / `MEM-1` / `MEM-4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ComposedBoundedAttentionConfig {
+    pub max_score_elements: u64,
+    pub chunk_axis: AttnChunkAxis,
+}
+
+/// Resolved R4 equivalent block-residency configuration carried on a [`ComposedPassPlan`]
+/// (`SW-7009` / `MEM-1` / `MEM-4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ComposedBlockResidencyConfig {
+    pub window_size: u32,
+}
+
 /// One pass inside a [`ComposedRenderPlan`].
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ComposedPassPlan {
@@ -2999,6 +3035,10 @@ pub struct ComposedPassPlan {
     pub pag: Option<ComposedPagConfig>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub bounded_decode: Option<ComposedBoundedDecodeConfig>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub bounded_attention: Option<ComposedBoundedAttentionConfig>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub block_residency: Option<ComposedBlockResidencyConfig>,
     pub diagnostic_observers: Vec<String>,
 }
 
@@ -3070,6 +3110,8 @@ impl ComposedPassPlan {
             pag_active: false,
             pag: None,
             bounded_decode: None,
+            bounded_attention: None,
+            block_residency: None,
             diagnostic_observers: Vec::new(),
         })
     }
@@ -3262,6 +3304,13 @@ pub enum FeatureParameters {
     BoundedDecode {
         tile_edge: u32,
         overlap: u32,
+    },
+    BoundedAttention {
+        max_score_elements: u64,
+        chunk_axis: AttnChunkAxis,
+    },
+    BlockResidency {
+        window_size: u32,
     },
     TrajectoryObserver {
         label: String,
@@ -4553,6 +4602,251 @@ impl FeatureSpec for BoundedDecodeFeature {
     }
 }
 
+/// `"bounded_attention"` (`FeatureClass::Equivalent`, version 1):
+/// Quality-preserving R3 bounded-attention chunking owned by the shared backend `AttentionOp`
+/// (`SW-7009` / `MEM-1` / `MEM-4` / `BACK-2`).
+/// Guaranteed equivalent to unchunked attention; never alters quantization tiers or recipes.
+pub struct BoundedAttentionFeature;
+
+impl BoundedAttentionFeature {
+    pub const ID: &'static str = "bounded_attention";
+    pub const VERSION: u32 = 1;
+}
+
+impl FeatureSpec for BoundedAttentionFeature {
+    fn id(&self) -> &'static str {
+        Self::ID
+    }
+
+    fn version(&self) -> u32 {
+        Self::VERSION
+    }
+
+    fn class(&self) -> FeatureClass {
+        FeatureClass::Equivalent
+    }
+
+    fn parameter_schema(&self, _route: Option<&FeatureRouteStructure>) -> FeatureParameterSchema {
+        FeatureParameterSchema {
+            version: 1,
+            parameters: vec![FeatureParameterSpec {
+                name: "max_score_elements",
+                required: true,
+                domain: FeatureParameterDomain::IntegerRange {
+                    min: 1,
+                    max: u32::MAX,
+                    default: Some(CONSTRAINED_ATTN_SCORES_BUDGET as u32),
+                },
+                description:
+                    "Maximum attention score elements per AttentionOp chunk (e.g. 64 Mi elements)",
+            }],
+        }
+    }
+
+    fn relations(&self) -> FeatureRelations {
+        FeatureRelations {
+            conflicts_with_features: Vec::new(),
+            conflicts_with_axes: Vec::new(),
+            requires_features: Vec::new(),
+            requires_capabilities: vec!["attention_op"],
+            before: vec![TrajectoryObserverFeature::ID],
+            after: vec![HiresFixFeature::ID],
+        }
+    }
+
+    fn hook_bindings(&self) -> Vec<FeatureHookBinding> {
+        vec![FeatureHookBinding {
+            hook_point: HookPoint::AttentionBlock,
+            stage: RenderStage::Denoise,
+            timing: HookTiming::Observe,
+            pass_scope: None,
+            result_changing: false,
+        }]
+    }
+
+    fn memory_effect(&self) -> FeatureMemoryEffect {
+        FeatureMemoryEffect {
+            extra_resident_weight_bytes: 0,
+            transition_residency: TransitionResidency::None,
+            introduces_denoise_phase_boundary: false,
+            introduces_pass_boundary: false,
+            retains_single_pass_schedule: true,
+        }
+    }
+
+    fn inapplicability_reasons(
+        &self,
+        route: &FeatureRouteStructure,
+    ) -> Vec<FeatureInapplicabilityReason> {
+        let mut reasons = Vec::new();
+        if !route.supports_bounded_attention {
+            reasons.push(FeatureInapplicabilityReason {
+                code: FeatureInapplicabilityCode::MissingBoundedAttentionSupport,
+                message: format!(
+                    "route '{}' does not declare an AttentionOp-backed denoiser or R3 bounded-attention support",
+                    route.route_id
+                ),
+            });
+        }
+        reasons
+    }
+
+    fn rewrite_plan(
+        &self,
+        route: &FeatureRouteStructure,
+        plan: &mut ComposedRenderPlan,
+        parameters: &FeatureParameters,
+    ) -> Result<()> {
+        let FeatureParameters::BoundedAttention {
+            max_score_elements,
+            chunk_axis,
+        } = parameters
+        else {
+            return Err(Error::Unsupported(
+                "bounded_attention requires FeatureParameters::BoundedAttention".into(),
+            ));
+        };
+        if *max_score_elements == 0 {
+            return Err(Error::Unsupported(format!(
+                "{}: bounded_attention max_score_elements must be >= 1",
+                route.route_id
+            )));
+        }
+        for pass in &mut plan.passes {
+            pass.bounded_attention = Some(ComposedBoundedAttentionConfig {
+                max_score_elements: *max_score_elements,
+                chunk_axis: *chunk_axis,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// `"block_residency"` (`FeatureClass::Equivalent`, version 1):
+/// Quality-preserving R4 bounded transformer block-window residency owned by `BlockStack` and
+/// declared via `WeightPlan.blocks` (`SW-7009` / `MEM-1` / `MEM-4` / `HOOK-4`).
+/// Guaranteed equivalent to fully resident execution; never alters quantization tiers or recipes.
+pub struct BlockResidencyFeature;
+
+impl BlockResidencyFeature {
+    pub const ID: &'static str = "block_residency";
+    pub const VERSION: u32 = 1;
+}
+
+impl FeatureSpec for BlockResidencyFeature {
+    fn id(&self) -> &'static str {
+        Self::ID
+    }
+
+    fn version(&self) -> u32 {
+        Self::VERSION
+    }
+
+    fn class(&self) -> FeatureClass {
+        FeatureClass::Equivalent
+    }
+
+    fn parameter_schema(&self, route: Option<&FeatureRouteStructure>) -> FeatureParameterSchema {
+        let max_window = route
+            .and_then(|r| r.streamable_block_count)
+            .unwrap_or(64)
+            .max(1);
+        FeatureParameterSchema {
+            version: 1,
+            parameters: vec![FeatureParameterSpec {
+                name: "window_size",
+                required: true,
+                domain: FeatureParameterDomain::IntegerRange {
+                    min: 1,
+                    max: max_window,
+                    default: Some(1),
+                },
+                description:
+                    "Consecutive transformer blocks materialized per BlockStack residency window",
+            }],
+        }
+    }
+
+    fn relations(&self) -> FeatureRelations {
+        FeatureRelations {
+            conflicts_with_features: Vec::new(),
+            conflicts_with_axes: Vec::new(),
+            requires_features: Vec::new(),
+            requires_capabilities: vec!["streamable_block_layout"],
+            before: vec![TrajectoryObserverFeature::ID],
+            after: vec![HiresFixFeature::ID],
+        }
+    }
+
+    fn hook_bindings(&self) -> Vec<FeatureHookBinding> {
+        vec![FeatureHookBinding {
+            hook_point: HookPoint::AttentionBlock,
+            stage: RenderStage::Denoise,
+            timing: HookTiming::Observe,
+            pass_scope: None,
+            result_changing: false,
+        }]
+    }
+
+    fn memory_effect(&self) -> FeatureMemoryEffect {
+        FeatureMemoryEffect {
+            extra_resident_weight_bytes: 0,
+            transition_residency: TransitionResidency::None,
+            introduces_denoise_phase_boundary: false,
+            introduces_pass_boundary: false,
+            retains_single_pass_schedule: true,
+        }
+    }
+
+    fn inapplicability_reasons(
+        &self,
+        route: &FeatureRouteStructure,
+    ) -> Vec<FeatureInapplicabilityReason> {
+        let mut reasons = Vec::new();
+        if route.streamable_block_count.is_none_or(|c| c == 0) {
+            reasons.push(FeatureInapplicabilityReason {
+                code: FeatureInapplicabilityCode::MissingStreamableBlockLayout,
+                message: format!(
+                    "route '{}' does not declare a streamable indexed block layout in WeightPlan.blocks",
+                    route.route_id
+                ),
+            });
+        }
+        reasons
+    }
+
+    fn rewrite_plan(
+        &self,
+        route: &FeatureRouteStructure,
+        plan: &mut ComposedRenderPlan,
+        parameters: &FeatureParameters,
+    ) -> Result<()> {
+        let FeatureParameters::BlockResidency { window_size } = parameters else {
+            return Err(Error::Unsupported(
+                "block_residency requires FeatureParameters::BlockResidency".into(),
+            ));
+        };
+        let max_blocks = route.streamable_block_count.ok_or_else(|| {
+            Error::Unsupported(format!(
+                "{}: block_residency requires a streamable indexed block layout",
+                route.route_id
+            ))
+        })?;
+        if *window_size == 0 || *window_size > max_blocks {
+            return Err(Error::Unsupported(format!(
+                "{}: block_residency window_size {} outside legal range 1..={max_blocks}",
+                route.route_id, window_size
+            )));
+        }
+        for pass in &mut plan.passes {
+            pass.block_residency = Some(ComposedBlockResidencyConfig {
+                window_size: *window_size,
+            });
+        }
+        Ok(())
+    }
+}
+
 /// `"trajectory_observer"` (`FeatureClass::Diagnostic`, version 1):
 /// Non-mutating diagnostic observer on `HookPoint::AttentionBlock` and `HookPoint::PhaseTransition`.
 pub struct TrajectoryObserverFeature;
@@ -4597,6 +4891,8 @@ impl FeatureSpec for TrajectoryObserverFeature {
                 PagFeature::ID,
                 InertPhaseSplitFeature::ID,
                 BoundedDecodeFeature::ID,
+                BoundedAttentionFeature::ID,
+                BlockResidencyFeature::ID,
             ],
         }
     }
@@ -4694,6 +4990,8 @@ impl FeatureRegistry {
                 Box::new(PagFeature),
                 Box::new(InertPhaseSplitFeature),
                 Box::new(BoundedDecodeFeature),
+                Box::new(BoundedAttentionFeature),
+                Box::new(BlockResidencyFeature),
                 Box::new(TrajectoryObserverFeature),
             ],
         }
@@ -5037,6 +5335,8 @@ mod tests {
             token_width: Some(64),
             min_size: Some(256),
             tiling_law: Some(crate::latent_codec::KL2D_16CH_TILING_LAW),
+            supports_bounded_attention: true,
+            streamable_block_count: Some(50),
         }
     }
 
@@ -5111,6 +5411,11 @@ mod tests {
                 tile_edge: 512,
                 overlap: 64,
             },
+            BoundedAttentionFeature::ID => FeatureParameters::BoundedAttention {
+                max_score_elements: CONSTRAINED_ATTN_SCORES_BUDGET,
+                chunk_axis: AttnChunkAxis::QueryRows,
+            },
+            BlockResidencyFeature::ID => FeatureParameters::BlockResidency { window_size: 1 },
             TrajectoryObserverFeature::ID => FeatureParameters::TrajectoryObserver {
                 label: "step_trace".into(),
             },
@@ -5541,6 +5846,8 @@ mod tests {
 
         let reversed_registry = FeatureRegistry::with_specs(vec![
             Box::new(TrajectoryObserverFeature),
+            Box::new(BlockResidencyFeature),
+            Box::new(BoundedAttentionFeature),
             Box::new(BoundedDecodeFeature),
             Box::new(InertPhaseSplitFeature),
             Box::new(PagFeature),
@@ -5553,8 +5860,10 @@ mod tests {
         let rotated_registry = FeatureRegistry::with_specs(vec![
             Box::new(WanExpertSwitchFeature),
             Box::new(HiresFixFeature),
+            Box::new(BlockResidencyFeature),
             Box::new(TrajectoryObserverFeature),
             Box::new(LowResStartFeature),
+            Box::new(BoundedAttentionFeature),
             Box::new(BoundedDecodeFeature),
             Box::new(PagFeature),
             Box::new(KreaMultiphaseFeature),
@@ -7226,5 +7535,98 @@ mod tests {
 
         // Absent route falls back to 0.
         assert_eq!(overlap_min(&spec.parameter_schema(None)), 0);
+    }
+
+    #[test]
+    fn bounded_attention_and_block_residency_register_as_equivalent_and_flip_structurally_hook4() {
+        let registry = FeatureRegistry::standard();
+        let r3 = registry
+            .get(BoundedAttentionFeature::ID)
+            .expect("bounded_attention must be registered");
+        let r4 = registry
+            .get(BlockResidencyFeature::ID)
+            .expect("block_residency must be registered");
+
+        assert_eq!(r3.class(), FeatureClass::Equivalent);
+        assert_eq!(r4.class(), FeatureClass::Equivalent);
+        assert_eq!(r3.hook_bindings()[0].hook_point, HookPoint::AttentionBlock);
+        assert_eq!(r4.hook_bindings()[0].hook_point, HookPoint::AttentionBlock);
+
+        let route = synthetic_full_route();
+        assert!(r3.applicability(&route).applicable);
+        assert!(r4.applicability(&route).applicable);
+
+        // Removing the structural preconditions flips applicability immediately with typed codes.
+        let mut no_r3 = route.clone();
+        no_r3.supports_bounded_attention = false;
+        let r3_app = r3.applicability(&no_r3);
+        assert!(!r3_app.applicable);
+        assert!(r3_app
+            .reasons
+            .iter()
+            .any(|r| r.code == FeatureInapplicabilityCode::MissingBoundedAttentionSupport));
+
+        let mut no_r4 = route.clone();
+        no_r4.streamable_block_count = None;
+        let r4_app = r4.applicability(&no_r4);
+        assert!(!r4_app.applicable);
+        assert!(r4_app
+            .reasons
+            .iter()
+            .any(|r| r.code == FeatureInapplicabilityCode::MissingStreamableBlockLayout));
+
+        // Compose R2 + R3 + R4 + HiresFix + Observer across all passes.
+        let composed = registry
+            .compose(
+                &route,
+                synthetic_base_plan(&route, 8),
+                &[
+                    sample_invocation(BoundedAttentionFeature::ID),
+                    sample_invocation(BlockResidencyFeature::ID),
+                    sample_invocation(BoundedDecodeFeature::ID),
+                    sample_invocation(HiresFixFeature::ID),
+                    sample_invocation(TrajectoryObserverFeature::ID),
+                ],
+            )
+            .unwrap();
+        assert_eq!(composed.passes.len(), 2);
+        for pass in &composed.passes {
+            assert_eq!(
+                pass.bounded_attention,
+                Some(ComposedBoundedAttentionConfig {
+                    max_score_elements: CONSTRAINED_ATTN_SCORES_BUDGET,
+                    chunk_axis: AttnChunkAxis::QueryRows,
+                })
+            );
+            assert_eq!(
+                pass.block_residency,
+                Some(ComposedBlockResidencyConfig { window_size: 1 })
+            );
+        }
+
+        // Invalid parameters fail closed.
+        assert!(registry
+            .compose(
+                &route,
+                synthetic_base_plan(&route, 8),
+                &[FeatureInvocation {
+                    feature_id: BoundedAttentionFeature::ID.to_string(),
+                    parameters: FeatureParameters::BoundedAttention {
+                        max_score_elements: 0,
+                        chunk_axis: AttnChunkAxis::QueryRows,
+                    },
+                }],
+            )
+            .is_err());
+        assert!(registry
+            .compose(
+                &route,
+                synthetic_base_plan(&route, 8),
+                &[FeatureInvocation {
+                    feature_id: BlockResidencyFeature::ID.to_string(),
+                    parameters: FeatureParameters::BlockResidency { window_size: 51 },
+                }],
+            )
+            .is_err());
     }
 }

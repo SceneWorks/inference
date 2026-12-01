@@ -3,8 +3,32 @@
 
 use std::cell::RefCell;
 
+use candle_gen::block_stack::{
+    BlockGroupKind, BlockGroupLayout, BlockStackLayout, CandleBlockStack,
+};
 use candle_gen::gen_core::{CancelFlag, GenerationRequest, LoadShape, TransformerComponent};
 use candle_gen::{CandleError, Result};
+
+/// Declarative [`BlockStackLayout`] for MiniMax-H3's Candle DiT block stack (`SW-7009` / `MEM-1`).
+pub(crate) fn dit_block_stack_layout(n_blocks: usize) -> BlockStackLayout {
+    BlockStackLayout::single_group(
+        "minimax_h3_dit",
+        BlockGroupLayout::new(
+            "transformer_blocks",
+            "transformer_blocks.",
+            BlockGroupKind::SingleStream,
+            n_blocks,
+        )
+        .with_streamable(true)
+        .with_default_window_size(Some(1))
+        .with_perturbation(true),
+    )
+}
+
+/// Shared [`CandleBlockStack`] driver for MiniMax-H3's Candle DiT block stack (`SW-7009` / `MEM-1`).
+pub(crate) fn dit_block_stack(n_blocks: usize) -> Result<CandleBlockStack> {
+    CandleBlockStack::new(dit_block_stack_layout(n_blocks))
+}
 
 #[derive(Clone)]
 pub(crate) struct Policy {

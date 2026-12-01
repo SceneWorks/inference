@@ -2126,6 +2126,137 @@ where
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+// R4 Window-Transfer & Retained-Workspace Pricing (SW-7009 / MEM-1 / AC1)
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/// Structural input for pricing an R4 [`BlockStack`] windowed traversal (`SW-7009` / `MEM-1`).
+///
+/// Captures root residency, per-block weight sizes (from [`crate::weight_plan::WeightPlan`] or
+/// [`crate::StreamedWeightFacts`]), window size, per-window adapter residency, retained
+/// workspaces (e.g., AdaLN precompute tables, Q/K precondition tiles, FFN scratch, FP8 scratch,
+/// VEDA workspace, 32 MiB cuBLAS workspace), and pass/step count so host-to-device window
+/// transfers and peak device residency are priced from one shared formula.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockWindowPricingInput<'a> {
+    /// Bytes permanently resident outside the block stack (root projections, refiner, norms, heads).
+    pub resident_root_bytes: u64,
+    /// Resident weight bytes of each block in execution order (`0..n_blocks`).
+    pub per_block_weight_bytes: &'a [u64],
+    /// Number of consecutive blocks materialized per aligned [`BlockPlan`] window (`1..=n_blocks`).
+    pub window_size: usize,
+    /// Peak adapter weight/factor bytes resident alongside one window (0 if unadapted).
+    pub adapter_window_bytes: u64,
+    /// Total adapter bytes transferred across one full traversal of the stack (0 if unadapted).
+    pub adapter_transfer_bytes_per_pass: u64,
+    /// Retained workspace bytes coexisting with the active window (AdaLN tables, attention/FFN
+    /// scratch, FP8 staging, VEDA workspace, cuBLAS workspace, etc.).
+    pub retained_workspace_bytes: u64,
+    /// Number of full stack passes executed in the request (`1` for a text encoder, `steps` for a DiT).
+    pub transfer_passes: u64,
+}
+
+/// Complete structural R4 window-transfer and retained-workspace pricing receipt (`SW-7009` / `AC1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockWindowPricing {
+    pub block_count: usize,
+    pub window_size: usize,
+    pub windows_per_pass: usize,
+    pub resident_root_bytes: u64,
+    pub peak_window_weight_bytes: u64,
+    pub total_block_weight_bytes: u64,
+    pub adapter_window_bytes: u64,
+    pub retained_workspace_bytes: u64,
+    /// Bytes transferred into the active residency window during one traversal of the block stack.
+    pub host_to_device_transfer_bytes_per_pass: u64,
+    /// Total bytes transferred across `transfer_passes` traversals (`0` when fully resident).
+    pub total_host_to_device_transfer_bytes: u64,
+    /// Peak device residency (`resident_root + peak_window_weight + adapter_window + retained_workspace`).
+    pub peak_device_residency_bytes: u64,
+    /// Weight bytes saved vs keeping the entire block stack resident at once.
+    pub saved_weight_bytes_vs_resident: u64,
+    /// Whether this plan actually windows the stack (`window_size < block_count`).
+    pub streams_windows: bool,
+}
+
+/// Compute exact R4 block-window transfer and retained-workspace bytes using the shared
+/// [`BlockPlan`] window partition (`SW-7009` / `MEM-1`).
+pub fn price_block_window_residency(
+    input: &BlockWindowPricingInput<'_>,
+) -> Result<BlockWindowPricing> {
+    let block_count = input.per_block_weight_bytes.len();
+    if block_count == 0 {
+        return Err(Error::Msg(
+            "R4 block-window pricing requires at least one block".into(),
+        ));
+    }
+    if input.window_size == 0 || input.window_size > block_count {
+        return Err(Error::Msg(format!(
+            "R4 block-window pricing: window_size {} outside legal range 1..={block_count}",
+            input.window_size
+        )));
+    }
+    let plan = BlockPlan::new(block_count, input.window_size)?;
+    let mut total_block_weight_bytes = 0u64;
+    for &b in input.per_block_weight_bytes {
+        total_block_weight_bytes = total_block_weight_bytes.checked_add(b).ok_or_else(|| {
+            Error::Msg("R4 block-window pricing: block weight sum overflow".into())
+        })?;
+    }
+    let mut peak_window_weight_bytes = 0u64;
+    let mut windows_per_pass = 0usize;
+    for range in plan.windows() {
+        windows_per_pass += 1;
+        let mut window_bytes = 0u64;
+        for &b in &input.per_block_weight_bytes[range] {
+            window_bytes = window_bytes.checked_add(b).ok_or_else(|| {
+                Error::Msg("R4 block-window pricing: window weight sum overflow".into())
+            })?;
+        }
+        peak_window_weight_bytes = peak_window_weight_bytes.max(window_bytes);
+    }
+    let streams_windows = input.window_size < block_count;
+    let host_to_device_transfer_bytes_per_pass = if streams_windows {
+        total_block_weight_bytes
+            .checked_add(input.adapter_transfer_bytes_per_pass)
+            .ok_or_else(|| {
+                Error::Msg("R4 block-window pricing: per-pass transfer bytes overflow".into())
+            })?
+    } else {
+        0
+    };
+    let total_host_to_device_transfer_bytes = host_to_device_transfer_bytes_per_pass
+        .checked_mul(input.transfer_passes)
+        .ok_or_else(|| {
+            Error::Msg("R4 block-window pricing: total transfer bytes overflow".into())
+        })?;
+
+    let peak_device_residency_bytes = input
+        .resident_root_bytes
+        .checked_add(peak_window_weight_bytes)
+        .and_then(|v| v.checked_add(input.adapter_window_bytes))
+        .and_then(|v| v.checked_add(input.retained_workspace_bytes))
+        .ok_or_else(|| Error::Msg("R4 block-window pricing: peak residency overflow".into()))?;
+    let saved_weight_bytes_vs_resident =
+        total_block_weight_bytes.saturating_sub(peak_window_weight_bytes);
+
+    Ok(BlockWindowPricing {
+        block_count,
+        window_size: input.window_size,
+        windows_per_pass,
+        resident_root_bytes: input.resident_root_bytes,
+        peak_window_weight_bytes,
+        total_block_weight_bytes,
+        adapter_window_bytes: input.adapter_window_bytes,
+        retained_workspace_bytes: input.retained_workspace_bytes,
+        host_to_device_transfer_bytes_per_pass,
+        total_host_to_device_transfer_bytes,
+        peak_device_residency_bytes,
+        saved_weight_bytes_vs_resident,
+        streams_windows,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

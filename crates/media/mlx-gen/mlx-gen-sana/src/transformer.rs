@@ -1204,24 +1204,31 @@ impl SanaTransformer {
                 self.blocks.len()
             )));
         }
-        mlx_gen::block_residency::run_windowed(
-            &window,
+        let stack = mlx_gen::block_stack::MlxBlockStack::new(
+            mlx_gen::block_stack::BlockStackLayout::single_group(
+                "sana_dit",
+                mlx_gen::block_stack::BlockGroupLayout::new(
+                    "transformer_blocks",
+                    "transformer_blocks.",
+                    mlx_gen::block_stack::BlockGroupKind::CrossAttention,
+                    self.blocks.len(),
+                )
+                .with_streamable(true),
+            ),
+        )?;
+        let config = mlx_gen::block_stack::BlockStackConfig::windowed(window.window());
+        let (hidden, _diag) = stack.run_streamed(
+            0,
+            &config,
             cancel,
             hidden,
+            &mut mlx_gen::block_stack::NoopBlockHooks,
             || stream.open(),
-            |state, view, range| {
-                let mut cur = state;
-                for index in range {
-                    let block = stream.materialize(view, index)?;
-                    if cancel.is_cancelled() {
-                        return Err(Error::Canceled);
-                    }
-                    cur = block.forward(&cur, caption, caption_mask, temb, h, w, budget)?;
-                }
-                Ok(cur)
-            },
+            |view, index| stream.materialize(view, index),
             |state| MlxExecPolicy::new().materialize(state),
-        )
+            |block, cur, _kv, _ctx| block.forward(&cur, caption, caption_mask, temb, h, w, budget),
+        )?;
+        Ok(hidden)
     }
 }
 

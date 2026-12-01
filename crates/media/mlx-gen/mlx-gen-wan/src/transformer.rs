@@ -1305,18 +1305,16 @@ impl WanTransformer {
             )));
         }
         let (e, e0) = self.time_embed(t)?;
-        let x = mlx_gen::block_residency::run_windowed(
-            plan,
+        let stack = stream.block_stack()?;
+        let config = mlx_gen::block_stack::BlockStackConfig::windowed(plan.window());
+        let (x, _diag) = stack.run_streamed(
+            0,
+            &config,
             cancel,
             tokens.clone(),
+            &mut mlx_gen::block_stack::NoopBlockHooks,
             || stream.open(),
-            |mut x: Array, view: &mut Weights, range: std::ops::Range<usize>| {
-                for index in range {
-                    let block = stream.materialize(view, index)?;
-                    x = block.forward(&x, &e0, &cross_kv[index], cos, sin)?;
-                }
-                Ok(x)
-            },
+            |view, index| stream.materialize(view, index),
             |x: &Array| {
                 // LOAD-BEARING: MLX is lazy, so the carried activation is an unevaluated graph node
                 // still referencing the window's weights. Dropping before forcing evaluation frees
@@ -1324,6 +1322,7 @@ impl WanTransformer {
                 MlxExecPolicy::new().materialize(x)?;
                 Ok(())
             },
+            |block, x, _kv, ctx| block.forward(&x, &e0, &cross_kv[ctx.local_index], cos, sin),
         )?;
         self.apply_head(&x, &e)
     }

@@ -41,7 +41,8 @@ use crate::block_stream::DitBlockStream;
 use gen_core_h3::pruned_adaln::PruningIdentity;
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
 use mlx_gen::attention::{AttentionBudget, AttentionChunkAxis, AttentionPlan, BoundedAttention};
-use mlx_gen::block_residency::{run_windowed, BlockPlan};
+use mlx_gen::block_residency::BlockPlan;
+use mlx_gen::block_stack::{BlockStackConfig, NoopBlockHooks};
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Error, Result};
 
@@ -678,33 +679,33 @@ impl MiniMaxH3Dit {
             )));
         }
 
-        run_windowed(
-            plan,
+        let stack = stream.block_stack()?;
+        let config = BlockStackConfig::windowed(plan.window());
+        let (hidden, _diag) = stack.run_streamed(
+            0,
+            &config,
             cancel,
             x,
+            &mut NoopBlockHooks,
             || stream.open(),
-            |mut hidden: Array, view: &mut Weights, range: std::ops::Range<usize>| {
-                for layer in range {
-                    let block = stream.materialize(view, layer)?;
-                    hidden = self.run_block(
-                        &block,
-                        layer,
-                        hidden,
-                        packed,
-                        BlockModulation::Cached(cache),
-                        bounded,
-                        veda,
-                    )?;
-                    // The block drops per iteration rather than per window: at `window > 1` the
-                    // alternative holds every block of the window plus the activation.
-                }
-                Ok(hidden)
-            },
+            |view, layer| stream.materialize(view, layer),
             // LOAD-BEARING: MLX is lazy, so the carried activation still references this window's
             // weights until it is forced. Measured elsewhere at 8.0 MiB with the guard against
             // 238.4 MiB without, with correct output either way — silent, not loud.
             |hidden: &Array| mlx_gen::exec_policy::materialize(hidden),
-        )
+            |block, hidden, _kv, ctx| {
+                self.run_block(
+                    block,
+                    ctx.local_index,
+                    hidden,
+                    packed,
+                    BlockModulation::Cached(cache),
+                    bounded,
+                    veda,
+                )
+            },
+        )?;
+        Ok(hidden)
     }
 }
 

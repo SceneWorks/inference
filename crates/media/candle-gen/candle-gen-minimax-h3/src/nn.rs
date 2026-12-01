@@ -119,24 +119,52 @@ pub fn sdpa(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64) -> Result<Tensor> {
 ///
 /// The budget matters on the fallback even at modest geometries: a real decode carries `T·H·W + 5`
 /// tokens for a 16×-downsampled canvas, and that path materializes `[B, H, block, Sk]`.
-pub fn sdpa_planned(
+/// Precomputed attention execution accounting for one dense `AttentionOp` invocation (`SW-7009`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DitAttentionAccounting {
+    materialized: bool,
+    query_rows: u64,
+    score_elements: u64,
+    sq: u64,
+}
+
+impl DitAttentionAccounting {
+    pub(crate) fn record(self) -> Result<()> {
+        record_attention_execution(
+            self.materialized,
+            if self.materialized {
+                self.query_rows
+            } else {
+                self.sq
+            },
+            if self.materialized {
+                self.score_elements
+            } else {
+                0
+            },
+        )
+    }
+}
+
+/// Build the canonical [`AttnPolicy`](candle_gen::candle_layers::attention::AttnPolicy) and
+/// dense-fallback accounting for MiniMax-H3 DiT attention (`SW-7009` / `BACK-2`).
+///
+/// Honors `force_materialized_attention()`, `route_attention_kernel`, SW-7091 half-dtype
+/// `MaterializedF32Scores` parity, and `materializing_chunk_shape` row-budget admission.
+pub(crate) fn prepare_dit_attention_policy<'a>(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,
-    scale: f64,
-    cancel: Option<&CancelFlag>,
-) -> Result<Tensor> {
+    cancel: Option<&'a CancelFlag>,
+) -> Result<(
+    candle_gen::candle_layers::attention::AttnPolicy<'a>,
+    DitAttentionAccounting,
+)> {
     let plan = attention_plan(cancel);
     let (b, h, sq, _) = q.dims4()?;
     let sk = k.dim(2)?;
     let (query_rows, score_elements) = materializing_chunk_shape(b, h, sq, sk, plan.budget)?;
-    if differentiable_attention() {
-        return differentiable_sdpa(q, k, v, scale, plan);
-    }
     let force_materialized = force_materialized_attention();
-    // The shared router's decision (toggle, autograd, eligibility, the INT8 / Sol-Attn opt-ins).
-    // The fused branch below (flash, INT8 or Sol-Attn) calls the shared helper, which re-derives
-    // the same decision and counts the call.
     let kernel = if force_materialized {
         candle_gen::AttentionKernel::Budgeted(candle_gen::FlashRefusal::Materialized)
     } else {
@@ -155,24 +183,57 @@ pub fn sdpa_planned(
         score_elements = plan.budget.max_score_elements(),
         "minimax-h3: attention route"
     );
-    let out = if let candle_gen::AttentionKernel::Budgeted(refusal) = kernel {
-        sdpa_materialized(q, k, v, scale, plan, refusal)
+    let kernel_pref = if materialized && q.dtype() != DType::F32 {
+        candle_gen::candle_layers::attention::AttnKernelPreference::MaterializedF32Scores
+    } else if force_materialized {
+        candle_gen::candle_layers::attention::AttnKernelPreference::Materialized
     } else {
-        candle_gen::sdpa_planned_bhsd(
-            q,
-            k,
-            v,
-            scale,
-            None,
-            candle_gen::candle_nn::ops::softmax_last_dim,
-            plan,
-        )
-    }?;
-    record_attention_execution(
-        materialized,
-        if materialized { query_rows } else { sq as u64 },
-        if materialized { score_elements } else { 0 },
+        candle_gen::candle_layers::attention::AttnKernelPreference::Auto
+    };
+    let policy = candle_gen::candle_layers::attention::AttnPolicy::dense()
+        .with_plan(plan)
+        .with_kernel(kernel_pref);
+    Ok((
+        policy,
+        DitAttentionAccounting {
+            materialized,
+            query_rows,
+            score_elements,
+            sq: sq as u64,
+        },
+    ))
+}
+
+pub(crate) fn is_differentiable_attention() -> bool {
+    differentiable_attention()
+}
+
+pub fn sdpa_planned(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f64,
+    cancel: Option<&CancelFlag>,
+) -> Result<Tensor> {
+    if differentiable_attention() {
+        let plan = attention_plan(cancel);
+        let (b, h, sq, _) = q.dims4()?;
+        let sk = k.dim(2)?;
+        let _ = materializing_chunk_shape(b, h, sq, sk, plan.budget)?;
+        return differentiable_sdpa(q, k, v, scale, plan);
+    }
+    let (policy, accounting) = prepare_dit_attention_policy(q, k, v, cancel)?;
+    let out = candle_gen::candle_layers::attention::AttentionOp::attend_sparse(
+        q,
+        k,
+        v,
+        scale,
+        None,
+        policy,
+        candle_gen::candle_nn::ops::softmax_last_dim,
+        |_q, _k, _v, _scale| Ok(None),
     )?;
+    accounting.record()?;
     Ok(out)
 }
 
