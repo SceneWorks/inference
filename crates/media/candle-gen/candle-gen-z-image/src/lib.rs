@@ -1725,11 +1725,13 @@ mod tests {
 
     #[test]
     fn catalog_surfaces_publish_exact_prepacked_z_image_routes() {
-        let registry = register_memory_contract_surfaces(register_providers(
-            gen_core::ProviderRegistryBuilder::new(),
-        ))
-        .build()
-        .expect("Z-Image surface registry");
+        // Mirror `candle_gen_catalog::register_cuda_descriptor_providers`: under `cuda` the routes
+        // already carry their memory registrations, so the weights-free surfaces are added only
+        // on builds without it.
+        let registry = register_providers(gen_core::ProviderRegistryBuilder::new());
+        #[cfg(not(feature = "cuda"))]
+        let registry = register_memory_contract_surfaces(registry);
+        let registry = registry.build().expect("Z-Image surface registry");
         let surfaces = registry
             .memory_contract_surfaces()
             .expect("weights-free Z-Image surfaces");

@@ -1021,6 +1021,11 @@ fn validate_krea_request(
             "{id}: prompt must not be empty"
         )));
     }
+    // Multi-phase is Raw-only: refuse it on the other variants by naming the variant that supports
+    // it, before the shared capability floor's generic "not supported by this model" refusal.
+    if id != KREA_2_RAW_ID {
+        validate_phases(id, req)?;
+    }
     descriptor.capabilities.validate_request(id, req)?;
     if !request_uses_cfg(id, req)
         && req
@@ -1898,7 +1903,7 @@ fn validate_phases(id: &str, req: &GenerationRequest) -> gen_core::Result<()> {
         return Ok(());
     };
     if id != KREA_2_RAW_ID {
-        return Err(gen_core::Error::Msg(format!(
+        return Err(gen_core::Error::Unsupported(format!(
             "{id}: multi-phase denoise (phases) is supported on {KREA_2_RAW_ID} only"
         )));
     }

@@ -273,14 +273,15 @@ impl Weights {
         external_cache_root: Option<&Path>,
         cancel: Option<&candle_gen::gen_core::CancelFlag>,
     ) -> Result<Self> {
-        let plan = crate::weight_plan::component_load_plan();
+        let component_id = component_id_for(dir);
+        let plan = crate::weight_plan::component_load_plan_for(&component_id);
         let source = candle_gen::gen_core::WeightsSource::Dir(dir.to_path_buf());
         let default_cancel = candle_gen::gen_core::CancelFlag::default();
         let active_cancel = cancel.unwrap_or(&default_cancel);
         let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
         let (weights, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
             &plan,
-            "transformer",
+            &component_id,
             &source,
             None,
             None,
@@ -350,13 +351,14 @@ impl Weights {
         let pinned_source = candle_gen::gen_core::PinnedWeightsFile::pin(path)
             .map_err(|error| Error::Msg(error.to_string()))?;
         let loader_path = pinned_source.loader_path().to_path_buf();
-        let plan = crate::weight_plan::component_load_plan();
+        let component_id = component_id_for(path);
+        let plan = crate::weight_plan::component_load_plan_for(&component_id);
         let source = candle_gen::gen_core::WeightsSource::File(loader_path.clone());
         let cancel = candle_gen::gen_core::CancelFlag::default();
         let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
         let (weights, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
             &plan,
-            "transformer",
+            &component_id,
             &source,
             None,
             None,
@@ -1440,6 +1442,15 @@ impl Weights {
         }
         self.get(weight_key)
     }
+}
+
+/// The component a directory or file belongs to, named the way load progress names it (the
+/// component the request registered for the path, else the path rule: `text_encoder`, `vae`, …),
+/// for the weight lifecycle's progress events.
+fn component_id_for(path: &Path) -> String {
+    candle_gen::gen_core::LoadActivityContext::capture()
+        .component(path)
+        .replace(' ', "_")
 }
 
 /// Whether a codec id names a **block-padded** encoding — one whose stored grid is a padded

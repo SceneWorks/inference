@@ -258,11 +258,12 @@ pub fn krea_control_weight_plan() -> WeightPlan {
 }
 
 /// Generic single-component runtime load plan used by `loader::Weights::{from_dir_impl, from_file}`.
-pub fn component_load_plan() -> WeightPlan {
-    WeightPlan::new(
-        "krea_component_candle",
-        vec![krea_transformer_component_plan()],
-    )
+/// The Krea component load plan (the transformer component plan) under the id of the component actually being opened (`text_encoder`,
+/// `vae`, …), so the lifecycle's load progress names that component rather than `transformer`.
+pub fn component_load_plan_for(component_id: &str) -> WeightPlan {
+    let mut component = krea_transformer_component_plan();
+    component.component_id = component_id.into();
+    WeightPlan::new("krea_component_candle", vec![component])
 }
 
 pub fn control_load_plan() -> WeightPlan {
