@@ -84,6 +84,10 @@ impl MiniMaxH3 {
         cancel: &mlx_gen::gen_core::CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<(mlx_rs::Array, Vec<i32>)> {
+        #[cfg(test)]
+        if self.fixture.is_some() {
+            return Ok(crate::veda_fixture::grounded_context());
+        }
         let tok = MiniMaxH3Tokenizer::from_snapshot(&self.root)?;
         let mut w = self.map_te_shards(true)?;
 
@@ -165,6 +169,10 @@ impl MiniMaxH3 {
             sample_video_condition_frames, ReferencePresentation, VIDEO_SAMPLE_FPS,
             VISION_TEMPORAL_PATCH,
         };
+        #[cfg(test)]
+        if self.fixture.is_some() {
+            return Ok(crate::veda_fixture::grounded_context());
+        }
 
         let tok = MiniMaxH3Tokenizer::from_snapshot(&self.root)?;
         let mut w = self.map_te_shards(true)?;

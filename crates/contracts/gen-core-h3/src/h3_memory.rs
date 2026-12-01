@@ -27,34 +27,15 @@ pub fn request_rows(
     evaluations: usize,
 ) -> Result<NativeRows> {
     validate_request_geometry(req.width, req.height, u64::from(req.frames), req.count)?;
-    // A non-zero-strength RefMod is a reference too (SW-6056); the shared resolver also refuses
-    // RefMods beside keyframes and drops zero-strength blocks, exactly as the engines do.
-    let refmods = crate::h3_refmod::request_refmods(req.conditioning, req.refmods)?;
-    let references = !refmods.is_empty()
-        || req.conditioning.iter().any(|c| {
-            matches!(
-                c,
-                gen_core::Conditioning::Reference { .. }
-                    | gen_core::Conditioning::MultiReference { .. }
-                    | gen_core::Conditioning::ReferenceVideo { .. }
-                    | gen_core::Conditioning::ReferenceAudio { .. }
-            )
-        });
-    let keyframes = req
-        .conditioning
-        .iter()
-        .any(|c| matches!(c, gen_core::Conditioning::Keyframe { .. }));
-    // Match MiniMaxH3Task::resolve in both native providers. Mixing those carriers is not a task.
-    if references && keyframes {
-        return Err(invalid(
-            "H3 requests cannot mix keyframes and unpositioned references",
-        ));
-    }
-    let task = if references {
-        NativeTaskSelection::Reference
-    } else {
-        NativeTaskSelection::Base
-    };
+    // SW-6060: the shared task resolver every engine uses — keyframes, guide clips, native
+    // references and RefMods compose, and an explicit checkpoint is honoured or refused.
+    let task =
+        match crate::h3_task::conditioning_task(req.conditioning, req.refmods, req.checkpoint)?
+            .checkpoint
+        {
+            gen_core::H3Checkpoint::Reference => NativeTaskSelection::Reference,
+            gen_core::H3Checkpoint::Base => NativeTaskSelection::Base,
+        };
     let (packed, conditioning) = crate::veda::workspace::h3_row_bound(req)?;
     let schedule = crate::pruned_adaln::SourcePruneSizing::conditioned_timestep_bound(evaluations)
         .map_err(invalid)? as u64;

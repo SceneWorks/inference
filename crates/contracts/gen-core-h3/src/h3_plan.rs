@@ -698,8 +698,10 @@ impl H3RenderPlan {
                         audio: audio.as_ref(),
                     });
                 }
-                // Resolved below by the shared `request_refmods`, which also refuses keyframes.
+                // Resolved below by the shared `request_refmods`.
                 Conditioning::RefModLatent { .. } => {}
+                // Resolved below by the shared `plan_guides` (SW-6060).
+                Conditioning::GuideClip { .. } => {}
                 _ => {
                     return Err(Error::Unsupported(
                         "minimax_h3: unsupported conditioning kind on video route".into(),
@@ -711,19 +713,20 @@ impl H3RenderPlan {
             &req.conditioning,
             crate::h3_refmod::request_composition(req),
         )?;
-        if !keyframes.is_empty() && !refs.is_empty() {
-            return Err(Error::Msg(
-                "minimax_h3: cannot mix keyframes (fl2va) and unpositioned references (ref2va)"
-                    .into(),
-            ));
-        }
+        // SW-6060: keyframes, guide clips, native references and RefMods compose in one packed
+        // sequence (upstream `PackedLayout`); the shared resolver picks the checkpoint and refuses
+        // only an explicit checkpoint that cannot serve the conditioning.
+        let task = crate::h3_task::request_task(req)?;
+        let guide_clips = crate::h3_task::request_guides(&req.conditioning);
+        let guides = crate::h3_task::plan_guides(&guide_clips, frames as usize)?;
+        crate::h3_task::output_trim(&guides, frames as usize)?;
         if !refs.is_empty() || !refmods.is_empty() {
             let strengths: Vec<f32> = refmods.iter().map(|r| r.strength).collect();
             Ref2VaReferences::validate_borrowed_with_refmods(&refs, &strengths)?;
         }
         validate_reference_image_short_edge("minimax_h3", req)?;
 
-        let (route, condition_video_tokens, condition_audio_rows, reference_count) =
+        let (_, condition_video_tokens, condition_audio_rows, reference_count) =
             if !refs.is_empty() || !refmods.is_empty() {
                 // RefMods (SW-6056) are priced exactly like encoded references: their stored latent
                 // is `T · (H/2) · (W/2)` condition tokens, with no VAE encode and no vision tokens.
@@ -792,13 +795,33 @@ impl H3RenderPlan {
                     ref_audio_rows,
                     refs.len() + refmods.len(),
                 )
-            } else if !keyframes.is_empty() {
-                let grid_w = (width / SPATIAL_STRIDE) as usize;
-                let grid_h = (height / SPATIAL_STRIDE) as usize;
-                (H3RouteKind::Fl2va, keyframes.len() * grid_w * grid_h, 0, 0)
             } else {
                 (H3RouteKind::T2va, 0, 0, 0)
             };
+        // Anchors (first/last keyframes and guide clips) sit on the target canvas and pack ahead
+        // of the references, whichever checkpoint runs them.
+        let grid = (width / SPATIAL_STRIDE) as usize * (height / SPATIAL_STRIDE) as usize;
+        let mut condition_video_tokens =
+            condition_video_tokens.saturating_add(keyframes.len().saturating_mul(grid));
+        let mut condition_audio_rows = condition_audio_rows;
+        for (plan, clip) in guides.iter().zip(&guide_clips) {
+            condition_video_tokens =
+                condition_video_tokens.saturating_add(plan.latent_frames.saturating_mul(grid));
+            if let Some(a) = clip.audio {
+                condition_audio_rows = condition_audio_rows.saturating_add(
+                    plan.audio_latents(a)
+                        .saturating_mul(usize::from(a.channels)),
+                );
+            }
+        }
+        // The plan route is the packed-sequence shape on its checkpoint: `Ref2va` on the reference
+        // checkpoint, `Fl2va` for the base checkpoint carrying condition rows (keyframes, guide
+        // clips or RefMods composed on it), `T2va` for the base checkpoint with none.
+        let route = match task.checkpoint {
+            gen_core::H3Checkpoint::Reference => H3RouteKind::Ref2va,
+            gen_core::H3Checkpoint::Base if condition_video_tokens > 0 => H3RouteKind::Fl2va,
+            gen_core::H3Checkpoint::Base => H3RouteKind::T2va,
+        };
 
         let streamed_window = H3StreamedWindowPolicy::from_request_memory(req)?;
         let veda = req.extensions.h3.as_ref().and_then(|h3| h3.veda.clone());
@@ -968,11 +991,6 @@ impl H3RenderPlan {
                     return Err(Error::Unsupported(
                         "minimax_h3 plan: t2va route cannot carry keyframe or reference conditioning"
                             .into(),
-                    ));
-                }
-                if input.route == H3RouteKind::Fl2va && input.reference_count > 0 {
-                    return Err(Error::Unsupported(
-                        "minimax_h3 plan: fl2va route cannot carry ref2va references".into(),
                     ));
                 }
 
@@ -1813,7 +1831,8 @@ mod tests {
         )
         .is_err());
 
-        // Keyframe + Reference mix refused, and keyframe strength != 1.0 refused.
+        // SW-6060: a keyframe beside a native reference composes on the reference checkpoint;
+        // on an explicit base checkpoint it is refused.
         let img = gen_core::Image {
             width: 64,
             height: 64,
@@ -1831,12 +1850,25 @@ mod tests {
                 strength: None,
             },
         ];
-        assert!(H3RenderPlan::from_video_generation_request(
-            &mixed,
-            H3BudgetDomainKey::UnifiedMemory,
-            H3EnvelopeSpec::m5_24gib()
-        )
-        .is_err());
+        assert_eq!(
+            H3RenderPlan::from_video_generation_request(
+                &mixed,
+                H3BudgetDomainKey::UnifiedMemory,
+                H3EnvelopeSpec::m5_24gib()
+            )
+            .unwrap()
+            .route,
+            H3RouteKind::Ref2va
+        );
+        mixed.extensions.h3_mut().checkpoint = Some(gen_core::H3Checkpoint::Base);
+        assert!(matches!(
+            H3RenderPlan::from_video_generation_request(
+                &mixed,
+                H3BudgetDomainKey::UnifiedMemory,
+                H3EnvelopeSpec::m5_24gib()
+            ),
+            Err(Error::Unsupported(_))
+        ));
 
         // Keyframe strength != 1.0 refused.
         let mut bad_strength = base_video();
@@ -2069,8 +2101,8 @@ mod tests {
     }
 
     /// SW-6056: a RefMod is priced with the ordinary references at its stored `T · (H/2) · (W/2)`
-    /// tokens, selects the ref2va route on its own, drops at strength 0 and is refused beside
-    /// keyframes — the same rules the engines apply, from the same shared resolver.
+    /// tokens, selects the ref2va route on its own, drops at strength 0 and composes beside
+    /// keyframes (SW-6060) — the same rules the engines apply, from the same shared resolver.
     #[test]
     fn refmods_are_priced_as_reference_tokens_and_select_ref2va() {
         use gen_core::refmod::{RefModLatentTensor, RefModSourceDtype};
@@ -2146,8 +2178,16 @@ mod tests {
             frame_idx: 0,
             strength: 1.0,
         };
-        let e = plan(&request(vec![keyframe, refmod(1.0)])).unwrap_err();
-        assert!(matches!(e, Error::Unsupported(_)), "{e}");
+        // SW-6060: a keyframe beside a RefMod composes on the base checkpoint — the anchor's
+        // canvas grid plus the RefMod's stored tokens.
+        let composed = plan(&request(vec![keyframe, refmod(1.0)])).unwrap();
+        assert_eq!(composed.route, H3RouteKind::Fl2va);
+        assert_eq!(
+            composed.condition_video_tokens,
+            ((H3_CANVAS_DEFAULT_WIDTH / 32) * (H3_CANVAS_DEFAULT_HEIGHT / 32)) as usize
+                + 8 * 32 * 32
+        );
+        assert_eq!(composed.reference_count, 1);
         let audio = Conditioning::ReferenceAudio {
             audio: gen_core::AudioTrack {
                 sample_rate: 32_000,
@@ -2279,5 +2319,137 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(e.contains("outside -1..=1"), "{e}");
+    }
+
+    /// SW-6060: keyframes, guide clips, native references and RefMods compose in one plan; the
+    /// shared resolver picks the checkpoint (an explicit one is honoured or refused), and every
+    /// condition row — anchors on the target canvas, references at their own geometry, guide
+    /// soundtracks — is priced.
+    #[test]
+    fn anchors_references_and_refmods_compose_and_price_every_row() {
+        use gen_core::refmod::{RefModLatentTensor, RefModSourceDtype};
+        let refmod = Conditioning::RefModLatent {
+            latent: RefModLatentTensor::new(
+                [24, 2, 16, 16],
+                vec![0.0; 24 * 2 * 16 * 16],
+                RefModSourceDtype::F16,
+            )
+            .unwrap(),
+            strength: 1.0,
+            options: Default::default(),
+        };
+        let solid = |w: u32, h: u32| gen_core::Image {
+            width: w,
+            height: h,
+            pixels: vec![0; (w * h * 3) as usize],
+        };
+        let (w, h) = (H3_CANVAS_DEFAULT_WIDTH, H3_CANVAS_DEFAULT_HEIGHT);
+        let grid = ((w / 32) * (h / 32)) as usize;
+        let keyframe = |idx: i32| Conditioning::Keyframe {
+            image: solid(w, h),
+            frame_idx: idx,
+            strength: 1.0,
+        };
+        let audio = gen_core::AudioTrack {
+            sample_rate: 32_000,
+            channels: 2,
+            samples: vec![0.0; 32_000 * 2],
+            stems: Vec::new(),
+        };
+        let guide = Conditioning::GuideClip {
+            frames: (0..22).map(|_| solid(w, h)).collect(),
+            audio: Some(audio),
+            frame_idx: 0,
+            trim_overlap: true,
+        };
+        let request = |conditioning: Vec<Conditioning>, checkpoint| {
+            let mut r = GenerationRequest {
+                prompt: "a portrait".into(),
+                width: w,
+                height: h,
+                frames: Some(124),
+                conditioning,
+                ..Default::default()
+            };
+            r.extensions.h3_mut().checkpoint = checkpoint;
+            r
+        };
+        let plan = |req: &GenerationRequest| {
+            H3RenderPlan::from_video_generation_request(
+                req,
+                H3BudgetDomainKey::UnifiedMemory,
+                H3EnvelopeSpec::m5_24gib(),
+            )
+        };
+        let refmod_tokens = 2 * 8 * 8;
+
+        // First/last keyframes + a RefMod: base checkpoint, two canvas anchors + the RefMod.
+        let p = plan(&request(
+            vec![keyframe(0), keyframe(-1), refmod.clone()],
+            None,
+        ))
+        .unwrap();
+        assert_eq!(p.route, H3RouteKind::Fl2va);
+        assert_eq!(p.condition_video_tokens, 2 * grid + refmod_tokens);
+        // The same on an explicit reference checkpoint.
+        let p = plan(&request(
+            vec![keyframe(0), refmod.clone()],
+            Some(gen_core::H3Checkpoint::Reference),
+        ))
+        .unwrap();
+        assert_eq!(p.route, H3RouteKind::Ref2va);
+        assert_eq!(p.condition_video_tokens, grid + refmod_tokens);
+
+        // A continuation (22 frames -> 7 latents, 1 s of stereo audio -> 40 latents x 2 channels)
+        // with a RefMod, with and without one.
+        let p = plan(&request(vec![guide.clone(), refmod.clone()], None)).unwrap();
+        assert_eq!(p.route, H3RouteKind::Fl2va);
+        assert_eq!(p.condition_video_tokens, 7 * grid + refmod_tokens);
+        assert_eq!(p.condition_audio_rows, 80);
+        let p = plan(&request(vec![guide.clone()], None)).unwrap();
+        assert_eq!(p.condition_video_tokens, 7 * grid);
+
+        // Native references + a keyframe + a RefMod: the reference checkpoint.
+        let p = plan(&request(
+            vec![
+                keyframe(0),
+                Conditioning::Reference {
+                    image: solid(512, 512),
+                    strength: None,
+                },
+                refmod.clone(),
+            ],
+            None,
+        ))
+        .unwrap();
+        assert_eq!(p.route, H3RouteKind::Ref2va);
+        assert_eq!(p.reference_count, 2);
+        assert!(p.condition_video_tokens > grid + refmod_tokens);
+
+        // Refusals: native references on an explicit base checkpoint, a guide that does not fit,
+        // an interior trim.
+        let e = plan(&request(
+            vec![Conditioning::Reference {
+                image: solid(512, 512),
+                strength: None,
+            }],
+            Some(gen_core::H3Checkpoint::Base),
+        ))
+        .unwrap_err();
+        assert!(matches!(e, Error::Unsupported(_)), "{e}");
+        let late = Conditioning::GuideClip {
+            frames: (0..22).map(|_| solid(w, h)).collect(),
+            audio: None,
+            frame_idx: 110,
+            trim_overlap: false,
+        };
+        assert!(plan(&request(vec![late], None)).is_err());
+        let interior = Conditioning::GuideClip {
+            frames: vec![solid(w, h)],
+            audio: None,
+            frame_idx: 50,
+            trim_overlap: true,
+        };
+        assert!(plan(&request(vec![interior], None)).is_err());
     }
 }

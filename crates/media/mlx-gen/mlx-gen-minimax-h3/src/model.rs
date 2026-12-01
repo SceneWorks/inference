@@ -128,12 +128,14 @@ pub(crate) const VISION_GROUP_SIZE: i32 = 64;
 /// differs between the two (`proj_in.bias`), because that is the only thing that can tell them
 /// apart.
 ///
-/// # Why the task is not simply "are there keyframes"
+/// # How a request resolves to a task (SW-6060)
 ///
-/// `t2va` and `fl2va` share `transformer/`; only `ref2va` moves. A request carrying **both**
-/// keyframes and references is refused rather than silently resolved to one of them — the two
-/// condition the video stream through different mechanisms at different rotary times, and picking
-/// one would discard conditioning the caller asked for.
+/// `t2va` and `fl2va` share `transformer/`; only `ref2va` moves. The decision is the shared
+/// [`gen_core_h3::h3_task::resolve_task`], which the Candle engine and every pricer call too:
+/// keyframes, guide clips, native references and RefMods compose (upstream packs them in one
+/// sequence), an explicit `extensions.h3.checkpoint` is honoured or refused, and an unset one is
+/// derived from the conditioning — native references select `transformer_ref/`, anchors without
+/// them select `transformer/`, RefMods alone select `transformer_ref/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MiniMaxH3Task {
     /// Text only. `transformer/`.
@@ -159,7 +161,9 @@ impl MiniMaxH3Task {
         }
     }
 
-    /// Whether this task reads the vision tower (shard 14) as part of its presentation.
+    /// Whether this task **may** read the vision tower (shard 14) as part of its presentation — an
+    /// upper bound; the request's [`gen_core_h3::h3_task::H3Presentation`] decides (RefMods and
+    /// guide clips never reach the tower).
     ///
     /// `t2va` does not; `fl2va` runs the tower over its keyframes and `ref2va` over its image and
     /// video references. An audio reference contributes **no** vision block, so a `ref2va` request
@@ -169,24 +173,21 @@ impl MiniMaxH3Task {
         matches!(self, Self::Fl2va | Self::Ref2va)
     }
 
-    /// Derive the task from what the request actually conditions on.
-    ///
-    /// `has_keyframes` and `has_references` are passed rather than read off the request so this
-    /// stays a pure, exhaustively testable function — the story requires the selection to be
-    /// covered by a test, and a function that reaches into a `GenerationRequest` can only be
-    /// tested by building one.
-    pub fn resolve(has_keyframes: bool, has_references: bool) -> Result<Self> {
-        match (has_keyframes, has_references) {
-            (false, false) => Ok(Self::T2va),
-            (true, false) => Ok(Self::Fl2va),
-            (false, true) => Ok(Self::Ref2va),
-            (true, true) => Err(Error::Msg(format!(
-                "{MODEL_ID}: a request carries both keyframes and references, which are different \
-                 tasks on different checkpoints — `fl2va` pins a literal frame of the generated \
-                 clip from `transformer/`, `ref2va` conditions on unpositioned references from \
-                 `transformer_ref/`. Send one or the other."
-            ))),
+    /// The task the shared resolver chose ([`gen_core_h3::h3_task::resolve_task`]).
+    pub fn from_resolution(resolution: &gen_core_h3::h3_task::H3TaskResolution) -> Self {
+        match resolution.task {
+            gen_core_h3::h3_task::H3Task::T2va => Self::T2va,
+            gen_core_h3::h3_task::H3Task::Fl2va => Self::Fl2va,
+            gen_core_h3::h3_task::H3Task::Ref2va => Self::Ref2va,
         }
+    }
+
+    /// Resolve a whole request (see [`Self::from_resolution`]).
+    pub fn resolve_request(
+        req: &GenerationRequest,
+    ) -> Result<(Self, gen_core_h3::h3_task::H3TaskResolution)> {
+        let resolution = gen_core_h3::h3_task::request_task(req)?;
+        Ok((Self::from_resolution(&resolution), resolution))
     }
 }
 

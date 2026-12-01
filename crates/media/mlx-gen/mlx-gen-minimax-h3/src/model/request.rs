@@ -43,7 +43,9 @@ pub(crate) fn validate_request(caps: &Capabilities, req: &GenerationRequest) -> 
     // ignored the thirteenth reference. `Ref2VaReferences` is constructible only through its
     // validating constructor, so the render path cannot reach a reference list that skipped this.
     let references = request_references(req)?;
-    MiniMaxH3Task::resolve(!req.keyframes().is_empty(), references.is_some())?;
+    // SW-6060: the shared task/checkpoint resolver — keyframes, guide clips, native references and
+    // RefMods compose; an explicit checkpoint that cannot serve them is refused here.
+    MiniMaxH3Task::resolve_request(req)?;
 
     // sc-23402 — the reference-image short edge, refused here for the same reason every gate above
     // is: `validate` is the only thing that runs before the 53 GB text encoder maps. The check is
@@ -75,6 +77,12 @@ pub(crate) fn validate_request(caps: &Capabilities, req: &GenerationRequest) -> 
             }
         }
     }
+    // SW-6060: every guide clip must fit the resolved clip and its overlap trim must be legal.
+    let guides = gen_core_h3::h3_task::plan_guides(
+        &gen_core_h3::h3_task::request_guides(&req.conditioning),
+        geometry.joint.num_frames.max(0) as usize,
+    )?;
+    gen_core_h3::h3_task::output_trim(&guides, geometry.joint.num_frames.max(0) as usize)?;
     let _plan = crate::drivers::render_video_plan_for_request_geometry(
         req,
         geometry.width,
@@ -160,7 +168,7 @@ pub(crate) fn keyframe_anchors(
 /// Resolve the keyframes onto the two anchor slots through the **shared** index contract,
 /// [`gen_core_h3::h3_keyframe::resolve_keyframe_slots`] (sc-26691) — the same function the candle
 /// engine calls, so the two backends cannot disagree about which end an index names.
-fn keyframe_slots(
+pub(super) fn keyframe_slots(
     keyframes: &[KeyframeRef<'_>],
     num_frames: i32,
 ) -> Result<crate::keyframe::KeyframeSlots> {
@@ -273,15 +281,15 @@ pub(crate) fn request_references(req: &GenerationRequest) -> Result<Option<Ref2V
                     audio: audio.clone(),
                 }));
             }
-            // RefMods are collected below by the shared resolver; keyframes belong to `fl2va` and
-            // are resolved by `keyframe_anchors`; everything else is refused upstream by
-            // `Capabilities::accepts`, which default-denies any kind this descriptor does not
-            // advertise.
+            // RefMods are collected below by the shared resolver; keyframes and guide clips are
+            // anchors, resolved by `keyframe_anchors` / `gen_core_h3::h3_task::plan_guides`;
+            // everything else is refused upstream by `Capabilities::accepts`, which default-denies
+            // any kind this descriptor does not advertise.
             _ => {}
         }
     }
-    // SW-6056: the request's effective RefMods (zero strength dropped, keyframes refused), packed
-    // after every native reference. A RefMod-only request is still `ref2va`.
+    // SW-6056: the request's effective RefMods (zero strength dropped), packed after every native
+    // reference. Which checkpoint they ride on is `gen_core_h3::h3_task`'s decision (SW-6060).
     let refmods = gen_core_h3::h3_refmod::request_refmods(
         &req.conditioning,
         gen_core_h3::h3_refmod::request_composition(req),

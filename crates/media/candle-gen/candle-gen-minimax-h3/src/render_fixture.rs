@@ -127,3 +127,79 @@ pub(crate) fn decode_audio(
         ..Default::default()
     })
 }
+
+/// SW-6060 fixture conditioning encoder: a deterministic normalized `[1, 24, T', H/16, W/16]`
+/// latent digesting `frames` (T' on the `17k + 5 -> 5k + 2` lattice), standing in for the video
+/// VAE so anchor and reference rows reach the real noise augmentation, patchify and packing. The
+/// Candle twin of `mlx-gen-minimax-h3::veda_fixture::encode_frames` (same values).
+pub(crate) fn encode_frames(
+    frames: &[candle_gen::gen_core::Image],
+    device: &Device,
+) -> Result<Tensor> {
+    let first = frames
+        .first()
+        .ok_or_else(|| candle_gen::CandleError::Msg("fixture encode: no frames".into()))?;
+    let (w, h) = (first.width as usize, first.height as usize);
+    let (lw, lh) = (w / 16, h / 16);
+    let t = gen_core_h3::h3_task::video_latents_for_frames(frames.len());
+    let mut data = Vec::with_capacity(24 * t * lh * lw);
+    for c in 0..24 {
+        for k in 0..t {
+            let f = &frames[if k == 0 {
+                0
+            } else {
+                (1 + (k - 1) * 4).min(frames.len() - 1)
+            }];
+            for y in 0..lh {
+                for x in 0..lw {
+                    let mut sum = 0u32;
+                    for dy in 0..16 {
+                        let row = (y * 16 + dy) * w;
+                        for dx in 0..16 {
+                            sum += u32::from(f.pixels[(row + x * 16 + dx) * 3]);
+                        }
+                    }
+                    let mean = sum as f32 / (256.0 * 255.0) - 0.5;
+                    data.push(mean * (1.0 + 0.1 * c as f32) + 0.01 * k as f32);
+                }
+            }
+        }
+    }
+    Ok(Tensor::from_vec(data, (1, 24, t, lh, lw), device)?)
+}
+
+/// SW-6060 fixture audio encoder: deterministic normalized `[2, latents, 32]` audio latents (one
+/// latent per 800 samples per channel), standing in for the audio VAE encoder.
+pub(crate) fn encode_audio(
+    track: &candle_gen::gen_core::AudioTrack,
+    device: &Device,
+) -> Result<Tensor> {
+    let channels = usize::from(track.channels.max(1));
+    let per_channel = track.samples.len() / channels;
+    let latents = per_channel.div_ceil(800).max(1);
+    let mut data = Vec::with_capacity(2 * latents * 32);
+    for ch in 0..2 {
+        for l in 0..latents {
+            let s = track.samples[((l * 800).min(per_channel - 1)) * channels + ch % channels];
+            for f in 0..32 {
+                data.push(s * 0.5 + 0.02 * f as f32 - 0.3 + 0.1 * ch as f32);
+            }
+        }
+    }
+    Ok(Tensor::from_vec(data, (2, latents, 32), device)?)
+}
+
+/// SW-6060: the fixture conditioner's grounded / Ref2VA presentation — the fixture context with
+/// its middle rows tagged as vision rows, as a presentation's spliced vision block is.
+pub(crate) fn grounded_context(device: &Device) -> Result<(Tensor, Vec<u32>)> {
+    let tags = (0..6)
+        .map(|i| {
+            if (2..4).contains(&i) {
+                crate::denoise::VIDEO_TAG
+            } else {
+                crate::denoise::TEXT_TAG
+            }
+        })
+        .collect();
+    Ok((context(device)?, tags))
+}

@@ -64,11 +64,11 @@ impl MiniMaxH3 {
         // partition) and a different block path at every other level.
         let keyframes = req.keyframes();
         let references = request_references(req)?;
-        // **The checkpoint decision.** Resolved once, here, and carried to the single
-        // `MiniMaxH3Dit::load` call site — the two partitions are byte-different and structurally
-        // identical, so this is the only thing standing between a `ref2va` request and a plausible
-        // render off the wrong 66 GB. See [`MiniMaxH3Task`].
-        let task = MiniMaxH3Task::resolve(!keyframes.is_empty(), references.is_some())?;
+        // **The checkpoint decision.** Resolved once, here, by the shared resolver (SW-6060), and
+        // carried to the single `MiniMaxH3Dit::load` call site — the two partitions are
+        // byte-different and structurally identical, so this is the only thing standing between a
+        // request and a plausible render off the wrong 66 GB. See [`MiniMaxH3Task`].
+        let (task, resolution) = MiniMaxH3Task::resolve_request(req)?;
         let patch = self.task_dit_config(task)?.patch_size;
         // The rung-4 admission (sc-18662), resolved once and carried to every heavy phase — the
         // conditioning and denoise residency must agree, or half the request streams while the
@@ -78,10 +78,11 @@ impl MiniMaxH3 {
             "h3_residency",
             serde_json::json!({"transformer_window":window,"dtype":format!("{:?}",self.dtype),"task":format!("{task:?}")}),
         );
-        if let Some(refs) = &references {
-            return self.generate_ref2va(
+        if resolution.is_composed() {
+            return self.generate_composed(
                 req,
-                refs,
+                &resolution,
+                references.as_ref(),
                 task,
                 &geometry,
                 &schedule,

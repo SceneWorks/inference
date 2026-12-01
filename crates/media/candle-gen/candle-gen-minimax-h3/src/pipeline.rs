@@ -728,6 +728,35 @@ pub fn ref2va_layout_with_audio_channels(
     )
 }
 
+/// [`PackedLayout::build_composed`] at the request's geometry (SW-6060): anchor blocks (first/last
+/// keyframes and guide clips) and reference blocks (native references, then RefMods) in one
+/// sequence.
+pub fn composed_layout(
+    geometry: &RequestGeometry,
+    text_token_tags: &[u32],
+    anchors: &[crate::dit::positions::AnchorLatentGeometry],
+    references: &[ReferenceLatentGeometry],
+    reference_audio_channels: &[usize],
+    patch: [usize; 3],
+    device: &Device,
+) -> Result<PackedLayout> {
+    if text_token_tags.is_empty() {
+        return Err(CandleError::Msg(
+            "minimax_h3: the packed sequence needs at least one text row".into(),
+        ));
+    }
+    PackedLayout::build_composed(
+        geometry.joint,
+        patch,
+        text_token_tags,
+        AUDIO_CHANNELS,
+        anchors,
+        references,
+        reference_audio_channels,
+        device,
+    )
+}
+
 /// Prepend a request's conditioning rows to its freshly-drawn video rows.
 ///
 /// `MiniMaxH3FL2VAPrepareLatentsStep` in one line: the anchors **lead** the video row stream, and

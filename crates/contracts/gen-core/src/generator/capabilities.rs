@@ -794,6 +794,16 @@ impl Capabilities {
                     "{id}: Veda attention requires MiniMax-H3"
                 )));
             }
+            // SW-6060: the explicit video checkpoint is a MiniMax-H3 video-route control.
+            if let Some(checkpoint) = h3.checkpoint {
+                if !self.supports_family_extension(FamilyExtensionKind::H3Reference) {
+                    return Err(Error::Unsupported(format!(
+                        "{id}: `checkpoint` ({}) selects a MiniMax-H3 video checkpoint and is \
+                         supported only by the MiniMax-H3 video route",
+                        checkpoint.as_str()
+                    )));
+                }
+            }
             // SW-6059: gated on the route, not on RefMod entries — a step curve alone is valid
             // with native references only.
             if let Some(composition) = &h3.refmods {
@@ -1527,6 +1537,30 @@ impl Capabilities {
                          reference clip is resampled from the rate it carries, so the rate must be \
                          a positive finite number"
                     )));
+                }
+            }
+        }
+        // A guide clip (SW-6060) anchors frames and/or a soundtrack; one with neither conditions
+        // nothing, and a soundtrack with no samples or channels has no reading. Per-model bounds
+        // (clip lattice, anchor range, sample rate) stay with the provider.
+        for c in &req.conditioning {
+            if let Conditioning::GuideClip { frames, audio, .. } = c {
+                if frames.is_empty() && audio.is_none() {
+                    return Err(Error::Msg(format!(
+                        "{id}: GuideClip conditioning carries neither frames nor audio — a guide \
+                         anchors at least one of them"
+                    )));
+                }
+                if let Some(a) = audio {
+                    if a.samples.is_empty() || a.channels == 0 || a.sample_rate == 0 {
+                        return Err(Error::Msg(format!(
+                            "{id}: GuideClip conditioning carries an empty soundtrack ({} samples, \
+                             {} channels, {} Hz)",
+                            a.samples.len(),
+                            a.channels,
+                            a.sample_rate
+                        )));
+                    }
                 }
             }
         }

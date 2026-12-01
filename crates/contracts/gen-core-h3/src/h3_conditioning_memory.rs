@@ -496,6 +496,8 @@ pub fn workspace_with_patch(
         let audio = match c {
             Conditioning::ReferenceAudio { audio, .. } => Some(audio),
             Conditioning::ReferenceVideo { audio, .. } => audio.as_ref(),
+            // A guide clip's soundtrack (SW-6060) goes through the same audio encoder.
+            Conditioning::GuideClip { audio, .. } => audio.as_ref(),
             _ => None,
         };
         if let Some(a) = audio {
@@ -772,6 +774,7 @@ mod tests {
             // The short-edge fixtures below scale the plate, which only `diffusers` does.
             reference_image_resize_mode: Some(gen_core::ReferenceImageResizeMode::Diffusers),
             refmods: None,
+            checkpoint: None,
         }
     }
     /// SW-6059: a step curve prices its blurred rows, mixed prefix and re-assembled video rows

@@ -791,6 +791,23 @@ fn layout_envelope_with_patch(req: Request<'_>, patch: [usize; 3]) -> Result<Lay
             // RefMods (SW-6056) are priced after the loop: the engines pack them after every
             // native reference, and they carry no vision or text tokens.
             Conditioning::RefModLatent { .. } => {}
+            // A guide clip (SW-6060) packs its kept frames on the target canvas and its soundtrack
+            // as condition audio rows; it never reaches the vision tower.
+            Conditioning::GuideClip {
+                frames: guide,
+                audio,
+                ..
+            } => {
+                let latents = crate::h3_task::video_latents_for_frames(
+                    crate::h3_task::guide_kept_frames(guide.len()),
+                );
+                if latents > 0 {
+                    spans.insert(spans.len() - 1, [latents, grid[1], grid[2]]);
+                }
+                if let Some(a) = audio {
+                    globals = globals.saturating_add(audio_rows(a)?);
+                }
+            }
             _ => return Err(bad("unsupported H3 conditioning carrier")),
         }
     }

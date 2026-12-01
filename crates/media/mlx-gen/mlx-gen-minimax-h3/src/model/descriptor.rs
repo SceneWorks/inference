@@ -36,6 +36,8 @@ pub fn route() -> RouteRecord {
                     ConditioningKind::ReferenceAudio,
                     // SW-6056: stored RefMod latents, latent-only reference rows.
                     ConditioningKind::RefModLatent,
+                    // SW-6060: guide clips anchored in the generated timeline (clip continuation).
+                    ConditioningKind::GuideClip,
                 ],
                 control_kinds: None,
                 pass0_requirement: Pass0ConditioningRequirement::NoiseStartSupported,

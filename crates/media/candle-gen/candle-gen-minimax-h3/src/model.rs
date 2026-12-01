@@ -69,7 +69,7 @@
 //! values, so [`MiniMaxH3Task`] is the single thing standing between a reference request and a
 //! plausible render off the wrong checkpoint. See that type.
 //!
-//! `generate_ref2va` has **four** conditioning phases rather than three. The DiT is mapped **after
+//! `generate_composed` has **four** conditioning phases rather than three. The DiT is mapped **after
 //! the conditioner and before the decode VAEs** — it is not the last component of the render, the
 //! decode video VAE and the audio VAE follow it — and only ONE of the two 66 GB partitions is ever
 //! mapped, because [`MiniMaxH3Task::partition`] picks exactly one.
@@ -457,12 +457,14 @@ pub(crate) fn require_component_shards(dir: &Path, component: &str) -> Result<()
 /// and `tests/ref2va_checkpoint.rs` pins the selection — structurally without weights, and against
 /// the real bytes of a tensor that differs between the two under `#[ignore]`.
 ///
-/// # Why the task is not simply "are there keyframes"
+/// # How a request resolves to a task (SW-6060)
 ///
-/// `t2va` and `fl2va` share `transformer/`; only `ref2va` moves. A request carrying **both**
-/// keyframes and references is refused rather than silently resolved to one of them — the two
-/// condition the video stream through different mechanisms at different rotary times, and picking
-/// one would discard conditioning the caller asked for.
+/// `t2va` and `fl2va` share `transformer/`; only `ref2va` moves. The decision is the shared
+/// [`gen_core_h3::h3_task::resolve_task`], which the MLX engine and every pricer call too:
+/// keyframes, guide clips, native references and RefMods compose (upstream packs them in one
+/// sequence), an explicit `extensions.h3.checkpoint` is honoured or refused, and an unset one is
+/// derived from the conditioning — native references select `transformer_ref/`, anchors without
+/// them select `transformer/`, RefMods alone select `transformer_ref/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MiniMaxH3Task {
     /// Text only. `transformer/`.
@@ -482,7 +484,9 @@ impl MiniMaxH3Task {
         }
     }
 
-    /// Whether this task reads the vision tower as part of its presentation.
+    /// Whether this task **may** read the vision tower as part of its presentation — an upper
+    /// bound; the request's [`gen_core_h3::h3_task::H3Presentation`] decides (RefMods and guide
+    /// clips never reach the tower).
     ///
     /// `t2va` does not; `fl2va` runs the tower over its keyframes and `ref2va` over its image and
     /// video references. An audio reference contributes **no** vision block, so a `ref2va` request
@@ -492,24 +496,21 @@ impl MiniMaxH3Task {
         matches!(self, Self::Fl2va | Self::Ref2va)
     }
 
-    /// Derive the task from what the request actually conditions on.
-    ///
-    /// `has_keyframes` and `has_references` are passed rather than read off the request so this
-    /// stays a pure, exhaustively testable function — the story requires the selection to be
-    /// covered by a test, and a function that reaches into a `GenerationRequest` can only be
-    /// tested by building one.
-    pub fn resolve(has_keyframes: bool, has_references: bool) -> Result<Self> {
-        match (has_keyframes, has_references) {
-            (false, false) => Ok(Self::T2va),
-            (true, false) => Ok(Self::Fl2va),
-            (false, true) => Ok(Self::Ref2va),
-            (true, true) => Err(CandleError::Msg(format!(
-                "{MODEL_ID}: a request carries both keyframes and references, which are different \
-                 tasks on different checkpoints — `fl2va` pins a literal frame of the generated \
-                 clip from `transformer/`, `ref2va` conditions on unpositioned references from \
-                 `transformer_ref/`. Send one or the other."
-            ))),
+    /// The task the shared resolver chose ([`gen_core_h3::h3_task::resolve_task`]).
+    pub fn from_resolution(resolution: &gen_core_h3::h3_task::H3TaskResolution) -> Self {
+        match resolution.task {
+            gen_core_h3::h3_task::H3Task::T2va => Self::T2va,
+            gen_core_h3::h3_task::H3Task::Fl2va => Self::Fl2va,
+            gen_core_h3::h3_task::H3Task::Ref2va => Self::Ref2va,
         }
+    }
+
+    /// Resolve a whole request (see [`Self::from_resolution`]).
+    pub fn resolve_request(
+        req: &GenerationRequest,
+    ) -> Result<(Self, gen_core_h3::h3_task::H3TaskResolution)> {
+        let resolution = gen_core_h3::h3_task::request_task(req)?;
+        Ok((Self::from_resolution(&resolution), resolution))
     }
 }
 
@@ -544,6 +545,8 @@ pub(crate) fn route_video() -> gen_core::RouteRecord {
                     ConditioningKind::ReferenceAudio,
                     // SW-6056: stored RefMod latents, latent-only reference rows.
                     ConditioningKind::RefModLatent,
+                    // SW-6060: guide clips anchored in the generated timeline (clip continuation).
+                    ConditioningKind::GuideClip,
                 ],
                 control_kinds: None,
                 pass0_requirement: gen_core::Pass0ConditioningRequirement::NoiseStartSupported,
@@ -1035,15 +1038,29 @@ impl MiniMaxH3 {
     /// presence is what makes the task `ref2va`, and re-deriving either half separately is how the
     /// two would drift. [`Generator::validate`] and `Self::generate_impl` (private, hence not
     /// linked) both consume exactly this value, and `tests/ref2va_checkpoint.rs` asserts that
-    /// `MiniMaxH3Task::resolve` is called from nowhere else in the crate — so a weights-free test
+    /// `MiniMaxH3Task::resolve_request` is called from nowhere else in the crate — so a weights-free test
     /// that drives this function is testing the render path's own decision rather than a parallel
     /// restatement of it.
     pub fn resolve_task(
         &self,
         req: &GenerationRequest,
     ) -> Result<(MiniMaxH3Task, Option<Ref2VaReferences>)> {
+        let (task, references, _) = self.resolve_task_with_resolution(req)?;
+        Ok((task, references))
+    }
+
+    /// [`Self::resolve_task`] plus the shared resolver's full answer (SW-6060): the checkpoint,
+    /// the prompt presentation and whether the render is composed.
+    pub fn resolve_task_with_resolution(
+        &self,
+        req: &GenerationRequest,
+    ) -> Result<(
+        MiniMaxH3Task,
+        Option<Ref2VaReferences>,
+        gen_core_h3::h3_task::H3TaskResolution,
+    )> {
         let references = request_references(req)?;
-        let task = MiniMaxH3Task::resolve(!req.keyframes().is_empty(), references.is_some())?;
+        let (task, resolution) = MiniMaxH3Task::resolve_request(req)?;
         for component in task_component_dirs(task) {
             debug_assert_eq!(
                 *component, REFERENCE_DIT_PARTITION,
@@ -1071,7 +1088,7 @@ impl MiniMaxH3 {
                 None => self.tiers.require_reference_dit_unasserted()?,
             }
         }
-        Ok((task, references))
+        Ok((task, references, resolution))
     }
 
     /// The device every phase materializes on.
@@ -1146,7 +1163,13 @@ impl MiniMaxH3 {
     pub fn load_task_dit(&self, partition: &str) -> Result<MiniMaxH3Dit> {
         #[cfg(test)]
         if self.fixture {
-            return crate::render_fixture::dit(&self.device);
+            // The fixture DiT goes through the same adapter fold (SW-6060), so a provider proof
+            // covers LoRA/Turbo beside RefMods on the composed path.
+            let mut dit = crate::render_fixture::dit(&self.device)?;
+            if !self.adapters.is_empty() {
+                crate::adapters::apply_minimax_h3_adapters(&mut dit, &self.adapters)?;
+            }
+            return Ok(dit);
         }
         let policy = crate::block_stream::current();
         let load_device = if policy.is_some() {
@@ -1273,6 +1296,10 @@ impl MiniMaxH3 {
         keep: bool,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<(candle_gen::candle_core::Tensor, Vec<u32>)> {
+        #[cfg(test)]
+        if self.fixture {
+            return crate::render_fixture::grounded_context(&self.device);
+        }
         let tok = MiniMaxH3Tokenizer::from_snapshot(&self.root)?;
 
         let phase = PhaseLog::start("vision_tower");
@@ -1490,11 +1517,11 @@ impl MiniMaxH3 {
         let keyframes = req.keyframes();
         // **The checkpoint decision.** Resolved once, here, and carried to BOTH
         // `MiniMaxH3Dit::load` call sites — the base arm below and the `ref2va` arm in
-        // `generate_ref2va` — each of which takes its partition from `task.partition()` and from
+        // `generate_composed` — each of which takes its partition from `task.partition()` and from
         // nothing else. The two partitions are byte-different and structurally identical, so this
         // is the only thing standing between a `ref2va` request and a plausible render off the
         // wrong 66 GB. See [`MiniMaxH3Task`] and `tests/ref2va_checkpoint.rs`.
-        let (task, references) = self.resolve_task(req)?;
+        let (task, references, resolution) = self.resolve_task_with_resolution(req)?;
         let patch = self.task_dit_config(task)?.patch_size;
         candle_gen::execution::policy(
             "h3_task",
@@ -1507,10 +1534,11 @@ impl MiniMaxH3 {
         let mut warm = candle_gen::lock_recover(&self.warm);
         reached_device.set(true);
         let keep = self.decide_warm(req, task, schedule.num_evals(), &mut warm)?;
-        if let Some(refs) = &references {
-            return self.generate_ref2va(
+        if resolution.is_composed() {
+            return self.generate_composed(
                 req,
-                refs,
+                &resolution,
+                references.as_ref(),
                 task,
                 &geometry,
                 &schedule,
@@ -1764,21 +1792,27 @@ impl MiniMaxH3 {
         })
     }
 
-    /// The **`ref2va` render** — ordered multi-modal references on the `transformer_ref`
-    /// checkpoint (sc-17157).
+    /// The **composed render** (SW-6060) — every request that is not a plain `t2va` / `fl2va` one
+    /// ([`gen_core_h3::h3_task::H3TaskResolution::is_composed`]): Ref2VA, RefMods on either
+    /// checkpoint, keyframes beside references, and clip continuation (guide clips).
     ///
-    /// The phase order is the same staged one `t2va` / `fl2va` use, for the same memory reason, but
-    /// it has **four** conditioning phases rather than three: the vision tower, the 66.7 GB
-    /// conditioner, then the two VAEs, then the 66.3 GB `transformer_ref`. Each is released before
-    /// the next is mapped, so the DiT is never resident alongside the conditioner. It is **not**
-    /// the last thing mapped — the decode video VAE and the audio VAE follow it — but it is the
-    /// last *66 GB* thing, and only ONE of the two 66 GB partitions is ever mapped by a render,
-    /// because [`MiniMaxH3Task::partition`] picks exactly one.
+    /// The sequence is upstream ComfyUI's one `PackedLayout`: `text | anchors | references |
+    /// target audio | target video` ([`crate::denoise::PackedLayout::build_composed`]). Anchors are
+    /// the first/last keyframes (on the target canvas, at frame 0 / the last frame) and the guide
+    /// clips (their `17k + 5` frames on the target canvas and their cropped soundtrack, at their
+    /// resolved frame); references are the native ones, then the RefMods. The prompt is presented
+    /// as the resolution says ([`gen_core_h3::h3_task::H3Presentation`]). The checkpoint is
+    /// `task`'s, resolved once by `resolve_task_with_resolution`.
+    ///
+    /// The phase order is the staged one every task uses: the vision tower and the conditioner,
+    /// then the VAEs (only when something needs encoding — RefMods are stored latents), then the
+    /// DiT; each is released before the next is mapped unless the warm set keeps it.
     #[allow(clippy::too_many_arguments)]
-    fn generate_ref2va(
+    fn generate_composed(
         &self,
         req: &GenerationRequest,
-        references: &Ref2VaReferences,
+        resolution: &gen_core_h3::h3_task::H3TaskResolution,
+        references: Option<&Ref2VaReferences>,
         task: MiniMaxH3Task,
         geometry: &RequestGeometry,
         schedule: &JointSchedule,
@@ -1790,48 +1824,80 @@ impl MiniMaxH3 {
             encode_reference_condition, keyframe_condition_rows, reference_audio_rows,
             reference_clip_to_vae_pixels, KeyframeNoise,
         };
-        use crate::dit::positions::ReferenceLatentGeometry;
+        use crate::dit::positions::{AnchorLatentGeometry, ReferenceLatentGeometry};
         use crate::pipeline::{
-            audio_track_to_encoder_input, prepend_condition_audio_rows,
-            ref2va_layout_with_audio_channels, CANVAS_MAX_PIXELS,
+            audio_track_to_encoder_input, composed_layout, prepend_condition_audio_rows,
+            CANVAS_MAX_PIXELS,
         };
+        use candle_gen::candle_core::Tensor;
+        use gen_core_h3::h3_task::H3Presentation;
 
-        // **The task is the caller's resolved one, and it must be the reference task.** The
-        // parameter carries `resolve_task`'s decision rather than re-deriving it, but a `&self`
-        // method taking a `MiniMaxH3Task` will accept any of the three, and passing `T2va` here
-        // would denoise a reference request off `transformer/` — the exact failure this whole story
-        // exists to prevent. A hard refusal, not a `debug_assert`: release builds strip those.
-        if task != MiniMaxH3Task::Ref2va {
+        // **The task is the caller's resolved one.** It must agree with the resolution it came
+        // from — a hard refusal, not a `debug_assert`: release builds strip those, and a mismatch
+        // would denoise off the other 66 GB partition.
+        if task != MiniMaxH3Task::from_resolution(resolution) {
             return Err(CandleError::Msg(format!(
-                "{MODEL_ID}: generate_ref2va was handed {task:?}, which denoises from `{}` — a \
-                 reference render must be `Ref2va` on `{REFERENCE_DIT_PARTITION}`",
-                task.partition()
+                "{MODEL_ID}: generate_composed was handed {task:?} for a request that resolved to \
+                 {:?} on the {} checkpoint",
+                resolution.task,
+                resolution.checkpoint.as_str()
             )));
         }
 
         let patch = self.task_dit_config(task)?.patch_size;
+        let no_refmods: &[gen_core_h3::h3_reference::RefModReference] = &[];
+        let refmods = references.map_or(no_refmods, |r| r.refmods());
         // SW-6056: every RefMod must patch cleanly at this checkpoint's patch, refused before any
         // weight is read rather than as a reshape error inside the packer.
-        gen_core_h3::h3_refmod::check_refmod_patch(references.refmods(), patch[1], patch[2])?;
-
-        // --- 0. normalize every reference onto the model's own rates and resolutions ------------
-        // References do NOT bind the canvas: the geometry was already resolved (16:9 by default)
-        // and each reference is put on its own resolution here.
-        //
-        // The image short edge is the request's effective one (sc-23402). It sizes the reference and
-        // its latent rows only. Range-checked AT THE READ rather than trusting `validate`: unlike
-        // the MLX port, `generate_impl` does not route through `Generator::validate`, so a caller
-        // that skips validation would otherwise reach `normalize_reference_image`, which accepts any
-        // positive edge and would silently encode an 8192 reference.
-        let reference_short_edge = reference_short_edge_for(req)?;
-        // sc-26691: the image resize mode (default `match`) and the upstream soundtrack bound.
-        let resize_mode = candle_gen::gen_core::effective_reference_image_resize_mode(req);
+        gen_core_h3::h3_refmod::check_refmod_patch(refmods, patch[1], patch[2])?;
         let num_frames = geometry.joint.num_frames;
+
+        // --- 0a. anchors: first/last keyframes, then guide clips, fitted to the target canvas -----
+        let keyframes = req.keyframes();
+        let slots = if keyframes.is_empty() {
+            None
+        } else {
+            Some(keyframe_slots(&keyframes, num_frames)?)
+        };
+        let fitted_keyframes = match &slots {
+            None => Vec::new(),
+            Some(slots) => {
+                let images: Vec<&Image> =
+                    slots.order().iter().map(|&i| keyframes[i].image).collect();
+                crate::keyframe::fit_keyframes(&images, geometry.width, geometry.height)?
+            }
+        };
+        let keyframe_frames: Vec<usize> = slots.as_ref().map_or_else(Vec::new, |slots| {
+            slots
+                .anchors()
+                .into_iter()
+                .map(|a| match a {
+                    crate::dit::positions::KeyframeAnchor::First => 0,
+                    crate::dit::positions::KeyframeAnchor::Last => num_frames - 1,
+                })
+                .collect()
+        });
+        let guide_clips = gen_core_h3::h3_task::request_guides(&req.conditioning);
+        let guide_plans = gen_core_h3::h3_task::plan_guides(&guide_clips, num_frames)?;
+        let trim = gen_core_h3::h3_task::output_trim(&guide_plans, num_frames)?;
+        let fitted_guides: Vec<Vec<Image>> = guide_clips
+            .iter()
+            .zip(&guide_plans)
+            .map(|(g, p)| {
+                gen_core_h3::h3_task::fit_guide_frames(g, p, geometry.width, geometry.height)
+            })
+            .collect::<std::result::Result<_, _>>()?;
+
+        // --- 0b. normalize every native reference onto the model's own rates and resolutions ------
+        // References do NOT bind the canvas. The image short edge is range-checked AT THE READ
+        // (sc-23402) rather than trusting `validate`; the resize mode is the request's (sc-26691).
+        let reference_short_edge = reference_short_edge_for(req)?;
+        let resize_mode = candle_gen::gen_core::effective_reference_image_resize_mode(req);
         let truncate = |a: &candle_gen::gen_core::AudioTrack| {
             gen_core_h3::truncate_reference_audio(a, num_frames, MINIMAX_H3_FPS)
         };
-        let mut normalized: Vec<Ref2VaReference> = Vec::with_capacity(references.len());
-        for r in references.as_slice() {
+        let mut normalized: Vec<Ref2VaReference> = Vec::new();
+        for r in references.map_or(&[][..], |r| r.as_slice()) {
             normalized.push(match r {
                 Ref2VaReference::Image(img) => {
                     Ref2VaReference::Image(crate::reference::resize_reference_image(
@@ -1847,7 +1913,7 @@ impl MiniMaxH3 {
                     frames: crate::reference::normalize_reference_clip(
                         &v.frames,
                         v.fps,
-                        geometry.joint.num_frames,
+                        num_frames,
                         SPATIAL_STRIDE as i32,
                         CANVAS_SHORT_EDGE as i32,
                         i64::from(CANVAS_MAX_PIXELS),
@@ -1863,196 +1929,280 @@ impl MiniMaxH3 {
                 }
             });
         }
-        // **Normalization must not lose a soundtrack.** A clip's own audio rides through
-        // `normalize_reference_clip` by clone, and a reference that arrived without it conditions
-        // the render on fewer audio rows *and* emits one fewer `<Audio j>` label — a shorter,
-        // perfectly runnable sequence. `Ref2VaReferences::audio_label_count` is the boundary's own
-        // count of audio-bearing references, so this is the two counts checked against each other
-        // rather than each side trusting itself.
-        let audio_blocks = normalized.iter().filter(|r| r.audio().is_some()).count();
-        if audio_blocks != references.audio_label_count() {
-            return Err(CandleError::Msg(format!(
-                "{MODEL_ID}: normalization left {audio_blocks} audio-bearing references of the \
-                 {} the request carried",
-                references.audio_label_count()
-            )));
+        // **Normalization must not lose a soundtrack** — the boundary's own count of audio-bearing
+        // references checked against what normalization kept.
+        if let Some(references) = references {
+            let audio_blocks = normalized.iter().filter(|r| r.audio().is_some()).count();
+            if audio_blocks != references.audio_label_count() {
+                return Err(CandleError::Msg(format!(
+                    "{MODEL_ID}: normalization left {audio_blocks} audio-bearing references of the \
+                     {} the request carried",
+                    references.audio_label_count()
+                )));
+            }
         }
         if req.cancel.is_cancelled() {
             return Err(CandleError::Canceled);
         }
 
-        // --- 1. the conditioner: vision tower over the visual references, then the 66.7 GB LM ---
-        //
-        // RefMods are latent-only and never reach the conditioner (SW-6056), so a request whose
-        // only references are RefMods presents its prompt as **plain text** — no vision block,
-        // exactly the t2va encode upstream's RefMod workflow conditions on.
-        let (context, text_tags) = if normalized.is_empty() {
-            let context = self.encode_prompt(&req.prompt, warm, keep, on_progress)?;
-            let tags = vec![crate::denoise::TEXT_TAG; context.dims()[1]];
-            (context, tags)
-        } else {
-            self.encode_prompt_ref2va(&req.prompt, &normalized, warm, keep, on_progress)?
+        // --- 1. the conditioner, presented as the resolution says --------------------------------
+        // RefMods and guide clips are latent-only and never reach it. With native references the
+        // keyframes are latent-only too (upstream `MiniMaxH3AddGuide` after
+        // `MiniMaxH3ReferenceToVideo`); without them the keyframes ground the prompt as in fl2va.
+        let (context, text_tags) = match resolution.presentation {
+            H3Presentation::References => {
+                self.encode_prompt_ref2va(&req.prompt, &normalized, warm, keep, on_progress)?
+            }
+            H3Presentation::GroundedKeyframes => {
+                let refs: Vec<&Image> = fitted_keyframes.iter().collect();
+                self.encode_prompt_grounded(&req.prompt, &refs, warm, keep, on_progress)?
+            }
+            H3Presentation::Text => {
+                let context = self.encode_prompt(&req.prompt, warm, keep, on_progress)?;
+                let tags = vec![crate::denoise::TEXT_TAG; context.dims()[1]];
+                (context, tags)
+            }
         };
         if req.cancel.is_cancelled() {
             return Err(CandleError::Canceled);
         }
 
-        // --- 2. the VAEs: one conditioning latent per visual reference, one soundtrack per -------
-        //        audio-bearing reference. Done before the DiT is mapped.
-        let mut condition_rows: Vec<candle_gen::candle_core::Tensor> = Vec::new();
-        let mut audio_rows_per_ref: Vec<candle_gen::candle_core::Tensor> = Vec::new();
-        let mut geometries: Vec<ReferenceLatentGeometry> = Vec::new();
-        let mut reference_audio_channels = Vec::new();
-        // SW-6059: with a denoising-step curve, every condition latent (native references and
-        // RefMods alike) also gets the rows of its blurred copy, built from the same latent and
-        // seeded noise, which the step curve mixes toward per evaluation.
+        // --- 2. the VAEs: anchors first (noise indices 0..), then native references --------------
+        // SW-6059: with a denoising-step curve every condition latent — anchors, native references
+        // and RefMods alike, as upstream's wrapper re-mixes all of `cond_video_latents` — also gets
+        // the rows of its blurred copy, from the same latent and seeded noise.
         let step_curve = gen_core_h3::h3_refmod::request_step_curve(req);
-        let mut blurred_rows: Vec<candle_gen::candle_core::Tensor> = Vec::new();
-        // The VAEs are mapped only when a native reference needs encoding: RefMods are stored
-        // latents and are never re-encoded from pixels.
-        if !normalized.is_empty() {
-            let phase = PhaseLog::start("reference_vae_audio_encode");
-            let vae = match self.take_warm_encoding_vae(warm)? {
+        let blur = step_curve.is_some();
+        let needs_video_vae = !fitted_keyframes.is_empty()
+            || fitted_guides.iter().any(|f| !f.is_empty())
+            || normalized
+                .iter()
+                .any(|r| !matches!(r, Ref2VaReference::Audio(_)));
+        let needs_audio_encoder = normalized.iter().any(|r| r.audio().is_some())
+            || guide_clips.iter().any(|g| g.audio.is_some());
+        #[cfg(test)]
+        let fixture = self.fixture;
+        #[cfg(not(test))]
+        let fixture = false;
+        let phase = PhaseLog::start("condition_vae_audio_encode");
+        let vae = if needs_video_vae && !fixture {
+            Some(match self.take_warm_encoding_vae(warm)? {
                 Some(vae) => vae,
                 None => MiniMaxH3VideoVae::load(&self.root, &self.device, self.dtype)?,
-            };
-            let audio_enc = match warm.audio_encoder.take() {
+            })
+        } else {
+            None
+        };
+        let audio_enc = if needs_audio_encoder && !fixture {
+            Some(match warm.audio_encoder.take() {
                 Some(held) => held.item,
                 None => self.load_audio_encoder()?,
-            };
-            for (i, r) in normalized.iter().enumerate() {
-                // Audio FIRST, mirroring the packed row order.
-                let num_audio_latents = if let Some(track) = r.audio() {
-                    let wave = audio_track_to_encoder_input(track, &self.device)?;
-                    let posterior = audio_enc.encode(&wave)?;
-                    // The MODE, never a sample — a soundtrack is deterministic conditioning.
-                    let normed = audio_enc.normalize(posterior.mode())?;
-                    // `[B, latent_channels, latents]` -> `[channels, latents, features]`.
-                    let t = normed.permute((0, 2, 1))?.contiguous()?;
-                    reference_audio_channels.push(t.dims()[0]);
-                    let latents = t.dims()[1];
-                    audio_rows_per_ref.push(reference_audio_rows(&t)?);
-                    latents
-                } else {
-                    reference_audio_channels.push(0);
-                    0
-                };
-
-                let (frames, height, width) = match r {
-                    Ref2VaReference::Audio(_) => (0, 0, 0),
-                    Ref2VaReference::Image(img) => {
-                        let pixels =
-                            reference_clip_to_vae_pixels(std::slice::from_ref(img), &self.device)?;
-                        let c = encode_reference_condition(
-                            &vae,
-                            &pixels,
-                            &KeyframeNoise::Seeded,
-                            i,
-                            &self.device,
-                        )?;
-                        let s = c.dims().to_vec();
-                        condition_rows.push(keyframe_condition_rows(
-                            &c,
-                            patch,
-                            &KeyframeNoise::Seeded,
-                            i,
-                            &self.device,
-                        )?);
-                        if step_curve.is_some() {
-                            blurred_rows.push(crate::step_curve::blurred_condition_rows(
-                                &c,
-                                patch,
-                                &KeyframeNoise::Seeded,
-                                i,
-                                &self.device,
-                            )?);
-                        }
-                        (s[2], s[3], s[4])
+            })
+        } else {
+            None
+        };
+        // One visual condition latent -> (rows, blurred rows, latent dims).
+        let encode_visual = |frames: &[Image],
+                             index: usize|
+         -> Result<(Tensor, Option<Tensor>, Vec<usize>)> {
+            let c = match &vae {
+                Some(vae) => {
+                    let pixels = reference_clip_to_vae_pixels(frames, &self.device)?;
+                    encode_reference_condition(
+                        vae,
+                        &pixels,
+                        &KeyframeNoise::Seeded,
+                        index,
+                        &self.device,
+                    )?
+                }
+                None => {
+                    #[cfg(test)]
+                    {
+                        crate::render_fixture::encode_frames(frames, &self.device)?
                     }
-                    Ref2VaReference::Video(v) => {
-                        // Snap DOWN to the VAE's `17n + 5` lattice so nothing is padded.
-                        //
-                        // The `.min` is what keeps a clip from being over-read, and it is safe
-                        // ONLY because `normalize_reference_clip` refuses a normalized clip shorter
-                        // than `MIN_REFERENCE_CLIP_FRAMES` (one whole chunk, 22). Without that
-                        // floor a 13..21-frame clip — 13 is `sample_video_condition_frames`' own
-                        // minimum — would reach the VAE OFF the lattice, where nothing in this
-                        // crate says what the encoder does.
-                        let keep = crate::conditioning::snap_reference_frames_down(v.frames.len())
-                            .min(v.frames.len());
-                        // A hard refusal, not a `debug_assert!` — for the same reason stated at the
-                        // task check above: release builds strip those, so the one configuration
-                        // that would actually encode off the lattice is the one with no check. The
-                        // two upstream floors (`validate` and `normalize_reference_clip`) make this
-                        // unreachable; that is the argument for it being cheap, not for it being
-                        // absent.
-                        if keep < crate::reference::MIN_REFERENCE_CLIP_FRAMES {
+                    #[cfg(not(test))]
+                    {
+                        return Err(CandleError::Msg(format!(
+                            "{MODEL_ID}: a visual condition reached encoding with no video VAE"
+                        )));
+                    }
+                }
+            };
+            let rows =
+                keyframe_condition_rows(&c, patch, &KeyframeNoise::Seeded, index, &self.device)?;
+            let blurred = if blur {
+                Some(crate::step_curve::blurred_condition_rows(
+                    &c,
+                    patch,
+                    &KeyframeNoise::Seeded,
+                    index,
+                    &self.device,
+                )?)
+            } else {
+                None
+            };
+            Ok((rows, blurred, c.dims().to_vec()))
+        };
+        // One soundtrack -> normalized `[channels, latents, features]`, cropped to `max` latents.
+        let encode_audio =
+            |track: &candle_gen::gen_core::AudioTrack, max: Option<usize>| -> Result<Tensor> {
+                let t = match &audio_enc {
+                    Some(enc) => {
+                        let wave = audio_track_to_encoder_input(track, &self.device)?;
+                        let posterior = enc.encode(&wave)?;
+                        // The MODE, never a sample — a soundtrack is deterministic conditioning.
+                        let normed = enc.normalize(posterior.mode())?;
+                        // `[B, latent_channels, latents]` -> `[channels, latents, features]`.
+                        normed.permute((0, 2, 1))?.contiguous()?
+                    }
+                    None => {
+                        #[cfg(test)]
+                        {
+                            crate::render_fixture::encode_audio(track, &self.device)?
+                        }
+                        #[cfg(not(test))]
+                        {
                             return Err(CandleError::Msg(format!(
-                                "{MODEL_ID}: reference {i} snapped to {keep} frames, below the \
-                                 {}-frame `17n + 5` floor — the normalized clip reached the \
-                                 encoder off the lattice",
-                                crate::reference::MIN_REFERENCE_CLIP_FRAMES
+                                "{MODEL_ID}: a soundtrack reached encoding with no audio encoder"
                             )));
                         }
-                        let pixels = reference_clip_to_vae_pixels(&v.frames[..keep], &self.device)?;
-                        let c = encode_reference_condition(
-                            &vae,
-                            &pixels,
-                            &KeyframeNoise::Seeded,
-                            i,
-                            &self.device,
-                        )?;
-                        let s = c.dims().to_vec();
-                        condition_rows.push(keyframe_condition_rows(
-                            &c,
-                            patch,
-                            &KeyframeNoise::Seeded,
-                            i,
-                            &self.device,
-                        )?);
-                        if step_curve.is_some() {
-                            blurred_rows.push(crate::step_curve::blurred_condition_rows(
-                                &c,
-                                patch,
-                                &KeyframeNoise::Seeded,
-                                i,
-                                &self.device,
-                            )?);
-                        }
-                        (s[2], s[3], s[4])
                     }
                 };
-                geometries.push(ReferenceLatentGeometry {
-                    kind: r.kind(),
-                    num_latent_frames: frames,
-                    latent_height: height,
-                    latent_width: width,
-                    num_audio_latents,
-                });
+                match max {
+                    // Upstream crops the encoded latent to the track's remaining time.
+                    Some(max) if t.dims()[1] > max => Ok(t.narrow(1, 0, max)?.contiguous()?),
+                    _ => Ok(t),
+                }
+            };
+
+        let mut condition_rows: Vec<Tensor> = Vec::new();
+        let mut blurred_rows: Vec<Tensor> = Vec::new();
+        let mut condition_audio_rows: Vec<Tensor> = Vec::new();
+        let mut anchor_geometries: Vec<AnchorLatentGeometry> = Vec::new();
+        let mut noise_index = 0usize;
+        for (image, &frame_idx) in fitted_keyframes.iter().zip(&keyframe_frames) {
+            let (rows, blurred, dims) = encode_visual(std::slice::from_ref(image), noise_index)?;
+            noise_index += 1;
+            condition_rows.push(rows);
+            blurred_rows.extend(blurred);
+            anchor_geometries.push(AnchorLatentGeometry {
+                frame_idx,
+                num_latent_frames: dims[2],
+                num_audio_latents: 0,
+                audio_channels: 0,
+            });
+        }
+        for ((clip, plan), frames) in guide_clips.iter().zip(&guide_plans).zip(&fitted_guides) {
+            if !frames.is_empty() {
+                let (rows, blurred, dims) = encode_visual(frames, noise_index)?;
+                noise_index += 1;
+                if dims[2] != plan.latent_frames {
+                    return Err(CandleError::Msg(format!(
+                        "{MODEL_ID}: a {}-frame guide clip encoded to {} latent frames, expected {}",
+                        plan.frames, dims[2], plan.latent_frames
+                    )));
+                }
+                condition_rows.push(rows);
+                blurred_rows.extend(blurred);
             }
+            let (channels, latents) = match clip.audio {
+                Some(track) => {
+                    let t = encode_audio(track, plan.max_audio_latents)?;
+                    let (c, l) = (t.dims()[0], t.dims()[1]);
+                    condition_audio_rows.push(reference_audio_rows(&t)?);
+                    (c, l)
+                }
+                None => (0, 0),
+            };
+            anchor_geometries.push(AnchorLatentGeometry {
+                frame_idx: plan.frame_idx,
+                num_latent_frames: plan.latent_frames,
+                num_audio_latents: latents,
+                audio_channels: channels,
+            });
+        }
+
+        let mut geometries: Vec<ReferenceLatentGeometry> = Vec::new();
+        let mut reference_audio_channels = Vec::new();
+        for (i, r) in normalized.iter().enumerate() {
+            // Audio FIRST, mirroring the packed row order.
+            let num_audio_latents = if let Some(track) = r.audio() {
+                let t = encode_audio(track, None)?;
+                reference_audio_channels.push(t.dims()[0]);
+                let latents = t.dims()[1];
+                condition_audio_rows.push(reference_audio_rows(&t)?);
+                latents
+            } else {
+                reference_audio_channels.push(0);
+                0
+            };
+            let (frames, height, width) = match r {
+                Ref2VaReference::Audio(_) => (0, 0, 0),
+                Ref2VaReference::Image(img) => {
+                    let (rows, blurred, s) =
+                        encode_visual(std::slice::from_ref(img), noise_index + i)?;
+                    condition_rows.push(rows);
+                    blurred_rows.extend(blurred);
+                    (s[2], s[3], s[4])
+                }
+                Ref2VaReference::Video(v) => {
+                    // Snap DOWN to the VAE's `17n + 5` lattice so nothing is padded. Safe only
+                    // because `normalize_reference_clip` refuses a clip below one whole chunk — a
+                    // hard refusal here too, so release builds keep it.
+                    let keep = crate::conditioning::snap_reference_frames_down(v.frames.len())
+                        .min(v.frames.len());
+                    if keep < crate::reference::MIN_REFERENCE_CLIP_FRAMES {
+                        return Err(CandleError::Msg(format!(
+                            "{MODEL_ID}: reference {i} snapped to {keep} frames, below the {}-frame \
+                             `17n + 5` floor — the normalized clip reached the encoder off the \
+                             lattice",
+                            crate::reference::MIN_REFERENCE_CLIP_FRAMES
+                        )));
+                    }
+                    let (rows, blurred, s) = encode_visual(&v.frames[..keep], noise_index + i)?;
+                    condition_rows.push(rows);
+                    blurred_rows.extend(blurred);
+                    (s[2], s[3], s[4])
+                }
+            };
+            geometries.push(ReferenceLatentGeometry {
+                kind: r.kind(),
+                num_latent_frames: frames,
+                latent_height: height,
+                latent_width: width,
+                num_audio_latents,
+            });
+        }
+        if let Some(vae) = vae {
             if keep {
                 warm.video_vae = warm.hold(vae, |w| w.video_vae_decode);
-                warm.audio_encoder = warm.hold(audio_enc, |_| 0);
             } else {
                 drop(vae);
+            }
+        }
+        if let Some(audio_enc) = audio_enc {
+            if keep {
+                warm.audio_encoder = warm.hold(audio_enc, |_| 0);
+            } else {
                 drop(audio_enc);
             }
-            crate::dit::release_device_memory(&self.device)?;
-            phase.done();
         }
+        crate::dit::release_device_memory(&self.device)?;
+        phase.done();
         // --- 2b. RefMods: the stored latent at its request strength, through the SAME noise
         //         augmentation and patchify an encoded reference takes, packed after every native
-        //         reference (seeded noise indices continue the native count).
+        //         reference; the seeded noise index continues the count.
         {
             let (refmod_rows, refmod_blurred, refmod_geometries) =
                 crate::conditioning::refmod_condition_rows_with_blur(
-                    references.refmods(),
+                    refmods,
                     patch,
                     self.dtype,
                     &KeyframeNoise::Seeded,
-                    normalized.len(),
+                    noise_index + normalized.len(),
                     &self.device,
-                    step_curve.is_some(),
+                    blur,
                 )?;
             reference_audio_channels.extend(std::iter::repeat_n(0, refmod_geometries.len()));
             geometries.extend(refmod_geometries);
@@ -2065,15 +2215,16 @@ impl MiniMaxH3 {
         let condition_video = if condition_rows.is_empty() {
             None
         } else {
-            Some(candle_gen::candle_core::Tensor::cat(&condition_rows, 1)?.contiguous()?)
+            Some(Tensor::cat(&condition_rows, 1)?.contiguous()?)
         };
-        let condition_audio = if audio_rows_per_ref.is_empty() {
+        let condition_audio = if condition_audio_rows.is_empty() {
             None
         } else {
-            Some(candle_gen::candle_core::Tensor::cat(&audio_rows_per_ref, 1)?.contiguous()?)
+            Some(Tensor::cat(&condition_audio_rows, 1)?.contiguous()?)
         };
+        drop((condition_rows, condition_audio_rows));
 
-        // --- 3. denoise on `transformer_ref` ----------------------------------------------------
+        // --- 3. denoise on the resolved checkpoint ----------------------------------------------
         // Through `load_task_dit`, NOT a bare `MiniMaxH3Dit::load`. sc-17157 and sc-18728 landed on
         // separate branches and met here: the reference render is the exact case the seam's doc
         // comment names — a denoise path that maps its own DiT would render a `ref2va` job with the
@@ -2091,9 +2242,10 @@ impl MiniMaxH3 {
             }
         };
         debug_assert_eq!(patch, prepared.dit().config().patch_size);
-        let layout = ref2va_layout_with_audio_channels(
+        let layout = composed_layout(
             geometry,
             &text_tags,
+            &anchor_geometries,
             &geometries,
             &reference_audio_channels,
             patch,
@@ -2197,16 +2349,22 @@ impl MiniMaxH3 {
         #[cfg(test)]
         if self.fixture {
             let frames = geometry.joint.num_frames;
-            return Ok(GenerationOutput::Video {
-                frames: crate::render_fixture::decode_video(frames, &rendered.video)?,
-                fps: MINIMAX_H3_FPS as u32,
-                audio: Some(finish_audio(
+            let (frames, audio) = gen_core_h3::h3_task::apply_output_trim(
+                crate::render_fixture::decode_video(frames, &rendered.video)?,
+                finish_audio(
                     crate::render_fixture::decode_audio(
                         &rendered.audio,
                         frames * AUDIO_SAMPLE_RATE as usize / MINIMAX_H3_FPS as usize,
                     )?,
                     geometry,
-                )?),
+                )?,
+                trim,
+                MINIMAX_H3_FPS,
+            )?;
+            return Ok(GenerationOutput::Video {
+                frames,
+                fps: MINIMAX_H3_FPS as u32,
+                audio: Some(audio),
             });
         }
         let phase = PhaseLog::start("video_vae_decode");
@@ -2255,11 +2413,14 @@ impl MiniMaxH3 {
         let audio = finish_audio(audio, geometry)?;
         if frames.len() != geometry.joint.num_frames {
             return Err(CandleError::Msg(format!(
-                "{MODEL_ID}: decoded {} frames for a {}-frame ref2va request",
+                "{MODEL_ID}: decoded {} frames for a {}-frame composed request",
                 frames.len(),
                 geometry.joint.num_frames
             )));
         }
+        // SW-6060: drop the guided overlap the request asked to trim, picture and sound together.
+        let (frames, audio) =
+            gen_core_h3::h3_task::apply_output_trim(frames, audio, trim, MINIMAX_H3_FPS)?;
         Ok(GenerationOutput::Video {
             frames,
             fps: MINIMAX_H3_FPS as u32,
@@ -2285,6 +2446,10 @@ impl MiniMaxH3 {
             sample_video_condition_frames, ReferencePresentation, VIDEO_SAMPLE_FPS,
             VISION_TEMPORAL_PATCH,
         };
+        #[cfg(test)]
+        if self.fixture {
+            return crate::render_fixture::grounded_context(&self.device);
+        }
 
         let tok = MiniMaxH3Tokenizer::from_snapshot(&self.root)?;
 
@@ -2629,7 +2794,7 @@ pub(crate) fn request_references(req: &GenerationRequest) -> Result<Option<Ref2V
 
 /// The request's effective reference-image short edge, **range-checked at the read** (sc-23402).
 ///
-/// [`MiniMaxH3::generate_ref2va`] reads the knob through here rather than calling
+/// [`MiniMaxH3::generate_composed`] reads the knob through here rather than calling
 /// [`candle_gen::gen_core::effective_reference_image_short_edge`] directly, because
 /// [`MiniMaxH3::generate_impl`] does not route through [`Generator::validate`] the way the MLX port
 /// does. Without this, the 1024..=2048 range would hold only for a caller that validated first, and
@@ -2736,7 +2901,7 @@ impl Generator for MiniMaxH3 {
         // **The clip-length floor, on the same side of the boundary as everything else** (sc-17157).
         //
         // `MIN_REFERENCE_CLIP_FRAMES` was enforced only inside `normalize_reference_clip`, whose
-        // sole production caller is `generate_ref2va`. So `validate` ADMITTED a short clip that
+        // sole production caller is `generate_composed`. So `validate` ADMITTED a short clip that
         // `generate` then refused — precisely the late failure this method exists to prevent, and
         // one the crate's own tests had frozen in place by building 4-frame clips and asserting
         // they validate.
@@ -2767,6 +2932,12 @@ impl Generator for MiniMaxH3 {
                 }
             }
         }
+        // SW-6060: every guide clip must fit the resolved clip and its overlap trim must be legal.
+        let guides = gen_core_h3::h3_task::plan_guides(
+            &gen_core_h3::h3_task::request_guides(&req.conditioning),
+            geometry.joint.num_frames,
+        )?;
+        gen_core_h3::h3_task::output_trim(&guides, geometry.joint.num_frames)?;
         let _plan = crate::drivers::render_video_plan_for_request_geometry(
             req,
             geometry.width,
@@ -3085,12 +3256,19 @@ mod tests {
                 .count(),
             2
         );
+        // SW-6060: the composed body encodes every anchor and native reference through one
+        // visual encoder closure, at the selected patch.
         assert_eq!(
-            compact.matches("keyframe_condition_rows(&c,patch,").count(),
-            2
+            compact
+                .matches(
+                    "keyframe_condition_rows(&c,patch,&KeyframeNoise::Seeded,index,&self.device)"
+                )
+                .count(),
+            1
         );
-        // SW-6059: the fl2va keyframes and the ref2va references and RefMods build blurred rows
-        // exactly when the request carries a step curve, and both renders wrap the DiT in it.
+        // SW-6059: the fl2va keyframes and the composed anchors, references and RefMods build
+        // blurred rows exactly when the request carries a step curve, and both renders wrap the DiT
+        // in it.
         assert!(compact.contains("build_condition_rows_with_blur(&vae,&pixels,&anchors,patch,&crate::conditioning::KeyframeNoise::Seeded,&self.device,step_curve.is_some(),)"));
         assert_eq!(
             compact
@@ -3098,13 +3276,11 @@ mod tests {
                 .count(),
             2
         );
-        assert_eq!(
-            compact
-                .matches("ifstep_curve.is_some(){blurred_rows.push(crate::step_curve::blurred_condition_rows(&c,patch,&KeyframeNoise::Seeded,i,&self.device,)?);}")
-                .count(),
-            2
-        );
-        assert!(compact.contains("refmod_condition_rows_with_blur(references.refmods(),patch,self.dtype,&KeyframeNoise::Seeded,normalized.len(),&self.device,step_curve.is_some(),)"));
+        assert!(compact.contains("letblur=step_curve.is_some();"));
+        assert!(compact.contains(
+            "letblurred=ifblur{Some(crate::step_curve::blurred_condition_rows(&c,patch,&KeyframeNoise::Seeded,index,&self.device,)?)}"
+        ));
+        assert!(compact.contains("refmod_condition_rows_with_blur(refmods,patch,self.dtype,&KeyframeNoise::Seeded,noise_index+normalized.len(),&self.device,blur,)"));
         assert_eq!(
             compact
                 .matches("crate::step_curve::StepCurveVelocity::new(&mutmodel,curved);")
@@ -3118,7 +3294,7 @@ mod tests {
             2
         );
         assert!(compact.contains("reference_audio_channels.push(t.dims()[0]);"));
-        assert!(compact.contains("ref2va_layout_with_audio_channels(geometry,&text_tags,&geometries,&reference_audio_channels,patch"));
+        assert!(compact.contains("composed_layout(geometry,&text_tags,&anchor_geometries,&geometries,&reference_audio_channels,patch"));
     }
 
     #[test]
@@ -3508,7 +3684,7 @@ mod tests {
     }
 
     /// SW-6059: RefMod composition through the **real provider render** — `Generator::generate`,
-    /// request resolution, the warm decision, `generate_ref2va`, the step-curve wrapper, the
+    /// request resolution, the warm decision, `generate_composed`, the step-curve wrapper, the
     /// prepared packed DiT and the scheduler — on one provider instance, with the committed tiny
     /// DiT and the fixture conditioner and decoders (`crate::render_fixture`). Sequential requests
     /// reproduce exactly regardless of what ran between them, and each composition control (step
@@ -3604,6 +3780,345 @@ mod tests {
         println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::refmod_composition_renders_through_the_provider_and_inherits_no_prior_state");
     }
 
+    /// SW-6060 provider-render helpers: the fixture generator (committed tiny DiT, fixture
+    /// conditioner, VAE/audio encoders and decoders — `crate::render_fixture`) and deterministic
+    /// media. The Candle twins of the MLX `model::tests::sw6060` helpers.
+    mod sw6060 {
+        use super::*;
+        use candle_gen::gen_core::refmod::{RefModLatentTensor, RefModSourceDtype};
+        use candle_gen::gen_core::{AudioTrack, Conditioning};
+
+        pub(super) fn fixture_generator() -> (tempfile::TempDir, MiniMaxH3) {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = staged_root_with_reference(&tmp);
+            crate::render_fixture::write_partition_configs(&root);
+            let mut generator = MiniMaxH3::load(&LoadSpec::new(WeightsSource::Dir(root))).unwrap();
+            generator.fixture = true;
+            generator.device = Device::Cpu;
+            generator.dtype = DType::F32;
+            (tmp, generator)
+        }
+
+        pub(super) fn picture(w: u32, h: u32, seed: u8) -> Image {
+            Image {
+                width: w,
+                height: h,
+                pixels: (0..w * h * 3)
+                    .map(|i| ((i as u64 * 7 + u64::from(seed) * 31) % 251) as u8)
+                    .collect(),
+            }
+        }
+
+        pub(super) fn soundtrack(seconds: f64, seed: f32) -> AudioTrack {
+            let n = (seconds * 32_000.0) as usize;
+            AudioTrack {
+                samples: (0..n * 2)
+                    .map(|i| ((i as f32) * 0.0007 + seed).sin() * 0.4)
+                    .collect(),
+                sample_rate: AUDIO_SAMPLE_RATE,
+                channels: 2,
+                stems: Vec::new(),
+            }
+        }
+
+        pub(super) fn refmod(frames: usize, seed: f32) -> Conditioning {
+            Conditioning::RefModLatent {
+                latent: RefModLatentTensor::new(
+                    [24, frames, 4, 4],
+                    (0..24 * frames * 16)
+                        .map(|i| ((i as f32) * 0.041 + seed).sin() * 1.3)
+                        .collect(),
+                    RefModSourceDtype::F16,
+                )
+                .unwrap(),
+                strength: 1.0,
+                options: Default::default(),
+            }
+        }
+
+        pub(super) fn request(conditioning: Vec<Conditioning>) -> GenerationRequest {
+            GenerationRequest {
+                prompt: "a portrait".into(),
+                width: 256,
+                height: 256,
+                frames: Some(124),
+                seed: Some(6060),
+                steps: Some(3),
+                conditioning,
+                ..Default::default()
+            }
+        }
+
+        pub(super) fn render(
+            generator: &MiniMaxH3,
+            r: &GenerationRequest,
+        ) -> (Vec<Image>, AudioTrack) {
+            match generator.generate(r, &mut |_| {}) {
+                Ok(GenerationOutput::Video {
+                    frames,
+                    audio: Some(audio),
+                    ..
+                }) => (frames, audio),
+                Ok(_) => panic!("a video render with audio"),
+                Err(e) => panic!("render failed: {e}"),
+            }
+        }
+
+        /// A tiny LoRA on the fixture DiT's `transformer_blocks.0.ff.net.2` (`[64, 32]`), rank 2.
+        pub(super) fn tiny_lora(dir: &std::path::Path) -> PathBuf {
+            let a: Vec<f32> = (0..2 * 32)
+                .map(|i| ((i as f32) * 0.37).sin() * 0.5)
+                .collect();
+            let b: Vec<f32> = (0..64 * 2)
+                .map(|i| ((i as f32) * 0.23).cos() * 0.5)
+                .collect();
+            let bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+            let (a_bytes, b_bytes) = (bytes(&a), bytes(&b));
+            let views = vec![
+                (
+                    "transformer_blocks.0.ff.net.2.lora_A.weight".to_string(),
+                    safetensors::tensor::TensorView::new(
+                        safetensors::Dtype::F32,
+                        vec![2, 32],
+                        &a_bytes,
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "transformer_blocks.0.ff.net.2.lora_B.weight".to_string(),
+                    safetensors::tensor::TensorView::new(
+                        safetensors::Dtype::F32,
+                        vec![64, 2],
+                        &b_bytes,
+                    )
+                    .unwrap(),
+                ),
+            ];
+            let meta = std::collections::HashMap::from([
+                ("format".to_string(), "pt".to_string()),
+                ("alpha".to_string(), "2".to_string()),
+            ]);
+            let path = dir.join("tiny_lora.safetensors");
+            safetensors::serialize_to_file(views, &Some(meta), &path).unwrap();
+            path
+        }
+    }
+
+    /// SW-6060: RefMods compose with first/last keyframes through the **real provider render** —
+    /// `Generator::generate`, the shared task resolver (the base checkpoint, grounded keyframe
+    /// presentation), `generate_composed`, the composed packed layout (keyframe anchors on the target
+    /// canvas then RefMod rows), the prepared packed DiT and the scheduler. Both the keyframes and
+    /// the RefMods reach the render; an explicit reference checkpoint is honoured.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn refmods_compose_with_first_last_keyframes_through_the_provider() {
+        use candle_gen::gen_core::Conditioning;
+        use sw6060::*;
+        let (_root, generator) = fixture_generator();
+        let keyframes = |seed: u8| {
+            vec![
+                Conditioning::Keyframe {
+                    image: picture(256, 256, seed),
+                    frame_idx: 0,
+                    strength: 1.0,
+                },
+                Conditioning::Keyframe {
+                    image: picture(256, 256, seed.wrapping_add(9)),
+                    frame_idx: -1,
+                    strength: 1.0,
+                },
+            ]
+        };
+        let with_refmod = |kf: u8, rm: f32| {
+            let mut c = keyframes(kf);
+            c.push(refmod(2, rm));
+            request(c)
+        };
+        let a = with_refmod(1, 0.0);
+        let (task, _, resolution) = generator.resolve_task_with_resolution(&a).unwrap();
+        assert_eq!(task, MiniMaxH3Task::Fl2va);
+        assert_eq!(resolution.checkpoint, gen_core::H3Checkpoint::Base);
+        assert!(resolution.is_composed());
+        let (first, audio) = render(&generator, &a);
+        assert_eq!(first.len(), 124);
+        assert_eq!(audio.channels, 2);
+        assert_eq!(render(&generator, &a).0[0].pixels, first[0].pixels);
+        let other_refmod = render(&generator, &with_refmod(1, 3.0)).0;
+        assert_ne!(
+            other_refmod[0].pixels, first[0].pixels,
+            "the RefMod reaches the render"
+        );
+        let other_keyframes = render(&generator, &with_refmod(77, 0.0)).0;
+        assert_ne!(
+            other_keyframes[0].pixels, first[0].pixels,
+            "the keyframes reach the render"
+        );
+        let mut on_reference = with_refmod(1, 0.0);
+        on_reference.extensions.h3_mut().checkpoint = Some(gen_core::H3Checkpoint::Reference);
+        assert_eq!(
+            generator.resolve_task(&on_reference).unwrap().0,
+            MiniMaxH3Task::Ref2va
+        );
+        assert_eq!(render(&generator, &on_reference).0.len(), 124);
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::refmods_compose_with_first_last_keyframes_through_the_provider");
+    }
+
+    /// SW-6060: clip continuation through the **real provider render** — a first clip with a
+    /// RefMod on the base checkpoint, then a continuation whose guide clip is the first clip's
+    /// last 22 frames and their soundtrack at frame 0, with the same RefMod, trimmed of the
+    /// overlap. The guide's motion and audio context both reach the render, the RefMod is carried
+    /// on the same checkpoint across both clips, and the trim drops exactly the 22 guided frames
+    /// and their audio.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn clip_continuation_with_refmods_trims_the_overlap_through_the_provider() {
+        use candle_gen::gen_core::{AudioTrack, Conditioning};
+        use sw6060::*;
+        let (_root, generator) = fixture_generator();
+        let base = |mut r: GenerationRequest| {
+            r.extensions.h3_mut().checkpoint = Some(gen_core::H3Checkpoint::Base);
+            r
+        };
+        let clip1 = base(request(vec![refmod(2, 0.0)]));
+        assert_eq!(
+            generator.resolve_task(&clip1).unwrap().0,
+            MiniMaxH3Task::T2va
+        );
+        let (frames1, audio1) = render(&generator, &clip1);
+        assert_eq!(frames1.len(), 124);
+        let tail = frames1[124 - 22..].to_vec();
+        let start = (102.0 * 32_000.0 / 24.0) as usize;
+        let tail_audio = AudioTrack {
+            samples: audio1.samples[start * 2..].to_vec(),
+            ..audio1.clone()
+        };
+        let continuation = |rm: Option<f32>, audio: bool, trim: bool| {
+            let mut c = vec![Conditioning::GuideClip {
+                frames: tail.clone(),
+                audio: audio.then(|| tail_audio.clone()),
+                frame_idx: 0,
+                trim_overlap: trim,
+            }];
+            if let Some(seed) = rm {
+                c.push(refmod(2, seed));
+            }
+            base(request(c))
+        };
+        let clip2 = continuation(Some(0.0), true, true);
+        assert_eq!(
+            generator
+                .resolve_task_with_resolution(&clip2)
+                .unwrap()
+                .2
+                .checkpoint,
+            gen_core::H3Checkpoint::Base,
+            "the continuation keeps clip 1's checkpoint"
+        );
+        let (trimmed, trimmed_audio) = render(&generator, &clip2);
+        let (untrimmed, untrimmed_audio) =
+            render(&generator, &continuation(Some(0.0), true, false));
+        assert_eq!(untrimmed.len(), 124);
+        assert_eq!(trimmed.len(), 124 - 22, "the 22 guided frames are trimmed");
+        let dropped = (22.0 * 32_000.0 / 24.0) as usize;
+        assert_eq!(
+            trimmed_audio.samples.len(),
+            untrimmed_audio.samples.len() - dropped * 2,
+            "the guided frames' audio is trimmed with them"
+        );
+        assert_eq!(
+            &trimmed_audio.samples[..64],
+            &untrimmed_audio.samples[dropped * 2..dropped * 2 + 64]
+        );
+        let no_refmod = render(&generator, &continuation(None, true, false)).0;
+        assert_ne!(no_refmod[0].pixels, untrimmed[0].pixels);
+        let no_audio = render(&generator, &continuation(Some(0.0), false, false)).0;
+        assert_ne!(no_audio[0].pixels, untrimmed[0].pixels);
+        assert_ne!(untrimmed[0].pixels, frames1[0].pixels);
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::clip_continuation_with_refmods_trims_the_overlap_through_the_provider");
+    }
+
+    /// SW-6060: Ref2VA with native image, video-with-soundtrack and audio references plus RefMods
+    /// and an H3 LoRA through the **real provider render** — the reference checkpoint, the Ref2VA
+    /// presentation, native rows then RefMod rows, the adapter folded onto the task DiT. The LoRA
+    /// and the RefMods each change the render; a first-frame keyframe composes beside the
+    /// references.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn ref2va_native_references_with_refmods_and_a_lora_through_the_provider() {
+        use candle_gen::gen_core::Conditioning;
+        use sw6060::*;
+        let (root, generator) = fixture_generator();
+        let natives = || {
+            vec![
+                Conditioning::Reference {
+                    image: picture(128, 96, 3),
+                    strength: None,
+                },
+                Conditioning::ReferenceVideo {
+                    frames: (0..24).map(|i| picture(96, 64, i)).collect(),
+                    fps: 24.0,
+                    audio: Some(soundtrack(1.0, 0.3)),
+                },
+                Conditioning::ReferenceAudio {
+                    audio: soundtrack(0.5, 1.1),
+                    strength: None,
+                },
+            ]
+        };
+        let with = |rm: Option<f32>| {
+            let mut c = natives();
+            if let Some(seed) = rm {
+                c.push(refmod(1, seed));
+            }
+            request(c)
+        };
+        let a = with(Some(0.0));
+        let (task, _, resolution) = generator.resolve_task_with_resolution(&a).unwrap();
+        assert_eq!(task, MiniMaxH3Task::Ref2va);
+        assert_eq!(
+            resolution.presentation,
+            gen_core_h3::h3_task::H3Presentation::References
+        );
+        let plain = render(&generator, &a).0;
+        assert_eq!(plain.len(), 124);
+        assert_ne!(
+            render(&generator, &with(None)).0[0].pixels,
+            plain[0].pixels,
+            "the RefMod reaches the render beside native references"
+        );
+        let mut lora = generator;
+        lora.adapters = vec![adapter_spec(
+            tiny_lora(root.path()),
+            candle_gen::gen_core::AdapterKind::Lora,
+            None,
+            None,
+        )];
+        let adapted = render(&lora, &a).0;
+        assert_eq!(adapted.len(), 124);
+        assert_ne!(
+            adapted[0].pixels, plain[0].pixels,
+            "the LoRA folds onto the ref2va DiT"
+        );
+        let mut keyed = with(Some(0.0));
+        keyed.conditioning.insert(
+            0,
+            Conditioning::Keyframe {
+                image: picture(256, 256, 5),
+                frame_idx: 0,
+                strength: 1.0,
+            },
+        );
+        let keyed_frames = render(&lora, &keyed).0;
+        assert_ne!(keyed_frames[0].pixels, adapted[0].pixels);
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::ref2va_native_references_with_refmods_and_a_lora_through_the_provider");
+    }
+
     fn request(width: u32, height: u32) -> GenerationRequest {
         GenerationRequest {
             prompt: "a slow pan across a rainy street at night".into(),
@@ -3645,7 +4160,17 @@ mod tests {
             (true, false, BASE_DIT_PARTITION),
             (false, true, REFERENCE_DIT_PARTITION),
         ] {
-            let task = MiniMaxH3Task::resolve(has_keyframes, has_references).unwrap();
+            let task = MiniMaxH3Task::from_resolution(
+                &gen_core_h3::h3_task::resolve_task(
+                    gen_core_h3::h3_task::H3ConditioningShape {
+                        keyframes: usize::from(has_keyframes),
+                        native_references: usize::from(has_references),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap(),
+            );
             assert_eq!(task.partition(), expected_partition);
             assert_eq!(resolve_seed(&req), EXPLICIT_SEED);
         }
@@ -3989,7 +4514,7 @@ mod tests {
             // decode VAEs. The two partitions are byte-identical in size, so a build that mapped
             // both would double the sequential peak the manifest admits cards against.
             (
-                "fn generate_ref2va(",
+                "fn generate_composed(",
                 &[
                     (
                         "the 10.4 GB video VAE + the audio VAE encoder, reference encode",
@@ -4091,7 +4616,7 @@ mod tests {
     /// **Every render arm evicts the AdaLN projections, so the contract's exclusion is honest.**
     ///
     /// `memory_strategy::adaln_component` declares 26.02 GB of DiT weights as
-    /// `PrecomputedThenEvicted`. sc-17157 added a **second** render arm (`generate_ref2va`), and a
+    /// `PrecomputedThenEvicted`. sc-17157 added a **second** render arm (`generate_composed`), and a
     /// doc comment cannot see a third; an arm that kept the projections resident would leave the
     /// contract declaring a saving that render does not deliver — the OOM direction.
     ///
@@ -4109,7 +4634,7 @@ mod tests {
             "a render arm constructs `JointDit::new`, which can keep the AdaLN projections \
              resident; build it from a `PreparedJointDit` instead"
         );
-        for arm in ["fn render(", "fn generate_ref2va("] {
+        for arm in ["fn render(", "fn generate_composed("] {
             let body = body_of(&src, arm);
             assert_eq!(
                 body.matches("PreparedJointDit::prepare(").count(),
@@ -4597,23 +5122,28 @@ mod tests {
             .expect_err("audio alone leaves the visual stream unconditioned");
         assert!(e.to_string().contains("cannot be used on its own"), "{e}");
 
-        // Keyframes and references together are two different checkpoints, so the request is
-        // refused rather than silently resolved to one of them.
+        // SW-6060: keyframes beside references compose on the reference checkpoint (upstream
+        // packs `minimax_keyframes` beside `minimax_refs`); an explicit base checkpoint, which
+        // cannot present the references, is refused rather than silently re-routed.
         let keyframe = Conditioning::Keyframe {
             image: ref_image(64, 64),
             frame_idx: 0,
             strength: 1.0,
         };
-        let e = generator
-            .validate(&GenerationRequest {
-                conditioning: vec![keyframe, image],
-                ..base
-            })
-            .expect_err("fl2va and ref2va are different checkpoints");
-        assert!(
-            e.to_string().contains("both keyframes and references"),
-            "{e}"
+        let mut both = GenerationRequest {
+            conditioning: vec![keyframe, image],
+            ..base
+        };
+        generator.validate(&both).unwrap();
+        assert_eq!(
+            MiniMaxH3Task::resolve_request(&both).unwrap().0,
+            MiniMaxH3Task::Ref2va
         );
+        both.extensions.h3_mut().checkpoint = Some(gen_core::H3Checkpoint::Base);
+        let e = generator
+            .validate(&both)
+            .expect_err("references cannot ride on an explicit base checkpoint");
+        assert!(matches!(e, gen_core::Error::Unsupported(_)), "{e}");
     }
 
     /// **Over-cap is rejected at the ENGINE boundary**, with a message naming the cap it tripped.
@@ -4713,20 +5243,34 @@ mod tests {
         assert_eq!(MiniMaxH3Task::Ref2va.partition(), REFERENCE_DIT_PARTITION);
         assert_ne!(BASE_DIT_PARTITION, REFERENCE_DIT_PARTITION);
 
-        assert_eq!(
-            MiniMaxH3Task::resolve(false, false).unwrap(),
-            MiniMaxH3Task::T2va
-        );
-        assert_eq!(
-            MiniMaxH3Task::resolve(true, false).unwrap(),
-            MiniMaxH3Task::Fl2va
-        );
-        assert_eq!(
-            MiniMaxH3Task::resolve(false, true).unwrap(),
-            MiniMaxH3Task::Ref2va
-        );
-        let e = MiniMaxH3Task::resolve(true, true).unwrap_err().to_string();
-        assert!(e.contains("both keyframes and references"), "{e}");
+        // SW-6060: the shared resolver — keyframes and references compose rather than refuse.
+        let task = |keyframes: usize, references: usize| {
+            MiniMaxH3Task::from_resolution(
+                &gen_core_h3::h3_task::resolve_task(
+                    gen_core_h3::h3_task::H3ConditioningShape {
+                        keyframes,
+                        native_references: references,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap(),
+            )
+        };
+        assert_eq!(task(0, 0), MiniMaxH3Task::T2va);
+        assert_eq!(task(1, 0), MiniMaxH3Task::Fl2va);
+        assert_eq!(task(0, 1), MiniMaxH3Task::Ref2va);
+        assert_eq!(task(1, 1), MiniMaxH3Task::Ref2va);
+        let base = gen_core_h3::h3_task::resolve_task(
+            gen_core_h3::h3_task::H3ConditioningShape {
+                keyframes: 1,
+                native_references: 1,
+                ..Default::default()
+            },
+            Some(gen_core::H3Checkpoint::Base),
+        )
+        .unwrap_err();
+        assert!(matches!(base, gen_core::Error::Unsupported(_)), "{base}");
 
         // Only the reference task runs the tower over references; `t2va` has no visual source.
         assert!(!MiniMaxH3Task::T2va.needs_vision_tower());
@@ -4785,8 +5329,8 @@ mod tests {
     }
 
     /// SW-6056: a RefMod-only request resolves to ref2va with no native reference (plain-text
-    /// prompt), strength 0 drops the block (t2va), and RefMods beside keyframes or at an
-    /// out-of-range strength are refused at resolution.
+    /// prompt), strength 0 drops the block (t2va), RefMods beside keyframes compose on the base
+    /// checkpoint (SW-6060), and an out-of-range strength is refused at resolution.
     #[test]
     fn refmod_requests_resolve_to_ref2va() {
         use candle_gen::gen_core::refmod::{RefModLatentTensor, RefModSourceDtype};
@@ -4822,10 +5366,20 @@ mod tests {
             frame_idx: 0,
             strength: 1.0,
         };
-        let e = request_references(&with(vec![keyframe, refmod(1.0)]))
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("RefMods cannot be combined"), "{e}");
+        // SW-6060: RefMods compose beside keyframes (on the base checkpoint the keyframes select).
+        let composed = with(vec![keyframe, refmod(1.0)]);
+        assert_eq!(
+            request_references(&composed)
+                .unwrap()
+                .expect("the RefMod is still a reference block")
+                .refmods()
+                .len(),
+            1
+        );
+        assert_eq!(
+            MiniMaxH3Task::resolve_request(&composed).unwrap().0,
+            MiniMaxH3Task::Fl2va
+        );
         assert!(request_references(&with(vec![refmod(-0.5)])).is_err());
     }
 
@@ -5438,7 +5992,7 @@ mod tests {
     /// **`validate` refuses exactly the clips `generate` would refuse** (sc-17157).
     ///
     /// `MIN_REFERENCE_CLIP_FRAMES` used to be enforced only inside `normalize_reference_clip`,
-    /// which runs deep inside `generate_ref2va`. `validate` therefore ADMITTED a short clip that
+    /// which runs deep inside `generate_composed`. `validate` therefore ADMITTED a short clip that
     /// `generate` then rejected, after the video VAE and the audio encoder had been mapped — the
     /// late-failure shape this whole story removes. Four tests in this module had frozen the defect
     /// in place by building 4-frame clips and asserting they validate; they now build clips that
@@ -5534,9 +6088,9 @@ mod tests {
         assert!(!d.capabilities.supports_negative_prompt);
         assert!(!d.capabilities.supports_guidance);
         assert!(!d.capabilities.supports_true_cfg);
-        // `fl2va` plus all three `ref2va` kinds (sc-17157) — and NOT `VideoClip`, which this model
-        // has no in-context-clip mechanism for and which default-deny turns into a typed
-        // `Unsupported`.
+        // `fl2va` plus all three `ref2va` kinds (sc-17157), RefMods (SW-6056) and guide clips
+        // (SW-6060) — and NOT `VideoClip`, the LTX in-context-clip mechanism this model does not
+        // have, which default-deny turns into a typed `Unsupported`.
         assert_eq!(
             d.capabilities.conditioning,
             vec![
@@ -5545,6 +6099,7 @@ mod tests {
                 ConditioningKind::ReferenceVideo,
                 ConditioningKind::ReferenceAudio,
                 ConditioningKind::RefModLatent,
+                ConditioningKind::GuideClip,
             ]
         );
         assert!(!d
@@ -5737,7 +6292,7 @@ mod tests {
     ///
     /// `generate_impl` does not call `Generator::validate` (the MLX port does), and
     /// `normalize_reference_image` accepts any positive edge — so the read
-    /// `generate_ref2va` goes through is the gate, and this drives that read directly: no weights,
+    /// `generate_composed` goes through is the gate, and this drives that read directly: no weights,
     /// no device.
     #[test]
     fn the_generate_path_read_refuses_an_out_of_range_reference_short_edge() {
@@ -5770,17 +6325,17 @@ mod tests {
         assert_eq!(reference_short_edge_for(&request(576, 320)).unwrap(), 2048);
 
         // The render path must READ through the checked helper. Without this, reverting
-        // `generate_ref2va` to `effective_reference_image_short_edge(req)` would leave every
+        // `generate_composed` to `effective_reference_image_short_edge(req)` would leave every
         // assertion above green while an unvalidated edge flowed straight into
         // `normalize_reference_image` — the defect this test exists for.
-        let body = body_of(&production_source(), "fn generate_ref2va(");
+        let body = body_of(&production_source(), "fn generate_composed(");
         assert!(
             body.contains("reference_short_edge_for(req)?"),
-            "generate_ref2va must resolve the short edge through the range-checked helper"
+            "generate_composed must resolve the short edge through the range-checked helper"
         );
         assert!(
             !body.contains("effective_reference_image_short_edge"),
-            "generate_ref2va must NOT read the knob directly, bypassing the range check"
+            "generate_composed must NOT read the knob directly, bypassing the range check"
         );
     }
 

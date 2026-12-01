@@ -247,7 +247,7 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
 /// bare `clear_cache()`. sc-17145 measured a single sweep leaving a straggler counted as active in
 /// roughly one run in five under load, because the Metal command buffer that used the weights had
 /// not retired by the time `eval` returned; every phase boundary in [`MiniMaxH3::generate_impl`]
-/// and [`MiniMaxH3::generate_ref2va`] hands 10–67 GB back through this function, so the straggler
+/// and [`MiniMaxH3::generate_composed`] hands 10–67 GB back through this function, so the straggler
 /// is a whole component's worth.
 pub(super) fn release<T>(component: T) {
     drop(component);
@@ -319,7 +319,13 @@ impl MiniMaxH3 {
     pub(super) fn load_task_dit(&self, task: MiniMaxH3Task) -> Result<MiniMaxH3Dit> {
         #[cfg(test)]
         if self.fixture.is_some() {
-            return crate::veda_fixture::dit();
+            // The fixture DiT goes through the same adapter fold (SW-6060), so a provider proof
+            // covers LoRA/Turbo beside RefMods on the composed path.
+            let mut dit = crate::veda_fixture::dit()?;
+            if !self.adapters.is_empty() {
+                crate::adapters::apply_minimax_h3_adapters(&mut dit, &self.adapters)?;
+            }
+            return Ok(dit);
         }
         let mut dit = MiniMaxH3Dit::load_dir(self.task_dit_dir(task), self.dtype)?;
         if !self.adapters.is_empty() {

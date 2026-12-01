@@ -17,14 +17,13 @@
 //!
 //! # Task resolution
 //!
-//! A request carrying a non-zero-strength RefMod is a **`ref2va`** request and renders on the
-//! reference checkpoint (upstream's fixture workflow uses the Ref2VA checkpoint). A RefMod at
-//! strength 0 is removed — it injects no tokens, so a request whose only conditioning is
+//! [`crate::h3_task`] owns it (SW-6060). A RefMod never moves a request off the checkpoint its
+//! other conditioning (or its explicit `checkpoint`) selects: RefMods alone default to the
+//! reference checkpoint (upstream's reference RefMod workflow), and beside first/last keyframes or
+//! guide clips they compose on the base checkpoint those anchors are trained on, packed after the
+//! anchors exactly as upstream's `PackedLayout` packs `minimax_refs` after `minimax_keyframes`. A
+//! RefMod at strength 0 is removed — it injects no tokens, so a request whose only conditioning is
 //! zero-strength RefMods renders exactly as without them (`t2va`).
-//!
-//! RefMods together with `fl2va` first/last-frame keyframes are **refused**, not silently re-tasked:
-//! upstream applies RefMods on the fl2va checkpoint too, but that packing (keyframe anchor rows plus
-//! reference rows on `transformer/`) is not implemented by this engine.
 
 use gen_core::refmod::{
     resolve_composition, RefModComposition, RefModCropBox, RefModEntryOptions, RefModLatentTensor,
@@ -66,25 +65,13 @@ pub fn request_composition(req: &GenerationRequest) -> Option<&RefModComposition
 /// The request's resolved composition ([`gen_core::refmod::resolve_composition`]): the effective
 /// blocks in packed order (copies expanded, axis sides selected, scramble applied, retention and
 /// strength combined, zero contribution removed) and their expanded token total. Every latent is
-/// checked against the H3 geometry and RefMods beside keyframes are refused with an actionable
-/// error. `composition` is the request-level half (`None` = identity).
+/// checked against the H3 geometry. `composition` is the request-level half (`None` = identity).
 pub fn request_refmod_resolution(
     conditioning: &[Conditioning],
     composition: Option<&RefModComposition>,
 ) -> Result<RefModResolution> {
-    let has_keyframes = conditioning
-        .iter()
-        .any(|c| matches!(c, Conditioning::Keyframe { .. }));
     let mut entries = Vec::new();
     for (i, (latent, strength, options)) in request_refmod_entries(conditioning).enumerate() {
-        if has_keyframes {
-            return Err(Error::Unsupported(
-                "minimax-h3: RefMods cannot be combined with first/last-frame keyframes yet — \
-                 keyframes run the fl2va task and RefMods are packed as ref2va reference rows; \
-                 remove the keyframes or the RefMods"
-                    .into(),
-            ));
-        }
         if latent.channels() != REFMOD_LATENT_CHANNELS {
             return Err(Error::Msg(format!(
                 "minimax-h3: RefMod {i} has {} latent channels; the H3 video VAE has {}",
@@ -346,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn keyframes_bad_strengths_and_more_than_sixteen_rows_are_refused() {
+    fn keyframes_compose_and_bad_strengths_and_more_than_sixteen_rows_are_refused() {
         let kf = Conditioning::Keyframe {
             image: image(32, 32),
             frame_idx: 0,
@@ -357,11 +344,8 @@ mod tests {
             strength: s,
             options: Default::default(),
         };
-        let e = request_refmods(&[kf, rm(1.0)], None).unwrap_err();
-        assert!(matches!(e, Error::Unsupported(_)), "{e}");
-        assert!(e
-            .to_string()
-            .contains("remove the keyframes or the RefMods"));
+        // SW-6060: RefMods compose beside keyframes; the keyframe is not a RefMod block.
+        assert_eq!(request_refmods(&[kf, rm(1.0)], None).unwrap().len(), 1);
         for bad in [1.5, -0.5, f32::NAN] {
             let e = request_refmods(&[rm(bad)], None).unwrap_err().to_string();
             assert!(e.contains("outside 0..=1"), "{e}");

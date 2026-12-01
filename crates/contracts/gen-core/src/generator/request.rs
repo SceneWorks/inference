@@ -194,7 +194,9 @@ impl GenerationRequest {
                 | Conditioning::VideoSync { .. }
                 | Conditioning::ConversationHistory { .. }
                 // A RefMod is an already-encoded latent, not an image input to any encoder.
-                | Conditioning::RefModLatent { .. } => 0,
+                | Conditioning::RefModLatent { .. }
+                // A guide clip is temporal context on the frame axis, like a clip.
+                | Conditioning::GuideClip { .. } => 0,
             };
             count.saturating_add(increment)
         })
@@ -543,6 +545,19 @@ impl GenerationRequest {
                     // here so this floor stays the one place that owns conditioning floats.
                     if let Some(&x) = latent.data().iter().find(|x| !x.is_finite()) {
                         return Some(("conditioning.ref_mod_latent.latent", x));
+                    }
+                }
+                Conditioning::GuideClip {
+                    frames: _,
+                    audio,
+                    frame_idx: _,
+                    trim_overlap: _,
+                } => {
+                    if let Some(&x) = audio
+                        .as_ref()
+                        .and_then(|a| a.samples.iter().find(|x| !x.is_finite()))
+                    {
+                        return Some(("conditioning.guide_clip.audio", x));
                     }
                 }
             }

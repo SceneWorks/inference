@@ -833,6 +833,7 @@ fn conditioning_name(conditioning: ConditioningKind) -> &'static str {
         ConditioningKind::VideoSync => "videoSync",
         ConditioningKind::ConversationHistory => "conversationHistory",
         ConditioningKind::RefModLatent => "refModLatent",
+        ConditioningKind::GuideClip => "guideClip",
     }
 }
 

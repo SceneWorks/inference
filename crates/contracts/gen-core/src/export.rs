@@ -2644,7 +2644,9 @@ fn derive_route_modes(
             {
                 push("image_to_video");
             }
-            if caps.accepts(ConditioningKind::VideoClip) {
+            if caps.accepts(ConditioningKind::VideoClip)
+                || caps.accepts(ConditioningKind::GuideClip)
+            {
                 push("video_to_video");
             }
             if caps.accepts(ConditioningKind::ControlClip)
@@ -2782,6 +2784,7 @@ pub fn conditioning_name(kind: ConditioningKind) -> &'static str {
         ConditioningKind::VideoSync => "videoSync",
         ConditioningKind::ConversationHistory => "conversationHistory",
         ConditioningKind::RefModLatent => "refModLatent",
+        ConditioningKind::GuideClip => "guideClip",
     }
 }
 

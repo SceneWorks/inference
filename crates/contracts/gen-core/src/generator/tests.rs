@@ -3697,3 +3697,101 @@ fn refmod_composition_is_gated_to_the_h3_video_route_and_validated() {
         .to_string();
     assert!(e.contains("step curve value -0.5"), "{e}");
 }
+
+/// SW-6060: a guide clip is default-denied on every route that does not advertise
+/// `ConditioningKind::GuideClip`; where it is advertised the shared floor refuses one that anchors
+/// nothing or carries an empty or non-finite soundtrack; and the explicit H3 checkpoint is a video
+/// route control (`H3Reference`), refused elsewhere.
+#[test]
+fn guide_clip_is_default_denied_floored_and_the_h3_checkpoint_is_gated() {
+    let frame = crate::Image {
+        width: 4,
+        height: 4,
+        pixels: vec![0; 48],
+    };
+    let track = |samples: Vec<f32>| crate::AudioTrack {
+        samples,
+        sample_rate: 32_000,
+        channels: 2,
+        stems: Vec::new(),
+    };
+    let req = |frames: Vec<crate::Image>, audio: Option<crate::AudioTrack>| GenerationRequest {
+        prompt: "p".into(),
+        width: 64,
+        height: 64,
+        conditioning: vec![Conditioning::GuideClip {
+            frames,
+            audio,
+            frame_idx: 0,
+            trim_overlap: true,
+        }],
+        ..Default::default()
+    };
+    let continuation = req(vec![frame.clone(); 5], Some(track(vec![0.1; 64])));
+    assert_eq!(
+        continuation.conditioning[0].kind(),
+        ConditioningKind::GuideClip
+    );
+    assert_eq!(continuation.image_reference_count(), 0);
+    let plain = Capabilities {
+        conditioning: vec![ConditioningKind::Keyframe, ConditioningKind::VideoClip],
+        max_count: 1,
+        max_size: 4096,
+        ..Default::default()
+    };
+    assert!(matches!(
+        plain.validate_request("plain", &continuation),
+        Err(Error::Unsupported(_))
+    ));
+    let h3 = Capabilities {
+        conditioning: vec![ConditioningKind::GuideClip],
+        max_count: 1,
+        max_size: 4096,
+        supported_family_extensions: vec![FamilyExtensionKind::H3Reference],
+        ..Default::default()
+    };
+    assert!(h3.validate_request("h3", &continuation).is_ok());
+    assert!(h3
+        .validate_request("h3", &req(Vec::new(), Some(track(vec![0.1; 64]))))
+        .is_ok());
+    let e = h3
+        .validate_request("h3", &req(Vec::new(), None))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("neither frames nor audio"), "{e}");
+    let e = h3
+        .validate_request("h3", &req(vec![frame.clone()], Some(track(Vec::new()))))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("empty soundtrack"), "{e}");
+    let e = h3
+        .validate_request("h3", &req(vec![frame], Some(track(vec![f32::NAN; 4]))))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("conditioning.guide_clip.audio"), "{e}");
+    assert_eq!(
+        crate::export::conditioning_name(ConditioningKind::GuideClip),
+        "guideClip"
+    );
+
+    // The explicit checkpoint: honoured on the H3 video route, refused elsewhere.
+    let mut pinned = continuation.clone();
+    pinned.extensions.h3_mut().checkpoint = Some(crate::H3Checkpoint::Base);
+    assert!(h3.validate_request("h3", &pinned).is_ok());
+    let no_h3 = Capabilities {
+        conditioning: vec![ConditioningKind::GuideClip],
+        max_count: 1,
+        max_size: 4096,
+        ..Default::default()
+    };
+    let e = no_h3.validate_request("other", &pinned).unwrap_err();
+    assert!(matches!(e, Error::Unsupported(_)), "{e}");
+    assert_eq!(
+        crate::H3Checkpoint::Reference.partition(),
+        "transformer_ref"
+    );
+    assert_eq!(
+        serde_json::to_string(&crate::H3Checkpoint::Reference).unwrap(),
+        "\"reference\""
+    );
+}

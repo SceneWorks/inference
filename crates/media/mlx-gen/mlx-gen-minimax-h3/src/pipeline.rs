@@ -828,6 +828,33 @@ pub fn ref2va_layout_with_audio_channels(
     )
 }
 
+/// [`PackedLayout::build_composed`] at the request's geometry (SW-6060): anchor blocks (first/last
+/// keyframes and guide clips) and reference blocks (native references, then RefMods) in one
+/// sequence.
+pub fn composed_layout(
+    geometry: &RequestGeometry,
+    text_token_tags: &[i32],
+    anchors: &[crate::dit::positions::AnchorLatentGeometry],
+    references: &[crate::dit::positions::ReferenceLatentGeometry],
+    reference_audio_channels: &[i32],
+    patch: [i32; 3],
+) -> Result<PackedLayout> {
+    if text_token_tags.is_empty() {
+        return Err(Error::Msg(
+            "minimax_h3: the packed sequence needs at least one text row".into(),
+        ));
+    }
+    PackedLayout::build_composed(
+        geometry.joint,
+        patch,
+        text_token_tags,
+        i32::from(AUDIO_OUTPUT_CHANNELS),
+        anchors,
+        references,
+        reference_audio_channels,
+    )
+}
+
 /// Prepend a `ref2va` request's **reference soundtrack** rows to its freshly-drawn audio rows.
 ///
 /// The audio sibling of [`prepend_condition_rows`], and checked against the layout for the same

@@ -321,6 +321,33 @@ pub enum Conditioning {
         strength: f32,
         options: crate::refmod::RefModEntryOptions,
     },
+    /// A **guide clip anchored in the generated timeline** (SW-6060) — the MiniMax-H3 clip
+    /// continuation carrier, upstream ComfyUI `MiniMaxH3AddGuide`.
+    ///
+    /// `frames` (the previous clip's tail: its *motion* context) and/or `audio` (that tail's
+    /// soundtrack: its *audio* context) are VAE-encoded and packed as **non-denoised** condition
+    /// rows whose rotary time starts at pixel frame `frame_idx` of the generated clip (negative
+    /// counts from the end). One frame anchors a single latent frame; a clip of five or more frames
+    /// is cropped down to the model's `17k + 5` clip lattice; the soundtrack is cropped to the time
+    /// left in the generated track. Continuing a clip is one guide at `frame_idx 0` carrying the
+    /// source's last `17k + 5` frames and their audio.
+    ///
+    /// `trim_overlap` asks the provider to drop the guided frames (and their audio) from the
+    /// **output**, so concatenating it after the source clip does not repeat the overlap. A guide at
+    /// the start trims the head, one ending on the last frame trims the tail; an interior guide
+    /// cannot be trimmed without splitting the clip and is refused.
+    ///
+    /// A distinct variant, not an overload: [`Keyframe`](Self::Keyframe) is a single image at one of
+    /// two fixed ends with a denoise-mask strength, and [`VideoClip`](Self::VideoClip) is the LTX
+    /// IC-LoRA in-context clip with a denoise-mask strength and no soundtrack. A guide carries a
+    /// soundtrack, has no strength (its rows sit at the checkpoint's trained conditioning
+    /// timestep), and may trim the output. Default-deny through [`ConditioningKind::GuideClip`].
+    GuideClip {
+        frames: Vec<Image>,
+        audio: Option<AudioTrack>,
+        frame_idx: i32,
+        trim_overlap: bool,
+    },
 }
 
 impl Conditioning {
@@ -346,6 +373,7 @@ impl Conditioning {
             Conditioning::VideoSync { .. } => ConditioningKind::VideoSync,
             Conditioning::ConversationHistory { .. } => ConditioningKind::ConversationHistory,
             Conditioning::RefModLatent { .. } => ConditioningKind::RefModLatent,
+            Conditioning::GuideClip { .. } => ConditioningKind::GuideClip,
         }
     }
 }
@@ -421,4 +449,9 @@ pub enum ConditioningKind {
     /// `refModLatent`). Distinct from [`Reference`](Self::Reference) so every route that predates
     /// RefMods refuses one as a typed [`Error::Unsupported`] rather than misreading a latent.
     RefModLatent,
+    /// A guide clip anchored in the generated timeline with its own soundtrack
+    /// ([`Conditioning::GuideClip`], SW-6060; wire name `guideClip`) — MiniMax-H3 clip
+    /// continuation. Distinct from [`VideoClip`](Self::VideoClip) so no in-context-clip provider is
+    /// handed a soundtrack-bearing, strength-free guide it would misread.
+    GuideClip,
 }
