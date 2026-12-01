@@ -99,16 +99,28 @@ fn to_llm_config(cfg: &GemmaConfig) -> ModelConfig {
     }
 }
 
-/// Insert one projection or embedding (`{base}.weight`, or MLX packed `.scales`/`.biases`, or
-/// stored GGML U8 blocks) from `vb` into `map`, host-staging packed codecs for `candle-llm`.
+/// Insert one projection or embedding (`{base}.weight`, checkpoint-native projection, MLX packed
+/// `.scales`/`.biases`, or stored GGML U8 blocks) from `vb` into `map`/`native`, host-staging
+/// packed codecs for `candle-llm`.
 fn insert_proj(
     map: &mut HashMap<String, Tensor>,
+    native: &mut HashMap<
+        String,
+        std::sync::Arc<dyn candle_gen::candle_nn::linear::NativeLinearWeight>,
+    >,
     vb: &VarBuilder,
     base: &str,
+    allow_native: bool,
     dtype: DType,
 ) -> Result<()> {
     let wkey = format!("{base}.weight");
     let scales_key = format!("{base}.scales");
+    if allow_native {
+        if let Some(op) = vb.native_linear_weight(&wkey)? {
+            native.insert(wkey, op);
+            return Ok(());
+        }
+    }
     if vb.contains_tensor(&scales_key) {
         let host_vb = vb.clone().set_device(Device::Cpu);
         map.insert(
@@ -145,7 +157,8 @@ impl GemmaEncoder {
         let dtype = DType::BF16;
 
         let mut map: HashMap<String, Tensor> = HashMap::with_capacity(cfg.num_layers * 13 + 4);
-        insert_proj(&mut map, &vb, "embed_tokens", dtype)?;
+        let mut native = HashMap::new();
+        insert_proj(&mut map, &mut native, &vb, "embed_tokens", false, dtype)?;
         for i in 0..cfg.num_layers {
             let b = format!("layers.{i}");
             for norm in [
@@ -168,7 +181,14 @@ impl GemmaEncoder {
                 "mlp.up_proj",
                 "mlp.down_proj",
             ] {
-                insert_proj(&mut map, &vb, &format!("{b}.{proj}"), dtype)?;
+                insert_proj(
+                    &mut map,
+                    &mut native,
+                    &vb,
+                    &format!("{b}.{proj}"),
+                    true,
+                    dtype,
+                )?;
             }
         }
         map.insert(
@@ -176,7 +196,7 @@ impl GemmaEncoder {
             vb.get_unchecked_dtype("norm.weight", dtype)?,
         );
 
-        let llm_w = LlmWeights::from_map(map, device.clone());
+        let llm_w = LlmWeights::from_map_with_native(map, native, device.clone());
         let model_cfg = to_llm_config(cfg);
         let opts = EncoderLoadOptions::encoder_only()
             .with_weight_prefix("")

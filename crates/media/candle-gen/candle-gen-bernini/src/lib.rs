@@ -34,7 +34,7 @@
 //! [`connector::MlpConnector`] (`for_gen`/`for_vit`), the planner→renderer [`mar`] handoff
 //! (`four_streams` / `post_process_input_embeds` / `mar_schedule`), and the ViT-conditioned
 //! [`vit_guidance`] combine modes. Part 2 adds the remaining planner modules: the Qwen2.5-VL
-//! [`vision`] tower (windowed/full attention + patch merger) + its [`vit_preprocess`] (smart_resize /
+//! [`candle_llm::Qwen25VisionModel`] tower (windowed/full attention + patch merger) + its [`vit_preprocess`] (smart_resize /
 //! patch pack / nframes), the [`clip_diff`] flow-matching ViT diffusion head (AdaLN-zero + triple-CFG
 //! `sample`), the MAR reveal loop ([`mar::sample_vit_embed`]), and the [`assembly`] + [`template`]
 //! input glue. These are **library modules** — the remaining follow-up beyond this slice is the

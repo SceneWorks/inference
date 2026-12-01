@@ -6,8 +6,10 @@
 //! weights (stored GGML or MLX-affine triples) and dequantize only selected embedding rows.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use candle_gen::candle_core::{DType, Device, Result, Tensor};
+use candle_gen::candle_nn::linear::NativeLinearWeight;
 use candle_gen::candle_nn::VarBuilder;
 #[cfg(any(test, all(test, feature = "cuda")))]
 use candle_gen::quant::QLinear;
@@ -114,9 +116,10 @@ fn z_image_model_config(cfg: &TextEncoderConfig) -> ModelConfig {
     }
 }
 
-/// Insert a projection (or token embedding) from `vb` into `tensors` under `full_base`, respecting
-/// `WeightStorage` so dense loads ignore affine siblings and packed loads preserve stored GGML /
-/// MLX-affine triples without casting packed codes to floats.
+/// Insert a projection (or token embedding) from `vb` into `tensors`/`native` under `full_base`,
+/// preserving checkpoint-native projections (e.g. FP8/ConvRot) and respecting `WeightStorage` so
+/// dense loads ignore affine siblings and packed loads preserve stored GGML / MLX-affine triples
+/// without casting packed codes to floats.
 #[allow(clippy::too_many_arguments)]
 fn collect_linear_or_embed(
     vb: &VarBuilder,
@@ -125,16 +128,29 @@ fn collect_linear_or_embed(
     rows: usize,
     cols: usize,
     bias: bool,
+    allow_native: bool,
     storage: WeightStorage,
     tensors: &mut HashMap<String, Tensor>,
+    native: &mut HashMap<String, Arc<dyn NativeLinearWeight>>,
 ) -> Result<()> {
+    let w_rel = format!("{rel_base}.weight");
+    let w_full = format!("{full_base}.weight");
+    if allow_native {
+        if let Some(op) = vb.native_linear_weight_with_shape(&w_rel, Some((rows, cols)))? {
+            native.insert(w_full, op);
+            if bias {
+                let b_key = format!("{rel_base}.bias");
+                if vb.contains_tensor(&b_key) {
+                    tensors.insert(format!("{full_base}.bias"), vb.get(rows, &b_key)?);
+                }
+            }
+            return Ok(());
+        }
+    }
     if matches!(storage, WeightStorage::DetectPacked) {
         if candle_gen::candle_layers::stored_ggml::stored_ggml_vb(vb, rel_base)?.is_some() {
             let w_vb = vb.clone().set_dtype(DType::U8).set_device(Device::Cpu);
-            tensors.insert(
-                format!("{full_base}.weight"),
-                w_vb.get_unchecked(&format!("{rel_base}.weight"))?,
-            );
+            tensors.insert(w_full, w_vb.get_unchecked(&w_rel)?);
             if bias {
                 let b_key = format!("{rel_base}.bias");
                 if vb.contains_tensor(&b_key) {
@@ -147,10 +163,7 @@ fn collect_linear_or_embed(
         if vb.contains_tensor(&scales_key) {
             let w_vb = vb.clone().set_dtype(DType::U32).set_device(Device::Cpu);
             let s_vb = vb.clone().set_dtype(DType::F32).set_device(Device::Cpu);
-            tensors.insert(
-                format!("{full_base}.weight"),
-                w_vb.get_unchecked(&format!("{rel_base}.weight"))?,
-            );
+            tensors.insert(w_full, w_vb.get_unchecked(&w_rel)?);
             tensors.insert(
                 format!("{full_base}.scales"),
                 s_vb.get_unchecked(&scales_key)?,
@@ -169,10 +182,7 @@ fn collect_linear_or_embed(
         }
     }
 
-    tensors.insert(
-        format!("{full_base}.weight"),
-        vb.get((rows, cols), &format!("{rel_base}.weight"))?,
-    );
+    tensors.insert(w_full, vb.get((rows, cols), &w_rel)?);
     if bias {
         let b_key = format!("{rel_base}.bias");
         if vb.contains_tensor(&b_key) {
@@ -190,6 +200,7 @@ fn collect_weights(
 ) -> Result<Weights> {
     let vb_model = vb.pp("model");
     let mut tensors = HashMap::new();
+    let mut native = HashMap::new();
 
     collect_linear_or_embed(
         &vb_model,
@@ -198,8 +209,10 @@ fn collect_weights(
         cfg.vocab_size,
         cfg.hidden_size,
         false,
+        false,
         storage,
         &mut tensors,
+        &mut native,
     )?;
 
     let q_dim = cfg.num_attention_heads * cfg.head_dim;
@@ -235,8 +248,10 @@ fn collect_weights(
             q_dim,
             cfg.hidden_size,
             attn_bias,
+            true,
             storage,
             &mut tensors,
+            &mut native,
         )?;
         collect_linear_or_embed(
             &vb_l,
@@ -245,8 +260,10 @@ fn collect_weights(
             kv_dim,
             cfg.hidden_size,
             attn_bias,
+            true,
             storage,
             &mut tensors,
+            &mut native,
         )?;
         collect_linear_or_embed(
             &vb_l,
@@ -255,8 +272,10 @@ fn collect_weights(
             kv_dim,
             cfg.hidden_size,
             attn_bias,
+            true,
             storage,
             &mut tensors,
+            &mut native,
         )?;
         collect_linear_or_embed(
             &vb_l,
@@ -265,8 +284,10 @@ fn collect_weights(
             cfg.hidden_size,
             q_dim,
             attn_bias,
+            true,
             storage,
             &mut tensors,
+            &mut native,
         )?;
         collect_linear_or_embed(
             &vb_l,
@@ -275,8 +296,10 @@ fn collect_weights(
             cfg.intermediate_size,
             cfg.hidden_size,
             false,
+            true,
             storage,
             &mut tensors,
+            &mut native,
         )?;
         collect_linear_or_embed(
             &vb_l,
@@ -285,8 +308,10 @@ fn collect_weights(
             cfg.intermediate_size,
             cfg.hidden_size,
             false,
+            true,
             storage,
             &mut tensors,
+            &mut native,
         )?;
         collect_linear_or_embed(
             &vb_l,
@@ -295,12 +320,18 @@ fn collect_weights(
             cfg.hidden_size,
             cfg.intermediate_size,
             false,
+            true,
             storage,
             &mut tensors,
+            &mut native,
         )?;
     }
 
-    Ok(Weights::from_map(tensors, vb.device().clone()))
+    Ok(Weights::from_map_with_native(
+        tensors,
+        native,
+        vb.device().clone(),
+    ))
 }
 
 /// Qwen3 conditioning from the checkpoint's `model.*` keys, backed by [`candle_llm::CausalLm`].
@@ -333,12 +364,13 @@ impl ZImageTextEncoder {
                 candle_gen::candle_core::Error::Msg(format!("z-image load layers: {e}"))
             })?;
         let weights = collect_weights(cfg, &vb, loaded_layers, storage)?;
-        let lm = CausalLm::from_weights_dtype_with_options(
+        let lm = CausalLm::from_weights_on_device_with_options(
             &weights,
             "model",
             model_cfg,
             None,
             vb.dtype(),
+            vb.device(),
             &options,
         )
         .map_err(llm_err)?;

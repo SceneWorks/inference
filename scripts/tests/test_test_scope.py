@@ -336,7 +336,7 @@ class RealWorkspaceTests(unittest.TestCase):
         affected = self.affected("crates/media/mlx-gen/mlx-gen-sdxl/src/lib.rs")
         self.assertEqual({name for name in affected if name.startswith("mlx-gen-")}, {
             "mlx-gen-sdxl", "mlx-gen-clip", "mlx-gen-flux", "mlx-gen-chroma", "mlx-gen-instantid",
-            "mlx-gen-kolors", "mlx-gen-mochi", "mlx-gen-pulid", "mlx-gen-sd3", "mlx-gen-supra2", "mlx-gen-svd",
+            "mlx-gen-kolors", "mlx-gen-pulid", "mlx-gen-sd3", "mlx-gen-supra2",
             "mlx-gen-catalog", "mlx-gen-ios-catalog",
             # Independent tests that conservatively read their containing MLX source tree.
             "mlx-gen-ltx", "mlx-gen-sensenova", "mlx-gen-wan",
@@ -345,8 +345,13 @@ class RealWorkspaceTests(unittest.TestCase):
             self.assertIn("crates/media/mlx-gen", self.test_reads[reader])
             self.assertNotIn("crates/media/mlx-gen", self.lib_reads[reader])
         self.assertTrue({"runtime-macos", "runtime-ios", "ios-smoke"}.issubset(affected))
+        self.assertNotIn("mlx-gen-mochi", affected)
+        self.assertNotIn("mlx-gen-svd", affected)
         self.assertNotIn("mlx-gen-iris", affected)
         self.assertNotIn("candle-gen-flux2", affected)
+        # Shared tower edits still select mlx-gen + its bundles and direct source readers.
+        tower_affected = self.affected("crates/media/mlx-gen/src/towers/t5.rs")
+        self.assertTrue({"mlx-gen", "mlx-gen-catalog", "runtime-macos", "runtime-ios"}.issubset(tower_affected))
 
     def test_a_contract_change_runs_shared_crates_bundles_and_exact_source_readers(self) -> None:
         changed = "crates/contracts/gen-core/src/lib.rs"

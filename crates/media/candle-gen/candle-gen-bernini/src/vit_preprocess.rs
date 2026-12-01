@@ -1,5 +1,5 @@
 //! ViT (Qwen2.5-VL) image/video preprocessing — packed patch pixels + `grid_thw` for the
-//! [`crate::vision::VisionTower`]. Candle sibling of `mlx-gen-bernini/src/vit_preprocess.rs` (sc-5136).
+//! [`candle_llm::Qwen25VisionModel`]. Candle sibling of `mlx-gen-bernini/src/vit_preprocess.rs` (sc-5136).
 //!
 //! Port of `Qwen2VLImageProcessor`:
 //!   - [`smart_resize`] — target `(h_bar, w_bar)` divisible by `factor = patch·merge` (28), total

@@ -7,8 +7,10 @@
 //! `language_model.model.*` keys, all 40 layers + `norm`/`lm_head` for caption upsampling).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use candle_gen::candle_core::{DType, Device, Error as CandleCoreError, Result, Tensor, D};
+use candle_gen::candle_nn::linear::NativeLinearWeight;
 use candle_gen::candle_nn::VarBuilder;
 use candle_gen::gen_core::Quant;
 use candle_llm::core_llm::ComputePrecision;
@@ -41,10 +43,18 @@ fn collect_vb_weight_shaped(
     rel_base: &str,
     full_base: &str,
     shape: (usize, usize),
+    allow_native: bool,
     out: &mut HashMap<String, Tensor>,
+    native: &mut HashMap<String, Arc<dyn NativeLinearWeight>>,
 ) -> Result<()> {
     let w_rel = format!("{rel_base}.weight");
     let w_full = format!("{full_base}.weight");
+    if allow_native {
+        if let Some(op) = vb.native_linear_weight_with_shape(&w_rel, Some(shape))? {
+            native.insert(w_full, op);
+            return Ok(());
+        }
+    }
     if candle_gen::candle_layers::stored_ggml::stored_ggml_vb(vb, rel_base)?.is_some() {
         let host_vb = vb.clone().set_device(Device::Cpu);
         out.insert(w_full, host_vb.get_unchecked_dtype(&w_rel, DType::U8)?);
@@ -114,12 +124,15 @@ impl Flux2PromptEncoder {
             }
         };
         let mut tensors = HashMap::new();
+        let mut native = HashMap::new();
         collect_vb_weight_shaped(
             &model,
             "embed_tokens",
             &join_p("embed_tokens"),
             (cfg.te_vocab_size, cfg.te_hidden_size),
+            false,
             &mut tensors,
+            &mut native,
         )?;
         let (h, inter, nh, nkv, hd) = (
             cfg.te_hidden_size,
@@ -159,7 +172,15 @@ impl Flux2PromptEncoder {
                 ("mlp.up_proj", (inter, h)),
                 ("mlp.down_proj", (h, inter)),
             ] {
-                collect_vb_weight_shaped(&lvb, proj, &format!("{lf}.{proj}"), shape, &mut tensors)?;
+                collect_vb_weight_shaped(
+                    &lvb,
+                    proj,
+                    &format!("{lf}.{proj}"),
+                    shape,
+                    true,
+                    &mut tensors,
+                    &mut native,
+                )?;
             }
         }
         if !cfg.te_qk_norm {
@@ -169,7 +190,9 @@ impl Flux2PromptEncoder {
                 "lm_head",
                 "language_model.lm_head",
                 (cfg.te_vocab_size, h),
+                true,
                 &mut tensors,
+                &mut native,
             )?;
         }
 
@@ -203,13 +226,14 @@ impl Flux2PromptEncoder {
             mrope_section: None,
             gemma4: None,
         };
-        let weights = LlmWeights::from_map(tensors, vb.device().clone());
-        let lm = CausalLm::from_weights_dtype_with_options(
+        let weights = LlmWeights::from_map_with_native(tensors, native, vb.device().clone());
+        let lm = CausalLm::from_weights_on_device_with_options(
             &weights,
             prefix,
             model_cfg,
             None,
             vb.dtype(),
+            vb.device(),
             &options,
         )
         .map_err(from_llm)?;
@@ -735,6 +759,281 @@ mod tests {
         let (rq, _) = rot.apply(&q, &q)?;
         assert_eq!(rq.dims4()?, (1, 2, cap - 1, 4));
         assert!(check_seq_len(cap + 1, rot.max_seq()?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn native_projections_construct_without_dense_coefficient_reads() -> Result<()> {
+        use candle_gen::candle_core::Shape;
+        use candle_gen::candle_nn::var_builder::SimpleBackend;
+        use candle_gen::candle_nn::Init;
+
+        #[derive(Clone)]
+        struct RefusingDenseNative {
+            dims: (usize, usize),
+            device: Device,
+        }
+
+        impl NativeLinearWeight for RefusingDenseNative {
+            fn forward(&self, _x: &Tensor, _bias: Option<&Tensor>) -> Result<Tensor> {
+                unreachable!("constructor-only test never executes forward")
+            }
+            fn dense_weight(&self) -> Result<Tensor> {
+                panic!("native projection must not materialize dense_weight during construction");
+            }
+            fn compute_dtype(&self) -> DType {
+                DType::F32
+            }
+            fn format_id(&self) -> &'static str {
+                "fp8-e4m3-scalar-v1"
+            }
+            fn resident_bytes(&self) -> u64 {
+                (self.dims.0 * self.dims.1) as u64
+            }
+            fn dims(&self) -> (usize, usize) {
+                self.dims
+            }
+            fn device(&self) -> &Device {
+                &self.device
+            }
+        }
+
+        struct NativeOnlyBackend {
+            dense: HashMap<String, Tensor>,
+            native: HashMap<String, Arc<RefusingDenseNative>>,
+        }
+
+        impl SimpleBackend for NativeOnlyBackend {
+            fn get(
+                &self,
+                _s: Shape,
+                name: &str,
+                _h: Init,
+                dtype: DType,
+                dev: &Device,
+            ) -> Result<Tensor> {
+                self.get_unchecked(name, dtype, dev)
+            }
+            fn get_unchecked(&self, name: &str, dtype: DType, dev: &Device) -> Result<Tensor> {
+                assert!(
+                    !self.native.contains_key(name),
+                    "native projection `{name}` bypassed native_linear_weight_with_shape via dense read"
+                );
+                let t = self
+                    .dense
+                    .get(name)
+                    .ok_or_else(|| CandleCoreError::Msg(format!("missing {name}")))?;
+                t.to_dtype(dtype)?.to_device(dev)
+            }
+            fn native_linear_weight(
+                &self,
+                name: &str,
+                shape: Option<(usize, usize)>,
+                _dtype: DType,
+                _dev: &Device,
+            ) -> Result<Option<Arc<dyn NativeLinearWeight>>> {
+                Ok(self.native.get(name).map(|n| {
+                    if let Some(expected) = shape {
+                        assert_eq!(n.dims, expected, "shape mismatch for `{name}`");
+                    }
+                    Arc::clone(n) as Arc<dyn NativeLinearWeight>
+                }))
+            }
+            fn contains_tensor(&self, name: &str) -> bool {
+                self.dense.contains_key(name) || self.native.contains_key(name)
+            }
+        }
+
+        for (mut cfg, is_dev) in [
+            (crate::config::Flux2Config::klein_9b(), false),
+            (crate::config::Flux2Config::dev(), true),
+        ] {
+            cfg.te_hidden_size = 8;
+            cfg.te_intermediate_size = 16;
+            cfg.te_n_layers = 2;
+            cfg.te_n_heads = 2;
+            cfg.te_n_kv_heads = 1;
+            cfg.te_head_dim = 4;
+            cfg.te_vocab_size = 16;
+            cfg.te_out_layers = [0, 1, 2];
+            let pfx = cfg.te_prefix;
+            let (h, inter, nh, nkv, hd) = (
+                cfg.te_hidden_size,
+                cfg.te_intermediate_size,
+                cfg.te_n_heads,
+                cfg.te_n_kv_heads,
+                cfg.te_head_dim,
+            );
+            let mut dense = HashMap::new();
+            let mut native = HashMap::new();
+            dense.insert(
+                format!("{pfx}.embed_tokens.weight"),
+                Tensor::zeros((cfg.te_vocab_size, h), DType::F32, &Device::Cpu)?,
+            );
+            for i in 0..cfg.te_n_layers {
+                let lp = format!("{pfx}.layers.{i}");
+                dense.insert(
+                    format!("{lp}.input_layernorm.weight"),
+                    Tensor::ones(h, DType::F32, &Device::Cpu)?,
+                );
+                dense.insert(
+                    format!("{lp}.post_attention_layernorm.weight"),
+                    Tensor::ones(h, DType::F32, &Device::Cpu)?,
+                );
+                if cfg.te_qk_norm {
+                    dense.insert(
+                        format!("{lp}.self_attn.q_norm.weight"),
+                        Tensor::ones(hd, DType::F32, &Device::Cpu)?,
+                    );
+                    dense.insert(
+                        format!("{lp}.self_attn.k_norm.weight"),
+                        Tensor::ones(hd, DType::F32, &Device::Cpu)?,
+                    );
+                }
+                for (proj, dims) in [
+                    ("self_attn.q_proj", (nh * hd, h)),
+                    ("self_attn.k_proj", (nkv * hd, h)),
+                    ("self_attn.v_proj", (nkv * hd, h)),
+                    ("self_attn.o_proj", (h, nh * hd)),
+                    ("mlp.gate_proj", (inter, h)),
+                    ("mlp.up_proj", (inter, h)),
+                    ("mlp.down_proj", (h, inter)),
+                ] {
+                    native.insert(
+                        format!("{lp}.{proj}.weight"),
+                        Arc::new(RefusingDenseNative {
+                            dims,
+                            device: Device::Cpu,
+                        }),
+                    );
+                }
+            }
+            if is_dev {
+                dense.insert(
+                    format!("{pfx}.norm.weight"),
+                    Tensor::ones(h, DType::F32, &Device::Cpu)?,
+                );
+                native.insert(
+                    "language_model.lm_head.weight".into(),
+                    Arc::new(RefusingDenseNative {
+                        dims: (cfg.te_vocab_size, h),
+                        device: Device::Cpu,
+                    }),
+                );
+            }
+            let expected_native = native.len() as u64;
+            let vb = VarBuilder::from_backend(
+                Box::new(NativeOnlyBackend { dense, native }),
+                DType::F32,
+                Device::Cpu,
+            );
+            let encoder = Flux2PromptEncoder::new(&cfg, vb)?;
+            let census = encoder.lm.weight_census();
+            assert_eq!(census.projections.fp8_e4m3.count, expected_native);
+            assert_eq!(census.projections.dense.count, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mlx_affine_packed_encoder_repacks_onto_target_device() -> Result<()> {
+        let dev = Device::Cpu;
+        for (mut cfg, is_dev) in [
+            (crate::config::Flux2Config::klein_9b(), false),
+            (crate::config::Flux2Config::dev(), true),
+        ] {
+            // MLX group size 64 requires in_dim divisible by 64.
+            cfg.te_hidden_size = 64;
+            cfg.te_intermediate_size = 64;
+            cfg.te_n_layers = 1;
+            cfg.te_n_heads = 2;
+            cfg.te_n_kv_heads = 2;
+            cfg.te_head_dim = 32;
+            cfg.te_vocab_size = 16;
+            cfg.te_out_layers = [0, 1, 1];
+            let pfx = cfg.te_prefix;
+            let (h, inter, nh, nkv, hd) = (
+                cfg.te_hidden_size,
+                cfg.te_intermediate_size,
+                cfg.te_n_heads,
+                cfg.te_n_kv_heads,
+                cfg.te_head_dim,
+            );
+            let mut tensors = HashMap::new();
+            let insert_mlx_q4 = |map: &mut HashMap<String, Tensor>,
+                                 base: &str,
+                                 out_dim: usize,
+                                 in_dim: usize|
+             -> Result<()> {
+                // 4-bit group-64: 8 nibbles per U32 -> in_dim / 8 cols, in_dim / 64 scale cols.
+                map.insert(
+                    format!("{base}.weight"),
+                    Tensor::zeros((out_dim, in_dim / 8), DType::U32, &Device::Cpu)?,
+                );
+                map.insert(
+                    format!("{base}.scales"),
+                    Tensor::ones((out_dim, in_dim / 64), DType::F32, &Device::Cpu)?,
+                );
+                map.insert(
+                    format!("{base}.biases"),
+                    Tensor::zeros((out_dim, in_dim / 64), DType::F32, &Device::Cpu)?,
+                );
+                Ok(())
+            };
+            tensors.insert(
+                format!("{pfx}.embed_tokens.weight"),
+                Tensor::zeros((cfg.te_vocab_size, h), DType::F32, &dev)?,
+            );
+            let lp = format!("{pfx}.layers.0");
+            tensors.insert(
+                format!("{lp}.input_layernorm.weight"),
+                Tensor::ones(h, DType::F32, &dev)?,
+            );
+            tensors.insert(
+                format!("{lp}.post_attention_layernorm.weight"),
+                Tensor::ones(h, DType::F32, &dev)?,
+            );
+            if cfg.te_qk_norm {
+                tensors.insert(
+                    format!("{lp}.self_attn.q_norm.weight"),
+                    Tensor::ones(hd, DType::F32, &dev)?,
+                );
+                tensors.insert(
+                    format!("{lp}.self_attn.k_norm.weight"),
+                    Tensor::ones(hd, DType::F32, &dev)?,
+                );
+            }
+            for (proj, (out_dim, in_dim)) in [
+                ("self_attn.q_proj", (nh * hd, h)),
+                ("self_attn.k_proj", (nkv * hd, h)),
+                ("self_attn.v_proj", (nkv * hd, h)),
+                ("self_attn.o_proj", (h, nh * hd)),
+                ("mlp.gate_proj", (inter, h)),
+                ("mlp.up_proj", (inter, h)),
+                ("mlp.down_proj", (h, inter)),
+            ] {
+                insert_mlx_q4(&mut tensors, &format!("{lp}.{proj}"), out_dim, in_dim)?;
+            }
+            if is_dev {
+                tensors.insert(
+                    format!("{pfx}.norm.weight"),
+                    Tensor::ones(h, DType::F32, &dev)?,
+                );
+                insert_mlx_q4(&mut tensors, "language_model.lm_head", cfg.te_vocab_size, h)?;
+            }
+            let expected_ggml = if is_dev { 8 } else { 7 };
+            let vb = VarBuilder::from_tensors(tensors, DType::F32, &dev);
+            let encoder = Flux2PromptEncoder::new(&cfg, vb)?;
+            let census = encoder.lm.weight_census();
+            assert_eq!(census.projections.ggml.count, expected_ggml);
+            assert_eq!(census.projections.dense.count, 0);
+            let proj_devices = encoder.lm.projection_devices();
+            assert_eq!(proj_devices.len(), expected_ggml as usize);
+            assert!(
+                proj_devices.iter().all(|d| d.same_device(encoder.device())),
+                "every repacked MLX-affine projection must reside on the target execution device"
+            );
+        }
         Ok(())
     }
 }

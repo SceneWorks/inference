@@ -1011,6 +1011,18 @@ impl QuantizedLinear {
         }
     }
 
+    /// The device the quantized weight resides on.
+    pub fn device(&self) -> Device {
+        match &self.inner {
+            QuantizedWeight::Matmul(QMatMul::QTensor(q)) | QuantizedWeight::Dequant(q) => {
+                q.device()
+            }
+            QuantizedWeight::Matmul(QMatMul::Tensor(t) | QMatMul::TensorF16(t)) => {
+                t.device().clone()
+            }
+        }
+    }
+
     /// Whether the forward dequantizes the weight and multiplies the activation densely (built by
     /// [`Self::quantize_dequantized`] or an MLX affine source) instead of through `QMatMul`, which
     /// quantizes the activation.
@@ -1961,6 +1973,16 @@ impl Projection {
             Projection::Dense(_) => false,
             Projection::Adapted(a) => a.is_quantized(),
             _ => true,
+        }
+    }
+
+    /// The device this projection's resident weight storage lives on, when exposed directly.
+    pub fn device(&self) -> Option<Device> {
+        match self {
+            Projection::Dense(l) => Some(l.weight().device().clone()),
+            Projection::Quantized(q) => Some(q.device()),
+            Projection::Checkpoint(p, _) => p.layer.native_device().cloned(),
+            Projection::Adapted(_) | Projection::Prism(_) | Projection::Nvfp4(_) => None,
         }
     }
 

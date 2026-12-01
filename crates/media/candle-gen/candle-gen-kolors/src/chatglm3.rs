@@ -69,13 +69,28 @@ fn to_llm_config(cfg: &ChatGlmConfig) -> ModelConfig {
 /// codecs for `candle-llm`.
 fn insert_proj(
     map: &mut HashMap<String, Tensor>,
+    native: &mut HashMap<
+        String,
+        std::sync::Arc<dyn candle_gen::candle_nn::linear::NativeLinearWeight>,
+    >,
     vb: &VarBuilder,
     base: &str,
     with_bias: bool,
+    allow_native: bool,
     dtype: DType,
 ) -> CandleResult<()> {
     let wkey = format!("{base}.weight");
     let scales_key = format!("{base}.scales");
+    if allow_native {
+        if let Some(op) = vb.native_linear_weight(&wkey)? {
+            native.insert(wkey, op);
+            if with_bias {
+                let bkey = format!("{base}.bias");
+                map.insert(bkey.clone(), vb.get_unchecked_dtype(&bkey, dtype)?);
+            }
+            return Ok(());
+        }
+    }
     if vb.contains_tensor(&scales_key) {
         let host_vb = vb.clone().set_device(Device::Cpu);
         map.insert(
@@ -127,7 +142,16 @@ impl ChatGlmModel {
         let dtype = vb.dtype();
 
         let mut map: HashMap<String, Tensor> = HashMap::with_capacity(cfg.num_layers * 8 + 4);
-        insert_proj(&mut map, &vb, "embedding.word_embeddings", false, dtype)?;
+        let mut native = HashMap::new();
+        insert_proj(
+            &mut map,
+            &mut native,
+            &vb,
+            "embedding.word_embeddings",
+            false,
+            false,
+            dtype,
+        )?;
         for i in 0..cfg.num_layers {
             let b = format!("encoder.layers.{i}");
             for norm in ["input_layernorm.weight", "post_attention_layernorm.weight"] {
@@ -136,35 +160,43 @@ impl ChatGlmModel {
             }
             insert_proj(
                 &mut map,
+                &mut native,
                 &vb,
                 &format!("{b}.self_attention.query_key_value"),
+                true,
                 true,
                 dtype,
             )?;
             insert_proj(
                 &mut map,
+                &mut native,
                 &vb,
                 &format!("{b}.self_attention.dense"),
                 false,
+                true,
                 dtype,
             )?;
             insert_proj(
                 &mut map,
+                &mut native,
                 &vb,
                 &format!("{b}.mlp.dense_h_to_4h"),
                 false,
+                true,
                 dtype,
             )?;
             insert_proj(
                 &mut map,
+                &mut native,
                 &vb,
                 &format!("{b}.mlp.dense_4h_to_h"),
                 false,
+                true,
                 dtype,
             )?;
         }
 
-        let llm_w = LlmWeights::from_map(map, device.clone());
+        let llm_w = LlmWeights::from_map_with_native(map, native, device.clone());
         let model_cfg = to_llm_config(&cfg);
         let opts = EncoderLoadOptions::encoder_only()
             .with_load_final_norm(false)

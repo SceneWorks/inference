@@ -25,7 +25,7 @@
 //! `proj_out` projection; the RMSNorm weights `norm_q`/`norm_k`/`txt_norm` stay dense, they are not
 //! `Linear`). The `text_encoder/` (the fused Qwen2.5-VL **language model `model.*` AND the vision
 //! tower `visual.*`**) and the `vae/` ship **dense bf16 in every tier**, so [`crate::text_encoder`] /
-//! [`crate::vision`] keep their stock `candle_nn` loaders and [`guard_dense`] trips loudly if a TE
+//! [`candle_llm::Qwen25VisionModel`] keep their stock loaders and [`guard_dense`] trips loudly if a TE
 //! weight ever unexpectedly grows a `.scales` sibling.
 //!
 //! **The packed forward dequantizes the weight into a dense matmul (sc-7702)** — it does *not* take

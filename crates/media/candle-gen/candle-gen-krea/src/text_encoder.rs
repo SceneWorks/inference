@@ -382,12 +382,13 @@ impl KreaTextEncoder {
             gemma4: None,
         };
         let llm_weights = LlmWeights::from_map(tensors, w.device().clone());
-        let lm = CausalLm::from_weights_dtype_with_options(
+        let lm = CausalLm::from_weights_on_device_with_options(
             &llm_weights,
             prefix,
             model_cfg,
             None,
             w.dtype(),
+            w.device(),
             &options,
         )
         .map_err(from_llm)?;

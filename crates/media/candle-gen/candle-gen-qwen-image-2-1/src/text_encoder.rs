@@ -99,9 +99,17 @@ fn collect_vb_projection(
     rel_base: &str,
     full_base: &str,
     out: &mut HashMap<String, Tensor>,
+    native: &mut HashMap<
+        String,
+        std::sync::Arc<dyn candle_gen::candle_nn::linear::NativeLinearWeight>,
+    >,
 ) -> Result<()> {
     let w_rel = format!("{rel_base}.weight");
     let w_full = format!("{full_base}.weight");
+    if let Some(op) = vb.native_linear_weight(&w_rel)? {
+        native.insert(w_full, op);
+        return Ok(());
+    }
     if candle_gen::candle_layers::stored_ggml::stored_ggml_vb(vb, rel_base)?.is_some() {
         let host_vb = vb.clone().set_device(Device::Cpu);
         out.insert(w_full, host_vb.get_unchecked_dtype(&w_rel, DType::U8)?);
@@ -178,6 +186,7 @@ impl QwenImage21TextEncoder {
             prefix
         };
         let mut tensors = HashMap::new();
+        let mut native = HashMap::new();
         tensors.insert(
             format!("{root_prefix}.embed_tokens.weight"),
             tower.get((cfg.vocab_size, cfg.hidden_size), "embed_tokens.weight")?,
@@ -209,7 +218,13 @@ impl QwenImage21TextEncoder {
                 ("mlp.up_proj", cfg.hidden_size),
                 ("mlp.down_proj", cfg.intermediate_size),
             ] {
-                collect_vb_projection(&layer_vb, proj, &format!("{lf}.{proj}"), &mut tensors)?;
+                collect_vb_projection(
+                    &layer_vb,
+                    proj,
+                    &format!("{lf}.{proj}"),
+                    &mut tensors,
+                    &mut native,
+                )?;
                 if let Some(scales) = tensors.get(&format!("{lf}.{proj}.scales")) {
                     let w = &tensors[&format!("{lf}.{proj}.weight")];
                     let packed_cols = w.dim(1)?;
@@ -267,13 +282,14 @@ impl QwenImage21TextEncoder {
             .with_weight_prefix(root_prefix)
             .with_prefer_dequant_forward(true);
         let dtype = vb.dtype();
-        let weights = LlmWeights::from_map(tensors, vb.device().clone());
-        let lm = CausalLm::from_weights_dtype_with_options(
+        let weights = LlmWeights::from_map_with_native(tensors, native, vb.device().clone());
+        let lm = CausalLm::from_weights_on_device_with_options(
             &weights,
             root_prefix,
             model_cfg,
             None,
             dtype,
+            vb.device(),
             &options,
         )
         .map_err(from_llm)?;

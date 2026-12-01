@@ -1038,7 +1038,7 @@ impl CausalLm {
     /// single `.safetensors` file or a sharded directory ([`WeightsSource`]).
     ///
     /// Non-layer weights (embeddings, final norm, LM head) are loaded once from
-    /// [`WeightsSource::open_non_layer`] (so layer-only shards in a sharded snapshot are not
+    /// `WeightsSource::open_non_layer` (so layer-only shards in a sharded snapshot are not
     /// touched at load time); per-pass execution opens only shards required for
     /// `0..plan.max_layers_executed` and flushes + clears the MLX buffer cache every `window_size`
     /// layers.
@@ -1092,7 +1092,7 @@ impl CausalLm {
         Ok(model)
     }
 
-    /// The streaming window size when loaded under [`Stack::Sequential`], or `None` when resident.
+    /// The streaming window size when loaded under `Stack::Sequential`, or `None` when resident.
     pub fn stream_window_size(&self) -> Option<usize> {
         match &self.stack {
             Stack::Resident(_) => None,
@@ -1100,7 +1100,7 @@ impl CausalLm {
         }
     }
 
-    /// Update the layer streaming window size when loaded under [`Stack::Sequential`]. No-op on a
+    /// Update the layer streaming window size when loaded under `Stack::Sequential`. No-op on a
     /// resident stack.
     pub fn set_stream_window_size(&self, window: usize) {
         if let Stack::Sequential(s) = &self.stack {
@@ -1110,7 +1110,7 @@ impl CausalLm {
 
     /// Quantize dense decoder-layer projections (and optionally dense token embeddings) in place
     /// at `spec`, leaving already-quantized and native projections untouched. Under
-    /// [`Stack::Sequential`], records `spec` on the stream so layers materialized on subsequent
+    /// `Stack::Sequential`, records `spec` on the stream so layers materialized on subsequent
     /// forwards are quantized identically to their resident twins.
     pub fn quantize_in_place(
         &mut self,
@@ -2130,7 +2130,9 @@ impl CausalLm {
                                 h = add_visual_features(&h, ds.visual_pos_mask, feat)?;
                             }
                         }
-                        if !composable {
+                        if crate::layer_gate::has_after_layer() {
+                            crate::layer_gate::after_layer(i, &h)?;
+                        } else if !composable {
                             // Evaluate each layer into its own Metal command buffer so large
                             // encoders never trip command-buffer submission limits and non-tapped
                             // intermediate graphs release immediately.
@@ -2167,12 +2169,18 @@ impl CausalLm {
                         if let Some(ds) = deepstack {
                             if let Some(feat) = ds.features.get(i) {
                                 h = add_visual_features(&h, ds.visual_pos_mask, feat)?;
-                                if flush_window && !composable {
+                                if flush_window
+                                    && !composable
+                                    && !crate::layer_gate::has_after_layer()
+                                {
                                     use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
                                     mlx_layers::exec_policy::MlxExecPolicy::new()
                                         .materialize(&h)?;
                                 }
                             }
+                        }
+                        if crate::layer_gate::has_after_layer() {
+                            crate::layer_gate::after_layer(i, &h)?;
                         }
                         if plan.captures_block(i) {
                             captured_blocks.insert(i, h.clone());
@@ -2359,6 +2367,12 @@ impl CausalLm {
             }
         }
         Ok(h)
+    }
+
+    /// Apply the loaded final RMSNorm (`model.norm`) to `hidden` `[batch, seq, hidden]`.
+    pub fn apply_final_norm(&self, hidden: &Array) -> Result<Array> {
+        let norm = self.require_norm()?;
+        rms_norm(hidden, norm, self.cfg.rms_norm_eps)
     }
 
     /// Final RMSNorm + `lm_head` (+ Gemma-2 logit soft-cap) over hidden states `[batch, n, hidden]`.

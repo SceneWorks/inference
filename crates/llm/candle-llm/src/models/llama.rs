@@ -330,11 +330,16 @@ pub(crate) fn loads_quantized(cfg: &ModelConfig, root: &str, key: &str) -> bool 
 }
 
 /// The device a projection read from `source` is built on: the load's target, else where the
-/// source lives — except a stored GGML block tensor, which [`Weights::from_dir`] keeps on the
-/// host (sc-19375) so its `QTensor` is built once on the model's device.
-fn load_target<'a>(w: &'a Weights, source: &'a Tensor, target: Option<&'a Device>) -> &'a Device {
+/// source lives — except a stored GGML block tensor (sc-19375) or host-staged MLX affine triple,
+/// which stay on the host until repacked once as a `QTensor` directly onto `w.device()`.
+fn load_target<'a>(
+    w: &'a Weights,
+    source: &'a Tensor,
+    scales_key: &str,
+    target: Option<&'a Device>,
+) -> &'a Device {
     target.unwrap_or_else(|| {
-        if is_ggml_block_tensor(source) && source.device().is_cpu() {
+        if source.device().is_cpu() && (is_ggml_block_tensor(source) || w.contains(scales_key)) {
             w.device()
         } else {
             source.device()
@@ -357,7 +362,7 @@ fn projection_from_weights(
     let stem = wkey.strip_suffix(".weight").unwrap_or(wkey);
     let scales_key = format!("{stem}.scales");
     let target = match w.plain(wkey) {
-        Some(t) => load_target(w, t, target_device),
+        Some(t) => load_target(w, t, &scales_key, target_device),
         None => target_device.unwrap_or(w.tensor_device(wkey)?),
     };
     let bias = if with_bias {
@@ -389,13 +394,33 @@ fn projection_from_weights(
             )));
         }
         let biases_key = format!("{stem}.biases");
-        return Projection::load_mlx_packed(
+        if quant_mode == QuantizedMode::Dequant {
+            return Projection::load_mlx_packed(
+                source,
+                w.require(&scales_key)?,
+                w.require(&biases_key)?,
+                bias,
+                format.and_then(ProjectionFormat::ggml),
+                expected_in_dim,
+                target,
+            );
+        }
+        let quant = match format {
+            Some(ProjectionFormat::Ggml(q)) => *q,
+            Some(ProjectionFormat::Nvfp4(_)) => unreachable!("checked above"),
+            None => {
+                return Err(Error::Config(format!(
+                    "packed projection `{stem}` has affine sidecars but the model config has no \
+                     quantization block"
+                )));
+            }
+        };
+        return Projection::load_mlx_affine_q8(
             source,
             w.require(&scales_key)?,
             w.require(&biases_key)?,
             bias,
-            format.and_then(ProjectionFormat::ggml),
-            expected_in_dim,
+            quant,
             target,
         );
     }
@@ -1326,7 +1351,8 @@ impl CausalLm {
                             if stored {
                                 loaded_any_quantized = true;
                             }
-                            let target = load_target(w, source, layer_target);
+                            let target =
+                                load_target(w, source, &format!("{stem}.scales"), layer_target);
                             let qkv = match stored {
                                 true => source.clone(),
                                 false => req_layer_weight(packed.clone())?, // [qd + 2*kvd, hidden]
@@ -1510,7 +1536,8 @@ impl CausalLm {
                             if stored {
                                 loaded_any_quantized = true;
                             }
-                            let target = load_target(w, source, layer_target);
+                            let target =
+                                load_target(w, source, &format!("{stem}.scales"), layer_target);
                             let gu = match stored {
                                 true => source.clone(),
                                 false => req_layer_weight(packed.clone())?, // [2*inter, hidden]
@@ -1670,6 +1697,58 @@ impl CausalLm {
     /// The devices this model's layers live on, in layer order (all equal unless pipeline-sharded).
     pub fn layer_devices(&self) -> &[Device] {
         &self.layer_devices
+    }
+
+    /// The resident device of every layer projection and optional LM head whose storage exposes a
+    /// direct device handle (dense, quantized `QTensor`, and checkpoint-native projections).
+    pub fn projection_devices(&self) -> Vec<Device> {
+        let mut out = Vec::new();
+        let mut push = |p: &Projection| {
+            if let Some(dev) = p.device() {
+                out.push(dev);
+            }
+        };
+        if let Some(lm_head) = &self.lm_head {
+            push(&lm_head.projection);
+        }
+        for layer in self.stack.layers() {
+            match &layer.attn {
+                Attention::Gqa(a) => {
+                    match &a.qkv {
+                        QkvWeights::Separate(q, kv) => {
+                            push(q);
+                            if let Some(kv) = kv {
+                                push(kv.key());
+                                if let Some(v) = kv.value() {
+                                    push(v);
+                                }
+                            }
+                        }
+                        QkvWeights::Fused(qkv) => push(qkv),
+                    }
+                    push(&a.o);
+                }
+                Attention::Mla(a) => {
+                    for p in [&a.q_proj, &a.q_a_proj, &a.q_b_proj].into_iter().flatten() {
+                        push(p);
+                    }
+                    for p in [&a.kv_a_proj, &a.kv_b_proj, &a.o_proj] {
+                        push(p);
+                    }
+                }
+            }
+            if let Ffn::Dense(mlp) = &layer.ffn {
+                match &mlp.gate_up {
+                    GateUp::Separate(g, u) => {
+                        push(g);
+                        push(u);
+                    }
+                    GateUp::Fused(gu) => push(gu),
+                }
+                push(&mlp.down);
+            }
+        }
+        out
     }
 
     /// The model config.
@@ -5708,7 +5787,7 @@ pub(crate) mod tests {
                     sync();
                     let t_b = Instant::now();
 
-                    for (li, layer) in model.layers.iter().enumerate() {
+                    for (li, layer) in model.stack.layers().iter().enumerate() {
                         let a = match &layer.attn {
                             Attention::Gqa(a) => a,
                             Attention::Mla(_) => unreachable!("test models are GQA"),
@@ -5873,7 +5952,7 @@ pub(crate) mod tests {
                     .unwrap();
                 sync();
                 let t_b = Instant::now();
-                for layer in model.layers.iter() {
+                for layer in model.stack.layers().iter() {
                     let a = match &layer.attn {
                         Attention::Gqa(a) => a,
                         Attention::Mla(_) => unreachable!(),

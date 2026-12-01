@@ -241,12 +241,27 @@ impl Gemma2 {
             .unwrap_or_else(|| embed.device().clone());
 
         let mut map = HashMap::new();
+        let mut native = HashMap::new();
         for key in w.keys() {
             if dot_prefix.is_empty() || key.starts_with(&dot_prefix) {
+                if let Some(base) = key.strip_suffix(".weight") {
+                    if !base.ends_with("embed_tokens")
+                        && !base.ends_with("norm")
+                        && !base.ends_with("layernorm")
+                    {
+                        if let Some(op) = w
+                            .native_linear(base, false)?
+                            .and_then(|l| l.native_weight())
+                        {
+                            native.insert(key.clone(), op);
+                            continue;
+                        }
+                    }
+                }
                 map.insert(key.clone(), w.require(key)?);
             }
         }
-        let llm_w = LlmWeights::from_map(map, device.clone());
+        let llm_w = LlmWeights::from_map_with_native(map, native, device.clone());
         let options = EncoderLoadOptions::encoder_only()
             .with_weight_prefix(trimmed)
             .with_prefer_dequant_forward(true);

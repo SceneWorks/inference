@@ -12,8 +12,10 @@
 //! and norms/RoPE/SDPA run in f32, bit-identical to an f32 store at half the resident footprint.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use candle_gen::candle_core::{DType, Device, Error as CandleCoreError, Result, Tensor};
+use candle_gen::candle_nn::linear::NativeLinearWeight;
 use candle_gen::candle_nn::VarBuilder;
 use candle_llm::core_llm::ComputePrecision;
 use candle_llm::primitives::attention::AttnMask;
@@ -32,16 +34,25 @@ fn from_llm(e: candle_llm::Error) -> CandleCoreError {
     }
 }
 
-/// Read one projection or embedding from `vb` into `out`, preserving stored GGML U8 blocks and
-/// MLX affine U32/scales/biases triples on CPU rather than casting raw codes to float.
+/// Read one projection or embedding from `vb` into `out`/`native`, preserving checkpoint-native
+/// projections, stored GGML U8 blocks, and MLX affine U32/scales/biases triples on CPU rather than
+/// casting raw codes to float or flattening native operators.
 fn collect_vb_weight(
     vb: &VarBuilder,
     rel_base: &str,
     full_base: &str,
+    allow_native: bool,
     out: &mut HashMap<String, Tensor>,
+    native: &mut HashMap<String, Arc<dyn NativeLinearWeight>>,
 ) -> Result<()> {
     let w_rel = format!("{rel_base}.weight");
     let w_full = format!("{full_base}.weight");
+    if allow_native {
+        if let Some(op) = vb.native_linear_weight(&w_rel)? {
+            native.insert(w_full, op);
+            return Ok(());
+        }
+    }
     if candle_gen::candle_layers::stored_ggml::stored_ggml_vb(vb, rel_base)?.is_some() {
         let host_vb = vb.clone().set_device(Device::Cpu);
         out.insert(w_full, host_vb.get_unchecked_dtype(&w_rel, DType::U8)?);
@@ -96,11 +107,14 @@ impl Ideogram4TextEncoder {
 
         let model = vb.pp("language_model");
         let mut tensors = HashMap::new();
+        let mut native = HashMap::new();
         collect_vb_weight(
             &model,
             "embed_tokens",
             "language_model.embed_tokens",
+            false,
             &mut tensors,
+            &mut native,
         )?;
         for i in 0..layers_to_load {
             let lr = format!("layers.{i}");
@@ -129,7 +143,9 @@ impl Ideogram4TextEncoder {
                     &model,
                     &format!("{lr}.{proj}"),
                     &format!("{lf}.{proj}"),
+                    true,
                     &mut tensors,
+                    &mut native,
                 )?;
             }
         }
@@ -158,13 +174,14 @@ impl Ideogram4TextEncoder {
             mrope_section: None,
             gemma4: None,
         };
-        let weights = LlmWeights::from_map(tensors, vb.device().clone());
-        let lm = CausalLm::from_weights_dtype_with_options(
+        let weights = LlmWeights::from_map_with_native(tensors, native, vb.device().clone());
+        let lm = CausalLm::from_weights_on_device_with_options(
             &weights,
             "language_model",
             model_cfg,
             None,
             vb.dtype(),
+            vb.device(),
             &options,
         )
         .map_err(from_llm)?;

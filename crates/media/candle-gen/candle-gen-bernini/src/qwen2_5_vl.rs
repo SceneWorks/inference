@@ -144,6 +144,10 @@ impl QwenVlTextConfig {
 /// stored GGML block tensor) from `vb` into `map`, preserving host staging for packed codecs.
 fn insert_proj(
     map: &mut HashMap<String, Tensor>,
+    native: &mut HashMap<
+        String,
+        std::sync::Arc<dyn candle_gen::candle_nn::linear::NativeLinearWeight>,
+    >,
     vb: &VarBuilder,
     base: &str,
     with_bias: bool,
@@ -151,7 +155,9 @@ fn insert_proj(
 ) -> CResult<()> {
     let wkey = format!("{base}.weight");
     let scales_key = format!("{base}.scales");
-    if vb.contains_tensor(&scales_key) {
+    if let Some(op) = vb.native_linear_weight(&wkey)? {
+        native.insert(wkey, op);
+    } else if vb.contains_tensor(&scales_key) {
         let host_vb = vb.clone().set_device(Device::Cpu);
         map.insert(
             wkey,
@@ -221,6 +227,7 @@ impl Qwen25VlText {
         let device = vb.device().clone();
         let dtype = vb.dtype();
         let mut map = HashMap::with_capacity(cfg.num_layers * 16 + 2);
+        let mut native = HashMap::new();
         let embed = vb.get_unchecked_dtype("embed_tokens.weight", dtype)?;
         let vocab_size = embed.dim(0)?;
         map.insert("embed_tokens.weight".into(), embed);
@@ -239,22 +246,65 @@ impl Qwen25VlText {
                 format!("{p}.post_attention_layernorm.weight"),
                 vb.get_unchecked_dtype(&format!("{p}.post_attention_layernorm.weight"), dtype)?,
             );
-            insert_proj(&mut map, &vb, &format!("{p}.self_attn.q_proj"), true, dtype)?;
-            insert_proj(&mut map, &vb, &format!("{p}.self_attn.k_proj"), true, dtype)?;
-            insert_proj(&mut map, &vb, &format!("{p}.self_attn.v_proj"), true, dtype)?;
             insert_proj(
                 &mut map,
+                &mut native,
+                &vb,
+                &format!("{p}.self_attn.q_proj"),
+                true,
+                dtype,
+            )?;
+            insert_proj(
+                &mut map,
+                &mut native,
+                &vb,
+                &format!("{p}.self_attn.k_proj"),
+                true,
+                dtype,
+            )?;
+            insert_proj(
+                &mut map,
+                &mut native,
+                &vb,
+                &format!("{p}.self_attn.v_proj"),
+                true,
+                dtype,
+            )?;
+            insert_proj(
+                &mut map,
+                &mut native,
                 &vb,
                 &format!("{p}.self_attn.o_proj"),
                 false,
                 dtype,
             )?;
-            insert_proj(&mut map, &vb, &format!("{p}.mlp.gate_proj"), false, dtype)?;
-            insert_proj(&mut map, &vb, &format!("{p}.mlp.up_proj"), false, dtype)?;
-            insert_proj(&mut map, &vb, &format!("{p}.mlp.down_proj"), false, dtype)?;
+            insert_proj(
+                &mut map,
+                &mut native,
+                &vb,
+                &format!("{p}.mlp.gate_proj"),
+                false,
+                dtype,
+            )?;
+            insert_proj(
+                &mut map,
+                &mut native,
+                &vb,
+                &format!("{p}.mlp.up_proj"),
+                false,
+                dtype,
+            )?;
+            insert_proj(
+                &mut map,
+                &mut native,
+                &vb,
+                &format!("{p}.mlp.down_proj"),
+                false,
+                dtype,
+            )?;
         }
 
-        let llm_w = LlmWeights::from_map(map, device.clone());
+        let llm_w = LlmWeights::from_map_with_native(map, native, device.clone());
         let options = EncoderLoadOptions::encoder_only()
             .with_weight_prefix("")
             .with_prefer_dequant_forward(true);

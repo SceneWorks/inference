@@ -152,7 +152,7 @@ impl ChatGlmModel {
     /// `embedding.word_embeddings.*` / `encoder.layers.{i}.*` layout; `encoder.final_layernorm.*`
     /// is present in the snapshot but unused by Kolors conditioning, so it is not loaded).
     ///
-    /// Built lazily (`CausalLm::build_lazy_with_dtypes`) so [`crate::model::KolorsTextEncoder`]
+    /// Built lazily (`CausalLm::build_lazy_with_dtypes`) so `KolorsTextEncoder`
     /// can materialize only `embedding.word_embeddings.*` on rung-4 streamed loads before calling
     /// [`Self::arm_block_stream`].
     pub fn from_weights(

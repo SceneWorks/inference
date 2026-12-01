@@ -8,7 +8,7 @@
 //!   (SD3 ships CLIP-L as `CLIPTextModelWithProjection`, unlike SDXL where TE1 has no projection).
 //! * **CLIP-G / OpenCLIP-bigG** (`text_encoder_2`) — [`mlx_gen_sdxl::ClipTextEncoder`] with the
 //!   1280-wide [`ClipTextConfig::sdxl_te2`] (1280→1280 projection); identical to SDXL's TE2.
-//! * **T5-XXL** (`text_encoder_3`) — [`mlx_gen_flux::T5TextEncoder`] (24 blocks, 4096-dim), identical
+//! * **T5-XXL** (`text_encoder_3`) — [`mlx_gen::towers::t5::T5TextEncoder`] (24 blocks, 4096-dim), identical
 //!   to FLUX's T5, run over `max_sequence_length = 256` tokens (SD3's default).
 //!
 //! ## Aggregation (matches diffusers `StableDiffusion3Pipeline.encode_prompt` exactly)

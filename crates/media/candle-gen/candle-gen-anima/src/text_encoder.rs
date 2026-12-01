@@ -41,6 +41,7 @@ impl AnimaQwen3 {
     /// `vb` is a VarBuilder rooted at the Qwen3 model (`"model"` for `model.embed_tokens.*`).
     pub fn new(vb: &VarBuilder, cfg: &Qwen3Config) -> Result<Self> {
         let mut tensors = HashMap::new();
+        let mut native = HashMap::new();
         let insert = |tensors: &mut HashMap<String, Tensor>, rel: &str| -> Result<()> {
             let t = vb.get_unchecked(rel)?;
             tensors.insert(format!("model.{rel}"), t);
@@ -50,25 +51,37 @@ impl AnimaQwen3 {
         insert(&mut tensors, "norm.weight")?;
         let mut intermediate_size = cfg.hidden_size * 3;
         for i in 0..cfg.n_layers {
-            for leaf in [
+            for norm in [
                 "input_layernorm.weight",
                 "post_attention_layernorm.weight",
+                "self_attn.q_norm.weight",
+                "self_attn.k_norm.weight",
+            ] {
+                insert(&mut tensors, &format!("layers.{i}.{norm}"))?;
+            }
+            for proj in [
                 "self_attn.q_proj.weight",
                 "self_attn.k_proj.weight",
                 "self_attn.v_proj.weight",
                 "self_attn.o_proj.weight",
-                "self_attn.q_norm.weight",
-                "self_attn.k_norm.weight",
                 "mlp.gate_proj.weight",
                 "mlp.up_proj.weight",
                 "mlp.down_proj.weight",
             ] {
-                let rel = format!("layers.{i}.{leaf}");
-                let t = vb.get_unchecked(&rel)?;
-                if i == 0 && leaf == "mlp.gate_proj.weight" {
-                    intermediate_size = t.dim(0)?;
+                let rel = format!("layers.{i}.{proj}");
+                let full = format!("model.{rel}");
+                if let Some(op) = vb.native_linear_weight(&rel)? {
+                    if i == 0 && proj == "mlp.gate_proj.weight" {
+                        intermediate_size = op.dims().0;
+                    }
+                    native.insert(full, op);
+                } else {
+                    let t = vb.get_unchecked(&rel)?;
+                    if i == 0 && proj == "mlp.gate_proj.weight" {
+                        intermediate_size = t.dim(0)?;
+                    }
+                    tensors.insert(full, t);
                 }
-                tensors.insert(format!("model.{rel}"), t);
             }
         }
         let model_cfg = ModelConfig {
@@ -100,13 +113,14 @@ impl AnimaQwen3 {
         let options = EncoderLoadOptions::for_tap_policy(&policy, cfg.n_layers)
             .map_err(|e| CandleError::Msg(format!("anima text encoder: {e}")))?
             .with_weight_prefix("model");
-        let weights = LlmWeights::from_map(tensors, vb.device().clone());
-        let lm = CausalLm::from_weights_dtype_with_options(
+        let weights = LlmWeights::from_map_with_native(tensors, native, vb.device().clone());
+        let lm = CausalLm::from_weights_on_device_with_options(
             &weights,
             "model",
             model_cfg,
             None,
             vb.dtype(),
+            vb.device(),
             &options,
         )
         .map_err(from_llm)?;

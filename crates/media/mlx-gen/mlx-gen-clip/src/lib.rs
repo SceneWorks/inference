@@ -8,8 +8,9 @@
 //! and registered so the worker can `load_image_embedder("clip_vit_l14", …)`. The vector is returned
 //! **raw** (un-normalized) — callers L2-normalize for cosine, exactly like `FaceEmbedder`.
 //!
-//! The transformer body, ViT-L/14 config, and CLIP preprocessing are reused from `mlx-gen-sdxl`
-//! ([`ClipVisionEncoder`], [`VisionConfig::vit_l_14`], [`preprocess_clip_image`]); only the small
+//! The transformer body and ViT-L/14 config are reused from `mlx-gen::towers::clip_vision`
+//! ([`ClipVisionTower`], [`ClipVisionConfig::vit_l_14`]) and CLIP preprocessing from
+//! `mlx-gen-sdxl` ([`preprocess_clip_image`]); only the small
 //! pooling + projection head lives here.
 
 use mlx_rs::{Array, Dtype};

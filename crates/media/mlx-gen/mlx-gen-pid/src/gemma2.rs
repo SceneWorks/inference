@@ -20,7 +20,9 @@ use mlx_gen::{Error, Result};
 use mlx_llm::config::{Architecture, ModelConfig};
 use mlx_llm::primitives::activation::ActivationRole;
 use mlx_llm::primitives::attention::AttnMask;
-use mlx_llm::{CausalLm, EncoderLoadOptions, FinalNormPolicy, TapCombine, TapMaskMode, TapPolicy};
+use mlx_llm::{
+    CausalLm, EncoderLoadOptions, FinalNormPolicy, TapCombine, TapMaskMode, TapPolicy, TapPositions,
+};
 
 fn from_llm(e: mlx_llm::Error) -> Error {
     match e {
@@ -107,12 +109,40 @@ impl Gemma2Config {
     }
 }
 
-#[cfg(test)]
 fn dtype_bytes(dtype: Dtype) -> u64 {
     match dtype {
         Dtype::Float16 | Dtype::Bfloat16 => 2,
         _ => 4,
     }
+}
+
+/// Sum the promoted dense projection copies a Gemma-2 layer makes when its stored weight dtype
+/// differs from the activation `compute` dtype (packed projections run `quantized_matmul` on
+/// stored codes and same-dtype dense weights are used in place: 0). Matches
+/// `mlx_gen_sana::ios_pricing::gemma_facts`.
+fn layer_promoted_weight_bytes(w: &Weights, layer_prefix: &str, compute: Dtype) -> u64 {
+    const PROJECTIONS: [&str; 7] = [
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.o_proj",
+        "mlp.gate_proj",
+        "mlp.up_proj",
+        "mlp.down_proj",
+    ];
+    let compute_width = dtype_bytes(compute);
+    PROJECTIONS
+        .into_iter()
+        .filter_map(|suffix| {
+            let base = format!("{layer_prefix}.{suffix}");
+            if w.get(&format!("{base}.scales")).is_some() {
+                return None;
+            }
+            let weight = w.get(&format!("{base}.weight"))?;
+            (weight.dtype() != compute)
+                .then(|| weight.size() as u64 * dtype_bytes(weight.dtype()).max(compute_width))
+        })
+        .fold(0u64, u64::saturating_add)
 }
 
 /// Live `[B, L, hidden]` buffers of one RMSNorm, in units of its `element_bytes`-wide input.
@@ -232,6 +262,7 @@ pub struct Gemma2 {
     lm: CausalLm,
     cfg: Gemma2Config,
     compute_dtype: Dtype,
+    promoted_weight_bytes: Vec<u64>,
 }
 
 impl Gemma2 {
@@ -251,6 +282,11 @@ impl Gemma2 {
         } else {
             format!("{trimmed}.")
         };
+        let promoted_weight_bytes = (0..cfg.num_layers.max(0))
+            .map(|i| {
+                layer_promoted_weight_bytes(w, &format!("{dot_prefix}layers.{i}"), compute_dtype)
+            })
+            .collect();
         let selected = w.select_renamed(|key| {
             if dot_prefix.is_empty() {
                 Some(key.to_owned())
@@ -275,6 +311,7 @@ impl Gemma2 {
             lm,
             cfg: cfg.clone(),
             compute_dtype,
+            promoted_weight_bytes,
         })
     }
 
@@ -284,6 +321,20 @@ impl Gemma2 {
         self.compute_dtype
     }
 
+    fn layer_quantum_scratches(&self, batch: u64, tokens: u64, element_bytes: u64) -> Vec<u64> {
+        (0..self.cfg.num_layers.max(0) as usize)
+            .map(|i| {
+                gemma_layer_bytes(
+                    &self.cfg,
+                    batch,
+                    tokens,
+                    element_bytes,
+                    self.promoted_weight_bytes.get(i).copied().unwrap_or(0),
+                )
+            })
+            .collect()
+    }
+
     /// `ids`: `[B, L]` (i32). `pad_mask`: optional `[B, L]` (1 = real, 0 = pad). Returns the
     /// last-hidden states `[B, L, hidden]` in the embedding dtype.
     pub fn forward(&self, ids: &Array, pad_mask: Option<&Array>) -> Result<Array> {
@@ -291,6 +342,7 @@ impl Gemma2 {
         let (b, l) = (sh[0], sh[1]);
         let _quantum_scope = mlx_gen::ios_quantum::Scope::new();
         let dtype = self.compute_dtype;
+        let element_bytes = dtype_bytes(dtype);
         let (b64, l64) = (b as u64, l as u64);
         // Actual shared Gemma source path (SANA and PiD), not a pricing replay.
         // A fixed scalar tuple neither retains arrays nor evaluates their graph.
@@ -312,40 +364,69 @@ impl Gemma2 {
             ],
         );
 
-        if self.cfg.num_layers == 0 {
-            let mut cache = self.lm.new_cache();
-            let mut states = self
-                .lm
-                .hidden_states_with_mask(ids, &mut cache, 0, AttnMask::Causal)
-                .map_err(from_llm)?;
-            return states
-                .pop()
-                .ok_or_else(|| Error::Msg("gemma2: empty hidden-states stack".into()));
+        mlx_gen::ios_quantum::before(
+            "Gemma embedding/mask",
+            gemma_embedding_bytes(&self.cfg, b64, l64, element_bytes),
+        )?;
+        let embeds = self.lm.embed(ids).map_err(from_llm)?;
+        let mask = match pad_mask {
+            None => None,
+            Some(pm) => Some(causal_mask(b, l, Some(pm))?.as_dtype(dtype)?),
+        };
+        match &mask {
+            Some(m) => mlx_gen::ios_quantum::finish("Gemma embedding/mask", &[&embeds, m])?,
+            None => mlx_gen::ios_quantum::finish("Gemma embedding/mask", &[&embeds])?,
         }
 
-        match pad_mask {
-            None => {
-                let policy = TapPolicy::final_hidden()
-                    .with_final_norm(FinalNormPolicy::ApplyToFinalBlock)
-                    .with_combine(TapCombine::Single)
-                    .with_mask_mode(TapMaskMode::Causal);
-                self.lm
-                    .encode_taps(ids, AttnMask::Causal, &policy)
-                    .and_then(|out| out.into_single())
-                    .map_err(from_llm)
+        let x = if self.cfg.num_layers <= 0 {
+            embeds
+        } else {
+            let (attn_mask, mask_mode) = match &mask {
+                None => (AttnMask::Causal, TapMaskMode::Causal),
+                Some(m) => (AttnMask::Additive(m), TapMaskMode::CausalWithPadding),
+            };
+            let policy = TapPolicy::final_hidden()
+                .with_final_norm(FinalNormPolicy::None)
+                .with_combine(TapCombine::Single)
+                .with_mask_mode(mask_mode);
+            let run_layers = || {
+                self.lm.encode_taps_from_embeds(
+                    &embeds,
+                    TapPositions::Contiguous { offset: 0 },
+                    attn_mask,
+                    None,
+                    None,
+                    &policy,
+                )
+            };
+            if mlx_gen::ios_quantum::enabled() {
+                let scratches = self.layer_quantum_scratches(b64, l64, element_bytes);
+                mlx_llm::layer_gate::with_layer_hooks(
+                    move |layer| {
+                        mlx_gen::ios_quantum::before(
+                            "Gemma layer",
+                            scratches.get(layer).copied().unwrap_or(u64::MAX),
+                        )
+                        .map_err(|e| e.to_string())
+                    },
+                    |_layer, hidden| {
+                        mlx_gen::ios_quantum::finish("Gemma layer", &[hidden])
+                            .map_err(|e| e.to_string())
+                    },
+                    run_layers,
+                )
+            } else {
+                run_layers()
             }
-            Some(pm) => {
-                let mask = causal_mask(b, l, Some(pm))?.as_dtype(dtype)?;
-                let policy = TapPolicy::final_hidden()
-                    .with_final_norm(FinalNormPolicy::ApplyToFinalBlock)
-                    .with_combine(TapCombine::Single)
-                    .with_mask_mode(TapMaskMode::CausalWithPadding);
-                self.lm
-                    .encode_taps(ids, AttnMask::Additive(&mask), &policy)
-                    .and_then(|out| out.into_single())
-                    .map_err(from_llm)
-            }
-        }
+            .and_then(|out| out.into_single())
+            .map_err(from_llm)?
+        };
+
+        mlx_gen::ios_quantum::run(
+            "Gemma final norm",
+            gemma_final_norm_bytes(&self.cfg, b64, l64, element_bytes),
+            || self.lm.apply_final_norm(&x).map_err(from_llm),
+        )
     }
 }
 
@@ -406,6 +487,74 @@ mod embedding_tests {
             bad.insert("e.biases".into(), scales.as_dtype(Dtype::Int32).unwrap());
             assert!(validate_embedding_layout(&Weights::from_map(bad), "e", 128).is_err());
             assert!(validate_embedding_layout(&Weights::from_map(valid), "e", 64).is_err());
+        }
+    }
+
+    #[test]
+    fn promoted_weight_bytes_counts_only_mismatched_dense_projections() {
+        mlx_rs::Device::set_default(&mlx_rs::Device::cpu());
+        let bf16 = Array::from_slice(&[0.0f32; 8 * 8], &[8, 8])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let f32_same = Array::from_slice(&[0.0f32; 8 * 8], &[8, 8]);
+        let packed_src = Array::from_slice(&[0.25f32; 8 * 64], &[8, 64])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let (codes, scales, biases) = mlx_rs::ops::quantize(&packed_src, 64, 4).unwrap();
+        let map = HashMap::from([
+            (
+                "model.layers.0.self_attn.q_proj.weight".into(),
+                bf16.clone(),
+            ),
+            ("model.layers.0.self_attn.k_proj.weight".into(), f32_same),
+            ("model.layers.0.self_attn.v_proj.weight".into(), codes),
+            ("model.layers.0.self_attn.v_proj.scales".into(), scales),
+            ("model.layers.0.self_attn.v_proj.biases".into(), biases),
+            ("model.layers.0.mlp.down_proj.weight".into(), bf16),
+        ]);
+        let w = Weights::from_map(map);
+        // Only q_proj (64 elems) and down_proj (64 elems) are dense bf16 against an f32 stream:
+        // 2 * 64 * 4 = 512 bytes. k_proj matches f32 (0) and v_proj is packed (0).
+        assert_eq!(
+            layer_promoted_weight_bytes(&w, "model.layers.0", Dtype::Float32),
+            512
+        );
+        // Against a bf16 stream, q_proj/down_proj match bf16 (0), while k_proj is f32 (64 * 4 = 256).
+        assert_eq!(
+            layer_promoted_weight_bytes(&w, "model.layers.0", Dtype::Bfloat16),
+            256
+        );
+    }
+
+    #[test]
+    fn gemma_quantum_boundaries_refuse_zero_headroom_before_construction() {
+        mlx_rs::Device::set_default(&mlx_rs::Device::cpu());
+        let cfg = Gemma2Config {
+            hidden_size: 32,
+            num_layers: 2,
+            num_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 8,
+            intermediate_size: 64,
+            rope_theta: 10000.0,
+            attn_softcap: 50.0,
+            query_pre_attn_scalar: 8.0,
+            rms_eps: 1e-6,
+        };
+        for (label, scratch) in [
+            ("Gemma embedding/mask", gemma_embedding_bytes(&cfg, 1, 6, 4)),
+            ("Gemma layer", gemma_layer_bytes(&cfg, 1, 6, 4, 0)),
+            ("Gemma final norm", gemma_final_norm_bytes(&cfg, 1, 6, 4)),
+        ] {
+            let err = mlx_gen::ios_quantum::with_cpu_diagnostic_headroom(0, || {
+                mlx_gen::ios_quantum::before(label, scratch)
+            })
+            .unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains(label) && msg.contains("before construction"),
+                "expected refusal naming `{label}` before construction, got: {msg}"
+            );
         }
     }
 

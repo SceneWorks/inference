@@ -94,14 +94,29 @@ fn h3_model_config(cfg: &MiniMaxH3TeConfig) -> ModelConfig {
     }
 }
 
-/// Insert one projection or embedding from `candle_gen::Weights` into `tensors`, preserving packed
-/// affine triples (`.weight` U32 + `.scales` + `.biases`) without float casting.
+/// Insert one projection or embedding from `candle_gen::Weights` into `tensors`/`native`,
+/// preserving checkpoint-native projections and packed affine triples (`.weight` U32 + `.scales`
+/// + `.biases`) without float casting.
 fn collect_weight_entry(
     w: &Weights,
     base: &str,
+    allow_native: bool,
     tensors: &mut HashMap<String, Tensor>,
+    native: &mut HashMap<
+        String,
+        std::sync::Arc<dyn candle_gen::candle_nn::linear::NativeLinearWeight>,
+    >,
 ) -> Result<()> {
     let w_key = format!("{base}.weight");
+    if allow_native {
+        if let Some(op) = w
+            .native_linear(base, false)?
+            .and_then(|l| l.native_weight())
+        {
+            native.insert(w_key, op);
+            return Ok(());
+        }
+    }
     let scales_key = format!("{base}.scales");
     if w.contains(&scales_key) {
         let weight = w.require(&w_key)?;
@@ -205,8 +220,9 @@ impl MiniMaxH3TextEncoder {
         }
 
         let mut tensors: HashMap<String, Tensor> = HashMap::new();
+        let mut native = HashMap::new();
         let embed_base = format!("{prefix}.embed_tokens");
-        collect_weight_entry(w, &embed_base, &mut tensors)?;
+        collect_weight_entry(w, &embed_base, false, &mut tensors, &mut native)?;
 
         for i in 0..=out_layer {
             let lp = format!("{prefix}.layers.{i}");
@@ -231,7 +247,7 @@ impl MiniMaxH3TextEncoder {
                 "mlp.up_proj",
                 "mlp.down_proj",
             ] {
-                collect_weight_entry(w, &format!("{lp}.{proj}"), &mut tensors)?;
+                collect_weight_entry(w, &format!("{lp}.{proj}"), true, &mut tensors, &mut native)?;
             }
         }
 
@@ -255,7 +271,7 @@ impl MiniMaxH3TextEncoder {
                 stream_policy.is_some() || w.contains(&format!("{embed_base}.scales")),
             );
 
-        let llm_weights = LlmWeights::from_map(tensors, device.clone());
+        let llm_weights = LlmWeights::from_map_with_native(tensors, native, device.clone());
         let lm = if let Some(sp) = stream_policy {
             CausalLm::from_weights_host_streamed(
                 &llm_weights,
@@ -269,12 +285,13 @@ impl MiniMaxH3TextEncoder {
             )
             .map_err(from_llm)?
         } else {
-            CausalLm::from_weights_dtype_with_options(
+            CausalLm::from_weights_on_device_with_options(
                 &llm_weights,
                 prefix,
                 model_cfg,
                 None,
                 dtype,
+                &device,
                 &options,
             )
             .map_err(from_llm)?

@@ -1092,7 +1092,7 @@ mod tests {
         use candle_layers::rope::ROPE_PATH;
         use candle_quant_kernels::fused_path::media_fused_policy_guard;
 
-        let dev = Device::new_cuda(0).unwrap();
+        let dev = crate::device::new_cuda_for_test().unwrap();
         let _media = media_fused_policy_guard(Some(true));
         let _rope = ROPE_PATH.guard(Some(true));
         let (seq, h, hd) = (1024, 16, 80);
