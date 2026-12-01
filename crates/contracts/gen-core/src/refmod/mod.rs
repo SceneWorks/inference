@@ -46,6 +46,7 @@
 pub mod artifact;
 pub mod compose;
 pub mod curve;
+pub mod encoder_facts;
 pub mod extract;
 pub mod math;
 pub mod media;
@@ -64,16 +65,18 @@ pub use compose::{
     scramble_order, RefModAxis, RefModAxisMembership, RefModAxisSide, RefModBlockMix,
     RefModComposeError, RefModComposition, RefModEntryOptions, RefModResolution, RefModStackEntry,
     ResolvedRefModBlock, REFMOD_AXIS_DEAD_ZONE, REFMOD_MAX_AXES, REFMOD_MAX_COPIES,
-    REFMOD_MAX_ENTRIES_PER_REQUEST, REFMOD_MAX_SCRAMBLE_SEED, RETENTION_PRESETS,
+    REFMOD_MAX_ENTRIES_PER_REQUEST, REFMOD_MAX_EXPANDED_TOKENS, REFMOD_MAX_SCRAMBLE_SEED,
+    RETENTION_PRESETS,
 };
 pub use curve::{
     ease, preview_frame_curve, preview_step_curve, step_curve_mix, RefModCurveDirection,
     RefModCurveEnvelope, RefModCurvePoint, RefModCurveShape, RefModFrameCurve, LEGACY_CURVE_NAMES,
     REFMOD_MAX_CURVE_POINTS,
 };
+pub use encoder_facts::{component_shards, encoder_weight_facts};
 pub use extract::{
-    assemble_encode_artifact, run_extraction, RefModAssembler, RefModExtractRequest,
-    RefModExtractor, RefModExtractorDescriptor, RefModRawLatent,
+    assemble_encode_artifact, planned_clips, run_extraction, RefModAssembler, RefModClipProgress,
+    RefModExtractRequest, RefModExtractor, RefModExtractorDescriptor, RefModRawLatent,
 };
 pub use math::{
     apply_strength, aspect_grid, blur_latent, dedup_frame_indices, ensure_min_size,
@@ -232,6 +235,14 @@ pub enum RefModError {
          legacy sidecar `.json` was usable; this is not a RefMod"
     )]
     MissingMetadata { detail: String },
+    /// The header has no metadata and the legacy sidecar `.json` is above
+    /// [`REFMOD_MAX_HEADER_BYTES`], so it was not read.
+    #[error(
+        "refmod: no RefMod metadata in the header, and the legacy sidecar {path} is too large \
+         (sidecar too large ({bytes} bytes > {max})) — a sidecar holds one small JSON object; move \
+         the metadata into the safetensors header or trim the sidecar"
+    )]
+    SidecarTooLarge { path: String, bytes: u64, max: u64 },
     /// A metadata field has the wrong JSON type.
     #[error("refmod: metadata field `{field}` is {got}, expected {expected}")]
     MetadataField {

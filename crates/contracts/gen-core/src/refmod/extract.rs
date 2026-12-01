@@ -6,7 +6,8 @@
 //!
 //! * [`RefModExtractRequest::plan`] / [`super::plan_extraction`] — every geometric decision;
 //! * [`run_extraction`] — the per-source loop (cancellation, progress), driving an engine's
-//!   `encode_source` callback in plan order;
+//!   `encode_source` callback in plan order, with per-clip cancellation and progress
+//!   ([`RefModClipProgress`]);
 //! * [`RefModAssembler`] — per source: check the encoder's latent against the plan, apply the
 //!   subject mask, then store the encode (`encode`) or pool and refine it (`training`), each
 //!   rounded through F16 as upstream stores it; then stack, repeat, fit the token budget and write
@@ -43,8 +44,8 @@ pub struct RefModExtractRequest {
     pub mask: Option<RefModMaskInput>,
     /// How to build the RefMod.
     pub recipe: RefModRecipe,
-    /// Cooperative cancellation, checked before the VAE loads, between sources and between
-    /// refinement steps.
+    /// Cooperative cancellation, checked before the VAE loads, before every encoder clip, between
+    /// sources and between refinement steps.
     pub cancel: CancelFlag,
 }
 
@@ -169,9 +170,10 @@ pub trait RefModExtractor {
     }
 
     /// Extract a validated RefMod artifact from `req.sources`. Emits `Progress::Loading(Renderer)`
-    /// while the VAE loads (only on a call that loads it; see the trait docs), `Progress::Step { current, total }` per finished source and
-    /// `Progress::PostProcessing` while the stack is assembled; returns [`crate::Error::Canceled`]
-    /// once `req.cancel` is set.
+    /// while the VAE loads (only on a call that loads it; see the trait docs),
+    /// `Progress::Step { current, total }` per finished encoder clip (counted over the whole plan;
+    /// see [`run_extraction`]) and `Progress::PostProcessing` while the stack is assembled; returns
+    /// [`crate::Error::Canceled`] once `req.cancel` is set, checked before every clip.
     fn extract(
         &self,
         req: &RefModExtractRequest,
@@ -479,31 +481,117 @@ fn finish_artifact(
     Ok(RefModArtifact::new(latent, meta)?)
 }
 
+/// Per-clip cancellation and progress for an engine's `encode_source` callback (SW-6062).
+///
+/// An extraction's unit of work is one **encoder clip** ([`RefModEncoderGeometry::clip_spans`]): a
+/// still is one clip, a training-mode video of 4 800 frames is 283. The engine calls
+/// [`Self::begin_clip`] before each clip — it returns [`crate::Error::Canceled`] once the request's
+/// cancel flag is set, so a long video stops within one clip — and [`Self::clip_done`] after it,
+/// which reports `Progress::Step { current, total }` counted in clips over the whole plan.
+pub struct RefModClipProgress<'a> {
+    cancel: &'a CancelFlag,
+    on_progress: &'a mut dyn FnMut(Progress),
+    done: u32,
+    total: u32,
+}
+
+impl<'a> RefModClipProgress<'a> {
+    /// Progress over `total` clips, cancelled by `cancel`.
+    pub fn new(
+        cancel: &'a CancelFlag,
+        total: u32,
+        on_progress: &'a mut dyn FnMut(Progress),
+    ) -> Self {
+        Self {
+            cancel,
+            on_progress,
+            done: 0,
+            total,
+        }
+    }
+
+    /// Check cancellation before encoding the next clip.
+    pub fn begin_clip(&self) -> Result<()> {
+        if self.cancel.is_cancelled() {
+            return Err(crate::Error::Canceled);
+        }
+        Ok(())
+    }
+
+    /// One clip finished: report `Progress::Step`.
+    pub fn clip_done(&mut self) {
+        if self.done < self.total {
+            self.done += 1;
+            (self.on_progress)(Progress::Step {
+                current: self.done,
+                total: self.total,
+            });
+        }
+    }
+
+    /// Clips reported so far.
+    pub fn done(&self) -> u32 {
+        self.done
+    }
+
+    /// Advance to `through` clips (a source boundary) when the engine reported fewer, with one
+    /// `Progress::Step`, so a source always ends on a step.
+    fn complete_through(&mut self, through: u32) {
+        let through = through.min(self.total);
+        if self.done < through {
+            self.done = through;
+            (self.on_progress)(Progress::Step {
+                current: self.done,
+                total: self.total,
+            });
+        }
+    }
+}
+
+/// The encoder clips `plan` runs, per source in plan order.
+pub fn planned_clips(plan: &RefModPlan) -> Vec<u32> {
+    plan.sources
+        .iter()
+        .map(|ps| plan.encoder.clip_spans(ps.frame_indices.len()).len() as u32)
+        .collect()
+}
+
 /// The shared extraction loop: plan `req` against `encoder`, then for each planned source in order
-/// check cancellation, call `encode_source` (the engine prepares that source's pixels per the plan
-/// and returns its normalized VAE latent), hand it to the [`RefModAssembler`] and report
-/// `Progress::Step`; finally assemble.
+/// check cancellation, call `encode_source` (the engine prepares that source's pixels per the plan,
+/// clip by clip through the [`RefModClipProgress`] it is handed, and returns its normalized VAE
+/// latent), and hand the latent to the [`RefModAssembler`]; finally assemble.
+///
+/// `Progress::Step { current, total }` counts **encoder clips** over the whole plan (a still is one
+/// clip, so a stills-only extraction still reports one step per source). An engine reports each
+/// clip as it finishes; a source always ends on a step at its cumulative clip count.
 pub fn run_extraction(
     req: &RefModExtractRequest,
     encoder: RefModEncoderGeometry,
     backend: &'static str,
-    encode_source: &mut dyn FnMut(&RefModPlannedSource, &RefModSource) -> Result<RefModRawLatent>,
+    encode_source: &mut dyn FnMut(
+        &RefModPlannedSource,
+        &RefModSource,
+        &mut RefModClipProgress<'_>,
+    ) -> Result<RefModRawLatent>,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<RefModArtifact> {
     let plan = req.plan(encoder)?;
     let mut assembler = RefModAssembler::new(&plan, backend);
-    let total = plan.sources.len() as u32;
-    for (i, ps) in plan.sources.iter().enumerate() {
-        if req.cancel.is_cancelled() {
-            return Err(crate::Error::Canceled);
+    let clips = planned_clips(&plan);
+    let total = clips.iter().fold(0u32, |n, &c| n.saturating_add(c));
+    let mut through = 0u32;
+    {
+        let mut progress = RefModClipProgress::new(&req.cancel, total, on_progress);
+        for (i, ps) in plan.sources.iter().enumerate() {
+            if req.cancel.is_cancelled() {
+                return Err(crate::Error::Canceled);
+            }
+            let latent = encode_source(ps, &req.sources[ps.input_index], &mut progress)?;
+            let mask = req.mask.as_ref().and_then(|m| m.mask_for(i));
+            assembler.push_source(latent, mask, &req.cancel)?;
+            through = through.saturating_add(clips[i]);
+            progress.complete_through(through);
         }
-        let latent = encode_source(ps, &req.sources[ps.input_index])?;
-        let mask = req.mask.as_ref().and_then(|m| m.mask_for(i));
-        assembler.push_source(latent, mask, &req.cancel)?;
-        on_progress(Progress::Step {
-            current: i as u32 + 1,
-            total,
-        });
     }
     if req.cancel.is_cancelled() {
         return Err(crate::Error::Canceled);

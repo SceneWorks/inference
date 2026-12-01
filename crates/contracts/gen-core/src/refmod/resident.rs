@@ -21,7 +21,12 @@
 //!   load or a panic (after the encoder has dropped) — but never after a poisoned error;
 //! * [`ResidentEncoder::release`] (and dropping the [`ResidentEncoder`]) releases it;
 //! * [`ResidentEncoder::is_resident`] never blocks, and [`ResidentEncoder::release`] called while a
-//!   run is in progress (from its own progress callback) takes nothing instead of deadlocking.
+//!   run is in progress (from its own progress callback) takes nothing instead of deadlocking —
+//!   it records the release as **pending** ([`ResidentEncoder::is_release_pending`]) and the run
+//!   drops the encoder as it ends, before its `cleanup` (SW-6062), so the request is never lost;
+//! * the encoder's checkpoint weight facts ([`ResidentEncoder::publish_facts`], published by the
+//!   engine's `load`) are reported exactly while it is resident, and cleared whenever it leaves
+//!   (release, eviction, a failed load, a panic), so admission always sees the resident VAE.
 //!
 //! A run's `load` and `work` must not start another [`ResidentEncoder::run`] on the same
 //! encoder (for an extractor: a progress callback must not call `extract`): runs are serialized on
@@ -30,7 +35,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
-use crate::{ErrorClass, Result};
+use crate::{CheckpointWeightFacts, ErrorClass, Result};
 
 /// One lazily loaded encoder, kept between calls on `&self` and released on demand or on drop.
 ///
@@ -43,17 +48,22 @@ pub struct ResidentEncoder<V> {
     /// lock so [`Self::is_resident`] never waits on (or re-enters) it.
     resident: AtomicBool,
     loads: AtomicUsize,
+    /// A [`Self::release`] arrived while a run held the encoder; the run honours it on exit.
+    release_pending: AtomicBool,
+    /// The resident encoder's checkpoint weight facts (empty while nothing is resident). Kept
+    /// beside the lock so a facts query never waits on a run.
+    facts: Mutex<Vec<CheckpointWeightFacts>>,
 }
 
 /// Runs a run's `cleanup` when the run ends, however it ends — including a panic, after the
 /// encoder the run held has dropped — unless the run disarmed it for a poisoned error.
-struct RunEnd<'a, F: FnOnce()> {
-    resident: &'a AtomicBool,
+struct RunEnd<'a, V, F: FnOnce()> {
+    holder: &'a ResidentEncoder<V>,
     cleanup: Option<F>,
     finished: bool,
 }
 
-impl<F: FnOnce()> RunEnd<'_, F> {
+impl<V, F: FnOnce()> RunEnd<'_, V, F> {
     /// The run ended in `error`: a poisoned class suppresses the cleanup (`PIPE-15`).
     fn failed(&mut self, error: &crate::Error) {
         self.finished = true;
@@ -63,11 +73,11 @@ impl<F: FnOnce()> RunEnd<'_, F> {
     }
 }
 
-impl<F: FnOnce()> Drop for RunEnd<'_, F> {
+impl<V, F: FnOnce()> Drop for RunEnd<'_, V, F> {
     fn drop(&mut self) {
         if !self.finished {
             // Unwinding: the encoder the run held has already dropped.
-            self.resident.store(false, Ordering::Release);
+            self.holder.mark_released();
         }
         if let Some(cleanup) = self.cleanup.take() {
             cleanup();
@@ -88,7 +98,20 @@ impl<V> ResidentEncoder<V> {
             slot: Mutex::new(None),
             resident: AtomicBool::new(false),
             loads: AtomicUsize::new(0),
+            release_pending: AtomicBool::new(false),
+            facts: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The encoder has left residency: nothing resident, no facts, no release pending.
+    fn mark_released(&self) {
+        self.resident.store(false, Ordering::Release);
+        self.release_pending.store(false, Ordering::Release);
+        self.facts_slot().clear();
+    }
+
+    fn facts_slot(&self) -> MutexGuard<'_, Vec<CheckpointWeightFacts>> {
+        self.facts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The slot, recovered after a panic in an earlier run. A panicking run has already dropped
@@ -106,6 +129,9 @@ impl<V> ResidentEncoder<V> {
     /// error, a failed load, or a panic (after the encoder has dropped) — and never after a
     /// poisoned error. It must not panic: during an unwind that aborts the process.
     ///
+    /// A [`Self::release`] requested while this run held the encoder is honoured as the run ends:
+    /// the encoder drops (after `work`, before `cleanup`) and the next run loads again.
+    ///
     /// Runs are serialized: a second caller waits for the first to finish rather than loading a
     /// second encoder. `load` and `work` must not start a nested run (see the module docs).
     pub fn run<C: ?Sized, T>(
@@ -117,7 +143,7 @@ impl<V> ResidentEncoder<V> {
     ) -> Result<T> {
         // Declared first so it drops last: after the encoder (on unwind) and after the lock.
         let mut end = RunEnd {
-            resident: &self.resident,
+            holder: self,
             cleanup: Some(cleanup),
             finished: false,
         };
@@ -133,6 +159,9 @@ impl<V> ResidentEncoder<V> {
                     encoder
                 }
                 Err(error) => {
+                    // Facts a failed load published describe nothing resident, and a release
+                    // requested during the load has nothing left to release.
+                    self.mark_released();
                     end.failed(&error);
                     return Err(error);
                 }
@@ -140,22 +169,40 @@ impl<V> ResidentEncoder<V> {
         };
         let result = work(&encoder, ctx);
         end.finished = true;
-        match &result {
-            Ok(_) => *slot = Some(encoder),
+        let keep = match &result {
+            Ok(_) => Some(encoder),
             Err(error) => {
                 end.failed(error);
                 match error.error_class() {
-                    ErrorClass::RequestLocal => *slot = Some(encoder),
+                    ErrorClass::RequestLocal => Some(encoder),
                     ErrorClass::ProviderPoisoned => {
-                        self.resident.store(false, Ordering::Release);
+                        self.mark_released();
                         drop(encoder);
+                        None
                     }
                     ErrorClass::ProcessPoisoned => {
-                        self.resident.store(false, Ordering::Release);
+                        self.mark_released();
                         std::mem::forget(encoder);
+                        None
                     }
                 }
             }
+        };
+        if let Some(encoder) = keep {
+            if self.release_pending.swap(false, Ordering::AcqRel) {
+                // A release arrived during the run: honour it now, before `cleanup`.
+                self.mark_released();
+                drop(encoder);
+            } else {
+                *slot = Some(encoder);
+            }
+        }
+        drop(slot);
+        // A release that raced the end of the run (requested after the check above, before the
+        // lock was free) is honoured here; if another run took the lock meanwhile, it stays pending
+        // for that run.
+        if self.release_pending.load(Ordering::Acquire) {
+            drop(self.release());
         }
         result
     }
@@ -164,16 +211,55 @@ impl<V> ResidentEncoder<V> {
     /// memory. The next [`Self::run`] loads again.
     ///
     /// **Busy:** while a run is in progress (a progress callback calling this) nothing is taken
-    /// and this returns `None`; the run keeps the encoder resident. It never blocks on a run.
+    /// and this returns `None`; the release is recorded as pending
+    /// ([`Self::is_release_pending`]) and the run drops the encoder as it ends, before its
+    /// `cleanup`. It never blocks on a run.
     pub fn release(&self) -> Option<V> {
         let mut slot = match self.slot.try_lock() {
             Ok(slot) => slot,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return None,
+            Err(TryLockError::WouldBlock) => {
+                self.release_pending.store(true, Ordering::Release);
+                // The run may have finished between the failed lock and the flag: retry once so
+                // the request cannot be left behind with no run to honour it.
+                match self.slot.try_lock() {
+                    Ok(slot) => slot,
+                    Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                    Err(TryLockError::WouldBlock) => return None,
+                }
+            }
         };
         let taken = slot.take();
-        self.resident.store(false, Ordering::Release);
+        self.mark_released();
         taken
+    }
+
+    /// Whether a [`Self::release`] is waiting for the run in progress to end.
+    pub fn is_release_pending(&self) -> bool {
+        self.release_pending.load(Ordering::Acquire)
+    }
+
+    /// Record the checkpoint weight facts of the encoder `load` is loading (call it from `load`,
+    /// after the weights are read). They are reported while the encoder is resident and cleared
+    /// when it leaves — including when the load itself then fails.
+    pub fn publish_facts(&self, facts: Vec<CheckpointWeightFacts>) {
+        *self.facts_slot() = facts;
+    }
+
+    /// The resident encoder's checkpoint weight facts, one per measured source shard; empty while
+    /// nothing is resident (or the engine published none). Never blocks on a run.
+    pub fn weight_facts(&self) -> Vec<CheckpointWeightFacts> {
+        if !self.is_resident() {
+            return Vec::new();
+        }
+        self.facts_slot().clone()
+    }
+
+    /// The single resident source's facts — `None` while nothing is resident or when the encoder
+    /// spans several shards (then read [`Self::weight_facts`]).
+    pub fn primary_weight_facts(&self) -> Option<CheckpointWeightFacts> {
+        let mut facts = self.weight_facts();
+        (facts.len() == 1).then(|| facts.pop()).flatten()
     }
 
     /// Whether an encoder is loaded now — in the slot, or held by a run in progress. Never blocks,
@@ -394,6 +480,128 @@ mod tests {
         assert_eq!(run_ok(&resident, &mut probe), 2);
     }
 
+    /// SW-6062: a release requested while a run holds the encoder is not lost — it is pending
+    /// until the run ends, the run drops the encoder before its `cleanup`, and the next run reloads.
+    #[test]
+    fn a_release_during_a_run_is_honoured_when_the_run_ends() {
+        let resident = ResidentEncoder::new();
+        let mut probe = Probe::new();
+        run_ok(&resident, &mut probe);
+        probe.log.borrow_mut().clear();
+        let cleanup = probe.cleanup();
+        let r = resident.run(
+            &mut probe,
+            Probe::load,
+            |encoder, _| {
+                assert!(resident.release().is_none(), "busy: nothing taken now");
+                assert!(resident.is_release_pending());
+                assert!(resident.is_resident(), "still held by the run");
+                Ok(encoder.id)
+            },
+            cleanup,
+        );
+        assert_eq!(r.unwrap(), 1, "the run finished on the resident encoder");
+        assert!(!resident.is_resident());
+        assert!(!resident.is_release_pending());
+        assert_eq!(
+            *probe.log.borrow(),
+            ["drop", "cleanup"],
+            "the run dropped the encoder, then cleaned up"
+        );
+        assert_eq!(run_ok(&resident, &mut probe), 2, "the next run reloads");
+
+        // A pending release survives a request-local failure of the run too.
+        let cleanup = probe.cleanup();
+        let r: Result<usize> = resident.run(
+            &mut probe,
+            Probe::load,
+            |_, _| {
+                resident.release();
+                Err(Error::Canceled)
+            },
+            cleanup,
+        );
+        assert!(matches!(r, Err(Error::Canceled)));
+        assert!(!resident.is_resident());
+        assert_eq!(run_ok(&resident, &mut probe), 3);
+        // A release requested during a load that fails leaves nothing pending.
+        let cleanup = probe.cleanup();
+        drop(resident.release());
+        let r: Result<usize> = resident.run(
+            &mut probe,
+            |_| {
+                resident.release();
+                Err(Error::Msg("no vae".into()))
+            },
+            encode,
+            cleanup,
+        );
+        assert!(r.is_err());
+        assert!(!resident.is_release_pending());
+    }
+
+    /// SW-6062: the facts `load` publishes are reported exactly while the encoder is resident.
+    #[test]
+    fn weight_facts_follow_residency() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shard = tmp.path().join("vae.safetensors");
+        super::super::encoder_facts::test_shard(
+            &shard,
+            &[("encoder.w", vec![4, 4]), ("decoder.w", vec![4, 4])],
+        );
+        let facts = || {
+            super::super::encoder_weight_facts(std::slice::from_ref(&shard), &["encoder."], 2)
+                .unwrap()
+        };
+        let resident = ResidentEncoder::new();
+        let mut probe = Probe::new();
+        let load = |p: &mut Probe| {
+            resident.publish_facts(facts());
+            assert!(
+                resident.weight_facts().is_empty(),
+                "nothing resident mid-load"
+            );
+            p.load()
+        };
+        assert!(resident.weight_facts().is_empty());
+        resident.run(&mut probe, load, encode, || {}).unwrap();
+        assert_eq!(resident.weight_facts(), facts());
+        assert_eq!(
+            resident.primary_weight_facts().unwrap().resident_bytes(),
+            32
+        );
+        drop(resident.release());
+        assert!(resident.weight_facts().is_empty(), "released: no facts");
+        assert!(resident.primary_weight_facts().is_none());
+
+        resident.run(&mut probe, load, encode, || {}).unwrap();
+        let r: Result<()> = resident.run(
+            &mut probe,
+            Probe::load,
+            |_, _| Err(Error::ProviderPoisoned("wedged".into())),
+            || {},
+        );
+        assert!(r.is_err());
+        assert!(resident.weight_facts().is_empty(), "evicted: no facts");
+
+        let r: Result<usize> = resident.run(
+            &mut probe,
+            |_| {
+                resident.publish_facts(facts());
+                Err(Error::Msg("no vae".into()))
+            },
+            encode,
+            || {},
+        );
+        assert!(r.is_err());
+        assert!(
+            resident.weight_facts().is_empty(),
+            "a failed load reports nothing"
+        );
+        resident.run(&mut probe, load, encode, || {}).unwrap();
+        assert_eq!(resident.weight_facts().len(), 1);
+    }
+
     /// A progress callback that queries or releases the encoder mid-run must not deadlock: the
     /// query never locks and a release while busy takes nothing.
     #[test]
@@ -420,7 +628,10 @@ mod tests {
             (false, false),
             "nothing loaded yet while loading"
         );
-        assert!(resident.is_resident(), "the busy release took nothing");
-        assert!(resident.release().is_some(), "idle again: release takes it");
+        assert!(
+            !resident.is_resident(),
+            "the busy release was pending and honoured as the run ended"
+        );
+        assert!(resident.release().is_none(), "already released");
     }
 }

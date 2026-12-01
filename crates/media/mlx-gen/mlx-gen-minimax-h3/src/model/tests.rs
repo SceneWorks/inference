@@ -2096,6 +2096,54 @@ fn refmods_compose_with_first_last_keyframes_through_the_provider() {
     println!("MODEL_INFERENCE_BODY_COMPLETED model::tests::refmods_compose_with_first_last_keyframes_through_the_provider");
 }
 
+/// SW-6062: an audio reference whose only visual partner is a RefMod — refused before, accepted by
+/// upstream — renders through the **real provider render**: the shared resolver picks the reference
+/// checkpoint and the References presentation, the prompt is presented as the `<Audio 1>` label and
+/// the prompt through the text-only pass (no vision tower), and the audio reference's rows then the
+/// RefMod's rows are packed. Both reach the render; the audio reference alone is still refused.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn an_audio_reference_partnered_only_by_a_refmod_renders_through_the_provider() {
+    use sw6060::*;
+    let (_root, generator) = fixture_generator();
+    let audio = |seed: f32| Conditioning::ReferenceAudio {
+        audio: soundtrack(2.0, seed),
+        strength: None,
+    };
+    let with = |audio_seed: f32, refmod_seed: f32| {
+        request(vec![audio(audio_seed), refmod(2, refmod_seed)])
+    };
+    let a = with(0.0, 0.0);
+    let (task, resolution) = MiniMaxH3Task::resolve_request(&a).unwrap();
+    assert_eq!(task, MiniMaxH3Task::Ref2va);
+    assert_eq!(
+        resolution.presentation,
+        gen_core_h3::h3_task::H3Presentation::References
+    );
+    let (first, first_audio) = render(&generator, &a);
+    assert_eq!(first.len(), 124);
+    let (again, again_audio) = render(&generator, &a);
+    assert_eq!(again[0].pixels, first[0].pixels, "deterministic");
+    assert_eq!(again_audio.samples, first_audio.samples);
+    let other_refmod = render(&generator, &with(0.0, 3.0)).0;
+    assert_ne!(
+        other_refmod[0].pixels, first[0].pixels,
+        "the RefMod reaches the render"
+    );
+    let (other_video, other_audio) = render(&generator, &with(1.7, 0.0));
+    assert!(
+        other_video[0].pixels != first[0].pixels || other_audio.samples != first_audio.samples,
+        "the audio reference reaches the render"
+    );
+    let alone = generator
+        .generate(&request(vec![audio(0.0)]), &mut |_| {})
+        .expect_err("audio alone is still refused")
+        .to_string();
+    assert!(alone.contains("audio"), "{alone}");
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED model::tests::an_audio_reference_partnered_only_by_a_refmod_renders_through_the_provider");
+}
+
 /// SW-6060: clip continuation through the **real provider render** — a first clip with a RefMod
 /// on the base checkpoint, then a continuation whose guide clip is the first clip's last 22
 /// frames and their soundtrack at frame 0, with the same RefMod, trimmed of the overlap. The

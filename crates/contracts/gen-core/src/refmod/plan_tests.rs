@@ -65,7 +65,7 @@ fn run_synthetic(
         req,
         RefModEncoderGeometry::MINIMAX_H3,
         "test",
-        &mut |ps, _src| {
+        &mut |ps, _src, _| {
             let [t, h, w] = ps.encoded_latent;
             let l = synthetic([24, t, h, w], ps.input_index);
             handed.push(l.clone());
@@ -820,7 +820,7 @@ fn the_pipeline_refuses_an_encoder_that_disagrees_with_the_plan_and_stops_on_can
         &req,
         RefModEncoderGeometry::MINIMAX_H3,
         "test",
-        &mut |_, _| Ok(synthetic([24, 1, 10, 10], 0)),
+        &mut |_, _, _| Ok(synthetic([24, 1, 10, 10], 0)),
         &mut |_| {},
     )
     .unwrap_err()
@@ -831,7 +831,7 @@ fn the_pipeline_refuses_an_encoder_that_disagrees_with_the_plan_and_stops_on_can
         &req,
         RefModEncoderGeometry::MINIMAX_H3,
         "test",
-        &mut |ps, _| {
+        &mut |ps, _, _| {
             let [t, h, w] = ps.encoded_latent;
             Ok(synthetic([24, t, h, w], 0))
         },
@@ -1326,4 +1326,97 @@ fn ineffective_settings_and_the_uncapped_budget_are_named_in_warnings() {
     .unwrap_err()
     .to_string();
     assert!(e.contains("multiple of 64"), "{e}");
+}
+
+/// SW-6062: a long video is cancelled and reported **per encoder clip**, not per source. Steps count
+/// clips over the whole plan; cancelling after the video's second clip stops the encode before its
+/// third; an engine that reports no clips still ends every source on a step at its cumulative count.
+#[test]
+fn a_long_video_reports_progress_and_honours_cancel_per_encoder_clip() {
+    let mut recipe = RefModRecipe::identity("x");
+    recipe.mode = RefModMode::Training;
+    let req = request(
+        vec![
+            video("v", 64, 64, 60, 24.0),
+            RefModSource::image("a", image(64, 64)),
+        ],
+        recipe,
+    );
+    let plan = req.plan(RefModEncoderGeometry::MINIMAX_H3).unwrap();
+    let clips = planned_clips(&plan);
+    assert!(
+        clips[0] >= 3,
+        "a 60-frame video spans several clips: {clips:?}"
+    );
+    assert_eq!(clips[1], 1, "a still is one clip");
+    let total = clips[0] + clips[1];
+    let spans = |ps: &RefModPlannedSource| plan.encoder.clip_spans(ps.frame_indices.len()).len();
+    let latent = |ps: &RefModPlannedSource| {
+        let [t, h, w] = ps.encoded_latent;
+        synthetic([24, t, h, w], ps.input_index)
+    };
+    let steps = |events: &[Progress]| -> Vec<(u32, u32)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Progress::Step { current, total } => Some((*current, *total)),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let mut events = Vec::new();
+    run_extraction(
+        &req,
+        RefModEncoderGeometry::MINIMAX_H3,
+        "test",
+        &mut |ps, _, p| {
+            for _ in 0..spans(ps) {
+                p.begin_clip()?;
+                p.clip_done();
+            }
+            Ok(latent(ps))
+        },
+        &mut |e| events.push(e),
+    )
+    .unwrap();
+    assert_eq!(
+        steps(&events),
+        (1..=total).map(|c| (c, total)).collect::<Vec<_>>(),
+        "one step per encoder clip"
+    );
+
+    let mut encoded = 0;
+    let r = run_extraction(
+        &req,
+        RefModEncoderGeometry::MINIMAX_H3,
+        "test",
+        &mut |ps, _, p| {
+            for _ in 0..spans(ps) {
+                p.begin_clip()?;
+                encoded += 1;
+                p.clip_done();
+            }
+            Ok(latent(ps))
+        },
+        &mut |e| {
+            if e == (Progress::Step { current: 2, total }) {
+                req.cancel.cancel();
+            }
+        },
+    );
+    assert!(matches!(r, Err(crate::Error::Canceled)), "{r:?}");
+    assert_eq!(encoded, 2, "the third clip never starts once cancelled");
+
+    let req = request(req.sources.clone(), req.recipe.clone());
+    let mut events = Vec::new();
+    run_extraction(
+        &req,
+        RefModEncoderGeometry::MINIMAX_H3,
+        "test",
+        &mut |ps, _, _| Ok(latent(ps)),
+        &mut |e| events.push(e),
+    )
+    .unwrap();
+    assert_eq!(steps(&events), vec![(clips[0], total), (total, total)]);
 }

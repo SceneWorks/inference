@@ -2461,6 +2461,11 @@ impl MiniMaxH3 {
     /// A waveform never reaches the tower — a standalone audio reference contributes its label and
     /// nothing else, which is why the tower's sources and the presentation entries are built in one
     /// pass rather than zipped afterwards.
+    ///
+    /// **Audio beside RefMods (SW-6062).** When every native reference is audio (valid only beside
+    /// RefMods, `Ref2VaReferences::with_refmods`), there is nothing for the tower: the presentation
+    /// is the `<Audio j>` labels then the prompt, all text rows, encoded by the text-only pass —
+    /// what upstream's `MiniMaxH3ReferenceToVideo` hands its tokenizer for a lone `ref_audio`.
     fn encode_prompt_ref2va(
         &self,
         prompt: &str,
@@ -2473,12 +2478,38 @@ impl MiniMaxH3 {
             sample_video_condition_frames, ReferencePresentation, VIDEO_SAMPLE_FPS,
             VISION_TEMPORAL_PATCH,
         };
+        let audio_only = !references.is_empty()
+            && references
+                .iter()
+                .all(|r| matches!(r, Ref2VaReference::Audio(_)));
         #[cfg(test)]
         if self.fixture {
+            if audio_only {
+                let context = crate::render_fixture::context(&self.device)?;
+                let tags = vec![crate::denoise::TEXT_TAG; context.dims()[1]];
+                return Ok((context, tags));
+            }
             return crate::render_fixture::grounded_context(&self.device);
         }
 
         let tok = MiniMaxH3Tokenizer::from_snapshot(&self.root)?;
+        if audio_only {
+            let presentation = vec![ReferencePresentation::Audio; references.len()];
+            let (ids, mask, tags) = tok.encode_ref2va(prompt, &presentation, &self.device)?;
+            let phase = PhaseLog::start("text_encoder");
+            let context = self.with_warm_conditioner(warm, keep, |te| {
+                conditioner_forward(te, &ids, &mask, None, on_progress)
+            })?;
+            phase.done();
+            if context.dims()[1] != tags.len() {
+                return Err(CandleError::Msg(format!(
+                    "{MODEL_ID}: the audio-label context has {} rows but {} modality tags",
+                    context.dims()[1],
+                    tags.len()
+                )));
+            }
+            return Ok((context, tags));
+        }
 
         // The tower's sources, in **sequence order** — the order the pad runs appear in, which is
         // what `forward_with_references` consumes them in.
@@ -2800,15 +2831,15 @@ pub(crate) fn request_references(req: &GenerationRequest) -> Result<Option<Ref2V
                     audio: audio.clone(),
                 }));
             }
-            // RefMods are collected below by the shared resolver; keyframes belong to `fl2va` and
-            // are resolved by `keyframe_anchors`; everything else is refused upstream by
-            // `Capabilities::validate_request`, which default-denies any kind this descriptor does
-            // not advertise.
+            // RefMods are collected below by the shared resolver; keyframes and guide clips are
+            // anchors, resolved by `keyframe_anchors` / `gen_core_h3::h3_task::plan_guides`;
+            // everything else is refused upstream by `Capabilities::accepts`, which default-denies
+            // any kind this descriptor does not advertise.
             _ => {}
         }
     }
-    // SW-6056: the request's effective RefMods (zero strength dropped, keyframes refused), packed
-    // after every native reference. A RefMod-only request is still `ref2va`.
+    // SW-6056: the request's effective RefMods (zero strength dropped), packed after every native
+    // reference. Which checkpoint they ride on is `gen_core_h3::h3_task`'s decision (SW-6060).
     let refmods = gen_core_h3::h3_refmod::request_refmods(
         &req.conditioning,
         gen_core_h3::h3_refmod::request_composition(req),
@@ -3990,6 +4021,57 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::refmods_compose_with_first_last_keyframes_through_the_provider");
+    }
+
+    /// SW-6062: an audio reference whose only visual partner is a RefMod — refused before,
+    /// accepted by upstream — renders through the **real provider render**: the shared resolver
+    /// picks the reference checkpoint and the References presentation, the prompt is presented as
+    /// the `<Audio 1>` label and the prompt through the text-only pass (no vision tower), and the
+    /// audio reference's rows then the RefMod's rows are packed. Both reach the render; the audio
+    /// reference alone is still refused.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn an_audio_reference_partnered_only_by_a_refmod_renders_through_the_provider() {
+        use candle_gen::gen_core::Conditioning;
+        use sw6060::*;
+        let (_root, generator) = fixture_generator();
+        let audio = |seed: f32| Conditioning::ReferenceAudio {
+            audio: soundtrack(2.0, seed),
+            strength: None,
+        };
+        let with = |audio_seed: f32, refmod_seed: f32| {
+            request(vec![audio(audio_seed), refmod(2, refmod_seed)])
+        };
+        let a = with(0.0, 0.0);
+        let (task, _, resolution) = generator.resolve_task_with_resolution(&a).unwrap();
+        assert_eq!(task, MiniMaxH3Task::Ref2va);
+        assert_eq!(
+            resolution.presentation,
+            gen_core_h3::h3_task::H3Presentation::References
+        );
+        let (first, first_audio) = render(&generator, &a);
+        assert_eq!(first.len(), 124);
+        let (again, again_audio) = render(&generator, &a);
+        assert_eq!(again[0].pixels, first[0].pixels, "deterministic");
+        assert_eq!(again_audio.samples, first_audio.samples);
+        let other_refmod = render(&generator, &with(0.0, 3.0)).0;
+        assert_ne!(
+            other_refmod[0].pixels, first[0].pixels,
+            "the RefMod reaches the render"
+        );
+        let (other_video, other_audio) = render(&generator, &with(1.7, 0.0));
+        assert!(
+            other_video[0].pixels != first[0].pixels || other_audio.samples != first_audio.samples,
+            "the audio reference reaches the render"
+        );
+        let alone = generator
+            .generate(&request(vec![audio(0.0)]), &mut |_| {})
+            .expect_err("audio alone is still refused")
+            .to_string();
+        assert!(alone.contains("audio"), "{alone}");
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::an_audio_reference_partnered_only_by_a_refmod_renders_through_the_provider");
     }
 
     /// SW-6060: clip continuation through the **real provider render** — a first clip with a

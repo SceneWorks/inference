@@ -801,3 +801,45 @@ fn graph_presets_round_trip_png_json_and_legacy_forms() {
         Err(RefModPresetError::Png(_))
     ));
 }
+
+/// SW-6062 (E7): one shared expanded-token ceiling, derived from the H3 planner's own limits and
+/// enforced by the resolver with an error naming the total and the limit.
+#[test]
+fn the_resolver_refuses_more_expanded_tokens_than_the_shared_ceiling() {
+    assert_eq!(REFMOD_MAX_EXPANDED_TOKENS, 3 * 142 * 1008);
+    assert_eq!(REFMOD_MAX_EXPANDED_TOKENS, 429_408);
+    // A 65 536-token RefMod (the per-file bound): six copies fit, seven do not.
+    let options = |copies| RefModEntryOptions {
+        copies,
+        ..Default::default()
+    };
+    let entry = |options| RefModStackEntry {
+        frames: 16,
+        height: 128,
+        width: 128,
+        strength: 1.0,
+        options,
+    };
+    let six = options(6);
+    let r = resolve_composition(&[entry(&six)], &RefModComposition::default()).unwrap();
+    assert_eq!(r.total_tokens, 6 * 65_536);
+    let seven = options(7);
+    let e = resolve_composition(&[entry(&seven)], &RefModComposition::default()).unwrap_err();
+    assert_eq!(
+        e,
+        RefModComposeError::TooManyTokens {
+            total: 7 * 65_536,
+            max: REFMOD_MAX_EXPANDED_TOKENS
+        }
+    );
+    let message = e.to_string();
+    assert!(
+        message.contains("458752") && message.contains("429408"),
+        "{message}"
+    );
+    // The ceiling counts what is packed: a dropped row (strength 0) costs nothing.
+    let mut dropped = entry(&seven);
+    dropped.strength = 0.0;
+    let r = resolve_composition(&[entry(&six), dropped], &RefModComposition::default()).unwrap();
+    assert_eq!(r.total_tokens, 6 * 65_536);
+}

@@ -5,11 +5,13 @@
 //! |---|---|
 //! | a RefMod becomes reference rows at its own geometry, packed after native references | `refmod_rows_follow_native_references_in_the_layout` |
 //! | strength 1 is the stored latent's rows; a fractional strength measurably blends | `strength_one_is_the_stored_latent_and_fractional_strength_blends` |
-//! | a RefMod-only list is valid; RefMods never stand in for the visual reference audio needs | `refmod_only_lists_are_valid_and_audio_still_needs_a_visual_reference` |
+//! | a RefMod-only list is valid; SW-6062: a RefMod is the visual partner an audio reference needs (as upstream), audio alone is still refused | `refmod_only_lists_are_valid_and_a_refmod_partners_an_audio_reference` |
 //! | the model is handed native rows then RefMod rows, and never denoises them | `the_model_sees_refmod_rows_after_native_references_and_never_denoises_them` |
 //! | extraction stores the VAE posterior **mean**, normalized, matching the reference encode | `refmod_extraction_encodes_the_reference_posterior_mean` |
 //! | extraction runs end to end with progress and stops on cancellation | `refmod_extraction_reports_progress_and_honors_cancellation` |
 //! | SW-6061: one extractor loads its VAE once across three extractions, each identical to a fresh extractor's; a cancelled extraction leaves the VAE resident and the next one reuses it; a release drops it and the next extraction reloads | `one_refmod_extractor_loads_its_vae_once_and_reuses_it_across_extractions` |
+//! | SW-6062: a training-mode video is cancelled between encoder clips — mid-video, with one step per clip — and the resident VAE stays consistent | `refmod_extraction_cancels_a_long_video_between_encoder_clips` |
+//! | SW-6062: the extractor reports its resident VAE's weight facts exactly while it is resident, and a release requested during an extraction is honoured as it ends | `refmod_extractor_reports_resident_weight_facts_and_honours_a_release_during_extraction` |
 //! | SW-6057: ordered stills, videos, GIFs and one-frame videos extract in encode, pooled, refined and masked modes exactly as planned; refinement lowers the reconstruction error against the real encode; clip-by-clip encoding equals one whole-clip encode bit for bit | `refmod_extraction_runs_every_mode_over_mixed_media_exactly_as_planned` |
 //! | SW-6059: the step curve re-mixes every condition row (native + RefMod) per evaluation at `1 − σ`, matching upstream's latent mix | `step_curve_remixes_every_condition_row_per_denoise_step` |
 //! | SW-6059: the fl2va keyframe rows are built blurred and re-mixed per step through the render wiring | `step_curve_remixes_fl2va_keyframe_rows_through_the_render_wiring` |
@@ -23,6 +25,7 @@ use common::{encode_fixture_config, rel, ENCODE_FIXTURE};
 
 use mlx_rs::{Array, Dtype};
 
+use mlx_gen::gen_core::refmod::RefModClipProgress;
 use mlx_gen::gen_core::refmod::{
     math::trilinear_resize, RefModArtifact, RefModExtractRequest, RefModLatentTensor, RefModMask,
     RefModMaskInput, RefModRecipe, RefModSource, RefModSourceDtype,
@@ -194,7 +197,7 @@ fn strength_one_is_the_stored_latent_and_fractional_strength_blends() {
 }
 
 #[test]
-fn refmod_only_lists_are_valid_and_audio_still_needs_a_visual_reference() {
+fn refmod_only_lists_are_valid_and_a_refmod_partners_an_audio_reference() {
     let refs = Ref2VaReferences::with_refmods(Vec::new(), vec![block(1, 0, 1.0)]).unwrap();
     assert!(
         refs.is_empty(),
@@ -209,10 +212,14 @@ fn refmod_only_lists_are_valid_and_audio_still_needs_a_visual_reference() {
             ..Default::default()
         },
     });
-    let e = Ref2VaReferences::with_refmods(vec![audio], vec![block(1, 0, 1.0)])
+    let paired = Ref2VaReferences::with_refmods(vec![audio.clone()], vec![block(1, 0, 1.0)])
+        .expect("a RefMod partners an audio reference, as upstream accepts it");
+    assert!(paired.is_audio_only());
+    assert_eq!(paired.refmods().len(), 1);
+    let e = Ref2VaReferences::with_refmods(vec![audio], Vec::new())
         .unwrap_err()
         .to_string();
-    assert!(e.contains("RefMods do not count"), "{e}");
+    assert!(e.contains("paired with at least one image or video"), "{e}");
     assert!(Ref2VaReferences::with_refmods(Vec::new(), Vec::new()).is_err());
     assert!(Ref2VaReferences::with_refmods(Vec::new(), vec![block(1, 0, 0.0)]).is_err());
 }
@@ -518,6 +525,172 @@ fn one_refmod_extractor_loads_its_vae_once_and_reuses_it_across_extractions() {
     println!("MODEL_INFERENCE_BODY_COMPLETED refmod_conditioning::one_refmod_extractor_loads_its_vae_once_and_reuses_it_across_extractions");
 }
 
+/// SW-6062: a training-mode video (every frame kept, four 17-frame encoder clips) reports one step
+/// per encoder clip and stops **between clips** once cancelled mid-video — not after the whole
+/// source — leaving the resident VAE consistent: the next extraction on the same extractor equals
+/// a fresh extractor's.
+#[ignore = "model inference; explicit model-proof workflow"]
+#[test]
+fn refmod_extraction_cancels_a_long_video_between_encoder_clips() {
+    use mlx_gen::gen_core::refmod::{planned_clips, RefModExtractor, RefModMode};
+    use mlx_gen_minimax_h3::refmod::MiniMaxH3RefModExtractor;
+
+    let mut recipe = RefModRecipe::identity("long");
+    recipe.mode = RefModMode::Training;
+    let cancel = CancelFlag::default();
+    let req = RefModExtractRequest {
+        sources: vec![video("long.mp4", 60, 32, 24.0)],
+        mask: None,
+        recipe,
+        cancel: cancel.clone(),
+    };
+    let x = MiniMaxH3RefModExtractor::with_vae_loader(|| Ok(vae()));
+    let mut steps = Vec::new();
+    let r = x.extract(&req, &mut |p| {
+        if let Progress::Step { current, total } = p {
+            steps.push((current, total));
+            if current == 2 {
+                cancel.cancel();
+            }
+        }
+    });
+    assert!(
+        matches!(r, Err(mlx_gen::gen_core::Error::Canceled)),
+        "{r:?}"
+    );
+    let plan = req
+        .plan(mlx_gen_minimax_h3::refmod::encoder_geometry(&vae()))
+        .unwrap();
+    let total: u32 = planned_clips(&plan).iter().sum();
+    assert!(total >= 4, "the video spans {total} clips");
+    assert_eq!(
+        steps,
+        vec![(1, total), (2, total)],
+        "one step per clip, and no clip after the cancel"
+    );
+    assert!(x.is_vae_resident(), "a cancellation keeps the VAE resident");
+    assert_eq!(x.vae_loads(), 1);
+    let still = RefModExtractRequest::from_images(
+        vec![probe_image(48, 2)],
+        RefModRecipe::identity("after"),
+    );
+    assert_eq!(
+        x.extract(&still, &mut |_| {}).unwrap(),
+        MiniMaxH3RefModExtractor::with_vae_loader(|| Ok(vae()))
+            .extract(&still, &mut |_| {})
+            .unwrap(),
+        "the VAE is consistent after a mid-video cancel"
+    );
+    assert_eq!(x.vae_loads(), 1);
+    drop(x);
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED refmod_conditioning::refmod_extraction_cancels_a_long_video_between_encoder_clips");
+}
+
+/// A tiny `vae/` shard in safetensors form: two encode-half tensors and one decode-half tensor,
+/// all F32 zeros — what `encoder_weight_facts` plans and measures.
+fn fake_vae_shard(path: &std::path::Path) {
+    let tensors: [(&str, Vec<usize>); 3] = [
+        ("encoder.conv_in.weight", vec![8, 3, 1, 3, 3]),
+        ("quant_conv.weight", vec![48, 48, 1, 1, 1]),
+        ("decoder.conv_out.weight", vec![3, 8, 1, 3, 3]),
+    ];
+    let mut header = serde_json::Map::new();
+    let mut offset = 0usize;
+    for (key, shape) in &tensors {
+        let bytes = shape.iter().product::<usize>() * 4;
+        header.insert(
+            key.to_string(),
+            serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [offset, offset + bytes]}),
+        );
+        offset += bytes;
+    }
+    let header = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+    let mut file = (header.len() as u64).to_le_bytes().to_vec();
+    file.extend(header);
+    file.extend(std::iter::repeat_n(0u8, offset));
+    std::fs::write(path, file).unwrap();
+}
+
+/// SW-6062: admission sees the resident VAE. Through the provider trait, the extractor reports no
+/// checkpoint weight facts before its first extraction, the loaded encode half's facts (source:
+/// the whole shard; resident: the encode-half tensors only) while it is resident, and none once it
+/// is released. A release requested from an extraction's own progress callback is pending, not
+/// lost: the extraction finishes on the VAE, drops it as it ends, and the next extraction reloads.
+#[ignore = "model inference; explicit model-proof workflow"]
+#[test]
+fn refmod_extractor_reports_resident_weight_facts_and_honours_a_release_during_extraction() {
+    use mlx_gen::gen_core::refmod::{encoder_weight_facts, RefModExtractor};
+    use mlx_gen_minimax_h3::refmod::{MiniMaxH3RefModExtractor, ENCODE_HALF_PREFIXES};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let shard = tmp.path().join("diffusion_pytorch_model.safetensors");
+    fake_vae_shard(&shard);
+    let expected =
+        encoder_weight_facts(std::slice::from_ref(&shard), &ENCODE_HALF_PREFIXES, 4).unwrap();
+    assert_eq!(expected.len(), 1);
+    assert_eq!(
+        expected[0].resident_bytes(),
+        ((8 * 3 * 9) + 48 * 48) as u64 * 4
+    );
+    assert_eq!(expected[0].source().tensor_count, 3);
+    let loaded = expected.clone();
+    let x =
+        MiniMaxH3RefModExtractor::with_vae_and_facts_loader(move || Ok((vae(), loaded.clone())));
+    let provider: &dyn RefModExtractor = &x;
+    assert!(
+        provider.checkpoint_weight_facts_by_source().is_empty(),
+        "nothing resident yet"
+    );
+    assert!(provider.checkpoint_weight_facts().is_none());
+
+    let req = RefModExtractRequest::from_images(
+        vec![probe_image(48, 0), probe_image(64, 1)],
+        RefModRecipe::identity("facts"),
+    );
+    let first = provider.extract(&req, &mut |_| {}).unwrap();
+    assert_eq!(provider.checkpoint_weight_facts_by_source(), expected);
+    assert_eq!(
+        provider.checkpoint_weight_facts(),
+        Some(expected[0].clone())
+    );
+
+    let mut pending = Vec::new();
+    let again = provider
+        .extract(&req, &mut |p| {
+            if matches!(p, Progress::Step { current: 1, .. }) {
+                pending.push((
+                    x.release_vae(),
+                    x.is_vae_release_pending(),
+                    x.is_vae_resident(),
+                ));
+            }
+        })
+        .unwrap();
+    assert_eq!(
+        pending,
+        vec![(false, true, true)],
+        "mid-extraction: nothing released yet, the release pending, the VAE still in use"
+    );
+    assert_eq!(again, first, "the extraction finished on the resident VAE");
+    assert!(
+        !x.is_vae_resident(),
+        "the pending release was honoured as the extraction ended"
+    );
+    assert!(!x.is_vae_release_pending());
+    assert!(
+        provider.checkpoint_weight_facts_by_source().is_empty(),
+        "released: no facts"
+    );
+    assert_eq!(provider.extract(&req, &mut |_| {}).unwrap(), first);
+    assert_eq!(x.vae_loads(), 2, "the next extraction reloads");
+    assert_eq!(provider.checkpoint_weight_facts_by_source(), expected);
+    assert!(x.release_vae());
+    assert!(provider.checkpoint_weight_facts().is_none());
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED refmod_conditioning::refmod_extractor_reports_resident_weight_facts_and_honours_a_release_during_extraction");
+}
+
 fn video(label: &str, frames: u32, edge: u32, fps: f32) -> RefModSource {
     RefModSource::video(
         label,
@@ -659,6 +832,7 @@ fn refmod_extraction_runs_every_mode_over_mixed_media_exactly_as_planned() {
         &v,
         &pplan.sources[0],
         &source.sources[0],
+        &mut RefModClipProgress::new(&CancelFlag::default(), u32::MAX, &mut |_: Progress| {}),
     )
     .unwrap();
     let (mse_pooled, mse_refined) = (
@@ -686,8 +860,13 @@ fn refmod_extraction_runs_every_mode_over_mixed_media_exactly_as_planned() {
         let plan = req.plan(geometry).unwrap();
         let ps = &plan.sources[0];
         assert_eq!(ps.frame_indices.len(), frames as usize);
-        let streamed =
-            mlx_gen_minimax_h3::refmod::encode_planned_source(&v, ps, &req.sources[0]).unwrap();
+        let streamed = mlx_gen_minimax_h3::refmod::encode_planned_source(
+            &v,
+            ps,
+            &req.sources[0],
+            &mut RefModClipProgress::new(&CancelFlag::default(), u32::MAX, &mut |_: Progress| {}),
+        )
+        .unwrap();
         let all = gen_core_h3::h3_refmod::prepare_planned_frames(
             &req.sources[0],
             ps,

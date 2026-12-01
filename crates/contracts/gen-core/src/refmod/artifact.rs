@@ -243,7 +243,11 @@ impl RefModMeta {
                 }),
             }
         };
-        let kind_str = string("kind", "image")?;
+        // Upstream defaults an absent `kind` to "image" (`core.H3RefMod.load`), which would refuse a
+        // legacy multi-frame file that predates the key. Port decision (SW-6062): an absent `kind`
+        // is inferred from the tensor — more than one latent frame is a video.
+        let inferred_kind = if shape[0] > 1 { "video" } else { "image" };
+        let kind_str = string("kind", inferred_kind)?;
         let kind = match kind_str.as_str() {
             "image" => RefModKind::Image,
             "video" => RefModKind::Video,
@@ -581,7 +585,15 @@ impl RefModArtifact {
             Some(o) => o,
             None => match sidecar.map(serde_json::from_slice::<Value>) {
                 Some(Ok(Value::Object(o))) => o,
-                _ => return Err(RefModError::MissingMetadata { detail }),
+                Some(Ok(_)) => {
+                    detail.push_str(" (the sidecar `.json` is not a JSON object)");
+                    return Err(RefModError::MissingMetadata { detail });
+                }
+                Some(Err(e)) => {
+                    detail.push_str(&format!(" (sidecar JSON: {e})"));
+                    return Err(RefModError::MissingMetadata { detail });
+                }
+                None => return Err(RefModError::MissingMetadata { detail }),
             },
         };
         let meta = RefModMeta::from_json_object(
@@ -618,17 +630,34 @@ impl RefModArtifact {
             .unwrap_or_default()
             .to_string();
         let sidecar_path = path.with_extension("json");
+        let mut oversized_sidecar = None;
         let sidecar = match std::fs::File::open(&sidecar_path) {
             Ok(f) => {
-                let mut s = Vec::new();
-                f.take(REFMOD_MAX_HEADER_BYTES)
-                    .read_to_end(&mut s)
-                    .map_err(io)?;
-                Some(s)
+                let sidecar_len = f.metadata().map_err(io)?.len();
+                if sidecar_len > REFMOD_MAX_HEADER_BYTES {
+                    // Not read: reported only if the header carries no metadata of its own.
+                    oversized_sidecar = Some(sidecar_len);
+                    None
+                } else {
+                    let mut s = Vec::new();
+                    f.take(REFMOD_MAX_HEADER_BYTES)
+                        .read_to_end(&mut s)
+                        .map_err(io)?;
+                    Some(s)
+                }
             }
             Err(_) => None,
         };
-        Self::read_safetensors_bytes(&bytes, sidecar.as_deref(), &stem)
+        match Self::read_safetensors_bytes(&bytes, sidecar.as_deref(), &stem) {
+            Err(RefModError::MissingMetadata { .. }) if oversized_sidecar.is_some() => {
+                Err(RefModError::SidecarTooLarge {
+                    path: sidecar_path.display().to_string(),
+                    bytes: oversized_sidecar.unwrap_or_default(),
+                    max: REFMOD_MAX_HEADER_BYTES,
+                })
+            }
+            other => other,
+        }
     }
 
     /// Serialize as an upstream-compatible `.safetensors`: one `latent` tensor `[1, 24, T, H, W]` in
