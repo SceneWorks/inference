@@ -927,7 +927,9 @@ fn streamed_body() {
                             let _scope = mlx_gen::ios_quantum::Scope::new();
                             let ahead = stalled.then(stall);
                             let peak = measured_peak_bytes(|| {
-                                Ok(vec![layer.forward(cfg, &h, &cos, &sin)?])
+                                Ok(vec![layer
+                                    .forward_causal_stateless(&h, &cos, &sin, i)
+                                    .map_err(|e| mlx_gen::Error::Msg(e.to_string()))?])
                             });
                             drop(ahead);
                             peak

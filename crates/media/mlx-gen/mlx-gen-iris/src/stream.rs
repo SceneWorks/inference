@@ -805,7 +805,7 @@ fn tower_constructor_cast_bytes(
     headers: &std::collections::HashMap<&str, &SafetensorsTensorHeader>,
 ) -> u64 {
     // materialize preserves packed parts; from_quantized/from_stored normalize their affine
-    // parameters to BF16. Dense leaves have no additional post-materialize cast in StreamedLayer.
+    // parameters to BF16. Dense leaves have no additional post-materialize cast in DecoderLayer.
     constructor_cast_bytes(header, tower_affine_target(header, headers), None).unwrap_or(u64::MAX)
 }
 
