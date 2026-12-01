@@ -27,7 +27,6 @@ pub(crate) const TE_NORM_QUANTUM: &str = "Anima Qwen3 final norm";
 
 /// The activation width a Qwen3 layer quantum runs at: the f32 RoPE tables promote the rotated q/k
 /// and everything after them to f32, whatever the incoming hidden state's width.
-#[allow(dead_code)]
 pub(crate) fn layer_element_bytes(hidden: &Array, rope_table: &Array) -> u64 {
     hidden.item_size().max(rope_table.item_size()) as u64
 }
@@ -153,6 +152,11 @@ impl AnimaQwen3 {
         // Build lazily so header-only iOS pricing over placeholder shapes never forces GPU views;
         // production loaders (`loader::load_text_phase`, `loader::load_conditioning_at_dtype`)
         // materialize accessed tensors right after construction.
+        //
+        // Preserve Anima's shipped mixed-precision execution: RoPE tables are always built in
+        // `Float32` (matching the previous `TextRope::forward`), so on the shipped BF16 path
+        // layer 0's input norm and Q/K/V projections run in BF16 while F32 RoPE promotes rotated
+        // Q/K, SDPA, subsequent layer outputs, and the final norm to `Float32`.
         let lm = CausalLm::build_lazy_with_dtypes(
             &llm_weights,
             prefix,
@@ -162,6 +166,7 @@ impl AnimaQwen3 {
             compute_dtype,
             &options,
         )
+        .and_then(|lm| lm.with_rope_dtype(Dtype::Float32))
         .map_err(from_llm)?;
 
         Ok(Self {
@@ -239,6 +244,57 @@ impl AnimaQwen3 {
         self.compute_dtype
     }
 
+    /// The RoPE table dtype (`Float32` on both shipped BF16 and reference FP32 paths, matching
+    /// Anima's historical `TextRope::forward` mixed-precision promotion).
+    pub fn rope_dtype(&self) -> Dtype {
+        self.lm.rope_dtype()
+    }
+
+    /// Evaluate every resident parameter held by the backing decoder (used by isolated CPU
+    /// measured-peak proofs before timing a single quantum body).
+    #[cfg(test)]
+    pub(crate) fn materialize_weights(&self) -> Result<()> {
+        self.lm.materialize_weights().map_err(from_llm)
+    }
+
+    /// The embed quantum's body via the shared [`CausalLm`] boundaries: gather token rows in
+    /// [`Self::compute_dtype`], build the `Float32` RoPE tables, and build the causal/padding
+    /// additive mask. Returns `(h, cos, sin, mask)`.
+    pub(crate) fn embed(
+        &self,
+        input_ids: &Array,
+        attention_mask: &Array,
+    ) -> Result<(Array, Array, Array, Array)> {
+        let sh = input_ids.shape();
+        let (b, s) = (sh[0], sh[1]);
+        let h = self.lm.embed(input_ids).map_err(from_llm)?;
+        let (cos, sin) = self.lm.rope_tables_seq(s, 0).map_err(from_llm)?;
+        let mask = build_mask(attention_mask, b, s)?.as_dtype(self.compute_dtype)?;
+        Ok((h, cos, sin, mask))
+    }
+
+    /// Run a single resident decoder layer `layer_idx` in isolation via the shared
+    /// [`CausalLm::forward_layer_stateless`] boundary (for isolated quantum proofs and
+    /// layer-by-layer parity checks).
+    #[cfg(test)]
+    pub(crate) fn forward_layer(
+        &self,
+        layer_idx: usize,
+        h: &Array,
+        cos: &Array,
+        sin: &Array,
+        mask: &Array,
+    ) -> Result<Array> {
+        self.lm
+            .forward_layer_stateless(layer_idx, h, cos, sin, AttnMask::Additive(mask))
+            .map_err(from_llm)
+    }
+
+    /// The final-norm quantum body via the shared [`CausalLm::apply_final_norm`] boundary.
+    pub(crate) fn final_norm(&self, h: &Array) -> Result<Array> {
+        self.lm.apply_final_norm(h).map_err(from_llm)
+    }
+
     /// The embed quantum's counted body: the gathered rows, cast, RoPE tables, and `[B, 1, S, S]`
     /// additive mask.
     pub(crate) fn embed_body_bytes(&self, batch: i32, tokens: i32) -> u64 {
@@ -255,7 +311,7 @@ impl AnimaQwen3 {
             .saturating_add(tb(eb, &[b, s, s]))
     }
 
-    /// The final-norm quantum over the last layer's output.
+    /// The final-norm quantum over the last layer's f32 output.
     pub(crate) fn norm_bytes(&self, batch: i32, tokens: i32, element_bytes: u64) -> u64 {
         3 * mlx_gen::ios_quantum::tensor_bytes(
             element_bytes,
@@ -268,8 +324,9 @@ impl AnimaQwen3 {
     }
 
     /// `input_ids` / `attention_mask`: `[B, S]` int32. Returns the **last_hidden_state**
-    /// `[B, S, hidden]` in [`compute_dtype`](Self::compute_dtype) — the last decoder layer AFTER
-    /// the final norm (a causal LM with padding masking).
+    /// `[B, S, hidden]` — the last decoder layer AFTER the final norm (a causal LM with padding
+    /// masking). On the shipped BF16 path, the `Float32` RoPE tables promote rotated Q/K,
+    /// subsequent layer outputs, and the final norm to `Float32`.
     pub fn forward(&self, input_ids: &Array, attention_mask: &Array) -> Result<Array> {
         let sh = input_ids.shape();
         let (b, s) = (sh[0], sh[1]);
@@ -277,12 +334,24 @@ impl AnimaQwen3 {
         let policy = anima_tap_policy().with_final_norm(FinalNormPolicy::None);
 
         mlx_gen::ios_quantum::before(TE_EMBED_QUANTUM, self.embed_body_bytes(b, s))?;
-        let embeds = self.lm.embed(input_ids).map_err(from_llm)?;
-        let mask = build_mask(attention_mask, b, s)?.as_dtype(self.compute_dtype)?;
-        mlx_gen::ios_quantum::finish(TE_EMBED_QUANTUM, &[&embeds, &mask])?;
+        let (embeds, cos, sin, mask) = self.embed(input_ids, attention_mask)?;
+        mlx_gen::ios_quantum::finish(TE_EMBED_QUANTUM, &[&embeds, &cos, &sin, &mask])?;
 
-        let eb = crate::transformer::dtype_bytes(self.compute_dtype).max(4);
+        let eb = layer_element_bytes(&embeds, &cos);
         let layer_scratch = self.layer_scratch(b, s, eb, crate::transformer::Backend::current());
+        let run_layers = || {
+            self.lm.encode_taps_from_embeds(
+                &embeds,
+                TapPositions::Precomputed {
+                    cos: &cos,
+                    sin: &sin,
+                },
+                AttnMask::Additive(&mask),
+                None,
+                None,
+                &policy,
+            )
+        };
         let out = if mlx_gen::ios_quantum::enabled() {
             mlx_llm::layer_gate::with_layer_hooks(
                 move |_layer| {
@@ -293,26 +362,10 @@ impl AnimaQwen3 {
                     mlx_gen::ios_quantum::finish(TE_LAYER_QUANTUM, &[hidden])
                         .map_err(|e| e.to_string())
                 },
-                || {
-                    self.lm.encode_taps_from_embeds(
-                        &embeds,
-                        TapPositions::Contiguous { offset: 0 },
-                        AttnMask::Additive(&mask),
-                        None,
-                        None,
-                        &policy,
-                    )
-                },
+                run_layers,
             )
         } else {
-            self.lm.encode_taps_from_embeds(
-                &embeds,
-                TapPositions::Contiguous { offset: 0 },
-                AttnMask::Additive(&mask),
-                None,
-                None,
-                &policy,
-            )
+            run_layers()
         }
         .map_err(from_llm)?
         .into_single()
@@ -321,7 +374,74 @@ impl AnimaQwen3 {
         mlx_gen::ios_quantum::run(
             TE_NORM_QUANTUM,
             self.norm_bytes(b, s, out.item_size() as u64),
-            || self.lm.apply_final_norm(&out).map_err(from_llm),
+            || self.final_norm(&out),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiny_placeholder_weights(cfg: &Qwen3Config, dtype: Dtype) -> Weights {
+        let h = cfg.hidden_size;
+        let qd = cfg.n_heads * cfg.head_dim;
+        let kvd = cfg.n_kv_heads * cfg.head_dim;
+        let inter = 3 * h;
+        let mut w = Weights::empty();
+        let mut put = |k: &str, shape: &[i32]| {
+            let zeros = Array::zeros::<f32>(shape).unwrap().as_dtype(dtype).unwrap();
+            w.insert(k, zeros);
+        };
+        put("model.embed_tokens.weight", &[cfg.vocab_size, h]);
+        put("model.norm.weight", &[h]);
+        for i in 0..cfg.n_layers {
+            let b = format!("model.layers.{i}");
+            put(&format!("{b}.input_layernorm.weight"), &[h]);
+            put(&format!("{b}.post_attention_layernorm.weight"), &[h]);
+            put(&format!("{b}.self_attn.q_proj.weight"), &[qd, h]);
+            put(&format!("{b}.self_attn.k_proj.weight"), &[kvd, h]);
+            put(&format!("{b}.self_attn.v_proj.weight"), &[kvd, h]);
+            put(&format!("{b}.self_attn.o_proj.weight"), &[h, qd]);
+            put(&format!("{b}.self_attn.q_norm.weight"), &[cfg.head_dim]);
+            put(&format!("{b}.self_attn.k_norm.weight"), &[cfg.head_dim]);
+            put(&format!("{b}.mlp.gate_proj.weight"), &[inter, h]);
+            put(&format!("{b}.mlp.up_proj.weight"), &[inter, h]);
+            put(&format!("{b}.mlp.down_proj.weight"), &[h, inter]);
+        }
+        w
+    }
+
+    #[test]
+    fn anima_qwen3_preserves_f32_rope_mixed_precision_config() {
+        let cfg = Qwen3Config {
+            vocab_size: 32,
+            hidden_size: 16,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 8,
+            rope_theta: 1_000_000.0,
+            rms_norm_eps: 1e-6,
+        };
+        let bf16_w = tiny_placeholder_weights(&cfg, Dtype::Bfloat16);
+        let shipped = AnimaQwen3::from_weights(&bf16_w, "model", &cfg).unwrap();
+        assert_eq!(shipped.compute_dtype(), Dtype::Bfloat16);
+        assert_eq!(shipped.rope_dtype(), Dtype::Float32);
+        assert_eq!(shipped.num_layers(), 2);
+        // BF16 weights promoted by the F32 stream price weight-promotion bytes; F32 weights do not.
+        let bf16_layer_scratch = shipped.layer_scratch(1, 16, 4, crate::transformer::Backend::Cpu);
+
+        let f32_w = tiny_placeholder_weights(&cfg, Dtype::Float32);
+        let fp32_ref =
+            AnimaQwen3::from_weights_dtype(&f32_w, "model", &cfg, Dtype::Float32).unwrap();
+        assert_eq!(fp32_ref.compute_dtype(), Dtype::Float32);
+        assert_eq!(fp32_ref.rope_dtype(), Dtype::Float32);
+        assert_eq!(fp32_ref.num_layers(), 2);
+        let f32_layer_scratch = fp32_ref.layer_scratch(1, 16, 4, crate::transformer::Backend::Cpu);
+        assert!(
+            bf16_layer_scratch > f32_layer_scratch,
+            "BF16 weights promoted to F32 must include weight-promotion scratch ({bf16_layer_scratch} vs {f32_layer_scratch})"
+        );
     }
 }

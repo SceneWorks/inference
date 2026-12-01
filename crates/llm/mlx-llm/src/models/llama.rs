@@ -316,6 +316,9 @@ pub enum TapPositions<'a> {
         positions: [&'a [i32]; 3],
         sections: Option<[usize; 3]>,
     },
+    /// Precomputed uniform `(cos, sin)` tables (e.g. built in an earlier execution quantum via
+    /// [`CausalLm::rope_tables_seq`] or [`CausalLm::rope_tables`]). Uniform architectures only.
+    Precomputed { cos: &'a Array, sin: &'a Array },
 }
 
 /// Optional DeepStack visual-feature fusion inputs for [`CausalLm::encode_taps_from_embeds`].
@@ -352,8 +355,12 @@ pub struct CausalLm {
     /// architecture, which is what keeps their stack pass byte-identical.
     full_rope: Option<Rope>,
     cfg: ModelConfig,
-    /// Activation/norm/RoPE compute precision. Legacy constructors retain BF16.
+    /// Activation/norm compute precision. Legacy constructors retain BF16.
     compute_dtype: Dtype,
+    /// RoPE `(cos, sin)` table dtype. Defaults to `compute_dtype`; callers that preserve legacy
+    /// F32-RoPE mixed-precision promotion (such as Anima's BF16-weight Qwen3 tower) override this
+    /// via [`Self::with_rope_dtype`].
+    rope_dtype: Dtype,
     /// When `true` (`compute_dtype != weight_dtype`), projections keep compact resident storage
     /// (BF16 / packed) and upcast transiently per matmul (`Projection::forward_upcast`).
     upcast_projections: bool,
@@ -824,10 +831,17 @@ impl CausalLm {
         let bindings_before = w.native_bindings();
         let layout = resolve_checkpoint_layout(w, prefix, &cfg, options);
         let upcast_projections = compute_dtype != weight_dtype;
+        let cast_if_needed = |a: &Array, target: Dtype| -> Result<Array> {
+            if a.dtype() == target {
+                Ok(a.clone())
+            } else {
+                Ok(a.as_dtype(target)?)
+            }
+        };
         let req_weight =
-            |key: &str| -> Result<Array> { Ok(w.require(key)?.as_dtype(weight_dtype)?) };
+            |key: &str| -> Result<Array> { cast_if_needed(w.require(key)?, weight_dtype) };
         let req_compute =
-            |key: &str| -> Result<Array> { Ok(w.require(key)?.as_dtype(compute_dtype)?) };
+            |key: &str| -> Result<Array> { cast_if_needed(w.require(key)?, compute_dtype) };
 
         // **Gemma-2 / Gemma-3** norms are `(1 + weight)`; fold the +1 into the stored weight so the
         // standard `rms_norm` applies it. (Llama / Qwen3 / Qwen3-VL / Qwen2.5-VL / GLM-4 / ChatGLM3
@@ -984,6 +998,7 @@ impl CausalLm {
             embed_scale: gemma.then(|| (cfg.hidden_size as f32).sqrt()),
             final_softcap: cfg.final_logit_softcap,
             compute_dtype,
+            rope_dtype: compute_dtype,
             upcast_projections,
             training_frequency_storage: None,
             cfg,
@@ -1338,6 +1353,27 @@ impl CausalLm {
         self.compute_dtype
     }
 
+    /// Override the dtype used to build RoPE `(cos, sin)` tables (defaults to [`Self::compute_dtype`]).
+    ///
+    /// Setting `Dtype::Float32` on a `Bfloat16` decoder preserves mixed-precision F32-RoPE
+    /// promotion: embeddings, initial layer-0 norms/projections, and weights stay `Bfloat16`, while
+    /// `Float32` RoPE tables promote rotated Q/K, SDPA, subsequent layer outputs, and the final
+    /// norm to `Float32`.
+    pub fn with_rope_dtype(mut self, dtype: Dtype) -> Result<Self> {
+        if !matches!(dtype, Dtype::Float32 | Dtype::Float16 | Dtype::Bfloat16) {
+            return Err(Error::Unsupported(format!(
+                "with_rope_dtype requires Float32, Float16, or Bfloat16, got {dtype:?}"
+            )));
+        }
+        self.rope_dtype = dtype;
+        Ok(self)
+    }
+
+    /// The dtype used to build RoPE `(cos, sin)` tables (defaults to [`Self::compute_dtype`]).
+    pub const fn rope_dtype(&self) -> Dtype {
+        self.rope_dtype
+    }
+
     /// Enable ONLY the pinned HF training teacher's Module.to(dtype) buffer-value
     /// rounding, on a fresh model before any forward/cache. Generic explicit-dtype
     /// constructors deliberately retain legacy F32-frequency inference semantics.
@@ -1397,17 +1433,27 @@ impl CausalLm {
                 described.push_str(&format!("|hf_training_frequency={storage:?}"));
             }
         }
+        if self.rope_dtype != self.compute_dtype {
+            described.push_str(&format!("|rope={:?}", self.rope_dtype));
+        }
         format!("{:x}", Sha256::digest(described.as_bytes()))
     }
 
     /// Build per-row RoPE `(cos, sin)` tables for a `[rows, cols]` grid of absolute positions
-    /// (row-major flat `positions`, length `rows * cols`). Each is `[rows, cols, rope_dim]` in bf16.
+    /// (row-major flat `positions`, length `rows * cols`). Each is `[rows, cols, rope_dim]` in
+    /// [`Self::rope_dtype`].
     ///
     /// This is the **primary** schedule only. A Gemma 4 model also has a `full_attention` schedule
     /// at a different head dim, which no single pair can carry — see
     /// [`CausalLm::decode_logits_masked_at`], which builds both from the same positions.
     pub fn rope_tables(&self, positions: &[i32], rows: i32, cols: i32) -> Result<(Array, Array)> {
-        Self::grid(&self.rope, positions, rows, cols, self.compute_dtype)
+        Self::grid(&self.rope, positions, rows, cols, self.rope_dtype)
+    }
+
+    /// Build contiguous primary RoPE `(cos, sin)` tables `[1, seq_len, rope_dim]` for positions
+    /// `offset..offset + seq_len` in [`Self::rope_dtype`].
+    pub fn rope_tables_seq(&self, seq_len: i32, offset: i32) -> Result<(Array, Array)> {
+        self.rope.cos_sin(seq_len, offset, self.rope_dtype)
     }
 
     /// One `rope`'s `(cos, sin)` reshaped to a `[rows, cols, rope_dim]` grid.
@@ -1430,9 +1476,9 @@ impl CausalLm {
     /// pair per layer type the model has.
     fn stack_rope(&self, s: i32, offset: i32) -> Result<RopeTables> {
         Ok(RopeTables {
-            primary: self.rope.cos_sin(s, offset, self.compute_dtype)?,
+            primary: self.rope.cos_sin(s, offset, self.rope_dtype)?,
             full: match &self.full_rope {
-                Some(r) => Some(r.cos_sin(s, offset, self.compute_dtype)?),
+                Some(r) => Some(r.cos_sin(s, offset, self.rope_dtype)?),
                 None => None,
             },
         })
@@ -1442,9 +1488,9 @@ impl CausalLm {
     /// (per-sequence positions) form of [`CausalLm::stack_rope`].
     fn stack_rope_at(&self, positions: &[i32], rows: i32, cols: i32) -> Result<RopeTables> {
         Ok(RopeTables {
-            primary: Self::grid(&self.rope, positions, rows, cols, self.compute_dtype)?,
+            primary: Self::grid(&self.rope, positions, rows, cols, self.rope_dtype)?,
             full: match &self.full_rope {
-                Some(r) => Some(Self::grid(r, positions, rows, cols, self.compute_dtype)?),
+                Some(r) => Some(Self::grid(r, positions, rows, cols, self.rope_dtype)?),
                 None => None,
             },
         })
@@ -1606,7 +1652,7 @@ impl CausalLm {
         let (cos, sin) = self.rope.mrope_interleaved_cos_sin(
             positions,
             self.cfg.mrope_section_resolved(),
-            self.compute_dtype,
+            self.rope_dtype,
         )?;
         let ropes = RopeTables::uniform(cos, sin);
         let h0 = embeds.as_dtype(self.compute_dtype)?;
@@ -2072,7 +2118,7 @@ impl CausalLm {
                 let sections = sections.unwrap_or_else(|| self.cfg.mrope_section_resolved());
                 let (cos, sin) =
                     self.rope
-                        .mrope_interleaved_cos_sin(pos, sections, self.compute_dtype)?;
+                        .mrope_interleaved_cos_sin(pos, sections, self.rope_dtype)?;
                 RopeTables::uniform(cos, sin)
             }
             TapPositions::MropeChunked {
@@ -2098,8 +2144,25 @@ impl CausalLm {
                     ));
                 }
                 let sections = sections.unwrap_or_else(|| self.cfg.mrope_section_resolved());
-                let (cos, sin) = self.rope.mrope_cos_sin(pos, sections, self.compute_dtype)?;
+                let (cos, sin) = self.rope.mrope_cos_sin(pos, sections, self.rope_dtype)?;
                 RopeTables::uniform(cos, sin)
+            }
+            TapPositions::Precomputed { cos, sin } => {
+                if self.needs_per_type_rope() {
+                    return Err(Error::Unsupported(
+                        "TapPositions::Precomputed takes one (cos, sin) pair, which cannot cover \
+                         Gemma 4's two per-layer-type RoPE schedules"
+                            .into(),
+                    ));
+                }
+                if cos.shape() != sin.shape() {
+                    return Err(Error::Msg(format!(
+                        "encode_taps_from_embeds: precomputed cos {:?} and sin {:?} shapes differ",
+                        cos.shape(),
+                        sin.shape()
+                    )));
+                }
+                RopeTables::uniform(cos.clone(), sin.clone())
             }
         };
 
@@ -2367,6 +2430,55 @@ impl CausalLm {
             }
         }
         Ok(h)
+    }
+
+    /// Run a single resident decoder layer `layer_idx` cache-free over `hidden`
+    /// `[batch, seq, hidden]` with precomputed uniform RoPE `(cos, sin)` tables and attention
+    /// `mask`.
+    ///
+    /// Preserves `hidden.dtype()` on entry (does not narrow promoted `Float32` activations back to
+    /// [`Self::compute_dtype`]) and refuses per-layer-type (Gemma 4) or sequential-residency
+    /// stacks.
+    pub fn forward_layer_stateless(
+        &self,
+        layer_idx: usize,
+        hidden: &Array,
+        cos: &Array,
+        sin: &Array,
+        mask: AttnMask<'_>,
+    ) -> Result<Array> {
+        if self.needs_per_type_rope() {
+            return Err(Error::Unsupported(
+                "forward_layer_stateless takes one caller-built (cos, sin) pair, which cannot \
+                 cover Gemma 4's two per-layer-type RoPE schedules"
+                    .into(),
+            ));
+        }
+        if cos.shape() != sin.shape() {
+            return Err(Error::Msg(format!(
+                "forward_layer_stateless: cos {:?} and sin {:?} shapes differ",
+                cos.shape(),
+                sin.shape()
+            )));
+        }
+        let layers = self.resident_layers()?;
+        let layer = layers.get(layer_idx).ok_or_else(|| {
+            Error::Config(format!(
+                "forward_layer_stateless: layer index {layer_idx} out of range (loaded {})",
+                layers.len()
+            ))
+        })?;
+        let ropes = RopeTables::uniform(cos.clone(), sin.clone());
+        let mut shared = SharedKv::default();
+        layer.forward(
+            hidden,
+            &ropes,
+            mask,
+            MaskNarrowing::Causal,
+            None,
+            layer_idx,
+            &mut shared,
+        )
     }
 
     /// Apply the loaded final RMSNorm (`model.norm`) to `hidden` `[batch, seq, hidden]`.
@@ -4602,6 +4714,114 @@ mod tests {
         assert_eq!(glm3_root.embed_key, "embedding.word_embeddings.weight");
         assert_eq!(glm3_root.layers_root, "encoder");
         assert_eq!(glm3_root.final_norm_key, "encoder.final_layernorm.weight");
+    }
+
+    #[test]
+    fn with_rope_dtype_overrides_rope_tables_and_updates_fingerprint() {
+        let cfg = ModelConfig::from_json(&serde_json::json!({
+            "architectures": ["Qwen3ForCausalLM"],
+            "model_type": "qwen3",
+            "hidden_size": 16,
+            "intermediate_size": 48,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "vocab_size": 32,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1_000_000.0,
+            "tie_word_embeddings": false
+        }))
+        .unwrap();
+        let mut map = HashMap::new();
+        let bf16 = |shape: &[i32]| {
+            Array::zeros::<f32>(shape)
+                .unwrap()
+                .as_dtype(Dtype::Bfloat16)
+                .unwrap()
+        };
+        map.insert("model.embed_tokens.weight".into(), bf16(&[32, 16]));
+        map.insert("model.norm.weight".into(), bf16(&[16]));
+        map.insert("model.layers.0.input_layernorm.weight".into(), bf16(&[16]));
+        map.insert(
+            "model.layers.0.post_attention_layernorm.weight".into(),
+            bf16(&[16]),
+        );
+        map.insert(
+            "model.layers.0.self_attn.q_proj.weight".into(),
+            bf16(&[32, 16]),
+        );
+        map.insert(
+            "model.layers.0.self_attn.k_proj.weight".into(),
+            bf16(&[16, 16]),
+        );
+        map.insert(
+            "model.layers.0.self_attn.v_proj.weight".into(),
+            bf16(&[16, 16]),
+        );
+        map.insert(
+            "model.layers.0.self_attn.o_proj.weight".into(),
+            bf16(&[16, 32]),
+        );
+        map.insert("model.layers.0.self_attn.q_norm.weight".into(), bf16(&[8]));
+        map.insert("model.layers.0.self_attn.k_norm.weight".into(), bf16(&[8]));
+        map.insert(
+            "model.layers.0.mlp.gate_proj.weight".into(),
+            bf16(&[48, 16]),
+        );
+        map.insert("model.layers.0.mlp.up_proj.weight".into(), bf16(&[48, 16]));
+        map.insert(
+            "model.layers.0.mlp.down_proj.weight".into(),
+            bf16(&[16, 48]),
+        );
+        let w = Weights::from_map(map);
+        let opts = EncoderLoadOptions::encoder_only();
+
+        let default_lm = CausalLm::build_lazy_with_dtypes(
+            &w,
+            "",
+            cfg.clone(),
+            None,
+            Dtype::Bfloat16,
+            Dtype::Bfloat16,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(default_lm.compute_dtype(), Dtype::Bfloat16);
+        assert_eq!(default_lm.rope_dtype(), Dtype::Bfloat16);
+        let (c_bf16, s_bf16) = default_lm.rope_tables_seq(4, 0).unwrap();
+        assert_eq!(c_bf16.dtype(), Dtype::Bfloat16);
+        assert_eq!(s_bf16.dtype(), Dtype::Bfloat16);
+        assert_eq!(c_bf16.shape(), &[1, 4, 8]);
+        let default_fp = default_lm.cache_fingerprint();
+
+        let f32_rope_lm = default_lm.with_rope_dtype(Dtype::Float32).unwrap();
+        assert_eq!(f32_rope_lm.compute_dtype(), Dtype::Bfloat16);
+        assert_eq!(f32_rope_lm.rope_dtype(), Dtype::Float32);
+        let (c_f32, s_f32) = f32_rope_lm.rope_tables_seq(4, 0).unwrap();
+        assert_eq!(c_f32.dtype(), Dtype::Float32);
+        assert_eq!(s_f32.dtype(), Dtype::Float32);
+        assert_eq!(c_f32.shape(), &[1, 4, 8]);
+        assert_ne!(
+            f32_rope_lm.cache_fingerprint(),
+            default_fp,
+            "overriding rope_dtype must distinguish cache fingerprints"
+        );
+
+        let hidden = Array::zeros::<f32>(&[1, 4, 16]).unwrap();
+        assert!(matches!(
+            f32_rope_lm.forward_layer_stateless(99, &hidden, &c_f32, &s_f32, AttnMask::Causal),
+            Err(Error::Config(_))
+        ));
+        let bad_sin = Array::zeros::<f32>(&[1, 3, 8]).unwrap();
+        assert!(matches!(
+            f32_rope_lm.forward_layer_stateless(0, &hidden, &c_f32, &bad_sin, AttnMask::Causal),
+            Err(Error::Msg(_))
+        ));
+        assert!(matches!(
+            f32_rope_lm.with_rope_dtype(Dtype::Int32),
+            Err(Error::Unsupported(_))
+        ));
     }
 }
 

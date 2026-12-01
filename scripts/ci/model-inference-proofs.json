@@ -133398,6 +133398,36 @@
   {
     "package": "mlx-gen-anima",
     "target": "mlx_gen_anima",
+    "fqn": "quantum_tests::text_encoder_bf16_matches_legacy_mixed_precision_and_dtypes",
+    "source": "crates/media/mlx-gen/mlx-gen-anima/src/quantum_tests.rs",
+    "execution_role": "cpu_child",
+    "backend": "cpu",
+    "fixture_identity": "Tiny source-defined/committed fixtures; actual CPU device/default-stream and fatal Metal guard in the existing child router. See crates/media/mlx-gen/mlx-gen-anima/src/quantum_tests.rs; configuration_baseline_source_sha256=6770728766448634d9aceeb90f93f90f8dbfbf4e3e684a8b2be75947c1304ce3; declared environment inputs=[\"ANIMA_SPLIT_FILES\",\"IOS_CAPTURE_IN_CHILD\"]",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-anima/src/quantum_tests.rs :: quantum_tests::text_encoder_bf16_matches_legacy_mixed_precision_and_dtypes and its existing fixture/configuration helpers; defaults and assertions unchanged",
+    "output_contract": "The existing workload assertions (where present) and source-emitted tensor/numerical/parity/gradient/guard/render diagnostics must complete, then exact MODEL_INFERENCE_BODY_COMPLETED quantum_tests::text_encoder_bf16_matches_legacy_mixed_precision_and_dtypes; root must also emit exact MODEL_INFERENCE_PARENT_COMPLETED quantum_tests::text_encoder_bf16_matches_legacy_mixed_precision_and_dtypes; require MODEL_INFERENCE_DEVICE for the actual selected execution stream inside each model scope (default/global context is not used-backend evidence)",
+    "parent_completion_marker": "MODEL_INFERENCE_PARENT_COMPLETED quantum_tests::text_encoder_bf16_matches_legacy_mixed_precision_and_dtypes",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "mlx_gen_anima",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-anima/src/quantum_tests.rs::quantum_tests::text_encoder_bf16_matches_legacy_mixed_precision_and_dtypes; positive traced source input assembly",
+      "requirements": []
+    }
+  },
+  {
+    "package": "mlx-gen-anima",
+    "target": "mlx_gen_anima",
     "fqn": "quantum_tests::text_encoder_formulas_track_the_measured_peak",
     "source": "crates/media/mlx-gen/mlx-gen-anima/src/quantum_tests.rs",
     "execution_role": "cpu_child",
