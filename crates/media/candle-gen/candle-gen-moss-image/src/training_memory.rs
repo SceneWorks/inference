@@ -1592,6 +1592,7 @@ pub(crate) mod tests {
         facts.preview_dmd_bytes = 123456;
         assert_eq!(estimate(&facts, &shape).unwrap().preview, ordinary.preview);
         shape.config.sample_steps = 8;
+        shape.config.sample_guidance_scale = 1.0;
         let dmd = estimate(&facts, &shape).unwrap();
         assert_eq!(dmd.preview, ordinary.preview + 123456);
         assert_eq!(dmd.backward, ordinary.backward);

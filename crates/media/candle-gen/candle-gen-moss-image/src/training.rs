@@ -1180,40 +1180,28 @@ impl MossImageTrainer {
                 };
                 for (index, (prompt, context)) in previews.iter().enumerate() {
                     let edge = candle_gen::train::dataset::bucket_resolution(c.resolution);
-                    let mut request = gen_core::GenerationRequest {
-                        prompt: prompt.clone(),
-                        width: edge,
-                        height: edge,
-                        steps: Some(c.sample_steps),
-                        guidance: Some(if dmd.is_some() {
-                            1.0
-                        } else {
-                            c.sample_guidance_scale
-                        }),
-                        seed: Some(c.seed.wrapping_add(index as u64)),
-                        cancel: req.cancel.clone(),
-                        ..Default::default()
-                    };
-                    request.extensions.moss_image_mut().options = Some(MossImageOptions {
-                        acceleration: mode,
-                        uncond_skip_layers: Some(if dmd.is_some() {
-                            Vec::new()
-                        } else {
-                            contract::preview_skip_layers(c)?
-                        }),
-                        ..Default::default()
-                    });
-                    let resolved = MossImageResolved::resolve(self.variant, &request)?;
+                    let (request, resolved) = contract::preview_request(
+                        self.variant,
+                        c,
+                        prompt,
+                        (edge, edge),
+                        c.seed.wrapping_add(index as u64),
+                        &req.cancel,
+                    )?;
                     let positive = Conditioning {
                         rows: vec![context.clone()],
                         receipts: vec![],
                     };
-                    let negative = Conditioning {
-                        rows: vec![negative
-                            .as_ref()
-                            .expect("preview conditioning cached")
-                            .clone()],
-                        receipts: vec![],
+                    let negative = if resolved.acceleration == MossImageAcceleration::Off {
+                        Some(Conditioning {
+                            rows: vec![negative
+                                .as_ref()
+                                .expect("preview conditioning cached")
+                                .clone()],
+                            receipts: vec![],
+                        })
+                    } else {
+                        None
                     };
                     transformer.freeze_residuals(true);
                     let preview =
@@ -1225,7 +1213,7 @@ impl MossImageTrainer {
                                 &resolved,
                                 MossImageAdvancedInputs::default(),
                                 &positive,
-                                Some(&negative),
+                                negative.as_ref(),
                                 &mut |_| {},
                             )?;
                             let mut images = crate::pipeline::decode(

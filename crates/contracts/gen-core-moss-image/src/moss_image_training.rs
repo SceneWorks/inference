@@ -49,11 +49,57 @@ pub fn preview_acceleration(
         ) {
             return Err(Error::Unsupported("Eight-step MOSS DMD previews require bf16 training; select ordinary 30/50-step previews for f32 training.".into()));
         }
+        if c.sample_guidance_scale != 1.0 {
+            return Err(Error::Unsupported(
+                "Eight-step MOSS DMD previews require sample guidance 1 (no CFG).".into(),
+            ));
+        }
         Ok(MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16))
     } else {
         Ok(MossImageAcceleration::Off)
     }
 }
+/// Lower training's guidance-1/no-CFG convention into the generation request contract.
+/// DMD accepts absent/zero raw guidance and no explicit layer-skipping option; ordinary
+/// previews keep their configured CFG and the trained-module-aware skip selection.
+pub fn preview_request(
+    variant: MossImageVariant,
+    config: &gen_core::TrainingConfig,
+    prompt: &str,
+    (width, height): (u32, u32),
+    seed: u64,
+    cancel: &gen_core::CancelFlag,
+) -> Result<(
+    gen_core::GenerationRequest,
+    crate::moss_image::MossImageResolved,
+)> {
+    use crate::moss_image::{MossImageAcceleration, MossImageOptions, MossImageResolved};
+    let acceleration = preview_acceleration(variant, config)?;
+    let ordinary = acceleration == MossImageAcceleration::Off;
+    let mut request = gen_core::GenerationRequest {
+        prompt: prompt.into(),
+        negative_prompt: None,
+        width,
+        height,
+        steps: Some(config.sample_steps),
+        guidance: ordinary.then_some(config.sample_guidance_scale),
+        seed: Some(seed),
+        cancel: cancel.clone(),
+        ..Default::default()
+    };
+    request.extensions.moss_image_mut().options = Some(MossImageOptions {
+        acceleration,
+        uncond_skip_layers: if ordinary {
+            Some(preview_skip_layers(config)?)
+        } else {
+            None
+        },
+        ..Default::default()
+    });
+    let resolved = MossImageResolved::resolve(variant, &request)?;
+    Ok((request, resolved))
+}
+
 /// Shift-5 uniform flow-matching timesteps used by the AI Toolkit MOSS preset.
 pub fn shifted_sigma(unit: f64) -> Result<f32> {
     if !unit.is_finite() || !(0.0..1.0).contains(&unit) {
@@ -298,6 +344,7 @@ mod tests {
         let mut c = gen_core::TrainingConfig {
             sample_every: 500,
             sample_steps: 8,
+            sample_guidance_scale: 1.0,
             train_dtype: "bf16".into(),
             sample_prompts: vec!["subject".into()],
             ..Default::default()
@@ -334,6 +381,102 @@ mod tests {
             .collect();
         assert_eq!(preview_skip_layers(&c).unwrap(), vec![22]);
     }
+    #[test]
+    fn dmd_preview_request_obeys_the_production_generation_contract() {
+        use crate::moss_image::{MossImageAcceleration, MossImageResolved};
+        let mut config = gen_core::TrainingConfig {
+            sample_every: 500,
+            sample_steps: 8,
+            sample_guidance_scale: 1.0,
+            sample_prompts: vec!["subject portrait".into()],
+            train_dtype: "bf16".into(),
+            ..Default::default()
+        };
+        let cancel = gen_core::CancelFlag::new();
+        let (request, resolved) = preview_request(
+            MossImageVariant::Sft,
+            &config,
+            "subject portrait",
+            (512, 768),
+            42,
+            &cancel,
+        )
+        .unwrap();
+        assert_ne!(resolved.acceleration, MossImageAcceleration::Off);
+        assert_eq!((resolved.steps, resolved.guidance), (8, 0.0));
+        assert_eq!(
+            (request.width, request.height, request.seed),
+            (512, 768, Some(42))
+        );
+        assert!(request.guidance.is_none());
+        assert!(request.negative_prompt.is_none());
+        assert!(request
+            .extensions
+            .moss_image
+            .as_ref()
+            .unwrap()
+            .options
+            .as_ref()
+            .unwrap()
+            .uncond_skip_layers
+            .is_none());
+        let mut old_guidance = request.clone();
+        old_guidance.guidance = Some(1.0);
+        assert!(MossImageResolved::resolve(MossImageVariant::Sft, &old_guidance).is_err());
+        let mut old_skipping = request;
+        old_skipping
+            .extensions
+            .moss_image_mut()
+            .options
+            .as_mut()
+            .unwrap()
+            .uncond_skip_layers = Some(vec![]);
+        assert!(MossImageResolved::resolve(MossImageVariant::Sft, &old_skipping).is_err());
+        config.sample_guidance_scale = 3.0;
+        assert!(preview_acceleration(MossImageVariant::Sft, &config).is_err());
+    }
+
+    #[test]
+    fn ordinary_preview_request_keeps_cfg_and_trained_module_aware_skipping() {
+        use crate::moss_image::MossImageAcceleration;
+        let mut config = gen_core::TrainingConfig {
+            sample_every: 500,
+            sample_steps: 30,
+            sample_guidance_scale: 3.0,
+            sample_prompts: vec!["subject".into()],
+            train_dtype: "f32".into(),
+            ..Default::default()
+        };
+        config.lora_target_modules = target_paths(42, &[])
+            .unwrap()
+            .into_iter()
+            .filter(|p| !p.starts_with("layers.22."))
+            .collect();
+        let (request, resolved) = preview_request(
+            MossImageVariant::Sft,
+            &config,
+            "subject",
+            (512, 512),
+            7,
+            &gen_core::CancelFlag::new(),
+        )
+        .unwrap();
+        assert_eq!(resolved.acceleration, MossImageAcceleration::Off);
+        assert_eq!(request.guidance, Some(3.0));
+        assert_eq!(resolved.uncond_skip_layers, [22]);
+        config.lora_target_modules.clear();
+        let (_, resolved) = preview_request(
+            MossImageVariant::Sft,
+            &config,
+            "subject",
+            (512, 512),
+            7,
+            &gen_core::CancelFlag::new(),
+        )
+        .unwrap();
+        assert!(resolved.uncond_skip_layers.is_empty());
+    }
+
     #[test]
     fn exact_parent_and_transformer_only_selection() {
         let paths = target_paths(42, &[]).unwrap();
