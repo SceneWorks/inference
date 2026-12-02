@@ -12,8 +12,7 @@
 //!   is the denoising-step curve both engines re-mix condition rows by;
 //! * **extraction source preparation** — [`prepare_planned_frames`] executes the pixel half of an
 //!   extraction plan (frame selection, centre crop, resize, minimum size) for one source before the
-//!   VAE sees it (it needs the `image` crate, which gen-core deliberately does not depend on); every
-//!   decision itself is made by [`gen_core::refmod::plan_extraction`].
+//!   VAE sees it; every decision itself is made by [`gen_core::refmod::plan_extraction`].
 //!
 //! # Task resolution
 //!
@@ -189,13 +188,26 @@ fn crop_to(image: &Image, crop: RefModCropBox) -> Result<Image> {
     })
 }
 
+/// Resize with the bit-exact PIL Lanczos upstream uses (ComfyUI `common_upscale(.., "lanczos")`).
+/// The H3 video VAE amplifies a one-level resampling difference on a detailed still into a 4%
+/// latent difference, so a RefMod resized by another Lanczos stores a measurably different identity.
 fn lanczos_to(image: &Image, width: u32, height: u32) -> Result<Image> {
-    crate::h3_keyframe::fit_keyframe(
-        image,
+    if (image.width, image.height) == (width, height) {
+        return Ok(image.clone());
+    }
+    let pixels = gen_core::imageops::resize_lanczos_u8(
+        &image.pixels,
+        image.height as usize,
+        image.width as usize,
+        height as usize,
+        width as usize,
+    )?;
+    Ok(Image {
         width,
         height,
-        crate::h3_keyframe::KeyframeFit::Stretch,
-    )
+        // Integer-valued in 0..=255 by construction.
+        pixels: pixels.into_iter().map(|v| v as u8).collect(),
+    })
 }
 
 /// Execute a plan's pixel decisions for positions `positions` of one source's planned frames
@@ -206,8 +218,7 @@ fn lanczos_to(image: &Image, width: u32, height: u32) -> Result<Image> {
 /// ([`gen_core::refmod::RefModEncoderGeometry::clip_spans`]) at a time, so a long video never has
 /// more than one clip of prepared frames in memory.
 ///
-/// Lanczos-3 stands in for ComfyUI's PIL Lanczos; pixel-level drift from upstream is expected and
-/// accepted (SPEC §2.4).
+/// The resize is PIL's Lanczos bit for bit, so a still's prepared pixels are upstream's.
 pub fn prepare_planned_frames(
     source: &RefModSource,
     planned: &RefModPlannedSource,
@@ -531,6 +542,56 @@ mod tests {
             width: w,
             height: h,
             pixels: vec![v; (w * h * 3) as usize],
+        }
+    }
+
+    #[test]
+    fn resized_pixels_are_pillows() {
+        use sha2::{Digest, Sha256};
+        let detailed = |w: u32, h: u32| Image {
+            width: w,
+            height: h,
+            pixels: (0..h)
+                .flat_map(|y| (0..w).map(move |x| (x, y)))
+                .flat_map(|(x, y)| {
+                    let blue = if (x / 3 + y / 5) % 2 == 1 {
+                        255
+                    } else {
+                        x * 11 % 40
+                    };
+                    [
+                        (x * 37 + y * 91 + x * y % 53) % 256,
+                        (x * x + y * 7) % 256,
+                        blue,
+                    ]
+                })
+                .map(|v| v as u8)
+                .collect(),
+        };
+        // Pillow 13.0.0: `Image.fromarray(src).resize((W, H), Image.LANCZOS).tobytes()`.
+        for ((w, h), (tw, th), want) in [
+            (
+                (96, 64),
+                (64, 32),
+                "584e598bcd08daf64034f87da956af32b6fafd8dbd0bc043c510692508d41f76",
+            ),
+            (
+                (200, 120),
+                (128, 64),
+                "d8d833ca6a609b85201b653e25a5f87b5c836ae4e143305f2dbfa0da5feb6c99",
+            ),
+            (
+                (2000, 2000),
+                (1024, 1024),
+                "b40e14b3070d1d2641643e17b7e8f5f71b8aaf776ab32ff546fa4f39528d1cd0",
+            ),
+        ] {
+            let out = lanczos_to(&detailed(w, h), tw, th).unwrap();
+            let got: String = Sha256::digest(&out.pixels)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            assert_eq!(got, want, "{w}x{h} -> {tw}x{th}");
         }
     }
 
