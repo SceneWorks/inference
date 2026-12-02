@@ -61,21 +61,19 @@
 
 use mlx_gen::asset_facts::{projected_safetensors_bytes, ResidentProjection};
 use mlx_gen::gen_core::{
-    adapter_stack_resident_bytes, standard_memory_strategy_safety_check, AdapterResidencyMode,
-    Error as CoreError, LoadShape, LoadSpec, MemoryBackendRealization, MemoryCalibrationIdentity,
-    MemoryComponentKind, MemoryFormulaKind, MemoryFormulaVariable, MemoryLifecycleCapabilities,
-    MemoryMode, MemoryNumericTier, MemoryPhase, MemoryPrerequisiteScope, MemoryProviderContract,
-    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision,
-    MemoryStrategy, MemoryStrategyPrerequisite, MemoryStrategySupport, ResidentRequestMemory,
-    TransformerComponent,
+    self, adapter_stack_resident_bytes, standard_memory_strategy_safety_check,
+    AdapterResidencyMode, Error as CoreError, LoadShape, LoadSpec, MemoryCalibrationIdentity,
+    MemoryComponentKind, MemoryMode, MemoryNumericTier, MemoryProviderContract, MemoryRequestScope,
+    MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
+    MemoryStrategySupport, ResidentRequestMemory, RouteMemoryDerivationMode,
+    RouteMemoryRuntimeFacts, TransformerComponent,
 };
+#[cfg(test)]
+use mlx_gen::gen_core::{MemoryPhase, MemoryPrerequisiteScope, MemoryStrategyPrerequisite};
 use mlx_gen::tiling::TilingConfig;
 use mlx_gen::{GenerationRequest, OffloadPolicy, WeightsSource};
 
 use crate::config::{ChromaTransformerConfig, ChromaVariant};
-
-/// Static, weights-free identity for the registry conformance walk. Never a production calibration.
-const STATIC_CALIBRATION: &str = "chroma1-mlx-registry-behavior-v1";
 
 /// The production calibration key. Bound to the measured entry/tier/geometry in
 /// `production_calibration_fingerprint`; every other axis fails closed.
@@ -445,158 +443,178 @@ pub fn structurally_streamable(spec: &LoadSpec) -> bool {
         && matches!(spec.weights, WeightsSource::Dir(_))
 }
 
-/// Weights-free counterpart of [`structurally_streamable`] for the finite registry surface.
-///
-/// On a real load `spec.quantize` means "pack this dense source now" and is therefore refused by
-/// [`structurally_streamable`]. In a [`MemoryContractSurfaceSpec`](mlx_gen::gen_core::MemoryContractSurfaceSpec),
-/// however, that same field is the tensor-free witness for the selector's already-resolved artifact
-/// tier. Q4/Q8 catalog tiers are prepacked and reach production with `quantize == None`; treating the
-/// witness as load-time quantization would erase both shipped tiers from generated capabilities.
-fn weights_free_structurally_streamable(
-    surface: &mlx_gen::gen_core::MemoryContractSurfaceSpec,
-) -> bool {
-    let resolved_artifact_tier = surface.resolved_artifact_tier();
-    let spec = &surface.spec;
-    WINDOW_SUPPORT
-        && matches!(
-            resolved_artifact_tier,
-            mlx_gen::gen_core::MemoryContractSurfaceTier::Bf16
-                | mlx_gen::gen_core::MemoryContractSurfaceTier::Q4
-                | mlx_gen::gen_core::MemoryContractSurfaceTier::Q8
-        )
-        && spec.load_shape == LoadShape::DeferredMaterialization
-        && clean(spec)
-        && matches!(spec.weights, WeightsSource::Dir(_))
-}
+const FORMULA_VARIABLES: &[gen_core::MemoryFormulaVariable] = &[
+    gen_core::MemoryFormulaVariable::AssetBytes,
+    gen_core::MemoryFormulaVariable::PixelCount,
+    gen_core::MemoryFormulaVariable::BatchCount,
+    gen_core::MemoryFormulaVariable::ConditioningTokenCount,
+    gen_core::MemoryFormulaVariable::DecodeTileArea,
+    gen_core::MemoryFormulaVariable::AttentionChunkSize,
+    gen_core::MemoryFormulaVariable::TransformerWindowSize,
+    gen_core::MemoryFormulaVariable::OverlayBytes,
+];
 
-#[allow(clippy::too_many_arguments)]
-fn build_contract(
-    provider_id: &str,
-    spec: &LoadSpec,
-    streamable: bool,
-    calibration: Option<MemoryCalibrationIdentity>,
-    footprint: mlx_gen::PerComponentBytes,
-    overlays: Vec<MemoryResidentComponent>,
-) -> mlx_gen::gen_core::Result<MemoryProviderContract> {
-    variant_for(provider_id)?;
-    let clean = clean(spec);
-    let decode_policies = spec.decode_geometry_policies_for_loaded_contract(
-        mlx_gen::gen_core::MemoryBackend::Mlx,
-        loaded_tier(spec),
-    )?;
-    let geometry_decode = decode_policies.iter().any(|policy| {
-        matches!(
-            policy.disposition,
-            mlx_gen::gen_core::MemoryDecodeQualityDisposition::Admitted
-        )
-    });
-    let decode = (DECODE_SUPPORT && clean) || geometry_decode;
-    let attention = ATTENTION_SUPPORT && clean;
-    let routes = decode_routes(provider_id)?;
-    let mut contract = MemoryProviderContract::compatibility_default(
-        provider_id,
-        MemoryBackendRealization::MlxMetal {
+/// Declarative [`gen_core::RouteMemoryContractSpec`] shared by the three Chroma1 variants.
+pub(crate) fn chroma_memory_contract_spec(
+    route_label: &'static str,
+) -> gen_core::RouteMemoryContractSpec {
+    let dit = crate::config::ChromaTransformerConfig::default();
+    gen_core::RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: gen_core::RouteMemorySurfaceUniverse::StandardMlx,
+        backend: gen_core::RouteMemoryBackendSpec::MlxMetal {
             bounded_wired_residency: true,
             lazy_or_mmap_materialization: true,
             explicit_evaluation_and_synchronization: true,
             cache_eviction: true,
         },
-    );
-    contract.load_shape = spec.load_shape;
-    contract.phase_facts = Some(mlx_gen::gen_core::MemoryPhaseFacts::staged(
-        mlx_gen::gen_core::StagedWeightSchedule::TwoStage,
-    ));
-    contract.architecture_facts = architecture_facts();
-    contract.calibration = calibration;
-    contract.asset_facts.overlay_bytes = overlays
+        staged_residency: gen_core::RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Always,
+        codec: gen_core::RouteCodecMemorySpec::Missing,
+        pid_decode: None,
+        attention: gen_core::RouteAttentionMemorySpec::Missing,
+        block_stack: gen_core::RouteBlockStackMemorySpec::Streamable {
+            window_sizes: TRANSFORMER_WINDOW_SIZES,
+            components: TRANSFORMER_WINDOW_COMPONENTS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: false,
+            require_streamable_weight_plan: false,
+            overlay_policy: gen_core::RouteWindowOverlayPolicy::DisallowAllOverlays,
+            withheld_reason: (!WINDOW_SUPPORT).then_some("withheld"),
+        },
+        additional_prerequisites: &[gen_core::RoutePrerequisiteEdge {
+            strategy: MemoryStrategy::BoundedTransformerResidency,
+            prerequisite: MemoryStrategy::StagedResidency,
+            scope: gen_core::MemoryPrerequisiteScope::EngagedInSameRequest,
+            emission: gen_core::RoutePrerequisiteEmission::WhenStrategyImplemented,
+        }],
+        resident_request_memory: ResidentRequestMemory::ExplicitResident,
+        formula: gen_core::RouteMemoryFormulaSpec {
+            mode: gen_core::RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+        },
+        calibration: gen_core::RouteCalibrationSpec {
+            weights_free: gen_core::RouteCalibrationSource::Template {
+                template: "chroma1-mlx-registry-behavior-v1-{route}",
+                route_label,
+                pins: &[],
+            },
+            production_default: gen_core::RouteCalibrationSource::None,
+        },
+        architecture: gen_core::RouteMemoryArchitectureSpec::Static(
+            gen_core::RouteStaticArchitectureFacts {
+                attention_heads: mlx_gen::architecture_facts::axis(dit.num_attention_heads),
+                head_dim: mlx_gen::architecture_facts::axis(dit.attention_head_dim),
+                transformer_blocks: mlx_gen::architecture_facts::axis(
+                    dit.num_layers.saturating_add(dit.num_single_layers),
+                ),
+                patch_size: mlx_gen::architecture_facts::axis(mlx_gen_flux::LATENT_PATCH_SIZE),
+                latent_channels: mlx_gen::architecture_facts::axis(mlx_gen_flux::LATENT_CHANNELS),
+                vae_spatial_scale: mlx_gen_flux::memory_strategy::vae_spatial_scale(),
+                vae_temporal_scale: None,
+                activation_dtype_width: Some(mlx_gen::architecture_facts::FLOAT32_ACTIVATION_WIDTH),
+            },
+        ),
+        phase_facts: Some(gen_core::RoutePhaseFactsSpec {
+            staged_weights: gen_core::StagedWeightSchedule::TwoStage,
+            architecture: None,
+            decoder_workspace: None,
+        }),
+        load_rules: gen_core::RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: gen_core::RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: gen_core::RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+    }
+}
+
+fn route_for_provider(provider_id: &str) -> mlx_gen::gen_core::Result<gen_core::RouteRecord> {
+    match variant_for(provider_id)? {
+        ChromaVariant::Hd => Ok(crate::model::route_hd()),
+        ChromaVariant::Base => Ok(crate::model::route_base()),
+        ChromaVariant::Flash => Ok(crate::model::route_flash()),
+    }
+}
+
+fn apply_decode_geometry_policies(
+    contract: &mut MemoryProviderContract,
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> mlx_gen::gen_core::Result<()> {
+    let decode_policies = spec.decode_geometry_policies_for_loaded_contract(
+        mlx_gen::gen_core::MemoryBackend::Mlx,
+        loaded_tier(spec),
+    )?;
+    let geometry_decode = clean(spec)
+        && decode_policies.iter().any(|policy| {
+            matches!(
+                policy.disposition,
+                mlx_gen::gen_core::MemoryDecodeQualityDisposition::Admitted
+            )
+        });
+    if geometry_decode {
+        let routes = decode_routes(provider_id)?;
+        contract.lifecycle.decode_tiling = true;
+        if let Some(bounded_decode) = contract
+            .strategies
+            .iter_mut()
+            .find(|cap| cap.strategy == MemoryStrategy::BoundedDecode)
+        {
+            bounded_decode.support = MemoryStrategySupport::Implemented;
+            bounded_decode.parameters.decode_tile_edges = routes.native_edges().to_vec();
+            bounded_decode.parameters.decode_overlaps = vec![DECODE_OVERLAP];
+        }
+    }
+    contract.decode_geometry_policy_authoritative = spec.decode_geometry_policy_authoritative;
+    contract.adopt_decode_geometry_policies("chroma", decode_policies)?;
+    Ok(())
+}
+
+pub(crate) fn runtime_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> mlx_gen::gen_core::Result<RouteMemoryRuntimeFacts> {
+    variant_for(provider_id)?;
+    let footprint = crate::model::component_footprint(spec)?;
+    let overlays = resident_overlay_components(spec)?;
+    let overlay_bytes = overlays
         .iter()
         .try_fold(0_u64, |total, component| {
             total.checked_add(component.resident_bytes)
         })
         .ok_or_else(|| CoreError::Msg("chroma: overlay byte sum overflow".to_owned()))?;
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    let variables = vec![
-        MemoryFormulaVariable::AssetBytes,
-        MemoryFormulaVariable::PixelCount,
-        MemoryFormulaVariable::BatchCount,
-        MemoryFormulaVariable::ConditioningTokenCount,
-        MemoryFormulaVariable::DecodeTileArea,
-        MemoryFormulaVariable::AttentionChunkSize,
-        MemoryFormulaVariable::TransformerWindowSize,
-        MemoryFormulaVariable::OverlayBytes,
-    ];
-    // The component axis only where there IS a resident overlay: the shared validator refuses a
-    // declared component with zero bytes, and `ComponentPhaseEnvelope` with an empty vector would
-    // claim an axis this load does not use.
-    contract.formula = if overlays.is_empty() {
-        MemoryFormulaKind::PhaseEnvelope { phases, variables }
-    } else {
-        MemoryFormulaKind::ComponentPhaseEnvelope {
-            phases,
-            variables,
-            resident_components: overlays,
-        }
-    };
-    contract.asset_facts.base_bytes = footprint
-        .text_encoder
-        .saturating_add(footprint.dit)
-        .saturating_add(footprint.vae);
-    contract.asset_facts.conditioning_bytes = footprint.text_encoder;
-    contract.asset_facts.transformer_bytes = footprint.dit;
-    contract.asset_facts.decoder_bytes = footprint.vae;
-
-    contract.lifecycle = MemoryLifecycleCapabilities {
-        phases: vec![
-            MemoryPhase::Conditioning,
-            MemoryPhase::Denoise,
-            MemoryPhase::Decode,
-        ],
-        // Chroma uses request_scoped_from_policy: load-time offload is only the default and every
-        // cached generator can execute a staged request that evicts its warm pair first.
-        synchronized_phase_release: true,
-        decode_tiling: decode,
-        attention_chunking: attention,
-        transformer_window_materialization: streamable,
-    };
-    for capability in &mut contract.strategies {
-        capability.support = match capability.strategy {
-            MemoryStrategy::Resident => MemoryStrategySupport::Implemented,
-            MemoryStrategy::StagedResidency => MemoryStrategySupport::Implemented,
-            MemoryStrategy::BoundedDecode if decode => {
-                capability.parameters.decode_tile_edges = routes.native_edges().to_vec();
-                capability.parameters.decode_overlaps = vec![DECODE_OVERLAP];
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedAttention if attention => {
-                capability.parameters.attention_chunk_sizes = vec![ATTENTION_CHUNK_SIZE];
-                MemoryStrategySupport::Implemented
-            }
-            MemoryStrategy::BoundedTransformerResidency if streamable => {
-                capability.parameters.transformer_window_sizes = TRANSFORMER_WINDOW_SIZES.to_vec();
-                capability.parameters.transformer_window_components =
-                    TRANSFORMER_WINDOW_COMPONENTS.to_vec();
-                MemoryStrategySupport::Implemented
-            }
-            _ => MemoryStrategySupport::Missing,
-        };
-    }
-    contract.resident_request_memory = ResidentRequestMemory::ExplicitResident;
-    contract.decode_geometry_policy_authoritative = spec.decode_geometry_policy_authoritative;
-    contract.adopt_decode_geometry_policies("chroma", decode_policies)?;
-    if streamable {
-        contract.additional_prerequisites.push((
-            MemoryStrategy::BoundedTransformerResidency,
-            MemoryStrategyPrerequisite::Rung {
-                rung: MemoryStrategy::StagedResidency,
-                scope: MemoryPrerequisiteScope::EngagedInSameRequest,
-            },
-        ));
-    }
-    Ok(contract)
+    let calibration = production_calibration_identity(provider_id, spec);
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: gen_core::MemoryAssetFacts {
+            base_bytes: footprint
+                .text_encoder
+                .saturating_add(footprint.dit)
+                .saturating_add(footprint.vae),
+            conditioning_bytes: footprint.text_encoder,
+            transformer_bytes: footprint.dit,
+            decoder_bytes: footprint.vae,
+            overlay_bytes,
+        },
+        resident_components: overlays,
+        replace_resident_components: true,
+        calibration_override: Some(calibration),
+        streamable_override: Some(structurally_streamable(spec)),
+        ..Default::default()
+    })
 }
 
 /// The measured production key.
@@ -763,32 +781,13 @@ pub fn contract_for(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> mlx_gen::gen_core::Result<MemoryProviderContract> {
-    let calibration = production_calibration_identity(provider_id, spec);
-    build_contract(
-        provider_id,
-        spec,
-        structurally_streamable(spec),
-        calibration,
-        crate::model::component_footprint(spec)?,
-        resident_overlay_components(spec)?,
-    )
+    let mut contract = route_for_provider(provider_id)?.memory_contract_for_route(spec)?;
+    apply_decode_geometry_policies(&mut contract, provider_id, spec)?;
+    Ok(contract)
 }
 
 /// Architecture axes shared by all three registered Chroma routes (epic SC-22657, E2).
-///
-/// [`ChromaTransformerConfig`](crate::config::ChromaTransformerConfig) is this crate's mirror of the
-/// reference `transformer/config.json` and is identical across HD, Base and Flash — only the weights
-/// and the sampling profile differ — so one derivation serves all three.
-///
-/// The latent axes are the **loader's** constants, not a second copy of them (SC-22667): Chroma
-/// unpacks DiT tokens through `mlx_gen_flux::unpack_latents`, whose `LATENT_CHANNELS` /
-/// `LATENT_PATCH_SIZE` are the reshape it executes, and decodes through the FLUX.1 autoencoder
-/// `mlx_gen_flux::load_vae` builds, whose up-block count is where
-/// [`mlx_gen_flux::memory_strategy::vae_spatial_scale`] reads the x8 from.
-///
-/// `transformer_blocks` is the **sum** of the joint and single stacks (19 + 38): the denoiser
-/// traverses both on every step. `vae_temporal_scale` stays `None` — the FLUX.1 image autoencoder
-/// has no temporal axis, and a structurally absent axis is declared absent, never zero.
+#[cfg(test)]
 fn architecture_facts() -> mlx_gen::gen_core::MemoryArchitectureFacts {
     let dit = crate::config::ChromaTransformerConfig::default();
     mlx_gen::gen_core::MemoryArchitectureFacts {
@@ -806,48 +805,15 @@ fn architecture_facts() -> mlx_gen::gen_core::MemoryArchitectureFacts {
     }
 }
 
-/// Declaration-equivalent, zero-filesystem contract used only by registry conformance.
+/// Declaration-equivalent, zero-filesystem contract derived from the declarative route.
 #[doc(hidden)]
 pub fn weights_free_contract(
     provider_id: &str,
     spec: &LoadSpec,
 ) -> mlx_gen::gen_core::Result<MemoryProviderContract> {
-    let route = variant_for(provider_id)?.id().replace('_', "-");
-    build_contract(
-        provider_id,
-        spec,
-        structurally_streamable(spec),
-        Some(MemoryCalibrationIdentity::new(
-            format!("{STATIC_CALIBRATION}-{route}"),
-            spec.load_shape,
-        )),
-        Default::default(),
-        // No overlays either: sizing one means opening its checkpoint, and this path exists exactly
-        // to produce the declaration without touching a weight file.
-        Vec::new(),
-    )
-}
-
-/// Selector-aware finite-surface resolver. The selector's tier is the explicit resolved artifact
-/// tier; downstream consumers never need to reinterpret `LoadSpec::quantize` as a packed-source
-/// fact. Production continues to call [`contract_for`] and inspect the real source marker.
-#[doc(hidden)]
-pub fn weights_free_surface_contract(
-    provider_id: &str,
-    surface: &mlx_gen::gen_core::MemoryContractSurfaceSpec,
-) -> mlx_gen::gen_core::Result<MemoryProviderContract> {
-    let route = variant_for(provider_id)?.id().replace('_', "-");
-    build_contract(
-        provider_id,
-        &surface.spec,
-        weights_free_structurally_streamable(surface),
-        Some(MemoryCalibrationIdentity::new(
-            format!("{STATIC_CALIBRATION}-{route}"),
-            surface.spec.load_shape,
-        )),
-        Default::default(),
-        Vec::new(),
-    )
+    let mut contract = route_for_provider(provider_id)?.weights_free_memory_contract(spec)?;
+    apply_decode_geometry_policies(&mut contract, provider_id, spec)?;
+    Ok(contract)
 }
 
 /// Numeric tier the loaded Chroma artifact actually carries. Turnkey Chroma tiers deliberately keep
@@ -1776,8 +1742,15 @@ mod tests {
                             && surface.selector.load_shape == LoadShape::DeferredMaterialization
                     })
                     .unwrap();
-                let contract =
-                    weights_free_surface_contract(crate::CHROMA1_BASE_ID, &surface).unwrap();
+                let contract = route_for_provider(crate::CHROMA1_BASE_ID)
+                    .unwrap()
+                    .derive_memory_contract(
+                        &surface.spec,
+                        RouteMemoryDerivationMode::WeightsFree {
+                            resolved_tier: Some(surface.selector.tier),
+                        },
+                    )
+                    .unwrap();
                 assert_eq!(
                     contract
                         .capability(MemoryStrategy::BoundedTransformerResidency)
@@ -1805,7 +1778,14 @@ mod tests {
                     })
                     .unwrap();
                 assert_eq!(
-                    weights_free_surface_contract(crate::CHROMA1_BASE_ID, &eager)
+                    route_for_provider(crate::CHROMA1_BASE_ID)
+                        .unwrap()
+                        .derive_memory_contract(
+                            &eager.spec,
+                            RouteMemoryDerivationMode::WeightsFree {
+                                resolved_tier: Some(eager.selector.tier),
+                            },
+                        )
                         .unwrap()
                         .capability(MemoryStrategy::BoundedTransformerResidency)
                         .unwrap()
@@ -1826,7 +1806,15 @@ mod tests {
                     && surface.selector.load_shape == LoadShape::DeferredMaterialization
             })
             .unwrap();
-        let contract = weights_free_surface_contract(crate::CHROMA1_BASE_ID, &surface).unwrap();
+        let contract = route_for_provider(crate::CHROMA1_BASE_ID)
+            .unwrap()
+            .derive_memory_contract(
+                &surface.spec,
+                RouteMemoryDerivationMode::WeightsFree {
+                    resolved_tier: Some(surface.selector.tier),
+                },
+            )
+            .unwrap();
         assert_eq!(
             contract
                 .capability(MemoryStrategy::StagedResidency)

@@ -152,6 +152,7 @@ pub(crate) fn route_qwen_image() -> gen_core::RouteRecord {
                 plan: Some(crate::weight_plan::qwen_image_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(crate::memory_strategy::qwen_memory_contract_spec(false)),
             output: gen_core::OutputSurface {
                 preview: gen_core::PreviewSupport::LatentProjection,
                 supports_hdr: false,
@@ -188,12 +189,7 @@ pub(crate) fn route_qwen_image() -> gen_core::RouteRecord {
         .with_render_plan(compile_render_plan)
         .with_activation_memory(crate::ACTIVATION_MEMORY_REGISTRATION.anchor)
         .with_memory_registration(MEMORY_REGISTRATION)
-        .with_memory_fixture(gen_core::mlx_memory_contract_surface_specs, |spec| {
-            crate::memory_strategy::weights_free_memory_strategy_contract(MODEL_ID, spec)
-        })
-        .with_memory_surface_resolver(|surface| {
-            crate::memory_strategy::weights_free_memory_surface_contract(MODEL_ID, surface)
-        })
+        .with_memory_runtime_facts(crate::memory_strategy::runtime_facts)
         .with_memory_behavior_registration(MEMORY_BEHAVIOR_REGISTRATION),
     }
 }

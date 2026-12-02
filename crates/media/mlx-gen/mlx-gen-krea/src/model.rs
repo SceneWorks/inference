@@ -443,6 +443,9 @@ pub fn route_turbo() -> RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(
+                crate::block_memory_strategy::krea_base_memory_contract_spec("krea-2-turbo"),
+            ),
             ..Default::default()
         },
         limits: ProductLimits {
@@ -472,18 +475,8 @@ pub fn route_turbo() -> RouteRecord {
             .with_render_plan(compile_turbo_render_plan)
             .with_activation_memory(crate::TURBO_ACTIVATION_MEMORY_REGISTRATION.anchor)
             .with_memory_registration(TURBO_MEMORY_REGISTRATION)
-            .with_memory_fixture(gen_core::mlx_memory_contract_surface_specs, |spec| {
-                crate::block_memory_strategy::weights_free_memory_strategy_contract(
-                    KREA_2_TURBO_ID,
-                    spec,
-                )
-            })
-            .with_memory_surface_resolver(|surface| {
-                crate::block_memory_strategy::weights_free_memory_strategy_surface_contract(
-                    KREA_2_TURBO_ID,
-                    surface,
-                )
-            })
+            .with_memory_runtime_facts(crate::block_memory_strategy::runtime_facts)
+            .with_memory_load_validation(crate::block_memory_strategy::validate_load)
             .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR),
     }
 }
@@ -505,6 +498,8 @@ pub fn route_raw() -> RouteRecord {
                     .with_workspace(gen_core_family::KREA_NAG_WORKSPACE),
             ),
     );
+    route.structure.memory_contract =
+        Some(crate::block_memory_strategy::krea_base_memory_contract_spec("krea-2-raw"));
     route.defaults = RouteDefaults {
         steps: Some(DEFAULT_RAW_STEPS),
         guidance: Some(DEFAULT_RAW_GUIDANCE),
@@ -520,18 +515,8 @@ pub fn route_raw() -> RouteRecord {
             .with_footprint(raw_component_footprint)
             .with_multiphase_render_plan(compile_raw_render_plan)
             .with_memory_registration(RAW_MEMORY_REGISTRATION)
-            .with_memory_fixture(gen_core::mlx_memory_contract_surface_specs, |spec| {
-                crate::block_memory_strategy::weights_free_memory_strategy_contract(
-                    KREA_2_RAW_ID,
-                    spec,
-                )
-            })
-            .with_memory_surface_resolver(|surface| {
-                crate::block_memory_strategy::weights_free_memory_strategy_surface_contract(
-                    KREA_2_RAW_ID,
-                    surface,
-                )
-            })
+            .with_memory_runtime_facts(crate::block_memory_strategy::runtime_facts)
+            .with_memory_load_validation(crate::block_memory_strategy::validate_load)
             .with_memory_behavior_registration(RAW_MEMORY_BEHAVIOR);
     route
 }
@@ -554,22 +539,14 @@ pub fn route_edit() -> RouteRecord {
                     .with_workspace(gen_core_family::KREA_NAG_WORKSPACE),
             ),
     );
+    route.structure.memory_contract =
+        Some(crate::block_memory_strategy::krea_base_memory_contract_spec("krea-2-edit"));
     route.bindings =
         RouteBindings::generator(edit_descriptor, |spec| load_edit(spec).map_err(Into::into))
             .with_footprint(edit_component_footprint)
             .with_memory_registration(EDIT_MEMORY_REGISTRATION)
-            .with_memory_fixture(gen_core::mlx_memory_contract_surface_specs, |spec| {
-                crate::block_memory_strategy::weights_free_memory_strategy_contract(
-                    KREA_2_EDIT_ID,
-                    spec,
-                )
-            })
-            .with_memory_surface_resolver(|surface| {
-                crate::block_memory_strategy::weights_free_memory_strategy_surface_contract(
-                    KREA_2_EDIT_ID,
-                    surface,
-                )
-            })
+            .with_memory_runtime_facts(crate::block_memory_strategy::runtime_facts)
+            .with_memory_load_validation(crate::block_memory_strategy::validate_load)
             .with_memory_behavior_registration(EDIT_MEMORY_BEHAVIOR);
     route
 }
@@ -584,23 +561,15 @@ pub fn route_turbo_edit() -> RouteRecord {
     ];
     route.structure.conditioning.pass0_requirement = Pass0ConditioningRequirement::RequiresEdit;
     route.structure.conditioning.modules = vec!["krea2_kontext_edit"];
+    route.structure.memory_contract =
+        Some(crate::block_memory_strategy::krea_base_memory_contract_spec("krea-2-turbo-edit"));
     route.bindings = RouteBindings::generator(turbo_edit_descriptor, |spec| {
         load_turbo_edit(spec).map_err(Into::into)
     })
     .with_footprint(turbo_edit_component_footprint)
     .with_memory_registration(TURBO_EDIT_MEMORY_REGISTRATION)
-    .with_memory_fixture(gen_core::mlx_memory_contract_surface_specs, |spec| {
-        crate::block_memory_strategy::weights_free_memory_strategy_contract(
-            KREA_2_TURBO_EDIT_ID,
-            spec,
-        )
-    })
-    .with_memory_surface_resolver(|surface| {
-        crate::block_memory_strategy::weights_free_memory_strategy_surface_contract(
-            KREA_2_TURBO_EDIT_ID,
-            surface,
-        )
-    })
+    .with_memory_runtime_facts(crate::block_memory_strategy::runtime_facts)
+    .with_memory_load_validation(crate::block_memory_strategy::validate_load)
     .with_memory_behavior_registration(TURBO_EDIT_MEMORY_BEHAVIOR);
     route
 }
