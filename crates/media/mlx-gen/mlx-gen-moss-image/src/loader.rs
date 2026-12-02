@@ -940,36 +940,8 @@ impl Sources {
         }
         weights.materialize_accessed()?;
         weights.remove_accessed();
-        if mode == MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16) {
-            let lora = read_weights(
-                assets
-                    .iter()
-                    .copied()
-                    .filter(|a| a.role == MossImageAssetRole::DmdLora),
-                |_| true,
-                cancel,
-            )?;
-            let replacements = read_weights(
-                assets
-                    .iter()
-                    .copied()
-                    .filter(|a| a.role == MossImageAssetRole::DmdTime),
-                |_| true,
-                cancel,
-            )?;
-            if lora.len() != 756 || replacements.len() != 6 {
-                return Err(Error::Unsupported(
-                    "incomplete/extra MOSS adapter/replacement tensors".into(),
-                ));
-            }
-            model.install_dmd(&lora, &replacements, 128)?;
-            lora.materialize_accessed()?;
-            replacements.materialize_accessed()?;
-            if !lora.unused_keys().is_empty() || !replacements.unused_keys().is_empty() {
-                return Err(Error::Unsupported("unconsumed MOSS DMD tensors".into()));
-            }
-        }
-        if mode.is_turbo8() {
+        let legacy_dmd = mode == MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16);
+        if legacy_dmd || mode.is_turbo8() {
             let lora = read_weights(
                 assets
                     .iter()
@@ -983,7 +955,30 @@ impl Sources {
                     "incomplete/extra MOSS eight-step LoRA tensors".into(),
                 ));
             }
-            model.install_eight_step_lora(&lora, 128)?;
+            if legacy_dmd {
+                let replacements = read_weights(
+                    assets
+                        .iter()
+                        .copied()
+                        .filter(|a| a.role == MossImageAssetRole::DmdTime),
+                    |_| true,
+                    cancel,
+                )?;
+                if replacements.len() != 6 {
+                    return Err(Error::Unsupported(
+                        "incomplete/extra MOSS time replacement tensors".into(),
+                    ));
+                }
+                model.install_dmd(&lora, &replacements, 128)?;
+                replacements.materialize_accessed()?;
+                if !replacements.unused_keys().is_empty() {
+                    return Err(Error::Unsupported(
+                        "unconsumed MOSS time replacement tensors".into(),
+                    ));
+                }
+            } else {
+                model.install_eight_step_lora(&lora, 128)?;
+            }
             lora.materialize_accessed()?;
             if !lora.unused_keys().is_empty() {
                 return Err(Error::Unsupported(
