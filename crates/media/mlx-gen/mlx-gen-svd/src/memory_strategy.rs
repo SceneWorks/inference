@@ -4,13 +4,17 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 use mlx_gen::gen_core::{
-    self, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts, MemoryBackendRealization,
-    MemoryContractSurfaceSelector, MemoryContractSurfaceSpec, MemoryContractSurfaceTier,
-    MemoryFormulaKind, MemoryFormulaVariable, MemoryLifecycleCapabilities, MemoryNumericTier,
-    MemoryParameterRanges, MemoryPhase, MemoryProviderContract, MemoryRequestScope,
-    MemoryRunContext, MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategyCapability, MemoryStrategySupport, Precision,
-    ResidentOnlyMemoryContractRegistration, ResidentRequestMemory, WeightsSource,
+    self, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts, MemoryContractSurfaceSelector,
+    MemoryContractSurfaceTier, MemoryFormulaVariable, MemoryNumericTier, MemoryPhase,
+    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemoryRunOutcome,
+    MemorySafetyDecision, MemoryStrategy, Precision, ResidentRequestMemory,
+    RouteAttentionMemorySpec, RouteBlockStackMemorySpec, RouteCalibrationSource,
+    RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RouteStagedResidencyMode, RouteStaticArchitectureFacts, RouteSynchronizedPhaseRelease,
+    WeightsSource,
 };
 use sha2::{Digest, Sha256};
 
@@ -256,7 +260,21 @@ impl PreparedSvdMemory {
             quant: None,
             component_precision_floors: &[],
         };
-        let contract = build_contract(spec, facts);
+        let runtime = RouteMemoryRuntimeFacts {
+            asset_facts: facts,
+            resident_components: Vec::new(),
+            replace_resident_components: false,
+            include_overlay_variable: None,
+            calibration_override: None,
+            streamable_override: None,
+            phase_facts_override: None,
+            architecture_facts_override: None,
+        };
+        let contract = crate::model::route_svd().derive_memory_contract_with_overrides(
+            spec,
+            RouteMemoryDerivationMode::Production,
+            runtime,
+        )?;
         Ok(Self {
             contract,
             artifact_identity,
@@ -363,59 +381,91 @@ fn uniform_head_dim(unet: &crate::config::UnetConfig) -> Option<u32> {
     widths.all(|width| width == Some(first)).then_some(first)
 }
 
-fn build_contract(spec: &LoadSpec, facts: MemoryAssetFacts) -> MemoryProviderContract {
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    MemoryProviderContract {
-        phase_facts: None,
-        architecture_facts: architecture_facts(),
-        provider_id: crate::MODEL_ID.to_owned(),
-        backend: MemoryBackendRealization::MlxMetal {
+const SVD_SURFACES: &[MemoryContractSurfaceSelector] = &[
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Bf16,
+        offload_policy: gen_core::OffloadPolicy::Resident,
+        load_shape: LoadShape::EagerMaterialization,
+    },
+    MemoryContractSurfaceSelector {
+        tier: MemoryContractSurfaceTier::Bf16,
+        offload_policy: gen_core::OffloadPolicy::Resident,
+        load_shape: LoadShape::DeferredMaterialization,
+    },
+];
+
+const SVD_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::FrameCount,
+    MemoryFormulaVariable::BatchCount,
+];
+
+fn static_architecture_facts() -> RouteStaticArchitectureFacts {
+    let arch = architecture_facts();
+    RouteStaticArchitectureFacts {
+        attention_heads: arch.attention_heads,
+        head_dim: arch.head_dim,
+        transformer_blocks: arch.transformer_blocks,
+        patch_size: arch.patch_size,
+        latent_channels: arch.latent_channels,
+        vae_spatial_scale: arch.vae_spatial_scale,
+        vae_temporal_scale: arch.vae_temporal_scale,
+        activation_dtype_width: arch.activation_dtype_width,
+    }
+}
+
+pub(crate) fn svd_memory_contract_spec() -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: true,
+        surface_universe: RouteMemorySurfaceUniverse::Custom(SVD_SURFACES),
+        backend: RouteMemoryBackendSpec::MlxMetal {
             bounded_wired_residency: false,
             lazy_or_mmap_materialization: true,
             explicit_evaluation_and_synchronization: true,
             cache_eviction: true,
         },
-        strategies: MemoryStrategy::ALL
-            .into_iter()
-            .map(|strategy| MemoryStrategyCapability {
-                strategy,
-                support: if strategy == MemoryStrategy::Resident {
-                    MemoryStrategySupport::Implemented
-                } else {
-                    MemoryStrategySupport::Missing
-                },
-                parameters: MemoryParameterRanges::default(),
-            })
-            .collect(),
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: None,
-        load_shape: spec.load_shape,
-        additional_prerequisites: Vec::new(),
-        default_engagement_exclusions: Vec::new(),
+        staged_residency: RouteStagedResidencyMode::Unsupported,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::Missing,
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Missing,
+        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
         resident_request_memory: ResidentRequestMemory::ExplicitResident,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: phases.clone(),
-            synchronized_phase_release: true,
-            decode_tiling: false,
-            attention_chunking: false,
-            transformer_window_materialization: false,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: SVD_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
         },
-        formula: MemoryFormulaKind::PhaseEnvelope {
-            phases,
-            variables: vec![
-                MemoryFormulaVariable::AssetBytes,
-                MemoryFormulaVariable::PixelCount,
-                MemoryFormulaVariable::FrameCount,
-                MemoryFormulaVariable::BatchCount,
-            ],
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::None,
+            production_default: RouteCalibrationSource::None,
         },
-        calibration: None,
-        asset_facts: facts,
-        runtime: gen_core::MemoryRuntimeSemantics::default(),
+        architecture: RouteMemoryArchitectureSpec::Static(static_architecture_facts()),
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: true,
+            require_dir_in_production: true,
+            required_precision: Some(Precision::Bf16),
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: false,
+            allow_control: RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: false,
+            allow_identity: false,
+            allow_external_text_encoder: false,
+            allow_named_components: false,
+        },
+        lifecycle_phases_override: Some(&[
+            MemoryPhase::Conditioning,
+            MemoryPhase::Denoise,
+            MemoryPhase::Decode,
+        ]),
     }
 }
 
@@ -423,40 +473,17 @@ pub fn memory_strategy_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProvi
     PreparedSvdMemory::prepare(spec).map(|prepared| prepared.contract)
 }
 
-/// Weights-free registry proof for the deliberately dense, resident-only SVD-XT surface.
+/// Weights-free registry contract derived from [`crate::model::route_svd()`].
 /// Production admission still uses [`memory_strategy_contract`] and its sealed physical facts.
+#[cfg(test)]
 fn weights_free_resident_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
-    if spec.precision != Precision::Bf16
-        || spec.quantize.is_some()
-        || spec.offload_policy != gen_core::OffloadPolicy::Resident
-    {
+    if spec.offload_policy != gen_core::OffloadPolicy::Resident {
         return Err(gen_core::Error::Unsupported(format!(
             "{}: resident witness only covers the dense bf16 catalog surface",
             crate::MODEL_ID
         )));
     }
-    Ok(build_contract(spec, MemoryAssetFacts::default()))
-}
-
-fn resident_only_surface_specs() -> Vec<MemoryContractSurfaceSpec> {
-    [
-        LoadShape::EagerMaterialization,
-        LoadShape::DeferredMaterialization,
-    ]
-    .into_iter()
-    .map(|load_shape| MemoryContractSurfaceSpec {
-        selector: MemoryContractSurfaceSelector {
-            tier: MemoryContractSurfaceTier::Bf16,
-            offload_policy: gen_core::OffloadPolicy::Resident,
-            load_shape,
-        },
-        spec: LoadSpec::new(WeightsSource::Dir(
-            "/__sceneworks_memory_contract_surface__".into(),
-        ))
-        .with_offload_policy(gen_core::OffloadPolicy::Resident)
-        .with_load_shape(load_shape),
-    })
-    .collect()
+    crate::model::route_svd().weights_free_memory_contract(spec)
 }
 
 fn one_reference(request: &GenerationRequest) -> gen_core::Result<&gen_core::Image> {
@@ -754,13 +781,6 @@ pub const MEMORY_REGISTRATION: gen_core::MemoryRegistration = gen_core::MemoryRe
     },
 };
 
-pub const RESIDENT_ONLY_WITNESS: ResidentOnlyMemoryContractRegistration =
-    ResidentOnlyMemoryContractRegistration {
-        provider_id: crate::MODEL_ID,
-        contract: weights_free_resident_contract,
-        surface_specs: resident_only_surface_specs,
-    };
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -962,7 +982,9 @@ mod tests {
 
     #[test]
     fn architecture_facts_follow_the_static_unet_and_vae_defaults() {
-        for surface in resident_only_surface_specs() {
+        let route = crate::model::route_svd();
+        assert!(route.derive_memory_contract_surfaces().unwrap().is_empty());
+        for surface in route.memory_contract_surface_specs().unwrap() {
             let contract = weights_free_resident_contract(&surface.spec).unwrap();
             assert_eq!(
                 contract.architecture_facts,

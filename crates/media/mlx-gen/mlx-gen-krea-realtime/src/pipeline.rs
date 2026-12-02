@@ -108,6 +108,7 @@ pub fn route() -> RouteRecord {
                 supports_kv_cache: true,
                 ..Default::default()
             },
+            memory_contract: Some(crate::memory_strategy::krea_realtime_memory_contract_spec()),
             weight_plan: WeightPlanDeclaration {
                 source_kind: WeightSourceKind::SnapshotDirectory,
                 supported_quants: &[Quant::Q4, Quant::Q8],
@@ -150,7 +151,7 @@ pub fn route() -> RouteRecord {
         },
         bindings: RouteBindings::generator(descriptor, |spec| load(spec).map_err(Into::into))
             .with_memory_registration(crate::memory_strategy::REGISTRATION)
-            .with_resident_only_memory_registration(crate::memory_strategy::RESIDENT_ONLY_WITNESS),
+            .with_memory_runtime_facts(crate::memory_strategy::runtime_facts),
     }
 }
 

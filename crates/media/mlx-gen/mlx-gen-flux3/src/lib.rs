@@ -100,6 +100,7 @@ mod tests {
         assert!(registry.descriptor_conformance_errors().is_empty());
         assert_eq!(registry.route_conformance_errors(), Vec::<String>::new());
         assert_eq!(registry.memory_strategy_registrations().len(), 2);
-        assert_eq!(registry.memory_contract_fixture_registrations().len(), 2);
+        assert_eq!(registry.memory_contract_fixture_registrations().len(), 0);
+        assert_eq!(registry.memory_contract_surfaces().unwrap().len(), 12);
     }
 }
