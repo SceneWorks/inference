@@ -45,9 +45,9 @@
 use mlx_gen::gen_core::{
     self, ArtifactSeal, Error as CoreError, MemoryCalibrationIdentity, MemoryFormulaVariable,
     MemoryMode, MemoryNumericTier, MemoryOptimizationAuthority, MemoryPhase,
-    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemorySafetyDecision,
-    MemoryStrategy, ResidentRequestMemory, Result as CoreResult, RouteMemoryRuntimeFacts,
-    TransformerComponent,
+    MemoryProviderContract, MemoryRequestScope, MemoryRunContext, MemoryRunHandle,
+    MemorySafetyDecision, MemoryStrategy, ResidentRequestMemory, Result as CoreResult,
+    RouteMemoryRuntimeFacts, TransformerComponent,
 };
 use mlx_gen::{LoadShape, LoadSpec, Quant, WeightsSource};
 use sha2::{Digest, Sha256};
@@ -1416,6 +1416,23 @@ pub(crate) fn validate_direct_operation_identity(
     )))
 }
 
+pub(crate) fn prepare_execution(
+    provider_id: &'static str,
+    contract: &MemoryProviderContract,
+    quant: Option<Quant>,
+    context: &MemoryRunContext,
+    cleanup: mlx_gen::request_scope::MlxScopeCleanup,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    mlx_gen::request_scope::prepare_mlx_execution_with_cleanup(
+        safety_check(contract, quant, context),
+        cleanup,
+        provider_id,
+        contract,
+        context,
+        |plan| plan.with_transformer_blocks(42),
+    )
+}
+
 pub(crate) fn begin_request(
     provider_id: &'static str,
     contract: &MemoryProviderContract,
@@ -1482,6 +1499,38 @@ fn registered_scope(
     loaded_tier: MemoryNumericTier,
 ) -> CoreResult<Option<Box<dyn MemoryRequestScope>>> {
     begin_request(
+        provider_id,
+        contract,
+        loaded_tier.quant,
+        context,
+        mlx_gen::request_scope::MlxScopeCleanup::None,
+    )
+}
+
+pub(crate) fn registered_prepare_execution(
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    mlx_gen::gen_core::standard_prepare_execution(
+        &MEMORY_PROFILE,
+        provider_id,
+        spec,
+        contract,
+        context,
+        registered_execution,
+    )
+}
+
+fn registered_execution(
+    provider_id: &'static str,
+    _spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    loaded_tier: MemoryNumericTier,
+) -> CoreResult<Option<MemoryRunHandle<'static>>> {
+    prepare_execution(
         provider_id,
         contract,
         loaded_tier.quant,
@@ -4213,5 +4262,12 @@ mod fingerprint_pin_tests {
             production_calibration_fingerprint("not_sensenova", &plain),
             None
         );
+    }
+
+    #[test]
+    fn sw_7014_sensenova_execution_registry_conforms() {
+        let spec = LoadSpec::new(WeightsSource::Dir("/sc-27307-absent".into()));
+        let registry = crate::provider_registry().unwrap();
+        gen_core_testkit::memory_execution_registry_conformance(&registry, &spec);
     }
 }

@@ -16,6 +16,8 @@ use std::cell::RefCell;
 
 type DecodeValidator = Box<dyn Fn(bool, u32, u32) -> Result<()> + 'static>;
 type RequestValidator = Box<dyn Fn(&GenerationRequest) -> Result<()> + 'static>;
+type ExecutionApplyHook<'a> =
+    Box<dyn FnMut(&PreparedMemoryExecution, &GenerationRequest) -> Result<()> + 'a>;
 type CleanupAction = Box<dyn FnMut() -> Result<()> + 'static>;
 
 /// Whether a decode-quality row carries a well-formed forensic source stamp.
@@ -287,15 +289,26 @@ pub enum MlxScopeCleanup {
     None,
 }
 
+/// Synchronize queued MLX device operations and flush the allocator cache (`SW-7014`).
+pub fn mlx_device_cleanup() -> Result<()> {
+    let barrier = mlx_rs::Array::from(0.0_f32);
+    barrier.eval().map_err(crate::Error::from)?;
+    drop(barrier);
+    mlx_rs::memory::clear_cache();
+    Ok(())
+}
+
+/// Execute the selected terminal MLX cleanup policy (`SW-7014`).
+pub fn run_mlx_cleanup(cleanup: MlxScopeCleanup) -> Result<()> {
+    match cleanup {
+        MlxScopeCleanup::Device => mlx_device_cleanup(),
+        MlxScopeCleanup::None => Ok(()),
+    }
+}
+
 fn make_mlx_cleanup_action(cleanup: MlxScopeCleanup) -> CleanupAction {
     match cleanup {
-        MlxScopeCleanup::Device => Box::new(|| {
-            let barrier = mlx_rs::Array::from(0.0_f32);
-            barrier.eval().map_err(crate::Error::from)?;
-            drop(barrier);
-            mlx_rs::memory::clear_cache();
-            Ok(())
-        }),
+        MlxScopeCleanup::Device => Box::new(mlx_device_cleanup),
         MlxScopeCleanup::None => Box::new(|| Ok(())),
     }
 }
@@ -1167,28 +1180,57 @@ impl MlxExecutionPlan {
         self.into_handle_with_action(move |_| action())
     }
 
-    pub fn into_handle_with_extra_cleanup(
+    pub fn into_handle_with_extra_cleanup<'a>(
         self,
         cleanup: MlxScopeCleanup,
-        mut extra_cleanup: impl FnMut(MemoryRunOutcome) -> Result<()> + 'static,
-    ) -> MemoryRunHandle<'static> {
+        mut extra_cleanup: impl FnMut(MemoryRunOutcome) -> Result<()> + 'a,
+    ) -> MemoryRunHandle<'a> {
         let mut device_cleanup = make_mlx_cleanup_action(cleanup);
         self.into_handle_with_action(move |outcome| {
-            device_cleanup()?;
-            extra_cleanup(outcome)
+            let device = device_cleanup();
+            let extra = extra_cleanup(outcome);
+            match (device, extra) {
+                (Err(primary), Err(secondary)) => {
+                    eprintln!(
+                        "secondary cleanup after MLX device cleanup also failed: {secondary}"
+                    );
+                    Err(primary)
+                }
+                (Err(primary), Ok(())) => Err(primary),
+                (Ok(()), other) => other,
+            }
         })
     }
 
-    pub fn into_handle_with_action(
+    pub fn into_handle_with_action<'a>(
         self,
-        cleanup: impl FnMut(MemoryRunOutcome) -> Result<()> + 'static,
-    ) -> MemoryRunHandle<'static> {
+        cleanup: impl FnMut(MemoryRunOutcome) -> Result<()> + 'a,
+    ) -> MemoryRunHandle<'a> {
+        self.into_handle_inner(None, Box::new(cleanup))
+    }
+
+    /// Build a [`MemoryRunHandle`] combining static request validation, an arbitrary `'a`
+    /// `on_apply` hook (e.g. request identity / TLS / mutex arming), and `'a` cleanup (`SW-7014`).
+    pub fn into_handle_with_hooks<'a>(
+        self,
+        on_apply: impl FnMut(&PreparedMemoryExecution, &GenerationRequest) -> Result<()> + 'a,
+        cleanup: impl FnMut(MemoryRunOutcome) -> Result<()> + 'a,
+    ) -> MemoryRunHandle<'a> {
+        self.into_handle_inner(Some(Box::new(on_apply)), Box::new(cleanup))
+    }
+
+    fn into_handle_inner<'a>(
+        self,
+        on_apply_hook: Option<ExecutionApplyHook<'a>>,
+        cleanup: Box<dyn FnMut(MemoryRunOutcome) -> Result<()> + 'a>,
+    ) -> MemoryRunHandle<'a> {
         let guard = MlxExecutionGuard {
             provider_id: self.provider_id,
             request_validator: self.request_validator,
+            on_apply_hook,
             decode_authorization: self.decode_authorization,
             decode_authorization_armed: false,
-            cleanup: Box::new(cleanup),
+            cleanup,
             state: LifecycleState::Active,
             pending_outcome: None,
         };
@@ -1198,17 +1240,18 @@ impl MlxExecutionPlan {
 
 /// RAII execution guard managing custom request validators, `GEOMETRY_DECODE_AUTHORIZATION` TLS,
 /// and MLX eval/cache cleanup (`SW-7014`).
-pub struct MlxExecutionGuard {
+pub struct MlxExecutionGuard<'a> {
     provider_id: &'static str,
     request_validator: Option<RequestValidator>,
+    on_apply_hook: Option<ExecutionApplyHook<'a>>,
     decode_authorization: Option<GeometryDecodeAuthorization>,
     decode_authorization_armed: bool,
-    cleanup: Box<dyn FnMut(MemoryRunOutcome) -> Result<()> + 'static>,
+    cleanup: Box<dyn FnMut(MemoryRunOutcome) -> Result<()> + 'a>,
     state: LifecycleState,
     pending_outcome: Option<MemoryRunOutcome>,
 }
 
-impl MlxExecutionGuard {
+impl MlxExecutionGuard<'_> {
     fn ensure_active(&self) -> Result<()> {
         if self.state != LifecycleState::Active {
             Err(Error::Msg(format!(
@@ -1240,15 +1283,18 @@ impl MlxExecutionGuard {
     }
 }
 
-impl RequestExecutionGuard for MlxExecutionGuard {
+impl RequestExecutionGuard for MlxExecutionGuard<'_> {
     fn on_apply(
         &mut self,
-        _execution: &PreparedMemoryExecution,
+        execution: &PreparedMemoryExecution,
         request: &GenerationRequest,
     ) -> Result<()> {
         self.ensure_active()?;
         if let Some(validator) = &self.request_validator {
             validator(request)?;
+        }
+        if let Some(hook) = self.on_apply_hook.as_mut() {
+            hook(execution, request)?;
         }
         if let Some(authorization) = self.decode_authorization.clone() {
             if !self.decode_authorization_armed {
@@ -1278,7 +1324,7 @@ impl RequestExecutionGuard for MlxExecutionGuard {
     }
 }
 
-impl Drop for MlxExecutionGuard {
+impl Drop for MlxExecutionGuard<'_> {
     fn drop(&mut self) {
         self.disarm_tls();
         if self.state == LifecycleState::Active {

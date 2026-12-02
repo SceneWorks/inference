@@ -630,8 +630,39 @@ mod tests {
             scope: Option<&mut dyn crate::gen_core::MemoryRequestScope>,
             progress: &mut dyn FnMut(crate::gen_core::Progress),
         ) -> crate::gen_core::Result<crate::gen_core::GenerationReport> {
+            let mut scope_observer = scope.map(crate::gen_core::LegacyScopePhaseObserver);
+            let observer = scope_observer
+                .as_mut()
+                .map(|obs| obs as &mut dyn crate::gen_core::PhaseObserver);
+            self.generate_planned_with_memory_execution(request, plan, None, observer, progress)
+        }
+        fn generate_planned_with_memory_execution(
+            &self,
+            request: &crate::gen_core::GenerationRequest,
+            plan: &crate::gen_core::RenderPlan,
+            execution: Option<&crate::gen_core::PreparedMemoryExecution>,
+            observer: Option<&mut dyn crate::gen_core::PhaseObserver>,
+            progress: &mut dyn FnMut(crate::gen_core::Progress),
+        ) -> crate::gen_core::Result<crate::gen_core::GenerationReport> {
+            if let Some(exec) = execution {
+                exec.validate_admitted_request(request)?;
+            }
+            let mut default_observer = match (observer.is_none(), execution) {
+                (true, Some(exec)) => Some(exec.observer()),
+                _ => None,
+            };
+            let active_observer: Option<&mut dyn crate::gen_core::PhaseObserver> = match observer {
+                Some(obs) => Some(obs),
+                None => default_observer
+                    .as_mut()
+                    .map(|obs| obs as &mut dyn crate::gen_core::PhaseObserver),
+            };
             // Metadata only: observations made inside each admitted phase.
-            let run = crate::gen_core::RenderRun::new(plan, &request.cancel, scope);
+            let run = crate::gen_core::RenderRun::with_phase_observer(
+                plan,
+                &request.cancel,
+                active_observer,
+            );
             run.encode(|| {
                 policy("probe.conditioning", json!("inside"));
                 Ok::<_, crate::gen_core::Error>(())
@@ -666,6 +697,26 @@ mod tests {
             complete_planned_image_report(self, request, plan, scope, progress, || {
                 policy("probe.loaded", json!("at_load"));
             })
+        }
+        fn generate_planned_with_execution(
+            &self,
+            request: &crate::gen_core::GenerationRequest,
+            plan: &crate::gen_core::RenderPlan,
+            execution: Option<&crate::gen_core::PreparedMemoryExecution>,
+            observer: Option<&mut dyn crate::gen_core::PhaseObserver>,
+            progress: &mut dyn FnMut(crate::gen_core::Progress),
+        ) -> crate::gen_core::Result<CompletedGeneration> {
+            complete_planned_image_report_with_execution(
+                self,
+                request,
+                plan,
+                execution,
+                observer,
+                progress,
+                || {
+                    policy("probe.loaded", json!("at_load"));
+                },
+            )
         }
     }
 
@@ -719,6 +770,25 @@ mod tests {
         };
         assert_eq!(draws.len(), 1);
         assert_eq!(draws[0].seed, Some(9));
+
+        let (request, plan) = planned_request();
+        let completed_exec = Planned
+            .generate_planned_with_execution(&request, &plan, None, None, &mut |_| {
+                policy("consumer.callback", json!("outside"));
+                observe(77);
+            })
+            .unwrap();
+        let report_exec = completed_exec.execution.resolved().unwrap();
+        let ExecutionFact::Resolved { value: value_exec } = &report_exec.quality_policy else {
+            panic!("quality policy")
+        };
+        for inside in ["probe.loaded", "probe.conditioning", "probe.decode"] {
+            assert!(value_exec.get(inside).is_some(), "{inside}: {value_exec}");
+        }
+        assert!(
+            value_exec.get("consumer.callback").is_none(),
+            "{value_exec}"
+        );
 
         let (request, plan) = planned_request();
         let signal = request.cancel.clone();
