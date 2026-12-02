@@ -1705,7 +1705,7 @@ mod tests {
     #[test]
     fn apply_to_request_normalizes_unnormalized_reference_canvas_and_route_sheds_dit() {
         let spec = sentinel().with_offload_policy(gen_core::OffloadPolicy::Sequential);
-        let contract = weights_free_contract(&spec).unwrap();
+        let contract = weights_free_memory_strategy_contract(MODEL_ID, &spec).unwrap();
         let ref_img = gen_core::Image {
             width: 128,
             height: 64,

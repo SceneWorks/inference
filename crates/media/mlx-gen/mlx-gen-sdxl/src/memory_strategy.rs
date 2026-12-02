@@ -2704,6 +2704,11 @@ mod tests {
     #[test]
     fn route_lifetimes_shed_unet_before_decode() {
         use std::sync::{Arc, Mutex};
+        struct TestRuntime;
+        impl mlx_gen::gen_core::ResidencyRuntime for TestRuntime {
+            type Error = mlx_gen::gen_core::Error;
+            fn after_component_drop() {}
+        }
         let lifetimes = component_lifetimes(crate::MODEL_ID).unwrap();
         assert!(lifetimes.shed_dit_before_decode());
         assert_eq!(
@@ -2741,25 +2746,24 @@ mod tests {
         }
         let e1 = Arc::clone(&events);
         let e2 = Arc::clone(&events);
-        let residency = mlx_gen::gen_core::Residency::<
-            TextGuard,
-            HeavyGuard,
-            mlx_gen::gen_core::NoopResidencyRuntime,
-        >::new(
-            None,
-            move || Ok(TextGuard(Arc::clone(&e1))),
-            move |_, _, _| Ok(HeavyGuard(Arc::clone(&e2))),
-        );
+        let residency =
+            mlx_gen::gen_core::Residency::<TextGuard, HeavyGuard, TestRuntime>::sequential(
+                move || Ok(TextGuard(Arc::clone(&e1))),
+                move |_| Ok(HeavyGuard(Arc::clone(&e2))),
+            );
         let cancel = mlx_gen::gen_core::CancelFlag::default();
-        let driver = mlx_gen::gen_core::ResidencyStageDriver::new(&residency, lifetimes);
+        let driver =
+            mlx_gen::gen_core::ResidencyStageDriver::new(&residency, lifetimes, true, false)
+                .unwrap();
         let mut progress = |_: mlx_gen::gen_core::Progress| {};
         let view = driver
             .run_three_phase_with_prepare(
-                false,
                 &cancel,
+                false,
                 &mut progress,
-                |_, _| Ok(()),
-                |_, (), _| {
+                None::<fn() -> mlx_gen::gen_core::Result<()>>,
+                |_| Ok(()),
+                |_, ()| {
                     events.lock().unwrap().push("encode");
                     Ok(())
                 },
@@ -2773,7 +2777,6 @@ mod tests {
                     events.lock().unwrap().push("decode");
                     Ok(view.to_owned())
                 },
-                || Ok(()),
             )
             .unwrap();
         assert_eq!(view, "light");
