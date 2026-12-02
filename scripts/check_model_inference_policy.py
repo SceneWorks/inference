@@ -933,8 +933,9 @@ class RunGraph:
             # The adapter file installer uses a CPU metadata-native base whose forward
             # and dense-materialization methods panic; only installation/routing is exercised.
             # MLX source format reporting and load-admission controls use only JSON and measured metadata.
-            # Includes iOS fake-provider receipt forwarding and source-aware window metadata controls.
-            controls_sha = '250647d9914841d34ad7327135d4fafc7fbafcef85a887d014e5305fa597a18b'
+            # Includes iOS fake-provider receipt forwarding, source-aware window metadata, and
+            # SW-7014 execution_handle safe controls.
+            controls_sha = 'd6c5c1f0aff200483cdbd260c580b0214daa7bb55b50176fe647b09c1fab5748'
             command_at = args.index('--') if '--' in args else -1
             command = args[command_at + 1:] if command_at >= 0 else []
             if (hashlib.sha256(path.read_bytes()).hexdigest() != reviewed_sha
