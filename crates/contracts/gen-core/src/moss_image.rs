@@ -33,6 +33,10 @@ pub const MOSS_SHARED_SNAPSHOT_COMPONENT: &str = "moss-shared-snapshot";
 pub const TURBO4_REPO: &str = "akhaliq/MOSS-Image-SFT-4-steps";
 pub const TURBO4_REVISION: &str = "2ded95c37a029360245926fe72e475e30039bbfb";
 pub const TURBO4_TRANSFORMER_COMPONENT: &str = "moss-turbo4-transformer";
+pub const TURBO4_LORA_COMPONENT: &str = "moss-turbo4-lora";
+/// The frozen release name. At [`TURBO4_REVISION`] the repository's moving `lora.safetensors`
+/// holds the same bytes, and the pinned merged transformer is this LoRA added to the SFT weights.
+pub const TURBO4_LORA_FILE: &str = "moss_image_sft_4step_v2.0.safetensors";
 pub const DMD_LORA_COMPONENT: &str = "moss-dmd-lora";
 pub const DMD_TIME_COMPONENT: &str = "moss-dmd-time";
 pub const DMD_DATASPACE_COMPONENT: &str = "moss-dmd-dataspace";
@@ -92,12 +96,44 @@ pub enum MossImageAcceleration {
     #[default]
     Off,
     Dmd(MossDmdPrecision),
+    /// The published merged four-step transformer, loaded and executed in FP32.
     Turbo4Fp32,
+    /// The same four-step distillation as its published FP32 LoRA, unmerged over the BF16 SFT
+    /// backbone. Never merge it into BF16 weights: most of the delta is below their rounding step.
+    Turbo4Bf16,
     /// Frozen eight-step LoRA on the unchanged SFT backbone with standard flow sampling.
     Turbo8Bf16,
     Turbo8Fp32,
 }
+/// A published distillation LoRA applied unmerged to the SFT backbone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MossUnmergedLora {
+    pub component: &'static str,
+    pub repository: &'static str,
+    pub revision: &'static str,
+    pub relative_path: &'static str,
+}
 impl MossImageAcceleration {
+    /// The distillation LoRA this mode applies at run time; `None` when its weights are merged.
+    pub fn unmerged_lora(self) -> Option<MossUnmergedLora> {
+        match self {
+            Self::Dmd(MossDmdPrecision::UnmergedBf16) | Self::Turbo8Bf16 | Self::Turbo8Fp32 => {
+                Some(MossUnmergedLora {
+                    component: DMD_LORA_COMPONENT,
+                    repository: DMD_REPO,
+                    revision: DMD_REVISION,
+                    relative_path: "lora.safetensors",
+                })
+            }
+            Self::Turbo4Bf16 => Some(MossUnmergedLora {
+                component: TURBO4_LORA_COMPONENT,
+                repository: TURBO4_REPO,
+                revision: TURBO4_REVISION,
+                relative_path: TURBO4_LORA_FILE,
+            }),
+            Self::Off | Self::Dmd(MossDmdPrecision::FullFp32) | Self::Turbo4Fp32 => None,
+        }
+    }
     pub fn is_full_fp32(self) -> bool {
         matches!(
             self,
@@ -195,6 +231,7 @@ impl From<MossImageAcceleration> for policy::MossImageAcceleration {
         match value {
             MossImageAcceleration::Off => Self::Off,
             MossImageAcceleration::Turbo4Fp32 => Self::Turbo4Fp32,
+            MossImageAcceleration::Turbo4Bf16 => Self::Turbo4Bf16,
             MossImageAcceleration::Turbo8Bf16 => Self::Turbo8Bf16,
             MossImageAcceleration::Turbo8Fp32 => Self::Turbo8Fp32,
             MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16) => {
@@ -211,6 +248,7 @@ impl From<policy::MossImageAcceleration> for MossImageAcceleration {
         match value {
             policy::MossImageAcceleration::Off => Self::Off,
             policy::MossImageAcceleration::Turbo4Fp32 => Self::Turbo4Fp32,
+            policy::MossImageAcceleration::Turbo4Bf16 => Self::Turbo4Bf16,
             policy::MossImageAcceleration::Turbo8Bf16 => Self::Turbo8Bf16,
             policy::MossImageAcceleration::Turbo8Fp32 => Self::Turbo8Fp32,
             policy::MossImageAcceleration::Dmd(policy::MossDmdPrecision::UnmergedBf16) => {
@@ -848,13 +886,16 @@ fn receipt_asset_paths(mode: MossImageAcceleration) -> BTreeMap<(MossImageAssetR
             );
         }
     }
+    if let Some(lora) = mode.unmerged_lora() {
+        result.insert((MossImageAssetRole::DmdLora, lora.relative_path.into()), ());
+    }
     match mode {
-        MossImageAcceleration::Off | MossImageAcceleration::Turbo4Fp32 => (),
-        MossImageAcceleration::Turbo8Bf16 | MossImageAcceleration::Turbo8Fp32 => {
-            result.insert((MossImageAssetRole::DmdLora, "lora.safetensors".into()), ());
-        }
+        MossImageAcceleration::Off
+        | MossImageAcceleration::Turbo4Bf16
+        | MossImageAcceleration::Turbo4Fp32
+        | MossImageAcceleration::Turbo8Bf16
+        | MossImageAcceleration::Turbo8Fp32 => (),
         MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16) => {
-            result.insert((MossImageAssetRole::DmdLora, "lora.safetensors".into()), ());
             result.insert(
                 (
                     MossImageAssetRole::DmdTime,
@@ -943,9 +984,16 @@ fn validate_execution_receipt(data: &MossImageExecutionData) -> Result<()> {
                 (TURBO4_REPO, TURBO4_REVISION)
             }
             MossImageAssetRole::Transformer => (r.variant.repository(), r.variant.revision()),
-            MossImageAssetRole::DmdLora
-            | MossImageAssetRole::DmdTime
-            | MossImageAssetRole::DmdDataspace => (DMD_REPO, DMD_REVISION),
+            MossImageAssetRole::DmdLora => r
+                .acceleration
+                .unmerged_lora()
+                .map(|lora| (lora.repository, lora.revision))
+                .ok_or_else(|| {
+                    Error::Unsupported("MOSS merged mode cannot consume a distillation LoRA".into())
+                })?,
+            MossImageAssetRole::DmdTime | MossImageAssetRole::DmdDataspace => {
+                (DMD_REPO, DMD_REVISION)
+            }
             _ => (SFT_REPO, SFT_REVISION),
         };
         require(
@@ -961,6 +1009,7 @@ fn validate_execution_receipt(data: &MossImageExecutionData) -> Result<()> {
         (
             MossImageSamplingReceipt::Euler { sigmas },
             MossImageAcceleration::Off
+            | MossImageAcceleration::Turbo4Bf16
             | MossImageAcceleration::Turbo4Fp32
             | MossImageAcceleration::Turbo8Bf16
             | MossImageAcceleration::Turbo8Fp32,
@@ -974,6 +1023,7 @@ fn validate_execution_receipt(data: &MossImageExecutionData) -> Result<()> {
         (
             MossImageSamplingReceipt::Curated { sampler, sigmas },
             MossImageAcceleration::Off
+            | MossImageAcceleration::Turbo4Bf16
             | MossImageAcceleration::Turbo4Fp32
             | MossImageAcceleration::Turbo8Bf16
             | MossImageAcceleration::Turbo8Fp32,
@@ -1083,8 +1133,6 @@ fn validate_execution_receipt(data: &MossImageExecutionData) -> Result<()> {
         }
         if precision == MossDmdPrecision::FullFp32 {
             expected_types.insert("transformer".into(), MossImageDtype::F32);
-        } else {
-            expected_types.insert("lora_residual".into(), MossImageDtype::F32);
         }
     }
     if matches!(
@@ -1100,7 +1148,8 @@ fn validate_execution_receipt(data: &MossImageExecutionData) -> Result<()> {
             expected_types.insert(key.into(), MossImageDtype::F32);
         }
     }
-    if r.acceleration.is_turbo8() {
+    let unmerged = r.acceleration.unmerged_lora().is_some();
+    if unmerged {
         expected_types.insert("lora_residual".into(), MossImageDtype::F32);
     }
     if data.execution_device == MossImageExecutionDevice::Cpu {
@@ -1110,12 +1159,7 @@ fn validate_execution_receipt(data: &MossImageExecutionData) -> Result<()> {
         data.component_dtypes == expected_types,
         "receipt component precision differs from the published execution policy",
     )?;
-    if matches!(
-        r.acceleration,
-        MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16)
-            | MossImageAcceleration::Turbo8Bf16
-            | MossImageAcceleration::Turbo8Fp32
-    ) {
+    if unmerged {
         require(
             data.adapter_reports.len() == 1
                 && data.adapter_reports[0].applied == 42 * 6
@@ -1273,6 +1317,7 @@ mod execution_receipt_tests {
     #[test]
     fn turbo_reports_all_supported_experimental_sampling_choices() {
         for mode in [
+            MossImageAcceleration::Turbo4Bf16,
             MossImageAcceleration::Turbo4Fp32,
             MossImageAcceleration::Turbo8Bf16,
             MossImageAcceleration::Turbo8Fp32,
@@ -1290,6 +1335,47 @@ mod execution_receipt_tests {
                 }
             }
         }
+    }
+    #[test]
+    fn unmerged_turbo4_receipt_binds_the_sft_backbone_to_the_four_step_lora() {
+        let valid = example(MossImageAcceleration::Turbo4Bf16);
+        assert!(valid
+            .assets
+            .iter()
+            .filter(|a| a.role == MossImageAssetRole::Transformer)
+            .all(|a| a.repository == SFT_REPO));
+        assert_eq!(
+            valid
+                .assets
+                .iter()
+                .filter(|a| a.repository == TURBO4_REPO)
+                .map(|a| a.relative_path.as_str())
+                .collect::<Vec<_>>(),
+            [TURBO4_LORA_FILE]
+        );
+        MossImageExecutionReport::new(valid.clone()).unwrap();
+        let reject = |change: &dyn Fn(&mut MossImageExecutionData)| {
+            let mut data = valid.clone();
+            change(&mut data);
+            assert!(MossImageExecutionReport::new(data).is_err());
+        };
+        // The eight-step LoRA has the same shapes but was trained for another trajectory.
+        reject(&|d| {
+            let asset = d
+                .assets
+                .iter_mut()
+                .find(|a| a.role == MossImageAssetRole::DmdLora)
+                .unwrap();
+            asset.repository = DMD_REPO.into();
+            asset.revision = DMD_REVISION.into();
+        });
+        reject(&|d| d.assets.retain(|a| a.role != MossImageAssetRole::DmdLora));
+        reject(&|d| d.adapter_reports.clear());
+        reject(&|d| {
+            d.component_dtypes.remove("lora_residual");
+        });
+        reject(&|d| d.resolved.acceleration = MossImageAcceleration::Turbo4Fp32);
+        reject(&|d| d.resolved.acceleration = MossImageAcceleration::Turbo8Bf16);
     }
     fn example(mode: MossImageAcceleration) -> MossImageExecutionData {
         let resolved = MossImageResolved::resolve(
@@ -1313,11 +1399,12 @@ mod execution_receipt_tests {
                     && mode == MossImageAcceleration::Turbo4Fp32
                 {
                     (TURBO4_REPO, TURBO4_REVISION)
+                } else if role == MossImageAssetRole::DmdLora {
+                    let lora = mode.unmerged_lora().unwrap();
+                    (lora.repository, lora.revision)
                 } else if matches!(
                     role,
-                    MossImageAssetRole::DmdLora
-                        | MossImageAssetRole::DmdTime
-                        | MossImageAssetRole::DmdDataspace
+                    MossImageAssetRole::DmdTime | MossImageAssetRole::DmdDataspace
                 ) || (role == MossImageAssetRole::Transformer
                     && mode == MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32))
                 {
@@ -1334,13 +1421,7 @@ mod execution_receipt_tests {
                 }
             })
             .collect();
-        let sampling = if matches!(
-            mode,
-            MossImageAcceleration::Off
-                | MossImageAcceleration::Turbo4Fp32
-                | MossImageAcceleration::Turbo8Bf16
-                | MossImageAcceleration::Turbo8Fp32
-        ) {
+        let sampling = if !matches!(mode, MossImageAcceleration::Dmd(_)) {
             MossImageSamplingReceipt::Euler {
                 sigmas: moss_image_schedule(
                     resolved.steps,
@@ -1386,14 +1467,7 @@ mod execution_receipt_tests {
             ] {
                 component_dtypes.insert(key.into(), MossImageDtype::F32);
             }
-            if policy == MossDmdPrecision::UnmergedBf16 {
-                component_dtypes.insert("lora_residual".into(), MossImageDtype::F32);
-                adapter_reports.push(crate::AdapterApplyReport {
-                    adapter_path: "/fixture/lora.safetensors".into(),
-                    applied: 252,
-                    skipped: vec![],
-                });
-            } else {
+            if policy == MossDmdPrecision::FullFp32 {
                 component_dtypes.insert("transformer".into(), MossImageDtype::F32);
             }
         }
@@ -1410,7 +1484,7 @@ mod execution_receipt_tests {
                 component_dtypes.insert(key.into(), MossImageDtype::F32);
             }
         }
-        if mode.is_turbo8() {
+        if mode.unmerged_lora().is_some() {
             component_dtypes.insert("lora_residual".into(), MossImageDtype::F32);
             adapter_reports.push(crate::AdapterApplyReport {
                 adapter_path: "/fixture/lora.safetensors".into(),

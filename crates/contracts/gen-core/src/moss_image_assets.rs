@@ -307,6 +307,13 @@ pub const MOSS_IMAGE_ASSETS: &[MossImageAssetIdentity] = &[
     MossImageAssetIdentity {
         repository: "akhaliq/MOSS-Image-SFT-4-steps",
         revision: "2ded95c37a029360245926fe72e475e30039bbfb",
+        relative_path: "moss_image_sft_4step_v2.0.safetensors",
+        bytes: 1189176752,
+        sha256: "154c7f1455c3bf9925945c2f1ea2e4f09d0d0c67256081384a094b2b585f913f",
+    },
+    MossImageAssetIdentity {
+        repository: "akhaliq/MOSS-Image-SFT-4-steps",
+        revision: "2ded95c37a029360245926fe72e475e30039bbfb",
         relative_path: "transformer/config.json",
         bytes: 291,
         sha256: "459cb46bdc49fd380303a5ad7da5e76835d87687ea5d55ed171e2058b40b73dc",
@@ -390,7 +397,7 @@ mod tests {
 
     #[test]
     fn complete_unique_manifest_has_only_exact_frozen_sources() {
-        assert_eq!(MOSS_IMAGE_ASSETS.len(), 46);
+        assert_eq!(MOSS_IMAGE_ASSETS.len(), 47);
         let mut unique = BTreeSet::new();
         for a in MOSS_IMAGE_ASSETS {
             assert!(unique.insert((a.repository, a.revision, a.relative_path)));

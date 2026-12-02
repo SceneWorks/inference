@@ -261,12 +261,12 @@ mod tests {
             })
             .collect();
         match mode {
-            MossImageAcceleration::Off | MossImageAcceleration::Turbo4Fp32 => (),
-            MossImageAcceleration::Turbo8Bf16 | MossImageAcceleration::Turbo8Fp32 => {
-                paths.push((MossImageAssetRole::DmdLora, "lora.safetensors".into()))
-            }
+            MossImageAcceleration::Off
+            | MossImageAcceleration::Turbo4Bf16
+            | MossImageAcceleration::Turbo4Fp32
+            | MossImageAcceleration::Turbo8Bf16
+            | MossImageAcceleration::Turbo8Fp32 => (),
             MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16) => paths.extend([
-                (MossImageAssetRole::DmdLora, "lora.safetensors".into()),
                 (
                     MossImageAssetRole::DmdTime,
                     "time_embedding.safetensors".into(),
@@ -290,20 +290,27 @@ mod tests {
                 ));
             }
         }
+        let lora = mode.unmerged_lora();
+        paths.extend(lora.map(|lora| (MossImageAssetRole::DmdLora, lora.relative_path.into())));
         let assets = paths
             .into_iter()
             .map(|(role, path)| {
                 let dmd = matches!(
                     role,
-                    MossImageAssetRole::DmdLora
-                        | MossImageAssetRole::DmdTime
-                        | MossImageAssetRole::DmdDataspace
+                    MossImageAssetRole::DmdTime | MossImageAssetRole::DmdDataspace
                 ) || (role == MossImageAssetRole::Transformer
                     && mode == MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32));
+                let (repository, revision) = match lora {
+                    Some(lora) if role == MossImageAssetRole::DmdLora => {
+                        (lora.repository, lora.revision)
+                    }
+                    _ if dmd => (DMD_REPO, DMD_REVISION),
+                    _ => (SFT_REPO, SFT_REVISION),
+                };
                 MossImageAssetReceipt {
                     role,
-                    repository: if dmd { DMD_REPO } else { SFT_REPO }.into(),
-                    revision: if dmd { DMD_REVISION } else { SFT_REVISION }.into(),
+                    repository: repository.into(),
+                    revision: revision.into(),
                     relative_path: path,
                     sha256: "a".repeat(64),
                 }
@@ -311,6 +318,7 @@ mod tests {
             .collect();
         let sampling = match mode {
             MossImageAcceleration::Off
+            | MossImageAcceleration::Turbo4Bf16
             | MossImageAcceleration::Turbo4Fp32
             | MossImageAcceleration::Turbo8Bf16
             | MossImageAcceleration::Turbo8Fp32 => MossImageSamplingReceipt::Euler {
@@ -351,16 +359,9 @@ mod tests {
             }
             if precision == MossDmdPrecision::FullFp32 {
                 component_dtypes.insert("transformer".into(), MossImageDtype::F32);
-            } else {
-                component_dtypes.insert("lora_residual".into(), MossImageDtype::F32);
-                adapter_reports.push(gen_core::AdapterApplyReport {
-                    adapter_path: "/not/a/model".into(),
-                    applied: 252,
-                    skipped: vec![],
-                });
             }
         }
-        if mode.is_turbo8() {
+        if lora.is_some() {
             component_dtypes.insert("lora_residual".into(), MossImageDtype::F32);
             adapter_reports.push(gen_core::AdapterApplyReport {
                 adapter_path: "/not/a/model".into(),
@@ -416,15 +417,16 @@ mod tests {
     }
 
     #[test]
-    fn eight_step_flow_completion_preserves_solver_and_selected_assets() {
+    fn unmerged_flow_completion_preserves_solver_and_selected_assets() {
         for device in [
             MossImageExecutionDevice::Cpu,
             MossImageExecutionDevice::Cuda,
             MossImageExecutionDevice::Mlx,
         ] {
-            for mode in [
-                MossImageAcceleration::Turbo8Bf16,
-                MossImageAcceleration::Turbo8Fp32,
+            for (mode, steps) in [
+                (MossImageAcceleration::Turbo4Bf16, 4),
+                (MossImageAcceleration::Turbo8Bf16, 8),
+                (MossImageAcceleration::Turbo8Fp32, 8),
             ] {
                 let report = receipt(mode, device);
                 let backend = if device == MossImageExecutionDevice::Mlx {
@@ -439,7 +441,7 @@ mod tests {
                     panic!("sampling facts")
                 };
                 assert_eq!(sampling["solver"], "euler");
-                assert_eq!(sampling["steps"], 8);
+                assert_eq!(sampling["steps"], steps);
                 assert!(report
                     .data()
                     .assets

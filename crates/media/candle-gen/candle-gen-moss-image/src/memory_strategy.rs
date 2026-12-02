@@ -796,6 +796,15 @@ mod tests {
             "time",
             2,
         );
+        let turbo4_lora = add(
+            "turbo4-lora",
+            MossImageAssetRole::DmdLora,
+            TURBO4_REPO,
+            TURBO4_REVISION,
+            TURBO4_LORA_FILE,
+            "lora",
+            5,
+        );
         s.ordinary = vec![base];
         s.full = Some(vec![full, q.clone()]);
         s.mixed = Some(vec![lora, time, q]);
@@ -813,6 +822,12 @@ mod tests {
         .unwrap();
         assert_eq!(mixed.transformer_bytes, 12);
         assert!(mixed.overlay_bytes > 36);
+        let dmd = s.mixed.replace(vec![turbo4_lora]);
+        let turbo4 = selected_facts(&s, MossImageAcceleration::Turbo4Bf16).unwrap();
+        // BF16 backbone plus the FP32 factors: no replacement tensors and no FP32 islands.
+        assert_eq!(turbo4.transformer_bytes, 12);
+        assert_eq!(turbo4.overlay_bytes, 20);
+        s.mixed = dmd;
         let request = GenerationRequest::default();
         let mut r = MossImageResolved::resolve(MossImageVariant::Sft, &request).unwrap();
         for mode in [

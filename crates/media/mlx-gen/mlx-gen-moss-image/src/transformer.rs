@@ -94,7 +94,9 @@ pub(crate) struct Projection {
     // Adapter routing only; its shared base handle is never used or mutated by this graph.
     custom: AdaptableLinear,
     lokr: Vec<Lokr>,
-    edit_adapter: bool,
+    /// Round the low-rank delta to the base dtype and add it there, as the published edit and
+    /// four-step loaders do. The eight-step modes promote the sum to FP32 instead.
+    low_rank_in_base_dtype: bool,
     edit_fused_bias: bool,
 }
 impl Projection {
@@ -112,7 +114,7 @@ impl Projection {
             adapter: None,
             lokr: Vec::new(),
             custom: native.unwrap_or_else(|| AdaptableLinear::dense(weight, None)),
-            edit_adapter: false,
+            low_rank_in_base_dtype: false,
             edit_fused_bias: false,
         })
     }
@@ -152,9 +154,9 @@ impl Projection {
         };
         let mut base = base;
         if let Some((down, up, scale)) = &self.adapter {
-            if self.edit_adapter {
+            if self.low_rank_in_base_dtype {
                 let residual = if down.dtype() == Dtype::Float32 {
-                    // Synthetic FP32 diagnostics must not enter the NAX TF32 GEMM path.
+                    // FP32 factors must not enter the NAX TF32 GEMM path.
                     linear_fp32(&linear_fp32(&x.as_dtype(Dtype::Float32)?, down)?, up)?
                 } else {
                     x.as_dtype(down.dtype())?.matmul(down.t())?.matmul(up.t())?
@@ -930,11 +932,16 @@ impl Transformer {
             "video_head_modulation.bias",
             &[2 * self.g.dim],
         )?);
-        self.install_eight_step_lora(lora, rank)
+        self.install_distillation_lora(lora, rank, false)
     }
 
     /// Install only the published residuals. Standard flow uses the original time/modulation.
-    pub(crate) fn install_eight_step_lora(&mut self, lora: &Weights, rank: i32) -> Result<()> {
+    pub(crate) fn install_distillation_lora(
+        &mut self,
+        lora: &Weights,
+        rank: i32,
+        in_base_dtype: bool,
+    ) -> Result<()> {
         for (index, block) in self.blocks.iter_mut().enumerate() {
             for (projection, name) in
                 block
@@ -943,6 +950,7 @@ impl Transformer {
                     .zip(["q", "k", "v", "o", "ffn_up_gate", "ffn_down"])
             {
                 projection.install(lora, &format!("layers.{index}.proj.{name}"), rank)?;
+                projection.low_rank_in_base_dtype = in_base_dtype;
             }
         }
         Ok(())
@@ -1366,7 +1374,7 @@ impl Transformer {
                     ));
                 }
                 projection.adapter = Some((a, b, 1.0));
-                projection.edit_adapter = true;
+                projection.low_rank_in_base_dtype = true;
             }
         }
         Ok(())

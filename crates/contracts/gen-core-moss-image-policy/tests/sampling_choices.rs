@@ -42,9 +42,19 @@ fn ordinary_sft_accepts_only_the_curated_pairs_and_retains_defaults() {
 
 #[test]
 fn turbo4_defaults_to_euler_cfg_one_and_accepts_experimental_sampling_choices() {
+    for (acceleration, wire) in [
+        (MossImageAcceleration::Turbo4Bf16, "turbo4_bf16"),
+        (MossImageAcceleration::Turbo4Fp32, "turbo4_fp32"),
+    ] {
+        assert_eq!(serde_json::to_value(acceleration).unwrap(), wire);
+        turbo4_contract(acceleration);
+    }
+}
+
+fn turbo4_contract(acceleration: MossImageAcceleration) {
     let request = MossPolicyRequest {
         moss_image: Some(MossImageOptions {
-            acceleration: MossImageAcceleration::Turbo4Fp32,
+            acceleration,
             ..Default::default()
         }),
         ..Default::default()

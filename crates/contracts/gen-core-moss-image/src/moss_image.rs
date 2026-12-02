@@ -18,7 +18,8 @@ pub use gen_core::moss_image::{
     MOSS_SFT_SAMPLERS, MOSS_SFT_SCHEDULERS,
 };
 pub use gen_core::moss_image::{
-    moss_image_schedule, SNAPSHOT_FILES, TURBO4_REPO, TURBO4_REVISION, TURBO4_TRANSFORMER_COMPONENT,
+    moss_image_schedule, MossUnmergedLora, SNAPSHOT_FILES, TURBO4_LORA_COMPONENT, TURBO4_LORA_FILE,
+    TURBO4_REPO, TURBO4_REVISION, TURBO4_TRANSFORMER_COMPONENT,
 };
 pub use gen_core::moss_image::{
     MossDmdPrecision, MossImageAcceleration, MossImageAdvancedInputs, MossImageAdvancedOutput,
@@ -387,6 +388,7 @@ pub fn moss_dmd_components(acceleration: MossImageAcceleration) -> &'static [&'s
     match acceleration {
         MossImageAcceleration::Off => &[],
         MossImageAcceleration::Turbo4Fp32 => &[TURBO4_TRANSFORMER_COMPONENT],
+        MossImageAcceleration::Turbo4Bf16 => &[TURBO4_LORA_COMPONENT],
         MossImageAcceleration::Turbo8Bf16 | MossImageAcceleration::Turbo8Fp32 => {
             &[DMD_LORA_COMPONENT]
         }

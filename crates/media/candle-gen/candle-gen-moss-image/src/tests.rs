@@ -385,10 +385,44 @@ fn exact_unmerged_fp32_residual_and_fixed_noise_recurrence() {
     let probe = &d["projection_probe"];
     let name = probe["module"].as_str().unwrap();
     let input = tensor(&probe["input"], DType::F32);
-    let p = transformer::test_projection(&base, name, geometry(&d).dim, Some(&adapter), &input)
-        .unwrap();
+    let project = |adapter, in_base_dtype| {
+        transformer::test_projection(
+            &base,
+            name,
+            geometry(&d).dim,
+            adapter,
+            in_base_dtype,
+            &input,
+        )
+        .unwrap()
+    };
+    let p = project(Some(&adapter), false);
     assert_eq!(p.dtype(), DType::F32);
     compare(&p, &probe["correct"], 2e-7, "unmerged projection");
+    // The four-step author's LoRALinear instead returns the backbone dtype:
+    // `out + (up(down(x.float())) * alpha / rank).to(out.dtype)`.
+    let factors = &d["adapters"][name];
+    let (down, up) = (
+        tensor(&factors["down"], DType::F32),
+        tensor(&factors["up"], DType::F32),
+    );
+    let scale = factors["alpha"].as_f64().unwrap() / down.dim(0).unwrap() as f64;
+    let delta = input
+        .broadcast_matmul(&down.t().unwrap())
+        .and_then(|rank| rank.broadcast_matmul(&up.t()?))
+        .and_then(|delta| (delta * scale)?.to_dtype(DType::BF16))
+        .unwrap();
+    let backbone = project(None, false);
+    let p = project(Some(&adapter), true);
+    assert_eq!((backbone.dtype(), p.dtype()), (DType::BF16, DType::BF16));
+    assert_eq!(
+        loader::tensor_f32(&p).unwrap(),
+        loader::tensor_f32(&backbone.add(&delta).unwrap()).unwrap()
+    );
+    assert_ne!(
+        loader::tensor_f32(&p).unwrap(),
+        loader::tensor_f32(&backbone).unwrap()
+    );
 }
 
 #[test]
