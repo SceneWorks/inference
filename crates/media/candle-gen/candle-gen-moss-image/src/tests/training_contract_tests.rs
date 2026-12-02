@@ -806,6 +806,9 @@ fn cuda_production_graph_four_cases_checkpoint_gradients_updates_and_strict_relo
             .expect("expected CUDA UUID must be UTF-8")
     });
     verify_cuda_uuid(&actual, expected.as_deref()).expect("CUDA physical identity binding failed");
+    // The 1e-6 comparisons are against tracked factors, which never take the fused kernel: hold the
+    // untracked generation and reload sides to the same materialized arithmetic.
+    let _flash = transformer::FlashToggle::set(false);
     native_graph_cases(device);
     #[cfg(feature = "model-inference-proof")]
     println!("MODEL_INFERENCE_BODY_COMPLETED tests::training_contract_tests::cuda_production_graph_four_cases_checkpoint_gradients_updates_and_strict_reload");

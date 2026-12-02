@@ -104,3 +104,14 @@ for the stationary final inference-main pin in the frozen product epic feature. 
 and physical-GPU0 lease are described in
 `docs/moss-native-terminal-windows.md`. The CPU-only `native_inventory` example
 verifies the shared 41-file frozen manifest; it does not initialize CUDA.
+
+## Eight-step sampler choices
+
+`turbo8_bf16` and `turbo8_fp32` apply the existing frozen `moss-dmd-lora`
+(`lora.safetensors`) to the original SFT transformer. These modes use the shared
+flow sampler and scheduler choices: Euler or ER-SDE with training grid, Simple,
+Beta, Normal, or SGM Uniform. Defaults are 8 steps, guidance 1 and shift 5.
+The FP32 mode upcasts the original SFT parent; neither mode uses the legacy
+DMD time replacements, dataspace matrix, step codes or merged transformer.
+The existing `unmerged_bf16` and `full_fp32` wires retain their legacy DMD
+execution for saved recipes. No artifact revision or digest changes are required.

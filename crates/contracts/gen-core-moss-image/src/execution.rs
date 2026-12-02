@@ -262,6 +262,9 @@ mod tests {
             .collect();
         match mode {
             MossImageAcceleration::Off | MossImageAcceleration::Turbo4Fp32 => (),
+            MossImageAcceleration::Turbo8Bf16 | MossImageAcceleration::Turbo8Fp32 => {
+                paths.push((MossImageAssetRole::DmdLora, "lora.safetensors".into()))
+            }
             MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16) => paths.extend([
                 (MossImageAssetRole::DmdLora, "lora.safetensors".into()),
                 (
@@ -307,11 +310,12 @@ mod tests {
             })
             .collect();
         let sampling = match mode {
-            MossImageAcceleration::Off | MossImageAcceleration::Turbo4Fp32 => {
-                MossImageSamplingReceipt::Euler {
-                    sigmas: moss_image_schedule(r.steps, r.shift, r.training_shift).unwrap(),
-                }
-            }
+            MossImageAcceleration::Off
+            | MossImageAcceleration::Turbo4Fp32
+            | MossImageAcceleration::Turbo8Bf16
+            | MossImageAcceleration::Turbo8Fp32 => MossImageSamplingReceipt::Euler {
+                sigmas: moss_image_schedule(r.steps, r.shift, r.training_shift).unwrap(),
+            },
             _ => MossImageSamplingReceipt::Dmd {
                 step_codes: vec![0.5; r.steps as usize],
                 mix_matrix_sha256: "b".repeat(64),
@@ -356,6 +360,24 @@ mod tests {
                 });
             }
         }
+        if mode.is_turbo8() {
+            component_dtypes.insert("lora_residual".into(), MossImageDtype::F32);
+            adapter_reports.push(gen_core::AdapterApplyReport {
+                adapter_path: "/not/a/model".into(),
+                applied: 252,
+                skipped: vec![],
+            });
+            if mode.is_full_fp32() {
+                for key in [
+                    "transformer",
+                    "time_embedding",
+                    "shared_block_modulation",
+                    "video_head_modulation",
+                ] {
+                    component_dtypes.insert(key.into(), MossImageDtype::F32);
+                }
+            }
+        }
         let input = MossImageConditioningInputReceipt {
             source: MossImageConditioningSource::Text,
             sha256: "c".repeat(64),
@@ -393,6 +415,43 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn eight_step_flow_completion_preserves_solver_and_selected_assets() {
+        for device in [
+            MossImageExecutionDevice::Cpu,
+            MossImageExecutionDevice::Cuda,
+            MossImageExecutionDevice::Mlx,
+        ] {
+            for mode in [
+                MossImageAcceleration::Turbo8Bf16,
+                MossImageAcceleration::Turbo8Fp32,
+            ] {
+                let report = receipt(mode, device);
+                let backend = if device == MossImageExecutionDevice::Mlx {
+                    "mlx"
+                } else {
+                    "candle"
+                };
+                let shared = completed_identity(Some(&report), None, &descriptor(backend)).unwrap();
+                let ExecutionFact::Resolved { value: sampling } =
+                    &shared.resolved().unwrap().sampling
+                else {
+                    panic!("sampling facts")
+                };
+                assert_eq!(sampling["solver"], "euler");
+                assert_eq!(sampling["steps"], 8);
+                assert!(report
+                    .data()
+                    .assets
+                    .iter()
+                    .any(|asset| asset.role == MossImageAssetRole::DmdLora));
+                assert!(!report.data().assets.iter().any(|asset| matches!(
+                    asset.role,
+                    MossImageAssetRole::DmdTime | MossImageAssetRole::DmdDataspace
+                )));
+            }
+        }
+    }
     #[test]
     fn mlx_selected_stream_device_changes_identity_and_missing_observation_is_unavailable() {
         let metal = receipt(MossImageAcceleration::Off, MossImageExecutionDevice::Mlx);

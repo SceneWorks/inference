@@ -416,21 +416,14 @@ fn rotate(x: &Tensor, rope: &Tensor) -> Result<Tensor> {
     let cos = rope.narrow(2, half, half)?;
     Ok(candle_gen::rope::apply_rope(x, &cos, &sin, &MOSS_ROPE)?)
 }
-fn attention_qk_operands(
-    q: &Tensor,
-    k: &Tensor,
-    value_dtype: DType,
-    r: &Tensor,
-    heads: usize,
-) -> Result<(Tensor, Tensor)> {
-    let (b, s, d) = q.dims3()?;
-    let width = d / heads;
-    let q = rotate(&q.reshape((b, s, heads, width))?, r)?
+/// `[B, S, D]` -> rotated `[B, H, S, W]` heads in the value dtype, the source's SDPA operand dtype.
+fn rotated_heads(x: &Tensor, value_dtype: DType, r: &Tensor, heads: usize) -> Result<Tensor> {
+    let (b, s, d) = x.dims3()?;
+    Ok(rotate(&x.reshape((b, s, heads, d / heads))?, r)?
         .transpose(1, 2)?
-        .to_dtype(value_dtype)?;
-    let k = rotate(&k.reshape((b, s, heads, width))?, r)?
-        .transpose(1, 2)?
-        .to_dtype(value_dtype)?;
+        .to_dtype(value_dtype)?)
+}
+fn pack_qk_operands(q: &Tensor, k: &Tensor) -> Result<(Tensor, Tensor)> {
     // CUDA batched GEMM needs packed heads. BF16 -> FP32 already packs these views,
     // but DMD's FP32 -> FP32 is a no-op and retains the interleaved head strides.
     // Pack K before its final matrix transpose, which cuBLAS supports directly.
@@ -446,6 +439,40 @@ fn attention_value_operand(v: &Tensor, heads: usize) -> Result<Tensor> {
         .transpose(1, 2)?
         .to_dtype(DType::F32)?
         .contiguous()?)
+}
+/// FlashAttention for an inference call on `[B, H, S, W]` heads, or `None` when the caller must run
+/// its own materialized FP32 path (CPU, training, a build or GPU without the kernel).
+///
+/// The kernel takes BF16 operands and accumulates in FP32. That is the source's own CUDA arithmetic:
+/// `F.scaled_dot_product_attention` on BF16 Q/K/V, which the published few-step adapters were
+/// evaluated with too. The published FP32 checkpoints need FP32 *weights* (their distillation delta
+/// is below BF16's rounding step); those projections are untouched, only their Q/K/V are rounded.
+/// The materialized path writes every `[H, Sq, Sk]` score, 342 ms a layer against 16 ms here for a
+/// 1664x2496 canvas.
+fn fused_inference_attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Option<Tensor>> {
+    use candle_gen::fused_attention as fused;
+    if !fused::FLASH_ATTN_COMPILED
+        || !q.device().is_cuda()
+        || fused::in_materialized_attention_scope()
+        || [q, k, v].iter().any(|t| t.track_op())
+    {
+        return Ok(None);
+    }
+    let (q, k) = (q.to_dtype(DType::BF16)?, k.to_dtype(DType::BF16)?);
+    let values = v.to_dtype(DType::BF16)?;
+    if !fused::route_attention_kernel(&q, &k, &values, None).is_fused() {
+        return Ok(None);
+    }
+    let out = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+        &q,
+        &k,
+        &values,
+        1.0 / (q.dim(3)? as f64).sqrt(),
+        None,
+        candle_nn::ops::softmax_last_dim,
+        candle_gen::ATTN_SCORES_BUDGET,
+    )?;
+    Ok(Some(out.to_dtype(v.dtype())?))
 }
 fn attention(q: &Tensor, k: &Tensor, v: &Tensor, r: &Tensor, heads: usize) -> Result<Tensor> {
     attention_with_pag(q, k, v, r, heads, None)
@@ -471,7 +498,19 @@ pub(crate) fn attention_with_pag(
         if text_len == 0 {
             return Ok(v_video.contiguous()?);
         }
-        let (qh, kt) = attention_qk_operands(q, k, output_dtype, r, heads)?;
+        let (qh, kh) = (
+            rotated_heads(q, output_dtype, r, heads)?,
+            rotated_heads(k, output_dtype, r, heads)?,
+        );
+        if let Some(attn_text) = fused_inference_attention(
+            &qh.narrow(2, video_len, text_len)?,
+            &kh,
+            &v.reshape((b, s, heads, d / heads))?.transpose(1, 2)?,
+        )? {
+            let attn_text = attn_text.transpose(1, 2)?.reshape((b, text_len, d))?;
+            return Ok(Tensor::cat(&[&v_video, &attn_text], 1)?);
+        }
+        let (qh, kt) = pack_qk_operands(&qh, &kh)?;
         let vh = attention_value_operand(v, heads)?;
         let qh_text = qh.narrow(2, video_len, text_len)?.contiguous()?;
         let kh = kt.transpose(2, 3)?;
@@ -497,8 +536,19 @@ pub(crate) fn attention_with_pag(
             .reshape((b, text_len, d))?;
         return Ok(Tensor::cat(&[&v_video, &attn_text], 1)?);
     }
+    let (qh, kh) = (
+        rotated_heads(q, output_dtype, r, heads)?,
+        rotated_heads(k, output_dtype, r, heads)?,
+    );
+    if let Some(out) = fused_inference_attention(
+        &qh,
+        &kh,
+        &v.reshape((b, s, heads, d / heads))?.transpose(1, 2)?,
+    )? {
+        return Ok(out.transpose(1, 2)?.reshape((b, s, d))?);
+    }
     // Explicit FP32 score and value accumulation, then round to the activation dtype.
-    let (qh, kt) = attention_qk_operands(q, k, output_dtype, r, heads)?;
+    let (qh, kt) = pack_qk_operands(&qh, &kh)?;
     let vh = attention_value_operand(v, heads)?;
     let kh = kt.transpose(2, 3)?;
     let scale = 1.0 / ((d / heads) as f64).sqrt();
@@ -895,10 +945,14 @@ impl Transformer {
                     .find(|(k, _)| *k == key)
                     .unwrap()
                     .1;
-                let mut text = self.project_context(context)?;
-                for block in &self.text_blocks {
-                    text = block.forward(&text, &r.narrow(1, h * w, tokens)?)?;
-                }
+                // The same arithmetic `loss_and_grads` gives an uncached caption.
+                let text = candle_gen::fused_attention::with_materialized_attention(|| {
+                    let mut text = self.project_context(context)?;
+                    for block in &self.text_blocks {
+                        text = block.forward(&text, &r.narrow(1, h * w, tokens)?)?;
+                    }
+                    Ok::<_, CandleError>(text)
+                })?;
                 if text.track_op() {
                     return Err(CandleError::Msg(
                         "MOSS cannot cache trainable text conditioning".into(),
@@ -916,6 +970,11 @@ impl Transformer {
     pub(crate) fn device(&self) -> &Device {
         self.video.base.device()
     }
+    #[cfg(test)]
+    pub(crate) fn immutable_base_tensor_id(&self) -> candle_gen::candle_core::TensorId {
+        self.video.base.weight().id()
+    }
+
     pub(crate) fn resident_bytes(&self) -> u64 {
         self.resident_bytes
             + self
@@ -1585,6 +1644,24 @@ pub(crate) fn test_norm(x: &Tensor, weight: Tensor) -> Result<Tensor> {
     Norm(weight).forward(x)
 }
 
+/// Sets the process-wide flash switch and restores it on drop.
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) struct FlashToggle(bool);
+#[cfg(all(test, feature = "cuda"))]
+impl FlashToggle {
+    pub(crate) fn set(enabled: bool) -> Self {
+        let previous = candle_gen::fused_attention::flash_attention_enabled();
+        candle_gen::fused_attention::set_flash_attention_enabled(enabled);
+        Self(previous)
+    }
+}
+#[cfg(all(test, feature = "cuda"))]
+impl Drop for FlashToggle {
+    fn drop(&mut self) {
+        candle_gen::fused_attention::set_flash_attention_enabled(self.0);
+    }
+}
+
 #[cfg(test)]
 mod attention_layout_tests {
     use super::*;
@@ -1614,6 +1691,19 @@ mod attention_layout_tests {
             input(3, qk_dtype),
             input(11, value_dtype),
             rope(1, 2, 3, WIDTH, rope_dtype, device).unwrap(),
+        )
+    }
+
+    fn attention_qk_operands(
+        q: &Tensor,
+        k: &Tensor,
+        value_dtype: DType,
+        r: &Tensor,
+        heads: usize,
+    ) -> Result<(Tensor, Tensor)> {
+        pack_qk_operands(
+            &rotated_heads(q, value_dtype, r, heads)?,
+            &rotated_heads(k, value_dtype, r, heads)?,
         )
     }
 
@@ -1873,11 +1963,89 @@ mod attention_layout_tests {
         }
     }
 
+    /// Every inference route (joint, PAG text queries, edit body) takes the fused kernel for every
+    /// operand dtype policy and agrees with the materialized FP32 path; a training scope never does.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires an explicitly admitted CUDA device and candle-gen/flash-attn; no model weights"]
+    fn cuda_inference_attention_is_fused_and_training_is_not() {
+        use candle_gen::fused_attention as fused;
+        const H: usize = 24;
+        const D: usize = H * 128;
+        let (video, text) = (24 * 32, 64);
+        let s = video + text;
+        let device = Device::new_cuda(0).expect("admitted logical CUDA device 0");
+        let random = |dims: &[usize], dtype| {
+            Tensor::randn(0f32, 1f32, dims, &device)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap()
+        };
+        let f32 = |t: &Tensor| t.to_dtype(DType::F32).unwrap();
+        let norm = |t: &Tensor| {
+            let sum = t.sqr().unwrap().sum_all().unwrap();
+            sum.to_scalar::<f32>().unwrap().sqrt()
+        };
+        for (qk, value, rope_dtype) in policies() {
+            let (q, k, v) = (
+                random(&[1, s, D], qk),
+                random(&[1, s, D], qk),
+                random(&[1, s, D], value),
+            );
+            let r = rope(24, 32, text, 128, rope_dtype, &device).unwrap();
+            let heads = |t: &Tensor| {
+                t.reshape((1, s, H, 128))
+                    .unwrap()
+                    .transpose(1, 2)
+                    .unwrap()
+                    .to_dtype(value)
+                    .unwrap()
+            };
+            let (qh, kh, vh) = (heads(&q), heads(&k), heads(&v));
+            let reference = (
+                random(&[1, H, 96, 128], value),
+                random(&[1, H, 96, 128], value),
+            );
+            let joint = || attention(&q, &k, &v, &r, H).unwrap();
+            let pag = || attention_with_pag(&q, &k, &v, &r, H, Some(video)).unwrap();
+            let edit =
+                || edit::edit_body_attention(&qh, &kh, &vh, &reference, text, false).unwrap();
+            let routes: [(&str, &dyn Fn() -> Tensor); 3] =
+                [("joint", &joint), ("pag", &pag), ("edit", &edit)];
+            for (route, run) in routes {
+                let calls = |enabled| {
+                    let _flash = FlashToggle::set(enabled);
+                    let _ = fused::take_attention_path_counts();
+                    (run(), fused::take_attention_path_counts().flash)
+                };
+                let (actual, on) = calls(true);
+                let (expected, off) = calls(false);
+                assert_eq!((on, off), (1, 0), "{route} {qk:?}/{value:?}");
+                assert_eq!(actual.dtype(), value);
+                assert_eq!(actual.dims(), expected.dims());
+                let (actual, expected) = (f32(&actual), f32(&expected));
+                let relative = norm(&(&actual - &expected).unwrap()) / norm(&expected);
+                println!("{route} {qk:?}/{value:?}: relative L2 {relative}");
+                assert!(relative < 0.01, "{route} {qk:?}/{value:?}: {relative}");
+            }
+            let _flash = FlashToggle::set(true);
+            let _ = fused::take_attention_path_counts();
+            fused::with_materialized_attention(|| {
+                joint();
+                pag();
+                edit();
+            });
+            assert_eq!(fused::take_attention_path_counts().flash, 0, "training");
+        }
+    }
+
     #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires an explicitly admitted CUDA device; no model weights"]
     fn production_attention_cuda_accepts_ordinary_and_dmd_layouts() {
         let device = Device::new_cuda(0).expect("admitted logical CUDA device 0");
+        // The materialized path's own GEMM layouts; the fused route has its own test above.
+        let _flash = FlashToggle::set(false);
         for batch in [1, 2] {
             for (qk_dtype, value_dtype, rope_dtype) in policies() {
                 let (q, k, v, r) = inputs(&device, batch, qk_dtype, value_dtype, rope_dtype);

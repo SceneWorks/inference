@@ -1,5 +1,6 @@
 //! Structural costs only; no native calibration or optimized-fit measurement is claimed.
 use crate::loader::Sources;
+use candle_gen::gen_core::attention::AttentionBudget;
 use candle_gen::gen_core::{self, *};
 use gen_core_moss_image::moss_image::*;
 
@@ -105,6 +106,33 @@ pub(crate) fn estimate(
     images: usize,
     staged: bool,
 ) -> gen_core::Result<u64> {
+    estimate_with_attention(s, r, req, images, staged, inference_attention_budget())
+}
+
+// Edit's BF16-rounded eager attention is not query-chunked. Its reference scratch also
+// subtracts the dense body allowance, so both edit admission paths must retain that allowance.
+pub(crate) fn edit_estimate(
+    s: &Sources,
+    r: &MossImageResolved,
+    req: &GenerationRequest,
+    images: usize,
+    staged: bool,
+) -> gen_core::Result<u64> {
+    estimate_with_attention(s, r, req, images, staged, AttentionBudget::UNBOUNDED)
+}
+
+fn inference_attention_budget() -> AttentionBudget {
+    candle_gen::attention::attention_budget_from_usize(candle_gen::ATTN_SCORES_BUDGET)
+}
+
+fn estimate_with_attention(
+    s: &Sources,
+    r: &MossImageResolved,
+    req: &GenerationRequest,
+    images: usize,
+    staged: bool,
+    attention: AttentionBudget,
+) -> gen_core::Result<u64> {
     let f = selected_facts(s, r.acceleration)?;
     let w = workspace(
         req.width,
@@ -112,6 +140,7 @@ pub(crate) fn estimate(
         images,
         r.max_sequence_length,
         branches(r),
+        attention,
     )?;
     let owned = owned_shard_bytes(s, r.acceleration)?;
     let resident = if staged {
@@ -133,7 +162,7 @@ pub(crate) fn estimate(
         .saturating_add(owned))
 }
 
-fn adapter_bytes(s: &Sources) -> gen_core::Result<u64> {
+pub(crate) fn adapter_bytes(s: &Sources) -> gen_core::Result<u64> {
     s.ensure_unchanged()?;
     let mut bytes = 0u64;
     for spec in &s.spec.adapters {
@@ -328,6 +357,7 @@ fn workspace(
     images: usize,
     context: u32,
     branches: u32,
+    attention_budget: AttentionBudget,
 ) -> gen_core::Result<Workspace> {
     if width == 0
         || height == 0
@@ -345,10 +375,13 @@ fn workspace(
     let pixels = u64::from(width).saturating_mul(u64::from(height));
     let tokens = pixels / 256 + u64::from(context);
     let b = images as u64;
-    let attention = b
-        .saturating_mul(24)
-        .saturating_mul(tokens)
-        .saturating_mul(tokens)
+    // Match the shared materialized attention planner: budget units are score elements,
+    // not bytes. Keep both FP32 scores and softmax probabilities, plus the existing linear
+    // activation envelope (including operands/output). Small requests remain unchunked.
+    let scores_per_query = b.saturating_mul(24).saturating_mul(tokens);
+    let query_rows = attention_budget.query_block_rows(scores_per_query, tokens);
+    let attention = scores_per_query
+        .saturating_mul(query_rows)
         .saturating_mul(8);
     Ok(Workspace {
         denoise: b
@@ -371,7 +404,14 @@ pub fn request_workspace_bytes(
     context: u32,
     branches: u32,
 ) -> gen_core::Result<u64> {
-    let w = workspace(width, height, expanded, context, branches)?;
+    let w = workspace(
+        width,
+        height,
+        expanded,
+        context,
+        branches,
+        inference_attention_budget(),
+    )?;
     Ok(w.denoise
         .max(w.text)
         .max(w.decode)
@@ -389,7 +429,7 @@ pub(crate) fn check_request(req: &GenerationRequest) -> gen_core::Result<()> {
             || m.transformer_window_component.is_some()
     }) {
         return Err(gen_core::Error::Unsupported(
-            "MOSS does not implement VAE tiling, chunked attention or block streaming".into(),
+            "MOSS does not support request-selected VAE tiling, attention chunk sizes or block streaming".into(),
         ));
     }
     Ok(())
@@ -431,7 +471,7 @@ pub fn edit_request_peak(
         .map_or(spec.offload_policy == OffloadPolicy::Sequential, |m| {
             m.stage_residency
         });
-    estimate(&sources, &resolved, &request, images, staged)?
+    edit_estimate(&sources, &resolved, &request, images, staged)?
         .checked_add(edit)
         .ok_or_else(|| gen_core::Error::Unsupported("MOSS edit peak overflow".into()))
 }
@@ -683,6 +723,51 @@ mod tests {
         assert!(request_workspace_bytes(16, 16, 0, 1, 1).is_err());
         assert!(request_workspace_bytes(16, 16, 1, 1, 4).is_err());
     }
+    #[test]
+    fn four_megapixel_eight_step_admission_uses_bounded_attention_but_edit_stays_dense() {
+        let mut s = crate::tests::synthetic_sources();
+        s.mixed = Some(vec![]);
+        let mut request = GenerationRequest {
+            width: 2048,
+            height: 2048,
+            steps: Some(8),
+            ..Default::default()
+        };
+        request.extensions.moss_image = Some(MossImageExtension::from_options(MossImageOptions {
+            acceleration: MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16),
+            ..Default::default()
+        }));
+        let resolved = MossImageResolved::resolve(MossImageVariant::Sft, &request).unwrap();
+        assert_eq!(resolved.max_sequence_length, 4096);
+        assert_eq!(branches(&resolved), 1);
+        let bounded = estimate(&s, &resolved, &request, 1, false).unwrap();
+        let facts = selected_facts(&s, resolved.acceleration).unwrap();
+        let assets = facts.base_bytes + facts.overlay_bytes;
+        let dense = edit_estimate(&s, &resolved, &request, 1, false).unwrap();
+        // At 4MP the bounded transformer scratch is below the unchanged 18 GiB VAE envelope.
+        assert_eq!(bounded, assets + 18 * 1024_u64.pow(3) + 512 * 1024 * 1024);
+        let tokens = 2048_u64 * 2048 / 256 + 4096;
+        let linear = tokens * 3072 * 4 * 24;
+        assert_eq!(
+            dense,
+            assets + linear + 24 * tokens * tokens * 8 + 512 * 1024 * 1024
+        );
+        assert_eq!(
+            bounded,
+            assets + request_workspace_bytes(2048, 2048, 1, 4096, 1).unwrap()
+        );
+        assert!(estimate(&s, &resolved, &request, 2, false).unwrap() > bounded);
+    }
+
+    #[test]
+    fn bounded_workspace_preserves_dense_cost_below_the_runtime_chunk_threshold() {
+        let bounded = workspace(256, 256, 1, 17, 3, inference_attention_budget()).unwrap();
+        let dense = workspace(256, 256, 1, 17, 3, AttentionBudget::UNBOUNDED).unwrap();
+        assert_eq!(bounded.denoise, dense.denoise);
+        assert_eq!(bounded.text, dense.text);
+        assert_eq!(bounded.decode, dense.decode);
+    }
+
     #[test]
     fn selected_facts_price_only_selected_headers_and_charge_largest_owned_shard_once() {
         let mut s = crate::tests::synthetic_sources();

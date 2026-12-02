@@ -56,6 +56,7 @@ struct State {
     report: Option<MossImageExecutionReport>,
     edit_report: Option<MossImageEditExecutionReport>,
     apply_reports: Vec<AdapterApplyReport>,
+    prepared_sources: Vec<(MossImageAcceleration, std::sync::Arc<Sources>)>,
 }
 impl State {
     fn release_for_request(
@@ -131,8 +132,9 @@ impl MossImageGenerator {
     ) -> gen_core::Result<u64> {
         let r = MossImageResolved::resolve(self.variant(), request)?;
         let images = inputs.validate(request, &r)?;
+        let mut state = candle_gen::lock_recover(&self.state);
         memory_strategy::estimate(
-            self.selected_sources(r.acceleration, &request.cancel)?
+            self.selected_sources(&mut state, r.acceleration, &request.cancel)?
                 .as_ref(),
             &r,
             request,
@@ -148,8 +150,8 @@ impl MossImageGenerator {
         inputs: MossImageAdvancedInputs<'_>,
         budget: MemoryBudget,
     ) -> gen_core::Result<u64> {
-        let state = candle_gen::lock_recover(&self.state);
         let peak = self.estimated_peak_bytes(request, inputs)?;
+        let state = candle_gen::lock_recover(&self.state);
         Ok(peak.saturating_sub(
             self.cached_resident_bytes(&state)?
                 .min(budget.committed_bytes),
@@ -194,19 +196,32 @@ impl MossImageGenerator {
     }
     fn selected_sources(
         &self,
+        state: &mut State,
         mode: MossImageAcceleration,
         cancel: &CancelFlag,
-    ) -> gen_core::Result<std::borrow::Cow<'_, Sources>> {
+    ) -> gen_core::Result<std::sync::Arc<Sources>> {
         if cancel.is_cancelled() {
             return Err(gen_core::Error::Canceled);
         }
         self.sources.ensure_unchanged()?;
-        if self.sources.selection == Some(mode) {
-            Ok(std::borrow::Cow::Borrowed(&self.sources))
-        } else {
-            Sources::selected_with_cancel(self.variant(), &self.sources.spec, mode, cancel)
-                .map(std::borrow::Cow::Owned)
+        if let Some((_, sources)) = state
+            .prepared_sources
+            .iter()
+            .find(|(current, _)| *current == mode)
+        {
+            sources.ensure_unchanged()?;
+            return Ok(std::sync::Arc::clone(sources));
         }
+        let sources = if self.sources.selection == Some(mode) {
+            self.sources.clone()
+        } else {
+            Sources::selected_with_cancel(self.variant(), &self.sources.spec, mode, cancel)?
+        };
+        let sources = std::sync::Arc::new(sources);
+        state
+            .prepared_sources
+            .push((mode, std::sync::Arc::clone(&sources)));
+        Ok(sources)
     }
     fn variant(&self) -> MossImageVariant {
         MossImageVariant::from_provider_id(self.descriptor.id).expect("static descriptor")
@@ -335,13 +350,18 @@ impl MossImageGenerator {
         checked_host_elements(req, images)?;
         memory_strategy::check_request(req)?;
         transformer::check_cancel(&req.cancel)?;
-        let sources = self.selected_sources(r.acceleration, &req.cancel)?;
+        let sources = self.selected_sources(state, r.acceleration, &req.cancel)?;
         let assets = sources.assets(r.acceleration)?;
         let staged = self.staged(req);
         let edit_assets = edit
             .map(|_| edit::EditAssets::prepare(&self.sources.spec))
             .transpose()?;
-        let peak = memory_strategy::estimate(&sources, &r, req, images, staged)?
+        let estimate = if edit.is_some() {
+            memory_strategy::edit_estimate
+        } else {
+            memory_strategy::estimate
+        };
+        let peak = estimate(&sources, &r, req, images, staged)?
             .checked_add(
                 edit.map(|e| edit::extra_peak(e, req))
                     .transpose()?
@@ -450,9 +470,6 @@ impl MossImageGenerator {
         let edit_references = edit
             .map(|e| edit::encode_references(&sources, e, &self.device, &req.cancel))
             .transpose()?;
-        if edit.is_some() {
-            on_progress(Progress::ConditioningComplete);
-        }
         if state
             .renderer
             .as_ref()
@@ -482,6 +499,9 @@ impl MossImageGenerator {
                 &req.cancel,
             )?;
         }
+        // Steps report on completion, so without this boundary a caller shows the whole first step
+        // as preparation.
+        on_progress(Progress::ConditioningComplete);
         let sampled = if let (Some(edit), Some((references, _))) = (edit, edit_references.as_ref())
         {
             pipeline::sample_edit(
@@ -735,6 +755,86 @@ impl Generator for MossImageGenerator {
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
     }
+    fn supports_adapter_reconfiguration(&self) -> bool {
+        self.sources.spec.prepared_file_pins().is_finalized()
+    }
+
+    fn try_reconfigure_adapters(
+        &mut self,
+        spec: &LoadSpec,
+        budget: MemoryBudget,
+    ) -> gen_core::Result<bool> {
+        if !self.supports_adapter_reconfiguration() || !spec.prepared_file_pins().is_finalized() {
+            return Ok(false);
+        }
+        let mut sources = self.sources.clone();
+        sources.spec = self.sources.spec.reconfigured_adapters_from(spec)?;
+        sources.adapter_pins = sources
+            .spec
+            .adapters
+            .iter()
+            .map(|adapter| {
+                sources
+                    .spec
+                    .prepared_file_pin_for(&adapter.path)?
+                    .cloned()
+                    .ok_or_else(|| {
+                        gen_core::Error::Unsupported("MOSS missing prepared adapter seal".into())
+                    })
+            })
+            .collect::<gen_core::Result<_>>()?;
+        // Replacement and current factors may coexist, but the immutable base Tensor handles
+        // are shared. No old-adapter credit is needed, and failures retain the original stack.
+        let factors = memory_strategy::adapter_bytes(&sources)?;
+        let staging = sources
+            .adapter_pins
+            .iter()
+            .map(|p| p.target_fingerprint().size)
+            .max()
+            .unwrap_or(0);
+        if factors.saturating_mul(2).saturating_add(staging) > budget.effective_bytes() {
+            return Ok(false);
+        }
+        let contract = memory_strategy::contract_sources(self.variant(), &sources)?;
+        let state = self
+            .state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let replacement = state
+            .renderer
+            .as_ref()
+            .map(|current| {
+                let mut next = current.clone();
+                next.transformer.clear_residuals();
+                let reports = adapters::apply(
+                    &mut next.transformer,
+                    sources.variant,
+                    &sources.spec.adapters,
+                    &sources.adapter_pins,
+                )?;
+                next.adapter_reports =
+                    pipeline::application_reports(next.dmd_report.as_ref(), reports);
+                sources.ensure_unchanged()?;
+                Ok::<_, candle_gen::CandleError>(next)
+            })
+            .transpose()?;
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
+        )?;
+        state.renderer = replacement;
+        state.prepared_sources.clear();
+        state.report = None;
+        state.edit_report = None;
+        state.apply_reports.clear();
+        self.sources = sources;
+        self.contract = contract;
+        *self
+            .admission
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        Ok(true)
+    }
+
     fn retained_weight_bytes(&self) -> Option<u64> {
         self.state
             .lock()
@@ -788,7 +888,8 @@ impl Generator for MossImageGenerator {
         let images = advanced.validate(req, &r)?;
         checked_host_elements(req, images)?;
         memory_strategy::check_request(req)?;
-        self.selected_sources(r.acceleration, &req.cancel)?
+        let mut state = candle_gen::lock_recover(&self.state);
+        self.selected_sources(&mut state, r.acceleration, &req.cancel)?
             .assets(r.acceleration)?;
         Ok(())
     }
@@ -849,7 +950,10 @@ fn component_dtypes(mode: MossImageAcceleration, cpu: bool) -> BTreeMap<String, 
             d.insert("lora_residual".into(), MossImageDtype::F32);
         }
     }
-    if mode == MossImageAcceleration::Turbo4Fp32 {
+    if matches!(
+        mode,
+        MossImageAcceleration::Turbo4Fp32 | MossImageAcceleration::Turbo8Fp32
+    ) {
         for key in [
             "transformer",
             "time_embedding",
@@ -858,6 +962,9 @@ fn component_dtypes(mode: MossImageAcceleration, cpu: bool) -> BTreeMap<String, 
         ] {
             d.insert(key.into(), MossImageDtype::F32);
         }
+    }
+    if mode.is_turbo8() {
+        d.insert("lora_residual".into(), MossImageDtype::F32);
     }
     d
 }

@@ -797,7 +797,7 @@ fn architecture_facts_and_structural_cost_scale_batch_context_and_guidance() {
         .all(|s| s.support == MemoryStrategySupport::Missing));
 }
 #[test]
-#[ignore = "manual MOSS CPU model proof; CI lanes=moss-cpu-fixture"]
+#[ignore = "model inference; explicit model-proof workflow"]
 fn renderer_off_on_off_never_reuses_modified_backbone() {
     let ordinary = fixture("fixture.json");
     let g = geometry(&ordinary);
@@ -822,12 +822,15 @@ fn renderer_off_on_off_never_reuses_modified_backbone() {
         .narrow(0, 0, 1)
         .unwrap();
     let run = |s: &State| {
-        s.renderer
-            .as_ref()
-            .unwrap()
-            .transformer
-            .forward(&x, 731.25, &ctx, &[1, 1, 1, 0], &[], &CancelFlag::default())
-            .unwrap()
+        let result = s.renderer.as_ref().unwrap().transformer.forward(
+            &x,
+            731.25,
+            &ctx,
+            &[1, 1, 1, 0],
+            &[],
+            &CancelFlag::default(),
+        );
+        __model_proof_output!(result).unwrap()
     };
     let first = loader::tensor_f32(&run(&state)).unwrap();
     let accelerated = MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32);
@@ -839,6 +842,145 @@ fn renderer_off_on_off_never_reuses_modified_backbone() {
         .select_renderer(mode, || Ok(()), || make(mode, DType::BF16))
         .unwrap();
     assert_eq!(first, loader::tensor_f32(&run(&state)).unwrap());
+
+    // Swap a real external LoRA through the public cache-facing interface. Its tensors
+    // change the output, but the immutable backbone allocation must survive ON and OFF.
+    let base_dir = tempfile::tempdir().unwrap();
+    let base_path = base_dir.path().join("synthetic-source");
+    std::fs::write(&base_path, b"synthetic fixture base identity").unwrap();
+    let base_pin = PinnedWeightsFile::pin(&base_path).unwrap();
+    let mut base_spec = LoadSpec::new(WeightsSource::Dir(base_dir.path().into()));
+    base_spec
+        .prepare_with_file_pins([base_pin.clone()])
+        .unwrap();
+    let (target, (output, input)) = state
+        .renderer
+        .as_ref()
+        .unwrap()
+        .transformer
+        .projection_shapes()
+        .into_iter()
+        .next()
+        .unwrap();
+    let adapter_file = tempfile::NamedTempFile::new().unwrap();
+    let output_root = std::env::var_os("MODEL_PROOF_OUTPUT_DIR").map(std::path::PathBuf::from);
+    if let Some(root) = &output_root {
+        std::fs::create_dir_all(root).unwrap();
+    }
+    let adapter_path = output_root
+        .as_ref()
+        .map(|root| root.join("warm-adapter.safetensors"))
+        .unwrap_or_else(|| adapter_file.path().to_path_buf());
+    let factors: HashMap<String, Tensor> = [
+        (
+            format!("{target}.lora_A.weight"),
+            Tensor::full(0.1f32, (1, input), &Device::Cpu).unwrap(),
+        ),
+        (
+            format!("{target}.lora_B.weight"),
+            Tensor::full(0.1f32, (output, 1), &Device::Cpu).unwrap(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    candle_gen::candle_core::safetensors::save(&factors, adapter_path.as_path()).unwrap();
+    let mut adapted_spec =
+        LoadSpec::new(base_spec.weights.clone()).with_adapters(vec![AdapterSpec::new(
+            adapter_path.as_path().into(),
+            0.7,
+            AdapterKind::Lora,
+        )]);
+    adapted_spec
+        .prepare_with_file_pins([
+            base_pin,
+            PinnedWeightsFile::pin(adapter_path.as_path()).unwrap(),
+        ])
+        .unwrap();
+    let mut generator = synthetic_generator();
+    generator.sources.spec = base_spec.clone();
+    *generator.state.get_mut().unwrap() = state;
+    let base_residency = generator
+        .state
+        .get_mut()
+        .unwrap()
+        .renderer
+        .as_ref()
+        .unwrap()
+        .transformer
+        .resident_bytes();
+    let token = generator
+        .state
+        .get_mut()
+        .unwrap()
+        .renderer
+        .as_ref()
+        .unwrap()
+        .transformer
+        .immutable_base_tensor_id();
+    let budget = MemoryBudget {
+        total_bytes: u64::MAX,
+        committed_bytes: 0,
+        reclaimable_bytes: 0,
+        reserved_headroom_bytes: 0,
+    };
+    assert!(generator
+        .try_reconfigure_adapters(&adapted_spec, budget)
+        .unwrap());
+    let current = generator.state.get_mut().unwrap();
+    assert_eq!(
+        current
+            .renderer
+            .as_ref()
+            .unwrap()
+            .transformer
+            .immutable_base_tensor_id(),
+        token
+    );
+    assert_eq!(
+        current
+            .renderer
+            .as_ref()
+            .unwrap()
+            .transformer
+            .resident_bytes(),
+        base_residency + ((input + output) * 4) as u64
+    );
+    let adapted = loader::tensor_f32(&run(current)).unwrap();
+    assert_ne!(first, adapted);
+    assert!(generator
+        .try_reconfigure_adapters(&base_spec, budget)
+        .unwrap());
+    let current = generator.state.get_mut().unwrap();
+    assert_eq!(
+        current
+            .renderer
+            .as_ref()
+            .unwrap()
+            .transformer
+            .immutable_base_tensor_id(),
+        token
+    );
+    assert_eq!(
+        current
+            .renderer
+            .as_ref()
+            .unwrap()
+            .transformer
+            .resident_bytes(),
+        base_residency
+    );
+    let restored = loader::tensor_f32(&run(current)).unwrap();
+    assert_eq!(first, restored);
+    if let Some(root) = output_root {
+        std::fs::write(root.join("warm-adapter-result.json"), serde_json::to_vec_pretty(&serde_json::json!({
+            "fixture":"tiny_author/fixture.json", "device":"candle-cpu", "baseTensorAllocationRetained":true,
+            "ordinary":first, "adapted":adapted, "restored":restored
+        })).unwrap()).unwrap();
+    }
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "MODEL_INFERENCE_BODY_COMPLETED tests::renderer_off_on_off_never_reuses_modified_backbone"
+    );
 }
 
 #[test]
@@ -1590,6 +1732,191 @@ fn sft_sampling_choices_execute_the_native_graph_and_turbo4_is_euler() {
     )
     .unwrap();
     assert_eq!(Some(loader::tensor_f32(&out.latents).unwrap()), reference);
+    for sampler in ["euler", "er_sde"] {
+        for scheduler in [
+            "moss_training_grid",
+            "simple",
+            "beta",
+            "normal",
+            "sgm_uniform",
+        ] {
+            turbo.sampler = Some(sampler.into());
+            turbo.scheduler = Some(scheduler.into());
+            let resolved = MossImageResolved::resolve(MossImageVariant::Sft, &turbo).unwrap();
+            let execute = || {
+                crate::pipeline::sample_graph(
+                    &model,
+                    None,
+                    &turbo,
+                    &resolved,
+                    MossImageAdvancedInputs::default(),
+                    &positive,
+                    None,
+                    &mut |_| {},
+                )
+                .unwrap()
+            };
+            let first = execute();
+            let second = execute();
+            let values =
+                loader::tensor_f32(&__model_proof_output!(first.latents.contiguous()).unwrap())
+                    .unwrap();
+            assert!(values.iter().all(|value| value.is_finite()));
+            assert_eq!(values, loader::tensor_f32(&second.latents).unwrap());
+            assert_eq!(
+                first.sampling,
+                resolved.ordinary_sampling_receipt().unwrap()
+            );
+        }
+    }
+    let eight = fixture("dmd_fixture.json");
+    let mut factors = HashMap::new();
+    for (name, values) in eight["adapters"].as_object().unwrap() {
+        factors.insert(
+            format!("diffusion_model.{name}.lora_down.weight"),
+            tensor(&values["down"], DType::F32),
+        );
+        factors.insert(
+            format!("diffusion_model.{name}.lora_up.weight"),
+            tensor(&values["up"], DType::F32),
+        );
+        factors.insert(
+            format!("diffusion_model.{name}.alpha"),
+            Tensor::new(values["alpha"].as_f64().unwrap() as f32, &Device::Cpu).unwrap(),
+        );
+    }
+    let adapter = Weights::from_map(factors);
+    for mode in [
+        MossImageAcceleration::Turbo8Bf16,
+        MossImageAcceleration::Turbo8Fp32,
+    ] {
+        let dtype = if mode.is_full_fp32() {
+            DType::F32
+        } else {
+            DType::BF16
+        };
+        let parent = weights(&eight["base_weights"], dtype);
+        let adapted = Transformer::load(&parent, geometry(&eight), Some(&adapter)).unwrap();
+        let original = Transformer::load(&parent, geometry(&eight), None).unwrap();
+        let probe = tensor(&eight["noise"], dtype);
+        let ctx = tensor(&eight["conditioning"], dtype);
+        let mask = vec![1; ctx.dim(1).unwrap()];
+        let predict = |m: &Transformer| {
+            loader::tensor_f32(
+                &m.forward(&probe, 500., &ctx, &mask, &[], &CancelFlag::new())
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        assert_ne!(
+            predict(&adapted),
+            predict(&original),
+            "eight-step residual must change the original parent"
+        );
+        let conditioning = crate::text_encoder::Conditioning {
+            rows: vec![ctx],
+            receipts: vec![],
+        };
+        for sampler in ["euler", "er_sde"] {
+            for scheduler in [
+                "moss_training_grid",
+                "simple",
+                "beta",
+                "normal",
+                "sgm_uniform",
+            ] {
+                let mut req = request.clone();
+                req.steps = Some(8);
+                req.sampler = Some(sampler.into());
+                req.scheduler = Some(scheduler.into());
+                req.extensions.moss_image = Some(gen_core::MossImageExtension::from_options(
+                    MossImageOptions {
+                        acceleration: mode,
+                        ..Default::default()
+                    },
+                ));
+                let resolved = MossImageResolved::resolve(MossImageVariant::Sft, &req).unwrap();
+                let run = || {
+                    crate::pipeline::sample_graph(
+                        &adapted,
+                        None,
+                        &req,
+                        &resolved,
+                        MossImageAdvancedInputs::default(),
+                        &conditioning,
+                        None,
+                        &mut |_| {},
+                    )
+                    .unwrap()
+                };
+                let first = run();
+                let second = run();
+                let values =
+                    loader::tensor_f32(&__model_proof_output!(first.latents.contiguous()).unwrap())
+                        .unwrap();
+                assert!(values.iter().all(|v| v.is_finite()));
+                assert_eq!(
+                    values,
+                    loader::tensor_f32(&second.latents).unwrap(),
+                    "{mode:?}/{sampler}/{scheduler}"
+                );
+                assert_eq!(
+                    first.sampling,
+                    resolved.ordinary_sampling_receipt().unwrap()
+                );
+            }
+        }
+    }
     #[cfg(feature = "model-inference-proof")]
     println!("MODEL_INFERENCE_BODY_COMPLETED tests::sft_sampling_choices_execute_the_native_graph_and_turbo4_is_euler");
+}
+
+#[test]
+fn warm_prepared_sources_are_reused_across_geometry_and_sampling_changes() {
+    let generator = synthetic_generator();
+    let mut state = State::default();
+    let cancel = CancelFlag::new();
+    let first = generator
+        .selected_sources(&mut state, MossImageAcceleration::Off, &cancel)
+        .unwrap();
+    let second = generator
+        .selected_sources(&mut state, MossImageAcceleration::Off, &cancel)
+        .unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+    let request = GenerationRequest {
+        width: 2048,
+        height: 2048,
+        sampler: Some("er_sde".into()),
+        scheduler: Some("beta".into()),
+        ..Default::default()
+    };
+    let resolved = MossImageResolved::resolve(MossImageVariant::Sft, &request).unwrap();
+    memory_strategy::estimate(&second, &resolved, &request, 1, false).unwrap();
+    let third = generator
+        .selected_sources(&mut state, resolved.acceleration, &cancel)
+        .unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first, &third));
+    assert_eq!(state.prepared_sources.len(), 1);
+    cancel.cancel();
+    assert!(generator
+        .selected_sources(&mut state, resolved.acceleration, &cancel)
+        .is_err());
+    assert!(std::sync::Arc::ptr_eq(&first, &state.prepared_sources[0].1));
+}
+
+#[test]
+fn unprepared_native_loads_keep_the_ordinary_adapter_reload_fallback() {
+    let mut generator = synthetic_generator();
+    assert!(!generator.supports_adapter_reconfiguration());
+    let incoming = LoadSpec::new(WeightsSource::Dir("unprepared-native-caller".into()));
+    let budget = MemoryBudget {
+        total_bytes: 0,
+        committed_bytes: 0,
+        reclaimable_bytes: 0,
+        reserved_headroom_bytes: 0,
+    };
+    assert!(!generator
+        .try_reconfigure_adapters(&incoming, budget)
+        .unwrap());
+    assert!(generator.state.get_mut().unwrap().renderer.is_none());
 }

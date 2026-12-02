@@ -168,7 +168,9 @@ fn sum_selected_headers(
             };
             // The VAE and MOSS-only zero-centered Qwen norm multipliers are F32 resident
             // arrays. Price the derived arrays, not just their BF16 checkpoint payloads.
-            let bytes = if *role == MossImageAssetRole::Vae
+            let bytes = if (mode == MossImageAcceleration::Turbo8Fp32
+                && *role == MossImageAssetRole::Transformer)
+                || *role == MossImageAssetRole::Vae
                 || (*role == MossImageAssetRole::TextEncoder && frozen_hf_norm(&h.name))
             {
                 h.materialized_bytes(4)?
@@ -368,6 +370,14 @@ pub fn request_workspace_bytes_for_mode(
     branches: u32,
     mode: moss_image::MossImageAcceleration,
 ) -> Result<u64> {
+    let staging = published_source_staging_bytes(mode)?;
+    request_workspace_bytes_with_staging(width, height, expanded, context, branches, staging)
+}
+/// FP32 eight-step sampling casts the original SFT parent. Lazy casts may retain the
+/// BF16 source until materialization, so charge that transient in workspace, never residency.
+pub(crate) fn published_source_staging_bytes(
+    mode: moss_image::MossImageAcceleration,
+) -> Result<u64> {
     let staging = if mode == moss_image::MossImageAcceleration::Turbo4Fp32 {
         moss_image::MOSS_IMAGE_ASSETS
             .iter()
@@ -379,7 +389,22 @@ pub fn request_workspace_bytes_for_mode(
     } else {
         PUBLISHED_SOURCE_STAGING_BYTES
     };
-    request_workspace_bytes_with_staging(width, height, expanded, context, branches, staging)
+    let cast_sources = if mode == moss_image::MossImageAcceleration::Turbo8Fp32 {
+        moss_image::MOSS_IMAGE_ASSETS
+            .iter()
+            .filter(|asset| {
+                asset.repository == moss_image::SFT_REPO
+                    && asset.relative_path.starts_with("transformer/")
+                    && asset.relative_path.ends_with(".safetensors")
+            })
+            .try_fold(0u64, |sum, asset| sum.checked_add(asset.bytes))
+            .ok_or_else(|| Error::Unsupported("MOSS FP32 cast workspace overflow".into()))?
+    } else {
+        0
+    };
+    staging
+        .checked_add(cast_sources)
+        .ok_or_else(|| Error::Unsupported("MOSS staging overflow".into()))
 }
 /// Internal source-staging adjunction. The public released-model estimate remains byte-for-byte
 /// equivalent; imported sources and verified fixtures supply their selected staging bound.
@@ -714,6 +739,28 @@ mod cpu_tests {
         assert_eq!(full.transformer_bytes, 16);
         assert_eq!(full.base_bytes, 16 + 4 + 8);
         assert_eq!(full.overlay_bytes, 8); // Q/codes; no second LoRA or time replacement.
+        for mode in [
+            MossImageAcceleration::Turbo8Bf16,
+            MossImageAcceleration::Turbo8Fp32,
+        ] {
+            let flow = selected_facts_with(&sources, mode, |a| {
+                assert!(!matches!(
+                    a.role,
+                    MossImageAssetRole::DmdTime | MossImageAssetRole::DmdDataspace
+                ));
+                headers(a)
+            })
+            .unwrap();
+            assert_eq!(
+                flow.transformer_bytes,
+                if mode.is_full_fp32() { 16 } else { 8 }
+            );
+            assert_eq!(flow.overlay_bytes, 8, "only the LoRA is retained");
+        }
+        assert!(
+            published_source_staging_bytes(MossImageAcceleration::Turbo8Fp32).unwrap()
+                > published_source_staging_bytes(MossImageAcceleration::Turbo8Bf16).unwrap()
+        );
     }
     #[test]
     fn frozen_hf_text_norm_storage_is_priced_without_widening_other_tensors() {

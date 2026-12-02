@@ -225,7 +225,7 @@ fn transformer_config_with_check(
         // Construction authenticates shared inputs; each request selects its transformer.
         return Ok(MossImageConfig::default());
     };
-    if mode.is_full_fp32() {
+    if mode.uses_replacement_transformer() {
         let component = mode.transformer_component();
         let source = spec.components.get(component).ok_or_else(|| {
             gen_core::Error::Unsupported(format!("MOSS selected FP32 mode requires {component}"))
@@ -264,7 +264,7 @@ fn snapshot_files(selection: Option<MossImageAcceleration>) -> impl Iterator<Ite
     SNAPSHOT_FILES.iter().copied().filter(move |relative| {
         *relative != "LICENSE"
             && (!relative.starts_with("transformer/")
-                || selection.is_some_and(|m| !m.is_full_fp32()))
+                || selection.is_some_and(|m| !m.uses_replacement_transformer()))
     })
 }
 impl Sources {
@@ -369,11 +369,14 @@ impl Sources {
         }
         let shared_only = selection.is_none();
         let mode = selection.unwrap_or(MossImageAcceleration::Off);
-        let full_fp32 = mode.is_full_fp32();
+        let full_fp32 = mode.uses_replacement_transformer();
         let unmerged = mode == MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16);
         let required: &[&str] = match mode {
             MossImageAcceleration::Off => &[],
             MossImageAcceleration::Turbo4Fp32 => &[TURBO4_TRANSFORMER_COMPONENT],
+            MossImageAcceleration::Turbo8Bf16 | MossImageAcceleration::Turbo8Fp32 => {
+                &[DMD_LORA_COMPONENT]
+            }
             MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16) => &[
                 DMD_LORA_COMPONENT,
                 DMD_TIME_COMPONENT,
@@ -544,7 +547,7 @@ impl Sources {
             }
         }
         let mut headers = validate_source_dtypes(&ordinary, check)?;
-        let lora = if unmerged {
+        let lora = if unmerged || mode.is_turbo8() {
             optional_file(
                 spec,
                 DMD_LORA_COMPONENT,
@@ -582,6 +585,10 @@ impl Sources {
         }
         let mixed = match (lora, time, data.clone()) {
             (None, None, _) => None,
+            (Some(l), None, None) if mode.is_turbo8() => {
+                validate_fp32(&l, &dmd_lora_shapes(), check)?;
+                Some(vec![l])
+            }
             (Some(l), Some(t), Some(d)) => {
                 validate_fp32(&l, &dmd_lora_shapes(), check)?;
                 validate_fp32(&t, &dmd_replacement_shapes(), check)?;
@@ -735,6 +742,7 @@ impl Sources {
         let mut a = self.ordinary.clone();
         match mode {
             MossImageAcceleration::Off=>(),
+            MossImageAcceleration::Turbo8Bf16 | MossImageAcceleration::Turbo8Fp32 => a.extend(self.mixed.clone().ok_or_else(||gen_core::Error::Unsupported("MOSS eight-step flow requires its frozen LoRA".into()))?),
             MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16)=>a.extend(self.mixed.clone().ok_or_else(||gen_core::Error::Unsupported("MOSS unmerged_bf16 needs prepared moss-dmd-lora/time/dataspace; provision frozen DMD assets".into()))?),
             MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32) | MossImageAcceleration::Turbo4Fp32 =>{a.retain(|a|a.role!=MossImageAssetRole::Transformer);a.extend(self.full.clone().ok_or_else(||gen_core::Error::Unsupported("MOSS full_fp32 needs prepared published moss-dmd-transformer/dataspace; provision frozen full FP32 DMD assets".into()))?);}
         }
@@ -903,10 +911,30 @@ impl<R: Read> Read for HashReader<'_, R> {
         Ok(n)
     }
 }
+#[cfg(test)]
 fn stream_headers_with_check(
     reader: impl Read,
     bytes: u64,
     digest: &[u8; 32],
+    check: &mut dyn FnMut() -> gen_core::Result<()>,
+) -> gen_core::Result<HeaderFacts> {
+    read_headers_with_check(reader, bytes, Some(digest), check)
+}
+
+// Only called inside an approved pin's read_unchanged bracket. The shared ArtifactSeal
+// already proved the complete file digest, so metadata admission reads bounded headers only.
+fn sealed_headers_with_check(
+    reader: impl Read,
+    bytes: u64,
+    check: &mut dyn FnMut() -> gen_core::Result<()>,
+) -> gen_core::Result<HeaderFacts> {
+    read_headers_with_check(reader, bytes, None, check)
+}
+
+fn read_headers_with_check(
+    reader: impl Read,
+    bytes: u64,
+    digest: Option<&[u8; 32]>,
     check: &mut dyn FnMut() -> gen_core::Result<()>,
 ) -> gen_core::Result<HeaderFacts> {
     let mut reader = HashReader {
@@ -922,18 +950,20 @@ fn stream_headers_with_check(
             bytes,
             "MOSS authenticated stream",
         )?;
-        let mut chunk = [0u8; 64 * 1024];
-        while reader.read(&mut chunk)? != 0 {
-            if reader.bytes > bytes {
+        if let Some(digest) = digest {
+            let mut chunk = [0u8; 64 * 1024];
+            while reader.read(&mut chunk)? != 0 {
+                if reader.bytes > bytes {
+                    return Err(gen_core::Error::Unsupported(
+                        "MOSS stream size mismatch".into(),
+                    ));
+                }
+            }
+            if reader.bytes != bytes || reader.hash.clone().finalize()[..] != digest[..] {
                 return Err(gen_core::Error::Unsupported(
-                    "MOSS stream size mismatch".into(),
+                    "MOSS streamed source SHA/size mismatch".into(),
                 ));
             }
-        }
-        if reader.bytes != bytes || reader.hash.clone().finalize()[..] != digest[..] {
-            return Err(gen_core::Error::Unsupported(
-                "MOSS streamed source SHA/size mismatch".into(),
-            ));
         }
         Ok(layout.tensors.into_iter().map(|t| t.header).collect())
     })();
@@ -965,12 +995,7 @@ fn asset_headers(
             check,
             |check| {
                 a.pin.read_unchanged(|path| {
-                    stream_headers_with_check(
-                        std::fs::File::open(path)?,
-                        bytes,
-                        a.pin.require_content_sha256()?,
-                        check,
-                    )
+                    sealed_headers_with_check(std::fs::File::open(path)?, bytes, check)
                 })
             },
         );
@@ -999,18 +1024,7 @@ fn asset_headers(
                         "MOSS opened source size mismatch".into(),
                     ));
                 }
-                let source = gen_core::load_activity::reader::SourceProgress::new(
-                    path,
-                    Some(identity.bytes),
-                );
-                let mut file = source.reader(file)?;
-                file.begin();
-                stream_headers_with_check(
-                    file,
-                    identity.bytes,
-                    a.pin.require_content_sha256()?,
-                    check,
-                )
+                sealed_headers_with_check(file, identity.bytes, check)
             });
             check()?;
             result
@@ -1416,6 +1430,52 @@ mod header_cpu_tests {
     }
 
     #[test]
+    fn sealed_metadata_reads_no_tensor_payload_and_warm_reentry_opens_nothing() {
+        let data = fixture();
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), &data).unwrap();
+        let pin = PinnedWeightsFile::pin(tmp.path()).unwrap();
+        let key = (
+            "sealed-header-test",
+            "rev",
+            "tensor.safetensors",
+            data.len() as u64,
+            *pin.require_content_sha256().unwrap(),
+        );
+        let cache = HeaderCache::default();
+        let read = Cell::new(0);
+        let largest = Cell::new(0);
+        let headers = cached_headers(&cache, key, &pin, None, || {
+            pin.read_unchanged(|_| {
+                sealed_headers_with_check(
+                    Counted {
+                        bytes: Cursor::new(data.clone()),
+                        read: &read,
+                        largest: &largest,
+                        cancel: None,
+                    },
+                    data.len() as u64,
+                    &mut || Ok(()),
+                )
+            })
+        })
+        .unwrap();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(read.get(), data.len() - 131072);
+        let before = read.get();
+        assert_eq!(
+            cached_headers(&cache, key, &pin, None, || panic!(
+                "warm metadata reopened a source"
+            ))
+            .unwrap(),
+            headers
+        );
+        assert_eq!(read.get(), before);
+        std::fs::write(tmp.path(), b"changed").unwrap();
+        assert!(cached_headers(&cache, key, &pin, None, || panic!("stale source read")).is_err());
+    }
+
+    #[test]
     fn authenticated_header_cache_counts_cold_reads_and_zero_warm_payload_io_sc26325() {
         let data = fixture();
         let tmp = tempfile::NamedTempFile::new().unwrap();
@@ -1610,6 +1670,8 @@ mod constructor_tests {
         for mode in [
             MossImageAcceleration::Off,
             MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16),
+            MossImageAcceleration::Turbo8Bf16,
+            MossImageAcceleration::Turbo8Fp32,
         ] {
             assert!(transformer_config(Some(mode), &spec, &ordinary).is_err());
             assert_eq!(

@@ -53,10 +53,6 @@
   },
   {
     "source": "crates/media/candle-gen/candle-gen-moss-image/src/tests.rs",
-    "test": "renderer_off_on_off_never_reuses_modified_backbone"
-  },
-  {
-    "source": "crates/media/candle-gen/candle-gen-moss-image/src/tests.rs",
     "test": "supplied_fp32_conditioning_preserves_precision_until_selected_projection_sc26324"
   },
   {

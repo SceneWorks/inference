@@ -163,3 +163,14 @@ weights are test-only. A final-latent BF16 ULP bound is not asserted: CFG amplif
 prediction errors and subsequent network evaluations receive changed states.
 The retained source analysis documents why that former bound did not compose;
 aggregate BF16 drift remains printed rather than treated as identity evidence.
+
+## Eight-step sampler choices
+
+`turbo8_bf16` and `turbo8_fp32` apply the existing frozen `moss-dmd-lora`
+(`lora.safetensors`) to the original SFT transformer. These modes use the shared
+flow sampler and scheduler choices: Euler or ER-SDE with training grid, Simple,
+Beta, Normal, or SGM Uniform. Defaults are 8 steps, guidance 1 and shift 5.
+The FP32 mode upcasts the original SFT parent; neither mode uses the legacy
+DMD time replacements, dataspace matrix, step codes or merged transformer.
+The existing `unmerged_bf16` and `full_fp32` wires retain their legacy DMD
+execution for saved recipes. No artifact revision or digest changes are required.

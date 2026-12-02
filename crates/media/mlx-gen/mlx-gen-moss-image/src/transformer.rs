@@ -718,6 +718,17 @@ impl Transformer {
         }
         Ok(())
     }
+    pub(crate) fn clear_custom_adapters(&mut self) {
+        for block in &mut self.blocks {
+            for projection in &mut block.projections {
+                projection.custom.set_adapters(Vec::new());
+                projection.lokr.clear();
+            }
+        }
+        self.custom_reports.clear();
+        self.custom_owned_bytes = 0;
+    }
+
     pub(crate) fn materialize_custom(&mut self) -> Result<()> {
         let mut bytes = 0u64;
         for block in &self.blocks {
@@ -919,6 +930,11 @@ impl Transformer {
             "video_head_modulation.bias",
             &[2 * self.g.dim],
         )?);
+        self.install_eight_step_lora(lora, rank)
+    }
+
+    /// Install only the published residuals. Standard flow uses the original time/modulation.
+    pub(crate) fn install_eight_step_lora(&mut self, lora: &Weights, rank: i32) -> Result<()> {
         for (index, block) in self.blocks.iter_mut().enumerate() {
             for (projection, name) in
                 block

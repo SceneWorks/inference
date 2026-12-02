@@ -19,6 +19,7 @@ use candle_gen_flux2::vae::Flux2Vae;
 use gen_core_moss_image::moss_image::*;
 use rand::{rngs::StdRng, SeedableRng};
 
+#[derive(Clone)]
 pub(crate) struct Renderer {
     pub mode: MossImageAcceleration,
     pub transformer: Transformer,
@@ -59,7 +60,7 @@ impl Renderer {
             }
         }
         let mixed = mode == MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16);
-        let adapter = if mixed {
+        let adapter = if mixed || mode.is_turbo8() {
             Some(load_weights(
                 &assets,
                 MossImageAssetRole::DmdLora,
@@ -101,7 +102,7 @@ impl Renderer {
         } else {
             None
         };
-        let dmd_report = if mixed {
+        let dmd_report = if mixed || mode.is_turbo8() {
             Some(AdapterApplyReport {
                 adapter_path: assets
                     .iter()
