@@ -6,8 +6,8 @@
 //! scaling), but nothing of it would be derivable: every other configuration refuses `no_evidence`.
 
 use mlx_gen::ios_pricing::{
-    IosCertifiedBounder, IosExecutionFacts, IosPhase, IosPricer, IosPricing, IosPricingRequest,
-    IosQuantumPhase,
+    IosCertifiedBounder, IosExecutionFacts, IosPhase, IosPricingRequest, IosQuantumPhase,
+    IosQuantumProgram, IosQuantumProgramBuilder,
 };
 
 pub(crate) fn route_lifetimes(
@@ -24,28 +24,53 @@ pub(crate) fn route_lifetimes(
         .unwrap_or_default()
 }
 
-/// Price one iOS request into a canonical [`mlx_gen::gen_core::RequestLiveSetPlan`] in
-/// [`mlx_gen::gen_core::MemoryBudgetDomain::UnifiedMemory`], paired with its counted [`IosPricing`]
-/// receipt (`MEM-6` / `SW-7015`).
+pub(crate) fn build_program_live_set_plan(
+    registry: &crate::ProviderRegistry,
+    provider: &str,
+    spec: &mlx_gen::LoadSpec,
+    geometry: mlx_gen::gen_core::MemoryGeometry,
+    program: &IosQuantumProgram,
+) -> mlx_gen::Result<mlx_gen::gen_core::RequestLiveSetPlan> {
+    let contract = registry
+        .memory_strategy_contract(provider, spec)
+        .map_err(|error| mlx_gen::Error::Unsupported(error.to_string()))?;
+    let lifetimes = route_lifetimes(registry, provider);
+    mlx_gen::ios_pricing::build_request_live_set_plan(
+        program,
+        provider,
+        contract.as_ref(),
+        &lifetimes,
+        geometry,
+    )
+    .map_err(|error| mlx_gen::Error::Unsupported(error.to_string()))
+}
+
+/// Price one iOS request directly from the family [`IosQuantumProgram`], [`MemoryProviderContract`],
+/// [`ComponentLifetimes`], and actual [`MemoryGeometry`] into a canonical
+/// [`mlx_gen::gen_core::RequestLiveSetPlan`] in
+/// [`mlx_gen::gen_core::MemoryBudgetDomain::UnifiedMemory`] (`MEM-6` / `SW-7015`).
 pub fn price_request_live_set_plan(
     registry: &crate::ProviderRegistry,
     request: &IosPricingRequest<'_>,
-) -> mlx_gen::Result<(IosPricing, mlx_gen::gen_core::RequestLiveSetPlan)> {
+) -> mlx_gen::Result<(IosQuantumProgram, mlx_gen::gen_core::RequestLiveSetPlan)> {
     let Some((pricer, _)) = provider_pricing(request.provider) else {
         return Err(mlx_gen::Error::Unsupported(format!(
             "{}: no counted iOS pricing",
             request.provider
         )));
     };
-    let pricing = pricer(request)?;
-    let lifetimes = route_lifetimes(registry, request.provider);
-    let plan = pricing
-        .to_live_set_plan(request.provider, request.geometry, Some(&lifetimes))
-        .map_err(|error| mlx_gen::Error::Unsupported(error.to_string()))?;
-    Ok((pricing, plan))
+    let program = pricer(request)?;
+    let plan = build_program_live_set_plan(
+        registry,
+        request.provider,
+        request.spec,
+        request.geometry,
+        &program,
+    )?;
+    Ok((program, plan))
 }
 
-type Pricing = (IosPricer, IosQuantumPhase);
+type Pricing = (IosQuantumProgramBuilder, IosQuantumPhase);
 
 #[cfg(test)]
 thread_local! {
@@ -445,25 +470,25 @@ pub fn provider_pricing(provider: &str) -> Option<Pricing> {
     }
     match provider {
         "sana_1600m" | "sana_sprint_1600m" => Some((
-            mlx_gen_sana::quantum_pricing::ios_pricing,
+            mlx_gen_sana::quantum_pricing::quantum_program,
             mlx_gen_sana::quantum_pricing::ios_quantum_phase,
         )),
         crate::anima::ANIMA_TURBO_ID => Some((
-            mlx_gen_anima::quantum_pricing::ios_pricing,
+            mlx_gen_anima::quantum_pricing::quantum_program,
             mlx_gen_anima::quantum_pricing::ios_quantum_phase,
         )),
         "iris_3b" | crate::ios_admission::IRIS_RESTORE_ID | crate::ios_admission::IRIS_DEPTH_ID => {
             Some((
-                mlx_gen_iris::quantum_pricing::ios_pricing,
+                mlx_gen_iris::quantum_pricing::quantum_program,
                 mlx_gen_iris::quantum_pricing::ios_quantum_phase,
             ))
         }
         crate::sdxl::SDXL_ID => Some((
-            mlx_gen_sdxl::quantum_pricing::ios_pricing,
+            mlx_gen_sdxl::quantum_pricing::quantum_program,
             mlx_gen_sdxl::quantum_pricing::ios_quantum_phase,
         )),
         id if crate::zimage::is_z_image(id) => Some((
-            mlx_gen_z_image::quantum_pricing::ios_pricing,
+            mlx_gen_z_image::quantum_pricing::quantum_program,
             mlx_gen_z_image::quantum_pricing::ios_quantum_phase,
         )),
         _ => None,
@@ -717,10 +742,10 @@ mod tests {
                 generation: None,
                 ..live
             };
-            assert!(matches!(mlx_gen_z_image::quantum_pricing::ios_pricing(&live), Err(mlx_gen::Error::Msg(reason)) if reason == reader_error),
+            assert!(matches!(mlx_gen_z_image::quantum_pricing::quantum_program(&live), Err(mlx_gen::Error::Msg(reason)) if reason == reader_error),
                 "valid live Z role partition must reach the metadata reader, not fabricate a numeric price");
             assert!(
-                matches!(mlx_gen_z_image::quantum_pricing::ios_pricing_with_token(&replay, sampling.token(), 1, refs, 0, 1), Err(mlx_gen::Error::Msg(reason)) if reason == reader_error),
+                matches!(mlx_gen_z_image::quantum_pricing::quantum_program_with_token(&replay, sampling.token(), 1, refs, 0, 1), Err(mlx_gen::Error::Msg(reason)) if reason == reader_error),
                 "valid scalar Z token roles must reach the same metadata reader"
             );
             assert!(
@@ -739,11 +764,11 @@ mod tests {
                 ..bad_live
             };
             assert!(
-                matches!(mlx_gen_z_image::quantum_pricing::ios_pricing(&bad_live), Err(mlx_gen::Error::Unsupported(reason)) if reason == role_error),
+                matches!(mlx_gen_z_image::quantum_pricing::quantum_program(&bad_live), Err(mlx_gen::Error::Unsupported(reason)) if reason == role_error),
                 "live Z aggregate mismatch must fail before metadata/model work"
             );
             assert!(
-                matches!(mlx_gen_z_image::quantum_pricing::ios_pricing_with_token(&bad_replay, sampling.token(), 1, refs, 0, 1), Err(mlx_gen::Error::Unsupported(reason)) if reason == role_error),
+                matches!(mlx_gen_z_image::quantum_pricing::quantum_program_with_token(&bad_replay, sampling.token(), 1, refs, 0, 1), Err(mlx_gen::Error::Unsupported(reason)) if reason == role_error),
                 "token Z aggregate mismatch must use the same role guard"
             );
         }
@@ -803,7 +828,7 @@ mod tests {
             token_window: 0,
         };
         assert!(
-            matches!(mlx_gen_z_image::quantum_pricing::ios_pricing(&duplicate_req), Err(mlx_gen::Error::Unsupported(reason)) if reason == role_error)
+            matches!(mlx_gen_z_image::quantum_pricing::quantum_program(&duplicate_req), Err(mlx_gen::Error::Unsupported(reason)) if reason == role_error)
         );
         let replay = IosPricingRequest {
             generation: None,
@@ -867,7 +892,7 @@ mod tests {
             ..duplicate_req
         };
         assert!(
-            matches!(mlx_gen_z_image::quantum_pricing::ios_pricing(&unknown_req),
+            matches!(mlx_gen_z_image::quantum_pricing::quantum_program(&unknown_req),
             Err(mlx_gen::Error::Unsupported(reason)) if reason == "Z-Image pricing: unsupported conditioning kind")
         );
         let mut sdxl_carrier = duplicate.clone();
@@ -885,7 +910,7 @@ mod tests {
             ..duplicate_req
         };
         assert!(
-            matches!(mlx_gen_sdxl::quantum_pricing::ios_pricing(&sdxl_live), Err(mlx_gen::Error::Unsupported(reason)) if reason == "sdxl pricing generation and admitted aggregate image counts differ")
+            matches!(mlx_gen_sdxl::quantum_pricing::quantum_program(&sdxl_live), Err(mlx_gen::Error::Unsupported(reason)) if reason == "sdxl pricing generation and admitted aggregate image counts differ")
         );
         let recipe = mlx_gen_sdxl::sampling::SamplingRecipe::from_request(&sdxl_carrier).unwrap();
         let sdxl_replay = IosPricingRequest {
@@ -893,7 +918,7 @@ mod tests {
             ..sdxl_live
         };
         assert!(
-            matches!(mlx_gen_sdxl::quantum_pricing::ios_pricing_with_recipe(&sdxl_replay, &recipe,
+            matches!(mlx_gen_sdxl::quantum_pricing::quantum_program_with_recipe(&sdxl_replay, &recipe,
             mlx_gen_sdxl::sampling::SamplingWorkFacts { reference_count: 0, mask_count: 0, control_count: 1 , reference_image: None}),
             Err(mlx_gen::Error::Unsupported(reason)) if reason == "sdxl captured recipe and geometry aggregate image counts differ")
         );
@@ -1228,9 +1253,8 @@ mod host_integration {
                         work,
                     )
                     .unwrap_or_else(|e| panic!("{provider}/{route}/{tier}/{edge}: {e}"));
-                    let (pricer, _) = super::provider_pricing(provider).unwrap();
                     let window = crate::ios_admission::token_window(&c).unwrap();
-                    let priced = pricer(&IosPricingRequest {
+                    let req = IosPricingRequest {
                         provider,
                         spec: &c.spec,
                         mode: &c.context.mode,
@@ -1250,10 +1274,13 @@ mod host_integration {
                             IosWork::Depth(request) => Some(request),
                             _ => None,
                         },
-                    })
-                    .unwrap_or_else(|e| panic!("{provider}/{route}/{tier}/{edge}: {e}"));
+                    };
+                    let (program, plan) = super::price_request_live_set_plan(&registry, &req)
+                        .unwrap_or_else(|e| panic!("{provider}/{route}/{tier}/{edge}: {e}"));
+                    let priced = mlx_gen::ios_pricing::assemble_ios_pricing(&program);
                     let worst = priced.phases.iter().max_by_key(|p| p.peak_bytes()).unwrap();
-                    let total = priced.peak_bytes() + mlx_gen::ios_quantum::PROCESS_RESERVE_BYTES;
+                    let total = plan.unified_peak_bytes().unwrap()
+                        + mlx_gen::ios_quantum::PROCESS_RESERVE_BYTES;
                     println!(
                         "| {provider} | {route} | {tier} | {edge} | {:?} {:?} | {} | {} ({}) | {} |",
                         strategy,
@@ -1655,12 +1682,14 @@ mod m9_parity_tests {
         build_candidate, token_window, IosWork, IRIS_DEPTH_ID, IRIS_RESTORE_ID,
     };
     use mlx_gen::gen_core::{
-        admit_ios_request_live_set_plan, GenerationRequest, Image, IosPlanAdmissionInput,
-        IosProcessMemoryReading, LoadSpec, MemoryBudgetDomain, MemoryStrategy, TransformRequest,
-        WeightsSource, IOS_APP_MEMORY_CAP_BYTES, IOS_APP_MEMORY_CAP_MIB,
+        admit_ios_request_live_set_plan, bind_ios_process_growth_envelope, GenerationRequest,
+        Image, IosPlanAdmissionInput, IosProcessMemoryReading, LoadSpec, MemoryBudgetDomain,
+        MemoryStrategy, TransformRequest, WeightsSource, IOS_APP_MEMORY_CAP_BYTES,
+        IOS_APP_MEMORY_CAP_MIB,
     };
     use mlx_gen::ios_pricing::{
-        ios_phase_pressures_from_plan, IosPhase, IosPricing, IosPricingRequest,
+        assemble_ios_pricing, ios_phase_pressures_from_plan, IosPhase, IosPricingRequest,
+        IosQuantumProgram,
     };
     use std::path::Path;
 
@@ -2429,7 +2458,7 @@ mod m9_parity_tests {
     fn price_candidate<'a>(
         registry: &crate::ProviderRegistry,
         c: &'a crate::IosCandidate,
-    ) -> (IosPricing, mlx_gen::gen_core::RequestLiveSetPlan) {
+    ) -> (IosQuantumProgram, mlx_gen::gen_core::RequestLiveSetPlan) {
         let window = token_window(c).unwrap();
         let req = IosPricingRequest {
             provider: &c.provider,
@@ -2633,12 +2662,13 @@ mod m9_parity_tests {
         ];
 
         for (label, candidate, expected_baseline) in routes {
-            let (pricing, plan) = price_candidate(&registry, candidate);
+            let (program, plan) = price_candidate(&registry, candidate);
+            let pricing = assemble_ios_pricing(&program);
             let plan_peak = plan.unified_peak_bytes().unwrap();
             assert_eq!(
                 plan_peak,
                 pricing.peak_bytes(),
-                "{label}: RequestLiveSetPlan peak diverges from IosPricing::peak_bytes()"
+                "{label}: RequestLiveSetPlan peak diverges from IosQuantumProgram peak"
             );
             if let Some((expected_peak, expected_windows)) = expected_baseline {
                 assert_eq!(
@@ -2646,7 +2676,7 @@ mod m9_parity_tests {
                     "{label}: pre-edit peak byte baseline mismatch"
                 );
                 assert_eq!(
-                    pricing.windows.len(),
+                    program.windows.len(),
                     expected_windows,
                     "{label}: pre-edit window count mismatch"
                 );
@@ -2655,7 +2685,7 @@ mod m9_parity_tests {
                     "{label}: RequestLiveSetPlan operation count smaller than window count"
                 );
             }
-            let pressures = ios_phase_pressures_from_plan(&pricing, &plan).unwrap();
+            let pressures = ios_phase_pressures_from_plan(&plan, &program.absent_phases).unwrap();
             for p in &pricing.phases {
                 assert_eq!(
                     pressures.get(&p.phase).copied(),
@@ -2686,7 +2716,6 @@ mod m9_parity_tests {
                         selection: &candidate.context.selection,
                         plan: &plan,
                         margin_bytes: margin,
-                        anchor_demand_bytes: None,
                         now,
                         at_admission: at_adm,
                         cap_bytes,
@@ -2819,7 +2848,7 @@ mod m9_parity_tests {
             }),
         )
         .unwrap();
-        let (_, plan) = price_candidate(&registry, &cand);
+        let (_, mut plan) = price_candidate(&registry, &cand);
         let contract = registry
             .memory_strategy_contract(&cand.provider, &cand.spec)
             .unwrap()
@@ -2827,6 +2856,7 @@ mod m9_parity_tests {
         let lifetimes = super::route_lifetimes(&registry, &cand.provider);
 
         let required = 600 * MIB;
+        bind_ios_process_growth_envelope(&mut plan, required).unwrap();
         let cold = IosProcessMemoryReading {
             footprint_bytes: Some(100 * MIB),
             available_bytes: Some(600 * MIB),
@@ -2838,7 +2868,6 @@ mod m9_parity_tests {
                 selection: &cand.context.selection,
                 plan: &plan,
                 margin_bytes: 0,
-                anchor_demand_bytes: Some(required),
                 now,
                 at_admission: at_adm,
                 cap_bytes: IOS_APP_MEMORY_CAP_BYTES,

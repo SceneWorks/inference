@@ -606,7 +606,7 @@ pub(crate) fn price_sana_metadata_in_regime(
     req: &mlx_gen::ios_pricing::IosPricingRequest<'_>,
     token: &str,
     regime: mlx_gen_sana::quantum_pricing::SanaPricingRegime,
-) -> Result<mlx_gen::ios_pricing::IosPricing> {
+) -> Result<mlx_gen::ios_pricing::IosQuantumProgram> {
     if !matches!(req.provider, "sana_1600m" | "sana_sprint_1600m")
         || req.generation.is_some()
         || req.transform.is_some()
@@ -616,7 +616,7 @@ pub(crate) fn price_sana_metadata_in_regime(
             "joined SANA replay requires its actual payload-free metadata context".into(),
         ));
     }
-    mlx_gen_sana::quantum_pricing::ios_pricing_with_token_in_regime(
+    mlx_gen_sana::quantum_pricing::quantum_program_with_token_in_regime(
         req,
         token,
         req.geometry.batch,
@@ -630,7 +630,7 @@ pub(crate) fn price_metadata(
     mask_count: u32,
     control_count: u32,
     source: Option<&mlx_gen_sdxl::sampling::SamplingSourceFacts>,
-) -> Result<mlx_gen::ios_pricing::IosPricing> {
+) -> Result<mlx_gen::ios_pricing::IosQuantumProgram> {
     price_metadata_using_source_capacity(req, token, mask_count, control_count, source, None)
 }
 
@@ -642,7 +642,7 @@ pub(crate) fn price_metadata_with_source_capacity(
     control_count: u32,
     source: Option<&mlx_gen_sdxl::sampling::SamplingSourceFacts>,
     next: &mut dyn FnMut(u64) -> Result<()>,
-) -> Result<mlx_gen::ios_pricing::IosPricing> {
+) -> Result<mlx_gen::ios_pricing::IosQuantumProgram> {
     price_metadata_using_source_capacity(req, token, mask_count, control_count, source, Some(next))
 }
 
@@ -655,7 +655,7 @@ pub(crate) fn price_metadata_with_estimated_preparation(
     source: Option<&mlx_gen_sdxl::sampling::SamplingSourceFacts>,
     estimate: Option<mlx_gen_iris::quantum_pricing::EstimatedSourcePreparation>,
     next: &mut dyn FnMut(u64) -> Result<()>,
-) -> Result<mlx_gen::ios_pricing::IosPricing> {
+) -> Result<mlx_gen::ios_pricing::IosQuantumProgram> {
     #[cfg(test)]
     if crate::pricing::test_pricing_active() {
         return price_metadata_with_source_capacity(
@@ -691,7 +691,7 @@ pub(crate) fn price_metadata_with_estimated_preparation(
             estimate,
             next,
         )
-        .map(|facts| facts.pricing);
+        .map(|facts| facts.program);
     }
     price_metadata_with_source_capacity(req, token, mask_count, control_count, source, next)
 }
@@ -703,7 +703,7 @@ fn price_metadata_using_source_capacity(
     control_count: u32,
     source: Option<&mlx_gen_sdxl::sampling::SamplingSourceFacts>,
     next: Option<&mut dyn FnMut(u64) -> Result<()>>,
-) -> Result<mlx_gen::ios_pricing::IosPricing> {
+) -> Result<mlx_gen::ios_pricing::IosQuantumProgram> {
     if req.generation.is_some() || req.transform.is_some() || req.depth.is_some() {
         return Err(Error::Unsupported(
             "anchor metadata replay rejects a competing actual work context".into(),
@@ -746,7 +746,7 @@ fn price_metadata_using_source_capacity(
             Some(replay.as_replay()),
             next,
         )
-        .map(|facts| facts.pricing);
+        .map(|facts| facts.program);
     }
     match req.provider {
         crate::sdxl::SDXL_ID => {
@@ -781,18 +781,20 @@ fn price_metadata_using_source_capacity(
                 execution: &execution,
                 ..*req
             };
-            mlx_gen_sdxl::quantum_pricing::ios_pricing_with_source(&replay, &recipe, source)
+            mlx_gen_sdxl::quantum_pricing::quantum_program_with_source(&replay, &recipe, source)
         }
-        crate::anima::ANIMA_TURBO_ID => {
-            mlx_gen_anima::quantum_pricing::ios_pricing_with_token(req, token, req.geometry.batch)
-        }
+        crate::anima::ANIMA_TURBO_ID => mlx_gen_anima::quantum_pricing::quantum_program_with_token(
+            req,
+            token,
+            req.geometry.batch,
+        ),
         id if crate::zimage::is_z_image(id) => {
             let references = crate::pricing::reference_role_count(
                 req.geometry.reference_count,
                 mask_count,
                 control_count,
             )?;
-            mlx_gen_z_image::quantum_pricing::ios_pricing_with_token(
+            mlx_gen_z_image::quantum_pricing::quantum_program_with_token(
                 req,
                 token,
                 req.geometry.batch,
@@ -802,25 +804,29 @@ fn price_metadata_using_source_capacity(
             )
         }
         "sana_1600m" | "sana_sprint_1600m" => {
-            mlx_gen_sana::quantum_pricing::ios_pricing_with_token(req, token, req.geometry.batch)
+            mlx_gen_sana::quantum_pricing::quantum_program_with_token(
+                req,
+                token,
+                req.geometry.batch,
+            )
         }
         "iris_3b" => {
             let raw = native_token("iris1-", token)?;
             let token = mlx_gen_iris::quantum_pricing::SamplingToken::from_token(&raw)?;
-            mlx_gen_iris::quantum_pricing::ios_pricing_with_token(req, &token)
+            mlx_gen_iris::quantum_pricing::quantum_program_with_token(req, &token)
         }
         crate::ios_admission::IRIS_RESTORE_ID => {
             let raw = native_token("iris-restore1-", token)?;
             let token = mlx_gen_iris::quantum_pricing::RestorationToken::from_token(&raw)?;
             Ok(
                 mlx_gen_iris::quantum_pricing::pricing_facts_with_restoration_token(req, &token)?
-                    .pricing,
+                    .program,
             )
         }
         crate::ios_admission::IRIS_DEPTH_ID => {
             let raw = native_token("iris-depth1-", token)?;
             let token = mlx_gen_iris::quantum_pricing::DepthToken::from_token(&raw)?;
-            Ok(mlx_gen_iris::quantum_pricing::pricing_facts_with_depth_token(req, &token)?.pricing)
+            Ok(mlx_gen_iris::quantum_pricing::pricing_facts_with_depth_token(req, &token)?.program)
         }
         _ => Err(unsupported(req.provider)),
     }

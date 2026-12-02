@@ -935,11 +935,12 @@ fn assert_pricing_is_observed(snap: &Snapshot, route: Route) {
         .collect();
     assert_well_ordered(&execution);
     let (observed, observed_loads) = observed_by_phase(&events);
-    let (pricing, items) = crate::quantum::with_backend(Backend::Cpu, || {
+    let (program, items) = crate::quantum::with_backend(Backend::Cpu, || {
         Priced::build(&snap.inputs(route))
             .and_then(|priced| priced.price(&regime))
             .unwrap()
     });
+    let pricing = mlx_gen::ios_pricing::assemble_ios_pricing(&program);
     for phase in [
         IosPhase::Conditioning,
         IosPhase::Encode,
@@ -1739,9 +1740,11 @@ fn adapter_world_prefix_forward_and_conv_consumer() {
         eprintln!("SDXL_B_MECHANISM 1 whole_selected_world_conv_and_residual_ancestry");
 
         let mut priced = Priced::build_configured(&inputs, &spec).unwrap();
-        let pricing = priced
-            .price_configured(&spec, &inputs.unet, inputs.quant_bits, &regime(Route::Text))
-            .unwrap();
+        let pricing = mlx_gen::ios_pricing::assemble_ios_pricing(
+            &priced
+                .price_configured(&spec, &inputs.unet, inputs.quant_bits, &regime(Route::Text))
+                .unwrap(),
+        );
         let x = tensor(&[1, LATENT, LATENT, 4], 0.125, crate::model::DTYPE);
         let context = tensor(&[1, TOKENS, snap.context], 0.0625, crate::model::DTYPE);
         let pooled = tensor(&[1, 16], 0.125, crate::model::DTYPE);
@@ -2757,8 +2760,9 @@ fn correlated_rank_worlds_restore_effects_and_native_prefixes() {
             .map(|effects| describe(&effects.0[q].weights));
         let mut observed = [0usize; 4];
         let mut native_merge_max = 0;
-        let pricing = priced.price_configured_observing(&spec, &inputs.unet, inputs.quant_bits, &regime(Route::Text),
-            |world, selected, ledger, candidate| {
+        let pricing = mlx_gen::ios_pricing::assemble_ios_pricing(&priced.price_configured_observing(&spec, &inputs.unet, inputs.quant_bits, &regime(Route::Text),
+            |world, selected, ledger, candidate_prog| {
+                let candidate = mlx_gen::ios_pricing::assemble_ios_pricing(candidate_prog);
                 let index = find_case(world.work);
                 observed[index] += 1;
                 let native = &native_cases[index];
@@ -2784,7 +2788,7 @@ fn correlated_rank_worlds_restore_effects_and_native_prefixes() {
                 assert!(candidate.windows.iter().any(|w| w.label == ADAPTER_MERGE && w.scratch_bytes >= actual_max));
                 assert!(candidate.phase(IosPhase::Denoise).is_some());
                 Ok(())
-            }).unwrap();
+            }).unwrap());
         assert_eq!(
             observed,
             [1, 0, 0, 1],
@@ -5533,12 +5537,11 @@ fn native_free_clip_pair_matches_actual_load_pack_and_forward_cpu() {
         );
         assert_eq!(dtypes.1, two.pooled.dtype());
         // Its shape is actually consumed inside Priced::price; no fixed TE2 width replacement.
-        assert!(priced
-            .price(&regime(Route::Text))
-            .unwrap()
-            .0
-            .phase(IosPhase::Conditioning)
-            .is_some());
+        assert!(mlx_gen::ios_pricing::assemble_ios_pricing(
+            &priced.price(&regime(Route::Text)).unwrap().0
+        )
+        .phase(IosPhase::Conditioning)
+        .is_some());
         eprintln!("SDXL_NATIVE_FREE_CLIP_MECHANISM 0 six_native_rows_and_served_pair");
     }
     completed.body_completed = true;
@@ -7772,25 +7775,31 @@ fn fused_text_alias_witness_envelope_equals_every_world_host() {
             let mut input = Inputs::from_spec_for_test(&spec, &r).unwrap();
             input.arch = arch.clone();
             let (witness, every, base) = crate::quantum::with_backend(Backend::Cpu, || {
-                let witness = crate::quantum_pricing::alias_envelope_for_test(
-                    &mut input,
-                    &r,
-                    Some(&spec),
-                    false,
-                )
-                .unwrap();
-                let every = crate::quantum_pricing::alias_envelope_for_test(
-                    &mut input,
-                    &r,
-                    Some(&spec),
-                    true,
-                )
-                .unwrap();
-                let base = Priced::build_configured(&input, &spec)
-                    .unwrap()
-                    .price(&r)
-                    .unwrap()
-                    .0;
+                let witness = mlx_gen::ios_pricing::assemble_ios_pricing(
+                    &crate::quantum_pricing::alias_envelope_for_test(
+                        &mut input,
+                        &r,
+                        Some(&spec),
+                        false,
+                    )
+                    .unwrap(),
+                );
+                let every = mlx_gen::ios_pricing::assemble_ios_pricing(
+                    &crate::quantum_pricing::alias_envelope_for_test(
+                        &mut input,
+                        &r,
+                        Some(&spec),
+                        true,
+                    )
+                    .unwrap(),
+                );
+                let base = mlx_gen::ios_pricing::assemble_ios_pricing(
+                    &Priced::build_configured(&input, &spec)
+                        .unwrap()
+                        .price(&r)
+                        .unwrap()
+                        .0,
+                );
                 (witness, every, base)
             });
             let peaks = |pricing: &mlx_gen::ios_pricing::IosPricing| {
@@ -8328,25 +8337,31 @@ fn assert_alias_witnesses_equal_every_world(
             let mut input = Inputs::from_spec_for_test(&spec, &r).unwrap();
             input.arch = arch.clone();
             let (witness, every, base) = crate::quantum::with_backend(Backend::Cpu, || {
-                let witness = crate::quantum_pricing::alias_envelope_for_test(
-                    &mut input,
-                    &r,
-                    Some(&spec),
-                    false,
-                )
-                .unwrap();
-                let every = crate::quantum_pricing::alias_envelope_for_test(
-                    &mut input,
-                    &r,
-                    Some(&spec),
-                    true,
-                )
-                .unwrap();
-                let base = Priced::build_configured(&input, &spec)
-                    .unwrap()
-                    .price(&r)
-                    .unwrap()
-                    .0;
+                let witness = mlx_gen::ios_pricing::assemble_ios_pricing(
+                    &crate::quantum_pricing::alias_envelope_for_test(
+                        &mut input,
+                        &r,
+                        Some(&spec),
+                        false,
+                    )
+                    .unwrap(),
+                );
+                let every = mlx_gen::ios_pricing::assemble_ios_pricing(
+                    &crate::quantum_pricing::alias_envelope_for_test(
+                        &mut input,
+                        &r,
+                        Some(&spec),
+                        true,
+                    )
+                    .unwrap(),
+                );
+                let base = mlx_gen::ios_pricing::assemble_ios_pricing(
+                    &Priced::build_configured(&input, &spec)
+                        .unwrap()
+                        .price(&r)
+                        .unwrap()
+                        .0,
+                );
                 (witness, every, base)
             });
             let cell =
@@ -8441,10 +8456,12 @@ fn fused_unet_conv_companion_dtype_alias_is_unread_and_matches_every_world_host(
     input.arch = arch.clone();
     let worlds = (0..2)
         .map(|assignment| {
-            crate::quantum_pricing::price_world_for_test(
-                &mut input,
-                &r,
-                vec![(companion, assignment)],
+            mlx_gen::ios_pricing::assemble_ios_pricing(
+                &crate::quantum_pricing::price_world_for_test(
+                    &mut input,
+                    &r,
+                    vec![(companion, assignment)],
+                ),
             )
         })
         .collect::<Vec<_>>();

@@ -142,13 +142,14 @@ fn endpoint_inputs(s: &Snapshot, regime: &Regime) -> Inputs {
     inputs
 }
 
-/// `ios_pricing` of the request on the fixture (its architecture, the CPU kernel transients).
+/// `quantum_program` assembled pricing of the request on the fixture (its architecture, the CPU kernel transients).
 fn pricing(s: &Snapshot, regime: &Regime) -> IosPricing {
     crate::quantum::with_backend(Backend::Cpu, || {
-        Priced::build(&endpoint_inputs(s, regime))
+        let program = Priced::build(&endpoint_inputs(s, regime))
             .and_then(|priced| priced.price(regime))
             .unwrap()
-            .0
+            .0;
+        mlx_gen::ios_pricing::assemble_ios_pricing(&program)
     })
 }
 
@@ -919,7 +920,8 @@ fn control_ip_coincident_logical_windows_follow_actual_barriers() {
             .push(snap.file("controlnet/diffusion_pytorch_model.safetensors"));
         inputs.streamable = false;
         let profile = crate::quantum::with_backend(Backend::Cpu, || {
-            Priced::build(&inputs).and_then(|p| p.price(&r)).unwrap().0
+            let program = Priced::build(&inputs).and_then(|p| p.price(&r)).unwrap().0;
+            mlx_gen::ios_pricing::assemble_ios_pricing(&program)
         });
         let (result, observation) = observe_actual_marks(|| {
             with_cpu_diagnostic_headroom(PLENTY, || {
@@ -1091,7 +1093,10 @@ fn control_ip_coincident_logical_windows_follow_actual_barriers() {
     inputs.streamable = false;
     let (ip_profile, text_profile) = crate::quantum::with_backend(Backend::Cpu, || {
         let p = Priced::build(&inputs).unwrap();
-        (p.price(&ip).unwrap().0, p.price(&text).unwrap().0)
+        (
+            mlx_gen::ios_pricing::assemble_ios_pricing(&p.price(&ip).unwrap().0),
+            mlx_gen::ios_pricing::assemble_ios_pricing(&p.price(&text).unwrap().0),
+        )
     });
     let (result, observation) = observe_actual_marks(|| {
         with_cpu_diagnostic_headroom(PLENTY, || {
@@ -2932,7 +2937,7 @@ fn dropping_the_controlnet_from_c_req_fails_the_proof() {
                 load.resident = 0;
                 *resident = 0;
             }
-            priced.price(&control).unwrap().0
+            mlx_gen::ios_pricing::assemble_ios_pricing(&priced.price(&control).unwrap().0)
         });
         assert_ne!(
             mutated.windows, profile.windows,

@@ -1431,6 +1431,19 @@ fn validate_engineering_inventory(
     Ok(())
 }
 
+fn to_bounder_pricing(
+    program: &mlx_gen::ios_pricing::IosQuantumProgram,
+    request_baseline: Option<IosMemoryBaseline>,
+    row: Option<&AnchorRow>,
+) -> AdmissionResult<IosPricing> {
+    let mut pricing = mlx_gen::ios_pricing::assemble_ios_pricing(program);
+    pricing.request_baseline = request_baseline;
+    if let Some(row) = row {
+        anchor::attach_observations(&mut pricing, row).map_err(no_evidence)?;
+    }
+    Ok(pricing)
+}
+
 /// Count the ANCHOR's own resolved recipe/roles, selection, load form and geometry on the
 /// matched artifact/configured semantic graph. A mode label never decides which configured
 /// overlay is loaded: the actual provider factory/pricer owns that interpretation.
@@ -1438,7 +1451,7 @@ fn price_anchor<'row>(
     registry: &ProviderRegistry,
     candidate: &IosCandidate,
     row: &'row AnchorRow,
-) -> AdmissionResult<(AnchorContext<'row>, IosPricing)> {
+) -> AdmissionResult<(AnchorContext<'row>, mlx_gen::ios_pricing::IosQuantumProgram)> {
     price_anchor_using_source_capacity(registry, candidate, row, None)
 }
 
@@ -1447,7 +1460,7 @@ fn price_anchor_using_source_capacity<'row>(
     candidate: &IosCandidate,
     row: &'row AnchorRow,
     next: Option<KeyCapacity<'_>>,
-) -> AdmissionResult<(AnchorContext<'row>, IosPricing)> {
+) -> AdmissionResult<(AnchorContext<'row>, mlx_gen::ios_pricing::IosQuantumProgram)> {
     price_anchor_using_estimated_preparation(registry, candidate, &candidate.spec, row, next, None)
 }
 
@@ -1458,14 +1471,14 @@ fn price_anchor_using_estimated_preparation<'row>(
     row: &'row AnchorRow,
     mut next: Option<KeyCapacity<'_>>,
     estimate: Option<mlx_gen_iris::quantum_pricing::EstimatedSourcePreparation>,
-) -> AdmissionResult<(AnchorContext<'row>, IosPricing)> {
+) -> AdmissionResult<(AnchorContext<'row>, mlx_gen::ios_pricing::IosQuantumProgram)> {
     let context = match next.as_mut() {
         Some(next) => {
             anchor_context_with_spec(registry, candidate, pricing_spec, row, Some(&mut **next))?
         }
         None => anchor_context_with_spec(registry, candidate, pricing_spec, row, None)?,
     };
-    let mut pricing = match next {
+    let mut program = match next {
         Some(next) => with_source_metadata_capacity(next, |next| {
             crate::sampling::price_metadata_with_estimated_preparation(
                 &context.request(),
@@ -1486,27 +1499,29 @@ fn price_anchor_using_estimated_preparation<'row>(
         )
         .map_err(pricing_error)?,
     };
-    anchor::attach_observations(&mut pricing, row).map_err(no_evidence)?;
+    let observations = anchor::row_observations(row).map_err(no_evidence)?;
     if matches!(context.provider, "sana_1600m" | "sana_sprint_1600m")
         && row
             .key
             .execution
             .ends_with(mlx_gen_sana::quantum_pricing::NATIVE_RETIREMENT_EXECUTION_SUFFIX)
-        && mlx_gen_sana::quantum_pricing::observed_pricing_regime(&pricing)
-            == mlx_gen_sana::quantum_pricing::SanaPricingRegime::RetiredLifecycle
     {
-        // Ordinary replay above retains original source/error chronology.
-        // Only complete actual observations select the reachable split windows.
-        let mut joined = crate::sampling::price_sana_metadata_in_regime(
-            &context.request(),
-            context.token,
-            mlx_gen_sana::quantum_pricing::SanaPricingRegime::RetiredLifecycle,
-        )
-        .map_err(pricing_error)?;
-        joined.observations = pricing.observations;
-        pricing = joined;
+        let mut summary = mlx_gen::ios_pricing::assemble_ios_pricing(&program);
+        summary.observations = observations;
+        if mlx_gen_sana::quantum_pricing::observed_pricing_regime(&summary)
+            == mlx_gen_sana::quantum_pricing::SanaPricingRegime::RetiredLifecycle
+        {
+            // Ordinary replay above retains original source/error chronology.
+            // Only complete actual observations select the reachable split windows.
+            program = crate::sampling::price_sana_metadata_in_regime(
+                &context.request(),
+                context.token,
+                mlx_gen_sana::quantum_pricing::SanaPricingRegime::RetiredLifecycle,
+            )
+            .map_err(pricing_error)?;
+        }
     }
-    Ok((context, pricing))
+    Ok((context, program))
 }
 
 /// A provider's pricing that declines a configuration (`Unsupported`: an adapter stack, a PiD
@@ -1943,8 +1958,8 @@ fn anchored_demand_using_source_capacity(
     }) && matches!(&candidate.work,IosWork::Generate(request) if request.memory.is_some());
     #[cfg(test)]
     let sana_joined = sana_joined && !crate::pricing::test_pricing_active();
-    let mut request = if sana_joined {
-        mlx_gen_sana::quantum_pricing::ios_pricing_in_regime(
+    let request_program = if sana_joined {
+        mlx_gen_sana::quantum_pricing::quantum_program_in_regime(
             &request_context,
             mlx_gen_sana::quantum_pricing::SanaPricingRegime::RetiredLifecycle,
         )
@@ -1967,13 +1982,11 @@ fn anchored_demand_using_source_capacity(
                         next,
                     ),
                 }
-                .map(|facts| facts.pricing)
+                .map(|facts| facts.program)
             })?,
             _ => pricer(&request_context).map_err(pricing_error)?,
         }
     };
-    // A fact from the SDK boundary, not an inferred budget/zero or a process-transfer proof.
-    request.request_baseline = request_baseline.cloned();
     let resident_endpoint = resident;
     let resident = resident.filter(|r| completed(r));
     // Derive UPWARD from the optimized anchor; a measured resident anchor prices only its own
@@ -2045,46 +2058,83 @@ fn anchored_demand_using_source_capacity(
                 engineering_preparation,
             )?,
         };
+        let optimized_plan = crate::pricing::build_program_live_set_plan(
+            registry,
+            &optimized_context.provider,
+            &optimized_context.spec,
+            optimized_context.geometry,
+            &at_optimized,
+        )
+        .map_err(pricing_error)?;
+        let mut request_plan = crate::pricing::build_program_live_set_plan(
+            registry,
+            &candidate.provider,
+            pricing_spec,
+            candidate.context.geometry,
+            &request_program,
+        )
+        .map_err(pricing_error)?;
+        let logical_plan_peak = request_plan.unified_peak_bytes().map_err(pricing_error)?;
+        let program_peak =
+            mlx_gen::ios_pricing::assemble_ios_pricing(&request_program).peak_bytes();
+        if logical_plan_peak != program_peak {
+            return Err(no_evidence(format!(
+                "{}: RequestLiveSetPlan peak ({logical_plan_peak} B) diverges from request pricing ({program_peak} B)",
+                candidate.provider,
+            )));
+        }
         // This path consumes the actual source-generated phase pressure and measured process
         // endpoints. It neither requests nor manufactures mathematical native/HOST certificates.
         // The separate certified path below retains all its source-proof requirements.
         let (demand, margin) = model
-            .estimate(optimized, &at_optimized, &request)
+            .estimate(
+                optimized,
+                &optimized_plan,
+                &at_optimized.absent_phases,
+                &request_plan,
+                &request_program.absent_phases,
+            )
             .map_err(no_evidence)?;
-        let resident_pricing = if completed(resident) {
-            Some(match source_metadata_capacity.as_mut() {
-                Some(next) => {
-                    price_anchor_using_estimated_preparation(
-                        registry,
-                        candidate,
-                        pricing_spec,
-                        resident,
-                        Some(&mut **next),
-                        engineering_preparation,
-                    )?
-                    .1
-                }
-                None => {
-                    price_anchor_using_estimated_preparation(
-                        registry,
-                        candidate,
-                        pricing_spec,
-                        resident,
-                        None,
-                        engineering_preparation,
-                    )?
-                    .1
-                }
-            })
+        let resident_priced = if completed(resident) {
+            let (resident_context, resident_program) = match source_metadata_capacity.as_mut() {
+                Some(next) => price_anchor_using_estimated_preparation(
+                    registry,
+                    candidate,
+                    pricing_spec,
+                    resident,
+                    Some(&mut **next),
+                    engineering_preparation,
+                )?,
+                None => price_anchor_using_estimated_preparation(
+                    registry,
+                    candidate,
+                    pricing_spec,
+                    resident,
+                    None,
+                    engineering_preparation,
+                )?,
+            };
+            let resident_plan = crate::pricing::build_program_live_set_plan(
+                registry,
+                &resident_context.provider,
+                &resident_context.spec,
+                resident_context.geometry,
+                &resident_program,
+            )
+            .map_err(pricing_error)?;
+            Some((resident_plan, resident_program))
         } else {
             None
         };
         model
             .validate_resident(
                 optimized,
-                &at_optimized,
+                &optimized_plan,
+                &at_optimized.absent_phases,
                 resident,
-                resident_pricing.as_ref(),
+                resident_priced
+                    .as_ref()
+                    .map(|(plan, prog)| (plan, &prog.absent_phases)),
             )
             .map_err(no_evidence)?;
         validate_engineering_inventory(candidate, key, optimized, &optimized_context)?;
@@ -2093,22 +2143,8 @@ fn anchored_demand_using_source_capacity(
             None => anchor_context(registry, candidate, resident, None)?,
         };
         validate_engineering_inventory(candidate, key, resident, &resident_context)?;
-        let lifetimes = route_lifetimes(registry, &candidate.provider);
-        let plan = request
-            .to_live_set_plan(
-                &candidate.provider,
-                candidate.context.geometry,
-                Some(&lifetimes),
-            )
-            .map_err(pricing_error)?;
-        let plan_peak = plan.unified_peak_bytes().map_err(pricing_error)?;
-        if plan_peak != request.peak_bytes() {
-            return Err(no_evidence(format!(
-                "{}: RequestLiveSetPlan peak ({plan_peak} B) diverges from request pricing ({} B)",
-                candidate.provider,
-                request.peak_bytes()
-            )));
-        }
+        mlx_gen::gen_core::bind_ios_process_growth_envelope(&mut request_plan, demand)
+            .map_err(|e| pricing_error(Error::Unsupported(e.to_string())))?;
         premises.sort();
         premises.dedup();
         return Ok((
@@ -2117,7 +2153,7 @@ fn anchored_demand_using_source_capacity(
             AdmissionBasis::EngineeringEstimate,
             optimized.quantum_calibration(),
             premises,
-            plan,
+            request_plan,
         ));
     }
     // A provider's premise-mode bounder is selected ONLY when the policy approves its exact
@@ -2187,13 +2223,15 @@ fn anchored_demand_using_source_capacity(
             execution_facts,
         )
     };
+    let request = to_bounder_pricing(&request_program, request_baseline.cloned(), None)?;
     let measured = anchor::measured_anchor(base).map_err(no_evidence)?;
-    let (base_context, at_base) = match source_metadata_capacity.as_mut() {
+    let (base_context, base_program) = match source_metadata_capacity.as_mut() {
         Some(next) => {
             price_anchor_using_source_capacity(registry, candidate, base, Some(&mut **next))?
         }
         None => price_anchor(registry, candidate, base)?,
     };
+    let at_base = to_bounder_pricing(&base_program, None, Some(base))?;
     let request_side = IosBoundRequest {
         pricing: &request_context,
         replay: None,
@@ -2239,7 +2277,7 @@ fn anchored_demand_using_source_capacity(
     // the SAME approved model): an under-prediction of the measured resident anchor fails the
     // whole family's derivations closed. This is the model's two-endpoint validation.
     if let Some(resident) = resident {
-        let (optimized_context, at_optimized) = match source_metadata_capacity.as_mut() {
+        let (optimized_context, optimized_program) = match source_metadata_capacity.as_mut() {
             Some(next) => price_anchor_using_source_capacity(
                 registry,
                 candidate,
@@ -2248,7 +2286,7 @@ fn anchored_demand_using_source_capacity(
             )?,
             None => price_anchor(registry, candidate, optimized)?,
         };
-        let (resident_context, at_resident) = match source_metadata_capacity.as_mut() {
+        let (resident_context, resident_program) = match source_metadata_capacity.as_mut() {
             Some(next) => price_anchor_using_source_capacity(
                 registry,
                 candidate,
@@ -2257,6 +2295,8 @@ fn anchored_demand_using_source_capacity(
             )?,
             None => price_anchor(registry, candidate, resident)?,
         };
+        let at_optimized = to_bounder_pricing(&optimized_program, None, Some(optimized))?;
+        let at_resident = to_bounder_pricing(&resident_program, None, Some(resident))?;
         let optimized_request = optimized_context.request();
         let resident_request = resident_context.request();
         let endpoint = certify(
@@ -2302,14 +2342,14 @@ fn anchored_demand_using_source_capacity(
     let margin = base
         .margin_bytes()
         .ok_or_else(|| no_evidence("no capture".into()))?;
-    let lifetimes = route_lifetimes(registry, &candidate.provider);
-    let plan = request
-        .to_live_set_plan(
-            &candidate.provider,
-            candidate.context.geometry,
-            Some(&lifetimes),
-        )
-        .map_err(pricing_error)?;
+    let mut plan = crate::pricing::build_program_live_set_plan(
+        registry,
+        &candidate.provider,
+        pricing_spec,
+        candidate.context.geometry,
+        &request_program,
+    )
+    .map_err(pricing_error)?;
     let plan_peak = plan.unified_peak_bytes().map_err(pricing_error)?;
     if plan_peak != request.peak_bytes() {
         return Err(no_evidence(format!(
@@ -2318,6 +2358,8 @@ fn anchored_demand_using_source_capacity(
             request.peak_bytes()
         )));
     }
+    mlx_gen::gen_core::bind_ios_process_growth_envelope(&mut plan, derived.demand)
+        .map_err(|e| pricing_error(Error::Unsupported(e.to_string())))?;
     Ok((
         derived.demand,
         margin,
@@ -2654,15 +2696,12 @@ fn admit_one_with_retirement(
                         selection: &context.selection,
                         plan,
                         margin_bytes,
-                        anchor_demand_bytes: Some(demand_bytes),
                         now: reading,
                         at_admission: reading,
                         cap_bytes: budget.total_bytes.saturating_add(budget.reclaimable_bytes),
                     },
                 )
-                .map_err(|error| {
-                    AdmissionError::refused(RefusalKind::Capacity, error.to_string())
-                })?;
+                .map_err(map_plan_admission_error)?;
                 debug_assert_eq!(receipt.demand_bytes, demand_bytes);
             }
         } else {
@@ -4184,9 +4223,8 @@ mod original_z_execution_sidecar_tests {
                     .then(|| WeightsSource::File(control.to_owned())),
             );
             spec.quantize = Some(Quant::Q8);
-            match mlx_gen_z_image::quantum_pricing::configured_overlay_semantic_facts_for(
-                provider, &spec,
-            ) {
+            match mlx_gen_z_image::adapters::configured_overlay_semantic_facts_for(provider, &spec)
+            {
                 Err(error) => failures.push(format!("constructor-view {provider}: {error}")),
                 Ok(graph) if provider == crate::zimage::Z_IMAGE_TURBO_CONTROL_ID => {
                     if graph["control"]["main_places"]
@@ -4420,12 +4458,11 @@ mod original_z_execution_sidecar_tests {
         );
         // Resolve EVERY actual production target/schema before the positive EvidenceKey. This
         // is metadata validation only; it loads no model and is not catalog execution coverage.
-        let _configured_graph =
-            mlx_gen_z_image::quantum_pricing::configured_overlay_semantic_facts_for(
-                provider,
-                &candidate.spec,
-            )
-            .expect("PUBLIC_COMPLETE_ACTUAL_CONFIGURED_PROJECTION_SCHEMA");
+        let _configured_graph = mlx_gen_z_image::adapters::configured_overlay_semantic_facts_for(
+            provider,
+            &candidate.spec,
+        )
+        .expect("PUBLIC_COMPLETE_ACTUAL_CONFIGURED_PROJECTION_SCHEMA");
         let key = evidence_key(
             registry,
             &candidate,
@@ -4701,6 +4738,143 @@ mod source_capacity_transport_tests {
         .unwrap();
         assert_eq!((first, second), (1, 2));
         assert_eq!(seen, vec![13, 17]);
+    }
+}
+
+fn map_plan_admission_error(error: mlx_gen::gen_core::IosPlanAdmissionError) -> AdmissionError {
+    let kind = match &error {
+        mlx_gen::gen_core::IosPlanAdmissionError::Strategy(_) => RefusalKind::Strategy,
+        mlx_gen::gen_core::IosPlanAdmissionError::Capacity { .. } => RefusalKind::Capacity,
+    };
+    AdmissionError::refused(kind, error.to_string())
+}
+
+#[cfg(test)]
+mod plan_admission_error_classification_tests {
+    use super::*;
+    use mlx_gen::gen_core::{
+        admit_ios_request_live_set_plan, ComponentLifetimes, IosPlanAdmissionInput,
+        IosProcessMemoryReading, MemoryStrategy, IOS_APP_MEMORY_CAP_BYTES,
+    };
+
+    #[test]
+    fn plan_admission_preserves_strategy_vs_capacity_refusal_kinds() {
+        let registry = crate::provider_registry().unwrap();
+        let spec = crate::anima_turbo_load_spec(mlx_gen::WeightsSource::Dir(
+            "/nonexistent/plan-admission-refusal-fixture".into(),
+        ));
+        let provider = crate::ANIMA_TURBO_ID;
+        let contract = registry
+            .weights_free_memory_contract(provider, &spec)
+            .unwrap()
+            .unwrap();
+        let lifetimes = crate::pricing::route_lifetimes(&registry, provider);
+        let tier = mlx_gen::request_scope::loaded_tier(&spec);
+        let valid_sel = contract
+            .representative_selection(MemoryStrategy::BoundedTransformerResidency, tier, false)
+            .unwrap();
+
+        let plan = mlx_gen::gen_core::build_ios_stage_envelope_plan(
+            provider,
+            &contract,
+            &lifetimes,
+            mlx_gen::gen_core::MemoryGeometry {
+                width: 512,
+                height: 512,
+                batch: 1,
+                frames: 1,
+                reference_count: 0,
+            },
+            false,
+            512 * (1 << 20),
+        )
+        .unwrap();
+
+        let roomy = IosProcessMemoryReading {
+            footprint_bytes: Some(128 * (1 << 20)),
+            available_bytes: Some(2048 * (1 << 20)),
+        };
+
+        // 1. Invalid selection (unserved Resident OR invalid decode_tile_edge) -> Strategy (NOT
+        // Capacity) even when memory is roomy.
+        let mut wrong_sel = valid_sel.clone();
+        wrong_sel.strategy = MemoryStrategy::Resident;
+        wrong_sel.parameters.decode_tile_edge = Some(17);
+        let err = admit_ios_request_live_set_plan(IosPlanAdmissionInput {
+            contract: &contract,
+            lifetimes: &lifetimes,
+            selection: &wrong_sel,
+            plan: &plan,
+            margin_bytes: 0,
+            now: roomy,
+            at_admission: roomy,
+            cap_bytes: IOS_APP_MEMORY_CAP_BYTES,
+        })
+        .unwrap_err();
+        assert_eq!(
+            map_plan_admission_error(err).refusal_kind(),
+            Some(RefusalKind::Strategy)
+        );
+
+        // 2. Empty ComponentLifetimes for an optimized staged strategy -> Strategy (NOT Capacity).
+        let empty_lifetimes = ComponentLifetimes::default();
+        let err = admit_ios_request_live_set_plan(IosPlanAdmissionInput {
+            contract: &contract,
+            lifetimes: &empty_lifetimes,
+            selection: &valid_sel,
+            plan: &plan,
+            margin_bytes: 0,
+            now: roomy,
+            at_admission: roomy,
+            cap_bytes: IOS_APP_MEMORY_CAP_BYTES,
+        })
+        .unwrap_err();
+        assert_eq!(
+            map_plan_admission_error(err).refusal_kind(),
+            Some(RefusalKind::Strategy)
+        );
+
+        // 3. Valid contract/lifetimes + tight available headroom -> Capacity.
+        let tight = IosProcessMemoryReading {
+            footprint_bytes: Some(128 * (1 << 20)),
+            available_bytes: Some(256 * (1 << 20)),
+        };
+        let err = admit_ios_request_live_set_plan(IosPlanAdmissionInput {
+            contract: &contract,
+            lifetimes: &lifetimes,
+            selection: &valid_sel,
+            plan: &plan,
+            margin_bytes: 0,
+            now: tight,
+            at_admission: tight,
+            cap_bytes: IOS_APP_MEMORY_CAP_BYTES,
+        })
+        .unwrap_err();
+        assert_eq!(
+            map_plan_admission_error(err).refusal_kind(),
+            Some(RefusalKind::Capacity)
+        );
+
+        // 4. Valid contract/lifetimes + exceeding 6144 MiB app cap -> Capacity.
+        let huge_held = IosProcessMemoryReading {
+            footprint_bytes: Some(IOS_APP_MEMORY_CAP_BYTES - 100 * (1 << 20)),
+            available_bytes: Some(2048 * (1 << 20)),
+        };
+        let err = admit_ios_request_live_set_plan(IosPlanAdmissionInput {
+            contract: &contract,
+            lifetimes: &lifetimes,
+            selection: &valid_sel,
+            plan: &plan,
+            margin_bytes: 0,
+            now: huge_held,
+            at_admission: huge_held,
+            cap_bytes: IOS_APP_MEMORY_CAP_BYTES,
+        })
+        .unwrap_err();
+        assert_eq!(
+            map_plan_admission_error(err).refusal_kind(),
+            Some(RefusalKind::Capacity)
+        );
     }
 }
 

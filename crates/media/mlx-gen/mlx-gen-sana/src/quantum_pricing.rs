@@ -25,7 +25,9 @@ use mlx_gen::attention::AttentionBudget;
 #[cfg(test)]
 use mlx_gen::gen_core::WeightsSource;
 use mlx_gen::gen_core::{MemoryMode, OffloadPolicy};
-use mlx_gen::ios_pricing::{IosPhase, IosPricing, IosPricingRequest, IosWindowPrice, IosWorkBasis};
+use mlx_gen::ios_pricing::{
+    IosPhase, IosPricingRequest, IosQuantumProgram, IosQuantumWindowSpec, IosWorkBasis,
+};
 use mlx_gen::ios_quantum::{elementwise_bytes, load_floor_bytes, sampler_step_bytes, tensor_bytes};
 use mlx_gen::tiling::{TilingConfig, VaeTiling};
 use mlx_gen::{Error, Result};
@@ -616,7 +618,7 @@ pub struct PricedQuantum {
     pub resident_bytes: u64,
     pub scratch_bytes: u64,
     pub label: &'static str,
-    pub window: IosWindowPrice,
+    pub window: IosQuantumWindowSpec,
 }
 
 /// Gemma-2's compute width and the largest promoted dense-weight copy of any layer
@@ -715,17 +717,17 @@ fn entry_weight_bytes(inv: &Inventory, cfg: &SanaTransformerConfig) -> Result<u6
     Ok(total)
 }
 
-/// Price one request (see the module doc): every phase's worst quantum. Pure over `facts` and
-/// `plan`.
-pub fn price(facts: &SanaPricingFacts, plan: &SanaPricingPlan) -> Result<IosPricing> {
-    let mut pricing = IosPricing::default();
+/// Declare one request's quantum program: every counted window across phases, pure over `facts`
+/// and `plan`.
+pub fn price(facts: &SanaPricingFacts, plan: &SanaPricingPlan) -> Result<IosQuantumProgram> {
+    let mut program = IosQuantumProgram::default();
     for q in priced_quanta(facts, plan)? {
-        pricing.take_window(q.window);
+        program.take_window(q.window);
     }
     if !plan.img2img {
-        pricing.phase_not_run(IosPhase::Encode, "text mode has no reference encode");
+        program.phase_not_run(IosPhase::Encode, "text mode has no reference encode");
     }
-    Ok(pricing)
+    Ok(program)
 }
 
 /// Every counted quantum `plan` runs on `facts`, in run order (the guards' own formulas at the
@@ -851,7 +853,7 @@ fn priced_quanta_in_regime(
                 },
                 ..Default::default()
             };
-            let window = IosWindowPrice {
+            let window = IosQuantumWindowSpec {
                 phase,
                 class: Some(format!(
                     "sana/{}/{}/{label}/source-op-{}",
@@ -860,7 +862,7 @@ fn priced_quanta_in_regime(
                     *point
                 )),
                 label: label.into(),
-                resident_bytes: structural,
+                structural_bytes: structural,
                 held_bytes: held,
                 scratch_bytes,
                 basis: Some(basis),
@@ -1090,15 +1092,15 @@ enum PricingSampling {
     Scm(crate::sampling::ResolvedSprintControls),
 }
 
-pub fn ios_pricing(req: &IosPricingRequest<'_>) -> Result<IosPricing> {
-    ios_pricing_in_regime(req, SanaPricingRegime::Ordinary)
+pub fn quantum_program(req: &IosPricingRequest<'_>) -> Result<IosQuantumProgram> {
+    quantum_program_in_regime(req, SanaPricingRegime::Ordinary)
 }
-/// Actual source-regime projection. This is raw pricing only, not authority
+/// Actual source-regime projection. This declares raw quanta only, not authority
 /// to execute a joined regime or to obtain optimistic native bounds.
-pub fn ios_pricing_in_regime(
+pub fn quantum_program_in_regime(
     req: &IosPricingRequest<'_>,
     regime: SanaPricingRegime,
-) -> Result<IosPricing> {
+) -> Result<IosQuantumProgram> {
     req.validate_work_context()?;
     let generation = mlx_gen::sampler::flow_sampling::require_generation(req.generation)?;
     let has_init = matches!(req.mode, MemoryMode::ImageToImage);
@@ -1124,19 +1126,19 @@ pub fn ios_pricing_in_regime(
 
 /// Explicit payload-free captured-controls replay. No GenerationRequest or media carrier is
 /// constructed; typed mode supplies init presence and the anchor supplies its serial count.
-pub fn ios_pricing_with_token(
+pub fn quantum_program_with_token(
     req: &IosPricingRequest<'_>,
     token: &str,
     count: u32,
-) -> Result<IosPricing> {
-    ios_pricing_with_token_in_regime(req, token, count, SanaPricingRegime::Ordinary)
+) -> Result<IosQuantumProgram> {
+    quantum_program_with_token_in_regime(req, token, count, SanaPricingRegime::Ordinary)
 }
-pub fn ios_pricing_with_token_in_regime(
+pub fn quantum_program_with_token_in_regime(
     req: &IosPricingRequest<'_>,
     token: &str,
     count: u32,
     regime: SanaPricingRegime,
-) -> Result<IosPricing> {
+) -> Result<IosQuantumProgram> {
     req.validate_work_context()?;
     let has_init = matches!(req.mode, MemoryMode::ImageToImage);
     let sampling = match req.provider {
@@ -1230,7 +1232,7 @@ fn price_request_controls(
     req: &IosPricingRequest<'_>,
     count: u32,
     sampling: PricingSampling,
-) -> Result<IosPricing> {
+) -> Result<IosQuantumProgram> {
     price_request_controls_in_regime(req, count, sampling, SanaPricingRegime::Ordinary)
 }
 fn price_request_controls_in_regime(
@@ -1238,7 +1240,7 @@ fn price_request_controls_in_regime(
     count: u32,
     sampling: PricingSampling,
     regime: SanaPricingRegime,
-) -> Result<IosPricing> {
+) -> Result<IosQuantumProgram> {
     let (facts, plan) = resolve_source_plan(req, count)?;
     let (sprint, img2img) = (plan.sprint, plan.img2img);
     let cfg_on = matches!(&sampling, PricingSampling::Flow(flow) if flow.effective_guidance().is_some_and(|g| g > 1.0));
@@ -1322,7 +1324,7 @@ fn price_request_controls_in_regime(
         }
         (families, sampling.host_schedule_bytes()?, false)
     };
-    let mut pricing = IosPricing::default();
+    let mut program = IosQuantumProgram::default();
     for quantum in priced_quanta_in_regime(&facts, &plan, cfg_on, regime)? {
         if regime == SanaPricingRegime::RetiredLifecycle
             && !reference_active
@@ -1353,7 +1355,7 @@ fn price_request_controls_in_regime(
                     .saturating_add(held)
                     .saturating_add(forward_input)
                     .saturating_add(host_schedule);
-                pricing.take_window(window);
+                program.take_window(window);
             }
             if !sprint && step {
                 let mut final_window = quantum.window.clone();
@@ -1362,7 +1364,7 @@ fn price_request_controls_in_regime(
                     final_window.class.as_deref().unwrap()
                 ));
                 final_window.held_bytes = final_window.held_bytes.saturating_add(host_schedule);
-                pricing.take_window(final_window);
+                program.take_window(final_window);
             }
         } else {
             let mut window = quantum.window;
@@ -1378,18 +1380,18 @@ fn price_request_controls_in_regime(
                 ));
                 window.held_bytes = window.held_bytes.saturating_add(host_schedule);
             }
-            pricing.take_window(window);
+            program.take_window(window);
         }
     }
     if !img2img {
-        pricing.phase_not_run(IosPhase::Encode, "text mode has no reference encode");
+        program.phase_not_run(IosPhase::Encode, "text mode has no reference encode");
     } else if regime == SanaPricingRegime::RetiredLifecycle && !reference_active {
-        pricing.phase_not_run(
+        program.phase_not_run(
             IosPhase::Encode,
             "actual sampling has no active reference encode",
         );
     }
-    Ok(pricing)
+    Ok(program)
 }
 
 mod native_alloc;

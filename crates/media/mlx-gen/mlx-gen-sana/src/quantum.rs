@@ -754,7 +754,8 @@ mod reachable_sizes {
                                 transform: None,
                                 depth: None,
                             };
-                            let pricing = crate::quantum_pricing::ios_pricing(&req).unwrap();
+                            let program = crate::quantum_pricing::quantum_program(&req).unwrap();
+                            let pricing = mlx_gen::ios_pricing::assemble_ios_pricing(&program);
                             for p in &pricing.phases {
                                 let peak = p.peak_bytes() + PROCESS_RESERVE_BYTES;
                                 let fits = peak <= ENTITLED_MIB * MIB;

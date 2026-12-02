@@ -1,11 +1,13 @@
 //! Shared header-only safetensors tensor inventory and dtype helpers for iOS pricing (`SW-7015`).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use mlx_rs::Dtype;
 
-use crate::gen_core::weightsmeta::{safetensors_path_tensor_headers, Dtype as StoredDtype};
+use crate::gen_core::weightsmeta::{
+    safetensors_path_tensor_headers, Dtype as StoredDtype, SafetensorsTensorHeader,
+};
 use crate::{Error, Result};
 
 /// Map a backend-neutral safetensors header dtype to the corresponding MLX tensor dtype.
@@ -43,11 +45,24 @@ pub struct HeaderTensor {
 pub struct HeaderInventory(pub BTreeMap<String, HeaderTensor>);
 
 impl HeaderInventory {
-    /// Read every safetensors header under `path` without touching tensor payload bytes.
-    pub fn read(path: &Path) -> Result<Self> {
-        let headers = safetensors_path_tensor_headers(path)
-            .map_err(|e| Error::Msg(format!("{}: {e}", path.display())))?;
-        Ok(Self(
+    /// Read raw safetensors headers under `path` without touching tensor payload bytes.
+    pub fn read_raw(path: &Path) -> Result<Vec<SafetensorsTensorHeader>> {
+        safetensors_path_tensor_headers(path)
+            .map_err(|e| Error::Msg(format!("{}: {e}", path.display())))
+    }
+
+    /// Read raw safetensors headers across explicit shard `files` without touching payloads.
+    pub fn read_raw_files(files: &[PathBuf]) -> Result<Vec<SafetensorsTensorHeader>> {
+        let mut headers = Vec::new();
+        for file in files {
+            headers.extend(Self::read_raw(file)?);
+        }
+        Ok(headers)
+    }
+
+    /// Build a [`HeaderInventory`] map from parsed safetensors headers.
+    pub fn from_raw_headers(headers: Vec<SafetensorsTensorHeader>) -> Self {
+        Self(
             headers
                 .into_iter()
                 .map(|h| {
@@ -60,7 +75,21 @@ impl HeaderInventory {
                     (h.name, tensor)
                 })
                 .collect(),
-        ))
+        )
+    }
+
+    /// Read every safetensors header under `path` without touching tensor payload bytes.
+    pub fn read(path: &Path) -> Result<Self> {
+        Self::read_raw(path).map(Self::from_raw_headers)
+    }
+
+    /// Read every safetensors header across `files` without touching tensor payload bytes.
+    pub fn read_files(files: &[PathBuf]) -> Result<Self> {
+        Self::read_raw_files(files).map(Self::from_raw_headers)
+    }
+
+    pub fn stored_bytes_for_prefix(&self, prefix: &str) -> u64 {
+        self.stored_where(|k| k.starts_with(prefix))
     }
 
     pub fn stored_where(&self, pred: impl Fn(&str) -> bool) -> u64 {

@@ -171,14 +171,18 @@ fn bounder_impl(
     let legacy_anchor;
     let legacy_request;
     let (source_anchor, source_request, identity) = if let Some(prepared) = prepared {
+        legacy_anchor = mlx_gen::ios_pricing::assemble_ios_pricing(&prepared.anchor.facts.program);
+        legacy_request =
+            mlx_gen::ios_pricing::assemble_ios_pricing(&prepared.request.facts.program);
         (
-            &prepared.anchor.facts.pricing,
-            &prepared.request.facts.pricing,
+            &legacy_anchor,
+            &legacy_request,
             AnchorIdentity::from_sources(&prepared.anchor.sources),
         )
     } else {
         legacy_anchor = anchor_source_pricing(anchor_request, anchor_replay)?;
-        legacy_request = super::ios_pricing(request)?;
+        legacy_request =
+            mlx_gen::ios_pricing::assemble_ios_pricing(&super::quantum_program(request)?);
         (
             &legacy_anchor,
             &legacy_request,
@@ -308,21 +312,24 @@ fn anchor_source_pricing(
     req: &IosPricingRequest<'_>,
     replay: Option<IrisReplay<'_>>,
 ) -> Result<IosPricing> {
-    match (req.provider, replay) {
-        (_, None) => super::ios_pricing(req),
+    let program = match (req.provider, replay) {
+        (_, None) => super::quantum_program(req)?,
         (crate::model::MODEL_ID, Some(IrisReplay::Generation(token))) => {
-            super::ios_pricing_with_token(req, token)
+            super::quantum_program_with_token(req, token)?
         }
         (crate::depth::DEPTH_MODEL_ID, Some(IrisReplay::Depth(token))) => {
-            Ok(super::pricing_facts_with_depth_token(req, token)?.pricing)
+            super::pricing_facts_with_depth_token(req, token)?.program
         }
         (crate::restoration::MODEL_ID, Some(IrisReplay::Restoration(token))) => {
-            Ok(super::pricing_facts_with_restoration_token(req, token)?.pricing)
+            super::pricing_facts_with_restoration_token(req, token)?.program
         }
-        (provider, Some(_)) => Err(Error::Unsupported(format!(
-            "{provider}: Iris replay token belongs to another task"
-        ))),
-    }
+        (provider, Some(_)) => {
+            return Err(Error::Unsupported(format!(
+                "{provider}: Iris replay token belongs to another task"
+            )))
+        }
+    };
+    Ok(mlx_gen::ios_pricing::assemble_ios_pricing(&program))
 }
 
 /// The anchor run's actual execution identity, as its production code emits it.

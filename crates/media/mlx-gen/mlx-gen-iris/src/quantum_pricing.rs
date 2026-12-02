@@ -36,7 +36,9 @@ use gen_core_iris::{
 };
 use mlx_gen::gen_core::weightsmeta::{Dtype as Stored, SafetensorsTensorHeader as Header};
 use mlx_gen::gen_core::{GenerationMemory, LoadShape, MemoryMode, OffloadPolicy, Precision};
-use mlx_gen::ios_pricing::{IosPhase, IosPricing, IosPricingRequest, IosWindowPrice, IosWorkBasis};
+use mlx_gen::ios_pricing::{
+    IosPhase, IosPricingRequest, IosQuantumProgram, IosQuantumWindowSpec, IosWorkBasis,
+};
 use mlx_gen::ios_quantum::{sampler_step_bytes, tensor_bytes};
 use mlx_gen::{Error, GenerationRequest, Quant, Result};
 
@@ -849,9 +851,9 @@ pub fn quantum_labels() -> Vec<&'static str> {
     labels
 }
 
-/// Price one Iris request: see the module docs.
-pub fn ios_pricing(req: &IosPricingRequest<'_>) -> Result<IosPricing> {
-    Ok(pricing_facts(req)?.pricing)
+/// Declare the quantum program for one Iris request: see the module docs.
+pub fn quantum_program(req: &IosPricingRequest<'_>) -> Result<IosQuantumProgram> {
+    Ok(pricing_facts(req)?.program)
 }
 
 pub fn pricing_facts(req: &IosPricingRequest<'_>) -> Result<PricingFacts> {
@@ -874,11 +876,11 @@ pub fn pricing_facts_with_token(
 
 /// Reprice an anchor with its OWN resolved sampling metadata, keeping actual artifact architecture.
 /// Production default pricing never changes its checkpoint config; only this metadata replay does.
-pub fn ios_pricing_with_token(
+pub fn quantum_program_with_token(
     req: &IosPricingRequest<'_>,
     token: &SamplingToken,
-) -> Result<IosPricing> {
-    Ok(pricing_facts_with_token(req, token)?.pricing)
+) -> Result<IosQuantumProgram> {
+    Ok(pricing_facts_with_token(req, token)?.program)
 }
 
 /// Explicit anchor-metadata replay: no fake RGB request is constructed. Actual work uses
@@ -2901,10 +2903,10 @@ fn guarded_pricing_facts<'a>(
     Ok(GuardedPricingFacts { facts, sources })
 }
 
-/// A request's pricing and every quantum it was folded from (`(phase, label, scratch)`).
+/// A request's quantum program and every quantum it was folded from (`(phase, label, scratch)`).
 #[derive(Default)]
 pub(crate) struct Priced {
-    pub pricing: IosPricing,
+    pub program: IosQuantumProgram,
     pub quanta: Vec<(IosPhase, &'static str, u64)>,
     phase_areas: std::collections::BTreeMap<IosPhase, u64>,
     host_analysis: Option<IrisHostAnalysis>,
@@ -2940,13 +2942,13 @@ pub fn input_storage_facts(req: &IosPricingRequest<'_>) -> Result<Option<InputSt
     }))
 }
 
-/// Actual per-phase binding area, paired with that point's price; not the legacy aggregate/source
-/// geometry. Host buffers and serial outputs are explicit resident terms, not fake forward rows.
+/// Actual per-phase binding area, paired with that point's quantum program; not the legacy aggregate/
+/// source geometry. Host buffers and serial outputs are explicit resident terms, not fake forward rows.
 #[derive(Clone, Debug)]
 pub struct PricingFacts {
-    pub pricing: IosPricing,
+    pub program: IosQuantumProgram,
     /// Diagnostic area of the compatibility summary's largest scratch check, not the area of
-    /// its independent resident maximum. Exact source-window geometry lives in `pricing.windows`.
+    /// its independent resident maximum. Exact source-window geometry lives in `program.windows`.
     pub phase_areas: std::collections::BTreeMap<IosPhase, u64>,
     pub host_analysis: Option<IrisHostAnalysis>,
     pub metadata: Option<IrisMetadataFacts>,
@@ -2955,7 +2957,7 @@ pub struct PricingFacts {
 impl Priced {
     fn into_facts(self) -> PricingFacts {
         PricingFacts {
-            pricing: self.pricing,
+            program: self.program,
             phase_areas: self.phase_areas,
             host_analysis: self.host_analysis,
             metadata: self.metadata,
@@ -2985,39 +2987,25 @@ fn take_source_at(
             Some(phase),
             "source window has wrong phase: {label}"
         );
-        let total = structural.saturating_add(held);
-        let previous = pricing.pricing.phase(phase).cloned();
-        let largest_check = previous
-            .as_ref()
+        let largest_check = pricing
+            .program
+            .conservative_phases
+            .get(&phase)
             .is_none_or(|old| scratch > old.scratch_bytes);
-        pricing.pricing.take_window(IosWindowPrice {
-            phase,
-            class: Some(format!("{class}/{label}/operator{operator}")),
-            label: label.into(),
-            resident_bytes: structural,
-            held_bytes: held,
-            scratch_bytes: scratch,
-            basis: Some(basis.clone()),
-            owner_domain: owner.into(),
-        });
-        // The public phase compatibility view promises the phase's largest guard and enough
-        // retained owners for every check. These independent maxima are a conservative envelope,
-        // NOT a coincident source point. Exact windows above remain the certificate authority;
-        // never subtract this summary or treat it as a native/physical lower bound.
-        let summary = pricing
-            .pricing
-            .phases
-            .iter_mut()
-            .find(|p| p.phase == phase)
-            .expect("the source window created its phase");
-        summary.resident_bytes = total.max(previous.as_ref().map_or(0, |old| old.resident_bytes));
+        pricing
+            .program
+            .take_conservative_window(IosQuantumWindowSpec {
+                phase,
+                class: Some(format!("{class}/{label}/operator{operator}")),
+                label: label.into(),
+                structural_bytes: structural,
+                held_bytes: held,
+                scratch_bytes: scratch,
+                basis: Some(basis.clone()),
+                owner_domain: owner.into(),
+            });
         if largest_check {
-            summary.scratch_bytes = scratch;
-            summary.binding = label.into();
             pricing.phase_areas.insert(phase, area);
-        } else if let Some(previous) = previous {
-            summary.scratch_bytes = previous.scratch_bytes;
-            summary.binding = previous.binding;
         }
         pricing.quanta.push((phase, label, scratch));
     }
@@ -3417,7 +3405,7 @@ fn generation(
     // Outside the denoise a streamed backbone holds no window: only its skeleton.
     let warm_bb = if staged { 0 } else { bb.resident };
     let mut pricing = Priced::default();
-    pricing.pricing.phase_not_run(
+    pricing.program.phase_not_run(
         IosPhase::Encode,
         "Iris text generation has no init-image encoder",
     );
@@ -4561,7 +4549,7 @@ fn restoration_with_sources(
     // A streamed backbone holds a window only inside its forward (the tile phase).
     let rb = bb.resident + states;
     let mut pricing = Priced::default();
-    pricing.pricing.phase_not_run(
+    pricing.program.phase_not_run(
         IosPhase::Conditioning,
         "Iris restoration loads shipped empty-prompt states, no text tower",
     );
@@ -4946,7 +4934,7 @@ fn depth_with_sources(
         }
     };
     let mut pricing = Priced::default();
-    pricing.pricing.phase_not_run(
+    pricing.program.phase_not_run(
         IosPhase::Conditioning,
         "Iris depth uses shipped empty prompt, no text tower",
     );
@@ -5705,12 +5693,12 @@ mod tests {
                     area,
                 );
             }
-            let phase = priced.pricing.phase(IosPhase::Denoise).unwrap();
+            let assembled = mlx_gen::ios_pricing::assemble_ios_pricing(&priced.program);
+            let phase = assembled.phase(IosPhase::Denoise).unwrap();
             assert_eq!((phase.resident_bytes, phase.scratch_bytes), (1000, 800));
             assert_eq!(phase.binding, dit_q::PIXEL_BLOCK);
             assert_eq!(priced.phase_areas[&IosPhase::Denoise], 9);
-            let mut windows: Vec<_> = priced
-                .pricing
+            let mut windows: Vec<_> = assembled
                 .windows
                 .iter()
                 .map(|w| (w.resident_bytes, w.held_bytes, w.scratch_bytes))
@@ -5718,11 +5706,10 @@ mod tests {
             windows.sort_unstable();
             assert_eq!(windows, [(200, 200, 800), (900, 100, 100)]);
             assert_eq!(
-                priced
-                    .pricing
+                assembled
                     .windows
                     .iter()
-                    .map(IosWindowPrice::logical_peak_bytes)
+                    .map(mlx_gen::ios_pricing::IosWindowPrice::logical_peak_bytes)
                     .max(),
                 Some(1200)
             );
@@ -5752,10 +5739,11 @@ mod tests {
             priced.quanta,
             [(IosPhase::Load, crate::adapters::ADAPTER_HOST_QUANTUM, 0)]
         );
-        assert_eq!(priced.pricing.windows.len(), 1);
-        assert_eq!(priced.pricing.windows[0].scratch_bytes, 0);
-        assert_eq!(priced.pricing.windows[0].logical_peak_bytes(), 15);
-        let phase = priced.pricing.phase(IosPhase::Load).unwrap();
+        let assembled = mlx_gen::ios_pricing::assemble_ios_pricing(&priced.program);
+        assert_eq!(assembled.windows.len(), 1);
+        assert_eq!(assembled.windows[0].scratch_bytes, 0);
+        assert_eq!(assembled.windows[0].logical_peak_bytes(), 15);
+        let phase = assembled.phase(IosPhase::Load).unwrap();
         assert_eq!(phase.scratch_bytes, 0);
         assert_eq!(phase.resident_bytes, 15);
     }
@@ -6122,9 +6110,10 @@ mod guarded_source_tests {
             }
             _ => unreachable!(),
         };
-        let legacy = ios_pricing(&req).unwrap();
-        assert_eq!(held.pricing.phases, legacy.phases);
-        assert_eq!(held.pricing.windows, legacy.windows);
+        let legacy = mlx_gen::ios_pricing::assemble_ios_pricing(&quantum_program(&req).unwrap());
+        let held_pricing = mlx_gen::ios_pricing::assemble_ios_pricing(&held.program);
+        assert_eq!(held_pricing.phases, legacy.phases);
+        assert_eq!(held_pricing.windows, legacy.windows);
         let old_native = native_ledger::cumulative_native_upper_any(&req, 16384).unwrap();
         let cpu = native_ledger::cumulative_native_upper_from_sources(
             &req,

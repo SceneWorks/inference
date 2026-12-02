@@ -35,7 +35,10 @@ use std::path::PathBuf;
 use mlx_gen::attention::AttentionPlan;
 use mlx_gen::gen_core::weightsmeta::{Dtype as HeaderDtype, SafetensorsTensorHeader};
 use mlx_gen::gen_core::{GenerationMemory, LoadShape, LoadSpec, MemoryMode, WeightsSource};
-use mlx_gen::ios_pricing::{IosPhase, IosPricing, IosPricingRequest, IosWindowPrice, IosWorkBasis};
+use mlx_gen::ios_pricing::{
+    assemble_ios_pricing, IosPhase, IosPricing, IosPricingRequest, IosQuantumProgram,
+    IosQuantumWindowSpec, IosWorkBasis,
+};
 use mlx_gen::ios_quantum::{Backend, ConvCall};
 use mlx_gen::weights::Weights;
 #[cfg(test)]
@@ -174,8 +177,8 @@ fn reject_active_pag(generation: &mlx_gen::GenerationRequest, context: &str) -> 
     Ok(())
 }
 
-/// Price one iOS request header-only on the device backend (Metal).
-pub fn ios_pricing(req: &IosPricingRequest<'_>) -> Result<IosPricing> {
+/// Declarative per-phase quantum program for one iOS request, header-only on the device backend (Metal).
+pub fn quantum_program(req: &IosPricingRequest<'_>) -> Result<IosQuantumProgram> {
     req.validate_work_context()?;
     let generation = mlx_gen::sampler::flow_sampling::require_generation(req.generation)?;
     let (true_refs, masks, controls) = pricing_roles_from_kinds(
@@ -243,9 +246,9 @@ pub fn ios_bounder_with_execution(
 }
 
 /// One side's EXACT execution resolution: route, windowed execution plan, O(1) controls and the
-/// source-generated pricing it must match. An actual GenerationRequest wins; a payload-free
+/// source-generated quantum program it must match. An actual GenerationRequest wins; a payload-free
 /// anchor resolves from its recorded recipe token and typed roles exactly as
-/// `ios_pricing_with_token` does. Neither present refuses.
+/// `quantum_program_with_token` does. Neither present refuses.
 fn resolve_bound_side(
     side: &mlx_gen::ios_pricing::IosBoundRequest<'_>,
     analysis_budget_bytes: u64,
@@ -253,7 +256,7 @@ fn resolve_bound_side(
     Route,
     mlx_gen::sampler::flow_sampling::ResolvedFlowSampling,
     mlx_gen::sampler::flow_sampling::ResolvedFlowControls,
-    IosPricing,
+    IosQuantumProgram,
 )> {
     let req = side.pricing;
     if let Some(generation) = req.generation {
@@ -266,19 +269,19 @@ fn resolve_bound_side(
         )?;
         let initial_width = crate::sampling::initial_state_width(generation, true_refs == 1)?;
         let route = Route::from_controls(req, generation.count, initial_width, true_refs)?;
-        let pricing = ios_pricing(req)?;
+        let program = quantum_program(req)?;
         let controls = crate::sampling::resolve_with_init(generation, route.mode.img2img())?;
         // Bounded EXACT analysis: refuse before the step-dependent schedule is built.
         controls.check_capture_schedule_bytes(analysis_budget_bytes)?;
         let sampling = crate::sampling::resolve_actual_with_init(generation, route.mode.img2img())?;
-        return Ok((route, sampling, controls, pricing));
+        return Ok((route, sampling, controls, program));
     }
     let replay = side.replay.ok_or_else(|| {
         Error::Unsupported(
             "z-image transfer certificate needs an actual generation request or a recorded replay token".into(),
         )
     })?;
-    let pricing = ios_pricing_with_token(
+    let program = quantum_program_with_token(
         req,
         replay.token,
         req.geometry.batch,
@@ -292,7 +295,7 @@ fn resolve_bound_side(
         crate::sampling::defaults(),
         mlx_gen::TimestepConvention::OneMinusSigma,
     )?;
-    // SAME init rule as ios_pricing_with_token: the effective (reference-over-global) strength.
+    // SAME init rule as quantum_program_with_token: the effective (reference-over-global) strength.
     let active_init = replay.true_reference_count == 1
         && crate::pipeline::init_time_step(controls.steps(), recipe.effective_strength()) > 0;
     let route = Route::from_controls(
@@ -311,7 +314,7 @@ fn resolve_bound_side(
             "z-image replay token does not resolve to its own execution plan".into(),
         ));
     }
-    Ok((route, sampling, controls, pricing))
+    Ok((route, sampling, controls, program))
 }
 
 /// The shared certificate consumer for both entry points.
@@ -337,6 +340,8 @@ fn certify_transfer(
     let (_, _, _, expected_anchor) = resolve_bound_side(anchor, analysis_budget_bytes)?;
     let (route, sampling, controls, expected_request) =
         resolve_bound_side(request, analysis_budget_bytes)?;
+    let expected_anchor = assemble_ios_pricing(&expected_anchor);
+    let expected_request = assemble_ios_pricing(&expected_request);
     if !matches_source(&expected_anchor, anchor_pricing)
         || !matches_source(&expected_request, request_pricing)
     {
@@ -478,7 +483,7 @@ mod production_bounder_tests {
             ..base_req
         };
         assert!(matches!(
-            ios_pricing(&active_req),
+            quantum_program(&active_req),
             Err(Error::Unsupported(ref msg)) if msg.contains("PAG")
         ));
         assert!(matches!(
@@ -529,12 +534,12 @@ mod production_bounder_tests {
             },
             ..Default::default()
         };
-        let noop_err = ios_pricing(&IosPricingRequest {
+        let noop_err = quantum_program(&IosPricingRequest {
             generation: Some(&noop_gen),
             ..base_req
         })
         .unwrap_err();
-        let none_err = ios_pricing(&IosPricingRequest {
+        let none_err = quantum_program(&IosPricingRequest {
             generation: Some(&none_gen),
             ..base_req
         })
@@ -576,14 +581,14 @@ pub fn ios_certified_bounder(
 /// Payload-free anchor replay. No GenerationRequest or RGB carrier is constructed. The caller
 /// supplies explicit typed roles from its validated closed conditioning set, never an aggregate
 /// guessed to be a Reference count. No compatibility wrapper invents missing role facts.
-pub fn ios_pricing_with_token(
+pub fn quantum_program_with_token(
     req: &IosPricingRequest<'_>,
     token: &str,
     count: u32,
     true_reference_count: u32,
     mask_count: u32,
     control_count: u32,
-) -> Result<IosPricing> {
+) -> Result<IosQuantumProgram> {
     req.validate_work_context()?;
     validate_pricing_roles(
         req.provider,
@@ -613,7 +618,7 @@ fn price_request_controls(
     route: Route,
     sampling: mlx_gen::sampler::flow_sampling::ResolvedFlowControls,
     initial_width: u64,
-) -> Result<IosPricing> {
+) -> Result<IosQuantumProgram> {
     price_request_controls_with_pid_work(
         req,
         route,
@@ -629,7 +634,7 @@ fn price_request_controls_with_pid_work(
     sampling: mlx_gen::sampler::flow_sampling::ResolvedFlowControls,
     initial_width: u64,
     pid_work: Option<pid_work_basis::PidWorkBasis>,
-) -> Result<IosPricing> {
+) -> Result<IosQuantumProgram> {
     if req.spec.pid.is_some() || pid_sources::requested(&sampling)? {
         // Original overlay spec/validated controls reach the fixed PiD source consumer BEFORE
         // Facts' legacy overlay refusal. Adapter-refused cases never open later PiD files.
@@ -655,7 +660,7 @@ fn price_request_controls_with_pid_work(
         return Err(Error::Unsupported(format!("{}: load-time quantization requires complete first-use and streamed source-owner windows", req.provider)));
     }
     let model = Model::new(facts)?;
-    let mut envelope = std::collections::BTreeMap::<String, IosWindowPrice>::new();
+    let mut envelope = std::collections::BTreeMap::<String, IosQuantumWindowSpec>::new();
     let mut absent = std::collections::BTreeMap::new();
     model.visit_quanta(&route, Backend::Metal, &mut |quanta| {
         if quanta.iter().any(|op| op.source_vae.as_ref().is_some_and(|world| !world.conversions.is_empty())) {
@@ -676,12 +681,12 @@ fn price_request_controls_with_pid_work(
         }
         Ok(())
     })?;
-    let mut pricing = IosPricing::default();
+    let mut program = IosQuantumProgram::default();
     for window in envelope.into_values() {
-        pricing.take_window(window);
+        program.take_window(window);
     }
-    pricing.absent_phases = absent;
-    Ok(pricing)
+    program.absent_phases = absent;
+    Ok(program)
 }
 
 /// Source-bounded callback presence, never an allocated requested-N schedule. Native Z has exactly
@@ -719,7 +724,10 @@ fn callback_parameter_history(
     }
 }
 
-fn replay_window(replay: &[Option<IosWindowPrice>], index: usize) -> Result<IosWindowPrice> {
+fn replay_window(
+    replay: &[Option<IosQuantumWindowSpec>],
+    index: usize,
+) -> Result<IosQuantumWindowSpec> {
     replay
         .get(index)
         .and_then(Option::as_ref)
@@ -733,7 +741,7 @@ fn price_source_quanta(
     route: &Route,
     sampling: &mlx_gen::sampler::flow_sampling::ResolvedFlowControls,
     initial_width: u64,
-) -> Result<IosPricing> {
+) -> Result<IosQuantumProgram> {
     let elements = u64::from(route.width / crate::pipeline::SPATIAL_SCALE)
         * u64::from(route.height / crate::pipeline::SPATIAL_SCALE)
         * crate::pipeline::LATENT_CHANNELS as u64;
@@ -810,8 +818,8 @@ fn price_source_quanta(
     } else {
         vec![0]
     };
-    let mut pricing = IosPricing::default();
-    let mut take = |mut window: IosWindowPrice| -> Result<()> {
+    let mut program = IosQuantumProgram::default();
+    let mut take = |mut window: IosQuantumWindowSpec| -> Result<()> {
         // The actual heavy closure builds its schedule before VAE init/control encodes and drops
         // it before returning latents to decode. Do not move its owners into load or late decode.
         if matches!(window.phase, IosPhase::Encode | IosPhase::Denoise) {
@@ -824,7 +832,7 @@ fn price_source_quanta(
             .held_bytes
             .checked_add(cfg_held(window.phase, &window.label))
             .ok_or_else(|| Error::Unsupported("Z CFG owners overflow".into()))?;
-        pricing.take_window(window);
+        program.take_window(window);
         Ok(())
     };
     for (index, operation) in quanta.iter().enumerate() {
@@ -980,240 +988,12 @@ fn price_source_quanta(
         }
     }
     if !route.mode.img2img() && !route.mode.control() {
-        pricing.phase_not_run(
+        program.phase_not_run(
             IosPhase::Encode,
             "text mode has neither active init nor control encode",
         );
     }
-    Ok(pricing)
-}
-
-/// Base-provider wrapper. Global dispatch across both Z-Image providers must call the explicit
-/// `_for` form; a configured ControlNet is not activated just by Some(spec.control) on base Z.
-pub fn configured_overlay_semantic_facts(spec: &LoadSpec) -> Result<serde_json::Value> {
-    configured_overlay_semantic_facts_for(crate::model::MODEL_ID, spec)
-}
-
-/// Actual provider-selected overlay graph. Uses native target aliases/packing rules and headers;
-/// only an indispensable bounded alpha control may read payload bytes. No model/Array/media.
-pub fn configured_overlay_semantic_facts_for(
-    provider: &str,
-    spec: &LoadSpec,
-) -> Result<serde_json::Value> {
-    use mlx_gen::adapters::facts::{dtype_name, linear_header_facts, native_header_dtype};
-    use mlx_gen::gen_core::weightsmeta as wm;
-    let (root, control) = if provider == crate::model::MODEL_ID {
-        (
-            crate::model::resolve_precision_and_root(
-                spec,
-                crate::model::PRECISION_ERROR,
-                crate::model::FILE_ERROR,
-            )?,
-            None,
-        )
-    } else if provider == crate::model_control::MODEL_ID {
-        let (root, source) = crate::model_control::resolve_control_base_and_control(
-            spec,
-            provider,
-            crate::model_control::PRECISION_ERROR,
-        )?;
-        (root, Some(source))
-    } else {
-        return Err(Error::Unsupported(format!(
-            "Z-Image overlay facts: unknown provider {provider}"
-        )));
-    };
-    let pid = spec
-        .pid
-        .as_ref()
-        .map(|pid| -> Result<serde_json::Value> {
-            let facts =
-                mlx_gen_pid::engine::configured_header_facts(pid, crate::model::PID_BACKBONE)?;
-            let parameters =
-                |headers: &[SafetensorsTensorHeader]| -> Result<Vec<serde_json::Value>> {
-                    headers
-                        .iter()
-                        .map(|h| {
-                            Ok(serde_json::json!({"parameter":h.name,
-                "shape":h.shape,"dtype":dtype_name(native_header_dtype(h.dtype)?)}))
-                        })
-                        .collect()
-                };
-            Ok(
-                serde_json::json!({"kind":"pid_flux_student","v1pt5":facts.v1pt5,
-            "latent_channels":facts.config.lq_latent_channels,
-            "latent_spatial_down_factor":facts.config.latent_spatial_down_factor,
-            "sr_scale":facts.config.sr_scale,"caption_dtype":"BF16",
-            "student":parameters(&facts.student)?,"gemma":parameters(&facts.gemma)?}),
-            )
-        })
-        .transpose()?;
-    let load_quantize = if let Some(quant) = spec.quantize {
-        // The real load calls transformer.quantize even on a matching packed component. Each
-        // packed leaf is a no-op, but a dense leaf in a mixed snapshot still converts.
-        mlx_gen::quant::needs_load_time_quant(root, "transformer", quant.bits(), provider)?;
-        Some(quant.bits())
-    } else {
-        None
-    };
-    let headers =
-        wm::safetensors_path_tensor_headers(root.join("transformer")).map_err(Error::from)?;
-    for header in &headers {
-        native_header_dtype(header.dtype)?;
-    }
-    let mut headers = headers
-        .into_iter()
-        .map(|header| (header.name.clone(), header))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    crate::loader::remap_transformer_header_keys(&mut headers);
-    let cfg = ZImageTransformerConfig::turbo();
-    let (adapters, _) = configured_z_adapter_facts(spec, &headers, &cfg, load_quantize)?;
-    let quantization_parents = configured_z_quantization_parents(&headers, &cfg, load_quantize)?;
-    let lazy_parent_projections = quantization_parents
-        .iter()
-        .map(|(path, _)| path)
-        .collect::<Vec<_>>();
-    let control = if let Some(source) = control {
-        let component = Component::read(source)?;
-        let headers = component
-            .headers
-            .into_iter()
-            .map(|header| (header.name.clone(), header))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        let quantized_targets = control_quantization_targets()
-            .into_iter()
-            .map(|(path, _)| path)
-            .collect::<std::collections::BTreeSet<_>>();
-        let mut parameters = Vec::new();
-        for header in headers.values() {
-            let dtype = native_header_dtype(header.dtype)?;
-            if header.name.ends_with(".scales") || header.name.ends_with(".biases") {
-                continue;
-            }
-            let block_matrix = header
-                .name
-                .strip_suffix(".weight")
-                .is_some_and(|path| quantized_targets.contains(path));
-            if block_matrix {
-                let base = header.name.strip_suffix(".weight").unwrap();
-                // The actual composed loader always quantizes ControlNet blocks at requested bits;
-                // its control_x_embedder stays dense because its input width is not group aligned.
-                let facts = linear_header_facts(
-                    &headers,
-                    base,
-                    mlx_gen::quant::DEFAULT_GROUP_SIZE,
-                    spec.quantize.map(|q| q.bits()),
-                )?;
-                let retained_dtype = if facts.is_quantized {
-                    headers
-                        .get(&format!("{base}.scales"))
-                        .map(|h| native_header_dtype(h.dtype))
-                        .transpose()?
-                        .unwrap_or(Dtype::Bfloat16)
-                } else {
-                    dtype
-                };
-                parameters.push(
-                    serde_json::json!({"parameter":base,"shape":facts.base_shape,
-                    "layout":if facts.is_quantized {"affine_packed_linear"} else {"dense_linear"},
-                    "dtype":dtype_name(retained_dtype)}),
-                );
-            } else {
-                parameters.push(
-                    serde_json::json!({"parameter":header.name,"shape":header.shape,
-                    "layout":"dense_parameter","dtype":dtype_name(dtype)}),
-                );
-            }
-        }
-        Some(
-            serde_json::json!({"kind":"fun_controlnet_union","parameters":parameters,
-            "main_places":crate::control_transformer::CONTROL_LAYERS_PLACES,
-            "refiner_places":crate::control_transformer::CONTROL_REFINER_PLACES,
-            "context_dtype":"F32","embedder_quantized":false}),
-        )
-    } else {
-        None
-    };
-    Ok(
-        serde_json::json!({"schema":"z_image_configured_overlay_semantics_v1","adapters":adapters,"control":control,"pid":pid,
-            "load_quantization":{"bits":if lazy_parent_projections.is_empty() {None} else {load_quantize},"lazy_parent_projections":lazy_parent_projections}}),
-    )
-}
-
-/// Known logical source parents of the actual DiT load-time pack. The returned bytes are a
-/// non-subtractive source-owner upper only; this does not complete the load/first-use profile.
-/// Already packed leaves contribute no conversion parents, even in a mixed component.
-fn configured_z_quantization_parents(
-    headers: &std::collections::BTreeMap<String, SafetensorsTensorHeader>,
-    cfg: &ZImageTransformerConfig,
-    bits: Option<i32>,
-) -> Result<Vec<(String, u64)>> {
-    let Some(bits) = bits else {
-        return Ok(Vec::new());
-    };
-    let source = Component {
-        files: Vec::new(),
-        headers: headers.values().cloned().collect(),
-    };
-    let targets = crate::transformer::adapter_header_targets(cfg, true)
-        .into_iter()
-        .map(|(_, header)| (header, false))
-        .collect::<Vec<_>>();
-    let (_, conversions) =
-        source.load_quantized_with_bias(&targets, bits, crate::quant::dit_quantization_has_bias)?;
-    conversions
-        .into_iter()
-        .map(|(path, old, _, casts)| {
-            Ok((
-                path,
-                old.checked_add(casts).ok_or_else(|| {
-                    Error::Unsupported("quantization parent ownership exceeds byte range".into())
-                })?,
-            ))
-        })
-        .collect()
-}
-
-fn configured_z_adapter_facts(
-    spec: &LoadSpec,
-    headers: &std::collections::BTreeMap<String, SafetensorsTensorHeader>,
-    cfg: &ZImageTransformerConfig,
-    load_quantize: Option<i32>,
-) -> Result<(
-    serde_json::Value,
-    Vec<(String, mlx_gen::adapters::facts::AdapterFacts)>,
-)> {
-    use mlx_gen::adapters::facts::linear_header_facts;
-    let kohya = crate::transformer::adapter_header_targets(cfg, false)
-        .into_iter()
-        .map(|(path, _)| path)
-        .collect::<Vec<_>>();
-    let mut projections = std::collections::BTreeMap::new();
-    for (path, header) in crate::transformer::adapter_header_targets(cfg, true) {
-        projections.insert(
-            path,
-            linear_header_facts(
-                headers,
-                &header,
-                mlx_gen::quant::DEFAULT_GROUP_SIZE,
-                load_quantize,
-            )?,
-        );
-    }
-    mlx_gen::adapters::loader::configured_adapter_facts(
-        &spec.adapters,
-        &kohya,
-        mlx_gen::adapters::DEFAULT_LYCORIS_DTYPE,
-        |path| {
-            let Some(canonical) = crate::transformer::canonical_adapter_path(cfg, path) else {
-                return Ok(None);
-            };
-            Ok(projections
-                .get(&canonical)
-                .cloned()
-                .map(|facts| (canonical, facts)))
-        },
-    )
+    Ok(program)
 }
 
 #[cfg(test)]
@@ -1305,7 +1085,7 @@ pub(crate) struct Priced {
     pub(crate) label: &'static str,
     pub(crate) resident: u64,
     pub(crate) scratch: u64,
-    pub(crate) window: IosWindowPrice,
+    pub(crate) window: IosQuantumWindowSpec,
     // SAME producer operation BEFORE conversion partitioning. These are not differences between
     // independent maxima and do not assert allocation disjointness or native backing release.
     source_structural: u64,
@@ -1314,14 +1094,14 @@ pub(crate) struct Priced {
     source_vae: Option<std::sync::Arc<VaeOwnerHistory>>,
 }
 
-/// The per-phase pricing of `quanta`: each phase its worst quantum.
+/// The per-phase quantum program of `quanta`: every window preserved for shared assembly.
 #[cfg(test)]
-pub(crate) fn fold(quanta: &[Priced]) -> IosPricing {
-    let mut pricing = IosPricing::default();
+pub(crate) fn fold(quanta: &[Priced]) -> IosQuantumProgram {
+    let mut program = IosQuantumProgram::default();
     for p in quanta {
-        pricing.take_window(p.window.clone());
+        program.take_window(p.window.clone());
     }
-    pricing
+    program
 }
 
 /// The request modes this provider serves on iOS (`mlx-gen-ios-catalog::ios_admission::work_mode`:
@@ -1485,10 +1265,9 @@ impl Component {
         }
         let mut headers = Vec::new();
         for file in &files {
-            headers.extend(
-                mlx_gen::gen_core::weightsmeta::safetensors_path_tensor_headers(file)
-                    .map_err(|e| Error::Msg(e.to_string()))?,
-            );
+            headers.extend(mlx_gen::ios_pricing::inventory::HeaderInventory::read_raw(
+                file,
+            )?);
         }
         Ok(Self { files, headers })
     }
@@ -1511,7 +1290,7 @@ impl Component {
     /// an authored sibling bias; retain that raw header unchanged without inventing a module cast,
     /// packed parent, or forward input. Its dictionary/cache/native owners are separate inventory,
     /// not released by this policy. `targets` is the provider's closed native quantizer schema.
-    fn load_quantized_with_bias(
+    pub(crate) fn load_quantized_with_bias(
         &self,
         targets: &[(String, bool)],
         bits: i32,
@@ -2007,7 +1786,7 @@ impl Facts {
         history: QuantizationHistory,
         completed_outputs: u32,
         late_decode: bool,
-    ) -> Result<Vec<Option<IosWindowPrice>>> {
+    ) -> Result<Vec<Option<IosQuantumWindowSpec>>> {
         let last = route.count.checked_sub(1).ok_or_else(|| {
             Error::Unsupported("Z source replay requires a positive serial count".into())
         })?;
@@ -2052,7 +1831,7 @@ impl Facts {
                 continue;
             };
             let mut window = operation.window.clone();
-            window.resident_bytes = structural;
+            window.structural_bytes = structural;
             window.held_bytes = operation
                 .source_held
                 .checked_add(created)
@@ -3427,7 +3206,7 @@ impl Model {
                 },
                 ..Default::default()
             };
-            let mut window = IosWindowPrice {
+            let mut window = IosQuantumWindowSpec {
                 phase,
                 class: Some(format!(
                     "z-image/{}/{}/{label}/source-op-{}",
@@ -3436,7 +3215,7 @@ impl Model {
                     *point
                 )),
                 label: label.into(),
-                resident_bytes: structural,
+                structural_bytes: structural,
                 held_bytes: held.checked_add(quant_created).ok_or_else(|| {
                     Error::Unsupported("quantization held-owner byte overflow".into())
                 })?,
@@ -5632,11 +5411,11 @@ mod load_quantization_header_tests {
             label,
             resident: structural + 7,
             scratch,
-            window: IosWindowPrice {
+            window: IosQuantumWindowSpec {
                 phase,
                 class: Some("host-source-record-only".into()),
                 label: label.into(),
-                resident_bytes: structural,
+                structural_bytes: structural,
                 held_bytes: 7,
                 scratch_bytes: scratch,
                 basis: None,
@@ -5736,8 +5515,8 @@ mod load_quantization_header_tests {
         let b = last[1].as_ref().unwrap();
         assert_eq!(
             (
-                a.resident_bytes,
-                b.resident_bytes,
+                a.structural_bytes,
+                b.structural_bytes,
                 a.scratch_bytes,
                 b.scratch_bytes,
                 first

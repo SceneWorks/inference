@@ -995,7 +995,7 @@ fn assert_priced_exactly(mode: Mode, edge: u32) {
             largest_by_phase(&want),
             "{mode:?}: largest scratch per phase"
         );
-        let pricing = fold(&priced);
+        let pricing = mlx_gen::ios_pricing::assemble_ios_pricing(&fold(&priced));
         for p in &pricing.phases {
             assert!(
                 observed

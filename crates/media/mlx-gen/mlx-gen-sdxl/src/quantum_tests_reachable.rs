@@ -810,25 +810,27 @@ fn reachable_sizes_prediction() {
                             edge,
                             execution,
                         );
-                        crate::quantum_pricing::ios_pricing(&IosPricingRequest {
-                            provider: "sdxl",
-                            spec: if selection.strategy
-                                == mlx_gen::gen_core::MemoryStrategy::Resident
-                            {
-                                &resident_spec
-                            } else {
-                                &spec
-                            },
-                            mode,
-                            geometry,
-                            selection,
-                            execution,
-                            generation: Some(&generation),
-                            transform: None,
-                            depth: None,
-                            token_window: 77,
-                        })
-                        .unwrap()
+                        mlx_gen::ios_pricing::assemble_ios_pricing(
+                            &crate::quantum_pricing::quantum_program(&IosPricingRequest {
+                                provider: "sdxl",
+                                spec: if selection.strategy
+                                    == mlx_gen::gen_core::MemoryStrategy::Resident
+                                {
+                                    &resident_spec
+                                } else {
+                                    &spec
+                                },
+                                mode,
+                                geometry,
+                                selection,
+                                execution,
+                                generation: Some(&generation),
+                                transform: None,
+                                depth: None,
+                                token_window: 77,
+                            })
+                            .unwrap(),
+                        )
                     };
                     let after = price(&optimized, &memory);
                     let rung0 = price(&resident_sel, &resident_memory);

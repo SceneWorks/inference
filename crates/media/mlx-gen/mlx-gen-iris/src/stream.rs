@@ -541,7 +541,7 @@ pub(crate) fn read_native_tensor(array: &mlx_rs::Array) -> Result<()> {
 
 /// The tensor headers of `path` as stored.
 pub(crate) fn headers(path: &Path) -> Result<Vec<SafetensorsTensorHeader>> {
-    mlx_gen::gen_core::weightsmeta::safetensors_path_tensor_headers(path)
+    mlx_gen::ios_pricing::inventory::HeaderInventory::read_raw(path)
         .map_err(|e| Error::Msg(format!("iris: reading {} headers: {e}", path.display())))
 }
 
@@ -1261,8 +1261,7 @@ pub(crate) fn before_tower_load(
     }
     let mut all = Vec::new();
     for path in components {
-        let file = mlx_gen::gen_core::weightsmeta::safetensors_path_tensor_headers(path)
-            .map_err(|e| Error::Msg(e.to_string()))?;
+        let file = mlx_gen::ios_pricing::inventory::HeaderInventory::read_raw(path)?;
         all.extend(file);
     }
     let prices = SourcePrices::compile(components, &all, &keep)?;

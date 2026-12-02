@@ -211,15 +211,17 @@ fn price(
                 None => "-".into(),
             }
         ),
-        pricing: crate::quantum_pricing::ios_pricing_with_token(
-            &req,
-            &token,
-            1,
-            true_reference_count,
-            0,
-            control_count,
-        )
-        .unwrap(),
+        pricing: mlx_gen::ios_pricing::assemble_ios_pricing(
+            &crate::quantum_pricing::quantum_program_with_token(
+                &req,
+                &token,
+                1,
+                true_reference_count,
+                0,
+                control_count,
+            )
+            .unwrap(),
+        ),
     }
 }
 

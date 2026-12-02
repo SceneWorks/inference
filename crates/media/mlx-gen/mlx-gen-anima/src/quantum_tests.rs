@@ -2308,7 +2308,7 @@ fn ios_pricing_equals_the_checked_quanta_on_the_production_path() {
         }
         // Each non-load phase's price is its largest checked quantum, bound by that quantum's label
         // (a phase's resident set is one regime); a load phase's is one of its checked loads.
-        let pricing = fold(&priced);
+        let pricing = mlx_gen::ios_pricing::assemble_ios_pricing(&fold(&priced));
         assert!(pricing.phase(IosPhase::Encode).is_none());
         for phase in IosPhase::ALL {
             let in_phase: Vec<(&String, &u64)> = checked
@@ -2423,7 +2423,7 @@ fn reachable_sizes_prediction() {
         return;
     }
     use crate::quantum_pricing::{
-        fold, ios_pricing, price_quanta, snapshot_facts, AnimaPricingWork,
+        fold, price_quanta, quantum_program, snapshot_facts, AnimaPricingWork,
     };
     use mlx_gen::gen_core::{MemoryGeometry, MemoryMode, MemoryStrategy, MemoryStrategySupport};
     use mlx_gen::ios_pricing::IosPricingRequest;
@@ -2529,7 +2529,7 @@ fn reachable_sizes_prediction() {
                     backend: crate::transformer::Backend::Metal,
                 };
                 let quanta = price_quanta(&facts, work, &execution).unwrap();
-                let pricing = fold(&quanta);
+                let pricing = mlx_gen::ios_pricing::assemble_ios_pricing(&fold(&quanta));
                 if quant.is_none() {
                     // The device entry point reads the same facts off the snapshot, header-only:
                     // nothing it builds is evaluated, so MLX allocates nothing.
@@ -2560,7 +2560,8 @@ fn reachable_sizes_prediction() {
                     )
                     .unwrap();
                     let schedule = sampling.host_schedule_bytes().unwrap();
-                    let class = |window: &mlx_gen::ios_pricing::IosWindowPrice, family: &str| {
+                    let class = |window: &mlx_gen::ios_pricing::IosQuantumWindowSpec,
+                                 family: &str| {
                         format!(
                             "{}/{}/{family}",
                             window.class.as_deref().unwrap(),
@@ -2578,20 +2579,20 @@ fn reachable_sizes_prediction() {
                             ]
                             .contains(&quantum.label);
                         if !body {
-                            expected.take_window(quantum.window.clone());
+                            expected.take_window(quantum.window.to_window_price());
                             continue;
                         }
                         for callback in &callbacks {
-                            let mut window = quantum.window.clone();
-                            window.class = Some(class(&window, &callback.family()));
+                            let mut window = quantum.window.to_window_price();
+                            window.class = Some(class(&quantum.window, &callback.family()));
                             window.held_bytes += callback.callback_outer_bytes
                                 + if step { 0 } else { callback.state_bytes }
                                 + schedule;
                             expected.take_window(window);
                         }
                         if step {
-                            let mut window = quantum.window.clone();
-                            window.class = Some(class(&window, "solve-complete"));
+                            let mut window = quantum.window.to_window_price();
+                            window.class = Some(class(&quantum.window, "solve-complete"));
                             window.held_bytes += schedule;
                             expected.take_window(window);
                         }
@@ -2605,25 +2606,27 @@ fn reachable_sizes_prediction() {
                         "the Turbo FLOW sampler owns callbacks"
                     );
                     let before = mlx_rs::memory::get_active_memory();
-                    let entry = ios_pricing(&IosPricingRequest {
-                        provider: "anima_turbo",
-                        spec: &spec,
-                        mode: &MemoryMode::TextToImage,
-                        geometry: MemoryGeometry {
-                            width: edge,
-                            height: edge,
-                            batch: 1,
-                            frames: 1,
-                            reference_count: 0,
-                        },
-                        selection,
-                        execution: &execution,
-                        generation: Some(&generation),
-                        transform: None,
-                        depth: None,
-                        token_window: 0,
-                    })
-                    .unwrap();
+                    let entry = mlx_gen::ios_pricing::assemble_ios_pricing(
+                        &quantum_program(&IosPricingRequest {
+                            provider: "anima_turbo",
+                            spec: &spec,
+                            mode: &MemoryMode::TextToImage,
+                            geometry: MemoryGeometry {
+                                width: edge,
+                                height: edge,
+                                batch: 1,
+                                frames: 1,
+                                reference_count: 0,
+                            },
+                            selection,
+                            execution: &execution,
+                            generation: Some(&generation),
+                            transform: None,
+                            depth: None,
+                            token_window: 0,
+                        })
+                        .unwrap(),
+                    );
                     assert_eq!(mlx_rs::memory::get_active_memory(), before, "header-only");
                     assert_eq!(entry, expected);
                     assert_ne!(

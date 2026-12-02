@@ -29,7 +29,7 @@ use mlx_gen::gen_core::{
     MemoryStrategySupport, OffloadPolicy, Quant,
 };
 use mlx_gen::ios_anchor_law::{area, derive_certified, MeasuredRun};
-use mlx_gen::ios_pricing::{IosAnchorObservation, IosWindowBound};
+use mlx_gen::ios_pricing::{IosAnchorObservation, IosPricing, IosWindowBound};
 
 #[path = "capture_observations.rs"]
 mod capture_observations;
@@ -652,8 +652,8 @@ impl Request {
         }
     }
 
-    fn pricing(&self) -> IosPricing {
-        let mut pricing = IosPricing::default();
+    fn pricing(&self) -> mlx_gen::ios_pricing::IosPricing {
+        let mut program = IosQuantumProgram::default();
         for quantum in priced_quanta_in_regime(
             &self.facts(),
             &self.plan(),
@@ -662,12 +662,12 @@ impl Request {
         )
         .unwrap()
         {
-            pricing.take_window(quantum.window);
+            program.take_window(quantum.window);
         }
         if !self.img2img {
-            pricing.phase_not_run(IosPhase::Encode, "text mode has no reference encode");
+            program.phase_not_run(IosPhase::Encode, "text mode has no reference encode");
         }
-        pricing
+        mlx_gen::ios_pricing::assemble_ios_pricing(&program)
     }
 
     /// One fresh load + generate in the generator's `Sequential` phase order
@@ -1478,7 +1478,7 @@ fn resident_text_keeps_and_prices_the_production_encoder_superset() {
                     0
                 };
                 assert_eq!(
-                    q.window.resident_bytes, expected,
+                    q.window.structural_bytes, expected,
                     "{tier} sprint={sprint} {} structural warm encoder/decoder inventory exactly once",
                     q.label
                 );

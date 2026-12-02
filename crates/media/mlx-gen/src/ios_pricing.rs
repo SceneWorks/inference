@@ -1,16 +1,13 @@
 //! Header-only, per-phase COUNTED pricing of one iOS request: the architecture facts the iOS
 //! anchor law (epic 16774, `mlx-gen-ios-catalog::anchor`) scales a measured device anchor by.
 //!
-//! Every iOS provider crate exposes `ios_pricing(&IosPricingRequest) -> Result<IosPricing>` built
-//! from the SAME `ios_quantum` formulas its per-quantum guards price (component load floors,
-//! resident component bytes under the request's regime, and each phase's largest counted quantum
-//! scratch), and `ios_quantum_phase(label) -> Option<IosPhase>`, which attributes each of its
-//! quantum labels to the phase it runs in (a device capture splits its kernel lifetime peak by
-//! phase through those labels). Pricing reads safetensors headers and small configs only: it never
-//! builds a graph or reads a tensor payload, so it runs on device at admission time.
-//!
-//! Prices are NOT admission. Admission is a measured device anchor plus the anchor law; a price
-//! only says how a measured residue scales between the anchor's regime/geometry and a request's.
+//! Every iOS provider crate emits a declarative [`IosQuantumProgram`] (`quantum_program`) built
+//! from the SAME `ios_quantum` formulas its per-quantum guards price, and `ios_quantum_phase(label)
+//! -> Option<IosPhase>`. Shared pricing in [`mlx_gen::ios_pricing`] and
+//! [`crate::gen_core::RequestLiveSetPlan`] owns request/phase envelope pricing over those
+//! declared quanta, `HeaderInventory`, `MemoryProviderContract`, and `ComponentLifetimes`. Pricing
+//! reads safetensors headers and small configs only: it never builds a graph or reads a tensor
+//! payload, so it runs on device at admission time.
 
 use crate::gen_core::{GenerationMemory, LoadSpec, MemoryGeometry, MemoryMode, MemorySelection};
 
@@ -18,8 +15,8 @@ pub mod inventory;
 pub mod native_ledger;
 mod plan;
 pub use plan::{
-    ios_phase_from_pass, ios_phase_pressures_from_plan, ios_phase_to_memory_phase,
-    ios_phase_to_residency_phase, project_ios_pricing_to_live_set_plan,
+    assemble_ios_pricing, build_request_live_set_plan, ios_phase_from_pass,
+    ios_phase_pressures_from_plan, ios_phase_to_memory_phase, ios_phase_to_residency_phase,
 };
 
 /// Reborrow an engine capacity check across a backend-neutral source-reader boundary.
@@ -735,19 +732,8 @@ impl IosPricing {
             .unwrap_or(0)
     }
 
-    /// Project this pricing summary onto a backend-neutral `gen-core` [`crate::gen_core::RequestLiveSetPlan`]
-    /// in [`crate::gen_core::MemoryBudgetDomain::UnifiedMemory`] (`MEM-6` / `SW-7015`).
-    pub fn to_live_set_plan(
-        &self,
-        provider_id: &str,
-        geometry: MemoryGeometry,
-        lifetimes: Option<&crate::gen_core::ComponentLifetimes>,
-    ) -> crate::gen_core::Result<crate::gen_core::RequestLiveSetPlan> {
-        project_ios_pricing_to_live_set_plan(self, provider_id, geometry, lifetimes)
-    }
-
     /// Fold one quantum into its phase, keeping the phase's worst (largest resident + scratch)
-    /// quantum. Providers build their pricing with this so a phase is always its worst quantum.
+    /// quantum. Shared [`assemble_ios_pricing`] uses this so a phase is always its worst quantum.
     pub fn take(&mut self, phase: IosPhase, resident_bytes: u64, scratch_bytes: u64, label: &str) {
         self.windows.push(IosWindowPrice {
             phase,
@@ -844,8 +830,126 @@ impl IosPricingRequest<'_> {
     }
 }
 
-/// A provider's pricing entry point.
-pub type IosPricer = fn(&IosPricingRequest<'_>) -> crate::Result<IosPricing>;
+/// One declared iOS execution quantum window from a provider family (`MEM-6` / `SW-7015`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IosQuantumWindowSpec {
+    pub phase: IosPhase,
+    pub class: Option<String>,
+    pub label: String,
+    /// Structural component weight bytes live at this point under the active regime.
+    pub structural_bytes: u64,
+    /// Coincident ambient held owners (excluding storage counted in structural/scratch).
+    pub held_bytes: u64,
+    /// Guarded operation's live-input/workspace scratch upper.
+    pub scratch_bytes: u64,
+    pub basis: Option<IosWorkBasis>,
+    pub owner_domain: String,
+}
+
+impl IosQuantumWindowSpec {
+    pub fn simple(
+        phase: IosPhase,
+        structural_bytes: u64,
+        scratch_bytes: u64,
+        label: impl Into<String>,
+    ) -> Self {
+        Self {
+            phase,
+            class: None,
+            label: label.into(),
+            structural_bytes,
+            held_bytes: 0,
+            scratch_bytes,
+            basis: None,
+            owner_domain: String::new(),
+        }
+    }
+
+    pub fn logical_peak_bytes(&self) -> u64 {
+        self.structural_bytes
+            .saturating_add(self.held_bytes)
+            .saturating_add(self.scratch_bytes)
+    }
+
+    pub fn to_window_price(&self) -> IosWindowPrice {
+        IosWindowPrice {
+            phase: self.phase,
+            class: self.class.clone(),
+            label: self.label.clone(),
+            resident_bytes: self.structural_bytes,
+            held_bytes: self.held_bytes,
+            scratch_bytes: self.scratch_bytes,
+            basis: self.basis.clone(),
+            owner_domain: self.owner_domain.clone(),
+        }
+    }
+}
+
+/// Optional conservative independent-maxima phase summary declared alongside coincident windows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IosPhaseConservativeSummary {
+    pub phase: IosPhase,
+    pub resident_bytes: u64,
+    pub scratch_bytes: u64,
+    pub binding: String,
+}
+
+/// Family-declared quantum program (`MEM-6` / `SW-7015`). Family crates emit this declarative
+/// op/window schedule and delegate all [`crate::gen_core::RequestLiveSetPlan`] / [`IosPricing`]
+/// assembly to shared [`crate::ios_pricing`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IosQuantumProgram {
+    pub windows: Vec<IosQuantumWindowSpec>,
+    pub absent_phases: std::collections::BTreeMap<IosPhase, String>,
+    pub conservative_phases: std::collections::BTreeMap<IosPhase, IosPhaseConservativeSummary>,
+}
+
+impl IosQuantumProgram {
+    pub fn take(
+        &mut self,
+        phase: IosPhase,
+        structural_bytes: u64,
+        scratch_bytes: u64,
+        label: impl Into<String>,
+    ) {
+        self.windows.push(IosQuantumWindowSpec::simple(
+            phase,
+            structural_bytes,
+            scratch_bytes,
+            label,
+        ));
+    }
+
+    pub fn take_window(&mut self, window: IosQuantumWindowSpec) {
+        self.windows.push(window);
+    }
+
+    pub fn take_conservative_window(&mut self, window: IosQuantumWindowSpec) {
+        let total_res = window.structural_bytes.saturating_add(window.held_bytes);
+        let entry = self
+            .conservative_phases
+            .entry(window.phase)
+            .or_insert_with(|| IosPhaseConservativeSummary {
+                phase: window.phase,
+                resident_bytes: 0,
+                scratch_bytes: 0,
+                binding: window.label.clone(),
+            });
+        entry.resident_bytes = entry.resident_bytes.max(total_res);
+        if window.scratch_bytes > entry.scratch_bytes {
+            entry.scratch_bytes = window.scratch_bytes;
+            entry.binding = window.label.clone();
+        }
+        self.windows.push(window);
+    }
+
+    pub fn phase_not_run(&mut self, phase: IosPhase, reason: impl Into<String>) {
+        self.absent_phases.insert(phase, reason.into());
+    }
+}
+
+/// A provider's declarative quantum-program entry point.
+pub type IosQuantumProgramBuilder = fn(&IosPricingRequest<'_>) -> crate::Result<IosQuantumProgram>;
 /// A provider's quantum-label to phase attribution.
 pub type IosQuantumPhase = fn(&str) -> Option<IosPhase>;
 
@@ -1120,19 +1224,32 @@ mod shared_plan_and_ledger_tests {
     use super::native_ledger::{backing_upper, NativeBackend, NativeLedger};
     use super::*;
     use crate::gen_core::{
-        ComponentLifetimeEdge, ComponentLifetimes, ComponentResidencyPolicy, MemoryPhase,
+        ComponentLifetimeEdge, ComponentLifetimes, ComponentResidencyPolicy, MemoryAssetFacts,
+        MemoryBackendRealization, MemoryBudgetDomain, MemoryPhase, MemoryProviderContract,
         ResidencyPhaseKind,
     };
 
     #[test]
-    fn shared_plan_projection_matches_pricing_peaks_and_phase_pressures() {
-        let mut p = IosPricing::default();
-        p.take(IosPhase::Load, 10, 20, "load");
-        p.take(IosPhase::Conditioning, 100, 50, "cond");
-        p.take(IosPhase::Denoise, 300, 80, "denoise");
-        p.take(IosPhase::Decode, 150, 90, "decode");
-        p.phase_not_run(IosPhase::Encode, "txt2img");
+    fn shared_plan_builds_directly_from_program_and_distributes_across_live_components() {
+        let mut program = IosQuantumProgram::default();
+        program.take(IosPhase::Load, 10, 20, "load");
+        program.take(IosPhase::Conditioning, 100, 50, "cond");
+        program.take(IosPhase::Denoise, 300, 80, "denoise");
+        program.take_conservative_window(IosQuantumWindowSpec::simple(
+            IosPhase::Decode,
+            150,
+            40,
+            "decode_tile",
+        ));
+        program.take_conservative_window(IosQuantumWindowSpec::simple(
+            IosPhase::Decode,
+            100,
+            90,
+            "decode_head",
+        ));
+        program.phase_not_run(IosPhase::Encode, "txt2img");
 
+        // All three components kept resident during Decode (`KeepResident`), plus asset_facts!
         let lifetimes = ComponentLifetimes {
             edges: vec![
                 ComponentLifetimeEdge {
@@ -1145,7 +1262,7 @@ mod shared_plan_and_ledger_tests {
                 ComponentLifetimeEdge {
                     component_id: "dit".into(),
                     phase: ResidencyPhaseKind::Denoise,
-                    policy: ComponentResidencyPolicy::DropAfterPhase(ResidencyPhaseKind::Denoise),
+                    policy: ComponentResidencyPolicy::KeepResident,
                 },
                 ComponentLifetimeEdge {
                     component_id: "vae".into(),
@@ -1154,6 +1271,22 @@ mod shared_plan_and_ledger_tests {
                 },
             ],
         };
+        let mut contract = MemoryProviderContract::compatibility_default(
+            "sana_1600m",
+            MemoryBackendRealization::MlxMetal {
+                bounded_wired_residency: true,
+                lazy_or_mmap_materialization: true,
+                explicit_evaluation_and_synchronization: true,
+                cache_eviction: true,
+            },
+        );
+        contract.asset_facts = MemoryAssetFacts {
+            base_bytes: 400,
+            conditioning_bytes: 100,
+            transformer_bytes: 200,
+            decoder_bytes: 100,
+            overlay_bytes: 0,
+        };
         let geo = MemoryGeometry {
             width: 512,
             height: 512,
@@ -1161,21 +1294,38 @@ mod shared_plan_and_ledger_tests {
             frames: 1,
             reference_count: 0,
         };
-        let plan = p
-            .to_live_set_plan("sana_1600m", geo, Some(&lifetimes))
-            .unwrap();
-        assert_eq!(plan.unified_peak_bytes().unwrap(), p.peak_bytes());
+        let plan =
+            build_request_live_set_plan(&program, "sana_1600m", Some(&contract), &lifetimes, geo)
+                .unwrap();
+        let assembled = assemble_ios_pricing(&program);
+        assert_eq!(plan.unified_peak_bytes().unwrap(), assembled.peak_bytes());
         assert_eq!(plan.unified_peak_bytes().unwrap(), 380);
+        // Multi-component Decode op splits weights across both `dit` and `vae` (200:100 ratio),
+        // rather than collapsing everything onto component 0 (`dit`)!
+        let decode_op = &plan.operations[3];
+        assert_eq!(decode_op.resident_weights.len(), 2);
+        assert_eq!(decode_op.resident_weights[0].bytes, 100);
+        assert_eq!(decode_op.resident_weights[1].bytes, 50);
+
+        // Conservative phase peak on Decode (150 + 90 = 240) binds cleanly onto existing Decode op
+        // without adding synthetic `"phase_envelope:..."` operations.
+        assert_eq!(plan.operations.len(), program.windows.len());
         let summaries = plan.unified_phase_summaries().unwrap();
         assert_eq!(summaries[&MemoryPhase::Denoise].peak_bytes, 380);
         assert_eq!(summaries[&MemoryPhase::Decode].peak_bytes, 240);
 
-        let pressures = ios_phase_pressures_from_plan(&p, &plan).unwrap();
+        let pressures = ios_phase_pressures_from_plan(&plan, &program.absent_phases).unwrap();
         assert_eq!(pressures[&IosPhase::Load], 30);
         assert_eq!(pressures[&IosPhase::Conditioning], 150);
         assert_eq!(pressures[&IosPhase::Denoise], 380);
         assert_eq!(pressures[&IosPhase::Decode], 240);
         assert!(!pressures.contains_key(&IosPhase::Encode));
+        assert_eq!(
+            plan.price_domain(MemoryBudgetDomain::UnifiedMemory)
+                .unwrap()
+                .request_peak_bytes,
+            assembled.peak_bytes()
+        );
     }
 
     #[test]

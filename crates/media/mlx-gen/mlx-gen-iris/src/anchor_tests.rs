@@ -29,7 +29,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use crate::packed::ConvertKind;
-use crate::quantum_pricing::{ios_pricing, ios_quantum_phase};
+use crate::quantum_pricing::{ios_quantum_phase, quantum_program};
+
+fn ios_pricing(req: &IosPricingRequest<'_>) -> mlx_gen::Result<IosPricing> {
+    quantum_program(req).map(|program| mlx_gen::ios_pricing::assemble_ios_pricing(&program))
+}
 use crate::stream_tests::{
     backbone_dir, fixtures, generation_spec, in_cpu_child, restore_request, AMPLE,
 };
@@ -1421,7 +1425,10 @@ fn prompt_batch_checks(scaling: BatchScaling) -> PromptBatchChecks {
                 (
                     &free_ctx,
                     crate::quantum_pricing::IrisReplay::Generation(&token),
-                    &crate::quantum_pricing::ios_pricing_with_token(&free_ctx, &token).unwrap(),
+                    &mlx_gen::ios_pricing::assemble_ios_pricing(
+                        &crate::quantum_pricing::quantum_program_with_token(&free_ctx, &token)
+                            .unwrap(),
+                    ),
                 ),
                 (&batched_ctx, &batched_priced),
                 "iris_3b pricing requires the actual generation request or its recorded sampling \
@@ -2055,11 +2062,13 @@ fn downstream_body() {
                 (
                     &free_ctx,
                     crate::quantum_pricing::IrisReplay::Restoration(&token),
-                    &crate::quantum_pricing::pricing_facts_with_restoration_token(
-                        &free_ctx, &token,
-                    )
-                    .unwrap()
-                    .pricing,
+                    &mlx_gen::ios_pricing::assemble_ios_pricing(
+                        &crate::quantum_pricing::pricing_facts_with_restoration_token(
+                            &free_ctx, &token,
+                        )
+                        .unwrap()
+                        .program,
+                    ),
                 ),
                 (&request_ctx, &priced),
                 "Iris restoration pricing requires the actual TransformRequest \
@@ -2128,9 +2137,11 @@ fn downstream_body() {
                 (
                     &free_ctx,
                     crate::quantum_pricing::IrisReplay::Depth(&token),
-                    &crate::quantum_pricing::pricing_facts_with_depth_token(&free_ctx, &token)
-                        .unwrap()
-                        .pricing,
+                    &mlx_gen::ios_pricing::assemble_ios_pricing(
+                        &crate::quantum_pricing::pricing_facts_with_depth_token(&free_ctx, &token)
+                            .unwrap()
+                            .program,
+                    ),
                 ),
                 (&request_ctx, &priced),
                 "Iris depth pricing requires actual DepthRequest source/resolution",

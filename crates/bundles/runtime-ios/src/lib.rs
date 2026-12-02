@@ -951,7 +951,7 @@ pub struct ProcessMemory {
 pub fn process_memory() -> ProcessMemory {
     ProcessMemory {
         footprint: phys_footprint_bytes(),
-        available: os_proc_available_mib().map(|mib| (mib * 1048576.0).floor() as u64),
+        available: os_proc_available_bytes(),
     }
 }
 
@@ -984,21 +984,32 @@ fn phys_footprint_bytes() -> Option<u64> {
     }
 }
 
-/// `os_proc_available_memory()` in MiB, or `None` where it does not exist or reports no budget.
-fn os_proc_available_mib() -> Option<f64> {
+#[inline]
+#[cfg(any(target_os = "ios", test))]
+fn available_bytes_from_raw(bytes: usize) -> Option<u64> {
+    (bytes > 0).then_some(bytes as u64)
+}
+
+/// `os_proc_available_memory()` in exact bytes, or `None` where it does not exist or reports no
+/// budget.
+pub fn os_proc_available_bytes() -> Option<u64> {
     #[cfg(target_os = "ios")]
     {
         extern "C" {
             fn os_proc_available_memory() -> usize;
         }
         // SAFETY: no arguments, no pointers; returns 0 when unavailable.
-        let bytes = unsafe { os_proc_available_memory() };
-        (bytes > 0).then(|| bytes as f64 / (1024.0 * 1024.0))
+        available_bytes_from_raw(unsafe { os_proc_available_memory() })
     }
     #[cfg(not(target_os = "ios"))]
     {
         None
     }
+}
+
+/// `os_proc_available_memory()` in MiB, or `None` where it does not exist or reports no budget.
+fn os_proc_available_mib() -> Option<f64> {
+    os_proc_available_bytes().map(|bytes| bytes as f64 / (1024.0 * 1024.0))
 }
 
 /// Build the complete validated iOS runtime composition.
@@ -1723,6 +1734,21 @@ mod tests {
         assert_eq!(
             super::IOS_APP_MEMORY_CAP_BYTES,
             super::gen_core::IOS_APP_MEMORY_CAP_BYTES
+        );
+    }
+
+    #[test]
+    fn os_proc_available_bytes_preserves_exact_integer_bytes_without_float_loss() {
+        assert_eq!(super::available_bytes_from_raw(0), None);
+        assert_eq!(super::available_bytes_from_raw(1), Some(1));
+        let exact_non_f64 = (1_usize << 53) + 1;
+        assert_eq!(
+            super::available_bytes_from_raw(exact_non_f64),
+            Some(exact_non_f64 as u64)
+        );
+        assert_eq!(
+            super::process_memory().available,
+            super::os_proc_available_bytes()
         );
     }
 

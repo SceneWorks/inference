@@ -30,8 +30,9 @@ Four classes of regressions are rejected:
    weakening `ProviderRegistry::memory_contract_surfaces()` away from `route_record` +
    `derive_memory_contract`, or attaching `.with_*memory*` bindings in a `crates/media/**` crate
    or `RouteRecord` literal without `memory_contract: Some(...)`.
-5. `per-family-ios-pricing`: any `ios_pricing*` file/directory or `mod ios_pricing` declaration
-   inside per-family `crates/media/mlx-gen/mlx-gen-*/src/**` (`MEM-6` / `DEC-6` / `SW-7015`).
+5. `per-family-ios-pricing`: any `ios_pricing*` file/directory, `mod ios_pricing` declaration,
+   per-family `fn ios_pricing*` definition, or production `IosPricing {` / `IosPricing::default()`
+   construction inside `crates/media/mlx-gen/mlx-gen-*/src/**` (`MEM-6` / `DEC-6` / `SW-7015`).
 """
 
 from __future__ import annotations
@@ -144,6 +145,8 @@ MEMORY_CONTRACT_SOME = re.compile(r"\bmemory_contract\s*:\s*Some\s*\(")
 MEMORY_CONTRACT_NONE = re.compile(r"\bmemory_contract\s*:\s*None\b")
 MEMORY_CONTRACT_MUT_SOME = re.compile(r"\.\s*memory_contract\s*=\s*Some\s*\(")
 MOD_IOS_PRICING_DECL = re.compile(r"\bmod\s+ios_pricing\b")
+FN_IOS_PRICING_DEF = re.compile(r"\bfn\s+ios_pricing[A-Za-z0-9_]*\b")
+IOS_PRICING_CONSTRUCTION = re.compile(r"\bIosPricing\s*(?:\{|::default\s*\()")
 
 
 def _iter_rust_files(base: Path, root: Path) -> list[tuple[str, Path]]:
@@ -457,7 +460,8 @@ def check(root: Path = ROOT) -> list[str]:
 
 
 def _check_no_per_family_ios_pricing(root: Path) -> list[str]:
-    """Enforce DEC-6 / MEM-6 / SW-7015: zero per-family `ios_pricing*` files or `mod ios_pricing`."""
+    """Enforce DEC-6 / MEM-6 / SW-7015: zero per-family `ios_pricing*` files, `mod ios_pricing`,
+    `fn ios_pricing*`, or production `IosPricing` construction in `mlx-gen-*/src/**`."""
     mlx_gen_root = root / "crates/media/mlx-gen"
     if not mlx_gen_root.is_dir():
         return []
@@ -476,11 +480,32 @@ def _check_no_per_family_ios_pricing(root: Path) -> list[str]:
                 )
                 continue
             if entry.is_file() and entry.suffix == ".rs":
-                stripped = strip_comments_and_strings(entry.read_text(encoding="utf-8"))
+                raw = entry.read_text(encoding="utf-8")
+                stripped = strip_comments_and_strings(raw)
                 m = MOD_IOS_PRICING_DECL.search(stripped)
                 if m is not None:
                     violations.append(
                         f"{rel}:{_line_no(stripped, m.start())}: [per-family-ios-pricing] per-family `mod ios_pricing` declaration is forbidden (`MEM-6` / `DEC-6`)"
+                    )
+                rel_parts = entry.relative_to(src_dir).parts
+                if (
+                    any(part in IGNORED_DIR_PARTS for part in rel_parts)
+                    or entry.name == "tests.rs"
+                    or entry.name.endswith("_tests.rs")
+                ):
+                    continue
+                prod_mask = rust_production_mask(raw)
+                for m_fn in FN_IOS_PRICING_DEF.finditer(prod_mask):
+                    violations.append(
+                        f"{rel}:{_line_no(prod_mask, m_fn.start())}: [per-family-ios-pricing] "
+                        f"per-family `{m_fn.group(0)}` definition is forbidden in production code (`MEM-6` / `DEC-6`)"
+                    )
+                for m_ctor in IOS_PRICING_CONSTRUCTION.finditer(prod_mask):
+                    if m_ctor.group(0).endswith("{") and _is_return_type_brace(prod_mask, m_ctor.start()):
+                        continue
+                    violations.append(
+                        f"{rel}:{_line_no(prod_mask, m_ctor.start())}: [per-family-ios-pricing] "
+                        "per-family `IosPricing` construction is forbidden in production code (`MEM-6` / `DEC-6`)"
                     )
     return violations
 

@@ -988,9 +988,9 @@ fn assert_priced(
         let entry = per_phase.entry(phase).or_insert(0);
         *entry = (*entry).max(*scratch);
     }
+    let assembled = mlx_gen::ios_pricing::assemble_ios_pricing(&priced.program);
     assert_eq!(
-        priced
-            .pricing
+        assembled
             .phases
             .iter()
             .map(|p| (p.phase, p.scratch_bytes))

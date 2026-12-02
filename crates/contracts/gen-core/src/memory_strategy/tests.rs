@@ -4430,7 +4430,14 @@ fn component_lifetimes_and_ios_plan_admission_price_unified_live_set() {
         vec!["vae".to_string()]
     );
 
-    let contract = adopted_contract();
+    let mut contract = adopted_contract();
+    contract.asset_facts = MemoryAssetFacts {
+        base_bytes: 300 * 1024 * 1024,
+        conditioning_bytes: 100 * 1024 * 1024,
+        transformer_bytes: 150 * 1024 * 1024,
+        decoder_bytes: 50 * 1024 * 1024,
+        overlay_bytes: 0,
+    };
     let geometry = MemoryGeometry {
         width: 1024,
         height: 1024,
@@ -4451,7 +4458,19 @@ fn component_lifetimes_and_ios_plan_admission_price_unified_live_set() {
     .unwrap();
     assert_eq!(plan.unified_peak_bytes().unwrap(), demand);
     let summaries = plan.unified_phase_summaries().unwrap();
+    assert_eq!(
+        summaries[&MemoryPhase::Conditioning].resident_weight_bytes,
+        100 * 1024 * 1024
+    );
+    assert_eq!(
+        summaries[&MemoryPhase::Denoise].resident_weight_bytes,
+        150 * 1024 * 1024
+    );
     assert_eq!(summaries[&MemoryPhase::Denoise].peak_bytes, demand);
+    assert_eq!(
+        summaries[&MemoryPhase::Decode].resident_weight_bytes,
+        50 * 1024 * 1024
+    );
 
     let selection = contract
         .representative_selection(MemoryStrategy::StagedResidency, bf16(), false)
@@ -4470,17 +4489,71 @@ fn component_lifetimes_and_ios_plan_admission_price_unified_live_set() {
         selection: &selection,
         plan: &plan,
         margin_bytes: margin,
-        anchor_demand_bytes: None,
         now: warm_now,
         at_admission,
         cap_bytes: IOS_APP_MEMORY_CAP_BYTES,
     })
     .unwrap();
     assert_eq!(receipt.plan_peak_bytes, demand);
+    assert_eq!(receipt.demand_bytes, demand);
     assert_eq!(receipt.capacity.realized_bytes, 200 * 1024 * 1024);
     assert_eq!(receipt.capacity.remaining_bytes, 400 * 1024 * 1024);
     assert_eq!(
         receipt.staged_schedule,
         Some(StagedWeightSchedule::ThreeStage)
+    );
+
+    // Strategy/lifetime error returns `IosPlanAdmissionError::Strategy`, whereas tight headroom
+    // returns `IosPlanAdmissionError::Capacity`.
+    let bad_lifetimes = ComponentLifetimes::resident();
+    let strategy_err = admit_ios_request_live_set_plan(IosPlanAdmissionInput {
+        contract: &contract,
+        lifetimes: &bad_lifetimes,
+        selection: &selection,
+        plan: &plan,
+        margin_bytes: margin,
+        now: warm_now,
+        at_admission,
+        cap_bytes: IOS_APP_MEMORY_CAP_BYTES,
+    })
+    .unwrap_err();
+    assert!(matches!(strategy_err, IosPlanAdmissionError::Strategy(_)));
+
+    let cap_err = admit_ios_request_live_set_plan(IosPlanAdmissionInput {
+        contract: &contract,
+        lifetimes: &lifetimes,
+        selection: &selection,
+        plan: &plan,
+        margin_bytes: margin,
+        now: IosProcessMemoryReading {
+            footprint_bytes: Some(1_200 * 1024 * 1024),
+            available_bytes: Some(400 * 1024 * 1024 - 1),
+        },
+        at_admission,
+        cap_bytes: IOS_APP_MEMORY_CAP_BYTES,
+    })
+    .unwrap_err();
+    assert!(matches!(cap_err, IosPlanAdmissionError::Capacity { .. }));
+
+    // Smaller ProcessGrowth envelope caps logical peaks honestly without ignoring weights.
+    let small_demand = 80 * 1024 * 1024;
+    let small_plan = build_ios_stage_envelope_plan(
+        &contract.provider_id,
+        &contract,
+        &lifetimes,
+        geometry,
+        false,
+        small_demand,
+    )
+    .unwrap();
+    assert_eq!(small_plan.unified_peak_bytes().unwrap(), small_demand);
+    let small_summaries = small_plan.unified_phase_summaries().unwrap();
+    assert_eq!(
+        small_summaries[&MemoryPhase::Conditioning].resident_weight_bytes,
+        100 * 1024 * 1024
+    );
+    assert_eq!(
+        small_summaries[&MemoryPhase::Denoise].resident_weight_bytes,
+        150 * 1024 * 1024
     );
 }

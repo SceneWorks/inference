@@ -21,12 +21,7 @@ pub fn measured_anchor(row: &AnchorRow) -> Result<MeasuredAnchor, String> {
     })
 }
 
-/// Transport only REAL recorded metadata/checks into pricing. No predicted epochs, source-op
-/// names, logical sizes or class labels manufacture witnesses. `telemetry_complete` reports
-/// bounded transport integrity; provider code must still establish its complete class coverage
-/// and physical/domain/coordinate correspondence. Coalesced check occurrences prove existence,
-/// not distinct per-iteration resource ownership.
-pub fn attach_observations(pricing: &mut IosPricing, row: &AnchorRow) -> Result<(), String> {
+pub fn row_observations(row: &AnchorRow) -> Result<Vec<IosAnchorObservation>, String> {
     if row.captures().is_empty() {
         return Err("anchor has no completed capture observations".into());
     }
@@ -84,6 +79,15 @@ pub fn attach_observations(pricing: &mut IosPricing, row: &AnchorRow) -> Result<
                 && capture.quantum_query_gaps == 0,
         });
     }
-    pricing.observations = observations;
+    Ok(observations)
+}
+
+/// Transport only REAL recorded metadata/checks into pricing. No predicted epochs, source-op
+/// names, logical sizes or class labels manufacture witnesses. `telemetry_complete` reports
+/// bounded transport integrity; provider code must still establish its complete class coverage
+/// and physical/domain/coordinate correspondence. Coalesced check occurrences prove existence,
+/// not distinct per-iteration resource ownership.
+pub fn attach_observations(pricing: &mut IosPricing, row: &AnchorRow) -> Result<(), String> {
+    pricing.observations = row_observations(row)?;
     Ok(())
 }

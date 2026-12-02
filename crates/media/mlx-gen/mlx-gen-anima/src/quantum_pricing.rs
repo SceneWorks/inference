@@ -22,7 +22,9 @@ use mlx_gen::gen_core::weightsmeta::{Dtype as StoredDtype, SafetensorsTensorHead
 use mlx_gen::gen_core::{
     adapter_stack_resident_bytes, AdapterResidencyMode, GenerationMemory, LoadSpec, MemoryMode,
 };
-use mlx_gen::ios_pricing::{IosPhase, IosPricing, IosPricingRequest, IosWindowPrice, IosWorkBasis};
+use mlx_gen::ios_pricing::{
+    IosPhase, IosPricingRequest, IosQuantumProgram, IosQuantumWindowSpec, IosWorkBasis,
+};
 use mlx_gen::ios_quantum::{dtype_bytes, sampler_step_bytes, tensor_bytes, Backend};
 use mlx_gen::sampler::SAMPLER_STEP_QUANTUM;
 use mlx_gen::weights::Weights;
@@ -98,12 +100,12 @@ pub(crate) struct PricedQuantum {
     pub(crate) label: &'static str,
     pub(crate) resident_bytes: u64,
     pub(crate) scratch_bytes: u64,
-    pub(crate) window: IosWindowPrice,
+    pub(crate) window: IosQuantumWindowSpec,
 }
 
-/// The [`mlx_gen::ios_pricing::IosPricer`] for `anima_turbo` (and the other Anima variants, which
-/// share the architecture): read the load's headers and price the request's phases.
-pub fn ios_pricing(req: &IosPricingRequest<'_>) -> Result<IosPricing> {
+/// The [`mlx_gen::ios_pricing::IosQuantumProgramBuilder`] for `anima_turbo` (and the other Anima
+/// variants, which share the architecture): read the load's headers and declare the request's quanta.
+pub fn quantum_program(req: &IosPricingRequest<'_>) -> Result<IosQuantumProgram> {
     req.validate_work_context()?;
     let generation = mlx_gen::sampler::flow_sampling::require_generation(req.generation)?;
     let variant = Variant::from_id(req.provider)
@@ -118,11 +120,11 @@ pub fn ios_pricing(req: &IosPricingRequest<'_>) -> Result<IosPricing> {
 
 /// Explicit payload-free anchor replay: no media or GenerationRequest is constructed. Typed
 /// mode/geometry/load and the separately supplied serial count remain enclosing case facts.
-pub fn ios_pricing_with_token(
+pub fn quantum_program_with_token(
     req: &IosPricingRequest<'_>,
     token: &str,
     count: u32,
-) -> Result<IosPricing> {
+) -> Result<IosQuantumProgram> {
     req.validate_work_context()?;
     if req.provider != Variant::Turbo.id() {
         return Err(Error::Unsupported(
@@ -142,7 +144,7 @@ fn price_request_controls(
     req: &IosPricingRequest<'_>,
     count: u32,
     sampling: Option<mlx_gen::sampler::flow_sampling::ResolvedFlowControls>,
-) -> Result<IosPricing> {
+) -> Result<IosQuantumProgram> {
     if count == 0 {
         return Err(Error::Unsupported(
             "pricing requires a positive serial output count".into(),
@@ -177,7 +179,7 @@ fn price_request_controls(
         backend: Backend::Metal,
     };
     let quanta = price_quanta(&facts, work, req.execution)?;
-    let mut pricing = IosPricing::default();
+    let mut program = IosQuantumProgram::default();
     if let Some(sampling) = sampling {
         let elements = u64::from(work.width / crate::config::VAE_COMPRESSION)
             * u64::from(work.height / crate::config::VAE_COMPRESSION)
@@ -216,7 +218,7 @@ fn price_request_controls(
                         .saturating_add(callback.callback_outer_bytes)
                         .saturating_add(caller_input)
                         .saturating_add(host_schedule);
-                    pricing.take_window(window);
+                    program.take_window(window);
                 }
                 if quantum.label == SAMPLER_STEP_QUANTUM {
                     let mut final_window = quantum.window.clone();
@@ -226,17 +228,17 @@ fn price_request_controls(
                         sampling.allocation_class()
                     ));
                     final_window.held_bytes = final_window.held_bytes.saturating_add(host_schedule);
-                    pricing.take_window(final_window);
+                    program.take_window(final_window);
                 }
             } else {
-                pricing.take_window(quantum.window.clone());
+                program.take_window(quantum.window.clone());
             }
         }
     } else {
-        pricing = fold(&quanta);
+        program = fold(&quanta);
     }
-    pricing.phase_not_run(IosPhase::Encode, "Anima serves text-to-image only");
-    Ok(pricing)
+    program.phase_not_run(IosPhase::Encode, "Anima serves text-to-image only");
+    Ok(program)
 }
 
 /// The phase every quantum label this route emits runs in — this crate's own labels, the shared
@@ -274,8 +276,7 @@ pub fn ios_quantum_phase(label: &str) -> Option<IosPhase> {
 pub(crate) fn snapshot_facts(spec: &LoadSpec, variant: Variant) -> Result<AnimaPricingFacts> {
     let root = crate::loader::resolve_split_files(&spec.weights)?;
     let component = |path: std::path::PathBuf| -> Result<_> {
-        let headers = mlx_gen::gen_core::weightsmeta::safetensors_path_tensor_headers(&path)
-            .map_err(|e| Error::Msg(e.to_string()))?;
+        let headers = mlx_gen::ios_pricing::inventory::HeaderInventory::read_raw(&path)?;
         let plan = if headers.iter().any(|h| {
             matches!(
                 h.dtype,
@@ -316,13 +317,13 @@ pub(crate) fn snapshot_facts(spec: &LoadSpec, variant: Variant) -> Result<AnimaP
     })
 }
 
-/// Fold priced quanta into the per-phase price (each phase's worst resident + scratch quantum).
-pub(crate) fn fold(quanta: &[PricedQuantum]) -> IosPricing {
-    let mut pricing = IosPricing::default();
+/// Fold priced quanta into an [`IosQuantumProgram`].
+pub(crate) fn fold(quanta: &[PricedQuantum]) -> IosQuantumProgram {
+    let mut program = IosQuantumProgram::default();
     for q in quanta {
-        pricing.take_window(q.window.clone());
+        program.take_window(q.window.clone());
     }
-    pricing
+    program
 }
 
 /// Shape-only placeholders for every header: lazy `zeros`, never evaluated (nothing is allocated
@@ -628,7 +629,7 @@ pub(crate) fn price_quanta(
             },
             ..Default::default()
         };
-        let window = IosWindowPrice {
+        let window = IosQuantumWindowSpec {
             phase,
             class: Some(format!(
                 "anima/{}/{label}/source-op-{}",
@@ -636,7 +637,7 @@ pub(crate) fn price_quanta(
                 *point
             )),
             label: label.into(),
-            resident_bytes: structural,
+            structural_bytes: structural,
             held_bytes: held,
             scratch_bytes,
             basis: Some(basis),

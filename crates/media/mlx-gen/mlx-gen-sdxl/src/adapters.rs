@@ -1756,9 +1756,7 @@ fn apply_sdxl_adapters_with_impl(
     for spec in specs {
         // sc-26270: the adapter file's header floor is checked before it is read (no-op off device).
         if mlx_gen::ios_quantum::enabled() {
-            let headers =
-                mlx_gen::gen_core::weightsmeta::safetensors_path_tensor_headers(&spec.path)
-                    .map_err(|e| Error::Msg(e.to_string()))?;
+            let headers = mlx_gen::ios_pricing::inventory::HeaderInventory::read_raw(&spec.path)?;
             mlx_gen::ios_quantum::before(
                 crate::quantum::ADAPTER_LOAD,
                 adapter_file_load_bytes(&headers)?,
@@ -2179,6 +2177,294 @@ pub(crate) fn configured_adapter_semantic_facts_with(
     configured_adapter_work_with(spec, unet_headers, config).map(|(facts, _)| facts)
 }
 
+/// Path-free configured overlay graph facts from SDXL's actual load selectors. This describes
+/// logical layouts and install branches only; it supplies neither a native backing certificate nor
+/// a ProcessGrowth bridge. No model, GenerationRequest, image, schedule or Array is constructed.
+pub fn configured_overlay_semantic_facts(
+    spec: &mlx_gen::gen_core::LoadSpec,
+) -> Result<serde_json::Value> {
+    use crate::config::UNetConfig;
+    use crate::ip_adapter::ResamplerConfig;
+    use crate::vision_encoder::VisionConfig;
+    use mlx_gen::gen_core::WeightsSource;
+    use serde_json::json;
+
+    if spec.pid.is_some() {
+        return Err(Error::Unsupported(
+            "sdxl ios pricing: the PiD decoder overlay is not priced".into(),
+        ));
+    }
+    if spec.decode_geometry_policy_authoritative {
+        return Err(Error::Unsupported(
+            "sdxl ios pricing: a sealed geometry decode policy is not priced".into(),
+        ));
+    }
+    // This is OVERLAY identity, not a substitute for the caller's base artifact/architecture/
+    // tier validation. SDXL has no intrinsic default overlay. Unknown/named configuration stays
+    // on the normalizer path; any configured adapter/control/IP/VAE overlay still needs real targets.
+    if spec.adapters.is_empty()
+        && spec.control.is_none()
+        && spec.extra_controls.is_empty()
+        && spec.ip_adapter.is_none()
+        && spec.components.is_empty()
+        && spec.identity.is_none()
+        && spec.text_encoder.is_none()
+        && spec.decode_geometry_policies.is_empty()
+        && spec.decode_quality_runtime_identity.is_none()
+    {
+        return Ok(serde_json::Value::Null);
+    }
+    let (form, unet_headers, alternatives) = match &spec.weights {
+        WeightsSource::Dir(root) => {
+            if let Some(quant) = spec.quantize {
+                mlx_gen::quant::needs_load_time_quant(
+                    root,
+                    "unet",
+                    quant.bits(),
+                    crate::model::descriptor().id,
+                )?;
+            }
+            let file = crate::loader::resolve_unet_weight_file(root, crate::model::DTYPE)?;
+            ("diffusers", pricing_headers(file)?, Vec::new())
+        }
+        WeightsSource::File(file) => {
+            // The actual native loader opens the entire fused file before component remapping.
+            for h in fused_pricing_headers(file)? {
+                crate::quant::header_dtype(h.dtype)?;
+            }
+            let source = crate::ldm::component_header_source(file)?;
+            use gen_core_family::sdxl_ldm::SdxlComponent as C;
+            // The identity is a function of the source, not of one native order: every
+            // order-dependent UNet group lists each realizable winner's layouts and adapter facts.
+            let mut groups = Vec::new();
+            for (group, alias) in source.aliases.iter().enumerate() {
+                if alias.component != C::Unet {
+                    continue;
+                }
+                let mut assignments = Vec::new();
+                for assignment in 0..alias.assignments.len() {
+                    let world = source.headers_with(C::Unet, &[(group, assignment)]);
+                    let mut layouts = std::collections::BTreeMap::new();
+                    for target in &alias.targets {
+                        let h = world
+                            .iter()
+                            .find(|h| &h.name == target)
+                            .ok_or_else(|| Error::MissingTensor(target.clone()))?;
+                        layouts.insert(
+                            target.clone(),
+                            json!({"shape":h.shape,
+                                "loaded_dtype":format!("{:?}",crate::quant::loaded_header_dtype(&world,h)?)}),
+                        );
+                    }
+                    let adapters = if spec.adapters.is_empty() {
+                        serde_json::Value::Null
+                    } else {
+                        configured_adapter_semantic_facts(spec, &world)?
+                    };
+                    assignments.push(json!({"layouts":layouts,"adapter_graph":adapters}));
+                }
+                groups.push(json!({"targets":alias.targets,"assignments":assignments}));
+            }
+            ("fused_ldm", source.headers(C::Unet), groups)
+        }
+    };
+    let base_layouts = configured_component_layouts(&unet_headers)?;
+    let adapter_facts = configured_adapter_semantic_facts(spec, &unet_headers)?;
+    let cfg = UNetConfig::sdxl_base();
+    let mut controls = Vec::new();
+    for source in spec.control.iter().chain(&spec.extra_controls) {
+        let path = match source {
+            WeightsSource::File(p) | WeightsSource::Dir(p) => p,
+        };
+        let headers = pricing_headers(path)?;
+        let (_, complete, convs) = crate::unet::adapter_target_paths_from_headers(&cfg, &headers);
+        // ControlNet::from_weights uses the SAME down BlockSpec selector, then the same mid
+        // constructors. It has no up stack or conv_out; its own embedding and zero heads are fixed.
+        let linears: Vec<_> = complete
+            .into_iter()
+            .filter(|p| !p.starts_with("up_blocks."))
+            .map(|p| projection_semantic_fact(&headers, &p))
+            .collect::<Result<_>>()?;
+        let convolution_paths: Vec<_> = convs
+            .into_iter()
+            .filter(|p| !p.starts_with("up_blocks.") && p != "conv_out")
+            .collect();
+        controls.push(json!({"constructor":"sdxl_control_encoder_copy","layers_per_block":cfg.layers_per_block,
+            "block_out_channels":cfg.block_out_channels,"heads":cfg.num_attention_heads,
+            "transformer_layers":cfg.transformer_layers_per_block,"down_block_types":cfg.down_block_types,
+            "projection_sources":linears,"convolution_targets":convolution_paths,
+            "load_quantization_after_construction":spec.quantize.map(|q|q.bits()),
+            "loaded_source_layouts":configured_component_layouts(&headers)?}));
+    }
+    let ip = match &spec.ip_adapter {
+        Some(WeightsSource::File(_)) => {
+            return Err(Error::Unsupported(
+                "sdxl ip_adapter expects an h94/IP-Adapter snapshot directory".into(),
+            ))
+        }
+        Some(WeightsSource::Dir(dir)) => {
+            let (encoder_file, weights_file) = crate::loader::resolve_ip_adapter_files(dir)?;
+            let encoder = pricing_headers(encoder_file)?;
+            let weights = pricing_headers(weights_file)?;
+            let indices =
+                crate::ip_adapter::ip_kv_indices(weights.iter().map(|h| h.name.as_str()))?;
+            let (_, complete, _) =
+                crate::unet::adapter_target_paths_from_headers(&cfg, &unet_headers);
+            let slots: Vec<_> = complete
+                .into_iter()
+                .filter(|p| p.ends_with(".attn2.to_k"))
+                .collect();
+            if indices.len() != slots.len() {
+                return Err(Error::Msg(
+                    "ip_adapter: K/V pair count does not match actual cross-attention walk".into(),
+                ));
+            }
+            let mut pairs = Vec::new();
+            for (index, slot) in indices.into_iter().zip(slots) {
+                let lookup = |role: &str| {
+                    weights
+                        .iter()
+                        .find(|h| h.name == format!("ip_adapter.{index}.to_{role}_ip.weight"))
+                        .ok_or_else(|| {
+                            Error::MissingTensor(format!("ip_adapter.{index}.to_{role}_ip.weight"))
+                        })
+                };
+                let k = lookup("k")?;
+                let v = lookup("v")?;
+                let mut pair = json!({"target":slot,"k_shape":k.shape,"v_shape":v.shape,
+                    "k_dtype":format!("{:?}",crate::quant::loaded_header_dtype(&weights,k)?),
+                    "v_dtype":format!("{:?}",crate::quant::loaded_header_dtype(&weights,v)?),
+                    "installed":"dense_kv_before_unet_quantization"});
+                if ["k", "v"].iter().any(|role| {
+                    weights
+                        .iter()
+                        .any(|h| h.name == format!("ip_adapter.{index}.to_{role}_ip.scales"))
+                }) {
+                    pair["installed"] = json!("source_kv_before_unet_quantization");
+                    for role in ["k", "v"] {
+                        pair[format!("{role}_projection")] = projection_semantic_fact(
+                            &weights,
+                            &format!("ip_adapter.{index}.to_{role}_ip"),
+                        )?;
+                    }
+                }
+                pairs.push(pair);
+            }
+            let vision = VisionConfig::vit_h_14();
+            let resampler = ResamplerConfig::plus_sdxl_vit_h();
+            json!({"pairs":pairs,"vision":{"hidden":vision.hidden,"layers":vision.num_layers,"heads":vision.num_heads,
+                "patch":vision.patch,"image_size":vision.image_size,"channels":vision.num_channels,"quick_gelu":vision.quick_gelu},
+                "resampler":{"dim":resampler.dim,"depth":resampler.depth,"heads":resampler.heads,
+                    "head_dim":resampler.dim_head,"queries":resampler.num_queries,"embed_dim":resampler.embed_dim,"output_dim":resampler.output_dim},
+                "encoder_loaded_source_layouts":configured_component_layouts(&encoder)?,
+                "resampler_and_kv_loaded_source_layouts":configured_component_layouts(&weights)?})
+        }
+        None => serde_json::Value::Null,
+    };
+    let vae_overlay = spec
+        .components
+        .get(crate::loader::VAE_FP16_FIX_COMPONENT)
+        .map(|source| {
+            let file = crate::loader::resolve_vae_fp16_fix_file(source)?;
+            let headers = pricing_headers(file)?;
+            Ok::<_, Error>(json!({"installed":"fp16_fix_vae","loaded_source_layouts":configured_component_layouts(&headers)?}))
+        })
+        .transpose()?;
+    let mut identity = json!({"provider":"sdxl","load_form":form,"load_quantization_after_adapters_and_ip":spec.quantize.map(|q|q.bits()),
+        "base_loaded_source_layouts":base_layouts,"adapter_graph":adapter_facts,"controls":controls,"ip_adapter":ip,"vae_overlay":vae_overlay});
+    // Present only for order-dependent fused UNet sources: alias-free identities are unchanged.
+    if !alternatives.is_empty() {
+        identity["order_dependent_unet_aliases"] = json!(alternatives);
+    }
+    Ok(identity)
+}
+
+/// The published SDXL iOS ledger models dense and affine operators. Authenticate actual
+/// source layouts before granting either family to an overlay or pricing a direct capture.
+pub(crate) fn pricing_headers(
+    path: impl AsRef<std::path::Path>,
+) -> Result<Vec<mlx_gen::gen_core::weightsmeta::SafetensorsTensorHeader>> {
+    selected_pricing_headers(path.as_ref(), |_| true)
+}
+
+pub(crate) fn fused_pricing_headers(
+    path: &std::path::Path,
+) -> Result<Vec<mlx_gen::gen_core::weightsmeta::SafetensorsTensorHeader>> {
+    selected_pricing_headers(path, |name| {
+        gen_core_family::sdxl_ldm::remap_sdxl_ldm_key(name).is_some()
+    })
+}
+
+fn selected_pricing_headers(
+    path: &std::path::Path,
+    selected: impl Fn(&str) -> bool,
+) -> Result<Vec<mlx_gen::gen_core::weightsmeta::SafetensorsTensorHeader>> {
+    use mlx_gen::gen_core::{checkpoint_codec::projected_checkpoint_plan, weightsmeta};
+    use mlx_gen::ios_pricing::inventory::HeaderInventory;
+    let headers = HeaderInventory::read_raw(path)?;
+    let mut files = Vec::new();
+    if path.is_file() {
+        files.push(path.to_path_buf());
+    } else {
+        weightsmeta::collect_safetensors_files(path, &mut files)?;
+        files.sort();
+    }
+    if let Some(plan) = projected_checkpoint_plan(
+        &files,
+        &headers,
+        selected,
+        &mlx_gen::logical_weights::MlxCodecResidency,
+        |_, shape| Some(shape.to_vec()),
+    )? {
+        return Err(Error::Unsupported(format!(
+            "SDXL iOS has no reviewed load and operator allocation evidence for checkpoint codecs {:?} at {}",
+            plan.codec_ids(),
+            path.display()
+        )));
+    }
+    Ok(headers)
+}
+
+fn projection_semantic_fact(
+    headers: &[mlx_gen::gen_core::weightsmeta::SafetensorsTensorHeader],
+    path: &str,
+) -> Result<serde_json::Value> {
+    let projection = crate::quant::linear_from_headers(headers, path)?;
+    let rows = if path.ends_with(".ff.net.0.proj") {
+        Some(crate::quant::geglu_half_ranges(projection.shape[0])?)
+    } else {
+        None
+    };
+    Ok(serde_json::json!({
+        "target": path,
+        "logical_shape": projection.shape,
+        "source_packed_bits": projection.source_packed_bits,
+        "weight_dtype": format!("{:?}", projection.weight_dtype),
+        "scales_dtype": projection.scales_dtype.map(|d| format!("{d:?}")),
+        "affine_biases_dtype": projection.affine_biases_dtype.map(|d| format!("{d:?}")),
+        "geglu_rows": rows,
+        "codes_shape": projection.packed_codes_shape,
+        "scales_shape": projection.packed_scales_shape,
+        "biases_shape": projection.packed_biases_shape,
+    }))
+}
+
+fn configured_component_layouts(
+    headers: &[mlx_gen::gen_core::weightsmeta::SafetensorsTensorHeader],
+) -> Result<serde_json::Value> {
+    let mut layouts = std::collections::BTreeMap::new();
+    for h in headers {
+        layouts.insert(
+            h.name.clone(),
+            serde_json::json!({
+                "shape": h.shape,
+                "loaded_dtype": format!("{:?}", crate::quant::loaded_header_dtype(headers, h)?),
+            }),
+        );
+    }
+    Ok(serde_json::json!(layouts))
+}
+
 /// Captured source metadata only. Raw file key order is NOT the native HashMap iteration order.
 /// Role choices below intentionally form a conservative superset of possible last-winner worlds;
 /// no independent role maxima, dtype joins, alias caps, or eager Cartesian world list are used.
@@ -2266,9 +2552,8 @@ pub(crate) fn visit_configured_adapter_outcomes(
     config: &crate::config::UNetConfig,
     mut visit: impl FnMut(AdapterOutcome<'_>) -> Result<()>,
 ) -> Result<()> {
-    use mlx_gen::gen_core::weightsmeta::{
-        safetensors_file_metadata, safetensors_path_tensor_headers,
-    };
+    use mlx_gen::gen_core::weightsmeta::safetensors_file_metadata;
+    use mlx_gen::ios_pricing::inventory::HeaderInventory;
     use serde_json::json;
     let (mut targets, vendored, complete) = header_targets(unet_headers, config, spec)?;
     let coverage = configured_lora_coverage();
@@ -2281,8 +2566,7 @@ pub(crate) fn visit_configured_adapter_outcomes(
     let mut steps = Vec::new();
     for (file, adapter) in spec.adapters.iter().enumerate() {
         let captured = (|| -> Result<_> {
-            let headers = safetensors_path_tensor_headers(&adapter.path)
-                .map_err(|e| Error::Msg(e.to_string()))?;
+            let headers = HeaderInventory::read_raw(&adapter.path)?;
             let metadata =
                 safetensors_file_metadata(&adapter.path).map_err(|e| Error::Msg(e.to_string()))?;
             Ok((headers, metadata))

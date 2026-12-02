@@ -18,7 +18,7 @@ fn request(sampler: &str) -> GenerationRequest {
 
 #[test]
 fn metadata_recipe_pricing_regime_matches_live_controls_and_rejects_conflicting_context() {
-    use crate::quantum_pricing::{ios_pricing_with_recipe, Regime};
+    use crate::quantum_pricing::{quantum_program_with_recipe, Regime};
     use mlx_gen::gen_core::{
         GenerationMemory, LoadSpec, MemoryGeometry, MemoryMode, MemorySelection, MemoryStrategy,
         WeightsSource,
@@ -66,7 +66,7 @@ fn metadata_recipe_pricing_regime_matches_live_controls_and_rejects_conflicting_
         );
         req.geometry.reference_count = 0;
         assert!(
-            ios_pricing_with_recipe(&req, &recipe, SamplingWorkFacts::default())
+            quantum_program_with_recipe(&req, &recipe, SamplingWorkFacts::default())
                 .unwrap_err()
                 .to_string()
                 .contains("payload-free")
@@ -81,7 +81,7 @@ fn metadata_recipe_pricing_regime_matches_live_controls_and_rejects_conflicting_
         assert_eq!(captured.has_init, live.has_init);
         req.geometry.reference_count = 1;
         assert!(
-            ios_pricing_with_recipe(&req, &recipe, SamplingWorkFacts::default())
+            quantum_program_with_recipe(&req, &recipe, SamplingWorkFacts::default())
                 .unwrap_err()
                 .to_string()
                 .contains("aggregate image counts differ")

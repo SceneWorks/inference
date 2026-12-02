@@ -3263,7 +3263,8 @@ fn source_profile(
     regime: &Regime,
     spec: Option<&LoadSpec>,
 ) -> Result<IosPricing> {
-    q::with_backend(Backend::Metal, || price_inputs(inputs, regime, spec))
+    let program = q::with_backend(Backend::Metal, || price_inputs(inputs, regime, spec))?;
+    Ok(assemble_ios_pricing(&program))
 }
 
 fn matches_source(expected: &IosPricing, supplied: &IosPricing) -> bool {
@@ -4088,8 +4089,8 @@ impl NativeLedger {
 /// Give every source window an address for this FULL-request native domain. An address is not
 /// an allocation proof: certified_request_bounds separately validates the source profile and
 /// computes its request-only CPU/Metal ledgers. Legacy exact forward classes remain unchanged.
-pub(super) fn classify_windows(pricing: &mut IosPricing, r: &Regime) -> Result<()> {
-    for window in &mut pricing.windows {
+pub(super) fn classify_windows(program: &mut IosQuantumProgram, r: &Regime) -> Result<()> {
+    for window in &mut program.windows {
         if window.class.is_none() {
             window.class = Some(format!(
                 "sdxl/full-request-native-v1/{:?}/{}",
@@ -4112,7 +4113,8 @@ pub(super) fn classify_windows(pricing: &mut IosPricing, r: &Regime) -> Result<(
             });
         }
         if window.owner_domain.is_empty() {
-            window.owner_domain = "sdxl/ios_pricing/price_inputs/request-native-active-v1".into();
+            window.owner_domain =
+                "sdxl/quantum_program/price_inputs/request-native-active-v1".into();
         }
     }
     Ok(())

@@ -257,7 +257,7 @@ fn pricing_refuses_unknown_routes_and_unexecutable_levers() {
             depth: None,
         };
         assert!(
-            matches!(ios_pricing(&r), Err(Error::Unsupported(_))),
+            matches!(quantum_program(&r), Err(Error::Unsupported(_))),
             "{provider} {mode:?} {execution:?} must be refused"
         );
     }
@@ -459,7 +459,7 @@ fn observed_peak_quantum_per_phase_is_the_priced_one() {
             encode_tile: Some(encode_core),
             attention,
         };
-        let priced = price(&facts, &plan).unwrap();
+        let priced = mlx_gen::ios_pricing::assemble_ios_pricing(&price(&facts, &plan).unwrap());
         let quanta = priced_quanta(&facts, &plan).unwrap();
 
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));

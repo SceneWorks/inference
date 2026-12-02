@@ -253,12 +253,12 @@ fn selections(
 /// The counted pricing of `route` on the fixture's tier (the CPU backend the run executes on).
 fn pricing(snap: &Snapshot, spec: &LoadSpec, route: &Route) -> IosPricing {
     let facts = snap.facts_for_spec(route.mode.control(), spec);
-    fold(
+    mlx_gen::ios_pricing::assemble_ios_pricing(&fold(
         &Model::new(facts)
             .unwrap()
             .quanta(route, Backend::Cpu)
             .unwrap(),
-    )
+    ))
 }
 
 /// One actual native-counter boundary, never a source-certified physical lower/transfer.
@@ -3586,7 +3586,10 @@ mod three_root_point_lower {
             let model = Model::new(raw)?;
             let constructor_origins = model.dit_constructor_origins().clone();
             let priced = model.quanta(route, Backend::Cpu)?;
-            let windows = priced.iter().map(|p| p.window.clone()).collect::<Vec<_>>();
+            let windows = priced
+                .iter()
+                .map(|p| p.window.to_window_price())
+                .collect::<Vec<_>>();
             let operations = operations(
                 &windows,
                 &allocation,

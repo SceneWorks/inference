@@ -136,7 +136,7 @@ fn priced(
             memory: (memory != GenerationMemory::default()).then_some(memory),
             ..Default::default()
         });
-    price(
+    let program = price(
         &IosPricingRequest {
             provider: route.provider,
             spec: &spec,
@@ -155,7 +155,8 @@ fn priced(
         },
     )
     .unwrap_or_else(|e| panic!("{} {tier:?} {edge}: {e}", route.name))
-    .pricing
+    .program;
+    mlx_gen::ios_pricing::assemble_ios_pricing(&program)
 }
 
 fn phase_peak(pricing: &IosPricing, phase: IosPhase) -> Option<u64> {
