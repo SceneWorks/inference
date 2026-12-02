@@ -52,6 +52,7 @@ pub(crate) fn route_ip_adapter() -> gen_core::RouteRecord {
     route.structure.denoiser =
         gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new("kolors_sdxl_unet"));
     route.defaults.strength = Some(DEFAULT_IP_ADAPTER_SCALE);
+    route.structure.memory_contract = None;
     route.bindings = gen_core::RouteBindings::generator(ip_adapter_descriptor, load_ip_adapter)
         .with_feature_route(Some(crate::MODEL_ID), ip_adapter_descriptor);
     route
@@ -195,6 +196,7 @@ pub(crate) fn route_control() -> gen_core::RouteRecord {
     route.structure.denoiser =
         gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new("kolors_sdxl_unet"));
     route.defaults.strength = Some(DEFAULT_CONTROL_SCALE);
+    route.structure.memory_contract = None;
     route.bindings = gen_core::RouteBindings::generator(control_descriptor, load_control)
         .with_feature_route(Some(crate::MODEL_ID), control_descriptor);
     route

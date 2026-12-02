@@ -8,27 +8,94 @@
 use candle_gen::gen_core::*;
 use gen_core_checkpoint::supra2::{
     memory_architecture_facts, memory_asset_facts, BundleCheck, Supra2Config, Supra2Sources,
-    PROVIDER_ID,
 };
+
+pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: true,
+        surface_universe: RouteMemorySurfaceUniverse::Bf16Only,
+        backend: RouteMemoryBackendSpec::CandleCuda {
+            device_residency: true,
+            host_backed_weights: RouteCudaCapabilityMode::Disabled,
+            host_to_device_block_materialization: RouteCudaCapabilityMode::Disabled,
+            window_conformance: RouteCudaWindowMaterialization::DeviceFormatTransfer,
+        },
+        staged_residency: RouteStagedResidencyMode::Unsupported,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Never,
+        codec: RouteCodecMemorySpec::Missing,
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Missing,
+        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::AssetBytesPlusHeadroom,
+            base_variables: &[],
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::None,
+            production_default: RouteCalibrationSource::None,
+        },
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: Some(Precision::Bf16),
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: false,
+            allow_control: RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: false,
+            allow_identity: false,
+            allow_external_text_encoder: false,
+            allow_named_components: false,
+        },
+        lifecycle_phases_override: Some(&[]),
+    }
+}
+
+pub(crate) fn snapshot_architecture_facts(
+    _provider_id: &str,
+    spec: &LoadSpec,
+) -> MemoryArchitectureFacts {
+    Supra2Sources::resolve_checked(spec, BundleCheck::SizesOnly)
+        .map(|sources| architecture_facts(&sources.bundle.manifest.config))
+        .unwrap_or_default()
+}
+
+pub(crate) fn runtime_facts(
+    _provider_id: &str,
+    spec: &LoadSpec,
+) -> Result<RouteMemoryRuntimeFacts> {
+    let sources = Supra2Sources::resolve_checked(spec, BundleCheck::SizesOnly)?;
+    Ok(RouteMemoryRuntimeFacts {
+        asset_facts: memory_asset_facts(&sources)?,
+        architecture_facts_override: Some(architecture_facts(&sources.bundle.manifest.config)),
+        ..Default::default()
+    })
+}
 
 pub(crate) fn contract_with_facts(
     cfg: &Supra2Config,
     f: MemoryAssetFacts,
 ) -> MemoryProviderContract {
-    let mut c = MemoryProviderContract::compatibility_default(
-        PROVIDER_ID,
-        // Every tensor is read once from its file and lives on the device for the generator's
-        // lifetime; there is no streamed or windowed path.
-        MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: false,
-            host_to_device_block_materialization: false,
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-    );
-    c.asset_facts = f;
-    c.architecture_facts = architecture_facts(cfg);
-    c
+    crate::model::route()
+        .derive_memory_contract_with_overrides(
+            &LoadSpec::new(WeightsSource::Dir(std::path::PathBuf::new())),
+            RouteMemoryDerivationMode::Production,
+            RouteMemoryRuntimeFacts {
+                asset_facts: f,
+                architecture_facts_override: Some(architecture_facts(cfg)),
+                ..Default::default()
+            },
+        )
+        .expect("supra2 resident-only memory contract derivation should not fail")
 }
 
 pub(crate) fn contract_for(s: &Supra2Sources) -> Result<MemoryProviderContract> {
@@ -40,10 +107,7 @@ pub(crate) fn contract_for(s: &Supra2Sources) -> Result<MemoryProviderContract> 
 
 /// Admission queries read sizes only; the load re-verifies every digest.
 pub(crate) fn contract(spec: &LoadSpec) -> Result<MemoryProviderContract> {
-    contract_for(&Supra2Sources::resolve_checked(
-        spec,
-        BundleCheck::SizesOnly,
-    )?)
+    crate::model::route().memory_contract_for_route(spec)
 }
 
 /// The DiT + SD VAE architecture axes of a resolved bundle (shared derivation:
@@ -51,29 +115,6 @@ pub(crate) fn contract(spec: &LoadSpec) -> Result<MemoryProviderContract> {
 /// weights-free witness carries `MemoryArchitectureFacts::default()`.
 pub(crate) fn architecture_facts(cfg: &Supra2Config) -> MemoryArchitectureFacts {
     memory_architecture_facts(cfg)
-}
-
-/// Weights-free resident-only witness: the dense tier only (the loader refuses quantization), no
-/// byte or architecture facts (Candle axes are gated on a materialized snapshot root).
-pub(crate) fn witness(spec: &LoadSpec) -> Result<MemoryProviderContract> {
-    if spec.quantize.is_some() || spec.precision != Precision::Bf16 {
-        return Err(Error::Unsupported(format!(
-            "{PROVIDER_ID}: only the dense f32 checkpoint is published (no quantization or \
-             precision override)"
-        )));
-    }
-    let mut c = contract_with_facts(&Supra2Config::published(), MemoryAssetFacts::default());
-    c.architecture_facts = MemoryArchitectureFacts::default();
-    c.load_shape = spec.load_shape;
-    Ok(c)
-}
-
-/// The dense-tier selectors across the whole residency/materialization universe.
-pub(crate) fn witness_specs() -> Vec<MemoryContractSurfaceSpec> {
-    candle_memory_contract_surface_specs()
-        .into_iter()
-        .filter(|s| s.selector.tier == MemoryContractSurfaceTier::Bf16)
-        .collect()
 }
 
 /// Text-to-image only (shared with MLX: [`supra2::memory_safety`]).
@@ -105,8 +146,9 @@ mod tests {
 
     #[test]
     fn weights_free_witness_is_dense_resident_only_and_fact_free() {
+        let route = crate::model::route();
         let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent-supra2".into()));
-        let c = witness(&spec).unwrap();
+        let c = route.weights_free_memory_contract(&spec).unwrap();
         assert_eq!(c.asset_facts, MemoryAssetFacts::default());
         assert_eq!(c.architecture_facts, MemoryArchitectureFacts::default());
         assert!(matches!(
@@ -118,8 +160,8 @@ mod tests {
         ));
         let mut q = spec.clone();
         q.quantize = Some(Quant::Q4);
-        assert!(witness(&q).is_err());
-        let specs = witness_specs();
+        assert!(route.weights_free_memory_contract(&q).is_err());
+        let specs = route.memory_contract_surface_specs().unwrap();
         assert!(!specs.is_empty());
         assert!(specs
             .iter()

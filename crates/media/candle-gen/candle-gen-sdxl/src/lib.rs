@@ -1255,6 +1255,7 @@ pub(crate) fn route_sdxl() -> gen_core::RouteRecord {
                 plan: Some(crate::weight_plan::sdxl_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(memory_strategy::memory_contract_spec()),
             output: gen_core::OutputSurface {
                 preview: gen_core::PreviewSupport::LatentProjection,
                 supports_hdr: false,
@@ -1283,11 +1284,8 @@ pub(crate) fn route_sdxl() -> gen_core::RouteRecord {
         },
         bindings: gen_core::RouteBindings::generator(descriptor, load)
             .with_render_plan(compile_sdxl)
+            .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
             .with_memory_registration(memory_strategy::memory_registration())
-            .with_memory_fixture(
-                memory_strategy::surface_specs,
-                memory_strategy::weights_free_contract,
-            )
             .with_memory_behavior_registration(memory_strategy::MEMORY_BEHAVIOR),
     }
 }
@@ -1496,11 +1494,6 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(memory_strategy::memory_registration())
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            surface_specs: memory_strategy::surface_specs,
-            provider_id: MODEL_ID,
-            contract: memory_strategy::weights_free_contract,
-        })
         .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR)
 }
 

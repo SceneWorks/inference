@@ -271,11 +271,8 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
             DEFAULT_STEPS,
             gen_core::RouteBindings::generator(descriptor, load)
                 .with_render_plan(compile_render_plan)
+                .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
                 .with_memory_registration(memory_strategy::MEMORY_REGISTRATION)
-                .with_memory_fixture(
-                    candle_gen::gen_core::mlx_memory_contract_surface_specs,
-                    |spec| memory_strategy::weights_free_memory_strategy_contract(MODEL_ID, spec),
-                )
                 .with_memory_behavior_registration(memory_strategy::MEMORY_BEHAVIOR_REGISTRATION),
         ),
         Variant::Turbo => (
@@ -284,13 +281,8 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
             8,
             gen_core::RouteBindings::generator(descriptor_turbo, load_turbo)
                 .with_render_plan(compile_render_plan_turbo)
+                .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
                 .with_memory_registration(memory_strategy::TURBO_MEMORY_REGISTRATION)
-                .with_memory_fixture(
-                    candle_gen::gen_core::mlx_memory_contract_surface_specs,
-                    |spec| {
-                        memory_strategy::weights_free_memory_strategy_contract(TURBO_MODEL_ID, spec)
-                    },
-                )
                 .with_memory_behavior_registration(
                     memory_strategy::TURBO_MEMORY_BEHAVIOR_REGISTRATION,
                 ),
@@ -385,6 +377,7 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
                 ),
                 ..gen_core::ExecutionSurface::default()
             },
+            memory_contract: Some(memory_strategy::memory_contract_spec(variant)),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -1388,20 +1381,8 @@ pub fn register_memory_contract_surfaces(
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(memory_strategy::MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(candle_gen::gen_core::MemoryContractFixtureRegistration {
-            surface_specs: candle_gen::gen_core::mlx_memory_contract_surface_specs,
-            provider_id: MODEL_ID,
-            contract: |spec| memory_strategy::weights_free_memory_strategy_contract(MODEL_ID, spec),
-        })
         .register_memory_behavior(memory_strategy::MEMORY_BEHAVIOR_REGISTRATION)
         .register_memory_strategy(memory_strategy::TURBO_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(candle_gen::gen_core::MemoryContractFixtureRegistration {
-            surface_specs: candle_gen::gen_core::mlx_memory_contract_surface_specs,
-            provider_id: TURBO_MODEL_ID,
-            contract: |spec| {
-                memory_strategy::weights_free_memory_strategy_contract(TURBO_MODEL_ID, spec)
-            },
-        })
         .register_memory_behavior(memory_strategy::TURBO_MEMORY_BEHAVIOR_REGISTRATION)
 }
 

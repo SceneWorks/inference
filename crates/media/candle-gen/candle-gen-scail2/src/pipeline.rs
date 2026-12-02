@@ -124,12 +124,12 @@ pub(crate) fn route() -> candle_gen::gen_core::RouteRecord {
         .with_video_plan(candle_gen::gen_core::VideoPlanRegistration {
             provider_id: MODEL_ID,
             compile: compile_video_plan,
-        });
+        })
+        .with_snapshot_architecture(crate::memory_strategy::snapshot_architecture_facts)
+        .with_memory_runtime_facts(crate::memory_strategy::runtime_facts);
     #[cfg(feature = "cuda")]
     {
-        bindings = bindings
-            .with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION)
-            .with_resident_only_memory_registration(crate::memory_strategy::RESIDENT_ONLY_WITNESS);
+        bindings = bindings.with_memory_registration(crate::memory_strategy::MEMORY_REGISTRATION);
     }
 
     candle_gen::gen_core::RouteRecord {
@@ -206,6 +206,7 @@ pub(crate) fn route() -> candle_gen::gen_core::RouteRecord {
                 plan: Some(crate::weight_plan::scail2_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(crate::memory_strategy::memory_contract_spec()),
             ..Default::default()
         },
         limits: candle_gen::gen_core::ProductLimits {

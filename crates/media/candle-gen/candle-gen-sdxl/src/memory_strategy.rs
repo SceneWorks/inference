@@ -10,11 +10,16 @@ use std::path::{Path, PathBuf};
 
 use candle_gen::gen_core::{
     self, AdapterResidencyMode, LoadSpec, MemoryAssetFacts, MemoryBackendRealization,
-    MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency, MemoryFormulaKind,
-    MemoryFormulaVariable, MemoryLifecycleCapabilities, MemoryMode, MemoryNumericTier,
-    MemoryParameterRanges, MemoryPhase, MemoryProviderContract, MemoryResidentComponent,
-    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, MemoryStrategyCapability,
-    MemoryStrategySupport, MemoryWindowMaterialization, Precision, Quant, WeightsSource,
+    MemoryCalibrationIdentity, MemoryComponentKind, MemoryComponentResidency,
+    MemoryFormulaVariable, MemoryMode, MemoryNumericTier, MemoryProviderContract,
+    MemoryResidentComponent, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
+    MemoryStrategySupport, MemoryWindowMaterialization, Precision, Quant, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
+    RouteControlOverlayRule, RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec,
+    RouteMemoryBackendSpec, RouteMemoryContractSpec, RouteMemoryDerivationMode,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
+    RouteSynchronizedPhaseRelease, WeightsSource,
 };
 use sha2::{Digest, Sha256};
 
@@ -995,10 +1000,78 @@ pub fn sdxl_unet_family_architecture_facts(
     }
 }
 
-/// Snapshot-scoped facts for the SDXL routes: the weights-free contract surface (the registry's
-/// sentinel path, or a single-file import) resolves no snapshot, so no axis is knowable there.
-fn architecture_facts(spec: &LoadSpec) -> gen_core::MemoryArchitectureFacts {
-    gen_core::standard_architecture_facts(&MEMORY_PROFILE, crate::MODEL_ID, spec)
+pub(crate) fn snapshot_architecture_facts(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::MemoryArchitectureFacts {
+    gen_core::standard_architecture_facts(&MEMORY_PROFILE, provider_id, spec)
+}
+
+const SDXL_DEFAULT_CALIBRATION_FINGERPRINT: &str = "sdxl-candle-sdxl-staged-decode-attention-v3";
+const SDXL_DECODE_OVERLAPS: &[u32] = &[DECODE_OVERLAP];
+const SDXL_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+    MemoryFormulaVariable::AssetBytes,
+    MemoryFormulaVariable::PixelCount,
+    MemoryFormulaVariable::BatchCount,
+    MemoryFormulaVariable::ConditioningTokenCount,
+    MemoryFormulaVariable::OverlayBytes,
+    MemoryFormulaVariable::DecodeTileArea,
+    MemoryFormulaVariable::AttentionChunkSize,
+];
+
+pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardCandle,
+        backend: RouteMemoryBackendSpec::CANDLE_STREAMABLE,
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: DECODE_TILE_EDGES,
+            overlaps: SDXL_DECODE_OVERLAPS,
+            clean_base_only: false,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+        },
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: ATTENTION_CHUNK_SIZES,
+            clean_base_only: false,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
+        resident_request_memory: gen_core::ResidentRequestMemory::ExplicitResident,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::AlwaysComponentPhaseEnvelope,
+            base_variables: SDXL_FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Fixed(SDXL_DEFAULT_CALIBRATION_FINGERPRINT),
+            production_default: RouteCalibrationSource::Fixed(SDXL_DEFAULT_CALIBRATION_FINGERPRINT),
+        },
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: None,
+            validate_supported_quants_from_weight_plan: false,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::AllowOptional,
+            allow_extra_controls: true,
+            allow_ip_adapter: RouteOverlayDirRule::AllowAny,
+            allow_pid_when_clean_base: true,
+            allow_identity: true,
+            allow_external_text_encoder: true,
+            allow_named_components: true,
+        },
+        lifecycle_phases_override: None,
+    }
 }
 
 /// The Candle SDXL memory profile (sc-27307). Admission and `begin_request` stay provider-owned:
@@ -1029,80 +1102,28 @@ fn build_contract(
     resident_components: Vec<MemoryResidentComponent>,
     fingerprint: String,
 ) -> MemoryProviderContract {
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    MemoryProviderContract {
-        phase_facts: None,
-        architecture_facts: architecture_facts(spec),
-        provider_id: crate::MODEL_ID.to_owned(),
-        backend: backend(),
-        strategies: MemoryStrategy::ALL
-            .into_iter()
-            .map(|strategy| MemoryStrategyCapability {
-                strategy,
-                // The UNet trunk is never host-backed on this route, so block windowing is
-                // Missing on every surface. Staged residency is Missing on the bespoke surface:
-                // the edit / IP / detail providers assemble their whole stack eagerly and
-                // `validate_bespoke_context` refuses that rung, so declaring it Implemented would
-                // advertise a rung the loader hard-refuses.
-                support: if strategy == MemoryStrategy::BoundedTransformerResidency
-                    || (surface == SdxlSurface::Bespoke
-                        && strategy == MemoryStrategy::StagedResidency)
-                {
-                    MemoryStrategySupport::Missing
-                } else {
-                    MemoryStrategySupport::Implemented
-                },
-                parameters: match strategy {
-                    MemoryStrategy::BoundedDecode => MemoryParameterRanges {
-                        decode_tile_edges: DECODE_TILE_EDGES.to_vec(),
-                        decode_overlaps: vec![DECODE_OVERLAP],
-                        ..Default::default()
-                    },
-                    MemoryStrategy::BoundedAttention => MemoryParameterRanges {
-                        attention_chunk_sizes: ATTENTION_CHUNK_SIZES.to_vec(),
-                        ..Default::default()
-                    },
-                    _ => MemoryParameterRanges::default(),
-                },
-            })
-            .collect(),
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: None,
-        load_shape: spec.load_shape,
-        additional_prerequisites: Vec::new(),
-        default_engagement_exclusions: Vec::new(),
-        resident_request_memory: gen_core::ResidentRequestMemory::ExplicitResident,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: phases.clone(),
-            synchronized_phase_release: true,
-            decode_tiling: true,
-            attention_chunking: true,
-            transformer_window_materialization: false,
-        },
-        // The component variant of the phase envelope: every auxiliary network `asset_facts`
-        // sums into `overlay_bytes` is also declared as a typed resident component, which is what
-        // lets a non-zero overlay conform. A weights-free surface declares none.
-        formula: MemoryFormulaKind::ComponentPhaseEnvelope {
-            phases,
-            variables: vec![
-                MemoryFormulaVariable::AssetBytes,
-                MemoryFormulaVariable::PixelCount,
-                MemoryFormulaVariable::BatchCount,
-                MemoryFormulaVariable::ConditioningTokenCount,
-                MemoryFormulaVariable::OverlayBytes,
-                MemoryFormulaVariable::DecodeTileArea,
-                MemoryFormulaVariable::AttentionChunkSize,
-            ],
-            resident_components,
-        },
-        calibration: Some(MemoryCalibrationIdentity::new(fingerprint, spec.load_shape)),
-        asset_facts,
-        runtime: gen_core::MemoryRuntimeSemantics::default(),
+    let mut route = crate::route_sdxl();
+    if surface == SdxlSurface::Bespoke {
+        if let Some(mem) = route.structure.memory_contract.as_mut() {
+            mem.staged_residency = RouteStagedResidencyMode::Unsupported;
+        }
     }
+    route
+        .derive_memory_contract_with_overrides(
+            spec,
+            RouteMemoryDerivationMode::Production,
+            RouteMemoryRuntimeFacts {
+                asset_facts,
+                resident_components,
+                replace_resident_components: true,
+                calibration_override: Some(Some(MemoryCalibrationIdentity::new(
+                    fingerprint,
+                    spec.load_shape,
+                ))),
+                ..Default::default()
+            },
+        )
+        .expect("sdxl route memory derivation must succeed")
 }
 
 pub fn provider_contract_for_spec(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
@@ -1602,16 +1623,13 @@ pub(crate) const fn memory_registration() -> gen_core::MemoryRegistration {
     }
 }
 
-pub(crate) fn surface_specs() -> Vec<gen_core::MemoryContractSurfaceSpec> {
-    gen_core::candle_memory_contract_surface_specs()
-}
-
 /// Weights-free contract for the route the spec names.
 ///
 /// The five routes do not share memory semantics — `realvisxl_lightning` refuses the edit family
 /// its `edit: false` row declares — so a pre-load price must be minted under the *requested*
 /// route's identity. An unrouted spec (the catalog's common weights-free witness) resolves to the
 /// base route explicitly rather than by falling off the end of a hardcoded index.
+#[cfg(test)]
 pub fn weights_free_contract_for_route(
     route: SdxlRoute,
     surface: SdxlSurface,
@@ -1632,11 +1650,12 @@ pub fn weights_free_contract_for_route(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn weights_free_contract(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
-    let route = match spec.resolved_route {
-        Some(_) => route(spec)?,
-        None => SDXL_ROUTES[0],
-    };
+    if spec.resolved_route.is_none() {
+        return crate::route_sdxl().weights_free_memory_contract(spec);
+    }
+    let route = route(spec)?;
     Ok(weights_free_contract_for_route(
         route,
         SdxlSurface::Registered,

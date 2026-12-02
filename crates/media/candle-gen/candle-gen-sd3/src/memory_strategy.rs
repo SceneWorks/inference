@@ -7,14 +7,20 @@ use std::sync::{Arc, Mutex};
 use candle_gen::candle_core::Device;
 use candle_gen::gen_core::snapshot_inventory::{hex_lower, update_framed};
 use candle_gen::gen_core::snapshot_source::{path_components, SceneWorksSnapshot, TierSources};
+#[cfg(test)]
+use candle_gen::gen_core::MemoryStrategySupport;
 use candle_gen::gen_core::{
     self, AdapterKind, GenerationMemory, GenerationRequest, LoadSpec, MemoryAssetFacts,
-    MemoryBackendRealization, MemoryComponentKind, MemoryComponentResidency, MemoryFormulaKind,
-    MemoryFormulaVariable, MemoryGeometry, MemoryLifecycleCapabilities, MemoryMode,
-    MemoryNumericTier, MemoryParameterRanges, MemoryPhase, MemoryProviderContract,
-    MemoryRequestScope, MemoryResidentComponent, MemoryRunContext, MemoryRunOutcome,
-    MemorySafetyDecision, MemoryStrategy, MemoryStrategyCapability, MemoryStrategySupport,
-    MemoryWindowMaterialization, Precision, Quant, WeightsSource,
+    MemoryComponentKind, MemoryComponentResidency, MemoryFormulaVariable, MemoryGeometry,
+    MemoryMode, MemoryNumericTier, MemoryProviderContract, MemoryRequestScope,
+    MemoryResidentComponent, MemoryRunContext, MemoryRunOutcome, MemorySafetyDecision,
+    MemoryStrategy, Precision, Quant, ResidentRequestMemory, RouteAttentionMemorySpec,
+    RouteBlockStackMemorySpec, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryDerivationMode, RouteMemoryFormulaSpec, RouteMemoryLoadRules,
+    RouteMemoryRuntimeFacts, RouteMemorySurfaceUniverse, RouteOverlayDirRule,
+    RouteStagedResidencyMode, RouteSynchronizedPhaseRelease, WeightsSource,
 };
 use candle_gen::gen_core::{
     MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryBudget, MemoryCacheState,
@@ -903,42 +909,78 @@ fn physical_identity(
     format!("{PHYSICAL_RECEIPT_PREFIX}{}", hex_lower(&digest.finalize()))
 }
 
-pub fn provider_contract(
+pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
+    const FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
+        MemoryFormulaVariable::AssetBytes,
+        MemoryFormulaVariable::PixelCount,
+        MemoryFormulaVariable::BatchCount,
+        MemoryFormulaVariable::ConditioningTokenCount,
+        MemoryFormulaVariable::OverlayBytes,
+    ];
+    RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardCandle,
+        backend: RouteMemoryBackendSpec::CandleCuda {
+            device_residency: true,
+            host_backed_weights: RouteCudaCapabilityMode::Always,
+            host_to_device_block_materialization: RouteCudaCapabilityMode::Disabled,
+            window_conformance: RouteCudaWindowMaterialization::DeviceFormatTransfer,
+        },
+        staged_residency: RouteStagedResidencyMode::Unconditional,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
+        codec: RouteCodecMemorySpec::Missing,
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Missing,
+        block_stack: RouteBlockStackMemorySpec::Unsupported,
+        additional_prerequisites: &[],
+        resident_request_memory: ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: FORMULA_VARIABLES,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+        },
+        calibration: RouteCalibrationSpec::default(),
+        architecture: RouteMemoryArchitectureSpec::SnapshotGated,
+        phase_facts: None,
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: false,
+            require_dir_in_production: false,
+            required_precision: Some(Precision::Bf16),
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::Forbidden,
+            allow_extra_controls: false,
+            allow_ip_adapter: RouteOverlayDirRule::Forbidden,
+            allow_pid_when_clean_base: false,
+            allow_identity: false,
+            allow_external_text_encoder: false,
+            allow_named_components: false,
+        },
+        lifecycle_phases_override: None,
+    }
+}
+
+pub(crate) fn validate_load(provider_id: &'static str, spec: &LoadSpec) -> gen_core::Result<()> {
+    let route = Sd35Route::from_provider(provider_id)?;
+    validate_load_shape(route, spec)
+}
+
+pub(crate) fn snapshot_architecture_facts(
     provider_id: &str,
     spec: &LoadSpec,
-) -> gen_core::Result<MemoryProviderContract> {
-    let route = Sd35Route::from_provider(provider_id)?;
-    let receipt = Sd35LoadReceipt::capture(route, spec)?;
-    Ok(contract_from_receipt(spec, &receipt))
+) -> gen_core::MemoryArchitectureFacts {
+    gen_core::resolved_snapshot_root(spec)
+        .map(|root| architecture_facts_from_snapshot(provider_id, root, spec))
+        .unwrap_or_default()
 }
 
-/// The production calibration identity a loaded SD3.5 route publishes, bound to the artifact the
-/// receipt admitted (sc-22730).
-///
-/// This is the BINDING; [`Sd35Route::production_calibration_fingerprint`] is the table. A
-/// `Sd35LoadReceipt` only exists for a snapshot that passed [`validate_snapshot_binding`] (the exact
-/// `SceneWorks/<repository>@<revision>/<tier>` path for THIS route) and whose transformer packing
-/// was read off the safetensors headers and cross-checked against the path tier
-/// (`Sd35LoadReceipt::capture`), so the tier in the identity is the tier on disk and never a request
-/// knob — `validate_load_shape` refuses `LoadSpec::quantize` outright on these turnkeys.
-///
-/// A LOADED ADAPTER STACK publishes no identity: it adds resident bytes no anchor measured, and the
-/// clean base cell is the one the memory anchor prices. The weights-free contract paths publish
-/// none either, so a registry-conformance surface can never be mistaken for a measured route.
-fn production_calibration_identity(
+fn runtime_facts_from_receipt(
     spec: &LoadSpec,
     receipt: &Sd35LoadReceipt,
-) -> Option<MemoryCalibrationIdentity> {
-    if !receipt.adapters.is_empty() {
-        return None;
-    }
-    Some(MemoryCalibrationIdentity::new(
-        receipt.route.production_calibration_fingerprint(),
-        spec.load_shape,
-    ))
-}
-
-pub fn contract_from_receipt(spec: &LoadSpec, receipt: &Sd35LoadReceipt) -> MemoryProviderContract {
+) -> RouteMemoryRuntimeFacts {
     let mut components = vec![MemoryResidentComponent {
         id: receipt.physical_identity().to_owned(),
         kind: MemoryComponentKind::TransformerSubStack(gen_core::TransformerComponent::Dit),
@@ -960,104 +1002,31 @@ pub fn contract_from_receipt(spec: &LoadSpec, receipt: &Sd35LoadReceipt) -> Memo
             residency: MemoryComponentResidency::WholeRender,
         });
     }
-    build_contract(
-        receipt.route,
-        spec,
-        receipt.components,
-        components,
-        production_calibration_identity(spec, receipt),
-    )
+    RouteMemoryRuntimeFacts {
+        asset_facts: MemoryAssetFacts {
+            base_bytes: receipt
+                .components
+                .text_encoder
+                .saturating_add(receipt.components.dit)
+                .saturating_add(receipt.components.vae),
+            conditioning_bytes: receipt.components.text_encoder,
+            transformer_bytes: receipt.components.dit,
+            decoder_bytes: receipt.components.vae,
+            overlay_bytes: adapter_bytes,
+        },
+        resident_components: components,
+        replace_resident_components: true,
+        include_overlay_variable: None,
+        calibration_override: Some(production_calibration_identity(spec, receipt)),
+        streamable_override: None,
+        phase_facts_override: None,
+        architecture_facts_override: Some(architecture_facts_from_snapshot(
+            receipt.route.provider_id(),
+            &receipt.root,
+            spec,
+        )),
+    }
 }
-
-pub fn weights_free_contract(
-    provider_id: &str,
-    spec: &LoadSpec,
-) -> gen_core::Result<MemoryProviderContract> {
-    let route = Sd35Route::from_provider(provider_id)?;
-    let tier = match spec.quantize {
-        None => None,
-        Some(Quant::Q4) => Some(Quant::Q4),
-        Some(Quant::Q8) => Some(Quant::Q8),
-        Some(Quant::Nvfp4) => {
-            return Err(gen_core::Error::Unsupported(
-                "SD3.5 has no NVFP4 tier".into(),
-            ))
-        }
-        Some(Quant::Fp8Rowwise) => {
-            return Err(gen_core::Error::Unsupported(
-                "SD3.5 has no FP8 rowwise tier".into(),
-            ))
-        }
-    };
-    let mut normalized = spec.clone();
-    normalized.quantize = None;
-    normalized.resolved_route = Some(provider_id.to_owned());
-    let _ = tier;
-    // No receipt, no artifact: a registry-conformance surface never publishes a production identity
-    // (sc-22730). `validate_context` holds a `None` contract to the empty handshake, which is what
-    // keeps the weights-free surface from being admitted as measured evidence.
-    Ok(build_contract(
-        route,
-        &normalized,
-        Default::default(),
-        Vec::new(),
-        None,
-    ))
-}
-
-pub fn weights_free_surface_contract(
-    provider_id: &str,
-    surface: &gen_core::MemoryContractSurfaceSpec,
-) -> gen_core::Result<MemoryProviderContract> {
-    let mut spec = surface.spec.clone();
-    spec.quantize = match surface.resolved_artifact_tier() {
-        gen_core::MemoryContractSurfaceTier::Bf16 => None,
-        gen_core::MemoryContractSurfaceTier::Q4 => Some(Quant::Q4),
-        gen_core::MemoryContractSurfaceTier::Q8 => Some(Quant::Q8),
-        gen_core::MemoryContractSurfaceTier::Nvfp4 => {
-            return Err(gen_core::Error::Unsupported(
-                "SD3.5 has no NVFP4 tier".into(),
-            ))
-        }
-        gen_core::MemoryContractSurfaceTier::Fp8Rowwise => {
-            return Err(gen_core::Error::Unsupported(
-                "SD3.5 has no FP8 rowwise tier".into(),
-            ))
-        }
-    };
-    weights_free_contract(provider_id, &spec)
-}
-
-/// Activation dtype the loaded SD3.5 pipeline computes in. `lib.rs` pins `DType::BF16`
-/// unconditionally on every route, so this is the provider's real activation width rather than a
-/// memory-model literal.
-const ACTIVATION_DTYPE: candle_gen::candle_core::DType = candle_gen::candle_core::DType::BF16;
-
-/// Snapshot-scoped architecture axes for an SD3.5 route (epic SC-22657, E2).
-///
-/// SD3.5's geometry is deliberately *not* read from `transformer/config.json`: the loader builds
-/// the MMDiT from the crate's own [`crate::config::Sd3Config`] preset, selected from the variant
-/// exactly as `pipeline::Variant::config` does (Large/Turbo share the Large preset; Medium is the
-/// MMDiT-X preset). Reading a config the loader ignores would describe a model this provider never
-/// constructs, so the axes come off the same struct the loader hands to the transformer builder.
-///
-/// A weights-free contract — the registry's sentinel surface path, or a single-file import —
-/// publishes `MemoryArchitectureFacts::default()`: nothing that *would* be loaded is resolved
-/// there, so no axis is knowable.
-fn architecture_facts(route: Sd35Route, spec: &LoadSpec) -> gen_core::MemoryArchitectureFacts {
-    gen_core::standard_architecture_facts(&MEMORY_PROFILE, route.provider_id(), spec)
-}
-
-/// The Candle SD3.5 memory profile (sc-27307). Admission, fixtures and `begin_request` stay
-/// provider-owned: they bind the sealed artifact receipt and the stateful [`AdmissionRegistry`]
-/// under a structural-estimate handshake, which the profile's contract/context/tier hooks cannot
-/// carry. The profile owns the snapshot-guarded architecture facts.
-const MEMORY_PROFILE: gen_core::ProviderMemoryProfile = gen_core::ProviderMemoryProfile {
-    architecture: Some(gen_core::MemoryArchitectureSource::Snapshot(
-        architecture_facts_from_snapshot,
-    )),
-    ..gen_core::ProviderMemoryProfile::STANDARD
-};
 
 fn architecture_facts_from_snapshot(
     provider_id: &str,
@@ -1090,100 +1059,75 @@ fn architecture_facts_from_snapshot(
     }
 }
 
-fn build_contract(
-    route: Sd35Route,
+pub(crate) fn runtime_facts(
+    provider_id: &'static str,
     spec: &LoadSpec,
-    components: gen_core::PerComponentBytes,
-    resident_components: Vec<MemoryResidentComponent>,
-    calibration: Option<MemoryCalibrationIdentity>,
-) -> MemoryProviderContract {
-    let phases = vec![
-        MemoryPhase::Conditioning,
-        MemoryPhase::Denoise,
-        MemoryPhase::Decode,
-    ];
-    let strategies = MemoryStrategy::ALL
-        .into_iter()
-        .map(|strategy| MemoryStrategyCapability {
-            strategy,
-            support: match strategy {
-                MemoryStrategy::Resident | MemoryStrategy::StagedResidency => {
-                    MemoryStrategySupport::Implemented
-                }
-                _ => MemoryStrategySupport::Missing,
-            },
-            parameters: MemoryParameterRanges::default(),
-        })
-        .collect();
-    let overlay_bytes = resident_components
-        .iter()
-        .filter(|component| component.kind == MemoryComponentKind::AdapterStack)
-        .fold(0_u64, |total, component| {
-            total.saturating_add(component.resident_bytes)
-        });
-    MemoryProviderContract {
-        phase_facts: None,
-        architecture_facts: architecture_facts(route, spec),
-        provider_id: route.provider_id().to_owned(),
-        backend: MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: true,
-            host_to_device_block_materialization: false,
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-        strategies,
-        decode_geometry_policy_authoritative: false,
-        pid_decode_routes: None,
-        load_shape: spec.load_shape,
-        additional_prerequisites: Vec::new(),
-        default_engagement_exclusions: Vec::new(),
-        resident_request_memory: gen_core::ResidentRequestMemory::PreserveLoadDefaults,
-        lifecycle: MemoryLifecycleCapabilities {
-            phases: phases.clone(),
-            synchronized_phase_release: true,
-            decode_tiling: false,
-            attention_chunking: false,
-            transformer_window_materialization: false,
-        },
-        formula: if resident_components.is_empty() {
-            MemoryFormulaKind::PhaseEnvelope {
-                phases,
-                variables: vec![
-                    MemoryFormulaVariable::AssetBytes,
-                    MemoryFormulaVariable::PixelCount,
-                    MemoryFormulaVariable::BatchCount,
-                    MemoryFormulaVariable::ConditioningTokenCount,
-                    MemoryFormulaVariable::OverlayBytes,
-                ],
-            }
-        } else {
-            MemoryFormulaKind::ComponentPhaseEnvelope {
-                phases,
-                variables: vec![
-                    MemoryFormulaVariable::AssetBytes,
-                    MemoryFormulaVariable::PixelCount,
-                    MemoryFormulaVariable::BatchCount,
-                    MemoryFormulaVariable::ConditioningTokenCount,
-                    MemoryFormulaVariable::OverlayBytes,
-                ],
-                resident_components,
-            }
-        },
-        calibration,
-        asset_facts: MemoryAssetFacts {
-            base_bytes: components
-                .text_encoder
-                .saturating_add(components.dit)
-                .saturating_add(components.vae),
-            conditioning_bytes: components.text_encoder,
-            transformer_bytes: components.dit,
-            decoder_bytes: components.vae,
-            overlay_bytes,
-        },
-        runtime: gen_core::MemoryRuntimeSemantics::default(),
-    }
+) -> gen_core::Result<RouteMemoryRuntimeFacts> {
+    let route = Sd35Route::from_provider(provider_id)?;
+    let receipt = Sd35LoadReceipt::capture(route, spec)?;
+    Ok(runtime_facts_from_receipt(spec, &receipt))
 }
 
+pub fn provider_contract(
+    provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<MemoryProviderContract> {
+    crate::route_for_id(provider_id)?.memory_contract_for_route(spec)
+}
+
+/// The production calibration identity a loaded SD3.5 route publishes, bound to the artifact the
+/// receipt admitted (sc-22730).
+///
+/// This is the BINDING; [`Sd35Route::production_calibration_fingerprint`] is the table. A
+/// `Sd35LoadReceipt` only exists for a snapshot that passed [`validate_snapshot_binding`] (the exact
+/// `SceneWorks/<repository>@<revision>/<tier>` path for THIS route) and whose transformer packing
+/// was read off the safetensors headers and cross-checked against the path tier
+/// (`Sd35LoadReceipt::capture`), so the tier in the identity is the tier on disk and never a request
+/// knob — `validate_load_shape` refuses `LoadSpec::quantize` outright on these turnkeys.
+///
+/// A LOADED ADAPTER STACK publishes no identity: it adds resident bytes no anchor measured, and the
+/// clean base cell is the one the memory anchor prices. The weights-free contract paths publish
+/// none either, so a registry-conformance surface can never be mistaken for a measured route.
+fn production_calibration_identity(
+    spec: &LoadSpec,
+    receipt: &Sd35LoadReceipt,
+) -> Option<MemoryCalibrationIdentity> {
+    if !receipt.adapters.is_empty() {
+        return None;
+    }
+    Some(MemoryCalibrationIdentity::new(
+        receipt.route.production_calibration_fingerprint(),
+        spec.load_shape,
+    ))
+}
+
+pub fn contract_from_receipt(spec: &LoadSpec, receipt: &Sd35LoadReceipt) -> MemoryProviderContract {
+    crate::route_for_id(receipt.route.provider_id())
+        .expect("verified SD3.5 route id")
+        .derive_memory_contract_with_overrides(
+            spec,
+            RouteMemoryDerivationMode::Production,
+            runtime_facts_from_receipt(spec, receipt),
+        )
+        .expect("sealed SD3.5 receipt matches route load rules")
+}
+
+/// Activation dtype the loaded SD3.5 pipeline computes in. `lib.rs` pins `DType::BF16`
+/// unconditionally on every route, so this is the provider's real activation width rather than a
+/// memory-model literal.
+const ACTIVATION_DTYPE: candle_gen::candle_core::DType = candle_gen::candle_core::DType::BF16;
+
+/// Snapshot-scoped architecture axes for an SD3.5 route (epic SC-22657, E2).
+///
+/// SD3.5's geometry is deliberately *not* read from `transformer/config.json`: the loader builds
+/// the MMDiT from the crate's own [`crate::config::Sd3Config`] preset, selected from the variant
+/// exactly as `pipeline::Variant::config` does (Large/Turbo share the Large preset; Medium is the
+/// MMDiT-X preset). Reading a config the loader ignores would describe a model this provider never
+/// constructs, so the axes come off the same struct the loader hands to the transformer builder.
+///
+/// A weights-free contract — the registry's sentinel surface path, or a single-file import —
+/// publishes `MemoryArchitectureFacts::default()`: nothing that *would* be loaded is resolved
+/// there, so no axis is knowable.
 fn contract_adapter_identity(contract: &MemoryProviderContract) -> gen_core::Result<Option<&str>> {
     let mut found = contract
         .resident_components()
@@ -1276,7 +1220,8 @@ fn registered_tier_and_contract(
     let route = Sd35Route::from_provider(&contract.provider_id)?;
     validate_load_shape(route, spec)?;
     if contract.asset_facts == MemoryAssetFacts::default() {
-        let expected = weights_free_contract(route.provider_id(), spec)?;
+        let expected =
+            crate::route_for_id(route.provider_id())?.weights_free_memory_contract(spec)?;
         if expected != *contract {
             return Err(gen_core::Error::Unsupported(
                 "SD3.5 caller contract crossed the registry witness".into(),
@@ -2165,9 +2110,10 @@ mod tests {
                     .is_none());
 
                 // The registry-conformance surface never hands out a production string.
-                let weights_free =
-                    weights_free_contract(route.provider_id(), &spec(route, &root, Vec::new()))
-                        .unwrap();
+                let weights_free = crate::route_for_id(route.provider_id())
+                    .unwrap()
+                    .weights_free_memory_contract(&spec(route, &root, Vec::new()))
+                    .unwrap();
                 assert!(
                     weights_free.calibration.is_none(),
                     "{}",
@@ -2279,13 +2225,12 @@ mod tests {
             gen_core_testkit::assert_memory_contract_facts_conform(&contract);
 
             // The registry's weights-free surface resolves no snapshot, so no axis is knowable.
-            let weights_free = weights_free_contract(
-                route.provider_id(),
-                &LoadSpec::new(WeightsSource::Dir(
+            let weights_free = crate::route_for_id(route.provider_id())
+                .unwrap()
+                .weights_free_memory_contract(&LoadSpec::new(WeightsSource::Dir(
                     "/__sceneworks_memory_contract_surface__".into(),
-                )),
-            )
-            .unwrap();
+                )))
+                .unwrap();
             assert!(weights_free.architecture_facts.is_empty());
         }
     }
@@ -2294,7 +2239,10 @@ mod tests {
     fn registry_behavior_fixtures_bind_each_exact_route_and_estimate_handshake() {
         let generic = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
         for route in [Sd35Route::Large, Sd35Route::LargeTurbo, Sd35Route::Medium] {
-            let contract = weights_free_contract(route.provider_id(), &generic).unwrap();
+            let contract = crate::route_for_id(route.provider_id())
+                .unwrap()
+                .weights_free_memory_contract(&generic)
+                .unwrap();
             for fixture in
                 registered_valid_fixture(&generic, &contract, MemoryStrategy::StagedResidency)
                     .unwrap()

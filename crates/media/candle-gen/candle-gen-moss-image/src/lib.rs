@@ -853,12 +853,14 @@ pub(crate) fn route(v: MossImageVariant) -> gen_core::RouteRecord {
     let bindings = match v {
         MossImageVariant::Base => gen_core::RouteBindings::generator(descriptor_base, load_base)
             .with_footprint(footprint_base)
-            .with_memory(contract_base, memory_strategy::safety_check)
-            .with_resident_only_memory(witness_specs, witness_base),
+            .with_snapshot_architecture(snapshot_architecture_base)
+            .with_memory_runtime_facts(runtime_facts_base)
+            .with_memory(contract_base, memory_strategy::safety_check),
         MossImageVariant::Sft => gen_core::RouteBindings::generator(descriptor_sft, load_sft)
             .with_footprint(footprint_sft)
-            .with_memory(contract_sft, memory_strategy::safety_check)
-            .with_resident_only_memory(witness_specs, witness_sft),
+            .with_snapshot_architecture(snapshot_architecture_sft)
+            .with_memory_runtime_facts(runtime_facts_sft)
+            .with_memory(contract_sft, memory_strategy::safety_check),
     };
     gen_core::RouteRecord {
         route_id: v.provider_id(),
@@ -945,6 +947,7 @@ pub(crate) fn route(v: MossImageVariant) -> gen_core::RouteRecord {
                 ..Default::default()
             },
             supported_family_extensions: vec![gen_core::FamilyExtensionKind::MossImage],
+            memory_contract: Some(memory_strategy::memory_contract_spec()),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -1003,17 +1006,33 @@ fn footprint_base(spec: &LoadSpec) -> gen_core::Result<PerComponentBytes> {
 fn footprint_sft(spec: &LoadSpec) -> gen_core::Result<PerComponentBytes> {
     memory_strategy::footprint_sources(&Sources::new(MossImageVariant::Sft, spec)?)
 }
+fn snapshot_architecture_base(_provider_id: &str, spec: &LoadSpec) -> MemoryArchitectureFacts {
+    Sources::new(MossImageVariant::Base, spec)
+        .map(|sources| memory_strategy::architecture_facts(&sources))
+        .unwrap_or_default()
+}
+fn snapshot_architecture_sft(_provider_id: &str, spec: &LoadSpec) -> MemoryArchitectureFacts {
+    Sources::new(MossImageVariant::Sft, spec)
+        .map(|sources| memory_strategy::architecture_facts(&sources))
+        .unwrap_or_default()
+}
+fn runtime_facts_base(
+    _provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<gen_core::RouteMemoryRuntimeFacts> {
+    memory_strategy::runtime_facts(&Sources::new(MossImageVariant::Base, spec)?)
+}
+fn runtime_facts_sft(
+    _provider_id: &str,
+    spec: &LoadSpec,
+) -> gen_core::Result<gen_core::RouteMemoryRuntimeFacts> {
+    memory_strategy::runtime_facts(&Sources::new(MossImageVariant::Sft, spec)?)
+}
 fn contract_base(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
-    memory_strategy::contract_sources(
-        MossImageVariant::Base,
-        &Sources::new(MossImageVariant::Base, spec)?,
-    )
+    route(MossImageVariant::Base).memory_contract_for_route(spec)
 }
 fn contract_sft(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
-    memory_strategy::contract_sources(
-        MossImageVariant::Sft,
-        &Sources::new(MossImageVariant::Sft, spec)?,
-    )
+    route(MossImageVariant::Sft).memory_contract_for_route(spec)
 }
 /// Compose both frozen generator, footprint and memory registrations via one-call
 /// [`ProviderRegistryBuilder::register_route`] (`SW-6979`, `REG-1`).
@@ -1034,35 +1053,6 @@ pub fn register_providers(registry: ProviderRegistryBuilder) -> ProviderRegistry
         .register_route(route(MossImageVariant::Sft))
         .register_trainer(training::BASE_REGISTRATION)
         .register_trainer(training::SFT_REGISTRATION)
-}
-
-fn witness_specs() -> Vec<MemoryContractSurfaceSpec> {
-    gen_core::candle_memory_contract_surface_specs()
-        .into_iter()
-        .filter(|s| s.selector.tier == MemoryContractSurfaceTier::Bf16)
-        .collect()
-}
-fn witness(variant: MossImageVariant, spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
-    if spec.quantize.is_some() || spec.precision != Precision::Bf16 {
-        return Err(gen_core::Error::Unsupported("MOSS has no generic quantization/precision override; full_fp32 is an explicit published DMD request".into()));
-    }
-    let mut c = MemoryProviderContract::compatibility_default(
-        variant.provider_id(),
-        MemoryBackendRealization::CandleCuda {
-            device_residency: true,
-            host_backed_weights: false,
-            host_to_device_block_materialization: false,
-            block_materialization: MemoryWindowMaterialization::DeviceFormatTransfer,
-        },
-    );
-    c.load_shape = spec.load_shape;
-    Ok(c)
-}
-fn witness_base(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
-    witness(MossImageVariant::Base, spec)
-}
-fn witness_sft(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
-    witness(MossImageVariant::Sft, spec)
 }
 
 #[cfg(test)]

@@ -507,11 +507,6 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
             gen_core::RouteBindings::generator(descriptor, load)
                 .with_render_plan(|spec, req| compile_variant_plan(Variant::Large, spec, req))
                 .with_memory_registration(LARGE_MEMORY_REGISTRATION)
-                .with_memory_fixture(
-                    gen_core::candle_memory_contract_surface_specs,
-                    large_weights_free_contract,
-                )
-                .with_memory_surface_resolver(large_surface_contract)
                 .with_memory_behavior_registration(LARGE_MEMORY_BEHAVIOR),
         ),
         Variant::LargeTurbo => (
@@ -521,11 +516,6 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
             gen_core::RouteBindings::generator(descriptor_turbo, load_turbo)
                 .with_render_plan(|spec, req| compile_variant_plan(Variant::LargeTurbo, spec, req))
                 .with_memory_registration(TURBO_MEMORY_REGISTRATION)
-                .with_memory_fixture(
-                    gen_core::candle_memory_contract_surface_specs,
-                    turbo_weights_free_contract,
-                )
-                .with_memory_surface_resolver(turbo_surface_contract)
                 .with_memory_behavior_registration(TURBO_MEMORY_BEHAVIOR),
         ),
         Variant::Medium => (
@@ -535,14 +525,13 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
             gen_core::RouteBindings::generator(descriptor_medium, load_medium)
                 .with_render_plan(|spec, req| compile_variant_plan(Variant::Medium, spec, req))
                 .with_memory_registration(MEDIUM_MEMORY_REGISTRATION)
-                .with_memory_fixture(
-                    gen_core::candle_memory_contract_surface_specs,
-                    medium_weights_free_contract,
-                )
-                .with_memory_surface_resolver(medium_surface_contract)
                 .with_memory_behavior_registration(MEDIUM_MEMORY_BEHAVIOR),
         ),
     };
+    let bindings = bindings
+        .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+        .with_memory_runtime_facts(memory_strategy::runtime_facts)
+        .with_memory_load_validation(memory_strategy::validate_load);
     gen_core::RouteRecord {
         route_id: id,
         family: "stable-diffusion-3",
@@ -622,6 +611,7 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            memory_contract: Some(memory_strategy::memory_contract_spec()),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -715,7 +705,7 @@ fn load_variant(spec: &LoadSpec, variant: Variant) -> gen_core::Result<Box<dyn G
             Err(_) if !root.exists() => {
                 let mut fixture_spec = spec.clone();
                 fixture_spec.resolved_route = Some(id.to_owned());
-                let contract = memory_strategy::weights_free_contract(id, &fixture_spec)?;
+                let contract = route_for(variant).weights_free_memory_contract(&fixture_spec)?;
                 (None, contract, spec.quantize)
             }
             Err(error) => return Err(error),
@@ -752,18 +742,21 @@ pub fn register_providers(
         .register_trainer(training::MEDIUM_TRAINER_REGISTRATION)
 }
 
+pub(crate) fn route_for_id(provider_id: &str) -> gen_core::Result<gen_core::RouteRecord> {
+    match provider_id {
+        MODEL_ID => Ok(route_for(Variant::Large)),
+        MODEL_ID_TURBO => Ok(route_for(Variant::LargeTurbo)),
+        MODEL_ID_MEDIUM => Ok(route_for(Variant::Medium)),
+        _ => Err(gen_core::Error::Unsupported(format!(
+            "unknown SD3.5 provider '{provider_id}'"
+        ))),
+    }
+}
+
 macro_rules! memory_surface {
-    ($contract_fn:ident, $fixture_fn:ident, $surface_fn:ident, $registration:ident, $id:expr) => {
+    ($contract_fn:ident, $registration:ident, $id:expr) => {
         fn $contract_fn(spec: &LoadSpec) -> gen_core::Result<gen_core::MemoryProviderContract> {
             memory_strategy::provider_contract($id, spec)
-        }
-        fn $fixture_fn(spec: &LoadSpec) -> gen_core::Result<gen_core::MemoryProviderContract> {
-            memory_strategy::weights_free_contract($id, spec)
-        }
-        fn $surface_fn(
-            surface: &gen_core::MemoryContractSurfaceSpec,
-        ) -> gen_core::Result<gen_core::MemoryProviderContract> {
-            memory_strategy::weights_free_surface_contract($id, surface)
         }
         const $registration: gen_core::MemoryRegistration = gen_core::MemoryRegistration {
             provider_id: $id,
@@ -773,24 +766,14 @@ macro_rules! memory_surface {
     };
 }
 
-memory_surface!(
-    large_memory_contract,
-    large_weights_free_contract,
-    large_surface_contract,
-    LARGE_MEMORY_REGISTRATION,
-    MODEL_ID
-);
+memory_surface!(large_memory_contract, LARGE_MEMORY_REGISTRATION, MODEL_ID);
 memory_surface!(
     turbo_memory_contract,
-    turbo_weights_free_contract,
-    turbo_surface_contract,
     TURBO_MEMORY_REGISTRATION,
     MODEL_ID_TURBO
 );
 memory_surface!(
     medium_memory_contract,
-    medium_weights_free_contract,
-    medium_surface_contract,
     MEDIUM_MEMORY_REGISTRATION,
     MODEL_ID_MEDIUM
 );
@@ -817,41 +800,8 @@ pub fn register_memory_contract_surfaces(
 ) -> gen_core::ProviderRegistryBuilder {
     registry
         .register_memory_strategy(LARGE_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            provider_id: MODEL_ID,
-            surface_specs: gen_core::candle_memory_contract_surface_specs,
-            contract: large_weights_free_contract,
-        })
-        .register_memory_contract_surface_resolver(
-            gen_core::MemoryContractSurfaceResolverRegistration {
-                provider_id: MODEL_ID,
-                contract: large_surface_contract,
-            },
-        )
         .register_memory_strategy(TURBO_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            provider_id: MODEL_ID_TURBO,
-            surface_specs: gen_core::candle_memory_contract_surface_specs,
-            contract: turbo_weights_free_contract,
-        })
-        .register_memory_contract_surface_resolver(
-            gen_core::MemoryContractSurfaceResolverRegistration {
-                provider_id: MODEL_ID_TURBO,
-                contract: turbo_surface_contract,
-            },
-        )
         .register_memory_strategy(MEDIUM_MEMORY_REGISTRATION)
-        .register_memory_contract_fixture(gen_core::MemoryContractFixtureRegistration {
-            provider_id: MODEL_ID_MEDIUM,
-            surface_specs: gen_core::candle_memory_contract_surface_specs,
-            contract: medium_weights_free_contract,
-        })
-        .register_memory_contract_surface_resolver(
-            gen_core::MemoryContractSurfaceResolverRegistration {
-                provider_id: MODEL_ID_MEDIUM,
-                contract: medium_surface_contract,
-            },
-        )
 }
 
 /// Build the complete explicit Candle SD3 provider catalog.

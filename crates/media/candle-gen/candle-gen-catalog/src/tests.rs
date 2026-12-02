@@ -723,9 +723,23 @@ fn every_registered_memory_strategy_rejects_cross_route_decode_geometry() {
         .memory_strategy_registrations()
         .map(|registration| registration.provider_id)
         .collect::<BTreeSet<_>>();
-    let resident_only_ids = contract_registry
+    let legacy_resident_only_ids = contract_registry
         .resident_only_memory_contract_registrations()
         .map(|registration| registration.provider_id)
+        .collect::<BTreeSet<_>>();
+    let route_resident_only_ids = strategy_ids
+        .iter()
+        .copied()
+        .filter(|id| {
+            contract_registry
+                .route_record(id)
+                .and_then(|route| route.structure.memory_contract.as_ref())
+                .is_some_and(|spec| spec.resident_only)
+        })
+        .collect::<BTreeSet<_>>();
+    let resident_only_ids = legacy_resident_only_ids
+        .union(&route_resident_only_ids)
+        .copied()
         .collect::<BTreeSet<_>>();
     assert!(
         resident_only_ids.is_subset(&strategy_ids),

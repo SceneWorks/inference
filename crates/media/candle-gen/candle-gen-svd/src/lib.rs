@@ -337,6 +337,7 @@ pub(crate) fn route() -> gen_core::RouteRecord {
                 plan: Some(crate::weight_plan::svd_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(memory_strategy::memory_contract_spec()),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -367,8 +368,10 @@ pub(crate) fn route() -> gen_core::RouteRecord {
                 provider_id: MODEL_ID,
                 compile: compile_video_plan,
             })
-            .with_memory_registration(memory_strategy::MEMORY_REGISTRATION)
-            .with_resident_only_memory_registration(memory_strategy::RESIDENT_ONLY_WITNESS),
+            .with_snapshot_architecture(memory_strategy::snapshot_architecture_facts)
+            .with_memory_runtime_facts(memory_strategy::runtime_facts)
+            .with_memory_load_validation(memory_strategy::validate_load)
+            .with_memory_registration(memory_strategy::MEMORY_REGISTRATION),
     }
 }
 
@@ -1113,9 +1116,7 @@ pub fn register_providers(
 pub fn register_memory_contract_surfaces(
     registry: candle_gen::gen_core::ProviderRegistryBuilder,
 ) -> candle_gen::gen_core::ProviderRegistryBuilder {
-    registry
-        .register_memory_strategy(memory_strategy::MEMORY_REGISTRATION)
-        .register_resident_only_memory_contract(memory_strategy::RESIDENT_ONLY_WITNESS)
+    registry.register_memory_strategy(memory_strategy::MEMORY_REGISTRATION)
 }
 
 /// Build the complete explicit Candle SVD provider catalog.
