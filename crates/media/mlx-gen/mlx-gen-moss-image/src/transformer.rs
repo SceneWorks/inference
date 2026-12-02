@@ -930,6 +930,11 @@ impl Transformer {
             "video_head_modulation.bias",
             &[2 * self.g.dim],
         )?);
+        self.install_eight_step_lora(lora, rank)
+    }
+
+    /// Install only the published residuals. Standard flow uses the original time/modulation.
+    pub(crate) fn install_eight_step_lora(&mut self, lora: &Weights, rank: i32) -> Result<()> {
         for (index, block) in self.blocks.iter_mut().enumerate() {
             for (projection, name) in
                 block

@@ -938,7 +938,10 @@ fn component_dtypes(mode: MossImageAcceleration, cpu: bool) -> BTreeMap<String, 
             d.insert("lora_residual".into(), MossImageDtype::F32);
         }
     }
-    if mode == MossImageAcceleration::Turbo4Fp32 {
+    if matches!(
+        mode,
+        MossImageAcceleration::Turbo4Fp32 | MossImageAcceleration::Turbo8Fp32
+    ) {
         for key in [
             "transformer",
             "time_embedding",
@@ -947,6 +950,9 @@ fn component_dtypes(mode: MossImageAcceleration, cpu: bool) -> BTreeMap<String, 
         ] {
             d.insert(key.into(), MossImageDtype::F32);
         }
+    }
+    if mode.is_turbo8() {
+        d.insert("lora_residual".into(), MossImageDtype::F32);
     }
     d
 }

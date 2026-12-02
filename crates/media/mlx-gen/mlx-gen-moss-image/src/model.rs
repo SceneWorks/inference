@@ -1119,7 +1119,12 @@ fn execution_receipts(
     let apply_reports = renderer.custom_reports.clone();
     // This sealed source receipt records the published DMD installation only.
     let mut adapter_reports = Vec::new();
-    if resolved.acceleration != MossImageAcceleration::Off {
+    if matches!(
+        resolved.acceleration,
+        MossImageAcceleration::Dmd(_)
+            | MossImageAcceleration::Turbo4Fp32
+            | MossImageAcceleration::Turbo8Fp32
+    ) {
         for key in [
             "time_embedding",
             "shared_block_modulation",
@@ -1144,6 +1149,20 @@ fn execution_receipts(
                 skipped: vec![],
             });
         }
+    }
+    if resolved.acceleration.is_turbo8() {
+        dtypes.insert("lora_residual".into(), MossImageDtype::F32);
+        adapter_reports.push(gen_core::AdapterApplyReport {
+            adapter_path: assets
+                .iter()
+                .find(|a| a.role == MossImageAssetRole::DmdLora)
+                .ok_or_else(|| Error::Msg("eight-step LoRA receipt source missing".into()))?
+                .pin
+                .loader_path()
+                .to_path_buf(),
+            applied: 252,
+            skipped: vec![],
+        });
     }
     Ok(ExecutionReceipts {
         asset_receipts,
