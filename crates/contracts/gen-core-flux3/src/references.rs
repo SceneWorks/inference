@@ -576,6 +576,125 @@ pub fn normalize_request(req: &mut gen_core::GenerationRequest) -> Result<Option
     Ok(plan)
 }
 
+fn check_reference_plan_against_admission(
+    admitted: gen_core::MemoryGeometry,
+    resources: Option<&gen_core::MemoryReferenceResourceFacts>,
+    require_resources: bool,
+    req: &gen_core::GenerationRequest,
+) -> Result<Option<ReferencePlan>> {
+    let plan = request_plan(req)?;
+    let actual_count = plan.as_ref().map_or(0, |plan| plan.geometry.len());
+    let canvas = plan
+        .as_ref()
+        .map_or((req.width, req.height), |plan| plan.output.canvas);
+    if actual_count != admitted.reference_count as usize
+        || (plan.is_some() && canvas != (admitted.width, admitted.height))
+    {
+        return Err(invalid(format!(
+            "resolved reference canvas {}x{} and {} references do not match admitted {}x{} and {}; resolve owned references before memory admission",
+            canvas.0,
+            canvas.1,
+            actual_count,
+            admitted.width,
+            admitted.height,
+            admitted.reference_count
+        )));
+    }
+    if require_resources {
+        let actual = plan
+            .as_ref()
+            .map(ReferencePlan::memory_resources)
+            .transpose()?;
+        if actual.as_ref() != resources || (admitted.reference_count > 0 && actual.is_none()) {
+            return Err(invalid(
+                "actual ordered reference canvases/tokens do not match admitted resource facts; resolve owned references before admission and cache sizing",
+            ));
+        }
+    }
+    Ok(plan)
+}
+
+fn validate_and_normalize_reference_request(
+    admitted: gen_core::MemoryGeometry,
+    resources: Option<&gen_core::MemoryReferenceResourceFacts>,
+    require_resources: bool,
+    req: &mut gen_core::GenerationRequest,
+) -> Result<Option<ReferencePlan>> {
+    let plan = check_reference_plan_against_admission(admitted, resources, require_resources, req)?;
+    if let Some(ref resolved) = plan {
+        (req.width, req.height) = resolved.output.canvas;
+    }
+    Ok(plan)
+}
+
+/// Pure FLUX.3 reference admission validator & normalizer replacing `MemoryRequestScope` wrappers
+/// (`SW-7014`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReferenceExecutionPlan {
+    pub admitted: gen_core::MemoryGeometry,
+    pub resources: Option<gen_core::MemoryReferenceResourceFacts>,
+    pub require_resources: bool,
+}
+
+impl ReferenceExecutionPlan {
+    pub const fn new(admitted: gen_core::MemoryGeometry) -> Self {
+        Self {
+            admitted,
+            resources: None,
+            require_resources: false,
+        }
+    }
+
+    pub fn with_resources(
+        admitted: gen_core::MemoryGeometry,
+        resources: Option<gen_core::MemoryReferenceResourceFacts>,
+    ) -> Self {
+        Self {
+            admitted,
+            resources,
+            require_resources: true,
+        }
+    }
+
+    /// Validate `req` against the admitted reference geometry/resources and normalize
+    /// `(req.width, req.height)` when references are present.
+    pub fn validate_request_and_normalize(
+        &self,
+        req: &mut gen_core::GenerationRequest,
+    ) -> Result<Option<ReferencePlan>> {
+        validate_and_normalize_reference_request(
+            self.admitted,
+            self.resources.as_ref(),
+            self.require_resources,
+            req,
+        )
+    }
+
+    /// Validate an already-configured immutable request against the admitted reference
+    /// geometry/resources.
+    pub fn validate_admitted_request(
+        &self,
+        req: &gen_core::GenerationRequest,
+    ) -> Result<Option<ReferencePlan>> {
+        check_reference_plan_against_admission(
+            self.admitted,
+            self.resources.as_ref(),
+            self.require_resources,
+            req,
+        )
+    }
+}
+
+/// Validate and normalize a FLUX.3 reference request against `admitted` geometry and resource facts
+/// (`SW-7014`).
+pub fn validate_reference_execution(
+    admitted: gen_core::MemoryGeometry,
+    resources: Option<&gen_core::MemoryReferenceResourceFacts>,
+    req: &mut gen_core::GenerationRequest,
+) -> Result<Option<ReferencePlan>> {
+    validate_and_normalize_reference_request(admitted, resources, true, req)
+}
+
 /// Guard the family-specific output intent before an existing generic scope sees numeric sizes.
 /// This verifies geometry/count, NOT the caller's token/AE peak budget: workers must price actual
 /// owned-reference shapes before admission and cache lookup, never a user-forged numeric hint.
@@ -585,9 +704,7 @@ pub fn guard_memory_scope<'a>(
 ) -> Box<dyn gen_core::MemoryRequestScope + 'a> {
     Box::new(ReferenceScope {
         inner,
-        admitted,
-        resources: None,
-        require_resources: false,
+        plan: ReferenceExecutionPlan::new(admitted),
     })
 }
 
@@ -603,53 +720,18 @@ pub fn guard_memory_scope_with_resources<'a>(
 ) -> Box<dyn gen_core::MemoryRequestScope + 'a> {
     Box::new(ReferenceScope {
         inner,
-        admitted,
-        resources,
-        require_resources: true,
+        plan: ReferenceExecutionPlan::with_resources(admitted, resources),
     })
 }
 
 struct ReferenceScope<'a> {
     inner: Box<dyn gen_core::MemoryRequestScope + 'a>,
-    admitted: gen_core::MemoryGeometry,
-    resources: Option<gen_core::MemoryReferenceResourceFacts>,
-    require_resources: bool,
+    plan: ReferenceExecutionPlan,
 }
 
 impl gen_core::MemoryRequestScope for ReferenceScope<'_> {
     fn configure_request(&mut self, req: &mut gen_core::GenerationRequest) -> Result<()> {
-        let plan = request_plan(req)?;
-        let actual_count = plan.as_ref().map_or(0, |plan| plan.geometry.len());
-        let canvas = plan
-            .as_ref()
-            .map_or((req.width, req.height), |plan| plan.output.canvas);
-        if actual_count != self.admitted.reference_count as usize
-            || (plan.is_some() && canvas != (self.admitted.width, self.admitted.height))
-        {
-            return Err(invalid(format!(
-                "resolved reference canvas {}x{} and {} references do not match admitted {}x{} and {}; resolve owned references before memory admission",
-                canvas.0,
-                canvas.1,
-                actual_count,
-                self.admitted.width,
-                self.admitted.height,
-                self.admitted.reference_count
-            )));
-        }
-        if self.require_resources {
-            let actual = plan
-                .as_ref()
-                .map(ReferencePlan::memory_resources)
-                .transpose()?;
-            if actual != self.resources || (self.admitted.reference_count > 0 && actual.is_none()) {
-                return Err(invalid(
-                    "actual ordered reference canvases/tokens do not match admitted resource facts; resolve owned references before admission and cache sizing",
-                ));
-            }
-        }
-        if let Some(plan) = plan {
-            (req.width, req.height) = plan.output.canvas;
-        }
+        let _ = self.plan.validate_request_and_normalize(req)?;
         self.inner.configure_request(req)
     }
     fn enter_phase(&mut self, phase: gen_core::MemoryPhase) -> Result<()> {
@@ -718,4 +800,89 @@ pub fn crop_output(image: Image, geometry: &OutputGeometry) -> Result<Image> {
         height: bottom - top,
         pixels,
     })
+}
+
+#[cfg(test)]
+mod sw_7014_tests {
+    use super::*;
+    use gen_core::{Conditioning, Flux3Extension, GenerationRequest, MemoryGeometry};
+
+    fn sample_ref_request() -> GenerationRequest {
+        GenerationRequest {
+            width: 0,
+            height: 0,
+            conditioning: vec![
+                Conditioning::Reference {
+                    image: Image {
+                        width: 128,
+                        height: 64,
+                        pixels: vec![1; 128 * 64 * 3],
+                    },
+                    strength: None,
+                },
+                Conditioning::Reference {
+                    image: Image {
+                        width: 64,
+                        height: 128,
+                        pixels: vec![2; 64 * 128 * 3],
+                    },
+                    strength: None,
+                },
+            ],
+            extensions: gen_core::FamilyExtensions {
+                flux3: Some(Flux3Extension {
+                    reference_output: Some(ReferenceOutputSize {
+                        width: Some(128),
+                        height: Some(128),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reference_execution_plan_validates_normalizes_and_rejects_mismatches() {
+        let mut req = sample_ref_request();
+        let plan = request_plan(&req).unwrap().unwrap();
+        let facts = plan.memory_resources().unwrap();
+        let admitted = MemoryGeometry {
+            width: 128,
+            height: 128,
+            batch: 1,
+            frames: 1,
+            reference_count: 2,
+        };
+        let exec_plan = ReferenceExecutionPlan::with_resources(admitted, Some(facts.clone()));
+        assert!(exec_plan.validate_admitted_request(&req).is_ok());
+
+        let normalized_plan = validate_reference_execution(admitted, Some(&facts), &mut req)
+            .unwrap()
+            .expect("references present");
+        assert_eq!(normalized_plan.output.canvas, (128, 128));
+        assert_eq!((req.width, req.height), (128, 128));
+
+        let mut bad_tokens = facts;
+        bad_tokens.conditioning_tokens += 1;
+        assert!(validate_reference_execution(admitted, Some(&bad_tokens), &mut req).is_err());
+        assert!(validate_reference_execution(admitted, None, &mut req).is_err());
+
+        let mut t2i = GenerationRequest {
+            width: 1024,
+            height: 1024,
+            ..Default::default()
+        };
+        let t2i_geom = MemoryGeometry {
+            width: 1024,
+            height: 1024,
+            batch: 1,
+            frames: 1,
+            reference_count: 0,
+        };
+        assert!(validate_reference_execution(t2i_geom, None, &mut t2i)
+            .unwrap()
+            .is_none());
+    }
 }

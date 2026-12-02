@@ -45,6 +45,51 @@ pub fn memory_strategy_registry_conformance(registry: &ProviderRegistry, spec: &
     }
 }
 
+/// Weights-free behavioral walk over every [`MemoryExecutionRegistration`] in an explicit catalog
+/// (`SW-7014`).
+pub fn check_memory_execution_registry(
+    registry: &ProviderRegistry,
+    spec: &LoadSpec,
+) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    for execution_reg in registry.memory_execution_registrations() {
+        let Some(registration) = registry
+            .memory_strategy_registrations()
+            .find(|reg| reg.provider_id == execution_reg.provider_id)
+        else {
+            errors.push(format!(
+                "{}: execution registration has no matching memory-strategy registration",
+                execution_reg.provider_id
+            ));
+            continue;
+        };
+        let route_record = registry.route_record(registration.provider_id);
+        check_memory_execution_registration(
+            registration,
+            route_record,
+            Some(execution_reg),
+            spec,
+            &mut errors,
+        );
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Panic-on-failure catalog entry point for migrated [`MemoryExecutionRegistration`] providers
+/// (`SW-7014`).
+pub fn memory_execution_registry_conformance(registry: &ProviderRegistry, spec: &LoadSpec) {
+    if let Err(errors) = check_memory_execution_registry(registry, spec) {
+        panic!(
+            "memory-execution registry conformance FAILED:\n- {}",
+            errors.join("\n- ")
+        );
+    }
+}
+
 /// Exhaustive, caller-independent conformance over every registered contract surface.
 ///
 /// Unlike [`check_memory_strategy_registry`], this accepts no `LoadSpec`: the paired provider

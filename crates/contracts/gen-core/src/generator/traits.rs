@@ -1,6 +1,7 @@
 //! The `Generator` and `ConversationSession` traits.
 
 use super::*;
+use crate::{MemoryRunHandle, PhaseObserver, PreparedMemoryExecution};
 
 /// Device components the generator's cache actually owns between requests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -183,6 +184,30 @@ pub trait Generator {
         self.begin_memory_strategy_request(context)
     }
 
+    /// Prepare an admitted execution plan paired with its RAII teardown guard (`SW-7014` / `ENG-13`).
+    ///
+    /// Replaces both `begin_memory_strategy_request` and `begin_planned_memory_strategy_request`.
+    /// During Slices A–C the default emits an error if a contract requires optimized execution without
+    /// implementing this method; unmigrated callers can migrate crate by crate.
+    fn prepare_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        context: &MemoryRunContext,
+        _plan: Option<&crate::RenderPlan>,
+    ) -> Result<Option<MemoryRunHandle<'_>>> {
+        if self
+            .memory_strategy_contract()
+            .is_some_and(requires_memory_request_scope)
+        {
+            return Err(Error::Unsupported(format!(
+                "{} advertises an implemented optimized memory strategy but does not implement prepare_memory_execution",
+                self.descriptor().id
+            )));
+        }
+        let _ = context;
+        Ok(None)
+    }
+
     /// Reject a request this model cannot serve (unsupported conditioning, guidance on a
     /// distilled model, out-of-range size/count, …) before doing expensive work.
     fn validate(&self, req: &GenerationRequest) -> Result<()>;
@@ -229,6 +254,49 @@ pub trait Generator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<CompletedGeneration> {
         let generation = self.generate_planned(request, plan, scope, on_progress)?;
+        if request.cancel.is_cancelled() {
+            return Err(Error::Canceled);
+        }
+        CompletedGeneration::new(
+            generation,
+            ExecutionIdentity::provider_default(),
+            self.descriptor(),
+        )
+    }
+
+    /// Execute `plan` using an immutable [`PreparedMemoryExecution`] and [`PhaseObserver`]
+    /// (`SW-7014` / `ENG-13`).
+    fn generate_planned_with_memory_execution(
+        &self,
+        _request: &GenerationRequest,
+        _plan: &crate::RenderPlan,
+        _execution: Option<&PreparedMemoryExecution>,
+        _observer: Option<&mut dyn PhaseObserver>,
+        _on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<GenerationReport> {
+        Err(Error::Unsupported(format!(
+            "{} has no render-plan executor for PreparedMemoryExecution",
+            self.descriptor().id
+        )))
+    }
+
+    /// [`generate_planned_with_memory_execution`](Self::generate_planned_with_memory_execution) with
+    /// an attempt-local execution report (`SW-7014` / `ENG-13`).
+    fn generate_planned_with_execution(
+        &self,
+        request: &GenerationRequest,
+        plan: &crate::RenderPlan,
+        execution: Option<&PreparedMemoryExecution>,
+        observer: Option<&mut dyn PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<CompletedGeneration> {
+        let generation = self.generate_planned_with_memory_execution(
+            request,
+            plan,
+            execution,
+            observer,
+            on_progress,
+        )?;
         if request.cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
@@ -371,6 +439,18 @@ pub trait Generator {
         self.generate_with_execution_report(req, on_progress)
     }
 
+    /// Execute with [`PreparedMemoryExecution`] and [`PhaseObserver`] instead of `MemoryRequestScope`
+    /// (`SW-7014` / `ENG-13`).
+    fn generate_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        _execution: Option<&PreparedMemoryExecution>,
+        _observer: Option<&mut dyn PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<CompletedGeneration> {
+        self.generate_with_execution_report(req, on_progress)
+    }
+
     /// Identity of the actual factory arguments for a migrated video provider.
     fn video_load_binding(&self) -> Option<&crate::RenderLoadBinding> {
         None
@@ -418,6 +498,29 @@ pub trait Generator {
             self.validate_video_plan(plan, req)?;
             self.generate_with_scoped_execution_report(req, Some(scope), on_progress)
         })
+    }
+
+    /// Execute an admitted physical video plan using [`PreparedMemoryExecution`] and [`PhaseObserver`]
+    /// (`SW-7014` / `ENG-13`).
+    fn generate_video_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &crate::VideoRenderPlan,
+        execution: Option<&PreparedMemoryExecution>,
+        observer: Option<&mut dyn PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<CompletedGeneration> {
+        plan.check_provider(self.descriptor(), self.video_load_binding())?;
+        plan.run_with_execution(
+            req,
+            self.memory_strategy_contract(),
+            execution,
+            observer,
+            |observer| {
+                self.validate_video_plan(plan, req)?;
+                self.generate_with_memory_execution(req, execution, Some(observer), on_progress)
+            },
+        )
     }
 
     /// **Open a stateful multi-turn conversational session** (sc-14150) — the stateful counterpart

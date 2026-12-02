@@ -559,3 +559,207 @@ fn persistent_sources_and_emitted_chunks_charge_their_actual_phase_and_domain() 
         320 + 900 + 6
     );
 }
+
+#[test]
+fn sw_7014_video_plan_run_with_execution_chains_multi_phase_identities_and_outer_observer() {
+    #[derive(Default)]
+    struct TraceObserver {
+        events: Vec<(bool, MemoryPhase, RenderPhaseIdentity, Option<u32>)>,
+    }
+
+    impl crate::PhaseObserver for TraceObserver {
+        fn on_enter_video_phase(
+            &mut self,
+            identity: &RenderPhaseIdentity,
+            latent_frames: u32,
+        ) -> Result<()> {
+            self.events
+                .push((true, MemoryPhase::Denoise, *identity, Some(latent_frames)));
+            Ok(())
+        }
+
+        fn on_enter_phase(
+            &mut self,
+            phase: MemoryPhase,
+            identity: &RenderPhaseIdentity,
+        ) -> Result<()> {
+            self.events.push((true, phase, *identity, None));
+            Ok(())
+        }
+
+        fn on_leave_phase(&mut self, phase: MemoryPhase) -> Result<()> {
+            let last_identity = self.events.last().unwrap().2;
+            self.events.push((false, phase, last_identity, None));
+            Ok(())
+        }
+    }
+
+    let mut req = request();
+    let spec = LoadSpec::new(WeightsSource::Dir("fixtures".into()));
+    let two_phase_registry = ProviderRegistryBuilder::new()
+        .register_generator(ModelRegistration {
+            descriptor,
+            load: |s| Ok(Box::new(Mock::new(s))),
+            footprint: None,
+        })
+        .register_video_plan(VideoPlanRegistration {
+            provider_id: descriptor().id,
+            compile: |spec, req| {
+                let Some(mut layout) = compile(spec, req)? else {
+                    return Ok(None);
+                };
+                let mut phase1 = layout.phases[0].clone();
+                phase1.identity.phase = 1;
+                phase1.latent_frames = 3;
+                layout.phases.push(phase1);
+                Ok(Some(layout))
+            },
+        })
+        .build()
+        .unwrap();
+    let plan = two_phase_registry
+        .compile_video_plan(descriptor().id, &spec, &req)
+        .unwrap()
+        .unwrap();
+
+    let mut contract = crate::MemoryProviderContract::compatibility_default(
+        descriptor().id,
+        crate::MemoryBackendRealization::MlxMetal {
+            bounded_wired_residency: true,
+            lazy_or_mmap_materialization: true,
+            explicit_evaluation_and_synchronization: true,
+            cache_eviction: true,
+        },
+    );
+    contract
+        .strategies
+        .iter_mut()
+        .find(|r| r.strategy == crate::MemoryStrategy::StagedResidency)
+        .unwrap()
+        .support = crate::MemoryStrategySupport::Implemented;
+    let context = crate::MemoryRunContext {
+        selection: crate::MemorySelection {
+            strategy: crate::MemoryStrategy::StagedResidency,
+            parameters: Default::default(),
+            tier: crate::MemoryNumericTier {
+                precision: crate::Precision::Bf16,
+                quant: None,
+                component_precision_floors: &[],
+            },
+        },
+        optimization_authority: crate::MemoryOptimizationAuthority::Calibrated,
+        calibration_abi: 1,
+        calibration_fingerprint: "video-exec-test".into(),
+        load_shape: crate::LoadShape::EagerMaterialization,
+        mode: crate::MemoryMode::Other("image_to_video".into()),
+        has_reference: true,
+        use_pid: false,
+        has_phases: false,
+        geometry: plan.geometry(),
+        reference_resources: None,
+        overlay: None,
+        budget: crate::MemoryBudget {
+            total_bytes: 10000,
+            committed_bytes: 100,
+            reclaimable_bytes: 0,
+            reserved_headroom_bytes: 0,
+        },
+        predicted_peak_bytes: 2000,
+        cache_state: crate::MemoryCacheState::Cold,
+        evidence_revision: "test".into(),
+        low_res_start: None,
+    };
+
+    let execution = crate::PreparedMemoryExecution::from_contract(&contract, &context)
+        .unwrap()
+        .with_default_frames(5);
+    let cadence = crate::GraphEvalCadence::new(2).unwrap();
+    req.memory = Some(crate::GenerationMemory {
+        graph_eval_cadence: Some(cadence),
+        ..Default::default()
+    });
+    execution.apply_to_request(&mut req);
+    assert!(req.memory.unwrap().stage_residency);
+    assert_eq!(req.memory.unwrap().graph_eval_cadence, Some(cadence));
+
+    let bound = plan.bind_admission(&spec, Some(&context), &req).unwrap();
+    let mock = Mock::new(&spec);
+
+    // 1. Execution + outer observer receives distinct per-phase identities (phase 0 then phase 1).
+    let mut outer = TraceObserver::default();
+    let out = bound
+        .run_with_execution(
+            &req,
+            Some(&contract),
+            Some(&execution),
+            Some(&mut outer),
+            |obs| {
+                obs.on_enter_video_phase(&plan.layout.phases[0].identity, 2)?;
+                obs.on_leave_phase(MemoryPhase::Denoise)?;
+                obs.on_enter_video_phase(&plan.layout.phases[1].identity, 3)?;
+                obs.on_leave_phase(MemoryPhase::Denoise)?;
+                mock.generate_with_execution_report(&req, &mut |_| {})
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        out.generation.output,
+        Some(GenerationOutput::Video { .. })
+    ));
+    assert_eq!(outer.events.len(), 4);
+    assert_eq!(
+        outer.events[0],
+        (
+            true,
+            MemoryPhase::Denoise,
+            plan.layout.phases[0].identity,
+            Some(2)
+        )
+    );
+    assert_eq!(
+        outer.events[1],
+        (
+            false,
+            MemoryPhase::Denoise,
+            plan.layout.phases[0].identity,
+            None
+        )
+    );
+    assert_eq!(
+        outer.events[2],
+        (
+            true,
+            MemoryPhase::Denoise,
+            plan.layout.phases[1].identity,
+            Some(3)
+        )
+    );
+    assert_eq!(
+        outer.events[3],
+        (
+            false,
+            MemoryPhase::Denoise,
+            plan.layout.phases[1].identity,
+            None
+        )
+    );
+
+    // 2. Fallback `(None, Some(outer))` retains outer observer rather than dropping it.
+    let plain_req = request();
+    let plain_bound = plan.bind_admission(&spec, None, &plain_req).unwrap();
+    let mut fallback_outer = TraceObserver::default();
+    plain_bound
+        .run_with_execution(&plain_req, None, None, Some(&mut fallback_outer), |obs| {
+            obs.on_enter_video_phase(&plan.layout.phases[0].identity, 2)?;
+            obs.on_leave_phase(MemoryPhase::Denoise)?;
+            obs.on_enter_video_phase(&plan.layout.phases[1].identity, 3)?;
+            obs.on_leave_phase(MemoryPhase::Denoise)?;
+            mock.generate_with_execution_report(&plain_req, &mut |_| {})
+        })
+        .unwrap();
+    assert_eq!(fallback_outer.events.len(), 4);
+    assert_ne!(fallback_outer.events[0].2, fallback_outer.events[2].2);
+
+    // Ensure `plain_req` stays unchanged (no ladder controls leaked).
+    assert!(plain_req.memory.is_none());
+}

@@ -1558,3 +1558,84 @@ fn mutation_probes_reject_deliberately_broken_adopters() {
         );
     }
 }
+
+#[test]
+fn sw_7014_memory_execution_conformance_passes_and_rejects_domain_clobber_or_post_finish_reuse() {
+    fn valid_prepare(
+        spec: &LoadSpec,
+        contract: &MemoryProviderContract,
+        context: &MemoryRunContext,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+        if !matches!(
+            route_aware_safety(spec, contract, context),
+            MemorySafetyDecision::Accept
+        ) {
+            return Err(gen_core::Error::Unsupported("rejected".into()));
+        }
+        let execution = gen_core::PreparedMemoryExecution::from_contract(contract, context)?;
+        Ok(Some(gen_core::MemoryRunHandle::noop(execution)))
+    }
+
+    let route = build_pid_route_record("pid-provider", pid_contract);
+    let registration = MemoryRegistration {
+        provider_id: "pid-provider",
+        contract: pid_contract,
+        safety_check: route_aware_safety,
+    };
+    let execution_reg = MemoryExecutionRegistration {
+        provider_id: "pid-provider",
+        valid_fixtures: r4_and_pid_fixtures,
+        prepare_execution: valid_prepare,
+    };
+    let mut errors = Vec::new();
+    check_memory_execution_registration(
+        &registration,
+        Some(&route),
+        Some(&execution_reg),
+        &LoadSpec::new(WeightsSource::Dir("/nonexistent".into())),
+        &mut errors,
+    );
+    assert_eq!(errors, Vec::<String>::new());
+
+    struct BrokenGuard;
+    impl gen_core::RequestExecutionGuard for BrokenGuard {
+        fn finish(&mut self, _outcome: MemoryRunOutcome) -> gen_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn broken_prepare(
+        _spec: &LoadSpec,
+        contract: &MemoryProviderContract,
+        context: &MemoryRunContext,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
+        let execution = gen_core::PreparedMemoryExecution::from_contract(contract, context)?;
+        Ok(Some(gen_core::MemoryRunHandle::new(execution, BrokenGuard)))
+    }
+
+    let broken_reg = MemoryExecutionRegistration {
+        provider_id: "pid-provider",
+        valid_fixtures: r4_and_pid_fixtures,
+        prepare_execution: broken_prepare,
+    };
+    let mut broken_errors = Vec::new();
+    check_memory_execution_registration(
+        &registration,
+        Some(&route),
+        Some(&broken_reg),
+        &LoadSpec::new(WeightsSource::Dir("/nonexistent".into())),
+        &mut broken_errors,
+    );
+    assert!(
+        broken_errors
+            .iter()
+            .any(|e| e.contains("second handle.finish succeeded")),
+        "{broken_errors:#?}"
+    );
+    assert!(
+        broken_errors
+            .iter()
+            .any(|e| e.contains("apply_to_request succeeded after finish")),
+        "{broken_errors:#?}"
+    );
+}

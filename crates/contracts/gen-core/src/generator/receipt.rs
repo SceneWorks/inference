@@ -1,6 +1,6 @@
 //! Keep reader publication attached to the loaded provider, including request-time materialization.
 use super::*;
-use crate::CheckpointReceiptScope;
+use crate::{CheckpointReceiptScope, MemoryRunHandle, PhaseObserver, PreparedMemoryExecution};
 
 pub(crate) struct ReceiptGenerator {
     pub(crate) inner: Box<dyn Generator>,
@@ -96,6 +96,15 @@ impl Generator for ReceiptGenerator {
                 .begin_planned_memory_strategy_request(request, plan, context)
         })
     }
+    fn prepare_memory_execution(
+        &self,
+        request: &GenerationRequest,
+        context: &MemoryRunContext,
+        plan: Option<&crate::RenderPlan>,
+    ) -> Result<Option<MemoryRunHandle<'_>>> {
+        self.scope
+            .with_prepared(|| self.inner.prepare_memory_execution(request, context, plan))
+    }
     fn validate(&self, req: &GenerationRequest) -> Result<()> {
         self.inner.validate(req)
     }
@@ -132,6 +141,42 @@ impl Generator for ReceiptGenerator {
         self.scope.with_prepared(|| {
             self.inner
                 .generate_planned_with_execution_report(request, plan, scope, on_progress)
+        })
+    }
+    fn generate_planned_with_memory_execution(
+        &self,
+        request: &GenerationRequest,
+        plan: &crate::RenderPlan,
+        execution: Option<&PreparedMemoryExecution>,
+        observer: Option<&mut dyn PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<GenerationReport> {
+        self.scope.with_prepared(|| {
+            self.inner.generate_planned_with_memory_execution(
+                request,
+                plan,
+                execution,
+                observer,
+                on_progress,
+            )
+        })
+    }
+    fn generate_planned_with_execution(
+        &self,
+        request: &GenerationRequest,
+        plan: &crate::RenderPlan,
+        execution: Option<&PreparedMemoryExecution>,
+        observer: Option<&mut dyn PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<CompletedGeneration> {
+        self.scope.with_prepared(|| {
+            self.inner.generate_planned_with_execution(
+                request,
+                plan,
+                execution,
+                observer,
+                on_progress,
+            )
         })
     }
     fn generate_streaming(
@@ -181,6 +226,18 @@ impl Generator for ReceiptGenerator {
                 .generate_with_scoped_execution_report(req, scope, on_progress)
         })
     }
+    fn generate_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&PreparedMemoryExecution>,
+        observer: Option<&mut dyn PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<CompletedGeneration> {
+        self.scope.with_prepared(|| {
+            self.inner
+                .generate_with_memory_execution(req, execution, observer, on_progress)
+        })
+    }
     fn generate_video_planned_with_execution_report(
         &self,
         req: &GenerationRequest,
@@ -191,6 +248,24 @@ impl Generator for ReceiptGenerator {
         self.scope.with_prepared(|| {
             self.inner
                 .generate_video_planned_with_execution_report(req, plan, scope, on_progress)
+        })
+    }
+    fn generate_video_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &crate::VideoRenderPlan,
+        execution: Option<&PreparedMemoryExecution>,
+        observer: Option<&mut dyn PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<CompletedGeneration> {
+        self.scope.with_prepared(|| {
+            self.inner.generate_video_planned_with_execution(
+                req,
+                plan,
+                execution,
+                observer,
+                on_progress,
+            )
         })
     }
     fn open_conversation(

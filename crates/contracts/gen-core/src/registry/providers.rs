@@ -29,6 +29,8 @@ pub struct ProviderRegistry {
     pub(super) memory_strategy: Box<[MemoryRegistration]>,
     pub(super) memory_strategy_index: BTreeMap<&'static str, usize>,
     pub(super) memory_behavior: Box<[MemoryBehaviorRegistration]>,
+    pub(super) memory_execution: Box<[MemoryExecutionRegistration]>,
+    pub(super) memory_execution_index: BTreeMap<&'static str, usize>,
     pub(super) activation_memory: Box<[ActivationMemoryRegistration]>,
     pub(super) activation_memory_index: BTreeMap<&'static str, usize>,
     pub(super) reference_workspace: Box<[ReferenceWorkspaceRegistration]>,
@@ -838,6 +840,18 @@ impl ProviderRegistry {
         &self,
     ) -> impl ExactSizeIterator<Item = &MemoryBehaviorRegistration> {
         self.memory_behavior.iter()
+    }
+
+    pub fn memory_execution_registrations(
+        &self,
+    ) -> impl ExactSizeIterator<Item = &MemoryExecutionRegistration> {
+        self.memory_execution.iter()
+    }
+
+    pub fn memory_execution_registration(&self, id: &str) -> Option<&MemoryExecutionRegistration> {
+        self.memory_execution_index
+            .get(id)
+            .map(|&idx| &self.memory_execution[idx])
     }
 
     /// Reject a [`LoadSpec`] whose requested quant tier this platform's backend does not implement,

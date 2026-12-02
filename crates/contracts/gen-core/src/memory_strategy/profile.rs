@@ -67,6 +67,18 @@ pub type MemoryProfileScope = fn(
     MemoryNumericTier,
 ) -> Result<Option<Box<dyn MemoryRequestScope>>>;
 
+/// Build the provider's execution handle for an already-admitted weights-free request (`SW-7014`).
+///
+/// [`standard_prepare_execution`] runs the profile's safety check before calling this, so the hook
+/// owns construction only.
+pub type MemoryProfileExecution = fn(
+    &'static str,
+    &LoadSpec,
+    &MemoryProviderContract,
+    &MemoryRunContext,
+    MemoryNumericTier,
+) -> Result<Option<crate::MemoryRunHandle<'static>>>;
+
 /// How a weights-free registration names the numeric tier the generator loads.
 #[derive(Clone, Copy)]
 pub enum MemoryProfileTier {
@@ -512,6 +524,22 @@ pub fn standard_registered_safety_check(
     }
 }
 
+/// The weights-free `prepare_execution` ([`crate::MemoryExecutionRegistration::prepare_execution`]):
+/// resolve the tier, admit the context through [`standard_validate_context`], then build the
+/// execution handle with the provider's `execution` hook (`SW-7014` / `ENG-13`).
+pub fn standard_prepare_execution(
+    profile: &ProviderMemoryProfile,
+    provider_id: &'static str,
+    spec: &LoadSpec,
+    contract: &MemoryProviderContract,
+    context: &MemoryRunContext,
+    execution: MemoryProfileExecution,
+) -> Result<Option<crate::MemoryRunHandle<'static>>> {
+    let tier = profile.tier.resolve(spec, contract)?;
+    standard_validate_context(profile, contract, context, tier)?;
+    execution(provider_id, spec, contract, context, tier)
+}
+
 /// The weights-free `begin_request` ([`crate::MemoryBehaviorRegistration::begin_request`]):
 /// resolve the tier (an unresolvable tier is returned as typed), admit the context through
 /// [`standard_validate_context`] (so a gate's typed error is not re-rendered into a second
@@ -645,6 +673,32 @@ macro_rules! profile_memory_behavior_registration {
                     contract,
                     context,
                     $scope,
+                )
+            },
+        }
+    };
+}
+
+/// A [`MemoryExecutionRegistration`](crate::MemoryExecutionRegistration) whose fixtures and
+/// `prepare_execution` are [`standard_registered_valid_fixture`] and [`standard_prepare_execution`]
+/// over `$profile` for the route `$provider_id`, building its execution handle with `$execution` (a
+/// [`MemoryProfileExecution`]) (`SW-7014` / `ENG-13`).
+#[macro_export]
+macro_rules! profile_memory_execution_registration {
+    ($profile:expr, $provider_id:expr, $execution:expr $(,)?) => {
+        $crate::MemoryExecutionRegistration {
+            provider_id: $provider_id,
+            valid_fixtures: |spec, contract, strategy| {
+                $crate::standard_registered_valid_fixture(&$profile, spec, contract, strategy)
+            },
+            prepare_execution: |spec, contract, context| {
+                $crate::standard_prepare_execution(
+                    &$profile,
+                    $provider_id,
+                    spec,
+                    contract,
+                    context,
+                    $execution,
                 )
             },
         }

@@ -19,8 +19,8 @@ use crate::memory_strategy::{
 };
 use crate::pag::PagCapability;
 use crate::registry::{
-    MemoryBehaviorBeginRequest, MemoryBehaviorFixture, MemoryBehaviorRegistration,
-    MemoryRegistration, PerComponentBytes,
+    MemoryBehaviorBeginRequest, MemoryBehaviorFixture, MemoryBehaviorPrepareExecution,
+    MemoryBehaviorRegistration, MemoryExecutionRegistration, MemoryRegistration, PerComponentBytes,
 };
 use crate::render::video_plan::VideoPlanRegistration;
 use crate::render::RenderPlan;
@@ -596,7 +596,7 @@ impl AdapterSurface {
 }
 
 /// Logical lifecycle phase in a route's residency lifetime graph (`REG-1`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResidencyPhaseKind {
     PromptEncode,
@@ -935,6 +935,12 @@ pub type RouteMemoryBehaviorEntry = (
     MemoryValidFixturesFn,
     MemoryBehaviorBeginRequest,
 );
+/// Bound memory execution entry `(optional_explicit_provider_id, valid_fixtures, prepare_execution)`.
+pub type RouteMemoryExecutionEntry = (
+    Option<&'static str>,
+    MemoryValidFixturesFn,
+    MemoryBehaviorPrepareExecution,
+);
 
 /// Memory contract, behavior, and production-derivation hook bindings attached to a
 /// [`RouteRecord`].
@@ -947,6 +953,7 @@ pub struct RouteMemoryBindings {
     pub contract: Option<RouteMemoryContractEntry>,
     pub composed: bool,
     pub behavior: Option<RouteMemoryBehaviorEntry>,
+    pub execution: Option<RouteMemoryExecutionEntry>,
     pub snapshot_architecture: Option<MemorySnapshotArchitectureFn>,
     pub runtime_facts: Option<MemoryRuntimeFactsFn>,
     pub load_validation: Option<MemoryLoadValidationFn>,
@@ -956,6 +963,7 @@ impl RouteMemoryBindings {
     pub fn is_empty(&self) -> bool {
         self.contract.is_none()
             && self.behavior.is_none()
+            && self.execution.is_none()
             && self.snapshot_architecture.is_none()
             && self.runtime_facts.is_none()
             && self.load_validation.is_none()
@@ -968,6 +976,7 @@ impl std::fmt::Debug for RouteMemoryBindings {
             .field("has_contract", &self.contract.is_some())
             .field("composed", &self.composed)
             .field("has_behavior", &self.behavior.is_some())
+            .field("has_execution", &self.execution.is_some())
             .field(
                 "has_snapshot_architecture",
                 &self.snapshot_architecture.is_some(),
@@ -1190,6 +1199,33 @@ impl RouteBindings {
             Some(behavior.provider_id),
             behavior.valid_fixtures,
             behavior.begin_request,
+        ));
+        self
+    }
+
+    /// Attach executable memory-execution conformance fixtures (auto-bound to `route_id`; `SW-7014`).
+    pub fn with_memory_execution(
+        mut self,
+        valid_fixtures: fn(
+            &LoadSpec,
+            &MemoryProviderContract,
+            MemoryStrategy,
+        ) -> Result<Vec<MemoryBehaviorFixture>>,
+        prepare_execution: MemoryBehaviorPrepareExecution,
+    ) -> Self {
+        self.memory.execution = Some((None, valid_fixtures, prepare_execution));
+        self
+    }
+
+    /// Attach an existing [`MemoryExecutionRegistration`] constant (verified against `route_id`; `SW-7014`).
+    pub fn with_memory_execution_registration(
+        mut self,
+        execution: MemoryExecutionRegistration,
+    ) -> Self {
+        self.memory.execution = Some((
+            Some(execution.provider_id),
+            execution.valid_fixtures,
+            execution.prepare_execution,
         ));
         self
     }

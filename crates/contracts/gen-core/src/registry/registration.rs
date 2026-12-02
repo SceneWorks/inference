@@ -444,6 +444,12 @@ pub type MemoryBehaviorBeginRequest = fn(
     &crate::MemoryRunContext,
 ) -> Result<Option<Box<dyn crate::MemoryRequestScope>>>;
 
+pub type MemoryBehaviorPrepareExecution = fn(
+    &LoadSpec,
+    &MemoryProviderContract,
+    &crate::MemoryRunContext,
+) -> Result<Option<crate::MemoryRunHandle<'static>>>;
+
 /// Additive executable conformance seam paired by `provider_id` with a [`MemoryRegistration`].
 /// Existing resident-only adopters need no behavior registration; every provider advertising an
 /// optimized implemented rung must register one.
@@ -456,6 +462,19 @@ pub struct MemoryBehaviorRegistration {
         crate::MemoryStrategy,
     ) -> Result<Vec<MemoryBehaviorFixture>>,
     pub begin_request: MemoryBehaviorBeginRequest,
+}
+
+/// Replacement executable conformance seam paired by `provider_id` with a [`MemoryRegistration`]
+/// returning [`MemoryRunHandle`](crate::MemoryRunHandle) instead of `MemoryRequestScope` (`SW-7014`).
+#[derive(Clone, Copy)]
+pub struct MemoryExecutionRegistration {
+    pub provider_id: &'static str,
+    pub valid_fixtures: fn(
+        &LoadSpec,
+        &MemoryProviderContract,
+        crate::MemoryStrategy,
+    ) -> Result<Vec<MemoryBehaviorFixture>>,
+    pub prepare_execution: MemoryBehaviorPrepareExecution,
 }
 
 /// Provider-owned, weights-free activation measurements for one registered generator route.

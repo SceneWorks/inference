@@ -17,6 +17,7 @@ pub struct ProviderRegistryBuilder {
     pub(super) encoder_contract_routes: Vec<EncoderContractRouteRegistration>,
     pub(super) memory_strategy: Vec<MemoryRegistration>,
     pub(super) memory_behavior: Vec<MemoryBehaviorRegistration>,
+    pub(super) memory_execution: Vec<MemoryExecutionRegistration>,
     pub(super) activation_memory: Vec<ActivationMemoryRegistration>,
     pub(super) reference_workspace: Vec<ReferenceWorkspaceRegistration>,
     pub(super) composed_memory_strategy_ids: Vec<&'static str>,
@@ -572,6 +573,15 @@ impl ProviderRegistryBuilder {
                 begin_request,
             });
         }
+        if let Some((explicit_id, valid_fixtures, prepare_execution)) =
+            route.bindings.memory.execution
+        {
+            self.memory_execution.push(MemoryExecutionRegistration {
+                provider_id: explicit_id.unwrap_or(route_id),
+                valid_fixtures,
+                prepare_execution,
+            });
+        }
         if let Some(anchor) = route.bindings.activation_memory {
             self.activation_memory.push(ActivationMemoryRegistration {
                 provider_id: route_id,
@@ -643,6 +653,11 @@ impl ProviderRegistryBuilder {
         register_memory_behavior,
         memory_behavior,
         MemoryBehaviorRegistration
+    );
+    builder_registration_method!(
+        register_memory_execution,
+        memory_execution,
+        MemoryExecutionRegistration
     );
 
     /// Register memory policy for a real platform-composed route that is not represented by a
@@ -951,6 +966,24 @@ impl ProviderRegistryBuilder {
                 }
             }
         }
+        let mut memory_execution_index = BTreeMap::new();
+        for (i, registration) in self.memory_execution.iter().enumerate() {
+            if memory_execution_index
+                .insert(registration.provider_id, i)
+                .is_some()
+            {
+                return Err(Error::Msg(format!(
+                    "duplicate memory-execution provider id '{}'",
+                    registration.provider_id
+                )));
+            }
+            if !memory_strategy_index.contains_key(registration.provider_id) {
+                return Err(Error::Msg(format!(
+                    "memory-execution registration '{}' has no matching memory strategy",
+                    registration.provider_id
+                )));
+            }
+        }
 
         let transform_index = build_unique_index!(transforms, "transform");
         let audio_transform_index = build_unique_index!(audio_transforms, "audio transform");
@@ -985,6 +1018,8 @@ impl ProviderRegistryBuilder {
             memory_strategy: self.memory_strategy.into_boxed_slice(),
             memory_strategy_index,
             memory_behavior: self.memory_behavior.into_boxed_slice(),
+            memory_execution: self.memory_execution.into_boxed_slice(),
+            memory_execution_index,
             activation_memory: self.activation_memory.into_boxed_slice(),
             activation_memory_index,
             reference_workspace: self.reference_workspace.into_boxed_slice(),
