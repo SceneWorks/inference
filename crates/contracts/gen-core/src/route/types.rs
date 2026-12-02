@@ -14,8 +14,8 @@ use crate::generator::{
 use crate::latent::{LatentNormalization, LatentPatchLayout, LatentSpace};
 use crate::latent_codec::TilingLaw;
 use crate::memory_strategy::{
-    MemoryProviderContract, MemoryReferenceResourceFacts, MemoryRunContext, MemorySafetyDecision,
-    MemoryStrategy,
+    MemoryArchitectureFacts, MemoryProviderContract, MemoryReferenceResourceFacts,
+    MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
 };
 use crate::pag::PagCapability;
 use crate::registry::{
@@ -767,6 +767,10 @@ pub struct RouteStructure {
     pub execution: ExecutionSurface,
     #[serde(skip)]
     pub approximation: ApproximationSurface,
+    /// Declarative route memory-contract surface driving `RouteRecord::derive_memory_contract`
+    /// (`SW-7013` / `ENG-13`). Skipped during `sga.capabilities/2` wire serialization.
+    #[serde(skip)]
+    pub memory_contract: Option<super::memory_derive::RouteMemoryContractSpec>,
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -920,6 +924,14 @@ pub type MemorySurfaceResolverFn = fn(&MemoryContractSurfaceSpec) -> Result<Memo
 /// Memory behavior valid-fixture generator function pointer.
 pub type MemoryValidFixturesFn =
     fn(&LoadSpec, &MemoryProviderContract, MemoryStrategy) -> Result<Vec<MemoryBehaviorFixture>>;
+/// Snapshot-gated architecture facts reader for production memory contracts.
+pub type MemorySnapshotArchitectureFn = fn(&'static str, &LoadSpec) -> MemoryArchitectureFacts;
+/// Source-aware runtime facts resolver for production memory contracts (asset bytes, overlays,
+/// packed inventories, calibration proofs).
+pub type MemoryRuntimeFactsFn =
+    fn(&'static str, &LoadSpec) -> Result<super::memory_derive::RouteMemoryRuntimeFacts>;
+/// Optional loader-specific `LoadSpec` validation hook for production memory contracts.
+pub type MemoryLoadValidationFn = fn(&'static str, &LoadSpec) -> Result<()>;
 
 /// Bound memory contract entry `(optional_explicit_provider_id, contract, safety_check)`.
 pub type RouteMemoryContractEntry = (Option<&'static str>, MemoryContractFn, MemorySafetyCheckFn);
@@ -948,6 +960,9 @@ pub struct RouteMemoryBindings {
     pub surface_resolver: Option<RouteMemoryResolverEntry>,
     pub resident_only: Option<RouteMemoryFixtureEntry>,
     pub behavior: Option<RouteMemoryBehaviorEntry>,
+    pub snapshot_architecture: Option<MemorySnapshotArchitectureFn>,
+    pub runtime_facts: Option<MemoryRuntimeFactsFn>,
+    pub load_validation: Option<MemoryLoadValidationFn>,
 }
 
 impl RouteMemoryBindings {
@@ -957,6 +972,9 @@ impl RouteMemoryBindings {
             && self.surface_resolver.is_none()
             && self.resident_only.is_none()
             && self.behavior.is_none()
+            && self.snapshot_architecture.is_none()
+            && self.runtime_facts.is_none()
+            && self.load_validation.is_none()
     }
 }
 
@@ -969,6 +987,12 @@ impl std::fmt::Debug for RouteMemoryBindings {
             .field("has_surface_resolver", &self.surface_resolver.is_some())
             .field("has_resident_only", &self.resident_only.is_some())
             .field("has_behavior", &self.behavior.is_some())
+            .field(
+                "has_snapshot_architecture",
+                &self.snapshot_architecture.is_some(),
+            )
+            .field("has_runtime_facts", &self.runtime_facts.is_some())
+            .field("has_load_validation", &self.load_validation.is_some())
             .finish()
     }
 }
@@ -1219,6 +1243,24 @@ impl RouteBindings {
         begin_request: MemoryBehaviorBeginRequest,
     ) -> Self {
         self.memory.behavior = Some((None, valid_fixtures, begin_request));
+        self
+    }
+
+    /// Attach a snapshot-gated architecture facts hook used during production contract derivation.
+    pub fn with_snapshot_architecture(mut self, hook: MemorySnapshotArchitectureFn) -> Self {
+        self.memory.snapshot_architecture = Some(hook);
+        self
+    }
+
+    /// Attach a source-aware runtime facts resolver used during production contract derivation.
+    pub fn with_memory_runtime_facts(mut self, hook: MemoryRuntimeFactsFn) -> Self {
+        self.memory.runtime_facts = Some(hook);
+        self
+    }
+
+    /// Attach an optional loader-specific `LoadSpec` validation hook used in production derivation.
+    pub fn with_memory_load_validation(mut self, hook: MemoryLoadValidationFn) -> Self {
+        self.memory.load_validation = Some(hook);
         self
     }
 

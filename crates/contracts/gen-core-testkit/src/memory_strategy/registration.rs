@@ -2,6 +2,7 @@
 
 use super::*;
 
+#[cfg(test)]
 pub(super) fn check_memory_registration(
     registration: &MemoryRegistration,
     contract_fixture: Option<&MemoryContractFixtureRegistration>,
@@ -10,10 +11,37 @@ pub(super) fn check_memory_registration(
     spec: &LoadSpec,
     errors: &mut Vec<String>,
 ) {
-    let contract_factory = contract_fixture
-        .map(|fixture| fixture.contract)
-        .or_else(|| resident_only_witness.map(|witness| witness.contract))
-        .unwrap_or(registration.contract);
+    check_memory_registration_with_route(
+        registration,
+        contract_fixture,
+        resident_only_witness,
+        None,
+        behavior,
+        spec,
+        errors,
+    );
+}
+
+pub(super) fn check_memory_registration_with_route(
+    registration: &MemoryRegistration,
+    contract_fixture: Option<&MemoryContractFixtureRegistration>,
+    resident_only_witness: Option<&ResidentOnlyMemoryContractRegistration>,
+    route_record: Option<&gen_core::RouteRecord>,
+    behavior: Option<&MemoryBehaviorRegistration>,
+    spec: &LoadSpec,
+    errors: &mut Vec<String>,
+) {
+    let build_contract = |probe: &LoadSpec| -> gen_core::Result<MemoryProviderContract> {
+        if let Some(fixture) = contract_fixture {
+            (fixture.contract)(probe)
+        } else if let Some(witness) = resident_only_witness {
+            (witness.contract)(probe)
+        } else if let Some(route) = route_record.filter(|r| r.structure.memory_contract.is_some()) {
+            route.weights_free_memory_contract(probe)
+        } else {
+            (registration.contract)(probe)
+        }
+    };
     // A catalog can legitimately compose providers with opposite materialization requirements.
     // The caller-supplied spec carries all common fixture axes, but one global load shape cannot be
     // valid for both a block-window image provider and an eager-only video provider. Resolve that
@@ -21,7 +49,7 @@ pub(super) fn check_memory_registration(
     // safety probe; otherwise the conformance walk would either reject a valid mixed catalog or test
     // a contract against a different load identity than the one used to construct it.
     let mut alternate_spec = None;
-    let contract = match contract_factory(spec) {
+    let contract = match build_contract(spec) {
         Ok(contract) => contract,
         Err(primary_error) => {
             let mut alternate = spec.clone();
@@ -33,7 +61,7 @@ pub(super) fn check_memory_registration(
                     gen_core::LoadShape::EagerMaterialization
                 }
             };
-            match contract_factory(&alternate) {
+            match build_contract(&alternate) {
                 Ok(contract) => {
                     alternate_spec = Some(alternate);
                     contract

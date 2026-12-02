@@ -891,3 +891,258 @@ fn hook4_r3_and_r4_applicability_derived_from_route_record_without_hardcoded_tab
         .iter()
         .any(|r| r.code == FeatureInapplicabilityCode::MissingBoundedAttentionSupport));
 }
+
+#[test]
+fn route_memory_derivation_flips_all_rungs_from_primary_route_declarations() {
+    use crate::memory_strategy::{
+        MemoryFormulaVariable, MemoryPrerequisiteScope, MemoryStrategySupport, TransformerComponent,
+    };
+    use crate::weight_plan::{
+        BlockLayout, ComponentPlan, ComponentTier, DtypePolicy, KeyRules, QuantPredicate,
+        SourceDialect, WeightExpectation, WeightPlan,
+    };
+    use crate::OffloadPolicy;
+
+    const EDGES: &[u32] = &[768, 512];
+    const OVERLAPS: &[u32] = &[64];
+    const CHUNKS: &[u32] = &[67_108_864];
+    const WINDOWS: &[u32] = &[1];
+    const WINDOW_COMPS: &[TransformerComponent] = &[TransformerComponent::Dit];
+    const VARS: &[MemoryFormulaVariable] = &[
+        MemoryFormulaVariable::AssetBytes,
+        MemoryFormulaVariable::PixelCount,
+        MemoryFormulaVariable::BatchCount,
+        MemoryFormulaVariable::ConditioningTokenCount,
+        MemoryFormulaVariable::OverlayBytes,
+        MemoryFormulaVariable::DecodeTileArea,
+        MemoryFormulaVariable::TransformerWindowSize,
+    ];
+    const PREREQS: &[RoutePrerequisiteEdge] = &[RoutePrerequisiteEdge {
+        strategy: MemoryStrategy::BoundedTransformerResidency,
+        prerequisite: MemoryStrategy::StagedResidency,
+        scope: MemoryPrerequisiteScope::EngagedInSameRequest,
+        emission: RoutePrerequisiteEmission::Always,
+    }];
+
+    let mut route = sample_flux_route();
+    route.structure.weight_plan.plan = Some(WeightPlan::new(
+        "derive_test_plan",
+        vec![ComponentPlan {
+            component_id: "transformer".into(),
+            subdir: Some("transformer".into()),
+            required: true,
+            accepted_dialects: vec![SourceDialect::Diffusers],
+            key_rules: KeyRules::identity("derive-test"),
+            layout_rules: Vec::new(),
+            dtype_policy: DtypePolicy::default(),
+            quant_predicate: QuantPredicate::disabled(),
+            tier: ComponentTier::follow_selected(),
+            block_layout: BlockLayout::IndexedBlocks {
+                prefix: "transformer_blocks.".into(),
+                count: 57,
+                streamable: true,
+            },
+            expectations: WeightExpectation::default(),
+        }],
+    ));
+    route.structure.memory_contract = Some(RouteMemoryContractSpec {
+        resident_only: false,
+        surface_universe: RouteMemorySurfaceUniverse::StandardMlx,
+        backend: RouteMemoryBackendSpec::MLX_STANDARD,
+        staged_residency: RouteStagedResidencyMode::FromResidencySurface,
+        synchronized_phase_release: RouteSynchronizedPhaseRelease::WhenStagedImplemented,
+        codec: RouteCodecMemorySpec::TilingSupported {
+            tile_edges: EDGES,
+            overlaps: OVERLAPS,
+            clean_base_only: true,
+            requires_staged_residency: false,
+            decode_geometry_policy_authoritative: false,
+        },
+        pid_decode: None,
+        attention: RouteAttentionMemorySpec::Chunked {
+            chunk_sizes: CHUNKS,
+            clean_base_only: true,
+            requires_staged_residency: false,
+        },
+        block_stack: RouteBlockStackMemorySpec::Streamable {
+            window_sizes: WINDOWS,
+            components: WINDOW_COMPS,
+            requires_deferred_materialization: true,
+            requires_sequential_offload: true,
+            require_streamable_weight_plan: true,
+            overlay_policy: RouteWindowOverlayPolicy::DisallowAllOverlays,
+            withheld_reason: None,
+        },
+        additional_prerequisites: PREREQS,
+        resident_request_memory: crate::ResidentRequestMemory::PreserveLoadDefaults,
+        formula: RouteMemoryFormulaSpec {
+            mode: RouteFormulaEnvelopeMode::PhaseWhenEmptyComponentWhenNonEmpty,
+            base_variables: VARS,
+            include_attention_chunk_when_implemented: false,
+            include_transformer_window_when_implemented: false,
+            include_overlay_when_resident_overlay_present: false,
+            static_resident_components: &[],
+        },
+        calibration: RouteCalibrationSpec {
+            weights_free: RouteCalibrationSource::Template {
+                template: "derive-test-{route}",
+                route_label: "flux",
+                pins: &[],
+            },
+            production_default: RouteCalibrationSource::None,
+        },
+        architecture: RouteMemoryArchitectureSpec::Static(RouteStaticArchitectureFacts {
+            attention_heads: Some(24),
+            head_dim: Some(128),
+            transformer_blocks: Some(57),
+            patch_size: Some(2),
+            latent_channels: Some(16),
+            vae_spatial_scale: Some(8),
+            vae_temporal_scale: None,
+            activation_dtype_width: Some(4),
+        }),
+        phase_facts: Some(RoutePhaseFactsSpec {
+            staged_weights: crate::StagedWeightSchedule::TwoStage,
+            architecture: None,
+            decoder_workspace: None,
+        }),
+        load_rules: RouteMemoryLoadRules {
+            require_dir_in_weights_free: true,
+            require_dir_in_production: true,
+            required_precision: Some(crate::Precision::Bf16),
+            validate_supported_quants_from_weight_plan: true,
+            allow_adapters: true,
+            allow_control: RouteControlOverlayRule::FromWeightPlan,
+            allow_extra_controls: false,
+            allow_ip_adapter: RouteOverlayDirRule::DirOnlyWhenCleanBase,
+            allow_pid_when_clean_base: true,
+            allow_identity: false,
+            allow_external_text_encoder: false,
+            allow_named_components: false,
+        },
+        lifecycle_phases_override: None,
+    });
+
+    let seq_def = LoadSpec::new(WeightsSource::Dir("/__sentinel__".into()))
+        .with_offload_policy(OffloadPolicy::Sequential)
+        .with_load_shape(crate::LoadShape::DeferredMaterialization);
+    let contract = route.weights_free_memory_contract(&seq_def).unwrap();
+    for s in MemoryStrategy::ALL {
+        assert_eq!(
+            contract.capability(s).unwrap().support,
+            MemoryStrategySupport::Implemented,
+            "{s:?}"
+        );
+    }
+
+    // 1. Removing sequential offload support flips Rung 1 & Rung 4 off.
+    let mut no_seq = route.clone();
+    no_seq.structure.residency.supports_sequential_offload = false;
+    let c_no_seq = no_seq.weights_free_memory_contract(&seq_def).unwrap();
+    assert_eq!(
+        c_no_seq
+            .capability(MemoryStrategy::StagedResidency)
+            .unwrap()
+            .support,
+        MemoryStrategySupport::Missing
+    );
+    assert_eq!(
+        c_no_seq
+            .capability(MemoryStrategy::BoundedTransformerResidency)
+            .unwrap()
+            .support,
+        MemoryStrategySupport::Missing
+    );
+
+    // 2. Removing tiling_law flips Rung 2 off.
+    let mut no_tile = route.clone();
+    no_tile.structure.latent_codec.tiling_law = None;
+    let c_no_tile = no_tile.weights_free_memory_contract(&seq_def).unwrap();
+    assert_eq!(
+        c_no_tile
+            .capability(MemoryStrategy::BoundedDecode)
+            .unwrap()
+            .support,
+        MemoryStrategySupport::Missing
+    );
+    assert!(!c_no_tile.lifecycle.decode_tiling);
+
+    // 3. Making block layout non-streamable flips Rung 4 off.
+    let mut non_stream = route.clone();
+    non_stream
+        .structure
+        .weight_plan
+        .plan
+        .as_mut()
+        .unwrap()
+        .components[0]
+        .block_layout = BlockLayout::Monolithic;
+    let c_non_stream = non_stream.weights_free_memory_contract(&seq_def).unwrap();
+    assert_eq!(
+        c_non_stream
+            .capability(MemoryStrategy::BoundedTransformerResidency)
+            .unwrap()
+            .support,
+        MemoryStrategySupport::Missing
+    );
+
+    // 4. Setting requires_control_overlay flips clean-base rungs 2/3/4 off structurally.
+    let mut control_route = route.clone();
+    control_route.structure.weight_plan.requires_control_overlay = true;
+    let c_control = control_route
+        .weights_free_memory_contract(&seq_def)
+        .unwrap();
+    assert_eq!(
+        c_control
+            .capability(MemoryStrategy::StagedResidency)
+            .unwrap()
+            .support,
+        MemoryStrategySupport::Implemented
+    );
+    for rung in [
+        MemoryStrategy::BoundedDecode,
+        MemoryStrategy::BoundedAttention,
+        MemoryStrategy::BoundedTransformerResidency,
+    ] {
+        assert_eq!(
+            c_control.capability(rung).unwrap().support,
+            MemoryStrategySupport::Missing,
+            "{rung:?}"
+        );
+    }
+
+    // 5. Declaring a withheld reason flips Rung 4 off structurally.
+    let mut withheld = route.clone();
+    if let Some(ref mut mem) = withheld.structure.memory_contract {
+        if let RouteBlockStackMemorySpec::Streamable {
+            ref mut withheld_reason,
+            ..
+        } = mem.block_stack
+        {
+            *withheld_reason = Some("held by measurement");
+        }
+    }
+    let c_withheld = withheld.weights_free_memory_contract(&seq_def).unwrap();
+    assert_eq!(
+        c_withheld
+            .capability(MemoryStrategy::BoundedTransformerResidency)
+            .unwrap()
+            .support,
+        MemoryStrategySupport::Missing
+    );
+
+    // 6. Registry surface derivation works without register_memory_contract_fixture.
+    route.bindings.memory.fixture = None;
+    route.bindings.memory.surface_resolver = None;
+    route.bindings.memory.contract = Some((None, stub_memory_contract, stub_safety_check));
+    let reg = ProviderRegistryBuilder::new()
+        .register_route(route)
+        .build()
+        .unwrap();
+    let surfaces = reg.memory_contract_surfaces().unwrap();
+    assert_eq!(surfaces.len(), 12);
+    assert!(reg
+        .memory_contract_fixture_registrations()
+        .collect::<Vec<_>>()
+        .is_empty());
+}

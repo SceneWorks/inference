@@ -25,10 +25,12 @@ pub fn check_memory_strategy_registry(
         let behavior = registry
             .memory_behavior_registrations()
             .find(|behavior| behavior.provider_id == registration.provider_id);
-        check_memory_registration(
+        let route_record = registry.route_record(registration.provider_id);
+        check_memory_registration_with_route(
             registration,
             contract_fixture,
             resident_only_witness,
+            route_record,
             behavior,
             spec,
             &mut errors,

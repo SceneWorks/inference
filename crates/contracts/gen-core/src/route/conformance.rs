@@ -518,6 +518,105 @@ pub fn route_record_conformance_errors(record: &RouteRecord) -> Vec<String> {
         }
     }
 
+    // 12. Declarative memory-contract surface conformance (`SW-7013` / `ENG-13`).
+    if let Some(mem) = &s.memory_contract {
+        match mem.backend {
+            super::memory_derive::RouteMemoryBackendSpec::MlxMetal { .. } => {
+                if record.backend != "mlx" {
+                    errs.push(format!(
+                        "{ctx}: structure.memory_contract backend MlxMetal disagrees with route backend {:?}",
+                        record.backend
+                    ));
+                }
+                match mem.architecture {
+                    super::memory_derive::RouteMemoryArchitectureSpec::Static(arch) => {
+                        let facts = arch.to_facts();
+                        for axis in facts.zero_valued_axes() {
+                            errs.push(format!(
+                                "{ctx}: static architecture axis {axis} must not be Some(0)"
+                            ));
+                        }
+                        if !mem.resident_only && !facts.has_declared_architecture_axis() {
+                            errs.push(format!(
+                                "{ctx}: MLX memory_contract must declare at least one architecture axis"
+                            ));
+                        }
+                    }
+                    super::memory_derive::RouteMemoryArchitectureSpec::SnapshotGated => {
+                        if !mem.resident_only {
+                            errs.push(format!(
+                                "{ctx}: MLX memory_contract must use RouteMemoryArchitectureSpec::Static preset axes"
+                            ));
+                        }
+                    }
+                }
+            }
+            super::memory_derive::RouteMemoryBackendSpec::CandleCuda { .. } => {
+                if record.backend != "candle" {
+                    errs.push(format!(
+                        "{ctx}: structure.memory_contract backend CandleCuda disagrees with route backend {:?}",
+                        record.backend
+                    ));
+                }
+                if !matches!(
+                    mem.architecture,
+                    super::memory_derive::RouteMemoryArchitectureSpec::SnapshotGated
+                ) {
+                    errs.push(format!(
+                        "{ctx}: Candle memory_contract must use SnapshotGated architecture facts (never static id inference)"
+                    ));
+                }
+            }
+        }
+
+        if let super::memory_derive::RouteCodecMemorySpec::TilingSupported {
+            tile_edges,
+            overlaps,
+            ..
+        } = mem.codec
+        {
+            if s.latent_codec.tiling_law.is_some() && (tile_edges.is_empty() || overlaps.is_empty())
+            {
+                errs.push(format!(
+                    "{ctx}: RouteCodecMemorySpec::TilingSupported must declare non-empty tile_edges and overlaps"
+                ));
+            }
+        }
+        if matches!(
+            mem.staged_residency,
+            super::memory_derive::RouteStagedResidencyMode::FromResidencySurface
+        ) && mem.resident_only
+            && (s.residency.supports_sequential_offload
+                || s.residency.unconditionally_engages_staged_residency)
+        {
+            errs.push(format!(
+                "{ctx}: resident-only memory_contract cannot use FromResidencySurface with sequential/unconditional staging enabled"
+            ));
+        }
+        match record.derive_memory_contract_surfaces() {
+            Ok(surfaces) => {
+                if !mem.resident_only && surfaces.is_empty() {
+                    errs.push(format!(
+                        "{ctx}: non-resident-only memory_contract derives zero contract surfaces"
+                    ));
+                }
+                for surface in surfaces {
+                    for err in surface.contract.conformance_errors() {
+                        errs.push(format!(
+                            "{ctx}: derived weights-free contract [{}] is malformed: {err}",
+                            surface.selector.id()
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                errs.push(format!(
+                    "{ctx}: derive_memory_contract_surfaces() failed: {err}"
+                ));
+            }
+        }
+    }
+
     errs
 }
 
